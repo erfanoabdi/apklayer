@@ -1,0 +1,705 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: heavy region replay test and the wide SIMD loop fuzz (tests only)
+
+Arm64HeavyRegionReplay.ReplayDump replays the regions dumped by BERBERIS_HEAVY_DUMP (0082) through the heavy tier and the interpreter
+from randomized states (forked children, guard-page window) and reports the differences; it found the OptimizeReadFlags bug fixed by 0092
+(env BERBERIS_REPLAY_DUMP, _MAX, _STATES, _FINITE, _VERBOSE; without a dump file it skips). LoopRegionsSimdWide fuzzes loop bodies over
+v0-v31 (XMM pressure paths of the local and loop passes). Tests only; default-NaN sign differences are counted apart.
+
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+@@ -929,6 +929,155 @@
+   EXPECT_EQ(diverged, 0);
+ }
+ 
++// apklayer patch (0098): the wide version of LoopRegionsSimd. That test uses v0-v7 only and bodies of 2-11 instructions, so the
++// XMM pressure paths of the local pass (UnmapOlderThan at simd_reg_limit 13, UpdateRegLastUse, PredecessorReg unmapping) and of the
++// loop pass (simd_reg_limit 12, mappable slots ranked by access count) are never reached; PGR's skinning code keeps 4x4 matrices
++// and vertex data in 16-30 V registers. Here: v0-v31 (so v8-v15 too), bodies up to 24 operations, 1-3 iterations or a straight
++// run (50%), multi-register LD1/ST1/LD2/LD3/LD4/ST2/ST4, LD1R, LD1/ST1 lane, LDP/STP of Q and D (signed offset and post-index),
++// FMLA/FMLS/FMUL by element, ZIP/UZP/TRN/EXT/DUP/INS/UMOV, FMOV X<->D and V.D[1], BSL/BIT/BIF, 2S (D-form) ops that must zero
++// the upper half, scalar FMADD/FCSEL/FCVT and an FCMP + B.GT diamond. Values: finite floats of exponent +-3 so that NaN is rare; a
++// divergence whose description holds a default NaN (0x7fc00000 / 0xffc00000: x86 and Arm pick different signs) is counted
++// separately as nan_diff.
++TEST_F(Arm64HeavyMemoryDifferentialFuzz, LoopRegionsSimdWide) {
++  Seed(0x51D1D3ULL);
++  const int kIters = 20000 * (getenv("BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE") ? 25 : 1);
++  auto finite = [&]() -> uint32_t {
++    if (Rnd() % 8 == 0) return 0;
++    return ((Rnd() & 1) << 31) | ((127 - 3 + Rnd() % 7) << 23) | (Rnd() & 0x7fffff);
++  };
++  auto finite64 = [&]() -> uint64_t { return (static_cast<uint64_t>(finite()) << 32) | finite(); };
++  static const uint32_t kX[] = {4, 5, 6, 7, 8, 10, 11};
++  auto xr = [&]() { return kX[Rnd() % (sizeof(kX) / sizeof(kX[0]))]; };
++  auto vr = [&]() { return static_cast<uint32_t>(Rnd() % 32); };
++  auto base = [&]() { return 1 + static_cast<uint32_t>(Rnd() % 3); };
++  int compared = 0, diverged = 0, nan_diff = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[96];
++    int n = 0;
++    const bool loop = Rnd() & 1;
++    if (loop) code[n++] = 0xD2800000u | ((1 + Rnd() % 3) << 5) | 9;  // movz x9, #1-3
++    const int loop_start = n;
++    const int body = 4 + static_cast<int>(Rnd() % 21);
++    int posts = 0;  // post-indexed accesses move the base: at most two per body
++    for (int k = 0; k < body; k++) {
++      uint32_t vd = vr(), vn = vr(), vm = vr(), b = base(), x = xr();
++      switch (Rnd() % 34) {
++        case 0: code[n++] = 0x3DC00000u | ((Rnd() % 8) << 10) | (b << 5) | vd; break;   // ldr q, [b, #16k]
++        case 1: code[n++] = 0x3D800000u | ((Rnd() % 8) << 10) | (b << 5) | vn; break;   // str q
++        case 2: code[n++] = 0xFD400000u | ((Rnd() % 16) << 10) | (b << 5) | vd; break;  // ldr d
++        case 3: code[n++] = 0xFD000000u | ((Rnd() % 16) << 10) | (b << 5) | vn; break;  // str d
++        case 4: code[n++] = (Rnd() & 1 ? 0xBD400000u | vd : 0xBD000000u | vn) | ((Rnd() % 32) << 10) | (b << 5); break;  // ldr/str s
++        case 5: {  // ldp/stp q, signed offset
++          uint32_t v2 = vr();
++          if (v2 == vd) v2 = (vd + 1) % 32;
++          code[n++] = (Rnd() & 1 ? 0xAD400000u : 0xAD000000u) | ((Rnd() % 4) << 15) | (v2 << 10) | (b << 5) | vd;
++          break;
++        }
++        case 6: {  // ldp/stp d, signed offset (d8-d15 prologue/epilogue shape)
++          uint32_t v2 = vr();
++          if (v2 == vd) v2 = (vd + 1) % 32;
++          code[n++] = (Rnd() & 1 ? 0x6D400000u : 0x6D000000u) | ((Rnd() % 8) << 15) | (v2 << 10) | (b << 5) | vd;
++          break;
++        }
++        case 7: {  // ldp/stp q, post-index +-16
++          if (posts++ >= 2) { code[n++] = 0x4EA01C00u | (vn << 16) | (vn << 5) | vd; break; }
++          uint32_t v2 = vr();
++          if (v2 == vd) v2 = (vd + 1) % 32;
++          uint32_t imm7 = Rnd() & 1 ? 1u : 0x7Fu;  // +16 / -16 (scaled by 16)
++          code[n++] = (Rnd() & 1 ? 0xACC00000u : 0xAC800000u) | (imm7 << 15) | (v2 << 10) | (b << 5) | vd;
++          break;
++        }
++        case 8: {  // ld1/st1 {1-4 regs}.4s: no offset, or post-index by the transfer size
++          static const uint32_t kOpc[] = {0x7000u, 0xA000u, 0x6000u, 0x2000u};  // 1, 2, 3, 4 registers
++          uint32_t nr = Rnd() % 4;
++          bool post = (Rnd() & 1) && posts < 2;
++          posts += post;
++          code[n++] = 0x4C000800u | kOpc[nr] | (Rnd() & 1 ? 0x400000u : 0u) | (post ? 0x9F0000u : 0u) | (b << 5) | vd;
++          break;
++        }
++        case 9: {  // ld2/ld3/ld4/st2/st4 .4s
++          static const uint32_t kOpc[] = {0x8000u, 0x4000u, 0x0000u};  // ld2, ld3, ld4 (opcode 1000, 0100, 0000)
++          code[n++] = 0x4C000800u | kOpc[Rnd() % 3] | (Rnd() & 1 ? 0x400000u : 0u) | (b << 5) | vd;
++          break;
++        }
++        case 10: code[n++] = 0x4D40C800u | (b << 5) | vd; break;  // ld1r {v.4s}
++        case 11: {  // ld1/st1 {v.s}[i]
++          uint32_t i = Rnd() % 4;
++          code[n++] = (Rnd() & 1 ? 0x0D408000u : 0x0D008000u) | ((i >> 1) << 30) | ((i & 1) << 12) | (b << 5) | vd;
++          break;
++        }
++        case 12: code[n++] = 0x4E20D400u | (vm << 16) | (vn << 5) | vd; break;  // fadd v.4s
++        case 13: code[n++] = 0x4EA0D400u | (vm << 16) | (vn << 5) | vd; break;  // fsub v.4s
++        case 14: code[n++] = 0x6E20DC00u | (vm << 16) | (vn << 5) | vd; break;  // fmul v.4s
++        case 15: code[n++] = (Rnd() & 1 ? 0x4E20CC00u : 0x4EA0CC00u) | (vm << 16) | (vn << 5) | vd; break;  // fmla / fmls v.4s
++        case 16: {  // fmla / fmls / fmul by element, v.4s, v.s[i]
++          static const uint32_t kBase[] = {0x4F801000u, 0x4F805000u, 0x4F809000u};
++          uint32_t i = Rnd() % 4, m = vr();
++          code[n++] = kBase[Rnd() % 3] | ((m >> 4) << 20) | ((m & 15) << 16) | ((i >> 1) << 11) | ((i & 1) << 21) | (vn << 5) | vd;
++          break;
++        }
++        case 17: code[n++] = (Rnd() & 1 ? 0x4E20F400u : 0x4EA0F400u) | (vm << 16) | (vn << 5) | vd; break;  // fmax / fmin v.4s
++        case 18: code[n++] = Rnd() & 1 ? (0x6E20D400u | (vm << 16) | (vn << 5) | vd)
++                                       : ((Rnd() & 1 ? 0x6EA0F800u : 0x4EA0F800u) | (vn << 5) | vd); break;  // faddp v.4s / fneg, fabs v.4s
++        case 19: code[n++] = (Rnd() & 1 ? 0x0E20D400u : (Rnd() & 1 ? 0x0E20CC00u : 0x2E20DC00u)) | (vm << 16) | (vn << 5) | vd; break;  // fadd / fmla / fmul v.2s (upper half zeroed)
++        case 20: {  // zip/uzp/trn 1/2 .4s
++          static const uint32_t kOp[] = {0x4E803800u, 0x4E807800u, 0x4E801800u, 0x4E805800u, 0x4E802800u, 0x4E806800u};
++          code[n++] = kOp[Rnd() % 6] | (vm << 16) | (vn << 5) | vd;
++          break;
++        }
++        case 21: code[n++] = 0x6E000000u | (vm << 16) | ((Rnd() % 16) << 11) | (vn << 5) | vd; break;  // ext v.16b
++        case 22: code[n++] = 0x4E000400u | ((((Rnd() % 4) << 3) | 4u) << 16) | (vn << 5) | vd; break;  // dup v.4s, v.s[i]
++        case 23: code[n++] = 0x6E000400u | ((((Rnd() % 4) << 3) | 4u) << 16) | ((Rnd() % 4) << 13) | (vn << 5) | vd; break;  // ins v.s[i], v.s[j]
++        case 24: code[n++] = (Rnd() & 1 ? 0x4E001C00u | ((((Rnd() % 4) << 3) | 4u) << 16) | (x << 5) | vd
++                                        : 0x0E003C00u | ((((Rnd() % 4) << 3) | 4u) << 16) | (vn << 5) | x); break;  // ins v.s[i], w / umov w, v.s[i]
++        case 25: {  // fmov d<-x, x<-d, v.d[1]<-x, x<-v.d[1]
++          static const uint32_t kOp[] = {0x9E670000u, 0x9E660000u, 0x9EAF0000u, 0x9EAE0000u};
++          uint32_t o = Rnd() % 4;
++          code[n++] = kOp[o] | (o & 1 ? (vn << 5) | x : (x << 5) | vd);
++          break;
++        }
++        case 26: code[n++] = (Rnd() & 1 ? 0x6F00E400u | vd : (0x6E601C00u | (vm << 16) | (vn << 5) | vd)); break;  // movi v.2d,#0 / bsl
++        case 27: code[n++] = (Rnd() & 1 ? 0x6EA01C00u : 0x6EE01C00u) | (vm << 16) | (vn << 5) | vd; break;  // bit / bif
++        case 28: code[n++] = (Rnd() & 1 ? 0x4EA01C00u : 0x0EA01C00u) | (vn << 16) | (vn << 5) | vd; break;  // mov v.16b / v.8b
++        case 29: code[n++] = (Rnd() & 1 ? 0x1E602800u : (Rnd() & 1 ? 0x1E200800u : 0x1E203800u)) | (vm << 16) | (vn << 5) | vd; break;  // fadd d / fmul s / fsub s
++        case 30: code[n++] = (Rnd() & 1 ? 0x1F400000u : 0x1F000000u) | (vm << 16) | (vr() << 10) | (vn << 5) | vd; break;  // fmadd d / s
++        case 31: code[n++] = (Rnd() & 1 ? 0x1E204000u : (Rnd() & 1 ? 0x1E614000u : 0x1E22C000u)) | (vn << 5) | vd; break;  // fmov s / fneg d / fcvt d<-s
++        case 32:  // fcmp d, d; b.gt over the next instruction (a diamond in the middle of the body); then fcsel
++          code[n++] = 0x1E602000u | (vm << 16) | (vn << 5);
++          code[n++] = 0x5400004Cu;  // b.gt +8
++          code[n++] = 0x1E602800u | (vm << 16) | (vn << 5) | vd;  // fadd d
++          break;
++        default: code[n++] = 0x1E600C00u | ((Rnd() % 14) << 12) | (vm << 16) | (vn << 5) | vd; break;  // fcsel d
++      }
++    }
++    if (loop) {
++      code[n++] = 0xF1000529u;  // subs x9, x9, #1
++      code[n] = 0x54000001u | ((static_cast<uint32_t>(loop_start - n) & 0x7ffff) << 5);  // b.ne loop_start
++      n++;
++    }
++    SeedScratch();
++    for (size_t i = 0; i < kScratchBytes; i += 4) {
++      uint32_t f = finite();
++      memcpy(g_seed_mem_heavy + i, &f, 4);
++    }
++    memcpy(g_scratch_heavy, g_seed_mem_heavy, kScratchBytes);
++    InitState in = RandomInit();
++    for (uint32_t r : kX) in.x[r] = finite64();
++    for (int i = 0; i < 32; i++) in.v[i] = (static_cast<unsigned __int128>(finite64()) << 64) | finite64();
++    for (uint32_t b = 1; b <= 3; b++) in.x[b] = ScratchBase() + kWindowBase - 256 + 128 * b;
++    std::string desc;
++    Result r = RunDifferential(code, n, in, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r != kDiverge) continue;
++    if (desc.find("fc00000") != std::string::npos) { nan_diff++; continue; }
++    if (++diverged <= 10) ADD_FAILURE() << "iter " << iter << " " << desc;
++  }
++  fprintf(stderr, "LoopRegionsSimdWide: compared=%d diverged=%d nan_diff=%d\n", compared, diverged, nan_diff);
++  EXPECT_GT(compared, kIters / 4) << "heavy declined too many wide SIMD regions";
++  EXPECT_EQ(diverged, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -0,0 +1,524 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (diagnostic, 0083): replay of the regions a game really sent to the heavy tier.
++//
++// BERBERIS_HEAVY_DUMP=<file> (0082) appends one line per heavy region: "<pc hex> <count> <word hex>...". This test reads such a file
++// (path in BERBERIS_REPLAY_DUMP), and for every distinct region runs it heavy (loop and local guest-context passes ON: BERBERIS_HEAVY_SKIP
++// is set to empty before the first translation unless the caller set it) against the interpreter, from several randomized states:
++// x0-x30 and sp (pointers into one memory window, small ints, 32/64-bit randoms), NZCV, v0-v31, and the window itself. It compares pc,
++// x0-x30, sp, NZCV, v0-v31 and the whole window, and prints, for each divergent region, the pc, the words and the first differing register.
++//
++// The words are copied to a static buffer and run there (branches are relative, so only their absolute targets change). Execution of a
++// state ends when pc leaves the region (interpreter first; that pc is then the stop pc of the heavy run). A state is skipped, not
++// reported, when the interpreter needs more than BERBERIS_REPLAY_STEPS steps (default 20000), or when the interpreter leg dies (an
++// access to an unmapped address, an instruction it cannot execute). Whole regions are skipped when they hold BL/BLR, SVC/HVC/SMC/BRK/HLT,
++// MRS/MSR/SYS, or exclusive load/store (the monitor models may differ), or when the heavy tier declines or bails on part of them.
++// Every state runs in a forked child (alarm 30 s), so a heavy-leg crash or hang is reported as a divergence and cannot take the run down.
++//
++// Environment: BERBERIS_REPLAY_DUMP (file), BERBERIS_REPLAY_STATES (default 6), BERBERIS_REPLAY_SEED, BERBERIS_REPLAY_STEPS,
++// BERBERIS_REPLAY_MAX (regions, default all), BERBERIS_REPLAY_VERBOSE=1 (one line per region), BERBERIS_REPLAY_FINITE=1 (finite floats
++// in every state: random bits give NaNs, whose payload x86 and Arm choose differently; those are known noise, not the bug).
++// Run: BERBERIS_REPLAY_DUMP=/path/dump <test binary> --gtest_filter='Arm64HeavyRegionReplay.*'
++// The tests of this file are self-contained apart from that file; Arm64HeavyRegionReplay.SelfTest needs no dump.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <sys/wait.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++// Before the first heavy translation: code_gen.cc reads BERBERIS_HEAVY_SKIP once; the ARM64 default ("loop,local", 0081) would hide the bug.
++// overwrite=0: a value given by the caller wins (to replay with other passes off).
++const int g_env_init = (setenv("BERBERIS_HEAVY_SKIP", "", 0), 0);
++
++constexpr uint16_t kNZCVMask = kFlagsNZCVMask;
++constexpr size_t kMemBytes = 65536;
++constexpr size_t kMid = kMemBytes / 2;
++constexpr size_t kPtrReach = 1024;  // pointers: +-1 KB around the middle, 16-aligned
++constexpr size_t kMaxWords = 256;
++
++// The memory window the guest registers point into, between 1 MB guard areas (PROT_NONE): an access past the window faults in both legs
++// (the interpreter leg is then skipped) instead of reading whatever array lies next to it.
++uint8_t* const g_mem = [] {
++  constexpr size_t kGuard = 1u << 20;
++  void* p = mmap(nullptr, kMemBytes + 2 * kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  uint8_t* base = static_cast<uint8_t*>(p) + kGuard;
++  mprotect(base, kMemBytes, PROT_READ | PROT_WRITE);
++  return base;
++}();
++alignas(4096) uint8_t g_seed_mem[kMemBytes];
++alignas(4096) uint8_t g_itp_mem[kMemBytes];
++alignas(16) uint32_t g_code[kMaxWords + 16];
++
++struct Region {
++  uint64_t pc = 0;
++  std::vector<uint32_t> words;
++};
++
++// "<pc hex> <count> <word hex>..." Returns false for a malformed line.
++bool ParseLine(const std::string& line, Region* r) {
++  const char* p = line.c_str();
++  char* end;
++  r->pc = strtoull(p, &end, 16);
++  if (end == p) return false;
++  p = end;
++  size_t count = strtoull(p, &end, 10);
++  if (end == p || count == 0) return false;
++  p = end;
++  r->words.clear();
++  for (size_t i = 0; i < count; i++) {
++    uint32_t w = static_cast<uint32_t>(strtoul(p, &end, 16));
++    if (end == p) return false;
++    r->words.push_back(w);
++    p = end;
++  }
++  return true;
++}
++
++// A reason the whole region is not replayed, or nullptr.
++const char* SkipReason(const std::vector<uint32_t>& words) {
++  if (words.size() > kMaxWords) return "too long";
++  for (uint32_t w : words) {
++    // BL/BLR only end the region (the stop pc is where the interpreter left it), so they replay like any other exit.
++    if ((w & 0xFF000000u) == 0xD4000000u) return "svc/brk/hlt";
++    if ((w & 0xFFD00000u) == 0xD5100000u) return "mrs/msr";
++    if ((w & 0xFFD80000u) == 0xD5080000u) return "sys";
++    if (((w >> 24) & 0x3F) == 0x08 && (w & (1u << 23)) == 0) return "exclusive";  // LDXR/STXR/LDXP/STXP (o2 = 0)
++  }
++  return nullptr;
++}
++
++struct FullState {
++  uint64_t pc;
++  uint64_t x[31];
++  uint64_t sp;
++  uint16_t flags;
++  unsigned __int128 v[32];
++};
++
++struct InitState {
++  uint64_t x[31];
++  uint64_t sp;
++  uint16_t flags;
++  unsigned __int128 v[32];
++};
++
++// First difference between two states (pc, x0-x30, sp, NZCV, v0-v31), in that order; true when equal.
++bool CompareRegs(const FullState& h, const FullState& i, std::string* desc) {
++  char buf[200];
++  auto lld = [](uint64_t v) { return static_cast<unsigned long long>(v); };
++  if (h.pc != i.pc) {
++    snprintf(buf, sizeof(buf), "pc HEAVY=0x%llx INTERP=0x%llx", lld(h.pc), lld(i.pc));
++    *desc = buf;
++    return false;
++  }
++  for (int k = 0; k < 31; k++) {
++    if (h.x[k] != i.x[k]) {
++      snprintf(buf, sizeof(buf), "x%d HEAVY=0x%016llx INTERP=0x%016llx", k, lld(h.x[k]), lld(i.x[k]));
++      *desc = buf;
++      return false;
++    }
++  }
++  if (h.sp != i.sp) {
++    snprintf(buf, sizeof(buf), "sp HEAVY=0x%016llx INTERP=0x%016llx", lld(h.sp), lld(i.sp));
++    *desc = buf;
++    return false;
++  }
++  if ((h.flags & kNZCVMask) != (i.flags & kNZCVMask)) {
++    snprintf(buf, sizeof(buf), "NZCV HEAVY=0x%04x INTERP=0x%04x", h.flags & kNZCVMask, i.flags & kNZCVMask);
++    *desc = buf;
++    return false;
++  }
++  for (int k = 0; k < 32; k++) {
++    if (h.v[k] != i.v[k]) {
++      snprintf(buf, sizeof(buf), "v%d HEAVY=0x%016llx:%016llx INTERP=0x%016llx:%016llx", k, lld(static_cast<uint64_t>(h.v[k] >> 64)),
++               lld(static_cast<uint64_t>(h.v[k])), lld(static_cast<uint64_t>(i.v[k] >> 64)), lld(static_cast<uint64_t>(i.v[k])));
++      *desc = buf;
++      return false;
++    }
++  }
++  return true;
++}
++
++class Replay {
++ public:
++  struct Totals {
++    int regions = 0, skipped = 0, declined = 0, replayed = 0, divergent = 0;
++    int states_compared = 0, states_skipped_interp = 0, states_skipped_steps = 0;
++    std::map<std::string, int> skip_reasons;
++  };
++
++  Replay() {
++    states_ = EnvInt("BERBERIS_REPLAY_STATES", 6);
++    steps_ = EnvInt("BERBERIS_REPLAY_STEPS", 20000);
++    seed0_ = static_cast<uint64_t>(EnvInt("BERBERIS_REPLAY_SEED", 0x6e3a1d)) * 0x9E3779B97F4A7C15ULL;
++    verbose_ = EnvInt("BERBERIS_REPLAY_VERBOSE", 0) != 0;
++    finite_only_ = EnvInt("BERBERIS_REPLAY_FINITE", 0) != 0;
++  }
++
++  // Replays the regions; each divergent one is reported (stderr and ADD_FAILURE). Duplicates (same pc and words) are replayed once.
++  Totals Run(const std::vector<Region>& regions, int max_regions) {
++    Totals t;
++    std::set<std::string> seen;
++    for (const Region& r : regions) {
++      std::string key = std::to_string(r.pc) + WordsStr(r.words);
++      if (!seen.insert(key).second) continue;
++      if (max_regions > 0 && t.regions >= max_regions) break;
++      t.regions++;
++      ReplayRegion(r, &t);
++    }
++    fprintf(stderr,
++            "HeavyRegionReplay: regions=%d skipped=%d declined=%d replayed=%d divergent=%d; states compared=%d skipped(interp died)=%d "
++            "skipped(steps)=%d\n",
++            t.regions, t.skipped, t.declined, t.replayed, t.divergent, t.states_compared, t.states_skipped_interp,
++            t.states_skipped_steps);
++    for (auto& [reason, n] : t.skip_reasons) fprintf(stderr, "  skipped %d: %s\n", n, reason.c_str());
++    return t;
++  }
++
++ private:
++  ThreadState state_{};
++  int states_, steps_;
++  uint64_t seed0_, seed_ = 0;
++  bool verbose_, finite_only_;
++
++  static int EnvInt(const char* name, int def) {
++    const char* e = getenv(name);
++    return (e != nullptr && *e != '\0') ? static_cast<int>(strtol(e, nullptr, 0)) : def;
++  }
++  static std::string WordsStr(const std::vector<uint32_t>& words) {
++    std::string d;
++    char b[16];
++    for (uint32_t w : words) {
++      snprintf(b, sizeof(b), " %08x", w);
++      d += b;
++    }
++    return d;
++  }
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++  uint32_t Finite() {  // a finite float of moderate magnitude (no NaN: its payload differs between x86 and Arm)
++    if (Rnd() % 8 == 0) return 0;
++    return ((Rnd() & 1) << 31) | ((127 - 6 + Rnd() % 13) << 23) | (Rnd() & 0x7fffff);
++  }
++  uint64_t Finite64() { return (static_cast<uint64_t>(Finite()) << 32) | Finite(); }
++  static uint64_t MemBase() { return static_cast<uint64_t>(ToGuestAddr(g_mem)); }
++  uint64_t RandomPtr() { return MemBase() + kMid - kPtrReach + (Rnd() % (2 * kPtrReach / 16)) * 16; }
++
++  // State s: mode = s % 4 for the integer registers (0 all pointers, 1 pointer or small int, 2 pointer or 32-bit random, 3 pointer
++  // or 64-bit random), s % 2 for the vector side (0 random bits, 1 finite floats in v and in the window).
++  void MakeState(int s, InitState* in) {
++    int mode = s % 4;
++    bool floats = finite_only_ || (s / 4 + s) % 2 == 1;
++    for (int i = 0; i < 31; i++) {
++      bool ptr = mode == 0 || (Rnd() & 3) != 0;  // 3 of 4 registers point into the window: fewer interpreter deaths
++      if (ptr) {
++        in->x[i] = RandomPtr();
++      } else if (mode == 1) {
++        in->x[i] = Rnd() % 64;
++      } else if (mode == 2) {
++        in->x[i] = Rnd() & 0xffffffffULL;
++      } else {
++        in->x[i] = Rnd64();
++      }
++    }
++    in->sp = RandomPtr();
++    in->flags = static_cast<uint16_t>(Rnd() & kNZCVMask);
++    for (int i = 0; i < 32; i++) {
++      in->v[i] = floats ? ((static_cast<unsigned __int128>(Finite64()) << 64) | Finite64())
++                        : ((static_cast<unsigned __int128>(Rnd64()) << 64) | Rnd64());
++    }
++    for (size_t i = 0; i < kMemBytes; i += 8) {
++      uint64_t v = floats ? Finite64() : Rnd64();
++      memcpy(g_seed_mem + i, &v, 8);
++    }
++  }
++
++  void Apply(const InitState& in, GuestAddr pc) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = in.x[i];
++    state_.cpu.sp = in.sp;
++    state_.cpu.flags = in.flags;
++    state_.cpu.emulated_fpsr = 0;
++    for (int i = 0; i < 32; i++) memcpy(&state_.cpu.v[i], &in.v[i], 16);
++    state_.cpu.insn_addr = pc;
++    memcpy(g_mem, g_seed_mem, kMemBytes);
++  }
++
++  FullState Capture() {
++    FullState s;
++    s.pc = state_.cpu.insn_addr;
++    for (int i = 0; i < 31; i++) s.x[i] = state_.cpu.x[i];
++    s.sp = state_.cpu.sp;
++    s.flags = state_.cpu.flags;
++    for (int i = 0; i < 32; i++) memcpy(&s.v[i], &state_.cpu.v[i], 16);
++    return s;
++  }
++
++  static void Send(int fd, const std::string& msg) {
++    if (write(fd, msg.data(), msg.size()) < 0) _exit(9);
++  }
++
++  // Child process: interpreter leg, then heavy leg from the same state; reports over `fd`: "I <pc>\n" or "L\n" (step limit), then
++  // "M\n" (match) or "D <description>\n".
++  void ChildRun(int fd, const InitState& in, GuestAddr start, GuestAddr code_end, HostCode heavy_code) {
++    alarm(30);
++    Apply(in, start);
++    int guard = 0;
++    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end && guard++ < steps_) InterpretInsn(&state_);
++    if (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end) {
++      Send(fd, "L\n");
++      _exit(0);
++    }
++    FullState itp = Capture();
++    memcpy(g_itp_mem, g_mem, kMemBytes);
++    char buf[64];
++    snprintf(buf, sizeof(buf), "I %llx\n", static_cast<unsigned long long>(itp.pc));
++    Send(fd, buf);
++
++    Apply(in, start);
++    TestingRunGeneratedCode(&state_, heavy_code, static_cast<GuestAddr>(itp.pc));
++    FullState heavy = Capture();
++    std::string desc;
++    if (!CompareRegs(heavy, itp, &desc)) {
++      Send(fd, "D " + desc + "\n");
++    } else if (memcmp(g_mem, g_itp_mem, kMemBytes) != 0) {
++      size_t k = 0;
++      while (g_mem[k] == g_itp_mem[k]) k++;
++      snprintf(buf, sizeof(buf), "%zu", k);
++      Send(fd, std::string("D memory[+") + buf + " (from the middle " + std::to_string(static_cast<long>(k) - static_cast<long>(kMid)) +
++                   ")] HEAVY=" + std::to_string(g_mem[k]) + " INTERP=" + std::to_string(g_itp_mem[k]) + "\n");
++    } else {
++      Send(fd, "M\n");
++    }
++    _exit(0);
++  }
++
++  enum Outcome { kMatch, kDiverge, kSkipInterp, kSkipSteps };
++
++  Outcome RunState(const InitState& in, GuestAddr start, GuestAddr code_end, HostCode heavy_code, std::string* desc) {
++    int fds[2];
++    if (pipe(fds) != 0) {
++      *desc = "pipe failed";
++      return kSkipInterp;
++    }
++    fflush(nullptr);
++    pid_t pid = fork();
++    if (pid < 0) {
++      close(fds[0]);
++      close(fds[1]);
++      *desc = "fork failed";
++      return kSkipInterp;
++    }
++    if (pid == 0) {
++      close(fds[0]);
++      ChildRun(fds[1], in, start, code_end, heavy_code);
++      _exit(0);
++    }
++    close(fds[1]);
++    std::string out;
++    char buf[512];
++    ssize_t n;
++    while ((n = read(fds[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
++    close(fds[0]);
++    int status = 0;
++    waitpid(pid, &status, 0);
++    if (out.compare(0, 2, "L\n") == 0) return kSkipSteps;
++    if (out.compare(0, 2, "I ") != 0) return kSkipInterp;  // the interpreter leg died (unmapped access, unsupported instruction)
++    size_t nl = out.find('\n');
++    std::string rest = out.substr(nl + 1);
++    if (rest.compare(0, 2, "M\n") == 0) return kMatch;
++    if (rest.compare(0, 2, "D ") == 0) {
++      *desc = rest.substr(2, rest.find('\n') - 2);
++      return kDiverge;
++    }
++    char b[96];
++    snprintf(b, sizeof(b), "heavy leg %s %d (interpreter stopped at pc=%s)",
++             WIFSIGNALED(status) ? "died of signal" : "exited with", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
++             out.substr(2, nl - 2).c_str());
++    *desc = b;
++    return kDiverge;
++  }
++
++  void ReplayRegion(const Region& r, Totals* t) {
++    if (const char* why = SkipReason(r.words)) {
++      t->skipped++;
++      t->skip_reasons[why]++;
++      if (verbose_) fprintf(stderr, "region %llx: skipped (%s)\n", static_cast<unsigned long long>(r.pc), why);
++      return;
++    }
++    const size_t n = r.words.size();
++    memset(g_code, 0, sizeof(g_code));
++    memcpy(g_code, r.words.data(), n * 4);
++    GuestAddr start = ToGuestAddr(g_code);
++    GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = code_end});
++    if (!ok || num != n) {
++      t->declined++;
++      if (verbose_) fprintf(stderr, "region %llx: heavy declined (%zu of %zu insns)\n", static_cast<unsigned long long>(r.pc), num, n);
++      return;
++    }
++    (void)stop;
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end + 4);
++    ScopedExecRegion exec(&mc);
++    t->replayed++;
++    int compared = 0, skipped = 0;
++    bool diverged = false;
++    for (int s = 0; s < states_; s++) {
++      seed_ = seed0_ ^ (r.pc * 0x2545F4914F6CDD1DULL) ^ (static_cast<uint64_t>(s) << 8) ^ r.words[0];
++      InitState in;
++      MakeState(s, &in);
++      std::string desc;
++      Outcome o = RunState(in, start, code_end, exec.get(), &desc);
++      if (o == kSkipSteps) {
++        t->states_skipped_steps++, skipped++;
++      } else if (o == kSkipInterp) {
++        t->states_skipped_interp++, skipped++;
++      } else {
++        t->states_compared++, compared++;
++        if (o == kDiverge && !diverged) {
++          diverged = true;
++          t->divergent++;
++          std::string msg = "DIVERGENT region pc=0x" + ([&] { char b[24]; snprintf(b, sizeof(b), "%llx", static_cast<unsigned long long>(r.pc)); return std::string(b); })() +
++                            " (" + std::to_string(n) + " insns) state " + std::to_string(s) + " first difference: " + desc +
++                            "\n  words:" + WordsStr(r.words);
++          fprintf(stderr, "%s\n", msg.c_str());
++          ADD_FAILURE() << msg;
++        }
++      }
++    }
++    if (verbose_) {
++      fprintf(stderr, "region %llx: %zu insns, %d states compared, %d skipped%s\n", static_cast<unsigned long long>(r.pc), n, compared,
++              skipped, diverged ? ", DIVERGENT" : "");
++    }
++  }
++};
++
++TEST(Arm64HeavyRegionReplay, ReplayDump) {
++  (void)g_env_init;
++  const char* path = getenv("BERBERIS_REPLAY_DUMP");
++  if (path == nullptr || *path == '\0') {
++    GTEST_SKIP() << "BERBERIS_REPLAY_DUMP is not set";
++  }
++  FILE* f = fopen(path, "r");
++  ASSERT_NE(f, nullptr) << "cannot open " << path;
++  std::vector<Region> regions;
++  std::string line;
++  int bad = 0;
++  for (int c; (c = fgetc(f)) != EOF;) {
++    if (c != '\n') {
++      line += static_cast<char>(c);
++      continue;
++    }
++    Region r;
++    if (!line.empty()) {
++      if (ParseLine(line, &r)) {
++        regions.push_back(std::move(r));
++      } else {
++        bad++;  // e.g. a line torn by a killed writer
++      }
++    }
++    line.clear();
++  }
++  if (bad > 0) fprintf(stderr, "HeavyRegionReplay: %d malformed lines ignored\n", bad);
++  fclose(f);
++  fprintf(stderr, "HeavyRegionReplay: read %zu region lines from %s\n", regions.size(), path);
++  const char* max = getenv("BERBERIS_REPLAY_MAX");
++  Replay replay;
++  Replay::Totals t = replay.Run(regions, max != nullptr ? atoi(max) : 0);
++  EXPECT_GT(t.replayed, 0) << "no region could be replayed";
++  EXPECT_EQ(t.divergent, 0);
++}
++
++// Harness self-test on a tiny synthetic corpus: a counting loop with loads and stores, a branch out of the region, a SIMD region, and
++// regions that must be skipped (bl, svc/mrs/exclusive). The integer regions must replay without divergence; the comparison and the
++// skip rules are checked directly.
++TEST(Arm64HeavyRegionReplay, SelfTest) {
++  (void)g_env_init;
++  static const char* const kLines[] = {
++      "1000 6 d2800069 f9400024 91000484 f9000424 f1000529 54ffff81",  // movz x9,#3; ldr x4,[x1]; add x4,x4,#1; str x4,[x1,#8]; subs; b.ne
++      "2000 4 b9400024 34000064 91000485 d65f03c0",                    // ldr w4,[x1]; cbz w4,+12 (out of region); add x5,x4,#1; ret
++      "3000 4 3dc00020 3dc00421 4e21d402 3d800042",                    // ldr q0,[x1]; ldr q1,[x1,#16]; fadd v2.4s; str q2,[x2]
++      "4000 2 94000002 d65f03c0",                                      // bl; ret: skipped
++      "5000 3 d4000001 d53bd040 c85f7c20",                             // svc; mrs x0,tpidr_el0; ldxr: skipped
++  };
++  std::vector<Region> regions;
++  for (const char* l : kLines) {
++    Region r;
++    ASSERT_TRUE(ParseLine(l, &r)) << l;
++    regions.push_back(r);
++  }
++  ASSERT_EQ(regions[0].words.size(), 6u);
++  EXPECT_EQ(regions[0].pc, 0x1000u);
++  EXPECT_EQ(SkipReason(regions[0].words), nullptr);
++  EXPECT_NE(SkipReason(regions[3].words), nullptr);
++  EXPECT_NE(SkipReason({0xd4000001}), nullptr);
++  EXPECT_NE(SkipReason({0xd53bd040}), nullptr);
++  EXPECT_NE(SkipReason({0xc85f7c20}), nullptr);
++  EXPECT_EQ(SkipReason({0xc8dffc20}), nullptr);  // ldar x0,[x1]: not exclusive
++
++  // The comparison must name the first differing register.
++  FullState a{}, b{};
++  std::string desc;
++  EXPECT_TRUE(CompareRegs(a, b, &desc));
++  b.x[5] = 1;
++  b.v[3] = 1;
++  EXPECT_FALSE(CompareRegs(a, b, &desc));
++  EXPECT_EQ(desc.compare(0, 2, "x5"), 0) << desc;
++  b.x[5] = 0;
++  EXPECT_FALSE(CompareRegs(a, b, &desc));
++  EXPECT_EQ(desc.compare(0, 2, "v3"), 0) << desc;
++
++  std::vector<Region> integer_only = {regions[0], regions[1], regions[3], regions[4]};
++  Replay replay;
++  Replay::Totals t = replay.Run(integer_only, 0);
++  EXPECT_EQ(t.regions, 4);
++  EXPECT_EQ(t.skipped, 2);
++  EXPECT_EQ(t.replayed + t.declined, 2);
++  EXPECT_GT(t.states_compared, 0) << "heavy declined the synthetic regions or every state was skipped";
++  EXPECT_EQ(t.divergent, 0);
++}
++
++}  // namespace
++
++}  // namespace berberis
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -87,6 +87,7 @@ cc_test_library {
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_memory_differential_fuzz_tests.cc",
++        "heavy_region_replay_tests.cc",
+         "loop_context_tests.cc",
+         "tier_coverage_test.cc",
+     ],
