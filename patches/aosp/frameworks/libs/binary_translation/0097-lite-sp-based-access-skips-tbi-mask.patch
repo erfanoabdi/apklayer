@@ -1,0 +1,116 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: loads and stores based on SP (or SP plus a small immediate) do not mask the top byte
+
+Same idea as 0095 for the lite tier, which runs every region first and the cold ones for good: each Load/Store/LoadPair/StorePair ran
+ApplyTbi (a register move and SHL 8 / SHR 8, the shifts write the flags) even for [sp, #imm], the commonest access in compiled code.
+GetSp() now records the temporary it loaded SP into, AddImm() records its result when the base is one of those and the immediate is
+below 16 MiB, and ApplyTbiUnlessSp uses such a temporary as the base itself (LoadUntagged/StoreUntagged only read it). The record is
+cleared by FreeTempRegs at the end of every guest instruction, when the temporaries are free again. NOT BUILT AND NOT MEASURED.
+Module libberberis_arm64.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -127,6 +127,7 @@
+     Register result = AllocTempReg();
+     int32_t offset = offsetof(ThreadState, cpu.sp);
+     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
++    NoteSpTemp(result);  // apklayer patch (0097)
+     return result;
+   }
+ 
+@@ -230,6 +231,7 @@
+   void FlushPendingNzcvAtInsn(uint32_t next_insn) { FlushPendingNzcv(next_insn); }  // apklayer patch (0089): for the region driver
+ 
+   void FreeTempRegs() {
++    ResetSpTemps();  // apklayer patch (0097): the temps are free again, none of them holds SP any more
+     gp_allocator_.FreeTemps();
+     simd_allocator_.FreeTemps();
+   }
+@@ -748,6 +750,11 @@
+   bool is_region_end_reached_;
+   // see constructor comment.
+   bool fp_dirty_;
++  // apklayer patch (0097): the temporaries that hold SP or SP plus a small immediate within the current guest instruction (see
++  // ApplyTbiUnlessSp); reset by FreeTempRegs.
++  static constexpr unsigned kSpTemps = 4;
++  Register sp_temps_[kSpTemps] = {no_register, no_register, no_register, no_register};
++  unsigned sp_temps_next_ = 0;
+   // Set while a NonRaisingSimdScope is open.
+   bool in_non_raising_simd_insn_ = false;
+   // Fault exits deferred by AddRecoveryExit, with the state captured at the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -484,6 +484,25 @@
+   // address register before using it in a host x86 load/store. ARM64 ignores
+   // the top byte of pointers in load/store; x86 doesn't, so we must clear it
+   // ourselves. Returns a temp register holding (base & 0x00FFFFFFFFFFFFFF).
++  // apklayer patch (0097): SP is never tagged (stack MTE and HWASan tag the objects, not SP) and SP plus an immediate below 16 MiB cannot
++  // reach the top byte, so a base that is a temporary GetSp() loaded or AddImm() derived from one in this guest instruction needs no mask:
++  // saves a register move and two shifts (which also write the flags) on every stack access. LoadUntagged/StoreUntagged only read
++  // their base, so the temporary itself is used. Any other base still goes through ApplyTbi.
++  Register ApplyTbiUnlessSp(Register base) { return IsSpTemp(base) ? base : ApplyTbi(base); }
++
++  void NoteSpTemp(Register reg) { sp_temps_[sp_temps_next_++ % kSpTemps] = reg; }
++
++  bool IsSpTemp(Register reg) const {
++    for (const Register& sp : sp_temps_) {
++      if (sp == reg && reg != no_register) return true;
++    }
++    return false;
++  }
++
++  void ResetSpTemps() {
++    for (Register& sp : sp_temps_) sp = no_register;
++  }
++
+   Register ApplyTbi(Register base) {
+     Register tbi = AllocTempReg();
+     as_.Movq(tbi, base);
+@@ -494,7 +513,7 @@
+ 
+   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                 Register base, int32_t offset) {
+-    return LoadUntagged(size, is_signed, is_64bit_target, ApplyTbi(base), offset);
++    return LoadUntagged(size, is_signed, is_64bit_target, ApplyTbiUnlessSp(base), offset);
+   }
+ 
+   Register LoadUntagged(Decoder::LoadStoreSize size,
+@@ -549,7 +568,7 @@
+   }
+ 
+   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
+-    StoreUntagged(size, ApplyTbi(base), offset, data);
++    StoreUntagged(size, ApplyTbiUnlessSp(base), offset, data);
+   }
+ 
+   void StoreUntagged(Decoder::LoadStoreSize size, Register masked, int32_t offset, Register data) {
+@@ -582,6 +601,9 @@
+     if (offset != 0) {
+       as_.Addq(result, offset);
+     }
++    if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
++      NoteSpTemp(result);  // apklayer patch (0097)
++    }
+     return result;
+   }
+ 
+@@ -599,7 +621,7 @@
+     // Fix: load both halves into temps first, then commit both via SetReg.
+     // LDPSW sign-extends each 32-bit element into its 64-bit target register.
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-    Register masked = ApplyTbi(base);
++    Register masked = ApplyTbiUnlessSp(base);
+     Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, 0);
+     if (!success()) return;
+     Register val2 =
+@@ -612,7 +634,7 @@
+   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                  Register data1, Register data2, uint8_t scale) {
+     UNUSED(offset);  // Already applied by caller in semantics_player.
+-    Register masked = ApplyTbi(base);
++    Register masked = ApplyTbiUnlessSp(base);
+     StoreUntagged(size, masked, 0, data1);
+     if (!success()) return;
+     StoreUntagged(size, masked, static_cast<int32_t>(scale), data2);
