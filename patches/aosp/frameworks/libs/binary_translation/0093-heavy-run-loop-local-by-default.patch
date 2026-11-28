@@ -1,0 +1,31 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 heavy tier runs the loop and local guest-context passes again (undoes the 0081 default)
+
+0081 skipped both passes for the ARM64 guest because PGR's home scene went black or noisy with either on. 0091 (stale PredecessorReg
+mappings, wide-to-narrow SIMD forward) and 0092 (flags-copy redefinition) fix the bugs found by auditing and by replaying PGR's captured
+heavy regions, so the default goes back to the upstream one: every heavy pass runs. BERBERIS_HEAVY_SKIP (any subset, comma separated;
+empty = none) still skips passes, so `BERBERIS_HEAVY_SKIP=loop,local` restores the 0081 behaviour without a rebuild. NOT BUILT AND NOT
+TESTED: needs 0091 + 0092 built first, then PGR's home scene in two-gear mode (noise?) and Endfield's frame rate before it is kept.
+Module libberberis_backend_x86_64 (libberberis_arm64.so).
+
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -55,16 +55,7 @@ namespace {
+ // (any subset, comma separated) skips those heavy optimization passes one by one (disable-heavy-opts skips them all): to find the
+ // pass that breaks PGR's home scene in two-gear mode (clean with disable-heavy-opts, 2026-11-19).
+ bool HeavySkip(const char* name) {
+-  // apklayer patch (0081): the ARM64 guest skips the loop and local guest-context passes by default. Together they still corrupt PGR's home
+-  // scene in two-gear mode after 0077/0078 (clean with both off, noise with either on, 2026-11-19), and no generated test reproduces it yet;
+-  // they only keep guest registers in host registers longer. BERBERIS_HEAVY_SKIP set (empty included) replaces the default list.
+-  static const char* env = [] {
+-    const char* set = berberis::HostGetenv("BERBERIS_HEAVY_SKIP");
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-    if (set == nullptr) return "loop,local";
+-#endif
+-    return set;
+-  }();
++  static const char* env = berberis::HostGetenv("BERBERIS_HEAVY_SKIP");
+   if (env == nullptr) return false;
+   size_t len = strlen(name);
+   for (const char* p = env; *p;) {

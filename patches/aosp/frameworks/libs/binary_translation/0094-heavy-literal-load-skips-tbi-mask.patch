@@ -1,0 +1,24 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 heavy tier: LDR (literal) does not mask the top byte of its constant address
+
+LoadLiteral built the address with GetImm (insn address + offset, known at translation time) and then went through Load(), whose
+ApplyTbi copies the register and runs SHL 8 / SHR 8 on it. A PC-relative constant has no tag in its top byte, so the mask is the identity:
+LoadUntagged on the immediate register drops three instructions per literal load (the copy and the two shifts, which also write the flags).
+Small and certain; it is NOT the Endfield hot path (that needs the hot block mapped first, see CHANGELOG 2026-11-28) and is not built or
+measured. Module libberberis_arm64.
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3034,9 +3034,9 @@ Register HeavyOptimizerFrontend::LoadLiteral(Decoder::LoadStoreSize size, bool i
+     return AllocTempReg();
+   }
+   GuestAddr target = GetInsnAddr() + offset;
+-  Register addr = GetImm(target);
+   bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-  return Load(size, is_signed, is_64bit_target, addr, 0);
++  // apklayer patch (0094): the address is the instruction's own PC plus a constant: no tag in the top byte, so no ApplyTbi.
++  return LoadUntagged(size, is_signed, is_64bit_target, GetImm(target), 0);
+ }
+ 
+ // SBFM/UBFM/BFM (bitfield move). Mirrors lite_translator.h::Bitfield. The
