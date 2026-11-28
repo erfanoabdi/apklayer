@@ -1,0 +1,31 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: read-flags optimizer: do not accept a post-loop node that redefines a copy of the flags register
+
+OptimizeReadFlags removes a READ_FLAGS from a loop and regenerates the compare into the flags register before each use in the exit nodes. It
+only refused a redefinition of the original register, not of its copies, so an in-place update of a copy (the ARM64 NZCV store tail
+COPY/AND/XOR/MOVW, left on one register when the local guest-context pass is on) had its result overwritten by the next regeneration: the
+stored NZCV lost the carry inversion (PGR region 73921bf9af70 of the BERBERIS_HEAVY_DUMP capture, replay test Arm64HeavyRegionReplay).
+Module libberberis_arm64.
+
+diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+@@ -133,9 +133,19 @@
+     }
+   }
+ 
++  // apklayer patch (0092): the original flags register and every copy of it must not be redefined here. ReplaceFlagRegisters
++  // regenerates the compare into the register before each of its uses; an instruction that updates a copy in place (the ARM64
++  // frontend's NZCV store tail: COPY v, flags; AND v, mask; XOR v, 0x100; MOVW [flags], v, which the local pass leaves on the
++  // register itself) made the next regeneration overwrite the previous result: the stored NZCV lost its carry inversion.
++  MachineRegVector tracked(regs.get_allocator());
++  for (auto r : regs) tracked.push_back(r);
+   for (auto insn : bb->insn_list()) {
++    if ((insn->opcode() == kMachineOpCopy) && Contains(tracked, insn->RegAt(1))) {
++      tracked.push_back(insn->RegAt(0));
++      continue;
++    }
+     for (int i = 0; i < insn->NumRegOperands(); i++) {
+-      if (Contains(regs, insn->RegAt(i)) && insn->RegKindAt(i).IsDef()) {
++      if (Contains(tracked, insn->RegAt(i)) && insn->RegKindAt(i).IsDef()) {
+         return false;
+       }
+     }
