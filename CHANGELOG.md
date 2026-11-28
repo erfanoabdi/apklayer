@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-28: PGR lobby check: clean with every heavy pass on (0091 + 0092, 0081 removed)
+
+- One lobby session in `default` (owner's account, owner tapped past the login; `BERBERIS_MODE=two-gear`, `BERBERIS_HEAVY_SKIP=` empty, libberberis_arm64 built from the series without 0081/0093): the 3D home scene renders with no noise (screenshot checked; owner: "its fixed"). So the loop/local passes are fixed by 0092 (flags-copy redefinition in OptimizeReadFlags) and the 0081 workaround is gone for good. 0091 alone did not cure it. Instance stopped afterwards, `default` restarted normally.
+
 ## 2026-11-28: Build log: `m libberberis_arm64` (gsi_x86_64), 0081/0093 removed
 
 - Build log (`gsi_x86_64 userdebug`, incremental, blocking `flock ~/los24-build.lock`, Mac ~/los24 via ssh): `m libberberis_arm64`, succeeded (243 steps). Why: first build with 0091 + 0092 and without the 0081 default (loop/local passes on), to check PGR's home scene in two-gear mode. 0093 only undid 0081 by a later patch, so 0081 and 0093 are deleted from `patches/`. Replay of all 53,069 captured regions with 0092: divergent 50 -> 29, no NZCV or exit-pc divergences left; of the 8 non-NaN ones 7 diverge with every pass skipped (interpreter/harness), 1 (`739302098008`) depends on vex and lea together. Not yet checked in the game.
