@@ -1,0 +1,37 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 heavy tier: LDP/STP and SIMD LDR/STR immediate use ApplyTbiUnlessSp (needs 0095)
+
+The pair accesses (stack spills and prologue/epilogue saves are almost all LDP/STP on SP) and the SIMD single-register immediate form built
+their own ApplyTbi mask instead of going through Load/Store. They now use 0095's ApplyTbiUnlessSp, so an SP or SP-plus-immediate base is
+not masked there either. NOT BUILT AND NOT MEASURED. Module libberberis_arm64.
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3440,7 +3440,7 @@
+   }
+   UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
+   bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-  Register masked = ApplyTbi(base);
++  Register masked = ApplyTbiUnlessSp(base);
+   Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, 0);
+   if (!success()) {
+     return;
+@@ -3471,7 +3471,7 @@
+     return;
+   }
+   UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
+-  Register masked = ApplyTbi(base);
++  Register masked = ApplyTbiUnlessSp(base);
+   StoreUntagged(size, masked, 0, data1);
+   if (!success()) {
+     return;
+@@ -5829,7 +5829,7 @@
+   if (!success()) {
+     return;
+   }
+-  Register masked = ApplyTbi(base);
++  Register masked = ApplyTbiUnlessSp(base);
+   const int32_t off = static_cast<int32_t>(args.offset);
+   const int32_t vreg_off = GetVRegOffset(args.rt);
+   if (args.size == Decoder::SimdLoadStoreSize::k8bit ||

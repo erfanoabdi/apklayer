@@ -1,45 +1,57 @@
 From: apklayer <noreply@apklayer.invalid>
-Subject: [PATCH] apklayer patch: ARM64 heavy tier: loads and stores based on SP do not mask the top byte
+Subject: [PATCH] apklayer patch: ARM64 heavy tier: loads and stores based on SP (or SP plus a small immediate) do not mask the top byte
 
 Every integer Load/Store of the heavy tier runs ApplyTbi: a register copy, SHL 8 and SHR 8 (the shifts also write the flags). Compiled code
 spends most of its memory accesses on the stack (spills, locals, outgoing arguments), and SP is never tagged: stack MTE and HWASan tag the
-objects, not SP. GetSp() now remembers the virtual register it loaded SP into and Load/Store skip the mask for exactly that register
-(ApplyTbiUnlessSp); every other base, and SP after a pre/post-index update, still goes through ApplyTbi. NOT BUILT AND NOT MEASURED: build
-libberberis_arm64, then compare Endfield's UnityMain samples and cold-start marks on mp100 before keeping it. Module libberberis_arm64.
+objects, not SP. GetSp() now records the virtual register it loaded SP into, AddImm() records its result when the base is one of those and
+the immediate is below 16 MiB, and Load/Store skip the mask for exactly those registers (ApplyTbiUnlessSp); every other base still goes
+through ApplyTbi. NOT BUILT AND NOT MEASURED: build libberberis_arm64, then compare Endfield's UnityMain samples and cold-start marks on
+mp100 before keeping it. Module libberberis_arm64.
 
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-@@ -148,6 +148,8 @@
+@@ -148,6 +148,7 @@
      Register dst = AllocTempReg();
      if (success()) {
        builder_.GenGet(dst, GetThreadStateSpOffset());
-+      // apklayer patch (0095): remembered so Load/Store can skip ApplyTbi for it, see ApplyTbiUnlessSp.
-+      sp_vreg_ = dst;
++      NoteSpDerived(dst);  // apklayer patch (0095)
      }
      return dst;
    }
-@@ -764,6 +766,14 @@
+@@ -764,6 +765,23 @@
    // pointers in load/store; x86 does not, so we mask it ourselves. Returns a
    // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF). Mirrors
    // lite_translator.h::ApplyTbi (movq; shlq 8; shrq 8).
 +  // apklayer patch (0095): SP is never tagged (a tag lives in pointers derived from it, never in SP itself: stack MTE and HWASan both tag
-+  // the objects, not SP), so a Load/Store whose base is the register GetSp() just returned needs no mask (saves a copy and two shifts that
-+  // also write the flags on every stack access). Any other register still goes through ApplyTbi; it returns `base` itself, so the
-+  // caller must not write to the result.
++  // the objects, not SP), and SP plus a small immediate cannot reach the top byte, so a Load/Store whose base is a register GetSp() just
++  // loaded, or AddImm() just derived from one, needs no mask (saves a copy and two shifts that also write the flags on every stack
++  // access). Any other register still goes through ApplyTbi. The result may be `base` itself: the caller must not write to it.
 +  [[nodiscard]] Register ApplyTbiUnlessSp(Register base) {
-+    return base == sp_vreg_ ? base : ApplyTbi(base);
++    return IsSpDerived(base) ? base : ApplyTbi(base);
++  }
++
++  void NoteSpDerived(Register reg) { sp_regs_[sp_next_++ % kSpRegs] = reg; }
++
++  [[nodiscard]] bool IsSpDerived(Register reg) const {
++    for (const MachineReg& sp : sp_regs_) {
++      if (sp == reg) return true;
++    }
++    return false;
 +  }
 +
    [[nodiscard]] Register ApplyTbi(Register base) {
      Register tbi = Copy(base);
      tbi = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(tbi, int8_t{8}));
-@@ -1104,6 +1114,8 @@
+@@ -1104,6 +1122,11 @@
    // dispatch the lite tier pays, which is the heavy tier's biggest win on tight
    // loops (e.g. integrity-check / CRC loops in real apps).
    bool has_in_region_backedge_ = false;
-+  // The virtual register the last GetSp() loaded SP into (kInvalidMachineReg before), see ApplyTbiUnlessSp (apklayer patch 0095).
-+  MachineReg sp_vreg_ = kInvalidMachineReg;
++  // The last few virtual registers known to hold SP or SP plus a small immediate (apklayer patch 0095, see ApplyTbiUnlessSp). Virtual
++  // register numbers are unique in a region, a stale entry only costs a missed or never-wrong skip of the mask.
++  static constexpr unsigned kSpRegs = 4;
++  MachineReg sp_regs_[kSpRegs] = {kInvalidMachineReg, kInvalidMachineReg, kInvalidMachineReg, kInvalidMachineReg};
++  unsigned sp_next_ = 0;
    // IR positions of all guest instructions of the current region, plus all
    // branch targets the region jumps to. A target outside the current region has
    // an uninitialized position (its basic block is nullptr).
@@ -64,3 +76,14 @@ diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/hea
  }
  
  void HeavyOptimizerFrontend::StoreUntagged(Decoder::LoadStoreSize size,
+@@ -3413,6 +3413,10 @@
+   if (offset != 0) {
+     res = std::get<0>(GenInPlace<x86_64::AddqRegImm>(res, offset));
+   }
++  // apklayer patch (0095): SP plus an immediate below 16 MiB is still untagged.
++  if (IsSpDerived(base) && offset > -(1 << 24) && offset < (1 << 24)) {
++    NoteSpDerived(res);
++  }
+   return res;
+ }
+ 
