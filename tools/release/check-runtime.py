@@ -17,3 +17,6 @@ for r in json.load(open(path))["releases"]:
         sys.exit(f"error: runtime {runtime} was released in {r['version']} from prebuilts {old}; this build's prebuilts are {commit}.\n"
                  f"Bump runtime= in tools/release/versions (a new runtime version for new prebuilts) and tag again.")
 print(f"runtime {runtime} from prebuilts {commit}: ok")
+pin = re.search(r'rev = "([0-9a-f]{40})"', open(os.path.join(tree, "nix/prebuilts.nix")).read())[1]
+if pin != commit:
+    sys.exit(f"error: nix/prebuilts.nix pins prebuilts {pin}; this build's prebuilts are {commit}. Set rev (and both hashes) there.")
