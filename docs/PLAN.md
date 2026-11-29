@@ -22,7 +22,7 @@ Only what is still to do; done items are deleted. Only the lead edits this file.
 - Endfield frame rate with every heavy pass on vs `BERBERIS_HEAVY_SKIP=loop,local` (0081 is gone; PGR's lobby is clean, CHANGELOG 2026-11-28): owner OK'd one Endfield session each (option 1, 2026-11-28), to be run on 2026-11-29; not started.
 - Hardware bitmaps on NVIDIA (fix in tree, 2026-11-20: vulkan.apklayer's AHardwareBuffer import, uncompressed tiled gralloc buffers): in 0.5.4 (runtime 0.5.3): check YouTube's thumbnails (Venus/arm64: hwbitmap passes on UTM through GL; the Vulkan HardwareBuffer import is off on Venus).
 - A package's main process ran twice in the owner's instance (2026-11-21): a component host (`com.android.vending`, started for a bound service) and
-  the launch's JVM beside it; on Android a launch joins the running process.
+  the launch's JVM beside it; on Android a launch joins the running process. Cause read in code (2026-11-29): HubActivities.start only delivers to `windowPeer(key)` (a non-headless peer); a headless ComponentHost (no window system: ComponentHost.run never sets up the display) is never a target, so `launchApp` starts a second JVM. A fix means a component host that can become the window process (set up the shell/display lazily on the first START_ACTIVITY and re-register non-headless), or the launch JVM taking over the host's bindings; needs a VM run per path (services, activities, spare-race), not done.
 - NativeActivity (2026-11-21, HostNativeActivity, libapklayer_nativeloader.so): no test app yet (a NativeActivity library needs the NDK: hello-nativeactivity
   for x86_64 and arm64, input through its InputQueue, finish); a full 3DMark benchmark through its UI on NVIDIA (each workload, results screen).
 
