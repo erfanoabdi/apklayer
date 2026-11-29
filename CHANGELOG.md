@@ -18,7 +18,7 @@
 - Build log (`gsi_x86_64 userdebug`, incremental, blocking `flock ~/los24-build.lock`, Mac ~/los24 via ssh): `m libberberis_arm64`, succeeded (243 steps). Why: first build with 0091 + 0092 and without the 0081 default (loop/local passes on), to check PGR's home scene in two-gear mode. 0093 only undid 0081 by a later patch, so 0081 and 0093 are deleted from `patches/`. Replay of all 53,069 captured regions with 0092: divergent 50 -> 29, no NZCV or exit-pc divergences left; of the 8 non-NaN ones 7 diverge with every pass skipped (interpreter/harness), 1 (`739302098008`) depends on vex and lea together. Not yet checked in the game.
 ## 2026-11-29: Nix prebuilts pin, host UIDs in Android's application range
 
-- nix/prebuilts.nix pinned the prebuilts branch at b3b9718a (no robolectric-src ShadowView.java), so robolectric 0029 failed to apply. Now 4a7d6542 (runtime 0.5.8); the two sparse-checkout hashes are lib.fakeHash until built with nix (copy the real ones from the error).
+- nix/prebuilts.nix pinned the prebuilts branch at b3b9718a (no robolectric-src ShadowView.java), so robolectric 0029 failed to apply. Now 4a7d6542 (runtime 0.5.8); both sparse-checkout hashes computed with nixos/nix in docker (2026-11-29).
 - An unsandboxed Flatpak launched by Linux UID 10001 rejected Telegram's Android UID 10010 during hub registration. The kernel-UID equality check is gated on the per-app sandbox flag (HubDirectory); binder caller lookup excludes the shared Linux UID before caching an identity (ShadowHostRealBinder). No account or package UID is rewritten. Not built or tested here (patch from a contributor).
 
 ## 2026-11-28: Version 0.5.8 (owner: "build the runtime bundle and release it")

@@ -22,8 +22,8 @@
 
   # one per architecture: the sparse checkout differs, so the hash does too
   hashes = {
-    arm64 = lib.fakeHash;
-    x86_64 = lib.fakeHash;
+    arm64 = "sha256-qynlTOBnaiWwtiqXfcKaDcPwASyQxcgAxlRmUEL82vM=";
+    x86_64 = "sha256-xnZLPRekaK+V2/fZAehB1aquuC+Jn9bqDJvdgRd9SMM=";
   };
 
   source = fetchgit {
