@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-29: X23 on the released 0.5.8 click
+
+- Installed click 0.5.8 and runtime 0.5.8 (sha256 from the release's SHA256SUMS) with tools/halium/phone-install.sh; `phone-test.sh ut notify notify-bus`: notify-shown, -replace, -hints, -cancel and notify-bus PASS (notify-click SKIP as before). The phone's own `ut` data untouched; scratch copies removed.
+
 ## 2026-11-28: Build log and first measurements: libberberis_arm64 with 0094-0097, Endfield on mp100
 
 - Build log (`gsi_x86_64 userdebug`, `m libberberis_arm64`, `flock ~/los24-build.lock`, Mac ~/los24 via ssh, queued behind another session's build): the tree without 0081, with 0094-0097 applied (heavy literal load, heavy SP-based and pair/SIMD accesses, lite SP-based accesses skip the TBI mask). Built (rc 0, 10 min): new `libberberis_arm64.so` 83126a8b (3331976 bytes); the previous build (baseline, kept as `~/berb-baseline.so` on the Mac) 54e594b4 (3331832); the installed 0.5.8 runtime has cc38a2ce.
