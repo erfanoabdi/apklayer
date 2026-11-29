@@ -1,0 +1,109 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: ApplyTbi masks the top byte with one AND of a constant in ThreadState (was copy + SHL 8 + SHR 8)
+
+NOTE (task 0102). WHAT: ApplyTbi (every lite Load/Store/LoadPair/StorePair whose base is not SP, 0097) emitted movq tbi,base; shlq tbi,8; shrq tbi,8.
+It now emits movq tbi,base; andq tbi,[rbp+offsetof(ThreadState,tbi_mask)], tbi_mask being the constant 0x00FFFFFFFFFFFFFF kept in ThreadState (a
+new member with a default initializer, same pattern as 0075's barrier_scratch). x86-64 has no AND with a 64-bit immediate and no free reserved
+register, so the constant lives in memory the translated code already addresses through rbp. RISK: (1) correctness of the mask: SHL 8 then logical
+SHR 8 clears bits 63..56 and keeps bits 55..0, zero-extended; AND with 0x00FF..FF does exactly that, bit for bit, for every 64-bit input (no sign
+extension involved: neither form looks at bit 55 or 63), flags written by both (ZF/SF/PF from the result, CF/OF changed or cleared; ApplyTbi
+output is a temp and the flag fuser of 0089 treats any such instruction as a flag clobber like the shifts before). (2) tbi_mask must be 0x00FF..FF in
+every ThreadState a translated region runs on: it is set by the default member initializer, so a ThreadState built by new/value-init/placement new
+is fine; one filled with memset/zeroed (not found, UNVERIFIED) would mask every address to 0 and crash at once, loudly. Also assumes the
+assembler has Andq(Register, Operand) (UNVERIFIED, generated from the x86-64 instruction table like Movq/LockNotl). EXPECTED GAIN: small, not the
+big win the brief hopes for: 3 host instructions become 2 and the dependent SHL->SHR chain (2 cycles, flag writes) becomes one AND with a
+load folded in (~1 cycle + L1 load off the critical path); bytes 11 -> 10 per non-SP access (disp32 form: REX.W 23 /r + 4 byte disp; the copy is 3
+bytes), i.e. about -1 byte on a 13x expansion: <0.5% of code size, the gain is front-end instruction count and latency. A true one-instruction
+form needs a reserved register (BZHI/AND reg,reg, 3-4 bytes total): not done, the allocator pool is not visible here. TEST: build libberberis_arm64
+and run lite_translate_region_exec_tests --gtest_filter='*TaggedPointer*:*IntegerRegMapDifferentialFuzz*:*LoadsInterpreterVsExpected*:*StoresInterpreterVsExpected*'
+plus memory_differential_fuzz_tests and lite_translate_region_recovery_tests (all use the masked loads/stores); then Endfield lite mode cold start.
+NOT BUILT AND NOT MEASURED. UNVERIFIED context: the hunk on guest_state_arch.h (anchored on 0075's barrier_scratch lines, line numbers
+guessed), the ApplyTbi hunk (taken from the pre-0099 copy; 0099 did not touch this region), and the last hunk of lite_translate_region_exec_tests.cc
+(end of file, offsets guessed; other patches may add tests there: re-anchor on the closing of the anonymous namespace). Module libberberis_arm64.
+
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -65,5 +65,8 @@
+   // Private host word for the locked instruction used as a full memory fence.
+   uint32_t barrier_scratch = 0;
++
++  // apklayer patch (0102): the AND mask of the lite tier's TBI masking (top byte cleared); a memory operand because x86-64 has no AND r64, imm64.
++  uint64_t tbi_mask = 0x00FFFFFFFFFFFFFFull;
+ };
+ 
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -505,9 +505,10 @@
+ 
+   Register ApplyTbi(Register base) {
+     Register tbi = AllocTempReg();
+     as_.Movq(tbi, base);
+-    as_.Shlq(tbi, static_cast<int8_t>(8));
+-    as_.Shrq(tbi, static_cast<int8_t>(8));
++    // apklayer patch (0102): one AND with 0x00FFFFFFFFFFFFFF (ThreadState::tbi_mask) instead of SHL 8 / SHR 8: the same result for every
++    // input (clears bits 63..56, zero-extends, never sign-extends), one instruction less on the dependency chain.
++    as_.Andq(tbi, {.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, tbi_mask))});
+     return tbi;
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -5000,6 +5000,54 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0102): loads and stores through TAGGED base pointers (top byte 0x00, 0x01, 0x55, 0x7f, 0x80, 0xaa, 0xff: both signs of bit 63
++// and of bit 55's neighbours) must reach the untagged address: LDR, LDRB, LDP, STR, STP, JIT vs interpreter and vs the expected values.
++TEST_F(Arm64LiteTranslateRegionTest, TaggedPointerAccessMasksTopByte) {
++  EXPECT_EQ(state_.tbi_mask, 0x00FFFFFFFFFFFFFFull);
++  static const uint32_t code[] = {
++      LdrXuoff(1, 0, 0),        // ldr x1, [x0]
++      0xA9410C02,               // ldp x2, x3, [x0, #16]
++      LdrbWuoff(6, 0, 1),       // ldrb w6, [x0, #1]
++      StrXuoff(7, 0, 4),        // str x7, [x0, #32]
++      0xA9029404,               // stp x4, x5, [x0, #40]
++  };
++  for (uint64_t tag : {0x00ull, 0x01ull, 0x55ull, 0x7full, 0x80ull, 0xaaull, 0xffull}) {
++    alignas(16) uint8_t jit_buf[64];
++    alignas(16) uint8_t ref_buf[64];
++    for (int i = 0; i < 64; i++) jit_buf[i] = ref_buf[i] = static_cast<uint8_t>(0x10 + i * 7);
++    auto setup = [&](uint8_t* buf) {
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++      state_.cpu.x[0] = reinterpret_cast<uint64_t>(buf) | (tag << 56);
++      state_.cpu.x[4] = 0x0123456789abcdefull;
++      state_.cpu.x[5] = 0xfedcba9876543210ull;
++      state_.cpu.x[7] = 0xa5a5a5a5c3c3c3c3ull;
++    };
++    setup(jit_buf);
++    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code))) << std::hex << tag;
++    uint64_t j_x[8];
++    for (int i = 0; i < 8; i++) j_x[i] = state_.cpu.x[i];
++    uint64_t j_x0 = state_.cpu.x[0];
++    setup(ref_buf);
++    state_.cpu.insn_addr = ToGuestAddr(code);
++    for (size_t k = 0; k < sizeof(code) / sizeof(code[0]); k++) InterpretInsn(&state_);
++    for (int i = 1; i < 8; i++) EXPECT_EQ(j_x[i], state_.cpu.x[i]) << "x" << i << " tag=" << std::hex << tag;
++    EXPECT_EQ(j_x0, state_.cpu.x[0]) << "base must keep its tag, tag=" << std::hex << tag;
++    EXPECT_EQ(0, std::memcmp(jit_buf, ref_buf, sizeof(jit_buf))) << "tag=" << std::hex << tag;
++    // expected values, independent of the interpreter: x1 is the little-endian pattern at offset 0, w6 the byte at offset 1
++    uint64_t expect_x1 = 0;
++    for (int i = 7; i >= 0; i--) expect_x1 = (expect_x1 << 8) | static_cast<uint64_t>(0x10 + i * 7);
++    EXPECT_EQ(j_x[1], expect_x1) << "tag=" << std::hex << tag;
++    uint64_t second;
++    EXPECT_EQ(j_x[6], uint64_t{0x10 + 7 * 1}) << "tag=" << std::hex << tag;
++    std::memcpy(&second, jit_buf + 32, 8);
++    EXPECT_EQ(second, 0xa5a5a5a5c3c3c3c3ull) << "tag=" << std::hex << tag;
++    std::memcpy(&second, jit_buf + 40, 8);
++    EXPECT_EQ(second, 0x0123456789abcdefull) << "tag=" << std::hex << tag;
++    std::memcpy(&second, jit_buf + 48, 8);
++    EXPECT_EQ(second, 0xfedcba9876543210ull) << "tag=" << std::hex << tag;
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

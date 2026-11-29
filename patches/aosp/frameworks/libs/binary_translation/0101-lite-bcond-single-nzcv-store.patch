@@ -1,0 +1,139 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite B.cond after a flag setter stores NZCV once, before the branch (shrinks 0089's duplicate store)
+
+What: 0089 emitted EmitFinishNZCV (and, xor, movw: ~17 bytes) on both the taken and the not-taken exit of a fused B.cond. Now it is emitted
+once, before the Jcc, and the x86 flags are rebuilt from eax for the branch: `add al,0x7f` recreates OF (al is 0/1 after the mask), `sahf`
+restores SF/ZF/CF from AH (CF is then the ARM C bit, also after the SUBS inversion), HI/LS use `cmc` first (x86 Above == ARM HI with
+CF = !C). All 14 conditions now fuse (HI/LS after ADDS/ANDS too, which 0089 sent through the memory path).
+Risk: medium-low. Relies on Assembler::Sahf and Assembler::Cmc existing (UNVERIFIED, generated like Lahf; if absent add them to
+asm_defs_x86_64.json) and on SAHF in 64-bit mode (CPUID LAHF/SAHF, any x86-64 since 2006; LAHF is already used). UNVERIFIED context:
+all hunks are reconstructed from 0089's diff context (line numbers approximate, apply with fuzz); the test hunk anchors on the 0089 test name.
+Gain: about 14-17 bytes less per fused B.cond (one finish removed, 3-4 bytes of flag rebuild added), net ~10-13 bytes; also one fewer
+store on the not-taken path.
+Test: FlagSetterBranchDifferential (0089, 19 setters x 14 conditions x 121 operands, JIT vs interpreter) now covers every condition on the
+new path; FlagSetterBranchStaleFlagsDifferential (new) runs the same with non-zero NZCV before the setter. Module libberberis_arm64.
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -229,41 +229,45 @@
+ 
+   // Jump over the branch-taken path (to cont) when the condition is not
+   // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
+-  // apklayer patch (0089): right after a flag-setting instruction the x86 flags are live: branch on them, and store NZCV on both paths.
++  // apklayer patch (0089, 0101): right after a flag-setting instruction the x86 flags are live: capture them, store NZCV once, rebuild the
++  // x86 flags from eax (OF from al, SF/ZF/CF from ah; CF is the ARM C bit after the store's inversion) and branch on them.
+   bool fused = false;
+   bool fused_is_sub = false;
+   if (pending_nzcv_.valid) {
+     fused_is_sub = pending_nzcv_.is_sub;
+     pending_nzcv_.valid = false;
+     Condition not_met = Condition::kInvalidCondition;
++    bool need_cmc = false;  // x86 Above/BelowEqual compare CF = borrow, ARM's C is its inverse
+     switch (cond) {
+       case Decoder::Condition::kEq: not_met = Condition::kNotEqual; break;
+       case Decoder::Condition::kNe: not_met = Condition::kEqual; break;
+-      case Decoder::Condition::kCs: not_met = fused_is_sub ? Condition::kBelow : Condition::kAboveEqual; break;
+-      case Decoder::Condition::kCc: not_met = fused_is_sub ? Condition::kAboveEqual : Condition::kBelow; break;
++      case Decoder::Condition::kCs: not_met = Condition::kAboveEqual; break;
++      case Decoder::Condition::kCc: not_met = Condition::kBelow; break;
+       case Decoder::Condition::kMi: not_met = Condition::kPositiveOrZero; break;
+       case Decoder::Condition::kPl: not_met = Condition::kNegative; break;
+       case Decoder::Condition::kVs: not_met = Condition::kNoOverflow; break;
+       case Decoder::Condition::kVc: not_met = Condition::kOverflow; break;
+-      case Decoder::Condition::kHi: if (fused_is_sub) not_met = Condition::kBelowEqual; break;
+-      case Decoder::Condition::kLs: if (fused_is_sub) not_met = Condition::kAbove; break;
++      case Decoder::Condition::kHi: not_met = Condition::kBelowEqual; need_cmc = true; break;
++      case Decoder::Condition::kLs: not_met = Condition::kAbove; need_cmc = true; break;
+       case Decoder::Condition::kGe: not_met = Condition::kLess; break;
+       case Decoder::Condition::kLt: not_met = Condition::kGreaterEqual; break;
+       case Decoder::Condition::kGt: not_met = Condition::kLessEqual; break;
+       case Decoder::Condition::kLe: not_met = Condition::kGreater; break;
+       default: break;
+     }
+     if (not_met != Condition::kInvalidCondition) {
+-      EmitCaptureNZCV();  // LAHF/SETO keep EFLAGS
+-      as_.Jcc(not_met, *cont);
++      EmitCaptureNZCV();
++      EmitFinishNZCV(fused_is_sub);  // the only store; eax = N Z C(ARM) in ah, V in al (0 or 1)
++      as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));  // OF = (al == 1); clobbers SF/ZF/CF
++      as_.Sahf();                                          // SF/ZF/CF from ah; OF stays
++      if (need_cmc) as_.Cmc();
++      as_.Jcc(not_met, *cont);
+       fused = true;
+     } else {
+       EmitStoreArmNZCV(fused_is_sub);
+     }
+   }
+-  if (fused) {
+-    EmitFinishNZCV(fused_is_sub);  // taken path: eax still holds the captured flags
+-  } else {
++  if (!fused) {
+     EmitJumpIfCondNotMet(cond, *cont);
+   }
+ 
+@@ -277,7 +279,6 @@
+   ExitRegionOrLoop(target);
+   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
+   as_.Bind(cont);
+-  if (fused) EmitFinishNZCV(fused_is_sub);  // not-taken path: the jump came straight from the compare, eax is intact
+ }
+ 
+ //
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4276,6 +4276,55 @@
+   }
+ }
+ 
++// apklayer patch (0101): fused B.cond with garbage NZCV before the setter: the single store must overwrite it on both paths, for every
++// condition (HI/LS go through CMC), JIT vs interpreter.
++TEST_F(Arm64LiteTranslateRegionTest, FlagSetterBranchStaleFlagsDifferential) {
++  const uint32_t setters[] = {0xEB010002 /* subs x2,x0,x1 */, 0xEB01001F /* cmp x0,x1 */, 0x6B01001F /* cmp w0,w1 */,
++                              0xAB010002 /* adds x2,x0,x1 */, 0x2B01001F /* cmn w0,w1 */, 0xEA010002 /* ands x2,x0,x1 */,
++                              0x6A01001F /* tst w0,w1 */};
++  const uint64_t vals[] = {0, 1, 5, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  const uint16_t stale[] = {0x0000, 0xC101, 0x8000, 0x4001};
++  constexpr uint16_t kMask = 0xC101;
++  uint32_t code[3];
++  uint64_t taken = 0, not_taken = 0;
++  for (uint32_t setter : setters) {
++    for (uint32_t cond = 0; cond < 14; cond++) {
++      code[0] = setter;
++      code[1] = 0x54000000u | (2u << 5) | cond;  // b.cond +8
++      code[2] = 0xd503201f;
++      GuestAddr start = ToGuestAddr(&code[0]);
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = false});
++      ASSERT_TRUE(ok);
++      HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++      for (uint16_t f0 : stale) {
++        for (uint64_t x0 : vals) {
++          for (uint64_t x1 : vals) {
++            auto setup = [&]() {
++              for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++              state_.cpu.x[0] = x0;
++              state_.cpu.x[1] = x1;
++              state_.cpu.flags = f0;
++              state_.cpu.insn_addr = start;
++            };
++            setup();
++            TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++            uint64_t j_off = state_.cpu.insn_addr - start;
++            uint16_t j_flags = state_.cpu.flags & kMask;
++            setup();
++            for (int k = 0; k < 2; k++) InterpretInsn(&state_);
++            (j_off == 12 ? taken : not_taken)++;
++            EXPECT_EQ(j_off, state_.cpu.insn_addr - start) << std::hex << setter << " cond=" << cond << " x0=" << x0 << " x1=" << x1;
++            EXPECT_EQ(j_flags, state_.cpu.flags & kMask) << std::hex << setter << " cond=" << cond << " f0=" << f0 << " x0=" << x0 << " x1=" << x1;
++          }
++        }
++      }
++    }
++  }
++  EXPECT_GT(taken, 1000u);
++  EXPECT_GT(not_taken, 1000u);
++}
++
+ // apklayer patch (0089): a flag-setting instruction followed by B.cond branches on the live x86 flags and stores NZCV on both paths. Every
+ // flag setter x every condition x edge operands, JIT vs interpreter: where the branch goes, the NZCV left behind and the setter's result;
+ // also the setter followed by a CSEL (the store must reach memory first) and a setter that ends the region.

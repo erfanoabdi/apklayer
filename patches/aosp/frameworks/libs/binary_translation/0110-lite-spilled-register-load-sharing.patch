@@ -1,0 +1,132 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite translator reuses a spilled guest register's load within one guest instruction, no self-move in SetReg
+
+NOTE (what, risk, gain, test). Premise check: after 0099 the lite tier already does the main part of this task: a mapped x<n>/SP is loaded once
+per region (the first GetReg), a SetReg only moves into the host register and marks it modified, and only modified slots are stored, once per
+exit and per recovery stub (ModifiedMappedRegs/StoreMappedRegs, bitset captured at AddRecoveryExit). So a store followed by a reload, and
+two stores before an exit, do not exist for mapped slots. What is left is the SPILLED slots (pool = 13 host regs - 6 reserved temps = 7
+mappings, so x7-x30 spill): GetReg loads into a temp on every call, SetReg writes through. This patch (1) shares the temp of a spilled
+slot read twice in ONE guest instruction (ADD x,x,x; STP x,x; MADD/CSEL with equal sources; the entry is dropped by SetReg of the slot
+and by FreeTempRegs, so it never lives across a guest instruction, label, exit or loop head); (2) SetReg skips `mov r,r` when the value
+already is the mapped register. A cross-instruction store-to-load forward (spilled slot written, read in the next instruction) was NOT done:
+it needs invalidation at every label/join and every in-place write of a mapped register, which cannot be checked without the tree.
+Recovery path: unchanged. The write-through of a spilled slot goes to ThreadState immediately (nothing dirty is held for it) and a mapped
+slot is stored from its modified bit by the recovery stub as before; the shared temp is read-only and dies with the instruction, so a
+fault inside an instruction has no extra state to store. Risk: low; the only hazard is a caller that modifies GetReg's result in place
+(already forbidden for mapped registers, whose host register would be corrupted). Gain: small, 1 load (4-8 bytes) per repeated spilled
+read, 1 mov (3 bytes) per self-move; expected well under 1% of code size, no speed change expected. NOT BUILT, NOT MEASURED.
+Test: Arm64LiteTranslateRegionTest.SpilledRegisterReuseWithinInstruction (lite_translate_region_exec_tests.cc), plus the lite
+loop/recovery/regmap tests and the differential fuzz tests for regressions. UNVERIFIED context: both hunks of lite_translator.h are
+reconstructed from the stale copy ~/apklayer-pgr-cpu/codesize-a6/orig_lt (it already contains 0097 and 0099; line numbers may be off);
+the test hunk is anchored on the comment line of NeonVectorInterpreterVsExpected and uses MovzX/AddRegX (exist in that file). The test
+assumes the permanent pool holds 7 guest registers (Allocator::kReservedTempRegs = 6); it stays valid with a bigger pool only if x24-x27
+are still spilled. Module libberberis_arm64.
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -100,9 +100,12 @@
+         return mapped_reg;
+       }
+     }
++    // apklayer patch (0110): the slot is spilled (pool full); a second read in the same guest instruction reuses the temporary.
++    if (Register cached = FindSpillLoad(reg); cached != no_register) return cached;
+     Register result = AllocTempReg();
+     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
++    NoteSpillLoad(reg, result);
+     return result;
+   }
+ 
+@@ -113,13 +116,15 @@
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+       if (success()) {
+-        as_.Movq(mapped_reg, value);
++        DropSpillLoad(reg);
++        if (mapped_reg != value) as_.Movq(mapped_reg, value);  // apklayer patch (0110): no self-move
+         gp_maintainer_.NoticeModified(reg);
+         return;
+       }
+       // spill: pool full, write through to ThreadState
+       success_ = true;
+     }
++    DropSpillLoad(reg);  // apklayer patch (0110): a temporary loaded earlier in this instruction is stale now
+     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+   }
+@@ -264,6 +269,7 @@
+ 
+   void FreeTempRegs() {
+     ResetSpTemps();  // apklayer patch (0097): the temps are free again, none of them holds SP any more
++    ResetSpillLoads();  // apklayer patch (0110): ... and none holds a spilled x<n> any more
+     gp_allocator_.FreeTemps();
+     simd_allocator_.FreeTemps();
+   }
+@@ -782,6 +788,34 @@
+   bool is_region_end_reached_;
+   // see constructor comment.
+   bool fp_dirty_;
++  // apklayer patch (0110): temporaries that hold a spilled (unmapped) guest x<n> loaded within the current guest instruction, so a
++  // repeated read (ADD x20,x20,x20; STP x20,x20,...) loads once. Read-only like GetReg's result; dropped by SetReg of the slot and
++  // by FreeTempRegs. Never live across guest instructions (so across no label, exit or loop head): the temporaries are free again.
++  static constexpr unsigned kSpillLoads = 4;
++  struct SpillLoad {
++    int slot = -1;
++    Register reg = no_register;
++  };
++  SpillLoad spill_loads_[kSpillLoads];
++  unsigned spill_loads_next_ = 0;
++  Register FindSpillLoad(int slot) const {
++    for (const SpillLoad& e : spill_loads_) {
++      if (e.slot == slot) return e.reg;
++    }
++    return no_register;
++  }
++  void NoteSpillLoad(int slot, Register reg) {
++    if (!success() || reg == no_register) return;
++    spill_loads_[spill_loads_next_++ % kSpillLoads] = {slot, reg};
++  }
++  void DropSpillLoad(int slot) {
++    for (SpillLoad& e : spill_loads_) {
++      if (e.slot == slot) e = SpillLoad();
++    }
++  }
++  void ResetSpillLoads() {
++    for (SpillLoad& e : spill_loads_) e = SpillLoad();
++  }
+   // apklayer patch (0097): the temporaries that hold SP or SP plus a small immediate within the current guest instruction (see
+   // ApplyTbiUnlessSp); reset by FreeTempRegs.
+   static constexpr unsigned kSpTemps = 4;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -2083,6 +2083,30 @@
+   EXPECT_EQ(state_.cpu.x[2], 30ULL);
+ }
+ 
++// apklayer patch (0110): more live guest registers than the permanent pool holds (7 of the 13 host registers), so x20-x29 are spilled
++// (read from / written through ThreadState). A repeated read of a spilled register within one instruction shares its temporary
++// (ADD x25,x24,x24), a spilled write is visible to the next read (x26 = x25 + x25), and a mapped register is not moved onto itself.
++TEST_F(Arm64LiteTranslateRegionTest, SpilledRegisterReuseWithinInstruction) {
++  static const uint32_t code[] = {
++      MovzX(0, 1),  MovzX(1, 2),  MovzX(2, 3),  MovzX(3, 4),  MovzX(4, 5),  MovzX(5, 6),
++      MovzX(6, 7),  MovzX(7, 8),  MovzX(8, 9),  MovzX(9, 10),  // fill the permanent pool
++      MovzX(24, 5),                  // spilled
++      AddRegX(25, 24, 24),           // x25 = 10: x24 read twice, x25 written through
++      AddRegX(26, 25, 25),           // x26 = 20: reads back the write-through
++      AddRegX(24, 24, 26),           // x24 = 25: rewrite of a spilled slot already read
++      AddRegX(27, 24, 24),           // x27 = 50: must see the new x24, not a stale temporary
++      AddRegX(0, 0, 0),              // x0 = 2: mapped (first in the pool), same source and destination
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[24], 25ULL);
++  EXPECT_EQ(state_.cpu.x[25], 10ULL);
++  EXPECT_EQ(state_.cpu.x[26], 20ULL);
++  EXPECT_EQ(state_.cpu.x[27], 50ULL);
++  EXPECT_EQ(state_.cpu.x[9], 10ULL);
++  EXPECT_EQ(state_.cpu.x[0], 2ULL);
++  EXPECT_EQ(state_.cpu.x[8], 9ULL);
++}
++
+ // Interpreter-vs-EXPECTED for NEON-vector FP arith (.4s/.2d FADD/FSUB/FMUL/FDIV)
+ // and integer-vector ADD/MUL (.4s), against per-lane C++. Curves/diagonals use
+ // the complex (possibly NEON) coverage path while vertical stems use the simple

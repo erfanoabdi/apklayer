@@ -1,0 +1,144 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite translator emits one shared dispatch tail per region instead of the full chain at every exit
+
+What: every lite region exit ran EmitDirectDispatch inline: movabs rax,pc; cmp byte [rbp+pending],P; je exit; movabs rcx,slot; mov ecx,[rcx];
+jmp rcx (~37 bytes). Now an exit is movabs rax,pc; movabs rcx,slot; jmp tail (~25 bytes), and the region has ONE tail after its
+last exit (emitted at the end of EmitRecoveryExits): cmp byte [rbp+pending],P; jne go; <exit to the dispatcher with rax=pc>; go: mov ecx,[rcx];
+jmp rcx. Same checks in the same order, rax/rcx hold what they held before.
+Risk: low-medium. UNVERIFIED context: EmitDirectDispatch's body is not in this series (reconstructed from upstream: Movq rax,pc;
+Cmpb pending; Jcc kEqual to the entry/exit stub; Movq rcx,slot; Movl rcx,[rcx]; Jmp rcx) and the TranslationCache accessor name
+GetHostCodePtr(pc) (returns the const std::atomic<HostCodePiece>* slot) is from upstream memory. If the real EmitDirectDispatch does more
+(a counter, a different check), port that into EmitDispatchTail. A region with a single exit grows by ~20 bytes (the tail), regions with
+two or more shrink by ~12 bytes per extra exit.
+Expected gain: ~12 bytes of ~37 per exit after the first; exits are about 1 in 8-10 instructions in compiled code, so roughly 3-5% of lite
+code size. Not measured. Only used when params.allow_dispatch (the exits without it still use the plain exit).
+How to test: ./Arm64LiteTranslateRegionDispatchTest (new SharedTailTwoExits: both exits of a region, taken and fall-through), the existing
+MemsetAarch64 b.hi dispatch tests (loop through the dispatch path), lite_codesize_tests (sizes only shrink for multi-exit regions), and the
+pending-signal tests of the loop (the tail keeps the signal check). Module libberberis_arm64.
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -22,6 +22,7 @@
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (0100)
+ 
+ namespace berberis {
+ 
+@@ -133,15 +134,42 @@
+     as_.Movq(as_.rax, exit.pc);
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
++  EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
++}
++
++// apklayer patch (0100): the exits of ExitRegion jump here with rax = guest target pc and rcx = address of its translation-cache slot.
++// Same sequence as EmitDirectDispatch's tail: a pending signal leaves through the generic exit (rax = pc), otherwise jump to the code
++// the slot holds (the translated region, or the stub of an untranslated one, which expects rax = pc).
++void LiteTranslator::EmitDispatchTail() {
++  if (dispatch_tail_ == nullptr) {
++    return;
++  }
++  as_.Bind(dispatch_tail_);
++  Assembler::Label* go = as_.MakeLabel();
++  const int32_t offset = offsetof(ThreadState, pending_signals_status);
++  as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
++  as_.Jcc(Condition::kNotEqual, *go);
++  EmitExitGeneratedCode(&as_, as_.rax);
++  as_.Bind(go);
++  as_.Movl(as_.rcx, {.base = as_.rcx});
++  as_.Jmp(as_.rcx);
++  dispatch_tail_ = nullptr;
+ }
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target) {
+   StoreMappedRegs();
+   EmitMxcsrToFpsrMirror();
+   if (params_.allow_dispatch) {
+-    EmitDirectDispatch(&as_, target, /* check_pending_signals */ true);
++    // apklayer patch (0100): rax = pc, rcx = slot, then the region's shared tail (EmitDispatchTail)
++    auto* slot = TranslationCache::GetInstance()->GetHostCodePtr(target);
++    as_.Movq(as_.rax, target);
++    as_.Movq(as_.rcx, std::bit_cast<uint64_t>(slot));
++    if (dispatch_tail_ == nullptr) {
++      dispatch_tail_ = as_.MakeLabel();
++    }
++    as_.Jmp(*dispatch_tail_);
+   } else {
+     as_.Movq(as_.rax, target);
+     EmitExitGeneratedCode(&as_, as_.rax);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -209,5 +209,8 @@
+   // final exit, before finalizing the assembler.
+   void EmitRecoveryExits();
+ 
++  // apklayer patch (0100): emits the region's shared dispatch tail (called at the end of EmitRecoveryExits; nothing if no exit used it).
++  void EmitDispatchTail();
++
+   // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
+   // positions. Called from every region-exit path: System V x86_64 ABI lets
+@@ -798,4 +802,6 @@
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0100): the label of the shared dispatch tail, created by the first ExitRegion that dispatches.
++  Assembler::Label* dispatch_tail_ = nullptr;
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -37300,4 +37300,51 @@
+ 
++// apklayer patch (0100): a region with two dispatching exits (b.eq taken to code+20, fall-through to code+16) shares one dispatch tail.
++// Both targets are stop stubs, so the dispatch resolves and returns to the harness; checks the target pc reaches rax/insn_addr and
++// the stores before the exit are done. Run for both outcomes of the compare.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, SharedTailTwoExits) {
++  static const uint32_t code[] = {
++      0xf100001f,  // [0]  cmp x0, #0
++      0x54000080,  // [4]  b.eq +16 -> [20]
++      0xd2800021,  // [8]  mov x1, #1
++      0xd2800042,  // [12] mov x2, #2
++      0xd503201f,  // [16] nop (region ends here; fall-through exit to [16])
++  };
++  GuestAddr code_start = ToGuestAddr(code);
++  GuestAddr fall_pc = code_start + 16;  // end_pc: the region stops before the nop
++  GuestAddr taken_pc = code_start + 20;
++  MachineCode machine_code;
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      code_start, &machine_code, LiteTranslateParams{.end_pc = fall_pc, .allow_dispatch = true});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(stop_pc, fall_pc);
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(code_start, 0);
++  ASSERT_NE(entry, nullptr);
++  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++  cache->SetTranslatedAndUnlock(code_start, entry, static_cast<uint32_t>(stop_pc - code_start),
++                                GuestCodeEntry::Kind::kLiteTranslated,
++                                {host_code, machine_code.install_size()});
++  for (GuestAddr stop : {fall_pc, taken_pc}) {
++    GuestCodeEntry* stub = cache->AddAndLockForTranslation(stop, 0);
++    ASSERT_NE(stub, nullptr);
++    cache->SetTranslatedAndUnlock(stop, stub, 4, GuestCodeEntry::Kind::kSpecialHandler,
++                                  {kEntryExitGeneratedCode, 0});
++  }
++
++  for (uint64_t x0 : {uint64_t{0}, uint64_t{5}}) {
++    state_.cpu.insn_addr = code_start;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = 0;
++    state_.cpu.x[2] = 0;
++    GuestAddr expected_pc = x0 == 0 ? taken_pc : fall_pc;
++    TestingRunGeneratedCode(&state_, AsHostCode(host_code), expected_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, expected_pc) << "x0=" << x0;
++    EXPECT_EQ(state_.cpu.x[1], x0 == 0 ? 0u : 1u) << "x0=" << x0;
++    EXPECT_EQ(state_.cpu.x[2], x0 == 0 ? 0u : 2u) << "x0=" << x0;
++  }
++  cache->InvalidateGuestRange(code_start, taken_pc + 4);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

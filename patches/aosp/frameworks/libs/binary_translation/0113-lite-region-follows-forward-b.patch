@@ -1,0 +1,169 @@
+From: apklayer
+Subject: [PATCH] lite tier: a region continues through a forward unconditional B instead of ending (0113, berberis.lite_region_max_insns)
+
+NOTE: A forward B whose target is inside the region limit (target < end_pc) no longer ends the region with an exit and a dispatch: translation
+continues at the target, keeping the mapped registers and deferred NZCV state (B is not a flag reader, the driver already stored pending NZCV
+before it). The guest bytes between the B and its target are simply not translated. Backward B, B at the insn cap, B to or past end_pc,
+BR/BLR/RET, BL and the existing back-edge rules are unchanged (the region ends). Forward B.cond/CBZ/TBZ fall-through already continued.
+RISK (medium): (1) invalidation/code window: the region's guest range stays [start, stop_pc), contiguous and a superset of every byte the
+translation read, so range-based invalidation still covers it (the skipped bytes are covered but unread; a write there invalidates needlessly,
+never wrongly). Nothing assumes the translated bytes are contiguous. (2) a translation failure at the target returns that pc as before; the
+caller retries/limits with end_pc = fail pc and the followed B then falls under "target >= end_pc" and ends the region, consistent. (3) loop
+passes (allow_in_region_loops): only forward targets are followed, so a back-edge to start still ends the region. (4) a region is now longer
+(more code, one prologue-free body): the gear counter is still at the start only.
+Cap: LiteTranslateParams::lite_region_max_insns, default GetLiteRegionMaxInsns() = property berberis.lite_region_max_insns /
+BERBERIS_LITE_REGION_MAX_INSNS (decimal). Following B is allowed only while translated insns + 1 < cap. DEFAULT 0 = feature OFF; set e.g.
+256 to enable, and flip the default after the differential run is green.
+Expected size gain: each followed B saves one StoreMappedRegs + MXCSR mirror + direct dispatch (about 30-60 bytes on the hot path) and one
+region prologue/epilogue pair for the target; a few percent of code size on branchy code, more dispatch-free execution.
+Test: gtest ForwardBranchFollow (B over skipped insns, cap 0 vs on, end_pc before the target, flags kept across the B, JIT vs interpreter),
+module libberberis_arm64 lite tests, plus the differential/fuzz tests with BERBERIS_LITE_REGION_MAX_INSNS=256.
+UNVERIFIED context: all hunks (the source tree was not available; reconstructed from 0088/0089/0097/0099 context and an older copy):
+lite_translator.h GetInsnAddr, integer_ctrl.inc Branch(), config_globals.{cc,h} line numbers, test insertion point.
+
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -266,6 +266,20 @@
+   return value;
+ }
+ 
++uint32_t GetLiteRegionMaxInsns() {
++  static const uint32_t value = []() -> uint32_t {
++    static ConfigStr var("BERBERIS_LITE_REGION_MAX_INSNS", "berberis.lite_region_max_insns");
++    const char* str = var.get();
++    if (str) {
++      char* end = nullptr;
++      unsigned long parsed = strtoul(str, &end, 10);
++      if (end != str && *end == '\0' && parsed < 0xffffffffUL) return static_cast<uint32_t>(parsed);
++    }
++    return 0;
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -48,6 +48,8 @@
+ const char* GetProfilingConfig();
+ // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
+ uint32_t GetGearSwitchThreshold();
++// apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), 0 = do not follow
++uint32_t GetLiteRegionMaxInsns();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -39,4 +39,7 @@
+   // hotness counter at the region start must count every iteration.
+   bool allow_in_region_loops = false;
++  // apklayer patch (0113): a forward unconditional B to a target below end_pc continues the region while the translated instruction count
++  // stays under this cap (0 = a B always ends the region).
++  uint32_t lite_region_max_insns = GetLiteRegionMaxInsns();
+   uint32_t* counter_location = nullptr;
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -81,4 +81,11 @@
+   GuestAddr GetInsnAddr() const { return pc_; }
+ 
++  // apklayer patch (0113): the region driver calls this after IncrementInsnAddr for every instruction: counts it and, if the instruction was a
++  // followed forward B (Branch set follow_target_), moves the translation address to the target.
++  void AfterInsn() {
++    ++insns_;
++    if (follow_target_ != 0) { pc_ = follow_target_; follow_target_ = 0; }
++  }
++
+   void IncrementInsnAddr(uint8_t insn_size) { pc_ += insn_size; }
+ 
+@@ -794,3 +800,6 @@
+   bool is_region_end_reached_;
++  // apklayer patch (0113): translated instruction count and the pending target of a followed forward B (0 = none).
++  uint32_t insns_ = 0;
++  GuestAddr follow_target_ = 0;
+   // see constructor comment.
+   bool fp_dirty_;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -416,4 +416,11 @@
+   void Branch(int32_t offset) {
++    // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
++    // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
++    const GuestAddr follow_target = GetInsnAddr() + offset;
++    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc) {
++      follow_target_ = follow_target;
++      return;
++    }
+     is_region_end_reached_ = true;
+     ExitRegionOrLoop(GetInsnAddr() + offset);
+   }
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -100,5 +100,6 @@
+     translator.FreeTempRegs();
+     translator.IncrementInsnAddr(insn_size);
++    translator.AfterInsn();  // apklayer patch (0113)
+   }
+ 
+   translator.FlushPendingNzcvAtInsn(0);  // apklayer patch (0089): a flag-setting last instruction
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4366,6 +4366,55 @@
+   }
+ }
+ 
++// apklayer patch (0113): a forward unconditional B is followed (region continues at the target) when the cap allows and the target is below
++// end_pc; the skipped instructions never run; registers and flags written before the B survive; results equal the interpreter's.
++TEST_F(Arm64LiteTranslateRegionTest, ForwardBranchFollow) {
++  // 0: movz x2,#0x111   1: subs x5,x0,x1 (sets NZCV)   2: b +12 (to 5)   3: movz x4,#0x222 (skipped)   4: movz x4,#0x333 (skipped)
++  // 5: csel x3,x0,x1,lt (reads NZCV across the B)   6: add x6,x0,#7   7: nop (end)
++  uint32_t code[8] = {0xd2802222u, 0xeb010005u, 0x14000003u, 0xd2804444u, 0xd2806664u, 0x9a81b003u, 0x91001c06u, kNop};
++  const uint64_t vals[] = {0, 1, 5, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  GuestAddr start = ToGuestAddr(&code[0]);
++  struct Case { uint32_t cap; GuestAddr end_pc; GuestAddr expect_stop; };
++  const Case cases[] = {
++      {0, start + 28, start + 12},    // feature off: B ends the region (exit to the target)
++      {256, start + 28, start + 28},  // followed: runs 0,1,2,5,6 -> stop at end_pc; 5 insns executed
++      {256, start + 20, start + 12},  // target (start+20) is not below end_pc: B ends the region
++      {3, start + 28, start + 12},    // cap: insns_ + 1 < 3 fails at the third insn
++  };
++  for (const Case& c : cases) {
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(
++        start, &mc, LiteTranslateParams{.end_pc = c.end_pc, .allow_dispatch = false, .lite_region_max_insns = c.cap});
++    ASSERT_TRUE(ok) << c.cap;
++    EXPECT_EQ(stop, c.expect_stop) << "cap=" << c.cap << " end_pc=" << (c.end_pc - start);
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    for (uint64_t x0 : vals) {
++      for (uint64_t x1 : vals) {
++        auto init = [&] {
++          for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++          state_.cpu.x[0] = x0;
++          state_.cpu.x[1] = x1;
++          state_.cpu.flags = 0;
++          state_.cpu.insn_addr = start;
++        };
++        init();
++        TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++        const uint64_t j_x2 = state_.cpu.x[2], j_x3 = state_.cpu.x[3], j_x4 = state_.cpu.x[4], j_x6 = state_.cpu.x[6];
++        const uint16_t j_flags = state_.cpu.flags & 0xC101;
++        const GuestAddr j_pc = state_.cpu.insn_addr;
++        // Interpreter: instructions 0,1,2 then (target 5) 5,6 -> stop where the region stopped.
++        init();
++        while (state_.cpu.insn_addr != j_pc) InterpretInsn(&state_);
++        EXPECT_EQ(j_x2, state_.cpu.x[2]) << "cap=" << c.cap << std::hex << " x0=" << x0 << " x1=" << x1;
++        EXPECT_EQ(j_x3, state_.cpu.x[3]) << "cap=" << c.cap << std::hex << " x0=" << x0 << " x1=" << x1;
++        EXPECT_EQ(j_x6, state_.cpu.x[6]) << "cap=" << c.cap << std::hex << " x0=" << x0 << " x1=" << x1;
++        EXPECT_EQ(j_flags, state_.cpu.flags & 0xC101) << "cap=" << c.cap << std::hex << " x0=" << x0 << " x1=" << x1;
++        EXPECT_EQ(j_x4, 0u) << "skipped movz ran, cap=" << c.cap;  // the bytes between B and its target never execute
++      }
++    }
++  }
++}
++
+ // Memory-backed GP load/store differential fuzzer with WRITEBACK. The Skia
+ // rasterizer advances row/source pointers with post/pre-indexed loads and stores
+ // (`ldrb w,[src],#1`, `str ...,[dst],#stride`); a wrong writeback or address

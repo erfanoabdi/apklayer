@@ -1,0 +1,125 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier: ADR/ADRP/LDR-literal addresses and BL/BLR link values are 32-bit movs when they fit
+
+NOTE: ADRP/ADR and the link value of BL/BLR (GetImm, then SetReg(30)) were emitted as Movq reg, imm64 (movabs, 10 bytes). A value below 4 GiB
+is now `mov r32, imm32` (5 bytes, zero-extends, flags untouched): helper EmitMovImm, used by GetImm, PcRelAddr and LoadLiteral. Small and
+mechanical. RISK: very low (same value, shorter encoding). EXPECTED GAIN: 5 bytes per ADRP/ADR/BL/BLR/literal-load, ONLY when guest code
+sits below 4 GiB (berberis.code_window / 2-4g window, 32-bit style mappings); for the usual 0x7... arm64 addresses the encoding is
+unchanged, so the gain is zero there (Endfield's libs are high: expect ~0). TEST: PcRelativeAndLinkImmediatesDifferential (low page via
+MAP_32BIT and a high array, JIT vs interpreter: x0-x4, x30, stop pc). NOT built, not run.
+NOT DONE, on purpose: (1) the return-address cache (guest LR -> region slot predicted) and berberis.lite_ret_cache: it changes
+EmitIndirectDispatch/EmitDirectDispatch (code_gen_lib, shared with the dispatcher's lookup tables and the invalidation/ICache flush path),
+which are not in the series' diff context and so cannot be reconstructed here; a cache entry that outlives InvalidateGuestRange, a modified
+LR or a changed region would run stale code, so it must be written against the real file and with a build, not blind. Default-on is not
+justified without measurements. (2) A shorter RET/BLR exit: ExitRegionIndirect already does one `mov rax, target` (nothing when target is
+rax) before the indirect dispatch; there is nothing to shave without touching the dispatch itself.
+UNVERIFIED context: every hunk. File contents are from the stale copy in codesize-a6/orig_lt (pre-0099); the line numbers are approximate
+(GetImm, PcRelAddr, LoadLiteral, the test insertion point before the WRITEBACK fuzzer from 0089's context, the <string>/<vector> includes);
+`Assembler::Movl(Register, int32_t)` and `Movq(Register, uint64_t)` exist as used by neighbouring code.
+Module libberberis_backend_x86_64 (libberberis_arm64.so).
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -169,7 +169,17 @@
+   }
+ 
++  // apklayer patch (0111): a constant that fits 32 bits is a 5-byte `mov r32, imm32` (zero-extends, flags untouched), not the 10-byte movabs.
++  // Used for GetImm (BL/BLR's link value), ADR/ADRP and LDR (literal) addresses.
++  void EmitMovImm(Register reg, uint64_t imm) {
++    if (imm <= 0xFFFFFFFFULL) {
++      as_.Movl(reg, static_cast<int32_t>(static_cast<uint32_t>(imm)));
++    } else {
++      as_.Movq(reg, imm);
++    }
++  }
++
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+     Register imm_reg = AllocTempReg();
+-    as_.Movq(imm_reg, imm);
++    EmitMovImm(imm_reg, imm);
+     return imm_reg;
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -155,7 +155,7 @@
+     } else {
+       target = pc + offset;
+     }
+-    as_.Movq(res, target);
++    EmitMovImm(res, target);
+     return res;
+   }
+ 
+@@ -166,6 +166,6 @@
+   Register LoadLiteral(Decoder::LoadStoreSize size, bool is_signed, int64_t offset) {
+     GuestAddr target = GetInsnAddr() + offset;
+     Register addr = AllocTempReg();
+-    as_.Movq(addr, target);
++    EmitMovImm(addr, target);
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -27,3 +27,4 @@
+ #include <limits>
+ #include <string>
++#include <sys/mman.h>
+ #include <vector>
+@@ -4276,5 +4276,54 @@
+   }
+ }
+ 
++// apklayer patch (0111): ADR/ADRP/LDR (literal) addresses and BL's link value are 32-bit `mov` immediates when they fit. Code in a MAP_32BIT
++// page (low addresses: the short form) and in a static array (high addresses: movabs), JIT vs interpreter: x0-x4, x30 and where the region stops.
++TEST_F(Arm64LiteTranslateRegionTest, PcRelativeAndLinkImmediatesDifferential) {
++  void* low = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++  alignas(4096) static uint32_t high[1024];
++  uint32_t* bases[2] = {low == MAP_FAILED ? nullptr : static_cast<uint32_t*>(low), high};
++  for (uint32_t* code : bases) {
++    if (code == nullptr) continue;
++    const uint32_t insns[] = {
++        0xB0000000,  // adrp x0, +1 page
++        0xF0FFFFE1,  // adrp x1, -1 page
++        0x10000042,  // adr  x2, +8
++        0x10FFFFE3,  // adr  x3, -4
++        0x58000084,  // ldr  x4, +16 (the literal at code[8..9])
++        0x94000002,  // bl   +8 (ends the region)
++    };
++    for (size_t i = 0; i < 6; i++) code[i] = insns[i];
++    code[8] = 0x55667788u;
++    code[9] = 0x11223344u;
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 24, .allow_dispatch = false});
++    ASSERT_TRUE(ok);
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    auto setup = [&]() {
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++      state_.cpu.x[30] = 0xdeadbeef;
++      state_.cpu.insn_addr = start;
++    };
++    setup();
++    TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++    uint64_t j[6] = {state_.cpu.x[0], state_.cpu.x[1], state_.cpu.x[2], state_.cpu.x[3], state_.cpu.x[4], state_.cpu.x[30]};
++    GuestAddr j_pc = state_.cpu.insn_addr;
++    setup();
++    for (int k = 0; k < 6; k++) InterpretInsn(&state_);
++    EXPECT_EQ(j[0], state_.cpu.x[0]);
++    EXPECT_EQ(j[1], state_.cpu.x[1]);
++    EXPECT_EQ(j[2], state_.cpu.x[2]);
++    EXPECT_EQ(j[3], state_.cpu.x[3]);
++    EXPECT_EQ(j[4], state_.cpu.x[4]);
++    EXPECT_EQ(j[4], 0x1122334455667788ULL);
++    EXPECT_EQ(j[5], state_.cpu.x[30]);
++    EXPECT_EQ(j[5], start + 24);
++    EXPECT_EQ(j_pc, state_.cpu.insn_addr);
++    EXPECT_EQ(j_pc, start + 28);
++  }
++  if (low != MAP_FAILED) munmap(low, 4096);
++}
++
+ // Memory-backed GP load/store differential fuzzer with WRITEBACK. The Skia
+ // rasterizer advances row/source pointers with post/pre-indexed loads and stores

@@ -1,0 +1,204 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: forward CBZ/CBNZ/TBZ/TBNZ jump straight to a shared out-of-line exit stub (0106)
+
+What: the lite CBZ/CBNZ/TBZ/TBNZ already emit test/bt + jcc with no NZCV and no temp copy (checked against the 0099 state). What was left
+was the exit shape: each forward branch emitted "jcc over; <store modified regs; MXCSR mirror; direct dispatch>; over:", so the common
+not-taken path jumped over a 30-70 byte inline exit and every branch to the same target repeated that exit. A forward branch now jumps
+(jcc taken) to an out-of-line stub emitted after the region's last exit (with the recovery stubs, EmitRecoveryExits); the not-taken path
+falls through with no jump. Stubs are shared by (target, modified-register set, fp_dirty), so several branches to one target emit one exit.
+Backward branches and self back-edges (loop head, region end) are unchanged and stay inline.
+Risk: low-medium. The stub flushes the mapped registers captured at the branch (the same state the inline exit saw: mappings never change
+once made, as for the recovery stubs); a register mapped AFTER the branch is not in the captured set, and the stub only stores captured
+ones. Forward targets are never start_pc_, so the in-region loop path is not involved.
+Expected size gain: the repeated exits of branches to a common target (loop exits, early returns, error paths) disappear; no gain for a
+branch with a unique target (same bytes, moved out of line, one jcc operand changes from rel8 to rel32 when the stub is far: +4 bytes).
+Mainly layout: a dense not-taken fall-through instead of a jump over cold code (front-end).
+How to test: new gtest CbzTbzSharedExitDifferential (4 forms x 9 operands x 11 values, two branches to the same target, a modified
+register flushed on both paths); also run the existing Cbz*/Tbz*/ForwardBranch*/Maplibre* tests and the lite loop/recovery tests.
+UNVERIFIED context: the series' diff context was used, line numbers are guesses from a stale copy (codesize-a6, which already holds 0097
+but not 0099/0100-0105); all hunks are small and anchored on text, apply with fuzz if other patches moved lines. Module libberberis_arm64.
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -240,6 +240,21 @@
+   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
+     recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
+   }
++
++  // apklayer patch (0106): label of an out-of-line exit to the direct-branch target `target`, for a forward conditional branch to jump to
++  // (jcc taken). The stub (EmitRecoveryExits) flushes the mapped registers modified so far and mirrors MXCSR if FP work happened, then
++  // dispatches as ExitRegion(target) does. Branches with the same target and state share one stub.
++  Assembler::Label* AddBranchExit(GuestAddr target) {
++    std::bitset<kNumSlots> modified = ModifiedMappedRegs();
++    for (const BranchExit& exit : branch_exits_) {
++      if (exit.target == target && exit.fp_dirty == fp_dirty_ && exit.modified == modified) {
++        return exit.label;
++      }
++    }
++    Assembler::Label* label = as_.MakeLabel();
++    branch_exits_.push_back({label, target, modified, fp_dirty_});
++    return label;
++  }
+ 
+   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
+   // final exit, before finalizing the assembler.
+@@ -832,6 +850,14 @@
+     bool fp_dirty;
+   };
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0106): forward conditional branch exits deferred by AddBranchExit.
++  struct BranchExit {
++    Assembler::Label* label;
++    GuestAddr target;
++    std::bitset<kNumSlots> modified;
++    bool fp_dirty;
++  };
++  std::vector<BranchExit> branch_exits_;
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -130,8 +130,22 @@
+     as_.Movq(as_.rax, exit.pc);
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
++  // apklayer patch (0106): the stubs of forward conditional branches, same code as ExitRegion(target) at the branch.
++  for (const auto& exit : branch_exits_) {
++    as_.Bind(exit.label);
++    StoreMappedRegs(exit.modified);
++    fp_dirty_ = exit.fp_dirty;
++    EmitMxcsrToFpsrMirror();
++    if (params_.allow_dispatch) {
++      EmitDirectDispatch(&as_, exit.target, /* check_pending_signals */ true);
++    } else {
++      as_.Movq(as_.rax, exit.target);
++      EmitExitGeneratedCode(&as_, as_.rax);
++    }
++  }
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
++  branch_exits_.clear();
+ }
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -429,6 +429,16 @@
+   }
+ 
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
++    // apklayer patch (0106): a forward branch jumps to a shared out-of-line exit when taken and falls through otherwise; the region goes on.
++    if (offset > 0) {
++      if (is_64bit) {
++        as_.Testq(src, src);
++      } else {
++        as_.Testl(src, src);
++      }
++      as_.Jcc(is_nonzero ? Condition::kNotEqual : Condition::kEqual, *AddBranchExit(GetInsnAddr() + offset));
++      return;
++    }
+     Assembler::Label* cont = as_.MakeLabel();
+     // Test the register for zero/nonzero.
+     if (is_64bit) {
+@@ -457,6 +465,16 @@
+   }
+ 
+   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
++    // apklayer patch (0106): see CompareAndBranch. BT sets CF to the bit: TBNZ is taken on carry, TBZ on no carry.
++    if (offset > 0) {
++      if (bit >= 32) {
++        as_.Btq(src, static_cast<int8_t>(bit));
++      } else {
++        as_.Btl(src, static_cast<int8_t>(bit));
++      }
++      as_.Jcc(is_nonzero ? Condition::kCarry : Condition::kNotCarry, *AddBranchExit(GetInsnAddr() + offset));
++      return;
++    }
+     Assembler::Label* cont = as_.MakeLabel();
+     // BT sets CF if the specified bit is set.
+     if (bit >= 32) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -5560,7 +5560,81 @@
+   GuestAddr branch_target = ToGuestAddr(code) + 16;
+   EXPECT_TRUE(Run(code, branch_target));
+   EXPECT_EQ(state_.cpu.x[0], 5ULL);  // Branch exits before any ADD executes
+ }
++
++// apklayer patch (0106): forward CBZ/CBNZ/TBZ/TBNZ jump to a shared out-of-line exit stub. Two branches to the same target (one stub), the
++// mapped x5 modified before them must be stored on both paths, x6 is modified only on the fall-through path.
++TEST_F(Arm64LiteTranslateRegionTest, CbzTbzSharedExitDifferential) {
++  auto cb = [](uint32_t sf, uint32_t op, uint32_t rt, int32_t off) -> uint32_t {
++    return (sf << 31) | 0x34000000u | (op << 24) | ((static_cast<uint32_t>(off >> 2) & 0x7FFFFu) << 5) | rt;
++  };
++  auto tb = [](uint32_t bit, uint32_t op, uint32_t rt, int32_t off) -> uint32_t {
++    return ((bit >> 5) << 31) | 0x36000000u | (op << 24) | ((bit & 31u) << 19) | ((static_cast<uint32_t>(off >> 2) & 0x3FFFu) << 5) | rt;
++  };
++  struct Form {
++    const char* name;
+++    int kind;  // 0 CBZ x, 1 CBNZ x, 2 CBZ w, 3 CBNZ w, 4.. TB* (bit, op in table below)
++    uint32_t bit;
++    uint32_t op;
++  };
++  const Form forms[] = {
++      {"cbz x", 0, 0, 0},    {"cbnz x", 1, 0, 0},   {"cbz w", 2, 0, 0},
++      {"cbnz w", 3, 0, 0},   {"tbz #0", 4, 0, 0},   {"tbnz #0", 4, 0, 1},
++      {"tbz #31", 4, 31, 0}, {"tbnz #32", 4, 32, 1}, {"tbz #63", 4, 63, 0},
++  };
++  const uint64_t vals[] = {0,          1,          2,           0x7fffffffULL,        0x80000000ULL,       0xffffffffULL,
++                           0x100000000ULL, 0x100000001ULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  auto enc = [&](const Form& f, uint32_t rt, int32_t off) -> uint32_t {
++    switch (f.kind) {
++      case 0: return cb(1, 0, rt, off);
++      case 1: return cb(1, 1, rt, off);
++      case 2: return cb(0, 0, rt, off);
++      case 3: return cb(0, 1, rt, off);
++      default: return tb(f.bit, f.op, rt, off);
++    }
++  };
++  auto taken_for = [](const Form& f, uint64_t v) -> bool {
++    switch (f.kind) {
++      case 0: return v == 0;
++      case 1: return v != 0;
++      case 2: return static_cast<uint32_t>(v) == 0;
++      case 3: return static_cast<uint32_t>(v) != 0;
++      default: return (((v >> f.bit) & 1) != 0) == (f.op == 1);
++    }
++  };
++  uint64_t n_taken = 0, n_fall = 0;
++  for (const Form& fa : forms) {
++    for (const Form& fb : forms) {
++      // c0: add x5,x5,#1; c1: branch A x0 -> c5 (+16); c2: branch B x1 -> c5 (+12); c3: add x6,x6,#1; c4: nop; c5: nop (target).
++      // Region ends at c4: the fall-through path stops at start+16 with x6 = 1, a taken branch exits to start+20 with x6 = 0.
++      uint32_t code[6] = {0x910004A5u, enc(fa, 0, 16), enc(fb, 1, 12), 0x910004C6u, 0xd503201fu, 0xd503201fu};
++      GuestAddr start = ToGuestAddr(&code[0]);
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 16, .allow_dispatch = false});
++      ASSERT_TRUE(ok) << fa.name << " / " << fb.name;
++      HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++      for (uint64_t v0 : vals) {
++        for (uint64_t v1 : vals) {
++          for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++          state_.cpu.x[0] = v0;
++          state_.cpu.x[1] = v1;
++          state_.cpu.x[5] = 0x2222;
++          state_.cpu.insn_addr = start;
++          TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++          bool taken = taken_for(fa, v0) || taken_for(fb, v1);
++          EXPECT_EQ(state_.cpu.insn_addr, start + (taken ? 20 : 16)) << fa.name << " / " << fb.name << " v0=" << v0 << " v1=" << v1;
++          EXPECT_EQ(state_.cpu.x[5], 0x2223ULL) << fa.name << " / " << fb.name;
++          EXPECT_EQ(state_.cpu.x[6], taken ? 0ULL : 1ULL) << fa.name << " / " << fb.name << " v0=" << v0 << " v1=" << v1;
++          EXPECT_EQ(state_.cpu.x[0], v0);
++          EXPECT_EQ(state_.cpu.x[1], v1);
++          (taken ? n_taken : n_fall)++;
++        }
++      }
++    }
++  }
++  EXPECT_GT(n_taken, 0u);
++  EXPECT_GT(n_fall, 0u);
++}
+ // --- Memset instruction variant tests ---
+ 
+ // STUR Q<rt>, [Xn, #imm9]: Store 128-bit SIMD with unscaled immediate.

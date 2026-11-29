@@ -1,0 +1,105 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite translator emits ADD/SUB immediate and ADD shifted register (LSL 0-3) as one LEA when no flags are set
+
+NOTE: What: AddSubImm and AddSubShiftedReg (lite_translator_integer_ctrl.inc) used 'mov res,src; add/sub res,imm' (2 insns) and
+'mov op2,src2; shl; mov res,src1; add res,op2' (3-4 insns) before SetReg's own 'mov dst,res'. Without set_flags they now emit a single
+LEA (Leaq for X, Leal for W: 32-bit result, zero-extended, no EFLAGS touched). Flag-setting forms, SUB register, LSR/ASR/ROR and
+shifts above 3 keep the old sequences. Risk: low, but the Leaq/Leal assembler names and Operand {.base,.index,.scale} are taken from
+memory (kTimesFour is used in the tree; Leal/Leaq not seen in the stale copy). Expected gain: 1 insn (about 3-4 bytes) per ADD/SUB imm
+and 2-3 insns per ADD Xd,Xn,Xm{,LSL #k}; roughly 1-2% of lite output. Not done (needs the caller): folding SetReg's final 'mov mapped,res'
+into the op, needs the destination passed down. Test: AddSubLeaForms in lite_translate_region_exec_tests.cc, then the lite
+differential/fuzz groups (FlagSetterBranchDifferential, differential_fuzz_tests). UNVERIFIED context: all three hunks are written against
+the stale copy in ~/apklayer-pgr-cpu/codesize-a6/orig_lt (the 0089/0092 edits to AddSubImm/AddSubShiftedReg were not visible); line
+numbers are approximate. Module libberberis_arm64.
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -31,5 +31,17 @@
+   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
+                      Register src, uint32_t imm) {
++    // apklayer patch (0109): without flags to set, ADD/SUB #imm is one LEA (no 'mov res,src; add res,imm'); LEA leaves EFLAGS alone and
++    // the 32-bit form zero-extends like Movl. imm is at most 0xFFF000, so -imm fits the displacement.
++    if (!set_flags && imm != 0) {
++      Register lea_res = AllocTempReg();
++      const int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
++      if (is_64bit) {
++        as_.Leaq(lea_res, {.base = src, .disp = disp});
++      } else {
++        as_.Leal(lea_res, {.base = src, .disp = disp});
++      }
++      return lea_res;
++    }
+     Register res = AllocTempReg();
+     if (is_64bit) {
+       as_.Movq(res, src);
+@@ -885,5 +897,19 @@
+   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
++    // apklayer patch (0109): ADD Xd, Xn, Xm{, LSL #0..3} without flags is one LEA [n + m*scale] instead of mov/shl/mov/add.
++    if (!set_flags && !is_sub && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
++      Register lea_res = AllocTempReg();
++      const auto scale = shift_amount == 0   ? Assembler::kTimesOne
++                         : shift_amount == 1 ? Assembler::kTimesTwo
++                         : shift_amount == 2 ? Assembler::kTimesFour
++                                             : Assembler::kTimesEight;
++      if (is_64bit) {
++        as_.Leaq(lea_res, {.base = src1, .index = src2, .scale = scale});
++      } else {
++        as_.Leal(lea_res, {.base = src1, .index = src2, .scale = scale});
++      }
++      return lea_res;
++    }
+     Register op2 = AllocTempReg();
+     EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -2084,6 +2084,48 @@
+   EXPECT_EQ(state_.cpu.x[2], 30ULL);
+ }
+ 
++// apklayer patch (0109): ADD/SUB immediate and ADD shifted register (LSL 0..3) without flags are emitted as LEA; 32-bit forms truncate
++// and zero-extend. Expected values computed by hand.
++TEST_F(Arm64LiteTranslateRegionTest, AddSubLeaForms) {
++  auto addw_imm = [](uint8_t rd, uint8_t rn, uint16_t i) { return 0x11000000u | (uint32_t{i} << 10) | (rn << 5) | rd; };
++  auto subw_imm = [](uint8_t rd, uint8_t rn, uint16_t i) { return 0x51000000u | (uint32_t{i} << 10) | (rn << 5) | rd; };
++  auto addx_lsl = [](uint8_t rd, uint8_t rn, uint8_t rm, uint8_t k) {
++    return 0x8B000000u | (uint32_t{rm} << 16) | (uint32_t{k} << 10) | (rn << 5) | rd;
++  };
++  auto addw_lsl = [](uint8_t rd, uint8_t rn, uint8_t rm, uint8_t k) {
++    return 0x0B000000u | (uint32_t{rm} << 16) | (uint32_t{k} << 10) | (rn << 5) | rd;
++  };
++  state_.cpu.x[0] = 0x123456789ABCDEF0ULL;
++  state_.cpu.x[7] = 0x180000000ULL;
++  state_.cpu.x[8] = 0x8000000100000003ULL;
++  static const uint32_t code[] = {
++      addw_imm(1, 0, 0x123),     // W1 = 0x9ABCE013, upper half cleared
++      AddImmX(2, 0, 0xFFF),      // X2 = 0x123456789ABCEEEF
++      subw_imm(3, 0, 0xFFF),     // W3 = 0x9ABCCEF1
++      SubImmX(4, 0, 0xFFF),      // X4 = 0x123456789ABCCEF1
++      addw_imm(5, 0, 0),         // W5 = 0x9ABCDEF0 (immediate 0, plain move)
++      addx_lsl(9, 7, 8, 3),      // X9 = 0x980000018
++      addw_lsl(10, 7, 8, 2),     // W10 = 0x80000000 + 12
++      addw_lsl(11, 7, 7, 1),     // W11 = 0x80000000 + (0x80000000 << 1 = 0)
++      addx_lsl(12, 7, 8, 0),     // X12 = 0x8000000280000003
++      addw_lsl(13, 8, 8, 0),     // W13 = 6
++      addx_lsl(14, 8, 8, 0),     // X14 = 2 * x8 (dst differs, base == index)
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[1], 0x9ABCE013ULL);
++  EXPECT_EQ(state_.cpu.x[2], 0x123456789ABCEEEFULL);
++  EXPECT_EQ(state_.cpu.x[3], 0x9ABCCEF1ULL);
++  EXPECT_EQ(state_.cpu.x[4], 0x123456789ABCCEF1ULL);
++  EXPECT_EQ(state_.cpu.x[5], 0x9ABCDEF0ULL);
++  EXPECT_EQ(state_.cpu.x[9], 0x980000018ULL);
++  EXPECT_EQ(state_.cpu.x[10], 0x8000000CULL);
++  EXPECT_EQ(state_.cpu.x[11], 0x80000000ULL);
++  EXPECT_EQ(state_.cpu.x[12], 0x8000000280000003ULL);
++  EXPECT_EQ(state_.cpu.x[13], 6ULL);
++  EXPECT_EQ(state_.cpu.x[14], 0x0000000200000006ULL);
++  EXPECT_EQ(state_.cpu.x[0], 0x123456789ABCDEF0ULL);  // sources untouched
++}
++
+ // Interpreter-vs-EXPECTED for NEON-vector FP arith (.4s/.2d FADD/FSUB/FMUL/FDIV)
+ // and integer-vector ADD/MUL (.4s), against per-lane C++. Curves/diagonals use
+ // the complex (possibly NEON) coverage path while vertical stems use the simple

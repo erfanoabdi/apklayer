@@ -1,0 +1,94 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: AddImm (the address of LDP/STP/LDR/STR with an offset) is one LEA, not MOV + ADD
+
+NOTE (task 0108): AddImm builds the base+offset address that the semantics player passes to Load/Store/LoadPair/StorePair for every
+[xn, #imm] / [sp, #imm] access; LoadPair/StorePair already use ONE masked base and a displacement of 0 and `scale` for the two accesses,
+so the remaining waste was this address: `mov tmp, base; add tmp, imm` (2 instructions, ~7-10 bytes, add writes EFLAGS) becomes
+`lea tmp, [base+imm]` (1 instruction, 4-8 bytes, flags untouched). offset 0 keeps the plain MOV. Saves 1 instruction (~3 bytes) per
+guest load/store pair or immediate access with a non-zero offset, i.e. roughly the commonest memory forms of compiled code.
+Not done on purpose (cannot see the semantics player, no build here): folding the immediate into the access displacement (needs the caller
+to pass base and offset separately; today the offset is "already applied by caller") and loading straight into the mapped destination
+register (LDP fault/alias semantics). Fault/recovery semantics are unchanged: the LEA cannot fault, the loads/stores and their
+recovery points are untouched; the SP-temp bookkeeping of 0097 is unchanged.
+Risk: low; the only behaviour difference is that the address computation no longer clobbers EFLAGS (0089 flushes a pending NZCV at
+every guest instruction start anyway). UNVERIFIED context: the AddImm hunk and the end-of-file hunk of the test are rebuilt from 0097's
+context and a stale tree copy (codesize-a6); `Assembler::Leaq(Register, Operand)` is assumed to exist (generated lea family) and is
+used nowhere else in the series, so check it compiles. Not built, not measured.
+Test: Arm64LiteTranslateRegionTest.PairAndOffsetAccessJitVsExpected (exec tests; STP/LDP 64/32-bit, offset, pre/post-index, SP and
+non-SP bases) plus the existing LoadStorePair / LoadStorePairWritebackAndSpBase fuzz in memory_differential_fuzz_tests; size: compare
+lite_codesize_tests output before/after. Module libberberis_arm64.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -598,10 +598,13 @@
+   Register AddImm(Register base, int32_t offset) {
+     Register result = AllocTempReg();
+-    as_.Movq(result, base);
+-    if (offset != 0) {
+-      as_.Addq(result, offset);
+-    }
++    if (offset != 0) {
++      // apklayer patch (0108): one LEA instead of MOV + ADD (and EFLAGS stay untouched).
++      as_.Leaq(result, {.base = base, .disp = offset});
++    } else {
++      as_.Movq(result, base);
++    }
+     if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
+       NoteSpTemp(result);  // apklayer patch (0097)
+     }
+     return result;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -3220,6 +3220,52 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0108): LDP/STP through the lite JIT (AddImm = LEA): offset form with a non-SP base, 32-bit pairs, pre-index store and
++// post-index load on SP, and an SP-relative offset form; compared with the values the guest must see.
++TEST_F(Arm64LiteTranslateRegionTest, PairAndOffsetAccessJitVsExpected) {
++  alignas(16) uint8_t buf[128];
++  memset(buf, 0xCC, sizeof(buf));
++  const uint64_t v0 = 0x1122334455667788ULL, v3 = 0x80000000FF00A55AULL;
++  state_.cpu.x[0] = v0;
++  state_.cpu.x[3] = v3;
++  state_.cpu.x[1] = ToGuestAddr(buf);
++  state_.cpu.sp = ToGuestAddr(buf + 64);
++  static const uint32_t code[] = {
++      0xA9010C20,  // stp x0, x3, [x1, #16]
++      0xA9411424,  // ldp x4, x5, [x1, #16]
++      0xA9BF0FE0,  // stp x0, x3, [sp, #-16]!
++      0xA8C11FE6,  // ldp x6, x7, [sp], #16
++      0x29010C20,  // stp w0, w3, [x1, #8]
++      0x29412428,  // ldp w8, w9, [x1, #8]
++      0xA9020FE0,  // stp x0, x3, [sp, #32]
++      0xA9422FEA,  // ldp x10, x11, [sp, #32]
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  uint8_t exp[128];
++  memset(exp, 0xCC, sizeof(exp));
++  memcpy(exp + 16, &v0, 8);
++  memcpy(exp + 24, &v3, 8);
++  memcpy(exp + 48, &v0, 8);
++  memcpy(exp + 56, &v3, 8);
++  uint32_t w0 = static_cast<uint32_t>(v0), w3 = static_cast<uint32_t>(v3);
++  memcpy(exp + 8, &w0, 4);
++  memcpy(exp + 12, &w3, 4);
++  memcpy(exp + 96, &v0, 8);
++  memcpy(exp + 104, &v3, 8);
++  EXPECT_EQ(memcmp(buf, exp, sizeof(buf)), 0);
++  EXPECT_EQ(state_.cpu.x[4], v0);
++  EXPECT_EQ(state_.cpu.x[5], v3);
++  EXPECT_EQ(state_.cpu.x[6], v0);
++  EXPECT_EQ(state_.cpu.x[7], v3);
++  EXPECT_EQ(state_.cpu.x[8], static_cast<uint64_t>(w0));
++  EXPECT_EQ(state_.cpu.x[9], static_cast<uint64_t>(w3));
++  EXPECT_EQ(state_.cpu.x[10], v0);
++  EXPECT_EQ(state_.cpu.x[11], v3);
++  EXPECT_EQ(state_.cpu.sp, ToGuestAddr(buf + 64));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
