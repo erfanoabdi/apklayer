@@ -3,6 +3,7 @@
 ## 2026-11-29: X23 on the released 0.5.8 click
 
 - Installed click 0.5.8 and runtime 0.5.8 (sha256 from the release's SHA256SUMS) with tools/halium/phone-install.sh; `phone-test.sh ut notify notify-bus`: notify-shown, -replace, -hints, -cancel and notify-bus PASS (notify-click SKIP as before). The phone's own `ut` data untouched; scratch copies removed.
+- Same install: hello (picture), providers (graphics, camera, media, vibrator = device), hidl (camera provider, Codec2), camera (3 cameras), sensors (14, GPS on), fullscreen (insets), race (spare-race) PASS.
 
 ## 2026-11-28: Build log and first measurements: libberberis_arm64 with 0094-0097, Endfield on mp100
 
