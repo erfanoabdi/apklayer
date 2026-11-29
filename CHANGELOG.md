@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-11-29: Endfield frame rate with every heavy pass on vs `loop,local` skipped (mp100)
+
+- Two sessions on wesley-mp100 (owner freed the live game and tapped to the scene; `default` instance, runtime 0.5.8 with libberberis_arm64 83126a8b, `BERBERIS_MODE=two-gear` forced because the instance and the app are set to lite; ssh needs `WAYLAND_DISPLAY=wayland-1` or the window shell does not start). Only `BERBERIS_HEAVY_SKIP` differed. fps = presented frames / time from 8 SurfaceFlinger frame-timeline dumps (64 frames each).
+- A, all passes on, normal resolution: 28.6-29.7 fps, mean 29.2. B, `loop,local` skipped, resolution changed to low by the owner before the run (so not the same conditions): 28.1-28.3 fps, mean 28.2. UnityMain 91% of one core in both: the game is CPU-bound on that thread either way.
+- Result: no gain from skipping the passes; passes on is at most ~3% faster, which this measurement cannot separate from the resolution change. A repeat of A at low resolution would settle it (not run). So removing 0081 costs nothing on Endfield. Cleaned up: scratch folder and script deleted, `default` restarted through its systemd unit (the owner's old live game session is gone).
+
 ## 2026-11-29: X23 on the released 0.5.8 click
 
 - Installed click 0.5.8 and runtime 0.5.8 (sha256 from the release's SHA256SUMS) with tools/halium/phone-install.sh; `phone-test.sh ut notify notify-bus`: notify-shown, -replace, -hints, -cancel and notify-bus PASS (notify-click SKIP as before). The phone's own `ut` data untouched; scratch copies removed.
