@@ -1,0 +1,145 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite translator keeps the guest SP in a host register like x0-x30
+
+The lite translator reloaded SP from ThreadState into a temp for every SP access and wrote it back on every SetSp. A perf profile of Endfield's
+UnityMain (lite mode, mp100, 20,871 samples) put `mov rdx,[rbp+0x108]` (the SP load) at 9.35% of all samples. SP is now a mapped slot
+(kSpSlot = kNumGuestRegs): mapped on first use, loaded once per region, marked modified by SetSp and stored at exits and recovery stubs
+with the other registers (every loop over the slots covers it; the loop-head state too). With the pool full it falls back to the old
+temp/write-through path. 0097's "SP needs no TBI mask" still applies (the mapped register is noted as an SP temp on every GetSp).
+Measured (Endfield, mp100, 54 W, same scene and resolution, one session each): installed library 34.1 fps, with this patch 34.65 (+1.6%, not
+separable from run-to-run noise). Lite/loop/recovery/regmap/memory-fuzz tests pass (718); the 62 failures are half-precision/SIMD FP tests and the
+missing tier-coverage corpus, none touch SP or integer registers (no baseline run). Module libberberis_backend_x86_64 (libberberis_arm64.so).
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -123,7 +123,28 @@
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+   }
+ 
++  // apklayer patch (0099): SP is a mapped slot (kSpSlot) like x0-x30: loaded once per region, written back at exits and recovery stubs
++  // when modified. It used to be reloaded from ThreadState into a temp for every access (9% of UnityMain's translated time in Endfield).
++  // The result is read-only, as GetReg's.
++  static constexpr unsigned kSpSlot = kNumGuestRegs;
++  static constexpr unsigned kNumSlots = kNumGuestRegs + 1;
++  static int32_t SlotOffset(unsigned i) {
++    return i == kSpSlot ? static_cast<int32_t>(offsetof(ThreadState, cpu.sp))
++                        : static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + i * 8);
++  }
++
+   Register GetSp() {
++    if (IsRegMappingEnabled() && success()) {
++      auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(kSpSlot);
++      if (success()) {
++        if (is_new_mapping) {
++          as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = SlotOffset(kSpSlot)});
++        }
++        NoteSpTemp(mapped_reg);  // apklayer patch (0097): SP needs no TBI mask
++        return mapped_reg;
++      }
++      success_ = true;  // pool full: load into a temp as before
++    }
+     Register result = AllocTempReg();
+     int32_t offset = offsetof(ThreadState, cpu.sp);
+     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+@@ -132,6 +153,15 @@
+   }
+ 
+   void SetSp(Register value) {
++    if (IsRegMappingEnabled() && success()) {
++      auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
++      if (success()) {
++        if (mapped_reg != value) as_.Movq(mapped_reg, value);
++        gp_maintainer_.NoticeModified(kSpSlot);
++        return;
++      }
++      success_ = true;  // pool full: write through
++    }
+     int32_t offset = offsetof(ThreadState, cpu.sp);
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+   }
+@@ -251,8 +281,8 @@
+   //    recovery stub stores what any iteration may have changed. A back-edge
+   //    reached after a new mapping (state differing from the head's) exits.
+   struct LoopEntryState {
+-    std::bitset<kNumGuestRegs> mapped;
+-    std::bitset<kNumGuestRegs> modified;
++    std::bitset<kNumSlots> mapped;
++    std::bitset<kNumSlots> modified;
+     bool fp_dirty = false;
+   };
+ 
+@@ -260,7 +290,7 @@
+ 
+   [[nodiscard]] LoopEntryState CaptureLoopEntryState() {
+     LoopEntryState state;
+-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
++    for (unsigned i = 0; i < kNumSlots; i++) {
+       state.mapped[i] = gp_maintainer_.IsMapped(i);
+     }
+     state.modified = ModifiedMappedRegs();
+@@ -278,21 +308,21 @@
+ 
+   bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
+ 
+-  std::bitset<kNumGuestRegs> ModifiedMappedRegs() {
+-    std::bitset<kNumGuestRegs> modified;
++  std::bitset<kNumSlots> ModifiedMappedRegs() {
++    std::bitset<kNumSlots> modified;
+     if (IsRegMappingEnabled()) {
+-      for (unsigned i = 0; i < kNumGuestRegs; i++) {
++      for (unsigned i = 0; i < kNumSlots; i++) {
+         modified[i] = gp_maintainer_.IsModified(i);
+       }
+     }
+     return modified;
+   }
+ 
+-  void StoreMappedRegs(const std::bitset<kNumGuestRegs>& modified) {
+-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
++  void StoreMappedRegs(const std::bitset<kNumSlots>& modified) {
++    for (unsigned i = 0; i < kNumSlots; i++) {
+       if (modified[i]) {
+         auto mapped_reg = gp_maintainer_.GetMapped(i);
+-        int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
++        int32_t offset = SlotOffset(i);
+         as_.Movq({.base = Assembler::rbp, .disp = offset}, mapped_reg);
+       }
+     }
+@@ -744,7 +774,7 @@
+   GuestAddr pc_;
+   const GuestAddr start_pc_;
+   Allocator<Register> gp_allocator_;
+-  RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
++  RegisterFileMaintainer<Register, kNumSlots> gp_maintainer_;
+   Allocator<SimdRegister> simd_allocator_;
+   const LiteTranslateParams params_;
+   bool is_region_end_reached_;
+@@ -762,7 +792,7 @@
+   struct RecoveryExit {
+     AssemblerBase::Label* label;
+     GuestAddr pc;
+-    std::bitset<kNumGuestRegs> modified;
++    std::bitset<kNumSlots> modified;
+     bool fp_dirty;
+   };
+   std::vector<RecoveryExit> recovery_exits_;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -151,7 +151,7 @@
+ 
+ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+   CHECK(loop_head_ == nullptr);
+-  for (unsigned i = 0; i < kNumGuestRegs; i++) {
++  for (unsigned i = 0; i < kNumSlots; i++) {
+     if (!state.mapped[i]) {
+       continue;
+     }
+@@ -160,7 +160,7 @@
+     auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i);
+     CHECK(success());
+     CHECK(is_new_mapping);
+-    int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
++    int32_t offset = SlotOffset(i);
+     as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
+     if (state.modified[i]) {
+       gp_maintainer_.NoticeModified(i);
