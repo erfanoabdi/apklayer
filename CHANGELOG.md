@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-30: stacking check of patches 0100-0130 in the merge order (scratch copy on the server, deleted; nothing changed in the tree)
+
+- Applied one after another with `git apply`, failed ones skipped: 8 of 26 applied (0114 0107 0111 0100 0101 0112 0127 0128); 18 failed (0109 0108 0115 0110 0105 0118 0103 0119 0121 0113 0122 0116 0123 0124 0125 0126 0129 0130). Run used 0115 (not 0120), no 0102/0106, 0116 for RET. Failures are context mismatches in lite_translator.cc/.h, lite_translate_region.cc and the tail of lite_translate_region_exec_tests.cc (all patches append there); the skipping cascades. Real overlaps: 0109 vs 0107/0111, 0123 vs 0130, 0130 vs 0121, 0115/0110/0122 in lite_translator.h. Next: merge by hand in rounds, starting with the immediates.
+
 ## 2026-11-30: patches 0100-0130 written offline (three batches, 30 files) and checked against the real tree
 
 - 30 patch files (0104 has none), written by agents without the source, then re-anchored one by one against the build server's tree (read-only; `git apply --check` alone, scratch dirs removed): all 30 pass. Nothing is built or run. The re-anchoring found real bugs in the blind drafts (0103 hooks outside the cache lock and dead chained sites; 0126 skipping the 0084 epoch; 0128 `Note()` never ending; 0127 stale premise and 1 MiB tables; 0129 `Jcc32` absolute address and a full shadow stack). Defaults: every risky behaviour on, `=off` switches; 0103 and 0113 flipped to on at the owner's request; the lite translator is the instance default again (`berberis.mode=lite-translate-or-interpret` in `bridge/native/apklayer.prop`). Index and merge order: docs/PATCHES.md.
