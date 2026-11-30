@@ -1,0 +1,281 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 2 MiB aligned code regions, anonymous THP when memfd has none (0154, berberis.code_placement anon/noanon)
+
+WHAT: (1) 0124 rounded exec regions to 2 MiB multiples but never aligned their ADDRESS, so a 4 MiB region held one huge-page-aligned 2 MiB
+at most (HugePageInterior drops the unaligned edges): half of every region could not be a huge page. CreateImpl now reserves size + 2 MiB
+PROT_NONE, keeps the 2 MiB aligned part and returns head/tail with MunmapOrDie (which keeps code-window ranges reserved). (2) Shmem THP
+(memfd) is "never" on most kernels (this PC, Android), so 0124's MADV_HUGEPAGE did nothing there. When /sys/.../shmem_enabled is
+never/deny and /sys/.../enabled is always/madvise, an aligned region is ONE anonymous PROT_READ|WRITE|EXEC private mapping with
+MADV_HUGEPAGE (no memfd, no second alias; ExecRegion write_ == exec_). If that mmap is refused (SELinux execmem, MemoryDenyWriteExecute) it is
+remembered and the old memfd pair is used. ExecRegion::Detach/Free skip the unmap of an alias equal to the exec mapping.
+Switch: berberis.code_placement / BERBERIS_CODE_PLACEMENT, new words `anon` / `noanon` (`off`, `nohugepage` also disable; `noanon` = aligned
+memfd pair only). Not changed: kExecRegionSize (uint32_t 4 MiB), CodePool (never frees, owner_pid_ reset on fork, GetTotalSize counts
+region sizes so the 0149 cap is unaffected), the 64 byte Add alignment, the hot/cold pools. No mprotect/W^X toggles or icache flushes exist
+on this path (memfd alias, x86), so there is nothing to remove there; MAP_POPULATE was left out on purpose (a THP fault already populates 2 MiB
+at once, and prefaulting 4 MiB per pool, cold and wrapper pools included, costs RSS).
+RISK: medium. RWX anonymous memory loses the W^X separation (stray guest-controlled writes cannot reach it either way: only the translator
+holds the pointer). Guest /proc/self/maps then shows the region as an anonymous mapping instead of the hidden memfd line: anonymous host
+mappings already appear there (exec bit rewritten from the guest shadow), so a 4 MiB anonymous range is not new. Fork: the region is private
+now (copy-on-write) instead of MAP_SHARED, which is safer (siblings no longer overwrite each other); chain patches made after fork stay in
+the child's copy, and CodePool::Add already gives the child a fresh region. Memory: first touch of each pool commits 2 MiB (4 pools, up to
+8 MiB RSS more than 4 KiB paging for sparse pools). Latency of a THP fault with direct compaction ("defrag" madvise) can stall one install.
+Window: each aligned region uses 2 MiB more of the 2 GiB code window (6 MiB per 4 MiB region; 340 regions, far above the 0149 cap).
+Expected gain (estimate): 15 MB of host code is 3800 4 KiB pages against a 64-128 entry L1 ITLB and a shared ~1.5-2K entry L2 TLB; with
+2 MiB pages it is 8 entries. ITLB-miss stall share of a front-end bound game is guessed at 5-15%; expect roughly 3-8% IPC where THP is
+available, ~0 where the kernel has no THP at all.
+HOW TO TEST: gtest ExecRegionAnonymous.HugeAlignedRegion / ParseAnonSwitch (runtime_primitives tests). Live: run with -Dberberis.code_placement
+on and off, check `grep -i AnonHugePages /proc/<pid>/smaps` (non-zero for the 2 MiB aligned ranges) and perf stat -e iTLB-load-misses,
+itlb_misses.walk_completed. `cat /sys/kernel/mm/transparent_hugepage/{shmem_enabled,enabled}` tells which path is taken.
+DEPENDENCIES/OVERLAP: builds on 0124 (code_placement.h, AdviseHugePages, PlacementRegionSize); touches ExecRegion::Detach/Free next to 0103's
+alias registry (PatchU32 writes through the registered alias, which is the exec mapping itself here). 0149 and 0147 are independent.
+Note: code_placement_test.cc is not listed in runtime_primitives/Android.bp; the new tests are in exec_region_anonymous_test.cc, which is.
+---
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index c7dd733..1b9c5e0 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -126,7 +126,10 @@ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
+ void ExecRegion::Detach() {
+   // apklayer patch (0103): with chaining on the write alias stays mapped (and registered) so installed code can still be patched; the
+   // memory is the same shmem pages as the executable mapping, only address space and page tables are spent.
+-  if (write_ != nullptr && !RetainWriteAlias(exec_)) {
++  // apklayer patch (0154): an anonymous RWX region (exec_region_anonymous.cc) has write_ == exec_: nothing to unmap, the mapping is the code.
++  if (write_ != nullptr && write_ == exec_) {
++    (void)RetainWriteAlias(exec_);
++  } else if (write_ != nullptr && !RetainWriteAlias(exec_)) {
+     MunmapOrDie(write_, size_);
+   }
+   write_ = nullptr;
+@@ -135,7 +138,7 @@ void ExecRegion::Detach() {
+ void ExecRegion::Free() {
+   // apklayer patch (0103): an alias kept by Detach() goes with the region.
+   uint8_t* alias = TakeWriteAlias(exec_, write_);
+-  if (alias != nullptr) {
++  if (alias != nullptr && alias != exec_) {  // apklayer patch (0154): alias == exec_ for an anonymous RWX region; unmapped below
+     MunmapOrDie(alias, size_);
+   }
+   write_ = nullptr;
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 41d1f9e..78ba0c3 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -18,6 +18,8 @@
+ 
+ #include <sys/mman.h>
+ 
++#include <atomic>  // apklayer patch (0154)
++
+ // region digitalis
+ #include <cerrno>
+ #include <cstring>
+@@ -59,18 +61,54 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   // Reserve before creating a memfd, so an exhausted code window fails without
+   // file-descriptor or mapping syscalls on every subsequent translation.
+   void* reserved = nullptr;
++  // apklayer patch (0154): a region of 2 MiB or more starts on a 2 MiB boundary (0124 rounded the size but not the address, so only
++  // the one aligned 2 MiB inside a 4 MiB region could be a huge page). Reserve size + 2 MiB, keep the aligned part, give the rest back
++  // (MunmapOrDie keeps code-window ranges reserved as PROT_NONE).
++  const bool align = WantHugeAlignedRegion(size);
+ #if defined(__x86_64__)
+-  if (GetExecutableMmapFlags() == kMmapBerberisCode32Bit) {
+-    reserved =
+-        MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
+-    if (reserved == MAP_FAILED) {
++  const bool code_window = GetExecutableMmapFlags() == kMmapBerberisCode32Bit;
++  const int span_flags = code_window ? kMmapBerberisCode32Bit : kMmapBerberis32Bit;
++#else
++  const bool code_window = false;
++  const int span_flags = 0;
++#endif
++  if (code_window || align) {
++    const size_t span = align ? size + kPlacementHugePageSize : size;
++    void* base = MmapImpl({.size = span, .prot = PROT_NONE, .berberis_flags = span_flags});
++    if (base == MAP_FAILED) {
+       if (fatal) {
+         FATAL("Unable to reserve executable code region: %s", strerror(errno));
+       }
+       return ExecRegion{};
+     }
++    uintptr_t begin = reinterpret_cast<uintptr_t>(base);
++    if (align) {
++      begin = (begin + kPlacementHugePageSize - 1) & ~(kPlacementHugePageSize - 1);
++      const uintptr_t head = begin - reinterpret_cast<uintptr_t>(base);
++      const uintptr_t tail = kPlacementHugePageSize - head;
++      if (head != 0) {
++        MunmapOrDie(base, head);
++      }
++      if (tail != 0) {
++        MunmapOrDie(reinterpret_cast<void*>(begin + size), tail);
++      }
++    }
++    reserved = reinterpret_cast<void*>(begin);
++  }
++  // apklayer patch (0154): no THP for shmem here but THP for anonymous memory: one anonymous RWX mapping (no memfd, no alias). A refusal
++  // (SELinux execmem, MemoryDenyWriteExecute) is remembered and the memfd pair below is used.
++  static std::atomic<bool> anon_refused{false};
++  if (align && reserved != nullptr && !anon_refused.load(std::memory_order_relaxed) && WantAnonRwxRegion()) {
++    void* p = MmapImpl({.addr = reserved,
++                        .size = size,
++                        .prot = PROT_READ | PROT_WRITE | PROT_EXEC,
++                        .flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED});
++    if (p != MAP_FAILED) {
++      AdviseHugePages(p, size);
++      return ExecRegion{static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), size};
++    }
++    anon_refused.store(true, std::memory_order_relaxed);
+   }
+-#endif
+   // endregion
+   auto fd = CreateMemfdOrDie("exec");
+   // region digitalis - tag as host-owned so a concurrent guest fd sweep can't
+diff --git a/runtime_primitives/exec_region_anonymous_test.cc b/runtime_primitives/exec_region_anonymous_test.cc
+index 789a78c..e71b920 100644
+--- a/runtime_primitives/exec_region_anonymous_test.cc
++++ b/runtime_primitives/exec_region_anonymous_test.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <utility>
+ 
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0154)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ 
+ // region digitalis
+@@ -52,6 +53,34 @@ TEST(ExecRegionAnonymous, Smoke) {
+   exec.Free();
+ }
+ 
++// apklayer patch (0154): a 4 MiB region starts on a 2 MiB boundary (with huge pages on), is usable end to end, and is released cleanly
++// whichever mapping kind (memfd pair or one anonymous RWX mapping) the host gave us.
++TEST(ExecRegionAnonymous, HugeAlignedRegion) {
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(ExecRegionAnonymousFactory::kExecRegionSize);
++  const uint8_t* code = exec.begin();
++  ASSERT_NE(nullptr, code);
++  EXPECT_EQ(size_t{ExecRegionAnonymousFactory::kExecRegionSize}, exec.size());
++  if (GetCodePlacement().hugepage) {
++    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(code) & (kPlacementHugePageSize - 1));
++  }
++  const uint8_t last = 0xc3;
++  exec.Write(code + exec.size() - 1, &last, 1);
++  exec.Write(code, &last, 1);
++  EXPECT_EQ(0xc3, code[0]);
++  EXPECT_EQ(0xc3, code[exec.size() - 1]);
++  exec.Detach();
++  EXPECT_EQ(0xc3, code[exec.size() - 1]);
++  exec.Free();
++}
++
++TEST(ExecRegionAnonymous, ParseAnonSwitch) {
++  EXPECT_TRUE(ParseCodePlacement(nullptr).anon);
++  EXPECT_FALSE(ParseCodePlacement("noanon").anon);
++  EXPECT_FALSE(ParseCodePlacement("off").anon);
++  EXPECT_TRUE(ParseCodePlacement("off,anon").anon);
++  EXPECT_FALSE(ThpModeIn("/nonexistent/thp", {"always"}));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_placement.h b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+index eb99d5e..04c2ea5 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+@@ -19,11 +19,14 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_
+ 
++#include <fcntl.h>  // apklayer patch (0154)
+ #include <sys/mman.h>
++#include <unistd.h>  // apklayer patch (0154)
+ 
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <initializer_list>  // apklayer patch (0154)
+ 
+ #include "berberis/base/config_globals.h"
+ 
+@@ -35,6 +38,10 @@ struct CodePlacementConfig {
+   bool hugepage = true;  // madvise(MADV_HUGEPAGE) on the 2 MiB aligned interior of every executable region, sizes rounded up to 2 MiB
+   bool align = true;     // lite loop heads start a 32 byte block (the pool already starts every region on a 64 byte line)
+   bool hot = true;       // heavy (gear-up) code is installed into GetHotCodePoolInstance()
++  // apklayer patch (0154): regions of 2 MiB or more are placed on a 2 MiB boundary (hugepage), and when the kernel has no THP for shmem (memfd)
++  // but has it for anonymous memory (enabled = always/madvise), the region is ONE anonymous RWX mapping with MADV_HUGEPAGE instead of the
++  // memfd W/X double mapping. `noanon` keeps the memfd pair. Falls back to the memfd pair when the RWX mapping is refused.
++  bool anon = true;
+ };
+ 
+ inline CodePlacementConfig ParseCodePlacement(const char* value) {
+@@ -56,13 +63,17 @@ inline CodePlacementConfig ParseCodePlacement(const char* value) {
+     if (is("on")) {
+       cfg = CodePlacementConfig{};
+     } else if (is("off")) {
+-      cfg = CodePlacementConfig{false, false, false};
++      cfg = CodePlacementConfig{false, false, false, false};
+     } else if (is("hugepage")) {
+       cfg.hugepage = true;
+     } else if (is("align")) {
+       cfg.align = true;
+     } else if (is("hot")) {
+       cfg.hot = true;
++    } else if (is("anon")) {
++      cfg.anon = true;
++    } else if (is("noanon")) {
++      cfg.anon = false;
+     } else if (is("nohugepage")) {
+       cfg.hugepage = false;
+     } else if (is("noalign")) {
+@@ -127,6 +138,54 @@ inline bool AdviseHugePages(const void* addr, size_t size) {
+   return madvise(reinterpret_cast<void*>(b), e - b, MADV_HUGEPAGE) == 0;
+ }
+ 
++// apklayer patch (0154): the selected word ("[madvise]") of a /sys/kernel/mm/transparent_hugepage file is one of `modes`. False if unreadable.
++inline bool ThpModeIn(const char* path, std::initializer_list<const char*> modes) {
++  const int fd = open(path, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) {
++    return false;
++  }
++  char buf[128];
++  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
++  close(fd);
++  if (n <= 0) {
++    return false;
++  }
++  buf[n] = '\0';
++  const char* l = strchr(buf, '[');
++  const char* r = l != nullptr ? strchr(l, ']') : nullptr;
++  if (r == nullptr) {
++    return false;
++  }
++  const size_t len = static_cast<size_t>(r - l - 1);
++  for (const char* m : modes) {
++    if (strlen(m) == len && strncmp(l + 1, m, len) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// THP for shmem (a memfd mapping) / for anonymous memory with MADV_HUGEPAGE: read once.
++inline bool ShmemThpAvailable() {
++  static const bool v = ThpModeIn("/sys/kernel/mm/transparent_hugepage/shmem_enabled", {"always", "within_size", "advise"});
++  return v;
++}
++inline bool AnonThpAvailable() {
++  static const bool v = ThpModeIn("/sys/kernel/mm/transparent_hugepage/enabled", {"always", "madvise"});
++  return v;
++}
++
++// Whether a new huge-page aligned region should be one anonymous RWX mapping (see CodePlacementConfig::anon): only when the memfd pair could
++// not get huge pages but anonymous memory can.
++inline bool WantAnonRwxRegion() {
++  return GetCodePlacement().hugepage && GetCodePlacement().anon && !ShmemThpAvailable() && AnonThpAvailable();
++}
++
++// Whether a region of `size` (already rounded by PlacementRegionSize) is placed on a 2 MiB boundary.
++inline bool WantHugeAlignedRegion(size_t size) {
++  return GetCodePlacement().hugepage && size >= kPlacementHugePageSize;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_

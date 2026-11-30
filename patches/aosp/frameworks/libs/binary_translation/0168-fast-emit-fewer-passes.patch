@@ -1,0 +1,208 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: fewer translation passes, reserved and reset code buffers (0168, berberis.fast_emit)
+
+WHAT: TryLiteTranslateRegion translated a region up to 4 times (xmm-map trial, loop probe, loop check, final), each into a fresh scratch
+MachineCode (new arena, vector growth from 1024 bytes by doubling). New driver TranslateRegionFastEmit (lite_translate_region.cc) writes the
+passes straight into the caller's empty MachineCode and drops a pass that was not the final one with new MachineCode::Reset() (keeps capacity).
+Every pass is a deterministic function of (start_pc, params, loop_entry, guest bytes), so: the xmm trial and the loop probe are the same
+translation (allow_in_region_loops only acts through loop_head_, which only EmitLoopHead sets; without it it just sets saw_self_back_edge)
+-> one pass; that pass is also the old final no-loop pass -> without a self back-edge it IS the result (1 pass instead of 2-4); the loop
+check pass (loop_entry preloaded) is the old "looped" pass -> kept when it succeeds with the same stop pc (2 passes instead of 4). The
+fallbacks (mapped pass fails -> unmapped; check fails -> plain) re-run exactly what the old driver ran. New MachineCode::Reserve/IsEmpty/
+Reset; the code buffer is reserved from the guest size (host ~14 bytes per guest insn, capped at 32 KiB, below the arena's dedicated-mmap
+threshold) so a region no longer grows by doubling (copy + abandoned buffers in the arena). Output: bit-identical code, relocations and
+returned (success, stop_pc). Off: BERBERIS_FAST_EMIT=off / property berberis.fast_emit=off (old driver). Used only when machine_code is empty
+(IsEmpty), else the old driver runs.
+NOT done (and why): a generic fast path for the 20 commonest instruction forms and memoised emission helpers. Emission depends on the allocator
+state, pending-NZCV/lazy-constant/mem-merge state (0089/0121/0130) and the recovery set, so a cache keyed on (encoding, regalloc state) would
+have to model all of it, and the output must stay bit-exact; the decode cache (0161) and the peephole pass (0155) are the right places. The
+pass count was the larger, safe saving.
+RISK: low-medium. (1) Determinism: a pass must not depend on state a previous pass changed. The passes only share function-local statics
+(break_count: logging only; GetNativeRetResyncStub: generated once, thread-safe) and the guest bytes; the old driver already ran a pass
+several times and kept one, so it relied on the same property. (2) Reset must forget everything a dropped pass put into machine_code:
+code_, relocations_ (recovery points, abs-to-disp32, chain sites; all only act at Install) and cost_insns_ are cleared; labels live in the
+arena (leak until destruction, same as before). Nothing is registered globally before Install. (3) A caller with a non-empty MachineCode
+falls back to the old driver. (4) collect_cost: the old probes ran with cost off, now a dropped pass records costs that Reset discards.
+Expected gain (estimate): translation time of regions with SIMD mapping or in-region loops (hot/gear-up candidates) -25..-50% (4 passes
+-> 1-2), plain regions ~-5..-10% (reserve instead of ~5 reallocs, no scratch arena); first-execution stutter shrinks accordingly.
+How to test: lite_translate_region_loop_tests FastEmitMatchesMultiPassDriver (bytes and stop pc equal for fast_emit on/off, with and
+without loops, forward exit, failing region); xmm_map and recovery tests default and with BERBERIS_FAST_EMIT=off; BERBERIS_LITE_SIZE_STATS
+totals must not change between on and off.
+Dependencies/overlap: 0125 (xmm trial), 0114 (stats still recorded once per returned region), 0161/0155 (touch the pass body, not the
+driver). A patch editing TryLiteTranslateRegion near the xmm trial may conflict in one hunk. Unbuilt.
+---
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 14861f1..1565b53 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -87,6 +87,17 @@ class MachineCode {
+ 
+   [[nodiscard]] uint32_t code_offset() const { return code_.size(); }
+ 
++  // apklayer patch (0168): translation-time helpers. Reserve grows the code buffer once instead of by doubling (each doubling copies and
++  // abandons the old buffer in the arena); IsEmpty/Reset let a caller drop a failed or probing translation and reuse the buffers (capacity is
++  // kept; arena objects such as labels stay allocated until the MachineCode dies). Reset forgets code, relocations and cost records.
++  void Reserve(size_t bytes) { code_.reserve(bytes); }
++  [[nodiscard]] bool IsEmpty() const { return code_.empty() && relocations_.empty() && cost_insns_.empty(); }
++  void Reset() {
++    code_.clear();
++    relocations_.clear();
++    cost_insns_.clear();
++  }
++
+   template <typename T>
+   [[nodiscard]] T* AddrAs(uint32_t offset) {
+     return std::bit_cast<T*>(AddrOf(offset));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..dc8bcfe 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -42,8 +42,22 @@ std::atomic<int> g_lite_constprop_override{-1};
+ // apklayer patch (0121): test switch for the merging of adjacent loads/stores off one base: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_mem_merge_override{-1};
+ 
++// apklayer patch (0168): test switch for the pass-saving translation driver: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_fast_emit_override{-1};
++
+ namespace {
+ 
++// apklayer patch (0168): ON unless BERBERIS_FAST_EMIT=off (property berberis.fast_emit=off).
++bool LiteFastEmitEnabled() {
++  int override_value = g_lite_fast_emit_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_FAST_EMIT", "berberis.fast_emit");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0130): ON unless BERBERIS_LITE_CONSTPROP=off (property berberis.lite_constprop=off).
+ bool LiteConstPropEnabled() {
+   int override_value = g_lite_constprop_override.load(std::memory_order_relaxed);
+@@ -266,6 +280,51 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+ 
+ }  // namespace
+ 
++namespace {
++
++// apklayer patch (0168): the same result as the multi-pass driver in TryLiteTranslateRegion, with the passes that only probed written
++// straight into the caller's (empty) machine_code and thrown away with MachineCode::Reset when they were not the final one. Every pass is a
++// deterministic function of (start_pc, params, loop_entry, guest bytes), so the driver's passes are not all needed:
++//  - its xmm trial pass and its loop probe pass are the same translation (params.allow_in_region_loops only matters in ExitRegionOrLoop
++//    through loop_head_, which only EmitLoopHead sets, and without loop_entry it just sets saw_self_back_edge): one pass serves both;
++//  - that pass is also exactly the driver's final no-loop pass, so without a self back-edge its output is the result;
++//  - the loop check pass (loop_entry preloaded) is exactly the driver's looped pass: once it succeeds with the same stop_pc, it is the result.
++// The code bytes, relocations and returned values are therefore bit-identical to the old driver; only 1-3 passes and the scratch
++// MachineCode objects are saved. The code buffer is reserved from the guest size (host bytes ~ 14 per guest instruction), capped below the
++// arena's dedicated-block threshold.
++std::tuple<bool, GuestAddr> TranslateRegionFastEmit(GuestAddr start_pc, MachineCode* machine_code, LiteTranslateParams params) {
++  constexpr uint64_t kMaxReserveBytes = 32 * 1024;
++  const uint64_t guest_bytes = params.end_pc - start_pc;
++  machine_code->Reserve(guest_bytes >= kMaxReserveBytes ? kMaxReserveBytes : (guest_bytes / 4) * 14);
++
++  const bool loops = params.allow_in_region_loops && !params.enable_self_profiling;
++  PassResult result = TranslatePass(start_pc, machine_code, params, nullptr);
++  if (!result.success && params.xmm_map_mask != 0) {
++    // As the old trial pass: the mapped pass failed (fewer temporaries), translate without the mapping.
++    params.xmm_map_mask = 0;
++    machine_code->Reset();
++    result = TranslatePass(start_pc, machine_code, params, nullptr);
++  }
++  if (loops && result.success && result.saw_self_back_edge) {
++    LiteTranslator::LoopEntryState loop_entry = result.loop_entry;
++    const GuestAddr probe_stop = result.stop_pc;
++    machine_code->Reset();
++    PassResult check = TranslatePass(start_pc, machine_code, params, &loop_entry);
++    if (check.success && check.stop_pc == probe_stop) {
++      RecordLiteSizeStats(start_pc, check.stop_pc, machine_code, params.enable_self_profiling);
++      return {true, check.stop_pc};
++    }
++    // The old driver's last resort: the plain translation (what the probe pass wrote).
++    params.allow_in_region_loops = false;
++    machine_code->Reset();
++    result = TranslatePass(start_pc, machine_code, params, nullptr);
++  }
++  if (result.success) RecordLiteSizeStats(start_pc, result.stop_pc, machine_code, params.enable_self_profiling);
++  return {result.success, result.stop_pc};
++}
++
++}  // namespace
++
+ // Returns the success status and
+ // - in case of success, the pc of the next instruction past the translated region
+ // - in case of failure, the pc of the failed instruction
+@@ -279,6 +338,10 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+     params.xmm_map_mask = params.xmm_map_force != 0 ? params.xmm_map_force : PlanXmmMap(start_pc, params.end_pc, 4);
+   }
++  // apklayer patch (0168): fewer passes, same output (needs a fresh machine_code: a failed pass is dropped with Reset).
++  if (LiteFastEmitEnabled() && machine_code->IsEmpty()) {
++    return TranslateRegionFastEmit(start_pc, machine_code, params);
++  }
+   if (params.xmm_map_mask != 0) {
+     MachineCode trial_code;
+     if (!TranslatePass(start_pc, &trial_code, params, nullptr).success) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index 42365b8..084945a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -9,7 +9,9 @@
+ #include <ucontext.h>
+ #include <xmmintrin.h>
+ 
++#include <atomic>
+ #include <cstdint>
++#include <string>
+ #include <cstring>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -23,6 +25,8 @@
+ 
+ namespace berberis {
+ 
++extern std::atomic<int> g_lite_fast_emit_override;  // apklayer patch (0168)
++
+ namespace {
+ 
+ constexpr uint32_t kAddX1X1X2 = 0x8b020021;    // add x1, x1, x2
+@@ -282,6 +286,39 @@ TEST_F(Arm64LiteLoopTest, PendingSignalStillExitsAtBackEdgeWithForwardSideExit)
+   EXPECT_EQ(state_.cpu.x[4], 2u);
+ }
+ 
++// apklayer patch (0168): the pass-saving driver (berberis.fast_emit) emits the same bytes and returns the same stop as the multi-pass one, for
++// a region with a self back-edge (looped), without one, with a forward exit, and for a failing region (stop at the unsupported word).
++TEST_F(Arm64LiteLoopTest, FastEmitMatchesMultiPassDriver) {
++  static const uint32_t looped[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
++  static const uint32_t plain[] = {kAddX1X1X2, kAddX1X1Imm1, kMovX0X3};
++  static const uint32_t fwd[] = {kCbzX4Fwd16, kAddX1X1Imm1, kSubX4X4Imm1, kBack3};
++  static const uint32_t bad[] = {kAddX1X1X2, 0x00000000u, kMovX0X3};  // udf #0 is not translated
++  auto emit = [&](const uint32_t* code, size_t n, bool loops, int mode, std::string* bytes) {
++    g_lite_fast_emit_override = mode;
++    MachineCode machine_code;
++    GuestAddr start = ToGuestAddr(code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + n * 4, .allow_dispatch = false, .allow_in_region_loops = loops});
++    g_lite_fast_emit_override = -1;
++    machine_code.AsString(bytes, InstructionSize::OneByte);
++    return std::make_tuple(success, stop_pc);
++  };
++  struct Case {
++    const uint32_t* code;
++    size_t n;
++  } cases[] = {{looped, 3}, {plain, 3}, {fwd, 4}, {bad, 3}};
++  for (const Case& c : cases) {
++    for (bool loops : {false, true}) {
++      std::string off_bytes, on_bytes;
++      auto off = emit(c.code, c.n, loops, 0, &off_bytes);
++      auto on = emit(c.code, c.n, loops, 1, &on_bytes);
++      EXPECT_EQ(std::get<0>(off), std::get<0>(on));
++      EXPECT_EQ(std::get<1>(off), std::get<1>(on));
++      EXPECT_EQ(off_bytes, on_bytes);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

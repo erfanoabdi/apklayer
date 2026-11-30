@@ -1,0 +1,586 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier patched per-site inline cache for indirect exits (BR/BLR), berberis.lite_patch_ic, ON by default (0150)
+
+WHAT: every lite indirect exit (BR, BLR, and RET without the 0129 shadow-stack fast path) gets, in front of the generic EmitIndirectDispatch, a 2-way inline cache
+whose hit path is code, not table walks:
+    movabs rcx, entry                       ; IndirectIcEntry {pc[2], done, attempts}, 32 B in a leaked arena (chain_sites.h)
+  way w: cmp rax,[rcx+8w] ; jne next        ; (last way: the region's shared miss stub)
+         cmp byte [rbp+pending_signals_status],P ; je kEntryExitGeneratedCode
+         jmp32 kEntryExitGeneratedCode      ; <- chain site: its rel32 is patched to the host code of the way's pc
+A hit is 6 instructions with no dependent load chain and a direct jump (the generic dispatch is ~10 instructions, 3 dependent loads, one indirect jump shared by
+the whole region's lookups). The chain site is the SAME kind as 0103's: MarkChainSite with the entry address | way | bit 63 as target, picked up by
+MachineCode::PerformRelocations into PendingChainSites and attached to its region by RegionChains::OnPublished. Miss: one shared stub per region
+(EmitIndirectIcMiss): if the entry is `done` or this is not the 16th miss of the thread (new ThreadState::lite_ic_budget, per thread, so no shared line is written)
+go to the generic dispatch; else call LiteIndirectIcFill(pc, entry) (host stack aligned, rax saved) which calls RegionChains::BindIndirect: if a chainable region is
+published at pc, the first free way's site gets target = pc and is chained by the existing Apply (rel32 patch through ExecRegion::PatchU32, same cache-line rule,
+the emitter pads with nops as EmitChainableExit does), THEN entry.pc[w] = pc (release store). Entries are `done` after both ways are bound, 8 fills found the target
+unpublished, or the region is gone. Off: berberis.lite_patch_ic=off (env BERBERIS_LITE_PATCH_IC=off); `=1` gives one way; LiteTranslateParams::lite_patch_ic_ways.
+RISK: high (patched executable code + a C call from generated code), mitigated by construction:
+ - A way is bound ONCE and never rebound. So the pair (pc, rel32) is never rewritten together: the rel32 of a way is, at every moment, either the host code of THAT way's pc
+   or the dispatcher exit (which resolves any pc, rax = pc). A thread that sees the new pc sees the code of that pc or the exit; a thread with stale instruction bytes sees
+   the parked/old rel32 of the same pc or the exit. No ordering between the data compare and the code patch is needed (the stale-fetch hazard of cross-modified code can only
+   produce "run the code translated for this very pc" or "leave through the dispatcher"). Empty way: pc = 1 (never 4-aligned), rel32 on the dispatcher exit; even a match
+   there is correct. The first bind patches rel32 first, pc second.
+ - Invalidation / self-modifying code / flush: nothing new is hooked. The bound site is in RegionChains::by_target_[pc] like any 0103 site, so InvalidateGuestRange
+   (OnInvalidated) puts its rel32 back on the dispatcher exit, a republication of pc (also a gear-up replacement) re-points it, and a site in an invalidated region is
+   dead and unchained (its entry leaves the registry, a later fill on it only sets done). The cached pc stays; it is just a name for "the region at this pc", whatever the
+   cache currently has there. A thread already inside the old target keeps running it to its next exit (as with 0103 and the slot dispatch). Targets published as wrappers,
+   interpreted entries etc. (QueryTarget != kChainable), pcs >= 2^48, 0 and non 4-aligned pcs (TBI-tagged or faulting) are never bound: generic dispatch.
+ - Threads racing on the patch: all binding is under the RegionChains mutex (leaf; taken inside the translation-cache lock by the hooks, here taken alone, never the cache
+   lock, so no inversion); the code-side patch is one aligned-in-line 32-bit store. Two threads filling one site are serialized, the second finds the pc bound.
+ - Signals: the pending-signal test is on every hit. The C call keeps residence "inside generated code" (a host signal during it is only queued, as anywhere in generated code);
+   it takes no lock a signal handler takes, touches no guest memory. All guest state is stored before an indirect exit (ExitRegionIndirect does StoreMappedRegs, dirty xmm,
+   the MXCSR mirror), the call clobbers only caller-saved registers, rax is saved in the aligned frame. Host stack: rsp is realigned (`and rsp,-16`, old rsp saved).
+ - Fork: PatchU32 refuses a patch from a child (owner pid), the site then stays unbound (correct). A fork while another thread holds the registry mutex leaves it locked in
+   the child: the same exposure 0103 has.
+EXPECTED GAIN (estimate, not measured): a hit saves ~8-12 cycles of dispatch latency against the generic path for monomorphic or 2-target BLR/BR sites (virtual calls, PLT
+stubs to lite code, switch fallbacks, tail calls); polymorphic RET fallbacks are excluded and megamorphic sites pay the 2 compares (~2 cycles) plus a done-check. CODE SIZE GOES UP:
+~50 bytes per site for 2 ways (~40 for one) plus ~120 bytes per region for the miss stub and the one generic dispatch; this patch trades front-end bytes for dispatch latency, so
+decide with 0114's size stats and a game run; `berberis.lite_patch_ic=1` is the smaller setting.
+HOW TO TEST: Arm64LiteRegionChainTest.IndirectIcBindsHitsAndFollowsInvalidation (miss, fill, hit, invalidation parks, republish rechains, pending signal, second way, unbindable
+target) and IndirectIcOffEmitsNoSites; the 0103 chain tests; the whole lite exec suite with BERBERIS_LITE_PATCH_IC=off and on; then a game with the default and with `=off`; read
+RegionChains stats (refused should stay 0).
+DEPENDENCIES/OVERLAP: needs 0103 (RegionChains, PatchU32, chain sites) and lite_native_call (0129) only for the RET rule. Against the PROPOSED 0117 (separate data-only cache with
+a C fill and slot loads, never merged): this patch replaces it for BR/BLR; do not take both (both rewrite the `EmitIndirectDispatch(&as_, as_.rax)` line of ExitRegionIndirect; 0116 too for
+RET). 0145 (switch table): its generic fallback is this line; take 0145's table first and my cache as the fallback (my hunk replaces the `EmitIndirectDispatch` call, whichever code
+precedes it). 0118 low slots and 0100 shared tail only concern DIRECT exits (EmitExitDispatch), untouched; my miss stub uses EmitIndirectDispatch, not the 0100 tail. 0129: RET with the
+shadow-stack path keeps the plain dispatch (native_ret). 0123 cold exits: indirect exits are never cold. 0149 (code cap): none. ThreadState gets one uint32 after barrier_scratch
+(0116/0102 add a member there: merge the lines); lite_shadow stays the last member. 0141 persistent code cache: a restored region would need its IC sites re-registered (entries
+are process-local pointers), so 0141 must not cache regions that contain an indirect-IC site (they carry kIndirectSiteFlag chain sites). Not covered: heavy tier, riscv64, rebinding
+a way (megamorphic sites stay generic), RET.
+UNVERIFIED (nothing compiled): Assembler overloads Cmpq(Register,Operand), Cmpl/Addl/Movl(Operand,int32), Andq(Register,int32), Call(Register), Jcc(Condition,Label&), Jcc32, Jmp32,
+Nop(uint32) were checked against their uses in the tree and insn_def_x86.json but not built; `offsetof` on IndirectIcEntry is standard-layout; taking the address of the inline
+LiteIndirectIcFill from generated code needs it emitted once (it is `inline` in a header, one definition after linking).
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 1838e2b..4809d60 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -20,8 +20,11 @@
+ #define BERBERIS_BASE_CHAIN_SITES_H_
+ 
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
++#include <mutex>
+ #include <vector>
+ 
+ #include "berberis/base/config_globals.h"
+@@ -62,6 +65,57 @@ inline std::vector<PendingChainSite>& PendingChainSites() {
+   return *sites;
+ }
+ 
++// apklayer patch (0150): per-site patched inline cache of an indirect exit (BR/BLR/RET fallback), see runtime_primitives/region_chain.h.
++// berberis.lite_patch_ic: off = no cache, 1 = one way, anything else (default) = two ways per site.
++inline uint32_t LitePatchIcWays() {
++  static const uint32_t ways = []() -> uint32_t {
++    static const ConfigStr config("BERBERIS_LITE_PATCH_IC", "berberis.lite_patch_ic");
++    const char* s = config.get();
++    if (s == nullptr) return 2;
++    if (strcmp(s, "off") == 0) return 0;
++    if (strcmp(s, "1") == 0) return 1;
++    return 2;
++  }();
++  return ways;
++}
++
++// The data half of an indirect-exit site: pc[w] is the guest pc way w is bound to (kIcEmpty = unbound); the code of way w compares the
++// target with it and, on a match, runs the `jmp rel32` chain site of that way. A way is bound once and never rebound: the rel32 of a bound
++// way is always the host code of ITS pc or the dispatcher exit (RegionChains keeps it so), whichever instruction bytes a thread sees.
++// `done` != 0 tells the miss path not to call the fill function any more. Entries are never freed (code may outlive any bookkeeping).
++inline constexpr uint64_t kIcEmpty = 1;  // not 4-aligned: never a guest pc the cache binds
++inline constexpr uint64_t kIndirectSiteFlag = 1ull << 63;  // in PendingChainSite::target_pc: entry address | way, not a guest pc
++struct alignas(32) IndirectIcEntry {
++  uint64_t pc[2];
++  uint32_t done;      // written with a store, read by the generated miss path
++  uint32_t attempts;  // fills that found the target not published (under the registry mutex)
++};
++inline constexpr int32_t kIndirectIcDoneOffset = 16;
++static_assert(offsetof(IndirectIcEntry, done) == kIndirectIcDoneOffset);
++
++inline IndirectIcEntry* AllocIndirectIcEntry() {
++  static std::mutex* mutex = new std::mutex();
++  static IndirectIcEntry* next = nullptr;
++  static size_t left = 0;
++  std::lock_guard<std::mutex> lock(*mutex);
++  if (left == 0) {
++    constexpr size_t kChunk = 4096;
++    void* mem = aligned_alloc(64, kChunk * sizeof(IndirectIcEntry));
++    if (mem == nullptr) {
++      return nullptr;
++    }
++    next = static_cast<IndirectIcEntry*>(mem);
++    left = kChunk;
++  }
++  IndirectIcEntry* e = next++;
++  left--;
++  e->pc[0] = kIcEmpty;
++  e->pc[1] = kIcEmpty;
++  e->done = 0;
++  e->attempts = 0;
++  return e;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_BASE_CHAIN_SITES_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..e427e26 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52139,12 +52139,13 @@ class Arm64LiteRegionChainTest : public Arm64LiteTranslateRegionDispatchTest {
+  protected:
+   void SetUp() override { RegionChains::SetActiveForTesting(true); }
+ 
+-  HostCodeAddr TranslateAndPublish(GuestAddr pc, GuestAddr end_pc) {
++  HostCodeAddr TranslateAndPublish(GuestAddr pc, GuestAddr end_pc, uint32_t ic_ways = 0) {
+     MachineCode machine_code;
+     auto [success, stop_pc] = TryLiteTranslateRegion(
+         pc,
+         &machine_code,
+-        LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .allow_chaining = true});
++        LiteTranslateParams{
++            .end_pc = end_pc, .allow_dispatch = true, .allow_chaining = true, .lite_patch_ic_ways = ic_ways});  // 0150: ic_ways
+     EXPECT_TRUE(success);
+     auto* cache = TranslationCache::GetInstance();
+     GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
+@@ -53095,6 +53096,95 @@ TEST_F(Arm64LiteTranslateRegionTest, ConstProp0130FlushAndLoopDifferential) {
+   }
+ }
+ 
++// apklayer patch (0150): patched inline cache of an indirect exit. Region A is `br x9` (two ways), B (code+8) is `mov x2,#2`; stop stubs
++// at code+4 and code+12. The first run misses (the budget is 1, so the miss calls the fill function), binds way 0 to B and chains its rel32;
++// the next runs take the hit path. Invalidating B parks the rel32 (the stale pc must not run old code); a new B is chained again; a pending
++// signal leaves before B; a second target binds way 1; a third (megamorphic) stays on the generic dispatch.
++static const uint32_t kIcCode[] = {
++    0xd61f0120,  // [0]  br x9
++    0xd503201f,  // [4]  nop (stop stub)
++    0xd2800042,  // [8]  mov x2, #2 (region B)
++    0xd503201f,  // [12] nop (stop stub)
++    0xd2800063,  // [16] mov x3, #3 (region C)
++    0xd503201f,  // [20] nop (stop stub)
++};
++
++TEST_F(Arm64LiteRegionChainTest, IndirectIcBindsHitsAndFollowsInvalidation) {
++  const GuestAddr code_start = ToGuestAddr(kIcCode);
++  auto* cache = TranslationCache::GetInstance();
++  PublishStop(code_start + 4);
++  PublishStop(code_start + 12);
++  PublishStop(code_start + 20);
++  TranslateAndPublish(code_start + 8, code_start + 12);
++  TranslateAndPublish(code_start + 16, code_start + 20);
++  auto before = RegionChains::GetInstance()->GetStats();
++  HostCodeAddr host_a = TranslateAndPublish(code_start, code_start + 4, /* ic_ways */ 2);
++  ASSERT_NE(host_a, 0u);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().sites, before.sites + 2);  // one chain site per way
++
++  auto run = [&](GuestAddr target, GuestAddr stop) {
++    state_.cpu.insn_addr = code_start;
++    state_.cpu.x[9] = target;
++    state_.cpu.x[2] = 0;
++    state_.cpu.x[3] = 0;
++    state_.lite_ic_budget = 1;  // the next miss calls the fill function
++    TestingRunGeneratedCode(&state_, AsHostCode(host_a), stop);
++    EXPECT_EQ(state_.cpu.insn_addr, stop);
++  };
++  run(code_start + 8, code_start + 12);  // miss, fill, generic dispatch into B
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++  if (RegionChains::GetInstance()->GetStats().refused != before.refused) {
++    cache->InvalidateGuestRange(code_start, code_start + 24);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 1);
++  run(code_start + 8, code_start + 12);  // hit
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++
++  // B is invalidated: the way goes back to the dispatcher exit and the stop stub that replaces B runs, not B's old code.
++  cache->InvalidateGuestRange(code_start + 8, code_start + 12);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++  PublishStop(code_start + 8);
++  run(code_start + 8, code_start + 8);
++  EXPECT_EQ(state_.cpu.x[2], 0u);
++  cache->InvalidateGuestRange(code_start + 8, code_start + 12);
++  TranslateAndPublish(code_start + 8, code_start + 12);  // a new B at the same pc is chained again
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 1);
++  run(code_start + 8, code_start + 12);
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++
++  // The signal test stays in front of the cached jump.
++  state_.pending_signals_status.store(kPendingSignalsPresent);
++  run(code_start + 8, code_start + 8);
++  EXPECT_EQ(state_.cpu.x[2], 0u);
++  state_.pending_signals_status.store(kPendingSignalsDisabled);
++
++  // A second target takes way 1; B still hits way 0.
++  run(code_start + 16, code_start + 20);
++  run(code_start + 16, code_start + 20);
++  EXPECT_EQ(state_.cpu.x[3], 3u);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 2);
++  run(code_start + 8, code_start + 12);
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++
++  // A target that is no region of the cache (a fault-like pc, the stop stub) is never bound and still resolves.
++  run(code_start + 4, code_start + 4);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 2);
++  cache->InvalidateGuestRange(code_start, code_start + 24);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++}
++
++// With the cache off (0 ways) the exit has no chain sites at all.
++TEST_F(Arm64LiteRegionChainTest, IndirectIcOffEmitsNoSites) {
++  const GuestAddr code_start = ToGuestAddr(kIcCode);
++  auto* cache = TranslationCache::GetInstance();
++  auto before = RegionChains::GetInstance()->GetStats();
++  HostCodeAddr host_a = TranslateAndPublish(code_start, code_start + 4, /* ic_ways */ 0);
++  ASSERT_NE(host_a, 0u);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().sites, before.sites);
++  cache->InvalidateGuestRange(code_start, code_start + 24);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..d53bb31 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,12 +16,14 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ 
+ #include "berberis/assembler/machine_code.h"  // apklayer patch (0129)
+ #include "berberis/base/checks.h"
++#include "berberis/base/chain_sites.h"  // apklayer patch (0150)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0103)
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+@@ -165,6 +167,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
+   cold_exits_.clear();
++  EmitIndirectIcMiss();  // apklayer patch (0150)
+   EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
+ }
+ 
+@@ -350,15 +353,101 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
+   }
+   if (params_.allow_dispatch) {
+     // apklayer patch (0129): a plain `ret Xn` (not BR/BLR, not the pointer-authenticated forms) tries the shadow-stack return first.
+-    if (params_.lite_native_call && (NativeInsnWord() & 0xfffffc1fu) == 0xd65f0000u) {
++    const bool native_ret = params_.lite_native_call && (NativeInsnWord() & 0xfffffc1fu) == 0xd65f0000u;
++    if (native_ret) {
+       EmitNativeRet();
+     }
+-    EmitIndirectDispatch(&as_, as_.rax);
++    // apklayer patch (0150): was EmitIndirectDispatch(&as_, as_.rax). A RET with the shadow-stack fast path reaches here only when that path
++    // gave up (empty stack, signal pending, code pool full): not worth a cache, keep the plain dispatch.
++    if (native_ret) {
++      EmitIndirectDispatch(&as_, as_.rax);
++    } else {
++      EmitIndirectExitDispatch();
++    }
+   } else {
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
+ }
+ 
++// apklayer patch (0150): patched inline cache for an indirect exit, in front of the generic dispatch. rax = target pc, all registers stored.
++// Per site (an IndirectIcEntry in a leaked arena holds the cached pcs; way w, w < ways):
++//     movabs rcx, entry
++//   way w:  cmp rax, [rcx + 8w] ; jne next way (the last way: the region's miss stub)
++//           cmp byte [rbp+pending_signals_status], P ; je kEntryExitGeneratedCode
++//           jmp32 kEntryExitGeneratedCode                       <- chain site of way w (MarkChainSite with the entry flag)
++// The jmp32 is the same kind of site as EmitChainableExit's: RegionChains patches its rel32 to the host code of the way's pc once the way is
++// bound (RegionChains::BindIndirect, called from the miss stub through LiteIndirectIcFill) and back to the dispatcher exit when that region
++// is invalidated; unbound or unchained it leaves through the generic exit with rax = pc, which resolves any pc. So whatever a thread sees of
++// the patches, the jump lands on the region translated for the compared pc or in the dispatcher: the cached pc and the rel32 are never
++// rewritten as a pair (a way binds once). The pending-signal test stays on every hit (a loop of cached jumps must notice a signal).
++// Cost of a hit: movabs, cmp mem, jne, cmpb mem, je, jmp: no dependent load chain, a direct jump the predictor sees per site.
++void LiteTranslator::EmitIndirectExitDispatch() {
++  const uint32_t ways = params_.lite_patch_ic_ways;
++  IndirectIcEntry* entry = nullptr;
++  if (ways != 0 && params_.allow_dispatch && params_.allow_chaining && !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) &&
++      RegionChains::IsActive()) {
++    entry = AllocIndirectIcEntry();
++  }
++  if (entry == nullptr) {
++    EmitIndirectDispatch(&as_, as_.rax);
++    return;
++  }
++  if (ic_miss_ == nullptr) {
++    ic_miss_ = as_.MakeLabel();
++  }
++  as_.Movq(as_.rcx, std::bit_cast<uint64_t>(entry));
++  for (uint32_t w = 0; w < ways; w++) {
++    Assembler::Label* next = (w + 1 < ways) ? as_.MakeLabel() : ic_miss_;
++    as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(8 * w)});
++    as_.Jcc(Condition::kNotEqual, *next);
++    as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++    const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode; the rel32 must not cross a 64-byte line (ExecRegion::PatchU32)
++    if ((rel32_offset & 63) > 60) {
++      as_.Nop(64 - (rel32_offset & 63));  // runs on the hit path only
++    }
++    as_.Jmp32(kEntryExitGeneratedCode);
++    as_.MarkChainSite(kIndirectSiteFlag | std::bit_cast<uint64_t>(entry) | w);
++    if (w + 1 < ways) {
++      as_.Bind(next);
++    }
++  }
++}
++
++// apklayer patch (0150): the region's shared miss path of its indirect inline caches. rax = target pc, rcx = the site's entry. A site that is
++// done (both ways bound, or nothing to learn) or a miss that is not the 16th of this thread (ThreadState::lite_ic_budget) goes straight to the
++// generic dispatch. Every 16th miss calls LiteIndirectIcFill(pc, entry) with the host stack aligned (all guest state is already stored; the C
++// function clobbers the scratch registers and every xmm, none of which is live at an exit; rax is kept across the call). The residence stays
++// "inside generated code": a host signal arriving during the call is only queued, as in any other generated code, and the dispatch below
++// tests the pending flag. The function takes only the RegionChains mutex, never the translation-cache lock.
++void LiteTranslator::EmitIndirectIcMiss() {
++  if (ic_miss_ == nullptr) {
++    return;
++  }
++  Assembler::Label* generic = as_.MakeLabel();
++  as_.Bind(ic_miss_);
++  as_.Cmpl({.base = as_.rcx, .disp = kIndirectIcDoneOffset}, int32_t{0});
++  as_.Jcc(Condition::kNotEqual, *generic);
++  const int32_t budget = static_cast<int32_t>(offsetof(ThreadState, lite_ic_budget));
++  as_.Addl({.base = Assembler::rbp, .disp = budget}, int32_t{-1});
++  as_.Jcc(Condition::kNotEqual, *generic);
++  as_.Movl({.base = Assembler::rbp, .disp = budget}, static_cast<int32_t>(ThreadState::kLitePatchIcFillPeriod));
++  as_.Movq(as_.rdi, as_.rax);
++  as_.Movq(as_.rsi, as_.rcx);
++  as_.Movq(as_.rdx, as_.rsp);
++  as_.Andq(as_.rsp, int32_t{-16});
++  as_.Subq(as_.rsp, int32_t{16});
++  as_.Movq({.base = as_.rsp}, as_.rdx);
++  as_.Movq({.base = as_.rsp, .disp = 8}, as_.rax);
++  as_.Movq(as_.rdx, reinterpret_cast<uint64_t>(&LiteIndirectIcFill));
++  as_.Call(as_.rdx);
++  as_.Movq(as_.rax, {.base = as_.rsp, .disp = 8});
++  as_.Movq(as_.rsp, {.base = as_.rsp});
++  as_.Bind(generic);
++  EmitIndirectDispatch(&as_, as_.rax);
++  ic_miss_ = nullptr;
++}
++
+ // apklayer patch (0122): trial translation of an inlining candidate. The callee's first `body_insns` instructions (all but its RET) go through
+ // a fresh translator whose machine code is thrown away (as the failure path of TranslatePass does, nothing is finalized): an instruction the
+ // lite translator cannot handle, or one that ends the region, makes the call stay a normal BL instead of cutting the caller's region at the callee.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..d8e89cd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -211,6 +211,10 @@ class LiteTranslator {
+   bool EmitChainableExit(GuestAddr target);
+   // apklayer patch (0118): the dispatch of ExitRegion through the low slot table (false: not applicable, nothing emitted).
+   bool EmitLowSlotDispatch(GuestAddr target);
++  // apklayer patch (0150): the end of an indirect exit (rax = target pc, registers stored): the patched inline cache in front of the generic
++  // dispatch (EmitIndirectDispatch), whose miss path is shared per region (EmitIndirectIcMiss, called at the end of EmitRecoveryExits).
++  void EmitIndirectExitDispatch();
++  void EmitIndirectIcMiss();
+   [[nodiscard]] Register Copy(Register value) {
+     Register result = AllocTempReg();
+     as_.Movq(result, value);
+@@ -957,6 +961,8 @@ class LiteTranslator {
+   }
+   // apklayer patch (0100): the label of the shared dispatch tail, created by the first ExitRegion that dispatches.
+   Assembler::Label* dispatch_tail_ = nullptr;
++  // apklayer patch (0150): the label of the region's shared inline-cache miss stub (rax = pc, rcx = the site's IndirectIcEntry).
++  Assembler::Label* ic_miss_ = nullptr;
+   void NoteSpillLoad(int slot, Register reg) {
+     if (!success() || reg == no_register) return;
+     spill_loads_[spill_loads_next_++ % kSpillLoads] = {slot, reg};
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..e1b75be 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -73,6 +73,9 @@ struct LiteTranslateParams {
+   // apklayer patch (0103): region exits end in a patchable `jmp rel32` that RegionChains re-points to the target's host code once the
+   // target is published (see runtime_primitives/region_chain.h). On unless BERBERIS_CHAIN_REGIONS=off. Needs allow_dispatch.
+   bool allow_chaining = RegionChainingEnabled();
++  // apklayer patch (0150): ways (0 = off, 1, 2) of the patched inline cache in front of an indirect exit's generic dispatch (BR/BLR, RET fallback);
++  // berberis.lite_patch_ic=off|1|2. Needs allow_dispatch and allow_chaining (it reuses RegionChains' patching).
++  uint32_t lite_patch_ic_ways = RegionChainingEnabled() ? LitePatchIcWays() : 0;
+   bool enable_reg_mapping = true;
+   bool enable_self_profiling = false;
+   // Let a branch back to the region's start loop inside the region, with a
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index ae7350b..fb386f3 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -66,6 +66,11 @@ struct ThreadState {
+   // Private host word for the locked instruction used as a full memory fence.
+   uint32_t barrier_scratch = 0;
+ 
++  // apklayer patch (0150): countdown of the indirect-exit inline caches' miss path; every kLitePatchIcFillPeriod-th miss of this thread calls
++  // the fill function. Per thread so the generated code never writes a line other threads read.
++  static constexpr uint32_t kLitePatchIcFillPeriod = 16;
++  uint32_t lite_ic_budget = kLitePatchIcFillPeriod;
++
+   // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
+   // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
+   // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 34443ed..040f0ef 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -45,6 +45,7 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_REGION_CHAIN_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_REGION_CHAIN_H_
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+@@ -116,7 +117,15 @@ class RegionChains {
+       if (begin <= addr && addr + 4 <= end) {
+         auto site = std::make_shared<Site>();
+         site->disp = pending[i].disp;
+-        site->target = pending[i].target_pc;
++        if (pending[i].target_pc & kIndirectSiteFlag) {
++          // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
++          const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
++          site->ic = reinterpret_cast<IndirectIcEntry*>(v & ~uint64_t{31});
++          site->way = static_cast<uint8_t>(v & 1);
++          site->target = 0;
++        } else {
++          site->target = pending[i].target_pc;
++        }
+         std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
+         // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
+         // memory that was reused, must never be patched).
+@@ -138,7 +147,11 @@ class RegionChains {
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+-        by_target_[site->target].push_back(site);
++        if (site->ic != nullptr) {
++          indirect_[site->ic][site->way] = site;  // apklayer patch (0150)
++        } else {
++          by_target_[site->target].push_back(site);
++        }
+         stats_.sites++;
+       }
+     }
+@@ -151,7 +164,7 @@ class RegionChains {
+       Apply(&waiting->second);
+     }
+     for (auto& site : fresh) {
+-      if (site->target != pc) {
++      if (site->ic == nullptr && site->target != pc) {
+         Apply(site.get());
+       }
+     }
+@@ -201,6 +214,9 @@ class RegionChains {
+         for (auto& site : it->second.sites) {
+           site->dead = true;
+           Unchain(site.get());
++          if (site->ic != nullptr) {
++            indirect_.erase(site->ic);  // apklayer patch (0150)
++          }
+         }
+         it = sources_.erase(it);
+       } else {
+@@ -215,6 +231,63 @@ class RegionChains {
+     }
+   }
+ 
++  // apklayer patch (0150): called by LiteIndirectIcFill (generated code, outside every lock) when the indirect exit that owns `e` missed with the
++  // guest target `pc`. Binds the first free way of `e` to `pc` if a chainable region is published there: the way's `jmp rel32` is chained to
++  // it (Apply, exactly as for a direct exit) and only then the way's pc is stored, so a thread that sees the pc sees a rel32 that is either
++  // the target's code or the dispatcher exit. A way is never rebound, so no instruction bytes a thread has already fetched can pair a
++  // new pc with the code of an old one. Invalidation and republication of `pc` re-point the rel32 through by_target_ like any chain site.
++  // Returns true if `pc` is bound now. Sets e->done when nothing more can be learned (both ways bound, no way to bind, region gone, or too
++  // many fills while the target was never published).
++  bool BindIndirect(IndirectIcEntry* e, GuestAddr pc) {
++    static constexpr uint32_t kMaxAttempts = 8;
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto ways = indirect_.find(e);
++    if (ways == indirect_.end()) {
++      e->done = 1;  // the region of this site was invalidated or never published
++      return false;
++    }
++    if ((pc & 3) != 0 || (pc >> 48) != 0 || pc == 0) {
++      return false;  // never cached (a fault or a TBI/odd value): the generic dispatch handles it
++    }
++    auto pub = published_.find(pc);
++    if (pub == published_.end() || !pub->second.chainable) {
++      if (++e->attempts >= kMaxAttempts) {
++        e->done = 1;
++      }
++      return false;
++    }
++    bool free_way = false;
++    for (int w = 0; w < 2; w++) {
++      if (__atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) == pc) {
++        return true;
++      }
++    }
++    for (int w = 0; w < 2; w++) {
++      SitePtr site = ways->second[w];
++      if (site == nullptr || site->dead || __atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) != kIcEmpty) {
++        continue;
++      }
++      free_way = true;
++      site->target = pc;
++      Apply(site.get());
++      if (!site->chained) {
++        site->target = 0;  // refused (no write alias, cache line): leave the way unbound
++        e->done = 1;
++        return false;
++      }
++      by_target_[pc].push_back(site);
++      __atomic_store_n(&e->pc[w], pc, __ATOMIC_RELEASE);
++      if (w == 1 || ways->second[1] == nullptr) {
++        e->done = 1;
++      }
++      return true;
++    }
++    if (!free_way) {
++      e->done = 1;  // every way is bound (megamorphic site): only the generic dispatch from now on
++    }
++    return false;
++  }
++
+  private:
+   struct Site {
+     uint8_t* disp = nullptr;  // the rel32 field, exec address
+@@ -223,6 +296,8 @@ class RegionChains {
+     HostCodeAddr chained_to = 0;
+     bool chained = false;
+     bool dead = false;  // its region was invalidated
++    IndirectIcEntry* ic = nullptr;  // apklayer patch (0150): the site is way `way` of this indirect inline cache; target is 0 until bound
++    uint8_t way = 0;
+   };
+   using SitePtr = std::shared_ptr<Site>;
+   struct Published {
+@@ -297,6 +372,7 @@ class RegionChains {
+ +
+   std::mutex mutex_;
+   Stats stats_;
++  std::unordered_map<IndirectIcEntry*, std::array<SitePtr, 2>> indirect_;  // apklayer patch (0150): the sites (ways) of each indirect cache
+   std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites
+   std::unordered_map<GuestAddr, std::vector<SitePtr>> by_target_;  // target pc -> sites going there
+@@ -304,6 +380,14 @@ class RegionChains {
+   uint32_t max_source_size_ = 0;
+ };
+ 
++// apklayer patch (0150): the miss path of an indirect inline cache calls this (SysV ABI) with the missed guest pc and the site's entry. It
++// only looks at the registry, never at guest memory and never takes the translation-cache lock.
++inline void LiteIndirectIcFill(uint64_t pc, IndirectIcEntry* e) {
++  if (RegionChains::IsActive()) {
++    RegionChains::GetInstance()->BindIndirect(e, pc);
++  }
++}
++
+ // The cache's hooks as scope guards: constructed right after the cache's lock_guard in SetTranslatedAndUnlock / SetWrappedAndUnlock /
+ // InvalidateGuestRange, so they run after the function has done its work but while the cache lock is still held (locals are destroyed in
+ // reverse order); the registry therefore sees publications and invalidations in the cache's own order.

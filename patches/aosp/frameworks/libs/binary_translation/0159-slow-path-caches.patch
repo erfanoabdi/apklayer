@@ -1,0 +1,334 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lock-free caches for recovery-code and guest-function-wrapper lookups (0159, berberis.slow_caches)
+
+WHAT: new runtime_primitives/slow_path_cache.h: a direct-mapped, per-slot seqlock cache (no mutex, no TLS). Used for (1) FindRecoveryCode
+(recovery_code.cc): hits of the default/cold/hot CodePool recovery maps are cached by faulting host pc, so a repeatedly faulting access
+(tagged pointers 0128, probing loads, NULL-page derefs, 0146 recovery points) costs one array probe instead of up to three mutex + std::map
+lookups inside the host signal handler; (2) WrapGuestFunctionImpl (guest_function_wrapper_impl.cc): hits keyed by (pc, signature bytes
+packed in 3 words, runner) skip a mutex plus the std::string built for every std::map lookup on each host->guest call (JNI/callback paths).
+Off: BERBERIS_SLOW_CACHES=off / property berberis.slow_caches=off.
+RISK: low. Only append-only maps are cached (recovery maps and the wrapper map never change or drop an entry; exec regions are detached, never
+freed; a forked child keeps identical inherited entries), so a hit cannot be stale and nothing needs invalidating on munmap/mprotect/flush.
+Misses are never cached (an entry may appear later). Torn slot reads are rejected by the seqlock; a signal interrupting Insert on the same
+thread just skips caching. Signatures of 24+ bytes bypass the cache. The recovery switch is first read inside the signal handler only if no
+wrapper was ever created before (ConfigStr init); wrappers are created at startup, so in practice it is initialised earlier.
+Not touched (checked, not hot or already cheap): GuestMapShadow::IsExecutable (taken once per region translation, not per branch; the
+translation cache is lock-free), host trampolines (TranslationCache), ThreadState lookup (GuestThread TLS from 0039), exclusives (0084) and
+SVC (0142, no map/lock on its path).
+Expected gain (estimate): small in the common case (faults and wrapper calls are rare in steady state); large for fault-heavy guests
+(~100-300 ns per fault saved in the handler, which already costs microseconds in kernel) and for call-in-heavy ones (~50-100 ns per call).
+How to test: runtime_primitives unit tests (slow_path_cache_test.cc); lite recovery tests with BERBERIS_SLOW_CACHES=off and default; run a
+tagged-pointer app and compare signals/s.
+Dependencies/overlap: 0124 (hot pool lookup kept in FindRecoveryCodeInPools), 0128/0146 (consumers of recovery points, unchanged), 0142 none.
+Unbuilt.
+---
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index e5d4bf1..cef3379 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -166,6 +166,7 @@ cc_test_library {
+         "exec_region_anonymous_test.cc",
+         "exec_region_anonymous_try_test.cc",
+         "guest_code_region_test.cc",
++        "slow_path_cache_test.cc",
+         "signal_queue_test.cc",
+         "table_of_tables_test.cc",
+     ],
+diff --git a/runtime_primitives/guest_function_wrapper_impl.cc b/runtime_primitives/guest_function_wrapper_impl.cc
+index 3d2430a..ca95405 100644
+--- a/runtime_primitives/guest_function_wrapper_impl.cc
++++ b/runtime_primitives/guest_function_wrapper_impl.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+ 
++#include <cstdint>
++#include <cstring>
+ #include <mutex>
+ #include <string>
+ #include <tuple>
+@@ -29,6 +31,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/slow_path_cache.h"  // apklayer patch (0159)
+ #include "berberis/runtime_primitives/translation_cache.h"  // LookupGuestPC
+ 
+ namespace berberis {
+@@ -122,7 +125,22 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
+ 
+   HostCode guest_runner = AsHostCode(runner);
+   WrapperCache* wrapper_cache = WrapperCache::GetInstance();
++  // apklayer patch (0159): the map only grows, so a lock-free cache of hits is never stale. Key = pc, the signature's bytes (up to 23, packed
++  // in 3 words, so no pointer identity is trusted) and the runner. The map lookup below builds a std::string per call and takes a mutex.
++  static SlowPathCache<5, 256> g_wrapper_fast_cache;
++  uint64_t fast_key[5] = {pc, 0, 0, 0, reinterpret_cast<uint64_t>(guest_runner)};
++  bool fast_ok = SlowCachesEnabled() && strnlen(signature, 24) < 24;
++  if (fast_ok) {
++    memcpy(&fast_key[1], signature, strlen(signature));
++    uint64_t cached;
++    if (g_wrapper_fast_cache.Lookup(fast_key, &cached)) {
++      return reinterpret_cast<HostCode>(cached);
++    }
++  }
+   HostCode wrapper = wrapper_cache->Find(pc, signature, guest_runner);
++  if (wrapper && fast_ok) {
++    g_wrapper_fast_cache.Insert(fast_key, reinterpret_cast<uint64_t>(wrapper));
++  }
+   if (!wrapper) {
+     // We can only wrap executable guest address! Even though execution will still fail, an early
+     // check here helps a lot when debugging.
+@@ -136,6 +154,9 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
+     MachineCode mc;
+     GenWrapGuestFunction(&mc, pc, signature, guest_runner, name);
+     wrapper = wrapper_cache->Insert(pc, signature, guest_runner, &mc);
++    if (wrapper && fast_ok) {
++      g_wrapper_fast_cache.Insert(fast_key, reinterpret_cast<uint64_t>(wrapper));
++    }
+   }
+   return wrapper;
+ }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h b/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h
+new file mode 100644
+index 0000000..184459a
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h
+@@ -0,0 +1,95 @@
++// apklayer patch (0159): small lock-free direct-mapped caches in front of the mutex + std::map lookups that sit on repeated paths
++// (recovery-code lookup on every faulting access, guest function wrapper lookup on every host->guest call).
++//
++// Only for maps that are append-only (an entry, once present, never changes or goes away), so a cached hit can never be stale and nothing
++// needs invalidating: the recovery maps and the wrapper map only grow (exec regions are detached, never freed; fork gives the child a new
++// region and keeps the inherited entries). Misses are never cached (an entry may appear later). No TLS (the recovery lookup runs in the host
++// signal handler, where a lazily allocated TLS block can deadlock, see patch 0039).
++// Each slot is a seqlock: a reader that sees the slot change or being written treats it as a miss and takes the slow path.
++// Off: BERBERIS_SLOW_CACHES=off (property berberis.slow_caches=off).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_SLOW_PATH_CACHE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_SLOW_PATH_CACHE_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace slow_path_cache_internal {
++inline std::atomic<int>& EnabledOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++}  // namespace slow_path_cache_internal
++
++// ON unless BERBERIS_SLOW_CACHES=off (property berberis.slow_caches=off).
++inline bool SlowCachesEnabled() {
++  int forced = slow_path_cache_internal::EnabledOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_SLOW_CACHES", "berberis.slow_caches");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void SlowCachesSetEnabledForTest(int forced) {  // -1 back to the knob
++  slow_path_cache_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
++}
++
++// kKeyWords 64-bit words of key, one 64-bit value (any value, Lookup returns a bool). kSlots must be a power of two.
++template <size_t kKeyWords, size_t kSlots>
++class SlowPathCache {
++  static_assert((kSlots & (kSlots - 1)) == 0);
++
++ public:
++  bool Lookup(const uint64_t (&key)[kKeyWords], uint64_t* value) const {
++    const Slot& slot = slots_[Hash(key) & (kSlots - 1)];
++    uint32_t seq = slot.seq.load(std::memory_order_acquire);
++    if (seq == 0 || (seq & 1) != 0) return false;  // empty or being written
++    uint64_t v = slot.value.load(std::memory_order_relaxed);
++    bool equal = true;
++    for (size_t i = 0; i < kKeyWords; ++i) {
++      equal &= slot.key[i].load(std::memory_order_relaxed) == key[i];
++    }
++    std::atomic_thread_fence(std::memory_order_acquire);
++    if (slot.seq.load(std::memory_order_relaxed) != seq || !equal) return false;
++    *value = v;
++    return true;
++  }
++
++  // Best effort: another writer on the same slot (or a signal that interrupted one on this thread) makes this a no-op.
++  void Insert(const uint64_t (&key)[kKeyWords], uint64_t value) {
++    Slot& slot = slots_[Hash(key) & (kSlots - 1)];
++    uint32_t seq = slot.seq.load(std::memory_order_relaxed);
++    if ((seq & 1) != 0) return;
++    if (!slot.seq.compare_exchange_strong(seq, seq + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
++    for (size_t i = 0; i < kKeyWords; ++i) slot.key[i].store(key[i], std::memory_order_relaxed);
++    slot.value.store(value, std::memory_order_relaxed);
++    slot.seq.store(seq + 2 == 0 ? 2 : seq + 2, std::memory_order_release);  // never wraps back to "empty"
++  }
++
++ private:
++  struct Slot {
++    std::atomic<uint32_t> seq{0};  // 0: empty, odd: being written
++    std::atomic<uint64_t> key[kKeyWords] = {};
++    std::atomic<uint64_t> value{0};
++  };
++
++  static size_t Hash(const uint64_t (&key)[kKeyWords]) {
++    uint64_t h = 0x9E3779B97F4A7C15ull;
++    for (size_t i = 0; i < kKeyWords; ++i) h = (h ^ key[i]) * 0xFF51AFD7ED558CCDull;
++    return static_cast<size_t>(h >> 32);
++  }
++
++  Slot slots_[kSlots];
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_SLOW_PATH_CACHE_H_
+diff --git a/runtime_primitives/recovery_code.cc b/runtime_primitives/recovery_code.cc
+index 05a4e57..c37af0c 100644
+--- a/runtime_primitives/recovery_code.cc
++++ b/runtime_primitives/recovery_code.cc
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "berberis/runtime_primitives/recovery_code.h"
++#include "berberis/runtime_primitives/slow_path_cache.h"  // apklayer patch (0159)
+ 
+ #include <cstdint>
+ #include <initializer_list>
+@@ -31,6 +32,8 @@ namespace berberis {
+ namespace {
+ 
+ ForeverMap<uintptr_t, uintptr_t> g_recovery_map;
++// apklayer patch (0159): hits of the code pools' recovery maps (append-only), so a repeatedly faulting access skips up to three mutex + map lookups.
++SlowPathCache<1, 512> g_recovery_cache;
+ bool g_recovery_map_initialized_ = false;
+ 
+ uintptr_t FindExtraRecoveryCodeUnsafe(uintptr_t fault_addr) {
+@@ -42,6 +45,17 @@ uintptr_t FindExtraRecoveryCodeUnsafe(uintptr_t fault_addr) {
+   return 0;
+ }
+ 
++// TODO(b/232598137): Add an interface that we'll traverse all existing code pools, and
++// hide these implementation details from the caller.
++uintptr_t FindRecoveryCodeInPools(uintptr_t fault_addr) {
++  uintptr_t recovery_addr = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_addr);
++  if (recovery_addr) return recovery_addr;
++  recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr);
++  if (recovery_addr) return recovery_addr;
++  // apklayer patch (0124): heavy code lives in the hot pool (the default pool again with `nohot`; a second lookup there just misses).
++  return GetHotCodePoolInstance()->FindRecoveryCode(fault_addr);
++}
++
+ }  // namespace
+ 
+ void InitExtraRecoveryCodeUnsafe(
+@@ -60,19 +74,16 @@ uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
+   // signal). If a signal interrupts CodePool::Add then calling FindRecoveryCode
+   // in this state can cause deadlock.
+   if (GetResidence(*state) == kInsideGeneratedCode) {
+-    // TODO(b/232598137): Add an interface that we'll traverse all existing code pools, and
+-    // hide these implementation details from the caller.
+-    recovery_addr = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_addr);
+-    if (recovery_addr) {
+-      return recovery_addr;
+-    }
+-    recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr);
+-    if (recovery_addr) {
+-      return recovery_addr;
++    // apklayer patch (0159): lock-free cache of earlier hits (never of misses: a recovery entry may be added later).
++    const bool use_cache = SlowCachesEnabled();
++    const uint64_t key[1] = {fault_addr};
++    uint64_t cached;
++    if (use_cache && g_recovery_cache.Lookup(key, &cached)) {
++      return static_cast<uintptr_t>(cached);
+     }
+-    // apklayer patch (0124): heavy code lives in the hot pool (the default pool again with `nohot`; a second lookup there just misses).
+-    recovery_addr = GetHotCodePoolInstance()->FindRecoveryCode(fault_addr);
++    recovery_addr = FindRecoveryCodeInPools(fault_addr);
+     if (recovery_addr) {
++      if (use_cache) g_recovery_cache.Insert(key, recovery_addr);
+       return recovery_addr;
+     }
+   }
+diff --git a/runtime_primitives/slow_path_cache_test.cc b/runtime_primitives/slow_path_cache_test.cc
+new file mode 100644
+index 0000000..c4fd6f9
+--- /dev/null
++++ b/runtime_primitives/slow_path_cache_test.cc
+@@ -0,0 +1,70 @@
++/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/runtime_primitives/slow_path_cache.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(SlowPathCache, MissThenHit) {
++  SlowPathCache<2, 16> cache;
++  const uint64_t key[2] = {0x1234, 0x5678};
++  uint64_t value = 0;
++  EXPECT_FALSE(cache.Lookup(key, &value));
++  cache.Insert(key, 42);
++  ASSERT_TRUE(cache.Lookup(key, &value));
++  EXPECT_EQ(42u, value);
++}
++
++TEST(SlowPathCache, ZeroValueIsAHit) {
++  SlowPathCache<1, 16> cache;
++  const uint64_t key[1] = {7};
++  cache.Insert(key, 0);
++  uint64_t value = 1;
++  ASSERT_TRUE(cache.Lookup(key, &value));
++  EXPECT_EQ(0u, value);
++}
++
++TEST(SlowPathCache, CollidingKeysNeverReturnTheWrongValue) {
++  SlowPathCache<1, 1> cache;  // one slot: every key collides
++  const uint64_t a[1] = {1};
++  const uint64_t b[1] = {2};
++  cache.Insert(a, 10);
++  uint64_t value = 0;
++  EXPECT_FALSE(cache.Lookup(b, &value));
++  cache.Insert(b, 20);
++  EXPECT_FALSE(cache.Lookup(a, &value));
++  ASSERT_TRUE(cache.Lookup(b, &value));
++  EXPECT_EQ(20u, value);
++}
++
++TEST(SlowPathCache, SwitchOverride) {
++  SlowCachesSetEnabledForTest(0);
++  EXPECT_FALSE(SlowCachesEnabled());
++  SlowCachesSetEnabledForTest(1);
++  EXPECT_TRUE(SlowCachesEnabled());
++  SlowCachesSetEnabledForTest(-1);
++}
++
++}  // namespace
++
++}  // namespace berberis

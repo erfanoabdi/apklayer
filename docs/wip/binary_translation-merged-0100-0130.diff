@@ -8757,10 +8757,10 @@ index 0000000..c84d50d
 +#endif  // BERBERIS_RUNTIME_PRIMITIVES_LOW_SLOT_TABLE_H_
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
 new file mode 100644
-index 0000000..34443ed
+index 0000000..28c9141
 --- /dev/null
 +++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,351 @@
 +/*
 + * Copyright (C) 2026 apklayer
 + *
@@ -9057,7 +9057,6 @@ index 0000000..34443ed
 +      LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
 +    }
 +  }
-++
 +  std::mutex mutex_;
 +  Stats stats_;
 +  std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
@@ -9130,7 +9129,7 @@ index f900626..05a4e57 100644
    // Extra recovery code is in read-only mode after the init, so we don't need mutexes.
    // Note, that we cannot simply add extra recovery code to CodePool, since these
 diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
-index 71c04d5..41660f5 100644
+index 71c04d5..7eca7fa 100644
 --- a/runtime_primitives/translation_cache.cc
 +++ b/runtime_primitives/translation_cache.cc
 @@ -28,6 +28,8 @@
@@ -9150,7 +9149,7 @@ index 71c04d5..41660f5 100644
    auto* entry = LookupGuestCodeEntryUnsafe(pc);
    if (!entry) {
      // Entry could have been invalidated and erased.
-@@ -105,6 +106,12 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+@@ -105,6 +106,19 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
    // Make sure host code is updated under the mutex, so that it's in sync with
    // the set of the translating regions (e.g as invalidation observes it).
    std::lock_guard<std::mutex> lock(mutex_);
@@ -9160,10 +9159,17 @@ index 71c04d5..41660f5 100644
 +      guest_size,
 +      kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
 +      code.code);
++  // apklayer patch (0103): declared after the lock and after the 0118 scope, so its destructor runs while the lock is still held. Publishes the region in RegionChains
++  // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
++  RegionChainsPublishScope chain_scope(pc,
++                                       guest_size,
++                                       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++                                       code.code,
++                                       code.size);
  
    auto current = entry->host_code->load();
  
-@@ -127,6 +134,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+@@ -127,6 +141,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
    entry->host_size = code.size;
    entry->guest_size = guest_size;
    entry->kind = kind;
@@ -9171,7 +9177,7 @@ index 71c04d5..41660f5 100644
  
    size_t num_erased = translating_.erase(entry);
    CHECK_EQ(num_erased, 1);
-@@ -156,6 +164,9 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+@@ -156,6 +171,9 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
                                             bool is_host_func,
                                             HostCodePiece code) {
    std::lock_guard<std::mutex> lock(mutex_);
@@ -9181,7 +9187,7 @@ index 71c04d5..41660f5 100644
  
    auto current = entry->host_code->load();
  
-@@ -178,6 +189,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+@@ -178,6 +196,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
    entry->kind =
        is_host_func ? GuestCodeEntry::Kind::kHostWrapped : GuestCodeEntry::Kind::kGuestWrapped;
    // entry->guest_size remains from 'wrapping'.
@@ -9189,7 +9195,7 @@ index 71c04d5..41660f5 100644
    CHECK_EQ(entry->guest_size, 1);
  }
  
-@@ -265,6 +277,11 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+@@ -265,6 +284,11 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
  
  bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
    std::lock_guard<std::mutex> lock(mutex_);

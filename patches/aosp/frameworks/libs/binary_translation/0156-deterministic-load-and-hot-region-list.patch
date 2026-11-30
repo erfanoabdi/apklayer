@@ -1,0 +1,1289 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: deterministic guest library placement (berberis.det_load) and per-app persistent hot region list (berberis.hot_list) (0156, default ON)
+
+WHAT, part 1 (det_load): the guest linker reserves a library with one mmap(nullptr, size, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS) and maps the segments MAP_FIXED into it,
+so under host ASLR every run puts every library at a new address and everything keyed by a guest pc (0141's cache key, any persisted per-pc data) never matches. Now
+OpenatForGuest remembers, per thread, the identity of the last .so/.apk/.zip it opened (hash of path text, st_size, st_mtim; one fstat per such open, errno kept) and
+MmapForGuest gives the next reservation of that shape (det_load::IsReservationShape: addr null, >= 16 KB, PROT_NONE, private anonymous, no FIXED/HUGETLB/GROWSDOWN/STACK) a
+HINT = window start + 64 KB * (hash(identity, length, probe) % slots) in the window [0x40_0000_0000, 0x78_0000_0000) (below 2^39, above the 2-4 GB code window, below the host
+top-down mmap area). Not MAP_FIXED: a taken hint is munmapped and probe 1, 2 follow, the last probe keeps what the kernel gave, a failed hinted mmap falls back to the plain
+call. So collisions cost a syscall, never correctness; no hint when the identity is unknown (main executable/linker/vdso via tiny_loader, anonymous heaps, MAP_FIXED users, dlext
+reserved ranges). The padded-reservation case (size + alignment) is covered because the hint is a function of the requested length and the linker trims the head
+deterministically. Files: base/det_load.{h,cc}, hooks in kernel_api/sys_mman_emulation.cc and open_emulation.cc. OFF: BERBERIS_DET_LOAD=off / berberis.det_load=off (or 0).
+ Identity is path+size+mtime, not the ELF build-id (reading it needs a pread per open and the linker's mapping offset for APK libs); an updated app changes size/mtime and
+ so its layout, which is the right behaviour.
+WHAT, part 2 (hot_list): ADDRESS DATA ONLY, no code bytes. NoteHot(pc) is called from berberis_HandleLiteCounterThresholdReached (a first-tier region gears up = it exceeded
+the gear threshold); it maps pc to (key of the file, FILE offset of the region start) through a table of the executable file mappings kept by MmapForGuest (after each
+successful file-backed PROT_EXEC mmap: fstat + pread of 64 bytes at the mapping offset -> key = hash(size, mtime, sample); munmap / MAP_FIXED over it remove the entry).
+File offsets (not offsets from a load base) make the list independent of where and with which alignment padding a library loaded, so it works with det_load off or when the
+hint was refused. The list is written to <GetAppPrivateDir()>/berberis_hot_list.bin: header {magic "BRBHOTL1", u32 version, u32 count, u64 checksum}, then {u64 key, u64 file_off}
+(max 4096 entries = 64 KB); tmp file + rename (atomic), first write >= 5 s after the first mapping with >= 32 new entries, then at most every 5 s, and at exit (atexit; app processes
+are usually killed, hence the periodic write). A write keeps the entries of this run first and the older ones after them (cap evicts the oldest). At the next launch the file is read
+once (checksum, size, magic, version, count <= 8192 checked; anything wrong = ignored and replaced at the next write); every time a file-backed executable mapping is registered,
+the saved offsets of its key that lie inside the mapped file range are turned into pcs (addr + off - map_offset, word aligned) and offered to a sink in batches of 32 (at most
+2048 pcs per process: the startup cost bound). Files: base/hot_list.{h,cc}; hooks in sys_mman_emulation.cc (map, MAP_FIXED, munmap), translator_x86_64.cc (NoteHot, sink
+registration). OFF: BERBERIS_HOT_LIST=off / berberis.hot_list=off (or 0); also inert without an app private dir and in a forked child (pid check: the child never touches the mutex).
+STALE LISTS: the key contains size, mtime and 64 content bytes of the mapped segment, so an updated library has another key and its old entries never match (they fall off the
+4096 cap behind newer ones). A list that is somehow wrong costs wasted speculative translations of non-entry addresses (0140 already tolerates arbitrary candidates: executable
+check, fault guard, translation failure returns 0), never wrong code. Only the first-tier regions of two-gear mode record (single-gear mode has no counters = no list).
+CAP/COST: <= 2048 translations queued per process, run on 0140's worker (SCHED_IDLE) under 0140's 32 MB budget and 0149's code cap (a refused install = abandoned job); the guest thread
+pays one fstat + pread per exec mapping (hundreds per app start) and <= 32 sink calls per mapping.
+
+RELATION TO 0140 / 0141 / 0147 / 0149 (what must be rebased):
+ * 0140 (speculative translation). The consumer is a weak seam: translator_x86_64.cc declares `bool SpeculativeTranslateHint(GuestAddr pc) __attribute__((weak));` and registers it
+   with hot_list::SetSink in InitTranslatorArch if present. Without 0140 the list is recorded and persisted, nothing consumes it (compiles and links). With 0140, apply this
+   REBASE NOTE (about 20 lines, in 0140's files; 0140 already has translate jobs `Job{pc, 0, depth}` and the `depth >= MaxDepth()` early return, so a hinted pc is translated
+   and NOT scanned for successors when it gets depth 255):
+     speculative_translate.h:   bool SpeculativeTranslateHint(GuestAddr pc);   // false = queue full/paused, keep the pc; true = queued or not worth queueing
+     speculative_translate.cc:  #include "berberis/base/hot_list.h"
+       bool SpeculativeTranslateHint(GuestAddr pc) {
+         if (!Usable() || !WorthQueueing(pc)) return true;
+         State* st = GetState();
+         { std::lock_guard<std::mutex> lock(st->mu);
+           if (st->paused > 0 || st->count + 16 > kQueueCap) return false; }   // keep room for demanded successors
+         Push({pc, 0, 255});
+         return true;
+       }
+       in WorkerMain, after `Process(job);` and before `lock.lock();`:   hot_list::Feed();   // tops the queue up from the hot list, mutex not held
+     translator_x86_64.cc:  delete my weak declaration (0140's header declares it) and make the registration unconditional.
+ * 0141 (persistent code cache). Its key is the guest start pc and it validates the guest bytes by hash, so a deterministic guest address is exactly what it lacked; its stamp
+   still contains the addresses of the host runtime objects and trampolines, so it additionally needs a stable HOST layout (zygote-forked app, ADDR_NO_RANDOMIZE) to hit. det_load
+   removes the guest half of the problem only. Nothing in 0141 changes.
+ * 0147 (tiering). Its handler replaces the single line I put NoteHot before: move my `hot_list::NoteHot(pc);` to just before `TranslateRegion<TranslationGear::kSecond>(pc, skip_heavy);`
+   (after the kDefer early return, so a deferred trip is not recorded as hot; a kSettle trip IS recorded: it is hot).
+ * 0149 (code cap): nothing to change; over the cap SpeculativeTranslateRegion returns 0 and the job is dropped.
+ * The conflict surface is small: translator_x86_64.cc (3 one-line hunks), sys_mman_emulation.cc (includes, the mmap call, MunmapForGuest), open_emulation.cc (the final openat).
+
+RISK: MEDIUM. (1) det_load moves guest libraries into a fixed window: a guest that assumes 47-bit/ASLR-random library addresses is unaffected; one that assumes addresses ABOVE the window
+(e.g. tags, 0x7f.. constants) would break, as would anything that hard-codes where libc lives (no ELF does). Libraries now load at addresses an anti-cheat can predict across runs (it
+could on a device with prelink-less ASLR too, only not on this host). Switch: berberis.det_load=off. (2) A stale thread-local identity (the open of file A, then the reservation
+of an unrelated 16 KB+ PROT_NONE anonymous region such as an ART/Unity address reservation) places that region at A's hint: harmless (the window is free address space; first
+consumer wins, the record is consumed once). (3) The two-file same-length APK case: two libraries of one APK with an equal reservation length get the same hint; the second takes
+probe 1, no harm. (4) hot_list does file I/O inside the guest mmap path (fstat+pread per exec mapping) and, rarely, a 64 KB write inside NoteHot on a guest thread. (5) Speculative
+translation of the library's text while the linker is still relocating: arm64 text has no relocations, the data pages are not read; IC flushes by the loader invalidate as for any
+translation. (6) Lists of an app with many processes: last writer wins (rename), the checksum protects readers.
+GAIN (estimate, NOT BUILT/MEASURED): part 1 alone changes nothing visible except stable guest addresses (enables 0141, simplifies debugging and perf-map diffs). Part 2: the first
+hundreds to low thousands of hot regions of a known app are translated by an idle core before the guest first runs them, i.e. the first-execution translation stall plus interpreter
+batch of those regions disappear on runs 2..n: plausibly 100-500 ms less startup/scene-load translation on a spare core, nothing in steady state, zero when no core is free.
+TEST: base/det_load_test.cc (hint deterministic, aligned, inside the window, probes differ, no hint when too large, identity depends on each input, reservation shape table, NoteOpen keeps
+errno and ignores non-libraries, taken-hint behaviour), base/hot_list_test.cc (format round trip, EVERY single flipped byte rejected, truncation/extension rejected, key sensitivity,
+record -> flush -> next run feeds the right pcs at a new address, updated library (other content) does not match, corrupt file ignored and replaced, full sink keeps the pcs, unmap drops
+mapping and pending, old entries survive behind new ones, off). Both files compile and pass with a stub of ConfigStr/NewForever/TRACE and a minimal gtest shim on a Linux host (that is the
+only thing run). On a device: run the app twice, `cat /proc/<pid>/maps` shows identical guest library bases (det_load), the second run logs hot_list feeds (berberis-spec thread busy early);
+compare BERBERIS_HOT_LIST=off and BERBERIS_DET_LOAD=off runs, delete berberis_hot_list.bin to reset.
+UNVERIFIED: not built in the tree (Soong). Names checked by grep: ConfigStr, GetAppPrivateDir, NewForever, kMmapFixedNoReplace, MmapForGuest/MunmapForGuest/OpenatForGuest, berberis_HandleLiteCounterThresholdReached,
+InitTranslatorArch. `bool SpeculativeTranslateHint(GuestAddr) __attribute__((weak))` relies on clang accepting a weak function declaration compared with nullptr (it does, no -Waddress for weak).
+---
+diff --git a/base/Android.bp b/base/Android.bp
+index 302de77..5e4d076 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -56,8 +56,10 @@ cc_library_static {
+     host_supported: true,
+     srcs: [
+         "config_globals.cc",
++        "det_load.cc",
+         "exec_region.cc",
+         "format_buffer.cc",
++        "hot_list.cc",
+         "large_mmap.cc",
+         "maps_snapshot.cc",
+         "mapped_file_fragment.cc",
+@@ -92,10 +94,12 @@ cc_test_library {
+         "arena_test.cc",
+         "arena_zeroed_array_test.cc",
+         "bit_util_test.cc",
++        "det_load_test.cc",
+         "float_test.cc",
+         "forever_alloc_test.cc",
+         "forever_pool_test.cc",
+         "format_buffer_test.cc",
++        "hot_list_test.cc",
+         "int_test.cc",
+         "lock_free_stack_test.cc",
+         "large_mmap_test.cc",
+diff --git a/base/det_load.cc b/base/det_load.cc
+new file mode 100644
+index 0000000..123a623
+--- /dev/null
++++ b/base/det_load.cc
+@@ -0,0 +1,109 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/base/det_load.h"
++
++#include <sys/mman.h>
++#include <sys/stat.h>
++
++#include <cerrno>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::det_load {
++
++namespace {
++
++uint64_t Mix(uint64_t x) {  // splitmix64 finalizer
++  x += 0x9e3779b97f4a7c15ull;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
++  return x ^ (x >> 31);
++}
++
++struct PendingState {
++  bool valid = false;
++  uint64_t identity = 0;
++};
++thread_local PendingState g_pending;
++
++}  // namespace
++
++bool Enabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_DET_LOAD", "berberis.det_load");
++    const char* s = config.get();
++    return !(s != nullptr && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0));
++  }();
++  return enabled;
++}
++
++uint64_t Identity(const char* path, uint64_t size, int64_t mtime_sec, int64_t mtime_nsec) {
++  uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a over the path text
++  for (const char* p = path; *p != '\0'; p++) {
++    h = (h ^ static_cast<unsigned char>(*p)) * 0x100000001b3ull;
++  }
++  h = Mix(h ^ size);
++  h = Mix(h ^ static_cast<uint64_t>(mtime_sec));
++  return Mix(h ^ static_cast<uint64_t>(mtime_nsec));
++}
++
++uintptr_t Hint(uint64_t identity, size_t length, unsigned probe) {
++  const uintptr_t window = kWindowHi - kWindowLo;
++  if (length == 0 || length > window / 2) return 0;
++  const uintptr_t slots = (window - length) / kGranule;
++  const uint64_t h = Mix(identity ^ Mix(static_cast<uint64_t>(length) * 4 + probe));
++  return kWindowLo + static_cast<uintptr_t>(h % slots) * kGranule;
++}
++
++bool IsLibraryPath(const char* path) {
++  if (path == nullptr) return false;
++  const size_t n = strlen(path);
++  auto ends = [&](const char* suffix) {
++    const size_t m = strlen(suffix);
++    return n >= m && memcmp(path + n - m, suffix, m) == 0;
++  };
++  return ends(".so") || ends(".apk") || ends(".zip");
++}
++
++bool IsReservationShape(const void* addr, size_t length, int prot, int flags) {
++  constexpr int kForbidden = MAP_FIXED | MAP_GROWSDOWN | MAP_HUGETLB | MAP_STACK | MAP_SHARED | MAP_LOCKED | MAP_POPULATE;
++  return addr == nullptr && length >= kMinReservation && prot == PROT_NONE && (flags & MAP_ANONYMOUS) != 0 &&
++         (flags & MAP_TYPE) == MAP_PRIVATE && (flags & kForbidden) == 0;
++}
++
++void NoteOpen(const char* path, int fd) {
++  if (fd < 0 || !IsLibraryPath(path) || !Enabled()) return;
++  const int saved_errno = errno;
++  struct stat st;
++  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
++    g_pending.valid = true;
++    g_pending.identity =
++        Identity(path, static_cast<uint64_t>(st.st_size), static_cast<int64_t>(st.st_mtim.tv_sec), static_cast<int64_t>(st.st_mtim.tv_nsec));
++  }
++  errno = saved_errno;
++}
++
++bool Pending(uint64_t* identity) {
++  if (!g_pending.valid) return false;
++  *identity = g_pending.identity;
++  return true;
++}
++
++void Consume() { g_pending.valid = false; }
++
++}  // namespace berberis::det_load
+diff --git a/base/det_load_test.cc b/base/det_load_test.cc
+new file mode 100644
+index 0000000..852ba18
+--- /dev/null
++++ b/base/det_load_test.cc
+@@ -0,0 +1,120 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#include "berberis/base/det_load.h"
++
++namespace berberis::det_load {
++
++namespace {
++
++TEST(DetLoad, HintIsDeterministicAlignedAndInsideTheWindow) {
++  const uint64_t id = Identity("/data/app/x/lib/arm64/libfoo.so", 123456, 1700000000, 42);
++  for (size_t length : {size_t{16384}, size_t{1} << 20, size_t{300} << 20}) {
++    for (unsigned probe = 0; probe < kProbes; probe++) {
++      const uintptr_t hint = Hint(id, length, probe);
++      EXPECT_EQ(hint, Hint(id, length, probe));
++      EXPECT_EQ(hint % kGranule, 0u);
++      EXPECT_GE(hint, kWindowLo);
++      EXPECT_LE(hint + length, kWindowHi);
++    }
++    EXPECT_NE(Hint(id, length, 0), Hint(id, length, 1));
++  }
++}
++
++TEST(DetLoad, IdentityDependsOnEveryInput) {
++  const uint64_t base = Identity("/a/libfoo.so", 100, 1, 2);
++  EXPECT_EQ(base, Identity("/a/libfoo.so", 100, 1, 2));
++  EXPECT_NE(base, Identity("/a/libbar.so", 100, 1, 2));
++  EXPECT_NE(base, Identity("/a/libfoo.so", 101, 1, 2));
++  EXPECT_NE(base, Identity("/a/libfoo.so", 100, 2, 2));
++  EXPECT_NE(base, Identity("/a/libfoo.so", 100, 1, 3));
++  EXPECT_NE(Hint(base, 1 << 20, 0), Hint(Identity("/a/libfoo.so", 101, 1, 2), 1 << 20, 0));
++}
++
++TEST(DetLoad, TooBigForTheWindowGivesNoHint) {
++  EXPECT_EQ(Hint(1, kWindowHi - kWindowLo, 0), 0u);
++  EXPECT_EQ(Hint(1, 0, 0), 0u);
++}
++
++TEST(DetLoad, ReservationShape) {
++  const int anon = MAP_PRIVATE | MAP_ANONYMOUS;
++  EXPECT_TRUE(IsReservationShape(nullptr, 1 << 20, PROT_NONE, anon));
++  EXPECT_TRUE(IsReservationShape(nullptr, 1 << 20, PROT_NONE, anon | MAP_NORESERVE));
++  EXPECT_FALSE(IsReservationShape(reinterpret_cast<void*>(0x1000), 1 << 20, PROT_NONE, anon));
++  EXPECT_FALSE(IsReservationShape(nullptr, 4096, PROT_NONE, anon));
++  EXPECT_FALSE(IsReservationShape(nullptr, 1 << 20, PROT_READ, anon));
++  EXPECT_FALSE(IsReservationShape(nullptr, 1 << 20, PROT_NONE, anon | MAP_FIXED));
++  EXPECT_FALSE(IsReservationShape(nullptr, 1 << 20, PROT_NONE, MAP_PRIVATE));
++  EXPECT_FALSE(IsReservationShape(nullptr, 1 << 20, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS));
++}
++
++TEST(DetLoad, LibraryPaths) {
++  EXPECT_TRUE(IsLibraryPath("/system/lib64/libc.so"));
++  EXPECT_TRUE(IsLibraryPath("/data/app/x/base.apk"));
++  EXPECT_FALSE(IsLibraryPath("/proc/self/maps"));
++  EXPECT_FALSE(IsLibraryPath(nullptr));
++}
++
++TEST(DetLoad, NoteOpenRemembersARegularLibraryFileAndKeepsErrno) {
++  char path[] = "/tmp/det_load_testXXXXXX.so";
++  const int fd = mkstemps(path, 3);
++  ASSERT_GE(fd, 0);
++  ASSERT_EQ(write(fd, "abc", 3), 3);
++  Consume();
++  errno = ENOENT;
++  NoteOpen(path, fd);
++  EXPECT_EQ(errno, ENOENT);
++  uint64_t first;
++  ASSERT_TRUE(Pending(&first));
++  Consume();
++  EXPECT_FALSE(Pending(&first));
++  NoteOpen("/tmp/not_a_library.txt", fd);
++  EXPECT_FALSE(Pending(&first));
++  NoteOpen(path, -1);
++  EXPECT_FALSE(Pending(&first));
++  close(fd);
++  unlink(path);
++}
++
++TEST(DetLoad, TwoReservationsOfTheSameHintLandOnProbeTwo) {
++  // The hint of probe 0 is taken: the kernel (no FIXED) gives another address, probe 1 differs.
++  const uint64_t id = Identity("/a/libcollide.so", 4096, 7, 7);
++  const size_t length = 1 << 20;
++  void* taken = mmap(reinterpret_cast<void*>(Hint(id, length, 0)), length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++  ASSERT_NE(taken, MAP_FAILED);
++  void* second = mmap(reinterpret_cast<void*>(Hint(id, length, 1)), length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++  ASSERT_NE(second, MAP_FAILED);
++  if (taken == reinterpret_cast<void*>(Hint(id, length, 0))) {
++    EXPECT_EQ(second, reinterpret_cast<void*>(Hint(id, length, 1)));
++  }
++  munmap(second, length);
++  munmap(taken, length);
++}
++
++}  // namespace
++
++}  // namespace berberis::det_load
+diff --git a/base/hot_list.cc b/base/hot_list.cc
+new file mode 100644
+index 0000000..3ca6510
+--- /dev/null
++++ b/base/hot_list.cc
+@@ -0,0 +1,391 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/base/hot_list.h"
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/base/tracing.h"
++
++namespace berberis::hot_list {
++
++namespace {
++
++constexpr char kMagic[8] = {'B', 'R', 'B', 'H', 'O', 'T', 'L', '1'};
++constexpr uint32_t kVersion = 1;
++constexpr size_t kHeaderSize = 24;
++constexpr size_t kMaxFileSize = kHeaderSize + kMaxParsedEntries * sizeof(Entry);
++constexpr size_t kSampleSize = 64;
++constexpr uint64_t kWriteIntervalNs = 5'000'000'000ull;
++constexpr size_t kWriteMinNew = 32;
++constexpr const char* kFileName = "berberis_hot_list.bin";
++
++uint64_t Mix(uint64_t x) {  // splitmix64 finalizer
++  x += 0x9e3779b97f4a7c15ull;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
++  return x ^ (x >> 31);
++}
++
++uint64_t Fnv(const void* data, size_t size, uint64_t h = 0xcbf29ce484222325ull) {
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  for (size_t i = 0; i < size; i++) h = (h ^ p[i]) * 0x100000001b3ull;
++  return h;
++}
++
++uint64_t Checksum(const Entry* entries, size_t count) {
++  uint64_t h = Fnv(entries, count * sizeof(Entry));
++  return Mix(h ^ (static_cast<uint64_t>(count) << 32) ^ kVersion);
++}
++
++uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++uint64_t EntryHash(const Entry& e) { return Mix(e.key ^ Mix(e.off)); }
++
++struct Mapping {
++  uintptr_t addr;
++  size_t len;
++  uint64_t key;
++  uint64_t file_off;  // file offset of addr
++};
++
++struct State {
++  std::atomic<int> phase{0};  // 0 not initialised, 1 on, 2 off
++  std::mutex mu;
++  bool testing = false;
++  pid_t pid = 0;
++  std::string path;
++  std::vector<Entry> loaded;
++  std::unordered_map<uint64_t, std::vector<uint64_t>> by_key;  // loaded, in file order
++  std::vector<Entry> recorded;
++  std::unordered_set<uint64_t> recorded_set;
++  std::vector<Mapping> maps;  // sorted by addr, disjoint
++  std::deque<uintptr_t> pending;
++  size_t queued_total = 0;
++  size_t dirty = 0;
++  uint64_t last_write_ns = 0;
++  Sink sink = nullptr;
++  std::atomic<bool> writing{false};
++};
++
++State& St() {
++  static State* state = NewForever<State>();
++  return *state;
++}
++
++bool ConfigOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_HOT_LIST", "berberis.hot_list");
++    const char* s = config.get();
++    return !(s != nullptr && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0));
++  }();
++  return on;
++}
++
++// mu held.
++void LoadLocked(State& s) {
++  s.loaded.clear();
++  s.by_key.clear();
++  int fd = open(s.path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return;
++  struct stat st;
++  std::string data;
++  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && static_cast<size_t>(st.st_size) <= kMaxFileSize) {
++    data.resize(static_cast<size_t>(st.st_size));
++    size_t got = 0;
++    while (got < data.size()) {
++      ssize_t n = read(fd, &data[got], data.size() - got);
++      if (n <= 0) break;
++      got += static_cast<size_t>(n);
++    }
++    data.resize(got);
++  }
++  close(fd);
++  if (!Parse(data.data(), data.size(), &s.loaded)) {
++    if (!data.empty()) TRACE("hot_list: ignoring a corrupt or foreign file %s", s.path.c_str());
++    return;
++  }
++  for (const Entry& e : s.loaded) s.by_key[e.key].push_back(e.off);
++}
++
++void FlushAtExit() { Flush(); }
++
++// Returns whether the list is active for this process; initialises on first use.
++bool Prepare(State& s) {
++  int phase = s.phase.load(std::memory_order_acquire);
++  if (phase == 0) {
++    std::lock_guard<std::mutex> lock(s.mu);
++    phase = s.phase.load(std::memory_order_relaxed);
++    if (phase == 0) {
++      const char* dir = GetAppPrivateDir();
++      if (!ConfigOn() || dir == nullptr || dir[0] == '\0') {
++        phase = 2;
++      } else {
++        s.path = std::string(dir) + "/" + kFileName;
++        s.pid = getpid();
++        s.last_write_ns = NowNs();
++        LoadLocked(s);
++        atexit(FlushAtExit);
++        phase = 1;
++      }
++      s.phase.store(phase, std::memory_order_release);
++    }
++  }
++  if (phase != 1) return false;
++  // A forked child (emulated fork does not run atfork handlers) never touches the state: its mutex may be held by a thread that is gone.
++  return s.testing || getpid() == s.pid;
++}
++
++// mu held. Removes the mappings that intersect [addr, addr + len) and the pending pcs inside it.
++void RemoveRangeLocked(State& s, uintptr_t addr, size_t len) {
++  const uintptr_t end = addr + len;
++  s.maps.erase(std::remove_if(s.maps.begin(), s.maps.end(),
++                              [&](const Mapping& m) { return m.addr < end && addr < m.addr + m.len; }),
++               s.maps.end());
++  if (!s.pending.empty()) {
++    s.pending.erase(std::remove_if(s.pending.begin(), s.pending.end(), [&](uintptr_t pc) { return pc >= addr && pc < end; }), s.pending.end());
++  }
++}
++
++void Write(State& s) {
++  if (s.writing.exchange(true)) return;
++  std::vector<Entry> out;
++  std::string path;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    out = s.recorded;
++    for (const Entry& e : s.loaded) {
++      if (out.size() >= kMaxFileEntries) break;
++      if (s.recorded_set.count(EntryHash(e)) == 0) out.push_back(e);
++    }
++    if (out.size() > kMaxFileEntries) out.resize(kMaxFileEntries);
++    s.dirty = 0;
++    s.last_write_ns = NowNs();
++    path = s.path;
++  }
++  std::string blob;
++  Serialize(out, &blob);
++  const std::string tmp = path + ".tmp." + std::to_string(getpid());
++  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++  bool ok = fd >= 0;
++  if (ok) {
++    size_t done = 0;
++    while (done < blob.size()) {
++      ssize_t n = write(fd, blob.data() + done, blob.size() - done);
++      if (n <= 0) {
++        ok = false;
++        break;
++      }
++      done += static_cast<size_t>(n);
++    }
++    if (close(fd) != 0) ok = false;
++  }
++  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
++  s.writing.store(false);
++}
++
++}  // namespace
++
++bool Enabled() { return ConfigOn(); }
++
++uint64_t FileKey(uint64_t size, int64_t mtime_sec, int64_t mtime_nsec, const void* sample, size_t sample_len) {
++  uint64_t h = Fnv(sample, sample_len);
++  h = Mix(h ^ size);
++  h = Mix(h ^ static_cast<uint64_t>(mtime_sec));
++  return Mix(h ^ static_cast<uint64_t>(mtime_nsec));
++}
++
++void Serialize(const std::vector<Entry>& entries, std::string* out) {
++  const uint32_t version = kVersion;
++  const uint32_t count = static_cast<uint32_t>(entries.size());
++  const uint64_t checksum = Checksum(entries.data(), entries.size());
++  out->clear();
++  out->append(kMagic, sizeof(kMagic));
++  out->append(reinterpret_cast<const char*>(&version), 4);
++  out->append(reinterpret_cast<const char*>(&count), 4);
++  out->append(reinterpret_cast<const char*>(&checksum), 8);
++  if (!entries.empty()) out->append(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(Entry));
++}
++
++bool Parse(const void* data, size_t size, std::vector<Entry>* out) {
++  out->clear();
++  if (data == nullptr || size < kHeaderSize) return false;
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  uint32_t version, count;
++  uint64_t checksum;
++  memcpy(&version, p + 8, 4);
++  memcpy(&count, p + 12, 4);
++  memcpy(&checksum, p + 16, 8);
++  if (memcmp(p, kMagic, sizeof(kMagic)) != 0 || version != kVersion || count > kMaxParsedEntries) return false;
++  if (size != kHeaderSize + static_cast<size_t>(count) * sizeof(Entry)) return false;
++  std::vector<Entry> entries(count);
++  if (count != 0) memcpy(entries.data(), p + kHeaderSize, static_cast<size_t>(count) * sizeof(Entry));
++  if (Checksum(entries.data(), count) != checksum) return false;
++  *out = std::move(entries);
++  return true;
++}
++
++void NoteExecMapping(uintptr_t addr, size_t len, int fd, off64_t offset) {
++  State& s = St();
++  if (!Prepare(s) || len == 0 || fd < 0 || offset < 0) return;
++  struct stat st;
++  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
++  uint8_t sample[kSampleSize];
++  const ssize_t got = pread(fd, sample, sizeof(sample), offset);
++  if (got <= 0) return;
++  const uint64_t key = FileKey(static_cast<uint64_t>(st.st_size), static_cast<int64_t>(st.st_mtim.tv_sec),
++                               static_cast<int64_t>(st.st_mtim.tv_nsec), sample, static_cast<size_t>(got));
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    RemoveRangeLocked(s, addr, len);
++    if (s.maps.size() < kMaxMappings) {
++      auto it = std::lower_bound(s.maps.begin(), s.maps.end(), addr, [](const Mapping& m, uintptr_t a) { return m.addr < a; });
++      s.maps.insert(it, Mapping{addr, len, key, static_cast<uint64_t>(offset)});
++    }
++    auto known = s.by_key.find(key);
++    if (known != s.by_key.end()) {
++      for (uint64_t off : known->second) {
++        if (off < static_cast<uint64_t>(offset) || off - static_cast<uint64_t>(offset) >= len || (off & 3) != 0) continue;
++        if (s.queued_total >= kMaxFedPerRun) break;
++        s.pending.push_back(addr + static_cast<uintptr_t>(off - static_cast<uint64_t>(offset)));
++        s.queued_total++;
++      }
++    }
++  }
++  Feed();
++}
++
++void NoteUnmap(uintptr_t addr, size_t len) {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return;  // nothing mapped yet when not initialised
++  std::lock_guard<std::mutex> lock(s.mu);
++  RemoveRangeLocked(s, addr, len);
++}
++
++void NoteHot(uintptr_t pc) {
++  State& s = St();
++  if (!Prepare(s)) return;
++  bool write = false;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    if (s.recorded.size() >= kMaxFileEntries || s.maps.empty()) return;
++    auto it = std::upper_bound(s.maps.begin(), s.maps.end(), pc, [](uintptr_t a, const Mapping& m) { return a < m.addr; });
++    if (it == s.maps.begin()) return;
++    --it;
++    if (pc >= it->addr + it->len) return;
++    const Entry e{it->key, it->file_off + (pc - it->addr)};
++    if (!s.recorded_set.insert(EntryHash(e)).second) return;
++    s.recorded.push_back(e);
++    s.dirty++;
++    write = s.dirty >= kWriteMinNew && NowNs() - s.last_write_ns >= kWriteIntervalNs;
++  }
++  if (write) Write(s);
++}
++
++void SetSink(Sink sink) {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  s.sink = sink;
++}
++
++void Feed() {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return;
++  for (size_t i = 0; i < kFeedBatch; i++) {
++    uintptr_t pc;
++    Sink sink;
++    {
++      std::lock_guard<std::mutex> lock(s.mu);
++      if (s.pending.empty() || s.sink == nullptr) return;
++      sink = s.sink;
++      pc = s.pending.front();
++      s.pending.pop_front();
++    }
++    if (!sink(pc)) {  // the consumer is full: keep the pc for the next round
++      std::lock_guard<std::mutex> lock(s.mu);
++      s.pending.push_front(pc);
++      return;
++    }
++  }
++}
++
++void Flush() {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return;
++  bool dirty;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    dirty = s.dirty != 0;
++  }
++  if (dirty) Write(s);
++}
++
++void ResetForTesting(const char* file_path) {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  s.loaded.clear();
++  s.by_key.clear();
++  s.recorded.clear();
++  s.recorded_set.clear();
++  s.maps.clear();
++  s.pending.clear();
++  s.queued_total = 0;
++  s.dirty = 0;
++  s.sink = nullptr;
++  s.last_write_ns = NowNs();
++  if (file_path == nullptr) {
++    s.testing = false;
++    s.phase.store(2, std::memory_order_release);
++    return;
++  }
++  s.testing = true;
++  s.pid = getpid();
++  s.path = file_path;
++  LoadLocked(s);
++  s.phase.store(1, std::memory_order_release);
++}
++
++size_t PendingCountForTesting() {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  return s.pending.size();
++}
++
++size_t RecordedCountForTesting() {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  return s.recorded.size();
++}
++
++}  // namespace berberis::hot_list
+diff --git a/base/hot_list_test.cc b/base/hot_list_test.cc
+new file mode 100644
+index 0000000..df407e1
+--- /dev/null
++++ b/base/hot_list_test.cc
+@@ -0,0 +1,272 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "berberis/base/hot_list.h"
++
++namespace berberis::hot_list {
++
++namespace {
++
++std::string TempPath() {
++  char path[] = "/tmp/hot_list_testXXXXXX";
++  int fd = mkstemp(path);
++  EXPECT_GE(fd, 0);
++  close(fd);
++  unlink(path);
++  return path;
++}
++
++std::string ReadAll(const std::string& path) {
++  std::string data;
++  FILE* f = fopen(path.c_str(), "rb");
++  if (f == nullptr) return data;
++  char buf[4096];
++  size_t n;
++  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, n);
++  fclose(f);
++  return data;
++}
++
++void WriteAll(const std::string& path, const std::string& data) {
++  FILE* f = fopen(path.c_str(), "wb");
++  ASSERT_NE(f, nullptr);
++  fwrite(data.data(), 1, data.size(), f);
++  fclose(f);
++}
++
++// A file with a recognisable executable segment, mapped for real so NoteExecMapping can fstat/pread it.
++struct TempLib {
++  std::string path = TempPath();
++  int fd = -1;
++  explicit TempLib(char fill) {
++    fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
++    std::string data(16384, fill);
++    EXPECT_EQ(write(fd, data.data(), data.size()), static_cast<ssize_t>(data.size()));
++  }
++  ~TempLib() {
++    close(fd);
++    unlink(path.c_str());
++  }
++};
++
++std::vector<uintptr_t> g_sunk;
++bool g_sink_full = false;
++bool CollectSink(uintptr_t pc) {
++  if (g_sink_full) return false;
++  g_sunk.push_back(pc);
++  return true;
++}
++
++TEST(HotListFormat, RoundTrip) {
++  std::vector<Entry> in = {{1, 0x1000}, {2, 0x2004}, {3, 8}};
++  std::string blob;
++  Serialize(in, &blob);
++  std::vector<Entry> out;
++  ASSERT_TRUE(Parse(blob.data(), blob.size(), &out));
++  ASSERT_EQ(out.size(), in.size());
++  for (size_t i = 0; i < in.size(); i++) {
++    EXPECT_EQ(out[i].key, in[i].key);
++    EXPECT_EQ(out[i].off, in[i].off);
++  }
++  Serialize({}, &blob);
++  EXPECT_TRUE(Parse(blob.data(), blob.size(), &out));
++  EXPECT_TRUE(out.empty());
++}
++
++TEST(HotListFormat, CorruptionIsRejected) {
++  std::vector<Entry> in = {{1, 0x1000}, {2, 0x2004}};
++  std::string good;
++  Serialize(in, &good);
++  std::vector<Entry> out;
++  for (size_t i = 0; i < good.size(); i++) {  // every single flipped byte
++    std::string bad = good;
++    bad[i] ^= 0x40;
++    EXPECT_FALSE(Parse(bad.data(), bad.size(), &out)) << i;
++    EXPECT_TRUE(out.empty());
++  }
++  EXPECT_FALSE(Parse(good.data(), good.size() - 1, &out));  // truncated
++  EXPECT_FALSE(Parse(good.data(), 5, &out));
++  EXPECT_FALSE(Parse(nullptr, 0, &out));
++  std::string longer = good + "x";
++  EXPECT_FALSE(Parse(longer.data(), longer.size(), &out));
++}
++
++TEST(HotListFormat, FileKeyDependsOnEverything) {
++  const char sample[8] = "abcdefg";
++  const uint64_t k = FileKey(100, 1, 2, sample, 8);
++  EXPECT_EQ(k, FileKey(100, 1, 2, sample, 8));
++  EXPECT_NE(k, FileKey(101, 1, 2, sample, 8));
++  EXPECT_NE(k, FileKey(100, 2, 2, sample, 8));
++  EXPECT_NE(k, FileKey(100, 1, 3, sample, 8));
++  const char other[8] = "abcdefh";
++  EXPECT_NE(k, FileKey(100, 1, 2, other, 8));
++}
++
++class HotListTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    file_ = TempPath();
++    g_sunk.clear();
++    g_sink_full = false;
++  }
++  void TearDown() override {
++    ResetForTesting(nullptr);
++    unlink(file_.c_str());
++  }
++  std::string file_;
++};
++
++TEST_F(HotListTest, RecordFlushLoadAndFeedNextRun) {
++  TempLib lib('a');
++  constexpr uintptr_t kBase = 0x7000000000;
++  ResetForTesting(file_.c_str());
++  // First run: map the library's file range [4096, 12288) at kBase, three regions get hot (one twice, one outside every mapping).
++  NoteExecMapping(kBase, 8192, lib.fd, 4096);
++  NoteHot(kBase + 0x10);
++  NoteHot(kBase + 0x10);
++  NoteHot(kBase + 0x100);
++  NoteHot(0x1234000);
++  EXPECT_EQ(RecordedCountForTesting(), 2u);
++  Flush();
++  const std::string blob = ReadAll(file_);
++  std::vector<Entry> entries;
++  ASSERT_TRUE(Parse(blob.data(), blob.size(), &entries));
++  ASSERT_EQ(entries.size(), 2u);
++  EXPECT_EQ(entries[0].off, 4096u + 0x10);
++  EXPECT_EQ(entries[1].off, 4096u + 0x100);
++  EXPECT_EQ(entries[0].key, entries[1].key);
++
++  // Second run: the same file maps at ANOTHER address and another file offset window; only offsets inside the new window are fed.
++  ResetForTesting(file_.c_str());
++  SetSink(CollectSink);
++  constexpr uintptr_t kBase2 = 0x7100000000;
++  NoteExecMapping(kBase2, 4096, lib.fd, 4096);  // covers file offsets [4096, 8192): both entries
++  ASSERT_EQ(g_sunk.size(), 2u);
++  EXPECT_EQ(g_sunk[0], kBase2 + 0x10);
++  EXPECT_EQ(g_sunk[1], kBase2 + 0x100);
++  ResetForTesting(file_.c_str());
++  g_sunk.clear();
++  SetSink(CollectSink);
++  NoteExecMapping(kBase2, 4096, lib.fd, 8192);  // other window: nothing
++  EXPECT_TRUE(g_sunk.empty());
++  EXPECT_EQ(PendingCountForTesting(), 0u);
++}
++
++TEST_F(HotListTest, ChangedLibraryDoesNotMatch) {
++  TempLib lib('a');
++  ResetForTesting(file_.c_str());
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  NoteHot(0x7000000040);
++  Flush();
++  // "App update": same path, different content (and size).
++  TempLib updated('b');
++  ResetForTesting(file_.c_str());
++  SetSink(CollectSink);
++  NoteExecMapping(0x7000000000, 8192, updated.fd, 0);
++  EXPECT_TRUE(g_sunk.empty());
++}
++
++TEST_F(HotListTest, CorruptFileIsIgnoredAndReplaced) {
++  TempLib lib('a');
++  WriteAll(file_, "this is not a hot list at all, but it is longer than a header");
++  ResetForTesting(file_.c_str());
++  SetSink(CollectSink);
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  EXPECT_TRUE(g_sunk.empty());
++  NoteHot(0x7000000040);
++  Flush();
++  const std::string blob = ReadAll(file_);
++  std::vector<Entry> entries;
++  ASSERT_TRUE(Parse(blob.data(), blob.size(), &entries));
++  EXPECT_EQ(entries.size(), 1u);
++}
++
++TEST_F(HotListTest, FullSinkKeepsThePcsForTheNextFeed) {
++  TempLib lib('a');
++  ResetForTesting(file_.c_str());
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  for (int i = 0; i < 5; i++) NoteHot(0x7000000000 + 4 * i);
++  Flush();
++  ResetForTesting(file_.c_str());
++  g_sink_full = true;
++  SetSink(CollectSink);
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  EXPECT_TRUE(g_sunk.empty());
++  EXPECT_EQ(PendingCountForTesting(), 5u);
++  g_sink_full = false;
++  Feed();
++  EXPECT_EQ(g_sunk.size(), 5u);
++  EXPECT_EQ(PendingCountForTesting(), 0u);
++}
++
++TEST_F(HotListTest, UnmapDropsMappingAndPending) {
++  TempLib lib('a');
++  ResetForTesting(file_.c_str());
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  NoteHot(0x7000000040);
++  Flush();
++  ResetForTesting(file_.c_str());
++  g_sink_full = true;
++  SetSink(CollectSink);
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  ASSERT_EQ(PendingCountForTesting(), 1u);
++  NoteUnmap(0x7000000000, 4096);
++  EXPECT_EQ(PendingCountForTesting(), 0u);
++  NoteHot(0x7000000040);  // no mapping any more
++  EXPECT_EQ(RecordedCountForTesting(), 0u);
++}
++
++TEST_F(HotListTest, OldEntriesSurviveAFlushOfANewRunAfterTheNewOnes) {
++  TempLib lib('a');
++  ResetForTesting(file_.c_str());
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  NoteHot(0x7000000040);
++  Flush();
++  ResetForTesting(file_.c_str());
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  NoteHot(0x7000000080);
++  Flush();
++  const std::string blob = ReadAll(file_);
++  std::vector<Entry> entries;
++  ASSERT_TRUE(Parse(blob.data(), blob.size(), &entries));
++  ASSERT_EQ(entries.size(), 2u);
++  EXPECT_EQ(entries[0].off, 0x80u);
++  EXPECT_EQ(entries[1].off, 0x40u);
++}
++
++TEST_F(HotListTest, OffWithoutAFileSwitchesEverythingOff) {
++  TempLib lib('a');
++  ResetForTesting(nullptr);
++  NoteExecMapping(0x7000000000, 8192, lib.fd, 0);
++  NoteHot(0x7000000040);
++  EXPECT_EQ(RecordedCountForTesting(), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis::hot_list
+diff --git a/base/include/berberis/base/det_load.h b/base/include/berberis/base/det_load.h
+new file mode 100644
+index 0000000..a3c5437
+--- /dev/null
++++ b/base/include/berberis/base/det_load.h
+@@ -0,0 +1,60 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_DET_LOAD_H_
++#define BERBERIS_BASE_DET_LOAD_H_
++
++#include <cstddef>
++#include <cstdint>
++
++namespace berberis::det_load {
++
++// apklayer patch (0156): deterministic placement of guest libraries. The guest linker reserves a library's address range with one anonymous
++// PROT_NONE mmap(nullptr, size) and then maps the segments MAP_FIXED into it; under host ASLR the range lands somewhere new every run, so
++// everything keyed by a guest address (the 0141 code cache, anything persisted per pc) never meets the same address twice. Here the hint of
++// that reservation comes from a hash of (path, file size, mtime, reservation length) into a window of the guest address space; a taken
++// hint falls back to the next probe and then to the kernel's choice, so a collision costs a syscall, never correctness. The identity of the
++// file is learnt from the last .so/.apk the same thread opened (OpenatForGuest -> NoteOpen).
++// ON unless BERBERIS_DET_LOAD=off / berberis.det_load=off (also "0").
++
++// Window [kWindowLo, kWindowHi): below 2^39 (guests that assume a 39-bit VA stay happy), above the 2-4 GB code window and everything the
++// host maps low (brk, non-PIE image), below where the host's top-down mmap area starts (0x7f..., minus up to 2^40 of ASLR).
++constexpr uintptr_t kWindowLo = uintptr_t{0x40} << 32;
++constexpr uintptr_t kWindowHi = uintptr_t{0x78} << 32;
++constexpr size_t kGranule = 64 * 1024;
++constexpr unsigned kProbes = 3;
++constexpr size_t kMinReservation = 16 * 1024;
++
++bool Enabled();
++
++// Pure: identity of a file (hash of the path text, size and mtime) and the hint for a reservation of `length` bytes (kGranule aligned, the
++// whole [hint, hint + length) inside the window; 0 when the window is too small for the length). Different probes give different hints.
++uint64_t Identity(const char* path, uint64_t size, int64_t mtime_sec, int64_t mtime_nsec);
++uintptr_t Hint(uint64_t identity, size_t length, unsigned probe);
++// Pure: whether `path` looks like something the guest linker maps libraries from (.so, .apk, .zip).
++bool IsLibraryPath(const char* path);
++// Pure: the shape of the linker's reservation (no hint, private anonymous PROT_NONE, no FIXED/GROWSDOWN/HUGETLB/STACK, >= kMinReservation).
++bool IsReservationShape(const void* addr, size_t length, int prot, int flags);
++
++// Called after a successful open of `path` as `fd` (never changes errno): remembers the identity for this thread's next reservation.
++void NoteOpen(const char* path, int fd);
++// Identity pending for this thread, if any (does not consume it); Consume() drops it. The first reservation after an open consumes it.
++bool Pending(uint64_t* identity);
++void Consume();
++
++}  // namespace berberis::det_load
++
++#endif  // BERBERIS_BASE_DET_LOAD_H_
+diff --git a/base/include/berberis/base/hot_list.h b/base/include/berberis/base/hot_list.h
+new file mode 100644
+index 0000000..ef826c8
+--- /dev/null
++++ b/base/include/berberis/base/hot_list.h
+@@ -0,0 +1,79 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_HOT_LIST_H_
++#define BERBERIS_BASE_HOT_LIST_H_
++
++#include <sys/types.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace berberis::hot_list {
++
++// apklayer patch (0156): per-app persistent "hot region list". Address data only, never code bytes: a region that gears up (hot) is recorded as
++// (key of the file that holds it, FILE offset of its first instruction); the list is written to <GetAppPrivateDir()>/berberis_hot_list.bin
++// (atomic rename, checksummed) and when the next run maps the same file executable, the recorded regions inside that mapping are fed to the
++// speculative translation queue (0140) before the guest asks for them. Offsets are file offsets (not offsets from a load base), so they do not
++// depend on where, or at which alignment padding, the library loaded: it works with or without det_load. ON unless BERBERIS_HOT_LIST=off /
++// berberis.hot_list=off (also "0"). Inert in a forked child (pid check) and without an app private dir.
++
++constexpr size_t kMaxFileEntries = 4096;    // entries written (64 KB)
++constexpr size_t kMaxParsedEntries = 8192;  // entries accepted from a file
++constexpr size_t kMaxFedPerRun = 2048;      // regions handed to the translator per process, a bound on the startup cost
++constexpr size_t kFeedBatch = 32;
++constexpr size_t kMaxMappings = 4096;
++
++struct Entry {
++  uint64_t key;  // FileKey of the executable mapping's file
++  uint64_t off;  // file offset of the region's first instruction
++};
++
++bool Enabled();
++
++// Hooks of the mmap emulation: after a successful file-backed mapping with PROT_EXEC at [addr, addr + len) of `fd` from file offset `offset`,
++// and before/after an unmap or remap of a range.
++void NoteExecMapping(uintptr_t addr, size_t len, int fd, off64_t offset);
++void NoteUnmap(uintptr_t addr, size_t len);
++
++// A region starting at pc became hot (gear-up). Cheap; may write the file (every >= 5 s with >= 32 new entries).
++void NoteHot(uintptr_t pc);
++
++// The consumer of the saved pcs (0140: SpeculativeTranslateHint). Returns true when the pc was taken or is not worth taking, false when the
++// consumer is full (the pc is kept and offered again at the next Feed). Without a sink the list is recorded and persisted only.
++using Sink = bool (*)(uintptr_t pc);
++void SetSink(Sink sink);
++// Offers up to kFeedBatch pending pcs to the sink. Called after a mapping and by the speculative worker when it ran out of jobs.
++void Feed();
++// Writes the list now when there is something new (registered with atexit).
++void Flush();
++
++// Pure parts (tested). Serialize: header {magic[8], u32 version, u32 count, u64 checksum} then count entries. Parse rejects a wrong magic /
++// version / size / count or a bad checksum and leaves *out empty.
++void Serialize(const std::vector<Entry>& entries, std::string* out);
++bool Parse(const void* data, size_t size, std::vector<Entry>* out);
++uint64_t FileKey(uint64_t size, int64_t mtime_sec, int64_t mtime_nsec, const void* sample, size_t sample_len);
++
++// Tests: drops all state and uses `file_path` (not GetAppPrivateDir) without the pid check; Enabled() is true until ResetForTesting(nullptr).
++void ResetForTesting(const char* file_path);
++size_t PendingCountForTesting();
++size_t RecordedCountForTesting();
++
++}  // namespace berberis::hot_list
++
++#endif  // BERBERIS_BASE_HOT_LIST_H_
+diff --git a/kernel_api/open_emulation.cc b/kernel_api/open_emulation.cc
+index 5de33b0..019c6e6 100644
+--- a/kernel_api/open_emulation.cc
++++ b/kernel_api/open_emulation.cc
+@@ -40,6 +40,7 @@
+ #include "berberis/base/arena_string.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0047): ConfigStr
++#include "berberis/base/det_load.h"  // apklayer patch (0156)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/fd.h"
+ #include "berberis/base/forever_alloc.h"
+@@ -939,7 +940,9 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
+ #endif
+   // endregion
+ 
+-  return openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
++  const int fd = openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
++  det_load::NoteOpen(path, fd);  // apklayer patch (0156): identity of the library the linker is about to reserve (keeps errno)
++  return fd;
+ }
+ 
+ int OpenForGuest(const char* path, int flags, mode_t mode) {
+diff --git a/kernel_api/sys_mman_emulation.cc b/kernel_api/sys_mman_emulation.cc
+index 4b1c508..8006acd 100644
+--- a/kernel_api/sys_mman_emulation.cc
++++ b/kernel_api/sys_mman_emulation.cc
+@@ -30,6 +30,8 @@
+ // endregion
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/det_load.h"  // apklayer patch (0156)
++#include "berberis/base/hot_list.h"  // apklayer patch (0156)
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/prctl_helpers.h"
+ #include "berberis/base/tracing.h"
+@@ -82,9 +84,33 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
+   if (noreserve && (flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE) {
+     flags |= MAP_NORESERVE;
+   }
+-  void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
++  void* result = MAP_FAILED;
++  // apklayer patch (0156): the guest linker's library reservation gets a hint derived from the file it just opened (det_load.h). A taken hint
++  // is retried with the next probe; the last probe keeps whatever the kernel gave (or the plain mmap below if even that failed).
++  uint64_t det_identity;
++  if (det_load::Enabled() && det_load::IsReservationShape(addr, length, prot, flags) && det_load::Pending(&det_identity)) {
++    det_load::Consume();
++    for (unsigned probe = 0; probe < det_load::kProbes; probe++) {
++      void* hint = reinterpret_cast<void*>(det_load::Hint(det_identity, length, probe));
++      if (hint == nullptr) break;
++      void* got = mmap64(hint, length, ToHostProt(prot), flags, fd, offset);
++      if (got == MAP_FAILED || got == hint || probe + 1 == det_load::kProbes) {
++        result = got;
++        break;
++      }
++      munmap(got, length);
++    }
++  }
++  if (result == MAP_FAILED) {
++    result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
++  }
+   if (result != MAP_FAILED) {
+     UpdateGuestProt(prot, result, length);
++    // apklayer patch (0156): the hot list learns which file range an executable mapping is (and forgets what a MAP_FIXED mapping replaced).
++    if (flags & (MAP_FIXED | kMmapFixedNoReplace)) hot_list::NoteUnmap(reinterpret_cast<uintptr_t>(result), length);
++    if ((prot & PROT_EXEC) && fd >= 0 && !(flags & MAP_ANONYMOUS)) {
++      hot_list::NoteExecMapping(reinterpret_cast<uintptr_t>(result), length, fd, offset);
++    }
+   }
+   // region digitalis - zero .bss partial pages for ELF segment mappings
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+@@ -206,6 +232,7 @@ int MunmapForGuest(void* addr, size_t length) {
+ #endif
+   // endregion
+   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(addr), length);
++  hot_list::NoteUnmap(reinterpret_cast<uintptr_t>(addr), length);  // apklayer patch (0156)
+   return munmap(addr, length);
+ }
+ 
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..74cf9c0 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -29,6 +29,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/hot_list.h"  // apklayer patch (0156)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+@@ -43,6 +44,10 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0156): weak seam to the speculative translation queue of 0140 (see the REBASE NOTE in 0156). Without 0140 it stays null:
++// the hot list is then recorded and persisted but nothing consumes it.
++bool SpeculativeTranslateHint(GuestAddr pc) __attribute__((weak));
++
+ namespace {
+ 
+ // Syntax sugar.
+@@ -117,6 +122,7 @@ void InitTranslatorArch() {
+   // claimed for arm64 guest processes.
+   ClaimHostFaultSignals();
+   UpdateTranslationMode();
++  if (SpeculativeTranslateHint != nullptr) hot_list::SetSink(&SpeculativeTranslateHint);  // apklayer patch (0156)
+ }
+ 
+ // Exported for testing only.
+@@ -532,6 +538,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
++  hot_list::NoteHot(state->cpu.insn_addr);  // apklayer patch (0156): the region just got hot, remember its start for the next run
+   TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
+ }
+ 

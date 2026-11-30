@@ -1,0 +1,604 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: dense, lock-free front cache (guest pc -> host code) probed inline by indirect dispatch
+
+What: EmitIndirectDispatch (RET/BR/BLR of lite and heavy code) looked the target up in TableOfTables: main_table[pc>>24], then a 4-byte cell of a 64 MB
+child table. Every guest pc owns its own cell, so hot targets sit on different cache lines and different 4 KB pages (3 dependent loads, usually a
+TLB/L2 miss). New runtime_primitives/translation_front_cache.h: a 256 KB MAP_32BIT array of 8192 sets x 2 ways {pc, host code}, indexed by
+(pc>>2)&8191, mirroring the published lite/heavy regions. The dispatch is now: mov edx,eax; and edx,0x7ffc; cmp rax,[rdx*8+base]; jne slow;
+mov ecx,[rdx*8+base+8]; cmp rax,[rdx*8+base]; jne slow; jmp rcx; slow: jmp32 stub. The ONE shared stub (code pool, generated once) probes way 1 (the
+victim of way 0) and then walks the real table exactly like the old inline sequence (so the table walk leaves the sites: smaller misses, same
+semantics). Switch: berberis.tc_front=off / BERBERIS_TC_FRONT=off (old inline walk, no front cache, no hooks effect).
+The cache is maintained EXACTLY like the real slot under TranslationCache::mutex_ (no epoch needed): SetTranslatedAndUnlock mirrors the final real
+slot on every return (lite/heavy code published -> Publish; anything else, or an invalidated translation -> Clear), InvalidateGuestRange clears the
+pc of every entry its loop visits BEFORE resetting the real slot (same overlap rule, so SMC, munmap, ic ivau flushes are covered; a gear-up entry
+whose old lite region overlaps is visited too). Wrappers, interpreted/special entries and NotTranslated/Translating/Stop are never mirrored, so
+every state-machine transition (SetStop, wrapping, 0140 speculative abandon: its pc was never mirrored) is untouched. Entry updates use the order
+pc=~0; host=new; pc=new (release stores) and the reader compares pc again after loading host, so a concurrent rewrite is a miss, never a wrong
+jump (relies on x86 TSO load ordering; the whole file is x86-64 host only). An empty entry is {~0, kEntryExitGeneratedCode}: even a false hit
+is a correct generic exit. PAC/TBI-tagged pcs never equal a published pc: they miss and use the table walk (which masks the tag).
+The table reads were already lock-free (no mutex per lookup; AllocateIfNecessary only locks the first time a 16 MB region is touched), so there
+is no lock to remove; the miss cost was the sparse layout, which this fixes. No separate epoch/generation counter: it would only add a load per
+dispatch, the exact maintenance above makes stale entries impossible under the mutex (stale = same as a thread that loaded the slot before).
+Risk: medium. (1) A missed Clear = stale host code of invalidated guest code runs (SMC bug): the only writers of real slots are under mutex_ in
+SetTranslatedAndUnlock / InvalidateGuestRange / LockForTranslation (not mirrored) / AddUnsafe / SetStop; all audited, and the front is cleared on
+every path that sets NotTranslated. (2) rdx and rcx are always clobbered now (the old code clobbered them only when target==rax/rcx or under the
+optimized ABI); they are dead at a region exit, r8-r13 (optimized ABI mapped regs) are not touched, also not by the stub. (3) The new
+`Cmpq rax,[index*8+disp32]` base-less operand form (EmitIndexDispOperand) is assembled by the existing assembler but not used elsewhere with
+this scale: check the disassembly in the test. (4) 2 more instructions per indirect site than the old probe, ~+14 bytes at the site, the table
+walk moved out (-30 bytes) only when a site missed before: net code size about equal. (5) Collisions: 2 hot targets that are n*32 KB apart
+share a set (2 ways); there is no lazy fill from generated code on purpose (a lock-free fill would race with invalidation), only publish-time
+fill, so a hot region published long ago and evicted by later publishes falls back to the table walk (still correct).
+Expected gain (ESTIMATE, not measured): a hit saves 1 load of main_table and replaces a scattered 4-byte cell (new cache line and TLB entry per
+target) by a dense 256 KB working set; maybe 1-3% of the time of indirect-branch heavy code (virtual calls, RET without 0129) when hits are >70%,
+nothing if the working set of indirect targets fits the TLB anyway. The shared miss stub shares one indirect jmp (worse prediction on misses only).
+How to test: translation_front_cache_test (new: Publish/Lookup/Clear, 2 ways and eviction, republish from the victim way, null/tagged pcs miss,
+TranslationCache hooks: publish mirrors lite code, interpreted not mirrored, non-overlapping range keeps it, overlapping range drops it); the
+existing lite/heavy indirect branch tests (RET/BR/BLR in lite_translate_region tests, machine_ir_exec_test IndirectJump) with BERBERIS_TC_FRONT=on
+and =off; a self-modifying code run (write+ic ivau of a called function, then call it again) must run the new code; then a game. Module
+libberberis_arm64 (code_gen_lib all_to_x86_64, runtime_primitives).
+Dependencies/overlap: 0150 (indirect-branch inline cache) and 0156 (hot list) edit the same region of EmitIndirectDispatch/ExitRegionIndirect: this
+patch only replaces the table-walk part after EmitCheckSignalsAndMaybeReturn, an inline cache in front of it composes (its miss goes to this
+sequence). 0118 (low slots) and 0103 (chaining) are direct exits and do not use it; hooks sit beside their scopes in translation_cache.cc
+(declared after low_slot_scope). 0129 (native RET) and its resync stub call EmitIndirectDispatch and get the front cache. 0149 untouched.
+
+diff --git a/Android.bp b/Android.bp
+index ad19f1f..cc7c539 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -773,6 +773,7 @@ cc_test {
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+         "runtime_primitives/exec_region_elf_backed_test.cc",
+         "runtime_primitives/translation_cache_test.cc",
++        "runtime_primitives/translation_front_cache_test.cc",  // apklayer patch (0157)
+         "test_utils/code_window_tests_main.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 7415891..4c5b29d 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -32,8 +32,10 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/instrument/trampolines.h"
+ #include "berberis/kernel_api/run_guest_syscall.h"
++#include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0157)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/translation_front_cache.h"  // apklayer patch (0157)
+ 
+ namespace berberis {
+ 
+@@ -56,6 +58,39 @@ void EmitCheckSignalsAndMaybeReturn(x86_64::Assembler* as) {
+   as->Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
+ }
+ 
++// apklayer patch (0157): the shared slow path of the front cache probe (runtime_primitives/translation_front_cache.h). Entered by `jmp` from an
++// indirect dispatch whose way 0 missed: rax = guest pc, rdx = pc & 0x7ffc (set index * 4); rcx/rdx are scratch (every dispatch clobbers
++// them), nothing else is touched. Probes way 1 (the victim of way 0), then walks the real table exactly like the old inline sequence.
++HostCodeAddr GetFrontMissStub(const TranslationFrontCache* front) {
++  static const HostCodeAddr stub = [front]() -> HostCodeAddr {
++    MachineCode mc;
++    x86_64::Assembler as(&mc);
++    using A = x86_64::Assembler;
++    const int32_t disp = front->base_disp32();
++    A::Label* table = as.MakeLabel();
++    as.Cmpq(as.rax, {.index = as.rdx, .scale = A::kTimesEight, .disp = disp + 16});
++    as.Jcc(A::Condition::kNotEqual, *table);
++    as.Movl(as.rcx, {.index = as.rdx, .scale = A::kTimesEight, .disp = disp + 24});
++    as.Cmpq(as.rax, {.index = as.rdx, .scale = A::kTimesEight, .disp = disp + 16});
++    as.Jcc(A::Condition::kNotEqual, *table);
++    as.Jmp(as.rcx);
++    as.Bind(table);
++    auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
++    as.Movq(as.rdx, as.rax);
++    as.Shrq(as.rdx, int8_t{24});
++    as.Andl(as.rdx, 0xff'ffff);
++    as.Movq(as.rcx, std::bit_cast<uint64_t>(main_table_ptr));
++    as.Movq(as.rcx, {.base = as.rcx, .index = as.rdx, .scale = A::kTimesEight});
++    as.Movq(as.rdx, as.rax);
++    as.Andl(as.rdx, 0xff'ffff);
++    as.Movl(as.rcx, {.base = as.rcx, .index = as.rdx, .scale = A::kTimesFour});
++    as.Jmp(as.rcx);
++    as.Finalize();
++    return GetDefaultCodePoolInstance()->Add(&mc);
++  }();
++  return stub;
++}
++
+ }  // namespace
+ 
+ void GenTrampolineAdaptor(MachineCode* mc,
+@@ -172,6 +207,27 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ 
+   EmitCheckSignalsAndMaybeReturn(as);
+ 
++  // apklayer patch (0157): probe the dense front cache first (way 0 inline; the entry's pc is compared again after the host code is
++  // loaded, see the update protocol in translation_front_cache.h); a miss goes to the shared stub (way 1, then the table walk).
++  // Scratch: rdx, rcx (the old sequence clobbers both in every configuration that matters: target == rax / optimized ABI).
++  if (TranslationFrontCache* front = TranslationFrontCache::GetInstance()) {
++    using A = x86_64::Assembler;
++    const int32_t disp = front->base_disp32();
++    const HostCodeAddr stub = GetFrontMissStub(front);
++    A::Label* slow = as->MakeLabel();
++    as->Movl(as->rdx, as->rax);
++    as->Andl(as->rdx, int32_t{TranslationFrontCache::kIndexMask});
++    as->Cmpq(as->rax, {.index = as->rdx, .scale = A::kTimesEight, .disp = disp});
++    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Movl(as->rcx, {.index = as->rdx, .scale = A::kTimesEight, .disp = disp + 8});
++    as->Cmpq(as->rax, {.index = as->rdx, .scale = A::kTimesEight, .disp = disp});
++    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Jmp(as->rcx);
++    as->Bind(slow);
++    as->Jmp32(stub);
++    return;
++  }
++
+   auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
+ 
+   // Rax holds insn_addr. We use target and/or rcx/rdx for scratches.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_front_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_front_cache.h
+new file mode 100644
+index 0000000..c88713f
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_front_cache.h
+@@ -0,0 +1,270 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0157): a dense, low-memory front cache of the translation cache, probed inline by EmitIndirectDispatch.
++//
++// WHY. An indirect branch (RET, BR, BLR) of translated code looks its target up in TableOfTables: main_table[pc >> 24] (a pointer), then
++// child[pc & 0xffffff] (4 bytes). The child tables are 64 MB each and every guest pc owns its own 4-byte cell, so the cells of the hot
++// targets sit on different cache lines AND on different 4 KB pages (one TLB entry per target page, 3 dependent loads, the last one
++// usually a miss). Here the published lite/heavy regions are mirrored into a 256 KB array indexed by (pc >> 2) & 8191, entries of
++// {pc, host code}: the whole front cache is 64 pages and mostly stays in L2.
++//
++// LAYOUT. 8192 sets of two 16-byte entries {uint64 pc; uint32 host; uint32 pad}. Way 0 is probed inline by the dispatch (generated code,
++// see EmitIndirectDispatch); way 1 (the victim of way 0) and the full table walk are in one shared stub. The arena is mapped with
++// MAP_32BIT so that the probe uses a sign-extended disp32: `cmp rax, [rdx*8 + base]` with rdx = pc & 0x7ffc (set index * 4).
++// An empty entry holds pc = ~0 and host = kEntryExitGeneratedCode (rax = pc, the dispatcher resolves it), so even an impossible false hit
++// is a correct (generic) exit. A tagged pc (PAC/TBI bits above bit 47) never equals a published pc: it simply misses and the shared stub
++// walks the table, which masks those bits.
++//
++// KEEPING IT TRUE (no epoch needed: the cache is maintained exactly like the real slot, under TranslationCache::mutex_).
++//   - SetTranslatedAndUnlock: after the real slot is final, the front entry of pc becomes the published code if the pc is now lite/heavy
++//     code and the real slot holds it, else it is cleared (also on the early return of an invalidated translation).
++//   - InvalidateGuestRange: Clear(pc) for every entry the loop visits (the same set whose real slot is reset), BEFORE the real slot is reset.
++//   - Nothing else changes a slot to a different code: LockForTranslation (gear-up) leaves the old lite code valid in the front like it
++//     stays valid for a thread that loaded the slot a moment before; SetStop only touches a not-translated pc (never mirrored);
++//     wrappers are never mirrored (always read from the table).
++// Only the singleton TranslationCache feeds it. Host code is never freed or reused (CodePool), so a thread that still jumps to an older
++// region only runs valid, old code, exactly as with a stale real-slot load.
++//
++// READERS ARE LOCK FREE. Entry update protocol (writers hold TranslationCache::mutex_): pc = ~0; host = new; pc = new pc (all release
++// stores; x86 keeps the order). A reader loads pc, compares, loads host, compares pc AGAIN: an entry that was rewritten in between fails
++// the second compare and goes to the slow path. (Generated code relies on x86-64 TSO load/load ordering.)
++//
++// ON unless BERBERIS_TC_FRONT=off (property berberis.tc_front=off). Off, or no arena below 2 GB, or not an x86-64 host: GetInstance()
++// returns nullptr and EmitIndirectDispatch emits its old inline table walk.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_FRONT_CACHE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_FRONT_CACHE_H_
++
++#include <sys/mman.h>
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
++
++namespace berberis {
++
++inline std::atomic<int>& TranslationFrontCacheTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool TranslationFrontCacheEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_TC_FRONT", "berberis.tc_front");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = TranslationFrontCacheTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++class TranslationFrontCache {
++ public:
++  static constexpr uint32_t kSets = 8192;
++  static constexpr uint32_t kIndexMask = (kSets - 1) << 2;  // (pc & kIndexMask) * 8 = byte offset of the set
++  static constexpr uint64_t kEmpty = ~uint64_t{0};
++
++  struct Entry {
++    std::atomic<uint64_t> pc;
++    std::atomic<uint32_t> host;
++    uint32_t pad;
++  };
++  struct Set {
++    Entry way[2];
++  };
++  static_assert(sizeof(Entry) == 16 && sizeof(Set) == 32);
++  static constexpr size_t kArenaBytes = sizeof(Set) * kSets;
++
++  // The process-wide instance (nullptr: disabled / no low arena / host entries not initialized yet).
++  static TranslationFrontCache* GetInstance() {
++    static std::atomic<TranslationFrontCache*> instance{nullptr};
++    static std::atomic<bool> failed{false};
++    static std::mutex mutex;
++    TranslationFrontCache* p = instance.load(std::memory_order_acquire);
++    if (p != nullptr) {
++      return p->arena_ != nullptr && TranslationFrontCacheEnabled() ? p : nullptr;
++    }
++    if (failed.load(std::memory_order_relaxed) || !TranslationFrontCacheEnabled() ||
++        kEntryExitGeneratedCode == 0) {
++      return nullptr;
++    }
++    std::lock_guard<std::mutex> lock(mutex);
++    p = instance.load(std::memory_order_acquire);
++    if (p == nullptr) {
++      p = new TranslationFrontCache();  // never destroyed: generated code may run during teardown
++      if (p->arena_ == nullptr) {
++        failed.store(true, std::memory_order_relaxed);
++        return nullptr;
++      }
++      instance.store(p, std::memory_order_release);
++    }
++    return p->arena_ != nullptr ? p : nullptr;
++  }
++
++  // Tests build private instances (the arena is its own mapping).
++  TranslationFrontCache() : empty_host_(kEntryExitGeneratedCode) { arena_ = MapArena(); InitEntries(); }
++  TranslationFrontCache(const TranslationFrontCache&) = delete;
++  TranslationFrontCache& operator=(const TranslationFrontCache&) = delete;
++  ~TranslationFrontCache() {
++    if (arena_ != nullptr) {
++      munmap(arena_, kArenaBytes);
++    }
++  }
++
++  bool valid() const { return arena_ != nullptr; }
++  // The low address of the arena (fits a sign-extended disp32 together with kArenaBytes), 0 if there is none.
++  int32_t base_disp32() const { return static_cast<int32_t>(reinterpret_cast<uintptr_t>(arena_)); }
++
++  // Writers: the caller holds TranslationCache::mutex_ (single writer).
++  void Publish(GuestAddr pc, HostCodeAddr host) {
++    if (arena_ == nullptr || pc == kEmpty || host == 0) {
++      return;
++    }
++    Set& set = SetOf(pc);
++    Entry& e0 = set.way[0];
++    Entry& e1 = set.way[1];
++    const uint64_t p0 = e0.pc.load(std::memory_order_relaxed);
++    if (p0 == pc) {
++      Write(e0, pc, host);
++      return;
++    }
++    if (e1.pc.load(std::memory_order_relaxed) == pc) {
++      Write(e1, kEmpty, empty_host_);
++    }
++    if (p0 != kEmpty) {
++      Write(e1, p0, e0.host.load(std::memory_order_relaxed));  // the old way 0 becomes the victim
++    }
++    Write(e0, pc, host);
++  }
++
++  void Clear(GuestAddr pc) {
++    if (arena_ == nullptr || pc == kEmpty) {
++      return;
++    }
++    Set& set = SetOf(pc);
++    for (Entry& e : set.way) {
++      if (e.pc.load(std::memory_order_relaxed) == pc) {
++        Write(e, kEmpty, empty_host_);
++      }
++    }
++  }
++
++  // The same lookup as the generated code (way 0, then way 1, each with the second pc check); 0 if absent.
++  HostCodeAddr Lookup(GuestAddr pc) const {
++    if (arena_ == nullptr || pc == kEmpty) {
++      return 0;
++    }
++    const Set& set = SetOf(pc);
++    for (const Entry& e : set.way) {
++      if (e.pc.load(std::memory_order_acquire) == pc) {
++        HostCodeAddr host = e.host.load(std::memory_order_acquire);
++        if (e.pc.load(std::memory_order_acquire) == pc) {
++          return host;
++        }
++      }
++    }
++    return 0;
++  }
++
++ private:
++  Set& SetOf(GuestAddr pc) const { return arena_[(pc >> 2) & (kSets - 1)]; }
++
++  static void Write(Entry& e, uint64_t pc, HostCodeAddr host) {
++    e.pc.store(kEmpty, std::memory_order_release);
++    e.host.store(host, std::memory_order_release);
++    e.pc.store(pc, std::memory_order_release);
++  }
++
++  static Set* MapArena() {
++#if defined(__x86_64__) && defined(MAP_32BIT)
++    void* p = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++    if (p == MAP_FAILED) {
++      return nullptr;
++    }
++    // The probe's displacement is base + offset <= base + kArenaBytes: it must stay a positive int32.
++    if (reinterpret_cast<uintptr_t>(p) + kArenaBytes + 64 > 0x7fff'ffffu) {
++      munmap(p, kArenaBytes);
++      return nullptr;
++    }
++    return static_cast<Set*>(p);
++#else
++    return nullptr;
++#endif
++  }
++
++  void InitEntries() {
++    if (arena_ == nullptr) {
++      return;
++    }
++    for (uint32_t i = 0; i < kSets; ++i) {
++      for (Entry& e : arena_[i].way) {
++        e.pc.store(kEmpty, std::memory_order_relaxed);
++        e.host.store(empty_host_, std::memory_order_relaxed);
++      }
++    }
++    std::atomic_thread_fence(std::memory_order_release);
++  }
++
++  Set* arena_ = nullptr;
++  HostCodeAddr empty_host_;
++};
++
++// Scope guard for SetTranslatedAndUnlock, declared right after its lock_guard: runs on every return with the cache mutex held and mirrors
++// the final real slot (`slot`, the entry's own cell) into the front cache.
++class TranslationFrontPublishScope {
++ public:
++  TranslationFrontPublishScope(bool active,
++                               GuestAddr pc,
++                               bool is_code,
++                               HostCodeAddr code,
++                               const std::atomic<HostCodeAddr>* slot)
++      : active_(active), pc_(pc), is_code_(is_code), code_(code), slot_(slot) {}
++  ~TranslationFrontPublishScope() {
++    if (!active_) {
++      return;
++    }
++    TranslationFrontCache* front = TranslationFrontCache::GetInstance();
++    if (front == nullptr) {
++      return;
++    }
++    if (is_code_ && slot_->load(std::memory_order_relaxed) == code_) {
++      front->Publish(pc_, code_);
++    } else {
++      front->Clear(pc_);
++    }
++  }
++  TranslationFrontPublishScope(const TranslationFrontPublishScope&) = delete;
++  TranslationFrontPublishScope& operator=(const TranslationFrontPublishScope&) = delete;
++
++ private:
++  bool active_;
++  GuestAddr pc_;
++  bool is_code_;
++  HostCodeAddr code_;
++  const std::atomic<HostCodeAddr>* slot_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_FRONT_CACHE_H_
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 41660f5..26b00aa 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
++#include "berberis/runtime_primitives/translation_front_cache.h"  // apklayer patch (0157)
+ 
+ namespace berberis {
+ 
+@@ -112,6 +113,13 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+       guest_size,
+       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
+       code.code);
++  // apklayer patch (0157): mirrors the final real slot into the front cache on every return (declared after low_slot_scope: runs first, mutex_ held).
++  TranslationFrontPublishScope front_scope(
++      this == GetInstance(),
++      pc,
++      kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++      code.code,
++      entry->host_code);
+ 
+   auto current = entry->host_code->load();
+ 
+@@ -304,6 +312,9 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // code not yet translated) lets the caller skip that very expensive step.
+   bool invalidated_executable = false;
+ 
++  // apklayer patch (0157): the front cache is cleared for exactly the entries visited below, before their real slot changes.
++  TranslationFrontCache* front = this == GetInstance() ? TranslationFrontCache::GetInstance() : nullptr;
++
+   while (first != guest_entries_.end()) {
+     auto curr = first++;
+     auto guest_pc = curr->first;
+@@ -317,6 +328,10 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       break;
+     }
+ 
++    if (front != nullptr) {
++      front->Clear(guest_pc);  // apklayer patch (0157)
++    }
++
+     HostCodeAddr current = entry->host_code->load();
+ 
+     if (current == kEntryInvalidating) {
+diff --git a/runtime_primitives/translation_front_cache_test.cc b/runtime_primitives/translation_front_cache_test.cc
+new file mode 100644
+index 0000000..ee309fe
+--- /dev/null
++++ b/runtime_primitives/translation_front_cache_test.cc
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0157)
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/translation_front_cache.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr GuestAddr kPc = 0x7000'0000'1230;
++// Same set as kPc: (pc >> 2) & 8191 equal.
++constexpr GuestAddr kSameSet1 = kPc + (uint64_t{8192} << 2);
++constexpr GuestAddr kSameSet2 = kPc + (uint64_t{16384} << 2);
++
++TEST(TranslationFrontCache, PublishLookupClear) {
++  TranslationFrontCache front;
++  if (!front.valid()) {
++    GTEST_SKIP() << "no low arena";
++  }
++  EXPECT_EQ(front.Lookup(kPc), 0u);
++  front.Publish(kPc, 0x1000);
++  EXPECT_EQ(front.Lookup(kPc), 0x1000u);
++  front.Publish(kPc, 0x2000);  // republished (gear-up): same pc, new code
++  EXPECT_EQ(front.Lookup(kPc), 0x2000u);
++  front.Clear(kPc);
++  EXPECT_EQ(front.Lookup(kPc), 0u);
++}
++
++TEST(TranslationFrontCache, TwoWaysAndEviction) {
++  TranslationFrontCache front;
++  if (!front.valid()) {
++    GTEST_SKIP() << "no low arena";
++  }
++  front.Publish(kPc, 0x1000);
++  front.Publish(kSameSet1, 0x2000);  // way 0 takes it, kPc moves to way 1
++  EXPECT_EQ(front.Lookup(kPc), 0x1000u);
++  EXPECT_EQ(front.Lookup(kSameSet1), 0x2000u);
++  front.Publish(kSameSet2, 0x3000);  // the oldest (kPc) is evicted
++  EXPECT_EQ(front.Lookup(kPc), 0u);
++  EXPECT_EQ(front.Lookup(kSameSet1), 0x2000u);
++  EXPECT_EQ(front.Lookup(kSameSet2), 0x3000u);
++  front.Clear(kSameSet1);  // clearing the victim way leaves the other
++  EXPECT_EQ(front.Lookup(kSameSet1), 0u);
++  EXPECT_EQ(front.Lookup(kSameSet2), 0x3000u);
++}
++
++TEST(TranslationFrontCache, RepublishFromVictimWay) {
++  TranslationFrontCache front;
++  if (!front.valid()) {
++    GTEST_SKIP() << "no low arena";
++  }
++  front.Publish(kPc, 0x1000);
++  front.Publish(kSameSet1, 0x2000);  // kPc in way 1
++  front.Publish(kPc, 0x4000);        // back to way 0 with the new code, no duplicate left in way 1
++  EXPECT_EQ(front.Lookup(kPc), 0x4000u);
++  front.Clear(kPc);
++  EXPECT_EQ(front.Lookup(kPc), 0u);
++  EXPECT_EQ(front.Lookup(kSameSet1), 0x2000u);
++}
++
++TEST(TranslationFrontCache, NullAndTaggedPcsMiss) {
++  TranslationFrontCache front;
++  if (!front.valid()) {
++    GTEST_SKIP() << "no low arena";
++  }
++  front.Publish(kPc, 0x1000);
++  EXPECT_EQ(front.Lookup(0), 0u);
++  EXPECT_EQ(front.Lookup(~uint64_t{0}), 0u);
++  EXPECT_EQ(front.Lookup(kPc | (uint64_t{0xb4} << 56)), 0u);  // TBI tag: not the published pc
++  front.Publish(~uint64_t{0}, 0x1000);                         // the empty marker is never published
++  EXPECT_EQ(front.Lookup(~uint64_t{0}), 0u);
++}
++
++// The hooks of the singleton cache: publish mirrors lite/heavy code, a range invalidation removes it, other kinds are not mirrored.
++TEST(TranslationFrontCache, TranslationCacheHooks) {
++  HostCodeAddr saved_exit = kEntryExitGeneratedCode;
++  if (kEntryExitGeneratedCode == 0) {
++    kEntryExitGeneratedCode = 0x1000;  // host entries are not installed in this test binary
++  }
++  TranslationFrontCacheTestOverride().store(1);
++  TranslationFrontCache* front = TranslationFrontCache::GetInstance();
++  if (front == nullptr) {
++    TranslationFrontCacheTestOverride().store(-1);
++    kEntryExitGeneratedCode = saved_exit;
++    GTEST_SKIP() << "no front cache";
++  }
++  TranslationCache* tc = TranslationCache::GetInstance();
++  constexpr GuestAddr kLite = 0x5555'0000'1000;
++  constexpr GuestAddr kOther = 0x5555'0000'2000;
++
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(kLite, 0);
++  ASSERT_NE(entry, nullptr);
++  tc->SetTranslatedAndUnlock(kLite, entry, 16, GuestCodeEntry::Kind::kLiteTranslated, {0x3000'0000, 64});
++  EXPECT_EQ(front->Lookup(kLite), 0x3000'0000u);
++
++  entry = tc->AddAndLockForTranslation(kOther, 0);
++  ASSERT_NE(entry, nullptr);
++  tc->SetTranslatedAndUnlock(kOther, entry, 16, GuestCodeEntry::Kind::kInterpreted, {0x3000'1000, 64});
++  EXPECT_EQ(front->Lookup(kOther), 0u);
++
++  // An unrelated range keeps it, an overlapping one drops it.
++  tc->InvalidateGuestRange(kLite + 64, kLite + 128);
++  EXPECT_EQ(front->Lookup(kLite), 0x3000'0000u);
++  EXPECT_TRUE(tc->InvalidateGuestRange(kLite + 8, kLite + 12));
++  EXPECT_EQ(front->Lookup(kLite), 0u);
++  tc->InvalidateGuestRange(kOther, kOther + 16);
++
++  TranslationFrontCacheTestOverride().store(-1);
++  kEntryExitGeneratedCode = saved_exit;
++}
++
++}  // namespace
++
++}  // namespace berberis

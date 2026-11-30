@@ -1,0 +1,469 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier fuses the LL/SC compare-exchange loop (ldxr; cmp; b.ne; stxr; cbnz) into one LOCK CMPXCHG and emits STSET/STCLR/STEOR (LDSET/LDCLR/LDEOR with Rt=XZR) as one LOCK OR/AND/XOR, on by default (berberis.lite_atomics_cas=off, berberis.lite_atomics_lse=off, or berberis.lite_atomics=off)
+
+WHAT, state found: LSE instructions (LDADD/LDCLR/LDSET/LDEOR, LDSMAX.., SWP, CAS, CASP, acquire/release variants) were already translated by the lite tier (LDADD = LOCK XADD, SWP =
+XCHG, CAS = LOCK CMPXCHG, LDSET/LDCLR/LDEOR/min/max = LOCK CMPXCHG loop); ldxr/alu/stxr/cbnz fetch-add/sub/and/or/xor/exchange loops were already fused by 0126. Two gaps remain:
+(1) the compare-exchange loop (std::atomic compare_exchange on armv8.0; mutex fast paths): ldaxr/ldxr Wd,[Xn]; cmp Wd,Wm | cmp Wd,#imm12; b.ne fail; stlxr/stxr Ws,Wt,[Xn] (Wt may be
+WZR); cbnz Ws,retry. It still ran the full 0084 emulation (about 40 host instructions and two region exits). New: lite_atomics.h MatchCasIdiom + LiteTranslator::TryEmitFusedCas: entry
+lock, RAX = expected, LOCK CMPXCHG [Xn],Wt; success: counter bump (0084) and Ws = 0; unlock; Wd = RAX; reservation cleared; then `cmp Wd,expected` (flags live) and BranchCond(NE) to the
+b.ne's target; the idiom's five words are consumed in one handler (the region cannot be cut between the compare and the store).
+EXIT VALUES: success: Wd = loaded value (zero-extended), memory = Wt, Ws = 0, NZCV of the cmp (Z,C), falls through past the cbnz. Failure: Wd = value found, memory unchanged, Ws UNCHANGED
+(the loop never executes the stxr; the fused code copies the old Ws and only zeroes it on success), NZCV of the cmp, branch taken. W compares use the low 32 bits (CMPXCHGL, upper bits of
+the expected register ignored). The reservation is cleared also on failure (the loop leaves it set until a clrex; a monitor may always be cleared, so no observable ARM behaviour).
+(2) STSET/STCLR/STEOR (Rt=XZR, result discarded, what compilers emit for atomic |=, &=, ^= and fetch_* with unused result): were a CMPXCHG retry loop with an initial load; now one
+LOCK OR/AND/XOR (b,w,l,q; LDCLR ANDs with ~Xs). New assembler instructions LockAnd/LockOr/LockXor b,w,l,q (insn_def_x86.json, insn_def_x86_64.json). Fault recovery as LDADD.
+RISK: (a) ABA: the true CAS semantic (success iff memory == expected at the atomic step) is what the loop's outcome means: the value was compared equal after the load, so a value that went
+A->B->A in between would pass the loop's STXR check only if no peer wrote the granule (arm64) and passes CMPXCHG here; both outcomes are legal executions of the original
+(linearisable CAS). Peers' emulated LDXR..STXR (0084) still fail: the counter is bumped under the entry lock on success. Plain stores/LSE stay invisible to the counter as in 0084/0126.
+(b) region cut: all five words must lie inside the region and the same 4 KB page, else the normal path; the fused handler emits b.ne itself (needs forward offset >= 12, so the target is
+outside the idiom). (c) temps: up to 6 temps; short pool = fallback (nothing but loads emitted). (d) A fault in CMPXCHG unlocks and exits at the ldxr's pc (interpreter re-runs and raises
+it); misaligned exclusives do not fault on x86 (as in the emulation today; split-line LOCK is slow, correct). (e) TBI: the base is masked by ApplyTbi before the fusion. (f) 128-bit
+LDXP/STXP, ldxr+cbnz test-and-set (spin) loops and cmp forms with shifts/extends are NOT recognised: unchanged path. (g) New JSON encodings need the assembler generator at build
+time (nothing built here); names follow the existing "Lock Xadd/CmpXchg" entries.
+EXPECTED GAIN (estimate, not measured): the CAS idiom drops from ~40 to ~30 host instructions with one locked op plus the lock-word xchg instead of two CMPXCHG-class ops and counter
+traffic; ~1.5x on that idiom, and the region continues past the cbnz. STSET/STCLR/STEOR: one locked op instead of load + cmpxchg loop (~3x on contended or uncontended). Whole-game effect
+well under 1% (these are not on the hot path of rendering/JIT), more only for lock-heavy Unity/IL2CPP code.
+HOW TO TEST: lite_translate_region_exec_tests.cc: FusedCasMatchesTheLoop (loop vs fused, success and failure paths, W/X, cmp reg/imm, wzr store: x1,x2,x8,x10, memory, NZCV,
+epoch counter), LiteAtomicsRecognizer.CasIdiom, StAtomicsWithoutResult (12 encodings, loop vs fused vs arithmetic). Run on the x86 host with BERBERIS_LITE_ATOMICS_CAS=off /
+BERBERIS_LITE_ATOMICS_LSE=off for the A/B.
+DEPENDENCIES / OVERLAP: needs 0126 (lite_atomics.h, TryEmitFusedLlsc, LiteAtomicsScope) and 0084. Touches lite_atomics.h and the kLdxr/kLdclr cases of
+lite_translator_int_carry_excl.inc like 0126 only; 0131 (compare-branch fusion) and 0135 (joins/diamonds) also touch BranchCond/B.cond handling: the call here is the plain
+BranchCond(kNe, offset) with pending NZCV, independent of them. 0130 (const prop) flushes at exclusives already.
+
+---
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 515acf9..060fdbf 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1792,6 +1792,42 @@
+         { "class": "Mem32", "usage": "use_def" }
+       ]
+     },
++    {
++      "encodings": {
++        "Lock Andb": { "opcodes": [ "F0", "20" ], "type": "reg_to_rm" },
++        "Lock Orb": { "opcodes": [ "F0", "08" ], "type": "reg_to_rm" },
++        "Lock Xorb": { "opcodes": [ "F0", "30" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem8", "usage": "use_def" },
++        { "class": "GeneralReg8", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
++    {
++      "encodings": {
++        "Lock Andw": { "opcodes": [ "F0", "66", "21" ], "type": "reg_to_rm" },
++        "Lock Orw": { "opcodes": [ "F0", "66", "09" ], "type": "reg_to_rm" },
++        "Lock Xorw": { "opcodes": [ "F0", "66", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem16", "usage": "use_def" },
++        { "class": "GeneralReg16", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
++    {
++      "encodings": {
++        "Lock Andl": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
++        "Lock Orl": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
++        "Lock Xorl": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem32", "usage": "use_def" },
++        { "class": "GeneralReg32", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
+     {
+       "encodings": {
+         "Lock Xaddb": { "opcodes": [ "F0", "0F", "C0" ], "type": "reg_to_rm" },
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86_64.json b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+index 830891c..c745819 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86_64.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+@@ -519,6 +519,18 @@
+         { "class": "FLAGS", "usage": "def" }
+       ]
+     },
++    {
++      "encodings": {
++        "Lock Andq": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
++        "Lock Orq": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
++        "Lock Xorq": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem64", "usage": "use_def" },
++        { "class": "GeneralReg64", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
+     {
+       "encodings": {
+         "Lock Xaddq": { "opcodes": [ "F0", "0F", "C1" ], "type": "reg_to_rm" },
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index ac05454..77862cf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -73,6 +73,27 @@ inline bool LiteAtomicsEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0153): the switches of the two additions below, each also off with berberis.lite_atomics=off (env BERBERIS_LITE_ATOMICS):
++//  * berberis.lite_atomics_cas (env BERBERIS_LITE_ATOMICS_CAS): the compare-exchange loop idiom (MatchCasIdiom, TryEmitFusedCas),
++//  * berberis.lite_atomics_lse (env BERBERIS_LITE_ATOMICS_LSE): LDSET/LDCLR/LDEOR with Rt = XZR (STSET/STCLR/STEOR) as one LOCK OR/AND/XOR.
++// Each is ON unless its value is "off".
++inline bool LiteAtomicsSubEnabled(const char* env, const char* prop, bool* cache_ready, bool* cache) {
++  if (!*cache_ready) {
++    ConfigStr config(env, prop);
++    *cache = config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    *cache_ready = true;
++  }
++  return *cache;
++}
++inline bool LiteAtomicsCasEnabled() {
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_CAS", "berberis.lite_atomics_cas", &ready, &value);
++}
++inline bool LiteAtomicsLseEnabled() {
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_LSE", "berberis.lite_atomics_lse", &ready, &value);
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+@@ -191,6 +212,76 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+   return true;
+ }
+ 
++// apklayer patch (0153): the compare-exchange loop of std::atomic compare_exchange_strong/weak on armv8.0 (clang/gcc, ldaxr/stlxr or ldxr/stxr):
++//   retry: ldxr/ldaxr Wd, [Xn]
++//          cmp Wd, Wm | cmp Wd, #imm12        (SUBS WZR, ...; no shift)
++//          b.ne fail                          (forward, to a target at or after the instruction after the cbnz)
++//          stxr/stlxr Ws, Wt, [Xn]            (Wt may be WZR)
++//          cbnz Ws, retry
++// Architectural outcome of the loop run to its exit: success (the loaded value equals the expected one at some iteration whose STXR succeeds):
++// Wd = the loaded value (= expected), memory = Wt, Ws = 0, flags of the cmp (Z, C set), falls through to the instruction after the cbnz.
++// Failure: Wd = the value loaded, memory unchanged, Ws UNCHANGED, flags of the cmp, branch to `fail`. One LOCK CMPXCHG (expected -> Wt) is a
++// legal single iteration with exactly these results (a failing CMPXCHG leaves the current value in RAX, which is what the next iteration of the
++// loop would have loaded and the cmp then decides on; a value that changed between the load and the CMPXCHG is just an iteration whose STXR
++// failed). The expected register is read once, so Wm must not be the load's or the status register (they are written first).
++struct CasIdiom {
++  bool is64;
++  uint8_t old_reg;     // the load's Rt
++  uint8_t base_reg;    // Rn of the load and the store
++  uint8_t status_reg;  // Rs of the store (never 31)
++  uint8_t new_reg;     // Rt of the store (31 = zero)
++  uint8_t exp_reg;     // Rm of the cmp (never 31); unused with has_imm
++  bool has_imm;
++  uint32_t imm;        // 12-bit unsigned immediate of the cmp
++  int32_t branch_offset;  // of the b.ne, relative to its own address (>= 12)
++};
++
++inline bool MatchCasIdiom(const uint32_t* w, unsigned avail, uint64_t pc, CasIdiom* out) {
++  using namespace llsc_idiom_internal;
++  if (avail < 5) return false;
++  const uint32_t ldx = w[0];
++  if ((ldx & 0xBFFF7C00u) != 0x885F7C00u) return false;
++  const bool is64 = (ldx >> 30) & 1u;
++  const unsigned old_reg = ldx & 31u;
++  const unsigned base = (ldx >> 5) & 31u;
++  if (old_reg == 31 || old_reg == base) return false;
++
++  const uint32_t c = w[1];
++  if (static_cast<bool>(c >> 31) != is64) return false;
++  if ((c & 31u) != 31u || ((c >> 5) & 31u) != old_reg) return false;  // SUBS WZR/XZR, Wd, ...
++  CasIdiom m{};
++  m.is64 = is64;
++  m.old_reg = static_cast<uint8_t>(old_reg);
++  m.base_reg = static_cast<uint8_t>(base);
++  if ((c & 0x7FE0FC00u) == 0x6B000000u) {  // cmp Wd, Wm (LSL #0)
++    const unsigned rm = (c >> 16) & 31u;
++    if (rm == 31 || rm == old_reg) return false;
++    m.exp_reg = static_cast<uint8_t>(rm);
++  } else if ((c & 0x7FC00000u) == 0x71000000u) {  // cmp Wd, #imm12 (no LSL #12)
++    m.has_imm = true;
++    m.imm = (c >> 10) & 0xFFFu;
++  } else {
++    return false;
++  }
++
++  const uint32_t b = w[2];
++  if ((b & 0xFF00001Fu) != 0x54000001u) return false;  // b.ne
++  int64_t imm19 = (b >> 5) & 0x7FFFFu;
++  if (imm19 & 0x40000) imm19 -= 0x80000;
++  if (imm19 < 3) return false;  // the target must not be inside the idiom (nor behind it: backward)
++  m.branch_offset = static_cast<int32_t>(imm19 * 4);
++
++  unsigned rs, rt;
++  if (!IsStxr(w[3], is64, base, &rs, &rt)) return false;
++  if (rs == 31 || rs == old_reg || rs == base || rs == rt || rt == old_reg) return false;
++  if (!m.has_imm && rs == m.exp_reg) return false;
++  if (!IsCbnzTo(w[4], pc + 16, pc, rs)) return false;
++  m.status_reg = static_cast<uint8_t>(rs);
++  m.new_reg = static_cast<uint8_t>(rt);
++  *out = m;
++  return true;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_LITE_ATOMICS_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..381cd91 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -773,6 +773,122 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscExchangeZeroAndFallbacks) {
+   EXPECT_EQ(state_.cpu.x[10], 0u);
+ }
+ 
++// apklayer patch (0153): the compare-exchange loop (ldxr; cmp; b.ne; stxr; cbnz) fused into one LOCK CMPXCHG leaves what the loop leaves, on the
++// success path and on the failure (branch) path: Wd, Ws (unchanged on failure), flags, memory, the epoch counter (bumped only on success).
++TEST_F(Arm64LiteTranslateRegionTest, FusedCasMatchesTheLoop) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;  // 5 words; the b.ne targets the word after the cbnz
++    bool is64;
++    bool imm;
++  };
++  const uint32_t kBneFwd12 = 0x54000061;  // b.ne +12
++  const uint32_t kCbnz16 = 0x35ffff8a;    // cbnz w10, -16
++  const std::vector<Case> cases = {
++      {"cas w", {0x885ffc08, 0x6b01011f, kBneFwd12, 0x880afc02, kCbnz16}, false, false},   // ldaxr w8; cmp w8,w1; b.ne; stlxr w10,w2; cbnz
++      {"cas x", {0xc85ffc08, 0xeb01011f, kBneFwd12, 0xc80afc02, kCbnz16}, true, false},
++      {"cas w plain", {0x885f7c08, 0x6b01011f, kBneFwd12, 0x880a7c02, kCbnz16}, false, false},
++      {"cas w #7", {0x885ffc08, 0x71001d1f, kBneFwd12, 0x880afc02, kCbnz16}, false, true},  // cmp w8,#7
++      {"cas x #7", {0xc85ffc08, 0xf1001d1f, kBneFwd12, 0xc80afc02, kCbnz16}, true, true},
++      {"cas w wzr", {0x885ffc08, 0x6b01011f, kBneFwd12, 0x880afc1f, kCbnz16}, false, false},  // stlxr w10,wzr
++  };
++  struct Result {
++    uint64_t x1, x2, x8, x10, mem, resv, epoch;
++    uint16_t flags;
++  };
++  auto run = [&](const Case& c, bool on, bool match) {
++    LiteAtomicsScope scope(on);
++    const uint64_t cur = c.is64 ? 0xFFFFFFFFFFFFFFF0ULL : 0xAAAAAAAAFFFFFFF0ULL;
++    uint64_t expected = c.is64 ? cur : (cur & 0xFFFFFFFFULL);
++    if (c.imm) expected = 7;
++    alignas(8) uint64_t mem = (c.imm && match) ? 7 : cur;
++    alignas(16) uint32_t code[5];
++    for (size_t i = 0; i < 5; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[1] = match ? (expected | 0x1234567800000000ULL * !c.is64) : (expected ^ 0x10);  // upper garbage in a W compare operand
++    state_.cpu.x[2] = 0x1111222233334444ULL;
++    state_.cpu.x[8] = 0x7777ULL;
++    state_.cpu.x[10] = 0x5555ULL;
++    state_.cpu.flags = 0;
++    GuestAddr start = ToGuestAddr(code);
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 5, start + 20)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    return Result{state_.cpu.x[1], state_.cpu.x[2], state_.cpu.x[8], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before,
++                  state_.cpu.flags};
++  };
++  for (const Case& c : cases) {
++    for (bool match : {true, false}) {
++      const Result loop = run(c, false, match);
++      const Result fused = run(c, true, match);
++      EXPECT_EQ(loop.x1, fused.x1) << c.name << match;
++      EXPECT_EQ(loop.x2, fused.x2) << c.name << match;
++      EXPECT_EQ(loop.x8, fused.x8) << c.name << match;
++      EXPECT_EQ(loop.x10, fused.x10) << c.name << match << ": status 0 on success, unchanged on failure";
++      EXPECT_EQ(loop.mem, fused.mem) << c.name << match;
++      EXPECT_EQ(loop.flags, fused.flags) << c.name << match;
++      EXPECT_EQ(loop.epoch, fused.epoch) << c.name << match;
++      EXPECT_EQ(fused.x10, match ? 0u : 0x5555u) << c.name;
++      if (match) EXPECT_EQ(fused.resv, 0u) << c.name;
++    }
++  }
++}
++
++TEST(LiteAtomicsRecognizer, CasIdiom) {
++  CasIdiom m;
++  auto match = [&](std::vector<uint32_t> code) { return MatchCasIdiom(code.data(), static_cast<unsigned>(code.size()), 0x1000, &m); };
++  const uint32_t ldaxr_w8 = 0x885ffc08, cmp_w8_w1 = 0x6b01011f, bne12 = 0x54000061, stlxr = 0x880afc02, cbnz16 = 0x35ffff8a;
++  EXPECT_TRUE(match({ldaxr_w8, cmp_w8_w1, bne12, stlxr, cbnz16}));
++  EXPECT_EQ(m.old_reg, 8);
++  EXPECT_EQ(m.exp_reg, 1);
++  EXPECT_EQ(m.new_reg, 2);
++  EXPECT_EQ(m.status_reg, 10);
++  EXPECT_EQ(m.branch_offset, 12);
++  EXPECT_FALSE(match({ldaxr_w8, cmp_w8_w1, bne12, stlxr})) << "needs all five words";
++  EXPECT_FALSE(match({ldaxr_w8, cmp_w8_w1, 0x54000060 /* b.eq */, stlxr, cbnz16}));
++  EXPECT_FALSE(match({ldaxr_w8, cmp_w8_w1, 0x54000041 /* b.ne +8: into the idiom */, stlxr, cbnz16}));
++  EXPECT_FALSE(match({ldaxr_w8, 0xeb01011f /* cmp x8,x1 */, bne12, stlxr, cbnz16})) << "size mismatch";
++  EXPECT_FALSE(match({ldaxr_w8, 0x6b08011f /* cmp w8,w8 */, bne12, stlxr, cbnz16}));
++  EXPECT_FALSE(match({ldaxr_w8, 0x6b0a011f /* cmp w8,w10 (the status register) */, bne12, stlxr, cbnz16}));
++  EXPECT_FALSE(match({ldaxr_w8, 0x2b01011f /* cmn w8,w1 */, bne12, stlxr, cbnz16}));
++  EXPECT_FALSE(match({ldaxr_w8, 0x6b01091f /* cmp w8,w1 with a shifted operand */, bne12, stlxr, cbnz16}));
++}
++
++// STSET/STCLR/STEOR (LDSET/LDCLR/LDEOR with Rt = XZR) as one LOCK OR/AND/XOR.
++TEST_F(Arm64LiteTranslateRegionTest, StAtomicsWithoutResult) {
++  struct Case {
++    const char* name;
++    uint32_t insn;
++    int size;  // log2 bytes
++    char op;
++  };
++  const std::vector<Case> cases = {
++      {"stset x", 0xf821301f, 3, '|'}, {"stset w", 0xb821301f, 2, '|'}, {"stset h", 0x7821301f, 1, '|'}, {"stset b", 0x3821301f, 0, '|'},
++      {"stclr x", 0xf821101f, 3, '&'}, {"stclr w", 0xb821101f, 2, '&'}, {"stclr h", 0x7821101f, 1, '&'}, {"stclr b", 0x3821101f, 0, '&'},
++      {"steor x", 0xf821201f, 3, '^'}, {"steor w", 0xb821201f, 2, '^'}, {"steor h", 0x7821201f, 1, '^'}, {"steor b", 0x3821201f, 0, '^'},
++  };
++  for (const Case& c : cases) {
++    uint64_t results[2];
++    for (int on = 0; on < 2; on++) {
++      LiteAtomicsScope scope(on != 0);
++      alignas(8) uint64_t mem = 0x0123456789ABCDEFULL;
++      alignas(16) uint32_t code[1] = {c.insn};
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++      state_.cpu.x[0] = ToGuestAddr(&mem);
++      state_.cpu.x[1] = 0xF0F0F0F0F0F0F0F0ULL ^ 0x0FF00FF0ULL;
++      EXPECT_TRUE(RunN(code, 1, ToGuestAddr(code) + 4)) << c.name;
++      results[on] = mem;
++      EXPECT_EQ(state_.cpu.x[1], 0xF0F0F0F0F0F0F0F0ULL ^ 0x0FF00FF0ULL) << c.name;
++      const uint64_t mask = c.size == 3 ? ~0ULL : ((1ULL << (8 << c.size)) - 1);
++      const uint64_t a = 0x0123456789ABCDEFULL & mask, b = state_.cpu.x[1] & mask;
++      const uint64_t r = c.op == '|' ? (a | b) : c.op == '&' ? (a & ~b) : (a ^ b);
++      EXPECT_EQ(mem, (0x0123456789ABCDEFULL & ~mask) | (r & mask)) << c.name << " on=" << on;
++    }
++    EXPECT_EQ(results[0], results[1]) << c.name;
++  }
++}
++
+ // A peer's LDXR..STXR on the same granule must fail after a fused op ran in between, even when it is an ABA change (patch 0084's epoch counter).
+ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscInvalidatesAPeerMonitor) {
+   if (!ExclEpochTable()) return;  // no counters without MAP_32BIT
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 17ddf93..7e25a94 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -412,6 +412,92 @@
+     return true;
+   }
+ 
++  // apklayer patch (0153): fuse the compare-exchange loop (MatchCasIdiom: ldxr; cmp; b.ne; stxr; cbnz) into one LOCK CMPXCHG. Called at the exclusive
++  // load; returns false with nothing emitted unless the five words match and lie in the region and the page. The whole idiom is translated here,
++  // the b.ne included (BranchCond, with the cmp's live flags), so the region cannot be cut between the compare and the store. Same entry lock and
++  // counter bump as a successful STXR (0084), the bump only when the exchange happened. Results: Wd = the value found, flags of `cmp Wd, expected`,
++  // Ws = 0 when the exchange happened and UNCHANGED when not (the loop never reaches the STXR then), the reservation cleared. A fault in the
++  // CMPXCHG unlocks and exits at the load's pc (the interpreter re-runs the loop from its start and raises it there).
++  bool TryEmitFusedCas(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
++    if (!LiteAtomicsEnabled() || !LiteAtomicsCasEnabled() || (args.size != 2 && args.size != 3)) return false;
++    if (pending_nzcv_.valid) return false;
++    const GuestAddr pc = GetInsnAddr();
++    if (pc + 20 > params_.end_pc || (pc & 0xfff) > 0x1000 - 20) return false;
++    CasIdiom m;
++    if (!MatchCasIdiom(ToHostAddr<const uint32_t>(pc), 5, pc, &m)) return false;
++    if (m.is64 != (args.size == 3) || m.old_reg != args.rt || m.base_reg != args.rn) return false;
++
++    const bool w64 = m.is64;
++    Assembler::Operand mem{.base = base, .disp = 0};
++    uint32_t* excl_table = ExclEpochTable();
++    const int32_t tbl = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table));
++    Register t_old = AllocTempReg();
++    Register t_st = AllocTempReg();
++    Register idx = excl_table ? AllocTempReg() : no_register;
++    Register opr = (m.new_reg < 31) ? no_register : AllocTempReg();
++    if (success() && m.new_reg < 31) opr = GetReg(m.new_reg);
++    Register exp = no_register;
++    if (success() && !m.has_imm) exp = GetReg(m.exp_reg);
++    if (success()) as_.Movq(t_st, GetReg(m.status_reg));
++    if (!success()) {
++      success_ = true;
++      return false;
++    }
++    if (m.new_reg >= 31) as_.Xorl(opr, opr);
++
++    if (excl_table) {  // the entry lock of STXR (exclusive_epoch.h: [0] counter, [1] lock)
++      as_.Movq(idx, base);
++      as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
++      AssemblerBase::Label* spin = as_.MakeLabel();
++      as_.Bind(spin);
++      as_.Movq(Assembler::rax, static_cast<int64_t>(1));
++      as_.Xchgq(Assembler::rax, {.base = idx, .disp = tbl + 8});
++      as_.Testl(Assembler::rax, Assembler::rax);
++      as_.Jcc(Condition::kNotEqual, *spin);
++    }
++    auto unlock = [&]() {
++      if (excl_table) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
++    };
++    if (m.has_imm) {
++      as_.Movq(Assembler::rax, static_cast<int64_t>(m.imm));
++    } else if (w64) {
++      as_.Movq(Assembler::rax, exp);
++    } else {
++      as_.Movl(Assembler::rax, exp);
++    }
++    AssemblerBase::Label* recovery = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery);
++    if (w64) as_.LockCmpXchgq(mem, opr); else as_.LockCmpXchgl(mem, opr);
++    AssemblerBase::Label* cont = as_.MakeLabel();
++    as_.Jmp(*cont);  // JMP keeps ZF
++    as_.Bind(recovery);
++    unlock();
++    ExitGeneratedCode(GetInsnAddr());
++    as_.Bind(cont);
++    AssemblerBase::Label* not_exchanged = as_.MakeLabel();
++    as_.Jcc(Condition::kNotEqual, *not_exchanged);
++    if (excl_table) as_.Addl({.base = idx, .disp = tbl}, static_cast<int32_t>(1));  // the bump of a successful STXR, then unlock
++    as_.Xorl(t_st, t_st);                                                            // status 0
++    as_.Bind(not_exchanged);
++    unlock();
++
++    if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);  // RAX: the value found (a failed CMPXCHG loads it)
++    SetReg(m.old_reg, t_old);
++    SetReg(m.status_reg, t_st);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));
++    // cmp Wd, expected: the flags the loop's last compare left; the b.ne below consumes them live.
++    if (m.has_imm) {
++      if (w64) as_.Cmpq(t_old, static_cast<int32_t>(m.imm)); else as_.Cmpl(t_old, static_cast<int32_t>(m.imm));
++    } else {
++      if (w64) as_.Cmpq(t_old, exp); else as_.Cmpl(t_old, exp);
++    }
++    DeferStoreArmNZCV(/*is_sub=*/true);
++    IncrementInsnAddr(8);  // at the b.ne
++    BranchCond(Decoder::Condition::kNe, m.branch_offset);
++    IncrementInsnAddr(8);  // past the cbnz's predecessor; the driver adds the 4 bytes of the load's own slot
++    return true;
++  }
++
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     // apply TBI mask before using base as memory operand.
+@@ -574,6 +660,7 @@
+       case Decoder::AtomicOp::kLdxr: {
+         // Load-exclusive: load value and set reservation in ThreadState.
+         if (TryEmitFusedLlsc(args, base)) break;  // apklayer patch (0126): ldxr; alu; stxr; cbnz -> one locked instruction
++        if (TryEmitFusedCas(args, base)) break;   // apklayer patch (0153): ldxr; cmp; b.ne; stxr; cbnz -> one LOCK CMPXCHG
+         // apklayer patch (0084): the address's epoch counter is read BEFORE the value and kept in the upper half of reservation_value.
+         uint32_t* excl_table = ExclEpochTable();
+         if (excl_table) {
+@@ -715,6 +802,24 @@
+       case Decoder::AtomicOp::kLdclr:
+       case Decoder::AtomicOp::kLdset:
+       case Decoder::AtomicOp::kLdeor: {
++        if (args.rt == 31 && LiteAtomicsEnabled() && LiteAtomicsLseEnabled()) {
++          // apklayer patch (0153): STSET/STCLR/STEOR (the result is discarded): one LOCK OR/AND/XOR, no CMPXCHG loop. LDCLR ANDs with ~Xs.
++          Register opnd = AllocTempReg();
++          if (!success()) return;
++          if (args.rs < 31) as_.Movq(opnd, GetReg(args.rs)); else as_.Xorl(opnd, opnd);
++          if (!success()) return;
++          if (args.op == Decoder::AtomicOp::kLdclr) as_.Notq(opnd);
++          AssemblerBase::Label* recovery_label = as_.MakeLabel();
++          as_.SetRecoveryPoint(recovery_label);
++          switch (args.size) {
++            case 0: if (args.op == Decoder::AtomicOp::kLdset) as_.LockOrb(mem, opnd); else if (args.op == Decoder::AtomicOp::kLdeor) as_.LockXorb(mem, opnd); else as_.LockAndb(mem, opnd); break;
++            case 1: if (args.op == Decoder::AtomicOp::kLdset) as_.LockOrw(mem, opnd); else if (args.op == Decoder::AtomicOp::kLdeor) as_.LockXorw(mem, opnd); else as_.LockAndw(mem, opnd); break;
++            case 2: if (args.op == Decoder::AtomicOp::kLdset) as_.LockOrl(mem, opnd); else if (args.op == Decoder::AtomicOp::kLdeor) as_.LockXorl(mem, opnd); else as_.LockAndl(mem, opnd); break;
++            default: if (args.op == Decoder::AtomicOp::kLdset) as_.LockOrq(mem, opnd); else if (args.op == Decoder::AtomicOp::kLdeor) as_.LockXorq(mem, opnd); else as_.LockAndq(mem, opnd); break;
++          }
++          AddRecoveryExit(recovery_label);
++          break;
++        }
+         Register mask = (args.rs < 31) ? GetReg(args.rs) : AllocTempReg();
+         if (!success()) return;
+         if (args.rs >= 31) as_.Xorl(mask, mask);
