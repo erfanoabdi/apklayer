@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-30: patches 0100-0122 dry-run against the real tree on the server (git apply --check, nothing changed)
+
+- Each patch alone, against `~/los24/frameworks/libs/binary_translation` on the server (0001-0099 applied; the 113 modified files untouched; scratch dir `~/apklayer-patchcheck` removed). OK: 0100, 0101, 0102, 0106, 0109, 0110, 0111, 0112, 0113, 0115, 0117, 0122. FAIL: 0103 and 0118 (`translation_cache.cc:13`, guessed context), 0105/0107/0116/0119/0120 (`lite_translator.h` hunks), 0108 (corrupt patch at line 41), 0114 (`lite_translator/Android.bp:80`), 0121 (`lite_translate_region.cc:31`). Passing alone does not mean they apply together (they overlap): the merge round still decides the order. Next: re-anchor the failing hunks against the real files.
+
 ## 2026-11-30: LineageOS tree on the Hetzner server (`ubuntu@167.235.95.147:20018`, `~/los24`)
 
 - Tree: `repo init -b lineage-24.0` (Android 17, CP2A.260605.016), full history, `repo sync -c --no-tags`; `patches/apply aosp ~/los24` and `patches/apply robolectric ~/los24/external/robolectric` applied; `frameworks/libs/binary_translation` at Digitalis `abefbe2b` (fetched from GitHub; not in AOSP); `vendor/apklayer` mirrored with `SYNC_RUN="ssh -p 20018 ubuntu@167.235.95.147" SYNC_DEST=/home/ubuntu/los24/vendor/apklayer tools/sync-aosp.sh`; `vendor/extra/{product,BoardConfigExtra}.mk` hooks created. ANGLE stays built outside (`~/los24-deps/angle`, the tree's `external/angle` is unused). Patches 0091 and 0092 of binary_translation had no `---`/`+++` headers in git (git apply refused them): headers added, content unchanged.
