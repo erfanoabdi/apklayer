@@ -1,0 +1,1085 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: fold loads from read-only file pages into constants (0165, berberis.ro_fold)
+
+WHAT: GPR loads whose address is known at translation time (a constant base register from 0130 plus the immediate, or LDR literal) are not
+emitted when the bytes cannot change: the destination becomes a lazy constant (0130 SetConst), so consumers (compares, branches, addresses, further
+loads) fold too. Sources: literal pools in .text, `adrp; ldr` GOT slots (RELRO), .rodata/.data.rel.ro words. Forms (V=0): LDRB/LDRH/LDR W/X
+(unsigned offset, LDUR, literal; zero extended), LDRSB/LDRSH/LDRSW to X, LDRSB/LDRSH to W (a W destination leaves bits 63:32 zero), LDRSW literal.
+Not folded: pre/post-index, register offset, pairs, exclusives, acquire/release, SIMD&FP (a vector constant is no cheaper to rebuild than to load:
+two movabs+movq vs one movups), SP base, XZR destination, PRFM. Little endian on both sides; the TBI top byte of the constant address is masked as
+ApplyTbi does. A load that would fault is never folded (every byte must be on a page of the set).
+"Read-only" is decided by a new page set, base/guest_ro_map.h (GuestRoMap; GuestMapShadow only tracks the exec bit, so it is the front end of the
+updates): pages of a MAP_PRIVATE mapping of a regular file opened O_RDONLY (clamped to the file size, so no page beyond EOF) whose guest protection is
+readable and not writable, with no writable alias (a MAP_SHARED mapping of the same dev/ino from a descriptor open for writing taints the file for
+good). Anonymous, shared and host-made mappings are never in the set. MmapForGuest (after the mmap, and a MAP_FIXED range is dropped before),
+MprotectForGuest (to writable/unreadable: dropped BEFORE the syscall; to readable-not-writable: added after success), MunmapForGuest and
+MremapForGuest (old and fixed-new range dropped before) feed it through new GuestMapShadow::Ro* methods.
+DEPENDENCIES AND INVALIDATION: ReadIfRo copies the bytes under the map's mutex (a removal needs the mutex first, so the page cannot be unmapped under
+the read). TryLiteTranslateRegion (wrapper around the old body) reads the set's epoch first and, when the region is complete, CommitDeps() registers
+the folded pages for [start_pc, stop_pc). Removing pages from the set bumps the epoch, returns the code ranges that depend on them (the GuestMapShadow
+glue calls InvalidateGuestRange on each, plus on the data range, which also invalidates every region being translated). If CommitDeps sees a moved
+epoch (a page left the set after the first read) the wrapper calls InvalidateGuestRange(start, stop) itself: the translation cache then discards the
+entry (SetTranslatedAndUnlock "invalidated while translating") and the next dispatch translates again from the new state. MachineCode cannot be
+reset, which is why the failure is handled by invalidation, not by a retry. Dedupe by (page, range); ReadIfRo refuses when 1M dependencies exist.
+RISK: medium. (1) A running thread stays in an already entered region until its next dispatch, as with code invalidation: a thread spinning inside an
+in-region loop on a folded read-only word cannot see a later change (the page would have to be made writable again first). (2) Not intercepted: a
+write(2)/pwrite to the same file through another descriptor (private pages not yet copied see it), file truncation under the mapping (SIGBUS when
+the translator reads a page past the new EOF), madvise(MADV_DONTNEED) on a relocated RELRO page, pkey_mprotect/remap_file_pages, process_vm_writev,
+/proc/self/mem: none of this happens to library segments in practice (the guest linker maps and protects them through the hooked calls; app
+libraries are not rewritten in place), and the O_RDONLY descriptor check keeps writable files such as memfd/ashmem and databases out. (3) Only
+mappings made through MmapForGuest are known: the libraries the guest linker loads are; anything the host maps behind it is simply not folded.
+(4) Exact value rules (width, sign, zero extension of W, tags, page-crossing reads over adjacent segments) are covered by the tests below; nothing
+was compiled or run, the GuestRoMap logic itself was compiled and exercised standalone with g++ (same assertions as the gtest).
+GAIN: estimate, not measured: removes one load per GOT/literal/rodata read (typically 2-5% of hot lite instructions in call-heavy code), and
+more importantly breaks load-to-use chains: constants feed 0130's folding (constant branches, `ldr x8,[got]; blr x8` targets, further loads from
+the constant address). Code size: a folded `adrp+ldr` pair becomes zero host instructions until the value is used (one movabs/mov imm).
+TEST: arm64_to_x86_64 unit tests: --gtest_filter='Arm64LiteRoFoldTest.*:GuestRoMap.*' (new file lite_translate_region_ro_fold_tests.cc): all load
+forms folded vs unfolded on identical state, literal and tagged-base loads, "folded keeps the old value after the page changed" and "invalidation
+reports exactly the region's range, a later translation reads memory", dependency count/dedupe, segment split/merge/taint logic.
+Integration: run a game with berberis.ro_fold=on/off (BERBERIS_LITE_SIZE_STATS shows the host bytes per guest instruction).
+OFF: berberis.ro_fold=off or BERBERIS_RO_FOLD=off (default ON; needs berberis.lite_constprop on, the folding is part of TryConstProp). LiteTranslateParams::ro_fold is the
+per-call switch used by the tests.
+OVERLAPS: 0130 (hooks into ConstPropInsn right before its LDR/STR block; relies on SetConst/lazy slots), 0121 (TryMergeMemRun runs after
+TryConstProp, unaffected), 0133 (pointer provenance may later use the folded constants), 0150-0164 not read. lite_translate_region.cc: the old
+TryLiteTranslateRegion body moves into an anonymous-namespace Impl (textual conflict with any patch touching its signature or the final returns);
+TranslatePass gets one defaulted parameter. sys_mman_emulation.cc and guest_map_shadow.{h,cc}: new hooks only. The riscv64 translator is untouched
+(it ignores the new LiteTranslateParams field).
+
+diff --git a/base/include/berberis/base/guest_ro_map.h b/base/include/berberis/base/guest_ro_map.h
+new file mode 100644
+index 0000000..126a91c
+--- /dev/null
++++ b/base/include/berberis/base/guest_ro_map.h
+@@ -0,0 +1,247 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0165): which guest pages hold bytes that cannot change, so the lite translator may fold loads from them into immediates.
++//
++// A page is "read-only constant" (R) when ALL of this holds:
++//   - it belongs to a MAP_PRIVATE mapping of a file that was opened O_RDONLY (a library or APK segment: .text with its literal pools, .rodata,
++//     RELRO after the linker's mprotect, GOT of a -z now library);
++//   - its guest protection is readable and not writable (so no guest store can reach it);
++//   - the file is not (and never becomes) the target of a MAP_SHARED mapping from a descriptor that is open for writing (no write alias).
++// Anonymous memory, shared mappings and mappings made by the host (not through MmapForGuest) are never in R.
++//
++// The map is fed by MmapForGuest/MprotectForGuest/MunmapForGuest/MremapForGuest (kernel_api/sys_mman_emulation.cc) through GuestMapShadow. Every
++// change that removes a page from R (mprotect to writable or unreadable, munmap, a mapping placed over it, remap, a writable alias of its file)
++// happens BEFORE the host syscall, bumps Epoch() and hands back the code ranges of the regions that folded a load from the pages
++// (RecordDeps), which the caller invalidates with InvalidateGuestRange (the invalidation also kills every region still being translated).
++//
++// Translator side: ReadIfRo() copies the bytes while holding the map's mutex, so the pages cannot be unmapped under the read (the unmapping
++// path needs the mutex first). A translation takes Epoch() before its first read and, when the region is complete, CommitDeps() registers
++// the pages it folded for the region's guest range; CommitDeps() fails when a page left R in between (the caller invalidates the region).
++
++#ifndef BERBERIS_BASE_GUEST_RO_MAP_H_
++#define BERBERIS_BASE_GUEST_RO_MAP_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <set>
++#include <utility>
++#include <vector>
++
++namespace berberis {
++
++class GuestRoMap {
++ public:
++  using CodeRange = std::pair<uint64_t, uint64_t>;  // [start, end) of a translated region
++
++  static constexpr unsigned kDepPageShift = 12;
++  // ReadIfRo refuses once this many (page, region) dependencies are recorded: the table never grows without bound.
++  static constexpr size_t kMaxDeps = 1u << 20;
++
++  GuestRoMap() = default;
++
++  static GuestRoMap& Get() {
++    static GuestRoMap* instance = new GuestRoMap();  // never destroyed: guest threads may still translate at exit
++    return *instance;
++  }
++
++  uint64_t Epoch() const { return epoch_.load(std::memory_order_acquire); }
++
++  // ---- updates, called before the host syscall unless stated. Each returns true when pages left R (the caller must then invalidate
++  // [start, end) and every range in *deps). Page-aligned [start, end). ----
++
++  // A MAP_PRIVATE mapping of the file (dev, ino), opened O_RDONLY, was made at [start, end) (called AFTER the mmap). `read_only`: its guest
++  // protection is readable and not writable. A file with a writable alias is never entered.
++  bool Mapped(uint64_t start, uint64_t end, uint64_t dev, uint64_t ino, bool read_only, std::vector<CodeRange>* deps) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    bool changed = false;
++    if (tainted_.count({dev, ino}) != 0) {
++      return false;
++    }
++    changed = CutLocked(start, end);  // already cut before a MAP_FIXED mmap; this only matters when something else raced in
++    Seg seg;
++    seg.end = end;
++    seg.dev = dev;
++    seg.ino = ino;
++    seg.ro = read_only;
++    segs_[start] = seg;
++    return FinishLocked(changed, start, end, deps);
++  }
++
++  // A MAP_SHARED mapping of the file (dev, ino) from a descriptor open for writing: the pages of that file are no longer constant.
++  bool TaintFile(uint64_t dev, uint64_t ino, std::vector<CodeRange>* deps) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    tainted_.insert({dev, ino});
++    bool changed = false;
++    for (auto it = segs_.begin(); it != segs_.end();) {
++      if (it->second.dev == dev && it->second.ino == ino) {
++        if (it->second.ro) {
++          changed = true;
++          TakeDepsLocked(it->first, it->second.end, deps);
++        }
++        it = segs_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    if (changed) epoch_.fetch_add(1, std::memory_order_release);
++    return changed;
++  }
++
++  // [start, end) is munmapped, replaced or remapped away: forget the pages.
++  bool Unmapped(uint64_t start, uint64_t end, std::vector<CodeRange>* deps) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return FinishLocked(CutLocked(start, end), start, end, deps);
++  }
++
++  // [start, end) becomes writable or unreadable (called BEFORE the mprotect): the pages stay known, but leave R.
++  bool MakeWritable(uint64_t start, uint64_t end, std::vector<CodeRange>* deps) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return FinishLocked(SetRoLocked(start, end, false), start, end, deps);
++  }
++
++  // [start, end) became readable and not writable (called AFTER a successful mprotect): known pages enter R. No invalidation needed.
++  void MakeReadOnly(uint64_t start, uint64_t end) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    SetRoLocked(start, end, true);
++  }
++
++  // ---- translator side ----
++
++  // Copies size (1..8) bytes at addr into out when every byte is on an R page. The bytes cannot change before the epoch moves.
++  bool ReadIfRo(uint64_t addr, unsigned size, void* out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (deps_.size() >= kMaxDeps || size == 0 || addr + size < addr || !CoversLocked(addr, addr + size)) return false;
++    memcpy(out, reinterpret_cast<const void*>(addr), size);
++    return true;
++  }
++
++  // The finished region [code_start, code_end) folded loads from `pages` (addresses >> kDepPageShift, any order). False: a page left R since
++  // `epoch` was read, so the region may hold stale values and must be discarded.
++  bool CommitDeps(uint64_t epoch, uint64_t code_start, uint64_t code_end, const std::vector<uint64_t>& pages) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (epoch_.load(std::memory_order_acquire) != epoch) return false;
++    const CodeRange range{code_start, code_end};
++    for (uint64_t page : pages) {
++      auto [first, last] = deps_.equal_range(page);
++      bool present = false;
++      for (auto it = first; it != last; ++it) present |= it->second == range;
++      if (!present) deps_.emplace(page, range);
++    }
++    return true;
++  }
++
++  size_t DepCount() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return deps_.size();
++  }
++
++  // True when [addr, addr + size) is entirely in R (tests, diagnostics).
++  bool IsRo(uint64_t addr, uint64_t size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return size != 0 && CoversLocked(addr, addr + size);
++  }
++
++ private:
++  struct Seg {
++    uint64_t end = 0;
++    uint64_t dev = 0;
++    uint64_t ino = 0;
++    bool ro = false;
++  };
++
++  // Splits the segment that strictly contains addr in two.
++  void SplitLocked(uint64_t addr) {
++    auto it = segs_.upper_bound(addr);
++    if (it == segs_.begin()) return;
++    --it;
++    if (it->first < addr && it->second.end > addr) {
++      Seg tail = it->second;
++      it->second.end = addr;
++      segs_[addr] = tail;
++    }
++  }
++
++  // Removes [start, end) from the segments. True when it removed R pages.
++  bool CutLocked(uint64_t start, uint64_t end) {
++    SplitLocked(start);
++    SplitLocked(end);
++    bool changed = false;
++    auto it = segs_.lower_bound(start);
++    while (it != segs_.end() && it->first < end) {
++      changed |= it->second.ro;
++      it = segs_.erase(it);
++    }
++    return changed;
++  }
++
++  // Sets the ro flag of the segments inside [start, end). True when pages left R.
++  bool SetRoLocked(uint64_t start, uint64_t end, bool ro) {
++    SplitLocked(start);
++    SplitLocked(end);
++    bool changed = false;
++    for (auto it = segs_.lower_bound(start); it != segs_.end() && it->first < end; ++it) {
++      changed |= it->second.ro && !ro;
++      it->second.ro = ro;
++    }
++    return changed;
++  }
++
++  bool CoversLocked(uint64_t start, uint64_t end) const {
++    auto it = segs_.upper_bound(start);
++    if (it == segs_.begin()) return false;
++    --it;
++    uint64_t pos = start;
++    while (true) {
++      if (!it->second.ro || it->first > pos || it->second.end <= pos) return false;
++      pos = it->second.end;
++      if (pos >= end) return true;
++      ++it;
++      if (it == segs_.end()) return false;
++    }
++  }
++
++  void TakeDepsLocked(uint64_t start, uint64_t end, std::vector<CodeRange>* deps) {
++    const uint64_t first_page = start >> kDepPageShift;
++    const uint64_t last_page = (end + (1u << kDepPageShift) - 1) >> kDepPageShift;
++    auto it = deps_.lower_bound(first_page);
++    while (it != deps_.end() && it->first < last_page) {
++      if (deps != nullptr) deps->push_back(it->second);
++      it = deps_.erase(it);
++    }
++  }
++
++  bool FinishLocked(bool changed, uint64_t start, uint64_t end, std::vector<CodeRange>* deps) {
++    if (changed) {
++      TakeDepsLocked(start, end, deps);
++      epoch_.fetch_add(1, std::memory_order_release);
++    }
++    return changed;
++  }
++
++  std::mutex mutex_;
++  std::map<uint64_t, Seg> segs_;  // non-overlapping, by start
++  std::set<std::pair<uint64_t, uint64_t>> tainted_;
++  std::multimap<uint64_t, CodeRange> deps_;  // folded page -> region range
++  std::atomic<uint64_t> epoch_{0};
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_GUEST_RO_MAP_H_
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..fa2190a 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc",  // apklayer patch (0165)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..0eea6e3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -22,9 +22,11 @@
+ #include <cstdlib>  // apklayer patch (0114)
+ #include <cstring>  // apklayer patch (0114)
+ #include <tuple>
++#include <vector>  // apklayer patch (0165)
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0114): ConfigStr (also reachable through lite_translate_region.h)
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+@@ -95,7 +97,8 @@ struct PassResult {
+ PassResult TranslatePass(GuestAddr start_pc,
+                          MachineCode* machine_code,
+                          const LiteTranslateParams& params,
+-                         const LiteTranslator::LoopEntryState* loop_entry) {
++                         const LiteTranslator::LoopEntryState* loop_entry,
++                         std::vector<uint64_t>* ro_pages = nullptr) {  // apklayer patch (0165): the pages folded from, for the kept pass
+   LiteTranslator translator(machine_code, start_pc, params);
+   SemanticsPlayer sem_player(&translator);
+   Decoder decoder(&sem_player);
+@@ -171,6 +174,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   // still goes to the real next pc; the bytes between that pc and the callee are not executed by this region.
+   GuestAddr stop_pc = translator.GetInsnAddr();
+   if (translator.InlineCoverEnd() > stop_pc) stop_pc = translator.InlineCoverEnd();
++  if (ro_pages != nullptr) *ro_pages = translator.RoPages();  // apklayer patch (0165)
+   return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state};
+ }
+ 
+@@ -270,9 +274,12 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+ // - in case of success, the pc of the next instruction past the translated region
+ // - in case of failure, the pc of the failed instruction
+ // Specifically, returns input pc if we cannot translate even the first instruction.
+-std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+-                                                   MachineCode* machine_code,
+-                                                   LiteTranslateParams params) {
++namespace {
++
++std::tuple<bool, GuestAddr> TryLiteTranslateRegionImpl(GuestAddr start_pc,
++                                                       MachineCode* machine_code,
++                                                       LiteTranslateParams params,
++                                                       std::vector<uint64_t>* ro_pages) {
+   CHECK_LT(start_pc, params.end_pc);
+   // apklayer patch (0125): choose the guest vector registers to keep in XMM registers (none: nothing changes). A region the mapped pass
+   // cannot translate (the temporaries left are fewer) is translated without the mapping, as before.
+@@ -298,7 +305,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+       MachineCode check_code;
+       auto check = TranslatePass(start_pc, &check_code, params, &probe.loop_entry);
+       if (check.success && check.stop_pc == probe.stop_pc) {
+-        auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
++        auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry, ro_pages);
+         CHECK(looped.success);
+         CHECK_EQ(looped.stop_pc, probe.stop_pc);
+         RecordLiteSizeStats(start_pc, looped.stop_pc, machine_code, params.enable_self_profiling);  // apklayer patch (0114)
+@@ -307,9 +314,32 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+     }
+   }
+   params.allow_in_region_loops = false;
+-  auto result = TranslatePass(start_pc, machine_code, params, nullptr);
++  auto result = TranslatePass(start_pc, machine_code, params, nullptr, ro_pages);
+   if (result.success) RecordLiteSizeStats(start_pc, result.stop_pc, machine_code, params.enable_self_profiling);  // apklayer patch (0114)
+   return {result.success, result.stop_pc};
+ }
+ 
++}  // namespace
++
++// apklayer patch (0165): the epoch of the read-only page set is read before the first load is folded; when the region is complete the pages it
++// folded from are registered for its guest range, which fails if one of them left the set meanwhile (munmap, mprotect to writable...): the
++// region may then hold stale constants, and InvalidateGuestRange makes the translation cache drop it (the caller's install is discarded and the
++// next execution translates again from the new state). Regions that failed to translate are not installed and register nothing.
++std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
++                                                   MachineCode* machine_code,
++                                                   LiteTranslateParams params) {
++  if (!params.ro_fold) {
++    return TryLiteTranslateRegionImpl(start_pc, machine_code, params, nullptr);
++  }
++  const uint64_t epoch = GuestRoMap::Get().Epoch();
++  std::vector<uint64_t> ro_pages;
++  auto result = TryLiteTranslateRegionImpl(start_pc, machine_code, params, &ro_pages);
++  if (std::get<0>(result) && !ro_pages.empty()) {
++    if (!GuestRoMap::Get().CommitDeps(epoch, start_pc, std::get<1>(result), ro_pages)) {
++      InvalidateGuestRange(start_pc, std::get<1>(result));
++    }
++  }
++  return result;
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc
+new file mode 100644
+index 0000000..425abc9
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc
+@@ -0,0 +1,317 @@
++// apklayer patch (0165): loads from read-only file pages folded into constants (lite_translator_ro_fold.inc, base/guest_ro_map.h).
++// GuestRoMap is checked on its own; the translator is checked by translating guest code that loads from a page registered as read-only, running
++// it, and comparing with the same code translated with the folding off. A region translated with the folding on must keep the OLD value after the
++// page changed behind its back (the proof that the load is folded); a region translated after the page left the set must see the new value.
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/guest_ro_map.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t Movz(unsigned rd, uint32_t imm16, unsigned hw) { return 0xD2800000u | (hw << 21) | (imm16 << 5) | rd; }
++constexpr uint32_t Movk(unsigned rd, uint32_t imm16, unsigned hw) { return 0xF2800000u | (hw << 21) | (imm16 << 5) | rd; }
++constexpr uint32_t LdrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrW(unsigned rt, unsigned rn, unsigned off) { return 0xB9400000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrH(unsigned rt, unsigned rn, unsigned off) { return 0x79400000u | ((off / 2) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrB(unsigned rt, unsigned rn, unsigned off) { return 0x39400000u | (off << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrsbX(unsigned rt, unsigned rn, unsigned off) { return 0x39800000u | (off << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrsbW(unsigned rt, unsigned rn, unsigned off) { return 0x39C00000u | (off << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrshX(unsigned rt, unsigned rn, unsigned off) { return 0x79800000u | ((off / 2) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrshW(unsigned rt, unsigned rn, unsigned off) { return 0x79C00000u | ((off / 2) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrswX(unsigned rt, unsigned rn, unsigned off) { return 0xB9800000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdurX(unsigned rt, unsigned rn, int off) { return 0xF8400000u | ((static_cast<uint32_t>(off) & 0x1FFu) << 12) | (rn << 5) | rt; }
++constexpr uint32_t LdrLitX(unsigned rt, int byte_offset) { return 0x58000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
++constexpr uint32_t LdrLitW(unsigned rt, int byte_offset) { return 0x18000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
++constexpr uint32_t LdrswLit(unsigned rt, int byte_offset) { return 0x98000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
++constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t CmpImm(unsigned rn, uint32_t imm) { return 0xF1000000u | (imm << 10) | (rn << 5) | 31; }  // subs xzr, xn, #imm
++constexpr uint32_t AddX(unsigned rd, unsigned rn, unsigned rm) { return 0x8B000000u | (rm << 16) | (rn << 5) | rd; }
++
++static_assert(Movz(1, 0x1234, 1) == 0xD2A24681u);   // movz x1, #0x1234, lsl #16
++static_assert(LdrX(2, 1, 8) == 0xF9400422u);        // ldr x2, [x1, #8]
++static_assert(LdrsbW(4, 1, 3) == 0x39C00C24u);      // ldrsb w4, [x1, #3]
++static_assert(LdrLitX(2, 8) == 0x58000042u);        // ldr x2, #8
++static_assert(LdurX(2, 1, -8) == 0xF85F8022u);      // ldur x2, [x1, #-8]
++
++constexpr size_t kPage = 4096;
++
++// Two pages: page 0 holds the guest code and a literal pool, page 1 the data. Anonymous host memory registered with GuestRoMap by hand (the
++// registration normally comes from MmapForGuest for a private mapping of a file).
++class Arm64LiteRoFoldTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    base_ = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(base_, MAP_FAILED);
++    static uint64_t next_ino = 0x1650000;
++    ino_ = next_ino++;
++    code_ = reinterpret_cast<uint32_t*>(base_);
++    data_ = base_ + kPage;
++    static const uint64_t kPattern[] = {
++        0xF123456789ABCDEFull,  // 0: negative as 64, 32, 16 and 8 bit
++        0x0000000080000080ull,  // 8: W 0x80000080; byte 8 = 0x80; half 0x0080
++        0x00000000FFFF7FFEull,  // 16: half at 16 = 0x7FFE, at 18 = 0xFFFF
++        0x7F7F7F7F7F7F7F7Full,  // 24
++    };
++    std::memcpy(data_, kPattern, sizeof(kPattern));
++    // The literal pool, at the end of the code page.
++    const uint64_t literal = 0x8000000012345678ull;
++    std::memcpy(base_ + kPage - 16, &literal, 8);
++    const uint32_t literal_w = 0xA5A5F00Du;
++    std::memcpy(base_ + kPage - 8, &literal_w, 4);
++    ASSERT_FALSE(GuestRoMap::Get().IsRo(ToGuestAddr(base_), kPage));
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Mapped(ToGuestAddr(base_), ToGuestAddr(base_) + 2 * kPage, 0xD0D0, ino_, /*read_only=*/true, &deps);
++  }
++
++  void TearDown() override {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Unmapped(ToGuestAddr(base_), ToGuestAddr(base_) + 2 * kPage, &deps);
++    munmap(base_, 2 * kPage);
++  }
++
++  // x1 = the address of the data page (and with `tag`, a top-byte tag), as constant instructions: three MOVZ/MOVK (the address is below 2^47).
++  size_t EmitLoadDataBase(size_t at, unsigned rd, uint64_t tag_byte = 0) {
++    const uint64_t addr = ToGuestAddr(data_);
++    code_[at++] = Movz(rd, addr & 0xFFFF, 0);
++    code_[at++] = Movk(rd, (addr >> 16) & 0xFFFF, 1);
++    code_[at++] = Movk(rd, (addr >> 32) & 0xFFFF, 2);
++    if (tag_byte != 0) code_[at++] = Movk(rd, tag_byte << 8, 3);
++    return at;
++  }
++
++  struct Translated {
++    HostCodeAddr host_code;
++    GuestAddr stop;
++  };
++
++  // Translates code_[0..n) with the folding on or off.
++  Translated Translate(size_t n, bool ro_fold) {
++    GuestAddr start = ToGuestAddr(code_);
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + n * 4, .allow_dispatch = false, .ro_fold = ro_fold});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, start + n * 4);
++    return {GetDefaultCodePoolInstance()->Add(&machine_code), stop};
++  }
++
++  void Run(const Translated& t, ThreadState* state) {
++    state->cpu.insn_addr = ToGuestAddr(code_);
++    TestingRunGeneratedCode(state, AsHostCode(t.host_code), t.stop);
++    EXPECT_EQ(state->cpu.insn_addr, t.stop);
++  }
++
++  uint8_t* base_ = nullptr;
++  uint32_t* code_ = nullptr;
++  uint8_t* data_ = nullptr;
++  uint64_t ino_ = 0;
++};
++
++TEST_F(Arm64LiteRoFoldTest, EveryLoadFormMatchesTheUnfoldedCode) {
++  size_t n = EmitLoadDataBase(0, 1);
++  code_[n++] = LdrX(2, 1, 0);       // x2 = 0xF123456789ABCDEF
++  code_[n++] = LdrW(3, 1, 0);       // zero-extended 0x89ABCDEF
++  code_[n++] = LdrH(4, 1, 0);       // 0xCDEF
++  code_[n++] = LdrB(5, 1, 0);       // 0xEF
++  code_[n++] = LdrsbX(6, 1, 0);     // 0xFF...EF
++  code_[n++] = LdrsbW(7, 1, 8);     // 0xFFFFFF80 in w7, bits 63:32 zero
++  code_[n++] = LdrshX(8, 1, 0);     // 0xFF...CDEF
++  code_[n++] = LdrshW(9, 1, 8);     // 0x00000080 (positive halfword): no sign
++  code_[n++] = LdrswX(10, 1, 8);    // 0xFFFFFFFF80000080
++  code_[n++] = LdrshW(11, 1, 16);   // 0x7FFE
++  code_[n++] = LdrshX(12, 1, 18);   // 0xFFFF...FFFF
++  code_[n++] = LdurX(13, 1, 0);     // unscaled, offset 0
++  code_[n++] = LdrW(14, 1, 12);     // unaligned-looking neighbour (offset 12 of the 2nd word: zero)
++  const size_t kCount = n;
++  ThreadState on{}, off{};
++  Run(Translate(kCount, true), &on);
++  Run(Translate(kCount, false), &off);
++  for (unsigned r = 0; r < 31; r++) EXPECT_EQ(on.cpu.x[r], off.cpu.x[r]) << "x" << r;
++  EXPECT_EQ(on.cpu.x[2], 0xF123456789ABCDEFull);
++  EXPECT_EQ(on.cpu.x[3], 0x89ABCDEFull);
++  EXPECT_EQ(on.cpu.x[4], 0xCDEFull);
++  EXPECT_EQ(on.cpu.x[5], 0xEFull);
++  EXPECT_EQ(on.cpu.x[6], 0xFFFFFFFFFFFFFFEFull);
++  EXPECT_EQ(on.cpu.x[7], 0xFFFFFF80ull);
++  EXPECT_EQ(on.cpu.x[8], 0xFFFFFFFFFFFFCDEFull);
++  EXPECT_EQ(on.cpu.x[9], 0x80ull);
++  EXPECT_EQ(on.cpu.x[10], 0xFFFFFFFF80000080ull);
++  EXPECT_EQ(on.cpu.x[11], 0x7FFEull);
++  EXPECT_EQ(on.cpu.x[12], 0xFFFFFFFFFFFFFFFFull);
++  EXPECT_EQ(on.cpu.x[13], 0xF123456789ABCDEFull);
++  EXPECT_EQ(on.cpu.x[14], 0ull);
++}
++
++TEST_F(Arm64LiteRoFoldTest, LiteralLoadsAndTaggedBase) {
++  size_t n = 0;
++  code_[n] = LdrLitX(2, (kPage - 16) - 0);
++  n++;
++  code_[n] = LdrLitW(3, (kPage - 8) - 4);
++  n++;
++  code_[n] = LdrswLit(4, (kPage - 8) - 8);  // 0xA5A5F00D as a signed word
++  n++;
++  n = EmitLoadDataBase(n, 1, /*tag_byte=*/0xAB);
++  code_[n++] = LdrX(5, 1, 0);  // a tagged base: the top byte is ignored, as in the unfolded access
++  const size_t kCount = n;
++  ThreadState on{}, off{};
++  Run(Translate(kCount, true), &on);
++  Run(Translate(kCount, false), &off);
++  for (unsigned r = 0; r < 31; r++) {
++    if (r != 1) EXPECT_EQ(on.cpu.x[r], off.cpu.x[r]) << "x" << r;
++  }
++  EXPECT_EQ(on.cpu.x[2], 0x8000000012345678ull);
++  EXPECT_EQ(on.cpu.x[3], 0xA5A5F00Dull);
++  EXPECT_EQ(on.cpu.x[4], 0xFFFFFFFFA5A5F00Dull);
++  EXPECT_EQ(on.cpu.x[5], 0xF123456789ABCDEFull);
++}
++
++TEST_F(Arm64LiteRoFoldTest, FoldedLoadKeepsTheOldValueAndIsInvalidated) {
++  size_t n = EmitLoadDataBase(0, 1);
++  code_[n++] = LdrX(2, 1, 0);
++  code_[n++] = CmpImm(2, 5);        // a constant compare of the loaded value
++  code_[n++] = AddX(3, 2, 2);
++  const size_t kCount = n;
++  Translated folded = Translate(kCount, true);
++  Translated plain = Translate(kCount, false);
++  const uint64_t old_value = 0xF123456789ABCDEFull;
++  const uint64_t new_value = 0x1111222233334444ull;
++  std::memcpy(data_, &new_value, 8);  // the host aliases the page (a test; the guest cannot do this to a read-only mapping)
++  ThreadState on{}, off{};
++  Run(folded, &on);
++  Run(plain, &off);
++  EXPECT_EQ(on.cpu.x[2], old_value) << "the load must be folded";
++  EXPECT_EQ(on.cpu.x[3], old_value + old_value);
++  EXPECT_EQ(off.cpu.x[2], new_value);
++  // The pages leave the set: the region is reported for invalidation, and a new translation reads memory.
++  const uint64_t epoch = GuestRoMap::Get().Epoch();
++  std::vector<GuestRoMap::CodeRange> deps;
++  EXPECT_TRUE(GuestRoMap::Get().MakeWritable(ToGuestAddr(data_), ToGuestAddr(data_) + kPage, &deps));
++  EXPECT_NE(GuestRoMap::Get().Epoch(), epoch);
++  ASSERT_EQ(deps.size(), 1u);
++  EXPECT_EQ(deps[0].first, ToGuestAddr(code_));
++  EXPECT_EQ(deps[0].second, ToGuestAddr(code_) + kCount * 4);
++  ThreadState again{};
++  Run(Translate(kCount, true), &again);
++  EXPECT_EQ(again.cpu.x[2], new_value);
++  // Back to read-only: loads fold again (with the current bytes).
++  GuestRoMap::Get().MakeReadOnly(ToGuestAddr(data_), ToGuestAddr(data_) + kPage);
++  EXPECT_TRUE(GuestRoMap::Get().IsRo(ToGuestAddr(data_), kPage));
++}
++
++TEST_F(Arm64LiteRoFoldTest, NotFoldedWhenWritableOrOutsideTheSet) {
++  size_t n = EmitLoadDataBase(0, 1);
++  code_[n++] = LdrX(2, 1, 0);
++  code_[n++] = LdrX(3, 1, 8);
++  const size_t kCount = n;
++  std::vector<GuestRoMap::CodeRange> deps;
++  GuestRoMap::Get().MakeWritable(ToGuestAddr(data_), ToGuestAddr(data_) + kPage, &deps);
++  Translated t = Translate(kCount, true);
++  const uint64_t new_value = 0x5555666677778888ull;
++  std::memcpy(data_, &new_value, 8);
++  ThreadState state{};
++  Run(t, &state);
++  EXPECT_EQ(state.cpu.x[2], new_value);  // a writable page is read at run time
++  GuestRoMap::Get().MakeReadOnly(ToGuestAddr(data_), ToGuestAddr(data_) + kPage);
++}
++
++TEST_F(Arm64LiteRoFoldTest, SwitchOffAndCommitFailure) {
++  size_t n = EmitLoadDataBase(0, 1);
++  code_[n++] = LdrX(2, 1, 0);
++  const size_t kCount = n;
++  // ro_fold = false: nothing registers a dependency.
++  const size_t before = GuestRoMap::Get().DepCount();
++  Translate(kCount, false);
++  EXPECT_EQ(GuestRoMap::Get().DepCount(), before);
++  // ro_fold = true: one page of the region's guest range is registered (the same region twice registers once).
++  Translate(kCount, true);
++  const size_t after_first = GuestRoMap::Get().DepCount();
++  EXPECT_EQ(after_first, before + 1);
++  Translate(kCount, true);
++  EXPECT_EQ(GuestRoMap::Get().DepCount(), after_first);
++}
++
++TEST(GuestRoMap, SegmentsSplitMergeAndCover) {
++  GuestRoMap map;
++  std::vector<GuestRoMap::CodeRange> deps;
++  alignas(4096) static uint8_t buffer[4 * 4096];
++  const uint64_t b = reinterpret_cast<uint64_t>(buffer);
++  for (size_t i = 0; i < sizeof(buffer); i++) buffer[i] = static_cast<uint8_t>(i * 5 + 1);
++  EXPECT_FALSE(map.Mapped(b, b + 2 * 4096, 1, 10, true, &deps));
++  EXPECT_FALSE(map.Mapped(b + 2 * 4096, b + 4 * 4096, 1, 10, true, &deps));  // adjacent segment of the same file
++  EXPECT_TRUE(map.IsRo(b, 4 * 4096));                                       // coverage walks across segments
++  uint64_t value = 0;
++  EXPECT_TRUE(map.ReadIfRo(b + 2 * 4096 - 4, 8, &value));  // straddles the two segments
++  uint8_t expect[8];
++  std::memcpy(expect, buffer + 2 * 4096 - 4, 8);
++  EXPECT_EQ(std::memcmp(&value, expect, 8), 0);
++  EXPECT_FALSE(map.ReadIfRo(b + 4 * 4096 - 4, 8, &value));  // runs off the end
++  EXPECT_FALSE(map.ReadIfRo(b - 4, 8, &value));             // starts before the first segment
++
++  // A region folded two pages; the middle pages become writable: only the dependent region comes back, the neighbours stay.
++  const uint64_t epoch = map.Epoch();
++  EXPECT_TRUE(map.CommitDeps(epoch, 0x1000, 0x1100, {(b >> 12) + 1, (b >> 12) + 3}));
++  EXPECT_EQ(map.DepCount(), 2u);
++  EXPECT_TRUE(map.MakeWritable(b + 4096, b + 2 * 4096, &deps));
++  ASSERT_EQ(deps.size(), 1u);
++  EXPECT_EQ(deps[0], (GuestRoMap::CodeRange{0x1000, 0x1100}));
++  EXPECT_EQ(map.DepCount(), 1u);
++  EXPECT_TRUE(map.IsRo(b, 4096));
++  EXPECT_FALSE(map.IsRo(b + 4096, 4096));
++  EXPECT_TRUE(map.IsRo(b + 2 * 4096, 2 * 4096));
++  EXPECT_FALSE(map.IsRo(b, 2 * 4096));
++  EXPECT_FALSE(map.ReadIfRo(b + 4096 + 8, 8, &value));
++  // The epoch moved: a translation that started before cannot register.
++  EXPECT_FALSE(map.CommitDeps(epoch, 0x2000, 0x2100, {(b >> 12)}));
++  // Making a writable range writable again changes nothing.
++  deps.clear();
++  EXPECT_FALSE(map.MakeWritable(b + 4096, b + 2 * 4096, &deps));
++  EXPECT_TRUE(deps.empty());
++  map.MakeReadOnly(b + 4096, b + 2 * 4096);
++  EXPECT_TRUE(map.IsRo(b, 4 * 4096));
++  // munmap of the middle two pages.
++  EXPECT_TRUE(map.Unmapped(b + 4096, b + 3 * 4096, &deps));
++  EXPECT_TRUE(map.IsRo(b, 4096));
++  EXPECT_FALSE(map.IsRo(b + 4096, 8));
++  EXPECT_TRUE(map.IsRo(b + 3 * 4096, 4096));
++  EXPECT_EQ(map.DepCount(), 1u);  // the dependency on page 3 is outside the unmapped range and stays
++}
++
++TEST(GuestRoMap, WritableAliasTaintsTheFile) {
++  GuestRoMap map;
++  std::vector<GuestRoMap::CodeRange> deps;
++  EXPECT_FALSE(map.Mapped(0x10000, 0x12000, 7, 77, true, &deps));
++  EXPECT_TRUE(map.CommitDeps(map.Epoch(), 0x500, 0x600, {0x10}));
++  EXPECT_FALSE(map.TaintFile(7, 78, &deps));  // another file: nothing changes
++  EXPECT_TRUE(map.TaintFile(7, 77, &deps));
++  ASSERT_EQ(deps.size(), 1u);
++  EXPECT_EQ(deps[0], (GuestRoMap::CodeRange{0x500, 0x600}));
++  EXPECT_FALSE(map.IsRo(0x10000, 4));
++  // A later private mapping of the tainted file is never entered.
++  EXPECT_FALSE(map.Mapped(0x20000, 0x21000, 7, 77, true, &deps));
++  EXPECT_FALSE(map.IsRo(0x20000, 4));
++  // A writable (not yet protected) private mapping is known but not constant until it is made read-only.
++  EXPECT_FALSE(map.Mapped(0x30000, 0x31000, 7, 79, false, &deps));
++  EXPECT_FALSE(map.IsRo(0x30000, 4));
++  map.MakeReadOnly(0x30000, 0x31000);
++  EXPECT_TRUE(map.IsRo(0x30000, 4));
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..4b743b1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -28,6 +28,7 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0021): ConfigStr
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -300,6 +301,8 @@ class LiteTranslator {
+ #include "lite_translator_integer_ctrl.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+ #include "lite_translator_constprop.inc"
++  // loads folded from read-only file pages (see lite_translator_ro_fold.inc; apklayer patch 0165).
++#include "lite_translator_ro_fold.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+ #include "lite_translator_simd_fp_misc.inc"
+   // scalar floating-point handlers (see lite_translator_fp_scalar.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index cd93792..db07607 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -473,6 +473,8 @@
+       }
+       return true;
+     }
++    // apklayer patch (0165): a load of read-only file bytes at a constant address becomes a constant (lite_translator_ro_fold.inc).
++    if (TryRoFoldLoad(insn)) return true;
+     // LDR / STR (32/64-bit GPR) with a constant base: unsigned immediate and unscaled forms, and LDR (literal).
+     const unsigned size = insn >> 30;
+     if ((insn & 0x3F000000u) == 0x39000000u || (insn & 0x3F200C00u) == 0x38000000u) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_ro_fold.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_ro_fold.inc
+new file mode 100644
+index 0000000..54b5d8e
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_ro_fold.inc
+@@ -0,0 +1,78 @@
++// apklayer patch (0165): loads from read-only file pages at a constant address are folded into constants (berberis.ro_fold, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_constprop.inc, and called from ConstPropInsn.
++//
++// WHAT. A GPR load whose address is known at translation time (a known base register from 0130's constant propagation plus the immediate, or the
++// literal's pc-relative address) is not emitted when the bytes at that address are constant: GuestRoMap::ReadIfRo (base/guest_ro_map.h) says the
++// pages are file-backed, private, readable, not writable and without a writable alias, and returns the bytes while holding its lock. The
++// destination register then holds the loaded value as a lazy constant (SetConst, 0130): no host instruction, no memory access, and every
++// consumer of the value (compares, branches, addresses, further loads, ADD/SUB chains) is folded as well. Typical sources: LDR (literal) pools in
++// .text, `adrp; ldr` GOT slots (RELRO) and pointers or integers in .rodata/.data.rel.ro.
++//
++// EXACTNESS. The bytes are read from the host address of the (TBI-masked, as ApplyTbi would mask it) guest address: x86-64 and the AArch64 guest
++// are both little endian, so the value of an N-byte load is the first N bytes read as an integer. Forms handled (V = 0 only): LDRB/LDRH/LDR W/
++// LDR X (unsigned offset, LDUR, literal: zero extended; a W destination leaves bits 63:32 zero), LDRSB/LDRSH/LDRSW to X and LDRSB/LDRSH to W
++// (sign extended to 64/32 bits; a W destination leaves bits 63:32 zero), LDRSW literal. Not folded: pre/post-index and register offset forms,
++// pairs, exclusives, acquire/release, SIMD&FP, SP as base (not tracked by 0130), rt == XZR (the load only has to fault or not), PRFM, and any
++// access that is not entirely on read-only pages (then the normal load runs and may fault as before). A load that would fault is never folded.
++//
++// WHY IT STAYS CORRECT. See guest_ro_map.h: the pages leave the set before any mprotect/munmap/mmap-over/mremap/writable alias takes effect, and
++// then (a) the regions that registered a dependency on them are invalidated, (b) a translation that read them but has not registered yet fails
++// its CommitDeps (the epoch moved) and is invalidated by the driver. A running thread keeps executing an already-entered region until its next
++// dispatch, exactly as for code invalidation.
++  // Pages (address >> GuestRoMap::kDepPageShift) this translation folded loads from, in discovery order without immediate repeats. The driver
++  // registers them for the region's guest range when the pass is the one whose code is kept.
++  std::vector<uint64_t> ro_pages_;
++
++  const std::vector<uint64_t>& RoPages() const { return ro_pages_; }
++
++  // Returns true when the instruction was a foldable load and is done (nothing emitted, rt known and lazy); false: not handled, nothing emitted.
++  bool TryRoFoldLoad(uint32_t insn) {
++    if (!params_.ro_fold) return false;
++    const unsigned rt = insn & 31;
++    const unsigned rn = (insn >> 5) & 31;
++    const unsigned size = insn >> 30;
++    unsigned bytes_log2;
++    bool is_signed = false;
++    bool to_w = false;  // the destination is a W register: the result is truncated to 32 bits
++    uint64_t addr;
++    if ((insn & 0x3F000000u) == 0x39000000u || (insn & 0x3F200C00u) == 0x38000000u) {
++      // LDR/LDRB/LDRH/LDRSB/LDRSH/LDRSW (unsigned offset) and the unscaled LDUR forms; V = 0 (bit 26) is part of both masks.
++      const unsigned opc = (insn >> 22) & 3;
++      if (rn == 31 || !const_known_[rn]) return false;
++      bytes_log2 = size;
++      if (opc == 0) return false;  // store
++      if (opc == 2) {
++        if (size == 3) return false;  // PRFM
++        is_signed = true;
++      } else if (opc == 3) {
++        if (size >= 2) return false;  // reserved
++        is_signed = true;
++        to_w = true;
++      }
++      const int64_t disp = (insn & 0x3F000000u) == 0x39000000u ? static_cast<int64_t>(((insn >> 10) & 0xFFFu) << size)
++                                                               : ConstSignExtend((insn >> 12) & 0x1FFu, 9);
++      addr = const_val_[rn] + static_cast<uint64_t>(disp);
++    } else if ((insn & 0xBF000000u) == 0x18000000u || (insn & 0xFF000000u) == 0x98000000u) {
++      // LDR Wt/Xt, literal (opc 00/01) and LDRSW (literal) (opc 10); V = 0, PRFM (opc 11) is not matched.
++      bytes_log2 = size == 0 ? 2 : (size == 1 ? 3 : 2);
++      is_signed = size == 2;
++      addr = pc_ + static_cast<uint64_t>(ConstSignExtend((insn >> 5) & 0x7FFFFu, 19) * 4);
++    } else {
++      return false;
++    }
++    if (rt == 31) return false;
++    const unsigned bytes = 1u << bytes_log2;
++    const uint64_t masked = addr & 0x00FFFFFFFFFFFFFFull;  // the TBI mask of ApplyTbi, at translation time
++    uint64_t value = 0;
++    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the guest and the host are both little endian");
++    if (!GuestRoMap::Get().ReadIfRo(masked, bytes, &value)) return false;  // value is zero-initialized, bytes <= 8 fill its low bytes
++    if (is_signed) value = static_cast<uint64_t>(ConstSignExtend(value, bytes * 8));
++    if (to_w) value &= 0xFFFFFFFFull;
++    const uint64_t first_page = masked >> GuestRoMap::kDepPageShift;
++    const uint64_t last_page = (masked + bytes - 1) >> GuestRoMap::kDepPageShift;
++    for (uint64_t page = first_page; page <= last_page; page++) {
++      if (ro_pages_.empty() || ro_pages_.back() != page) ro_pages_.push_back(page);
++    }
++    SetConst(rt, value);
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..25988f4 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -67,6 +67,16 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0165): loads from guest memory that cannot change (read-only file pages, see base/guest_ro_map.h) at an address known at
++// translation time are folded into constants. ON unless berberis.ro_fold=off (env BERBERIS_RO_FOLD=off). Needs the constant propagation (0130).
++inline bool LiteRoFoldEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_RO_FOLD", "berberis.ro_fold");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -104,6 +114,9 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (0165): fold loads from read-only file pages at constant addresses (lite_translator_ro_fold.inc). The pages a region folded
++  // from are registered for its guest range when TryLiteTranslateRegion succeeds.
++  bool ro_fold = LiteRoFoldEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index a2d241a..22f8d7b 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/base/config.h"  // kGuestPageSize
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/large_mmap.h"
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/tracing.h"
+@@ -254,6 +255,58 @@ void GuestMapShadow::AddProtectedMapping(const void* start, const void* end) {
+   protected_maps_.emplace_back(std::make_pair(start, end));
+ }
+ 
++// apklayer patch (0165): the pages left the read-only set: kill the regions that folded loads from them (their code ranges) and, through any
++// InvalidateGuestRange call, every region still being translated (which may have read the pages already, see GuestRoMap::CommitDeps).
++void GuestMapShadow::RoInvalidate(GuestAddr start,
++                                  GuestAddr end,
++                                  const std::vector<std::pair<uint64_t, uint64_t>>& deps) {
++  InvalidateGuestRange(start, end);
++  for (const auto& range : deps) {
++    InvalidateGuestRange(range.first, range.second);
++  }
++}
++
++void GuestMapShadow::RoMapped(GuestAddr start, size_t size, uint64_t dev, uint64_t ino, bool read_only) {
++  if (size == 0 || start > kMaxGuestAddress) return;
++  GuestAddr end = AlignUpGuestPageSize(start + size);
++  std::vector<std::pair<uint64_t, uint64_t>> deps;
++  if (GuestRoMap::Get().Mapped(AlignDownGuestPageSize(start), end, dev, ino, read_only, &deps)) {
++    RoInvalidate(start, end, deps);
++  }
++}
++
++void GuestMapShadow::RoTaintFile(uint64_t dev, uint64_t ino) {
++  std::vector<std::pair<uint64_t, uint64_t>> deps;
++  if (GuestRoMap::Get().TaintFile(dev, ino, &deps)) {
++    for (const auto& range : deps) {
++      InvalidateGuestRange(range.first, range.second);
++    }
++  }
++}
++
++void GuestMapShadow::RoUnmapped(GuestAddr start, size_t size) {
++  if (size == 0 || start > kMaxGuestAddress) return;
++  GuestAddr end = AlignUpGuestPageSize(start + size);
++  std::vector<std::pair<uint64_t, uint64_t>> deps;
++  if (GuestRoMap::Get().Unmapped(AlignDownGuestPageSize(start), end, &deps)) {
++    RoInvalidate(start, end, deps);
++  }
++}
++
++void GuestMapShadow::RoMakeWritable(GuestAddr start, size_t size) {
++  if (size == 0 || start > kMaxGuestAddress) return;
++  GuestAddr end = AlignUpGuestPageSize(start + size);
++  std::vector<std::pair<uint64_t, uint64_t>> deps;
++  if (GuestRoMap::Get().MakeWritable(AlignDownGuestPageSize(start), end, &deps)) {
++    RoInvalidate(start, end, deps);
++  }
++}
++
++void GuestMapShadow::RoMakeReadOnly(GuestAddr start, size_t size) {
++  if (size == 0 || start > kMaxGuestAddress) return;
++  GuestRoMap::Get().MakeReadOnly(AlignDownGuestPageSize(start), AlignUpGuestPageSize(start + size));
++}
++
+ bool GuestMapShadow::IntersectsWithProtectedMapping(const void* start, const void* end) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   for (auto pair : protected_maps_) {
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+index 526c8f1..b06f555 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+@@ -23,6 +23,7 @@
+ // endregion
+ #include <mutex>
+ #include <utility>
++#include <vector>  // apklayer patch (0165)
+ 
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_vector.h"
+@@ -69,6 +70,14 @@ class GuestMapShadow {
+ 
+   [[nodiscard]] bool IntersectsWithProtectedMapping(const void* start, const void* end);
+ 
++  // apklayer patch (0165): read-only constant pages (base/guest_ro_map.h). The calls that remove pages invalidate the regions that folded
++  // loads from them, and every region being translated; call them BEFORE the host mmap(MAP_FIXED)/mprotect/munmap/mremap they describe.
++  void RoMapped(GuestAddr start, size_t size, uint64_t dev, uint64_t ino, bool read_only);  // AFTER a successful private file mmap
++  void RoTaintFile(uint64_t dev, uint64_t ino);  // a shared mapping of this file from a descriptor open for writing
++  void RoUnmapped(GuestAddr start, size_t size);  // munmap, mmap(MAP_FIXED) or mremap over/away from the range
++  void RoMakeWritable(GuestAddr start, size_t size);  // mprotect to writable or unreadable
++  void RoMakeReadOnly(GuestAddr start, size_t size);  // AFTER a successful mprotect to readable, not writable
++
+   static GuestMapShadow* GetInstance();
+ 
+  private:
+@@ -76,6 +85,8 @@ class GuestMapShadow {
+   bool SetExecAddr(GuestAddr addr, int set);
+   void CopyExecutable(GuestAddr from, size_t from_size, GuestAddr to, size_t to_size);
+ 
++  void RoInvalidate(GuestAddr start, GuestAddr end, const std::vector<std::pair<uint64_t, uint64_t>>& deps);  // apklayer patch (0165)
++
+   uint8_t* shadow_;
+   Arena arena_;
+   std::mutex mutex_;
+diff --git a/kernel_api/sys_mman_emulation.cc b/kernel_api/sys_mman_emulation.cc
+index 4b1c508..38e9fbd 100644
+--- a/kernel_api/sys_mman_emulation.cc
++++ b/kernel_api/sys_mman_emulation.cc
+@@ -16,8 +16,11 @@
+ 
+ #include "berberis/kernel_api/sys_mman_emulation.h"
+ 
++#include <fcntl.h>  // apklayer patch (0165): fcntl(F_GETFL)
+ #include <sys/mman.h>
++#include <sys/stat.h>  // apklayer patch (0165): fstat
+ 
++#include <algorithm>  // apklayer patch (0165): std::min
+ #include <cerrno>
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+@@ -59,6 +62,30 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
+   }
+ }
+ 
++// apklayer patch (0165): keeps GuestRoMap (base/guest_ro_map.h, read-only file pages whose loads the lite translator may fold) in step with the
++// guest's mappings. Called after a successful mmap. Only MAP_PRIVATE mappings of a file opened O_RDONLY enter the set; a MAP_SHARED mapping from
++// a descriptor open for writing makes its file unusable for good (it could change the bytes under a private mapping of the same file).
++void RoNoteMmap(void* result, size_t length, int prot, int flags, int fd, off64_t offset) {
++  if (fd < 0 || (flags & MAP_ANONYMOUS) != 0) return;
++  struct stat st;
++  int fl = fcntl(fd, F_GETFL);
++  if (fl < 0 || fstat(fd, &st) != 0) return;
++  GuestMapShadow* shadow = GuestMapShadow::GetInstance();
++  const int type = flags & MAP_TYPE;
++  if (type == MAP_PRIVATE) {
++    if ((fl & O_ACCMODE) == O_RDONLY && S_ISREG(st.st_mode) && offset >= 0 && st.st_size > offset) {
++      // Only the pages that hold file bytes: a page wholly beyond the end of the file raises SIGBUS when read, and the translator must never
++      // read one. (The file cannot shrink under the mapping unless something writes it; see the patch description.)
++      const size_t page = kPageSize;
++      const size_t file_bytes = static_cast<size_t>(st.st_size - offset);
++      const size_t covered = std::min(length, (file_bytes + page - 1) & ~(page - 1));
++      shadow->RoMapped(ToGuestAddr(result), covered, st.st_dev, st.st_ino, (prot & PROT_READ) != 0 && (prot & PROT_WRITE) == 0);
++    }
++  } else if ((fl & O_ACCMODE) != O_RDONLY) {
++    shadow->RoTaintFile(st.st_dev, st.st_ino);
++  }
++}
++
+ }  // namespace
+ 
+ // ATTENTION: the order of mmap/mprotect/munmap and SetExecutable/ClearExecutable is essential!
+@@ -82,9 +109,14 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
+   if (noreserve && (flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE) {
+     flags |= MAP_NORESERVE;
+   }
++  // apklayer patch (0165): a mapping placed over existing pages drops them from the read-only set (and kills the regions that folded them) first.
++  if (flags & (MAP_FIXED | kMmapFixedNoReplace)) {
++    GuestMapShadow::GetInstance()->RoUnmapped(ToGuestAddr(addr), length);
++  }
+   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
+   if (result != MAP_FAILED) {
+     UpdateGuestProt(prot, result, length);
++    RoNoteMmap(result, length, prot, flags, fd, offset);  // apklayer patch (0165)
+   }
+   // region digitalis - zero .bss partial pages for ELF segment mappings
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+@@ -206,6 +238,7 @@ int MunmapForGuest(void* addr, size_t length) {
+ #endif
+   // endregion
+   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(addr), length);
++  GuestMapShadow::GetInstance()->RoUnmapped(ToGuestAddr(addr), length);  // apklayer patch (0165)
+   return munmap(addr, length);
+ }
+ 
+@@ -230,7 +263,17 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
+   }
+ 
+   UpdateGuestProt(prot, addr, length);
+-  return mprotect(addr, length, ToHostProt(prot));
++  // apklayer patch (0165): writable or unreadable pages leave the read-only set BEFORE the protection changes; readable, not writable pages
++  // enter it after the call succeeded.
++  const bool ro_readable = (prot & PROT_READ) != 0 && (prot & PROT_WRITE) == 0;
++  if (!ro_readable) {
++    GuestMapShadow::GetInstance()->RoMakeWritable(ToGuestAddr(addr), length);
++  }
++  int mprotect_result = mprotect(addr, length, ToHostProt(prot));
++  if (mprotect_result == 0 && ro_readable) {
++    GuestMapShadow::GetInstance()->RoMakeReadOnly(ToGuestAddr(addr), length);
++  }
++  return mprotect_result;
+ }
+ 
+ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags, void* new_addr) {
+@@ -269,6 +312,11 @@ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags
+     }
+   }
+ 
++  // apklayer patch (0165): the old pages (and a fixed destination) leave the read-only set before they move, shrink or are replaced.
++  shadow->RoUnmapped(ToGuestAddr(old_addr), old_size);
++  if (flags & MREMAP_FIXED) {
++    shadow->RoUnmapped(ToGuestAddr(new_addr), new_size);
++  }
+   void* result = mremap(old_addr, old_size, new_size, flags, new_addr);
+ 
+   if (result != MAP_FAILED) {

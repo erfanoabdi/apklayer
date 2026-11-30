@@ -1,0 +1,145 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ThreadState cache layout: 64-byte aligned state, one-line hot group, line-aligned shadow stack
+
+What: arm64 ThreadState is now alignas(64) (CreateThreadState places it with alignof(ThreadState) behind the 40-byte native-bridge header, so before
+it started at page offset 48 and every guest register/flag field was one line off its natural line). The fields touched on every region exit, call and
+return (pending_signals_status, is_optimized flag, residence, barrier_scratch, lite_sdepth, lite_hsp, thread, tls) were spread over three lines
+(~0.9 KB and ~96 KB apart); they are now one 48-byte group in one line of its own directly behind cpu. Cold fields (scratch area, instrument_data,
+storage pointer) follow; lite_shadow (still the LAST member, still addressed from its end) starts on a line so the 4 frames/line never straddle.
+cpu stays at offset 0 (heavy optimizer addresses rbp-relative from the state start); every generated-code offset comes from offsetof; static_asserts
+pin: cpu at 0, hot group in one line, shadow line-aligned and last. No other file changes.
+Assumption (owner, 2026-11-30): mp100 has a 4 MB L2 and 16 MB L3; the criterion is cache lines touched per dispatch, not table size.
+Audit result (per dispatch, lines touched; nothing else changed on purpose, small/dense structures were left alone):
+ - indirect dispatch today (m): main_table[pc>>24] (8 B in a 4 KB-ish table: hot, 1 line) + child cell (1 line + 1 TLB entry per target, sparse 64 MB
+   tables): 2 lines, 1 TLB miss-prone. 0157's front cache (256 KB = 6% of a 4 MB L2) touches 1 line (way0 pc+host are adjacent, 16 B/way, 2 ways =
+   one 32 B pair) and 1 TLB entry for all targets (64 pages): it helps, not hurts; a 32 KB variant is not worth the extra collisions at this L2 size.
+ - direct exits (0103/0118 chain + low slot): 1 line in the site's own data, 0 table lines. Unchanged.
+ - region exit signal check: 1 line (pending flag) before, now the same line as lite_sdepth/lite_hsp/residence (was up to 3 lines per call+ret+exit).
+ - native call/return (0129): sdepth line + shadow top line: now hot-group line + 1 shadow line (aligned), previously 2-3 lines plus straddles.
+ - x0-x7/sp/flags: now line aligned (x0-x7 exactly one line; before split over two).
+ - exclusive monitor (cpu.reservation_*): lives in CPUState (external header, not reorderable here); same line as nearby cpu fields as before.
+ - recovery map (std::map, 0159), DataPool constants, RegionChains tables: not touched (cold paths or not in this base; map nodes only on faults).
+Risk: low. Layout only. (1) Code that hard-coded an offset or assumed alignof 16: grep shows only offsetof users (lite, heavy, code_gen_lib,
+guest_thread, free_quarantine via GetThreadStateRegOffset on cpu.x); cpu offset unchanged. (2) sizeof grows by <= ~100 B (padding), page rounding of
+the storage unchanged in practice. (3) Remote pending-signal writes now invalidate the hot-group line of the target thread (it also holds sdepth/hsp,
+written by the owner on every call): only on signal delivery, rare; accepted. (4) Aggregate/zero init of ThreadState{} in tests still valid
+(default member initializers unchanged). No runtime switch: a layout shared by all code; revert = drop the patch.
+Expected gain (ESTIMATE, not measured): 1-2 fewer L1/L2 lines per call/return/exit and no line splits for x0-x7; maybe 0.5-1.5% in call-heavy code,
+mostly fewer L1 evictions. Not an L2 footprint win by itself (a thread's state is ~100 KB incl. shadow, only ~6 lines hot).
+How to test: build libberberis_arm64; existing lite/heavy exec tests and guest_state tests (get_cpu_state_test, translator_x86_64_test); native RET
+(0129) tests; a game run.
+Dependencies/overlap: 0129 (shadow fields moved, offsets via offsetof), 0143/0150 read tls/pending via offsetof; any later patch adding ThreadState
+fields should put them in the cold block. 0157 not in this base; unaffected.
+
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index ae7350b..18905c5 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_GUEST_STATE_GUEST_STATE_ARCH_H_
+ 
+ #include <array>
++#include <cstddef>
+ #include <atomic>
+ #include <cstdint>
+ 
+@@ -29,14 +30,38 @@
+ namespace berberis {
+ 
+ // Guest CPU state + interface to access guest memory.
+-struct ThreadState {
++// apklayer patch (0172): layout for the L2/L1 footprint of the translator's data side. (1) alignas(64): the thread state sits at a cache-line
++// boundary (CreateThreadState aligns it by alignof), so x0-x7 / the flag word / the hot group below never straddle two lines because of where the
++// 40-byte native-bridge header happens to end (before: alignof 16, the state started at offset 48 of a page, every field one line off).
++// (2) The fields every region exit / call / return touches (pending-signals flag, shadow-stack depth, host-rsp save, barrier scratch, residence,
++// guest tls/thread) are one 48-byte group in ONE line of their own, directly behind cpu (before: pending_signals_status, lite_sdepth and
++// lite_hsp were in three different lines, ~0.9 KB and 96 KB apart, plus the thread/tls pair). Everything cold (scratch area, instrument data,
++// storage pointer) follows. (3) lite_shadow starts on a line, so the 16-byte frames (4 per line) never straddle two lines. cpu stays at offset 0
++// (the heavy optimizer addresses rbp-relative from the state start) and lite_shadow stays the LAST member; every offset used by generated code
++// comes from offsetof. A rebuild changes the layout: no runtime switch (the ThreadState layout is shared by all code), the change is unconditional.
++struct alignas(64) ThreadState {
+   CPUState cpu;
+ 
+-  // Scratch space for host x87/MXCSR use by the inline-intrinsic lowering: some
+-  // host ops can only read/write memory operands. Mirrors the riscv64
+-  // ThreadState so the guest-agnostic inline_intrinsic.h scratch path
+-  // type-checks for the ARM64 optimizing backend too.
+-  alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
++  // ---- hot group: one cache line (64-byte aligned) ----
++  // Keep pending signals status here for fast checking in generated code.
++  // TODO(b/28058920): move to GuestThread!
++  alignas(64) std::atomic_uint_least8_t pending_signals_status;
++
++  // Is Optimized ABI currently enabled.
++  bool is_optimized_inter_region_abi_enabled = false;
++
++  GuestThreadResidence residence;
++
++  // Private host word for the locked instruction used as a full memory fence.
++  uint32_t barrier_scratch = 0;
++
++  // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
++  // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
++  // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
++  static constexpr uint32_t kLiteShadowMaxBytes = 4096 * 16;
++  static constexpr uint32_t kLiteShadowHeadroom = 32 * 1024;
++  uint64_t lite_sdepth = 0;
++  uint64_t lite_hsp = 0;  // host rsp while rsp is swapped to the shadow stack (a few instructions, no dispatch point inside)
+ 
+   // Guest thread pointer.
+   GuestThread* thread;
+@@ -48,11 +73,12 @@ struct ThreadState {
+   // TODO(b/36890513): guest should have its own TLS area for PIC objects too.
+   GuestAddr tls;
+ 
+-  // Keep pending signals status here for fast checking in generated code.
+-  // TODO(b/28058920): move to GuestThread!
+-  std::atomic_uint_least8_t pending_signals_status;
+-
+-  GuestThreadResidence residence;
++  // ---- cold ----
++  // Scratch space for host x87/MXCSR use by the inline-intrinsic lowering: some
++  // host ops can only read/write memory operands. Mirrors the riscv64
++  // ThreadState so the guest-agnostic inline_intrinsic.h scratch path
++  // type-checks for the ARM64 optimizing backend too.
++  alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
+ 
+   // Arbitrary per-thread data added by instrumentation.
+   void* instrument_data;
+@@ -60,23 +86,21 @@ struct ThreadState {
+   // Point to the guest thread memory start position.
+   void* thread_state_storage;
+ 
+-  // Is Optimized ABI currently enabled.
+-  bool is_optimized_inter_region_abi_enabled = false;
+-
+-  // Private host word for the locked instruction used as a full memory fence.
+-  uint32_t barrier_scratch = 0;
+-
+-  // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
+-  // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
+-  // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
+-  // It is the LAST member (the translator addresses it rbp-relative from its END).
+-  static constexpr uint32_t kLiteShadowMaxBytes = 4096 * 16;
+-  static constexpr uint32_t kLiteShadowHeadroom = 32 * 1024;
+-  uint64_t lite_sdepth = 0;
+-  uint64_t lite_hsp = 0;  // host rsp while rsp is swapped to the shadow stack (a few instructions, no dispatch point inside)
+-  alignas(16) uint8_t lite_shadow[kLiteShadowMaxBytes + kLiteShadowHeadroom];
++  // The LAST member (the translator addresses it rbp-relative from its END), line-aligned.
++  alignas(64) uint8_t lite_shadow[kLiteShadowMaxBytes + kLiteShadowHeadroom];
+ };
+ 
++// apklayer patch (0172): the layout the generated code and the hot-path analysis rely on.
++static_assert(offsetof(ThreadState, cpu) == 0, "heavy/lite code addresses cpu rbp-relative from the state start");
++static_assert(offsetof(ThreadState, pending_signals_status) % 64 == 0, "hot group starts a cache line");
++static_assert(offsetof(ThreadState, tls) + sizeof(GuestAddr) - offsetof(ThreadState, pending_signals_status) <= 64,
++              "hot group fits one cache line");
++static_assert(offsetof(ThreadState, lite_shadow) % 64 == 0 && sizeof(ThreadState::lite_shadow) % 64 == 0,
++              "shadow-stack frames never straddle a cache line");
++static_assert(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow) + 63 >= sizeof(ThreadState) &&
++                  sizeof(ThreadState) - (offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow)) < 64,
++              "lite_shadow is the last member (only tail padding follows)");
++
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+ inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
+ 

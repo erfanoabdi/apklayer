@@ -1,0 +1,921 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: heavy gear-up compiles on one background worker thread, never on the guest thread (0173, berberis.bg_gearup=off)
+
+WHAT: berberis_HandleLiteCounterThresholdReached no longer compiles. It calls bg_gearup::Submit(pc) (new runtime/arm64/bg_gearup.{h,cc}): under the cache lock the region's hotness counter is re-armed to 0 (TranslationCache::BeginBackgroundGearUp; the entry is NOT locked, the slot keeps the lite code, so the guest thread, and every other thread, keeps running lite code with no kEntryTranslating/interpreter detour) and a job {pc, lite host code addr} goes to a bounded queue (64) served by ONE worker thread "berberis-gearup" (SCHED_IDLE, nice 19, 1 MB stack, optionally pinned to the lowest-cpuinfo_max_freq cores when CPUs differ: berberis.bg_gearup_pin=off to disable). The worker runs the exact second-gear step of today (new GearUpTranslate, factored out of TranslateRegion: heavy attempt incl. cost model, else settled lite with in-region loops, installed in the code pool) and publishes with the new TranslationCache::PublishGearUp: ONE critical section under the cache mutex that checks entry->kind==kLiteTranslated and host_code==the lite code the job was made from, then stores the new code and runs the same 0118 LowSlotPublishScope and 0103 RegionChainsPublishScope as SetTranslatedAndUnlock (the pending chain sites are thread-local: install and publish both happen on the worker, so they match). Threads still inside the old lite code run it to the next exit, as with a synchronous gear-up.
+(c) render thread: satisfied by construction, no guest thread ever runs a gear-up compile while the worker exists (no Vulkan/GL hooks, no heuristics). A full queue or an in-flight pc drops the job (the next trip, ~1000 runs later, retries); it never compiles synchronously. Synchronous gear-up remains only when the worker cannot exist (off, pthread_create failed, fork child) or the region is not a lite region.
+(b) not done: no per-thread budget for the FIRST-gear lite translation of cold code (it must run before the code can); that is 0140 (speculative translation) and 0113's region cap. Jobs over berberis.bg_gearup_max_insns guest instructions (default 4096) are refused for good (counter set to 0x80000000: the lite compare is signed, so ~2^31 runs).
+(d) HANDSHAKE: the compile reads guest bytes while the guest may unmap or rewrite them. (1) Staleness: any InvalidateGuestRange (munmap/mprotect/IC IVAU, takes the cache mutex) erases or resets the entry, so at publish host_code != the lite code of the job (code is never reused) and PublishGearUp returns false: the compiled code is dropped (stays unused in the pool), the same effect as the generation check of 0162. A write+flush after the publish invalidates the new entry like any. (2) Faults: the compile runs in bg_gearup_hooks::RunGuarded (new base/bg_gearup_hooks.h, same design as 0140's spec hooks, own names): HandleHostSignal / HandleFaultForRecovery call OnFaultSignal first; a SIGSEGV/SIGBUS of the worker siglongjmps out, the job is refused (pc remembered, counter never). The worker blocks all signals except the synchronous faults, so a guest signal never runs on it. (3) CHECKs: GetExecutableRegionSize (CHECK(is_exec)) and the partial-region retry CHECKs in TryLiteTranslateAndInstallRegion give the job up via AbortGuarded() instead of aborting when the guard is active.
+EXIT/FORK: single-gear (berberis.mode other than two-gear): Init is not called, nothing changes. Emulated fork and clone without CLONE_VM (guest_thread_clone.cc, syscall_emulation.cc) call ForkPrepare (waits until the worker is idle, pauses the queue: Submit then drops jobs), ForkParent (resume), ResetCurrentGuestThreadAfterFork calls ForkChild (worker off for good, the child compiles synchronously again; its state/mutex are never touched). Host fork via pthread_atfork. atexit: the same pause (waits for a compile in flight, then the worker never runs again); the worker is detached and parked on a condition variable, so exit() does not join it; exit_group without atexit just ends it.
+WORKING SET (owner note, mp100 4 MB L2 / 16 MB L3): one worker, one region at a time; IR/arena memory of a job is freed and reused by the next (no per-job growth); jobs over 4096 insns refused; the thread is pinned to the little cluster when the topology is asymmetric (its own L2, so it does not evict the game's hot code from the big cores' L2; on a symmetric CPU it is only SCHED_IDLE and shares caches). The compile still streams the guest bytes through the L3 and the emitted heavy code is cold when written; nothing else is touched. Not measured.
+RISK: medium. (1) Heavy code arrives later (after queue + compile, on idle time): on a saturated device a hot region may stay lite for a long while (gain in fps delayed, not lost); SCHED_IDLE plus pinning to little cores makes this worse on a loaded system: if it starves, set berberis.bg_gearup_pin=off (or bg_gearup=off). (2) siglongjmp out of the compile on a race with unmap leaks arena/heap memory (rare). (3) Hidden thread-safety assumptions: compile (heavy frontend, lite translator, ProfilerLogGeneratedCode, CodePool::Add) is already run concurrently by several guest threads, no thread_local or ThreadState access was found on the compile path (grep); other CHECKs that assume unchanged guest code remain possible on the worker (same exposure as a guest thread). (4) A region whose publish is rejected is compiled for nothing (code pool growth, bounded by 0149's cap where present). (5) The counter keeps tripping every ~1000 runs while the job is queued (one lock + dedup per trip).
+EXPECTED GAIN (estimate, not measured): removes the multi-millisecond heavy compiles (sometimes tens of ms for large regions, with the cost-model second lite compile) from the game/render thread; each avoided compile is one avoided dropped frame during warm-up and scene changes. Steady-state fps unchanged.
+TEST: runtime/arm64/bg_gearup_test.cc (QueuesAndPublishes incl. counter re-arm, in-flight dedup, slot stays lite until publish; InvalidatedWhileQueuedIsDropped; ReplacedWhileQueuedIsDropped (new lite code at the same pc survives); TooBigStaysLiteForGood; FailedCompileIsRefused; OffHandlesNothing), added to libberberis_runtime_arm64_unit_tests. Manual: run with BERBERIS_BG_GEARUP=off vs default, compare frame-time p99 and the time of trans# lines on the render thread; top -H must show "berberis-gearup" on little cores; fork loop and JIT (write + IC IVAU) stress; kill -TERM during a compile.
+DEPENDENCIES/OVERLAP: new files base/include/berberis/base/bg_gearup_hooks.h, runtime/arm64/bg_gearup.{h,cc}, bg_gearup_test.cc. 0140 (speculative translation) adds an analogous worker, fault guard and fork hooks (spec_translate_hooks.h) at the SAME insertion points (guest_signal_handling.cc first lines, guest_thread_clone.cc, guest_thread_manager.cc, syscall_emulation.cc, Android.bp srcs): textual conflicts only, resolve by keeping both calls (or merge into one hook header and one worker). 0147 (tiering policy) changes the same handler and TranslateRegion second gear: its decision (defer/never) must run in the handler BEFORE bg_gearup::Submit, and its heavy_bytes / in-flight accounting should wrap the call inside GearUpTranslate; its per-pc counter re-arm (RearmGearUp) and my BeginBackgroundGearUp both write invocation_counter under the cache lock, the same way. 0162 negative cache: record kSettleLite inside GearUpTranslate's callees as it does now (thread-safe under its own lock). 0149 cap and 0124 hot pool: unchanged, used by InstallTranslated on the worker. 0103/0118: PublishGearUp mirrors SetTranslatedAndUnlock's scopes exactly. Unbuilt (g++ -fsyntax-only is not possible outside the Android tree); the diff applies to the merged tree m (git apply --check).
+---
+diff --git a/base/include/berberis/base/bg_gearup_hooks.h b/base/include/berberis/base/bg_gearup_hooks.h
+new file mode 100644
+index 0000000..c892ed3
+--- /dev/null
++++ b/base/include/berberis/base/bg_gearup_hooks.h
+@@ -0,0 +1,86 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_BG_GEARUP_HOOKS_H_
++#define BERBERIS_BASE_BG_GEARUP_HOOKS_H_
++
++// apklayer patch (0173): seams between the background gear-up worker (runtime/arm64/bg_gearup.cc) and the lower layers.
++// Same design as 0140's spec_translate_hooks.h (own names, so both patches can coexist; with both merged one copy may be dropped).
++//  - Fault guard: the worker reads guest code that another thread may unmap meanwhile. The host fault handlers call OnFaultSignal first;
++//    when the faulting thread is the one inside RunGuarded it siglongjmps back and RunGuarded returns false (never a guest signal).
++//  - Fork: emulated fork / clone without CLONE_VM call ForkPrepare (waits until the worker is idle), then ForkParent or, in the child,
++//    ForkChild (the worker does not exist there: background gear-up is off for good, compiles run on the guest thread again).
++
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <csetjmp>
++#include <csignal>
++
++namespace berberis::bg_gearup_hooks {
++
++inline std::atomic<pid_t> g_guard_tid{0};  // thread inside RunGuarded, 0 = none
++inline sigjmp_buf g_guard_jmp;
++
++inline void OnFaultSignal(int sig) {
++  if ((sig == SIGSEGV || sig == SIGBUS) && g_guard_tid.load(std::memory_order_relaxed) != 0 &&
++      g_guard_tid.load(std::memory_order_relaxed) == static_cast<pid_t>(syscall(__NR_gettid))) {
++    g_guard_tid.store(0, std::memory_order_relaxed);
++    siglongjmp(g_guard_jmp, 1);
++  }
++}
++
++// True on the guarded thread. Code on the compile path that would CHECK on a race with an unmap/rewrite of the guest code asks this first.
++inline bool InGuard() {
++  pid_t tid = g_guard_tid.load(std::memory_order_relaxed);
++  return tid != 0 && tid == static_cast<pid_t>(syscall(__NR_gettid));
++}
++// Gives up the guarded call (RunGuarded returns false), like a fault.
++[[noreturn]] inline void AbortGuarded() {
++  g_guard_tid.store(0, std::memory_order_relaxed);
++  siglongjmp(g_guard_jmp, 1);
++}
++
++// One guarded thread at a time (the worker).
++template <typename F>
++[[gnu::noinline]] bool RunGuarded(F&& f) {
++  if (sigsetjmp(g_guard_jmp, 1) == 0) {
++    g_guard_tid.store(static_cast<pid_t>(syscall(__NR_gettid)), std::memory_order_relaxed);
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    f();
++    g_guard_tid.store(0, std::memory_order_relaxed);
++    return true;
++  }
++  return false;
++}
++
++enum class ForkPhase { kPrepare, kParent, kChild };
++inline std::atomic<void (*)(ForkPhase)> g_fork_hook{nullptr};
++
++inline void ForkPrepare() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kPrepare);
++}
++inline void ForkParent() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kParent);
++}
++inline void ForkChild() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kChild);
++}
++
++}  // namespace berberis::bg_gearup_hooks
++
++#endif  // BERBERIS_BASE_BG_GEARUP_HOOKS_H_
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index eacb3b7..1c03224 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -52,6 +52,7 @@
+ #include "berberis/runtime_primitives/crash_reporter.h"
+ #include "berberis/runtime_primitives/recovery_code.h"
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++#include "berberis/base/bg_gearup_hooks.h"            // apklayer patch (0173)
+ #include "berberis/base/lite_tbi_lazy.h"                // apklayer patch (0128)
+ #include "berberis/runtime_library/runtime_library.h"  // apklayer patch (0128): InvalidateGuestRange
+ #endif
+@@ -171,6 +172,7 @@ void SetHostRegIP(ucontext* ucontext, uintptr_t addr) {
+ 
+ // Can be interrupted by another HandleHostSignal!
+ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
++  bg_gearup_hooks::OnFaultSignal(sig);  // apklayer patch (0173): a fault of the background gear-up worker never becomes a guest signal
+   ucontext_t* ucontext = std::bit_cast<ucontext_t*>(context);
+ 
+   bool attached;
+@@ -844,6 +846,7 @@ namespace {
+ // If the guest has a handler, it runs. If not, ProcessPendingSignalsImpl
+ // applies the kernel default action (terminate for SIGSEGV/SIGBUS).
+ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
++  bg_gearup_hooks::OnFaultSignal(sig);  // apklayer patch (0173): see HandleHostSignal
+   ucontext_t* ucontext = std::bit_cast<ucontext_t*>(context);
+   uintptr_t fault_pc = GetHostRegIP(ucontext);
+ 
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 22858d8..9336024 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -22,6 +22,7 @@
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
+@@ -161,7 +162,9 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // The child gets a copy of guest thread object.
+     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
+     // TODO(b/280551726): Consider forcing new host tls to 0.
++    bg_gearup_hooks::ForkPrepare();  // apklayer patch (0173): the gear-up worker is idle and stays so until ForkParent
+     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
++    if (pid != 0) bg_gearup_hooks::ForkParent();  // apklayer patch (0173)
+     if (pid == 0) {
+       // Child, reset thread table.
+       ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index ec62571..00bafe8 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -18,6 +18,7 @@
+ #include <sys/types.h>  // pid_t
+ #include <cstddef>      // size_t
+ 
++#include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch
+ #include "berberis/base/tracing.h"
+@@ -91,6 +92,7 @@ GuestThread* GetCurrentGuestThread() {
+ }
+ 
+ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
++  bg_gearup_hooks::ForkChild();  // apklayer patch (0173): the gear-up worker does not exist in the child
+   // region digitalis
+   thread->SetProcessId(GetpidSyscall());
+   // endregion
+diff --git a/kernel_api/arm/syscall_emulation.cc b/kernel_api/arm/syscall_emulation.cc
+index 777d176..f878285 100644
+--- a/kernel_api/arm/syscall_emulation.cc
++++ b/kernel_api/arm/syscall_emulation.cc
+@@ -24,6 +24,7 @@
+ #include <bit>
+ #include <cstddef>
+ 
++#include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/base/logging.h"
+ #include "berberis/base/scoped_errno.h"
+ #include "berberis/base/tracing.h"
+@@ -123,7 +124,9 @@ long RunGuestSyscall___NR_fcntl64(long arg_1, long arg_2, long arg_3) {
+ 
+ long RunGuestSyscall___NR_fork() {
+   GuestThread* thread = GetCurrentGuestThread();
++  bg_gearup_hooks::ForkPrepare();  // apklayer patch (0173)
+   long pid = syscall(__NR_fork);
++  if (pid != 0) bg_gearup_hooks::ForkParent();  // apklayer patch (0173)
+   if (pid == 0) {
+     // Child, reset thread table.
+     ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index fc2b833..255a3a7 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -28,6 +28,7 @@ cc_library_static {
+     arch: {
+         x86_64: {
+             srcs: [
++                "bg_gearup.cc",
+                 "translator_x86_64.cc",
+             ],
+             header_libs: [
+@@ -63,6 +64,8 @@ cc_test_library {
+     arch: {
+         x86_64: {
+             srcs: [
++                "bg_gearup.cc",
++                "bg_gearup_test.cc",
+                 "ic_ivau_invalidation_test.cc",
+                 "translator_x86_64_test.cc",
+             ],
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+new file mode 100644
+index 0000000..ca883a1
+--- /dev/null
++++ b/runtime/arm64/bg_gearup.cc
+@@ -0,0 +1,318 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0173): see bg_gearup.h.
++//
++// THREADS AND LOCKS. State::mu (queue, in-flight and refused sets) is a leaf: never held while the cache mutex is taken or while compiling.
++// Submit order: cache (BeginBackgroundGearUp, released) -> mu. Worker order: mu (pop, released) -> compile -> cache (PublishGearUp).
++// The compile runs inside bg_gearup_hooks::RunGuarded: a SIGSEGV/SIGBUS on the worker (guest code unmapped while read) comes back as `false`.
++//
++// WORKING SET. One worker, one region at a time: the arenas and IR of a compile are freed after the job and reused by the next (malloc
++// recycles them), jobs over berberis.bg_gearup_max_insns guest instructions (default 4096) are refused, the stack is 1 MB, and the thread is
++// SCHED_IDLE, nice 19 and (berberis.bg_gearup_pin, default on) pinned to the cores with the lowest cpuinfo_max_freq when the CPUs differ
++// (the little cluster, away from the big cores' L2 holding the game's hot code). It has no tables of its own beyond a 64-entry queue.
++
++#include "bg_gearup.h"
++
++#include <pthread.h>
++#include <sched.h>
++#include <sys/prctl.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/bg_gearup_hooks.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/base/tracing.h"
++
++namespace berberis::bg_gearup {
++
++namespace {
++
++constexpr size_t kQueueCap = 64;
++constexpr size_t kRefusedCap = 4096;
++
++struct Job {
++  GuestAddr pc;
++  HostCodeAddr lite_code;  // what the slot held when the job was queued: the publish only replaces exactly this
++};
++
++struct State {
++  std::mutex mu;
++  std::condition_variable cv;
++  Job queue[kQueueCap];
++  size_t head = 0;
++  size_t count = 0;
++  GuestAddr running_pc = 0;  // 0 = none
++  bool busy = false;
++  bool started = false;
++  int paused = 0;
++  GuestAddr refused[kRefusedCap];  // pcs that faulted or failed to compile (never retried)
++  size_t refused_count = 0;
++};
++
++State* GetState() {
++  static State* st = NewForever<State>();
++  return st;
++}
++
++std::atomic<bool> g_enabled{false};
++std::atomic<bool> g_dead{false};        // fork child, thread creation failed
++std::atomic<bool> g_no_thread{false};   // tests
++std::atomic<size_t> g_max_insns{4096};
++CompileFn g_compile = nullptr;
++
++bool ConfigOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_BG_GEARUP", "berberis.bg_gearup");
++    const char* s = config.get();
++    return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++  }();
++  return on;
++}
++
++bool PinOn() {
++  static const ConfigStr config("BERBERIS_BG_GEARUP_PIN", "berberis.bg_gearup_pin");
++  const char* s = config.get();
++  return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++}
++
++bool Usable() { return g_enabled.load(std::memory_order_relaxed) && !g_dead.load(std::memory_order_relaxed); }
++
++bool Contains(State* st, GuestAddr pc) {
++  if (st->running_pc == pc) return true;
++  for (size_t i = 0; i < st->count; i++) {
++    if (st->queue[(st->head + i) % kQueueCap].pc == pc) return true;
++  }
++  return false;
++}
++
++bool IsRefused(State* st, GuestAddr pc) {
++  for (size_t i = 0; i < st->refused_count; i++) {
++    if (st->refused[i] == pc) return true;
++  }
++  return false;
++}
++
++// Fork: the parent's worker is idle and stays paused until the fork returned; the child has no worker and never touches the state (its
++// mutex may be held by a thread that does not exist there). Also used before exit (the worker must not run during static destruction).
++void ForkHook(bg_gearup_hooks::ForkPhase phase) {
++  if (!g_enabled.load(std::memory_order_relaxed)) return;
++  if (phase == bg_gearup_hooks::ForkPhase::kChild) {
++    g_dead.store(true, std::memory_order_relaxed);
++    return;
++  }
++  if (g_dead.load(std::memory_order_relaxed)) return;
++  State* st = GetState();
++  std::unique_lock<std::mutex> lock(st->mu);
++  if (phase == bg_gearup_hooks::ForkPhase::kPrepare) {
++    ++st->paused;
++    st->cv.wait(lock, [st] { return !st->busy; });
++  } else if (st->paused > 0 && --st->paused == 0) {
++    st->cv.notify_all();
++  }
++}
++void AtforkPrepare() { ForkHook(bg_gearup_hooks::ForkPhase::kPrepare); }
++void AtforkParent() { ForkHook(bg_gearup_hooks::ForkPhase::kParent); }
++void AtforkChild() { ForkHook(bg_gearup_hooks::ForkPhase::kChild); }
++// Process exit: pause for good (a compile in flight finishes first; the queue is abandoned).
++void AtExitHook() { ForkHook(bg_gearup_hooks::ForkPhase::kPrepare); }
++
++void SetNever(GuestAddr pc, HostCodeAddr lite_code) {
++  HostCodeAddr host;
++  uint32_t guest_size;
++  // Re-arm to "never" only if the slot still holds the code the job was made for.
++  auto* cache = TranslationCache::GetInstance();
++  if (cache->BeginBackgroundGearUp(pc, 0, &host, &guest_size) && host == lite_code) {
++    (void)cache->BeginBackgroundGearUp(pc, kCounterNever, &host, &guest_size);
++  }
++}
++
++void Process(const Job& job) {
++  HostCodePiece piece{};
++  size_t size = 0;
++  GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kInterpreted;
++  bool ok = false;
++  bool finished = bg_gearup_hooks::RunGuarded([&] { ok = g_compile(job.pc, &piece, &size, &kind); });
++  if (!finished || !ok || size == 0 || size > UINT32_MAX) {
++    {
++      State* st = GetState();
++      std::lock_guard<std::mutex> lock(st->mu);
++      if (st->refused_count < kRefusedCap) st->refused[st->refused_count++] = job.pc;
++    }
++    SetNever(job.pc, job.lite_code);
++    return;
++  }
++  // Stale (invalidated or replaced while compiling) -> false: the installed code is dropped on the floor (the pool never frees).
++  (void)TranslationCache::GetInstance()->PublishGearUp(
++      job.pc, job.lite_code, static_cast<uint32_t>(size), kind, piece);
++}
++
++void PinToLittleCores() {
++  if (!PinOn()) return;
++  long n = sysconf(_SC_NPROCESSORS_CONF);
++  if (n <= 1 || n > CPU_SETSIZE) return;
++  long freq[CPU_SETSIZE];
++  long min_freq = -1, max_freq = -1;
++  for (long cpu = 0; cpu < n; cpu++) {
++    char path[96];
++    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", cpu);
++    freq[cpu] = -1;
++    if (FILE* f = fopen(path, "re")) {
++      long v;
++      if (fscanf(f, "%ld", &v) == 1) freq[cpu] = v;
++      fclose(f);
++    }
++    if (freq[cpu] < 0) return;  // unknown topology: do not pin
++    if (min_freq < 0 || freq[cpu] < min_freq) min_freq = freq[cpu];
++    if (freq[cpu] > max_freq) max_freq = freq[cpu];
++  }
++  if (min_freq == max_freq) return;  // symmetric: nothing to stay away from
++  cpu_set_t set;
++  CPU_ZERO(&set);
++  for (long cpu = 0; cpu < n; cpu++) {
++    if (freq[cpu] == min_freq) CPU_SET(cpu, &set);
++  }
++  sched_setaffinity(0, sizeof(set), &set);  // best effort
++}
++
++void* WorkerMain(void*) {
++  prctl(PR_SET_NAME, "berberis-gearup");
++  sched_param param = {};
++  sched_setscheduler(0, SCHED_IDLE, &param);
++  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(__NR_gettid)), 19);
++  PinToLittleCores();
++  State* st = GetState();
++  std::unique_lock<std::mutex> lock(st->mu);
++  for (;;) {
++    st->cv.wait(lock, [st] { return st->count > 0 && st->paused == 0; });
++    Job job = st->queue[st->head];
++    st->head = (st->head + 1) % kQueueCap;
++    st->count--;
++    st->running_pc = job.pc;
++    st->busy = true;
++    lock.unlock();
++    Process(job);
++    lock.lock();
++    st->running_pc = 0;
++    st->busy = false;
++    st->cv.notify_all();
++  }
++  return nullptr;
++}
++
++// Called with st->mu held. Every signal but the synchronous faults is blocked on the worker: a guest signal must not run its handler on a
++// thread that is no guest thread (the mask is set around pthread_create so the thread starts with it).
++bool StartWorkerLocked() {
++  sigset_t block, old;
++  sigfillset(&block);
++  for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigdelset(&block, sig);
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, 1 << 20);
++  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++  pthread_sigmask(SIG_SETMASK, &block, &old);
++  pthread_t thread;
++  int rc = pthread_create(&thread, &attr, WorkerMain, nullptr);
++  pthread_sigmask(SIG_SETMASK, &old, nullptr);
++  pthread_attr_destroy(&attr);
++  if (rc != 0) {
++    TRACE("bg gear-up: pthread_create failed (%d), off", rc);
++    return false;
++  }
++  return true;
++}
++
++}  // namespace
++
++void Init(CompileFn compile) {
++  if (!ConfigOn()) return;
++  static std::once_flag once;
++  std::call_once(once, [compile]() {
++    g_compile = compile;
++    bg_gearup_hooks::g_fork_hook.store(ForkHook, std::memory_order_release);
++    pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);  // host fork(); the emulated fork/clone call the hook themselves
++    atexit(AtExitHook);
++    g_enabled.store(true, std::memory_order_relaxed);
++  });
++}
++
++bool Submit(GuestAddr pc) {
++  if (!Usable()) return false;
++  auto* cache = TranslationCache::GetInstance();
++  HostCodeAddr lite_code;
++  uint32_t guest_size;
++  // Re-arm the counter first (always: the lite code calls the handler on every run while the counter is above the threshold).
++  if (!cache->BeginBackgroundGearUp(pc, 0, &lite_code, &guest_size)) return false;  // not a lite region: the old path decides
++  State* st = GetState();
++  bool never;
++  {
++    std::lock_guard<std::mutex> lock(st->mu);
++    never = guest_size / 4 > g_max_insns.load(std::memory_order_relaxed) || IsRefused(st, pc);
++    if (!never) {
++      if (Contains(st, pc) || st->paused > 0 || st->count == kQueueCap) return true;  // in flight / busy: the next trip retries
++      if (!st->started && !g_no_thread.load(std::memory_order_relaxed)) {
++        if (!StartWorkerLocked()) {
++          g_dead.store(true, std::memory_order_relaxed);
++          return false;
++        }
++        st->started = true;
++      }
++      st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code};
++      st->count++;
++      st->cv.notify_all();
++      return true;
++    }
++  }
++  HostCodeAddr host;
++  uint32_t size;
++  (void)cache->BeginBackgroundGearUp(pc, kCounterNever, &host, &size);  // too big or refused: stays lite
++  return true;
++}
++
++size_t DrainForTesting() {
++  State* st = GetState();
++  size_t n = 0;
++  for (;;) {
++    Job job;
++    {
++      std::lock_guard<std::mutex> lock(st->mu);
++      if (st->count == 0) return n;
++      job = st->queue[st->head];
++      st->head = (st->head + 1) % kQueueCap;
++      st->count--;
++    }
++    Process(job);
++    n++;
++  }
++}
++
++void SetEnabledForTesting(bool enabled, size_t max_guest_insns, CompileFn compile) {
++  g_compile = compile;
++  g_no_thread.store(true, std::memory_order_relaxed);
++  g_max_insns.store(max_guest_insns, std::memory_order_relaxed);
++  g_enabled.store(enabled, std::memory_order_relaxed);
++}
++
++}  // namespace berberis::bg_gearup
+diff --git a/runtime/arm64/bg_gearup.h b/runtime/arm64/bg_gearup.h
+new file mode 100644
+index 0000000..18eddff
+--- /dev/null
++++ b/runtime/arm64/bg_gearup.h
+@@ -0,0 +1,53 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_ARM64_BG_GEARUP_H_
++#define BERBERIS_RUNTIME_ARM64_BG_GEARUP_H_
++
++// apklayer patch (0173): heavy gear-up compiles on one background worker thread instead of the guest thread that hit the counter threshold
++// (often the render/game thread: one multi-millisecond compile = one dropped frame). The guest thread keeps running the lite code; the worker
++// publishes the finished code with TranslationCache::PublishGearUp. Off: berberis.bg_gearup=off (env BERBERIS_BG_GEARUP=off).
++
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis::bg_gearup {
++
++// The synchronous second-gear step (heavy attempt, else settled lite; both installed in the code pool, not yet published). Runs on the worker.
++using CompileFn = bool (*)(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);
++
++// Registers the compile step and hooks (fork, exit). No thread is created before the first Submit.
++void Init(CompileFn compile);
++
++// Called by the counter-threshold handler on the guest thread. True: the gear-up is the worker's (queued, in flight, refused for good, or
++// dropped because the queue is full; the hotness counter is re-armed) and the caller must NOT compile. False: not handled (disabled, no thread,
++// fork child, not a lite region): the caller compiles synchronously as before.
++bool Submit(GuestAddr pc);
++
++// Tests: process the queue on the calling thread, without a worker thread.
++size_t DrainForTesting();
++void SetEnabledForTesting(bool enabled, size_t max_guest_insns, CompileFn compile);
++
++// Hotness counter value that means "never again" for the lite code (`cmp counter, threshold; jg` is signed: a negative counter needs 2^31 runs).
++constexpr uint32_t kCounterNever = 0x80000000u;
++
++}  // namespace berberis::bg_gearup
++
++#endif  // BERBERIS_RUNTIME_ARM64_BG_GEARUP_H_
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+new file mode 100644
+index 0000000..0d3be01
+--- /dev/null
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -0,0 +1,123 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0173): tests of the background gear-up queue (no worker thread: DrainForTesting runs the jobs).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "bg_gearup.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr HostCodeAddr kLiteCode = 0x11110000;
++constexpr HostCodeAddr kHeavyCode = 0x22220000;
++
++bool FakeCompileOk(GuestAddr, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  *piece = {kHeavyCode, 32};
++  *size = 64;
++  *kind = GuestCodeEntry::Kind::kHeavyOptimized;
++  return true;
++}
++
++bool FakeCompileFail(GuestAddr, HostCodePiece*, size_t*, GuestCodeEntry::Kind*) { return false; }
++
++GuestCodeEntry* MakeLite(GuestAddr pc, uint32_t guest_size) {
++  auto* tc = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
++  EXPECT_TRUE(entry);
++  tc->SetTranslatedAndUnlock(pc, entry, guest_size, GuestCodeEntry::Kind::kLiteTranslated, {kLiteCode, 16});
++  entry->invocation_counter = 5000;
++  return entry;
++}
++
++TEST(BgGearUp, QueuesAndPublishes) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7000'0100;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(entry->invocation_counter, 0u);  // re-armed, lite keeps running
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kLiteCode);
++  EXPECT_TRUE(bg_gearup::Submit(kPc));  // in flight: not queued twice
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kHeavyCode);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized);
++  EXPECT_FALSE(bg_gearup::Submit(kPc));  // no longer lite: the old path decides
++}
++
++TEST(BgGearUp, InvalidatedWhileQueuedIsDropped) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7000'0200;
++  MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  TranslationCache::GetInstance()->InvalidateGuestRange(kPc, kPc + 4);
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kEntryNotTranslated);
++}
++
++TEST(BgGearUp, ReplacedWhileQueuedIsDropped) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7000'0300;
++  MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  auto* tc = TranslationCache::GetInstance();
++  tc->InvalidateGuestRange(kPc, kPc + 4);
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(kPc, 0);
++  ASSERT_TRUE(entry);
++  tc->SetTranslatedAndUnlock(kPc, entry, 64, GuestCodeEntry::Kind::kLiteTranslated, {kLiteCode + 0x100, 16});
++  bg_gearup::DrainForTesting();
++  EXPECT_EQ(tc->GetHostCodePtr(kPc)->load(), kLiteCode + 0x100);  // the new lite code stays
++}
++
++TEST(BgGearUp, TooBigStaysLiteForGood) {
++  bg_gearup::SetEnabledForTesting(true, 8, FakeCompileOk);  // 8 insns max
++  constexpr GuestAddr kPc = 0x7000'0400;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);  // 16 insns
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(entry->invocation_counter, bg_gearup::kCounterNever);
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
++}
++
++TEST(BgGearUp, FailedCompileIsRefused) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileFail);
++  constexpr GuestAddr kPc = 0x7000'0500;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_EQ(entry->invocation_counter, bg_gearup::kCounterNever);
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kLiteCode);
++  EXPECT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
++}
++
++TEST(BgGearUp, OffHandlesNothing) {
++  bg_gearup::SetEnabledForTesting(false, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7000'0600;
++  MakeLite(kPc, 64);
++  EXPECT_FALSE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..3583830 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "translator.h"
+ 
++#include "bg_gearup.h"  // apklayer patch (0173)
+ #include "dump_hook.h"  // apklayer patch (0083)
+ #include "gate_trace.h"  // apklayer patch (0071)
+ 
+@@ -26,6 +27,7 @@
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+@@ -101,6 +103,10 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
+   // region.
+   auto [is_exec, exec_size] =
+       GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
++  // apklayer patch (0173): on the background gear-up worker the range may have been unmapped meanwhile: give the job up instead of aborting.
++  if (!is_exec && bg_gearup_hooks::InGuard()) {
++    bg_gearup_hooks::AbortGuarded();
++  }
+   // Must be called on pc which is already proven to be executable.
+   CHECK(is_exec);
+   return exec_size;
+@@ -108,6 +114,8 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
+ 
+ }  // namespace
+ 
++bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);  // apklayer patch (0173)
++
+ void InitTranslatorArch() {
+   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
+   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,
+@@ -117,6 +125,9 @@ void InitTranslatorArch() {
+   // claimed for arm64 guest processes.
+   ClaimHostFaultSignals();
+   UpdateTranslationMode();
++  if (g_translation_mode == TranslationMode::kTwoGear) {
++    bg_gearup::Init(GearUpTranslate);  // apklayer patch (0173): no thread before the first gear-up
++  }
+ }
+ 
+ // Exported for testing only.
+@@ -166,6 +177,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   MachineCode another_machine_code;
+   params.end_pc = stop_pc;
+   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &another_machine_code, params);
++  if ((!success || stop_pc != params.end_pc) && bg_gearup_hooks::InGuard()) {
++    bg_gearup_hooks::AbortGuarded();  // apklayer patch (0173): guest code changed under the background worker
++  }
+   CHECK(success);
+   CHECK_EQ(stop_pc, params.end_pc);
+ 
+@@ -349,6 +363,20 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   return HeavyOptimizeAndInstallRegion(pc, UseGearUpCostModel());
+ }
+ 
++// The second-gear step: heavy attempt; if the heavy frontend bails or declines, re-lite so the hot region stays JIT-compiled (settled: no
++// self-profiling, so a loop back to its start runs in-region). Installs, does not publish. apklayer patch (0173): shared by TranslateRegion and the
++// background gear-up worker.
++bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  bool success;
++  std::tie(success, *piece, *size, *kind) = HeavyOptimizeAndInstallRegion(pc);
++  if (!success) {
++    LiteTranslateParams params;
++    params.allow_in_region_loops = true;
++    std::tie(success, *piece, *size, *kind) = TryLiteTranslateAndInstallRegion(pc, params);
++  }
++  return success;
++}
++
+ template <TranslationGear kGear = TranslationGear::kFirst>
+ void TranslateRegion(GuestAddr pc) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+@@ -390,15 +418,7 @@ void TranslateRegion(GuestAddr pc) {
+     // Hot region gearing up: try the optimizing tier; if the heavy frontend
+     // bails on an instruction it does not yet handle, re-lite so the hot region
+     // stays JIT-compiled; only then interpret.
+-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
+-    if (!success) {
+-      // The region is hot and settles on the lite tier for good (no
+-      // self-profiling), so let a loop back to its start run in-region.
+-      LiteTranslateParams params;
+-      params.allow_in_region_loops = true;
+-      std::tie(success, host_code_piece, size, kind) =
+-          TryLiteTranslateAndInstallRegion(pc, params);
+-    }
++    success = GearUpTranslate(pc, &host_code_piece, &size, &kind);
+   } else {
+     // First gear: lite-translate, falling back to the interpreter. In two-gear
+     // mode enable self-profiling so the hotness counter can trigger the gear-up
+@@ -532,6 +552,11 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
++  // apklayer patch (0173): the worker compiles; the guest thread keeps running the lite code (the counter is re-armed by Submit). False when
++  // off, no worker, or not a lite region: compile here as before.
++  if (bg_gearup::Submit(state->cpu.insn_addr)) {
++    return;
++  }
+   TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
+ }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e..7a4eac8 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -133,6 +133,22 @@ class TranslationCache {
+   // If successful returns the locked entry, otherwise returns nullptr.
+   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
+ 
++  // apklayer patch (0173): background gear-up. Does NOT lock the entry (the lite code keeps running). If pc is a published lite region,
++  // returns true, reports its host code and guest size and stores new_counter into its hotness counter. Under the cache lock.
++  [[nodiscard]] bool BeginBackgroundGearUp(GuestAddr pc,
++                                           uint32_t new_counter,
++                                           HostCodeAddr* lite_code,
++                                           uint32_t* guest_size);
++
++  // apklayer patch (0173): replaces the lite region at pc, whose host code must still be `expected_lite_code` (any invalidation, even followed by a
++  // new translation, changes it), by `code`; one critical section, the slot never shows kEntryTranslating. Returns false (nothing changed) when it
++  // does not match: the caller's code was built from guest bytes that may be stale.
++  [[nodiscard]] bool PublishGearUp(GuestAddr pc,
++                                   HostCodeAddr expected_lite_code,
++                                   uint32_t guest_size,
++                                   GuestCodeEntry::Kind kind,
++                                   HostCodePiece code);
++
+   // Transitions the entry for the given guest address from Translating to Translated, making it
+   // available to other threads.
+   void SetTranslatedAndUnlock(GuestAddr pc,
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 7eca7fa..2b7d3b0 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -87,6 +87,48 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+   return entry;
+ }
+ 
++bool TranslationCache::BeginBackgroundGearUp(GuestAddr pc,
++                                             uint32_t new_counter,
++                                             HostCodeAddr* lite_code,
++                                             uint32_t* guest_size) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    return false;
++  }
++  *lite_code = entry->host_code->load();
++  *guest_size = entry->guest_size;
++  entry->invocation_counter = new_counter;
++  return true;
++}
++
++bool TranslationCache::PublishGearUp(GuestAddr pc,
++                                     HostCodeAddr expected_lite_code,
++                                     uint32_t guest_size,
++                                     GuestCodeEntry::Kind kind,
++                                     HostCodePiece code) {
++  CHECK(kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized);
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated ||
++      entry->host_code->load() != expected_lite_code) {
++    return false;
++  }
++  // Same scopes, same order as SetTranslatedAndUnlock (0118 low slot, 0103 chains; destroyed before `lock`).
++  LowSlotPublishScope low_slot_scope(pc, guest_size, true, code.code);
++  RegionChainsPublishScope chain_scope(pc, guest_size, true, code.code, code.size);
++  CHECK_GT(guest_size, 0);
++  entry->host_code->store(code.code);
++  entry->host_size = code.size;
++  entry->guest_size = guest_size;
++  entry->kind = kind;
++  chain_scope.MarkPublished();
++  if (max_guest_size_ < guest_size) {
++    max_guest_size_ = guest_size;
++  }
++  return true;
++}
++
+ void TranslationCache::LockForTranslationUnsafe(GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;

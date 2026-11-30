@@ -401,3 +401,34 @@ Behaviour that differs from Android or from stock Robolectric without editing up
 
 ### binary_translation 0149: cap on translated code (`berberis.code_cap_mb`, unbuilt)
 `InstallTranslated` returns a null host address once default + cold + hot pools hold `berberis.code_cap_mb` MB (default 512, 0 = no cap; env `BERBERIS_CODE_CAP_MB`); the callers already run such a region interpreted (same path as a failed exec-region mapping). Wrapper/trampoline pools are never refused. Pools never free regions, so over the cap new regions stay interpreted. Lowering it is the knob if 0135/0139/0140/0147 grow code too much; raise it with more RAM. Not applied on the server yet (the first build there is the merged tree alone).
+
+### binary_translation 0150-0176 (fifth/sixth batch, 27 agents, all unbuilt, each applies to the hand-merged 0100-0130 tree `docs/wip/` only)
+Switches are `berberis.<name>=off` (env `BERBERIS_<NAME>=off`), all default ON. mp100 has a 4 MB L2 and a 16 MB L3 (owner, 2026-11-30); dual-channel 2x8 GB DDR4-3200 CL22.
+- 0150 `lite_patch_ic`: 2-way inline cache for BR/BLR as 0103 chain sites. Replaces 0117 (take one). Conflicts: 0145/0116 on `EmitIndirectDispatch`.
+- 0151 `lite_dead_regs`: no stores of guest regs proven dead at an exit target (16-word straight-line scan).
+- 0152 `lite_sha_ni`: SHA-1/SHA-256 on the x86 SHA instructions (AES/PMULL/CRC were already native). New assembler JSON entries (conflicts with 0153/0175 JSON hunks).
+- 0153 `lite_atomics` (`_cas`, `_lse`): compare-exchange LL/SC idiom -> lock cmpxchg; STSET/STCLR/STEOR -> lock or/and/xor. Needs 0126, 0084.
+- 0154 `code_placement` `anon`/`noanon`: 2 MiB aligned exec regions, anonymous THP mapping when shmem THP is off (fixes 0124's missing alignment). Needs host THP and execmem permission: check on mp100.
+- 0155 `lite_peephole`: `LitePeepholeAssembler` (mov r,r, mov a,b;mov b,a, test after and/or/xor, jmp-to-next, jcc/jmp inversion). `MachineCode::TruncateTo`.
+- 0156 `det_load`, `hot_list`: deterministic library load hints; per-app hot-region list (addresses only) fed to 0140's queue (weak hook, rebase note in header).
+- 0157 `tc_front`: 256 KB 2-way front cache before the translation table; mirrored under the cache mutex.
+- 0158 `bp_friendly`: per-site dispatch tails for hot regions, out-of-line shadow-stack-full, BL continuation as chain site. (Premise of a shared indirect tail was wrong: BR/BLR already had per-site jmps.)
+- 0159 `slow_caches`: seqlock cache for recovery-code and wrapper lookups.
+- 0160 `code_reloc_cache`: persistent code cache with relocations (replaces 0141; HIGH risk: an unnamed host pointer in any emitter is replayed stale).
+- 0161 `decode_cache`: memo tables for IsAbsentFeatureInsn and DecodeBitmaskImmediate (a pc-keyed decode cache is not possible: decode and execute are fused).
+- 0162 `neg_cache`: lite-failure / settled-lite verdict side table.
+- 0163 `entry_spec`: specialised region versions by known-constant entry facts (HIGH risk, +1-3% code: first to disable for L2).
+- 0164 `host_call_cache`: BL to libc leaf wrappers (mem*/str*) as direct host calls.
+- 0165 `ro_fold`: loads from read-only file-backed guest pages folded to constants (new `guest_ro_map.h`).
+- 0166 `func_map`: function-entry table from .eh_frame_hdr, regions end at function entries.
+- 0167 `stub_dedup`: identical recovery/cold-exit/MXCSR-mirror stubs shared (red zone use below rsp: verify).
+- 0168 `fast_emit`: 1-2 translation passes instead of 2-4, reserved buffer.
+- 0169 `sys_cache`: tid->thread seqlock cache and getpid cache.
+- 0170 `lite_outline`: BL push and plain RET outlined into shared stubs. Overlaps 0167, 0129.
+- 0171 `hot_relocate`: lite code of proven-hot regions re-translated into the hot pool (3 MB cap), MADV_COLD on old pages.
+- 0172 (no switch): `ThreadState` alignas(64) with the hot fields in one line.
+- 0173 `bg_gearup`: gear-up compile on a SCHED_IDLE worker. Conflicts with 0140's hooks.
+- 0174 `code_layout`: per-thread allocation lanes, 16-byte region packing, prefetcht1 in long regions.
+- 0175 `mem_hints`: PRFM -> x86 prefetch.
+- 0176 `telemetry`: counters, per-frame translation attribution, 10 s logcat line, perf map.
+- 0149 (earlier today) `code_cap_mb`: default 512 MB cap on translated code.

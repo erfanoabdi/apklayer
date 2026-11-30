@@ -1,5 +1,10 @@
 # Changelog
 
+
+## 2026-11-30: patches 0149-0176 written (27 agents, unbuilt); first compile of the hand-merged tree
+- 0150-0176 as listed in docs/PATCHES.md. Several agents found my briefs wrong: 0158 (the shared dispatch tail only serves direct exits), 0152 (AES/PMULL/CRC already native), 0153 (LSE and 0126 loop fusion already existed), 0161 (decode and execute are fused: memo tables instead of a decode cache), 0159 (IsExecutable is once per region, the translation table is already lock-free).
+- Owner: mp100 has a 4 MB L2 and a 16 MB L3 (my briefs for 0170-0176 had assumed 512 KB-1 MB; the agents were corrected by message). 0149 cap raised to 512 MB for the 16 GB RAM.
+- Server build of the merged 0100-0130 tree (`m libberberis_arm64`, server, flock): attempt 1 failed (stray `+` in region_chain.h, missing 0103 scope in SetTranslatedAndUnlock), attempt 2 failed on the same missing scope (my fix patch was read from an exhausted stdin and silently applied nothing), attempt 3 reached step 171 of 184 without errors when last read (result not yet recorded).
 ## 2026-11-30: patches 0131-0148 (fourth offline batch, 18 agents) and a hand-merged 0100-0130 tree
 
 - 18 new risky patches, on by default with off switches, list and risks in `docs/PATCHES.md`. Not built, not run. They apply only to the merged tree saved as `docs/wip/binary_translation-merged-0100-0130.diff` (466 KB; 25 of the 31 patches merged by `patch -F1` plus hand edits; left out 0102 0106 0116 0117 0120). The earlier "no failed hunks" count of the first fuzzy pass was wrong for patches without `diff --git` headers (my script skipped them); the second pass is the real one. Estimates only (about 8-15% less lite code from 0100-0130, a few percent more from the new batch); nothing measured.

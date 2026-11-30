@@ -1,0 +1,499 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: code layout by control flow (per-thread lanes), 16-byte packing of small regions, code prefetch in long regions (0174, berberis.code_layout)
+
+What (switch `berberis.code_layout=off` / env BERBERIS_CODE_LAYOUT=off; words lane, prefetch, pack, nolane, noprefetch, nopack; new runtime_primitives/code_layout.h):
+(a) LANES. Translation is on demand: the first execution of a chained exit / BL / fall-through translates its target, so a chain of newly run regions is already
+  installed in execution order, but the pool pointer is global: with other threads (mp100 has many; 0140's speculative worker too) the successors are interleaved with
+  unrelated code. CodePool (default pool only, EnableCompact()) now gives every thread a lane: an 8 KiB chunk it bump-allocates from (thread_local table indexed by pool
+  slot; chunk carved from the pool's tail under the pool mutex). A full lane that is still the pool's tail gives its unused part back (one thread alone: no gap at all);
+  otherwise the tail of the old lane is lost (<= 8 KiB per translating thread, counted in GetTotalSize / the 0149 cap). Regions > 1 KiB, a nearly full exec region,
+  and the hot (heavy) / cold / wrapper pools take the original path. ResetExecRegion bumps an epoch that invalidates every lane (fork child, new exec region).
+  Fall-through successors "laid out inline": nothing is moved at install time (a region is installed once, as a block). What exists: 0113 / 0135 continue the region over
+  forward B / joins (same block), and the not-taken path of a conditional branch is a chained exit translated by the same thread right after, i.e. the next bytes of
+  the lane. No re-translation or relinking was added for that.
+(b) PREFETCH. lite_translate_region.cc TranslatePass: once the output of a region passes 96 bytes, and then every 192 bytes, at an instruction boundary, `prefetcht1
+  [rip+256]` (0f 18 15 00 01 00 00, constant displacement, no relocation) pulls the line four ahead into L2. Cost 7 bytes per 192 (~3.5%), no flags / registers / memory
+  touched, never faults; at the end of a region it warms the bytes after it (usually the translated successor of the lane). Regions under ~100 bytes get none.
+  Owner's numbers (4 MB L2, 16 MB L3): hot host code 15 MB fits L3, so the cost is an L2 miss served by L3 (tens of cycles) per cold line of a long straight-line run;
+  the front end only streams the next line, which an L2-miss does not hide. ASSUMPTION: that is where the stalls are; NOT measured. Not done on purpose: prefetch
+  at BL / chain exits of the callee: a direct `jmp` fetches its target itself within a cycle of the prefetch, so a prefetch there hides nothing; the useful distance (~50 cycles)
+  would need the prefetch issued one region earlier and the target address of a patched chain site (rel32 patch of a second instruction). Skeptical: if the L2-miss rate
+  of mp100 does not drop in perf (L2_RQSTS.CODE_RD_MISS / ICACHE_64B.IFTAG_STALL), switch off with `noprefetch` and drop the hunk.
+(c) PACKING. CodePool::Add used to start every region on a 64-byte line (average waste 32 bytes per region; lite regions are mostly 100-500 bytes, i.e. 6-30%). Now in the
+  default pool a region starts at the next 16-byte boundary (Intel's branch-target advice, and a 16-byte aligned entry never straddles a line in its first 16 bytes); it moves
+  to the next 16-byte step (at most to the next line) when (1) a chain site (0103/0150 rel32, RelocChainSite) would lie across a 64-byte line at that address:
+  EmitChainableExit pads its sites assuming a line start, so MachineCode::ChainSitesFitAt(addr) re-checks every site for the real start (ExecRegion::PatchU32's
+  rule, which also stays as the safety net: a refused patch only loses the chaining), or (2) the region has a 0124 32-byte aligned loop head (MachineCode::RequireAlign32,
+  called by EmitLoopHead). Hot/gear-up (heavy) code goes to the hot pool and keeps the 64-byte line. Expected saving: ~15% of the lite pool = ~2 MB of 15 MB (estimate; check
+  the 0114 size stats: sum over regions of install_size vs. pool size).
+Risk: recovery map / region chains / profilers are keyed by absolute host addresses, unchanged. Anything that assumed `host address % 64 == 0` for lite code: the two
+  offset-based assumptions above are re-verified; nothing else in the tree was found (grep "& 63", "% 64"). thread_local lanes survive fork but the epoch invalidates them
+  (CodePool::Add's pid check calls ResetExecRegion first). Prefetch bytes inside a region shift later offsets only: all offsets are taken from as_.pc() afterwards.
+  A region ends up in the translator's cost / size stats 7 bytes per 192 larger (0114 stats count install_size).
+Expected gain (estimate): lanes + packing shrink the touched code footprint by ~10-15% and keep a thread's call chains in neighbouring lines/pages (fewer iTLB / L2 misses),
+  a few % on mp100 front-end stalls; prefetch 0-2% (uncertain, may be negative). All three are layout-only: no semantic change to guest code.
+How to test: unit tests in runtime_primitives/code_pool_test.cc (CodeLayout.Parse, CodePool.CompactPacksSmallRegions) and the lite exec tests / 0114 LiteDiffHarness with
+  berberis.code_layout on and off; then mp100 with `perf stat -e L2_RQSTS.CODE_RD_MISS,ICACHE_16B.IFDATA_STALL` (or the host's equivalent) per switch word, on one run each.
+Dependencies/overlap: 0124 (loop head 32 alignment; the pool no longer guarantees 64 for the default pool), 0103/0150 (chain sites; same ChainSitesFitAt rule), 0149 (cap counts
+  lane tails), 0140 (the speculative worker gets its own lane), 0113/0135 (inline successors), 0155 (peephole assembler: the prefetch is raw bytes emitted between guest
+  instructions, a peephole that rewrites the last emitted bytes must not look through it; Byte/FourByte are plain emits). 0163/0164/0166 caches do not depend on addresses.
+
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 7e8b7af..93548d2 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -67,6 +67,9 @@ class AssemblerBase {
+     code_->AddRelocation(pc() - 4, RelocationType::RelocChainSite, pc(), static_cast<intptr_t>(target_pc));
+   }
+ 
++  // apklayer patch (0174): see MachineCode::RequireAlign32.
++  void RequireAlign32() { code_->RequireAlign32(); }
++
+   class ScopedInsnCost {
+    public:
+     constexpr ScopedInsnCost(MachineCode* code, uint16_t weight, CodeCostFlow flow)
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 14861f1..6b12df8 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -111,6 +111,20 @@ class MachineCode {
+ 
+   void AsString(std::string* result, InstructionSize insn_size) const;
+ 
++  // apklayer patch (0174): true if every chain site (RelocChainSite rel32) would lie inside one 64-byte line (ExecRegion::PatchU32's rule) when
++  // the code is installed at `addr`. The translator pads its sites for an address that is a multiple of 64.
++  [[nodiscard]] bool ChainSitesFitAt(uintptr_t addr) const {
++    for (const auto& rel : relocations_) {
++      if (rel.type == RelocationType::RelocChainSite && ((addr + rel.dst) & 63) > 60) {
++        return false;
++      }
++    }
++    return true;
++  }
++  // apklayer patch (0174): the code contains offsets aligned for a 32-byte block (0124 loop head): install it on a multiple of 32.
++  void RequireAlign32() { align32_ = true; }
++  [[nodiscard]] bool requires_align32() const { return align32_; }
++
+   void AddRelocation(uint32_t dst, RelocationType type, uint32_t pc, intptr_t data) {
+     relocations_.push_back(Relocation{dst, type, pc, data});
+   }
+@@ -155,6 +169,7 @@ class MachineCode {
+   RelocationList relocations_;
+   ArenaVector<CodeCostInsn> cost_insns_;
+   bool collect_cost_;
++  bool align32_ = false;  // apklayer patch (0174)
+ 
+   DISALLOW_COPY_AND_ASSIGN(MachineCode);
+ };
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..b1e9aa5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -31,6 +31,7 @@
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ 
+ #include "arm64_to_x86_64/lite_translator.h"
+ 
+@@ -110,7 +111,19 @@ PassResult TranslatePass(GuestAddr start_pc,
+ 
+   const bool merge_mem = LiteMemMergeEnabled();  // apklayer patch (0121)
+   const bool const_prop = LiteConstPropEnabled();  // apklayer patch (0130)
++  // apklayer patch (0174): code prefetch inside long regions. At an instruction boundary (no flag or register is touched by a prefetch) once
++  // the output passed kCodePrefetchFirst bytes, and then every kCodePrefetchPeriod bytes: `prefetcht1 [rip + 256]` (0f 18 15 + rel32 = 7
++  // bytes, a constant displacement, no relocation) asks for the line four ahead into L2 (instruction fetch only streams the next line itself,
++  // the rest of a long straight-line run is an L2 miss served from L3, tens of cycles). It never faults, past the region end it warms the
++  // region that follows in the pool, usually the translated successor.
++  const bool code_prefetch = GetCodeLayout().prefetch;
++  uint32_t next_prefetch = kCodePrefetchFirst;
+   while (translator.GetInsnAddr() < params.end_pc && !translator.is_region_end_reached()) {
++    if (code_prefetch && translator.as()->pc() >= next_prefetch) {
++      translator.as()->Byte(uint8_t{0x0f}, uint8_t{0x18}, uint8_t{0x15});
++      translator.as()->FourByte(uint32_t{kCodePrefetchAhead});
++      next_prefetch = translator.as()->pc() + kCodePrefetchPeriod;
++    }
+     // No early termination on register pressure: the allocator reserves a
+     // fixed block of temp registers (Allocator::kReservedTempRegs) that
+     // permanent mappings can never consume, so once the mapping pool is full,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..afd64bc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -300,6 +300,7 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+     if (pad != 0 && pad <= kPlacementMaxLoopHeadPad) {
+       as_.Nop(pad);
+     }
++    as_.RequireAlign32();  // apklayer patch (0174): CodePool::Add must not pack such a region off a 32 byte boundary
+   }
+   loop_head_ = as_.MakeLabel();
+   as_.Bind(loop_head_);
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index 33b1617..ae63435 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -51,7 +51,11 @@ void ResetAllExecRegions() {
+ }
+ 
+ CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance() {
+-  static auto* g_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
++  static auto* g_code_pool = []() {
++    auto* pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
++    pool->EnableCompact();  // apklayer patch (0174): lanes and 16 byte packing (the hot pool and the cold pool keep 64 byte lines)
++    return pool;
++  }();
+   return g_code_pool;
+ }
+ 
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index f9d1d18..5cea41c 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -34,9 +34,11 @@
+ // endregion
+ 
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/chain_sites.h"  // apklayer patch (0174)
+ // region digitalis
+ #include "berberis/base/mmap.h"
+ // endregion
++#include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/code_pool.h"
+ 
+ namespace berberis {
+@@ -229,6 +231,50 @@ TEST(CodePool, ForkResetsExecRegion) {
+ }
+ // endregion
+ 
++// apklayer patch (0174)
++TEST(CodeLayout, Parse) {
++  EXPECT_TRUE(ParseCodeLayout(nullptr).lane && ParseCodeLayout(nullptr).prefetch && ParseCodeLayout(nullptr).pack);
++  EXPECT_FALSE(ParseCodeLayout("off").lane || ParseCodeLayout("off").prefetch || ParseCodeLayout("off").pack);
++  CodeLayoutConfig cfg = ParseCodeLayout("off,pack");
++  EXPECT_TRUE(cfg.pack);
++  EXPECT_FALSE(cfg.lane);
++  cfg = ParseCodeLayout("nolane noprefetch");
++  EXPECT_FALSE(cfg.lane);
++  EXPECT_FALSE(cfg.prefetch);
++  EXPECT_TRUE(cfg.pack);
++}
++
++// Two small regions of one thread are contiguous and 16-byte aligned (packed) or 64-byte aligned, per the knob; a chain site that would
++// straddle a line at the packed address pushes the region to the next line.
++TEST(CodePool, CompactPacksSmallRegions) {
++  CountingExecRegionFactory::create_count = 0;
++  CodePool<CountingExecRegionFactory> code_pool;
++  code_pool.EnableCompact();
++  const bool pack = GetCodeLayout().pack;
++  MachineCode first;
++  constexpr std::string_view kCode = "0123456789";
++  first.AddSequence(kCode.data(), kCode.size());
++  const HostCodeAddr a = code_pool.Add(&first);
++  ASSERT_NE(a, kNullHostCodeAddr);
++  EXPECT_EQ(a % 64, 0u);
++  MachineCode second;
++  second.AddSequence(kCode.data(), kCode.size());
++  const HostCodeAddr b = code_pool.Add(&second);
++  EXPECT_EQ(b % 16, 0u);
++  EXPECT_EQ(b, a + (pack ? 16 : 64));
++  // A chain site whose rel32 starts at offset 58 of the region: at b = 16 mod 64 it would end up at 10 (fine), after the next region (32)
++  // at 26 ... build one that does straddle: offset 46 at address 16 mod 64 + 46 = 62 > 60.
++  MachineCode third;
++  const std::string code64(64, 'x');
++  third.AddSequence(code64.data(), code64.size());
++  third.AddRelocation(46, RelocationType::RelocChainSite, 50, 0x1000);
++  EXPECT_TRUE(third.ChainSitesFitAt(0x1000));
++  EXPECT_FALSE(third.ChainSitesFitAt(0x1010));
++  const HostCodeAddr c = code_pool.Add(&third);
++  EXPECT_TRUE(third.ChainSitesFitAt(c));
++  PendingChainSites().clear();
++}
++
+ TEST(DataPool, Smoke) {
+   DataPool data_pool;
+   static uint32_t kConst1 = 0x1234'5678;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_layout.h b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+new file mode 100644
+index 0000000..b2ee6f7
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0174): code layout by control flow and code prefetch. Header only, no state but the parsed knob.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_LAYOUT_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_CODE_LAYOUT_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// berberis.code_layout / BERBERIS_CODE_LAYOUT: ON unless `off`. A list (separated by ',' or ' '), evaluated left to right:
++// on / off set all three; lane, prefetch, pack set one; nolane, noprefetch, nopack clear one. `off,pack` = only packing.
++struct CodeLayoutConfig {
++  bool lane = true;      // every thread bump-allocates its translations from its own 8 KiB chunk of the default pool (CodePool::Add)
++  bool prefetch = true;  // lite regions longer than ~100 bytes carry a `prefetcht1 [rip+256]` every ~200 bytes
++  bool pack = true;      // regions of the default pool start on a 16 byte boundary (a 64 byte line only if a chain site would straddle)
++};
++
++inline CodeLayoutConfig ParseCodeLayout(const char* value) {
++  CodeLayoutConfig cfg;
++  if (value == nullptr) {
++    return cfg;
++  }
++  const char* p = value;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ') {
++      p++;
++    }
++    const char* end = p;
++    while (*end != '\0' && *end != ',' && *end != ' ') {
++      end++;
++    }
++    const size_t n = static_cast<size_t>(end - p);
++    auto is = [&](const char* word) { return strlen(word) == n && strncmp(p, word, n) == 0; };
++    if (is("on")) {
++      cfg = CodeLayoutConfig{};
++    } else if (is("off")) {
++      cfg = CodeLayoutConfig{false, false, false};
++    } else if (is("lane")) {
++      cfg.lane = true;
++    } else if (is("prefetch")) {
++      cfg.prefetch = true;
++    } else if (is("pack")) {
++      cfg.pack = true;
++    } else if (is("nolane")) {
++      cfg.lane = false;
++    } else if (is("noprefetch")) {
++      cfg.prefetch = false;
++    } else if (is("nopack")) {
++      cfg.pack = false;
++    }
++    p = end;
++  }
++  return cfg;
++}
++
++inline const CodeLayoutConfig& GetCodeLayout() {
++  static const CodeLayoutConfig cfg = []() {
++    static const ConfigStr config("BERBERIS_CODE_LAYOUT", "berberis.code_layout");
++    return ParseCodeLayout(config.get());
++  }();
++  return cfg;
++}
++
++constexpr uint32_t kLaneChunkSize = 8192;   // bytes a thread reserves at a time
++constexpr uint32_t kLaneMaxRegion = 1024;   // larger regions are placed by the plain bump pointer (line aligned)
++constexpr uint32_t kCodePrefetchFirst = 96;     // the first prefetch goes after the instruction that passes this host offset
++constexpr uint32_t kCodePrefetchPeriod = 192;   // then one per this many bytes of output
++constexpr uint32_t kCodePrefetchAhead = 256;    // rip-relative distance of the prefetched line from the end of the prefetch instruction
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_LAYOUT_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 8bf090b..acdd40a 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -17,6 +17,8 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
+ 
++#include <algorithm>
++#include <atomic>
+ #include <bit>
+ // region digitalis
+ #include <unistd.h>
+@@ -32,6 +34,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ 
+@@ -87,30 +90,36 @@ class CodePool {
+ 
+     uint32_t size = code->install_size();
+ 
+-    // Align region start on 64-byte cache line to facilite more stable instruction fetch
+-    // performance on benchmarks. Region start is always a branch target, so this also ensures
+-    // 16-bytes alignment for branch targets recommended by Intel.
+-    // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
+-    // lite-translated regions.
+-    current_address_ = AlignUp(current_address_, 64);
+-
+-    // Note that pointer arithmetic on nullptr is undefined behavior.
+-    CHECK_NE(current_address_, nullptr);
+-    if (exec_.end() < current_address_ + size) {
+-      // region digitalis
+-      // A failed exec-region allocation must not kill the guest app: the
+-      // interpreter can always run the region. Return the null code address so
+-      // the caller installs an interpreted entry instead. Keep the old region
+-      // attached (current_address_ still points into it) so previously
+-      // installed code stays valid and a later Add can retry.
+-      if (!TryResetExecRegion(size)) {
+-        return kNullHostCodeAddr;
++    // apklayer patch (0174): a compact pool (the default pool) first tries the calling thread's lane (PlaceCompact); only a region it
++    // cannot place (large, or the exec region is nearly full) takes the original path below.
++    const uint8_t* result = compact_ ? PlaceCompact(code, size) : nullptr;
++    if (result == nullptr) {
++      // Align region start on 64-byte cache line to facilite more stable instruction fetch
++      // performance on benchmarks. Region start is always a branch target, so this also ensures
++      // 16-bytes alignment for branch targets recommended by Intel.
++      // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
++      // lite-translated regions.
++      current_address_ = AlignUp(current_address_, 64);
++
++      // Note that pointer arithmetic on nullptr is undefined behavior.
++      CHECK_NE(current_address_, nullptr);
++      if (exec_.end() < current_address_ + size) {
++        // region digitalis
++        // A failed exec-region allocation must not kill the guest app: the
++        // interpreter can always run the region. Return the null code address so
++        // the caller installs an interpreted entry instead. Keep the old region
++        // attached (current_address_ still points into it) so previously
++        // installed code stays valid and a later Add can retry.
++        if (!TryResetExecRegion(size)) {
++          return kNullHostCodeAddr;
++        }
++        // endregion
+       }
+-      // endregion
+-    }
+ 
+-    const uint8_t* result = current_address_;
+-    current_address_ += size;
++      result = current_address_;
++      current_address_ += size;
++
++    }
+ 
+     code->Install(&exec_, result, &recovery_map_);
+ 
+@@ -121,6 +130,13 @@ class CodePool {
+     return AsHostCodeAddr(result);
+   }
+ 
++  // apklayer patch (0174): see PlaceCompact. Called once, right after the pool was created.
++  void EnableCompact() {
++    static std::atomic<unsigned> next_slot{0};
++    compact_ = true;
++    lane_slot_ = next_slot.fetch_add(1, std::memory_order_relaxed);
++  }
++
+   [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
+     std::lock_guard<std::mutex> lock(mutex_);
+     auto it = recovery_map_.find(fault_addr);
+@@ -131,6 +147,7 @@ class CodePool {
+   }
+ 
+   void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
++    epoch_.fetch_add(1, std::memory_order_relaxed);  // apklayer patch (0174): every lane points into the detached region
+     detached_size_ += exec_.size();
+     exec_.Detach();
+     exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+@@ -159,6 +176,7 @@ class CodePool {
+     if (fresh.begin() == nullptr) {
+       return false;
+     }
++    epoch_.fetch_add(1, std::memory_order_relaxed);  // apklayer patch (0174)
+     detached_size_ += exec_.size();
+     exec_.Detach();
+     exec_ = std::move(fresh);
+@@ -170,6 +188,75 @@ class CodePool {
+   size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
+ 
+  private:
++  // apklayer patch (0174): layout of a compact pool (code_layout.h). A lane is a chunk [cur, end) of the exec region reserved by one thread,
++  // so the regions that thread translates one after the other (a chain of exits executed for the first time, a call and its callees, the
++  // fall-through of a branch) are contiguous whatever other threads translate meanwhile. Within a lane a region starts on 16 bytes, on
++  // a 64 byte line only if a chain site would straddle a line at the 16-byte start (the translator padded the sites for a line start).
++  // The chunk is the tail of the pool as long as one thread translates alone (no gap); when it is full and still the tail it is
++  // given back and a new chunk is carved from the same place. Called with mutex_ held.
++  struct Lane {
++    const uint8_t* cur = nullptr;
++    const uint8_t* end = nullptr;
++    uint64_t epoch = 0;
++  };
++  static constexpr unsigned kMaxLaneSlots = 4;
++  static Lane* ThreadLanes() {
++    static thread_local Lane lanes[kMaxLaneSlots];
++    return lanes;
++  }
++
++  static const uint8_t* ChooseStart(const uint8_t* cur, const MachineCode* code, bool pack) {
++    const uint8_t* line = AlignUp(cur, 64);
++    if (!pack) {
++      return line;
++    }
++    for (const uint8_t* p = AlignUp(cur, 16); p < line; p += 16) {
++      const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
++      if (code->ChainSitesFitAt(addr) && (!code->requires_align32() || (addr & 31) == 0)) {
++        return p;
++      }
++    }
++    return line;
++  }
++
++  const uint8_t* PlaceCompact(MachineCode* code, uint32_t size) {
++    const CodeLayoutConfig& cfg = GetCodeLayout();
++    if ((!cfg.lane && !cfg.pack) || size > kLaneMaxRegion) {
++      return nullptr;
++    }
++    Lane& lane = (cfg.lane && lane_slot_ < kMaxLaneSlots) ? ThreadLanes()[lane_slot_] : shared_lane_;
++    const uint64_t epoch = epoch_.load(std::memory_order_relaxed);
++    if (lane.epoch != epoch) {
++      lane = Lane{nullptr, nullptr, epoch};
++    }
++    for (int attempt = 0; attempt < 2; attempt++) {
++      if (lane.cur != nullptr) {
++        const uint8_t* start = ChooseStart(lane.cur, code, cfg.pack);
++        if (start + size <= lane.end) {
++          lane.cur = start + size;
++          return start;
++        }
++        if (lane.end == current_address_) {
++          current_address_ = lane.cur;  // the lane is the tail of the pool: give its unused part back
++        }
++        lane = Lane{nullptr, nullptr, epoch};
++      }
++      const uint8_t* base = AlignUp(current_address_, 64);
++      const uintptr_t limit = reinterpret_cast<uintptr_t>(exec_.end());
++      if (reinterpret_cast<uintptr_t>(base) + size + 64 > limit) {
++        return nullptr;  // nearly full: the original path resets the exec region
++      }
++      const uintptr_t chunk_end = std::min<uintptr_t>(reinterpret_cast<uintptr_t>(base) + kLaneChunkSize, limit);
++      lane = Lane{base, reinterpret_cast<const uint8_t*>(chunk_end), epoch};
++      current_address_ = lane.end;
++    }
++    return nullptr;
++  }
++
++  bool compact_ = false;
++  unsigned lane_slot_ = kMaxLaneSlots;
++  std::atomic<uint64_t> epoch_{1};
++  Lane shared_lane_;
+   ExecRegion exec_;
+   const uint8_t* current_address_;
+   // TODO(b/232598137): have recovery map for each region instead!

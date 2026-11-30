@@ -1,0 +1,320 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0175 guest prefetch hints (PRFM/PRFUM) become x86 prefetches in the lite tier (berberis.mem_hints=off)
+
+What: the decoder turns every PRFM form (immediate, PRFUM, register offset) into Nop(); the lite translator's Nop() now looks at the instruction
+word (NativeInsnWord) and, for a data prefetch, emits prefetcht0/t1/t2/nta/w on [base + disp] or [base + index*1|8] (UXTW/SXTW extended into
+a temporary first). Mapping, assuming mp100 (4 MB L2, 16 MB L3): PLD L1 KEEP t0, L2 t1, L3 t2, any STRM nta (fills L1 only, does not push the
+working set out of the 4 MB L2), PST L1 KEEP prefetchw, PST L2/L3 t1/t2. PLI and reserved ops are dropped (guest code is not executed by the
+CPU); PRFM literal stays a Nop. New assembler entries Prefetcht0/t1/t2/nta/w in insn_def_x86.json; pure decode in base/lite_mem_hints.h; gtests
+in lite_mem_hints_tests.cc (Android.bp). Switch: berberis.mem_hints=off / BERBERIS_MEM_HINTS=off.
+Decisions: LDNP/STNP are left as ordinary pair loads/stores (the decoder already treats them so): movnti/movntdq bypass the cache, hurt when
+the data is read soon after, and a lite translator cannot tell a >L2 streaming copy from a small one. DC ZVA stays prohibited (DCZID_EL0 = 0x10,
+DZP=1, decoder marks it absent): enabling it changes what guest libc does (memset/bzero take the DC ZVA path) and every user then needs an
+exact 64-byte zeroing sequence with fault semantics; not done in this patch. IC IVAU/DC CVAC/DMB/DSB/ISB/LDAPR untouched (IC IVAU keeps
+invalidating translations). The 0146 bulk-memory idioms were not changed (not in this tree base).
+Risk: a prefetch never faults on x86, also for non-canonical (TBI-tagged) and unmapped addresses, so no recovery point and no mask are needed
+and demand-path fault exactness is untouched; a tagged address only makes the hint useless. Extra code: 1 prefetch (4-9 bytes) per PRFM instead
+of nothing; GetReg(rn) may map a register the region would not otherwise load. prefetchw is a NOP on CPUs without it. A prefetch that
+misses the TLB may start a page walk (cost, no fault). Prefetch to a line another core writes costs bandwidth: switch exists.
+Expected gain (estimate): 0-3% on bionic memcpy/memset-like and Unity loops that prefetch; none where the hardware prefetcher already
+covers it. Needs measurement on mp100.
+How to test: gtests LiteMemHints.*; run a guest with prfm in a loop (objdump to compare); berberis.mem_hints=off must give the old code.
+Dependencies/overlap: 0121/0128 (mem merge, lazy TBI) unaffected (PRFM is never merged); touches Nop() only; 0136 (tso-fence) none.
+
+diff --git a/base/include/berberis/base/lite_mem_hints.h b/base/include/berberis/base/lite_mem_hints.h
+new file mode 100644
+index 0000000..0b9b587
+--- /dev/null
++++ b/base/include/berberis/base/lite_mem_hints.h
+@@ -0,0 +1,112 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0175): guest prefetch hints (PRFM / PRFUM) for the lite tier, the pure part (decode of the instruction word, no runtime
++// dependency). The decoder turns every PRFM form into Nop(); the lite translator's Nop() asks LiteMemHintDecode about the instruction word and
++// emits the x86 prefetch when it is a data prefetch.
++// Assumed target (mp100): 4 MB L2, 16 MB L3. PLD L1 KEEP -> prefetcht0, L2 -> prefetcht1, L3 -> prefetcht2, any STRM -> prefetchnta (fills L1 only
++// on Intel, so a streaming scan does not push the working set out of the 4 MB L2), PST L1 KEEP -> prefetchw (line in exclusive state). PLI
++// (instruction prefetch) is dropped: guest code is not what the CPU executes. LDNP/STNP stay ordinary loads/stores (see 0175's header).
++// Off: BERBERIS_MEM_HINTS=off (property berberis.mem_hints=off).
++
++#ifndef BERBERIS_BASE_LITE_MEM_HINTS_H_
++#define BERBERIS_BASE_LITE_MEM_HINTS_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace lite_mem_hints_internal {
++inline std::atomic<int>& EnabledOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++}  // namespace lite_mem_hints_internal
++
++// ON unless BERBERIS_MEM_HINTS=off (property berberis.mem_hints=off).
++inline bool LiteMemHintsEnabled() {
++  int forced = lite_mem_hints_internal::EnabledOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_MEM_HINTS", "berberis.mem_hints");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void LiteMemHintsSetEnabledForTest(int forced) {  // -1 back to the knob
++  lite_mem_hints_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
++}
++
++enum class LiteMemHintKind : uint8_t { kT0, kT1, kT2, kNta, kW };
++enum class LiteMemHintForm : uint8_t { kScaledImm, kUnscaledImm, kRegOffset };
++
++struct LiteMemHint {
++  LiteMemHintKind kind;
++  LiteMemHintForm form;
++  uint8_t rn;
++  uint8_t rm;      // kRegOffset only
++  uint8_t option;  // kRegOffset only: 010 UXTW, 011 LSL, 110 SXTW, 111 SXTX
++  uint8_t shift;   // kRegOffset only: 0 or 3
++  int32_t disp;    // immediate forms
++};
++
++// The prefetch operation field (Rt of PRFM): type[4:3] 00 PLD, 01 PLI, 10 PST; target[2:1] 00 L1, 01 L2, 10 L3; policy[0] 0 KEEP, 1 STRM.
++inline bool LiteMemHintKindOf(uint32_t prfop, LiteMemHintKind* kind) {
++  const uint32_t type = prfop >> 3;
++  const uint32_t target = (prfop >> 1) & 3;
++  if ((type != 0 && type != 2) || target == 3) return false;  // PLI, reserved
++  if (prfop & 1) {
++    *kind = LiteMemHintKind::kNta;
++  } else if (type == 2 && target == 0) {
++    *kind = LiteMemHintKind::kW;
++  } else {
++    *kind = target == 0 ? LiteMemHintKind::kT0 : target == 1 ? LiteMemHintKind::kT1 : LiteMemHintKind::kT2;
++  }
++  return true;
++}
++
++// True when `insn` is PRFM (immediate), PRFUM or PRFM (register) of a data prefetch type. PRFM (literal) is not handled (no register).
++inline bool LiteMemHintDecode(uint32_t insn, LiteMemHint* out) {
++  LiteMemHint h = {};
++  if ((insn & 0xFFC00000u) == 0xF9800000u) {  // PRFM (immediate), unsigned offset, scaled by 8
++    h.form = LiteMemHintForm::kScaledImm;
++    h.disp = static_cast<int32_t>(((insn >> 10) & 0xFFFu) << 3);
++  } else if ((insn & 0xFFE00C00u) == 0xF8800000u) {  // PRFUM
++    h.form = LiteMemHintForm::kUnscaledImm;
++    h.disp = static_cast<int32_t>(((insn >> 12) & 0x1FFu) << 23) >> 23;
++  } else if ((insn & 0xFFE00C00u) == 0xF8A00800u) {  // PRFM (register)
++    h.form = LiteMemHintForm::kRegOffset;
++    h.rm = (insn >> 16) & 31;
++    h.option = (insn >> 13) & 7;
++    if (h.option != 2 && h.option != 3 && h.option != 6 && h.option != 7) return false;
++    h.shift = ((insn >> 12) & 1) ? 3 : 0;
++  } else {
++    return false;
++  }
++  if (!LiteMemHintKindOf(insn & 31, &h.kind)) return false;
++  h.rn = (insn >> 5) & 31;
++  *out = h;
++  return true;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_LITE_MEM_HINTS_H_
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 515acf9..53b0be5 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1733,6 +1733,18 @@
+       ],
+       "comment": "Use use_def below because LAHF writes to AH while preserving the rest of RAX"
+     },
++    {
++      "encodings": {
++        "Prefetchnta": { "opcodes": [ "0F", "18", "0" ] },
++        "Prefetcht0": { "opcodes": [ "0F", "18", "1" ] },
++        "Prefetcht1": { "opcodes": [ "0F", "18", "2" ] },
++        "Prefetcht2": { "opcodes": [ "0F", "18", "3" ] },
++        "Prefetchw": { "opcodes": [ "0F", "0D", "1" ] }
++      },
++      "args": [
++        { "class": "Mem8", "usage": "use" }
++      ]
++    },
+     {
+       "encodings": {
+         "Ldmxcsr": { "opcodes": [ "0F", "AE", "2" ] },
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..915c1e9 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_mem_hints_tests.cc",  // apklayer patch (0175)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_mem_hints_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_mem_hints_tests.cc
+new file mode 100644
+index 0000000..8558683
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_mem_hints_tests.cc
+@@ -0,0 +1,86 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0175): decode of the guest prefetch hints.
++
++#include "gtest/gtest.h"
++
++#include "berberis/base/lite_mem_hints.h"
++
++namespace berberis {
++namespace {
++
++TEST(LiteMemHints, PrfmImmediate) {
++  LiteMemHint h;
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800740, &h));  // prfm pldl1keep, [x26, #8]
++  EXPECT_EQ(h.kind, LiteMemHintKind::kT0);
++  EXPECT_EQ(h.form, LiteMemHintForm::kScaledImm);
++  EXPECT_EQ(h.rn, 26);
++  EXPECT_EQ(h.disp, 8);
++}
++
++TEST(LiteMemHints, PrfmKinds) {
++  LiteMemHint h;
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800020 | 2, &h));  // pldl2keep, [x1]
++  EXPECT_EQ(h.kind, LiteMemHintKind::kT1);
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800020 | 4, &h));  // pldl3keep
++  EXPECT_EQ(h.kind, LiteMemHintKind::kT2);
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800020 | 1, &h));  // pldl1strm
++  EXPECT_EQ(h.kind, LiteMemHintKind::kNta);
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800020 | 16, &h));  // pstl1keep
++  EXPECT_EQ(h.kind, LiteMemHintKind::kW);
++  ASSERT_TRUE(LiteMemHintDecode(0xf9800020 | 18, &h));  // pstl2keep
++  EXPECT_EQ(h.kind, LiteMemHintKind::kT1);
++  EXPECT_FALSE(LiteMemHintDecode(0xf9800020 | 8, &h));   // plil1keep: dropped
++  EXPECT_FALSE(LiteMemHintDecode(0xf9800020 | 6, &h));   // reserved target
++  EXPECT_FALSE(LiteMemHintDecode(0xf9800020 | 24, &h));  // reserved type
++}
++
++TEST(LiteMemHints, PrfumNegative) {
++  LiteMemHint h;
++  ASSERT_TRUE(LiteMemHintDecode(0xf88f8020, &h));  // prfum pldl1keep, [x1, #-8]
++  EXPECT_EQ(h.form, LiteMemHintForm::kUnscaledImm);
++  EXPECT_EQ(h.disp, -8);
++}
++
++TEST(LiteMemHints, PrfmRegister) {
++  LiteMemHint h;
++  ASSERT_TRUE(LiteMemHintDecode(0xf8a26820, &h));  // prfm pldl1keep, [x1, x2]
++  EXPECT_EQ(h.form, LiteMemHintForm::kRegOffset);
++  EXPECT_EQ(h.rn, 1);
++  EXPECT_EQ(h.rm, 2);
++  EXPECT_EQ(h.option, 3);
++  EXPECT_EQ(h.shift, 0);
++  ASSERT_TRUE(LiteMemHintDecode(0xf8a2f820, &h));  // [x1, x2, sxtx #3]
++  EXPECT_EQ(h.option, 7);
++  EXPECT_EQ(h.shift, 3);
++}
++
++TEST(LiteMemHints, NotPrefetch) {
++  LiteMemHint h;
++  EXPECT_FALSE(LiteMemHintDecode(0xf9400020, &h));  // ldr x0, [x1]
++  EXPECT_FALSE(LiteMemHintDecode(0xd5033fdf, &h));  // isb
++  EXPECT_FALSE(LiteMemHintDecode(0x9800'0020, &h));  // prfm literal: not handled
++}
++
++TEST(LiteMemHints, Switch) {
++  LiteMemHintsSetEnabledForTest(0);
++  EXPECT_FALSE(LiteMemHintsEnabled());
++  LiteMemHintsSetEnabledForTest(-1);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..7df2698 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -29,6 +29,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0021): ConfigStr
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
++#include "berberis/base/lite_mem_hints.h"  // apklayer patch (0175)
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..2ff6e6a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1684,7 +1684,34 @@
+     return res;
+   }
+ 
+-  void Nop() {}
++  // apklayer patch (0175): the decoder maps every PRFM form to Nop(); a data prefetch becomes the x86 prefetch (never faults, not even on a
++  // non-canonical or tagged address, so no recovery point and no TBI mask: a tagged address just makes the hint useless).
++  void Nop() {
++    if (!success() || !LiteMemHintsEnabled()) return;
++    LiteMemHint hint;
++    if (!LiteMemHintDecode(NativeInsnWord(), &hint)) return;
++    Register base = hint.rn == 31 ? GetSp() : GetReg(hint.rn);
++    if (!success()) return;
++    Assembler::Operand mem{.base = base, .disp = hint.disp};
++    if (hint.form == LiteMemHintForm::kRegOffset && hint.rm != 31) {
++      Register index = GetReg(hint.rm);
++      if (!success()) return;
++      if (hint.option == 0b010 || hint.option == 0b110) {  // UXTW / SXTW: extend into a temporary first
++        Register ext = AllocTempReg();
++        if (!success()) return;
++        ApplyOffsetExtend(ext, index, hint.option);
++        index = ext;
++      }
++      mem = {.base = base, .index = index, .scale = hint.shift ? Assembler::kTimesEight : Assembler::kTimesOne};
++    }
++    switch (hint.kind) {
++      case LiteMemHintKind::kT0: as_.Prefetcht0(mem); break;
++      case LiteMemHintKind::kT1: as_.Prefetcht1(mem); break;
++      case LiteMemHintKind::kT2: as_.Prefetcht2(mem); break;
++      case LiteMemHintKind::kNta: as_.Prefetchnta(mem); break;
++      case LiteMemHintKind::kW: as_.Prefetchw(mem); break;
++    }
++  }
+ 
+   // apklayer patch (0033): CLREX: reservation_address = 0.
+   void ClearExclusive() {

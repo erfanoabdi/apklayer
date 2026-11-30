@@ -1,0 +1,813 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: hash-consing of identical lite stubs (0167, berberis.stub_dedup)
+
+WHAT: self-contained, position independent stubs of the lite translator are emitted once per distinct content and shared through the code pool.
+ * Mechanism (new arm64_to_x86_64/lite_stub_dedup.h, LiteStubTable): MachineCode::StubFingerprint(begin) = the bytes emitted since `begin` with the rel32 of
+   every RelocAbsToDisp32 zeroed + (offset, end offset, absolute target) of each such relocation; refused when a recovery-point or chain-site relocation (0103)
+   lies in the range, when a jump fixup (jumps_) lies in it, and while cost records are collected (gear-up candidates). Key found -> MachineCode::TruncateStub
+   drops the bytes and the region emits `jmp32`/`call32` (new Assembler::Call32, same RelocAbsToDisp32 as Jmp32) to the installed copy. Key not found: first sighting
+   stays inline (a stub never repeated costs nothing); second sighting copies the bytes (CopyStubTo) into an own MachineCode and installs it in the default code pool,
+   16 byte aligned (CodePool::Add gets an `align` argument, default 64 = unchanged), table key -> address, then jumps to it. Only the key's hash is kept for "seen".
+   Size rule: tails shorter than 16 bytes (kLiteStubMinBytes) are never shared (jmp/call 5 bytes, +1 ret for the call form). Reach rule: the copy must be within 1 GiB of
+   kEntryExitGeneratedCode (HostCodeAddr is 32 bit on x86-64, all code pools are in the low window; the exits already rely on a rel32 to that trampoline).
+ * Stubs shared:
+   1. MXCSR->FPSR mirror (EmitMxcsrToFpsrMirror, ~60 bytes at EVERY exit/recovery/cold stub of a region with FP work): one installed subroutine, `call32` (5 bytes). New body
+      EmitMirrorBody uses rcx/rdx only (rax preserved, which the recovery stubs now rely on), scratch = red zone [rsp-4] (same place inline or called, also nested).
+   2. Recovery stubs (one per memory access): new order `mov rax,pc` (site specific, stays) ; tail = register stores + dirty SIMD stores + mirror + jmp to
+      kEntryExitGeneratedCode, shared in jump form. Same modified set (and lazy constants) at two sites, in this or any other region = one tail. FindRecoveryCode
+      is untouched: the recovery map still maps each fault address to ITS OWN stub head (label bound before the mov), which carries the site's pc.
+   3. Cold-exit stubs (0123): prefix = [EmitFinishNZCV] + stores + dirty SIMD + mirror emitted with a trailing `ret`; shared in call form (`call32`), else the ret byte is
+      truncated and the stub is exactly the old code; the target specific dispatch (EmitExitDispatch, incl. 0103's chain site, which is never shared) follows inline.
+   4. The 0100 dispatch tail (cmp pending ; jne ; jmp exit ; mov ecx,[rcx] ; jmp rcx, ~20 bytes per region that uses it): one installed copy, the exits `jmp32` to it.
+ * Estimated but NOT done (listed for the merge): ExitRegion's own register stores (inline fall-through, hot path, a call/ret per exit is not worth it); prologue/epilogue
+   (0148 frame-pair fuse, no stub: inline code); the 'unmapped SIMD' fallback calls (0125 fallbacks are inline helper calls with per-site operands, ~no repeats); chain
+   sites/trampolines (patched, must stay per region); 0150 inline caches (patched).
+ * Off: BERBERIS_STUB_DEDUP=off or property berberis.stub_dedup=off (read once, LiteStubDedupEnabled in lite_translate_region.h; LiteTranslateParams::stub_dedup for tests).
+   Off = the old code path byte for byte (old mirror body, old recovery order, no ret/truncate in cold stubs).
+RISK: medium. (1) The result of a translation now depends on the process history (second sighting installs, third jumps): two translations of the same guest code differ
+ in bytes (not in behaviour). Two existing tests compared bytes / looked for the inline mirror and now pass stub_dedup=false (loop_tests, fpsr_mirror_tests). With
+ 0141 (persistent cache): a region with a jmp/call to an installed stub holds a process-specific absolute address, so it must call MarkNonPortable() where ShareTail
+ , EmitMxcsrToFpsrMirror and EmitExitDispatch emit Jmp32/Call32 (4 sites), and stub_dedup must be part of HashParams. Needs the merge. (2) Truncation: TruncateStub only drops the tail just
+ emitted; labels bound at its start stay valid (they now point at the jmp), no fixup/relocation/cost record can refer into it (checked: jumps_, relocation types, cost
+ mode). 0155 adds a similar MachineCode::TruncateTo/AssemblerBase::TruncateCode: names differ, bodies are independent, both can stay. (3) Stack: `call mirror` pushes 8 bytes
+ below rsp and the scratch is the red zone: valid for the SysV x86-64 kernel signal ABI (128 bytes skipped) and no stub calls further; ExitRegionIndirect's [rsp+8]
+ spill is above rsp and untouched. (4) The mirror now costs a call+ret on the exit of every FP region (about 3 cycles, predicted) in exchange for ~55 bytes less code
+ per exit; recovery/cold are cold paths. (5) A fork child keeps using stubs of the parent's detached region (stays mapped, never rewritten); the table mutex is a plain
+ std::mutex like CodePool's. (6) ShareTail installs while translating: two threads may install the same key twice (one copy unused, harmless).
+EXPECTED GAIN (estimate, nothing measured): recovery stubs are ~30% of lite host code (one per load/store, ~55 bytes: movabs pc 10 + stores 4-7 each + mirror 60 when FP
+ + jmp 5); with ~50% of the tails repeated (same modified set; prologue/epilogue-shaped regions repeat a lot, long straight-line runs do not) and the mirror gone from
+ every FP exit this is 5-10% of host code, plus 17-20 bytes per region with a dispatch tail, plus less front-end pressure on the (rare) fault paths. No change to hot-path
+ instruction counts except the call/ret of the mirror in FP regions.
+TEST: lite_stub_dedup_tests.cc (new, in the arm64 unit test library): three copies of one region at different guest addresses: the third is >= 8 bytes smaller than the
+ stub_dedup=false build, all three fault at the first and second load, exit at their OWN guest pc with x1,x5,x6,x7 (and x2,x4) flushed; off = identical sizes each time;
+ the FP division region shows DZC in FPSR through the shared mirror with a size drop of >= 40 bytes and guest registers intact. Then lite_translate_region_exec_tests,
+ recovery_tests, fpsr_mirror_tests, the differential fuzzers and LiteDiffHarness with BERBERIS_STUB_DEDUP=off and default; on a device compare FPSR bits of an FP game.
+DEPENDS ON nothing at runtime. OVERLAPS: 0123 (cold exit stubs: the loop in EmitRecoveryExits is rewritten), 0100 (dispatch tail), 0103 (chain sites are never shared:
+ a chain site inside a tail makes StubFingerprint fail), 0118 (slot dispatch inside cold dispatch stays inline), 0125 (simd stores are part of the tails), 0130 (lazy
+ constants are part of the key), 0138 (defers the FPSR mirror to exit stubs: it emits through EmitMxcsrToFpsrMirror, so it gets the shared mirror; re-check the order rule
+ `rax preserved`), 0141 (above), 0149 (shared stubs are counted: they live in the default pool), 0155 (TruncateTo, same file region in machine_code.h/common.h).
+---
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 7e8b7af..181ca2d 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -67,6 +67,18 @@ class AssemblerBase {
+     code_->AddRelocation(pc() - 4, RelocationType::RelocChainSite, pc(), static_cast<intptr_t>(target_pc));
+   }
+ 
++  // apklayer patch (0167): stub hash-consing (see MachineCode::StubFingerprint). Refused (false) while cost records are collected and when a jump
++  // fixup (an unresolved label reference, a recovery point) lies at or after `begin`: the dropped bytes must be referenced by nothing.
++  [[nodiscard]] bool StubFingerprint(uint32_t begin, std::string* out) const {
++    if (code_->collect_cost() || (!jumps_.empty() && jumps_.back().pc >= begin)) {
++      return false;
++    }
++    return code_->StubFingerprint(begin, out);
++  }
++  [[nodiscard]] bool CollectsCost() const { return code_->collect_cost(); }
++  void TruncateStub(uint32_t offset) { code_->TruncateStub(offset); }
++  void CopyStubTo(uint32_t begin, MachineCode* dst) const { code_->CopyStubTo(begin, dst); }
++
+   class ScopedInsnCost {
+    public:
+     constexpr ScopedInsnCost(MachineCode* code, uint16_t weight, CodeCostFlow flow)
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 14861f1..49824ef 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -134,6 +134,15 @@ class MachineCode {
+   // Print generated code to stderr.
+   void DumpCode(InstructionSize insn_size) const;
+ 
++  // apklayer patch (0167): hash-consing of self-contained stubs (lite_stub_dedup.h). StubFingerprint builds a position independent key of
++  // code_[begin, end): the bytes with the rel32 of every RelocAbsToDisp32 inside zeroed, followed by (offset, end offset, target) of each
++  // such relocation. false = not shareable: another relocation (recovery point, chain site) lies in or straddles the range.
++  // TruncateStub drops the code from `offset` on and the RelocAbsToDisp32 relocations that end after it (the caller guarantees that no label,
++  // jump fixup or cost record refers to the dropped bytes). CopyStubTo appends code_[begin, end) and its relocations to the empty `dst`.
++  [[nodiscard]] bool StubFingerprint(uint32_t begin, std::string* out) const;
++  void TruncateStub(uint32_t offset);
++  void CopyStubTo(uint32_t begin, MachineCode* dst) const;
++
+  private:
+   struct Relocation {
+     uint32_t dst;
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
+index 1bc3d07..c8f19cc 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
+@@ -327,6 +327,14 @@ class Assembler : public x86_32_or_x86_64::Assembler<Assembler> {
+ 
+   void Jmp(const void* target) { Jmp(std::bit_cast<uintptr_t>(target)); }
+ 
++  // apklayer patch (0167): call rel32 to an absolute address in the lower 2G (same relocation as Jmp32).
++  void Call32(uintptr_t target) {
++    auto cost_scope = TrackInsnCost(20, CodeCostFlow::kUnknown);
++    Emit8(0xe8);
++    Emit32(0xcccc'cccc);
++    AddRelocation(pc() - 4, RelocationType::RelocAbsToDisp32, pc(), target);
++  }
++
+ #endif
+ 
+  private:
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index b9bc687..2893942 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/assembler/machine_code.h"
+ 
+ #include <bit>
++#include <cstring>  // apklayer patch (0167)
+ #include <string>
+ 
+ #include "berberis/base/bit_util.h"
+@@ -97,6 +98,67 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+   }
+ }
+ 
++// apklayer patch (0167)
++bool MachineCode::StubFingerprint(uint32_t begin, std::string* out) const {
++  const uint32_t end = code_.size();
++  if (begin >= end) {
++    return false;
++  }
++  out->assign(1, 'F');
++  const uint32_t length = end - begin;
++  out->append(reinterpret_cast<const char*>(&length), sizeof(length));
++  const size_t bytes_at = out->size();
++  out->append(reinterpret_cast<const char*>(code_.data()) + begin, length);
++  std::string records;
++  for (const auto& rel : relocations_) {
++    if (rel.type == RelocationType::RelocAbsToDisp32) {
++      if (rel.dst + 4 <= begin) {
++        continue;  // before the range
++      }
++      if (rel.dst < begin || rel.dst + 4 > end || rel.pc > end) {
++        return false;  // straddles a border
++      }
++      memset(&(*out)[bytes_at + (rel.dst - begin)], 0, 4);
++      const uint32_t rec[2] = {rel.dst - begin, rel.pc - begin};
++      const int64_t target = rel.data;
++      records.append(reinterpret_cast<const char*>(rec), sizeof(rec));
++      records.append(reinterpret_cast<const char*>(&target), sizeof(target));
++    } else if (rel.type == RelocationType::RelocRecoveryPoint) {
++      if (rel.pc >= begin) {
++        return false;  // a faulting instruction inside the range (the label is the site's own)
++      }
++    } else {
++      if (rel.dst + 4 > begin || rel.pc > begin) {
++        return false;  // a chain site (or anything else) inside the range: patched later, never shared
++      }
++    }
++  }
++  out->append(records);
++  return true;
++}
++
++void MachineCode::TruncateStub(uint32_t offset) {
++  CHECK_LE(offset, code_.size());
++  code_.resize(offset);
++  while (!relocations_.empty() && relocations_.back().type == RelocationType::RelocAbsToDisp32 &&
++         relocations_.back().pc > offset) {
++    relocations_.pop_back();
++  }
++}
++
++void MachineCode::CopyStubTo(uint32_t begin, MachineCode* dst) const {
++  const uint32_t end = code_.size();
++  CHECK_LT(begin, end);
++  CHECK_EQ(dst->code_offset(), 0u);
++  const uint32_t at = dst->Grow(end - begin);
++  memcpy(dst->AddrAs<uint8_t>(at), AddrAs<uint8_t>(begin), end - begin);
++  for (const auto& rel : relocations_) {
++    if (rel.type == RelocationType::RelocAbsToDisp32 && rel.dst >= begin && rel.dst + 4 <= end) {
++      dst->AddRelocation(rel.dst - begin, rel.type, rel.pc - begin, rel.data);
++    }
++  }
++}
++
+ void MachineCode::DumpCode(InstructionSize insn_size) const {
+   std::string code_str;
+   AsString(&code_str, insn_size);
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..728fd07 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_stub_dedup_tests.cc",  // apklayer patch (0167)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+new file mode 100644
+index 0000000..b5dfe7c
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -0,0 +1,110 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0167): hash-consing of self-contained, position independent stubs of the lite translator.
++//
++// A stub qualifies when its bytes do not depend on where it sits: stores of mapped registers to ThreadState ([rbp+disp]), the MXCSR mirror,
++// jumps/calls to absolute addresses (RelocAbsToDisp32). The key is the bytes with those rel32 fields zeroed plus (offset, target) of each
++// (MachineCode::StubFingerprint). The first time a key is met the stub stays inline (nothing is lost for a stub that is never repeated); the
++// second time it is installed ONCE into the default code pool (16 byte aligned, own MachineCode) and every later region jumps or calls
++// to that copy instead of carrying its own. The pool only grows (regions are never freed, a forked child keeps the old mapping), so an
++// installed stub stays valid for the life of the process. A stub is immutable once installed; a chain site (0103) is a relocation the
++// fingerprint refuses, so a patchable exit can never be shared.
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_STUB_DEDUP_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_STUB_DEDUP_H_
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
++#include "berberis/runtime_primitives/code_pool.h"
++
++namespace berberis {
++
++// The size rule: a tail (the bytes a jmp/call replaces) shorter than this stays inline. The shared form costs a 5 byte jmp/call (and a 1 byte
++// ret for the call form), so a repeat saves at least kLiteStubMinBytes - 6.
++inline constexpr uint32_t kLiteStubMinBytes = 16;
++
++struct LiteStubStats {
++  std::atomic<uint64_t> installed{0};        // stubs put in the pool
++  std::atomic<uint64_t> installed_bytes{0};
++  std::atomic<uint64_t> reused{0};           // jumps/calls to an installed stub instead of an inline copy
++  std::atomic<uint64_t> reused_bytes{0};     // inline bytes those replaced (not counting the 5 byte jump/call)
++};
++
++class LiteStubTable {
++ public:
++  static LiteStubTable* GetInstance() {
++    static auto* table = NewForever<LiteStubTable>();
++    return table;
++  }
++
++  // The address of the installed stub with this key, 0 if none.
++  uintptr_t Find(const std::string& key) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = stubs_.find(key);
++    return it == stubs_.end() ? 0 : it->second;
++  }
++
++  // false the first time a key is met, true afterwards (only the key's hash is remembered: a collision merely installs a stub early).
++  bool NoteSeen(const std::string& key) {
++    const size_t hash = std::hash<std::string>()(key);
++    std::lock_guard<std::mutex> lock(mutex_);
++    return !seen_.insert(hash).second;
++  }
++
++  // Remembers addr for key; when another thread was first, returns its address (the caller's copy is then just a duplicate in the pool).
++  uintptr_t Insert(const std::string& key, uintptr_t addr) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return stubs_.emplace(key, addr).first->second;
++  }
++
++  LiteStubStats* stats() { return &stats_; }
++
++ private:
++  std::mutex mutex_;
++  std::unordered_map<std::string, uintptr_t> stubs_;
++  std::unordered_set<size_t> seen_;
++  LiteStubStats stats_;
++};
++
++// Both ends are in the 32-bit code window (HostCodeAddr is 32 bit on x86-64); the exits already rely on a rel32 to kEntryExitGeneratedCode,
++// so a stub within 1 GiB of it is reachable from any region installed in the same window.
++inline bool LiteStubReachable(uintptr_t addr) {
++  const int64_t d = static_cast<int64_t>(addr) - static_cast<int64_t>(kEntryExitGeneratedCode);
++  return d > -(int64_t{1} << 30) && d < (int64_t{1} << 30);
++}
++
++// Installs `stub` (finalized or not: it has no labels) in the default code pool, 16 byte aligned. 0: the pool refused or the address is out
++// of rel32 reach (nothing is shared then).
++inline uintptr_t LiteStubInstall(MachineCode* stub) {
++  const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(stub, 16);
++  if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
++    return 0;
++  }
++  return addr;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_STUB_DEDUP_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc
+new file mode 100644
+index 0000000..1eac358
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc
+@@ -0,0 +1,167 @@
++// apklayer patch (0167): hash-consing of lite stubs. Recovery tails with the same register stores are installed once and every region
++// jumps to that copy, each site still exits to its own guest pc; the MXCSR mirror is one installed subroutine; berberis.stub_dedup=off
++// (LiteTranslateParams::stub_dedup = false) keeps every stub inline and deterministic.
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <ucontext.h>
++#include <xmmintrin.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kAddX5 = 0x910004a5;  // add x5, x5, #1
++constexpr uint32_t kAddX6 = 0x910004c6;  // add x6, x6, #1
++constexpr uint32_t kAddX7 = 0x910004e7;  // add x7, x7, #1
++constexpr uint32_t kLdrX2X0 = 0xf9400002;  // ldr x2, [x0]
++constexpr uint32_t kLdrX4X3 = 0xf9400064;  // ldr x4, [x3]
++constexpr uint32_t kLdrQ0X0 = 0x3dc00000;  // ldr q0, [x0]
++constexpr uint32_t kFdivS0S0S1 = 0x1e211800;  // fdiv s0, s0, s1
++constexpr uint32_t kAddX4 = 0x91000484;  // add x4, x4, #1
++
++constexpr uint64_t kFaultingAddr = 0x10;  // never mapped
++constexpr uint64_t kFpsrDzc = 1u << 1;
++constexpr uint32_t kMxcsrFlags = 0x3f;
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64LiteStubDedupTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
++
++  template <size_t N>
++  HostCode Translate(const uint32_t (&code)[N], bool dedup, uint32_t* size) {
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .stub_dedup = dedup});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + N * 4);
++    *size = machine_code.install_size();
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void RunUntil(HostCode host_code, GuestAddr stop_pc) {
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
++  }
++
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++// Four registers are modified before the first load, so its recovery tail (4 stores + exit) is above the size rule. Three copies of the
++// region at different guest addresses: the first may stay inline, the second installs the shared tail, the third just jumps to it.
++#define STUB_REGION(name) \
++  alignas(4) static const uint32_t name[] = {kAddX1, kAddX5, kAddX6, kAddX7, kLdrX2X0, kAddX4, kLdrX4X3}
++
++TEST_F(Arm64LiteStubDedupTest, SharedRecoveryTailExitsAtOwnPcWithRegistersFlushed) {
++  STUB_REGION(a);
++  STUB_REGION(b);
++  STUB_REGION(c);
++  uint32_t size_off, size_a, size_b, size_c;
++  Translate(a, false, &size_off);
++  HostCode host_a = Translate(a, true, &size_a);
++  HostCode host_b = Translate(b, true, &size_b);
++  HostCode host_c = Translate(c, true, &size_c);
++  EXPECT_LE(size_c + 8, size_off);  // the tail of the first load is only a jump now
++  EXPECT_LE(size_c, size_a);
++  (void)size_b;
++  alignas(8) static uint64_t cell = 0x1234'5678'9abc'def0ULL;
++  struct Region {
++    HostCode host;
++    const uint32_t* code;
++  } regions[] = {{host_a, a}, {host_b, b}, {host_c, c}};
++  for (const Region& region : regions) {
++    // The first load faults: x1, x5, x6, x7 were modified before it.
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[0] = kFaultingAddr;
++    state_.cpu.x[1] = 41;
++    state_.cpu.x[2] = 2;
++    state_.cpu.x[5] = 5;
++    state_.cpu.x[6] = 6;
++    state_.cpu.x[7] = 7;
++    g_recovery_rip = 0;
++    RunUntil(region.host, ToGuestAddr(&region.code[4]));
++    ASSERT_NE(g_recovery_rip, 0u);
++    EXPECT_EQ(state_.cpu.x[1], 42u);
++    EXPECT_EQ(state_.cpu.x[2], 2u);
++    EXPECT_EQ(state_.cpu.x[5], 6u);
++    EXPECT_EQ(state_.cpu.x[6], 7u);
++    EXPECT_EQ(state_.cpu.x[7], 8u);
++    // The second load faults: x2 and x4 were written as well.
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[0] = ToGuestAddr(&cell);
++    state_.cpu.x[3] = kFaultingAddr;
++    state_.cpu.x[4] = 4;
++    RunUntil(region.host, ToGuestAddr(&region.code[6]));
++    EXPECT_EQ(state_.cpu.x[2], cell);
++    EXPECT_EQ(state_.cpu.x[4], 5u);
++    EXPECT_EQ(state_.cpu.x[7], 1u);
++  }
++}
++
++TEST_F(Arm64LiteStubDedupTest, OffKeepsEveryStubInlineAndDeterministic) {
++  STUB_REGION(a);
++  uint32_t size1, size2, size3;
++  Translate(a, false, &size1);
++  Translate(a, false, &size2);
++  Translate(a, false, &size3);
++  EXPECT_EQ(size1, size2);
++  EXPECT_EQ(size2, size3);
++}
++
++TEST_F(Arm64LiteStubDedupTest, MirrorIsOneSubroutineAndStillReportsExceptions) {
++  alignas(4) static const uint32_t code[] = {kLdrQ0X0, kFdivS0S0S1, kAddX4};
++  uint32_t size_off, size_1, size_2;
++  Translate(code, false, &size_off);
++  Translate(code, true, &size_1);
++  HostCode host = Translate(code, true, &size_2);
++  EXPECT_LE(size_2 + 40, size_off);  // a call instead of the ~60 byte mirror
++  alignas(16) static float src[4] = {1.0f, 0.0f, 0.0f, 0.0f};
++  for (int i = 0; i < 2; i++) {
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[0] = ToGuestAddr(src);
++    state_.cpu.x[4] = 41;
++    _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
++    TestingRunGeneratedCode(&state_, host, ToGuestAddr(&code[3]));
++    _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
++    EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(&code[3]));
++    EXPECT_EQ(state_.cpu.emulated_fpsr & kFpsrDzc, kFpsrDzc);  // 1.0 / 0.0
++    EXPECT_EQ(state_.cpu.x[4], 42u);                           // rax/rcx/rdx clobbers did not hit guest state
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+index 796b2f3..8ad2ecd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+@@ -50,7 +50,7 @@ class Arm64LiteFpsrMirrorTest : public ::testing::Test {
+     GuestAddr start = ToGuestAddr(code);
+     MachineCode machine_code;
+     auto [success, stop_pc] = TryLiteTranslateRegion(
+-        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false});
++        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .stub_dedup = false});  // apklayer patch (0167): the inline mirror is looked for
+     EXPECT_TRUE(success);
+     EXPECT_EQ(stop_pc, start + N * 4);
+     const uint8_t* bytes = machine_code.AddrAs<uint8_t>(0);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index 42365b8..666b34f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -233,6 +233,7 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+                                                          .enable_self_profiling = true,
+                                                          .allow_in_region_loops = allow_loops,
+                                                          .counter_location = &counter,
++                                                         .stub_dedup = false,  // apklayer patch (0167): bytes are compared
+                                                      });
+     EXPECT_TRUE(success);
+     EXPECT_EQ(stop_pc, start + sizeof(code));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..5262f85 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <atomic>  // apklayer patch (0167)
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -35,6 +36,7 @@
+ #include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0129): GetDefaultCodePoolInstance
+ #include "berberis/runtime_primitives/host_code.h"  // apklayer patch (0129)
+ #include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (0100)
++#include "lite_stub_dedup.h"  // apklayer patch (0167)
+ 
+ namespace berberis {
+ 
+@@ -45,6 +47,121 @@ using Condition = LiteTranslator::Condition;
+ // Region exit methods.
+ //
+ 
++// apklayer patch (0167): the MXCSR -> FPSR mirror (same effect as the body of EmitMxcsrToFpsrMirror) with two registers, rcx and rdx; rax is
++// untouched. The 4-byte scratch of stmxcsr is the red zone below rsp ([rsp-4]): it is the same place whether the body runs inline or as a
++// subroutine entered by `call` (also nested in another shared stub), no other stack slot of the region frame is involved, and nothing
++// else runs between the stmxcsr and the last read (the kernel keeps 128 bytes below rsp free of signal frames). The DE bit is read from the
++// scratch a second time instead of keeping a copy of the masked value in a third register.
++static void EmitMirrorBody(x86_64::Assembler* as) {
++  using A = x86_64::Assembler;
++  const A::Operand scratch{.base = A::rsp, .disp = -4};
++  as->Stmxcsr(scratch);
++  as->Movzxbl(A::rcx, scratch);
++  as->Andl(A::rcx, int32_t{0x3F});
++  as->Movl(A::rdx, A::rcx);
++  as->Andl(A::rdx, int32_t{0x01});  // IE -> IOC
++  as->Shrl(A::rcx, int8_t{1});
++  as->Andl(A::rcx, int32_t{0x1E});  // ZE,OE,UE,PE -> DZC,OFC,UFC,IXC
++  as->Orl(A::rdx, A::rcx);
++  as->Movzxbl(A::rcx, scratch);
++  as->Shll(A::rcx, int8_t{6});
++  as->Andl(A::rcx, int32_t{0x80});  // DE -> IDC
++  as->Orl(A::rdx, A::rcx);
++  as->Orl({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.emulated_fpsr))}, A::rdx);
++}
++
++// apklayer patch (0167): the installed mirror subroutine (`call`ed; it ends in ret).
++uintptr_t LiteTranslator::SharedMirrorStub() {
++  static std::atomic<uintptr_t> installed{0};
++  static std::atomic<bool> failed{false};
++  uintptr_t addr = installed.load(std::memory_order_acquire);
++  if (addr != 0 || failed.load(std::memory_order_relaxed)) {
++    return addr;
++  }
++  MachineCode mc;
++  x86_64::Assembler as(&mc);
++  EmitMirrorBody(&as);
++  as.Ret();
++  as.Finalize();
++  addr = LiteStubInstall(&mc);
++  if (addr == 0) {
++    failed.store(true, std::memory_order_relaxed);
++    return 0;
++  }
++  LiteStubTable::GetInstance()->stats()->installed++;
++  installed.store(addr, std::memory_order_release);  // a racing second installer only leaves one unused copy in the pool
++  return addr;
++}
++
++// apklayer patch (0167): the installed dispatch tail of ExitRegion (see EmitDispatchTail; same code, jumped to with rax = pc, rcx = slot).
++uintptr_t LiteTranslator::SharedDispatchTailStub() {
++  static std::atomic<uintptr_t> installed{0};
++  static std::atomic<bool> failed{false};
++  uintptr_t addr = installed.load(std::memory_order_acquire);
++  if (addr != 0 || failed.load(std::memory_order_relaxed)) {
++    return addr;
++  }
++  MachineCode mc;
++  x86_64::Assembler as(&mc);
++  x86_64::Assembler::Label* go = as.MakeLabel();
++  const int32_t offset = offsetof(ThreadState, pending_signals_status);
++  as.Cmpb({.base = x86_64::Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
++  as.Jcc(Condition::kNotEqual, *go);
++  EmitExitGeneratedCode(&as, as.rax);
++  as.Bind(go);
++  as.Movl(as.rcx, {.base = as.rcx});
++  as.Jmp(as.rcx);
++  as.Finalize();
++  addr = LiteStubInstall(&mc);
++  if (addr == 0) {
++    failed.store(true, std::memory_order_relaxed);
++    return 0;
++  }
++  LiteStubTable::GetInstance()->stats()->installed++;
++  installed.store(addr, std::memory_order_release);
++  return addr;
++}
++
++// apklayer patch (0167): see the declaration. The size rule: a tail shorter than kLiteStubMinBytes is not worth a jump.
++bool LiteTranslator::ShareTail(uint32_t begin, bool call_form) {
++  if (!params_.stub_dedup || as_.pc() - begin < kLiteStubMinBytes) {
++    return false;
++  }
++  std::string key;
++  if (!as_.StubFingerprint(begin, &key)) {
++    return false;
++  }
++  LiteStubTable* table = LiteStubTable::GetInstance();
++  const uint32_t size = as_.pc() - begin;
++  uintptr_t addr = table->Find(key);
++  if (addr == 0) {
++    if (!table->NoteSeen(key)) {
++      return false;  // first time: stays inline, a stub that is never repeated costs nothing extra
++    }
++    MachineCode stub;
++    as_.CopyStubTo(begin, &stub);
++    addr = LiteStubInstall(&stub);
++    if (addr == 0) {
++      return false;
++    }
++    addr = table->Insert(key, addr);
++    table->stats()->installed++;
++    table->stats()->installed_bytes += size;
++  }
++  if (!LiteStubReachable(addr)) {
++    return false;
++  }
++  as_.TruncateStub(begin);
++  if (call_form) {
++    as_.Call32(addr);
++  } else {
++    as_.Jmp32(addr);
++  }
++  table->stats()->reused++;
++  table->stats()->reused_bytes += size;
++  return true;
++}
++
+ // Capture host MXCSR cumulative exception bits and OR-mirror them into
+ // emulated_fpsr at ARM FPSR bit positions, before exiting the JIT region.
+ //
+@@ -83,6 +200,16 @@ void LiteTranslator::EmitMxcsrToFpsrMirror() {
+   if (!fp_dirty_) {
+     return;
+   }
++  // apklayer patch (0167): with stub sharing the mirror is one subroutine installed once (a call, 5 bytes, instead of ~60) or, when it
++  // cannot be installed, the same body inline. Both preserve rax (the recovery stubs rely on it) and clobber only rcx and rdx.
++  if (params_.stub_dedup) {
++    if (const uintptr_t stub = SharedMirrorStub()) {
++      as_.Call32(stub);
++    } else {
++      EmitMirrorBody(&as_);
++    }
++    return;
++  }
+   // stmxcsr [rsp]
+   as_.Stmxcsr({.base = as_.rsp, .disp = 0});
+   // eax = MXCSR & 0x3F  (isolate exception bits 0-5)
+@@ -141,6 +268,19 @@ void LiteTranslator::EmitRecoveryExits() {
+   bool fp_dirty = fp_dirty_;
+   for (const auto& exit : recovery_exits_) {
+     as_.Bind(exit.label);
++    if (params_.stub_dedup) {
++      // apklayer patch (0167): the pc is set first (the tail below preserves rax) so the rest, the register stores, the mirror and the
++      // exit, is the same bytes for every site with the same state and is shared (ShareTail, jump form).
++      fp_dirty_ = exit.fp_dirty;
++      as_.Movq(as_.rax, exit.pc);
++      const uint32_t tail = as_.pc();
++      StoreMappedRegs(exit.modified, exit.lazy);
++      EmitStoreSimdDirty(exit.simd_dirty);
++      EmitMxcsrToFpsrMirror();
++      EmitExitGeneratedCode(&as_, as_.rax);
++      ShareTail(tail, /* call_form */ false);
++      continue;
++    }
+     StoreMappedRegs(exit.modified, exit.lazy);  // apklayer patch (0130)
+     EmitStoreSimdDirty(exit.simd_dirty);  // apklayer patch (0125)
+     fp_dirty_ = exit.fp_dirty;
+@@ -153,6 +293,25 @@ void LiteTranslator::EmitRecoveryExits() {
+   // on this path).
+   for (const auto& exit : cold_exits_) {
+     as_.Bind(exit.label);
++    if (params_.stub_dedup && !as_.CollectsCost()) {
++      // apklayer patch (0167): flags, register stores and mirror form a self-contained prefix; emitted with a `ret` it is shared (call form),
++      // else the ret is dropped again and the prefix falls through to the dispatch as before. rax holds the captured flags on entry (call
++      // and the shared mirror preserve it).
++      fp_dirty_ = exit.fp_dirty;
++      const uint32_t prefix = as_.pc();
++      if (exit.finish_nzcv != 0) {
++        EmitFinishNZCV(exit.finish_nzcv == 2);
++      }
++      StoreMappedRegs(exit.modified, exit.lazy);
++      EmitStoreSimdDirty(exit.simd_dirty);
++      EmitMxcsrToFpsrMirror();
++      as_.Ret();
++      if (!ShareTail(prefix, /* call_form */ true)) {
++        as_.TruncateStub(as_.pc() - 1);  // the ret
++      }
++      EmitExitDispatch(exit.target, /* check_pending_signals */ true);
++      continue;
++    }
+     if (exit.finish_nzcv != 0) {
+       EmitFinishNZCV(exit.finish_nzcv == 2);
+     }
+@@ -234,6 +393,10 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+       as_.Movl(as_.rcx, {.base = as_.rcx});
+       as_.Jmp(as_.rcx);
+     } else {
++      if (const uintptr_t shared_tail = params_.stub_dedup ? SharedDispatchTailStub() : 0) {
++        as_.Jmp32(shared_tail);  // apklayer patch (0167): the one installed copy of the tail
++        return;
++      }
+       if (dispatch_tail_ == nullptr) {
+         dispatch_tail_ = as_.MakeLabel();
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..daf043e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -37,6 +37,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0084)
+ #include "lite_atomics.h"  // apklayer patch (0126)
++#include "lite_stub_dedup.h"  // apklayer patch (0167)
+ #include "berberis/runtime_primitives/platform.h"
+ 
+ #include "allocator.h"
+@@ -281,6 +282,14 @@ class LiteTranslator {
+   // final exit, before finalizing the assembler.
+   void EmitRecoveryExits();
+ 
++  // apklayer patch (0167): hash-consing of stubs (lite_stub_dedup.h). ShareTail: the bytes [begin, pc()) were just emitted as a self-contained
++  // tail (call_form: ending in `ret`, else ending in a jump out of the region); if an identical installed copy exists (or this is the second
++  // time the key is met: it is installed now) the bytes are dropped for a jmp/call to the copy and true is returned.
++  // SharedMirrorStub / SharedDispatchTailStub: address of the installed MXCSR mirror subroutine / region dispatch tail (0: not available).
++  bool ShareTail(uint32_t begin, bool call_form);
++  static uintptr_t SharedMirrorStub();
++  static uintptr_t SharedDispatchTailStub();
++
+   // apklayer patch (0100): emits the region's shared dispatch tail (called at the end of EmitRecoveryExits; nothing if no exit used it).
+   void EmitDispatchTail();
+ 
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..c00cc8f 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -67,6 +67,16 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0167): identical self-contained stubs (the MXCSR mirror, the dispatch tail, recovery and cold-exit register stores) are
++// installed once in the code pool and jumped or called to (lite_stub_dedup.h) unless BERBERIS_STUB_DEDUP=off (property berberis.stub_dedup=off).
++inline bool LiteStubDedupEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_STUB_DEDUP", "berberis.stub_dedup");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -104,6 +114,8 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (0167): share identical stubs between regions (see LiteStubDedupEnabled). false = every stub inline as before.
++  bool stub_dedup = LiteStubDedupEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 8bf090b..80ae09c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -60,7 +60,8 @@ class CodePool {
+   CodePool(CodePool&&) = delete;
+   CodePool& operator=(CodePool&&) = delete;
+ 
+-  [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
++  // apklayer patch (0167): `align` (a power of two, default 64) is the alignment of the new code; shared stubs use 16.
++  [[nodiscard]] HostCodeAddr Add(MachineCode* code, uint32_t align = 64) {
+     std::lock_guard<std::mutex> lock(mutex_);
+ 
+     // region digitalis
+@@ -92,7 +93,7 @@ class CodePool {
+     // 16-bytes alignment for branch targets recommended by Intel.
+     // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
+     // lite-translated regions.
+-    current_address_ = AlignUp(current_address_, 64);
++    current_address_ = AlignUp(current_address_, align);
+ 
+     // Note that pointer arithmetic on nullptr is undefined behavior.
+     CHECK_NE(current_address_, nullptr);

@@ -1,0 +1,266 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0170 outline the lite BL/BLR frame push and the RET fast path into shared helpers
+
+WHAT: with lite_native_call (0129) every BL/BLR site carried ~110 bytes of shadow-frame push and every plain RET ~100 bytes of fast path plus a ~55 byte
+indirect dispatch. Now (berberis.lite_outline / BERBERIS_LITE_OUTLINE, default on, =off restores 0129 exactly) both live in one shared block (one
+MachineCode, 16 byte aligned stubs, hot code pool, generated once per process, reached by absolute call/jmp so no rel32 reach problem):
+ - BL/BLR site: `call body; cont: mov rsp,[hsp]; direct dispatch(pc+4); body: movabs rax,pc+4; call [abs push-stub]` then the normal exit to the callee.
+   The site's own `call body` still pushes the continuation, so the host return-stack predictor holds the entry the callee's RET pops (0129's pairing).
+   The push stub (preserves rcx/rdx, uses rax) copies the continuation from the host stack to the shadow frame {pc, cont}, depth += 16 (full: depth = 0,
+   no frame), and returns with `ret 8` (drops the continuation word), so rsp is the site's again. Its call/ret pair is balanced. Saves ~70 bytes per BL/BLR.
+ - plain RET site: one absolute `jmp` (14 bytes) to the ret stub = EmitNativeRet's fast path + resync stub jump + normal indirect dispatch; saves ~140 bytes
+   per RET. The stub's `ret` pops the BL's continuation exactly as before.
+ Not done (topic ideas left): TBI address formation, SIMD spill/fill, NZCV materialisation, exclusive sequences, cold-exit stubs: calls there would add
+ call/ret pairs per access and are per-site cheap; shared indirect-dispatch for BR/BLR was rejected (one shared `jmp reg` would collapse per-site indirect prediction).
+ASSUMPTION: mp100 has a 4 MB L2 and 16 MB L3 (owner's correction); goal = hot host code under 4 MB. The helper block is under 300 bytes. 4 KB alignment of
+the block is NOT enforced (CodePool::Add aligns to 64); it is a single small block in the hot pool.
+RISK: (1) rare full-stack flush path leaves one unmatched RAS entry (old code skipped the call); (2) a signal between the helper's pushes sees rsp on the host
+stack (safer than 0129, which put rsp on the shadow stack briefly); (3) helper clobbers only rax/flags (rcx/rdx pushed and popped); mapped registers are still
+live at the BL prefix (stores come with the exit), which is why the helper preserves them; (4) one indirect `call [rip]` per BL, constant target. Cannot be built here.
+EXPECTED GAIN (estimate): lite code ~3-6 percent smaller on call-heavy code; one fewer cache line pair per call site; small cost of an extra call/ret per BL.
+TEST: Arm64LiteTranslateRegionDispatchTest.NativeCallOutlineSwitch (same results outlined vs inline, pairs and longjmp-like resync; outlined BL region 40+ bytes smaller);
+existing NativeCall* tests now run outlined by default. On the VM: BERBERIS_LITE_SIZE_STATS=1 with and without BERBERIS_LITE_OUTLINE=off, perf branch-misses.
+DEPENDENCIES: builds on 0129 (and 0124 hot pool). Overlaps: any patch touching EmitNativeCallPrefix/ExitRegionIndirect/LiteTranslateParams.
+---
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 35f90aa..8126810 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -305,6 +305,16 @@ bool GetLiteNativeCall() {
+   return value;
+ }
+ 
++// apklayer patch (0170): shared out-of-line helpers for the BL/BLR shadow-frame push and the RET fast path; on unless berberis.lite_outline=off.
++bool GetLiteOutline() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_OUTLINE", "berberis.lite_outline");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 9a58126..7d13974 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -54,6 +54,8 @@ uint32_t GetLiteRegionMaxInsns();
+ bool GetLiteHotCold();
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
++// apklayer patch (0170): BERBERIS_LITE_OUTLINE / berberis.lite_outline, on unless "off".
++bool GetLiteOutline();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..ceecffe 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52579,10 +52579,10 @@ struct NativeCallHosts {
+   size_t r0_size;
+ };
+ 
+-HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr) {
++HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr, bool outline = true) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(
+-      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native});
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_outline = outline});
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
+   auto* cache = TranslationCache::GetInstance();
+@@ -52594,15 +52594,15 @@ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, s
+   return hc;
+ }
+ 
+-NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like) {
++NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like, bool outline = true) {
+   NativeCallFill(w, longjmp_like);
+   const GuestAddr s = ToGuestAddr(w);
+   NativeCallHosts h{};
+-  NativeCallInstall(s + 4, s + 8, native);
+-  NativeCallInstall(s + 24, s + 32, native);
+-  h.r8 = NativeCallInstall(s + 32, s + 44, native);
+-  NativeCallInstall(s + 48, s + 56, native);
+-  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size);
++  NativeCallInstall(s + 4, s + 8, native, nullptr, outline);
++  NativeCallInstall(s + 24, s + 32, native, nullptr, outline);
++  h.r8 = NativeCallInstall(s + 32, s + 44, native, nullptr, outline);
++  NativeCallInstall(s + 48, s + 56, native, nullptr, outline);
++  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size, outline);
+   return h;
+ }
+ 
+@@ -52652,6 +52652,27 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallOffSwitch) {
+   TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+ }
+ 
++// apklayer patch (0170): outlined and inline BL/RET give the same results (pairs, longjmp-like resync, empty stack), the outlined BL region is smaller.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallOutlineSwitch) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  for (bool longjmp_like : {false, true}) {
++    size_t sizes[2];
++    for (int i = 0; i < 2; i++) {
++      NativeCallHosts h = NativeCallSetup(w, true, longjmp_like, /*outline=*/i == 0);
++      sizes[i] = h.r0_size;
++      NativeCallReset(&state_, s);
++      TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++      EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++      EXPECT_EQ(state_.cpu.x[5], 1u);
++      EXPECT_EQ(state_.cpu.x[6], longjmp_like ? 0u : 2u);
++      EXPECT_EQ(state_.lite_sdepth, 0u);
++      TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++    }
++    EXPECT_LT(sizes[0] + 40, sizes[1]);
++  }
++}
++
+ // longjmp-like: the innermost callee overwrites x30 with the OUTER return address and rets. The top frame mismatches, the resync stub finds the
+ // frame below it, pops both, and execution continues at the outer return (w1: x5 = 1) without running w8 (x6 stays 0). Stack empty afterwards.
+ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallLongjmpLikeLrOverwrite) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..4d8e4ff 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -327,6 +327,13 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+   ExitRegion(target, /* check_pending_signals */ target <= GetInsnAddr());
+ }
+ 
++// apklayer patch (0170): the shared outline helpers, defined below next to the 0129 stubs.
++struct LiteOutlineStubs {
++  HostCodeAddr push = kNullHostCodeAddr;
++  HostCodeAddr ret = kNullHostCodeAddr;
++};
++static const LiteOutlineStubs& GetLiteOutlineStubs();
++
+ void LiteTranslator::ExitRegionIndirect(Register target) {
+   StoreMappedRegs();
+   // skip the mirror-spill scaffolding entirely when no
+@@ -351,6 +358,11 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
+   if (params_.allow_dispatch) {
+     // apklayer patch (0129): a plain `ret Xn` (not BR/BLR, not the pointer-authenticated forms) tries the shadow-stack return first.
+     if (params_.lite_native_call && (NativeInsnWord() & 0xfffffc1fu) == 0xd65f0000u) {
++      // apklayer patch (0170): the whole RET path (fast path, resync, normal dispatch) is one shared stub: the site is a single absolute jump.
++      if (params_.lite_outline && GetLiteOutlineStubs().ret != kNullHostCodeAddr) {
++        as_.Jmp(static_cast<uintptr_t>(GetLiteOutlineStubs().ret));
++        return;
++      }
+       EmitNativeRet();
+     }
+     EmitIndirectDispatch(&as_, as_.rax);
+@@ -434,6 +446,76 @@ static HostCodeAddr GetNativeRetResyncStub() {
+   return stub;
+ }
+ 
++// apklayer patch (0170): the shared helpers, generated once into one MachineCode (adjacent, 16 byte aligned) in the hot code pool.
++//  push: entered by `call` from a BL/BLR site's body; stack: [return into the site][continuation pushed by the site's call]; rax = guest return pc.
++//        Pushes a shadow frame {pc, continuation}, depth += 16 (full: depth = 0, no frame), returns with `ret 8` (drops the continuation word).
++//        Preserves everything except rax and flags, which are dead there.
++//  ret:  entered by `jmp` from a plain RET; rax = target pc, registers stored. EmitNativeRet's fast path, then the resync stub, then the normal
++//        indirect dispatch. Its `ret` pops the continuation the matching BL's call pushed, so return prediction pairs as in 0129.
++static const LiteOutlineStubs& GetLiteOutlineStubs() {
++  static const LiteOutlineStubs stubs = []() -> LiteOutlineStubs {
++    LiteOutlineStubs result;
++    const HostCodeAddr resync = GetNativeRetResyncStub();
++    if (resync == kNullHostCodeAddr) return result;
++    MachineCode mc;
++    x86_64::Assembler as(&mc);
++    using A = x86_64::Assembler;
++    const int32_t sdepth = NativeSdepthOff();
++    const int32_t end = NativeShadowEnd();
++    A::Label* full = as.MakeLabel();
++    A::Label* done = as.MakeLabel();
++    // push
++    as.Push(as.rcx);
++    as.Push(as.rdx);
++    as.Movq(as.rcx, {.base = A::rbp, .disp = sdepth});
++    as.Cmpq(as.rcx, static_cast<int32_t>(ThreadState::kLiteShadowMaxBytes));
++    as.Jcc(Condition::kAboveEqual, *full);
++    as.Leaq(as.rdx, {.base = as.rcx, .disp = 16});
++    as.Movq({.base = A::rbp, .disp = sdepth}, as.rdx);  // depth += 16
++    as.Negq(as.rcx);
++    as.Leaq(as.rdx, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end - 8});  // pc slot of the new top frame
++    as.Movq({.base = as.rdx}, as.rax);
++    as.Movq(as.rax, {.base = A::rsp, .disp = 24});  // the continuation: [rdx][rcx][return into site][continuation]
++    as.Movq({.base = as.rdx, .disp = -8}, as.rax);
++    as.Bind(done);
++    as.Pop(as.rdx);
++    as.Pop(as.rcx);
++    as.Byte(uint8_t{0xc2}, uint8_t{8}, uint8_t{0});  // ret 8
++    as.Bind(full);
++    as.Xorl(as.rax, as.rax);
++    as.Movq({.base = A::rbp, .disp = sdepth}, as.rax);  // forget all frames, as the unoutlined prefix does
++    as.Jmp(*done);
++    // ret
++    if (const uint32_t pad = (16 - (as.pc() & 15)) & 15; pad != 0) as.Nop(pad);
++    const uint32_t ret_offset = as.pc();
++    A::Label* slow = as.MakeLabel();
++    as.Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as.Jcc(Condition::kEqual, *slow);
++    as.Movq(as.rcx, {.base = A::rbp, .disp = sdepth});
++    as.Cmpq(as.rcx, int32_t{0});
++    as.Jcc(Condition::kEqual, *slow);
++    as.Negq(as.rcx);
++    as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
++    as.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));
++    as.Movq(as.rdx, {.base = A::rbp, .disp = sdepth});
++    as.Subq(as.rdx, int32_t{16});
++    as.Movq({.base = A::rbp, .disp = sdepth}, as.rdx);
++    as.Movq({.base = A::rbp, .disp = NativeHspOff()}, as.rsp);
++    as.Leaq(as.rsp, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});
++    as.Ret();
++    as.Bind(slow);
++    EmitIndirectDispatch(&as, as.rax);
++    as.Finalize();
++    const HostCodeAddr base = GetHotCodePoolInstance()->Add(&mc);
++    if (base != kNullHostCodeAddr) {
++      result.push = base;
++      result.ret = base + ret_offset;
++    }
++    return result;
++  }();
++  return stubs;
++}
++
+ // BL/BLR prefix. Layout (rax scratch, flags dead: pending NZCV was flushed by the driver and the exit code clobbers them anyway):
+ //     mov rax,[sdepth]; cmp rax,MAX; jb push              full: forget all frames (sdepth = 0), no frame for this call, plain exit
+ //     push: mov [hsp],rsp; neg rax; lea rsp,[rbp+rax+END-8]    rsp = shadow, one slot for the guest pc
+@@ -444,6 +526,19 @@ static HostCodeAddr GetNativeRetResyncStub() {
+ // Frames abandoned by callees that never return through a lite RET (heavy-tier callees) pile up; flushing on full keeps the stack from staying full
+ // (a full stack would make every RET scan 128 stale frames).
+ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
++  // apklayer patch (0170): outlined form, about 70 bytes smaller. The call below pushes the continuation on the host stack exactly as before
++  // (the host return-stack predictor gets the entry the callee's RET will pop), the shared helper moves it to the shadow stack and drops it
++  // from the host stack (ret 8), then the caller's plain exit follows. The helper's own call/ret pair is balanced.
++  if (params_.lite_outline && GetLiteOutlineStubs().push != kNullHostCodeAddr) {
++    Assembler::Label* body = as_.MakeLabel();
++    as_.Call(*body);
++    as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = NativeHspOff()});
++    EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
++    as_.Bind(body);
++    as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
++    as_.Call(reinterpret_cast<const void*>(static_cast<uintptr_t>(GetLiteOutlineStubs().push)));
++    return;
++  }
+   Assembler::Label* plain = as_.MakeLabel();
+   Assembler::Label* push = as_.MakeLabel();
+   Assembler::Label* body = as_.MakeLabel();
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..65193af 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -98,6 +98,9 @@ struct LiteTranslateParams {
+   bool hot_cold = GetLiteHotCold();
+   // apklayer patch (0129): BL/BLR/RET use a native call/ret pair on the thread's shadow stack (ARM64 guest, needs allow_dispatch).
+   bool lite_native_call = GetLiteNativeCall();
++  // apklayer patch (0170): the BL/BLR frame push and the RET fast path of lite_native_call live in shared helpers (one copy per process, reached by
++  // an absolute call/jump) instead of being repeated at every site. Only meaningful with lite_native_call.
++  bool lite_outline = GetLiteOutline();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
+   // callee instead of ending it. The callee must end within lite_inline_max_span bytes of the region start (the reported stop pc, i.e. the
+   // guest range of the region, is raised to cover it); 0 limits inlining to callees inside [start, call pc).

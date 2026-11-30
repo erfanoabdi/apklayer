@@ -1,0 +1,608 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: BL to a wrapped libc leaf function (memcpy, strlen, ...) is a direct host call from the lite region (0164, berberis.host_call_cache)
+
+What: a guest `bl memcpy` runs BL -> PLT stub region (adrp/ldr/br, a dispatch) -> wrapper (GenTrampolineAdaptor: stores, marshaller reading x0..x2 from ThreadState,
+errno wrapper) -> indirect dispatch to x30. Now MakeTrampolineCallable registers wrapped entries named memcpy, memmove, memset, memcmp, bcmp, memchr, strlen, strnlen,
+strcmp, strncmp, strchr, strrchr in HostCallCache (new runtime_primitives/host_call_cache.h) when dlsym(RTLD_DEFAULT, name) is the very host function wrapped. The lite
+translator, at a BL whose target is such a wrapper pc, or a standard AArch64 PLT stub ([bti c] adrp x16; ldr x17,[x16,#o]; [add x16,x16,#o]; br x17) whose GOT slot holds one
+at translation time (read with process_vm_readv: an unreadable stub/slot means no fast path, never a crash), ends the region with: state stored as for ExitRegion; epoch
+compare; [PLT form: compare the GOT slot with the wrapper pc]; insn_addr = wrapper pc, residence = outside (what the adaptor does); rdi/rsi/rdx = x0..x2; call func;
+x0 = rax (eax zero-extended for int results); residence = inside; dispatch to pc+4. Mismatch of either compare goes to the ordinary BL (0129 prefix + exit to the callee).
+New file lite_translator_host_call.inc, hook = first line of Branch(). Epoch: TranslationCache::InvalidateGuestRange (dlclose/munmap/mprotect/flush over a wrapper's pc)
+calls HostCallCache::OnInvalidated, which drops the entries in range and bumps the epoch that every emitted call compares. Not done on purpose: caching a GOT-slot ->
+target decision (the runtime compare of the slot replaces it and needs no RELRO assumption), malloc/free (errno, locks), anything with callbacks, FP/libm (MXCSR),
+BLR/B (tail call) forms, liblog.
+Risk: MEDIUM. (1) Observable difference to the wrapper: x16/x17 are not written (AAPCS64 scratch), the errno swap of WrapHostCallForGuestErrno is skipped (these functions
+never touch errno), the instrument trampolines hook is not called (kInstrumentTrampolines is constexpr false). (2) Host rsp alignment at the call: it is the same rsp the
+adaptor calls the marshaller with (region code is entered and left with the adaptor's rsp; 0129 restores rsp before the callee runs). (3) A registered name that is not libc's
+signature: guarded by the dlsym identity check. (4) A fault inside the function is a host SIGSEGV with residence = outside, exactly as in the wrapper. (5) Not emitted while
+kOptimizedInterRegionABI is set. Default ON; BERBERIS_HOST_CALL_CACHE=off (property berberis.host_call_cache=off) registers nothing and emits the old BL; also
+LiteTranslateParams::lite_host_call.
+Expected gain (estimate, not measured): memcpy/strlen-heavy code (string handling, JNI glue, Unity/Unreal copy loops that call libc) saves the shadow-frame push, one region
+dispatch and run (the PLT stub), the wrapper's stores/marshalling/errno swap and the return dispatch: roughly 60-100 host instructions of a ~120-150 instruction call.
+Extra code at each such call site is about 90 bytes, but it replaces the callee exit and 0129 prefix (~60 bytes) that would otherwise be there.
+How to test: new Arm64LiteHostCallTest (direct BL to a registered pc calls the function with x0..x2 and sets x0, x30 = pc+4; PLT stub with and without bti, int result
+zero-extended; GOT slot changed after translation takes the ordinary BL; epoch bump takes the ordinary BL; lite_host_call=false emits the ordinary BL), added to the
+lite unit test library. On a device: a game with BERBERIS_HOST_CALL_CACHE=off and default, compare time in the PLT stubs/wrappers (profile) and the guest result. Module
+libberberis_arm64.
+Dependencies/overlap: applies to the merged 0100-0130 tree. Overlaps: 0129 (the slow path reuses EmitNativeCallPrefix/EmitExitDispatch), 0122 (Branch(): mine runs first;
+PLT stubs are not inlinable anyway), 0146 (bulk memory idioms recognise guest-code memcpy loops; this one the call to the wrapped libc function, no shared code),
+0149 (code cap: the call site is about the size of the exit it replaces), 0150-0163 written in parallel: any patch editing Branch() or the head of LiteTranslateParams
+needs a re-anchor. Verified against the tree: ThreadState cpu.x/cpu.insn_addr/residence, kOutsideGeneratedCode/kInsideGeneratedCode, Assembler Movq/Movl/Cmpl/Cmpq/Call(reg)/
+Jcc as used elsewhere in lite_translator, EmitExitDispatch/StoreMappedRegs/EmitMxcsrToFpsrMirror, proxy_library_builder passing dlsym'd thunk as the callee argument.
+UNVERIFIED: not compiled or run; that Cmpq(Register, Operand) and Movl(Register, Operand) accept `{.base = rax}` as used elsewhere; process_vm_readv is allowed by the
+Android app seccomp filter (on failure there is simply no fast path); the test's assumption that TryLiteTranslateRegion with allow_dispatch=false ends the region at the BL.
+
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..94af631 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_host_call_tests.cc",  // apklayer patch (0164)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc
+new file mode 100644
+index 0000000..4de54bf
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc
+@@ -0,0 +1,167 @@
++// apklayer patch (0164): BL to a wrapped libc leaf function (directly or through a PLT stub) is a direct host call.
++// The registry gets a test function under a pc inside a code array; the GOT slot is a test array.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_call_cache.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++int g_calls = 0;
++uint64_t g_last_args[3];
++
++extern "C" uint64_t TestHostFn(uint64_t a, uint64_t b, uint64_t c) {
++  g_calls++;
++  g_last_args[0] = a;
++  g_last_args[1] = b;
++  g_last_args[2] = c;
++  return a + b * 10 + c * 100;
++}
++
++extern "C" uint64_t TestHostFnInt(uint64_t a, uint64_t b) {
++  g_calls++;
++  return 0xdeadbeef00000000ull | static_cast<uint32_t>(a - b);  // upper half must not reach x0
++}
++
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kBr17 = 0xd61f0220;
++constexpr uint32_t kBti = 0xd503245f;
++
++uint32_t Bl(int64_t byte_offset) {
++  return 0x94000000u | static_cast<uint32_t>((byte_offset / 4) & 0x3ffffff);
++}
++uint32_t Adrp(GuestAddr pc, GuestAddr target) {
++  int64_t imm = (static_cast<int64_t>(target & ~uint64_t{0xfff}) - static_cast<int64_t>(pc & ~uint64_t{0xfff})) >> 12;
++  return 0x90000010u | static_cast<uint32_t>((imm & 3) << 29) | static_cast<uint32_t>(((imm >> 2) & 0x7ffff) << 5);
++}
++uint32_t LdrX17(uint32_t byte_off) { return 0xf9400211u | ((byte_off / 8) << 10); }
++uint32_t AddX16(uint32_t byte_off) { return 0x91000210u | (byte_off << 10); }
++
++class Arm64LiteHostCallTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    g_calls = 0;
++    HostCallCacheTestOverride().store(1);
++    HostCallCache::GetInstance()->ClearForTesting();
++  }
++  void TearDown() override { HostCallCacheTestOverride().store(-1); }
++
++  // code: bl <stub> ; nop (return point) ; padding ; the PLT stub at code + 16: [bti] adrp x16 ; ldr x17 ; add x16 ; br x17 (through got_addr).
++  void BuildPlt(uint32_t* code, GuestAddr got_addr, bool bti) {
++    GuestAddr stub = ToGuestAddr(code + 4);
++    code[0] = Bl(16);
++    code[1] = code[2] = code[3] = kNop;
++    uint32_t i = 4;
++    if (bti) code[i++] = kBti;
++    code[i] = Adrp(stub + (bti ? 4 : 0), got_addr);
++    code[i + 1] = LdrX17(got_addr & 0xfff);
++    code[i + 2] = AddX16(got_addr & 0xfff);
++    code[i + 3] = kBr17;
++  }
++
++  HostCode Translate(uint32_t* code, size_t n) {
++    MachineCode machine_code;
++    GuestAddr start = ToGuestAddr(code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + n * 4, .allow_dispatch = false, .lite_host_call = true});
++    EXPECT_TRUE(success);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void Run(HostCode host_code, GuestAddr expected_exit) {
++    TestingRunGeneratedCode(&state_, host_code, expected_exit);
++    EXPECT_EQ(state_.cpu.insn_addr, expected_exit);
++  }
++
++  ThreadState state_{};
++};
++
++alignas(4096) uint32_t g_code[16];
++alignas(64) uint64_t g_got[8];
++
++TEST_F(Arm64LiteHostCallTest, DirectBlCallsHostFunction) {
++  g_code[0] = Bl(16);
++  g_code[1] = kNop;
++  for (int i = 2; i < 8; i++) g_code[i] = kNop;
++  GuestAddr wrapper = ToGuestAddr(&g_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(TestHostFn), 3, false});
++  HostCode host_code = Translate(g_code, 2);
++  state_.cpu.x[0] = 1;
++  state_.cpu.x[1] = 2;
++  state_.cpu.x[2] = 3;
++  Run(host_code, ToGuestAddr(&g_code[1]));
++  EXPECT_EQ(g_calls, 1);
++  EXPECT_EQ(state_.cpu.x[0], 321u);
++  EXPECT_EQ(state_.cpu.x[30], ToGuestAddr(&g_code[1]));
++  EXPECT_EQ(g_last_args[2], 3u);
++}
++
++TEST_F(Arm64LiteHostCallTest, PltStubWithMatchingGotSlot) {
++  for (bool bti : {false, true}) {
++    g_calls = 0;
++    BuildPlt(g_code, ToGuestAddr(&g_got[3]), bti);
++    GuestAddr wrapper = ToGuestAddr(&g_code[12]);  // some pc the registry knows
++    g_got[3] = wrapper;
++    HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(TestHostFnInt), 2, true});
++    HostCode host_code = Translate(g_code, 2);
++    state_.cpu.x[0] = 50;
++    state_.cpu.x[1] = 8;
++    Run(host_code, ToGuestAddr(&g_code[1]));
++    EXPECT_EQ(g_calls, 1);
++    EXPECT_EQ(state_.cpu.x[0], 42u);  // zero-extended int result
++  }
++}
++
++TEST_F(Arm64LiteHostCallTest, ChangedGotSlotTakesTheOrdinaryBl) {
++  BuildPlt(g_code, ToGuestAddr(&g_got[3]), false);
++  GuestAddr stub = ToGuestAddr(&g_code[4]);
++  GuestAddr wrapper = ToGuestAddr(&g_code[12]);
++  g_got[3] = wrapper;
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(TestHostFn), 3, false});
++  HostCode host_code = Translate(g_code, 2);
++  g_got[3] = ToGuestAddr(&g_code[13]);  // rebound after translation
++  Run(host_code, stub);                 // the exit to the callee: the PLT stub
++  EXPECT_EQ(g_calls, 0);
++}
++
++TEST_F(Arm64LiteHostCallTest, EpochBumpTakesTheOrdinaryBl) {
++  g_code[0] = Bl(16);
++  g_code[1] = kNop;
++  GuestAddr wrapper = ToGuestAddr(&g_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(TestHostFn), 3, false});
++  HostCode host_code = Translate(g_code, 2);
++  HostCallCache::GetInstance()->BumpEpochForTesting();
++  Run(host_code, wrapper);
++  EXPECT_EQ(g_calls, 0);
++}
++
++TEST_F(Arm64LiteHostCallTest, OffSwitchEmitsTheOrdinaryBl) {
++  g_code[0] = Bl(16);
++  g_code[1] = kNop;
++  GuestAddr wrapper = ToGuestAddr(&g_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(TestHostFn), 3, false});
++  MachineCode machine_code;
++  GuestAddr start = ToGuestAddr(g_code);
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      start, &machine_code, LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = false, .lite_host_call = false});
++  EXPECT_TRUE(success);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  Run(host_code, wrapper);
++  EXPECT_EQ(g_calls, 0);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..eecbf54 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -17,6 +17,9 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ 
++#include <sys/uio.h>  // apklayer patch (0164): process_vm_readv
++#include <unistd.h>
++
+ #include <bitset>
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (0021): strcmp
+@@ -35,6 +38,8 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/guest_state/guest_state_opaque.h"  // apklayer patch (0164): kOutsideGeneratedCode
++#include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0084)
+ #include "lite_atomics.h"  // apklayer patch (0126)
+ #include "berberis/runtime_primitives/platform.h"
+@@ -298,6 +303,8 @@ class LiteTranslator {
+ 
+   // integer data-processing, branches, scalar load/store, system handlers (see lite_translator_integer_ctrl.inc).
+ #include "lite_translator_integer_ctrl.inc"
++  // apklayer patch (0164): BL to wrapped libc leaf functions as direct host calls (see lite_translator_host_call.inc).
++#include "lite_translator_host_call.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+ #include "lite_translator_constprop.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+new file mode 100644
+index 0000000..28f106f
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+@@ -0,0 +1,100 @@
++// apklayer patch (0164): BL to a wrapped libc leaf function becomes a direct host call (berberis.host_call_cache, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_integer_ctrl.inc.
++//
++// WHAT. `bl target` where target is (a) the guest address of a wrapper registered in HostCallCache (runtime_primitives/host_call_cache.h:
++// memcpy, memmove, memset, memcmp, bcmp, memchr, strlen, strnlen, strcmp, strncmp, strchr, strrchr) or (b) a standard AArch64 PLT stub
++// ([bti c] adrp x16; ldr x17,[x16,#o]; [add x16,x16,#o]; br x17) whose GOT slot holds such a wrapper address at translation time.
++// The region then ends at the BL like any BL, with this exit instead of the exit to the callee:
++//     (state stored as for ExitRegion: mapped registers, dirty SIMD, MXCSR mirror)
++//     cmp [epoch], E ; jne slow                       (the registry changed since translation)
++//     [PLT form] cmp [got], wrapper_pc ; jne slow     (the slot no longer holds the wrapper: lazy binding, interposition, RELRO rewrite)
++//     insn_addr = wrapper_pc ; residence = outside    (what GenTrampolineAdaptor does before it calls the marshaller)
++//     rdi, rsi, rdx = x0, x1, x2 ; call func ; x0 = rax (eax zero-extended for int results)
++//     residence = inside ; dispatch to pc+4
++//   slow: the ordinary BL (0129 shadow-frame prefix) and exit to the callee.
++// The call replaces: shadow-frame push, dispatch to the PLT stub's region (lookup, a region run), the wrapper (stores, marshaller reading the
++// arguments out of ThreadState, errno wrapper), the RET dispatch. x30 = pc+4 was written by the BL before Branch() ran and is stored with the
++// other registers. x16/x17 are not written by the fast path (the PLT stub would set them; AAPCS64 makes them scratch across a call).
++//
++// SAFETY. Same observable behaviour as the wrapper for these functions: they touch only memory named by their arguments (a fault there is a
++// host SIGSEGV with residence = outside, exactly as in the wrapper), keep errno, call back into nothing, and need no ThreadState but x0..x2.
++// Translation-time reads of the stub and the GOT slot use process_vm_readv, so an unmapped address ends in "no fast path", not a crash.
++// The fast path is not emitted while kOptimizedInterRegionABI is set (the wrapper would have to spill r8..r13).
++
++  // process_vm_readv on ourselves: false if any byte of [addr, addr + size) is unreadable.
++  static bool HostCallSafeRead(GuestAddr addr, void* buf, size_t size) {
++    iovec local = {buf, size};
++    iovec remote = {ToHostAddr<void>(addr), size};
++    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
++  }
++
++  // The address of the GOT slot an AArch64 PLT stub at `stub` jumps through (0 if the code is not such a stub).
++  static GuestAddr HostCallPltGotSlot(GuestAddr stub) {
++    uint32_t w[5];
++    if ((stub & 3) != 0 || !HostCallSafeRead(stub, w, sizeof(w))) return 0;
++    size_t i = (w[0] == 0xd503245fu) ? 1 : 0;                     // bti c
++    const uint32_t adrp = w[i++];
++    const uint32_t ldr = w[i++];
++    if ((adrp & 0x9f00001fu) != 0x90000010u) return 0;           // adrp x16, page
++    if ((ldr & 0xffc003ffu) != 0xf9400211u) return 0;            // ldr x17, [x16, #imm12 * 8]
++    if (i < 5 && (w[i] & 0xffc003ffu) == 0x91000210u) i++;       // add x16, x16, #imm12 (optional)
++    if (i >= 5 || w[i] != 0xd61f0220u) return 0;                 // br x17
++    const GuestAddr adrp_pc = stub + (w[0] == 0xd503245fu ? 4 : 0);
++    int64_t imm = static_cast<int64_t>(((adrp >> 5) & 0x7ffffu) << 2 | ((adrp >> 29) & 3u));
++    imm = (imm << 43) >> 43;  // sign-extend 21 bits
++    return (adrp_pc & ~GuestAddr{0xfff}) + static_cast<GuestAddr>(imm << 12) + ((ldr >> 10) & 0xfffu) * 8;
++  }
++
++  // Called by Branch() for BL before anything is emitted: true if the call was emitted as a host call (the caller then emits nothing).
++  bool TryEmitHostCall(GuestAddr target) {
++    if (!params_.lite_host_call || !success_ || inline_ret_pc_ != 0 || IsConfigFlagSet(kOptimizedInterRegionABI)) return false;
++    if ((NativeInsnWord() & 0xfc000000u) != 0x94000000u || target == start_pc_ || (target & 3) != 0) return false;
++    HostCallCache* cache = HostCallCache::GetInstance();
++    HostCallDesc desc;
++    uint32_t epoch = 0;
++    GuestAddr got = 0;
++    if (!cache->Lookup(target, &desc, &epoch)) {
++      got = HostCallPltGotSlot(target);
++      uint64_t slot_value = 0;
++      if (got == 0 || (got & 7) != 0 || !HostCallSafeRead(got, &slot_value, sizeof(slot_value)) ||
++          !cache->Lookup(static_cast<GuestAddr>(slot_value), &desc, &epoch)) {
++        return false;
++      }
++    }
++    const GuestAddr return_pc = GetInsnAddr() + 4;
++    is_region_end_reached_ = true;
++    StoreMappedRegs();
++    EmitMxcsrToFpsrMirror();
++    Assembler::Label* slow = as_.MakeLabel();
++    as_.Movq(as_.rax, reinterpret_cast<uint64_t>(cache->epoch_ptr()));
++    as_.Movl(as_.rdx, {.base = Assembler::rax});
++    as_.Cmpl(as_.rdx, static_cast<int32_t>(epoch));
++    as_.Jcc(Condition::kNotEqual, *slow);
++    if (got != 0) {
++      as_.Movq(as_.rax, static_cast<uint64_t>(got));
++      as_.Movq(as_.rdx, static_cast<uint64_t>(desc.pc));
++      as_.Cmpq(as_.rdx, {.base = Assembler::rax});
++      as_.Jcc(Condition::kNotEqual, *slow);
++    }
++    // As GenTrampolineAdaptor: the pc of the wrapped entry is the guest's position while the host function runs.
++    as_.Movq(as_.rdx, static_cast<uint64_t>(desc.pc));
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))}, as_.rdx);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kOutsideGeneratedCode);
++    const Assembler::Register arg_regs[3] = {as_.rdi, as_.rsi, as_.rdx};
++    for (unsigned i = 0; i < desc.argc; i++) {
++      as_.Movq(arg_regs[i], {.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + i * 8)});
++    }
++    as_.Movq(as_.rax, reinterpret_cast<uint64_t>(desc.func));
++    as_.Call(as_.rax);
++    if (desc.ret_int32) as_.Movl(as_.rax, as_.rax);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]))}, as_.rax);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kInsideGeneratedCode);
++    EmitExitDispatch(return_pc, /* check_pending_signals */ true);
++    as_.Bind(slow);
++    // The ordinary BL (registers are already stored: the prefix and the dispatch touch none).
++    if (params_.lite_native_call && params_.allow_dispatch) {
++      EmitNativeCallPrefix(return_pc);
++    }
++    EmitExitDispatch(target, /* check_pending_signals */ target <= GetInsnAddr());
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..8c01ae5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -463,6 +463,7 @@
+   }
+ 
+   void Branch(int32_t offset) {
++    if (TryEmitHostCall(GetInsnAddr() + offset)) return;  // apklayer patch (0164): BL to a wrapped libc leaf function
+     if (TryInlineLeafCall(offset)) return;  // apklayer patch (0122)
+     // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..7640b68 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -26,6 +26,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/host_code.h"
+ 
+ namespace berberis {
+@@ -104,6 +105,8 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (0164): BL to a wrapped libc leaf function (memcpy, strlen, ...) is a direct host call, see lite_translator_host_call.inc.
++  bool lite_host_call = HostCallCacheEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
+index 9f95b9f..73cb9e1 100644
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include <string.h>
+ 
++#include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+@@ -52,6 +53,7 @@ void MakeTrampolineCallable(GuestAddr pc,
+   TranslationCache* cache = TranslationCache::GetInstance();
+   GuestCodeEntry* entry = cache->AddAndLockForWrapping(pc);
+   if (entry) {
++    const HostCode host_arg = arg;  // apklayer patch (0164): before the errno wrapper replaces it
+     // apklayer patch (0087): pthread_* functions return their error code and never touch errno, and __errno only returns the guest's
+     // errno address: wrapping them (a records lookup and two errno swaps per call) was ~15% of Endfield's load (pthread_getspecific).
+     const bool keeps_errno = name && (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0);
+@@ -65,6 +67,8 @@ void MakeTrampolineCallable(GuestAddr pc,
+                                is_host_func,
+                                // TODO(b/232598137): Maybe use ColdCodePool?
+                                {GetDefaultCodePoolInstance()->Add(&mc), mc.install_size()});
++    // apklayer patch (0164): a leaf libc function (memcpy, strlen, ...) may be called directly from lite regions.
++    HostCallCache::GetInstance()->MaybeRegister(pc, host_arg, name);
+   }
+ }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h b/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h
+new file mode 100644
+index 0000000..0bbbd10
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h
+@@ -0,0 +1,160 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0164): the registry of wrapped host functions that a lite region may call directly.
++//
++// WHY. A guest `bl memcpy` goes BL -> PLT stub (guest code: adrp/ldr/br) -> the wrapper of the proxy library (GenTrampolineAdaptor: stores
++// insn_addr/residence, calls the marshaller, which reads x0..x2 from ThreadState, calls the host function, writes x0) -> indirect dispatch to
++// x30. For a few libc functions with a plain C ABI, no callbacks, no errno and no signals of their own, the lite translator can call the host
++// function straight from the region (arguments from ThreadState into rdi/rsi/rdx, result into x0) and continue at the return address.
++//
++// WHAT IS REGISTERED. MakeTrampolineCallable registers a wrapped entry here when its name is in the short table below (integer-only leaf
++// functions of <string.h>) and dlsym(RTLD_DEFAULT, name) is the very host function the wrapper calls (so a library that exports its own
++// "strlen" with another meaning is not taken for libc's). The guest address is the wrapper's pc (what the guest's GOT slot holds).
++//
++// KEEPING IT TRUE (epoch). TranslationCache::InvalidateGuestRange calls OnInvalidated(start, end) under the cache mutex: an entry whose pc
++// lies in the range is dropped and the epoch is bumped (a dlclose/munmap of the proxy library, an mprotect or cache flush over it). A
++// region that was translated with the fast path compares the epoch (and the GOT slot, see LiteTranslator::TryEmitHostCall) at every call:
++// when it differs the call takes the ordinary BL path, so a stale decision costs one compare and never a wrong call. Lookup returns the
++// epoch under the same mutex as the entry, so a bump between lookup and the emitted compare also fails the compare.
++//
++// ON unless BERBERIS_HOST_CALL_CACHE=off (property berberis.host_call_cache=off).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_CACHE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_CACHE_H_
++
++#include <dlfcn.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++inline std::atomic<int>& HostCallCacheTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool HostCallCacheEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_HOST_CALL_CACHE", "berberis.host_call_cache");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = HostCallCacheTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++struct HostCallDesc {
++  GuestAddr pc = 0;           // the wrapper's guest address
++  const void* func = nullptr;  // the host function (SysV: integer arguments in rdi, rsi, rdx; result in rax)
++  uint8_t argc = 0;           // 1..3 integer arguments
++  bool ret_int32 = false;     // the result is an int (w0): zero-extended into x0
++};
++
++class HostCallCache {
++ public:
++  static HostCallCache* GetInstance() {
++    static HostCallCache instance;
++    return &instance;
++  }
++
++  // The address the emitted epoch compare reads (a 32-bit value).
++  const std::atomic<uint32_t>* epoch_ptr() const { return &epoch_; }
++
++  // Called for every wrapped entry (MakeTrampolineCallable): registers it if `name` is a known leaf function and `func` is libc's.
++  void MaybeRegister(GuestAddr pc, const void* func, const char* name) {
++    if (!HostCallCacheEnabled() || pc == 0 || func == nullptr || name == nullptr) return;
++    for (const Known& known : kKnown) {
++      if (strcmp(known.name, name) != 0) continue;
++      if (dlsym(RTLD_DEFAULT, name) != func) return;
++      Add({pc, func, known.argc, known.ret_int32});
++      return;
++    }
++  }
++
++  // Registers an entry as is (tests).
++  void AddForTesting(const HostCallDesc& desc) { Add(desc); }
++
++  bool Lookup(GuestAddr pc, HostCallDesc* desc, uint32_t* epoch) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (size_t i = 0; i < count_; i++) {
++      if (entries_[i].pc == pc) {
++        *desc = entries_[i];
++        *epoch = epoch_.load(std::memory_order_relaxed);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Under the TranslationCache mutex: drops the entries whose pc is in [start, end) and bumps the epoch if there were any.
++  void OnInvalidated(GuestAddr start, GuestAddr end) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    size_t kept = 0;
++    for (size_t i = 0; i < count_; i++) {
++      if (entries_[i].pc >= start && entries_[i].pc < end) continue;
++      entries_[kept++] = entries_[i];
++    }
++    if (kept != count_) {
++      count_ = kept;
++      epoch_.fetch_add(1, std::memory_order_release);
++    }
++  }
++
++  void ClearForTesting() { OnInvalidated(0, ~GuestAddr{0}); }
++
++  void BumpEpochForTesting() { epoch_.fetch_add(1, std::memory_order_release); }
++
++ private:
++  struct Known {
++    const char* name;
++    uint8_t argc;
++    bool ret_int32;
++  };
++  // Only functions that read/write the guest's memory through their arguments and nothing else: no errno, no callbacks, no locks, no allocation.
++  static constexpr Known kKnown[] = {
++      {"memcpy", 3, false}, {"memmove", 3, false}, {"memset", 3, false}, {"memcmp", 3, true},  {"bcmp", 3, true},
++      {"memchr", 3, false}, {"strlen", 1, false},  {"strnlen", 2, false}, {"strcmp", 2, true}, {"strncmp", 3, true},
++      {"strchr", 2, false}, {"strrchr", 2, false},
++  };
++  static constexpr size_t kMaxEntries = 64;
++
++  void Add(const HostCallDesc& desc) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (size_t i = 0; i < count_; i++) {
++      if (entries_[i].pc == desc.pc) {  // re-wrapped at the same address: the new function replaces the old one
++        entries_[i] = desc;
++        epoch_.fetch_add(1, std::memory_order_release);
++        return;
++      }
++    }
++    if (count_ < kMaxEntries) entries_[count_++] = desc;
++  }
++
++  std::mutex mutex_;
++  HostCallDesc entries_[kMaxEntries];
++  size_t count_ = 0;
++  std::atomic<uint32_t> epoch_{1};
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_CACHE_H_
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 41660f5..81cd905 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
+@@ -282,6 +283,8 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   RegionChainsInvalidateScope chain_scope(start, end);
+   // apklayer patch (0118): the low slots of the regions overlapping [start, end) go back to the generic exit, atomically with the real slots.
+   LowSlotTable::GetInstance()->OnInvalidated(start, end);
++  // apklayer patch (0164): direct host calls registered at pcs in [start, end) are dropped and the epoch moves on (lite regions then take the BL path).
++  HostCallCache::GetInstance()->OnInvalidated(start, end);
+ 
+   // Also invalidate all entries being translated, since they may possibly overlap with the
+   // start/end invalidation range. Technically, in the current implementation where we only
