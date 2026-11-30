@@ -1,0 +1,21 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,6 +35,7 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -392,6 +393,10 @@
+ 
+ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+  public:
++  // apklayer patch (0128 test fix): no guest signal handler runs here, so tagged bases must be masked (lazy TBI off).
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
+   template <typename T>
+   void Reset(const T code) {
+     state_.cpu.insn_addr = ToGuestAddr(code);

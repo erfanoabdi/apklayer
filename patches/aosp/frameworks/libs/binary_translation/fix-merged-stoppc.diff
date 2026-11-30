@@ -1,0 +1,77 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -468,7 +468,9 @@
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+     const GuestAddr follow_target = GetInsnAddr() + offset;
+     // A BL is never followed (its callee may be a function the region should not swallow, 0129 turns it into a native call): only plain B.
+-    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc &&
++    // apklayer patch (0131 fix): a target exactly at end_pc is followed too (the loop then ends at once and the region exits to it), so a pass
++    // clamped to end_pc = the first untranslatable pc stops exactly there, like the unclamped pass that reached it through this B.
++    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target <= params_.end_pc &&
+         (NativeInsnWord() & 0xfc000000u) == 0x14000000u) {
+       follow_target_ = follow_target;
+       return;
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -167,7 +167,10 @@
+   params.end_pc = stop_pc;
+   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &another_machine_code, params);
+   CHECK(success);
+-  CHECK_EQ(stop_pc, params.end_pc);
++  // apklayer patch (0131 fix): the clamped pass may legitimately stop before end_pc (a leaf callee inlined by the first pass that reaches past
++  // end_pc is a plain BL now, a merge run is cut): the region is what the second pass translated, the rest goes to the next region.
++  CHECK_LE(stop_pc, params.end_pc);
++  size = stop_pc - pc;
+ 
+   // region digitalis
+   HostCodePiece range_piece = InstallTranslated(&another_machine_code, pc, size, "lite_range");
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -103,6 +103,47 @@
+   EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
+ }
+ 
++// apklayer patch (0131 fix): the first pass follows a forward B to the instruction it then fails on; the clamped second pass must stop there too.
++TEST_F(Arm64RuntimeTranslator, LiteTranslatePartialRegionFollowedBranchToFailure) {
++  static const uint32_t code[] = {
++      0x8b020023,  // add x3, x1, x2
++      0x14000005,  // b .+20 (to the brk)
++      0xd503201f,  // nop (skipped)
++      0xd503201f,  // nop (skipped)
++      0xd503201f,  // nop (skipped)
++      0xd503201f,  // nop (skipped)
++      0xd4200000,  // brk #0  (bails the lite translator)
++  };
++  ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++
++  auto [success, host_code_piece, guest_size, kind] =
++      TryLiteTranslateAndInstallRegion(ToGuestAddr(code));
++
++  EXPECT_TRUE(success);
++  EXPECT_EQ(guest_size, 24U);
++}
++
++// apklayer patch (0131 fix): a leaf callee inlined by the first pass lies beyond the failing instruction, so the clamped pass cannot inline it
++// and stops at the BL: the region is shorter than the first pass's stop (no CHECK failure).
++TEST_F(Arm64RuntimeTranslator, LiteTranslatePartialRegionInlinedCalleeBeyondFailure) {
++  static const uint32_t code[] = {
++      0x94000003,  // bl .+12 (leaf at index 3)
++      0xd503201f,  // nop
++      0xd4200000,  // brk #0  (bails the lite translator)
++      0xd503201f,  // nop (leaf)
++      0xd65f03c0,  // ret
++  };
++  ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++
++  auto [success, host_code_piece, guest_size, kind] =
++      TryLiteTranslateAndInstallRegion(ToGuestAddr(code));
++
++  EXPECT_TRUE(success);
++  EXPECT_NE(host_code_piece.code, kNullHostCodeAddr);
++  EXPECT_LE(guest_size, 8U);
++  EXPECT_GT(guest_size, 0U);
++}
++
+ // The heavy optimizer bails on BRK exactly like the lite tier; with no prefix
+ // translated and no in-region back-edge, the install wrapper reports failure so
+ // the runtime re-lite-translates (and ultimately interprets) the region.
