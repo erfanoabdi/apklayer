@@ -8,6 +8,8 @@ stored NZCV lost the carry inversion (PGR region 73921bf9af70 of the BERBERIS_HE
 Module libberberis_arm64.
 
 diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+--- a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
 @@ -133,9 +133,19 @@
      }
    }
