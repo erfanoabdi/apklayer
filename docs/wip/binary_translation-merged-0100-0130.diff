@@ -8526,10 +8526,10 @@ index c27adf1..8bf090b 100644
  [[nodiscard]] CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance();
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
 new file mode 100644
-index 0000000..c84d50d
+index 0000000..499a476
 --- /dev/null
 +++ b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,230 @@
 +/*
 + * Copyright (C) 2026 apklayer
 + *
@@ -8692,7 +8692,12 @@ index 0000000..c84d50d
 +  }
 +
 +  static void Store(uint64_t* slot, HostCodeAddr code) {
++#if defined(__x86_64__)
 +    __atomic_store_n(slot, static_cast<uint64_t>(code), __ATOMIC_RELEASE);
++#else
++    // apklayer patch (0118): no low mapping off x86-64 (AllocateSlot returns nullptr), so no slot is ever stored; i386 host builds need this to compile.
++    *slot = static_cast<uint64_t>(code);
++#endif
 +  }
 +
 +  static constexpr size_t kChunkBytes = 1 << 20;  // 131072 slots
@@ -8729,10 +8734,10 @@ index 0000000..c84d50d
 +  std::mutex mutex_;
 +  std::map<GuestAddr, Entry> entries_;
 +  uint32_t max_size_ = 0;
-+  uint64_t* chunk_ = nullptr;
-+  size_t chunk_used_ = 0;
-+  size_t chunk_capacity_ = 0;
-+  size_t chunks_ = 0;
++  [[maybe_unused]] uint64_t* chunk_ = nullptr;
++  [[maybe_unused]] size_t chunk_used_ = 0;
++  [[maybe_unused]] size_t chunk_capacity_ = 0;
++  [[maybe_unused]] size_t chunks_ = 0;
 +  size_t used_ = 0;
 +};
 +

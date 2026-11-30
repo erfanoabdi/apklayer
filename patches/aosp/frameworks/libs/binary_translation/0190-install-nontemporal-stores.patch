@@ -1,0 +1,190 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: install translated code with non-temporal stores (0190, berberis.install_nt=off)
+
+WHAT: ExecRegion::Write (the only copy MachineCode::Install does into the pool via the write alias) now copies writes of >= 256 bytes on
+x86-64 with movntdq (_mm_stream_si128, SSE2: head to 16-byte alignment plain, 64 B per loop with 4 streams, 16 B steps, tail < 16 B plain,
+then sfence). The code goes to memory/L3 instead of becoming modified lines in L1d/L2 (no write-allocate, no 512 KB L2 pollution by the 14k
+mostly cold regions, no data-dirty line to snoop at the first instruction fetch). Smaller writes (and everything else: PatchU32 chain
+patches in 0103, recovery map, relocations done before the copy in MachineCode::PerformRelocations) stay plain memcpy. icache flushes are
+already no-ops on x86 (only __riscv_flush_icache exists in Install). Works for the memfd alias and for 0154's single anonymous RWX mapping
+(write_ == exec_): both are write-back memory. Switch: berberis.install_nt / BERBERIS_INSTALL_NT = off or 0 (new GetInstallNt in
+config_globals).
+NOT DONE: (d) clflushopt/cldemote. After NT stores there is nothing to push (lines never entered L1/L2), cldemote is absent on Zen3, and
+clflushopt would only evict, costing a later miss; skipped on purpose. (c) threshold 256 B (constant kInstallNtMinBytes): the average install
+is ~1 KB, so most installs take the NT path; below 4 lines the sfence plus the later memory-latency miss on first execution outweighs the saving.
+Tune it from telemetry (0176) if available.
+RISK: low-medium. NT stores are weakly ordered: the sfence precedes any publication (the caller publishes the address afterwards through
+a mutex/atomic store, which on x86 are ordered after sfence). Cross-modifying code: installs never overwrite live code, the fetching core
+sees the lines from memory/L3 coherently (NT stores to WB memory are coherent, they only evict). Cost: the first execution of a fresh region
+now misses to L3/DRAM (~40-80 ns for a cold line) instead of hitting L2 from the data side; for regions executed immediately (lite regions
+are run right after install) this can be a small loss versus the snoop path, hence the off switch. Partial leading/trailing lines are plain
+stores (a line or two stays in L1d).
+EXPECTED GAIN (estimate): small, 0-2% IPC; mostly less L2 pollution during translation bursts and fewer SMC-check/data-snoop stalls at first
+fetch. Honest uncertainty: could be neutral or slightly negative for immediately executed code.
+HOW TO TEST: gtest ExecRegion.WriteBulkAllSizesAndAlignments (base/exec_region_test.cc: sizes 1..2048, misaligned dst/src, guard bytes);
+live: A/B with -Dberberis.install_nt=off, compare perf stat l2_request_g1/ex_ret_mmx_fp... or just frame time during a translation burst;
+`perf stat -e machine_clears.smc` (Zen: ls_smc_cancel) should drop.
+DEPENDENCIES/OVERLAP: 0154 (anonymous RWX, same Write), 0103 (PatchU32 stays plain), 0124 (pools, 64 B Add alignment helps NT stores line-wise).
+---
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 35f90aa..025bbf5 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -305,6 +305,20 @@ bool GetLiteNativeCall() {
+   return value;
+ }
+ 
++// apklayer patch (0190): code installs with non-temporal stores; on unless berberis.install_nt=off.
++bool GetInstallNt() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_INSTALL_NT", "berberis.install_nt");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index c7dd733..32d2c97 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -20,10 +20,14 @@
+ #include <unistd.h>  // getpid (apklayer patch 0103)
+ 
+ #include <cstring>
++#if defined(__x86_64__)
++#include <emmintrin.h>  // apklayer patch (0190)
++#endif
+ #include <map>
+ #include <mutex>
+ 
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0103)
++#include "berberis/base/config_globals.h"  // apklayer patch (0190)
+ #include "berberis/base/mmap.h"
+ 
+ namespace berberis {
+@@ -31,6 +35,47 @@ namespace berberis {
+ // apklayer patch (0103): the write aliases, by exec address. A leaf lock: nothing is called while it is held except munmap.
+ namespace {
+ 
++#if defined(__x86_64__)
++// apklayer patch (0190): copy with movntdq (SSE2). Head up to 16-byte alignment and the tail (< 16 bytes) are plain stores; the final
++// sfence orders the weakly ordered stores before whatever publishes the code address (dispatch table, chain patch).
++void InstallNonTemporal(uint8_t* dst, const void* src_v, size_t size) {
++  const uint8_t* src = static_cast<const uint8_t*>(src_v);
++  size_t head = (-reinterpret_cast<uintptr_t>(dst)) & 15;
++  if (head != 0) {
++    memcpy(dst, src, head);
++    dst += head;
++    src += head;
++    size -= head;
++  }
++  while (size >= 64) {
++    __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
++    __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
++    __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32));
++    __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 48));
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst), a);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 16), b);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 32), c);
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 48), d);
++    dst += 64;
++    src += 64;
++    size -= 64;
++  }
++  while (size >= 16) {
++    _mm_stream_si128(reinterpret_cast<__m128i*>(dst), _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
++    dst += 16;
++    src += 16;
++    size -= 16;
++  }
++  _mm_sfence();
++  if (size != 0) {
++    memcpy(dst, src, size);
++  }
++}
++#endif
++
++constexpr size_t kInstallNtMinBytes = 256;
++
++
+ struct WriteAlias {
+   uint8_t* write;
+   size_t size;
+@@ -120,6 +165,15 @@ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
+   CHECK_GE(end(), dst + size);
+   CHECK_NE(write_, nullptr);
+   size_t offset = dst - begin();
++  // apklayer patch (0190): installing a translation is a bulk copy of code that is executed much later (or never). Plain stores leave the
++  // lines modified in L1d/L2 (polluting the 512 KB L2 with cold code, and the later fetch must snoop them out of the data caches).
++  // Non-temporal stores go to memory/L3. Only for size >= kInstallNtMinBytes; chain patches (PatchU32) and small writes stay plain.
++#if defined(__x86_64__)
++  if (size >= kInstallNtMinBytes && GetInstallNt()) {
++    InstallNonTemporal(write_ + offset, src, size);
++    return;
++  }
++#endif
+   memcpy(write_ + offset, src, size);
+ }
+ 
+diff --git a/base/exec_region_test.cc b/base/exec_region_test.cc
+index 0f4c33b..daf37e0 100644
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -16,7 +16,9 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <cstring>
+ #include <utility>
++#include <vector>
+ 
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/exec_region_anonymous.h"
+@@ -57,6 +59,26 @@ TEST(ExecRegion, SelfMove) {
+   exec.Free();
+ }
+ 
++// apklayer patch (0190): bulk writes (non-temporal path) must equal memcpy for every size and misaligned destination/source.
++TEST(ExecRegion, WriteBulkAllSizesAndAlignments) {
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
++  std::vector<uint8_t> src(2048 + 64);
++  for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 7 + 1);
++  std::vector<uint8_t> fill(4096, 0xcc);
++  for (size_t size : {1, 15, 16, 255, 256, 257, 271, 300, 1024, 1500, 2048}) {
++    for (size_t dst_off : {0, 1, 5, 16, 63, 64}) {
++      for (size_t src_off : {0, 3}) {
++        exec.Write(exec.begin(), fill.data(), fill.size());
++        exec.Write(exec.begin() + dst_off, src.data() + src_off, size);
++        EXPECT_EQ(0, std::memcmp(exec.begin() + dst_off, src.data() + src_off, size));
++        EXPECT_EQ(0xcc, exec.begin()[dst_off + size]);
++        if (dst_off != 0) EXPECT_EQ(0xcc, exec.begin()[dst_off - 1]);
++      }
++    }
++  }
++  exec.Free();
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 9a58126..8963227 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -54,6 +54,8 @@ uint32_t GetLiteRegionMaxInsns();
+ bool GetLiteHotCold();
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
++// apklayer patch (0190): ExecRegion::Write of >= 256 bytes uses non-temporal stores (BERBERIS_INSTALL_NT / berberis.install_nt), on unless off/0
++bool GetInstallNt();
+ 
+ uintptr_t GetEntryPointOverride();
+ 

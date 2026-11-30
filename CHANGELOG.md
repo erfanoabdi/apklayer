@@ -1,6 +1,11 @@
 # Changelog
 
 
+
+## 2026-11-30: patches 0177-0192 (16 agents, unbuilt); mp100 cache sizes checked
+- `lscpu` on wesley-mp100: 8 cores, L1i/L1d 32 KB per core, L2 4 MiB total = 512 KB per core, one shared L3 of 16 MiB (the owner said "4 MB L2 and 16 MB L3": the L2 is per-core 512 KB, which several earlier briefs got wrong; 0188 lists the corrections).
+- Server test build (`m berberis_arm64_host_tests`) failed in the host (i386 variant) compile of low_slot_table.h (0118): unused private fields and an 8-byte atomic on i386; fixed in the merged tree (`[[maybe_unused]]`, plain store off x86-64), build requeued.
+- Agents' findings that changed the picture: 0158 (BR/BLR already had private jmps), 0180 (0128 already is optimistic TBI), 0191 (8-byte frames impossible without losing host return prediction), 0185 (dense table makes 0157 redundant).
 ## 2026-11-30: patches 0149-0176 written (27 agents, unbuilt); first compile of the hand-merged tree
 - 0150-0176 as listed in docs/PATCHES.md. Several agents found my briefs wrong: 0158 (the shared dispatch tail only serves direct exits), 0152 (AES/PMULL/CRC already native), 0153 (LSE and 0126 loop fusion already existed), 0161 (decode and execute are fused: memo tables instead of a decode cache), 0159 (IsExecutable is once per region, the translation table is already lock-free).
 - Owner: mp100 has a 4 MB L2 and a 16 MB L3 (my briefs for 0170-0176 had assumed 512 KB-1 MB; the agents were corrected by message). 0149 cap raised to 512 MB for the 16 GB RAM.

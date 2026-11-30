@@ -1,0 +1,632 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0187 hot code ordered by the call / chain graph, successors promoted right after their predecessor (berberis.hot_order=off)
+
+What. Gear-up (TranslateRegion<kSecond>) re-translates a region that proved hot, one region at a time, in the order the counters fire. 0171 installs the lite copies
+in the hot pool in that promotion order, 0124 the heavy ones, 0174 packs by allocation order per thread lane. None of them puts a callee next to its caller or a hot
+successor next to its predecessor. Now (new runtime_primitives/hot_order.h): right after region R was promoted and published, the regions R jumps / calls to are promoted
+too, on the same thread and in a chain, so their host code is installed back to back (R, S1, S2, ... in one lane / one pool run). This is the online form of a
+Pettis-Hansen / C3 ordering: no code is moved, "ordering" is the order of the re-translations the gear-up does anyway (no new copy of code, no new relocation path).
+ - Graph. Static edges: RegionChains (0103) knows every chain site (region -> target pc); it gets two accessors, Successors(pc) and Predecessors(target) (Site got a
+   `source` field). Weights: no counter is added to generated code. The first-gear lite regions already count their entries (invocation_counter, the gear-up counter), so the
+   flow into S through the edge R->S is estimated as count(S) * count(R) / sum of count(Q) over all static predecessors Q of S (in-flow split by predecessor heat).
+   Sampled edges: ExecuteGuest (the dispatcher loop, i.e. every unchained exit, return, indirect branch, first execution) records previous-pc -> pc on every 64th dispatch
+   (one TLS store per dispatch, a mutexed 4-way table per source pc, capped at 8192 sources); a sample counts 64 entries and also adds candidates the static graph does not
+   have (e.g. the region after a call). Chained exits and slot dispatches never reach the loop, so they are only visible through the static estimate.
+ - Policy (dominant edge, callee right after caller). For R the candidates are its static and sampled successors that are still first-gear lite regions (published kind
+   kLiteTranslated, not promoted before). A candidate qualifies when edge weight >= max(gear_threshold/8, 8) and the edge carries >= 50% of the target's entries (a callee
+   shared by many callers is left to its own heat: it would sit after one caller and far from the others). The heaviest qualifying one is promoted next
+   (TranslateRegion<kSecond>(S): same gear-up, heavy or lite_hot), then S's own successors are considered, up to 8 regions. Fall-through successors are chain sites of the
+   region (not-taken edge of a conditional branch, B, BL callee) and are handled by the same rule.
+ - 4 KB chains. A chain stops when the host bytes of its regions reach berberis.hot_order cap (default 4096) and a candidate whose first copy would overshoot the cap is skipped
+   (the first copy's host size is the estimate). 4 KB = 64 lines = one pass over the 64 sets of the 32 KB 8-way L1i: a chain placed contiguously covers each set once, so it
+   cannot conflict with itself. Chains follow each other in the pool, so the sets are used round-robin by construction; explicit start offsets were NOT added: the pool is bump
+   allocated, padding would only waste hot-pool bytes (and there is no hook to pad the hot pool from here).
+ - The promoted set (capped at 256K pcs) stops a region from being pulled twice, or pulled and then promoted again by its own counter later (its old copy's counter keeps ticking
+   only in threads that are still inside it).
+Switch: berberis.hot_order=off (env BERBERIS_HOT_ORDER=off; `0` too); `cap=<bytes>` changes the chain cap (64..1 MiB), e.g. berberis.hot_order=cap=2048.
+
+Rebase / 0171. This base has no 0171. The patch hooks the two points generically: (1) the heat decision is the end of TranslateRegion<kSecond> (HotOrderAfterPromote(pc, host_size,
+promote)), (2) the install is whatever InstallTranslated does for the promoted copy (hot pool for heavy since 0124, for "lite_hot" with 0171, the thread's lane in the default
+pool otherwise): nothing in this patch depends on the pool. With 0171 the hunk context in translator_x86_64.cc differs only around the `if (!success)` branch; this patch adds
+one block after cache->SetTranslatedAndUnlock(...) in TranslateRegion and does not touch that branch. 0171's HotAreaHasRoom cap still applies to every pulled region (it decides
+per install; a pull simply lands in the default pool once the hot area is full).
+
+Risk. (a) Eager promotion: a pulled successor is gear-upped before its own counter reached the threshold (>= threshold/8 entries and dominant share needed), i.e. some heavy
+translation work happens earlier or for a region that would never reach the threshold; bounded by 8 regions / 4 KB per promotion. berberis.hot_order=off restores exact behaviour.
+(b) A pulled region loses nothing: it gets the same TranslateRegion<kSecond> path (LockForGearUpTranslation refuses non-lite kinds, invalidated entries are handled by the cache),
+publication, recovery entries, RegionChains OnPublished re-pointing and 0157 front caches go through the normal SetTranslatedAndUnlock. No lock is held across the pull (the
+hook runs after SetTranslatedAndUnlock returned); lock order cache mutex -> RegionChains mutex is unchanged and the new accessors/GetGearUpCandidate each take one of them alone.
+(c) The estimate is only a heuristic (stale counters of already promoted predecessors, tails of chains attributed to the chain head in the sampled edges): a wrong pick costs
+placement quality, never correctness. (d) Stack: the nested TranslateRegion adds one level only (the pull loop is iterative, nested calls just add bytes).
+(e) Dispatch hook cost: one TLS store and a counter per ExecuteGuest iteration (the slow path only), a mutex per 64.
+Expected gain (estimate, unmeasured): hot call chains and fall-through successors share 4 KB runs instead of being spread in counter-firing order across threads; fewer L1i
+set conflicts and fewer L2 / iTLB misses; 1-3% on mp100 front-end stalls on top of 0171/0174, or nothing if the counters already fire in chain order (callers fire first, so mostly
+they do: the gain is for callees with their own later threshold). Stats: GetHotOrderStats() (chains, pulled, samples).
+How to test. gtest HotOrder.* in runtime_primitives/hot_order_test.cc (config parse, dominant-edge pick, sampled graph, promotion loop with no candidates). On a device: run with
+berberis.hot_order=off vs default and compare perf L2_RQSTS.CODE_RD_MISS / ICACHE_64B.IFTAG_STALL, and the order of "lite_hot"/"heavy" entries in the profiler log (ProfilerLogGeneratedCode).
+Dependencies/overlap. 0103 (RegionChains accessors, Site::source), 0171 (hot pool placement, see above), 0124 (heavy to hot pool), 0174 (lane contiguity of the pulls), 0147 tiering
+(it changes WHEN gear-up fires; the hook is at its end), 0173 background gear-up worker (if gear-up runs on another thread the pull runs there, in that thread's lane: the TLS
+state is per thread, nothing shared except the mutexed graph). Touches execute_guest.cc, translator_x86_64.cc, translation_cache.{h,cc}, region_chain.h, Android.bp (test), new
+hot_order.h and hot_order_test.cc.
+
+---
+diff --git a/Android.bp b/Android.bp
+index ad19f1f..d1c0489 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -768,6 +768,7 @@ cc_test {
+         "base/mmap_test.cc",
+         "kernel_api/arm64/code_window_protection_test.cc",
+         "runtime_primitives/code_placement_test.cc",  // apklayer patch (0124)
++        "runtime_primitives/hot_order_test.cc",  // apklayer patch (0187)
+         "runtime_primitives/code_pool_test.cc",
+         "runtime_primitives/exec_region_anonymous_test.cc",
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..b6076cb 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -39,6 +39,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/hot_order.h"  // apklayer patch (0187)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -419,6 +420,13 @@ void TranslateRegion(GuestAddr pc) {
+   }
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
+ 
++  // apklayer patch (0187): the region proved hot and is published; the successors that depend on it go right after it (same thread, same pool lane).
++  if constexpr (kGear == TranslationGear::kSecond) {
++    if (success) {
++      HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) { TranslateRegion<TranslationGear::kSecond>(next); });
++    }
++  }
++
+   // profiling
+   if (success) {
+     g_translation_stats.jit_successes++;
+diff --git a/runtime/execute_guest.cc b/runtime/execute_guest.cc
+index e86dadb..7cb6562 100644
+--- a/runtime/execute_guest.cc
++++ b/runtime/execute_guest.cc
+@@ -23,6 +23,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/hot_order.h"  // apklayer patch (0187)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -49,6 +50,7 @@ void ExecuteGuest(ThreadState* state) {
+       }
+     }
+ 
++    HotOrderSampleDispatch(pc);  // apklayer patch (0187)
+     auto code = cache->GetHostCodePtr(pc)->load();
+     if (code == 0) {
+       code = kEntryNotTranslated;  // apklayer patch (0085): never run a zero entry
+diff --git a/runtime_primitives/hot_order_test.cc b/runtime_primitives/hot_order_test.cc
+new file mode 100644
+index 0000000..593fe68
+--- /dev/null
++++ b/runtime_primitives/hot_order_test.cc
+@@ -0,0 +1,83 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0187)
++
++#include "gtest/gtest.h"
++
++#include <utility>
++#include <vector>
++
++#include "berberis/runtime_primitives/hot_order.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(HotOrder, Parse) {
++  EXPECT_TRUE(ParseHotOrder(nullptr).on);
++  EXPECT_EQ(ParseHotOrder(nullptr).chain_cap, 4096u);
++  EXPECT_FALSE(ParseHotOrder("off").on);
++  EXPECT_FALSE(ParseHotOrder("0").on);
++  EXPECT_TRUE(ParseHotOrder("on,cap=2048").on);
++  EXPECT_EQ(ParseHotOrder("on,cap=2048").chain_cap, 2048u);
++  EXPECT_EQ(ParseHotOrder("cap=1").chain_cap, 4096u);  // below 64 bytes: ignored
++}
++
++TEST(HotOrder, PickDominant) {
++  // Needs weight >= min and at least half of the target's entries; the heaviest of those wins.
++  std::vector<HotOrderCandidate> c = {{0x1000, 100, 150}, {0x2000, 90, 400}, {0x3000, 300, 500}, {0x4000, 10, 10}};
++  EXPECT_EQ(HotOrderPickDominant(c, 50), 2);  // 0x3000: 2*300 >= 500 and the heaviest
++  EXPECT_EQ(HotOrderPickDominant({}, 1), -1);
++  EXPECT_EQ(HotOrderPickDominant({{0x2000, 90, 400}}, 50), -1);  // shared callee: below half
++  EXPECT_EQ(HotOrderPickDominant({{0x4000, 10, 10}}, 50), -1);   // too cold
++}
++
++TEST(HotOrder, SampledGraph) {
++  HotOrderGraph* g = HotOrderGraph::GetInstance();
++  g->ClearForTesting();
++  for (int i = 0; i < 5; i++) g->NoteEdge(0x100, 0x200);
++  g->NoteEdge(0x100, 0x300);
++  g->NoteEdge(0x100, 0x100);  // self edges are not recorded
++  std::vector<std::pair<GuestAddr, uint32_t>> out;
++  g->SampledSuccessors(0x100, &out);
++  ASSERT_EQ(out.size(), 2u);
++  uint32_t to200 = 0;
++  for (auto& e : out) {
++    if (e.first == 0x200) to200 = e.second;
++  }
++  EXPECT_EQ(to200, 5u);
++  EXPECT_FALSE(g->IsPromoted(0x200));
++  g->MarkPromoted(0x200);
++  EXPECT_TRUE(g->IsPromoted(0x200));
++  g->ClearForTesting();
++}
++
++TEST(HotOrder, PromoteLoopStopsWithoutCandidates) {
++  HotOrderGraph::GetInstance()->ClearForTesting();
++  static int calls = 0;
++  calls = 0;
++  // 0x777000 has no edges and no cache entry: nothing is pulled, the callback is never run.
++  HotOrderAfterPromote(0x777000, 100, [](GuestAddr) { calls++; });
++  EXPECT_EQ(calls, 0);
++  EXPECT_TRUE(!GetHotOrder().on || HotOrderGraph::GetInstance()->IsPromoted(0x777000));
++  HotOrderGraph::GetInstance()->ClearForTesting();
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_order.h b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+new file mode 100644
+index 0000000..926f75c
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+@@ -0,0 +1,327 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0187): hot code ordered by the call / chain graph. See the patch header for the design.
++//
++// When a region proves hot (its gear-up runs) the regions it jumps / calls to with a dominant share of their own entries are promoted right
++// after it, on the same thread, so that the host code of one chain is installed back to back (hot pool with 0171 / 0124 for heavy code, the
++// thread's lane of the default pool otherwise). No code is moved: "ordering" = the order of the re-translations the gear-up does anyway.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOT_ORDER_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOT_ORDER_H_
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/region_chain.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++struct HotOrderConfig {
++  bool on = true;
++  uint32_t chain_cap = 4096;  // host bytes of one chain (4 KiB = one L1i way: 64 sets of 64 bytes, a chain covers each set once)
++};
++
++// berberis.hot_order / BERBERIS_HOT_ORDER: `off` / `0`, or a list of words `on`, `cap=<bytes>` (separated by , or space).
++inline HotOrderConfig ParseHotOrder(const char* value) {
++  HotOrderConfig cfg;
++  if (value == nullptr) {
++    return cfg;
++  }
++  if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++    cfg.on = false;
++    return cfg;
++  }
++  const char* cap = strstr(value, "cap=");
++  if (cap != nullptr) {
++    char* end = nullptr;
++    unsigned long bytes = strtoul(cap + 4, &end, 10);
++    if (end != cap + 4 && bytes >= 64 && bytes <= (1ul << 20)) {
++      cfg.chain_cap = static_cast<uint32_t>(bytes);
++    }
++  }
++  return cfg;
++}
++
++inline const HotOrderConfig& GetHotOrder() {
++  static const HotOrderConfig cfg = []() {
++    static const ConfigStr config("BERBERIS_HOT_ORDER", "berberis.hot_order");
++    return ParseHotOrder(config.get());
++  }();
++  return cfg;
++}
++
++struct HotOrderStats {
++  std::atomic<uint64_t> chains{0};   // promotions that pulled at least one successor
++  std::atomic<uint64_t> pulled{0};   // successors promoted ahead of their own threshold
++  std::atomic<uint64_t> samples{0};  // dispatcher edges recorded
++};
++inline HotOrderStats& GetHotOrderStats() {
++  static HotOrderStats stats;
++  return stats;
++}
++
++// A successor candidate of the region that just got hot. weight = estimated entries of the target that came through this edge, in_total =
++// estimated entries of the target through all its edges.
++struct HotOrderCandidate {
++  GuestAddr pc;
++  uint64_t weight;
++  uint64_t in_total;
++};
++
++// The edge to follow: the heaviest one with weight >= min_weight that carries at least half of the target's entries (a shared callee that
++// many callers use is left to its own heat: it would sit after one caller and far from the others). -1 if none.
++inline int HotOrderPickDominant(const std::vector<HotOrderCandidate>& candidates, uint64_t min_weight) {
++  int best = -1;
++  for (size_t i = 0; i < candidates.size(); i++) {
++    const HotOrderCandidate& c = candidates[i];
++    if (c.weight < min_weight || 2 * c.weight < c.in_total) {
++      continue;
++    }
++    if (best < 0 || c.weight > candidates[best].weight) {
++      best = static_cast<int>(i);
++    }
++  }
++  return best;
++}
++
++// Sampled dispatcher edges (previous dispatched pc -> this one, every 64th dispatch) and the set of regions already promoted. Both are small,
++// capped and under one leaf mutex; they are touched at one dispatch in 64 and at gear-up time only.
++class HotOrderGraph {
++ public:
++  static constexpr uint32_t kSamplePeriod = 64;
++  static constexpr size_t kMaxFrom = 8192;
++  static constexpr size_t kEdgesPerFrom = 4;
++  static constexpr size_t kMaxPromoted = size_t{1} << 18;
++
++  static HotOrderGraph* GetInstance() {
++    static HotOrderGraph* instance = new HotOrderGraph();
++    return instance;
++  }
++
++  void NoteEdge(GuestAddr from, GuestAddr to) {
++    if (from == to) {
++      return;
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = edges_.find(from);
++    if (it == edges_.end()) {
++      if (edges_.size() >= kMaxFrom) {
++        return;
++      }
++      it = edges_.emplace(from, Edges{}).first;
++    }
++    Edges& e = it->second;
++    size_t victim = 0;
++    for (size_t i = 0; i < kEdgesPerFrom; i++) {
++      if (e[i].to == to) {
++        e[i].count++;
++        return;
++      }
++      if (e[i].count < e[victim].count) {
++        victim = i;
++      }
++    }
++    e[victim] = Edge{to, 1};  // the lightest edge makes room: a one-off target does not displace a frequent one for long
++  }
++
++  // Sampled targets of `from` and their sample counts.
++  void SampledSuccessors(GuestAddr from, std::vector<std::pair<GuestAddr, uint32_t>>* out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = edges_.find(from);
++    if (it == edges_.end()) {
++      return;
++    }
++    for (const Edge& e : it->second) {
++      if (e.count != 0) {
++        out->emplace_back(e.to, e.count);
++      }
++    }
++  }
++
++  bool IsPromoted(GuestAddr pc) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return promoted_.count(pc) != 0;
++  }
++
++  void MarkPromoted(GuestAddr pc) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (promoted_.size() >= kMaxPromoted) {
++      promoted_.clear();  // invalidated and re-translated regions would never be promoted again otherwise
++    }
++    promoted_.insert(pc);
++  }
++
++  void ClearForTesting() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    edges_.clear();
++    promoted_.clear();
++  }
++
++ private:
++  struct Edge {
++    GuestAddr to = 0;
++    uint32_t count = 0;
++  };
++  using Edges = std::array<Edge, kEdgesPerFrom>;
++  std::mutex mutex_;
++  std::unordered_map<GuestAddr, Edges> edges_;
++  std::unordered_set<GuestAddr> promoted_;
++};
++
++// Called from the dispatcher loop (ExecuteGuest) for every pc it dispatches: one TLS store per call, one edge per 64 calls. Chained exits and
++// slot dispatches never come here, so these are the edges that left the chain (unchained exits, returns, indirect branches, first
++// executions); the chained ones come from RegionChains.
++inline void HotOrderSampleDispatch(GuestAddr pc) {
++  if (!GetHotOrder().on) {
++    return;
++  }
++  struct Tls {
++    GuestAddr prev;
++    uint32_t count;
++  };
++  static thread_local Tls tls = {0, 0};
++  const GuestAddr prev = tls.prev;
++  tls.prev = pc;
++  if (++tls.count % HotOrderGraph::kSamplePeriod == 0 && prev != 0) {
++    HotOrderGraph::GetInstance()->NoteEdge(prev, pc);
++    GetHotOrderStats().samples.fetch_add(1, std::memory_order_relaxed);
++  }
++}
++
++// The successor of `cur` to promote next, or kNullGuestAddr. `chain_bytes` = host bytes of the chain so far (a candidate that would push
++// it past `cap` is skipped).
++inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t cap) {
++  TranslationCache* cache = TranslationCache::GetInstance();
++  HotOrderGraph* graph = HotOrderGraph::GetInstance();
++
++  std::vector<GuestAddr> targets;
++  if (RegionChains::IsActive()) {
++    RegionChains::GetInstance()->Successors(cur, &targets);
++  }
++  std::vector<std::pair<GuestAddr, uint32_t>> sampled;
++  graph->SampledSuccessors(cur, &sampled);
++  for (auto& s : sampled) {
++    targets.push_back(s.first);
++  }
++  if (targets.empty()) {
++    return kNullGuestAddr;
++  }
++
++  const uint64_t cur_count = cache->GetInvocationCounter(cur);
++  std::vector<HotOrderCandidate> candidates;
++  std::vector<GuestAddr> seen;
++  for (GuestAddr t : targets) {
++    if (t == cur || t == kNullGuestAddr || std::find(seen.begin(), seen.end(), t) != seen.end()) {
++      continue;
++    }
++    seen.push_back(t);
++    uint32_t count = 0;
++    uint32_t host_size = 0;
++    if (graph->IsPromoted(t) || !cache->GetGearUpCandidate(t, &count, &host_size)) {
++      continue;  // already hot, or not a first-gear lite region (interpreted, wrapped, heavy, being translated)
++    }
++    if (chain_bytes + host_size > cap) {
++      continue;
++    }
++    // Entries of t come from its static predecessors in proportion to their own counters; this edge gets cur's share.
++    std::vector<GuestAddr> preds;
++    if (RegionChains::IsActive()) {
++      RegionChains::GetInstance()->Predecessors(t, &preds);
++    }
++    uint64_t sum = 0;
++    bool cur_is_pred = false;
++    for (GuestAddr q : preds) {
++      sum += (q == cur) ? cur_count : cache->GetInvocationCounter(q);
++      cur_is_pred = cur_is_pred || q == cur;
++    }
++    if (!cur_is_pred) {
++      sum += cur_count;
++    }
++    uint64_t weight = sum == 0 ? 0 : static_cast<uint64_t>(count) * cur_count / sum;
++    uint64_t in_total = count;
++    for (auto& s : sampled) {
++      if (s.first == t) {
++        weight += uint64_t{s.second} * HotOrderGraph::kSamplePeriod;
++        in_total += uint64_t{s.second} * HotOrderGraph::kSamplePeriod;
++      }
++    }
++    candidates.push_back({t, weight, in_total});
++  }
++  const uint64_t threshold = GetGearSwitchThreshold();
++  const uint64_t min_weight = threshold / 8 > 8 ? threshold / 8 : 8;
++  int pick = HotOrderPickDominant(candidates, min_weight);
++  return pick < 0 ? kNullGuestAddr : candidates[pick].pc;
++}
++
++// Called by TranslateRegion<kSecond> after region `pc` was promoted (installed with `host_size` bytes of host code). `promote` runs the same
++// gear-up for another pc. Nested calls (from `promote`) only add their bytes to the chain being built by the outer one.
++inline void HotOrderAfterPromote(GuestAddr pc, size_t host_size, void (*promote)(GuestAddr)) {
++  const HotOrderConfig& cfg = GetHotOrder();
++  if (!cfg.on) {
++    return;
++  }
++  struct Tls {
++    bool in_pull;
++    size_t chain_bytes;
++  };
++  static thread_local Tls tls = {false, 0};
++  HotOrderGraph::GetInstance()->MarkPromoted(pc);
++  if (tls.in_pull) {
++    tls.chain_bytes += host_size;
++    return;
++  }
++  constexpr int kMaxPull = 8;
++  tls.in_pull = true;
++  tls.chain_bytes = host_size;
++  GuestAddr cur = pc;
++  uint32_t pulled = 0;
++  for (int i = 0; i < kMaxPull && tls.chain_bytes < cfg.chain_cap; i++) {
++    const GuestAddr next = HotOrderBestSuccessor(cur, tls.chain_bytes, cfg.chain_cap);
++    if (next == kNullGuestAddr) {
++      break;
++    }
++    const size_t before = tls.chain_bytes;
++    promote(next);
++    if (tls.chain_bytes == before) {
++      break;  // not promoted (another thread has it, the translation failed): the chain ends here
++    }
++    pulled++;
++    cur = next;
++  }
++  tls.in_pull = false;
++  if (pulled != 0) {
++    GetHotOrderStats().chains.fetch_add(1, std::memory_order_relaxed);
++    GetHotOrderStats().pulled.fetch_add(pulled, std::memory_order_relaxed);
++  }
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOT_ORDER_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 28c9141..b920bcd 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -45,6 +45,7 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_REGION_CHAIN_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_REGION_CHAIN_H_
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+@@ -117,6 +118,7 @@ class RegionChains {
+         auto site = std::make_shared<Site>();
+         site->disp = pending[i].disp;
+         site->target = pending[i].target_pc;
++        site->source = pc;  // apklayer patch (0187)
+         std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
+         // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
+         // memory that was reused, must never be patched).
+@@ -157,6 +159,34 @@ class RegionChains {
+     }
+   }
+ 
++  // apklayer patch (0187): the guest pcs the published sites of the region at `pc` go to (the static edges of the call / chain graph; duplicates
++  // possible, the old copies of a re-translated region count too: same targets).
++  void Successors(GuestAddr pc, std::vector<GuestAddr>* out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto range = sources_.equal_range(pc);
++    for (auto it = range.first; it != range.second; ++it) {
++      for (auto& site : it->second.sites) {
++        if (!site->dead) {
++          out->push_back(site->target);
++        }
++      }
++    }
++  }
++
++  // apklayer patch (0187): the guest pcs of the regions that have a site going to `target`.
++  void Predecessors(GuestAddr target, std::vector<GuestAddr>* out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = by_target_.find(target);
++    if (it == by_target_.end()) {
++      return;
++    }
++    for (auto& site : it->second) {
++      if (!site->dead && std::find(out->begin(), out->end(), site->source) == out->end()) {
++        out->push_back(site->source);
++      }
++    }
++  }
++
+   // The publication of `pc` was abandoned (the entry was invalidated while it was translated): drop the sites this thread installed for
+   // [code, code + host_size), forget the region published before at `pc` (the cache erased the entry: the slot is not translated again) and
+   // send the sites waiting on it back to the dispatcher exit. Called under the cache lock.
+@@ -219,6 +249,7 @@ class RegionChains {
+   struct Site {
+     uint8_t* disp = nullptr;  // the rel32 field, exec address
+     GuestAddr target = 0;
++    GuestAddr source = 0;  // apklayer patch (0187): pc of the region the site belongs to
+     int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
+     HostCodeAddr chained_to = 0;
+     bool chained = false;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e..1f47764 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -156,6 +156,9 @@ class TranslationCache {
+ 
+   [[nodiscard]] uint32_t GetInvocationCounter(GuestAddr pc) const;
+ 
++  // apklayer patch (0187): true if `pc` holds a published lite region (what a gear-up would re-translate); gives its entry counter and host code size.
++  [[nodiscard]] bool GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint32_t* host_size) const;
++
+   // Find guest entry pc by a host pc.
+   // WARNING: SUPER SLOW! Use it with caution.
+   GuestAddr SlowLookupGuestCodeEntryPCByHostPC(HostCode pc);
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 7eca7fa..c86d247 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -239,6 +239,18 @@ uint32_t TranslationCache::GetInvocationCounter(GuestAddr pc) const {
+   return entry->invocation_counter;
+ }
+ 
++// apklayer patch (0187)
++bool TranslationCache::GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint32_t* host_size) const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = const_cast<TranslationCache*>(this)->LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    return false;
++  }
++  *counter = entry->invocation_counter;
++  *host_size = static_cast<uint32_t>(entry->host_size);
++  return true;
++}
++
+ GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
+   auto it = guest_entries_.find(pc);
+   if (it != std::end(guest_entries_)) {

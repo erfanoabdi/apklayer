@@ -432,3 +432,23 @@ Switches are `berberis.<name>=off` (env `BERBERIS_<NAME>=off`), all default ON. 
 - 0175 `mem_hints`: PRFM -> x86 prefetch.
 - 0176 `telemetry`: counters, per-frame translation attribution, 10 s logcat line, perf map.
 - 0149 (earlier today) `code_cap_mb`: default 512 MB cap on translated code.
+
+### binary_translation 0177-0192 (seventh batch, 16 agents, unbuilt; mp100 is 8 cores, 512 KB L2 per core, 16 MB shared L3, lscpu 2026-11-30)
+All default ON with a `berberis.<name>=off` switch unless noted.
+- 0177 `lite_coalesce`: destination coalescing (`PrepareDest`), no `mov tmp` + copy; CMP/TST to xzr bare. Est. 10-15% fewer host insns in integer code.
+- 0178 `lite_regassign`: frequency-based host register plan (SP forced when 2+ SP accesses). Overlaps 0182 (both change who gets host registers: merge into one plan).
+- 0179 `lite_nzcv_min`: NZCV live on one path only, CCMP/ADCS on live flags, 1-byte cmc. Needs 0131 first. HIGH risk (silent flag errors).
+- 0180 `lite_tbi_optimistic`: closes gaps in 0128 (merged runs unmasked, region-local taint, 4096 pcs).
+- 0181 `lite_compact_exit`: exit pc > 4 GB loaded from a per-region 8-byte pool, 7 bytes instead of movabs 10.
+- 0182 `lite_rex_aware`: hot guest regs to non-REX host registers (r8/r9 for the rest). rbp+128 bias NOT done.
+- 0183 `lite_vex`: VEX 3-operand NEON ops, BMI2 shifts, LZCNT. Overlaps 0192 (both rewrite the same FP/SIMD handlers).
+- 0184 `lite_tail_share`: regions end at an existing region start; `BERBERIS_LITE_SIZE_STATS=1` prints LITE_DUP (read it first: ratio ~1.0 means no duplication).
+- 0185 `dense_table`: dense hashed dispatch table (512 KB for 14k regions) as a mirror of the sparse table; makes 0157 redundant.
+- 0186 `prefault`: populate code pool pages ahead of use (madvise POPULATE_WRITE/READ), WILLNEED on guest text.
+- 0187 `hot_order`: pull dependent successors into the same gear-up chain (8 regions / 4 KB).
+- 0188 (no switch): `cache_geometry.h` and the corrections for the 512 KB L2: 0157 front cache 256 KB -> 32 KB, 0171 hot cap 3 MB -> 320 KB, 0174 prefetch off by default (or prefetcht2 every 256 B), 0176 L2 = 512 KB. Text deltas, apply after the others.
+- 0189 `helper_place`: helper threads off the game threads' cores (no call site in base; 0173/0140/0176 must call it).
+- 0190 `install_nt`: non-temporal stores for code installs of 256 B or more. Could be neutral or negative.
+- 0191 `shadow_compact`: live shadow frames capped at 512 (8 KB), RMW depth update.
+- 0192 `lite_simd_compact`: shorter SSE equivalents (movups/xorps/..), xmm4-7 temps first, MaskLow64 as one movq, FP ops with memory operands. Overlaps 0155 (both subclass the assembler).
+Merge conflicts to settle first: 0150/0157/0167/0185 (indirect dispatch), 0170/0191/0158/0129 (BL/RET), 0177/0178/0182 (registers), 0183/0192/0137 (SIMD handlers), 0155/0192 (assembler subclass), insn JSON (0152/0153/0175).

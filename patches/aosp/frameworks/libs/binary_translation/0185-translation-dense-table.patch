@@ -1,0 +1,866 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: dense hashed translation table (guest pc -> host code, a few hundred KB) probed by indirect dispatch instead of the sparse 64 MB-child table walk
+
+What: EmitIndirectDispatch (RET/BR/BLR of lite and heavy code) walked TableOfTables: main_table[pc>>24], then a 4-byte cell of a 64 MB child table, one
+cell per 4 bytes of guest address. Every distinct indirect target therefore owns a cache line AND a 4 KB page of the table (hot regions are spread over
+471 MB of libil2cpp: ~14,000 targets = ~14,000 lines = 900 KB > 512 KB L2, and ~14,000 pages > the 2048-entry L2 TLB). New
+runtime_primitives/translation_dense_table.h: ONE open-addressing table mirroring the published lite/heavy regions: lines of 4 entries {pc, host} (16 B,
+same layout and update protocol as 0157), load factor <= 0.5, sized by growth (power of two: 16 KB start, doubling, 16 MB max): 14,000 regions =
+8192 lines = 512 KB (128 pages), 28,000 = 1 MB. Hash: line = ((pc * 0x9E3779B1(sign-extended)) >> 32) & (lines-1). An entry lives in its home line or
+one of the next 2 lines (12 places, measured ~0.2% of the pcs find all full at load 0.43: they are simply not mirrored and use the slow path).
+Generated code (x86_64 code_gen_lib): imul rdx,rax,K; shr rdx,26; mov rcx,[descriptor abs32]; and edx,[rcx] (mask_bytes in the table header, so no
+variable shift and no extra register); lea rdx,[rcx+rdx+64]; cmp rax,[rdx]; jne slow; mov ecx,[rdx+8]; cmp rax,[rdx]; jne slow; jmp rcx; slow: jmp32 stub.
+The ONE shared stub (code pool) probes entries 1..11 (rest of the home line and the next two lines), then walks the real sparse table with exactly the old
+inline sequence. So the kEntry states (NotTranslated/Translating/Invalidating/Wrapping/Stop), wrapped functions, interpreter entries and tagged (PAC/TBI)
+pcs are NOT mirrored: they miss the dense table and the slow path reads the real slot as before; the sparse table stays the truth and is always maintained.
+Switch: berberis.dense_table=off / BERBERIS_DENSE_TABLE=off: GetInstance() is nullptr, EmitIndirectDispatch emits the old inline walk. Both tables coexist:
+the sparse one is always written by the TranslationCache; the dense one is a mirror written by two hooks only while its singleton exists (created by the first
+SetTranslatedAndUnlock when enabled; with the switch off it is never created; a test flipping the switch off later keeps the hooks clearing it, see
+GetInstanceForHooks), so code emitted with either setting stays correct.
+Growth and the reader protocol (no lock, no retry loop for readers): writers hold TranslationCache::mutex_. The generated code loads the current Table*
+from ONE 8-byte descriptor cell in a MAP_32BIT page (abs32 operand; the tables themselves are plain anonymous mmaps reached through the 64-bit pointer, so
+the 2 GB limit only applies to that page). Table geometry (mask_bytes, lines) lives inside the table and never changes after publication, so a reader
+always sees a consistent pair: the descriptor pointer IS the epoch. Growth: map a table of 2x lines, fill with empties, re-insert the live entries, store
+the new pointer (release), then EMPTY the old table entry by entry and keep it mapped (never unmapped, at most 16 retired, geometric sum < the final size):
+a reader that loaded the old pointer still reads valid memory and sees either its entry (answer stale by nanoseconds, exactly like a thread that read the
+real slot just before it changed) or an empty one (slow path); because the old table is emptied it can never serve a stale answer after a later Clear.
+Entry update: pc=~0; host=new; pc=new (release stores; the reader compares pc, loads host, compares pc again: rewritten entries miss, never mismatch).
+Maintenance exactly like 0157/0118 under mutex_: SetTranslatedAndUnlock mirrors the final real slot on every return (lite/heavy code in the slot ->
+Publish, anything else incl. an invalidated translation -> Clear), InvalidateGuestRange clears every entry its loop visits before resetting the real slot
+(same overlap rule: SMC, munmap, ic ivau, gear-up regions covered). Empty/cleared = {~0, kEntryExitGeneratedCode}: even a false hit exits generically.
+Fork: tables and descriptor are anonymous private mappings (no fd, nothing for PreZygoteForkUnsafe); a fork child gets a consistent copy-on-write copy
+(same precondition as the cache mutex: no fork in the middle of a growth). The tables need NO 32-bit address (only the descriptor page does; if it cannot
+be mapped below 2 GB the feature turns itself off and the old walk is emitted).
+Risk: medium. (1) A missed Clear = stale host code of invalidated guest code runs: only the two hooks write; audited against every real-slot writer in
+translation_cache.cc (SetTranslated, SetWrapped [never mirrored], InvalidateGuestRange, LockForTranslation/gear-up [old lite code stays valid, as in
+0118/0157], SetStop/TestingClearStop [only not-translated pcs, never mirrored]). (2) Growth races: argued above; the one window is a thread descheduled
+between loading the Table* and reading the entry (same class as descheduled between loading the slot and the jmp). (3) rdx and rcx are clobbered in every
+dispatch (the old code did so when target==rax/rcx or optimized ABI; both are dead at a region exit; r8-r13 untouched; same assumption as 0157).
+(4) Code size: ~+25 bytes per indirect site vs the old walk (about 60 bytes instead of 35). (5) `Imulq(reg, reg, imm32)` and `Movq(reg, {.disp=abs32})`
+are assembled by the existing assembler but not used elsewhere in this form: not compiled here (no build in this session), check the disassembly in
+IndirectDispatchDenseTable. (6) overflow pcs (about 0.2%) always take the stub + sparse walk (correct, old speed plus ~12 compares).
+Expected gain (ESTIMATE, nothing measured): the TLB footprint of indirect dispatch drops from ~one page per hot target (thousands of pages) to ~128-256
+pages (L1 dTLB 64, L2 TLB 2048 entries), removing the dTLB-miss page walk on most indirect branches; the cache footprint is bounded by the table (512 KB
+for 14,000 regions, in practice only the touched lines of it) instead of one 64-byte line per target (900 KB for 14,000), so with 4 entries per line and
+~1.7 hot targets per line it roughly halves the lines touched but does not by itself make it fit 512 KB L2 next to code and data. Plausibly 1-3% on
+indirect-heavy code (virtual calls, RET without 0129), a few % less dTLB misses; none if the hot set already fits the TLB. The miss path costs one more
+jmp than 0157's (stub holds 11 probes).
+How to test: translation_dense_table_test (new, 6 cases: publish/lookup/clear/rewrite, empty key and zero host ignored, tagged pc is another key, growth
+keeps everything and empties the retired table, Clear after growth, 13 colliding keys fill 12 places and the 13th is not mirrored), code_gen_lib_test
+IndirectDispatchDenseTable/IndirectDispatchSparseTable (publish a lite region, dispatch hits it through the generated probe; a never-published pc takes
+the sparse walk; after InvalidateGuestRange the stop entry of the real slot is reached and the dense entry is gone); existing lite/heavy RET/BR/BLR tests
+with BERBERIS_DENSE_TABLE=on and =off; a self-modifying code run (write + ic ivau a called function, call it again) must run the new code; a run with
+hundreds of thousands of regions to cross several growths with a second thread dispatching (no crash, stats: growths(), overflow()); then a game with
+perf: dTLB-load-misses of the dispatch path. Modules: libberberis_arm64 (code_gen_lib all_to_x86_64, runtime_primitives; header-only table).
+Dependencies/overlap: 0157 (translation front cache, 256 KB 2-way lossy mirror) is made REDUNDANT by this patch: both edit the table-walk part of
+EmitIndirectDispatch after EmitCheckSignalsAndMaybeReturn and the same two hook places in translation_cache.cc (SetTranslatedAndUnlock after low_slot_scope,
+InvalidateGuestRange loop), so they conflict textually. Recommended merge: keep 0185 and drop 0157 (or, to keep 0157 as the dense=off fallback, probe
+`if (dense) {0185 sequence; return;} if (front) {0157 sequence; return;} old walk`; the hooks then run side by side, both only under mutex_, and the
+0157 stub's table walk is the same sequence as this stub's tail). 0150 (indirect inline cache) and 0156 (hot list) sit in front of this sequence and
+compose (their miss falls into it). 0118 (low slots) and 0103 (chaining) are direct exits: untouched. 0129 native RET uses EmitIndirectDispatch and gets
+the dense probe. 0171/0174 (hot relocation/layout) change where code lives, not the pc -> host mapping.
+
+diff --git a/Android.bp b/Android.bp
+index ad19f1f..bdf015d 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -773,6 +773,7 @@ cc_test {
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+         "runtime_primitives/exec_region_elf_backed_test.cc",
+         "runtime_primitives/translation_cache_test.cc",
++        "runtime_primitives/translation_dense_table_test.cc",  // apklayer patch (0185)
+         "test_utils/code_window_tests_main.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 7415891..ed87cff 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -32,8 +32,10 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/instrument/trampolines.h"
+ #include "berberis/kernel_api/run_guest_syscall.h"
++#include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0185)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0185)
+ 
+ namespace berberis {
+ 
+@@ -56,6 +58,42 @@ void EmitCheckSignalsAndMaybeReturn(x86_64::Assembler* as) {
+   as->Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
+ }
+ 
++// apklayer patch (0185): the shared slow path of the dense table probe (runtime_primitives/translation_dense_table.h). Entered by `jmp` from an
++// indirect dispatch whose first entry missed: rax = guest pc, rdx = address of the home line; rcx/rdx are scratch (every dispatch clobbers
++// them), nothing else is touched. Probes entries 1..3 of the home line, then the entries of the next kProbeLines - 1 lines (same update protocol: pc,
++// host, pc again), then walks the real table exactly like the old inline sequence.
++HostCodeAddr GetDenseMissStub() {
++  static const HostCodeAddr stub = []() -> HostCodeAddr {
++    MachineCode mc;
++    x86_64::Assembler as(&mc);
++    using A = x86_64::Assembler;
++    for (uint32_t i = 1; i < TranslationDenseTable::kProbeLines * TranslationDenseTable::kEntriesPerLine; ++i) {
++      const int32_t disp = i * 16;  // entries are 16 bytes; the next lines follow the home line directly
++      A::Label* next = as.MakeLabel();
++      as.Cmpq(as.rax, {.base = as.rdx, .disp = disp});
++      as.Jcc(A::Condition::kNotEqual, *next);
++      as.Movl(as.rcx, {.base = as.rdx, .disp = disp + 8});
++      as.Cmpq(as.rax, {.base = as.rdx, .disp = disp});
++      as.Jcc(A::Condition::kNotEqual, *next);
++      as.Jmp(as.rcx);
++      as.Bind(next);
++    }
++    auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
++    as.Movq(as.rdx, as.rax);
++    as.Shrq(as.rdx, int8_t{24});
++    as.Andl(as.rdx, 0xff'ffff);
++    as.Movq(as.rcx, std::bit_cast<uint64_t>(main_table_ptr));
++    as.Movq(as.rcx, {.base = as.rcx, .index = as.rdx, .scale = A::kTimesEight});
++    as.Movq(as.rdx, as.rax);
++    as.Andl(as.rdx, 0xff'ffff);
++    as.Movl(as.rcx, {.base = as.rcx, .index = as.rdx, .scale = A::kTimesFour});
++    as.Jmp(as.rcx);
++    as.Finalize();
++    return GetDefaultCodePoolInstance()->Add(&mc);
++  }();
++  return stub;
++}
++
+ }  // namespace
+ 
+ void GenTrampolineAdaptor(MachineCode* mc,
+@@ -172,6 +210,33 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ 
+   EmitCheckSignalsAndMaybeReturn(as);
+ 
++  // apklayer patch (0185): probe the dense hashed table first: home line of pc = ((pc * K) >> 32) & (lines - 1); entry 0 of it inline, entries 1..3, the
++  // next line and the sparse walk in the shared stub. Scratch: rdx, rcx (the old sequence clobbers both in every configuration that matters:
++  // target == rax / optimized ABI). rdx = home line address when the stub is entered.
++  if (TranslationDenseTable* dense = TranslationDenseTable::GetInstance()) {
++    using A = x86_64::Assembler;
++    const HostCodeAddr stub = GetDenseMissStub();
++    A::Label* slow = as->MakeLabel();
++    as->Imulq(as->rdx, as->rax, TranslationDenseTable::kHashMulImm);
++    as->Shrq(as->rdx, int8_t{TranslationDenseTable::kAsmShift});
++    as->Movq(as->rcx, {.disp = dense->desc_disp32()});  // the current Table*
++    as->Andl(as->rdx, {.base = as->rcx});               // mask_bytes in the table header
++    as->Leaq(as->rdx,
++             {.base = as->rcx,
++              .index = as->rdx,
++              .scale = A::kTimesOne,
++              .disp = TranslationDenseTable::kLinesOffset});
++    as->Cmpq(as->rax, {.base = as->rdx});
++    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Movl(as->rcx, {.base = as->rdx, .disp = 8});
++    as->Cmpq(as->rax, {.base = as->rdx});
++    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Jmp(as->rcx);
++    as->Bind(slow);
++    as->Jmp32(stub);
++    return;
++  }
++
+   auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
+ 
+   // Rax holds insn_addr. We use target and/or rcx/rdx for scratches.
+diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+index 9f0435c..d330fe5 100644
+--- a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
++++ b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+@@ -26,6 +26,7 @@
+ #endif
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"  // apklayer patch (0185)
+ #include "berberis/code_gen_lib/gen_adaptor.h"
+ #include "berberis/code_gen_lib/gen_wrapper.h"
+ #include "berberis/guest_abi/guest_arguments.h"
+@@ -33,6 +34,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0185)
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -145,6 +147,74 @@ TEST(CodeGenLib, GenTrampolineAdaptorResidence) {
+                                                         ToGuestAddr(&g_ret_insn) + 1);
+ }
+ 
++#if defined(__x86_64__)
++// apklayer patch (0185): EmitIndirectDispatch with the dense table on and off: a published lite region is reached (dense: through the inline
++// probe, a second pc in the same table through the shared stub or the sparse walk), an invalidated one is not (the stop entry of the real
++// slot is found), a pc that was never published takes the sparse walk.
++void RunIndirectDispatchTest(bool dense) {
++  TranslationDenseTableTestOverride().store(dense ? 1 : 0);
++  static uint32_t g_target_insn[4];  // guest "code": only the addresses matter
++  const GuestAddr target = ToGuestAddr(&g_target_insn[0]);
++  const GuestAddr stop = ToGuestAddr(&g_target_insn[2]);
++
++  MachineCode region;
++  {
++    x86_64::Assembler as(&region);
++    as.Movq(as.rdx, 77);
++    as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, cpu.x[0])}, as.rdx);
++    as.Jmp(kEntryExitGeneratedCode);
++  }
++  ScopedExecRegion region_exec(&region);
++  auto* tc = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(target, 0);
++  ASSERT_NE(entry, nullptr);
++  tc->SetTranslatedAndUnlock(
++      target, entry, 4, GuestCodeEntry::Kind::kLiteTranslated, {region_exec.GetHostCodeAddr(), region.install_size()});
++
++  auto run = [&](GuestAddr pc) {
++    MachineCode dispatcher;
++    x86_64::Assembler as(&dispatcher);
++    as.Movq(as.rdx, pc);
++    EmitIndirectDispatch(&as, as.rdx);
++    as.Finalize();
++    ScopedExecRegion dispatcher_exec(&dispatcher);
++    g_state.cpu.x[0] = 0;
++    g_state.cpu.insn_addr = 0;
++    TestingRunGeneratedCode(&g_state, dispatcher_exec.get(), stop);
++  };
++
++  run(target);
++  EXPECT_EQ(g_state.cpu.x[0], 77u);
++  if (dense) {
++    ASSERT_NE(TranslationDenseTable::GetInstance(), nullptr);
++    EXPECT_NE(TranslationDenseTable::GetInstance()->Lookup(target), 0u);
++  }
++
++  run(stop);  // never published: the sparse walk finds the stop entry
++  EXPECT_EQ(g_state.cpu.x[0], 0u);
++  EXPECT_EQ(g_state.cpu.insn_addr, stop);
++
++  tc->InvalidateGuestRange(target, target + 1);
++  if (dense) {
++    EXPECT_EQ(TranslationDenseTable::GetInstance()->Lookup(target), 0u);
++  }
++  tc->SetStop(target);
++  run(target);  // invalidated: must not run the old code
++  tc->TestingClearStop(target);
++  EXPECT_EQ(g_state.cpu.x[0], 0u);
++  EXPECT_EQ(g_state.cpu.insn_addr, target);
++  TranslationDenseTableTestOverride().store(-1);
++}
++
++TEST(CodeGenLib, IndirectDispatchDenseTable) {
++  RunIndirectDispatchTest(true);
++}
++
++TEST(CodeGenLib, IndirectDispatchSparseTable) {
++  RunIndirectDispatchTest(false);
++}
++#endif
++
+ void TestRunner2(GuestAddr pc, GuestArgumentBuffer* buf) {
+   g_called = true;
+   ASSERT_EQ(pc, ToGuestAddr(&g_insn));
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+new file mode 100644
+index 0000000..1e5557a
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -0,0 +1,414 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0185): a dense hashed index guest pc -> host code, sized to the number of translated regions, probed by the generated
++// indirect dispatch (EmitIndirectDispatch) in place of the sparse TableOfTables walk.
++//
++// WHY. TableOfTables is main_table[pc >> 24] -> child[pc & 0xffffff]: 64 MB child tables, one 4-byte cell per 4 bytes of guest address.
++// The cell of every distinct indirect-branch target is its own cache line AND its own 4 KB page (hot regions are spread over a 471 MB
++// libil2cpp): ~14,000 hot targets = ~14,000 lines (900 KB, > the 512 KB L2) and ~14,000 pages (> the 2048-entry L2 TLB). Here the
++// published lite/heavy regions are mirrored into ONE small open-addressing table: lines of 4 entries {pc, host}, load factor <= 0.5, so
++// it is (entries * 32 bytes) = hundreds of KB (28,000 entries: 448 KB) however far apart the guest pcs are, and its pages are few.
++// The table walk stays as the slow path (exactly the old sequence), so nothing about the kEntry states changes.
++//
++// LAYOUT. A Table is one anonymous mapping: a 64-byte header {uint32 mask_bytes, uint32 lines} followed by lines + kProbeLines - 1 lines of 64 bytes (the
++// last kProbeLines - 1 are only the "next lines" of the last home lines, so there is no wrap). A line has 4 entries {uint64 pc; uint32 host; uint32 pad}
++// (the same entry layout and update protocol as 0157). Home line of pc: ((pc * kHashMul) >> 32) & (lines - 1). The generated code computes
++// the BYTE offset of the home line as (pc * kHashMul >> 26) & mask_bytes with mask_bytes = (lines - 1) * 64 read from the header, so it needs
++// no variable shift and no second register. An entry lives in its home line or in one of the next two (12 places); a pc that finds all full
++// is simply not mirrored (counted in overflow()): the slow path still finds it. Probing is therefore bounded at 12 entries in 3 adjacent lines (the first entry inline, the rest in the shared stub; ~0.2% of the pcs overflow at load 0.43) and
++// there are no tombstones: a cleared entry is {~0, kEntryExitGeneratedCode} like an empty one.
++//
++// THE DESCRIPTOR. The generated code loads the current Table pointer from one 8-byte cell in a MAP_32BIT page (`mov rcx, [abs32]`; the Table
++// itself can be anywhere, it is reached through the 64-bit pointer). The cell is the only thing a growth publishes, so a reader always
++// sees a pointer to a complete, immutable-geometry table (mask_bytes and lines never change after the Table is published).
++//
++// GROWTH (power of two, under TranslationCache::mutex_, readers never wait). When one more entry would exceed load 0.5 (lines * 2 entries)
++// the writer maps a table of twice the lines, fills it with empties, re-inserts every live entry, then stores the new pointer in the
++// descriptor (release). The OLD table is then emptied entry by entry (same update protocol) and kept mapped forever: a thread that loaded
++// the old pointer before the switch finishes its probe on valid memory and finds either its entry (a stale-by-nanoseconds answer, the same
++// as a thread that read the real slot just before it changed) or an empty one (slow path). So: a reader never needs to retry; the
++// "epoch" is the descriptor pointer itself and the old tables are emptied, so they cannot serve a stale answer later. Retired tables total
++// less than the final table (geometric), at most kMaxRetired of them.
++//
++// READERS ARE LOCK FREE, WRITERS SINGLE (TranslationCache::mutex_). Entry update: pc = ~0; host = new; pc = new pc (release stores, TSO
++// keeps the order). A reader loads pc, compares, loads host, compares pc again: an entry rewritten in between fails the second compare and
++// takes the slow path. The generated code relies on x86-64 load/load ordering; this whole file is x86-64 host only (GetInstance() is
++// nullptr elsewhere).
++//
++// KEEPING IT TRUE: exactly like 0157/0118: SetTranslatedAndUnlock mirrors the final real slot on every return (lite/heavy code in the
++// slot -> Publish, anything else -> Clear), InvalidateGuestRange clears every entry its loop visits before resetting the real slot.
++// Wrappers, interpreter entries, NotTranslated/Translating/Stop are never mirrored: they miss and the slow path reads the real slot.
++//
++// FORK. Tables and the descriptor are anonymous private mappings (no fd, nothing for PreZygoteForkUnsafe to close): a forked child owns
++// a copy-on-write copy that is consistent as long as the fork is not taken in the middle of a growth (the cache mutex_ has that
++// precondition anyway). A fork child that never translates keeps working from the copy.
++//
++// ON unless BERBERIS_DENSE_TABLE=off (property berberis.dense_table=off). Off, no descriptor page below 2 GB, or not an x86-64 host:
++// GetInstance() returns nullptr and EmitIndirectDispatch emits the old inline sparse walk (the sparse table is ALWAYS maintained: it is
++// the truth, the dense table is only its mirror, so the two coexist and the switch changes only the code emitted for new regions;
++// regions already emitted keep working either way because the mirror is maintained while the singleton exists).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_DENSE_TABLE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_DENSE_TABLE_H_
++
++#include <sys/mman.h>
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
++
++namespace berberis {
++
++inline std::atomic<int>& TranslationDenseTableTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool TranslationDenseTableEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_DENSE_TABLE", "berberis.dense_table");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = TranslationDenseTableTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++class TranslationDenseTable {
++ public:
++  static constexpr uint64_t kEmpty = ~uint64_t{0};
++  static constexpr uint32_t kEntriesPerLine = 4;
++  static constexpr uint32_t kProbeLines = 3;  // an entry lives in its home line or one of the next kProbeLines - 1 (generated stub probes all)
++  static constexpr uint32_t kInitialLines = 256;  // 16 KB, up to 512 entries before the first growth
++  static constexpr uint32_t kMaxLines = 1u << 18;  // 16 MB, up to 524288 entries; beyond that the slow path serves the rest
++  static constexpr size_t kMaxRetired = 16;
++  // Hash: (pc * kHashMul) >> 32 selects the line. The generated code multiplies with the sign-extended imm32 kHashMulImm.
++  static constexpr int32_t kHashMulImm = static_cast<int32_t>(0x9E3779B1u);
++  static constexpr uint64_t kHashMul = static_cast<uint64_t>(static_cast<int64_t>(kHashMulImm));
++  static constexpr int kAsmShift = 26;  // (h >> 26) & ((lines - 1) << 6) == ((h >> 32) & (lines - 1)) << 6
++  static constexpr int32_t kLinesOffset = 64;  // header size: lines start here
++
++  struct Entry {
++    std::atomic<uint64_t> pc;
++    std::atomic<uint32_t> host;
++    uint32_t pad;
++  };
++  struct Line {
++    Entry entry[kEntriesPerLine];
++  };
++  struct Table {
++    uint32_t mask_bytes;  // (lines - 1) * 64: read by the generated code
++    uint32_t lines;
++    uint8_t pad[56];
++  };
++  static_assert(sizeof(Entry) == 16 && sizeof(Line) == 64 && sizeof(Table) == 64);
++
++  // The process-wide instance (nullptr: disabled / no descriptor below 2 GB / host entries not initialized yet). Created on first use.
++  static TranslationDenseTable* GetInstance() {
++    static std::atomic<bool> failed{false};
++    static std::mutex mutex;
++    TranslationDenseTable* p = InstanceSlot().load(std::memory_order_acquire);
++    if (p != nullptr) {
++      return TranslationDenseTableEnabled() ? p : nullptr;
++    }
++    if (failed.load(std::memory_order_relaxed) || !TranslationDenseTableEnabled() ||
++        kEntryExitGeneratedCode == 0) {
++      return nullptr;
++    }
++    std::lock_guard<std::mutex> lock(mutex);
++    p = InstanceSlot().load(std::memory_order_acquire);
++    if (p == nullptr) {
++      p = new TranslationDenseTable(kEntryExitGeneratedCode);  // never destroyed: generated code may run during teardown
++      if (!p->valid()) {
++        failed.store(true, std::memory_order_relaxed);
++        return nullptr;
++      }
++      InstanceSlot().store(p, std::memory_order_release);
++    }
++    return p;
++  }
++
++  // The instance if one was ever created, also when the switch is off now (tests flip it): the cache hooks must keep clearing the
++  // entries that already generated code may probe.
++  static TranslationDenseTable* GetInstanceIfCreated() { return InstanceSlot().load(std::memory_order_acquire); }
++
++  // What the cache hooks use: creates the instance when enabled, else the existing one (or nullptr).
++  static TranslationDenseTable* GetInstanceForHooks() {
++    TranslationDenseTable* p = GetInstance();
++    return p != nullptr ? p : GetInstanceIfCreated();
++  }
++
++  // Tests build private instances. empty_host: what a cleared entry holds (the generic exit in the singleton).
++  explicit TranslationDenseTable(HostCodeAddr empty_host, uint32_t initial_lines = kInitialLines)
++      : empty_host_(empty_host) {
++#if defined(__x86_64__) && defined(MAP_32BIT)
++    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++    if (page == MAP_FAILED) {
++      return;
++    }
++    if (reinterpret_cast<uintptr_t>(page) + sizeof(uint64_t) > 0x8000'0000u) {
++      munmap(page, 4096);
++      return;
++    }
++    desc_ = static_cast<std::atomic<Table*>*>(page);
++    Table* table = NewTable(initial_lines);
++    if (table == nullptr) {
++      munmap(page, 4096);
++      desc_ = nullptr;
++      return;
++    }
++    desc_->store(table, std::memory_order_release);
++#else
++    (void)initial_lines;
++#endif
++  }
++  TranslationDenseTable(const TranslationDenseTable&) = delete;
++  TranslationDenseTable& operator=(const TranslationDenseTable&) = delete;
++  ~TranslationDenseTable() {
++    if (desc_ == nullptr) {
++      return;
++    }
++    FreeTable(desc_->load(std::memory_order_relaxed));
++    for (size_t i = 0; i < retired_count_; ++i) {
++      FreeTable(retired_[i]);
++    }
++    munmap(desc_, 4096);
++  }
++
++  bool valid() const { return desc_ != nullptr; }
++  // The low address of the descriptor cell (a sign-extended disp32 reaches it), 0 if there is none.
++  int32_t desc_disp32() const { return static_cast<int32_t>(reinterpret_cast<uintptr_t>(desc_)); }
++
++  // Writers: the caller holds TranslationCache::mutex_ (single writer).
++  void Publish(GuestAddr pc, HostCodeAddr host) {
++    if (desc_ == nullptr || pc == kEmpty || host == 0) {
++      return;
++    }
++    Table* table = Current();
++    if (Entry* e = Find(table, pc)) {
++      Write(*e, pc, host);
++      return;
++    }
++    if (count_ + 1 > static_cast<size_t>(table->lines) * (kEntriesPerLine / 2) && Grow()) {
++      table = Current();
++    }
++    Entry* e = FindFree(table, pc);
++    if (e == nullptr) {
++      ++overflow_;
++      return;
++    }
++    Write(*e, pc, host);
++    ++count_;
++  }
++
++  void Clear(GuestAddr pc) {
++    if (desc_ == nullptr || pc == kEmpty) {
++      return;
++    }
++    if (Entry* e = Find(Current(), pc)) {
++      Write(*e, kEmpty, empty_host_);
++      --count_;
++    }
++  }
++
++  // The reader protocol in C++ (what the generated code does, plus the second line): host code of pc, 0 if not mirrored.
++  HostCodeAddr Lookup(GuestAddr pc) const { return LookupIn(Current(), pc); }
++  static HostCodeAddr LookupIn(const Table* table, GuestAddr pc) {
++    if (table == nullptr || pc == kEmpty) {
++      return 0;
++    }
++    const Line* line = LinesOf(table) + HomeLine(table, pc);
++    for (uint32_t l = 0; l < kProbeLines; ++l, ++line) {
++      for (const Entry& e : line->entry) {
++        if (e.pc.load(std::memory_order_acquire) == pc) {
++          HostCodeAddr host = e.host.load(std::memory_order_acquire);
++          if (e.pc.load(std::memory_order_acquire) == pc) {
++            return host;
++          }
++        }
++      }
++    }
++    return 0;
++  }
++
++  Table* Current() const { return desc_->load(std::memory_order_acquire); }
++  size_t count() const { return count_; }
++  size_t overflow() const { return overflow_; }
++  uint32_t lines() const { return Current()->lines; }
++  size_t growths() const { return retired_count_; }
++  size_t table_bytes() const { return TableBytes(Current()->lines); }
++
++  static uint32_t HomeLine(const Table* table, GuestAddr pc) {
++    return static_cast<uint32_t>((pc * kHashMul) >> 32) & (table->lines - 1);
++  }
++
++ private:
++  static std::atomic<TranslationDenseTable*>& InstanceSlot() {
++    static std::atomic<TranslationDenseTable*> instance{nullptr};
++    return instance;
++  }
++
++  static size_t TableBytes(uint32_t lines) { return sizeof(Table) + (static_cast<size_t>(lines) + kProbeLines - 1) * sizeof(Line); }
++  static Line* LinesOf(const Table* table) {
++    return reinterpret_cast<Line*>(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(table)) + kLinesOffset);
++  }
++
++  void FreeTable(Table* table) { munmap(table, TableBytes(table->lines)); }
++
++  // An unpublished table, all entries empty.
++  Table* NewTable(uint32_t lines) {
++    void* p = mmap(nullptr, TableBytes(lines), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) {
++      return nullptr;
++    }
++    Table* table = static_cast<Table*>(p);
++    table->mask_bytes = (lines - 1) * sizeof(Line);
++    table->lines = lines;
++    Line* first = LinesOf(table);
++    for (size_t i = 0; i < (static_cast<size_t>(lines) + kProbeLines - 1) * kEntriesPerLine; ++i) {
++      Entry& e = first[i / kEntriesPerLine].entry[i % kEntriesPerLine];
++      e.pc.store(kEmpty, std::memory_order_relaxed);
++      e.host.store(static_cast<uint32_t>(empty_host_), std::memory_order_relaxed);
++    }
++    return table;
++  }
++
++  // The entry of pc: only the home line and the next one are searched.
++  Entry* Find(Table* table, GuestAddr pc) {
++    Line* line = LinesOf(table) + HomeLine(table, pc);
++    for (uint32_t l = 0; l < kProbeLines; ++l, ++line) {
++      for (Entry& e : line->entry) {
++        if (e.pc.load(std::memory_order_relaxed) == pc) {
++          return &e;
++        }
++      }
++    }
++    return nullptr;
++  }
++
++  // A free entry of the home line or the next one of pc.
++  Entry* FindFree(Table* table, GuestAddr pc) {
++    Line* line = LinesOf(table) + HomeLine(table, pc);
++    for (uint32_t l = 0; l < kProbeLines; ++l, ++line) {
++      for (Entry& e : line->entry) {
++        if (e.pc.load(std::memory_order_relaxed) == kEmpty) {
++          return &e;
++        }
++      }
++    }
++    return nullptr;
++  }
++
++  // The update protocol: a reader that sees the old pc and a new host fails its second pc compare.
++  static void Write(Entry& e, uint64_t pc, HostCodeAddr host) {
++    e.pc.store(kEmpty, std::memory_order_release);
++    e.host.store(static_cast<uint32_t>(host), std::memory_order_release);
++    e.pc.store(pc, std::memory_order_release);
++  }
++
++  // Doubles the table. False if at the maximum, out of memory or out of retired slots (the table then just stays full: overflowing
++  // pcs are served by the slow path).
++  bool Grow() {
++    Table* old_table = Current();
++    if (old_table->lines >= kMaxLines || retired_count_ >= kMaxRetired) {
++      return false;
++    }
++    Table* fresh = NewTable(old_table->lines * 2);
++    if (fresh == nullptr) {
++      return false;
++    }
++    size_t moved = 0;
++    Line* old_first = LinesOf(old_table);
++    for (size_t i = 0; i < (static_cast<size_t>(old_table->lines) + kProbeLines - 1) * kEntriesPerLine; ++i) {
++      Entry& e = old_first[i / kEntriesPerLine].entry[i % kEntriesPerLine];
++      const uint64_t pc = e.pc.load(std::memory_order_relaxed);
++      if (pc == kEmpty) {
++        continue;
++      }
++      if (Entry* dst = FindFree(fresh, pc)) {  // not yet visible to readers: plain stores
++        dst->host.store(e.host.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        dst->pc.store(pc, std::memory_order_relaxed);
++        ++moved;
++      } else {
++        ++overflow_;  // both lines of the bigger table full (rare): the slow path serves it
++      }
++    }
++    count_ = moved;
++    desc_->store(fresh, std::memory_order_release);  // the switch: readers that load from now on use the new table
++    // Empty the old table (same protocol) so that it can never serve a stale answer after a later Clear.
++    for (size_t i = 0; i < (static_cast<size_t>(old_table->lines) + kProbeLines - 1) * kEntriesPerLine; ++i) {
++      Entry& e = old_first[i / kEntriesPerLine].entry[i % kEntriesPerLine];
++      if (e.pc.load(std::memory_order_relaxed) != kEmpty) {
++        Write(e, kEmpty, empty_host_);
++      }
++    }
++    retired_[retired_count_++] = old_table;  // stays mapped: a reader may still be inside it
++    return true;
++  }
++
++  std::atomic<Table*>* desc_ = nullptr;
++  HostCodeAddr empty_host_;
++  size_t count_ = 0;
++  size_t overflow_ = 0;
++  Table* retired_[kMaxRetired] = {};
++  size_t retired_count_ = 0;
++};
++
++// Scope guard for SetTranslatedAndUnlock: declared right after its lock_guard, so it runs (on every return) with the cache mutex held.
++// Mirrors the final real slot: lite/heavy code in it -> Publish, anything else -> Clear.
++class TranslationDensePublishScope {
++ public:
++  TranslationDensePublishScope(bool enabled,
++                               GuestAddr pc,
++                               bool is_code,
++                               HostCodeAddr code,
++                               const std::atomic<HostCodeAddr>* real_slot)
++      : table_(enabled ? TranslationDenseTable::GetInstanceForHooks() : nullptr),
++        pc_(pc),
++        is_code_(is_code),
++        code_(code),
++        real_slot_(real_slot) {}
++  ~TranslationDensePublishScope() {
++    if (table_ == nullptr) {
++      return;
++    }
++    if (is_code_ && real_slot_->load(std::memory_order_relaxed) == code_) {
++      table_->Publish(pc_, code_);
++    } else {
++      table_->Clear(pc_);
++    }
++  }
++  TranslationDensePublishScope(const TranslationDensePublishScope&) = delete;
++  TranslationDensePublishScope& operator=(const TranslationDensePublishScope&) = delete;
++
++ private:
++  TranslationDenseTable* table_;
++  GuestAddr pc_;
++  bool is_code_;
++  HostCodeAddr code_;
++  const std::atomic<HostCodeAddr>* real_slot_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_DENSE_TABLE_H_
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 7eca7fa..6d9fb95 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
++#include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0185)
+ 
+ namespace berberis {
+ 
+@@ -112,6 +113,13 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+       guest_size,
+       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
+       code.code);
++  // apklayer patch (0185): mirrors the final real slot into the dense table on every return (declared after the lock: runs under mutex_, before the 0103/0118 scopes).
++  TranslationDensePublishScope dense_scope(
++      this == GetInstance(),
++      pc,
++      kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++      code.code,
++      entry->host_code);
+   // apklayer patch (0103): declared after the lock and after the 0118 scope, so its destructor runs while the lock is still held. Publishes the region in RegionChains
+   // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
+   RegionChainsPublishScope chain_scope(pc,
+@@ -311,6 +319,9 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // code not yet translated) lets the caller skip that very expensive step.
+   bool invalidated_executable = false;
+ 
++  // apklayer patch (0185): the dense table is cleared for exactly the entries visited below, before their real slot changes.
++  TranslationDenseTable* dense = this == GetInstance() ? TranslationDenseTable::GetInstanceForHooks() : nullptr;
++
+   while (first != guest_entries_.end()) {
+     auto curr = first++;
+     auto guest_pc = curr->first;
+@@ -324,6 +335,10 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       break;
+     }
+ 
++    if (dense != nullptr) {
++      dense->Clear(guest_pc);  // apklayer patch (0185)
++    }
++
+     HostCodeAddr current = entry->host_code->load();
+ 
+     if (current == kEntryInvalidating) {
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+new file mode 100644
+index 0000000..a13e6d5
+--- /dev/null
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0185): tests of the dense hashed translation table (table level; the generated probe is covered in code_gen_lib_test.cc).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <vector>
++
++#include "berberis/runtime_primitives/translation_dense_table.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr HostCodeAddr kExit = 0x1000;
++
++#if defined(__x86_64__)
++
++TEST(TranslationDenseTable, PublishLookupClear) {
++  TranslationDenseTable table(kExit);
++  ASSERT_TRUE(table.valid());
++  EXPECT_EQ(table.Lookup(0x7000'0000'1000), 0u);
++  table.Publish(0x7000'0000'1000, 0x2000);
++  EXPECT_EQ(table.Lookup(0x7000'0000'1000), 0x2000u);
++  EXPECT_EQ(table.count(), 1u);
++  table.Publish(0x7000'0000'1000, 0x3000);  // gear-up: rewritten in place
++  EXPECT_EQ(table.Lookup(0x7000'0000'1000), 0x3000u);
++  EXPECT_EQ(table.count(), 1u);
++  table.Clear(0x7000'0000'1000);
++  EXPECT_EQ(table.Lookup(0x7000'0000'1000), 0u);
++  EXPECT_EQ(table.count(), 0u);
++  table.Clear(0x7000'0000'1000);  // not there: no-op
++  EXPECT_EQ(table.count(), 0u);
++}
++
++TEST(TranslationDenseTable, IgnoresEmptyKeyAndZeroHost) {
++  TranslationDenseTable table(kExit);
++  table.Publish(TranslationDenseTable::kEmpty, 0x2000);
++  table.Publish(0x1000, 0);
++  EXPECT_EQ(table.count(), 0u);
++  EXPECT_EQ(table.Lookup(TranslationDenseTable::kEmpty), 0u);
++}
++
++TEST(TranslationDenseTable, TaggedPcIsADifferentKey) {
++  TranslationDenseTable table(kExit);
++  table.Publish(0x7000'0000'1000, 0x2000);
++  EXPECT_EQ(table.Lookup(0x7000'0000'1000 | (uint64_t{0x12} << 56)), 0u);
++}
++
++TEST(TranslationDenseTable, GrowsAndKeepsEverything) {
++  TranslationDenseTable table(kExit, /* initial_lines */ 16);
++  const uint32_t lines0 = table.lines();
++  const void* first_table = table.Current();
++  // Spread like hot regions of a huge library: 4-byte aligned pcs hundreds of MB apart.
++  constexpr int kN = 5000;
++  for (int i = 0; i < kN; ++i) {
++    table.Publish(0x7a00'0000'0000 + uint64_t{i} * 0x1d4 * 4, 0x10000 + i * 16);
++  }
++  EXPECT_GT(table.lines(), lines0);
++  EXPECT_GT(table.growths(), 0u);
++  size_t found = 0;
++  for (int i = 0; i < kN; ++i) {
++    HostCodeAddr h = table.Lookup(0x7a00'0000'0000 + uint64_t{i} * 0x1d4 * 4);
++    if (h != 0) {
++      EXPECT_EQ(h, uint32_t(0x10000 + i * 16));
++      ++found;
++    }
++  }
++  // Entries whose two lines were both full are not mirrored (slow path), very few at load <= 0.5.
++  EXPECT_EQ(found + table.overflow(), size_t{kN});
++  EXPECT_LT(table.overflow(), size_t{kN / 50});
++  // Load factor <= 0.5 and dense: bytes per entry stay small.
++  EXPECT_LE(table.count() * 2, size_t{table.lines()} * 4);
++  // The retired table was emptied: it can never serve a stale answer.
++  EXPECT_EQ(TranslationDenseTable::LookupIn(static_cast<const TranslationDenseTable::Table*>(first_table),
++                                            0x7a00'0000'0000 + 4 * 0x1d4 * 4),
++            0u);
++}
++
++TEST(TranslationDenseTable, ClearAfterGrowthClearsTheLiveTable) {
++  TranslationDenseTable table(kExit, 16);
++  for (int i = 0; i < 300; ++i) {
++    table.Publish(0x5500'0000'0000 + uint64_t{i} * 8, 0x4000 + i);
++  }
++  ASSERT_GT(table.growths(), 0u);
++  for (int i = 0; i < 300; ++i) {
++    table.Clear(0x5500'0000'0000 + uint64_t{i} * 8);
++    EXPECT_EQ(table.Lookup(0x5500'0000'0000 + uint64_t{i} * 8), 0u);
++  }
++  EXPECT_EQ(table.count(), 0u);
++}
++
++TEST(TranslationDenseTable, CollidingKeysUseAllProbeLines) {
++  TranslationDenseTable table(kExit, 16);
++  // Find 12 pcs of one home line (the 13th finds no place and is not mirrored).
++  const auto* t = table.Current();
++  std::vector<uint64_t> same;
++  for (uint64_t pc = 0x400000; same.size() < 13; pc += 4) {
++    if (TranslationDenseTable::HomeLine(t, pc) == 3) {
++      same.push_back(pc);
++    }
++  }
++  for (size_t i = 0; i < 13; ++i) {
++    table.Publish(same[i], 0x8000 + i);
++  }
++  for (size_t i = 0; i < 12; ++i) {
++    EXPECT_EQ(table.Lookup(same[i]), 0x8000 + i);
++  }
++  EXPECT_EQ(table.Lookup(same[12]), 0u);
++  EXPECT_EQ(table.overflow(), 1u);
++}
++
++#endif  // defined(__x86_64__)
++
++}  // namespace
++
++}  // namespace berberis

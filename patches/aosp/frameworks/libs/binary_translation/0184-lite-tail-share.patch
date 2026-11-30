@@ -1,0 +1,445 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tail sharing, a region ends where another region already starts; duplicated-translation counters (0184, berberis.lite_tail_share)
+
+WHAT: (a) MEASUREMENT. With BERBERIS_LITE_SIZE_STATS=1 (berberis.lite_size_stats=1) the 0114 dump gains "LITE_DUP" lines per tier (first tier / settled+candidate): total guest insns = sum of all counted region spans; distinct = guest instructions covered by at least one span (bitmap per 4 KB page); dup = total - distinct; total/distinct = average number of translated copies of a guest instruction (1.000 = no duplication); "regions inside covered code" = regions whose first instruction an earlier region already covered (the tails that sharing can remove); "tail splits" = regions that ended early because of (b). Read the FIRST TIER line first (each pc enters that tier once per invalidation; gear-up candidates and settled regions of one pc count again in the other line). The span of a region with a followed forward B (0113) or inlined callee (0122) is an upper bound of what it translated. Compare total/distinct and the host-bytes line with berberis.lite_tail_share=off on the same run.
+(b) SHARING. Regions start at every dispatched branch target and run to the next terminator, so a region started inside an older region duplicates the older one's tail (epilogues, loop exits, else blocks), once per entry point. Now, while translating, when the next guest instruction already is the entry of a translated region (TranslationCache::HasRegionEntryAt: a lock-free read of the slot table, true only for real host code, not for NotTranslated/Stop/Translating/Invalidating/Interpret/NoExec/Wrapping) the region ends there with its ordinary fall-through exit to that pc (chained by 0103 to the existing code, a direct jmp), instead of translating the tail again. Design choice: the alternative "jump INTO the middle of the older region" needs the older region's mapped-register state at that point, which is per region and held in host registers, so a side entry would need a store-back table and a different entry convention; splitting ends the NEW region at an existing region START, which already is a normal entry (state in ThreadState), needs no table beside the region and no change to the older region. The tail is then translated once per ENTRY instead of once per entry-and-everything-after: the older region keeps its own copy of the tail (it was built first and is not rewritten), so the duplication drops from N copies for N entries into the tail to at most 2 for the oldest, and 1 for the rest.
+RISK: medium-low, nothing in the emitted code changes except where a region stops. (1) Determinism: the passes of one TryLiteTranslateRegion call (xmm trial, loop probe/check/final) and the clamped re-translation after a partial failure compare stop_pc (CHECK_EQ) while other threads publish regions: the first probe answer per pc is kept in a small thread-local memo (64 entries; a pc beyond answers no in every pass), valid for the same start pc with a smaller end_pc (the clamped call). (2) Hot loops: passes with allow_in_region_loops never split (a split in the middle of a loop would make each iteration cross two regions); a loop-candidate whose probe saw no back-edge is translated by the final pass with loops off, which splits, as a non-loop region. (3) Never inside an inlined leaf callee (0122) and never at the region's own start; the range the caller registers is [start, stop) (0122's cover end still applies), the older region registers its own range, so invalidation of either is independent and an exit into an invalidated region just dispatches (0103 unchains on invalidate). (4) 0149 cap: an uninstalled/refused region leaves an Interpret entry in the table, which does not count as an entry. (5) A slot read can be stale at most in the safe direction (exit to pc always dispatches correctly). Gear-up cost comparison (lite stop == heavy stop) can now differ more often: the lite candidate of a loop region is not split (loops on), a non-loop candidate may end earlier than the heavy region and is then handled by the existing "lite_success && smaller than min insns" reuse path or skipped; heavy is untouched.
+EXPECTED GAIN (estimate, unmeasured): bounded by the measured total/distinct; code that is mostly duplicate tails (function epilogue reached from several early-outs, loop exit blocks) loses most of its copies, maybe 5-15% of host bytes on Endfield's top regions and less L2/L1i pressure; cost: one extra chained jmp where a path now passes from the head into the shared tail. Whether the 14x expansion is mostly duplication or mostly per-instruction cost is exactly what LITE_DUP answers; if total/distinct is near 1.0 this patch does nothing and the expansion is per-instruction.
+TEST: new arm64_to_x86_64/lite_translate_region_tail_share_tests.cc (Android.bp test srcs): EndsAtExistingRegionEntry (stop pc and run), SwitchOffTranslatesTheTail, NoProbeNoSplit, RegionStartIsNotASplitPoint, LoopRegionIsNotSplit, ClampedRetranslationStopsAtTheSamePc. Then LiteDiffHarness and the lite exec tests with berberis.lite_tail_share=off and on, and BERBERIS_LITE_SIZE_STATS=1 on a game with =off / default to read LITE_DUP.
+OFF: berberis.lite_tail_share=off (env BERBERIS_LITE_TAIL_SHARE=off). Default ON. Tests: g_lite_tail_share_override and g_lite_region_entry_probe (declared in lite_translate_region.h; the probe is installed by InitTranslatorArch, null in unit tests).
+
+STATE AND OVERLAPS: generated against the merged state of 0100-0130 (git apply --check clean; the two uncommitted fixes in that tree, region_chain.h and translation_cache.cc, are not part of this diff). Nothing is compiled or run. Modules libberberis_arm64 (runtime/arm64/translator_x86_64.cc, translation_cache.h) and the arm64 lite translator. Depends on 0114 (stats), 0103 (chained exits make the split cheap; without chaining the exit goes through the dispatcher), 0113/0122 (span semantics). 0135 (joins): JoinAtInsn must run BEFORE the split check in the loop (so the edges that target the split pc bind there and the shared exit follows); place the check after the JoinAtInsn line when merging. 0139 (loops for first-tier regions) lowers the number of splits (loop passes never split). 0157/0166/0173/0174 (front cache, function map, gearup worker, code layout) only read region starts and are unaffected. 0176 telemetry could export LITE_DUP.
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..8a17687 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..62b69e7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -15,12 +15,15 @@
+  */
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
++#include <array>  // apklayer patch (0184)
+ #include <atomic>  // apklayer patch (0114)
+ #include <bit>
+ #include <cstdint>
+ #include <cstdio>   // apklayer patch (0114)
+ #include <cstdlib>  // apklayer patch (0114)
+ #include <cstring>  // apklayer patch (0114)
++#include <mutex>    // apklayer patch (0184)
++#include <unordered_map>  // apklayer patch (0184)
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -42,8 +45,59 @@ std::atomic<int> g_lite_constprop_override{-1};
+ // apklayer patch (0121): test switch for the merging of adjacent loads/stores off one base: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_mem_merge_override{-1};
+ 
++// apklayer patch (0184): see lite_translate_region.h.
++std::atomic<LiteRegionEntryProbe> g_lite_region_entry_probe{nullptr};
++std::atomic<int> g_lite_tail_share_override{-1};
++std::atomic<uint64_t> g_lite_tail_splits{0};  // regions that ended early at an existing region's entry (read by the size statistics)
++
+ namespace {
+ 
++// apklayer patch (0184): ON unless BERBERIS_LITE_TAIL_SHARE=off (property berberis.lite_tail_share=off).
++bool LiteTailShareEnabled() {
++  int override_value = g_lite_tail_share_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_TAIL_SHARE", "berberis.lite_tail_share");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (0184): the answers of the entry probe for one TryLiteTranslateRegion call. The passes of one call (xmm trial, loop probe,
++// loop check, final) and the clamped re-translation after a partial failure (same start, smaller end_pc) must all stop at the SAME pc or
++// their stop_pc checks fail, while other threads install regions meanwhile: the first answer for a pc is kept. 64 entries, a pc past that
++// answers "no" in every pass.
++struct TailMemo {
++  GuestAddr start = 0;
++  GuestAddr end = 0;
++  uint32_t n = 0;
++  GuestAddr pc[64];
++  bool hit[64];
++};
++thread_local TailMemo t_tail_memo;
++
++void TailMemoBegin(GuestAddr start, GuestAddr end) {
++  TailMemo& m = t_tail_memo;
++  if (m.start == start && end < m.end) return;  // the clamped re-translation of the same region
++  m.start = start;
++  m.end = end;
++  m.n = 0;
++}
++
++bool LiteTailEntryAt(GuestAddr pc) {
++  TailMemo& m = t_tail_memo;
++  for (uint32_t i = 0; i < m.n; i++) {
++    if (m.pc[i] == pc) return m.hit[i];
++  }
++  LiteRegionEntryProbe probe = g_lite_region_entry_probe.load(std::memory_order_relaxed);
++  if (probe == nullptr || m.n >= 64) return false;
++  bool hit = probe(pc);
++  m.pc[m.n] = pc;
++  m.hit[m.n] = hit;
++  m.n++;
++  return hit;
++}
++
+ // apklayer patch (0130): ON unless BERBERIS_LITE_CONSTPROP=off (property berberis.lite_constprop=off).
+ bool LiteConstPropEnabled() {
+   int override_value = g_lite_constprop_override.load(std::memory_order_relaxed);
+@@ -88,6 +142,7 @@ struct PassResult {
+   GuestAddr stop_pc;
+   bool saw_self_back_edge;
+   LiteTranslator::LoopEntryState loop_entry;
++  bool tail_split = false;  // apklayer patch (0184): ended at an existing region's entry
+ };
+ 
+ // One translation of the region into machine_code. With loop_entry, the
+@@ -110,7 +165,17 @@ PassResult TranslatePass(GuestAddr start_pc,
+ 
+   const bool merge_mem = LiteMemMergeEnabled();  // apklayer patch (0121)
+   const bool const_prop = LiteConstPropEnabled();  // apklayer patch (0130)
++  // apklayer patch (0184): not for passes that may close an in-region loop (a split in the middle of a hot loop would make every iteration
++  // cross two regions); a loop region whose probe saw no back-edge is translated by the final pass with loops off, which does split.
++  const bool tail_share = !params.allow_in_region_loops && LiteTailShareEnabled();
++  bool tail_split = false;
+   while (translator.GetInsnAddr() < params.end_pc && !translator.is_region_end_reached()) {
++    // apklayer patch (0184): another region starts here: end this one with an exit to it (the code after the loop is the end_pc ending).
++    if (tail_share && translator.GetInsnAddr() > start_pc && !translator.InsideInlinedCallee() &&
++        LiteTailEntryAt(translator.GetInsnAddr())) {
++      tail_split = true;
++      break;
++    }
+     // No early termination on register pressure: the allocator reserves a
+     // fixed block of temp registers (Allocator::kReservedTempRegs) that
+     // permanent mappings can never consume, so once the mapping pool is full,
+@@ -153,7 +218,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+                         (unsigned long)fail_pc,
+                         insn);
+       }
+-      return {false, translator.GetInsnAddr(), false, {}};
++      return {false, translator.GetInsnAddr(), false, {}, false};
+     }
+     translator.FreeTempRegs();
+     translator.IncrementInsnAddr(insn_size);
+@@ -171,7 +236,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   // still goes to the real next pc; the bytes between that pc and the callee are not executed by this region.
+   GuestAddr stop_pc = translator.GetInsnAddr();
+   if (translator.InlineCoverEnd() > stop_pc) stop_pc = translator.InlineCoverEnd();
+-  return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state};
++  return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state, tail_split};
+ }
+ 
+ }  // namespace
+@@ -200,6 +265,43 @@ struct LiteSizeStats {
+ 
+ LiteSizeStats g_lite_size_stats;
+ 
++// apklayer patch (0184): duplicated translation. Per tier ([0] settled/candidate, [1] first tier) a bitmap of the guest instructions that
++// some counted region's guest span [start, stop) covers (4 KB pages of 1024 bits). total = guest instructions over all counted spans,
++// distinct = bits set; total - distinct is what was translated more than once. A followed forward B (0113) makes the span an upper bound
++// of what a region translated, and the gear-up candidates of one pc count again with the settled region, so read the first-tier line
++// first (each guest pc enters that tier once per invalidation).
++struct LiteDupStats {
++  std::mutex mu;
++  std::unordered_map<uint64_t, std::array<uint64_t, 16>> pages[2];
++  uint64_t total[2] = {0, 0};
++  uint64_t distinct[2] = {0, 0};
++  uint64_t inside_regions[2] = {0, 0};  // regions whose first instruction was already covered by an earlier region
++  uint64_t inside_dup_insns[2] = {0, 0};  // instructions of all regions that were already covered when counted
++};
++LiteDupStats g_lite_dup_stats;
++
++void RecordLiteDup(GuestAddr start_pc, GuestAddr stop_pc, bool first_tier) {
++  LiteDupStats& d = g_lite_dup_stats;
++  std::lock_guard<std::mutex> lock(d.mu);
++  const int p = first_tier ? 1 : 0;
++  bool inside = false;
++  for (GuestAddr pc = start_pc; pc < stop_pc; pc += 4) {
++    std::array<uint64_t, 16>& page = d.pages[p][pc >> 12];
++    uint64_t index = (pc >> 2) & 1023;
++    uint64_t& word = page[index >> 6];
++    uint64_t bit = uint64_t{1} << (index & 63);
++    d.total[p]++;
++    if (word & bit) {
++      d.inside_dup_insns[p]++;
++      if (pc == start_pc) inside = true;
++    } else {
++      word |= bit;
++      d.distinct[p]++;
++    }
++  }
++  if (inside) d.inside_regions[p]++;
++}
++
+ int LiteSizeStatsMode() {
+   static const int mode = []() -> int {
+     static ConfigStr var("BERBERIS_LITE_SIZE_STATS", "berberis.lite_size_stats");
+@@ -231,6 +333,21 @@ void DumpLiteSizeStats(const char* why) {
+               (unsigned long long)r, (unsigned long long)n, (unsigned long long)b, double(b) / double(n));
+     }
+   }
++  // apklayer patch (0184): how to read: "dup" = guest instructions counted beyond the distinct ones = translated more than once; total/distinct
++  // is the average number of copies of an instruction; "inside" = regions that began in code an earlier region already covers (the tails
++  // tail sharing removes). With berberis.lite_tail_share=on compare total/distinct against =off on the same run; "splits" = regions
++  // that ended at another region's entry.
++  {
++    std::lock_guard<std::mutex> lock(g_lite_dup_stats.mu);
++    for (int p = 1; p >= 0; p--) {
++      const LiteDupStats& d = g_lite_dup_stats;
++      fprintf(stderr, "LITE_DUP (%s) %s: total insns %llu, distinct %llu, dup %llu, total/distinct %.3f, regions inside covered code %llu\n", why,
++              kNames[p], (unsigned long long)d.total[p], (unsigned long long)d.distinct[p],
++              (unsigned long long)(d.total[p] - d.distinct[p]), d.distinct[p] ? double(d.total[p]) / double(d.distinct[p]) : 0.0,
++              (unsigned long long)d.inside_regions[p]);
++    }
++  }
++  fprintf(stderr, "LITE_DUP (%s) tail splits %llu\n", why, (unsigned long long)g_lite_tail_splits.load(std::memory_order_relaxed));
+   fprintf(stderr, "LITE_SIZE (%s) worst region of 4+ insns: %.2f bytes/insn\n", why,
+           double(g_lite_size_stats.worst_x100.load(std::memory_order_relaxed)) / 100.0);
+ }
+@@ -243,6 +360,7 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+     return true;
+   }();
+   (void)registered;
++  RecordLiteDup(start_pc, stop_pc, self_profiling);  // apklayer patch (0184)
+   uint64_t insns = (stop_pc - start_pc) / 4;
+   uint64_t bytes = machine_code->install_size();
+   int idx = 0;
+@@ -274,6 +392,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+                                                    MachineCode* machine_code,
+                                                    LiteTranslateParams params) {
+   CHECK_LT(start_pc, params.end_pc);
++  TailMemoBegin(start_pc, params.end_pc);  // apklayer patch (0184)
+   // apklayer patch (0125): choose the guest vector registers to keep in XMM registers (none: nothing changes). A region the mapped pass
+   // cannot translate (the temporaries left are fewer) is translated without the mapping, as before.
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+@@ -308,6 +427,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   }
+   params.allow_in_region_loops = false;
+   auto result = TranslatePass(start_pc, machine_code, params, nullptr);
++  if (result.success && result.tail_split) g_lite_tail_splits.fetch_add(1, std::memory_order_relaxed);  // apklayer patch (0184)
+   if (result.success) RecordLiteSizeStats(start_pc, result.stop_pc, machine_code, params.enable_self_profiling);  // apklayer patch (0114)
+   return {result.success, result.stop_pc};
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_tail_share_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_tail_share_tests.cc
+new file mode 100644
+index 0000000..1607166
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_tail_share_tests.cc
+@@ -0,0 +1,125 @@
++// apklayer patch (0184): tail sharing in the lite translator. A region that reaches an instruction at which another region starts (the
++// entry probe answers yes) ends there with an exit to it; the run must continue correctly in the other region.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;   // add x1, x1, #1
++constexpr uint32_t kAddX2X2Imm1 = 0x91000442;   // add x2, x2, #1
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kBack2Cond = 0x54ffffc1;     // b.ne .-8
++
++std::atomic<GuestAddr> g_entry_pc{0};
++int g_probe_calls = 0;
++
++bool Probe(GuestAddr pc) {
++  g_probe_calls++;
++  return pc == g_entry_pc.load();
++}
++
++class Arm64LiteTailShareTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    g_probe_calls = 0;
++    g_lite_region_entry_probe.store(&Probe);
++    g_lite_tail_share_override = 1;
++  }
++  void TearDown() override {
++    g_lite_region_entry_probe.store(nullptr);
++    g_lite_tail_share_override = -1;
++    g_entry_pc = 0;
++  }
++
++  template <size_t N>
++  GuestAddr Translate(const uint32_t (&code)[N], MachineCode* machine_code, bool loops = false) {
++    GuestAddr start = ToGuestAddr(code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .allow_in_region_loops = loops});
++    EXPECT_TRUE(success);
++    return stop_pc;
++  }
++
++  ThreadState state_{};
++};
++
++TEST_F(Arm64LiteTailShareTest, EndsAtExistingRegionEntry) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX1X1Imm1, kAddX2X2Imm1, kAddX2X2Imm1};
++  GuestAddr start = ToGuestAddr(code);
++  g_entry_pc = start + 8;
++  MachineCode machine_code;
++  EXPECT_EQ(Translate(code, &machine_code), start + 8);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  TestingRunGeneratedCode(&state_, host_code, start + 8);  // allow_dispatch off: the exit returns here
++  EXPECT_EQ(state_.cpu.insn_addr, start + 8);
++  EXPECT_EQ(state_.cpu.x[1], 2u);
++  EXPECT_EQ(state_.cpu.x[2], 0u);  // the tail was not run by this region
++}
++
++TEST_F(Arm64LiteTailShareTest, SwitchOffTranslatesTheTail) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX1X1Imm1, kAddX2X2Imm1, kAddX2X2Imm1};
++  GuestAddr start = ToGuestAddr(code);
++  g_entry_pc = start + 8;
++  g_lite_tail_share_override = 0;
++  MachineCode machine_code;
++  EXPECT_EQ(Translate(code, &machine_code), start + 16);
++  EXPECT_EQ(g_probe_calls, 0);
++}
++
++TEST_F(Arm64LiteTailShareTest, NoProbeNoSplit) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX1X1Imm1, kAddX2X2Imm1, kAddX2X2Imm1};
++  g_lite_region_entry_probe.store(nullptr);
++  MachineCode machine_code;
++  EXPECT_EQ(Translate(code, &machine_code), ToGuestAddr(code) + 16);
++}
++
++TEST_F(Arm64LiteTailShareTest, RegionStartIsNotASplitPoint) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX2X2Imm1};
++  g_entry_pc = ToGuestAddr(code);  // the region's own entry (every region has one)
++  MachineCode machine_code;
++  EXPECT_EQ(Translate(code, &machine_code), ToGuestAddr(code) + 8);
++}
++
++TEST_F(Arm64LiteTailShareTest, LoopRegionIsNotSplit) {
++  // The loop body has another region's entry in the middle: the loop still closes inside one region.
++  static const uint32_t code[] = {kAddX1X1Imm1, kSubsX0X0Imm1, kBack2Cond};
++  GuestAddr start = ToGuestAddr(code);
++  g_entry_pc = start + 4;
++  MachineCode machine_code;
++  EXPECT_EQ(Translate(code, &machine_code, /*loops=*/true), start + 12);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  state_.cpu.x[0] = 5;
++  TestingRunGeneratedCode(&state_, host_code, start + 12);
++  EXPECT_EQ(state_.cpu.x[1], 5u);
++}
++
++TEST_F(Arm64LiteTailShareTest, ClampedRetranslationStopsAtTheSamePc) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX1X1Imm1, kAddX2X2Imm1, kAddX2X2Imm1};
++  GuestAddr start = ToGuestAddr(code);
++  g_entry_pc = start + 12;
++  MachineCode first;
++  EXPECT_EQ(Translate(code, &first), start + 12);
++  g_entry_pc = 0;  // another thread's view changed: the memo of this thread keeps the answer for a clamped second call
++  MachineCode second;
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      start, &second, LiteTranslateParams{.end_pc = start + 12, .allow_dispatch = false});
++  EXPECT_TRUE(success);
++  EXPECT_EQ(stop_pc, start + 12);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..2c695a3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -340,6 +340,7 @@ class LiteTranslator {
+   void FlushPendingNzcvAtInsn(uint32_t next_insn) { FlushPendingNzcv(next_insn); }  // apklayer patch (0089): for the region driver
+   // apklayer patch (0122): end of the highest callee inlined so far (0 = none): the region driver raises the stop pc it reports to it.
+   GuestAddr InlineCoverEnd() const { return inline_cover_end_; }
++  bool InsideInlinedCallee() const { return inline_ret_pc_ != 0; }  // apklayer patch (0184)
+   // apklayer patch (0122): true if the `body_insns` guest instructions at `target` translate as plain straight-line code in a throw-away
+   // translator (no failure, no region end). Defined in lite_translator.cc.
+   bool CalleeTranslates(GuestAddr target, uint32_t body_insns) const;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..99314f6 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ #define BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ 
++#include <atomic>  // apklayer patch (0184)
+ #include <cstring>
+ #include <tuple>
+ 
+@@ -67,6 +68,14 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0184): tail sharing. A region that reaches a guest instruction at which another region already STARTS (a branch target
++// that was dispatched to) ends there with an exit to it instead of translating the same tail again. The runtime installs the probe
++// (answers: does the translation cache hold a region entry at this pc); without a probe, or with berberis.lite_tail_share=off (env
++// BERBERIS_LITE_TAIL_SHARE=off) nothing changes. g_lite_tail_share_override (tests): -1 follow the setting, 0 off, 1 on.
++using LiteRegionEntryProbe = bool (*)(GuestAddr pc);
++extern std::atomic<LiteRegionEntryProbe> g_lite_region_entry_probe;
++extern std::atomic<int> g_lite_tail_share_override;
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..e3d7ea8 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -108,7 +108,13 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
+ 
+ }  // namespace
+ 
++// apklayer patch (0184): the lite translator's tail-sharing probe (does a translated region start at pc).
++static bool LiteRegionEntryAt(GuestAddr pc) {
++  return TranslationCache::GetInstance()->HasRegionEntryAt(pc);
++}
++
+ void InitTranslatorArch() {
++  g_lite_region_entry_probe.store(&LiteRegionEntryAt, std::memory_order_relaxed);  // apklayer patch (0184)
+   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
+   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,
+   // but that file is compiled into the host-agnostic libberberis_runtime which
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e..9252227 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -118,6 +118,14 @@ class TranslationCache {
+     return expected == kEntryStop;
+   }
+ 
++  // apklayer patch (0184): true iff the table slot of pc holds the host code of a translated region (not one of the kEntry* states). Lock free
++  // (a plain table read, no allocation); a region may be invalidated right after, which only makes an exit to pc dispatch normally.
++  [[nodiscard]] bool HasRegionEntryAt(GuestAddr pc) const {
++    HostCodeAddr value = address_map_.Get(pc);
++    return value != kEntryNotTranslated && value != kEntryStop && value != kEntryTranslating && value != kEntryInvalidating &&
++           value != kEntryInterpret && value != kEntryNoExec && value != kEntryWrapping;
++  }
++
+   void TestingClearStop(GuestAddr pc) {
+     GetHostCodePtrWritable(pc)->store(kEntryNotTranslated);  // set default value.
+   }

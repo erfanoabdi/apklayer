@@ -1,0 +1,310 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite exits and constants above 4 GB load from a per-region rip-relative constant pool (0181, berberis.lite_compact_exit)
+
+What: the `movabs rax, pc` (10 bytes, imm64 = two op-cache slots on Zen) at every region exit whose target is above 4 GB (the usual case of 64-bit Android
+guest code) becomes `mov rax, [rip+disp32]` (7 bytes, 48 8b 05) from an 8-byte entry in a per-region constant pool placed after the last code of the region
+(after the dispatch tail; 8-byte aligned; dead bytes for the CPU front end, never executed). Applies to EmitChainableExit (0103), EmitLowSlotDispatch (0118) and
+the slot/tail dispatch of EmitExitDispatch (0100/0105). Chain sites are untouched: the pending-signal `cmp`, `je`, the 64-byte-line nop pad and the `jmp32` with
+its RelocChainSite mark are emitted exactly as before; only the instruction that loads rax changed, rax = target on every path as before (the region entry,
+the profile-counter callback and END_GENERATED_CODE rely on rax = pc, so the load cannot be dropped from the hot path: checked in runtime_library_x86_64.cc).
+Part (b): constants of 64 bits (ConstMovImm of 0130, EmitMovImm of 0111) load from the same pool when the value already has an entry (an exit target made it:
+ADRP/ADR/BL-link values often equal a nearby exit target). Pool entries are only CREATED by hot exits: a single use costs 7+8 bytes against 10, so cold
+stubs (0123) and plain constants never create entries, they only reuse one. Values below 4 GB or sign-extended 32 bit keep Assembler::Movq's 5/7-byte forms.
+Not done: (c) merging the pending-signals check with a counter: there is no counter at a chain site and the check has to stay on every backward/indirect exit (0105);
+the compare is already one `cmp byte [rbp+disp32], imm8` + `je rel32`, moving it to a slow path would need rax=pc on the chain-site fall-through to be set
+elsewhere (see above), and the unchained rel32 must keep pointing at kEntryExitGeneratedCode (RegionChains::OnPublished requires exactly that displacement).
+The rip-relative guest-pc form (`lea rax,[rip+d]`) is impossible: the relocation is host-address based and guest code is not within +-2 GB of the code pool.
+Risk: LOW-MEDIUM. A load instead of an immediate: rax is ready a few cycles later (it is only consumed by the dispatcher/target entry), and the pool line is
+read as data from the code pool (L1d miss on first use per region, then L1d/L2 hit). Net region size grows 5 bytes per exit target used once
+(hot -3, cold tail +8), shrinks only when a value is shared; the gain is front-end density of the HOT stream, not total bytes. The assembler rip-relative operand
+path (Assembler::LabelOperand, Jump list, ResolveJumps) is the generated, existing one used for Mem64 operands; labels are bound in EmitRecoveryExits before
+Finalize (the only user, lite_translate_region.cc Finalize). Persistent caches (0141/0160) are unaffected: the displacement is region-internal.
+Default ON; BERBERIS_LITE_COMPACT_EXIT=off (property berberis.lite_compact_exit=off) emits the old movabs.
+Expected gain (estimate, not measured): movabs is 4.5% of host instructions; the same instruction count, but 3 bytes and one op-cache slot less per hot exit,
+about 0.5-1.5% of front-end-bound time if the 7% exit share is representative; could be neutral or slightly negative if the extra load matters.
+How to test: new Arm64LiteCompactExitTest (high guest pc: exit target found only as pool entry, no `48 b8` before it, off switch keeps the movabs, both run to the
+stop pc and set x1; skipped when the test array is below 4 GB), the Arm64LiteTranslateRegionDispatchTest / Arm64LiteLowSlotTest / Arm64LiteRegionChainTest
+cases with the switch on and off, LiteDiffHarness, then a game with BERBERIS_LITE_COMPACT_EXIT=off for comparison. Module libberberis_arm64.
+Dependencies/overlap: applies to the merged 0100-0130 tree. Touches the same exit lines as 0150 (indirect inline cache), 0158 (bp-friendly exits), 0167 (stub dedup,
+cold stubs share pool entries by value), 0170 (outlined call/ret): any new `Movq(rax, <pc>)` they emit can call EmitMovImm64(rax, pc, allow_new) the same way.
+UNVERIFIED: not compiled or run (git apply --check only); that `as_.Movq(Register, Assembler::LabelOperand{label})` resolves to the generated Mem64 label overload
+(gen_asm.py replaces `const Operand&` by `const LabelOperand` for every memory form; the json has Movq GeneralReg64,Mem64 opcode 8B); `ThreadState state;` default-constructible in the new test.
+
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..08553be 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+new file mode 100644
+index 0000000..3c69f67
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+@@ -0,0 +1,88 @@
++// apklayer patch (0181): compact exits. A guest pc above 4 GB is loaded at a region exit from the region's constant pool
++// (`mov rax, [rip + disp32]`, 7 bytes) instead of a 10-byte movabs; berberis.lite_compact_exit=off emits the movabs.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_compact_exit_override;
++
++namespace {
++
++alignas(64) const uint32_t kCode[] = {
++    0xd2800021,  // [0]  mov x1, #1
++    0x14000002,  // [4]  b +8 -> [12]
++    0xd503201f,  // [8]  nop
++    0xd503201f,  // [12] nop (stop)
++};
++
++// Offsets of `needle` (8 bytes) in the code.
++int CountValue(const uint8_t* bytes, uint32_t size, uint64_t needle, bool* preceded_by_movabs) {
++  int count = 0;
++  *preceded_by_movabs = false;
++  for (uint32_t i = 2; i + 8 <= size; ++i) {
++    if (memcmp(bytes + i, &needle, 8) == 0) {
++      ++count;
++      if (bytes[i - 2] == 0x48 && bytes[i - 1] == 0xb8) *preceded_by_movabs = true;
++    }
++  }
++  return count;
++}
++
++class Arm64LiteCompactExitTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_compact_exit_override = -1; }
++
++  // Translates, checks the pool, runs; returns the install size.
++  uint32_t Run(int mode, bool* movabs, int* count) {
++    g_lite_compact_exit_override = mode;
++    GuestAddr a = ToGuestAddr(kCode);
++    GuestAddr stop = a + 12;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 8, .allow_dispatch = true, .allow_chaining = false});
++    EXPECT_TRUE(success);
++    *count = CountValue(machine_code.AddrAs<uint8_t>(0), machine_code.install_size(), stop, movabs);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    ThreadState state;
++    state.cpu.insn_addr = a;
++    state.cpu.x[1] = 0;
++    TestingRunGeneratedCode(&state, AsHostCode(host), stop);
++    EXPECT_EQ(state.cpu.insn_addr, stop);
++    EXPECT_EQ(state.cpu.x[1], 1u);
++    return size;
++  }
++};
++
++TEST_F(Arm64LiteCompactExitTest, HighPcComesFromThePoolAndOffSwitchKeepsMovabs) {
++  if (ToGuestAddr(kCode) <= 0xFFFFFFFFULL) {
++    GTEST_SKIP() << "test code is below 4 GB: the 32-bit forms apply";
++  }
++  bool on_movabs = false;
++  bool off_movabs = false;
++  int on_count = 0;
++  int off_count = 0;
++  Run(1, &on_movabs, &on_count);
++  Run(0, &off_movabs, &off_count);
++  EXPECT_EQ(on_count, 1);  // exactly the pool entry (the exit target is used once or shared)
++  EXPECT_FALSE(on_movabs);
++  EXPECT_GE(off_count, 1);
++  EXPECT_TRUE(off_movabs);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..57a1102 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -106,6 +107,62 @@ void LiteTranslator::EmitMxcsrToFpsrMirror() {
+   as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
+ }
+ 
++// apklayer patch (0181): test switch for the compact exits: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_compact_exit_override{-1};
++
++// apklayer patch (0181): ON unless BERBERIS_LITE_COMPACT_EXIT=off (property berberis.lite_compact_exit=off).
++bool LiteTranslator::CompactExitEnabled() {
++  int override_value = g_lite_compact_exit_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_COMPACT_EXIT", "berberis.lite_compact_exit");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (0181): `mov reg, imm64` for a value that needs the 10-byte movabs. With the switch on, such a value is loaded with
++// `mov reg, [rip + disp32]` (7 bytes, one op instead of an imm64) from the region's constant pool (EmitConstPool, after the last code of
++// the region). A value gets its pool entry when a HOT exit needs it (allow_new) and later uses of it, hot or cold, load from the pool;
++// cold stubs and plain constants never create entries (a single use would cost 7 + 8 bytes against 10). Flags are not touched. Anything
++// that fits 32 bits (zero- or sign-extended) keeps the short forms of Assembler::Movq.
++void LiteTranslator::EmitMovImm64(Register reg, uint64_t value, bool allow_new) {
++  if (value <= 0xFFFFFFFFULL || static_cast<int64_t>(value) == static_cast<int32_t>(value) || !CompactExitEnabled()) {
++    as_.Movq(reg, static_cast<int64_t>(value));
++    return;
++  }
++  Assembler::Label* label = nullptr;
++  for (const PoolConst& c : const_pool_) {
++    if (c.value == value) {
++      label = c.label;
++      break;
++    }
++  }
++  if (label == nullptr) {
++    if (!allow_new) {
++      as_.Movq(reg, static_cast<int64_t>(value));
++      return;
++    }
++    label = as_.MakeLabel();
++    const_pool_.push_back({value, label});
++  }
++  as_.Movq(reg, Assembler::LabelOperand{*label});
++}
++
++// apklayer patch (0181): the pool entries, 8 byte aligned, as the very last bytes of the region (dead code: the dispatch tail before it ends
++// in an unconditional jump, so nothing falls into the data).
++void LiteTranslator::EmitConstPool() {
++  if (const_pool_.empty()) {
++    return;
++  }
++  as_.P2Align(8);
++  for (const PoolConst& c : const_pool_) {
++    as_.Bind(c.label);
++    as_.Emit64(static_cast<int64_t>(c.value));
++  }
++  const_pool_.clear();
++}
++
+ void LiteTranslator::ExitGeneratedCode(GuestAddr target) {
+   StoreMappedRegs();
+   EmitMxcsrToFpsrMirror();
+@@ -151,6 +208,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   // apklayer patch (0123): the cold area. It follows the region's last exit and the recovery stubs, so the hot body is one dense run. Same
+   // code as ExitRegion(target) had at the branch, but only the registers modified AT the branch are stored (later mappings are not loaded
+   // on this path).
++  in_cold_exits_ = true;  // apklayer patch (0181): cold stubs only use pool entries that hot exits made
+   for (const auto& exit : cold_exits_) {
+     as_.Bind(exit.label);
+     if (exit.finish_nzcv != 0) {
+@@ -162,10 +220,12 @@ void LiteTranslator::EmitRecoveryExits() {
+     EmitMxcsrToFpsrMirror();
+     EmitExitDispatch(exit.target, /* check_pending_signals */ true);
+   }
++  in_cold_exits_ = false;
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
+   cold_exits_.clear();
+   EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
++  EmitConstPool();  // apklayer patch (0181): the data after the last code
+ }
+ 
+ // apklayer patch (0100): the exits of ExitRegion jump here with rax = guest target pc and rcx = address of its translation-cache slot.
+@@ -200,7 +260,7 @@ bool LiteTranslator::EmitLowSlotDispatch(GuestAddr target) {
+     return false;
+   }
+   const int32_t abs32 = static_cast<int32_t>(reinterpret_cast<uintptr_t>(slot));
+-  as_.Movq(as_.rax, target);
++  EmitMovImm64(as_.rax, target, !in_cold_exits_);  // apklayer patch (0181)
+   const int32_t offset = offsetof(ThreadState, pending_signals_status);
+   as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+   as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+@@ -227,7 +287,7 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+   } else if (params_.allow_dispatch) {
+     // apklayer patch (0100): rax = pc, rcx = slot, then the region's shared tail (EmitDispatchTail)
+     auto* slot = TranslationCache::GetInstance()->GetHostCodePtr(target);
+-    as_.Movq(as_.rax, target);
++    EmitMovImm64(as_.rax, target, !in_cold_exits_);  // apklayer patch (0181)
+     as_.Movq(as_.rcx, std::bit_cast<uint64_t>(slot));
+     if (!check_pending_signals) {
+       // apklayer patch (0105): forward exit, no pending-signals test: jump straight to the code the slot holds.
+@@ -261,7 +321,7 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target) {
+     return false;
+   }
+   CHECK_EQ(target & 0xffff'0000'0000'0000, 0);
+-  as_.Movq(as_.rax, target);
++  EmitMovImm64(as_.rax, target, !in_cold_exits_);  // apklayer patch (0181)
+   const int32_t offset = offsetof(ThreadState, pending_signals_status);
+   as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+   as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..fe9e853 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -197,10 +197,14 @@ class LiteTranslator {
+     if (imm <= 0xFFFFFFFFULL) {
+       as_.Movl(reg, static_cast<int32_t>(static_cast<uint32_t>(imm)));
+     } else {
+-      as_.Movq(reg, imm);
++      EmitMovImm64(reg, imm, /* allow_new */ false);  // apklayer patch (0181): a pooled value loads from the pool
+     }
+   }
+ 
++  // apklayer patch (0181): the 64-bit constant forms (see EmitMovImm64 in lite_translator.cc).
++  static bool CompactExitEnabled();
++  void EmitMovImm64(Register reg, uint64_t value, bool allow_new);
++  void EmitConstPool();
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+     Register imm_reg = AllocTempReg();
+     EmitMovImm(imm_reg, imm);
+@@ -957,6 +961,14 @@ class LiteTranslator {
+   }
+   // apklayer patch (0100): the label of the shared dispatch tail, created by the first ExitRegion that dispatches.
+   Assembler::Label* dispatch_tail_ = nullptr;
++  // apklayer patch (0181): the region's pool of 64-bit constants (value, label of its 8 bytes after the code) and whether the cold exit stubs
++  // are being emitted.
++  struct PoolConst {
++    uint64_t value;
++    Assembler::Label* label;
++  };
++  std::vector<PoolConst> const_pool_;
++  bool in_cold_exits_ = false;
+   void NoteSpillLoad(int slot, Register reg) {
+     if (!success() || reg == no_register) return;
+     spill_loads_[spill_loads_next_++ % kSpillLoads] = {slot, reg};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index cd93792..2732915 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -34,7 +34,7 @@
+ 
+   // Shortest flags-preserving constant load: Assembler::Movq(Register, int64_t) picks movl imm32 (zero-extends), movq sign-extended imm32 or movabs.
+   // No xor for zero (EFLAGS may be live).
+-  void ConstMovImm(Register dst, uint64_t v) { as_.Movq(dst, static_cast<int64_t>(v)); }
++  void ConstMovImm(Register dst, uint64_t v) { EmitMovImm64(dst, v, /* allow_new */ false); }  // apklayer patch (0181): pooled if the region has it
+ 
+   // `mov [rbp + offset], value` without a register and without touching EFLAGS: one 64-bit store of a sign-extended imm32, else two 32-bit stores.
+   void StoreConstSlot(int32_t offset, uint64_t value) {

@@ -1,0 +1,233 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: corrective cache-size defaults for mp100 (0188): L2 is 512 KB per core, not 4 MB; tunables berberis.tc_front_kb / hot_relocate_cap_kb
+
+WHY: lscpu on mp100 (verified 2026-11-30): 8 cores, per core L1i 32 KB, L1d 32 KB, L2 512 KB; ONE shared L3 of 16 MiB. The "4 MiB" L2 is the sum over 8 cores.
+The game's main thread (the one that matters) owns 512 KB. Patches 0157, 0171, 0172, 0174, 0176 were written against 4 MB. iTLB: L1 64 entries (256 KB
+reach at 4 KB), L2 TLB 512 entries (2 MB reach); 15 MB of host code = 3750 4 KB pages, so it does not fit TLBs at 4 KB.
+
+WHAT THIS FILE IS: the diff below applies to the merged 0100-0130 tree (`m`) ALONE: a new header base/include/berberis/base/cache_geometry.h (constants
+kHostL1iBytes 32 KB, kHostL1dBytes 32 KB, kHostL2PerCoreBytes 512 KB, kHostL3Bytes 16 MiB; ParseKb; GetTcFrontKb() = berberis.tc_front_kb /
+BERBERIS_TC_FRONT_KB, power of two in [8,1024] KB, default 32; GetHotRelocateCapKb() = berberis.hot_relocate_cap_kb / BERBERIS_HOT_RELOCATE_CAP_KB, default 320)
+and its gtest (base/cache_geometry_test.cc, added to libberberis_base_unit_tests). Nothing else changes in `m`. The 0157/0171/0172/0174/0176 edits
+are DELTAS to apply on top of those patches (0188 must be applied AFTER 0157-0176, or its delta hunks merged into them); they are listed below exactly.
+
+NUMERIC DEFAULTS TO CHANGE (old -> new, why):
+ 1. 0157 front cache: 256 KB (8192 sets x 2 ways x 16 B) -> 32 KB (1024 sets x 2 ways x 16 B), property berberis.tc_front_kb.
+    Why: 256 KB is half of the per-core L2 and would compete with the ~320 KB hot code and the guest's data; the front cache only has to hold the INDIRECT
+    TARGETS (RET return sites, virtual call entries, jump-table targets) of the hot loop. Index = (pc>>2)&(sets-1): 1024 sets cover 4 KB of guest code
+    without collision, 2 ways = 2048 entries; the hot indirect-target set of one game frame is estimated at 1-2K distinct pcs (ESTIMATE, not measured; the 0176
+    front-cache counters measure it), and only the touched sets are resident (64 B line = 2 sets): typically 4-16 KB, at most the 32 KB of L1d. A hit costs
+    one L1d line; the old 256 KB array would need ~3 L1d misses/L2 hits per cold target. Misses still fall back to the table walk (correct, as before). If the
+    hit rate (0176) is < 80%, raise to 64 (power of two) via -Dberberis.tc_front_kb; 16 is the lower bound worth trying. Delta in 0157: kSets becomes a
+    runtime value `sets = GetTcFrontKb()*1024/32` (member, set at construction; kArenaBytes -> arena_bytes_); the inline probe masks with
+    ((sets-1)<<2) which is an immediate generated at EmitIndirectDispatch time (Andl imm32; the stub too); MapArena maps arena_bytes_; the test constants
+    kSameSet1/2 use kSets -> front.sets(). The disp32 bound check (base + bytes + 64 <= 0x7fffffff) is unchanged.
+ 2. 0171 hot pool cap: 3072 KiB -> 320 KiB (berberis.hot_relocate_cap_kb, parser in 0171 keeps; its default constant `size_t cap_bytes = size_t{3} << 20`
+    becomes `size_t{GetHotRelocateCapKb()} << 10`, the gtests expecting 3<<20 expect 320<<10; the 1 MB case stays an explicit value).
+    Why: the point of the dense hot pool is an L2-resident instruction hot set. 320 KB = 62% of the 512 KB L2, leaving ~190 KB for the data/front cache/
+    thread state; the remaining hot code stays in the default pool and is served from the 16 MB L3 (15 MB of all code fits it). With 3 MB the hot pool is
+    6x the L2: dense but still not resident, the relocation work (copy, republish, 0103 chain re-pointing) is spent on code that cannot stay in L2, and it
+    evicts data from L2 and the front cache on every sweep. 3 MB is NOT harmful correctness-wise (the fallback path is the old default pool) but it wastes
+    translation time and gives no L2 gain beyond the first 320 KB. Caveat: the cap is first-come (relocation stops when full), so a 320 KB budget filled by
+    startup code hides later hot code: if the telemetry (0176 hot= pool_kb) shows the area full early, raise the cap to 512-768 (L3 side) rather than 3072.
+ 3. 0172 ThreadState layout: no number changes (6 hot lines per thread, ~100 KB total of which ~6 lines hot, fine for 512 KB). Only the justification text is
+    corrected: replace "(0157's front cache (256 KB = 6% of a 4 MB L2) ... it helps, not hurts; a 32 KB variant is not worth the extra collisions at this L2
+    size)" and the line "Assumption (owner, 2026-11-30): mp100 has a 4 MB L2 and 16 MB L3" with: "mp100 has a 512 KB L2 per core (4 MB is the sum of 8 cores) and a
+    shared 16 MB L3; 0157 now uses a 32 KB front cache (berberis.tc_front_kb), because 256 KB would be half of the L2; the criterion remains cache
+    lines touched per dispatch (way0 pc+host: one 32 B pair, one line)". The judgement 'the 256 KB variant helps' is REVERSED: at 256 KB it hurts L2 residency.
+ 4. 0174 code prefetch: `prefetcht1 [rip+256]` every 192 B -> DEFAULT OFF (word `prefetch` turns it on; `noprefetch` stays), and when on: `prefetcht2` (0f 18 1d + rel32,
+    modrm /3 instead of /2: 0x15 -> 0x1d, the byte after 0f 18), period 192 -> 256 B (kCodePrefetchPeriod), kCodePrefetchFirst 96 stays, ahead 256 stays.
+    Why: prefetcht1 asks for the line into L2 (and L3). With a 512 KB L2 and a ~320 KB hot set, a prefetch of a line that is never executed (the code
+    after a taken exit, cold paths 0123 already moves out of line, a straight-line run left by a branch) replaces a hot line: the pollution rate is the miss
+    rate of the prediction "this run continues for 4 more lines", which is not measured. The prefetch also costs 7 of every 192 bytes (3.5% more code in a
+    code footprint that is the problem). Since the hot set is now about the L2 size, a wrong prefetch hurts more than at 4 MB. The L3 (16 MB) holds all
+    code, so the miss the prefetch hides costs ~40-50 cycles, not DRAM. Keep the code (switch `prefetch`) so perf can A/B it (0176 telemetry) but ship it
+    OFF; if it is ever turned on prefer t2 (AMD/Intel: L2, lower priority than t1 hints in the hardware prefetcher queue) or nta; NEVER t0 (pollutes L1d).
+    Delta in 0174: `bool prefetch = true;` -> `false` in CodeLayoutConfig, ParseCodeLayout("on"/"off"/null): null = lane+pack on, prefetch off; the word
+    `on` stays all three; gtests: `ParseCodeLayout(nullptr).prefetch` expected false, ParseCodeLayout("prefetch").prefetch true.
+ 5. 0176 telemetry: `constexpr uint64_t kL2Bytes = 4u << 20` -> `kHostL2PerCoreBytes` (512 KB), `kL3Bytes = 16u << 20` -> `kHostL3Bytes` (16 MiB, unchanged);
+    include berberis/base/cache_geometry.h. heavy_vs_l2 = heavy bytes * 100 / 512 KB (a 3 MB heavy set prints 600%: that is correct: the hot set does not
+    fit the core's L2); code_vs_l3 = all code * 100 / 16 MiB (unchanged). Text fixes in the header and in the how-to-read notes: "L2 4 MB" -> "L2 512 KB
+    per core", "heavy_kb below 4096" -> "below 512", "hot-set size versus 4 MB (L2)" -> "versus 512 KB (L2) and 16 MB (L3)". Also read the L3 as
+    SHARED: other cores' code/data (SurfaceFlinger, the GPU driver) compete for the same 16 MB.
+ 6. 0154 (2 MiB aligned THP regions): KEEP, no change. Reason: the L1 iTLB has 64 entries (256 KB reach at 4 KB), the L2 TLB 512 entries (2 MB reach); 15 MB of code
+    = 3750 pages: it cannot fit at 4 KB, with 2 MiB pages it is 8 entries (even 16 MB L3 equivalent). The cache sizes do not affect this. Minor: a 320 KB hot
+    pool (item 2) sits in one 2 MiB page, 1.7 MB of that page stay untouched virtual space (physical THP is 2 MiB committed per pool: 4 pools = 8 MB: noticeable
+    but harmless).
+ 7. 0149 (code cap 512 MB): KEEP: it is a memory bound, not a cache bound.
+
+Risk: low. The new header is not used by anything in `m`; the deltas change sizes/defaults only: the front-cache index mask and size are generated
+into the probe from one runtime value (a mismatch between the C++ Publish/Lookup mask and the emitted AND would make every probe miss or, worse,
+read another set: both read the same GetTcFrontKb() value, cached in a function static, and the test must check Lookup vs emitted probe on a non
+default size); 32 KB front: more collisions than 256 KB (2 targets 4 KB*... apart share a set), costing only table walks, never wrong jumps.
+Expected gain (ESTIMATE): fewer L2 evictions of hot code and data in the 512 KB per-core L2; a few percent of front-end stalls at best; none of this was measured.
+How to test: translation_front_cache_test with berberis.tc_front_kb=8,32,256 (the test for the probe must run per size); HotRelocate tests with the 320 KB
+default and cap=3072; code_layout tests (prefetch default false); a game run with berberis.tc_front_kb=256 / hot_relocate_cap_kb=3072 vs defaults comparing
+0176 telemetry (front hit rate, l2d_cache_refill, frame spikes).
+Dependencies/overlap: the base diff is independent of 0131-0176; the deltas assume 0157, 0171, 0172, 0174, 0176 (apply last).
+
+diff --git a/base/Android.bp b/base/Android.bp
+index 302de77..0b6dcc0 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -92,6 +92,7 @@ cc_test_library {
+         "arena_test.cc",
+         "arena_zeroed_array_test.cc",
+         "bit_util_test.cc",
++        "cache_geometry_test.cc",  // apklayer patch (0188)
+         "float_test.cc",
+         "forever_alloc_test.cc",
+         "forever_pool_test.cc",
+diff --git a/base/cache_geometry_test.cc b/base/cache_geometry_test.cc
+new file mode 100644
+index 0000000..055c6b3
+--- /dev/null
++++ b/base/cache_geometry_test.cc
+@@ -0,0 +1,51 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0188)
++
++#include "gtest/gtest.h"
++
++#include "berberis/base/cache_geometry.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(CacheGeometry, TcFrontKb) {
++  EXPECT_EQ(ParseTcFrontKb(nullptr), 32u);
++  EXPECT_EQ(ParseTcFrontKb("16"), 16u);
++  EXPECT_EQ(ParseTcFrontKb("256"), 256u);
++  EXPECT_EQ(ParseTcFrontKb("48"), 32u);   // rounded down to a power of two
++  EXPECT_EQ(ParseTcFrontKb("4"), 32u);    // below the minimum: default
++  EXPECT_EQ(ParseTcFrontKb("junk"), 32u);
++  EXPECT_EQ(ParseTcFrontKb("2048"), 32u);
++}
++
++TEST(CacheGeometry, HotRelocateCapKb) {
++  EXPECT_EQ(ParseHotRelocateCapKb(nullptr), 320u);
++  EXPECT_EQ(ParseHotRelocateCapKb("3072"), 3072u);
++  EXPECT_EQ(ParseHotRelocateCapKb("0"), 320u);
++  EXPECT_EQ(ParseHotRelocateCapKb("12x"), 320u);
++}
++
++TEST(CacheGeometry, Constants) {
++  EXPECT_EQ(kHostL2PerCoreBytes, size_t{512} << 10);
++  EXPECT_EQ(kHostL3Bytes, size_t{16} << 20);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/base/include/berberis/base/cache_geometry.h b/base/include/berberis/base/cache_geometry.h
+new file mode 100644
+index 0000000..edcc2a2
+--- /dev/null
++++ b/base/include/berberis/base/cache_geometry.h
+@@ -0,0 +1,90 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0188): the cache geometry of the target host (mp100, verified with lscpu: 8 cores, per core L1i 32 KB, L1d 32 KB,
++// L2 512 KB; one shared L3 of 16 MiB) and the size tunables derived from it. The "4 MiB L2" of earlier notes is the SUM over 8 cores; the
++// translated game's main thread owns 512 KB. Patches 0157/0171/0174/0176 take their numbers from here.
++
++#ifndef BERBERIS_BASE_CACHE_GEOMETRY_H_
++#define BERBERIS_BASE_CACHE_GEOMETRY_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++constexpr size_t kHostL1iBytes = size_t{32} << 10;
++constexpr size_t kHostL1dBytes = size_t{32} << 10;
++constexpr size_t kHostL2PerCoreBytes = size_t{512} << 10;
++constexpr size_t kHostL3Bytes = size_t{16} << 20;  // shared by all cores
++
++// Defaults of the tunables (KiB).
++constexpr uint32_t kDefaultTcFrontKb = 32;           // 0157: 1024 sets x 2 ways x 16 B; 6% of the L2, one L1d worth at most
++constexpr uint32_t kDefaultHotRelocateCapKb = 320;   // 0171: dense hot code pool; 62% of the L2, the rest is for data and the front cache
++
++// Parses a decimal KiB value in [min_kb, max_kb]; anything else (null, junk, out of range) gives `def`.
++inline uint32_t ParseKb(const char* value, uint32_t def, uint32_t min_kb, uint32_t max_kb) {
++  if (value == nullptr) {
++    return def;
++  }
++  char* end = nullptr;
++  unsigned long kb = strtoul(value, &end, 10);
++  if (end == value || *end != '\0' || kb < min_kb || kb > max_kb) {
++    return def;
++  }
++  return static_cast<uint32_t>(kb);
++}
++
++// Rounds down to a power of two (kb >= 1).
++inline uint32_t RoundDownPow2(uint32_t kb) {
++  uint32_t p = 1;
++  while ((p << 1) != 0 && (p << 1) <= kb) {
++    p <<= 1;
++  }
++  return p;
++}
++
++// berberis.tc_front_kb / BERBERIS_TC_FRONT_KB: size of the 0157 front cache in KiB, a power of two in [8, 1024] (default 32).
++// A value outside the range gives the default, a non power of two is rounded down. Sets = kb * 1024 / 32 (2 ways x 16 B).
++inline uint32_t ParseTcFrontKb(const char* value) {
++  return RoundDownPow2(ParseKb(value, kDefaultTcFrontKb, 8, 1024));
++}
++inline uint32_t GetTcFrontKb() {
++  static const uint32_t kb = []() {
++    static const ConfigStr config("BERBERIS_TC_FRONT_KB", "berberis.tc_front_kb");
++    return ParseTcFrontKb(config.get());
++  }();
++  return kb;
++}
++
++// berberis.hot_relocate_cap_kb / BERBERIS_HOT_RELOCATE_CAP_KB: budget of the 0171 hot pool in KiB, [16, 4194303] (default 320).
++inline uint32_t ParseHotRelocateCapKb(const char* value) {
++  return ParseKb(value, kDefaultHotRelocateCapKb, 16, (1u << 22) - 1);
++}
++inline uint32_t GetHotRelocateCapKb() {
++  static const uint32_t kb = []() {
++    static const ConfigStr config("BERBERIS_HOT_RELOCATE_CAP_KB", "berberis.hot_relocate_cap_kb");
++    return ParseHotRelocateCapKb(config.get());
++  }();
++  return kb;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_CACHE_GEOMETRY_H_

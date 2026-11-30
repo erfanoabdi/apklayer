@@ -1,0 +1,570 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier SIMD/FP code size: shorter bit-identical SSE encodings, REX-free XMM temps, 1-insn MaskLow64, folded scalar FP operand (0192, berberis.lite_simd_compact)
+
+WHAT. Four byte savers for the NEON/FP code the lite tier emits, all behind one switch, none changing a result bit:
+ 1. LiteSimdAssembler (new lite_simd_assembler.h, LiteTranslator::Assembler is now this subclass of x86_64::Assembler): Movdqu x,[m]/[m],x -> Movups,
+    Movdqa x,x and Movdqu x,x -> Movaps, Pxor/Pand/Por -> Xorps/Andps/Orps (reg and memory forms), Punpcklqdq x,x -> Movlhps, Punpckldq/Punpckhdq ->
+    Unpcklps/Unpckhps. Each is the same 128-bit bit operation, one byte shorter (the 66/F3 prefix is gone). Counts of call sites in the lite
+    handlers: Movdqu 398, Movdqa 369, Pxor 312, Pand 200, Por 152, Punpck* 42 (~1470 sites, no handler edited). Movdqa with a memory operand,
+    Pandn (no Andnps in the assembler tables) and Pshufd (not equivalent) are left alone.
+ 2. XMM pool order (allocator.h): per-instruction temps are handed out from the back of the pool; the pool now ends xmm7,xmm6,xmm5,xmm4, so the
+    first four temps of every handler are xmm4-xmm7 (no REX prefix) instead of xmm15-xmm12 (REX on every instruction naming them: +1 byte each,
+    typically 3-5 instructions per NEON op). The front (0125 mappings, xmm0-xmm3) and the reserve arithmetic are unchanged: same 16 registers.
+ 3. MaskLow64 (Q=0 / D-form results, 96 sites): MOVQ xmm,xmm (F3 0F 7E, 4 bytes, 1 uop, zeroes bits 127:64) instead of PSLLDQ 8 + PSRLDQ 8
+    (10 bytes, 2 uops).
+ 4. FpDataProc2 FMUL/FDIV/FADD/FSUB of S and D: the second operand is a memory operand of the op (MULSS [rbp+disp32]) instead of a separate MOVSS/MOVSD
+    load into a temp: -4 bytes and one instruction per scalar FP op. First operand's load stays (it zeroes the upper lanes, 0112).
+MEASURED BY READING (not built). Unmapped path: every vector access is [rbp+disp32] (cpu.v is past the 127-byte disp8 reach: x0..x15 are the only
+guest fields within disp8, and CPUState is native-bridge ABI, so v0-v7 cannot be moved near rbp; a second base register would take one of the 13
+pool registers (all are guest-register mappings/temps) and every handler addresses [rbp+off] itself in ~1100 sites: rejected, more spills than
+bytes saved). A typical two-source D-form NEON op before: movdqu xn(REX) 9 + movdqu xm(REX) 9 + op(REX) 5 + 10 (mask) + movups store 8 = ~41
+bytes; after: 7+7+3+4+7 = ~28 (-30%). FADD s: 8+8+4+8=28 -> 8+8(op with mem)+8 = 24 + REX savings. Q-register LDR/STR/LDP/STP already use
+Movups since 0112 and keep the disp32 form (7 bytes, 8 with xmm8+; with 0125 mapped registers a 3-byte register move). Scalar FP does NOT
+go through a full state load/store: it is Movss/Movsd (4-byte+disp) in, op, one 16-byte Movups out. MXCSR/FPSR mirror: not touched (0138 owns it).
+RISK: low-medium. (a) Bit exactness: the replaced instructions perform no FP arithmetic and read no MXCSR; Xorps/Andps/Orps on a register or
+memory operand equal Pxor/Pand/Por bit for bit, and a legacy-SSE memory operand has the same 16-byte alignment rule in both; Movlhps/Unpcklps/
+Unpckhps equal Punpcklqdq/Punpckldq/Punpckhdq; Movq xmm,xmm zeroes bits 127:64 exactly like the shift pair; the folded scalar op reads 32/64
+bits of ThreadState (no alignment rule) and rounding, NaN selection (first operand), denormal/DAZ/FTZ handling and exception flags are the same
+as with a register operand, FPCR/FPSR handling is untouched (AllocTempSimdReg still marks fp_dirty_). (b) Bypass domain: integer-logic ops now
+issue as FP-domain ops on data that may come from integer ops: at most a 1-cycle bypass on some cores, none for loads/stores/moves on Zen 3.
+(c) XMM order: temps are interchangeable; no handler or exit stub uses a fixed XMM (checked: no Assembler::xmmN / as_.xmmN outside the allocator,
+no BLENDV/PCMPxSTRx/SHA256RNDS2 with implicit xmm0 in this base; a later patch emitting an implicit-xmm0 instruction must take xmm0 explicitly
+as 0152 does for SHA256RNDS2, which is front-allocated and unaffected). (d) The subclass hides base overloads by name: every hidden name has a
+`using`, the unlisted overloads (label operands, Movdqa with memory) are inherited. Compile points to check first: `using x86_64::Assembler::Movdqu`
+etc. with exact-signature overloads, Operand/XMMRegister names inside the subclass, Allocator::Reg's if-constexpr on XMMRegister.
+EXPECTED GAIN (ESTIMATE): 15-30% fewer bytes in NEON/FP-heavy lite code (the Unity float math), i.e. a few percent of the whole lite code
+(NEON/FP is ~17% of host instructions per the profile), plus 1 fewer instruction per scalar FP op and 1 fewer per D-form mask; front-end bytes
+per instruction are what limits this code. No effect on integer-only regions.
+TEST: new gtest file lite_translate_region_simd_compact_tests.cc (Android.bp srcs of the arm64 lite unit-test library): exact bytes of every
+converted form on/off, XMM temp order and distinct-register check, NEON and/orr/eor/add/zip (Q and D) and scalar fmul/fdiv/fadd/fsub (S, D, dst
+= source, special values: sNaN/qNaN payloads, denormals, inf, 0) run with the switch on and off over 12 seeds: identical vector state, flags
+and emulated_fpsr, fewer bytes on. Then lite_translate_region_exec_tests, differential_fuzz_tests, memory_differential_fuzz_tests,
+lite_translate_region_xmm_map_tests with the switch unset and with berberis.lite_simd_compact=off (byte-identical to the 0130 state).
+OFF: berberis.lite_simd_compact=off (env BERBERIS_LITE_SIMD_COMPACT=off), DEFAULT ON; read once per Assembler / Allocator / LiteTranslator
+(tests: SetLiteSimdCompactForTesting). Off emits the old bytes (the subclass forwards to the base calls; the pool order is the old array).
+DEPENDENCIES/OVERLAP: 0155 (peephole assembler) also replaces `using Assembler = x86_64::Assembler` with a subclass: stack them by deriving one
+from the other (LiteSimdAssembler : LitePeepholeAssembler, its same-register Movdqa/Movups drop then sees my forwarded Movaps/Movups calls: it
+must also match Movaps x,x); 0137 (xmm ALU and wide mapping) adds SIMD handlers that use the helpers I changed (they gain the savings, no
+conflict expected) and 0125/0132 (mapped Q moves) are untouched; 0138 (FPSR mirror) and 0172 (ThreadState layout: v stays at disp32, see above)
+independent; FpDataProc2 hunk may conflict textually with any patch editing the operand-load block (0137).
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..9ac5730 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index a61a349..ae18698 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -27,6 +27,8 @@
+ #include "berberis/base/config_globals.h"  // apklayer patch (0115): ConfigStr
+ #include "berberis/base/dependent_false.h"
+ 
++#include "lite_simd_compact.h"  // apklayer patch (0192)
++
+ namespace berberis {
+ 
+ template <typename RegType>
+@@ -129,6 +131,19 @@ inline constexpr x86_64::Assembler::XMMRegister
+                                                                x86_64::Assembler::xmm14,
+                                                                x86_64::Assembler::xmm15};
+ 
++// apklayer patch (0192): the XMM pool in an order whose BACK (the per-instruction temps, handed out from the end) starts with xmm4-xmm7: a
++// register below xmm8 needs no REX prefix, so the first four temps of every NEON/FP handler (a typical handler uses two to four) save one byte
++// in each instruction that names them (loads, stores, the op itself). The FRONT (permanent mappings, 0125: xmm0-xmm3) is unchanged, and so are
++// the pool size and the reserve arithmetic (the same 16 distinct registers: only which temp number is which register changes). Handlers never
++// name a fixed XMM (no implicit-xmm0 instruction is emitted); temps are interchangeable. Selected by berberis.lite_simd_compact.
++inline constexpr x86_64::Assembler::XMMRegister kAllocatableXmmCompact[] = {
++    x86_64::Assembler::xmm0,  x86_64::Assembler::xmm1,  x86_64::Assembler::xmm2,  x86_64::Assembler::xmm3,
++    x86_64::Assembler::xmm15, x86_64::Assembler::xmm14, x86_64::Assembler::xmm13, x86_64::Assembler::xmm12,
++    x86_64::Assembler::xmm11, x86_64::Assembler::xmm10, x86_64::Assembler::xmm9,  x86_64::Assembler::xmm8,
++    x86_64::Assembler::xmm7,  x86_64::Assembler::xmm6,  x86_64::Assembler::xmm5,  x86_64::Assembler::xmm4};
++static_assert(std::size(kAllocatableXmmCompact) == std::size(kAllocatableRegisters<x86_64::Assembler::XMMRegister>),
++              "the compact XMM order is a permutation of the pool");
++
+ template <typename RegType>
+ class Allocator {
+  public:
+@@ -189,9 +204,14 @@ class Allocator {
+ 
+   // Logical pool index (0 .. num_registers_ - 1) to the register: entries from the reserved one on shift down by one.
+   RegType Reg(uint32_t i) const {
++    if constexpr (std::is_same_v<RegType, x86_64::Assembler::XMMRegister>) {
++      if (compact_xmm_) return kAllocatableXmmCompact[i];  // apklayer patch (0192)
++    }
+     return kAllocatableRegisters<RegType>[(reserved_index_ != kNoIndex && i >= reserved_index_) ? i + 1 : i];
+   }
+ 
++  // apklayer patch (0192): read once per allocator (= per translation); only the XMM pool uses it.
++  bool compact_xmm_ = LiteSimdCompactEnabled();
+   uint32_t reserved_index_ = ReservedIndex();
+   uint32_t num_registers_ = std::size(kAllocatableRegisters<RegType>) - (reserved_index_ != kNoIndex ? 1 : 0);
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_assembler.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_assembler.h
+new file mode 100644
+index 0000000..6944cbe
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_assembler.h
+@@ -0,0 +1,106 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_ASSEMBLER_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_ASSEMBLER_H_
++
++#include "berberis/assembler/x86_64.h"
++
++#include "lite_simd_compact.h"
++
++namespace berberis {
++
++// apklayer patch (0192): x86_64::Assembler for the lite tier that emits the SHORTER form of some SSE moves and bitwise ops. Every pair below is
++// bit-for-bit the same operation on the whole 128-bit register (no arithmetic, no MXCSR use, no NaN/denormal handling, same memory operand
++// size and the same alignment rule for memory operands), only the encoding differs: the 0x66 / 0xF3 prefix byte of the integer form is gone.
++//   Movdqu x,[m] / [m],x        -> Movups    (F3 0F 6F/7F -> 0F 10/11)       -1 byte
++//   Movdqa x,x                  -> Movaps    (66 0F 6F    -> 0F 28)          -1 byte (Movdqa with a memory operand is left alone)
++//   Pxor / Pand / Por x,x|[m]   -> Xorps / Andps / Orps (66 0F EF/DB/EB -> 0F 57/54/56)  -1 byte (Pxor x,x stays a zeroing idiom)
++//   Punpcklqdq x,x              -> Movlhps   (66 0F 6C    -> 0F 16)          -1 byte (dst.lo kept, dst.hi = src.lo: identical)
++//   Punpckldq / Punpckhdq       -> Unpcklps / Unpckhps (66 0F 62/6A -> 0F 14/15)  -1 byte (same 32-bit interleave)
++// The only difference a CPU can show is the int/float bypass domain of the result (a cycle at most on some cores, none for loads/stores and
++// register moves on Zen 3). Pandn has no Andnps in the assembler tables and stays. Other overloads (label operands, Movdqa memory forms,
++// everything else) are inherited unchanged. compact_ is read once per translator (berberis.lite_simd_compact=off restores the old bytes).
++class LiteSimdAssembler : public x86_64::Assembler {
++ public:
++  explicit LiteSimdAssembler(MachineCode* code)
++      : x86_64::Assembler(code), compact_(LiteSimdCompactEnabled()) {}
++
++  using x86_64::Assembler::Movdqa;
++  using x86_64::Assembler::Movdqu;
++  using x86_64::Assembler::Pand;
++  using x86_64::Assembler::Por;
++  using x86_64::Assembler::Punpckhdq;
++  using x86_64::Assembler::Punpckldq;
++  using x86_64::Assembler::Punpcklqdq;
++  using x86_64::Assembler::Pxor;
++
++  void Movdqu(XMMRegister dst, XMMRegister src) {
++    if (compact_) Movaps(dst, src); else x86_64::Assembler::Movdqu(dst, src);
++  }
++  void Movdqu(XMMRegister dst, const Operand& src) {
++    if (compact_) Movups(dst, src); else x86_64::Assembler::Movdqu(dst, src);
++  }
++  void Movdqu(const Operand& dst, XMMRegister src) {
++    if (compact_) Movups(dst, src); else x86_64::Assembler::Movdqu(dst, src);
++  }
++  void Movdqa(XMMRegister dst, XMMRegister src) {
++    if (compact_) Movaps(dst, src); else x86_64::Assembler::Movdqa(dst, src);
++  }
++
++  void Pxor(XMMRegister dst, XMMRegister src) {
++    if (compact_) Xorps(dst, src); else x86_64::Assembler::Pxor(dst, src);
++  }
++  void Pxor(XMMRegister dst, const Operand& src) {
++    if (compact_) Xorps(dst, src); else x86_64::Assembler::Pxor(dst, src);
++  }
++  void Pand(XMMRegister dst, XMMRegister src) {
++    if (compact_) Andps(dst, src); else x86_64::Assembler::Pand(dst, src);
++  }
++  void Pand(XMMRegister dst, const Operand& src) {
++    if (compact_) Andps(dst, src); else x86_64::Assembler::Pand(dst, src);
++  }
++  void Por(XMMRegister dst, XMMRegister src) {
++    if (compact_) Orps(dst, src); else x86_64::Assembler::Por(dst, src);
++  }
++  void Por(XMMRegister dst, const Operand& src) {
++    if (compact_) Orps(dst, src); else x86_64::Assembler::Por(dst, src);
++  }
++
++  void Punpcklqdq(XMMRegister dst, XMMRegister src) {
++    if (compact_) Movlhps(dst, src); else x86_64::Assembler::Punpcklqdq(dst, src);
++  }
++  void Punpckldq(XMMRegister dst, XMMRegister src) {
++    if (compact_) Unpcklps(dst, src); else x86_64::Assembler::Punpckldq(dst, src);
++  }
++  void Punpckldq(XMMRegister dst, const Operand& src) {
++    if (compact_) Unpcklps(dst, src); else x86_64::Assembler::Punpckldq(dst, src);
++  }
++  void Punpckhdq(XMMRegister dst, XMMRegister src) {
++    if (compact_) Unpckhps(dst, src); else x86_64::Assembler::Punpckhdq(dst, src);
++  }
++  void Punpckhdq(XMMRegister dst, const Operand& src) {
++    if (compact_) Unpckhps(dst, src); else x86_64::Assembler::Punpckhdq(dst, src);
++  }
++
++ private:
++  const bool compact_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_ASSEMBLER_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_compact.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_compact.h
+new file mode 100644
+index 0000000..46a43c1
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_simd_compact.h
+@@ -0,0 +1,48 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_COMPACT_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_COMPACT_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// apklayer patch (0192): ON unless BERBERIS_LITE_SIMD_COMPACT=off (property berberis.lite_simd_compact=off). Selects the shorter, bit-identical
++// encodings of the lite tier's SIMD/FP code (lite_simd_assembler.h), the REX-free temp order of the XMM pool (allocator.h), the 1-instruction
++// zeroing of the upper half (MaskLow64) and the memory-operand form of scalar FP arithmetic (FpDataProc2). Off = the code of the 0130 state.
++// Tests: SetLiteSimdCompactForTesting(0/1) overrides the setting (-1 = follow it again); read once per Assembler / Allocator construction.
++inline std::atomic<int> g_lite_simd_compact_override{-1};
++
++inline void SetLiteSimdCompactForTesting(int mode) { g_lite_simd_compact_override.store(mode); }
++
++inline bool LiteSimdCompactEnabled() {
++  int override_value = g_lite_simd_compact_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_SIMD_COMPACT", "berberis.lite_simd_compact");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SIMD_COMPACT_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc
+new file mode 100644
+index 0000000..8085730
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc
+@@ -0,0 +1,190 @@
++// apklayer patch (0192): SIMD/FP code size (berberis.lite_simd_compact). Checks (1) the exact bytes of the shorter encodings of
++// LiteSimdAssembler against the long ones, (2) the XMM temp order of the allocator, (3) guest code with NEON/FP instructions run with the
++// switch on and off: identical guest state, fewer code bytes with it on.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/assembler/x86_64.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "allocator.h"
++#include "lite_simd_assembler.h"
++#include "lite_simd_compact.h"
++
++namespace berberis {
++
++namespace {
++
++using A = x86_64::Assembler;
++
++std::vector<uint8_t> Emit(bool compact, void (*emit)(LiteSimdAssembler*)) {
++  SetLiteSimdCompactForTesting(compact ? 1 : 0);
++  MachineCode code;
++  LiteSimdAssembler as(&code);
++  emit(&as);
++  SetLiteSimdCompactForTesting(-1);
++  const uint8_t* p = code.AddrAs<uint8_t>(0);
++  return std::vector<uint8_t>(p, p + code.install_size());
++}
++
++class Arm64LiteSimdCompactTest : public ::testing::Test {
++ protected:
++  void TearDown() override { SetLiteSimdCompactForTesting(-1); }
++};
++
++TEST_F(Arm64LiteSimdCompactTest, EncodingsOn) {
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Pxor(A::xmm4, A::xmm4); }), (std::vector<uint8_t>{0x0F, 0x57, 0xE4}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Pand(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x54, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Por(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x56, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Movdqa(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x28, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Movdqu(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x28, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Movdqu(A::xmm4, {.base = A::rbp, .disp = 0x200}); }),
++            (std::vector<uint8_t>{0x0F, 0x10, 0xA5, 0x00, 0x02, 0x00, 0x00}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Movdqu({.base = A::rbp, .disp = 0x200}, A::xmm4); }),
++            (std::vector<uint8_t>{0x0F, 0x11, 0xA5, 0x00, 0x02, 0x00, 0x00}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Punpcklqdq(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x16, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Punpckldq(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x14, 0xE5}));
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Punpckhdq(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x0F, 0x15, 0xE5}));
++  // Not converted forms still work: Movdqa with a memory operand stays 66 0F 6F.
++  EXPECT_EQ(Emit(true, [](LiteSimdAssembler* a) { a->Movdqa(A::xmm4, {.base = A::rbp, .disp = 0x10}); }),
++            (std::vector<uint8_t>{0x66, 0x0F, 0x6F, 0x65, 0x10}));
++}
++
++TEST_F(Arm64LiteSimdCompactTest, EncodingsOff) {
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Pxor(A::xmm4, A::xmm4); }), (std::vector<uint8_t>{0x66, 0x0F, 0xEF, 0xE4}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Pand(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x66, 0x0F, 0xDB, 0xE5}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Por(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x66, 0x0F, 0xEB, 0xE5}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Movdqa(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x66, 0x0F, 0x6F, 0xE5}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Movdqu(A::xmm4, {.base = A::rbp, .disp = 0x200}); }),
++            (std::vector<uint8_t>{0xF3, 0x0F, 0x6F, 0xA5, 0x00, 0x02, 0x00, 0x00}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Punpcklqdq(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x66, 0x0F, 0x6C, 0xE5}));
++  EXPECT_EQ(Emit(false, [](LiteSimdAssembler* a) { a->Punpckldq(A::xmm4, A::xmm5); }), (std::vector<uint8_t>{0x66, 0x0F, 0x62, 0xE5}));
++}
++
++TEST_F(Arm64LiteSimdCompactTest, XmmTempOrder) {
++  SetLiteSimdCompactForTesting(1);
++  Allocator<A::XMMRegister> on;
++  EXPECT_EQ(on.AllocTemp().value(), A::xmm4);
++  EXPECT_EQ(on.AllocTemp().value(), A::xmm5);
++  EXPECT_EQ(on.AllocTemp().value(), A::xmm6);
++  EXPECT_EQ(on.AllocTemp().value(), A::xmm7);
++  EXPECT_EQ(on.AllocTemp().value(), A::xmm8);
++  on.FreeTemps();
++  EXPECT_EQ(on.Alloc().value(), A::xmm0);  // permanent mappings (0125) keep the front
++  EXPECT_EQ(on.Alloc().value(), A::xmm1);
++  // All 12 temps beside 4 mappings are distinct registers.
++  Allocator<A::XMMRegister> full;
++  for (int i = 0; i < 4; i++) ASSERT_TRUE(full.Alloc().has_value());
++  unsigned seen = 0;
++  for (int i = 0; i < 12; i++) {
++    auto r = full.AllocTemp();
++    ASSERT_TRUE(r.has_value());
++    seen |= 1u << r.value().GetPhysicalIndex();
++  }
++  EXPECT_EQ(seen, 0xFFF0u);
++  SetLiteSimdCompactForTesting(0);
++  Allocator<A::XMMRegister> off;
++  EXPECT_EQ(off.AllocTemp().value(), A::xmm15);
++}
++
++constexpr uint32_t V(unsigned rd, unsigned rn, unsigned rm) { return (rm << 16) | (rn << 5) | rd; }
++
++// NEON bitwise / add / zip (Q and D forms) and scalar FP arithmetic on the special values below.
++std::vector<uint32_t> NeonFpCode() {
++  return {
++      0x4E201C00u | V(3, 0, 1),  // and v3.16b, v0.16b, v1.16b
++      0x4EA01C00u | V(4, 0, 1),  // orr v4.16b, v0.16b, v1.16b
++      0x6E201C00u | V(5, 0, 1),  // eor v5.16b, v0.16b, v1.16b
++      0x0E201C00u | V(6, 2, 1),  // and v6.8b, v2.8b, v1.8b   (MaskLow64)
++      0x0EA01C00u | V(7, 2, 3),  // orr v7.8b
++      0x2E201C00u | V(8, 2, 3),  // eor v8.8b
++      0x0E208400u | V(9, 0, 1),  // add v9.8b, v0.8b, v1.8b
++      0x4E803800u | V(10, 0, 1),  // zip1 v10.4s
++      0x4E807800u | V(11, 0, 1),  // zip2 v11.4s
++      0x4EC03800u | V(12, 2, 3),  // zip1 v12.2d
++      0x1E200800u | V(13, 0, 1),  // fmul s13, s0, s1
++      0x1E201800u | V(14, 0, 1),  // fdiv s14, s0, s1
++      0x1E202800u | V(15, 0, 1),  // fadd s15, s0, s1
++      0x1E203800u | V(16, 0, 1),  // fsub s16, s0, s1
++      0x1E600800u | V(17, 2, 3),  // fmul d17, d2, d3
++      0x1E601800u | V(18, 2, 3),  // fdiv d18, d2, d3
++      0x1E602800u | V(19, 2, 3),  // fadd d19, d2, d3
++      0x1E603800u | V(20, 2, 3),  // fsub d20, d2, d3
++      0x1E202800u | V(0, 0, 0),   // fadd s0, s0, s0 (destination = both sources)
++      0x1E600800u | V(2, 2, 3),   // fmul d2, d2, d3
++      0x1E203800u | V(21, 21, 21),  // fsub s21, s21, s21 (uninitialised pattern)
++  };
++}
++
++void Seed(ThreadState* state, unsigned variant) {
++  static const uint32_t kSpecial[] = {0x7FA00001u, 0x7FC00123u, 0xFFA5A5A5u, 0x00000001u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x007FFFFFu,
++                                      0x3F800000u, 0x40490FDBu, 0x00000000u, 0x7F7FFFFFu};
++  for (unsigned v = 0; v < 32; v++) {
++    uint8_t bytes[16];
++    for (unsigned i = 0; i < 16; i++) bytes[i] = static_cast<uint8_t>(0xA0 + v * 3 + i * 7 + variant);
++    std::memcpy(&state->cpu.v[v], bytes, 16);
++  }
++  for (unsigned v = 0; v < 4; v++) {
++    for (unsigned i = 0; i < 4; i++) {
++      uint32_t w = kSpecial[(v * 5 + i * 3 + variant) % 12];
++      std::memcpy(reinterpret_cast<uint8_t*>(&state->cpu.v[v]) + i * 4, &w, 4);
++    }
++  }
++}
++
++uint32_t RunOne(const std::vector<uint32_t>& code, ThreadState* state, bool compact) {
++  SetLiteSimdCompactForTesting(compact ? 1 : 0);
++  GuestAddr start = ToGuestAddr(code.data());
++  state->cpu.insn_addr = start;
++  MachineCode machine_code;
++  auto [success, stop] = TryLiteTranslateRegion(start,
++                                                &machine_code,
++                                                LiteTranslateParams{
++                                                    .end_pc = start + code.size() * 4,
++                                                    .allow_dispatch = false,
++                                                });
++  SetLiteSimdCompactForTesting(-1);
++  EXPECT_TRUE(success);
++  EXPECT_EQ(stop, start + code.size() * 4);
++  uint32_t size = machine_code.install_size();
++  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++  TestingRunGeneratedCode(state, AsHostCode(host_code), stop);
++  EXPECT_EQ(state->cpu.insn_addr, stop);
++  return size;
++}
++
++TEST_F(Arm64LiteSimdCompactTest, NeonFpSameStateFewerBytes) {
++  std::vector<uint32_t> code = NeonFpCode();
++  for (unsigned variant = 0; variant < 12; variant++) {
++    ThreadState on = {};
++    ThreadState off = {};
++    Seed(&on, variant);
++    Seed(&off, variant);
++    uint32_t size_on = RunOne(code, &on, true);
++    uint32_t size_off = RunOne(code, &off, false);
++    EXPECT_LT(size_on, size_off) << "variant " << variant;
++    for (unsigned v = 0; v < 32; v++) {
++      EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << "variant " << variant << " v" << v;
++    }
++    EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << "variant " << variant;
++    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << "variant " << variant;
++    if (variant == 0) {
++      // Estimate to read from the log: the saving on this mixed block.
++      printf("lite_simd_compact: %u bytes off, %u bytes on (%.1f%%)\n", size_off, size_on, 100.0 * (size_off - size_on) / size_off);
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..af0f4ef 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -40,6 +40,8 @@
+ #include "berberis/runtime_primitives/platform.h"
+ 
+ #include "allocator.h"
++#include "lite_simd_assembler.h"  // apklayer patch (0192)
++#include "lite_simd_compact.h"  // apklayer patch (0192)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
+ 
+@@ -48,7 +50,8 @@ namespace berberis {
+ class LiteTranslator {
+  public:
+   // Use x86_64::Assembler directly since there is no ARM64-specific MacroAssembler yet.
+-  using Assembler = x86_64::Assembler;
++  // apklayer patch (0192): LiteSimdAssembler (shorter bit-identical SSE encodings, berberis.lite_simd_compact) derives from x86_64::Assembler.
++  using Assembler = LiteSimdAssembler;
+   using Decoder = Decoder<SemanticsPlayer<LiteTranslator>>;
+   using Register = Assembler::Register;
+   static constexpr auto no_register = Assembler::no_register;
+@@ -485,7 +488,12 @@ class LiteTranslator {
+     }
+   }
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
++  // apklayer patch (0192): MOVQ xmm,xmm copies the low 64 bits and zeroes bits 127:64 (4 bytes, 1 uop) instead of PSLLDQ+PSRLDQ (10 bytes, 2 uops).
+   void MaskLow64(SimdRegister xmm) {
++    if (simd_compact_) {
++      as_.Movq(xmm, xmm);
++      return;
++    }
+     as_.Pslldq(xmm, int8_t{8});
+     as_.Psrldq(xmm, int8_t{8});
+   }
+@@ -926,6 +934,7 @@ class LiteTranslator {
+   }
+ 
+   Assembler as_;
++  const bool simd_compact_ = LiteSimdCompactEnabled();  // apklayer patch (0192)
+   bool success_;
+   GuestAddr pc_;
+   const GuestAddr start_pc_;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index 162851a..183920f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -830,10 +830,17 @@
+     SimdRegister xmm_m = AllocTempSimdReg();
+     if (!success()) { return; }
+ 
++    // apklayer patch (0192): FMUL/FDIV/FADD/FSUB of S/D read the second operand straight from ThreadState (MULSS/DIVSS/ADDSS/SUBSS and the SD forms
++    // take a 32/64-bit memory operand, no alignment rule, same arithmetic, same NaN / denormal / rounding behaviour as with a register): the
++    // separate MOVSS/MOVSD load (8 bytes) goes, the op grows by the 4-byte displacement. The first operand keeps its load: it zeroes the upper
++    // lanes the single store below relies on (0112). Not for FP16 (converted first) nor min/max/FNMUL (they use xmm_m as a register).
++    const bool fold_m = simd_compact_ && !is_half && args.opcode <= 0b0011;
++    const Assembler::Operand m_mem = {.base = Assembler::rbp, .disp = src_m_off};
++
+     // Load operands.
+     if (is_double) {
+       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+-      as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
++      if (!fold_m) as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+     } else if (is_half) {
+       as_.Pxor(xmm_n, xmm_n);
+       as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
+@@ -843,25 +850,29 @@
+       as_.Vcvtph2ps(xmm_m, xmm_m);
+     } else {
+       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+-      as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
++      if (!fold_m) as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+     }
+ 
+     // Perform operation: result in xmm_n. FP16 reuses the SS form because the
+     // value already lives as binary32 in lane 0.
+     switch (args.opcode) {
+       case 0b0000:  // FMUL
++        if (fold_m) { if (is_double) as_.Mulsd(xmm_n, m_mem); else as_.Mulss(xmm_n, m_mem); break; }  // apklayer patch (0192)
+         if (is_double) as_.Mulsd(xmm_n, xmm_m);
+         else as_.Mulss(xmm_n, xmm_m);
+         break;
+       case 0b0001:  // FDIV
++        if (fold_m) { if (is_double) as_.Divsd(xmm_n, m_mem); else as_.Divss(xmm_n, m_mem); break; }  // apklayer patch (0192)
+         if (is_double) as_.Divsd(xmm_n, xmm_m);
+         else as_.Divss(xmm_n, xmm_m);
+         break;
+       case 0b0010:  // FADD
++        if (fold_m) { if (is_double) as_.Addsd(xmm_n, m_mem); else as_.Addss(xmm_n, m_mem); break; }  // apklayer patch (0192)
+         if (is_double) as_.Addsd(xmm_n, xmm_m);
+         else as_.Addss(xmm_n, xmm_m);
+         break;
+       case 0b0011:  // FSUB
++        if (fold_m) { if (is_double) as_.Subsd(xmm_n, m_mem); else as_.Subss(xmm_n, m_mem); break; }  // apklayer patch (0192)
+         if (is_double) as_.Subsd(xmm_n, xmm_m);
+         else as_.Subss(xmm_n, xmm_m);
+         break;

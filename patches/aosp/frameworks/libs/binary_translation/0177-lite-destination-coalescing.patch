@@ -1,0 +1,955 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier writes integer results straight into the destination's mapped host register, flags-only CMP/TST, no operand copies (0177, berberis.lite_coalesce, default ON)
+
+What: the lite emitters computed every result in a fresh temporary (`mov tmp,src1; op tmp,src2`) and SetReg then copied it to the destination's
+  mapped register (`mov rd,tmp`): two reg-to-reg moves per three-address op, plus a copy of the second operand for every shifted-register form
+  (EmitShift always did `mov op2,src2`, also for shift 0), a result for CMP/TST that nobody reads, and mask registers loaded for BFI/UBFX.
+  Now the semantics player calls LiteTranslator::PrepareDest(rd) right before the emitter of AddSubImm, LogicalImm, LogicalShiftedReg (and the
+  MOV Wd,Wn copy), AddSubShiftedReg, Bitfield, ConditionalSelect, LDR (immediate, register) -- after the sources were fetched. PrepareDest maps rd
+  exactly as SetReg would (no load) and records its host register as a hint valid for this instruction only (pc-tagged; cleared by SetReg,
+  FreeTempRegs and the first TakeDest). The emitters take it via TakeDest(avoid..) (a fresh temporary when the hint is one of the registers the
+  emitter still reads after its first write) and then:
+  - skip `mov res,src1` when res == src1 (32-bit forms only when a following 32-bit ALU op zero-extends anyway), so `add x1,x1,#4`, `and w2,w2,#0xff`,
+    `lsl x3,x3,#2`, `csel x5,x5,x6` lose both moves; SetReg's own self-move check removes the final copy;
+  - commutative ops (ADD, AND, ORR, EOR) with rd == src2 swap the operands (`add x1,x0,x1` -> `add rd,x0`); SUB with rd == src2 uses a temporary;
+  - shifted-register forms with shift 0 (and no inversion) use src2 in place (no `mov op2,src2`);
+  - CMP (SUBS to xzr: imm, shifted reg) is `cmp`, TST/ANDS to xzr (imm, reg) is `test`: no result, no copy; DeferStoreArmNZCV as before (x86 CMP/TEST
+    flags are those of SUB/AND);
+  - loads write `mov rd,[mem]` / movzx / movsx directly (LoadUntagged got an optional dest argument; Load takes the hint);
+  - BFM (BFI/BFXIL) whose destination is its own input: field built in one temporary, then `and rd,~mask; or rd,field` in place (was: res, mask_reg, keep
+    temporaries, 3 movs of dst_val/masks and the final copy); UBFX/UBFIZ 64-bit masks below 2^31 are `and r,imm32` (no mask register);
+  - CSINC fused on live flags is one `lea fused,[src2+1]` + cmov; the false value of CSEL/CSINC/CSINV is formed in the destination (not when it is src1,
+    which the cmov reads last). The 32-bit cmov zero-extends the destination whether or not the condition holds, so skipping the mov when fused == src2 is exact.
+  SWITCH: berberis.lite_coalesce=off (property) / BERBERIS_LITE_COALESCE=off (env); LiteTranslateParams::lite_coalesce (tests). Off = byte-identical code
+  to the base (every changed branch is gated on the hint, the in-place flag or the switch; with the hint absent `res != src` is always true).
+  The class split is only the emitters read for this patch (not measured per class); not converted (still temp + copy): variable shifts and DIV (rcx/rdx
+  save and restore), MUL/MADD, AddSubExtendedReg, ADC/SBC, CCMP, MOVZ/MOVK (0107/0130 own that path), pre/post-index and pair loads, atomics.
+Risk: MEDIUM. A result written into the destination before the emitter has finished reading its operands. Every converted emitter was checked for
+  its read-after-first-write operands: the hint is refused (TakeDest avoid) for src1 of CSEL (cmov reads it last), for src2 of SUB and of the non-commutative
+  forms, and for a copied/inverted op2; BFM takes the in-place path only when the hint IS dst_val and reads src into the temporary before touching it;
+  Load: `mov rd,[base+off]` reads the base before writing (x86 semantics) and a faulting access writes nothing, so a recovery stub (which stores the
+  registers modified BEFORE the instruction, rd is marked modified by SetReg after the load) sees the old rd; LDP/pre/post-index/atomics/exclusives
+  do not take the hint (they call LoadUntagged without dest; a faulted second element would otherwise leave the first written). The hint is tied to pc_,
+  so an emitter reached outside the player (LDR literal, 0121 merged accesses, 0130 constant folding, atomics) cannot pick up a stale one. Mapping rd one
+  step earlier than SetReg did takes the same Alloc (6 temporaries stay reserved); on a full pool the hint is simply absent. Lazy constants (0130): SetReg
+  still KillConst()s rd; sources are materialized by GetReg before PrepareDest. NZCV: only mov/lea/not changed, none touches EFLAGS; `cmp`/`test` leave
+  the same ARM flags as `sub`/`and` (is_sub deferral unchanged).
+Expected gain (ESTIMATE, not measured): the profile says 32% of host instructions are reg-reg mov/lea; the converted classes are the bulk of the integer
+  ALU/bitfield/csel/load traffic, so roughly a third to a half of those moves go away: ~10-15% fewer host instructions in integer-heavy code, ~5-8%
+  smaller lite code (fewer bytes through the 512 KB L2 and the front end); loads (`ldr x1,[x0,#8]` no longer ends in a `mov`) and CMP/TST (3 insns -> 1) are the
+  most frequent single cases. Floats/SIMD unchanged.
+How to test: new lite_translate_region_coalesce_tests (in the unit-test Android.bp): ~100 ALU/bitfield/csel/load instructions with every rd/rn/rm aliasing,
+  32/64-bit, flags with and without a destination, 5 register states, and each instruction alone after a CMP: ON vs OFF must give the same x0-x30, sp and
+  NZCV, and ON must be smaller (EXPECT_LT of install_size). Then the lite exec/recovery/loop tests (unchanged expectations) and LiteDiffHarness / the
+  differential fuzz tests with the switch on and off, then a game.
+Dependencies/overlap: lite_translator_integer_ctrl.inc is also edited by 0131-0176 (compare-branch fusion 0131, redundant-access elimination 0144, peephole
+  0155, known-bits 0134): those that add their own fast path in front of these emitters are unaffected; ones that change the bodies of AddSubImm/AddSubShiftedReg/
+  LogicalShiftedReg/ConditionalSelect/Bitfield/LoadUntagged will need a trivial merge (TakeDest replaces AllocTempReg for the result; `res != src` guards the movs).
+  0155's peephole would additionally catch a few leftover `mov r,r`. Shares semantics_player.h (one new hook, SFINAE: other listeners unaffected).
+---
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 340608c..5283ac0 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -36,6 +36,7 @@ class SemanticsPlayer {
+   void AddSubImm(const typename Decoder::AddSubImmArgs& args) {
+     // Rn=31 means SP for ADD/SUB (immediate).
+     Register src = GetRegOrSp(args.src);
++    if (args.set_flags || args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->AddSubImm(args.is_sub, args.set_flags, args.is_64bit,
+                                            src, args.imm);
+     if (args.set_flags) {
+@@ -58,6 +59,7 @@ class SemanticsPlayer {
+ 
+   void LogicalImm(const typename Decoder::LogicalImmArgs& args) {
+     Register src = GetRegOrZero(args.src);
++    if (args.opcode == Decoder::LogicalImmOpcode::kAnds || args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->LogicalImm(args.opcode, args.is_64bit, src, args.imm);
+     if (args.opcode == Decoder::LogicalImmOpcode::kAnds) {
+       // ANDS: Rd=31 means ZR (write flags only).
+@@ -99,6 +101,7 @@ class SemanticsPlayer {
+     Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm)
+                            ? GetRegOrZero(args.dst)
+                            : listener_->GetImm(0);
++    PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->Bitfield(args.opcode, args.is_64bit, dst_val, src,
+                                           args.immr, args.imms);
+     SetRegOrIgnore(args.dst, result);
+@@ -152,6 +155,7 @@ class SemanticsPlayer {
+       Register data = GetRegOrZero(args.rt);
+       listener_->Store(args.size, base, args.offset, data);
+     } else {
++      PrepareDest(args.rt);  // apklayer patch (0177)
+       Register result = listener_->Load(args.size, args.is_signed, args.is_64bit_target,
+                                         base, args.offset);
+       SetRegOrIgnore(args.rt, result);
+@@ -238,6 +242,7 @@ class SemanticsPlayer {
+       listener_->StoreReg(args.size, base, offset_reg, args.extend_type,
+                           args.shift_amount, data);
+     } else {
++      PrepareDest(args.rt);  // apklayer patch (0177)
+       Register result = listener_->LoadReg(args.size, args.is_signed, args.is_64bit_target,
+                                            base, offset_reg, args.extend_type,
+                                            args.shift_amount);
+@@ -272,11 +277,13 @@ class SemanticsPlayer {
+         args.shift_amount == 0) {
+       Register src = GetRegOrZero(args.src2);
+       bool needs_zero_extend = !args.is_64bit && args.src2 != 31;
++      if (needs_zero_extend && args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0177)
+       SetRegOrIgnore(args.dst, needs_zero_extend ? listener_->Copy32(src) : src);
+       return;
+     }
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->LogicalShiftedReg(args.opcode, args.is_64bit, args.invert,
+                                                    src1, src2, args.shift_type,
+                                                    args.shift_amount);
+@@ -286,6 +293,7 @@ class SemanticsPlayer {
+   void AddSubShiftedReg(const typename Decoder::AddSubShiftedRegArgs& args) {
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->AddSubShiftedReg(args.is_sub, args.set_flags, args.is_64bit,
+                                                   src1, src2, args.shift_type,
+                                                   args.shift_amount);
+@@ -310,6 +318,7 @@ class SemanticsPlayer {
+   void ConditionalSelect(const typename Decoder::ConditionalSelectArgs& args) {
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->ConditionalSelect(args.opcode, args.is_64bit,
+                                                    src1, src2, args.cond);
+     SetRegOrIgnore(args.dst, result);
+@@ -650,6 +659,16 @@ class SemanticsPlayer {
+ 
+  private:
+   // ARM64: register 31 as zero register.
++  // apklayer patch (0177): tells a listener that has PrepareDest (the lite translator) which guest register the next result is written to
++  // (31: the zero register, no write); other listeners (the heavy optimizer's frontend) ignore it.
++  template <class L>
++  static auto PrepareDestImpl(L* listener, uint8_t reg, int) -> decltype(listener->PrepareDest(reg), void()) {
++    listener->PrepareDest(reg);
++  }
++  template <class L>
++  static void PrepareDestImpl(L*, uint8_t, long) {}
++  void PrepareDest(uint8_t reg) { PrepareDestImpl(listener_, reg, 0); }
++
+   Register GetRegOrZero(uint8_t reg) {
+     return reg == 31 ? listener_->GetImm(0) : listener_->GetReg(reg);
+   }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..09007a4 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_coalesce_tests.cc",  // apklayer patch (0177)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc
+new file mode 100644
+index 0000000..3e3aaba
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc
+@@ -0,0 +1,170 @@
++// apklayer patch (0177): destination coalescing in the lite translator (LiteTranslateParams::lite_coalesce). The same straight-line integer
++// code is translated with the switch on and off and run from several register states: every guest register and the flags must be equal,
++// and the coalesced code must be smaller (the point of the patch). The sequences alias destination and sources in every position
++// (rd == rn, rd == rm, rd == both), mix 32/64-bit forms, flag setters whose result is dropped (CMP/TST), and register pressure.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t AddSubImm(unsigned sf, unsigned op, unsigned s, unsigned imm, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | (s << 29) | 0x11000000u | (imm << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t AddSubReg(unsigned sf, unsigned op, unsigned s, unsigned shift, unsigned rm, unsigned imm6, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | (s << 29) | 0x0B000000u | (shift << 22) | (rm << 16) | (imm6 << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t LogReg(unsigned sf, unsigned opc, unsigned n, unsigned shift, unsigned rm, unsigned imm6, unsigned rn, unsigned rd) {
++  return (sf << 31) | (opc << 29) | 0x0A000000u | (shift << 22) | (n << 21) | (rm << 16) | (imm6 << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t LogImm(unsigned sf, unsigned opc, unsigned n, unsigned immr, unsigned imms, unsigned rn, unsigned rd) {
++  return (sf << 31) | (opc << 29) | 0x12000000u | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++}
++// opc: 0 SBFM, 1 BFM, 2 UBFM.
++constexpr uint32_t Bfm(unsigned sf, unsigned opc, unsigned immr, unsigned imms, unsigned rn, unsigned rd) {
++  return (sf << 31) | (opc << 29) | 0x13000000u | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t Csel(unsigned sf, unsigned op, unsigned o2, unsigned rm, unsigned cond, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | 0x1A800000u | (rm << 16) | (cond << 12) | (o2 << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t LdrImm(unsigned size, unsigned off, unsigned rn, unsigned rt) {
++  return (size << 30) | 0x39400000u | ((off >> size) << 10) | (rn << 5) | rt;
++}
++constexpr uint32_t LdrReg(unsigned size, unsigned rm, unsigned option, unsigned s, unsigned rn, unsigned rt) {
++  return (size << 30) | 0x38600800u | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t Mov32(unsigned rm, unsigned rd) { return 0x2A0003E0u | (rm << 16) | rd; }
++
++static_assert(AddSubImm(1, 1, 1, 0x10, 3, 31) == 0xF100407Fu);  // cmp x3, #16
++static_assert(AddSubReg(1, 1, 1, 0, 2, 0, 1, 31) == 0xEB02003Fu);  // cmp x1, x2
++static_assert(LogReg(1, 3, 0, 0, 2, 0, 1, 31) == 0xEA02003Fu);  // tst x1, x2
++static_assert(LogImm(1, 3, 1, 0, 7, 2, 31) == 0xF2401C5Fu);  // tst x2, #0xff
++static_assert(Bfm(1, 2, 8, 11, 2, 1) == 0xD3482C41u);  // ubfx x1, x2, #8, #4
++static_assert(Bfm(1, 1, 56, 3, 2, 1) == 0xB3780C41u);  // bfi x1, x2, #8, #4
++static_assert(Csel(1, 0, 1, 3, 1, 2, 1) == 0x9A831441u);  // csinc x1, x2, x3, ne
++static_assert(LdrImm(3, 8, 0, 1) == 0xF9400401u);  // ldr x1, [x0, #8]
++static_assert(LdrReg(3, 9, 3, 1, 0, 1) == 0xF8697801u);  // ldr x1, [x0, x9, lsl #3]
++static_assert(Mov32(2, 1) == 0x2A0203E1u);  // mov w1, w2
++
++// All the instructions below read x0 (a valid buffer), x9 (a small index) and never write them.
++std::vector<uint32_t> Sequence() {
++  return {
++      // ADD/SUB immediate: rd != rn, rd == rn, 32-bit, flags with and without a destination.
++      AddSubImm(1, 0, 0, 5, 1, 2), AddSubImm(1, 0, 0, 7, 2, 2), AddSubImm(0, 1, 0, 9, 3, 4), AddSubImm(1, 0, 1, 3, 4, 5),
++      AddSubImm(1, 1, 1, 0x10, 5, 31), AddSubImm(0, 1, 1, 0x20, 4, 31), AddSubImm(1, 0, 0, 0, 5, 6), AddSubImm(0, 0, 0, 0, 6, 6),
++      // ADD/SUB shifted register: aliasing in every position, lsl 0..3 (lea) and other shifts, CMP and CMN.
++      AddSubReg(1, 0, 0, 0, 2, 0, 1, 3), AddSubReg(1, 0, 0, 0, 3, 0, 1, 3), AddSubReg(1, 0, 0, 0, 3, 0, 3, 3), AddSubReg(1, 1, 0, 0, 3, 0, 1, 3),
++      AddSubReg(1, 1, 0, 0, 3, 0, 3, 7), AddSubReg(1, 1, 0, 0, 7, 0, 7, 7), AddSubReg(1, 0, 1, 0, 2, 0, 7, 8), AddSubReg(1, 0, 1, 1, 2, 4, 8, 8),
++      AddSubReg(0, 1, 1, 0, 2, 0, 8, 8), AddSubReg(0, 0, 0, 0, 8, 0, 2, 2), AddSubReg(1, 1, 1, 0, 2, 0, 1, 31), AddSubReg(0, 1, 1, 0, 3, 0, 4, 31),
++      AddSubReg(1, 0, 1, 0, 3, 0, 4, 31), AddSubReg(1, 1, 0, 1, 2, 3, 9 - 5, 4), AddSubReg(1, 0, 0, 2, 4, 5, 1, 1), AddSubReg(0, 0, 0, 2, 4, 1, 1, 1),
++      // Conditional selects on the flags just set: dst == src1, dst == src2, dst == both, inc/inv.
++      Csel(1, 0, 0, 2, 0, 1, 5), Csel(1, 0, 0, 5, 1, 2, 5), Csel(1, 0, 0, 5, 1, 5, 5), Csel(1, 0, 1, 2, 1, 3, 6), Csel(1, 0, 1, 6, 1, 3, 6),
++      Csel(0, 0, 1, 3, 1, 3, 3), Csel(1, 1, 0, 2, 1, 6, 6), Csel(0, 1, 0, 2, 1, 6, 7),
++      // Logical shifted register: AND/ORR/EOR/ANDS/BIC with every aliasing, TST.
++      LogReg(1, 0, 0, 0, 2, 0, 1, 3), LogReg(1, 1, 0, 0, 3, 0, 1, 3), LogReg(1, 1, 0, 0, 1, 0, 3, 3), LogReg(1, 2, 0, 0, 3, 0, 3, 3),
++      LogReg(1, 0, 1, 0, 3, 0, 1, 3), LogReg(1, 0, 1, 0, 1, 0, 3, 1), LogReg(1, 2, 0, 1, 2, 5, 3, 3), LogReg(0, 1, 0, 0, 2, 0, 3, 3),
++      LogReg(0, 0, 0, 0, 3, 0, 3, 3), LogReg(1, 3, 0, 0, 2, 0, 3, 10), LogReg(1, 3, 0, 0, 2, 0, 1, 31), LogReg(0, 3, 0, 0, 2, 0, 1, 31),
++      // Logical immediate: AND/ORR/EOR/ANDS, 32- and 64-bit, with and without a destination.
++      LogImm(1, 0, 1, 0, 7, 2, 11), LogImm(1, 1, 1, 0, 15, 11, 11), LogImm(0, 2, 0, 0, 7, 11, 12), LogImm(1, 3, 1, 0, 7, 12, 12),
++      LogImm(1, 3, 1, 0, 7, 2, 31), LogImm(0, 3, 0, 0, 7, 3, 31), LogImm(1, 1, 1, 16, 31, 4, 4), LogImm(1, 0, 1, 56, 5, 4, 1),
++      // Bitfields: shifts, extracts, extends, BFI/BFXIL into their own destination and into another source.
++      Bfm(1, 2, 4, 63, 2, 1), Bfm(1, 2, 4, 63, 1, 1), Bfm(1, 2, 8, 11, 2, 3), Bfm(1, 2, 56, 3, 3, 3), Bfm(1, 2, 62, 61, 3, 13),
++      Bfm(1, 2, 24, 23, 13, 13), Bfm(0, 2, 29, 28, 2, 14), Bfm(0, 2, 3, 31, 14, 14), Bfm(0, 2, 0, 7, 14, 15), Bfm(1, 0, 0, 31, 15, 15),
++      Bfm(1, 0, 1, 63, 15, 1), Bfm(0, 0, 4, 31, 15, 16), Bfm(1, 0, 0, 0, 16, 17), Bfm(1, 0, 3, 8, 17, 17),
++      Bfm(1, 1, 56, 3, 2, 1), Bfm(1, 1, 8, 11, 2, 1), Bfm(1, 1, 8, 11, 1, 1), Bfm(1, 1, 56, 3, 1, 1), Bfm(1, 1, 40, 31, 3, 4),
++      Bfm(1, 1, 0, 63, 3, 4), Bfm(0, 1, 24, 3, 2, 5), Bfm(0, 1, 4, 11, 5, 5), Bfm(0, 1, 0, 31, 6, 7), Bfm(1, 1, 32, 15, 2, 18),
++      // Loads and MOV W.
++      LdrImm(3, 8, 0, 19), LdrImm(3, 16, 19 - 19, 19), LdrImm(2, 4, 0, 19), LdrImm(0, 3, 0, 20), LdrReg(3, 9, 3, 1, 0, 21), LdrReg(2, 9, 3, 1, 0, 21),
++      Mov32(2, 22), Mov32(22, 22), Mov32(19, 23), AddSubImm(1, 0, 0, 1, 23, 23),
++      // Pressure: ops on more guest registers than the mapping pool holds.
++      AddSubReg(1, 0, 0, 0, 24, 0, 25, 26), AddSubImm(1, 0, 0, 4, 26, 27), LogReg(1, 1, 0, 0, 27, 0, 24, 28), Bfm(1, 2, 4, 63, 28, 29),
++      Csel(1, 0, 0, 29, 0, 26, 30), AddSubReg(1, 1, 1, 0, 30, 0, 29, 31),
++  };
++}
++
++class Arm64LiteCoalesceTest : public ::testing::Test {
++ protected:
++  // Runs code to its end with the switch on or off; returns the final state and the size of the translated code.
++  static uint32_t Run(const std::vector<uint32_t>& code, bool coalesce, ThreadState* state) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    LiteTranslateParams params;
++    params.end_pc = start + code.size() * 4;
++    params.allow_dispatch = false;
++    params.lite_coalesce = coalesce;
++    auto [success, stop] = TryLiteTranslateRegion(start, &machine_code, params);
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, start + code.size() * 4);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), start + code.size() * 4);
++    EXPECT_EQ(state->cpu.insn_addr, start + code.size() * 4);
++    return size;
++  }
++
++  static void Seed(ThreadState* state, uint64_t buffer, unsigned variant) {
++    static const uint64_t kPatterns[] = {0x0123456789ABCDEFull, 0xFFFFFFFFFFFFFFFFull, 0x80000000FFFFFFFFull, 0ull, 0x00000000FFFFFFF0ull};
++    for (unsigned i = 0; i < 31; i++) {
++      state->cpu.x[i] = kPatterns[(i + variant) % 5] ^ (static_cast<uint64_t>(i) * 0x0101010101010101ull * (variant + 1));
++    }
++    state->cpu.x[0] = buffer;
++    state->cpu.x[9] = 3;
++    state->cpu.sp = 0x7000;
++    state->cpu.flags = 0;
++  }
++};
++
++TEST_F(Arm64LiteCoalesceTest, MatchesUncoalescedAndIsSmaller) {
++  const std::vector<uint32_t> code = Sequence();
++  alignas(16) uint8_t buffer[256];
++  for (size_t i = 0; i < sizeof(buffer); i++) buffer[i] = static_cast<uint8_t>(i * 29 + 5);
++  uint32_t on_size = 0, off_size = 0;
++  for (unsigned variant = 0; variant < 5; variant++) {
++    ThreadState off{}, on{};
++    Seed(&off, ToGuestAddr(buffer), variant);
++    on = off;
++    off_size = Run(code, false, &off);
++    on_size = Run(code, true, &on);
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << "variant " << variant << " x" << x;
++    EXPECT_EQ(on.cpu.sp, off.cpu.sp);
++    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << "variant " << variant;
++  }
++  EXPECT_LT(on_size, off_size);
++}
++
++// Each class alone, so a mismatch names it: aliasing destinations against the three operands of a flag-using select.
++TEST_F(Arm64LiteCoalesceTest, SingleInstructionsMatch) {
++  alignas(16) uint8_t buffer[256];
++  for (size_t i = 0; i < sizeof(buffer); i++) buffer[i] = static_cast<uint8_t>(i * 13 + 1);
++  const std::vector<uint32_t> all = Sequence();
++  // Every instruction of the sequence after a flag setter, translated alone with the setter before it.
++  const uint32_t kSetFlags = AddSubReg(1, 1, 1, 0, 2, 0, 1, 31);  // cmp x1, x2
++  for (size_t i = 0; i < all.size(); i++) {
++    std::vector<uint32_t> code = {kSetFlags, all[i]};
++    ThreadState off{}, on{};
++    Seed(&off, ToGuestAddr(buffer), 0);
++    on = off;
++    Run(code, false, &off);
++    Run(code, true, &on);
++    for (unsigned x = 0; x < 31; x++) ASSERT_EQ(on.cpu.x[x], off.cpu.x[x]) << "insn #" << i << " (0x" << std::hex << all[i] << ") x" << std::dec << x;
++    ASSERT_EQ(on.cpu.flags, off.cpu.flags) << "insn #" << i;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..7f639d5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -21,6 +21,7 @@
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (0021): strcmp
+ #include <tuple>
++#include <utility>  // apklayer patch (0177): std::swap
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -127,6 +128,7 @@ class LiteTranslator {
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
+     KillConst(reg);  // apklayer patch (0130): the guest register no longer holds a known constant
++    dest_hint_ = no_register;  // apklayer patch (0177)
+     TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+@@ -218,7 +220,8 @@ class LiteTranslator {
+   }
+ 
+   [[nodiscard]] Register Copy32(Register value) {
+-    Register result = AllocTempReg();
++    Register result = TakeDest();  // apklayer patch (0177): MOV Wd, Wn lands in Xd's host register
++    if (!success()) return no_register;
+     as_.Movl(result, value);
+     return result;
+   }
+@@ -346,7 +349,59 @@ class LiteTranslator {
+   // apklayer patch (0119): CSET on the pending (live x86) flags, emitted here instead of by the decoder; false = not handled (decode as usual).
+   bool TryFusedCset(uint32_t insn);
+ 
++  // apklayer patch (0177): destination coalescing. The semantics player calls PrepareDest(rd) just before an instruction's emitter (after its
++  // sources were fetched); the emitters of the converted classes (AddSubImm, LogicalImm, LogicalShiftedReg, AddSubShiftedReg, Bitfield,
++  // ConditionalSelect, Load, LoadReg, Copy32) then write their result straight into rd's mapped host register (TakeDest) instead of a
++  // temporary that SetReg copies, or emit a flags-only CMP/TST for rd = ZR (TakeDestNone). rd is mapped here exactly as SetReg would map it
++  // (no load: the old value is not needed). Valid only for the instruction at dest_pc_; SetReg / FreeTempRegs / the first TakeDest clear it.
++  // An emitter that writes the result early must not read a source after the first write unless that source is the result register
++  // itself: TakeDest(avoid) refuses the hint when it equals `avoid`.
++  void PrepareDest(uint8_t rd) {
++    dest_hint_ = no_register;
++    dest_none_ = false;
++    if (!params_.lite_coalesce || !success()) return;
++    dest_pc_ = pc_;
++    if (rd == 31) {
++      dest_none_ = true;
++      return;
++    }
++    if (!IsRegMappingEnabled()) return;
++    auto [mapped_reg, is_new] = GetMappedRegisterOrMap(rd);
++    UNUSED(is_new);
++    if (!success()) {
++      success_ = true;  // pool full: through a temporary and SetReg's write-through, as before
++      return;
++    }
++    dest_hint_ = mapped_reg;
++  }
++
++  Register PeekDest() const { return dest_pc_ == pc_ ? dest_hint_ : no_register; }
++
++  // The register for a result: the hint (consumed) unless it is `avoid1` / `avoid2`, else a fresh temporary.
++  Register TakeDest(Register avoid1 = no_register, Register avoid2 = no_register) {
++    Register hint = PeekDest();
++    dest_hint_ = no_register;
++    if (hint != no_register && hint != avoid1 && hint != avoid2) return hint;
++    return AllocTempReg();
++  }
++
++  // True (once) when the instruction's destination is the zero register: only the flags matter.
++  bool TakeDestNone() {
++    bool none = dest_pc_ == pc_ && dest_none_;
++    dest_none_ = false;
++    return none;
++  }
++
++  // result = a op b computed as `mov res, a; op res, b`: a commutative op may swap so that a hint equal to b becomes the accumulator.
++  // After the call the returned register is not b unless b == a.
++  Register TakeDestRmw(Register* a, Register* b, bool commutative) {
++    if (commutative && PeekDest() == *b && *a != *b) std::swap(*a, *b);
++    return TakeDest(*a == *b ? no_register : *b);
++  }
++
+   void FreeTempRegs() {
++    dest_hint_ = no_register;  // apklayer patch (0177)
++    dest_none_ = false;
+     ResetSpTemps();  // apklayer patch (0097): the temps are free again, none of them holds SP any more
+     ResetSpillLoads();  // apklayer patch (0110): ... and none holds a spilled x<n> any more
+     gp_allocator_.FreeTemps();
+@@ -925,6 +980,11 @@ class LiteTranslator {
+     }
+   }
+ 
++  // apklayer patch (0177): see PrepareDest.
++  Register dest_hint_ = no_register;
++  bool dest_none_ = false;
++  GuestAddr dest_pc_ = 0;
++
+   Assembler as_;
+   bool success_;
+   GuestAddr pc_;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..e1b9461 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -32,8 +32,18 @@
+                      Register src, uint32_t imm) {
+     // apklayer patch (0109): without flags to set, ADD/SUB #imm is one LEA (no 'mov res,src; add res,imm'); LEA leaves EFLAGS alone and
+     // the 32-bit form zero-extends like Movl. imm is at most 0xFFF000, so -imm fits the displacement.
++    // apklayer patch (0177): CMP Xn, #imm (SUBS to the zero register) is a flags-only CMP; the result goes to the destination register.
++    if (TakeDestNone() && set_flags && is_sub) {
++      if (is_64bit) {
++        as_.Cmpq(src, static_cast<int32_t>(imm));
++      } else {
++        as_.Cmpl(src, static_cast<int32_t>(imm));
++      }
++      DeferStoreArmNZCV(/*is_sub=*/true);
++      return src;
++    }
+     if (!set_flags && imm != 0) {
+-      Register lea_res = AllocTempReg();
++      Register lea_res = TakeDest();
+       const int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
+       if (is_64bit) {
+         as_.Leaq(lea_res, {.base = src, .disp = disp});
+@@ -42,7 +52,7 @@
+       }
+       return lea_res;
+     }
+-    Register res = AllocTempReg();
++    Register res = TakeDest();
+     if (is_64bit && !set_flags && imm != 0) {
+       // apklayer patch (0107): one lea instead of mov + add/sub (lea does not touch EFLAGS, which the non-flag-setting form never defined).
+       int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
+@@ -50,7 +60,7 @@
+       return res;
+     }
+     if (is_64bit) {
+-      as_.Movq(res, src);
++      if (res != src) as_.Movq(res, src);  // apklayer patch (0177): the destination is the source
+       // Always emit the op when setting flags (even imm==0) so EFLAGS are valid.
+       if (set_flags || imm != 0) {
+         if (is_sub) {
+@@ -60,7 +70,7 @@
+         }
+       }
+     } else {
+-      as_.Movl(res, src);  // 32-bit mov zero-extends to 64 bits
++      if (res != src || (!set_flags && imm == 0)) as_.Movl(res, src);  // 32-bit mov zero-extends to 64 bits (so does the op below)
+       if (set_flags || imm != 0) {
+         if (is_sub) {
+           as_.Subl(res, static_cast<int32_t>(imm));
+@@ -88,7 +98,8 @@
+ 
+   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
+                       Register src, uint64_t imm) {
+-    Register res = AllocTempReg();
++    const bool none = TakeDestNone();  // apklayer patch (0177): TST Xn, #imm
++    Register res = none && opcode == Decoder::LogicalImmOpcode::kAnds ? no_register : TakeDest();
+     // apklayer patch (0107): a mask that is a sign-extended imm32 (every 32-bit one, and the 64-bit ones like 0xff, 0xfff...f0) is an
+     // immediate operand; only the other 64-bit masks need a register.
+     const bool use_imm = !is_64bit || static_cast<int64_t>(imm) == static_cast<int32_t>(imm);
+@@ -98,8 +109,17 @@
+       imm_reg = AllocTempReg();
+       as_.Movq(imm_reg, static_cast<int64_t>(imm));
+     }
++    if (res == no_register) {  // apklayer patch (0177): ANDS to the zero register
++      if (is_64bit) {
++        if (use_imm) as_.Testq(src, imm32); else as_.Testq(src, imm_reg);
++      } else {
++        as_.Testl(src, imm32);
++      }
++      DeferStoreArmNZCV(/*is_sub=*/false);
++      return src;
++    }
+     if (is_64bit) {
+-      as_.Movq(res, src);
++      if (res != src) as_.Movq(res, src);
+       switch (opcode) {
+         case Decoder::LogicalImmOpcode::kAnd:
+         case Decoder::LogicalImmOpcode::kAnds:
+@@ -116,7 +136,7 @@
+           return no_register;
+       }
+     } else {
+-      as_.Movl(res, src);
++      if (res != src) as_.Movl(res, src);  // apklayer patch (0177): the 32-bit op below zero-extends
+       switch (opcode) {
+         case Decoder::LogicalImmOpcode::kAnd:
+         case Decoder::LogicalImmOpcode::kAnds:
+@@ -226,12 +246,12 @@
+     if (opcode == Decoder::BitfieldOpcode::kUbfm) {
+       // LSR: UBFM Rd, Rn, #shift, #(regsize-1) -- logical shift right
+       if (imms == reg_size - 1) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           if (immr != 0) as_.Shrq(res, static_cast<int8_t>(immr));
+         } else {
+-          as_.Movl(res, src);
++          if (res != src || !(immr != 0)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           if (immr != 0) as_.Shrl(res, static_cast<int8_t>(immr));
+         }
+         return res;
+@@ -240,25 +260,25 @@
+       // Condition: imms+1 == immr (and imms < regsize-1 to exclude LSR-by-0).
+       if (imms + 1 == immr && imms < reg_size - 1) {
+         uint8_t shift = reg_size - immr;
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           as_.Shlq(res, static_cast<int8_t>(shift));
+         } else {
+-          as_.Movl(res, src);
++          if (res != src || !(true)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           as_.Shll(res, static_cast<int8_t>(shift));
+         }
+         return res;
+       }
+       // UXTB: UBFM Wd, Wn, #0, #7 -- zero-extend byte
+       if (!is_64bit && immr == 0 && imms == 7) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         as_.Movzxbl(res, src);
+         return res;
+       }
+       // UXTH: UBFM Wd, Wn, #0, #15 -- zero-extend halfword
+       if (!is_64bit && immr == 0 && imms == 15) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         as_.Movzxwl(res, src);
+         return res;
+       }
+@@ -266,21 +286,25 @@
+       // imms >= immr  → UBFX: extract bits[imms:immr] of src to low bits of dst.
+       // imms <  immr  → UBFIZ: insert low (imms+1) bits of src at position
+       //                  (reg_size - immr); other dst bits zeroed.
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+       if (imms >= immr) {
+         // UBFX-like: extract bits.
+         unsigned width = imms - immr + 1;
+         uint64_t mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           if (immr != 0) as_.Shrq(res, static_cast<int8_t>(immr));
+           if (width < 64) {
+-            Register mask_reg = AllocTempReg();
+-            as_.Movq(mask_reg, static_cast<int64_t>(mask));
+-            as_.Andq(res, mask_reg);
++            if (mask <= 0x7FFFFFFFull && params_.lite_coalesce) {
++              as_.Andq(res, static_cast<int32_t>(mask));  // apklayer patch (0177): imm32 mask, no register
++            } else {
++              Register mask_reg = AllocTempReg();
++              as_.Movq(mask_reg, static_cast<int64_t>(mask));
++              as_.Andq(res, mask_reg);
++            }
+           }
+         } else {
+-          as_.Movl(res, src);
++          if (res != src || !(immr != 0 || width < 32)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           if (immr != 0) as_.Shrl(res, static_cast<int8_t>(immr));
+           if (width < 32) {
+             as_.Andl(res, static_cast<int32_t>(mask & 0xFFFFFFFFULL));
+@@ -292,15 +316,19 @@
+         unsigned pos = reg_size - immr;
+         uint64_t mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           if (width < 64) {
+-            Register mask_reg = AllocTempReg();
+-            as_.Movq(mask_reg, static_cast<int64_t>(mask));
+-            as_.Andq(res, mask_reg);
++            if (mask <= 0x7FFFFFFFull && params_.lite_coalesce) {
++              as_.Andq(res, static_cast<int32_t>(mask));  // apklayer patch (0177)
++            } else {
++              Register mask_reg = AllocTempReg();
++              as_.Movq(mask_reg, static_cast<int64_t>(mask));
++              as_.Andq(res, mask_reg);
++            }
+           }
+           if (pos != 0) as_.Shlq(res, static_cast<int8_t>(pos));
+         } else {
+-          as_.Movl(res, src);
++          if (res != src || !(true)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           if (width < 32) {
+             as_.Andl(res, static_cast<int32_t>(mask & 0xFFFFFFFFULL));
+           }
+@@ -314,9 +342,9 @@
+     if (opcode == Decoder::BitfieldOpcode::kSbfm) {
+       // ASR: SBFM Rd, Rn, #shift, #(regsize-1) -- arithmetic shift right
+       if (imms == reg_size - 1) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           if (immr != 0) as_.Sarq(res, static_cast<int8_t>(immr));
+         } else {
+           // ASR Wd, Wn, #imm: 32-bit arithmetic shift. Sarl writes the result
+@@ -325,14 +353,14 @@
+           // zero-extension we get from Sarl is exactly correct — do NOT
+           // sign-extend further, that would corrupt the upper 32 with the sign
+           // of bit 31 of the shifted W-value.
+-          as_.Movl(res, src);
++          if (res != src || !(immr != 0)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           if (immr != 0) as_.Sarl(res, static_cast<int8_t>(immr));
+         }
+         return res;
+       }
+       // SXTB: SBFM Xd/Wd, Wn, #0, #7 -- sign-extend byte
+       if (immr == 0 && imms == 7) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         if (is_64bit) {
+           as_.Movsxbq(res, src);
+         } else {
+@@ -342,7 +370,7 @@
+       }
+       // SXTH: SBFM Xd/Wd, Wn, #0, #15 -- sign-extend halfword
+       if (immr == 0 && imms == 15) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         if (is_64bit) {
+           as_.Movsxwq(res, src);
+         } else {
+@@ -352,7 +380,7 @@
+       }
+       // SXTW: SBFM Xd, Wn, #0, #31 -- sign-extend word to 64-bit
+       if (is_64bit && immr == 0 && imms == 31) {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         as_.Movsxlq(res, src);
+         return res;
+       }
+@@ -371,18 +399,18 @@
+       // interpreter -- ~13 interpreter instructions of overhead per execution
+       // in the hottest loops a media player has.
+       {
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0177): src is read by the first instruction only
+         const uint8_t shl_amount = static_cast<uint8_t>(reg_size - 1 - imms);
+         const uint8_t sar_amount =
+             static_cast<uint8_t>((shl_amount + immr) & (reg_size - 1));
+         if (is_64bit) {
+-          as_.Movq(res, src);
++          if (res != src) as_.Movq(res, src);
+           if (shl_amount != 0) as_.Shlq(res, static_cast<int8_t>(shl_amount));
+           if (sar_amount != 0) as_.Sarq(res, static_cast<int8_t>(sar_amount));
+         } else {
+           // 32-bit: operate on the low word; Shll/Sarl zero-extend the result
+           // to 64 bits, which matches ARM64 W-register write semantics.
+-          as_.Movl(res, src);
++          if (res != src || !(shl_amount != 0 || sar_amount != 0)) as_.Movl(res, src);  // apklayer patch (0177): a following 32-bit op zero-extends
+           if (shl_amount != 0) as_.Shll(res, static_cast<int8_t>(shl_amount));
+           if (sar_amount != 0) as_.Sarl(res, static_cast<int8_t>(sar_amount));
+         }
+@@ -399,6 +427,53 @@
+     //     bit position (reg_size - immr), keeping the rest of dst.
+     // In both cases: result = (dst_val & ~mask) | (shifted_src & mask).
+     // The semantics_player passes the live dst register as dst_val for kBfm.
++    // apklayer patch (0177): the destination register is the BFM's own input (dst_val): build the field in one temporary, then clear the
++    // field's bits in the destination and OR it in place (no copy of dst_val, no result copy). src is read before the destination is touched.
++    if (opcode == Decoder::BitfieldOpcode::kBfm && dst_val != no_register && PeekDest() == dst_val) {
++      const unsigned width = imms >= immr ? imms - immr + 1 : imms + 1;
++      const unsigned pos = imms >= immr ? 0 : reg_size - immr;
++      const uint64_t field_mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
++      const uint64_t mask = field_mask << pos;  // pos < 64 here
++      const uint64_t reg_mask = is_64bit ? ~uint64_t{0} : 0xFFFFFFFFull;
++      auto fits32 = [](uint64_t v) { return static_cast<int64_t>(v) == static_cast<int32_t>(v); };
++      Register dest = TakeDest();  // == dst_val
++      Register field = AllocTempReg();
++      if (!success()) return no_register;
++      if (is_64bit) {
++        as_.Movq(field, src);
++        if (imms >= immr) {
++          if (immr != 0) as_.Shrq(field, static_cast<int8_t>(immr));
++        }
++        if (width < 64) {
++          if (fits32(field_mask)) {
++            as_.Andq(field, static_cast<int32_t>(field_mask));
++          } else {
++            Register mask_reg = AllocTempReg();
++            as_.Movq(mask_reg, static_cast<int64_t>(field_mask));
++            as_.Andq(field, mask_reg);
++          }
++        }
++        if (pos != 0) as_.Shlq(field, static_cast<int8_t>(pos));
++        const uint64_t keep_mask = ~mask;
++        if (fits32(keep_mask)) {
++          as_.Andq(dest, static_cast<int32_t>(keep_mask));
++        } else {
++          Register mask_reg = AllocTempReg();
++          as_.Movq(mask_reg, static_cast<int64_t>(keep_mask));
++          as_.Andq(dest, mask_reg);
++        }
++        as_.Orq(dest, field);
++      } else {
++        as_.Movl(field, src);
++        if (imms >= immr && immr != 0) as_.Shrl(field, static_cast<int8_t>(immr));
++        as_.Andl(field, static_cast<int32_t>(field_mask & reg_mask));
++        if (pos != 0) as_.Shll(field, static_cast<int8_t>(pos));
++        // The 32-bit AND/OR zero-extend the destination, as an ARM64 W write does.
++        as_.Andl(dest, static_cast<int32_t>(~mask & reg_mask));
++        as_.Orl(dest, field);
++      }
++      return dest;
++    }
+     if (opcode == Decoder::BitfieldOpcode::kBfm) {
+       Register res = AllocTempReg();
+       Register mask_reg = AllocTempReg();
+@@ -748,18 +823,22 @@
+ 
+   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                 Register base, int32_t offset) {
+-    return LoadUntagged(size, is_signed, is_64bit_target, ApplyTbiUnlessSp(base), offset);
++    Register masked = ApplyTbiUnlessSp(base);
++    // apklayer patch (0177): the loaded value goes straight to the destination register (a faulting load writes nothing; the recovery stub
++    // stores only registers modified before this instruction, and the destination is marked modified by SetReg after the load).
++    return LoadUntagged(size, is_signed, is_64bit_target, masked, offset, TakeDest());
+   }
+ 
+   Register LoadUntagged(Decoder::LoadStoreSize size,
+                         bool is_signed,
+                         bool is_64bit_target,
+                         Register masked,
+-                        int32_t offset) {
++                        int32_t offset,
++                        Register dest = no_register) {  // apklayer patch (0177): dest = the result register chosen by Load
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+-    Register res = AllocTempReg();
++    Register res = dest != no_register ? dest : AllocTempReg();
+     Assembler::Operand mem{.base = masked, .disp = offset};
+     switch (size) {
+       case Decoder::LoadStoreSize::k64bit:
+@@ -1147,8 +1226,11 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    const bool none = TakeDestNone();  // apklayer patch (0177)
++    // apklayer patch (0177): an unshifted, non-inverted second operand is used in place (no copy).
++    const bool in_place = params_.lite_coalesce && shift_amount == 0 && !invert;
++    Register op2 = in_place ? src2 : AllocTempReg();
++    if (!in_place) EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+     if (invert) {
+       if (is_64bit) {
+         as_.Notq(op2);
+@@ -1156,9 +1238,20 @@
+         as_.Notl(op2);
+       }
+     }
+-    Register res = AllocTempReg();
++    if (none && opcode == Decoder::LogicalShiftedRegOpcode::kAnds) {  // apklayer patch (0177): TST
++      if (is_64bit) {
++        as_.Testq(src1, op2);
++      } else {
++        as_.Testl(src1, op2);
++      }
++      DeferStoreArmNZCV(/*is_sub=*/false);
++      return src1;
++    }
++    // apklayer patch (0177): AND/ORR/EOR commute, so the destination may be the second operand (BIC/ORN/EON with the inverted copy op2 too:
++    // op2 is then a temporary, never the destination, and src1 is the one that may equal it).
++    Register res = TakeDestRmw(&src1, &op2, /*commutative=*/true);
+     if (is_64bit) {
+-      as_.Movq(res, src1);
++      if (res != src1) as_.Movq(res, src1);
+       switch (opcode) {
+         case Decoder::LogicalShiftedRegOpcode::kAnd:
+         case Decoder::LogicalShiftedRegOpcode::kAnds:
+@@ -1175,7 +1268,7 @@
+           return no_register;
+       }
+     } else {
+-      as_.Movl(res, src1);
++      if (res != src1) as_.Movl(res, src1);  // apklayer patch (0177): the 32-bit op below zero-extends
+       switch (opcode) {
+         case Decoder::LogicalShiftedRegOpcode::kAnd:
+         case Decoder::LogicalShiftedRegOpcode::kAnds:
+@@ -1202,8 +1295,9 @@
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
+     // apklayer patch (0109): ADD Xd, Xn, Xm{, LSL #0..3} without flags is one LEA [n + m*scale] instead of mov/shl/mov/add.
++    const bool none = TakeDestNone();  // apklayer patch (0177)
+     if (!set_flags && !is_sub && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
+-      Register lea_res = AllocTempReg();
++      Register lea_res = TakeDest();
+       const auto scale = shift_amount == 0   ? Assembler::kTimesOne
+                          : shift_amount == 1 ? Assembler::kTimesTwo
+                          : shift_amount == 2 ? Assembler::kTimesFour
+@@ -1215,18 +1309,30 @@
+       }
+       return lea_res;
+     }
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+-    Register res = AllocTempReg();
++    // apklayer patch (0177): an unshifted second operand is used in place; CMP Xn, Xm (SUBS to the zero register) is a flags-only CMP.
++    const bool in_place = params_.lite_coalesce && shift_amount == 0;
++    Register op2 = in_place ? src2 : AllocTempReg();
++    if (!in_place) EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    if (none && set_flags && is_sub) {
++      if (is_64bit) {
++        as_.Cmpq(src1, op2);
++      } else {
++        as_.Cmpl(src1, op2);
++      }
++      DeferStoreArmNZCV(/*is_sub=*/true);
++      return src1;
++    }
++    // apklayer patch (0177): ADD commutes (the destination may be the second operand); SUB does not (a destination equal to op2 gets a temporary).
++    Register res = TakeDestRmw(&src1, &op2, /*commutative=*/!is_sub);
+     if (is_64bit) {
+-      as_.Movq(res, src1);
++      if (res != src1) as_.Movq(res, src1);
+       if (is_sub) {
+         as_.Subq(res, op2);
+       } else {
+         as_.Addq(res, op2);
+       }
+     } else {
+-      as_.Movl(res, src1);
++      if (res != src1) as_.Movl(res, src1);  // apklayer patch (0177): the 32-bit op below zero-extends
+       if (is_sub) {
+         as_.Subl(res, op2);
+       } else {
+@@ -1336,19 +1442,27 @@
+       Condition met = Condition::kEqual;
+       if (opcode != Decoder::ConditionalSelectOpcode::kCsneg &&
+           LiveFlagsMetCondition(static_cast<unsigned>(cond), pending_nzcv_.is_sub, &met)) {
+-        Register fused = AllocTempReg();
+-        if (is_64bit) {
+-          as_.Movq(fused, src2);
++        // apklayer patch (0177): the destination register (not src1, which the cmov reads last) takes the false value directly: CSEL is
++        // `mov` (none when the destination is src2) + cmov, CSINC one `lea` + cmov; the 32-bit cmov zero-extends the destination either way.
++        Register fused = TakeDest(src1);
++        if (opcode == Decoder::ConditionalSelectOpcode::kCsinc && params_.lite_coalesce) {
++          as_.Leaq(fused, {.base = src2, .disp = 1});  // 64-bit lea for both widths: Cmovl below zero-extends the low 32 bits either way
+         } else {
+-          as_.Movl(fused, src2);
+-        }
+-        if (opcode == Decoder::ConditionalSelectOpcode::kCsinc) {
+-          as_.Leaq(fused, {.base = fused, .disp = 1});  // 64-bit lea for both widths: Cmovl below zero-extends the low 32 bits either way
+-        } else if (opcode == Decoder::ConditionalSelectOpcode::kCsinv) {
+-          if (is_64bit) {
+-            as_.Notq(fused);
+-          } else {
+-            as_.Notl(fused);
++          if (fused != src2) {
++            if (is_64bit) {
++              as_.Movq(fused, src2);
++            } else {
++              as_.Movl(fused, src2);
++            }
++          }
++          if (opcode == Decoder::ConditionalSelectOpcode::kCsinc) {
++            as_.Leaq(fused, {.base = fused, .disp = 1});  // 64-bit lea for both widths: Cmovl below zero-extends the low 32 bits either way
++          } else if (opcode == Decoder::ConditionalSelectOpcode::kCsinv) {
++            if (is_64bit) {
++              as_.Notq(fused);
++            } else {
++              as_.Notl(fused);
++            }
+           }
+         }
+         if (is_64bit) {
+@@ -1363,11 +1477,13 @@
+       EmitStoreArmNZCV(pending_nzcv_.is_sub);
+     }
+     // Prepare result = src2 (false case), then apply opcode transformation.
+-    Register result = AllocTempReg();
+-    if (is_64bit) {
+-      as_.Movq(result, src2);
+-    } else {
+-      as_.Movl(result, src2);
++    Register result = TakeDest(src1);  // apklayer patch (0177): src1 is read after the false value is formed
++    if (result != src2 || (!is_64bit && opcode == Decoder::ConditionalSelectOpcode::kCsel)) {
++      if (is_64bit) {
++        as_.Movq(result, src2);
++      } else {
++        as_.Movl(result, src2);
++      }
+     }
+ 
+     switch (opcode) {
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..df9fb17 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -67,6 +67,17 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0177): the lite translator writes the result of an integer instruction straight into the mapped host register of its
++// destination (no temporary plus `mov`), compares (CMP/TST) without a result, and drops redundant copies, unless berberis.lite_coalesce=off
++// (env BERBERIS_LITE_COALESCE=off).
++inline bool LiteCoalesceEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_COALESCE", "berberis.lite_coalesce");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -104,6 +115,8 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (0177): see LiteCoalesceEnabled (tests set it per translation).
++  bool lite_coalesce = LiteCoalesceEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

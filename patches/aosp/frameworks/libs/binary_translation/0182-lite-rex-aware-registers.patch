@@ -1,0 +1,546 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0182 REX-aware register choice: the hottest guest registers get rbx/rcx/rsi/rdi (no REX prefix)
+
+What: the lite translator maps guest registers to host registers in FIRST-USE order (pool rbx, rcx, rsi, rdi, r8, r9 for the six permanent
+  mappings; the temporaries come from the back: rdx, r14..r10). Every instruction naming r8-r15 pays a REX byte, so which guest register
+  lands in r8/r9 instead of rbx/rcx/rsi/rdi is a pure code-size choice. This patch makes the choice by frequency.
+  SWITCH: berberis.lite_rex_aware=off (property) / BERBERIS_LITE_REX_AWARE=off (env). Default ON. Off = byte-identical to the old code
+  (Alloc(false) takes the lowest free pool entry = the old sequential order; AllocTemp's skip of mapped entries never fires).
+  (a) arm64_to_x86_64/gp_plan.h (new, pure): PlanGpHot(pc, end_pc, 4) scans up to 256 words of the region's first page (stops after RET/BR; B and BL
+      are scanned on) and counts, per guest register (bit 31 = SP slot), the operand uses (Rd/Rn/Rm/Ra/Rt/Rt2, base of loads/stores, CBZ/TBZ
+      Rt, BR Rn; xzr not counted; LDR literal and vector Rt excluded). Registers with >= 3 uses, the 4 most used (ties: lower number), are the plan.
+      It only steers a choice: a mis-read field costs speed, never correctness (no code depends on WHICH host register a guest register has).
+  (b) allocator.h: Alloc(bool prefer_high = false). prefer_high takes the first free entry from pool index 4 (r8) on, then wraps to 0..3. The
+      translator passes prefer_high for every guest register NOT in the plan (GetMappedRegisterOrMap) and for the 0115 masked-base cache
+      register, so rbx/rcx/rsi/rdi stay free for the planned registers. With no plan (gp_hot_mask == 0: tiny region, or switch off) nothing changes.
+      Because mappings are no longer a prefix of the pool, the allocator keeps masks (mapped_mask_, temp_mask_): AllocTemp takes the highest free
+      entry (identical to before while <= 6 temps are live, since mappings stay below index 6 then: the CASP assumption rdx + r14..r10 holds);
+      Alloc never takes an entry a live temp holds. The capacity checks (count based) are unchanged, so a region that fitted still fits.
+  (c) lite_translate_region.{h,cc}: LiteTranslateParams {enable_rex_aware, gp_hot_force (tests), gp_hot_mask}; TryLiteTranslateRegion plans once,
+      all passes (xmm trial, loop probe/check/final) use the same mask. EmitLoopHead preloads through the same GetMappedRegisterOrMap rule.
+  (d) NOT done, with reasons (change set for the owner to decide):
+      - 32-bit operand size: already the rule in the lite translator (W forms use Addl/Subl/Movl...; 0111 uses mov r32,imm32). Using it for
+        64-bit guest ops whose upper half is provably zero needs the 0134 known-bits facts; they are not in this base. When 0134 lands:
+        in the Addq/Subq/Andq/Orr/Eor emit helpers choose the 32-bit form if both sources are known-zero-above-32 (saves REX.W = 1 byte
+        per such insn; only valid for ops that cannot carry out of bit 31 into a consumer, i.e. AND/OR/XOR/MOV, and ADD/SUB only with
+        a known-small second operand). Not attempted blind.
+      - rbp bias (+128 so [rbp-128..127] covers x0..x31 = 256 bytes): COMPILE-TIME and global, because rbp is shared by lite, heavy and the
+        runtime stubs. CPUState (native_bridge_support, outside this tree) has x[31] at offset 0 (the heavy optimizer addresses rbp from the
+        state start), sp at 248; x0-x15 already fit disp8 today, x16-x30, sp and everything behind (insn_addr, flags, v[]) need disp32 (3
+        bytes more) unless biased. The bias would cover x16-x30 and sp (-128..120) but not flags/insn_addr/v[]. Exact change set: (1) a
+        constexpr kStateBias=128 beside ThreadState; (2) x86_64 Assembler::EmitBaseIndexDispOperand: for base==rbp emit disp-kStateBias (one
+        central place: covers lite .inc files, heavy backend code_emit, code_gen_lib, gen_wrapper memory operands, ~800 sites, with NO per-site
+        edit) and decide disp8/disp32 on the biased value; this also breaks the assembler unit tests that use rbp as a plain register (gate
+        them with a per-Assembler flag); (3) every place that SETS or COPIES rbp as a pointer: runtime_library_x86_64.cc (kEntry `mov %rdi,%rbp` ->
+        `lea 128(%rdi),%rbp`; every `mov %rbp,%rdi` -> `lea -128(%rbp),%rdi`; the asm operand strings %[X0](%rbp) etc. use offsetof constants
+        -> minus 128), code_gen_lib/all_to_x86_64 (lines 77, 87, 94, 118: Movq(rdi/rsi, rbp)), arm64 gen_wrapper (rbp is a frame pointer there:
+        must NOT be biased: its Push/Movq(rbp,rsp) are not state accesses), the heavy backend call lowering that passes kCPUStatePointer as an
+        argument register, local/loop_guest_context_optimizer + context_liveness_analyzer (use the disp as an offset into the state: must
+        add the bias back), lite EmitNativeCallPrefix/exit stubs that load rdi from rbp; (4) crash_reporter/signal paths only print host_rbp
+        (no change), recovery stubs run with rbp live and use the assembler (covered by (2)); (5) the TestingRunGeneratedCode harness and
+        gtests that put the state in rbp. Estimated gain ~3 bytes x (spilled accesses + region-entry loads + exit stores of x16-x30/sp)
+        ~ 30-45 bytes per 100 guest instructions (~2-3%): judged not worth a global, unbuilt, ABI-wide change in this batch.
+
+Risk: (1) a wrong plan costs only speed. (2) The allocator rewrite is the one place that can break correctness: mapped entries are now a
+  set. Invariants: mapped_mask_ and temp_mask_ never overlap (both Alloc and AllocTemp skip the union); regs_allocated_/temp counters keep their
+  old meaning so the capacity checks are unchanged; temps beyond six may now skip a mapped entry in 0..5 instead of colliding with it; with
+  no plan the sequence of handed-out registers is the old one (tests assert it). (3) Code that assumed a particular host register for a guest
+  register: none found (rcx/rdx save/restore around shifts and DIV compare against the actual mapped register; TBI cache and CASP use temps).
+  (4) The plan scan reads guest words like PlanXmmMap (same page, <= 256 words): no new fault source.
+Expected gain (ESTIMATE, nothing could be built or measured): one REX byte saved for every host instruction that uses a hot guest register
+  that first-use order would have put in r8/r9. In regions with more than 4 live registers about 5-15 bytes per 100 guest instructions
+  (0.5-1.5% of the ~10-14 bytes/insn). Small per region, but free at run time (one 256-word scan per translation) and code size is the
+  front-end bottleneck. Regions with <= 4 distinct registers: 0 (first-use already fits).
+How to test: gtest lite_translate_region_rex_aware_tests (planner scores, allocator order and temp skipping, equal guest state with plan
+  planned/forced/off incl. loop preload; size check planned <= off). BERBERIS_LITE_SIZE_STATS=1 (0114) on a hot app: bytes/insn with
+  BERBERIS_LITE_REX_AWARE=off versus default. Run the existing differential_fuzz_tests (any assignment must give the same state).
+Dependencies/overlap: 0115 (TBI cache register: now Alloc(prefer_high)), 0125 (XMM allocator: same Allocator template, Alloc() default
+  unchanged = sequential), 0130 (lazy constants keyed by slot, independent of host register), 0129/0122 (more temps per region, same rules).
+  Touches allocator.h, lite_translator.h (GetMappedRegisterOrMap only), lite_translator_integer_ctrl.inc (one line), lite_translate_region.{h,cc}.
+  0172 (ThreadState layout) and a future 0134 are independent.
+
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..c4031e3 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index a61a349..6aefcc5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -129,6 +129,9 @@ inline constexpr x86_64::Assembler::XMMRegister
+                                                                x86_64::Assembler::xmm14,
+                                                                x86_64::Assembler::xmm15};
+ 
++// apklayer patch (0182): the first logical pool entries are rbx, rcx, rsi, rdi (no REX prefix); entry 4 on are r8.. (REX).
++inline constexpr uint32_t kLiteHighPoolStart = 4;
++
+ template <typename RegType>
+ class Allocator {
+  public:
+@@ -151,26 +154,50 @@ class Allocator {
+   // permanently mapped — so for the XMM pool this reserve is inert.
+   static constexpr uint32_t kReservedTempRegs = 6;
+ 
+-  std::optional<RegType> Alloc() {
++  // apklayer patch (0182): prefer_high takes the lowest free entry from kLiteHighPoolStart on (the REX-needing registers r8..) before the
++  // low entries (rbx, rcx, rsi, rdi: no REX prefix), so a guest register the region's plan calls hot (PlanGpHot) keeps a low one. Without
++  // prefer_high the lowest free entry is taken: with no plan and no scattered temps this is the old sequential order exactly.
++  std::optional<RegType> Alloc(bool prefer_high = false) {
+     // std::max(temp_regs_allocated, kReservedTempRegs): temps live right now
+     // (mid-instruction) may already reach below the reserve line; never hand
+     // out a register a live temp occupies.
+     if (regs_allocated_ + std::max(temp_regs_allocated, kReservedTempRegs) >= num_registers_) {
+       return std::nullopt;
+     }
+-    return std::optional<RegType>(Reg(regs_allocated_++));
++    const uint32_t taken = mapped_mask_ | temp_mask_;
++    const uint32_t start = prefer_high ? kLiteHighPoolStart : 0;
++    for (uint32_t k = 0; k < num_registers_; k++) {
++      uint32_t i = (start + k) % num_registers_;
++      if (((taken >> i) & 1u) == 0) {
++        mapped_mask_ |= 1u << i;
++        regs_allocated_++;
++        return std::optional<RegType>(Reg(i));
++      }
++    }
++    return std::nullopt;
+   }
+ 
++  // Temps come from the back of the pool (the first six are rdx, r14..r10 as before); an entry a permanent mapping took (only possible
++  // below the reserve line, or in the rare episode of more than six live temps) is skipped. The count check is the capacity check.
+   std::optional<RegType> AllocTemp() {
+     if (regs_allocated_ + temp_regs_allocated >= num_registers_) {
+       return std::nullopt;
+     }
+-    auto res = std::optional<RegType>(Reg(num_registers_ - 1 - temp_regs_allocated));
+-    temp_regs_allocated++;
+-    return res;
++    const uint32_t taken = mapped_mask_ | temp_mask_;
++    for (uint32_t i = num_registers_; i-- > 0;) {
++      if (((taken >> i) & 1u) == 0) {
++        temp_mask_ |= 1u << i;
++        temp_regs_allocated++;
++        return std::optional<RegType>(Reg(i));
++      }
++    }
++    return std::nullopt;
+   }
+ 
+-  void FreeTemps() { temp_regs_allocated = 0; }
++  void FreeTemps() {
++    temp_regs_allocated = 0;
++    temp_mask_ = 0;  // apklayer patch (0182)
++  }
+ 
+   // apklayer patch (0115): true when kLiteTbiReg is not handed out (the lite translator then keeps the TBI mask in it).
+   bool tbi_reg_reserved() const { return reserved_index_ != kNoIndex; }
+@@ -197,6 +224,8 @@ class Allocator {
+ 
+   uint32_t regs_allocated_ = 0;
+   uint32_t temp_regs_allocated = 0;
++  uint32_t mapped_mask_ = 0;  // apklayer patch (0182): logical pool entries taken by permanent mappings
++  uint32_t temp_mask_ = 0;    // apklayer patch (0182): ... by live temporaries
+ };
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h
+new file mode 100644
+index 0000000..c78e43f
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h
+@@ -0,0 +1,116 @@
++/*
++ * apklayer patch (0182): PlanGpHot, the REX-aware choice of the guest general registers that get the host registers needing no REX prefix.
++ *
++ * Every x86-64 instruction naming r8-r15 carries a REX prefix (one byte; rbx, rcx, rsi, rdi, rdx do not), and the allocator hands the
++ * permanent mappings out in first-use order. PlanGpHot counts, from a linear scan of the region's instruction words, how often each guest
++ * register (bit 31 = SP) is an operand, and returns the (at most max_regs) most used ones. The translator maps those into the low pool
++ * entries (rbx, rcx, rsi, rdi) and everything else into r8, r9 first. The scan only steers a choice: a field read wrongly costs speed, never
++ * correctness (the mapping itself, the loads, stores and recovery stubs are the same for every register assignment).
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_PLAN_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_PLAN_H_
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++// Adds the general registers (index 0-30; 31 = the SP slot) the instruction word names to score[32]. xzr operands are not counted; the base
++// register of a load/store and the source of ADD/SUB (immediate) are SP when 31.
++inline void ScoreGpOperands(uint32_t w, unsigned score[32]) {
++  auto gp = [&](unsigned r) {
++    if (r < 31) score[r]++;
++  };
++  auto gp_or_sp = [&](unsigned r) { score[r]++; };  // 31 is the SP slot
++  const unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
++  switch ((w >> 25) & 15) {
++    case 8:
++    case 9:  // data processing (immediate)
++      switch ((w >> 23) & 7) {
++        case 0:
++        case 1:  // ADR, ADRP
++        case 5:  // MOVN, MOVZ, MOVK
++          gp(rd);
++          break;
++        case 2:  // ADD/SUB immediate
++          gp(rd);
++          gp_or_sp(rn);
++          break;
++        case 4:
++        case 6:  // logical immediate, bitfield
++          gp(rd);
++          gp(rn);
++          break;
++        case 7:  // EXTR
++          gp(rd);
++          gp(rn);
++          gp(rm);
++          break;
++        default:
++          break;
++      }
++      break;
++    case 10:
++    case 11:  // branches, system
++      if ((w & 0x7E000000u) == 0x34000000u || (w & 0x7E000000u) == 0x36000000u) {
++        gp(rd);  // CBZ, CBNZ, TBZ, TBNZ: Rt
++      } else if ((w & 0xFE000000u) == 0xD6000000u) {
++        gp(rn);  // BR, BLR, RET
++      }
++      break;
++    case 4:
++    case 6:
++    case 12:
++    case 14:  // loads and stores
++      if ((w & 0x04000000u) == 0) {  // V bit clear: Rt is a general register
++        gp(rd);
++        if (((w >> 27) & 7) == 5) gp((w >> 10) & 31);  // pair: Rt2
++      }
++      if ((w & 0x3B000000u) != 0x18000000u) gp_or_sp(rn);  // not LDR (literal): there bits 9:5 are an immediate
++      if ((w & 0x3B200C00u) == 0x38200800u) gp(rm);  // register offset (bit 21, bits 11:10 = 10)
++      break;
++    case 5:
++    case 13:  // data processing (register)
++      gp(rd);
++      gp(rn);
++      gp(rm);
++      if ((w & 0x1F000000u) == 0x1B000000u) gp((w >> 10) & 31);  // three-source: Ra
++      break;
++    default:  // AdvSIMD / FP, reserved
++      break;
++  }
++}
++
++// Bit g (31 = SP) of the result: guest register g is one of the max_regs most used in the scan, with at least kMinScore operand uses; ties go
++// to the lower number. The scan covers up to kScanLimit words of the first page, it stops after a RET or BR (a B or BL is scanned on: the
++// translator follows forward branches and inlines leaf calls). 0 = no hot register (the allocator then keeps first-use order).
++inline uint32_t PlanGpHot(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
++  constexpr unsigned kScanLimit = 256;
++  constexpr unsigned kMinScore = 3;
++  unsigned score[32] = {};
++  const GuestAddr first_page = pc >> 12;
++  for (unsigned n = 0; n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; n++, pc += 4) {
++    uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    ScoreGpOperands(w, score);
++    if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u) break;  // RET, BR
++  }
++  uint32_t mask = 0;
++  for (unsigned pick = 0; pick < max_regs; pick++) {
++    unsigned best = 32, best_score = kMinScore - 1;
++    for (unsigned r = 0; r < 32; r++) {
++      if (!(mask >> r & 1) && score[r] > best_score) {
++        best = r;
++        best_score = score[r];
++      }
++    }
++    if (best == 32) break;
++    mask |= 1u << best;
++  }
++  return mask;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_PLAN_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..ee1940f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -279,6 +279,10 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+     params.xmm_map_mask = params.xmm_map_force != 0 ? params.xmm_map_force : PlanXmmMap(start_pc, params.end_pc, 4);
+   }
++  // apklayer patch (0182): the guest registers that get the host registers without a REX prefix (0: no plan, first-use order).
++  if (params.enable_rex_aware && params.gp_hot_mask == 0) {
++    params.gp_hot_mask = params.gp_hot_force != 0 ? params.gp_hot_force : PlanGpHot(start_pc, params.end_pc, 4);
++  }
+   if (params.xmm_map_mask != 0) {
+     MachineCode trial_code;
+     if (!TranslatePass(start_pc, &trial_code, params, nullptr).success) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc
+new file mode 100644
+index 0000000..d25c76a
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc
+@@ -0,0 +1,179 @@
++// apklayer patch (0182): REX-aware register choice of the lite translator (gp_plan.h, allocator.h). The planner and the allocator are checked
++// directly; the translator is checked by running the same guest code with the plan forced on, planned automatically and switched off and
++// comparing every guest register, and by measuring that the plan does not make the code longer.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "allocator.h"
++#include "gp_plan.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t AddReg(unsigned rd, unsigned rn, unsigned rm) { return 0x8B000000u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t AddImm(unsigned rd, unsigned rn, unsigned imm) { return 0x91000000u | (imm << 10) | (rn << 5) | rd; }
++constexpr uint32_t EorReg(unsigned rd, unsigned rn, unsigned rm) { return 0xCA000000u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t kRet = 0xD65F03C0;
++
++static_assert(AddReg(1, 1, 2) == 0x8B020021u);  // add x1, x1, x2
++static_assert(AddImm(0, 0, 32) == 0x91008000u);  // add x0, x0, #32
++
++TEST(Arm64LiteRexAwarePlan, CountsOperandsAndPicksTheMostUsed) {
++  unsigned score[32] = {};
++  ScoreGpOperands(AddReg(1, 2, 3), score);   // add x1, x2, x3
++  ScoreGpOperands(0x91000421u, score);       // add x1, x1, #1
++  ScoreGpOperands(0xF9000401u, score);       // str x1, [x0, #8]
++  ScoreGpOperands(0xA9BF7BFDu, score);       // stp x29, x30, [sp, #-16]!
++  ScoreGpOperands(0x58000001u, score);       // ldr x1, literal: the immediate bits are not a register
++  ScoreGpOperands(0x14000010u, score);       // b
++  ScoreGpOperands(0x3DC00022u, score);       // ldr q2, [x1]: Rt is a vector register, the base is x1
++  EXPECT_EQ(score[1], 1u + 2u + 1u + 1u + 1u);  // Rd of add, Rd and Rn of add-imm, Rt of str, Rt of ldr literal, base of ldr q
++  EXPECT_EQ(score[2], 1u);
++  EXPECT_EQ(score[3], 1u);
++  EXPECT_EQ(score[0], 1u);                   // base of str
++  EXPECT_EQ(score[29], 1u);
++  EXPECT_EQ(score[30], 1u);
++  EXPECT_EQ(score[31], 1u);                  // sp as the base of stp is the SP slot
++  unsigned xzr_score[32] = {};
++  ScoreGpOperands(AddReg(31, 31, 31), xzr_score);  // xzr operands are no registers
++  for (unsigned r = 0; r < 32; r++) EXPECT_EQ(xzr_score[r], 0u);
++
++  static const uint32_t code[] = {AddReg(19, 19, 20), AddReg(20, 20, 21), AddReg(21, 21, 22), AddReg(22, 22, 19), AddImm(19, 19, 1),
++                                  AddReg(23, 23, 19), AddReg(19, 19, 23), kRet, AddReg(5, 5, 5)};
++  GuestAddr start = ToGuestAddr(code);
++  uint32_t mask = PlanGpHot(start, start + sizeof(code), 4);
++  EXPECT_EQ(mask, (1u << 19) | (1u << 20) | (1u << 21) | (1u << 22));
++  EXPECT_EQ(PlanGpHot(start, start + sizeof(code), 1), 1u << 19);
++  EXPECT_EQ(PlanGpHot(start, start + 4, 4), 0u);  // one instruction: nothing reaches the minimum score
++  EXPECT_EQ(PlanGpHot(start + 7 * 4, start + sizeof(code), 4), 0u);  // the scan ends at the RET
++}
++
++TEST(Arm64LiteRexAwareAllocator, HighPreferenceAndTempsSkipMappings) {
++  Allocator<x86_64::Assembler::Register> a;
++  auto r0 = a.Alloc(true);
++  auto r1 = a.Alloc(true);
++  auto r2 = a.Alloc();
++  auto r3 = a.Alloc();
++  ASSERT_TRUE(r0 && r1 && r2 && r3);
++  EXPECT_EQ(*r0, x86_64::Assembler::r8);   // prefer_high: the REX registers first
++  EXPECT_EQ(*r1, x86_64::Assembler::r9);
++  EXPECT_EQ(*r2, x86_64::Assembler::rbx);  // no preference: the lowest free entry
++  EXPECT_EQ(*r3, x86_64::Assembler::rcx);
++  std::vector<x86_64::Assembler::Register> temps;
++  while (auto t = a.AllocTemp()) {
++    EXPECT_NE(*t, *r0);
++    EXPECT_NE(*t, *r1);
++    EXPECT_NE(*t, *r2);
++    EXPECT_NE(*t, *r3);
++    for (auto seen : temps) EXPECT_NE(*t, seen) << "a temporary handed out twice";
++    temps.push_back(*t);
++  }
++  EXPECT_GE(temps.size(), 8u);  // 12 or 13 entries minus 4 mappings
++  a.FreeTemps();
++  Allocator<x86_64::Assembler::Register> b;
++  auto t0 = b.AllocTemp();
++  ASSERT_TRUE(t0);
++  EXPECT_EQ(*t0, x86_64::Assembler::rdx);  // the temporaries still start at the back of the pool
++  unsigned mapped = 0;
++  while (b.Alloc(true).has_value()) mapped++;
++  EXPECT_GE(mapped, 6u);  // the pool minus the six reserved temporaries (12 or 13 entries), one temporary is live
++  EXPECT_LE(mapped, 7u);
++}
++
++class Arm64LiteRexAwareTest : public ::testing::Test {
++ protected:
++  // hot_force 0 with rex_aware: planned; rex_aware false: off. Returns the installed code size.
++  size_t Run(const std::vector<uint32_t>& code, ThreadState* state, bool rex_aware, uint32_t hot_force, bool loops) {
++    GuestAddr start = ToGuestAddr(code.data());
++    GuestAddr stop_pc = start + code.size() * 4;
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = stop_pc,
++                                                      .allow_dispatch = false,
++                                                      .allow_in_region_loops = loops,
++                                                      .enable_rex_aware = rex_aware,
++                                                      .gp_hot_force = hot_force,
++                                                  });
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, stop_pc);
++    size_t size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(state->cpu.insn_addr, stop_pc);
++    return size;
++  }
++
++  static void Seed(ThreadState* state) {
++    for (unsigned x = 0; x < 31; x++) state->cpu.x[x] = 0x0101010101010101ull * (x + 3) + x;
++    state->cpu.sp = 0x7000;
++  }
++
++  static void ExpectSame(const ThreadState& a, const ThreadState& b, const char* what) {
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(a.cpu.x[x], b.cpu.x[x]) << what << ": x" << x;
++    EXPECT_EQ(a.cpu.sp, b.cpu.sp) << what;
++    EXPECT_EQ(a.cpu.flags, b.cpu.flags) << what;
++  }
++};
++
++// Eight registers (more than the six mappings the pool holds: two spill), planned, forced to other registers than the most used, and off.
++TEST_F(Arm64LiteRexAwareTest, SameResultWithPlanForcedPlanAndOff) {
++  std::vector<uint32_t> code;
++  code.push_back(AddReg(24, 24, 25));  // first used, rarely: first-use order would give them rbx and rcx
++  for (int round = 0; round < 3; round++) {
++    code.push_back(AddReg(19, 19, 20));
++    code.push_back(AddReg(20, 20, 21));
++    code.push_back(AddReg(21, 21, 22));
++    code.push_back(EorReg(22, 22, 19));
++    code.push_back(AddImm(19, 19, 1));
++    code.push_back(AddReg(23, 23, 19));
++    code.push_back(AddReg(19, 19, 23));
++  }
++  ThreadState off, planned, forced_other, forced_sp;
++  Seed(&off);
++  Seed(&planned);
++  Seed(&forced_other);
++  Seed(&forced_sp);
++  size_t size_off = Run(code, &off, false, 0, false);
++  size_t size_planned = Run(code, &planned, true, 0, false);
++  Run(code, &forced_other, true, (1u << 24) | (1u << 25) | (1u << 23) | (1u << 0), false);  // hot registers that are the least used
++  Run(code, &forced_sp, true, 1u << 31, false);                                         // SP named although unused
++  ExpectSame(planned, off, "planned");
++  ExpectSame(forced_other, off, "forced other");
++  ExpectSame(forced_sp, off, "forced sp");
++  EXPECT_LE(size_planned, size_off);  // the plan puts the most used registers on rbx/rcx/rsi/rdi: never longer here
++}
++
++// Mappings preloaded at a loop head (EmitLoopHead) take the same allocation rule.
++TEST_F(Arm64LiteRexAwareTest, LoopPreloadWithPlan) {
++  std::vector<uint32_t> code = {
++      AddReg(19, 19, 20), AddReg(21, 21, 19), AddImm(22, 22, 1), 0xF1000463u /* subs x3, x3, #1 */,
++      0x54000001u | (((0x80000u - 4) & 0x7ffffu) << 5) /* b.ne back to the start */,
++  };
++  ThreadState off, planned;
++  Seed(&off);
++  Seed(&planned);
++  off.cpu.x[3] = planned.cpu.x[3] = 5;
++  Run(code, &off, false, 0, true);
++  Run(code, &planned, true, 0, true);
++  ExpectSame(planned, off, "loop");
++  EXPECT_EQ(planned.cpu.x[3], 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..53067fb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -41,6 +41,7 @@
+ 
+ #include "allocator.h"
+ #include "register_maintainer.h"
++#include "gp_plan.h"   // apklayer patch (0182)
+ #include "simd_map.h"  // apklayer patch (0125)
+ 
+ namespace berberis {
+@@ -429,7 +430,10 @@ class LiteTranslator {
+     if (gp_maintainer_.IsMapped(reg)) {
+       return {gp_maintainer_.GetMapped(reg), false};
+     }
+-    if (auto alloc_result = gp_allocator_.Alloc()) {
++    // apklayer patch (0182): with a plan (params_.gp_hot_mask != 0) the registers it does not name take r8, r9.. first, so rbx, rcx, rsi, rdi
++    // (no REX prefix) stay free for the planned ones; no plan: first-use order as before.
++    const bool prefer_high = params_.gp_hot_mask != 0 && ((params_.gp_hot_mask >> reg) & 1u) == 0;
++    if (auto alloc_result = gp_allocator_.Alloc(prefer_high)) {
+       gp_maintainer_.Map(reg, alloc_result.value());
+       if (loop_head_ != nullptr) {
+         mapped_after_loop_head_ = true;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..fb34ba3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -711,7 +711,7 @@
+     for (TbiCacheEntry& entry : tbi_cache_) {
+       if (entry.slot >= 0) continue;
+       if (entry.reg == no_register) {
+-        auto reg_option = gp_allocator_.Alloc();
++        auto reg_option = gp_allocator_.Alloc(params_.gp_hot_mask != 0);  // apklayer patch (0182): a plan keeps the low registers for its hot ones
+         if (!reg_option) return no_register;
+         entry.reg = reg_option.value();
+       }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..147d10b 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -67,6 +67,16 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0182): REX-aware register choice (arm64_to_x86_64/gp_plan.h, allocator.h): the guest registers a region uses most get the
++// host registers that need no REX prefix. ON unless berberis.lite_rex_aware=off (env BERBERIS_LITE_REX_AWARE=off).
++inline bool LiteRexAwareEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_REX_AWARE", "berberis.lite_rex_aware");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -86,6 +96,11 @@ struct LiteTranslateParams {
+   bool enable_xmm_map = LiteXmmMapEnabled();
+   uint32_t xmm_map_force = 0;
+   uint32_t xmm_map_mask = 0;
++  // apklayer patch (0182): enable_rex_aware lets TryLiteTranslateRegion plan the registers (PlanGpHot); gp_hot_force (tests) names them
++  // (bit g, 31 = SP) instead; gp_hot_mask is the set the passes use (0 = no plan, first-use order).
++  bool enable_rex_aware = LiteRexAwareEnabled();
++  uint32_t gp_hot_force = 0;
++  uint32_t gp_hot_mask = 0;
+   // apklayer patch (0113): a forward unconditional B to a target below end_pc continues the region while the translated instruction count
+   // stays under this cap (0 = a B always ends the region).
+   uint32_t lite_region_max_insns = GetLiteRegionMaxInsns();

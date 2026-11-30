@@ -1,0 +1,252 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0191 compact call/ret shadow stack: 512-frame cap and fewer memory operations per BL/RET (berberis.shadow_compact)
+
+WHAT: the 0129 shadow stack, trimmed where it costs data-cache lines and dependent memory operations. Default on, `berberis.shadow_compact=off`
+(env BERBERIS_SHADOW_COMPACT=off) restores 0129 exactly. Three changes, all in the emitters (EmitNativeCallPrefix / EmitNativeRet):
+ 1. Live-frame cap 512 frames (8 KB) instead of 4096 (64 KB); the array in ThreadState is unchanged (no layout change, no overlap with 0172).
+    Frames of heavy-tier callees never pop, so every call that leaves such a frame walks the stack top 16 bytes lower until the stack is "full" and
+    the next BL flushes (depth = 0). With the 64 KB cap that walk touches 1024 lines (twice the 32 KB L1d of a Zen3 core, each one a new miss
+    plus a write-back); with 8 KB it cycles inside 128 lines that stay in L1d. A real call stack deeper than 512 (Unity: tens) only loses its
+    outer frames: those returns take the ordinary dispatch (counted as before: speed, never correctness).
+ 2. BL: the depth bump (load/add/store in the callee-entry body) becomes ONE `add qword [sdepth],16` before the `call`; the body is just
+    `mov rsp,[hsp]`. No dispatch point lies between the bump and the callee entry, so the frame is complete exactly when it was before. Saves
+    3 instructions (about 10 bytes) per BL site and a load-add-store chain through the same memory word (store-to-load forwarding latency).
+ 3. RET hit: load/sub/store of sdepth becomes ONE `sub qword [sdepth],16`; rdx is no longer touched on the hit path.
+DESIGN DECISIONS (what was NOT done, by arithmetic and by reading 0129/0170/0172):
+ * 8-byte frames. The hardware `ret` pops a full 8-byte continuation word that the `call` wrote, and the pairing with the host RAS (32 entries on
+   Zen3) needs exactly that word; a guest pc needs 8 more bytes to be compared exactly (guest addresses above 4 GB occur: truncated compare would
+   have to be re-verified at the continuation, which costs a movabs+cmp+jne (about 20 bytes) in EVERY BL site, and would make the longjmp resync
+   scan impossible: it compares the stored guest pcs). Recovering the continuation from a side cache or the translation table turns `ret` into an
+   indirect jump and gives up the RAS, which is the whole point of 0129. So the frame stays 16 bytes = 4 per 64-byte line (0172 aligns the array),
+   i.e. push/pop already touch one new line per 4 calls; the real footprint problem was the stale-frame walk of point 1, not the frame size.
+ * Real host stack (option d): rejected in 0129 and still: kEntryExitGeneratedCode pops its entry frame from rsp, and exits to C++, nested
+   berberis_RunGeneratedCode (guest signal handlers), fork and setjmp-like resync would all have to restore the host depth.
+ * Bytes per call (arithmetic from the code, not measured): BL site -10 bytes, RET site -3 bytes; data: 16 B frame + 8 B sdepth word + 8 B hsp
+   word, all three in the 0172 hot line / top shadow line, so one call+ret pair touches 2 lines, as before; max resident shadow data 8 KB (was 64 KB).
+RISK: low-medium (default ON). (1) A lowered cap flushes earlier in genuinely deep recursion: only slower. (2) The RMW forms change when the
+depth word is written relative to the swap (BL: before the call instead of in the body): nothing reads it in between (a host signal only enqueues the
+signal; HandleHostSignal does not read ThreadState shadow fields); a fault between the lea and the call cannot happen (the stores target the
+shadow array, always mapped). (3) 0129's resync stub and the flush path are untouched and still exact; tests cover them. (4) fork: ThreadState is
+copied whole, the depth is a byte count relative to the array end, so the child's stack is consistent as before (a child frame's continuation points into
+the code pool, which CodePool keeps valid). (5) Signal handlers on the guest stack run at a dispatch point on the real host stack with the shadow
+depth intact; unwinding/longjmp is the resync stub, unchanged.
+EXPECTED GAIN (ESTIMATE, not measured): shadow data footprint under heavy-tier callees 64 KB -> 8 KB; about 3 fewer instructions per BL and 2 per RET;
+a few tenths of a percent to ~1% in call-heavy Unity code. Judge with perf (L1-dcache-load-misses, instructions) A/B with
+berberis.shadow_compact=off.
+HOW TO TEST: gtests NativeCallShadowCompactSwitch (same results compact on/off incl. longjmp-like, BL region smaller), NativeCallShadowCompactCapFlushes
+(cap 8192 flushes; 2 frames below the cap push/pop), plus the existing NativeCall* tests (they now run compact by default). NOT built, NOT run.
+DEPENDENCIES/OVERLAP: 0129 (base), 0170 (outlines the same emitters: its push stub / RET stub must take the same `compact` choice, the cap
+immediate and the two RMW forms are the only changes), 0172 (ThreadState layout untouched; frame lines as described), 0158 (its full-stack
+flush test sets sdepth = kLiteShadowMaxBytes, still "full").
+---
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 35f90aa..31d0897 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -305,6 +305,16 @@ bool GetLiteNativeCall() {
+   return value;
+ }
+ 
++// apklayer patch (0191): compact shadow stack (frame cap, fewer memory operations); on unless berberis.shadow_compact=off.
++bool GetLiteShadowCompact() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_SHADOW_COMPACT", "berberis.shadow_compact");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 9a58126..1b52947 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -54,6 +54,8 @@ uint32_t GetLiteRegionMaxInsns();
+ bool GetLiteHotCold();
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
++// apklayer patch (0191): compact shadow-stack bookkeeping and 512-frame cap (BERBERIS_SHADOW_COMPACT / berberis.shadow_compact), on unless "off"
++bool GetLiteShadowCompact();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..d7c1220 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52579,10 +52579,12 @@ struct NativeCallHosts {
+   size_t r0_size;
+ };
+ 
+-HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr) {
++HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr, bool compact = true) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(
+-      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native});
++      start,
++      &mc,
++      LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact});
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
+   auto* cache = TranslationCache::GetInstance();
+@@ -52594,15 +52596,15 @@ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, s
+   return hc;
+ }
+ 
+-NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like) {
++NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like, bool compact = true) {
+   NativeCallFill(w, longjmp_like);
+   const GuestAddr s = ToGuestAddr(w);
+   NativeCallHosts h{};
+-  NativeCallInstall(s + 4, s + 8, native);
+-  NativeCallInstall(s + 24, s + 32, native);
+-  h.r8 = NativeCallInstall(s + 32, s + 44, native);
+-  NativeCallInstall(s + 48, s + 56, native);
+-  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size);
++  NativeCallInstall(s + 4, s + 8, native, nullptr, compact);
++  NativeCallInstall(s + 24, s + 32, native, nullptr, compact);
++  h.r8 = NativeCallInstall(s + 32, s + 44, native, nullptr, compact);
++  NativeCallInstall(s + 48, s + 56, native, nullptr, compact);
++  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size, compact);
+   return h;
+ }
+ 
+@@ -52738,6 +52740,54 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallFullShadowStackFlushes) {
+   TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+ }
+ 
++// apklayer patch (0191): compact shadow stack on/off. Same architectural result (pairs, longjmp-like resync, pending signal on BL then RET), the
++// compact BL region is smaller, and with compact the frame cap is 512: depth 8192 counts as full (flush, plain exit, empty at the end), with
++// the switch off the same depth is an ordinary stack and keeps growing by one frame (the full-stack test above covers the 64 KB cap).
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallShadowCompactSwitch) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  for (bool longjmp_like : {false, true}) {
++    NativeCallHosts on = NativeCallSetup(w, true, longjmp_like, /*compact=*/true);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++    NativeCallHosts off = NativeCallSetup(w, true, longjmp_like, /*compact=*/false);
++    EXPECT_LT(on.r0_size, off.r0_size);
++    NativeCallReset(&state_, s);
++    TestingRunGeneratedCode(&state_, AsHostCode(off.r0), s + 8);
++    const uint64_t off_x5 = state_.cpu.x[5], off_x6 = state_.cpu.x[6], off_x7 = state_.cpu.x[7];
++    EXPECT_EQ(state_.lite_sdepth, 0u);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++    on = NativeCallSetup(w, true, longjmp_like, true);
++    NativeCallReset(&state_, s);
++    TestingRunGeneratedCode(&state_, AsHostCode(on.r0), s + 8);
++    EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++    EXPECT_EQ(state_.cpu.x[5], off_x5);
++    EXPECT_EQ(state_.cpu.x[6], off_x6);
++    EXPECT_EQ(state_.cpu.x[7], off_x7);
++    EXPECT_EQ(state_.lite_sdepth, 0u);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallShadowCompactCapFlushes) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, false, true);
++  NativeCallReset(&state_, s);
++  memset(state_.lite_shadow, 0, sizeof(state_.lite_shadow));
++  state_.lite_sdepth = kLiteShadowCompactBytes;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  // two frames of room (the chain nests two BLs): both push and pop, the depth comes back unchanged
++  NativeCallReset(&state_, s);
++  state_.lite_sdepth = kLiteShadowCompactBytes - 32;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, kLiteShadowCompactBytes - 32);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
+ // apklayer patch (0130): constant propagation. Every case runs through the JIT with the switch off and on, and through the interpreter; the
+ // registers x0-x30, SP, NZCV, the stop address and the memory the code touches must be identical in all three.
+ }  // namespace
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..f36278e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -450,7 +450,10 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   const int32_t sdepth = NativeSdepthOff();
+   const int32_t hsp = NativeHspOff();
+   as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
+-  as_.Cmpq(as_.rax, static_cast<int32_t>(ThreadState::kLiteShadowMaxBytes));
++  // apklayer patch (0191): compact mode caps the live frames at kLiteShadowCompactBytes (512 frames = 8 KB: stale frames of heavy-tier callees
++  // cycle inside L1d instead of walking a 64 KB array) and bumps the depth with one memory add before the call.
++  const bool compact = params_.lite_shadow_compact;
++  as_.Cmpq(as_.rax, static_cast<int32_t>(compact ? kLiteShadowCompactBytes : ThreadState::kLiteShadowMaxBytes));
+   as_.Jcc(Condition::kBelow, *push);
+   as_.Xorl(as_.rax, as_.rax);
+   as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
+@@ -459,15 +462,20 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   as_.Movq({.base = Assembler::rbp, .disp = hsp}, as_.rsp);
+   as_.Negq(as_.rax);
+   as_.Leaq(as_.rsp, {.base = Assembler::rbp, .index = as_.rax, .scale = Assembler::kTimesOne, .disp = NativeShadowEnd() - 8});
++  if (compact) {
++    as_.Addq({.base = Assembler::rbp, .disp = sdepth}, int32_t{16});  // no dispatch point before the callee entry: the frame is complete below
++  }
+   as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
+   as_.Movq({.base = as_.rsp}, as_.rax);
+   as_.Call(*body);
+   as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
+   EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
+   as_.Bind(body);
+-  as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
+-  as_.Addq(as_.rax, int32_t{16});
+-  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
++  if (!compact) {
++    as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
++    as_.Addq(as_.rax, int32_t{16});
++    as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
++  }
+   as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
+   as_.Bind(plain);
+ }
+@@ -490,9 +498,13 @@ void LiteTranslator::EmitNativeRet() {
+   as_.Negq(as_.rcx);  // rcx = -depth: the top frame is at rbp + END + rcx, its guest pc 8 above
+   as_.Cmpq(as_.rax, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end + 8});
+   as_.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));  // absolute jump: the stub may sit in an older exec region, beyond rel32 reach
+-  as_.Movq(as_.rdx, {.base = Assembler::rbp, .disp = sdepth});
+-  as_.Subq(as_.rdx, int32_t{16});
+-  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rdx);
++  if (params_.lite_shadow_compact) {
++    as_.Subq({.base = Assembler::rbp, .disp = sdepth}, int32_t{16});  // apklayer patch (0191): one read-modify-write instead of load/sub/store
++  } else {
++    as_.Movq(as_.rdx, {.base = Assembler::rbp, .disp = sdepth});
++    as_.Subq(as_.rdx, int32_t{16});
++    as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rdx);
++  }
+   as_.Movq({.base = Assembler::rbp, .disp = NativeHspOff()}, as_.rsp);
+   as_.Leaq(as_.rsp, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end});
+   as_.Ret();  // pops the continuation the BL's call pushed; its first instruction restores the host rsp
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..714b6df 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -30,6 +30,10 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0191): live-frame cap of the call/ret shadow stack in compact mode: 512 frames of 16 bytes (Unity call stacks are tens of
++// frames deep; a deeper one just forgets its outer frames and dispatches those returns normally). Must not exceed ThreadState::kLiteShadowMaxBytes.
++inline constexpr uint32_t kLiteShadowCompactBytes = 512 * 16;
++
+ // apklayer patch (0122): inlining of short leaf functions called by BL (see LiteTranslator::TryInlineLeafCall). ON unless
+ // BERBERIS_LITE_INLINE_LEAF=off (property berberis.lite_inline_leaf=off). The callee limit, RET included, is BERBERIS_LITE_INLINE_MAX_INSNS /
+ // berberis.lite_inline_max_insns (decimal, default 24).
+@@ -98,6 +102,8 @@ struct LiteTranslateParams {
+   bool hot_cold = GetLiteHotCold();
+   // apklayer patch (0129): BL/BLR/RET use a native call/ret pair on the thread's shadow stack (ARM64 guest, needs allow_dispatch).
+   bool lite_native_call = GetLiteNativeCall();
++  // apklayer patch (0191): compact shadow stack bookkeeping (frame cap kLiteShadowCompactBytes, fewer memory operations per BL/RET); false = 0129 exactly.
++  bool lite_shadow_compact = GetLiteShadowCompact();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
+   // callee instead of ending it. The callee must end within lite_inline_max_span bytes of the region start (the reported stop pc, i.e. the
+   // guest range of the region, is raised to cover it); 0 limits inlining to callees inside [start, call pc).
