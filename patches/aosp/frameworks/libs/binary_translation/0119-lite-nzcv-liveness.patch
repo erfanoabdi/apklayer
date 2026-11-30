@@ -24,16 +24,37 @@ setter and overwriter; a region cut (end_pc, failed translation pass is discarde
 so it counts as live. (b) a zero-register operand may be materialised by an EFLAGS-clobbering xor before ConditionalSelect runs, so only
 selects with Rn,Rm != 31 (and CSET, emitted by hand) stay fused; ConditionalSelect falls back to a store if it ever sees a pending NZCV it
 cannot fuse. (c) HI/LS after ADDS/ANDS have no single x86 condition: not fused, store as before.
-UNVERIFIED context (all hunks reconstructed from 0089/0099 diff context and the stale copy ~/apklayer-pgr-cpu/codesize-a6; line numbers
-approximate, apply with fuzz): lite_translator.h FlushPendingNzcv hunk; ConditionalSelect hunk in lite_translator_integer_ctrl.inc (whole
-function seen only in the stale copy); the end-of-file hunk of lite_translator.cc (assumes the last line is `}  // namespace berberis`);
-the driver hunk; the test hunk (anchors on the comment of the 0089 neighbour test, needs <vector>). UNVERIFIED API names: Assembler::Leal/Leaq
-(as 0108/0109), Cmovl/Cmovq (Cmovq seen), Movzxbl(Register, Register), Setcc(Condition, rax) (seen), ConfigStr and its header
-berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translator.cc. Module libberberis_arm64.
+Failed or partial passes: the caller (runtime/arm64/translator_x86_64.cc) discards a failed pass's machine code and, when stop_pc > pc,
+re-translates [pc, stop_pc) with end_pc = stop_pc; TryLiteTranslateRegion's own loop-probe passes are scratch code as well. So a store
+dropped in a failed pass is never executed. In the retry the scan stops at end_pc (= the failing pc) and treats it as live, and the
+end-of-region FlushPendingNzcv(0) stores unconditionally, so the setter's flags are stored before the cut. The scan only spans neutral
+instructions, and a neutral one that fails to translate is the failing pc itself, therefore the retry cuts right before it.
+Corrections vs the offline draft (checked against the real tree): ToHostAddr/GuestAddr need berberis/guest_state/guest_addr.h in
+lite_translator.cc; CSINC uses Leaq for both widths (Leal is only declared via the x86_32 json, Cmovl zero-extends the low 32 bits
+anyway); TryFusedCset moved from the header to lite_translator.cc (declared next to FlushPendingNzcvAtInsn, public); Condition
+locals are initialised; the ARM condition comes from static_cast<unsigned>(Decoder::Condition) (same values as the encoding), so the
+ArmCondCode table is gone; the zero operand is GetImm(0) (checked: excluded by IsFusableSelect); b.eq was removed from the test readers
+(a taken branch makes JIT and the fixed-count interpreter loop diverge; B.cond after a setter is 0089's test); the helper lambdas
+live inside the test (no new anonymous namespace). Verified against the real source: Cmovq/Cmovl/Leaq/Notl/Notq/Setcc/Movzxbl(Register,
+Register) exist for x86_64, Condition enumerators (kNegative, kPositiveOrZero, kNoOverflow, kBelowEqual ...) as BranchCond uses them,
+ConfigStr(const char*, const char*) in berberis/base/config_globals.h, params_.end_pc, pc_ = next instruction when the driver flushes.
+UNVERIFIED: the patch was only checked with git apply --check against the working tree, not compiled or run; the 12-insn scan
+classification (ClassifyNzcvUse masks) and the encodings in the test were checked by hand only; Module libberberis_arm64.
 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -540,8 +540,86 @@
+@@ -259,6 +259,8 @@
+   [[nodiscard]] bool success() const { return success_; }
+   bool is_region_end_reached() const { return is_region_end_reached_; }
+   void FlushPendingNzcvAtInsn(uint32_t next_insn) { FlushPendingNzcv(next_insn); }  // apklayer patch (0089): for the region driver
++  // apklayer patch (0119): CSET on the pending (live x86) flags, emitted here instead of by the decoder; false = not handled (decode as usual).
++  bool TryFusedCset(uint32_t insn);
+ 
+   void FreeTempRegs() {
+     ResetSpTemps();  // apklayer patch (0097): the temps are free again, none of them holds SP any more
+@@ -581,13 +583,61 @@
+   }
    // Called by the region driver before each instruction (next_insn: its word) and once at the end of the region (0): stores a pending NZCV
    // unless the next instruction is B.cond, which resolves it itself.
 +  // apklayer patch (0119): with liveness on (berberis.lite_nzcv_liveness, default on) the pending NZCV also stays pending across a select
@@ -52,10 +73,10 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
      pending_nzcv_.valid = false;
      EmitStoreArmNZCV(pending_nzcv_.is_sub);
    }
-+
+ 
 +  // apklayer patch (0119): the x86 condition that is true exactly when the ARM condition code (0 EQ .. 13 LE) holds, evaluated on the live
 +  // x86 flags of the pending flag setter (is_sub: SUBS/CMP, whose x86 CF is the inverse of ARM C; ADDS/ANDS: CF is C). false: HI/LS after
-+  // ADDS/ANDS and AL/NV have no single x86 condition (0101 fuses them for B.cond only).
++  // ADDS/ANDS and AL/NV have no single x86 condition (same table as BranchCond, negated).
 +  static bool LiveFlagsMetCondition(unsigned arm_cond, bool is_sub, Condition* met) {
 +    switch (arm_cond) {
 +      case 0: *met = Condition::kEqual; return true;
@@ -75,115 +96,47 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +      default: return false;
 +    }
 +  }
-+  static unsigned ArmCondCode(Decoder::Condition c) {
-+    switch (c) {
-+      case Decoder::Condition::kEq: return 0;
-+      case Decoder::Condition::kNe: return 1;
-+      case Decoder::Condition::kCs: return 2;
-+      case Decoder::Condition::kCc: return 3;
-+      case Decoder::Condition::kMi: return 4;
-+      case Decoder::Condition::kPl: return 5;
-+      case Decoder::Condition::kVs: return 6;
-+      case Decoder::Condition::kVc: return 7;
-+      case Decoder::Condition::kHi: return 8;
-+      case Decoder::Condition::kLs: return 9;
-+      case Decoder::Condition::kGe: return 10;
-+      case Decoder::Condition::kLt: return 11;
-+      case Decoder::Condition::kGt: return 12;
-+      case Decoder::Condition::kLe: return 13;
-+      default: return 14;
-+    }
-+  }
 +  // A select the translator emits on the live flags without a NZCV store: CSEL/CSINC/CSINV (and so CINC) with two real operands (a zero
-+  // register operand may be materialised by an EFLAGS-clobbering xor before ConditionalSelect runs), or CSET (TryFusedCset). Not CSNEG
-+  // (NEG clobbers EFLAGS), CSETM, AL/NV, HI/LS after ADDS/ANDS. Call only with a pending NZCV.
++  // register operand is materialised by GetImm(0), which may be an EFLAGS-clobbering xor, before ConditionalSelect runs), or CSET
++  // (TryFusedCset). Not CSNEG (NEG clobbers EFLAGS), CSETM, AL/NV, HI/LS after ADDS/ANDS. Call only with a pending NZCV.
 +  bool IsFusableSelect(uint32_t w) const {
 +    if ((w & 0x3fe00800u) != 0x1a800000u) return false;  // CSEL/CSINC/CSINV/CSNEG, S=0
-+    Condition met;
++    Condition met = Condition::kEqual;
 +    if (!LiveFlagsMetCondition((w >> 12) & 15, pending_nzcv_.is_sub, &met)) return false;
-+    if ((w & 0x7fff0fe0u) == 0x1a9f07e0u) return true;   // CSET Rd, cond = CSINC Rd, ZR, ZR, !cond
++    if ((w & 0x7fff0fe0u) == 0x1a9f07e0u) return true;  // CSET Rd, cond = CSINC Rd, ZR, ZR, !cond
 +    if ((w & 0x40000400u) == 0x40000400u) return false;  // CSNEG
 +    return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;
-+  }
-+  // CSET on the live flags: setcc + movzx, the pending NZCV stays pending. The caller (region driver) skips the decoder when this is true.
-+  bool TryFusedCset(uint32_t w) {
-+    if (!pending_nzcv_.valid || !NzcvLivenessEnabled() || !IsFusableSelect(w) || (w & 0x7fff0fe0u) != 0x1a9f07e0u) return false;
-+    Condition inv_met;  // CSET gives 1 when the encoded condition is NOT met = when its inverse (code ^ 1) is met
-+    if (!LiveFlagsMetCondition(((w >> 12) & 15) ^ 1u, pending_nzcv_.is_sub, &inv_met)) return false;
-+    Register res = AllocTempReg();
-+    as_.Setcc(inv_met, Assembler::rax);  // setcc and movzx keep EFLAGS
-+    as_.Movzxbl(res, Assembler::rax);
-+    if ((w & 31) != 31) SetReg(w & 31, res);
-+    return true;
 +  }
 +  static bool NzcvLivenessEnabled();
 +  // True when the NZCV written by the pending setter is overwritten before any reader: scans at most 12 instructions from addr, in the
 +  // same page, below end_pc, over instructions that neither read flags nor can fault nor branch (see lite_translator.cc).
 +  static bool NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc);
---- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-+++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-@@ -1035,4 +1035,39 @@
-   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
-                               Register src1, Register src2, Decoder::Condition cond) {
-+    // apklayer patch (0119): a pending NZCV (left by the region driver only when IsFusableSelect holds) is used straight from EFLAGS:
-+    // mov/lea/not keep them, then cmov on the x86 condition. No NZCV store, no bt on memory. CSNEG (NEG clobbers EFLAGS) never gets here.
-+    if (pending_nzcv_.valid) {
-+      Condition met;
-+      if (opcode != Decoder::ConditionalSelectOpcode::kCsneg &&
-+          LiveFlagsMetCondition(ArmCondCode(cond), pending_nzcv_.is_sub, &met)) {
-+        Register fused = AllocTempReg();
-+        if (is_64bit) {
-+          as_.Movq(fused, src2);
-+        } else {
-+          as_.Movl(fused, src2);
-+        }
-+        if (opcode == Decoder::ConditionalSelectOpcode::kCsinc) {
-+          if (is_64bit) {
-+            as_.Leaq(fused, {.base = fused, .disp = 1});
-+          } else {
-+            as_.Leal(fused, {.base = fused, .disp = 1});
-+          }
-+        } else if (opcode == Decoder::ConditionalSelectOpcode::kCsinv) {
-+          if (is_64bit) {
-+            as_.Notq(fused);
-+          } else {
-+            as_.Notl(fused);
-+          }
-+        }
-+        if (is_64bit) {
-+          as_.Cmovq(met, fused, src1);
-+        } else {
-+          as_.Cmovl(met, fused, src1);
-+        }
-+        return fused;
-+      }
-+      pending_nzcv_.valid = false;  // not expected (the driver gates on the same predicate); keep it correct anyway
-+      EmitStoreArmNZCV(pending_nzcv_.is_sub);
-+    }
-     // Prepare result = src2 (false case), then apply opcode transformation.
-     Register result = AllocTempReg();
---- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
-+++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
-@@ -82,2 +82,8 @@
-     translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
-+    // apklayer patch (0119): CSET on the pending (live x86) flags is emitted by the translator itself, not by the decoder.
-+    if (translator.TryFusedCset(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()))) {
-+      translator.FreeTempRegs();
-+      translator.IncrementInsnAddr(4);
-+      continue;
-+    }
-     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++
+   // Emit a jump to `not_met` when the ARM64 condition `cond` is NOT satisfied
+   // by the current NZCV in ThreadState.cpu.flags. Shared by every flag
+   // consumer (B.cond, CCMP/CCMN, CSEL family) — each branches over its action
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
-@@ -3000,1 +3000,63 @@
- }  // namespace berberis
-+
-+// apklayer patch (0119): NZCV liveness helpers.
+@@ -17,10 +17,13 @@
+ #include "lite_translator.h"
+ 
+ #include <cstddef>
 +#include <cstring>
-+
+ 
+ #include "berberis/base/checks.h"
 +#include "berberis/base/config_globals.h"
-+
-+namespace berberis {
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
++#include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ 
+ namespace berberis {
+@@ -347,4 +350,71 @@
+   as_.Bind(done);
+ }
+ 
++// apklayer patch (0119): NZCV liveness helpers.
 +
 +// On unless BERBERIS_LITE_NZCV_LIVENESS=off (property berberis.lite_nzcv_liveness=off): off keeps 0089's behaviour (store before every
 +// non-B.cond instruction).
@@ -193,6 +146,18 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
 +  }();
 +  return enabled;
++}
++
++// CSET on the live flags: setcc + movzx, the pending NZCV stays pending. The region driver skips the decoder when this returns true.
++bool LiteTranslator::TryFusedCset(uint32_t w) {
++  if (!pending_nzcv_.valid || !NzcvLivenessEnabled() || !IsFusableSelect(w) || (w & 0x7fff0fe0u) != 0x1a9f07e0u) return false;
++  Condition inv_met = Condition::kEqual;  // CSET gives 1 when the encoded condition is NOT met = when its inverse (code ^ 1) is met
++  if (!LiveFlagsMetCondition(((w >> 12) & 15) ^ 1u, pending_nzcv_.is_sub, &inv_met)) return false;
++  Register res = AllocTempReg();
++  as_.Setcc(inv_met, Assembler::rax);  // setcc and movzx keep EFLAGS
++  as_.Movzxbl(res, Assembler::rax);
++  if ((w & 31) != 31) SetReg(w & 31, res);
++  return true;
 +}
 +
 +namespace {
@@ -238,34 +203,94 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +  return false;
 +}
 +
-+}  // namespace berberis
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -83,6 +83,12 @@
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+     translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
++    // apklayer patch (0119): CSET on the pending (live x86) flags is emitted by the translator itself, not by the decoder.
++    if (translator.TryFusedCset(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()))) {
++      translator.FreeTempRegs();
++      translator.IncrementInsnAddr(4);
++      continue;
++    }
+     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+     if (!translator.success()) {
+       // JIT break profiling
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1000,6 +1000,38 @@
+ 
+   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
+                               Register src1, Register src2, Decoder::Condition cond) {
++    // apklayer patch (0119): a pending NZCV (left by the region driver only when IsFusableSelect holds: no zero-register operand, no CSNEG)
++    // is used straight from EFLAGS: mov/lea/not keep them, then cmov on the x86 condition. No NZCV store, no bt on memory.
++    if (pending_nzcv_.valid) {
++      Condition met = Condition::kEqual;
++      if (opcode != Decoder::ConditionalSelectOpcode::kCsneg &&
++          LiveFlagsMetCondition(static_cast<unsigned>(cond), pending_nzcv_.is_sub, &met)) {
++        Register fused = AllocTempReg();
++        if (is_64bit) {
++          as_.Movq(fused, src2);
++        } else {
++          as_.Movl(fused, src2);
++        }
++        if (opcode == Decoder::ConditionalSelectOpcode::kCsinc) {
++          as_.Leaq(fused, {.base = fused, .disp = 1});  // 64-bit lea for both widths: Cmovl below zero-extends the low 32 bits either way
++        } else if (opcode == Decoder::ConditionalSelectOpcode::kCsinv) {
++          if (is_64bit) {
++            as_.Notq(fused);
++          } else {
++            as_.Notl(fused);
++          }
++        }
++        if (is_64bit) {
++          as_.Cmovq(met, fused, src1);
++        } else {
++          as_.Cmovl(met, fused, src1);
++        }
++        return fused;
++      }
++      // Not reachable (the driver gates on the same predicate and a zero operand never stays pending); the store is kept as a safety net.
++      pending_nzcv_.valid = false;
++      EmitStoreArmNZCV(pending_nzcv_.is_sub);
++    }
+     // Prepare result = src2 (false case), then apply opcode transformation.
+     Register result = AllocTempReg();
+     if (is_64bit) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -4372,2 +4372,106 @@
+@@ -4367,6 +4367,108 @@
+   }
+ }
+ 
 +// apklayer patch (0119): NZCV liveness. Every sequence runs as JIT and in the interpreter over edge operands and stale NZCV; x2, x3, x6,
 +// x9, x10, NZCV and the exit pc must agree. Rules covered: (R1) a setter followed by neutral instructions and an overwriter drops its
 +// store, and the region cut at every position keeps it (end_pc, a reader, a CSEL with a zero operand, CSNEG); (R2) CSEL/CSINC/CSINV/CINC
 +// and CSET read the live flags, also in a chain, then a dead or a live end; (R3) HI/LS after ADDS/ANDS and AL take the old path.
 +// Run once more with BERBERIS_LITE_NZCV_LIVENESS=off (must be identical).
-+namespace {
-+constexpr uint32_t kNzcvNop = 0xd503201f;
-+constexpr uint32_t Csel(uint32_t base, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t cond) {
-+  return base | (rm << 16) | (cond << 12) | (rn << 5) | rd;
-+}
-+constexpr uint32_t kCselBase = 0x9a800000, kCsincBase = 0x9a800400, kCsinvBase = 0xda800000, kCsnegBase = 0xda800400;
-+}  // namespace
-+
 +TEST_F(Arm64LiteTranslateRegionTest, NzcvLivenessDifferential) {
++  constexpr uint32_t kNop = 0xd503201f;
++  constexpr uint32_t kCselBase = 0x9a800000, kCsincBase = 0x9a800400, kCsinvBase = 0xda800000, kCsnegBase = 0xda800400;
++  auto csel = [](uint32_t base, uint32_t rd, uint32_t rn, uint32_t rm, uint32_t cond) -> uint32_t {
++    return base | (rm << 16) | (cond << 12) | (rn << 5) | rd;
++  };
 +  const uint32_t setters[] = {0xEB010002 /* subs x2,x0,x1 */, 0xEB01001F /* cmp x0,x1 */, 0x6B01001F /* cmp w0,w1 */,
 +                              0xAB010002 /* adds x2,x0,x1 */, 0x2B01001F /* cmn w0,w1 */, 0xEA010002 /* ands x2,x0,x1 */,
 +                              0x6A01001F /* tst w0,w1 */, 0xF100141F /* cmp x0,#5 */, 0xB1001402 /* adds x2,x0,#5 */};
-+  const uint32_t overwriters[] = {0xEB05009F /* cmp x4,x5 */, 0xEA05009F /* tst x4,x5 */, 0x2B05009F /* cmn w4,w5 */, 0xF1001C9F /* cmp x4,#7 */,
-+                                  0xAB050087 /* adds x7,x4,x5 */};
++  const uint32_t overwriters[] = {0xEB05009F /* cmp x4,x5 */, 0xEA05009F /* tst x4,x5 */, 0x2B05009F /* cmn w4,w5 */,
++                                  0xF1001C9F /* cmp x4,#7 */, 0xAB050087 /* adds x7,x4,x5 */};
 +  const uint32_t neutrals[] = {0x91001C06 /* add x6,x0,#7 */, 0xd2806667 /* movz x7,#0x333 */, 0xca010008 /* eor x8,x0,x1 */,
 +                               0x9b017c09 /* mul x9,x0,x1 */, 0x9ac1080a /* udiv x10,x0,x1 */};
++  // Instructions that read NZCV (no branches: the interpreter loop below runs a fixed count).
 +  const uint32_t readers[] = {0x9a010009 /* adc x9,x0,x1 */, 0xfa410000 /* ccmp x0,x1,#0,eq */,
-+                              Csel(kCselBase, 9, 31, 1, 0) /* csel x9,xzr,x1,eq: zero operand */,
-+                              Csel(kCsnegBase, 9, 0, 1, 11) /* csneg x9,x0,x1,lt */, 0x54000040 /* b.eq +8 */};
++                              csel(kCselBase, 9, 31, 1, 0) /* csel x9,xzr,x1,eq: zero operand */,
++                              csel(kCsnegBase, 9, 0, 1, 11) /* csneg x9,x0,x1,lt */};
 +  const uint64_t vals[] = {0, 1, 5, 7, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
 +  const uint16_t stale[] = {0x0000, 0xC101};
 +  constexpr uint16_t kMask = 0xC101;
@@ -287,7 +312,7 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +  // Runs insns[0..n) as one region (end_pc = start + 4 * n) and compares with n interpreted instructions.
 +  auto check = [&](const std::vector<uint32_t>& insns, const char* what) {
 +    std::vector<uint32_t> code(insns);
-+    code.push_back(kNzcvNop);
++    code.push_back(kNop);
 +    GuestAddr start = ToGuestAddr(&code[0]);
 +    MachineCode mc;
 +    auto [ok, stop] = TryLiteTranslateRegion(
@@ -330,14 +355,14 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +  // R2: selects on the live flags, every condition, every setter. HI/LS after ADDS/ANDS fall back (R3), AL/NV (14, 15) too.
 +  for (uint32_t s : setters) {
 +    for (uint32_t c = 0; c < 16; c++) {
-+      const uint32_t sel[] = {Csel(kCselBase, 3, 0, 1, c), Csel(kCsincBase, 3, 0, 1, c), Csel(kCsinvBase, 3, 0, 1, c),
-+                              Csel(kCsnegBase, 3, 0, 1, c), Csel(kCsincBase, 3, 31, 31, c ^ 1) /* cset x3,c */,
-+                              Csel(kCsincBase, 3, 0, 0, c ^ 1) /* cinc x3,x0,c */, (Csel(kCsincBase, 3, 0, 1, c) & ~0x80000000u) /* w form */};
++      const uint32_t sel[] = {csel(kCselBase, 3, 0, 1, c), csel(kCsincBase, 3, 0, 1, c), csel(kCsinvBase, 3, 0, 1, c),
++                              csel(kCsnegBase, 3, 0, 1, c), csel(kCsincBase, 3, 31, 31, c ^ 1) /* cset x3,c */,
++                              csel(kCsincBase, 3, 0, 0, c ^ 1) /* cinc x3,x0,c */, (csel(kCsincBase, 3, 0, 1, c) & ~0x80000000u) /* w form */};
 +      for (uint32_t t : sel) {
 +        check({s, t}, "R2 setter + select, live end");
-+        check({s, t, Csel(kCselBase, 6, 1, 0, c ^ 1)}, "R2 chain of two selects");
++        check({s, t, csel(kCselBase, 6, 1, 0, c ^ 1)}, "R2 chain of two selects");
 +        check({s, t, neutrals[0], overwriters[1]}, "R2 select then dead flags");
-+        check({s, t, Csel(kCselBase, 6, 1, 0, (c + 3) % 14), overwriters[0], neutrals[2]}, "R2 chain then overwrite");
++        check({s, t, csel(kCselBase, 6, 1, 0, (c + 3) % 14), overwriters[0], neutrals[2]}, "R2 chain then overwrite");
 +        check({s, t, readers[0]}, "R2 select then adc (the flags must still be stored)");
 +      }
 +    }
@@ -348,3 +373,4 @@ berberis/base/config_globals.h (as 0113), GuestAddr/ToHostAddr in lite_translato
 +
  // Memory-backed GP load/store differential fuzzer with WRITEBACK. The Skia
  // rasterizer advances row/source pointers with post/pre-indexed loads and stores
+ // (`ldrb w,[src],#1`, `str ...,[dst],#stride`); a wrong writeback or address

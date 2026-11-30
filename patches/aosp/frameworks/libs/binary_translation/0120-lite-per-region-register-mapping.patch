@@ -16,10 +16,15 @@ Arm64RegMappingDifferentialTest cases, lite loop/recovery tests, and 0114's Lite
 BERBERIS_LITE_REGION_REGMAP unset and =off. Turn off: berberis.lite_region_regmap=off or BERBERIS_LITE_REGION_REGMAP=off (default ON, owner rule
 2026-11-30); in code LiteTranslateParams::enable_regmap_plan = false.
 
-Pool accounting. Host GP pool = 13 registers (rbx rcx rsi rdi r8-r15 rdx). Not in the pool: rax (guest pc / scratch), rbp (ThreadState), rsp.
-Reserved for temporaries: now the last `reserve` registers (3..6, per region; was always 6). rdx, r14, r15 can never be mapped any more than
-before (they sit in the last 3); r11-r13 (pool indices 7-9) can now be mapped, they were temporaries only; grep on the stale copy shows
-nothing in arm64_to_x86_64/ names r8-r15 and only rbx (pushed/popped by the 128-bit exclusive sequences). Could be freed further: (a) reserve 2
+Pool accounting (checked against the real allocator.h and sources). Host GP pool = 13 registers in this order: rbx rcx rsi rdi r8 r9 r10 r11
+r12 r13 r14 r15 rdx (rcx at index 1 is static_asserted). Not in the pool: rax (guest pc / scratch), rbp (ThreadState), rsp. Mappings are
+taken from the front, temporaries from the back (rdx, r15, r14, r13, r12, r11, ...). Reserved for temporaries: now the last `reserve`
+registers (3..6, per region; was always 6), so mappings reach pool index 9 (r13) at most: rdx, r14, r15 can never be mapped (as before);
+r11-r13 (indices 7-9) can now be mapped, they were temporaries only. Nothing in arm64_to_x86_64/ names r8-r15 in code (grep on the real tree:
+only a comment in the 64-bit CASP sequence names r11-r15 as its temps); rbx/rcx/rdx are named by the shift, DIV/MUL and CMPXCHG16B (CASP,
+LDXP/STXP) sequences, which save and restore them on the host stack as before. The 64-bit CASP sequence needs 6 temporaries at once
+(ApplyTbi's plus 5 more, by position rdx, r15, r14, r13, r12, r11), so a region containing one has a probe high-water mark >= 6 and keeps
+reserve 6: r11-r13 stay temporaries there. Could be freed further: (a) reserve 2
 for regions whose probe high-water mark is 1-2 (needs the min clamp lowered; kept at 3 as a margin for exit/stub sequences), (b) pending-NZCV
 and exit sequences that borrow rcx/rax already save/restore, (c) no xmm help: guest V registers are not mapped, the 16 xmm are all temporaries.
 A real extra register would need a different ThreadState pointer scheme (rbp-relative is already one register) - not attempted.
@@ -38,14 +43,17 @@ Dependencies/overlap: written against the 0099 state. Applies without 0100-0114;
 call follows my NoteRegmapInsn line), in lite_translator.h with 0110 (GetReg/SetReg bodies: my NoteRegmapAccess line is the first statement
 after the success() check) and in LiteTranslateParams with 0103/0113 (new fields are independent). 0110's test assumes 7 pool mappings: with the
 plan on, x24-x27 may be mapped there; run it with the switch off or adapt it. 0106's out-of-line exit stubs key on the modified set: unaffected.
-UNVERIFIED context: all hunks. allocator.h and the driver/translator hunks come from the stale copy ~/apklayer-pgr-cpu/codesize-a6/orig_lt
-(0097, 0099, 0089 present; 0100-0114 absent); lite_translate_region.h from its include dir (0088 state may differ); ConfigStr and
-strcmp are assumed visible through config_globals.h as in 0103's region_chain.h; the test insertion point is before LdpBaseAliasesFirstDest
-and uses StpX/LdpX/SubImmX/CbnzX/AddRegX (defined earlier in that file) and designated initializers in field order
-(enable_regmap_plan sits after enable_reg_mapping). The probe assumes enable_reg_mapping=false is a working configuration of the translator
-(GetReg/SetReg/GetSp/SetSp take their temp/write-through paths; it is a LiteTranslateParams field used by tests) and that AddRecoveryExit
-creates its stub entry regardless of mapping. Needs a build to confirm: Allocator members, the new header compiling standalone.
-Module libberberis_arm64.
+Context: re-anchored against the real tree (0001-0099 applied as working-tree changes); `git apply --check` passes on it with this patch
+alone. Read in the real source and holding: the pool order and the reserve logic of allocator.h (Alloc/AllocTemp, kReservedTempRegs = 6);
+enable_reg_mapping=false is a real configuration (BERBERIS_FLAGS=disable-reg-map sets it in runtime/arm64/translator_x86_64.cc, every
+GetReg/SetReg/GetSp/SetSp then takes its temp / write-through path); AddRecoveryExit pushes its stub entry unconditionally (it does not depend
+on the mapping), so the probe sees every exit; ConfigStr comes from config_globals.h, which lite_translate_region.h includes itself (its
+<cstring> include for strcmp is added here); the test insertion point (after LdpX, before LdpBaseAliasesFirstDest) and StpX/LdpX/SubImmX/CbnzX/
+AddRegX exist there; designated initializers follow the field order (enable_regmap_plan sits after enable_reg_mapping). Correction made
+against the first draft: the hunk after SlotOffset in lite_translator.h had two blank context lines, the real file has one; the notes above on
+pool order and CASP replace the guesses. Still NOT verified, needs a build and the tests: that the probe's temp high-water mark (all operands
+spilled) bounds every mapped variant (a mapped operand might need a Copy temp in some instruction; the validation passes catch a failure
+there, not a miscompile); Allocator template members and regmap_plan.h compiling; the test numbers. Module libberberis_arm64.
 
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
@@ -258,7 +266,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
  }
 +// apklayer patch (0120): per-region register mapping. A region that uses 15 guest registers (x0-x6, x8-x13, x20, SP) most of them hot but not the
 +// first ones it touches, with and without a back-edge to its start (in-region loop), with the plan on and off, against the interpreter:
-+// registers, SP, flags and the stack words written must agree whatever set of registers the plan maps (invariant I1 of regmap_plan.h).
++// registers, SP and the stack words written must agree whatever set of registers the plan maps (invariant I1 of regmap_plan.h).
 +TEST_F(Arm64LiteTranslateRegionTest, PerRegionRegisterMappingDifferential) {
 +  static uint32_t code[96];
 +  static uint64_t stack[16];
@@ -414,8 +422,8 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/c
      return i == kSpSlot ? static_cast<int32_t>(offsetof(ThreadState, cpu.sp))
                          : static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + i * 8);
 @@ -136,6 +140,7 @@
- 
- 
+   }
+
    Register GetSp() {
 +    NoteRegmapAccess(RegmapCounter::kUse, kSpSlot);  // apklayer patch (0120)
      if (IsRegMappingEnabled() && success()) {
@@ -525,9 +533,9 @@ new file mode 100644
 +//      TryLiteTranslateRegion). A region that fails with the plan therefore never differs from one that fails without it.
 +//  I4. rax (guest pc), rbp (ThreadState) and rsp are not in the pool; rdx, r14 and r15 can never be mapped (reserve >= 3), so the
 +//      "save rdx around DIV/MUL" and "save rcx around shifts" sequences see the same registers as before (rcx stays pool index 1).
-+//      The mappings now reach r11, r12 and r13 (pool indices 7-9), which were always temporaries before; nothing in
-+//      arm64_to_x86_64/ names them (checked with grep on the stale copy; only rbx is named, in the 128-bit exclusive sequences,
-+//      which push/pop it).
++//      The mappings now reach r11, r12 and r13 (pool indices 7-9), which were always temporaries before; no code in
++//      arm64_to_x86_64/ names them (checked with grep on the real tree; only a CASP comment does, and CASP's 6 temporaries keep
++//      the reserve at 6 in its region). rbx/rcx/rdx are named by sequences that push/pop them, as before.
 +//
 +// Cost model (units: about one host instruction): a use of a spilled slot costs a load (4), a definition a store (2); a MAPPED slot that is
 +// defined is also stored by every exit and recovery stub emitted after its first definition (2 each, out of line). Uses and definitions

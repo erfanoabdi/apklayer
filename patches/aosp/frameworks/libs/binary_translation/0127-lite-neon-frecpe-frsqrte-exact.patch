@@ -1,0 +1,590 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: FRECPE / FRSQRTE of FP32 (scalar S, vector .2S/.4S) translated with the architectural estimate, bit-exact (0127, berberis.lite_neon)
+
+WHAT: the lite tier lowered FRECPE / FRSQRTE with the exact 1/x (DIVPS) and 1/sqrt(x) (SQRTPS + DIVPS): NOT what the interpreter (0035, fp_estimate.h) computes
+(the architectural 8-bit table estimate, which differs in every bit below the eighth, and in the special cases: FRSQRTE of +-0 is +-inf, a NaN keeps its payload).
+Guest code that runs the same math in a lite region and in an interpreted one (or after a bail) got two different answers; Unity (Burst, IL2CPP math,
+vrecpeq_f32 / vrsqrteq_f32, Newton-Raphson seeds) executes them a lot. Now FP32 S / .2S / .4S are translated inline with the architectural result:
+one 1 KiB (FRECPE, 256 entries) or 2 KiB (FRSQRTE, 512 entries) table load per lane plus integer-SSE fix-ups (exponent, denormals via an exact CVTDQ2PS
+normalisation, zero, infinity, sign, NaN), no FP arithmetic. FP64 (.2D, D) and FP16 are unchanged (they keep the exact lowering already in the tree).
+RISK: medium (~190 lines of new SSE). The emitted sequence was checked as written: the EmitFpEstimate32 text was compiled against a mock of the assembler (real SSE
+intrinsics per method) and compared with ArmFpRecipEstimate / ArmFpRSqrtEstimate of the real fp_estimate.h on every 3rd of all 2^32 inputs, for FRECPE and FRSQRTE, at
+1, 2 and 4 lanes: 0 differences (no x86 host build of the tree was run). Same result as the interpreter, including its shortcuts (DN, FZ, RMode and FPSR flags of an
+estimate are not modelled). The lookup tables are built once at the first such instruction and never freed; their address is an imm64 in the code like URECPE's.
+TABLE SIZE (answer to "can it be smaller"): yes, and it is now the architectural size. The interpreter's estimate is a function of a 9-bit index only
+(ArmFpRecipEstimate: scaled = 256 + fraction<22:15>, 256 values; ArmFpRSqrtEstimate: scaled = 128..511, from fraction<22:16> or <22:15> by exponent parity); the first draft
+of this patch tabulated the whole result keyed by exponent and top fraction bits (1 MiB + 256 KiB) to avoid arithmetic. Now the table holds only the 8 estimate bits
+(already shifted by 15) and the result exponent is computed in SSE as in the pseudo-code: FRECPE 253 - E with the two special encodings for result exponents 0 and -1,
+FRSQRTE (380 - E) / 2, E being the Arm exponent after normalising a denormal. The footprint is 1 KiB + 2 KiB (the working set is a few cache lines) instead of up to 1.25 MiB.
+GAIN: removes a region split (2 exits, ~75 bytes, plus the interpreter round trip of a few hundred cycles) wherever the old exact lowering is not available
+(there it was already inline); mainly it makes the lite result architectural. Speed: about 40-60 host instructions per estimate instruction plus one load per lane,
+unmeasured. Size: roughly 300-400 host bytes per .4S instruction (estimated from the instruction count, unmeasured; more than the first draft: the table does less work,
+the code more; the code is the cold-cache cost, the big tables were the hot-cache cost).
+TEST: Arm64DifferentialFuzz.FpEstimateExact (lite vs interpreter, 16384 iterations x 4 lanes over the whole exponent x top-8-fraction space, 32 special values,
+denormals of every leading-bit position, aliasing rd == rn, random upper lanes; BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE=1 widens it 25x). Run the lite exec tests +
+differential tests with the switch on; the new fuzz test skips itself with BERBERIS_LITE_NEON=off.
+OFF: BERBERIS_LITE_NEON=off (property berberis.lite_neon=off): the call sites fall through to the exact 1/x lowering that was there before.
+
+AUDIT (TASK 0127, against the working tree with 0001-0099): the lite tier ALREADY translates natively
+- vector FADD/FSUB/FMUL/FDIV (4S/2S/2D), FMAX/FMIN/FMAXNM/FMINNM, FMLA, FMLS, FABD, FMULX, FRECPS/FRSQRTS, FABS, FNEG,
+  FSQRT, FRINT*, FCM*, FADDP, FMAXV/FMINV, FCVTZS/FCVTZU/FCVTN*/FCVTM*/FCVTP*/FCVTA* (S, D), SCVTF/UCVTF;
+- integer vector ADD/SUB/MUL/MLA/MLS/AND/ORR/EOR/BIC/ORN/BSL/BIT/BIF/CMEQ/CMGT/CMGE/CMHI/CMHS/CMTST, S/U MAX/MIN, saturating, shifts, ADDP/ADDV, pairwise;
+- DUP/INS/UMOV/SMOV, LD1-LD4 / ST1-ST4 multi-register and single-lane + LD1R-LD4R, ZIP/UZP/TRN/EXT/TBL/TBX, FCMP/FCCMP/FCSEL, FMADD/FMSUB/FNMADD/FNMSUB,
+  scalar FCVT*, fixed-point conversions, indexed (by-element) FMLA/FMLS/FMUL/FMULX, URECPE/URSQRTE.
+(carried over from the first draft, read in a stale copy; not re-audited against the working tree.) Remaining non-architectural forms of this family after this patch:
+FRECPE/FRSQRTE of FP64 (.2D, D) and FP16: they still use the exact lowering (FP64 would need an 11-bit exponent; no game uses them); a follow-up can make them bail to the
+interpreter (`success_ = false`) so that they are architectural too. FRECPX is not touched.
+STALE TESTS (re-baselined here): in lite_translate_region_exec_tests.cc the FrecpeSdSn_* / FrsqrteSdSn_* (scalar S) and FrecpeVec4S* / FrecpeVec2S* / FrsqrteVec4S* / FrsqrteVec2S*
+tests expected the exact 1/x; they now expect the architectural values (FRECPE of 2.0f is 0x3EFF8000, of 1.0f 0x3F7F8000; FRSQRTE of 4.0f is 0x3EFF8000, +0 is +inf, -0 is -inf,
+a quiet NaN keeps its payload), taken from fp_estimate.h. Renamed: FrecpeSdSn_TwoEstimate / _OneEstimate, FrsqrteSdSn_FourEstimate / _OneEstimate / _PosZeroToPosInf /
+_NegZeroToNegInf / _QNanKept. The D / .2D tests (FrecpeDdDn_*, FrsqrteDdDn_*, FrecpeVec2D*, FrsqrteVec2D*) are untouched and still hold (exact lowering). The re-baselined tests
+need BERBERIS_LITE_NEON on (the default).
+
+DEPENDENCIES / OVERLAPS: applies ALONE on the 0001-0099 working tree (verified with git apply --check). It adds `LiteNeonEnabled()` and `EmitFpEstimate32()` (+ two table helpers)
+to class LiteTranslator in lite_translator_simd_two_reg_misc.inc; another new patch that defines a LiteNeonEnabled() in the same class would clash (keep one). Uses
+host_platform::kHasSSE4_1 (as lite_translator_simd_indexed.inc does) and ConfigStr / strcmp (lite_translator.h already includes both). It needs 8 SIMD and 3 GP temps (the
+pool has 16 / 13; if the allocation fails the region is not translated, as for every other instruction). If 0114's LiteDiffHarness is merged, add the four encodings 0x4EA1D800,
+0x6EA1D800, 0x5EA1D800, 0x7EA1D800 to its generator.
+CONTEXT: all hunks were generated with diff -u against copies of the working-tree files of the build tree (not a stale copy).
+---
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_two_reg_misc.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_two_reg_misc.inc
+@@ -868,6 +868,12 @@
+       }
+ 
+       case Opcode::kFrecpe: {
++        // apklayer patch (0127): the FP32 form is translated with the architectural estimate (EmitFpEstimate32, bit-exact with the
++        // interpreter's fp_estimate.h); FP64 and BERBERIS_LITE_NEON=off keep the code below.
++        if (LiteNeonEnabled() && host_platform::kHasSSE4_1 && (args.size & 1) == 0) {
++          EmitFpEstimate32(/*is_rsqrt=*/false, 1, /*scalar=*/true, vn_off, vd_off);
++          return;
++        }
+         // apklayer patch (0035): the interpreter computes the architectural 8-bit estimate (interpreter/arm64/fp_estimate.h).
+         if (true) { success_ = false; return; }
+         // FRECPE scalar: single-lane FP reciprocal estimate.  Decoder pins
+@@ -914,6 +920,12 @@
+       }
+ 
+       case Opcode::kFrsqrte: {
++        // apklayer patch (0127): the FP32 form is translated with the architectural estimate (EmitFpEstimate32, bit-exact with the
++        // interpreter's fp_estimate.h); FP64 and BERBERIS_LITE_NEON=off keep the code below.
++        if (LiteNeonEnabled() && host_platform::kHasSSE4_1 && (args.size & 1) == 0) {
++          EmitFpEstimate32(/*is_rsqrt=*/true, 1, /*scalar=*/true, vn_off, vd_off);
++          return;
++        }
+         // apklayer patch (0035): the interpreter computes the architectural 8-bit estimate (interpreter/arm64/fp_estimate.h).
+         if (true) { success_ = false; return; }
+         // FRSQRTE scalar: single-lane FP reciprocal-square-root estimate.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -22,6 +22,201 @@
+ // Methods:
+ //   AdvSimdTwoRegMisc
+ 
++  // apklayer patch (0127): the lite NEON additions are ON unless BERBERIS_LITE_NEON=off (property berberis.lite_neon=off); off restores the
++  // code they replace (today: FRECPE / FRSQRTE of FP32, scalar and vector, back to the exact 1/x and 1/sqrt(x) lowering).
++  static bool LiteNeonEnabled() {
++    static const bool enabled = []() {
++      ConfigStr config("BERBERIS_LITE_NEON", "berberis.lite_neon");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
++  // apklayer patch (0127): the 8-bit estimate of FRECPE / FRSQRTE as a table, the same arithmetic as interpreter/arm64/fp_estimate.h
++  // (ArmFpRecipEstimate / ArmFpRSqrtEstimate, not visible to this library): keep the two in step; the differential test
++  // Arm64DifferentialFuzz.FpEstimateExact compares them. Entries are (estimate & 0xFF) << 15, ready to be or-ed into the result.
++  //   FRECPE : 256 entries (1 KiB), index = the top 8 fraction bits (index 256 + i of the pseudo-code);
++  //   FRSQRTE: 512 entries (2 KiB), the 9-bit index of the pseudo-code (128..511 used): 128 + fraction >> 16 for an odd exponent,
++  //            256 + fraction >> 15 for an even one.
++  // Everything else (exponent, denormals, zero, infinity, NaN, sign) is done in integer SSE by EmitFpEstimate32.
++  static const uint32_t* BuildFpEstimateTable32(bool is_rsqrt) {
++    uint32_t* table = new uint32_t[is_rsqrt ? 512 : 256]();  // never freed, like UnsignedEstimateTable
++    for (int scaled = is_rsqrt ? 128 : 256; scaled < 512; ++scaled) {
++      int estimate;
++      if (!is_rsqrt) {
++        estimate = ((1 << 19) / (scaled * 2 + 1) + 1) / 2;  // [256, 511]
++      } else {
++        const int a = scaled < 256 ? scaled * 2 + 1 : (((scaled >> 1) << 1) + 1) * 2;
++        int b = 512;
++        while (static_cast<int64_t>(a) * (b + 1) * (b + 1) < (int64_t{1} << 28)) b++;
++        estimate = (b + 1) / 2;  // [256, 511]
++      }
++      table[is_rsqrt ? scaled : scaled - 256] = static_cast<uint32_t>(estimate & 0xFF) << 15;
++    }
++    return table;
++  }
++  static const uint32_t* FpEstimateTable32(bool is_rsqrt) {
++    if (is_rsqrt) {
++      static const uint32_t* const kRsqrte = BuildFpEstimateTable32(true);
++      return kRsqrte;
++    }
++    static const uint32_t* const kRecpe = BuildFpEstimateTable32(false);
++    return kRecpe;
++  }
++
++  // apklayer patch (0127): FRECPE / FRSQRTE of FP32 lanes (scalar S: lanes = 1, scalar = true; .2S / .4S: lanes = 2 / 4), bit-exact with the
++  // interpreter (0035, fp_estimate.h). Per lane one table load (PEXTRD / MOV / PINSRD); the rest is lane-parallel integer SSE (no FP
++  // arithmetic, no MXCSR flag, so NonRaisingSimdScope). Denormal lanes (0 < m < 2^23) are normalised by an exact CVTDQ2PS of the integer
++  // (1.f x 2^k: the float's fraction is the normalised fraction, its exponent field 127 + k gives the Arm exponent k - 22). The result
++  // exponent is computed as in the pseudo-code (FRECPE: 253 - E, with the two special encodings for result exponents 0 and -1;
++  // FRSQRTE: (380 - E) / 2), then zero / infinity / negative / NaN lanes are replaced by blends: NaN -> the source with the quiet bit set,
++  // as the interpreter (DN, FZ and the FPSR flags of an estimate are not modelled there either). Uses 8 SIMD and 3 GP temps. The caller
++  // guarantees SSE4.1 (PEXTRD / PINSRD).
++  void EmitFpEstimate32(bool is_rsqrt, int lanes, bool scalar, int32_t vn_off, int32_t vd_off) {
++    NonRaisingSimdScope non_raising(this);
++    SimdRegister x0 = AllocTempSimdReg();  // the source
++    SimdRegister x1 = AllocTempSimdReg();  // |source| bits
++    SimdRegister x2 = AllocTempSimdReg();
++    SimdRegister x3 = AllocTempSimdReg();
++    SimdRegister x4 = AllocTempSimdReg();
++    SimdRegister x5 = AllocTempSimdReg();
++    SimdRegister x6 = AllocTempSimdReg();
++    SimdRegister x7 = AllocTempSimdReg();
++    Register tbl = AllocTempReg();
++    Register idx = AllocTempReg();
++    Register val = AllocTempReg();
++    if (!success()) { return; }
++    auto broadcast = [&](SimdRegister x, uint32_t v) {
++      as_.Movl(val, static_cast<int32_t>(v));
++      as_.Movd(x, val);
++      as_.Pshufd(x, x, static_cast<int8_t>(0));
++    };
++    // x6 = table[lane of x_idx] per lane (lanes above `lanes` stay 0).
++    auto lookup = [&](SimdRegister x_idx) {
++      as_.Pxor(x6, x6);
++      for (int i = 0; i < lanes; ++i) {
++        as_.Pextrd(idx, x_idx, static_cast<int8_t>(i));
++        as_.Movl(val, {.base = tbl, .index = idx, .scale = Assembler::kTimesFour});
++        as_.Pinsrd(x6, val, static_cast<int8_t>(i));
++      }
++    };
++    as_.Movdqu(x0, {.base = Assembler::rbp, .disp = vn_off});
++    as_.Movq(tbl, reinterpret_cast<int64_t>(FpEstimateTable32(is_rsqrt)));
++    as_.Pcmpeqd(x2, x2);
++    as_.Psrld(x2, static_cast<int8_t>(1));  // 0x7FFFFFFF
++    as_.Movdqa(x1, x0);
++    as_.Pand(x1, x2);                       // x1 = |source| bits (m)
++    broadcast(x3, 0x00800000u);
++    as_.Movdqa(x4, x3);
++    as_.Pcmpgtd(x4, x1);                    // x4: denormal (and zero) lanes, 2^23 > m
++    as_.Movdqa(x5, x1);
++    as_.Pand(x5, x4);
++    as_.Cvtdq2ps(x5, x5);                   // exact (m < 2^23), no MXCSR flag: 1.f x 2^k, f = the normalised fraction
++    as_.Movdqa(x6, x4);
++    as_.Pandn(x6, x1);                      // m of the normal lanes
++    as_.Por(x5, x6);                        // x5 = Z: normal lanes m, denormal lanes the float
++    as_.Movdqa(x6, x5);
++    as_.Psrld(x6, static_cast<int8_t>(23));
++    broadcast(x3, 149u);
++    as_.Pand(x3, x4);
++    as_.Psubd(x6, x3);                      // x6 = E: the (possibly <= 0) biased exponent after normalising
++    as_.Pslld(x5, static_cast<int8_t>(9));
++    as_.Psrld(x5, static_cast<int8_t>(24)); // x5 = the top 8 fraction bits of the normalised value
++    if (!is_rsqrt) {
++      broadcast(x3, 253u);
++      as_.Psubd(x3, x6);                    // x3 = result exponent 253 - E
++      lookup(x5);                           // x6 = estimate << 15
++      as_.Movdqa(x2, x3);
++      as_.Pslld(x2, static_cast<int8_t>(23));
++      as_.Por(x2, x6);                      // x2 = result of a normal result exponent
++      as_.Movdqa(x4, x6);
++      as_.Psrld(x4, static_cast<int8_t>(1));
++      broadcast(x7, 0x00400000u);
++      as_.Por(x4, x7);                      // result exponent 0: 1 : estimate >> 1
++      as_.Pxor(x5, x5);
++      as_.Pcmpeqd(x5, x3);
++      as_.Pand(x4, x5);
++      as_.Pandn(x5, x2);
++      as_.Por(x5, x4);                      // x5 = blended
++      as_.Movdqa(x4, x6);
++      as_.Psrld(x4, static_cast<int8_t>(2));
++      broadcast(x7, 0x00200000u);
++      as_.Por(x4, x7);                      // result exponent -1: exponent field 0, 01 : estimate >> 2
++      as_.Pcmpeqd(x7, x7);
++      as_.Pcmpeqd(x7, x3);
++      as_.Pand(x4, x7);
++      as_.Pandn(x7, x5);
++      as_.Por(x7, x4);                      // x7 = result magnitude
++      broadcast(x3, 0x00200000u);
++      as_.Pcmpgtd(x3, x1);                  // |source| < 2^-129 (and zero): infinity
++      broadcast(x4, 0x7F800000u);
++      as_.Movdqa(x5, x4);
++      as_.Pand(x5, x3);
++      as_.Pandn(x3, x7);
++      as_.Por(x3, x5);
++      as_.Movdqa(x5, x4);
++      as_.Pcmpeqd(x5, x1);                  // infinity -> 0
++      as_.Pandn(x5, x3);
++      broadcast(x2, 0x80000000u);
++      as_.Pand(x2, x0);
++      as_.Por(x5, x2);                      // the sign of the source
++    } else {
++      as_.Movdqa(x2, x5);
++      as_.Psrld(x2, static_cast<int8_t>(1));
++      broadcast(x3, 128u);
++      as_.Paddd(x2, x3);                    // odd exponent: 128 + fraction >> 16
++      broadcast(x3, 256u);
++      as_.Paddd(x5, x3);                    // even exponent: 256 + fraction >> 15
++      as_.Movdqa(x4, x6);
++      as_.Pslld(x4, static_cast<int8_t>(31));
++      as_.Pxor(x3, x3);
++      as_.Pcmpgtd(x3, x4);                  // x3: odd exponents
++      as_.Pand(x2, x3);
++      as_.Pandn(x3, x5);
++      as_.Por(x3, x2);                      // x3 = table index
++      broadcast(x2, 380u);
++      as_.Psubd(x2, x6);
++      as_.Psrld(x2, static_cast<int8_t>(1));
++      as_.Pslld(x2, static_cast<int8_t>(23));  // ((380 - E) / 2) << 23
++      lookup(x3);
++      as_.Por(x6, x2);                      // x6 = result of a positive finite non-zero source
++      as_.Pxor(x2, x2);
++      as_.Pcmpeqd(x2, x1);                  // x2: zero lanes
++      as_.Pxor(x3, x3);
++      as_.Pcmpgtd(x3, x0);                  // x3: sign set
++      as_.Movdqa(x4, x2);
++      as_.Pandn(x4, x3);                    // x4: negative, non-zero: the positive default NaN
++      broadcast(x5, 0x7FC00000u);
++      as_.Pand(x5, x4);
++      as_.Pandn(x4, x6);
++      as_.Por(x4, x5);
++      broadcast(x3, 0x7F800000u);
++      as_.Movdqa(x5, x0);
++      as_.Por(x5, x3);
++      as_.Pand(x5, x2);
++      as_.Pandn(x2, x4);
++      as_.Por(x2, x5);                      // +-0 -> +-infinity
++      as_.Movdqa(x5, x3);
++      as_.Pcmpeqd(x5, x0);
++      as_.Pandn(x5, x2);                    // +infinity -> 0
++    }
++    // x5 = result so far; NaN lanes -> the source with the quiet bit set.
++    broadcast(x3, 0x7F800000u);
++    as_.Pcmpgtd(x1, x3);                    // x1: NaN lanes (m > infinity)
++    broadcast(x6, 0x00400000u);
++    as_.Por(x6, x0);
++    as_.Pand(x6, x1);
++    as_.Pandn(x1, x5);
++    as_.Por(x1, x6);
++    if (scalar) {
++      as_.Pslldq(x1, int8_t{12});
++      as_.Psrldq(x1, int8_t{12});
++    } else if (lanes == 2) {
++      MaskLow64(x1);
++    }
++    as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, x1);
++  }
++
+   void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+     // JIT for CMEQZ (cmeq Vd, Vn, #0) used by the
+     // dynamic linker's calculate_gnu_hash_neon. Other opcodes fall
+@@ -531,6 +726,12 @@
+       //   result = (mask & qNaN) | (~mask & recip)
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
++        // apklayer patch (0127): FP32 .2S / .4S is translated with the architectural estimate (EmitFpEstimate32); FP16, .2D and
++        // BERBERIS_LITE_NEON=off keep the code below.
++        if (LiteNeonEnabled() && host_platform::kHasSSE4_1 && !args.is_fp16 && args.size == 0b10) {
++          EmitFpEstimate32(args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV, args.q ? 4 : 2, /*scalar=*/false, vn_off, vd_off);
++          return;
++        }
+         // apklayer patch (0035): the interpreter computes the architectural 8-bit estimate (interpreter/arm64/fp_estimate.h).
+         if (true) { success_ = false; return; }
+         if (args.is_fp16) { success_ = false; return; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -52,6 +52,7 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>  // apklayer patch (0127): std::max
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -758,6 +759,64 @@
+   EXPECT_GT(compared, kIters / 2) << "JIT declined FRECPS/FRSQRTS/FMLS";
+ }
+ 
++// apklayer patch (0127): FRECPE / FRSQRTE of FP32 (scalar S, vector .2S / .4S) are translated (berberis.lite_neon, on by default) with the table of the
++// architectural estimate. The lanes sweep the whole table index space (exponent x top 8 fraction bits, random low bits and sign; the 4 x 16384
++// lanes of a default run cover the 2^16 indices, 25x more with BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE), plus zeros, infinities, quiet and
++// signalling NaNs (also with only a low payload bit), denormals with the leading bit at every position (both estimates normalise them), and
++// the largest / smallest normals. The interpreter (0035, fp_estimate.h) is the reference. The upper lanes of the source carry the same kind
++// of values (they must not leak into a .2S / scalar result).
++TEST_F(Arm64DifferentialFuzz, FpEstimateExact) {
++  const char* neon = getenv("BERBERIS_LITE_NEON");
++  if (neon != nullptr && strcmp(neon, "off") == 0) {
++    GTEST_SKIP() << "BERBERIS_LITE_NEON=off: these encodings keep the exact lowering";
++  }
++  Seed(0xF2E57A7E00127ULL);
++  static const uint32_t kS[] = {0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc12345u, 0x7f800001u, 0xff800001u,
++                                0x7fa00000u, 0x7fbfffffu, 0xffffffffu, 0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu, 0x00400000u,
++                                0x00200000u, 0x001fffffu, 0x00800000u, 0x80800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f000000u, 0x7e800000u,
++                                0x7e7fffffu, 0x3f800000u, 0xbf800000u, 0x40000000u, 0x3f000000u, 0x40800000u, 0x3e800000u, 0x7e000000u};
++  const int kIters = 16384 * FuzzScale();
++  const uint32_t kSpace = uint32_t{1} << 16;  // exponent (8 bits) x top 8 fraction bits
++  const uint32_t kStep = std::max<uint32_t>(1, kSpace / (static_cast<uint32_t>(kIters) * 4));
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t kind = Rnd() % 4;  // 0 FRECPE vector, 1 FRSQRTE vector, 2 FRECPE scalar, 3 FRSQRTE scalar
++    uint32_t u = kind & 1;
++    uint32_t q = Rnd() & 1;
++    uint32_t rn = Rnd() % 8;
++    uint32_t rd = (Rnd() % 4 == 0) ? rn : (Rnd() % 8);
++    uint32_t insn;
++    if (kind < 2) {
++      insn = (q << 30) | (u << 29) | (0b01110u << 24) | (1u << 23) | (0b10000u << 17) | (0b11101u << 12) | (0b10u << 10) | (rn << 5) | rd;
++    } else {
++      insn = (0b01u << 30) | (u << 29) | (0b11110u << 24) | (1u << 23) | (0b10000u << 17) | (0b11101u << 12) | (0b10u << 10) | (rn << 5) | rd;
++    }
++    uint32_t code[1] = {insn};
++    InitState in = RandomInit();
++    uint32_t w[4];
++    for (int k = 0; k < 4; k++) {
++      uint32_t how = Rnd() % 8;
++      if (how == 0) {
++        w[k] = kS[Rnd() % (sizeof(kS) / sizeof(kS[0]))];
++      } else if (how == 1) {  // a denormal with its leading one at a random position
++        w[k] = ((static_cast<uint32_t>(Rnd()) & 0x7fffffu) >> (Rnd() % 23)) | (static_cast<uint32_t>(Rnd() & 1) << 31);
++      } else {
++        uint32_t index = static_cast<uint32_t>((static_cast<uint64_t>(iter) * 4 + k) * kStep + Rnd() % kStep) % kSpace;
++        w[k] = (index << 15) | (static_cast<uint32_t>(Rnd()) & 0x7fffu) | (static_cast<uint32_t>(Rnd() & 1) << 31);
++      }
++    }
++    memcpy(&in.v[rn], w, 16);
++    std::string desc;
++    Result res = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
++    if (res == kDeclined) continue;
++    compared++;
++    if (res == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc << " lanes " << std::hex << w[0] << " " << w[1] << " " << w[2] << " " << w[3];
++    }
++  }
++  EXPECT_GT(compared, kIters * 9 / 10) << "JIT declined FRECPE/FRSQRTE";
++}
++
+ // Single-instruction AdvSIMD three-different (integer widening/narrowing). rd
+ // aliasing rn/rm sampled; the lite tier JITs the widening-MUL family at all
+ // sizes (the rest bail).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -9262,24 +9262,27 @@
+ constexpr uint32_t kFrecpeSdSnV0 = 0x5EA1D800;
+ constexpr uint32_t kFrecpeDdDnV0 = 0x5EE1D800;
+ 
+-// FRECPE Sd, Sn: 2.0f -> 0.5f (exact).
+-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_TwoToHalf) {
++// apklayer patch (0127): the S forms of FRECPE / FRSQRTE (scalar and vector) are translated with the architectural 8-bit estimate (bit-exact
++// with the interpreter's fp_estimate.h), not the exact 1/x: the expectations below are the architectural values (they need
++// BERBERIS_LITE_NEON on, the default; with =off the old exact lowering runs). The D / .2D forms keep the exact lowering.
++// FRECPE Sd, Sn: 2.0f -> 0x3EFF8000 (the estimate; the exact 0.5f is 0x3F000000).
++TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_TwoEstimate) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x40000000u;  // 2.0f
+   static const uint32_t code[] = {kFrecpeSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
+-            0x3F000000u);  // 0.5f
++            0x3EFF8000u);  // the estimate of 2.0f
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+-// FRECPE Sd, Sn: 1.0f -> 1.0f (exact identity at unity).
+-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_OneToOne) {
++// FRECPE Sd, Sn: 1.0f -> 0x3F7F8000 (just below 1.0f: the estimate is 0.99609375).
++TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_OneEstimate) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x3F800000u;  // 1.0f
+   static const uint32_t code[] = {kFrecpeSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F800000u);
++  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F7F8000u);
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+@@ -9401,45 +9404,45 @@
+ constexpr uint32_t kFrsqrteSdSnV0 = 0x7EA1D800;
+ constexpr uint32_t kFrsqrteDdDnV0 = 0x7EE1D800;
+ 
+-// FRSQRTE Sd, Sn: 4.0f -> 0.5f (sqrt(4)=2, 1/2=0.5; exact).
+-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_FourToHalf) {
++// FRSQRTE Sd, Sn: 4.0f -> 0x3EFF8000 (the estimate; the exact 0.5f is 0x3F000000).
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_FourEstimate) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x40800000u;  // 4.0f
+   static const uint32_t code[] = {kFrsqrteSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
+-            0x3F000000u);  // 0.5f
++            0x3EFF8000u);  // the estimate of 4.0f
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+-// FRSQRTE Sd, Sn: 1.0f -> 1.0f (sqrt(1)=1, 1/1=1; identity).
+-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_OneToOne) {
++// FRSQRTE Sd, Sn: 1.0f -> 0x3F7F8000 (the estimate is 0.99609375).
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_OneEstimate) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x3F800000u;  // 1.0f
+   static const uint32_t code[] = {kFrsqrteSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F800000u);
++  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F7F8000u);
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+-// FRSQRTE Sd, Sn: +0.0f -> default qNaN (interpreter rule: src <= 0).
+-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_PosZeroToQNan) {
++// FRSQRTE Sd, Sn: +0.0f -> +inf (architectural; the exact lowering gave the default qNaN).
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_PosZeroToPosInf) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x00000000u;  // +0.0f
+   static const uint32_t code[] = {kFrsqrteSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
+-            0x7FC00000u);  // default qNaN
++            0x7F800000u);  // +inf
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+-// FRSQRTE Sd, Sn: -0.0f -> default qNaN.
+-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_NegZeroToQNan) {
++// FRSQRTE Sd, Sn: -0.0f -> -inf.
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_NegZeroToNegInf) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x80000000u;  // -0.0f
+   static const uint32_t code[] = {kFrsqrteSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x7FC00000u);
++  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0xFF800000u);
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+@@ -9463,14 +9466,14 @@
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+-// FRSQRTE Sd, Sn: qNaN -> default qNaN (NaN inputs map to default-NaN).
+-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_QNanToDefaultQNan) {
++// FRSQRTE Sd, Sn: a quiet NaN stays as it is (payload kept; the exact lowering gave the default qNaN).
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_QNanKept) {
+   state_.cpu.v[0] = ~__uint128_t{0};
+   *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x7FC12345u;  // qNaN, non-default payload
+   static const uint32_t code[] = {kFrsqrteSdSnV0};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
+-            0x7FC00000u);  // default qNaN payload
++            0x7FC12345u);  // the input NaN (already quiet)
+   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
+ }
+ 
+@@ -13925,7 +13928,8 @@
+   return 0x6EE1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
+ }
+ 
+-// FRECPE .4S: per-lane 1.0/x including ±0/±inf endpoints.
++// apklayer patch (0127): the .2S / .4S forms are translated with the architectural estimate (see the scalar tests above).
++// FRECPE .4S: per-lane estimate including ±0/±inf endpoints.
+ TEST_F(Arm64LiteTranslateRegionTest, FrecpeVec4SAllLanes) {
+   const float inf = std::numeric_limits<float>::infinity();
+   StoreVec4S(state_.cpu, 1, 2.0f, 0.0f, -0.0f, inf);
+@@ -13933,7 +13937,9 @@
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   float r[4];
+   LoadVec4S(state_.cpu, 0, r);
+-  EXPECT_FLOAT_EQ(r[0], 0.5f);                  // 1/2 = 0.5
++  uint32_t r0;
++  std::memcpy(&r0, &r[0], sizeof(r0));
++  EXPECT_EQ(r0, 0x3EFF8000u);                    // estimate of 2.0f (the exact 0.5f is 0x3F000000)
+   EXPECT_EQ(r[1], inf);                          // 1/+0 = +inf
+   EXPECT_EQ(r[2], -inf);                         // 1/-0 = -inf
+   EXPECT_FLOAT_EQ(r[3], 0.0f);                  // 1/+inf = +0
+@@ -13947,13 +13953,13 @@
+   StoreVec4S(state_.cpu, 1, 4.0f, 8.0f, 1.0f, 1.0f);
+   static const uint32_t code[] = {FrecpeVec2S(0, 1)};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  float r[4];
+-  LoadVec4S(state_.cpu, 0, r);
+-  EXPECT_FLOAT_EQ(r[0], 0.25f);                 // 1/4
+-  EXPECT_FLOAT_EQ(r[1], 0.125f);                // 1/8
++  uint32_t r[4];
++  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
++  EXPECT_EQ(r[0], 0x3E7F8000u);                 // estimate of 4.0f
++  EXPECT_EQ(r[1], 0x3DFF8000u);                 // estimate of 8.0f
+   // Upper 64 bits must be zero (Q=0 invariant).
+-  EXPECT_EQ(r[2], 0.0f);
+-  EXPECT_EQ(r[3], 0.0f);
++  EXPECT_EQ(r[2], 0u);
++  EXPECT_EQ(r[3], 0u);
+ }
+ 
+ // FRECPE .2D: FP64 reciprocal.
+@@ -13980,34 +13986,33 @@
+   // bits all 1, mantissa non-zero).
+   EXPECT_EQ((r[0] >> 23) & 0xFF, 0xFFu);
+   EXPECT_NE(r[0] & 0x7FFFFFu, 0u);
+-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[1]), 1.0f);
++  EXPECT_EQ(r[1], 0x3F7F8000u);  // estimate of 1.0f
+ }
+ 
+-// FRSQRTE .4S: positive lanes -> 1/sqrt; special cases (-x, +0, -0, NaN)
+-// -> default qNaN per ARM spec.
++// FRSQRTE .4S: positive lanes -> the estimate; -x -> default qNaN, +0 -> +inf, NaN -> the NaN quieted.
+ TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec4SMixed) {
+   StoreVec4S(state_.cpu, 1, 4.0f, -1.0f, 0.0f, std::nanf(""));
+   static const uint32_t code[] = {FrsqrteVec4S(0, 1)};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   uint32_t r[4];
+   std::memcpy(r, &state_.cpu.v[0], sizeof(r));
+-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[0]), 0.5f);  // 1/sqrt(4)
++  EXPECT_EQ(r[0], 0x3EFF8000u);                  // estimate of 4.0f
+   EXPECT_EQ(r[1], 0x7FC00000u);                  // -1 -> default qNaN
+-  EXPECT_EQ(r[2], 0x7FC00000u);                  // +0 -> default qNaN
+-  EXPECT_EQ(r[3], 0x7FC00000u);                  // NaN -> default qNaN
++  EXPECT_EQ(r[2], 0x7F800000u);                  // +0 -> +inf
++  EXPECT_EQ(r[3], 0x7FC00000u);                  // quiet NaN stays
+ }
+ 
+-// FRSQRTE .4S: -0 also returns default qNaN (not -inf).
++// FRSQRTE .4S: -0 returns -inf.
+ TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec4SNegZero) {
+   StoreVec4S(state_.cpu, 1, -0.0f, 16.0f, 0.25f, 1.0f);
+   static const uint32_t code[] = {FrsqrteVec4S(0, 1)};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   uint32_t r[4];
+   std::memcpy(r, &state_.cpu.v[0], sizeof(r));
+-  EXPECT_EQ(r[0], 0x7FC00000u);                  // -0 -> default qNaN
+-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[1]), 0.25f);   // 1/sqrt(16)
+-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[2]), 2.0f);    // 1/sqrt(0.25)
+-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[3]), 1.0f);    // 1/sqrt(1)
++  EXPECT_EQ(r[0], 0xFF800000u);                  // -0 -> -inf
++  EXPECT_EQ(r[1], 0x3E7F8000u);                  // estimate of 16.0f
++  EXPECT_EQ(r[2], 0x3FFF8000u);                  // estimate of 0.25f
++  EXPECT_EQ(r[3], 0x3F7F8000u);                  // estimate of 1.0f
+ }
+ 
+ // FRSQRTE .2S: Q=0 upper-zero invariant.
+@@ -14017,12 +14022,12 @@
+   StoreVec4S(state_.cpu, 1, 4.0f, 16.0f, 100.0f, 100.0f);
+   static const uint32_t code[] = {FrsqrteVec2S(0, 1)};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  float r[4];
+-  LoadVec4S(state_.cpu, 0, r);
+-  EXPECT_FLOAT_EQ(r[0], 0.5f);                  // 1/sqrt(4)
+-  EXPECT_FLOAT_EQ(r[1], 0.25f);                 // 1/sqrt(16)
+-  EXPECT_EQ(r[2], 0.0f);
+-  EXPECT_EQ(r[3], 0.0f);
++  uint32_t r[4];
++  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
++  EXPECT_EQ(r[0], 0x3EFF8000u);                 // estimate of 4.0f
++  EXPECT_EQ(r[1], 0x3E7F8000u);                 // estimate of 16.0f
++  EXPECT_EQ(r[2], 0u);
++  EXPECT_EQ(r[3], 0u);
+ }
+ 
+ // FRSQRTE .2D: FP64 mixed positive / negative / NaN.

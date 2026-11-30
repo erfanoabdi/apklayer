@@ -6,14 +6,15 @@ NOTE (task 0108): AddImm builds the base+offset address that the semantics playe
 so the remaining waste was this address: `mov tmp, base; add tmp, imm` (2 instructions, ~7-10 bytes, add writes EFLAGS) becomes
 `lea tmp, [base+imm]` (1 instruction, 4-8 bytes, flags untouched). offset 0 keeps the plain MOV. Saves 1 instruction (~3 bytes) per
 guest load/store pair or immediate access with a non-zero offset, i.e. roughly the commonest memory forms of compiled code.
-Not done on purpose (cannot see the semantics player, no build here): folding the immediate into the access displacement (needs the caller
-to pass base and offset separately; today the offset is "already applied by caller") and loading straight into the mapped destination
-register (LDP fault/alias semantics). Fault/recovery semantics are unchanged: the LEA cannot fault, the loads/stores and their
+Not done on purpose: folding the immediate into the access displacement. Checked against the real semantics player: pre-/post-index and
+LDP/STP call AddImm and then Load/Store/LoadPair/StorePair with offset 0 (the pair offset parameter is ignored by LoadPair/StorePair, and the
+base needs ApplyTbi on the final address), so folding would change the SemanticsPlayer callback contract; plain LDR/STR [xn,#imm] already
+pass the offset straight to Load. Loading straight into the mapped destination register (LDP alias semantics) is also left alone. Fault/recovery semantics are unchanged: the LEA cannot fault, the loads/stores and their
 recovery points are untouched; the SP-temp bookkeeping of 0097 is unchanged.
 Risk: low; the only behaviour difference is that the address computation no longer clobbers EFLAGS (0089 flushes a pending NZCV at
-every guest instruction start anyway). UNVERIFIED context: the AddImm hunk and the end-of-file hunk of the test are rebuilt from 0097's
-context and a stale tree copy (codesize-a6); `Assembler::Leaq(Register, Operand)` is assumed to exist (generated lea family) and is
-used nowhere else in the series, so check it compiles. Not built, not measured.
+every guest instruction start anyway). Verified against the real tree: Assembler::Leaq(Register, Mem) exists (insn_def_x86_64.json, used with {.base, .disp} like the Movq forms in
+the lite translator), AddImm is called only from the ARM64 semantics player (pre/post-index and LDP/STP) and the hunks apply
+with git apply --check. Not built, not run, not measured.
 Test: Arm64LiteTranslateRegionTest.PairAndOffsetAccessJitVsExpected (exec tests; STP/LDP 64/32-bit, offset, pre/post-index, SP and
 non-SP bases) plus the existing LoadStorePair / LoadStorePairWritebackAndSpBase fuzz in memory_differential_fuzz_tests; size: compare
 lite_codesize_tests output before/after. Module libberberis_arm64.
@@ -21,27 +22,24 @@ lite_codesize_tests output before/after. Module libberberis_arm64.
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-@@ -598,10 +598,13 @@
+@@ -597,9 +597,11 @@
+ 
    Register AddImm(Register base, int32_t offset) {
      Register result = AllocTempReg();
 -    as_.Movq(result, base);
--    if (offset != 0) {
+     if (offset != 0) {
 -      as_.Addq(result, offset);
--    }
-+    if (offset != 0) {
 +      // apklayer patch (0108): one LEA instead of MOV + ADD (and EFLAGS stay untouched).
 +      as_.Leaq(result, {.base = base, .disp = offset});
 +    } else {
 +      as_.Movq(result, base);
-+    }
+     }
      if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
        NoteSpTemp(result);  // apklayer patch (0097)
-     }
-     return result;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -3220,6 +3220,52 @@
+@@ -50775,6 +50775,50 @@
    EXPECT_EQ(out[1], 7.0);  // 3+4
  }
  

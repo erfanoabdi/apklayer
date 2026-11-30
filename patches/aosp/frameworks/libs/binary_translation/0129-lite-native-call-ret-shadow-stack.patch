@@ -1,0 +1,553 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: native x86 call/ret for guest BL/BLR/RET on a separate shadow stack, so the CPU return-stack predictor works (0129, berberis.lite_native_call)
+
+WHAT: BL/BLR emit `call` and RET emits `ret` on a per-thread SHADOW stack (inside ThreadState), with rsp switched to it only for the few instructions
+between the swap and the callee entry / the return landing; guest sp, the host stack and every exit to the dispatcher/C++ keep the real host rsp.
+RISK: HIGH (default ON). Wrong code can only land at a continuation that dispatches to exactly the compared guest pc, so a bad shadow stack costs speed, not
+correctness; the real dangers are the rsp swap windows (a host signal handler's frame lands on the shadow memory there, see SIGNALS) and ThreadState
+growing by 96 KB. NOT built, NOT run; the source facts below were checked by reading the real tree, the compile and the tests are still open.
+GAIN: speed, estimated 2-6% on call-heavy Unity code (Endfield: 45% front-end stalled, return mispredicts of the shared dispatch jump), NOT measured;
+size goes UP: BL/BLR about +110 bytes, RET about +80 bytes. Judge by fps A/B and perf (branch-misses), not by LITE_SIZE_STATS (0114).
+LIMIT: a callee gear-upped to the heavy tier returns by plain dispatch (no pop): its frame stays on the shadow stack until a lite RET resyncs past it, or
+until the stack is full and the next BL flushes it (sdepth = 0).
+HOW TO TEST: gtests NativeCall* (Arm64LiteTranslateRegionDispatchTest): call/return pair, longjmp-like LR overwrite, pending signal on BL and on RET,
+empty/foreign and full shadow stack, off switch; then lite exec/loop/recovery suites and an Endfield/PGR A/B with perf stat -e branch-misses.
+HOW TO TURN OFF: berberis.lite_native_call=off (env BERBERIS_LITE_NATIVE_CALL=off); DEFAULT ON (owner rule 2026-11-30). Module libberberis_arm64.
+
+REPLACES 0116 (return cache) when on: this patch is written against the 0099 state. If 0116 is merged too, make its RET hook an `else if` after mine
+(`if (params_.lite_native_call && IsRet) EmitNativeRet(); else if (lite_ret_cache && ...)`) and let EmitRetCacheStoreIfCall return early when
+params_.lite_native_call is set (a native-called BL needs no cache entry). Overlaps: 0100 (shared dispatch tail: my T block calls ExitRegion, which then
+uses the shared tail; my continuation uses EmitDirectDispatch directly, which 0100 keeps), 0103 (chaining patches the callee exit inside T: fine, the
+continuation is not chained), 0105 (ExitRegion default check_pending_signals=true is used by T; the continuation passes false), 0113 (my Branch hook is
+the FIRST statement after is_region_end_reached_; 0113 follows only plain B), 0117 (a RET that misses my check falls into its EmitIndirectDispatch
+variant, which is correct; RET pays the IC only on mismatch), 0118 (continuation may use EmitLowSlotDispatch, not done), 0120 (BL still stores all
+mapped registers in T and the continuation is a fresh region entry), 0122 (TryInlineLeafCall runs first; an inlined call/ret emits nothing and
+BranchRegister's inline-return early exit precedes my hook). ThreadState and LiteTranslateParams hunks add members at the same places as 0116 (merge lines).
+
+DESIGN (why this and not the alternatives).
+ * Hardware call/ret on the HOST stack: rejected. The host rsp is used by generated code (EmitMxcsrToFpsrMirror, indirect-IC miss frames) and,
+   above all, kEntryExitGeneratedCode (END_GENERATED_CODE) pops the entry frame from rsp: every exit to C++ (syscall, untranslated pc, pending signal,
+   thread exit) and every nested berberis_RunGeneratedCode (guest signal handler) would need the depth restored, which means editing the entry stub.
+ * rsp swapped for the whole call: rejected for the same reason (exits, signals, C++ helpers would run on the shadow memory).
+ * Chosen: rsp points into the shadow stack ONLY from the swap to the callee entry (BL: lea rsp,[shadow]; mov [rsp],pc; call T; T: mov rsp,[hsp])
+   and from the RET's swap to the landing (RET: mov [hsp],rsp; lea rsp,[frame]; ret; landing: mov rsp,[hsp]). The `call` pushes its host return
+   address (the continuation, which dispatches to pc+4) onto the shadow stack, the `ret` pops it. The RSB gets one push per BL and one pop per RET,
+   exactly as in native code, and the real branch predictor verifies the prediction against the memory the shadow `ret` reads.
+ * Frame = 16 bytes: [top] host continuation address (written by call), [top+8] guest return pc (written by BL). ThreadState holds
+   lite_sdepth (bytes used, 0 = empty, always a multiple of 16), lite_hsp (host rsp saved during a swap window; no dispatch point lies inside a window,
+   so nested runs on the same ThreadState cannot overwrite it) and lite_shadow[]: 4096 frames (64 KB) plus 32 KB of headroom BELOW the frames, which is where
+   a host signal handler's frame lands if a signal arrives inside a swap window (BL never pushes at lite_sdepth >= 64 KB, so the headroom is never used up
+   by frames). The array is addressed rbp-relative with the depth as a byte count: no pointer into ThreadState, so ThreadState copies stay valid.
+ * BL: if depth < max: swap, store pc+4, call T; T: depth += 16, mov rsp,[hsp], then the NORMAL exit to the callee (ExitRegion: store mapped registers,
+   MXCSR mirror, dispatch with the pending-signal check, so a pending signal exits at the callee start with the frame already pushed and resumes
+   correctly). Depth >= max: depth = 0 (forget the frames, stale heavy-tier ones included) and jump straight to the normal exit (no frame for this call).
+   The instruction after the call is the continuation: mov rsp,[hsp]; EmitDirectDispatch(pc+4). It runs with nothing live in registers (every region
+   entry reloads from ThreadState).
+ * RET (rax = target as before, registers stored): pending signal -> normal dispatch (no pop). depth == 0 -> normal dispatch. Top frame guest pc == rax ->
+   depth -= 16, swap, `ret` (hit). Else absolute jump to the shared RESYNC stub (generated once into the code pool): scans up to 128 frames below the top for
+   guest pc == rax; found -> pops that frame and everything above it and returns through it (setjmp/longjmp, C++ unwinding, abandoned callees,
+   heavy-tier callees that never popped); not found -> normal dispatch, stack untouched. Correctness never depends on the stack content: a return
+   always lands at a continuation that dispatches to the very pc it was compared against, and an unmatched RET dispatches exactly as before.
+   A continuation address stays valid for the life of the process: CodePool detaches a full or forked-off exec region but never unmaps or reuses it.
+ * Not done: heavy tier (unchanged, see LIMIT), BR, RETAA/RETAB, blr x16/x17 with target == rax (falls back to the plain exit), backward/self BL
+   (target == region start keeps the in-region loop path), allow_dispatch=false regions. Hosts with Intel CET shadow stacks enabled in user space would fault
+   (mismatched call/ret): not the case for the Android x86_64 userland this runs on.
+
+SIGNALS (the rsp swap windows; read from the real source, guest_signal_handling.cc HandleHostSignal, recovery_code.cc, guest_state.cc):
+ * HandleHostSignal never reads or sets rsp (it reads/writes only REG_RIP of the ucontext). Inside generated code the pending-signals status is
+   enabled, so the handler only enqueues the signal (EnqueueSignalFromHost) and returns; the guest handler runs later at a dispatch point on the real host
+   stack. It runs a guest handler right inside the host handler only when the status is "disabled", which it CHECKs to mean "outside generated code".
+ * FindRecoveryCode is looked up by exact host pc; the instructions of a swap window (lea/mov/call/ret/mov rsp) have no recovery entry, so a signal there
+   never redirects rip and never runs the exit stubs on the shadow stack. The kernel's signal frame goes 128 bytes (red zone) below rsp, i.e. into the free
+   area BELOW the live frames, never over a live frame or over the continuation slot the pending `ret` still has to read. The handler body is small
+   (TRACE, mutex, enqueue); 32 KB of headroom covers the kernel frame (AVX-512 xsave about 3.5 KB) plus it. NOT excluded: a handler that needs more than
+   ~28 KB of stack (none known: the host handlers of this process only enqueue); with SA_ONSTACK + sigaltstack the frame does not touch rsp at all.
+ * Verdict: the design is safe against asynchronous host signals as long as the handler stays shallow; a synchronous fault cannot happen inside a window.
+
+VERIFIED against the real tree (HEAD abefbe2b + patches 0001-0099 as working-tree changes), what the first draft guessed:
+ (a) EmitDirectDispatch/EmitIndirectDispatch (cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc): rax = pc; the pending check is
+     `cmpb [rbp+pending_signals_status], Present; je32 kEntryExitGeneratedCode`; they use rcx (and rdx in the indirect one) as scratch. END_GENERATED_CODE
+     (runtime_library_x86_64.cc) reads only rax and rbp (r8-r13 only when is_optimized_inter_region_abi_enabled, which InitThreadState sets false) and
+     restores the callee-saved registers from the entry frame, so at a region exit every host register except rax and rbp is free; rax is outside the
+     allocator pool (ExitRegionIndirect says rcx/rdx are in it). The patch clobbers only rax, rcx, rdx, rsi.
+ (b) see SIGNALS above.
+ (c) ThreadState is mmap'ed per guest thread (CreateThreadState: AlignUpPageSize(header + sizeof(ThreadState))), so +96 KB and alignas(16) are fine;
+     guest_state_data_size is derived from sizeof (get_cpu_state.cc compares with sizeof); no static_assert on its size; program_runner/tests put it on
+     the heap or main stack. The new members have default initializers (depth 0); the page-zeroed mmap also zeroes the array.
+ (d) Assembler (cpu_emulation/assembler): Call(const Label&), Ret(), Negq, Leaq(Register, Operand with base/index/scale/disp), Cmpq(Register, int32_t),
+     Cmpq(Register, Operand), Movl(Register, int32_t), Xorl, Jmp(const Label&) exist. Jcc32(cc, uintptr_t) takes an ABSOLUTE ADDRESS, not a HostCode, and
+     reaches only +-2 GB; the stub may sit in an older (detached) exec region, so the RET site uses the absolute Jcc(cc, uintptr_t) instead.
+ (e) Includes in a non-test .cc: berberis/assembler/machine_code.h, berberis/runtime_primitives/code_pool.h (GetDefaultCodePoolInstance, returns the
+     HostCodeAddr from Add()), berberis/runtime_primitives/host_code.h (HostCodeAddr is uint32_t on x86_64: AsHostCode(addr) gives the pointer);
+     libberberis_lite_translator_arm64_to_x86_64 already has libberberis_runtime_primitives_headers.
+ Test harness: TestingRunGeneratedCode only SetStop(stop_pc)s an UNTRANSLATED pc and clears it afterwards (it would clear a translated entry), so the
+ tests always pass the untranslated stop word as the stop; TryLiteTranslateRegion params keep designated-initializer order (lite_native_call is last).
+ Defaults: lite_native_call defaults to ON for every LiteTranslateParams, so the existing exec/loop/recovery tests translate BL/BLR/RET natively too.
+
+STILL UNVERIFIED: the compile (nothing was built), the NativeCall* tests and the existing suites with the default ON, and the speed claim. Not read:
+the interaction with 0100-0130 other than as listed above.
+
+---
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -267,6 +267,16 @@
+   return value;
+ }
+ 
++// apklayer patch (0129): the lite tier's native call/ret on a shadow stack; on unless berberis.lite_native_call=off.
++bool GetLiteNativeCall() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_NATIVE_CALL", "berberis.lite_native_call");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -48,6 +48,8 @@
+ const char* GetProfilingConfig();
+ // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
+ uint32_t GetGearSwitchThreshold();
++// apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
++bool GetLiteNativeCall();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -43,6 +43,8 @@
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+   HostCode counter_threshold_callback =
+       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
++  // apklayer patch (0129): BL/BLR/RET use a native call/ret pair on the thread's shadow stack (ARM64 guest, needs allow_dispatch).
++  bool lite_native_call = GetLiteNativeCall();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -65,6 +65,16 @@
+ 
+   // Private host word for the locked instruction used as a full memory fence.
+   uint32_t barrier_scratch = 0;
++
++  // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
++  // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
++  // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
++  // It is the LAST member (the translator addresses it rbp-relative from its END).
++  static constexpr uint32_t kLiteShadowMaxBytes = 4096 * 16;
++  static constexpr uint32_t kLiteShadowHeadroom = 32 * 1024;
++  uint64_t lite_sdepth = 0;
++  uint64_t lite_hsp = 0;  // host rsp while rsp is swapped to the shadow stack (a few instructions, no dispatch point inside)
++  alignas(16) uint8_t lite_shadow[kLiteShadowMaxBytes + kLiteShadowHeadroom];
+ };
+ 
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -194,6 +194,13 @@
+   void ExitRegion(GuestAddr target);
+   void ExitRegionIndirect(Register target);
+ 
++  // apklayer patch (0129): native call/ret. NativeInsnWord reads the guest instruction being translated. EmitNativeCallPrefix emits everything
++  // of a BL/BLR up to (not including) the normal exit to the callee, which the caller emits next (it is the shared "plain" path as well).
++  // EmitNativeRet emits the RET fast path (rax = target, registers stored); it falls through when the normal dispatch must run.
++  uint32_t NativeInsnWord() const { return *ToHostAddr<const uint32_t>(GetInsnAddr()); }
++  void EmitNativeCallPrefix(GuestAddr return_pc);
++  void EmitNativeRet();
++
+   // Binds recovery_label (the fault handler of the memory access just emitted)
+   // to an exit to the current guest instruction. The exit stub goes out of
+   // line, after the region's last exit (EmitRecoveryExits), so the fault-free
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -17,11 +17,15 @@
+ #include "lite_translator.h"
+ 
+ #include <cstddef>
++#include <cstdint>
+ 
++#include "berberis/assembler/machine_code.h"  // apklayer patch (0129)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0129): GetDefaultCodePoolInstance
++#include "berberis/runtime_primitives/host_code.h"  // apklayer patch (0129)
+ 
+ namespace berberis {
+ 
+@@ -208,12 +212,132 @@
+     as_.Addq(as_.rsp, int32_t{16});
+   }
+   if (params_.allow_dispatch) {
++    // apklayer patch (0129): a plain `ret Xn` (not BR/BLR, not the pointer-authenticated forms) tries the shadow-stack return first.
++    if (params_.lite_native_call && (NativeInsnWord() & 0xfffffc1fu) == 0xd65f0000u) {
++      EmitNativeRet();
++    }
+     EmitIndirectDispatch(&as_, as_.rax);
+   } else {
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
+ }
+ 
++// apklayer patch (0129): native call/ret on the per-thread shadow stack in ThreadState (design: see the commit message). Offsets are rbp-relative.
++static int32_t NativeSdepthOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_sdepth)); }
++static int32_t NativeHspOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_hsp)); }
++// End (highest address, exclusive) of the shadow array: frame i (0 = top) lives at END - depth + 16 * i, its guest pc at +8.
++static int32_t NativeShadowEnd() {
++  return static_cast<int32_t>(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow));
++}
++static constexpr uint32_t kNativeResyncMaxFrames = 128;
++
++// The shared resync stub, generated once (thread-safe static) into the default code pool; its address stays valid for the life of the process (a
++// code pool never frees or reuses a detached exec region). Returns kNullHostCodeAddr if the pool is full: the RET then keeps the plain dispatch.
++// Entered by an absolute jump from a RET site that missed the top frame: rax = target pc, host rsp, registers stored (only rax and rbp are live;
++// rcx, rdx, rsi are scratch like everywhere at a region exit). Looks for a frame below the top whose guest pc is rax; found: pop it and everything
++// above, swap, ret through it; not found: normal dispatch.
++static HostCodeAddr GetNativeRetResyncStub() {
++  static const HostCodeAddr stub = []() -> HostCodeAddr {
++    MachineCode mc;
++    x86_64::Assembler as(&mc);
++    using A = x86_64::Assembler;
++    const int32_t end = NativeShadowEnd();
++    A::Label* loop = as.MakeLabel();
++    A::Label* not_found = as.MakeLabel();
++    A::Label* found = as.MakeLabel();
++    as.Movq(as.rcx, {.base = A::rbp, .disp = NativeSdepthOff()});
++    as.Negq(as.rcx);                    // rcx = -depth; frame m's pc slot is at rbp + END + (-depth + 16 m) + 8
++    as.Addq(as.rcx, int32_t{16});       // start at frame 1 (frame 0 is the one that just missed)
++    as.Movl(as.rsi, static_cast<int32_t>(kNativeResyncMaxFrames));
++    as.Bind(loop);
++    as.Cmpq(as.rcx, int32_t{0});
++    as.Jcc(Condition::kGreaterEqual, *not_found);  // frame m exists iff -depth + 16 m < 0
++    as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
++    as.Jcc(Condition::kEqual, *found);
++    as.Addq(as.rcx, int32_t{16});
++    as.Subq(as.rsi, int32_t{1});
++    as.Jcc(Condition::kNotEqual, *loop);
++    as.Bind(not_found);
++    EmitIndirectDispatch(&as, as.rax);
++    as.Bind(found);
++    as.Leaq(as.rdx, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});  // address of frame m
++    as.Negq(as.rcx);
++    as.Subq(as.rcx, int32_t{16});       // new depth = depth - 16 m - 16: frame m and everything above it are gone
++    as.Movq({.base = A::rbp, .disp = NativeSdepthOff()}, as.rcx);
++    as.Movq({.base = A::rbp, .disp = NativeHspOff()}, as.rsp);
++    as.Movq(as.rsp, as.rdx);
++    as.Ret();
++    as.Finalize();
++    return GetDefaultCodePoolInstance()->Add(&mc);
++  }();
++  return stub;
++}
++
++// BL/BLR prefix. Layout (rax scratch, flags dead: pending NZCV was flushed by the driver and the exit code clobbers them anyway):
++//     mov rax,[sdepth]; cmp rax,MAX; jb push              full: forget all frames (sdepth = 0), no frame for this call, plain exit
++//     push: mov [hsp],rsp; neg rax; lea rsp,[rbp+rax+END-8]    rsp = shadow, one slot for the guest pc
++//     mov rax,pc+4; mov [rsp],rax; call body              pushes the continuation address below it
++//   cont: mov rsp,[hsp]; direct dispatch to pc+4          RET lands here (its swap-back is this mov)
++//   body: mov rax,[sdepth]; add rax,16; mov [sdepth],rax; mov rsp,[hsp]
++//   plain:                                                the caller emits the normal exit to the callee here
++// Frames abandoned by callees that never return through a lite RET (heavy-tier callees) pile up; flushing on full keeps the stack from staying full
++// (a full stack would make every RET scan 128 stale frames).
++void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
++  Assembler::Label* plain = as_.MakeLabel();
++  Assembler::Label* push = as_.MakeLabel();
++  Assembler::Label* body = as_.MakeLabel();
++  const int32_t sdepth = NativeSdepthOff();
++  const int32_t hsp = NativeHspOff();
++  as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
++  as_.Cmpq(as_.rax, static_cast<int32_t>(ThreadState::kLiteShadowMaxBytes));
++  as_.Jcc(Condition::kBelow, *push);
++  as_.Xorl(as_.rax, as_.rax);
++  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
++  as_.Jmp(*plain);
++  as_.Bind(push);
++  as_.Movq({.base = Assembler::rbp, .disp = hsp}, as_.rsp);
++  as_.Negq(as_.rax);
++  as_.Leaq(as_.rsp, {.base = Assembler::rbp, .index = as_.rax, .scale = Assembler::kTimesOne, .disp = NativeShadowEnd() - 8});
++  as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
++  as_.Movq({.base = as_.rsp}, as_.rax);
++  as_.Call(*body);
++  as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
++  EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
++  as_.Bind(body);
++  as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
++  as_.Addq(as_.rax, int32_t{16});
++  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
++  as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
++  as_.Bind(plain);
++}
++
++// RET fast path. rax = target pc, mapped registers stored, MXCSR mirrored (as for any indirect exit). Falls through to the caller's normal dispatch
++// when a signal is pending or the stack is empty; a top-frame mismatch goes to the shared resync stub (which dispatches itself if nothing matches).
++void LiteTranslator::EmitNativeRet() {
++  const HostCodeAddr resync = GetNativeRetResyncStub();
++  if (resync == kNullHostCodeAddr) {
++    return;  // code pool full: keep the plain dispatch
++  }
++  Assembler::Label* slow = as_.MakeLabel();
++  const int32_t sdepth = NativeSdepthOff();
++  const int32_t end = NativeShadowEnd();
++  as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++  as_.Jcc(Condition::kEqual, *slow);
++  as_.Movq(as_.rcx, {.base = Assembler::rbp, .disp = sdepth});
++  as_.Cmpq(as_.rcx, int32_t{0});
++  as_.Jcc(Condition::kEqual, *slow);
++  as_.Negq(as_.rcx);  // rcx = -depth: the top frame is at rbp + END + rcx, its guest pc 8 above
++  as_.Cmpq(as_.rax, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end + 8});
++  as_.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));  // absolute jump: the stub may sit in an older exec region, beyond rel32 reach
++  as_.Movq(as_.rdx, {.base = Assembler::rbp, .disp = sdepth});
++  as_.Subq(as_.rdx, int32_t{16});
++  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rdx);
++  as_.Movq({.base = Assembler::rbp, .disp = NativeHspOff()}, as_.rsp);
++  as_.Leaq(as_.rsp, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end});
++  as_.Ret();  // pops the continuation the BL's call pushed; its first instruction restores the host rsp
++  as_.Bind(slow);
++}
++
+ //
+ // BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+ //
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -418,6 +418,7 @@
+ 
+   void Branch(int32_t offset) {
+     is_region_end_reached_ = true;
++    if (TryEmitNativeCall(GetInsnAddr() + offset)) return;  // apklayer patch (0129): BL as a native call (first statement after the flag)
+     ExitRegionOrLoop(GetInsnAddr() + offset);
+   }
+ 
+@@ -425,9 +426,28 @@
+ 
+   void BranchRegister(Register target) {
+     is_region_end_reached_ = true;
++    if (TryEmitNativeCallIndirect(target)) return;  // apklayer patch (0129): BLR as a native call
+     ExitRegionIndirect(target);
+   }
+ 
++  // apklayer patch (0129): BL (not B) to a target other than the region start becomes: prefix (shadow frame + call, continuation = dispatch to pc+4)
++  // followed by the ordinary exit to the callee. BLR the same with the ordinary indirect exit; a target held in rax (the scratch) keeps the plain exit.
++  bool TryEmitNativeCall(GuestAddr target) {
++    if (!params_.lite_native_call || !params_.allow_dispatch || !success_ || target == start_pc_) return false;
++    if ((NativeInsnWord() & 0xfc000000u) != 0x94000000u) return false;  // BL only
++    EmitNativeCallPrefix(GetInsnAddr() + 4);
++    ExitRegion(target);
++    return true;
++  }
++
++  bool TryEmitNativeCallIndirect(Register target) {
++    if (!params_.lite_native_call || !params_.allow_dispatch || !success_ || target == as_.rax) return false;
++    if ((NativeInsnWord() & 0xfffffc1fu) != 0xd63f0000u) return false;  // BLR only
++    EmitNativeCallPrefix(GetInsnAddr() + 4);
++    ExitRegionIndirect(target);
++    return true;
++  }
++
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
+     Assembler::Label* cont = as_.MakeLabel();
+     // Test the register for zero/nonzero.
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -50775,6 +50775,194 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0129): native call/ret. One 16-word program per test (word index = pc/4 from `start`):
++//   w0 bl w6 | w1 movz x5,#1 | w2 stop | w6 mov x28,x30 | w7 bl w12 | w8 movz x6,#2 | w9 mov x30,x28 | w10 ret | w12 movz x7,#3 (or mov x30,x28) | w13 ret
++// regions: R0=[w0,w1) R1=[w1,w2) R6=[w6,w8) R8=[w8,w11) R12=[w12,w14); all with allow_dispatch=true, so every BL/BLR/RET takes the native path.
++// The stop pc is w2 (TestingRunGeneratedCode marks it as a stop entry); the tests pass it even where the exit comes earlier.
++// Encodings by hand: bl +6 words 0x94000006, bl +5 words 0x94000005, movz x5,#1 0xd2800025, movz x6,#2 0xd2800046, movz x7,#3 0xd2800067,
++// mov x28,x30 (orr) 0xaa1e03fc, mov x30,x28 0xaa1c03fe, ret 0xd65f03c0.
++constexpr uint32_t kNcMovX28X30 = 0xaa1e03fcu;
++constexpr uint32_t kNcMovX30X28 = 0xaa1c03feu;
++constexpr uint32_t kNcRet = 0xd65f03c0u;
++
++void NativeCallFill(uint32_t* w, bool longjmp_like) {
++  for (int i = 0; i < 16; i++) w[i] = kNop;
++  w[0] = 0x94000006u;
++  w[1] = 0xd2800025u;
++  w[6] = kNcMovX28X30;
++  w[7] = 0x94000005u;
++  w[8] = 0xd2800046u;
++  w[9] = kNcMovX30X28;
++  w[10] = kNcRet;
++  w[12] = longjmp_like ? kNcMovX30X28 : 0xd2800067u;
++  w[13] = kNcRet;
++}
++
++struct NativeCallHosts {
++  HostCodeAddr r0;
++  HostCodeAddr r8;
++  size_t r0_size;
++};
++
++HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr) {
++  MachineCode mc;
++  auto [ok, stop] = TryLiteTranslateRegion(
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native});
++  EXPECT_TRUE(ok);
++  if (size != nullptr) *size = mc.install_size();
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(start, 0);
++  EXPECT_NE(entry, nullptr);
++  HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++  cache->SetTranslatedAndUnlock(start, entry, static_cast<uint32_t>(stop - start),
++                                GuestCodeEntry::Kind::kLiteTranslated, {hc, mc.install_size()});
++  return hc;
++}
++
++NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like) {
++  NativeCallFill(w, longjmp_like);
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h{};
++  NativeCallInstall(s + 4, s + 8, native);
++  NativeCallInstall(s + 24, s + 32, native);
++  h.r8 = NativeCallInstall(s + 32, s + 44, native);
++  NativeCallInstall(s + 48, s + 56, native);
++  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size);
++  return h;
++}
++
++void NativeCallReset(ThreadState* st, GuestAddr start) {
++  for (int i = 0; i < 31; i++) st->cpu.x[i] = 0;
++  st->lite_sdepth = 0;
++  st->lite_hsp = 0;
++  st->pending_signals_status.store(kPendingSignalsDisabled);
++  st->cpu.insn_addr = start;
++}
++
++// A BL / BL / ret / ret chain: the shadow stack holds two frames in the middle, is empty again at the end, every register and the exit pc are right.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallReturnPairs) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, /*native=*/true, /*longjmp_like=*/false);
++  NativeCallReset(&state_, s);
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.cpu.x[6], 2u);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.cpu.x[30], s + 4);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  // second round over the same translation: nothing accumulated
++  NativeCallReset(&state_, s);
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
++// The switch: off gives the same architectural result, never touches the shadow stack, and the BL region is smaller.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallOffSwitch) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts on = NativeCallSetup(w, true, false);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++  NativeCallHosts off = NativeCallSetup(w, false, false);
++  EXPECT_LT(off.r0_size, on.r0_size);
++  NativeCallReset(&state_, s);
++  state_.lite_sdepth = 48;  // must stay untouched by a region translated without the switch
++  TestingRunGeneratedCode(&state_, AsHostCode(off.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, 48u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
++// longjmp-like: the innermost callee overwrites x30 with the OUTER return address and rets. The top frame mismatches, the resync stub finds the
++// frame below it, pops both, and execution continues at the outer return (w1: x5 = 1) without running w8 (x6 stays 0). Stack empty afterwards.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallLongjmpLikeLrOverwrite) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, /*longjmp_like=*/true);
++  NativeCallReset(&state_, s);
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.cpu.x[6], 0u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
++// Mismatch with nothing to find, and an empty stack: the ret dispatches normally and the stack is left alone. R8 is run directly with x28 = the
++// outer return pc (it executes movz x6; mov x30,x28; ret).
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallRetWithEmptyOrForeignStack) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, false);
++  // empty stack
++  NativeCallReset(&state_, s + 32);
++  state_.cpu.x[28] = s + 4;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r8), s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.cpu.x[6], 2u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  // one foreign frame (guest pc s + 100 does not match, nothing below): normal dispatch, depth unchanged
++  NativeCallReset(&state_, s + 32);
++  state_.cpu.x[28] = s + 4;
++  state_.lite_sdepth = 16;
++  uint8_t* end = reinterpret_cast<uint8_t*>(&state_) + offsetof(ThreadState, lite_shadow) + sizeof(state_.lite_shadow);
++  memset(end - 16, 0, 16);
++  *reinterpret_cast<uint64_t*>(end - 8) = s + 100;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r8), s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.lite_sdepth, 16u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
++// Signals. (1) pending at the BL: the callee exit takes the pending exit at the callee start (insn_addr = w6), the frame is already pushed (depth 16).
++// (2) pending at a RET that WOULD match: normal dispatch, exits at the return pc (w1) with the frame still there. (3) signal handled (flag cleared),
++// the same RET now hits: depth 0 and the continuation reaches the stop with x5 = 1.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallPendingSignalOnBlAndRet) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, false);
++  NativeCallReset(&state_, s);
++  state_.pending_signals_status.store(kPendingSignalsPresent);
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 24);
++  EXPECT_EQ(state_.cpu.x[30], s + 4);
++  EXPECT_EQ(state_.lite_sdepth, 16u);
++  state_.cpu.x[28] = s + 4;  // as the callee would have saved it
++  state_.cpu.insn_addr = s + 32;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r8), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 4);
++  EXPECT_EQ(state_.lite_sdepth, 16u);
++  state_.pending_signals_status.store(kPendingSignalsDisabled);
++  state_.cpu.insn_addr = s + 32;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r8), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
++// Full shadow stack: the first BL forgets all frames and takes the plain exit (no frame); its callee's ret meets an empty stack and dispatches;
++// the second BL pushes again and its ret hits. Same architectural result, stack empty at the end.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallFullShadowStackFlushes) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, false);
++  NativeCallReset(&state_, s);
++  memset(state_.lite_shadow, 0, sizeof(state_.lite_shadow));
++  state_.lite_sdepth = ThreadState::kLiteShadowMaxBytes;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  EXPECT_EQ(state_.cpu.x[6], 2u);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

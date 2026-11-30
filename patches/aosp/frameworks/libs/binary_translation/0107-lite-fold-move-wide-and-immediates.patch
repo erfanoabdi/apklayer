@@ -1,39 +1,31 @@
 From: apklayer <noreply@apklayer.invalid>
 Subject: [PATCH] apklayer patch: lite translator folds MOVZ/MOVK chains, uses lea for ADD/SUB immediate and imm32 operands for logical immediates
 
-What: (1) one EmitMovImm picks movl imm32 (5 bytes) / movq sign-extended imm32 (7) / movabs (10) for MOVZ, MOVN, ADR(P) and LDR (literal)
-addresses; zero is not xor'ed (EFLAGS may hold a deferred NZCV, 0089). (2) A MOVK whose register was left by the guest instruction right
-before it (MOVZ/MOVN/MOVK, same host register, pc + 4) is folded into a single mov-immediate of the whole constant (no clear-and-or, no read
-of the old value); MOVZ + 3 MOVK went from about 4 x (mov, movabs, and, movabs, or, mov) to 4 x (mov imm, mov imm of the same register). A
-MOVK without a known constant uses imm32 and/or for shift 0 and the short immediate for the others. SetReg skips a mov onto itself.
-(3) ADD/SUB immediate without flags is one lea (was mov + add). (4) ORR/AND/EOR immediate whose mask is a sign-extended imm32 (all 32-bit
-ones, 0xff, 0xfff...f0) is an immediate operand: no temp register, no movabs.
+What: (1) A MOVK whose register was left by the guest instruction right before it (MOVZ/MOVN/MOVK, same host register, pc + 4) is folded
+into a single mov-immediate of the whole constant (no clear-and-or, no read of the old value); MOVZ + 3 MOVK went from about
+4 x (mov, movabs, and, movabs, or, mov) to 4 x (mov imm, mov imm of the same register). A MOVK without a known constant uses imm32 and/or
+for shift 0 and skips the or for a zero immediate. SetReg skips a mov onto itself. Zero is never xor'ed (EFLAGS may hold a deferred NZCV,
+0089). (2) ADD/SUB immediate (64-bit, without flags) is one lea (was mov + add). (3) ORR/AND/EOR immediate whose mask is a sign-extended
+imm32 (all 32-bit ones, 0xff, 0xfff...f0) is an immediate operand: no temp register, no movabs.
 Risk: low to medium. The fold keys on the host register plus the previous guest pc, not on guest register numbers, so a spill (unmapped
 register), an instruction in between or a different register never matches; a region is straight-line apart from the loop head, which is
 before the first instruction. The MOVZ at pc P and a branch target at P + 4 inside one region would break it (no such label exists today).
 Expected gain: Endfield's code is full of 64-bit constant builds and sp/frame adds; each MOVK drops from about 34 to 6 bytes, an ADD imm from
 10 to 4, an ORR/AND imm from about 23 to 7. Not measured; the code-size test lite_codesize_tests can show it.
+Note: Assembler::Movq(Register, int64_t) already picks movl imm32 / movq imm32 / movabs by value, so MOVZ/MOVN/ADR(P)/LDR (literal) need
+no change for the immediate size.
 Test: gtest Imm0107* in lite_translate_region_exec_tests.cc (chains of MOVZ/MOVN/MOVK, 32-bit forms, non-adjacent MOVK, loaded register,
 lea add/sub incl. wrap, logical immediates incl. a 64-bit mask that needs a register); run the lite region tests and the differential fuzz
 (differential_fuzz_tests) of the lite tier.
 
-UNVERIFIED context: made against the stale copy of the lite translator in ~/apklayer-pgr-cpu/codesize-a6/orig_lt (it has 0097 and 0099),
-not the real tree. Not compiled: the assembler spellings Leaq(Register, Operand), Orq/Xorq/Orl/Xorl/Andl(Register, int32_t) and
-Movq(Register, int32_t) are assumed to exist like Andq(Register, int32_t) and Movl(Register, int32_t) used elsewhere (Movq(Register, int32_t)
-falls back to the int64 overload if absent, losing only the 7-byte form). The test-file hunk is anchored on the end of the file and will need a
-line-offset fix when patches 0100-0114 also append tests.
-
+UNVERIFIED context: checked against the real tree with git apply --check only (patches 0001-0099 applied, no other new patch), not
+compiled and not run. The Leaq(Register, Mem) overload with a braced Operand, Orq/Xorq/Andq/Orl/Xorl/Andl(Register, int32_t) and
+Movq(Register, int64_t) exist in the assembler definitions, but overload resolution of the int32_t arguments was not compiled. The
+no-label-at-P+4 assumption (see Risk) was not checked in the region builder. The test-file hunk is anchored on the end of the file and
+will need a line-offset fix when patches 0100-0114 also append tests; the test expectations were not run.
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -17,7 +17,6 @@
- #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
- #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
- 
--#include <stdlib.h>
- #include <bitset>
- #include <cstdint>
- #include <cstdlib>
-@@ -114,7 +113,11 @@
+@@ -112,7 +112,11 @@
      if (IsRegMappingEnabled()) {
        auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
        if (success()) {
@@ -46,37 +38,7 @@ line-offset fix when patches 0100-0114 also append tests.
          gp_maintainer_.NoticeModified(reg);
          return;
        }
-@@ -309,21 +312,6 @@
-   // start (see above), else ExitRegion.
-   void ExitRegionOrLoop(GuestAddr target);
- 
--  // apklayer patch (0100): a conditional branch that ends the region has two exits (taken, and the final fall-through) that would both
--  // repeat the register stores. Call before the branch's flag test/jump: if this instruction ends the region and neither exit loops, the
--  // stores are emitted once here (a MOV keeps EFLAGS) and ExitRegion skips them.
--  void HoistExitStores(int32_t offset) {
--    static const bool off = getenv("A2_NOHOIST") != nullptr;  // TEMP A/B toggle
--    if (off) return;
--    GuestAddr target = GetInsnAddr() + offset;
--    bool ends_region = offset <= 0 || GetInsnAddr() + 4 >= params_.end_pc;
--    if (!ends_region || (params_.allow_in_region_loops && target == start_pc_)) {
--      return;
--    }
--    StoreMappedRegs();
--    exit_stores_hoisted_ = true;
--  }
--
-   bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
- 
-   std::bitset<kNumSlots> ModifiedMappedRegs() {
-@@ -796,7 +784,6 @@
-   Allocator<SimdRegister> simd_allocator_;
-   const LiteTranslateParams params_;
-   bool is_region_end_reached_;
--  bool exit_stores_hoisted_ = false;  // apklayer patch (0100)
-   // see constructor comment.
-   bool fp_dirty_;
-   // apklayer patch (0097): the temporaries that hold SP or SP plus a small immediate within the current guest instruction (see
-@@ -804,6 +791,17 @@
+@@ -785,6 +789,17 @@
    static constexpr unsigned kSpTemps = 4;
    Register sp_temps_[kSpTemps] = {no_register, no_register, no_register, no_register};
    unsigned sp_temps_next_ = 0;
@@ -116,13 +78,13 @@ line-offset fix when patches 0100-0114 also append tests.
 -    Register imm_reg = AllocTempReg();
 -    as_.Movq(imm_reg, static_cast<int64_t>(imm));
 +    // apklayer patch (0107): a mask that is a sign-extended imm32 (every 32-bit one, and the 64-bit ones like 0xff, 0xfff...f0) is an
-+    // immediate operand; only the other 64-bit masks need a register (and then the shorter of movl/movq/movabs, see EmitMovImm).
++    // immediate operand; only the other 64-bit masks need a register.
 +    const bool use_imm = !is_64bit || static_cast<int64_t>(imm) == static_cast<int32_t>(imm);
 +    const int32_t imm32 = static_cast<int32_t>(imm);
 +    Register imm_reg = no_register;
 +    if (!use_imm) {
 +      imm_reg = AllocTempReg();
-+      EmitMovImm(imm_reg, imm);
++      as_.Movq(imm_reg, static_cast<int64_t>(imm));
 +    }
      if (is_64bit) {
        as_.Movq(res, src);
@@ -159,32 +121,11 @@ line-offset fix when patches 0100-0114 also append tests.
            break;
          default:
            Undefined();
-@@ -115,6 +128,19 @@
-     return res;
-   }
- 
-+  // apklayer patch (0107): load a constant with the shortest encoding that leaves EFLAGS alone: movl imm32 (5 bytes, zero-extends) for
-+  // values below 2^32, movq sign-extended imm32 (7 bytes) for negative ones that fit, else the 10-byte movabs. (No xor for zero: EFLAGS
-+  // may hold a deferred NZCV, see 0089.)
-+  void EmitMovImm(Register dst, uint64_t v) {
-+    if (v <= 0xFFFFFFFFull) {
-+      as_.Movl(dst, static_cast<int32_t>(static_cast<uint32_t>(v)));
-+    } else if (static_cast<int64_t>(v) == static_cast<int32_t>(v)) {
-+      as_.Movq(dst, static_cast<int32_t>(v));
-+    } else {
-+      as_.Movq(dst, static_cast<int64_t>(v));
-+    }
-+  }
-+
-   Register MoveWide(Decoder::MoveWideOpcode opcode, bool is_64bit,
-                     uint16_t imm16, uint8_t shift) {
-     Register res = AllocTempReg();
-@@ -125,21 +151,42 @@
+@@ -125,23 +136,44 @@
      if (!is_64bit) {
        value &= 0xFFFFFFFFULL;
      }
--    as_.Movq(res, static_cast<int64_t>(value));
-+    EmitMovImm(res, value);
+     as_.Movq(res, static_cast<int64_t>(value));
 +    pending_const_ = {res, value, GetInsnAddr()};  // apklayer patch (0107)
      return res;
    }
@@ -199,9 +140,9 @@ line-offset fix when patches 0100-0114 also append tests.
 +    if (current != no_register && known_const_.reg == current && known_const_.pc + 4 == GetInsnAddr()) {
 +      uint64_t folded = (known_const_.value & ~mask) | value;
 +      if (!is_64bit) {
-+        folded &= 0xFFFFFFFFull;
++        folded &= 0xFFFFFFFFULL;
 +      }
-+      EmitMovImm(current, folded);
++      as_.Movq(current, static_cast<int64_t>(folded));
 +      known_const_ = {current, folded, GetInsnAddr()};
 +      return current;
 +    }
@@ -219,25 +160,18 @@ line-offset fix when patches 0100-0114 also append tests.
 +      if (imm16 != 0) as_.Orq(res, static_cast<int32_t>(value));
 +    } else {
 +      Register mask_reg = AllocTempReg();
-+      EmitMovImm(mask_reg, ~mask);
++      as_.Movq(mask_reg, static_cast<int64_t>(~mask));
 +      as_.Andq(res, mask_reg);
 +      if (imm16 != 0) {
-+        EmitMovImm(mask_reg, value);
++        as_.Movq(mask_reg, static_cast<int64_t>(value));
 +        as_.Orq(res, mask_reg);
 +      }
 +    }
      if (!is_64bit) {
        as_.Movl(res, res);  // zero-extend 32->64
      }
-@@ -155,7 +202,7 @@
-     } else {
-       target = pc + offset;
-     }
--    as_.Movq(res, target);
-+    EmitMovImm(res, target);  // apklayer patch (0107)
      return res;
    }
- 
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 @@ -50775,6 +50775,117 @@

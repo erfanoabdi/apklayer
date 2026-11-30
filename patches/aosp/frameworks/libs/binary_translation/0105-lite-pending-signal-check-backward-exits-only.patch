@@ -2,26 +2,28 @@ From: apklayer <noreply@apklayer.invalid>
 Subject: [PATCH] apklayer patch: lite translator checks pending signals only at backward region exits
 
 Make the lite translator's per-exit pending-signal check cheaper.
-WHAT: every lite region exit through EmitDirectDispatch emitted the pending-signals test (cmpb [rbp+pending_signals_status]; jcc) before the
-cache lookup. Now ExitRegion takes check_pending_signals: ExitRegionOrLoop passes target <= GetInsnAddr() (backward branches, self back-edges),
-the region-end fall-through exit (Finalize) passes false, forward B/B.cond/CBZ/CBNZ/TBZ/TBNZ exits pass false. Indirect exits (BR/BLR/RET,
-EmitIndirectDispatch) and the in-region loop head check are unchanged. Calls: BL is a forward Branch or backward Branch like any B; it only
-loses the check when its target lies above it (see risk).
-RISK: low. Async-signal latency stays bounded: every guest control-flow cycle contains a backward direct branch, an indirect branch or a syscall,
-all of which still check; a chain of forward-only exits is finite (addresses strictly increase). Cost: a signal can be delivered a few
-forward hops later (tens of instructions), never a loop iteration later. Not changed: heavy tier, riscv64 translator, EmitDirectDispatch itself.
-GAIN: one cmpb (5 bytes for disp8, 8 for disp32 via rbp) + jcc rel8/rel32 (2-6) per forward exit, i.e. about 7-14 bytes of roughly 40-60 per exit;
+WHAT: every lite region exit through EmitDirectDispatch emitted the pending-signals test (cmpb [rbp+pending_signals_status]; jcc rel32 to
+kEntryExitGeneratedCode) before the cache lookup. Now ExitRegion takes check_pending_signals: ExitRegionOrLoop passes target <= GetInsnAddr()
+(backward branches, self back-edges), the region-end fall-through exit (Finalize) passes false, forward B/B.cond/CBZ/CBNZ/TBZ/TBNZ exits
+pass false (all of them go through ExitRegionOrLoop). EmitDirectDispatch(check_pending_signals=false) already exists and omits exactly
+the cmpb+jcc32 (the Movq rax,pc before it and the cache lookup/jump after it are unchanged); no change to code_gen_lib. Indirect exits
+(BR/BLR/RET, EmitIndirectDispatch), the syscall dispatch and the in-region loop head check are unchanged. BL is a Branch like any B and
+loses the check only when its target lies above it (see risk). The riscv64 lite translator is untouched.
+RISK: low. Async-signal latency stays bounded: every guest control-flow cycle contains a backward direct branch, an indirect branch or a
+syscall, all of which still check; a chain of forward-only exits is finite (guest addresses strictly increase). Cost: a signal can be
+delivered a few forward hops later (tens of instructions), never a loop iteration later. The lookup after the removed check does not
+rely on it: GetHostCodePtr(pc) always yields an entry, which points at a stub into the main loop when pc is not translated.
+GAIN: one cmpb (4-7 bytes, rbp disp8/disp32) + jcc rel32 (6) per forward exit, i.e. about 10-13 bytes of roughly 40-60 per exit;
 on a lite-translated cbz/tbz-heavy body perhaps 1-3% of region code size. Estimate, not measured.
 TEST: Arm64LiteLoopTest.ForwardExitHasNoPendingSignalCheck (new, size comparison with allow_dispatch=true) plus the existing loop tests
 (PendingSignalExitsAtBackEdge, CountedLoopRunsInRegion) and the lite differential/exec tests; run the Endfield/PGR smoke afterwards.
-UNVERIFIED context: all hunks are reconstructed from the series and the stale copy ~/apklayer-pgr-cpu/codesize-a6 (no AOSP tree on this PC);
-line numbers are approximate, expect offsets after 0099 and 0100-0114. The loop_tests.cc hunk anchors at the end of the file and the
-EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_gen_lib) was NOT read: it is assumed to simply omit the cmpb.
+UNVERIFIED context: anchors and function names were checked against the real tree with git apply --check; nothing was built or run.
+The new size-comparison test assumes the two static arrays give equal-length Movq(rax, imm) encodings (likely, both are PIE addresses);
+the claimed gain is an estimate and the signal-latency argument is by reading, not measured.
 ---
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -228,7 +228,9 @@
-   //
+@@ -192,5 +192,7 @@
  
    void ExitGeneratedCode(GuestAddr target);
 -  void ExitRegion(GuestAddr target);
@@ -30,7 +32,6 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
 +  void ExitRegion(GuestAddr target, bool check_pending_signals = true);
    void ExitRegionIndirect(Register target);
  
-   // before translating the region's first instruction.
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 @@ -139,10 +139,10 @@
@@ -46,7 +47,8 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
    } else {
      as_.Movq(as_.rax, target);
      EmitExitGeneratedCode(&as_, as_.rax);
-@@ -183,6 +183,8 @@
+@@ -183,7 +183,9 @@
+       as_.Jcc(Condition::kNotEqual, *loop_head_);
      }
    }
 -  ExitRegion(target);
@@ -58,7 +60,8 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
  void LiteTranslator::ExitRegionIndirect(Register target) {
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
-@@ -35,5 +35,5 @@
+@@ -35,6 +35,6 @@
+ 
  void Finalize(LiteTranslator* translator, GuestAddr pc) {
 -  translator->ExitRegion(pc);
 +  translator->ExitRegion(pc, /* check_pending_signals */ false);  // apklayer patch (0105): forward fall-through exit
@@ -67,13 +70,13 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
  }
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
-@@ -246,7 +246,42 @@
+@@ -245,7 +245,43 @@
    EXPECT_EQ(memcmp(plain.AddrAs<uint8_t>(0), with_param.AddrAs<uint8_t>(0), plain.install_size()),
              0);
  }
  
-+// apklayer patch (0105): with dispatch on, a forward direct exit has no pending-signals test, a backward one has it. Same instruction
-+// count and shape, so the region with the backward exit must be larger.
++// apklayer patch (0105): with dispatch on, a forward direct exit has no pending-signals test and a backward one has it. Both bodies are
++// add + b and end with the same Finalize fall-through exit, so only the b exit differs and the backward region must be larger.
 +TEST_F(Arm64LiteLoopTest, ForwardExitHasNoPendingSignalCheck) {
 +  static const uint32_t forward[] = {kAddX1X1Imm1, 0x14000002};   // add x1, x1, #1; b .+8
 +  static const uint32_t backward[] = {kAddX1X1Imm1, 0x17ffffff};  // add x1, x1, #1; b .-4
@@ -94,14 +97,15 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
 +  EXPECT_LT(size_of(forward, sizeof(forward)), size_of(backward, sizeof(backward)));
 +}
 +
-+// The back-edge still sees a pending signal when the region loops in place (existing behaviour, kept under the new exit flag).
++// The in-region back-edge still sees a pending signal while the forward side exit (cbz, now without the check) is not taken.
++// allow_dispatch is off here, so this guards the loop-head check only, not the dispatch flag.
 +TEST_F(Arm64LiteLoopTest, PendingSignalStillExitsAtBackEdgeWithForwardSideExit) {
 +  static const uint32_t code[] = {kCbzX4Fwd16, kAddX1X1Imm1, kSubX4X4Imm1, kBack3};
 +  HostCode host_code = Translate(code);
 +  state_.cpu.x[1] = 10;
 +  state_.cpu.x[4] = 3;
 +  state_.pending_signals_status.store(kPendingSignalsPresent);
-+  // One iteration, then the back-edge exits to the start; the forward side exit (cbz) is not taken in it.
++  // One iteration, then the back-edge exits to the start.
 +  RunOnce(host_code, ToGuestAddr(code));
 +  EXPECT_EQ(state_.cpu.x[1], 11u);
 +  EXPECT_EQ(state_.cpu.x[4], 2u);
@@ -110,4 +114,3 @@ EmitDirectDispatch(check_pending_signals=false) path (runtime_primitives/code_ge
  }  // namespace
  
  }  // namespace berberis
-

@@ -1,0 +1,496 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: loads/stores use the base register UNMASKED (no TBI mask); a tagged pointer's #GP is fixed up by retranslating that instruction masked, on by default (berberis.lite_tbi_lazy=off disables)
+
+What: every lite Load/Store/LoadPair/StorePair/LDR-literal whose base is not SP emits the access with the base register itself (0 extra host insns, was mov+shl+shr = 11 bytes). A
+tagged pointer (top byte != 0) makes the x86 access non-canonical (#GP -> SIGSEGV, si_code SI_KERNEL, si_addr 0); the existing recovery stub leaves the region with the mapped
+registers stored and the guest pc = that instruction, and before the signal reaches the guest, the fault path (LiteTbiLazyFixup in guest_signal_handling.cc) decodes the instruction,
+sees the tagged base/index, records the pc, invalidates [pc, pc+4) (runtime_library InvalidateGuestRange, the call a guest munmap makes) and drops the signal; the dispatcher
+retranslates, that instruction is now masked.
+Risk: HIGH. Wrong decode = a real fault swallowed (bounded: 8 retries per pc, then delivered unchanged) or a tagged access that crashes; startup cost if tagged pointers are the rule
+(each fix-up is one InvalidateGuestRange = FlushGuestCodeCache of all guest threads; 1024 distinct tagged pcs switch the whole process to masked, one stderr line). Gain, NOT MEASURED: -11
+bytes and 3 host insns per non-SP access, about -3..5% lite code size, ~2-5% speed on memory-heavy code.
+Test: build libberberis_arm64 and the host tests; lite_translate_region_recovery_tests: --gtest_filter='LiteTbiLazy*' (real host #GP of a tagged pointer through the recovery fixture),
+memory_differential_fuzz (now forces the switch off in its fixture: no fault handler there), default and BERBERIS_LITE_TBI_LAZY=off; then Endfield lite cold start with
+BERBERIS_LOG_FAULTS=1 (a fixed-up fault is NOT logged: 0050's log is after the hook; the "LowAddr fault" logcat lines of HandleHostSignal DO appear once per fix-up) and watch for the
+"masking every access" line.
+Off: BERBERIS_LITE_TBI_LAZY=off (property berberis.lite_tbi_lazy=off) = every access masked exactly as before (0099 code).
+
+DESIGN (checked against the real source).
+* What faults: only unmasked non-SP accesses emitted through ApplyTbiUnlessSp (Load/Store/LoadPair/StorePair/LoadLiteral). EVERY one of them goes through LoadUntagged/StoreUntagged, which
+  call SetRecoveryPoint + AddRecoveryExit for each host access (a pair has two points), so a #GP always has recovery code. Atomics/exclusives/CASP (int_carry_excl.inc) and the SIMD
+  loads/stores (simd_fp_misc.inc, simd_struct_ldst.inc) call ApplyTbi() directly and stay masked: no fix-up path needed for them. An untagged base is bit-for-bit what it was; a tagged
+  one always faults on x86-64 (bits 63..48 are not a sign extension of bit 47 for a tag != 0 and a user address), so no tagged access ever silently reads a wrong address.
+* How the fault is told apart: SIGSEGV with si_code == SI_KERNEL (a #GP; si_addr is 0 and unusable). A fault on a real address carries SEGV_MAPERR/SEGV_ACCERR and is never touched.
+  HandleHostSignal finds the recovery code by host RIP (FindRecoveryCode), not by si_addr, and IsPendingSignalWithoutRecoveryCodeFatal is true for SIGSEGV with si_code > 0, so the stub
+  runs with and without accurate-sigsegv. The decode (load/store class, Rn != SP tagged in cpu.x[], or a 64-bit index Rm of the register-offset form) is the second gate; an
+  untagged-operand carry into the top byte is not recognised and is delivered as the #GP it is (the old masked code failed the same way).
+* Guest state at the hook: the recovery stub (EmitRecoveryExits) stores the registers modified so far and sets insn_addr = the pc captured by AddRecoveryExit = GetInsnAddr() = pc_.
+  pc_ is the address of the instruction being emitted (TranslatePass calls IncrementInsnAddr after the decoder call), so the table key is exactly the pc the fault path sees; only
+  IsTagged(pc_) is asked. In ProcessPendingSignalsImpl the siginfo is still the host one (the hook runs before ConvertHostSiginfoToGuest) and state_ holds those registers and pc;
+  ExecuteGuest re-reads insn_addr after ProcessPendingSignals, so dropping the signal with `continue` after FreeSignal (same as the other arms) resumes at that pc.
+* Granularity: the PC of the instruction (a set of tagged pcs, LiteTbiLazyTable), not the region: only the instruction that met a tag is masked, the rest of the region stays lean. Past
+  1024 distinct pcs the table flips to "all masked" for the rest of the process (Android heap tagging makes most pointers tagged: then lazy is pointless and must not thrash).
+* Real guest faults: a SIGSEGV is only dropped when si_code is SI_KERNEL AND the decoded base/index is tagged AND the pc's fix-up budget (8) is not spent; the budget also counts once
+  everything is masked, so a wild tagged pointer (masked still non-canonical or unmapped) cannot loop. A tagged pointer that is a real bug: the first fault is dropped, the masked
+  retranslation then faults with the real address (SEGV_MAPERR + si_addr) and THAT signal is delivered; the other thread's stale unmasked copy is bounded by the same budget.
+* Multi-thread: the table is mutex-protected (the fault path runs in ProcessPendingSignals, not in the host handler). Another thread running the stale unmasked copy faults, finds the pc
+  already in the table, is dropped again (budget 8) and re-dispatches. InvalidateGuestRange also flushes the guest code cache so no thread keeps the old code.
+* JIT/self-modifying: keyed by guest pc, never stale in the unsafe direction (an extra entry only masks more).
+* 0097 (SP temps never tagged) unchanged: the SP rule is checked first. The ApplyTbi() body is untouched, so 0102/0115 (not in this tree yet) re-anchor only on the ApplyTbiUnlessSp line.
+  0121 (merged runs) must ask LazyTbiUnmasked() per covered instruction; 0103/0118 keep their own invalidation hooks.
+
+Written against the working tree after 0001-0099 (git apply --check clean, alone). NOT BUILT, NOT RUN. Still UNVERIFIED: (1) that this compiles/links (lite_translator.h include path of the
+new base header, runtime_library.h from guest_signal_handling.cc is the same include guest_map_shadow.cc uses in that module); (2) that the new tests pass: the fixture test needs the host
+kernel to report non-canonical accesses as SIGSEGV/SI_KERNEL (true for Linux x86-64, not for emulators such as gVisor/qemu-user); (3) that no existing exec/loop/bench test puts a tagged
+value in a base register (none found by grep; one that does would now die on an unhandled SIGSEGV: the memory fuzz fixture is switched off for that reason); (4) the speed/size gain;
+(5) the end-to-end path through the real signal queue and InvalidateGuestRange (only its parts are unit tested); (6) interplay with the heavy tier/gear shift for the same pc.
+Modules libberberis_arm64 (+ libberberis_guest_os_primitives) and the lite translator host tests.
+
+diff --git a/base/include/berberis/base/lite_tbi_lazy.h b/base/include/berberis/base/lite_tbi_lazy.h
+new file mode 100644
+--- /dev/null
++++ b/base/include/berberis/base/lite_tbi_lazy.h
+@@ -0,0 +1,158 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0128): lazy TBI masking for the lite tier, the part below the translator (pure logic, no runtime dependency).
++//
++// The lite translator emits guest loads/stores with the base register used as is (no mask of the top byte). A tagged pointer makes the x86
++// access non-canonical: #GP, SIGSEGV with si_code SI_KERNEL and si_addr 0 (a real unmapped access has SEGV_MAPERR/SEGV_ACCERR and the real
++// address), which HandleHostSignal turns, through the access's recovery point (found by host pc), into a pending signal with the mapped
++// registers stored and the guest pc = the faulting instruction. Before that signal is delivered (guest_signal_handling.cc,
++// ProcessPendingSignalsImpl) LiteTbiLazyHandleFault decodes the guest instruction at pc: if it is a load/store whose base register (or a
++// 64-bit index register) has a non-zero top byte, the pc goes into this table and the caller invalidates the guest range [pc, pc + 4) and
++// drops the signal; the dispatcher translates the region again, now with that instruction masked (LiteTranslator::LazyTbiUnmasked() is
++// false for it), and runs it. Everything else (an untagged base, another si_code, a pc whose fix-up budget is spent) is delivered as before.
++// Off: BERBERIS_LITE_TBI_LAZY=off (property berberis.lite_tbi_lazy=off): every access is masked as without this patch.
++
++#ifndef BERBERIS_BASE_LITE_TBI_LAZY_H_
++#define BERBERIS_BASE_LITE_TBI_LAZY_H_
++
++#include <atomic>
++#include <csignal>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace lite_tbi_lazy_internal {
++inline std::atomic<int>& EnabledOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++}  // namespace lite_tbi_lazy_internal
++
++// ON unless BERBERIS_LITE_TBI_LAZY=off (property berberis.lite_tbi_lazy=off).
++inline bool LiteTbiLazyEnabled() {
++  int forced = lite_tbi_lazy_internal::EnabledOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_TBI_LAZY", "berberis.lite_tbi_lazy");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void LiteTbiLazySetEnabledForTest(int forced) {  // -1 back to the knob
++  lite_tbi_lazy_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
++}
++
++// Guest instructions (pcs) known to have met a tagged base. Translation reads it (IsTagged), the fault path writes it (Note). A mutex is fine:
++// the fault path runs in ProcessPendingSignals (not in the host signal handler) and translation takes locks anyway; the atomic count keeps
++// the common case (nothing ever tagged) lock-free.
++class LiteTbiLazyTable {
++ public:
++  static constexpr unsigned kMaxFixupsPerPc = 8;  // a second thread may still run the old code: a few repeats are not a real fault
++  static constexpr size_t kMaxPcs = 1024;         // more tagged instructions than this: tagged pointers are the rule, mask everything
++
++  static LiteTbiLazyTable& Instance() {
++    static LiteTbiLazyTable table;
++    return table;
++  }
++
++  // True: translate the instruction at `pc` masked.
++  bool IsTagged(uint64_t pc) {
++    if (all_masked_.load(std::memory_order_relaxed)) return true;
++    if (count_.load(std::memory_order_acquire) == 0) return false;
++    std::lock_guard<std::mutex> lock(mutex_);
++    return fixups_.find(pc) != fixups_.end();
++  }
++
++  bool AllMasked() const { return all_masked_.load(std::memory_order_relaxed); }
++
++  // The instruction at `pc` faulted non-canonically with a tagged base. True: invalidate its region and retry (it is translated masked from
++  // now on); false: the budget for this pc is spent, deliver the signal. The budget counts also once everything is masked: a masked access
++  // whose address is still non-canonical (a wild tagged pointer) must reach the guest, not loop.
++  bool Note(uint64_t pc) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = fixups_.find(pc);
++    if (it == fixups_.end()) {
++      if (fixups_.size() >= kMaxPcs) {
++        if (!all_masked_.load(std::memory_order_relaxed)) {
++          all_masked_.store(true, std::memory_order_release);
++          fprintf(stderr, "berberis: lite_tbi_lazy: %zu tagged instructions, masking every access from now on\n", fixups_.size());
++        }
++        if (fixups_.size() >= 4 * kMaxPcs) return false;  // bounded memory; a real fault storm is delivered
++      }
++      it = fixups_.emplace(pc, 0u).first;
++    }
++    if (it->second >= kMaxFixupsPerPc) return false;
++    it->second++;
++    count_.store(fixups_.size(), std::memory_order_release);
++    return true;
++  }
++
++  size_t Size() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return fixups_.size();
++  }
++
++  void ResetForTest() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    fixups_.clear();
++    count_.store(0, std::memory_order_release);
++    all_masked_.store(false, std::memory_order_release);
++  }
++
++ private:
++  std::mutex mutex_;
++  std::unordered_map<uint64_t, unsigned> fixups_;
++  std::atomic<size_t> count_{0};
++  std::atomic<bool> all_masked_{false};
++};
++
++// Decides, from the guest instruction word and the guest registers (x[0..30]; SP is never tagged), whether the instruction is a load/store
++// whose address register has a non-zero top byte: the base Rn (not SP), or for the register-offset forms with a 64-bit index (option LSL/SXTX)
++// the index Rm. Pure function, tested without a fault.
++inline bool LiteTbiInsnUsesTaggedBase(uint32_t insn, const uint64_t* x) {
++  if ((insn & 0x0A000000u) != 0x08000000u) return false;  // not a load/store (bit 27 set, bit 25 clear)
++  if ((insn & 0x3B000000u) == 0x18000000u) return false;  // LDR/PRFM literal: no base register
++  unsigned rn = (insn >> 5) & 31;
++  if (rn != 31 && (x[rn] >> 56) != 0) return true;
++  if ((insn & 0x3B200C00u) == 0x38200800u && ((insn >> 13) & 3) == 3) {  // register offset, option 011 (LSL) or 111 (SXTX)
++    unsigned rm = (insn >> 16) & 31;
++    if (rm != 31 && (x[rm] >> 56) != 0) return true;
++  }
++  return false;
++}
++
++// The fault path. `pc` is the guest pc of the faulting instruction (the recovery stub stored the mapped registers and set it), `insn` its
++// word, x the guest registers, signo/si_code those of the host siginfo (before ConvertHostSiginfoToGuest). True: the signal is to be dropped
++// and the guest resumes at pc; the CALLER must first invalidate the guest range [pc, pc + 4) so the instruction is translated masked. Only a
++// non-canonical-address fault (SIGSEGV with si_code SI_KERNEL, the #GP of a tagged pointer) qualifies: faults on a real address are never ours.
++inline bool LiteTbiLazyHandleFault(uint64_t pc, uint32_t insn, const uint64_t* x, int signo, int si_code) {
++  if (!LiteTbiLazyEnabled() || signo != SIGSEGV || si_code != SI_KERNEL) return false;
++  if (!LiteTbiInsnUsesTaggedBase(insn, x)) return false;
++  return LiteTbiLazyTable::Instance().Note(pc);
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_LITE_TBI_LAZY_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -28,6 +28,7 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0021): ConfigStr
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -488,7 +488,21 @@
+   // reach the top byte, so a base that is a temporary GetSp() loaded or AddImm() derived from one in this guest instruction needs no mask:
+   // saves a register move and two shifts (which also write the flags) on every stack access. LoadUntagged/StoreUntagged only read
+   // their base, so the temporary itself is used. Any other base still goes through ApplyTbi.
+-  Register ApplyTbiUnlessSp(Register base) { return IsSpTemp(base) ? base : ApplyTbi(base); }
++  // apklayer patch (0128): and so does every other base while LazyTbiUnmasked() (the code at this pc never met a tagged pointer): the access
++  // is emitted with the base register itself; a tagged pointer then raises #GP, the fault path (base/lite_tbi_lazy.h, guest_signal_handling.cc)
++  // invalidates this region and the retranslation masks the instruction. The result is only read (a mapped guest register or a temporary).
++  Register ApplyTbiUnlessSp(Register base) {
++    if (IsSpTemp(base) || LazyTbiUnmasked()) return base;
++    return ApplyTbi(base);
++  }
++
++  // apklayer patch (0128): true when the access of the guest instruction being translated may use its base unmasked. pc_ is the address of
++  // that instruction while it is emitted (IncrementInsnAddr runs after the decoder call), and it is the pc AddRecoveryExit stores for the
++  // fault, so the table is keyed by the very pc the fault path sees. Only Load/Store/LoadPair/StorePair (and LDR literal) come through
++  // ApplyTbiUnlessSp; atomics, exclusives and SIMD loads/stores call ApplyTbi() directly and stay masked.
++  bool LazyTbiUnmasked() {
++    return LiteTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(pc_);
++  }
+ 
+   void NoteSpTemp(Register reg) { sp_temps_[sp_temps_next_++ % kSpTemps] = reg; }
+ 
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -51,6 +51,10 @@
+ // endregion
+ #include "berberis/runtime_primitives/crash_reporter.h"
+ #include "berberis/runtime_primitives/recovery_code.h"
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++#include "berberis/base/lite_tbi_lazy.h"                // apklayer patch (0128)
++#include "berberis/runtime_library/runtime_library.h"  // apklayer patch (0128): InvalidateGuestRange
++#endif
+ 
+ #include "guest_signal_action.h"
+ #include "guest_thread_manager_impl.h"  // AttachCurrentThread, DetachCurrentThread
+@@ -628,6 +632,27 @@
+   if (write(2, buf, n) < 0) return;  // stderr gone: nothing to report to
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// apklayer patch (0128): the fault the lite tier's unmasked accesses raise for a tagged pointer (see base/lite_tbi_lazy.h). Runs on the host
++// siginfo, ahead of ConvertHostSiginfoToGuest, when the recovery stub has stored the mapped registers and set the pc to the faulting guest
++// instruction: the guest state is exactly what a real fault there would deliver. True: the signal is not the guest's, the region was
++// invalidated (the same call a guest munmap/mprotect of code makes) and the guest simply continues at the same pc, retranslated with the
++// access masked. A real fault (a real si_addr, an untagged base, or a tagged one that faults masked too) is delivered as before; a tagged real
++// fault passes here at most kMaxFixupsPerPc times, each costing one invalidation, then reaches the guest with its siginfo unchanged.
++static bool LiteTbiLazyFixup(const siginfo_t* si, ThreadState* state) {
++  if (!LiteTbiLazyEnabled() || si->si_signo != SIGSEGV || si->si_code != SI_KERNEL) return false;
++  auto& cpu = GetCPUState(*state);
++  const uint64_t pc = GetInsnAddr(cpu);
++  if ((pc & 3) != 0) return false;
++  uint32_t insn = 0;
++  struct iovec local = {&insn, sizeof insn}, remote = {reinterpret_cast<void*>(pc), sizeof insn};
++  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof insn)) return false;  // as 0050: never fault here
++  if (!LiteTbiLazyHandleFault(pc, insn, cpu.x, si->si_signo, si->si_code)) return false;
++  InvalidateGuestRange(pc, pc + 4);
++  return true;
++}
++#endif
++
+ bool GuestThread::ProcessAndDisablePendingSignals() {
+   for (;;) {
+     // If pending signals are not present, cas should disable them.
+@@ -666,6 +691,11 @@
+     const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
+     // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    // apklayer patch (0128): a lazy-TBI fault of the lite tier is dropped before the guest could see it (and before 0050's log).
++    if (LiteTbiLazyFixup(signal_info, state_)) {
++      pending_signals_.FreeSignal(signal_info);
++      continue;
++    }
+     // Android 16 converted the host siginfo as the signal was enqueued, so both
+     // paths below saw guest values. Upstream converts at dequeue instead, in the
+     // branch this one replaces, so convert here -- once, ahead of both paths,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -10,6 +10,7 @@
+ #include <ucontext.h>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+@@ -32,11 +33,15 @@
+ 
+ uintptr_t g_fault_rip;
+ uintptr_t g_recovery_rip;
++int g_fault_si_code;  // apklayer patch (0128)
++uint64_t g_fault_si_addr;
+ 
+ // Does what the runtime's guest signal handler does for a fault inside
+ // generated code: continue at the access's recovery code.
+-void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++void RecoverySegvHandler(int, siginfo_t* info, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fault_si_code = info->si_code;  // apklayer patch (0128)
++  g_fault_si_addr = reinterpret_cast<uint64_t>(info->si_addr);
+   g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
+   g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
+   if (g_recovery_rip == 0) {
+@@ -72,6 +77,8 @@
+   void RunUntil(HostCode host_code, GuestAddr stop_pc) {
+     g_fault_rip = 0;
+     g_recovery_rip = 0;
++    g_fault_si_code = 0;
++    g_fault_si_addr = 0;
+     TestingRunGeneratedCode(&state_, host_code, stop_pc);
+     EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
+   }
+@@ -132,6 +139,134 @@
+   EXPECT_EQ(state_.cpu.x[2], 2u);
+ }
+ 
++// apklayer patch (0128): the lazy TBI fix-up. Pure parts first (decoder, table), then the real fault of a tagged pointer through the recovery
++// machinery above (host SIGSEGV -> recovery point found by host pc -> state with the faulting pc), the table decision and the masked
++// retranslation. The invalidation (InvalidateGuestRange) and the signal queue are not reachable from this fixture: they are one call each in
++// guest_signal_handling.cc (LiteTbiLazyFixup).
++constexpr uint64_t kTag = 0xb4ull << 56;
++
++TEST(LiteTbiLazyTest, DecoderSeesTaggedBaseAndIndex) {
++  uint64_t x[31] = {};
++  x[1] = 0x00007f1234560000ull;  // untagged
++  x[2] = 0xb400007f12345678ull;  // tagged (heap tagging style)
++  EXPECT_FALSE(LiteTbiInsnUsesTaggedBase(0xF9400020, x));  // ldr x0, [x1]
++  EXPECT_TRUE(LiteTbiInsnUsesTaggedBase(0xF9400040, x));   // ldr x0, [x2]
++  EXPECT_FALSE(LiteTbiInsnUsesTaggedBase(0xF94003E0, x));  // ldr x0, [sp]
++  EXPECT_TRUE(LiteTbiInsnUsesTaggedBase(0xA9401043, x));   // ldp x3, x4, [x2]
++  EXPECT_FALSE(LiteTbiInsnUsesTaggedBase(0x58000042, x));  // ldr x2, <literal>: no base register
++  EXPECT_TRUE(LiteTbiInsnUsesTaggedBase(0xF8627820, x));   // ldr x0, [x1, x2, lsl #3]: index register tagged
++  EXPECT_FALSE(LiteTbiInsnUsesTaggedBase(0x8B020040, x));  // add x0, x2, x2: not a load/store
++}
++
++TEST(LiteTbiLazyTest, OnlyNonCanonicalSegvQualifiesAndTheBudgetIsBounded) {
++  LiteTbiLazySetEnabledForTest(1);
++  LiteTbiLazyTable::Instance().ResetForTest();
++  uint64_t x[31] = {};
++  x[1] = 0x0000000000001000ull;
++  EXPECT_FALSE(LiteTbiLazyHandleFault(0x10000, 0xF9400020, x, SIGSEGV, SI_KERNEL));  // untagged base
++  x[1] = kTag | 0x1000;
++  EXPECT_FALSE(LiteTbiLazyHandleFault(0x10000, 0xF9400020, x, SIGSEGV, SEGV_MAPERR));  // a real address fault
++  EXPECT_FALSE(LiteTbiLazyHandleFault(0x10000, 0xF9400020, x, SIGBUS, SI_KERNEL));
++  EXPECT_FALSE(LiteTbiLazyTable::Instance().IsTagged(0x10000));
++  unsigned fixups = 0;
++  while (LiteTbiLazyHandleFault(0x10000, 0xF9400020, x, SIGSEGV, SI_KERNEL)) fixups++;  // a wild tagged pointer: bounded, then delivered
++  EXPECT_EQ(fixups, LiteTbiLazyTable::kMaxFixupsPerPc);
++  EXPECT_TRUE(LiteTbiLazyTable::Instance().IsTagged(0x10000));
++  LiteTbiLazySetEnabledForTest(0);
++  EXPECT_FALSE(LiteTbiLazyHandleFault(0x20000, 0xF9400020, x, SIGSEGV, SI_KERNEL));
++  LiteTbiLazySetEnabledForTest(-1);
++  LiteTbiLazyTable::Instance().ResetForTest();
++}
++
++TEST(LiteTbiLazyTest, TableGoesAllMaskedPastTheLimitAndStaysBounded) {
++  auto& table = LiteTbiLazyTable::Instance();
++  table.ResetForTest();
++  for (uint64_t i = 0; i < LiteTbiLazyTable::kMaxPcs; i++) EXPECT_TRUE(table.Note(0x10000 + i * 4));
++  EXPECT_FALSE(table.AllMasked());
++  EXPECT_TRUE(table.IsTagged(0x10000));
++  EXPECT_FALSE(table.IsTagged(0x900000));
++  EXPECT_TRUE(table.Note(0x900000));  // one more distinct pc: every translation is masked from now on
++  EXPECT_TRUE(table.AllMasked());
++  EXPECT_TRUE(table.IsTagged(0x12345670));
++  for (unsigned i = 1; i < LiteTbiLazyTable::kMaxFixupsPerPc; i++) EXPECT_TRUE(table.Note(0x900000));
++  EXPECT_FALSE(table.Note(0x900000));  // all masked does not make a faulting masked access loop
++  table.ResetForTest();
++  EXPECT_FALSE(table.IsTagged(0x10000));
++}
++
++class LiteTbiLazyFaultTest : public Arm64LiteRecoveryTest {
++ protected:
++  void SetUp() override {
++    Arm64LiteRecoveryTest::SetUp();
++    LiteTbiLazySetEnabledForTest(1);
++    LiteTbiLazyTable::Instance().ResetForTest();
++  }
++  void TearDown() override {
++    LiteTbiLazyTable::Instance().ResetForTest();
++    LiteTbiLazySetEnabledForTest(-1);
++    Arm64LiteRecoveryTest::TearDown();
++  }
++};
++
++// A tagged base in code translated unmasked: x86 raises #GP (SI_KERNEL, si_addr 0), the access's recovery point is found by the host pc,
++// the guest state is the one of the faulting instruction; the decision says "fix up", and the retranslation (pc now in the table) runs the
++// same instruction masked, correctly, without a fault. A real unmapped address, tagged or not, still faults with its real si_addr.
++TEST_F(LiteTbiLazyFaultTest, TaggedLoadFaultsOnceThenRunsMasked) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0};
++  alignas(8) static uint64_t cell = 0x1234'5678'9abc'def0ULL;
++  const GuestAddr load_pc = ToGuestAddr(&code[1]);
++  HostCode unmasked = Translate(code);
++
++  state_.cpu.x[0] = ToGuestAddr(&cell) | kTag;
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 2;
++  RunUntil(unmasked, load_pc);
++  ASSERT_NE(g_recovery_rip, 0u);  // found by host pc although si_addr is 0
++  EXPECT_EQ(g_fault_si_code, SI_KERNEL);
++  EXPECT_EQ(g_fault_si_addr, 0u);
++  EXPECT_EQ(state_.cpu.x[1], 42u);  // the registers modified before the load are stored
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++  EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(&cell) | kTag);
++  ASSERT_TRUE(LiteTbiLazyHandleFault(state_.cpu.insn_addr, kLdrX2X0, state_.cpu.x, SIGSEGV, g_fault_si_code));
++  EXPECT_TRUE(LiteTbiLazyTable::Instance().IsTagged(load_pc));
++  EXPECT_FALSE(LiteTbiLazyTable::Instance().IsTagged(ToGuestAddr(&code[0])));  // only that instruction is masked
++
++  HostCode masked = Translate(code);
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 2;
++  RunUntil(masked, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);  // no fault this time
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++  EXPECT_EQ(state_.cpu.x[2], cell);
++  EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(&cell) | kTag);  // the base keeps its tag
++
++  // A wild tagged pointer: masked it is the unmapped 0x10, a real fault with its real address, which the decision does not take.
++  state_.cpu.x[0] = kFaultingAddr | kTag;
++  RunUntil(masked, load_pc);
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(g_fault_si_code, SEGV_MAPERR);
++  EXPECT_EQ(g_fault_si_addr, kFaultingAddr);
++  EXPECT_FALSE(LiteTbiLazyHandleFault(state_.cpu.insn_addr, kLdrX2X0, state_.cpu.x, SIGSEGV, g_fault_si_code));
++}
++
++// Store, pair and the off switch with the same fixture: untagged runs unmasked, a pc in the table is masked, off is masked.
++TEST_F(LiteTbiLazyFaultTest, MaskedWhenInTableOrDisabledUnmaskedOtherwise) {
++  static const uint32_t code[] = {kStrX2X3};
++  alignas(8) static uint64_t cell = 0;
++  for (int mode = 0; mode < 3; mode++) {
++    LiteTbiLazyTable::Instance().ResetForTest();
++    LiteTbiLazySetEnabledForTest(mode == 2 ? 0 : 1);
++    if (mode == 1) LiteTbiLazyTable::Instance().Note(ToGuestAddr(code));
++    HostCode host_code = Translate(code);
++    cell = 0;
++    state_.cpu.x[2] = 0x1122334455667788ull;
++    state_.cpu.x[3] = ToGuestAddr(&cell) | (mode == 0 ? 0 : kTag);  // unmasked code only ever sees an untagged base here
++    RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++    EXPECT_EQ(g_recovery_rip, 0u) << "mode " << mode;
++    EXPECT_EQ(cell, 0x1122334455667788ull) << "mode " << mode;
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
+@@ -57,6 +57,7 @@
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -94,6 +95,10 @@
+ 
+ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+  protected:
++  // apklayer patch (0128): this harness has no fault handler, so the tagged bases must be masked up front (lazy TBI would #GP).
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
+   ThreadState state_{};
+   uint64_t seed_ = 0;
+ 

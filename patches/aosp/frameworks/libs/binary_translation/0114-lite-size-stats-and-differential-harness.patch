@@ -6,26 +6,27 @@ instructions vs host bytes (MachineCode::install_size) in power-of-two buckets, 
 prints to stderr at exit and every 4096 regions ("2" also one line per region). (b) lite_diff_harness.h + lite_diff_harness_tests.cc:
 random 1-20 instruction sequences (ALU, flag setters + CSEL, loads/stores on untagged, tagged (0xB5 top byte) and SP bases incl. pre/post
 index, LDP/STP, SP arithmetic, forward CBZ/TBZ/B.cond) JIT vs interpreter, comparing x0-x30, SP, NZCV, exit pc and the whole scratch buffer.
-Risk: none for behaviour (stats off = one cached flag read per region; tests only otherwise). Not built, not run. UNVERIFIED context: all
-three hunks of lite_translate_region.cc and the Android.bp srcs hunk were made against the stale copy in codesize-a6/src, not the tree
-after 0099 (the include block and the two returns of TryLiteTranslateRegion; Android.bp expects memory_differential_fuzz_tests.cc then
-lite_translate_region_bench.cc in the arm64 unit-test srcs); the harness uses the same APIs as memory_differential_fuzz_tests.cc
-(TestingRunGeneratedCode, InterpretInsn, kFlagsNZCVMask, ThreadState cpu.x/sp/flags/emulated_fpsr/insn_addr) but was not compiled.
-Use: BERBERIS_LITE_SIZE_STATS=1 on any run, compare "host bytes/guest bytes" (4 bytes per guest insn; 12-13 expected today) before and after
+Risk: none for behaviour (stats off = one cached flag read per region; tests only otherwise). Not built, not run. UNVERIFIED context: checked with git apply --check against the real tree
+after 0099 (working-tree files). Checked by reading the real sources: MachineCode::install_size() exists (uint32_t); ConfigStr is declared
+in berberis/base/config_globals.h, already included by lite_translate_region.h and used by lite_translator.h in the same library; the
+harness uses the same APIs as memory_differential_fuzz_tests.cc (TryLiteTranslateRegion with LiteTranslateParams{.end_pc, .allow_dispatch},
+TestingRunGeneratedCode(state, HostCode, stop_pc), InterpretInsn(ThreadState*), kFlagsNZCVMask, ThreadState cpu.x/sp/flags/emulated_fpsr/
+insn_addr) and the same header_libs of the arm64 unit-test library. Neither the stats code nor the harness/tests were compiled or run, and
+the guest encodings in the generator were not checked against the decoder. Use: BERBERIS_LITE_SIZE_STATS=1 on any run, compare "host bytes/guest bytes" (4 bytes per guest insn; 12-13 expected today) before and after
 0100-0113; harness from another patch's test: `LiteDiffHarness h; h.Seed(n); auto st = h.Fuzz(2000, LiteDiffHarness::kMem|kSp);
 EXPECT_EQ(st.diverged, 0) << st.first_failure;` (h as a fixture member). Env BERBERIS_LITE_DIFF_SEED / _ITERS. The stats also count the lite
 candidates the gear-up cost model builds and may not install.
 
 --- a/cpu_emulation/lite_translator/Android.bp
 +++ b/cpu_emulation/lite_translator/Android.bp
-@@ -80,6 +80,7 @@
-     defaults: ["berberis_test_library_defaults_64"],
-     srcs: [
+@@ -82,6 +82,7 @@
          "arm64_to_x86_64/differential_fuzz_tests.cc",
-+        "arm64_to_x86_64/lite_diff_harness_tests.cc",
          "arm64_to_x86_64/memory_differential_fuzz_tests.cc",
          "arm64_to_x86_64/lite_translate_region_bench.cc",
-         "arm64_to_x86_64/lite_codesize_tests.cc",
++        "arm64_to_x86_64/lite_diff_harness_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_exec_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_recovery_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
 @@ -15,12 +15,17 @@
@@ -42,11 +43,11 @@ candidates the gear-up cost model builds and may not install.
  
  #include "berberis/assembler/machine_code.h"
  #include "berberis/base/checks.h"
-+#include "berberis/base/config_globals.h"  // apklayer patch (0114)
++#include "berberis/base/config_globals.h"  // apklayer patch (0114): ConfigStr (also reachable through lite_translate_region.h)
  #include "berberis/base/tracing.h"
  #include "berberis/code_gen_lib/code_gen_lib.h"
  #include "berberis/decoder/arm64/decoder.h"
-@@ -116,6 +121,96 @@
+@@ -115,6 +120,96 @@
  
  }  // namespace
  
@@ -143,7 +144,7 @@ candidates the gear-up cost model builds and may not install.
  // Returns the success status and
  // - in case of success, the pc of the next instruction past the translated region
  // - in case of failure, the pc of the failed instruction
-@@ -140,12 +235,14 @@
+@@ -139,12 +234,14 @@
          auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
          CHECK(looped.success);
          CHECK_EQ(looped.stop_pc, probe.stop_pc);
@@ -504,7 +505,7 @@ candidates the gear-up cost model builds and may not install.
 +#endif  // BERBERIS_LITE_DIFF_HARNESS_H_
 --- /dev/null
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +/*
 + * apklayer patch (0114): tests built on lite_diff_harness.h (lite JIT vs interpreter on random short guest sequences).
 + * Seed and iteration count: BERBERIS_LITE_DIFF_SEED, BERBERIS_LITE_DIFF_ITERS (default 3000 per test); the global
@@ -514,7 +515,9 @@ candidates the gear-up cost model builds and may not install.
 +#include "gtest/gtest.h"
 +
 +#include <cstdint>
++#include <cstdio>
 +#include <cstdlib>
++#include <string>
 +
 +#include "lite_diff_harness.h"
 +

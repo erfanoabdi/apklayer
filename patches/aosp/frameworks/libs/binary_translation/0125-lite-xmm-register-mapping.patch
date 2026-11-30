@@ -1,0 +1,985 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: guest SIMD/FP registers mapped to host XMM registers per region (0125, berberis.lite_xmm_map)
+
+SUMMARY. What: up to 4 guest vector registers per region (chosen by a linear scan, PlanXmmMap) live in xmm0-xmm3 of the lite code instead of only
+in ThreadState: vector LDR/STR Q/D/S and LDP/STP Q/D (S stores excepted) of a mapped register load straight into / store straight from the
+XMM (no load+store through ThreadState, dead stores vanish), the helper LoadVReg reads a valid copy with a register move, dirty XMMs are
+stored at every exit, recovery stub and loop back-edge together with the GP store (StoreMappedRegs, EmitRecoveryExits). Every other
+instruction is fenced by encoding fields (dirty registers it may read are stored first, its destination copy dropped): no handler was changed.
+RISK: high for correctness of silent state (a stale or lost vector register); the model is conservative (see below) and unverified on a build.
+EXPECTED GAIN: small and unmeasured, a few percent of code size in SIMD-heavy regions (memcpy-like Q moves, prologue/epilogue STP/LDP q8-q15,
+loads of constants read by many FP ops: 8-byte [rbp+disp32] loads become 3-byte register moves, dead ThreadState stores vanish); speed: at most
+the removed store-forward round trips, 0-2% on Unity code. NOT the 15-20% a full mapping could give: FP arithmetic handlers still
+read their operands from ThreadState (see "What this does not do").
+TEST: gtest lite_translate_region_xmm_map_tests (classifier, planner, straight-line / loop / bit-pattern differential mapping on vs off,
+fault recovery with dirty registers); run them, then lite_translate_region_exec_tests and the fuzzers with berberis.lite_xmm_map unset and off.
+OFF: berberis.lite_xmm_map=off (env BERBERIS_LITE_XMM_MAP=off): DEFAULT ON. Off emits the code of the 0099 state, byte for byte (no mask, no state).
+
+MODEL (details in lite_translator_simd_map.inc). Mapped registers are allocated from the FRONT of the XMM allocator (Allocator::Alloc, up to 4:
+xmm0..xmm3); the per-instruction temporaries keep the back (xmm4..xmm15, 12 temps; the largest handler appetite seen is 12, FRECPS/FRSQRTS
+in 0076). If a handler needs more, the instruction fails as it would under pressure; TryLiteTranslateRegion therefore translates a mapped region
+once into a scratch MachineCode first and falls back to the unmapped translation if that pass fails (cost: a second pass for regions with a
+plan). No other fixed XMM is used by the lite code (checked: handlers only use AllocTempSimdReg; xmm1/xmm2 in the sources are local variable
+names), MXCSR mirror and dispatch use GP registers only. Per mapped register two translation-time bits, changed only between guest
+instructions (driver hooks) and by StoreVReg (which only invalidates): valid (XMM holds the architectural value on every path reaching this
+point) and dirty (valid and newer than ThreadState). There is no load at region entry: a register becomes valid at its first mapped load
+(lazy, same effect as "loaded once", and nothing is loaded for an exit taken before first use). A handler's own run-time branches
+therefore cannot desynchronise the state. Loop heads assume no register valid; the back-edge stores the dirty ones (EmitStoreSimdDirty
+before the pending-signal check, state unchanged) and jumps to the head, so each iteration reloads lazily. Fault exits (AddRecoveryExit)
+capture the dirty mask like the GP modified set; LDP into mapped registers loads element 0 into a temp and element 1 straight into its register
+and commits element 0 afterwards, so a fault in either access leaves every guest register unchanged. Exactness: only MOVDQU/MOVQ/MOVSS
+(whole-register or low-half bit copies, zeroing the upper lanes like AArch64 Dt/St writes) are emitted on mapped registers: NaN payloads,
+signalling NaNs, denormals untouched; no FP arithmetic and no MXCSR/fp_dirty_ effect (NonRaisingSimdScope), rounding and NaN rules stay in
+the unchanged handlers. Fence soundness rests on ClassifySimdInsn (simd_map.h): AdvSIMD/FP data processing (bits 27:25 = 111) reads at most
+Rd/Rn/Rm/Ra(14:10) and writes only Rd, except TBL/TBX (reads Rn..Rn+3: fence all); vector loads/stores (bit 26 set, bit 25 clear) fence all
+dirty (the existing SimdLoadStoreImm has no recovery point of its own) and drop Rt/Rt2, structure forms (LD1-4/ST1-4) drop all; encoding
+groups with bit 27 clear that are not data-processing-immediate/branch/system (reserved, SVE, SME) count as "everything"; integer
+data processing, integer loads/stores, branches and system instructions never touch V. If any instruction writes a vector register
+outside these fields, a stale copy results: that is THE risk to review.
+
+INTERACTION WITH THE SERIES (this patch applies alone to the 0001-0099 state of the build tree; the notes below are for stacking 0100-0130):
+- 0112 (Movups, LoadVReg/StoreVReg lines, SimdLoadStoreImm): conflicts textually in LoadVReg/StoreVReg (take 0112's Movups in the memory
+  forms of my LoadVReg; I use Movdqu/Movdqa/Movq/Movss only, all existing, so I do not depend on it). My new aware paths may use Movups too.
+- 0100/0103/0105/0106/0118 (exits): every exit that calls StoreMappedRegs() is covered. A stub that stores an explicit modified set
+  (0106's shared out-of-line exits keyed by target/modified/fp_dirty, 0118/0103 chain stubs) must also key on and store the dirty SIMD mask:
+  RecoveryExit::simd_dirty is the pattern (AddRecoveryExit / EmitRecoveryExits); 0106's `branch_exits_` entries need a `simd_dirty` field.
+- 0117 (LiteIndirectIcFill call), 0116, 0122: any C call out of lite code must follow StoreMappedRegs() (now includes the dirty XMMs) and may
+  assume no mapped XMM survives the call; the lite handlers have no other calls (grep: only EmitSyscall, which stores first).
+- 0113 (follow forward B), 0122 (inline leaf calls): the state just continues; 0113's AfterInsn() sits after my driver hook (unchanged).
+- 0119 (TryFusedCset before Decode): independent; put it before or after TryMappedSimd, neither emits vector code.
+- 0120 (per-region regmap probe in TryLiteTranslateRegion/TranslatePass) and 0115 (r15 reserved): both edit the same driver; my block is
+  self-contained (`xmm_map_mask` plan + trial pass at the top of TryLiteTranslateRegion, hook lines in TranslatePass), merge by hand. 0120's
+  probe translator must not own XMM mappings (give it xmm_map_mask = 0).
+- 0089 pending NZCV: FlushPendingNzcvAtInsn runs before my hooks, unchanged order.
+
+WHAT THIS DOES NOT DO (hundreds of sites): the handlers in lite_translator_simd_three_same.inc
+(vn_off/vm_off/vd_off direct operands in ~25 arms), simd_two_reg_misc, simd_indexed, simd_scalar_*, fp_dataproc, fp_scalar still read and write
+ThreadState; converting their operand loads/stores to a mapped-aware accessor (LoadVRegAt/StoreVRegAt by offset) is the next step and would
+turn this into the full mapping (then FP temps could stay in xmm across instructions). Until then a mapped register read by such a handler
+is stored first (fence), so the win is limited to the aware accesses above.
+
+AUDIT against the real tree (0001-0099 state, read from the working-tree files): (1) XMM pool: Allocator<XMMRegister> hands out xmm0..xmm15, Alloc()
+from the front (4 fit the reserve test: regs_allocated_ + max(temps, 6) < 16), AllocTemp() from the back, and never into the mapped ones. No
+handler uses a fixed XMM register (grep of Assembler::xmmN / as_.xmmN: none; the xmm1/xmm2 in simd_fp_misc are local variable names; no PBLENDVB,
+PCMPESTR/PCMPISTR, SHA256RNDS2 or other implicit-xmm0 instruction is emitted, AES/PCLMUL take explicit operands); no handler or exit stub calls
+C code (only EmitSyscall via Svc, which runs StoreMappedRegs first); the MXCSR mirror uses rax/rcx/rdx and memory only. So xmm0-xmm3 at the front
+is right. (2) Vector state access: every VRegOffset/LoadVReg/StoreVReg use in the lite sources names args.rd/rn/rm/rt/rt1/rt2, ra (FMADD family,
+bits 14:10), the struct load/store registers rt+k mod 32 (LDn/STn: fenced all) and the TBL/TBX table registers rn+r mod 32 (fenced all); the
+crypto and CRC/PMULL sequences use temps and intrinsics_scratch_area, not other V registers. Encodings with a GP Rd (UMOV, FMOV Xd/Vd.D[1],
+FCVTxS, FCMP opcode2 in bits 4:0) are over-approximated as vector Rd, harmless because the invalidated set is always inside the stored set.
+Classifier groups rechecked against the A64 top-level map: bits 28:25 = 100x/101x (immediate, branch, system) never touch V; 0000/0010/0001
+(reserved, SVE, SME) are "everything"; x1x0 loads/stores touch V only with bit 26 (LDR literal, LDUR/LDAPUR, pre/post/register-offset forms, LDP/
+STP/LDNP all carry Rt in 4:0 and Rt2 in 14:10); x101 is integer register data processing; x111 is AdvSIMD/FP with Rd 4:0, Rn 9:5, Ra 14:10, Rm 20:16.
+Nothing outside these fields was found. (3) Driver: Decode returns 4 for every instruction and no handler consumes two guest words, so skipping
+Decode for a taken access is exact; FlushPendingNzcvAtInsn has already run (only B.cond keeps NZCV pending, and the fence emits nothing for it;
+the extra MOVDQU stores never touch EFLAGS). (4) The scan of PlanXmmMap now stops at the page end of the region start: the translator reads
+guest words only as far as it translates, the planner could otherwise read into an unmapped next page when the region ends early.
+
+UNVERIFIED: not compiled, not run (git apply --check and --stat pass alone on the build tree; no build was made). Names checked by reading the
+real sources: ApplyTbiUnlessSp (0097), GetSp/GetReg, AllocTempSimdReg, NonRaisingSimdScope, simd_allocator_, Assembler::Operand, Movdqu/Movdqa/
+Movq/Movss in the forms used (memory<->xmm and xmm<->xmm), ConfigStr, params_. Verified earlier by a standalone g++ run: the test encodings,
+ClassifySimdInsn, EndsRegionScan, IsMappableSimdMemory and PlanXmmMap against the test's expectations. Still unverified: that the largest temp
+appetite of any SIMD handler is at most 12 (if not, the trial pass drops the mapping for that region, no failure), the exact host instruction
+that SetRecoveryPoint marks for MOVDQU/MOVQ/MOVSS accesses (it marks the next emitted one, as for the GP accesses), the effect of the extra
+translation pass on translation time, and the runtime behaviour of the new gtest on a device.
+Module libberberis_arm64.
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -87,6 +87,7 @@
+         "arm64_to_x86_64/lite_translate_region_recovery_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
++        "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -83,8 +83,14 @@
+     // and translation continues to the region's natural end. Ending the region
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+-    translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
+-    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    const uint32_t insn_word = *ToHostAddr<const uint32_t>(translator.GetInsnAddr());  // apklayer patch (0125)
++    translator.FlushPendingNzcvAtInsn(insn_word);  // apklayer patch (0089)
++    uint8_t insn_size = 4;
++    // apklayer patch (0125): mapped SIMD registers: the translator takes the vector loads/stores it maps itself, and fences the rest.
++    if (!translator.TryMappedSimd(insn_word)) {
++      translator.SimdFence(insn_word);
++      insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    }
+     if (!translator.success()) {
+       // JIT break profiling
+       static uint64_t break_count = 0;
+@@ -124,6 +130,17 @@
+                                                    MachineCode* machine_code,
+                                                    LiteTranslateParams params) {
+   CHECK_LT(start_pc, params.end_pc);
++  // apklayer patch (0125): choose the guest vector registers to keep in XMM registers (none: nothing changes). A region the mapped pass
++  // cannot translate (the temporaries left are fewer) is translated without the mapping, as before.
++  if (params.enable_xmm_map && params.xmm_map_mask == 0) {
++    params.xmm_map_mask = params.xmm_map_force != 0 ? params.xmm_map_force : PlanXmmMap(start_pc, params.end_pc, 4);
++  }
++  if (params.xmm_map_mask != 0) {
++    MachineCode trial_code;
++    if (!TranslatePass(start_pc, &trial_code, params, nullptr).success) {
++      params.xmm_map_mask = 0;
++    }
++  }
+   if (params.allow_in_region_loops && !params.enable_self_profiling) {
+     // MachineCode cannot be reset, so the probing passes write scratch code.
+     // Pass 1 learns whether the region branches back to its start and the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -0,0 +1,348 @@
++// apklayer patch (0125): guest SIMD/FP registers mapped to host XMM registers in the lite translator (lite_translator_simd_map.inc).
++// The instruction classifier and the register planner are checked directly; the translator is checked by running the same guest code with
++// the mapping forced on (LiteTranslateParams::xmm_map_force) and off and comparing every guest register and memory byte; faults in the
++// middle of a region must leave the dirty mapped registers stored.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <ucontext.h>
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "simd_map.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3D800000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrD(unsigned rt, unsigned rn, unsigned off) { return 0xFD400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrD(unsigned rt, unsigned rn, unsigned off) { return 0xFD000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrS(unsigned rt, unsigned rn, unsigned off) { return 0xBD400000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrS(unsigned rt, unsigned rn, unsigned off) { return 0xBD000000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t PairImm(int off, unsigned scale) { return (static_cast<uint32_t>(off >> scale) & 0x7Fu) << 15; }
++constexpr uint32_t LdpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD400000u | PairImm(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD000000u | PairImm(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpD(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x6D400000u | PairImm(off, 3) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpD(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x6D000000u | PairImm(off, 3) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpS(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x2D400000u | PairImm(off, 2) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpS(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x2D000000u | PairImm(off, 2) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t FaddV4S(unsigned rd, unsigned rn, unsigned rm) { return 0x4E20D400u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FmulV4S(unsigned rd, unsigned rn, unsigned rm) { return 0x6E20DC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t OrrV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x4EA01C00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t EorV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x6E201C00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t Ld1V16B(unsigned rt, unsigned rn) { return 0x4C407000u | (rn << 5) | rt; }
++constexpr uint32_t TblV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x4E000000u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t kAddX0X0Imm32 = 0x91008000;
++constexpr uint32_t kAddX2X2Imm32 = 0x91008042;
++constexpr uint32_t kSubsX3X3Imm1 = 0xF1000463;
++constexpr uint32_t BneBack(uint32_t insns) { return 0x54000001u | (((0x80000u - insns) & 0x7ffffu) << 5); }
++constexpr uint32_t kRet = 0xD65F03C0;
++
++static_assert(LdrQ(2, 1, 0) == 0x3DC00022u);  // ldr q2, [x1]
++static_assert(StrQ(2, 2, 16) == 0x3D800442u);  // str q2, [x2, #16]
++static_assert(LdpQ(0, 1, 0, 0) == 0xAD400400u);  // ldp q0, q1, [x0]
++static_assert(StpQ(0, 1, 0, 0) == 0xAD000400u);  // stp q0, q1, [x0]
++static_assert(LdpQ(0, 1, 0, -32) == 0xAD7F0400u);  // ldp q0, q1, [x0, #-32]
++static_assert(StpD(0, 1, 0, 0) == 0x6D000400u);  // stp d0, d1, [x0]
++static_assert(FaddV4S(0, 1, 2) == 0x4E22D420u);  // fadd v0.4s, v1.4s, v2.4s
++
++constexpr uint64_t kFaultingAddr = 0x10;  // never mapped: the first page
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64LiteXmmMapTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
++
++  // xmm_force 0: mapping off. Runs code[0..n) on state until stop_pc.
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force, bool loops, GuestAddr stop_pc) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .allow_in_region_loops = loops,
++                                                      .enable_xmm_map = xmm_force != 0,
++                                                      .xmm_map_force = xmm_force,
++                                                  });
++    ASSERT_TRUE(success);
++    ASSERT_LE(stop, start + code.size() * 4);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    g_recovery_rip = 0;
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(state->cpu.insn_addr, stop_pc);
++  }
++
++  static void FillSource(uint8_t* p, size_t n) {
++    for (size_t i = 0; i < n; i++) p[i] = static_cast<uint8_t>(i * 7 + 11);
++    // Signalling and quiet NaNs with payloads, denormals, infinities, negative zero: a copy must keep every bit.
++    static const uint32_t kSpecial[] = {0x7FA00001u, 0x7FC00123u, 0xFFA5A5A5u, 0x00000001u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x007FFFFFu};
++    for (size_t i = 0; i < 16 && (i + 1) * 4 <= n; i++) std::memcpy(p + i * 4, &kSpecial[i % 8], 4);
++  }
++
++  static void SeedVectors(ThreadState* state) {
++    for (unsigned v = 0; v < 32; v++) {
++      uint8_t bytes[16];
++      for (unsigned i = 0; i < 16; i++) bytes[i] = static_cast<uint8_t>(0xA0 + v * 3 + i);
++      std::memcpy(&state->cpu.v[v], bytes, 16);
++    }
++  }
++
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++    for (unsigned v = 0; v < 32; v++) {
++      EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
++    }
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
++    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
++    EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << what;
++  }
++
++  struct sigaction old_sa_ = {};
++};
++
++TEST(Arm64LiteXmmMapClassifier, FieldsOfEachGroup) {
++  EXPECT_FALSE(ClassifySimdInsn(0x91000421).touches);  // add x1, x1, #1
++  EXPECT_FALSE(ClassifySimdInsn(0x8B020020).touches);  // add x0, x1, x2
++  EXPECT_FALSE(ClassifySimdInsn(0xF9000001).touches);  // str x1, [x0]
++  EXPECT_FALSE(ClassifySimdInsn(0x54000001).touches);  // b.ne
++  EXPECT_FALSE(ClassifySimdInsn(kRet).touches);
++  EXPECT_FALSE(ClassifySimdInsn(0xD503201F).touches);  // nop
++  EXPECT_FALSE(ClassifySimdInsn(0xD53B4200).touches);  // mrs x0, nzcv
++
++  SimdInsnEffect fadd = ClassifySimdInsn(FaddV4S(0, 1, 2));
++  EXPECT_TRUE(fadd.touches);
++  EXPECT_FALSE(fadd.flush_all);
++  EXPECT_EQ(fadd.flush & 7u, 7u);  // Rd, Rn, Rm
++  EXPECT_EQ(fadd.invalidate, 1u);  // Rd only
++  EXPECT_FALSE(fadd.invalidate_all);
++
++  SimdInsnEffect fmadd = ClassifySimdInsn(0x1F420C20);  // fmadd d0, d1, d2, d3
++  EXPECT_EQ(fmadd.flush & 0xFu, 0xFu);
++  EXPECT_EQ(fmadd.invalidate, 1u);
++
++  EXPECT_TRUE(ClassifySimdInsn(TblV16B(0, 1, 2)).flush_all);
++  SimdInsnEffect ld1 = ClassifySimdInsn(Ld1V16B(0, 1));
++  EXPECT_TRUE(ld1.flush_all && ld1.invalidate_all);
++  SimdInsnEffect ldr = ClassifySimdInsn(0x3DC00022);  // ldr q2, [x1] (not mapped by the translator here)
++  EXPECT_TRUE(ldr.flush_all);
++  EXPECT_FALSE(ldr.invalidate_all);
++  EXPECT_NE(ldr.invalidate & 4u, 0u);
++  SimdInsnEffect udf = ClassifySimdInsn(0);
++  EXPECT_TRUE(udf.touches && udf.flush_all && udf.invalidate_all);
++}
++
++TEST(Arm64LiteXmmMapClassifier, MappableAccessesAndRegionScan) {
++  unsigned rt;
++  int rt2;
++  EXPECT_TRUE(IsMappableSimdMemory(LdrQ(3, 1, 16), &rt, &rt2));
++  EXPECT_EQ(rt, 3u);
++  EXPECT_EQ(rt2, -1);
++  EXPECT_TRUE(IsMappableSimdMemory(StrD(3, 1, 8), &rt, &rt2));
++  EXPECT_TRUE(IsMappableSimdMemory(LdrS(3, 1, 4), &rt, &rt2));
++  EXPECT_FALSE(IsMappableSimdMemory(StrS(3, 1, 4), &rt, &rt2));  // S stores take the usual path
++  EXPECT_FALSE(IsMappableSimdMemory(0x3D400022, &rt, &rt2));     // ldr b2 / h2 forms
++  EXPECT_TRUE(IsMappableSimdMemory(LdpQ(4, 5, 1, 32), &rt, &rt2));
++  EXPECT_EQ(rt2, 5);
++  EXPECT_FALSE(IsMappableSimdMemory(LdpQ(4, 4, 1, 32), &rt, &rt2));  // rt == rt2
++  EXPECT_FALSE(IsMappableSimdMemory(0xAD800400, &rt, &rt2));         // pre-index: writeback
++  EXPECT_FALSE(IsMappableSimdMemory(0xADC00400, &rt, &rt2));
++  EXPECT_TRUE(EndsRegionScan(kRet));
++  EXPECT_TRUE(EndsRegionScan(0x14000010));          // b
++  EXPECT_TRUE(EndsRegionScan(BneBack(3)));          // backward b.ne
++  EXPECT_FALSE(EndsRegionScan(0x54000081));         // forward b.ne
++  EXPECT_FALSE(EndsRegionScan(FaddV4S(0, 1, 2)));
++}
++
++TEST(Arm64LiteXmmMapPlan, PicksTheRegistersUsedMost) {
++  static const uint32_t code[] = {
++      LdpQ(0, 1, 0, 0),    LdrQ(2, 0, 32),     FaddV4S(4, 0, 1), FmulV4S(5, 0, 2),
++      FmulV4S(6, 1, 2),    FaddV4S(7, 2, 0),   StrQ(4, 1, 0),    kRet,
++  };
++  GuestAddr start = ToGuestAddr(code);
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 4), 0x7u);  // v0 5, v1 4, v2 5; the others less than 4
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 2), 0x5u);  // the two highest scores: v0 and v2
++  static const uint32_t no_access[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
++  GuestAddr start2 = ToGuestAddr(no_access);
++  EXPECT_EQ(PlanXmmMap(start2, start2 + sizeof(no_access), 4), 0u);  // nothing the translator maps itself: no benefit
++  static const uint32_t after_ret[] = {kRet, LdpQ(0, 1, 0, 0), LdrQ(2, 0, 32), FaddV4S(4, 0, 1), FmulV4S(5, 0, 2),
++                                        FmulV4S(6, 1, 2), FaddV4S(7, 2, 0)};
++  GuestAddr start3 = ToGuestAddr(after_ret);
++  EXPECT_EQ(PlanXmmMap(start3, start3 + sizeof(after_ret), 4), 0u);  // the scan ends at the RET
++}
++
++// The same straight-line region, mapping forced on for several register sets and off: every guest register and byte of memory equal.
++// Mixes mapped loads/stores and pairs (Q, D, S) with FP arithmetic, logic, a table lookup and a structure load, which read and write the
++// vector registers through ThreadState and so need the fence.
++TEST_F(Arm64LiteXmmMapTest, StraightLineMatchesUnmapped) {
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),          LdrQ(2, 0, 32),           LdrD(3, 0, 48),           LdrS(4, 0, 56),
++      FaddV4S(5, 0, 1),          FmulV4S(6, 5, 2),         StpQ(5, 6, 1, 0),         StrQ(0, 1, 32),
++      StrD(3, 1, 48),            StpD(3, 4, 1, 64),        StpQ(6, 2, 1, 80),        LdpD(7, 8, 0, 16),
++      OrrV16B(9, 0, 0),          EorV16B(10, 9, 1),        StpQ(10, 4, 1, 112),      Ld1V16B(11, 0),
++      StrQ(11, 1, 144),          LdrQ(0, 0, 64),           StrQ(0, 1, 160),          TblV16B(12, 0, 1),
++      StrQ(12, 1, 176),          StpS(3, 4, 1, 192),       LdpS(13, 14, 0, 8),       StpQ(13, 14, 1, 208),
++      LdpQ(1, 0, 1, 0),          StpQ(0, 1, 1, 224),
++  };
++  const uint32_t kSets[] = {0xF, 0x3, 0x18, 0x6001, 0xFFFFFFF0u, 0x1, 0x2800};
++  alignas(16) uint8_t src[128];
++  alignas(16) uint8_t base_dst[256];
++  for (uint32_t set : kSets) {
++    ThreadState off{}, on{};
++    alignas(16) uint8_t dst_off[256], dst_on[256];
++    FillSource(src, sizeof(src));
++    std::memset(base_dst, 0xEE, sizeof(base_dst));
++    std::memcpy(dst_off, base_dst, sizeof(base_dst));
++    std::memcpy(dst_on, base_dst, sizeof(base_dst));
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(src);
++    off.cpu.x[1] = ToGuestAddr(dst_off);
++    on = off;
++    on.cpu.x[1] = ToGuestAddr(dst_on);
++    Run(code, &off, 0, false, stop);
++    Run(code, &on, set, false, stop);
++    ExpectSameState(on, off, "straight-line");
++    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
++  }
++}
++
++// A loop in the region (allow_in_region_loops): the head assumes no mapped register is valid and the back-edge stores the dirty ones.
++TEST_F(Arm64LiteXmmMapTest, InRegionLoopMatchesUnmapped) {
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),  FaddV4S(2, 0, 1),  FmulV4S(3, 2, 1),  StpQ(2, 3, 2, 0),  kAddX0X0Imm32,
++      kAddX2X2Imm32,     kSubsX3X3Imm1,     BneBack(7),
++  };
++  for (uint32_t set : {0xFu, 0x3u, 0x5u}) {
++    alignas(16) uint8_t src[256];
++    alignas(16) uint8_t dst_off[256], dst_on[256];
++    FillSource(src, sizeof(src));
++    std::memset(dst_off, 0xEE, sizeof(dst_off));
++    std::memset(dst_on, 0xEE, sizeof(dst_on));
++    ThreadState off{}, on{};
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(src);
++    off.cpu.x[2] = ToGuestAddr(dst_off);
++    off.cpu.x[3] = 5;
++    on = off;
++    on.cpu.x[2] = ToGuestAddr(dst_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, 0, true, stop);
++    Run(code, &on, set, true, stop);
++    ExpectSameState(on, off, "loop");
++    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
++  }
++}
++
++// A load that faults after mapped loads: the recovery stub stores the dirty mapped registers, the faulting register is unchanged.
++TEST_F(Arm64LiteXmmMapTest, FaultingLoadStoresDirtyRegisters) {
++  std::vector<uint32_t> code = {LdrQ(0, 0, 0), LdrQ(1, 0, 16), LdrQ(2, 3, 0)};
++  alignas(16) uint8_t src[32];
++  FillSource(src, sizeof(src));
++  ThreadState state{};
++  SeedVectors(&state);
++  state.cpu.x[0] = ToGuestAddr(src);
++  state.cpu.x[3] = kFaultingAddr;
++  const __uint128_t v2_before = state.cpu.v[2];
++  Run(code, &state, 0x7, false, ToGuestAddr(&code[2]));
++  EXPECT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(std::memcmp(&state.cpu.v[0], src, 16), 0);
++  EXPECT_EQ(std::memcmp(&state.cpu.v[1], src + 16, 16), 0);
++  EXPECT_EQ(std::memcmp(&state.cpu.v[2], &v2_before, 16), 0);
++}
++
++// A pair load whose first access faults leaves the mapped register (dirty from an earlier load) as it was, as does a faulting store.
++TEST_F(Arm64LiteXmmMapTest, FaultingPairAndStoreKeepMappedValues) {
++  alignas(16) uint8_t src[32];
++  FillSource(src, sizeof(src));
++  {
++    std::vector<uint32_t> code = {LdrQ(0, 0, 0), LdpQ(0, 1, 3, 0)};
++    ThreadState state{};
++    SeedVectors(&state);
++    state.cpu.x[0] = ToGuestAddr(src);
++    state.cpu.x[3] = kFaultingAddr;
++    const __uint128_t v1_before = state.cpu.v[1];
++    Run(code, &state, 0x3, false, ToGuestAddr(&code[1]));
++    EXPECT_NE(g_recovery_rip, 0u);
++    EXPECT_EQ(std::memcmp(&state.cpu.v[0], src, 16), 0);
++    EXPECT_EQ(std::memcmp(&state.cpu.v[1], &v1_before, 16), 0);
++  }
++  {
++    std::vector<uint32_t> code = {LdpQ(0, 1, 0, 0), StpQ(0, 1, 3, 0)};
++    ThreadState state{};
++    SeedVectors(&state);
++    state.cpu.x[0] = ToGuestAddr(src);
++    state.cpu.x[3] = kFaultingAddr;
++    Run(code, &state, 0x3, false, ToGuestAddr(&code[1]));
++    EXPECT_NE(g_recovery_rip, 0u);
++    EXPECT_EQ(std::memcmp(&state.cpu.v[0], src, 16), 0);
++    EXPECT_EQ(std::memcmp(&state.cpu.v[1], src + 16, 16), 0);
++  }
++}
++
++// Bit-exactness of the copies: NaN payloads, denormals and signed zeros go through mapped LDR/STR/LDP/STP and a register move unchanged,
++// and the upper lanes of D/S loads are zero (the registers are seeded with non-zero bytes).
++TEST_F(Arm64LiteXmmMapTest, BitPatternsAndUpperLanes) {
++  std::vector<uint32_t> code = {
++      LdrS(0, 0, 0), LdrD(1, 0, 8), LdpD(2, 3, 0, 16), LdpS(4, 5, 0, 0), LdrQ(6, 0, 0), OrrV16B(7, 6, 6),
++      StrD(1, 1, 0), StpD(2, 3, 1, 16), StrQ(0, 1, 48), StrQ(4, 1, 64), StrQ(5, 1, 80), StrQ(7, 1, 96),
++  };
++  alignas(16) uint8_t src[64];
++  FillSource(src, sizeof(src));
++  for (uint32_t set : {0xFFu, 0xF0u}) {
++    alignas(16) uint8_t dst_off[112], dst_on[112];
++    std::memset(dst_off, 0x33, sizeof(dst_off));
++    std::memset(dst_on, 0x33, sizeof(dst_on));
++    ThreadState off{}, on{};
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(src);
++    off.cpu.x[1] = ToGuestAddr(dst_off);
++    on = off;
++    on.cpu.x[1] = ToGuestAddr(dst_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, 0, false, stop);
++    Run(code, &on, set, false, stop);
++    ExpectSameState(on, off, "bit patterns");
++    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0);
++    uint64_t upper;
++    std::memcpy(&upper, reinterpret_cast<uint8_t*>(&on.cpu.v[1]) + 8, 8);
++    EXPECT_EQ(upper, uint64_t{0});  // LDR D zeroes bits 127:64
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -129,6 +129,7 @@
+   for (const auto& exit : recovery_exits_) {
+     as_.Bind(exit.label);
+     StoreMappedRegs(exit.modified);
++    EmitStoreSimdDirty(exit.simd_dirty);  // apklayer patch (0125)
+     fp_dirty_ = exit.fp_dirty;
+     EmitMxcsrToFpsrMirror();
+     as_.Movq(as_.rax, exit.pc);
+@@ -175,6 +176,9 @@
+   if (params_.allow_in_region_loops && target == start_pc_) {
+     saw_self_back_edge_ = true;
+     if (loop_head_ != nullptr && !mapped_after_loop_head_) {
++      // apklayer patch (0125): the loop head assumes no mapped SIMD register is valid (nothing is loaded before it), so the dirty ones are
++      // stored before the jump back. The stores change no translation state; the exit below stores them again on the signal path.
++      EmitStoreSimdDirty(simd_dirty_);
+       // Same check as the dispatch's (EmitDirectDispatch): with a signal
+       // pending, fall through to the region exit, which returns to the
+       // dispatcher to handle it.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -40,6 +40,7 @@
+ 
+ #include "allocator.h"
+ #include "register_maintainer.h"
++#include "simd_map.h"  // apklayer patch (0125)
+ 
+ namespace berberis {
+ 
+@@ -72,7 +73,9 @@
+         // SIMD/FP data (NonRaisingSimdScope) don't count, so a region of
+         // integer work plus vector loads, stores and permutes elides it too.
+         fp_dirty_(false)
+-        {}
++        {
++    InitSimdMap();  // apklayer patch (0125)
++  }
+ 
+   //
+   // Guest state getters/setters.
+@@ -186,7 +189,11 @@
+     return result;
+   }
+ 
+-  void StoreMappedRegs() { StoreMappedRegs(ModifiedMappedRegs()); }
++  // apklayer patch (0125): every exit also stores the dirty mapped SIMD registers (EmitStoreSimdDirty).
++  void StoreMappedRegs() {
++    StoreMappedRegs(ModifiedMappedRegs());
++    EmitStoreSimdDirty(simd_dirty_);
++  }
+ 
+   //
+   // Region exit methods.
+@@ -204,7 +211,7 @@
+   // far and mirrors MXCSR if FP work happened so far: exactly what an inline
+   // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
+   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
+-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
++    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, simd_dirty_});
+   }
+ 
+   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
+@@ -253,6 +260,8 @@
+ #include "lite_translator_simd_scalar_pairwise_shift.inc"
+   // SIMD by-element (vector + scalar indexed) handlers (see lite_translator_simd_indexed.inc).
+ #include "lite_translator_simd_indexed.inc"
++  // apklayer patch (0125): guest SIMD/FP registers mapped to XMM registers (see lite_translator_simd_map.inc).
++#include "lite_translator_simd_map.inc"
+   //
+   // Accessor helpers.
+   //
+@@ -372,11 +381,21 @@
+     return static_cast<int32_t>(offsetof(ThreadState, cpu.v[0]) + v * sizeof(__uint128_t));
+   }
+   // Load/store a full 128-bit guest vector register.
++  // apklayer patch (0125): a valid XMM copy of v is read with a register move; a store writes through to ThreadState and drops the copy
++  // (state only: the handler may branch at run time, so no copy is created or refreshed here; see lite_translator_simd_map.inc).
+   void LoadVReg(SimdRegister xmm, unsigned v) {
++    if (SimdValid(v)) {
++      as_.Movdqa(xmm, SimdMappedReg(v));
++      return;
++    }
+     as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = VRegOffset(v)});
+   }
+   void StoreVReg(unsigned v, SimdRegister xmm) {
+     as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(v)}, xmm);
++    if (SimdMapped(v)) {
++      simd_valid_ &= ~(1u << v);
++      simd_dirty_ &= ~(1u << v);
++    }
+   }
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) {
+@@ -796,8 +815,15 @@
+     GuestAddr pc;
+     std::bitset<kNumSlots> modified;
+     bool fp_dirty;
++    uint32_t simd_dirty;  // apklayer patch (0125): mapped SIMD registers newer than ThreadState at the access
+   };
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0125): the XMM mapping of guest vector registers (see lite_translator_simd_map.inc).
++  int8_t simd_slot_[32];
++  SimdRegister simd_regs_[4] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register};
++  unsigned simd_mapped_count_ = 0;
++  uint32_t simd_valid_ = 0;
++  uint32_t simd_dirty_ = 0;
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+@@ -0,0 +1,199 @@
++/*
++ * apklayer patch (0125): guest SIMD/FP registers in host XMM registers, lite translator.
++ *
++ * Model. A region maps up to kMaxMappedSimd guest vector registers (LiteTranslateParams::xmm_map_mask, chosen by PlanXmmMap) to the XMM
++ * registers the allocator hands out from the front of the pool (xmm0..xmm3); the temporaries keep the back of the pool (xmm4..xmm15, 12
++ * of them: the most any handler asks for at once is 12, FRECPS/FRSQRTS). Per mapped register the translator tracks, at translation time and
++ * only between guest instructions, two bits:
++ *   valid: the XMM holds the architectural 128-bit value (its bytes are right on every path that reaches this point);
++ *   dirty: valid and newer than ThreadState (the value was loaded straight into the XMM, memory was not written).
++ * Loads are lazy: no code at region entry; a mapping becomes valid at the first mapped load. Dirty registers are stored at every exit and
++ * recovery stub (StoreMappedRegs / EmitRecoveryExits) next to the mapped general registers; a store does not change the state, as for the
++ * general registers.
++ *
++ * The handlers (hundreds of them) keep reading and writing ThreadState, so around each guest instruction:
++ *   - TryMappedSimd translates LDR/STR Q/D/S (unsigned offset) and LDP/STP Q/D (signed offset) of mapped registers itself, on the XMM;
++ *   - for every other instruction SimdFence stores the dirty registers it may read (ClassifySimdInsn, from the encoding) before the
++ *     handler runs and drops the copies of the registers it may write;
++ *   - LoadVReg (the helper most vector handlers read their operands through) takes a valid copy with a register move instead of a load,
++ *     StoreVReg writes through to ThreadState and drops the copy.
++ * State changes happen only in the driver-level hooks and in StoreVReg (which only invalidates), never inside a handler's own control flow,
++ * so a handler that branches at run time sees the same state on every path. Nothing in this file calls out of the region; code that does
++ * (a C helper, a semantics-player fallback) must call StoreMappedRegs() first, which now stores the dirty XMMs, and must not assume any XMM
++ * survives the call (every XMM is caller-saved there; no mapped value is live after an exit).
++ *
++ * Exactness: only moves, loads and stores of whole registers/low halves are done on mapped registers (MOVDQU, MOVQ, MOVSS: bit copies, NaN
++ * payloads untouched, the upper lanes zeroed as AArch64 does for Dt/St writes). No FP arithmetic is emitted here, so MXCSR and fp_dirty_
++ * are not touched.
++ */
++
++  static constexpr unsigned kMaxMappedSimd = 4;
++
++  bool SimdMapActive() const { return simd_mapped_count_ != 0; }
++  bool SimdMapped(unsigned v) const { return v < 32 && simd_slot_[v] >= 0; }
++  bool SimdValid(unsigned v) const { return v < 32 && ((simd_valid_ >> v) & 1u) != 0; }
++  SimdRegister SimdMappedReg(unsigned v) const { return simd_regs_[simd_slot_[v]]; }
++
++  // Called by the constructor: the registers of params_.xmm_map_mask (lowest guest numbers first) take xmm0.. from the front of the pool.
++  void InitSimdMap() {
++    for (int8_t& slot : simd_slot_) slot = -1;
++    if (!params_.enable_xmm_map || params_.xmm_map_mask == 0) return;
++    for (unsigned v = 0; v < 32 && simd_mapped_count_ < kMaxMappedSimd; v++) {
++      if (((params_.xmm_map_mask >> v) & 1u) == 0) continue;
++      auto reg = simd_allocator_.Alloc();
++      CHECK(reg.has_value());
++      simd_regs_[simd_mapped_count_] = reg.value();
++      simd_slot_[v] = static_cast<int8_t>(simd_mapped_count_++);
++    }
++  }
++
++  // Emits the store of every register in mask (bit v = guest register v) to ThreadState. Changes no state.
++  void EmitStoreSimdDirty(uint32_t mask) {
++    if (!SimdMapActive()) return;
++    for (unsigned v = 0; v < 32; v++) {
++      if (((mask >> v) & 1u) != 0 && SimdMapped(v)) {
++        as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(v)}, SimdMappedReg(v));
++      }
++    }
++  }
++
++  void MarkSimdDirty(unsigned v) {
++    simd_valid_ |= 1u << v;
++    simd_dirty_ |= 1u << v;
++  }
++
++  // Driver hook, before the decoder runs an instruction that TryMappedSimd did not take (see the model above).
++  void SimdFence(uint32_t w) {
++    if (!SimdMapActive()) return;
++    SimdInsnEffect effect = ClassifySimdInsn(w);
++    if (!effect.touches) return;
++    uint32_t flush = (effect.flush_all ? ~0u : effect.flush) & simd_dirty_;
++    EmitStoreSimdDirty(flush);
++    simd_dirty_ &= ~flush;  // memory is current now, the copies stay valid until the instruction's destination is dropped below
++    uint32_t stale = effect.invalidate_all ? ~0u : effect.invalidate;
++    simd_valid_ &= ~stale;
++    simd_dirty_ &= simd_valid_;
++  }
++
++  void EmitSimdLoadMem(SimdRegister x, unsigned size_log2, Assembler::Operand mem) {
++    if (size_log2 == 4) {
++      as_.Movdqu(x, mem);
++    } else if (size_log2 == 3) {
++      as_.Movq(x, mem);  // zeroes bits 127:64
++    } else {
++      as_.Movss(x, mem);  // zeroes bits 127:32
++    }
++  }
++
++  void EmitSimdStoreMem(Assembler::Operand mem, unsigned size_log2, SimdRegister x) {
++    if (size_log2 == 4) {
++      as_.Movdqu(mem, x);
++    } else {
++      as_.Movq(mem, x);  // D; S stores are not taken by TryMappedSimd
++    }
++  }
++
++  // The masked (TBI) base of a vector load/store: SP and SP-derived bases need no mask (0097). Returns no_register on failure.
++  Register MappedSimdBase(unsigned rn) {
++    Register base = rn == 31 ? GetSp() : GetReg(rn);
++    if (!success()) return no_register;
++    Register masked = ApplyTbiUnlessSp(base);
++    if (!success()) return no_register;
++    return masked;
++  }
++
++  // Driver hook, before the decoder: translates the instruction here when it is a vector load/store that names a mapped register and
++  // saves something on the XMM; returns false (nothing emitted) otherwise. When it returns true the instruction is done (4 bytes) and
++  // success() tells whether it worked.
++  bool TryMappedSimd(uint32_t w) {
++    if (!SimdMapActive() || !success()) return false;
++    unsigned rt;
++    int rt2;
++    if (!IsMappableSimdMemory(w, &rt, &rt2)) return false;
++    const unsigned rn = (w >> 5) & 31;
++    unsigned size_log2;
++    bool is_load;
++    int32_t offset;
++    if (rt2 < 0) {
++      // LDR/STR (SIMD&FP, unsigned offset): size 2 = S (load only), 3 = D, 0 with opc 2/3 = Q.
++      const unsigned size = w >> 30;
++      is_load = ((w >> 22) & 1u) != 0;
++      size_log2 = size == 0 ? 4 : size;
++      offset = static_cast<int32_t>(((w >> 10) & 0xFFFu) << size_log2);
++      if (!SimdMapped(rt) || (!is_load && !SimdValid(rt))) return false;
++    } else {
++      // LDP/STP (SIMD&FP, signed offset): opc 0 = S, 1 = D, 2 = Q.
++      size_log2 = (w >> 30) + 2;
++      is_load = ((w >> 22) & 1u) != 0;
++      int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
++      if ((imm7 & 0x40) != 0) imm7 -= 0x80;
++      offset = imm7 * (1 << size_log2);
++      if (!is_load && size_log2 == 2) return false;  // STP S: the usual path
++      const bool first = SimdMapped(rt) && (is_load || SimdValid(rt));
++      const bool second = SimdMapped(rt2) && (is_load || SimdValid(rt2));
++      if (!first && !second) return false;
++    }
++    Register masked = MappedSimdBase(rn);
++    if (masked == no_register) return true;
++    NonRaisingSimdScope non_raising(this);
++    if (rt2 < 0) {
++      SimdRegister x = SimdMappedReg(rt);
++      AssemblerBase::Label* recovery_label = as_.MakeLabel();
++      as_.SetRecoveryPoint(recovery_label);
++      Assembler::Operand mem{.base = masked, .disp = offset};
++      if (is_load) {
++        EmitSimdLoadMem(x, size_log2, mem);
++      } else {
++        EmitSimdStoreMem(mem, size_log2, x);
++      }
++      AddRecoveryExit(recovery_label);  // captures the state before this instruction's effect
++      if (is_load) MarkSimdDirty(rt);
++      return true;
++    }
++    return EmitMappedSimdPair(static_cast<unsigned>(rt), static_cast<unsigned>(rt2), masked, size_log2, is_load, offset);
++  }
++
++  bool EmitMappedSimdPair(unsigned rt, unsigned rt2, Register masked, unsigned size_log2, bool is_load, int32_t offset) {
++    const unsigned regs[2] = {rt, rt2};
++    const int32_t element = 1 << size_log2;
++    SimdRegister val[2] = {no_simd_register, no_simd_register};
++    if (is_load) {
++      // Element 0 goes to a temporary and element 1 straight into its mapped register (or a temporary), so a fault in either access leaves
++      // every guest register as it was; the first element is committed after the last access.
++      val[0] = AllocTempSimdReg();
++      val[1] = SimdMapped(rt2) ? SimdMappedReg(rt2) : AllocTempSimdReg();
++    } else {
++      for (int i = 0; i < 2; i++) {
++        if (SimdMapped(regs[i]) && SimdValid(regs[i])) {
++          val[i] = SimdMappedReg(regs[i]);
++        } else {
++          val[i] = AllocTempSimdReg();  // a register that lives in ThreadState
++          if (!success()) return true;
++          as_.Movdqu(val[i], {.base = Assembler::rbp, .disp = VRegOffset(regs[i])});
++        }
++      }
++    }
++    if (!success()) return true;
++    for (int i = 0; i < 2; i++) {
++      AssemblerBase::Label* recovery_label = as_.MakeLabel();
++      as_.SetRecoveryPoint(recovery_label);
++      Assembler::Operand mem{.base = masked, .disp = offset + i * element};
++      if (is_load) {
++        EmitSimdLoadMem(val[i], size_log2, mem);
++      } else {
++        EmitSimdStoreMem(mem, size_log2, val[i]);
++      }
++      AddRecoveryExit(recovery_label);
++    }
++    if (is_load) {
++      for (int i = 0; i < 2; i++) {
++        if (SimdMapped(regs[i])) {
++          if (i == 0) as_.Movdqa(SimdMappedReg(regs[i]), val[i]);
++          MarkSimdDirty(regs[i]);
++        } else {
++          as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(regs[i])}, val[i]);
++        }
++      }
++    }
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+@@ -0,0 +1,136 @@
++/*
++ * apklayer patch (0125): pure helpers of the lite translator's XMM mapping of guest SIMD/FP registers (no emission here).
++ *
++ * ClassifySimdInsn: which guest vector registers an instruction word may read or write, derived from the encoding fields only. Handlers
++ * keep reading and writing ThreadState, so before such an instruction the translator stores the dirty mapped registers it may read, and
++ * after it the copies of the registers it may write are stale. The answer errs towards "more": an unknown encoding group is "everything".
++ *
++ * PlanXmmMap: picks the guest vector registers worth a host XMM for a region from a linear scan of its instruction words.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_SIMD_MAP_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_SIMD_MAP_H_
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++struct SimdInsnEffect {
++  bool touches = false;          // may read or write a guest vector register
++  bool flush_all = false;        // any vector register may be read: store every dirty mapped one first
++  uint32_t flush = 0;            // else: store these (bit v = guest vector register v) when dirty
++  bool invalidate_all = false;   // any vector register may be written: every copy is stale afterwards
++  uint32_t invalidate = 0;       // else: these copies are stale afterwards
++};
++
++// The AdvSIMD / FP data-processing group (bits 27, 26 and 25 all set) reads Rd (accumulating forms), Rn, Rm and the 3-source FP Ra
++// (bits 14:10) and writes only Rd (bits 4:0). TBL/TBX also read Rn+1..Rn+3. Loads and stores with the V bit (26) set write Rt (and Rt2 of a
++// pair); the multiple/single structure forms write up to four consecutive registers. Everything with bit 27 clear that is not a
++// data-processing-immediate or a branch/system instruction (reserved, SVE, SME) is "everything". General-register data processing,
++// integer loads and stores, branches and system instructions never touch a vector register (MRS/MSR of FPCR/FPSR move the control
++// registers, not V).
++inline SimdInsnEffect ClassifySimdInsn(uint32_t w) {
++  SimdInsnEffect e;
++  auto rd = [&] { return 1u << (w & 31); };
++  if ((w & 0x08000000u) == 0) {                      // bit 27 clear
++    if ((w & 0x10000000u) != 0) return e;            // data processing immediate, branches, exceptions, system
++    e.touches = e.flush_all = e.invalidate_all = true;  // reserved / SVE / SME
++    return e;
++  }
++  if ((w & 0x02000000u) == 0) {                      // loads and stores (bit 25 clear)
++    if ((w & 0x04000000u) == 0) return e;            // V bit clear: general registers only
++    e.touches = true;
++    // A vector load/store the translator does not map may fault without a recovery stub of its own: store everything.
++    e.flush_all = true;
++    if ((w & 0xBE000000u) == 0x0C000000u) {          // AdvSIMD multiple / single structure (LD1-LD4, ST1-ST4, LDnR)
++      e.invalidate_all = true;
++    } else {
++      e.invalidate = rd() | (1u << ((w >> 10) & 31));  // Rt, and Rt2 of a pair (harmless extra for the other forms)
++    }
++    return e;
++  }
++  if ((w & 0x04000000u) == 0) return e;              // data processing, register
++  e.touches = true;                                  // AdvSIMD / FP data processing
++  if ((w & 0xBFE08C00u) == 0x0E000000u) {            // TBL / TBX: table registers Rn..Rn+3
++    e.flush_all = true;
++  } else {
++    e.flush = rd() | (1u << ((w >> 5) & 31)) | (1u << ((w >> 10) & 31)) | (1u << ((w >> 16) & 31));
++  }
++  e.invalidate = rd();
++  return e;
++}
++
++// A branch the region cannot follow past: unconditional B/BL/BR/BLR/RET, SVC, and any backward branch (the region ends there or loops).
++inline bool EndsRegionScan(uint32_t w) {
++  if ((w & 0x7C000000u) == 0x14000000u) return true;                       // B, BL
++  if ((w & 0xFE1F0000u) == 0xD61F0000u) return true;                       // BR, BLR, RET
++  if ((w & 0xFFE0001Fu) == 0xD4000001u) return true;                       // SVC
++  if ((w & 0xFF000010u) == 0x54000000u) return (w & 0x00800000u) != 0;     // B.cond, backward when imm19 is negative
++  if ((w & 0x7E000000u) == 0x34000000u) return (w & 0x00800000u) != 0;     // CBZ / CBNZ
++  if ((w & 0x7E000000u) == 0x36000000u) return (w & 0x00040000u) != 0;     // TBZ / TBNZ, imm14 sign
++  return false;
++}
++
++// Instruction words the translator maps itself (TryMappedSimd): LDR/STR Q/D/S unsigned offset, LDP/STP Q/D/S signed offset.
++// Returns the vector registers named (rt, rt2 or -1), without checking the stores of S (they take the usual path).
++inline bool IsMappableSimdMemory(uint32_t w, unsigned* rt, int* rt2) {
++  if ((w & 0x3F000000u) == 0x3D000000u) {
++    unsigned size = w >> 30, opc = (w >> 22) & 3;
++    bool ok = (size == 2 && opc == 1) || (size == 3 && opc <= 1) || (size == 0 && opc >= 2);
++    *rt = w & 31;
++    *rt2 = -1;
++    return ok;
++  }
++  uint32_t kind = w & 0x3FC00000u;
++  if ((kind == 0x2D000000u || kind == 0x2D400000u) && (w >> 30) != 3) {
++    *rt = w & 31;
++    *rt2 = static_cast<int>((w >> 10) & 31);
++    return *rt != static_cast<unsigned>(*rt2);
++  }
++  return false;
++}
++
++// Chooses up to max_regs guest vector registers (bit v of the result) for a region starting at pc. Score: 2 per load/store the translator
++// maps itself, 1 per read as Rn or Rm of other AdvSIMD/FP instructions. Needs one mappable access and a total of at least 4. The scan
++// stops at the first branch the region cannot follow (EndsRegionScan) or after kScanLimit words; it only steers a choice, a wrong guess costs
++// speed, never correctness. Reads the guest code like the translator does.
++inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
++  constexpr unsigned kScanLimit = 256;
++  unsigned score[32] = {};
++  unsigned mappable_accesses = 0;
++  const GuestAddr first_page = pc >> 12;
++  for (unsigned n = 0; n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; n++, pc += 4) {
++    uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    unsigned rt;
++    int rt2;
++    if (IsMappableSimdMemory(w, &rt, &rt2)) {
++      mappable_accesses++;
++      score[rt] += 2;
++      if (rt2 >= 0) score[rt2] += 2;
++    } else if ((w & 0x0E000000u) == 0x0E000000u) {  // AdvSIMD / FP data processing
++      score[(w >> 5) & 31]++;
++      score[(w >> 16) & 31]++;
++    }
++    if (EndsRegionScan(w)) break;
++  }
++  uint32_t mask = 0;
++  if (mappable_accesses == 0) return 0;
++  for (unsigned pick = 0; pick < max_regs; pick++) {
++    unsigned best = 32, best_score = 3;
++    for (unsigned v = 0; v < 32; v++) {
++      if (!(mask >> v & 1) && score[v] > best_score) {
++        best = v;
++        best_score = score[v];
++      }
++    }
++    if (best == 32) break;
++    mask |= 1u << best;
++  }
++  return mask;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_SIMD_MAP_H_
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ #define BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ 
++#include <cstring>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -28,6 +29,16 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0125): guest SIMD/FP registers are mapped to host XMM registers per region (arm64_to_x86_64/lite_translator_simd_map.inc)
++// unless berberis.lite_xmm_map=off (env BERBERIS_LITE_XMM_MAP=off).
++inline bool LiteXmmMapEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_MAP", "berberis.lite_xmm_map");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -39,6 +50,11 @@
+   // staying in the lite tier set it. Ignored with enable_self_profiling: the
+   // hotness counter at the region start must count every iteration.
+   bool allow_in_region_loops = false;
++  // apklayer patch (0125): map guest vector registers to XMM registers. xmm_map_force (tests) names the registers (bit v) instead of
++  // PlanXmmMap's choice; xmm_map_mask is the register set the passes use (set by TryLiteTranslateRegion, 0 = no mapping).
++  bool enable_xmm_map = LiteXmmMapEnabled();
++  uint32_t xmm_map_force = 0;
++  uint32_t xmm_map_mask = 0;
+   uint32_t* counter_location = nullptr;
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+   HostCode counter_threshold_callback =

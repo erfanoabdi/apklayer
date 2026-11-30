@@ -11,43 +11,72 @@ exits (no dependent load, a direct jump), not code size. An exit whose target is
 Test: new Arm64LiteRegionChainTest (target first / later, invalidation unchains and rechains, pending signal, non-chainable target); the MemsetAarch64 and
 other Arm64LiteTranslateRegionDispatchTest cases and a game run with the default (on) and with BERBERIS_CHAIN_REGIONS=off (compare with 0100's shared tail: both rewrite ExitRegion).
 
-UNVERIFIED context (the AOSP tree is not on the authoring PC; reconstructed, apply may need offsets/rebasing by hand):
- - runtime_primitives/translation_cache.cc: the two hunks (include; first line of SetTranslatedAndUnlock and of InvalidateGuestRange) are from
-   upstream memory, the lines around the signatures (`bool` return of InvalidateGuestRange, `std::lock_guard<std::mutex> lock(mutex_);` as first statement)
-   are guesses. Semantic spec if they do not match: RegionChains::OnPublished must run after the slot of `pc` holds the new code, OnInvalidated after
-   the slots of the entries overlapping [start,end) were reset; every other path that resets a slot or replaces a region needs the same call.
- - lite_translator.h/.cc, lite_translate_region.h, lite_translate_region_exec_tests.cc: from a stale copy of the files (before 0099/0100..0114); the
-   ExitRegion hunk is next to the one 0100 rewrites (EmitDirectDispatch), keep ours before it.
- - Verified against real files: base/exec_region.{h,cc}, cpu_emulation/assembler/{machine_code.{h,cc},common.h}. region_chain.h's registry logic and
-   ExecRegion::PatchU32 were compiled and exercised in a standalone harness (publish/replace/invalidate/detach/free); the lite emitter and the
-   gtests were not compiled.
-Assumptions to check: (1) host code is never freed or reused (code pools only grow); (2) kEntryExitGeneratedCode is within rel32 of every region
-(already required by Jcc32 in EmitDirectDispatch); (3) HostCodeAddr is 32 bit and HostCodePiece has .code/.size; (4) the CodePool installs through
-MachineCode::Install(exec, code_address, ...) so RelocChainSite sees the final address.
+Re-anchored against the real working tree (patches 0001-0099 applied): `git apply --check` passes on that tree alone. Corrections made while doing so:
+ - TranslationCache hooks: the guessed anchors did not exist. Real SetTranslatedAndUnlock has early `return`s (entry invalidated while translating) and the
+   hooks of the first draft ran AFTER the cache lock was released: a publish racing with InvalidateGuestRange could register a region that had just been
+   invalidated, leaving sites chained to stale code for good. Now both hooks are scope guards declared right after the lock_guard, so they run (reverse
+   order) while the cache lock is still held; the registry is a leaf below it (it never calls the cache). The publish guard only publishes when the slot was
+   really set (MarkPublished); on the early return it drops the sites this thread installed and forgets the pc (OnDiscarded). SetWrappedAndUnlock now publishes the pc as
+   non-chainable too, so a later exit to a host-function wrapper keeps the slot dispatch (a chain site that waits forever on a wrapper would take the slow
+   dispatcher loop on every call).
+ - Invalidation left dead sites patched: a region invalidated together with its target (A <-> B) kept its outgoing sites chained to the target's stale code,
+   so a thread still inside A could run stale B, then stale A, ... until a signal. OnInvalidated now unchains the sites of the invalidated regions too (they
+   are dead, but a thread may still be inside), so a thread leaves stale code at its next exit exactly like with the slot dispatch.
+ - Cache-line refusals: the harness-style tests (TestingRunGeneratedCode returns at the first exit trampoline, there is no dispatcher loop) would fail
+   whenever a chain was refused (~5% of sites crossed a 64-byte line). The emitter now pads with a nop before the jmp32 so the rel32 never crosses a line
+   (CodePool::Add aligns every region to 64 bytes, so the code offset equals the address modulo 64); PatchU32 keeps its own check as a guard.
+ - Stale pending sites (MachineCode installed by tests into a ScopedExecRegion that is freed, never published, address reused later): OnPublished now
+   accepts a site only if the byte before the rel32 is 0xe9 and the rel32 is exactly the displacement to kEntryExitGeneratedCode.
+ - fork: exec regions are MAP_SHARED memfds and CodePool::Add gives a forked child a private region lazily, so the child still holds the parent's (shared)
+   regions. A child must never write a CHAIN into them (the parent would run child-only targets): PatchU32 refuses a chain when the alias was created by
+   another pid (unchaining stays allowed, it only sends the site back to the dispatcher). NOT solved: the PARENT patching sites of a shared region after
+   the fork is visible to a child that still runs that region (it jumps to code the parent translated later, valid for the same guest memory, wrong if the
+   child diverged). With BERBERIS_CHAIN_REGIONS=off this does not exist.
+ - API names checked against the real tree and kept: Movq(reg, imm64), Cmpb(mem, imm8), Jcc32/Jmp32(uintptr_t), Nop(uint32_t), AddRelocation,
+   RelocationType, MachineCode::PerformRelocations (runs BEFORE ExecRegion::Write, so the installed bytes are read at publish time), kEntryExitGeneratedCode
+   (runtime_library.h), ConfigStr(env, prop).get(), HostCodeAddr (uint32_t on x86_64, uintptr_t elsewhere: now used in the registry instead of uint32_t),
+   FATAL/LOG_ALWAYS_FATAL, GuestCodeEntry::Kind {kLiteTranslated, kHeavyOptimized, ...}, the exec-test fixture Arm64LiteTranslateRegionDispatchTest (state_).
+   Real EmitDirectDispatch is `movabs rax,pc; [jmp32 exit if kDisableLinkJumpsBetweenRegions]; cmpb; jcc32; movabs rcx,slot; movl ecx,[rcx]; jmp rcx` (37 bytes).
+UNVERIFIED (not compiled, not run; the server tree was read only):
+ - Nothing was built: the emitter, region_chain.h, exec_region.cc and the gtests were written against the sources read, not compiled. region_chain.h's
+   registry logic and ExecRegion::PatchU32 had been exercised in a standalone harness before the corrections above; the corrections were not.
+ - Assumption: host code is never freed or reused (CodePool only grows; ExecRegion::Free has callers only in tests).
+ - Assumption: kEntryExitGeneratedCode is within rel32 of every region (already required by Jcc32 in EmitDirectDispatch; Apply checks the range of chains).
+ - Assumption: a store of 4 bytes inside one cache line through the write alias is seen by instruction fetch of other cores as old or new bytes (HotSpot
+   NativeJump rule); no cross-modifying-code serialization is done. Hardware not tested.
+ - The gear-up cost model (AnalyzeCodeCost) sees the new exit (jcc32 + jmp32 instead of jcc32 + indirect jmp) in its cost sums; the effect on the lite/heavy
+   choice and any existing test that counts code bytes was not looked at.
+ - The cost of a site that stays unchained (target never published, e.g. a stop pc or a wrapper published after the caller was translated) is a dispatcher
+   loop round trip per execution instead of the slot jump; not measured.
+ - libberberis_arm64 Android.bp header dependencies for the new headers (base chain_sites.h, runtime_primitives region_chain.h) were only checked in the
+   lite translator and translation cache modules (both already have the base, runtime_library and runtime_primitives headers); other users of
+   lite_translate_region.h (riscv64 lite translator tests) get chain_sites.h through libberberis_base_headers, which they already list.
 
 Design (the invalidation rules, since this is the dangerous part):
  * Sites. MachineCode::PerformRelocations (new RelocChainSite, emitted by AssemblerBase::MarkChainSite after the jmp32) only appends (address of the
    rel32, target guest pc) to a per-thread pending list; the code is not written yet. TranslationCache::SetTranslatedAndUnlock (scope guard, runs
-   after the slot is set and the cache lock released) calls RegionChains::OnPublished: the pending sites inside the published host range become that
+   after the slot is set, still under the cache lock) calls RegionChains::OnPublished: the pending sites inside the published host range become that
    region's sites (original rel32 read from the installed code = the dispatcher exit), sites of other installs stay pending (dropped past 4096).
  * Chain. Under one registry mutex (a leaf: the registry never calls the cache): a site whose target is published as lite/heavy code is patched to
    `code - (site + 4)` if that fits int32; sites waiting for the pc just published are patched (or unpatched when the new region is not chainable,
-   e.g. a wrapper, or re-pointed when a region is replaced by gear-up). Publish-vs-publish race: both sides take the registry lock after the slot store,
-   so either the later one sees the earlier one's publication (no lost wakeup).
- * Unchain. TranslationCache::InvalidateGuestRange(start,end) (scope guard, after the work) calls OnInvalidated: every published region overlapping the
+   e.g. a wrapper, or re-pointed when a region is replaced by gear-up). Publish/publish and publish/invalidate races: the hooks run under the cache
+   lock (cache lock -> registry lock -> alias lock, never the other way), so they see the cache's own order and there is no lost wakeup.
+ * Unchain. TranslationCache::InvalidateGuestRange(start,end) (scope guard, after the work, under the cache lock) calls OnInvalidated: every published region overlapping the
    range is forgotten and the sites chained to it get their original rel32 back (they wait for the next publication of that pc); sites inside a region
-   overlapping the range are dropped (dead code, never patched again). A thread already inside the old target keeps running it until its next exit,
+   overlapping the range are unchained too and dropped (dead code, never patched again; a thread may still be inside it). A thread already inside the old target keeps running it until its next exit,
    as with the slot dispatch.
  * Patching. ExecRegion::PatchU32 stores 4 bytes through the write alias of the region that contains the address (registry by exec address, filled by
    the ExecRegion constructor; Detach() keeps the alias mapped while chaining is active instead of unmapping it; Free() unmaps it). One 32-bit mov, refused
-   if the field crosses a 64-byte line (about 5% of sites stay on the dispatcher exit) so instruction fetch sees the old or the new rel32, both valid
-   (the HotSpot NativeCall rule). A refused chain is counted (Stats.refused) and is always safe. Failing to UNchain a site is fatal (stale code would run).
+   if the field crosses a 64-byte line (the emitter pads so it never does) so instruction fetch sees the old or the new rel32, both valid
+   (the HotSpot NativeCall rule); a chain (not an unchain) is also refused for an alias created by another pid (fork, see above). A refused chain is counted (Stats.refused) and is always safe. Failing to UNchain a site is fatal (stale code would run).
  * Signals. The pending-signal check stays in front of the chained jump on every exit (a cycle of chained regions must still return to the dispatcher).
    With 0105 (check on backward exits only) the check of forward chained exits can be dropped later.
- * Threads. All registry state under one mutex; the pending list is thread_local; Detach/Free/PatchU32 share a leaf mutex. No new ordering with the
-   cache lock (hooks run after it is released).
+ * Threads. All registry state under one mutex; the pending list is thread_local; Detach/Free/PatchU32 share a leaf mutex. Lock order: cache lock, then
+   registry lock, then alias lock (PatchU32/Detach/Free); none of them calls back up.
  * Not covered: heavy regions (their exits keep EmitDirectDispatch; they can be targets). In-region loops (target == region start) are unchanged.
-   Invalidation paths other than InvalidateGuestRange (see UNVERIFIED) would leave a stale chain.
+   The other path that resets a published slot is the early return of SetTranslatedAndUnlock for a gear-up whose entry was invalidated while
+   translating (the lite entry is erased): the publish guard then calls OnDiscarded(pc, ...), which forgets pc and unchains the sites that wait on it. A future
+   path would need the same hook.
  Module libberberis_arm64 (also the host tests).
 
 --- a/base/include/berberis/base/exec_region.h
@@ -74,7 +103,7 @@ Design (the invalidation rules, since this is the dangerous part):
  
    ExecRegion(const ExecRegion& other) = delete;
    ExecRegion& operator=(const ExecRegion& other) = delete;
-@@ -71,6 +77,12 @@
+@@ -71,6 +77,14 @@
  
    void Write(const uint8_t* dst, const void* src, size_t size);
  
@@ -82,15 +111,18 @@ Design (the invalidation rules, since this is the dangerous part):
 +  // (x86-64 only). Used to re-point the rel32 of a chained region exit while other threads may execute it. Returns false (nothing written)
 +  // if the address is in no region whose alias is still mapped (a Detach()ed region keeps its alias only with chaining on), if the
 +  // 4 bytes are not inside the region, or if they cross a 64 byte cache line (the store would not be atomic for instruction fetch).
-+  static bool PatchU32(void* exec_addr, uint32_t value);
++  // unchain == false (a chain to another region) is also refused when the alias was created by another process (fork: the memfd is shared
++  // with the parent); unchain == true (back to the dispatcher exit) is always allowed.
++  static bool PatchU32(void* exec_addr, uint32_t value, bool unchain);
 +
    void Detach();
    void Free();
  
 --- a/base/exec_region.cc
 +++ b/base/exec_region.cc
-@@ -19,11 +19,96 @@
+@@ -19,11 +19,102 @@
  #include <sys/mman.h>
++#include <unistd.h>  // getpid (apklayer patch 0103)
  
  #include <cstring>
 +#include <map>
@@ -107,6 +139,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +struct WriteAlias {
 +  uint8_t* write;
 +  size_t size;
++  pid_t owner;  // the process that created the region (a forked child shares the memfd but must not chain into it)
 +};
 +
 +std::mutex* AliasMutex() {
@@ -150,10 +183,10 @@ Design (the invalidation rules, since this is the dangerous part):
 +    return;
 +  }
 +  std::lock_guard<std::mutex> lock(*AliasMutex());
-+  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size};
++  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size, getpid()};
 +}
 +
-+bool ExecRegion::PatchU32(void* exec_addr, uint32_t value) {
++bool ExecRegion::PatchU32(void* exec_addr, uint32_t value, bool unchain) {
 +#if defined(__x86_64__)
 +  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
 +  if ((addr & 63) > 60) {
@@ -169,6 +202,9 @@ Design (the invalidation rules, since this is the dangerous part):
 +  if (offset + 4 > it->second.size) {
 +    return false;
 +  }
++  if (!unchain && it->second.owner != getpid()) {
++    return false;
++  }
 +  // One 32-bit mov (the address may be unaligned but is inside one cache line, which x86 stores atomically). Not std::atomic: that needs
 +  // 4-byte alignment and the compiler would call libatomic for an under-aligned object.
 +  using UnalignedU32 = uint32_t __attribute__((aligned(1)));
@@ -179,6 +215,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +#else
 +  (void)exec_addr;
 +  (void)value;
++  (void)unchain;
 +  return false;
 +#endif
 +}
@@ -186,7 +223,7 @@ Design (the invalidation rules, since this is the dangerous part):
  void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
    CHECK_LE(begin(), dst);
    CHECK_GE(end(), dst + size);
-@@ -33,14 +118,21 @@
+@@ -33,14 +124,21 @@
  }
  
  void ExecRegion::Detach() {
@@ -282,7 +319,7 @@ Design (the invalidation rules, since this is the dangerous part):
    // Let a branch back to the region's start loop inside the region, with a
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -228,6 +228,8 @@
+@@ -192,6 +192,8 @@
  
    void ExitGeneratedCode(GuestAddr target);
    void ExitRegion(GuestAddr target);
@@ -315,7 +352,7 @@ Design (the invalidation rules, since this is the dangerous part):
      EmitDirectDispatch(&as_, target, /* check_pending_signals */ true);
    } else {
      as_.Movq(as_.rax, target);
-@@ -149,6 +154,29 @@
+@@ -149,6 +154,35 @@
    }
  }
  
@@ -324,7 +361,9 @@ Design (the invalidation rules, since this is the dangerous part):
 +// The last jmp32 is the chain site: its rel32 is re-pointed to the target region's host code once that is published and back when the
 +// target is invalidated. Unpatched it leaves through the generic exit with rax = target, which the dispatcher loop resolves like the
 +// slot dispatch did for a target that is not translated. Same register state as EmitDirectDispatch (rax = pc, rcx/rdx free), same
-+// pending-signal check before leaving the region. 28 bytes against 37.
++// pending-signal check before leaving the region. 28 bytes against 37, plus up to 3 nop bytes: the rel32 must not cross a 64-byte line
++// (ExecRegion::PatchU32 refuses such a patch). CodePool::Add aligns every region to 64 bytes, so the offset in the MachineCode is the
++// address modulo 64.
 +// Not used (false) when links between regions are disabled by config, or the target is published as something the slot dispatch must
 +// keep serving (a wrapper, an interpreted entry): those keep EmitDirectDispatch.
 +bool LiteTranslator::EmitChainableExit(GuestAddr target) {
@@ -337,6 +376,10 @@ Design (the invalidation rules, since this is the dangerous part):
 +  const int32_t offset = offsetof(ThreadState, pending_signals_status);
 +  as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
 +  as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++  const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode
++  if ((rel32_offset & 63) > 60) {
++    as_.Nop(64 - (rel32_offset & 63));  // runs only on the fall-through path
++  }
 +  as_.Jmp32(kEntryExitGeneratedCode);
 +  as_.MarkChainSite(target);
 +  return true;
@@ -355,7 +398,7 @@ Design (the invalidation rules, since this is the dangerous part):
  #include "berberis/runtime_primitives/translation_cache.h"
  #include "berberis/test_utils/testing_run_generated_code.h"
  
-@@ -50775,6 +50776,171 @@
+@@ -50775,6 +50776,174 @@
    EXPECT_EQ(out[1], 7.0);  // 3+4
  }
  
@@ -442,7 +485,8 @@ Design (the invalidation rules, since this is the dangerous part):
 +  auto after = RegionChains::GetInstance()->GetStats();
 +  EXPECT_EQ(after.sites, before.sites + 1);  // only the exit to B is chainable; the stop stubs keep the slot dispatch
 +  if (after.refused != before.refused) {
-+    GTEST_SKIP() << "chain patch refused (cache line or write alias)";
++    cache->InvalidateGuestRange(code_start, code_start + 24);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
 +  }
 +  EXPECT_EQ(after.chains, before.chains + 1);
 +  EXPECT_EQ(after.live, before.live + 1);
@@ -465,7 +509,8 @@ Design (the invalidation rules, since this is the dangerous part):
 +  TranslateAndPublish(code_start + 16, code_start + 20);
 +  auto after = RegionChains::GetInstance()->GetStats();
 +  if (after.refused != before.refused) {
-+    GTEST_SKIP() << "chain patch refused (cache line or write alias)";
++    cache->InvalidateGuestRange(code_start, code_start + 24);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
 +  }
 +  EXPECT_EQ(after.live, before.live + 1);
 +  ExpectRunsThroughB(host_a, code_start);
@@ -484,7 +529,8 @@ Design (the invalidation rules, since this is the dangerous part):
 +  HostCodeAddr host_a = TranslateAndPublish(code_start, code_start + 8);
 +  ASSERT_NE(host_a, 0u);
 +  if (RegionChains::GetInstance()->GetStats().refused != before.refused) {
-+    GTEST_SKIP() << "chain patch refused (cache line or write alias)";
++    cache->InvalidateGuestRange(code_start, code_start + 24);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
 +  }
 +  ExpectRunsThroughB(host_a, code_start);
 +
@@ -529,32 +575,64 @@ Design (the invalidation rules, since this is the dangerous part):
  }  // namespace berberis
 --- a/runtime_primitives/translation_cache.cc
 +++ b/runtime_primitives/translation_cache.cc
-@@ -3,6 +3,7 @@
- #include "berberis/base/config_globals.h"
- #include "berberis/base/forever_alloc.h"
+@@ -28,6 +28,7 @@
  #include "berberis/guest_state/guest_addr.h"
-+#include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
  #include "berberis/runtime_library/runtime_library.h"
  #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
  
-@@ -13,11 +14,17 @@
-                                               uint32_t guest_size,
-                                               GuestCodeEntry::Kind kind,
-                                               HostCodePiece code) {
-+  // apklayer patch (0103): after the work below and the release of mutex_ (destroyed first), tell RegionChains what pc now runs.
-+  RegionChainsPublishScope chain_scope(pc, guest_size,
-+                                       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
-+                                       code.code, code.size);
+ namespace berberis {
+ 
+@@ -105,6 +106,13 @@
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
    std::lock_guard<std::mutex> lock(mutex_);
-   CHECK(entry);
++  // apklayer patch (0103): declared after the lock, so its destructor runs while the lock is still held. Publishes the region in RegionChains
++  // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
++  RegionChainsPublishScope chain_scope(pc,
++                                       guest_size,
++                                       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++                                       code.code,
++                                       code.size);
+ 
+   auto current = entry->host_code->load();
+ 
+@@ -127,6 +135,7 @@
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
++  chain_scope.MarkPublished();  // apklayer patch (0103)
+ 
+   size_t num_erased = translating_.erase(entry);
+   CHECK_EQ(num_erased, 1);
+@@ -156,6 +165,9 @@
+                                            bool is_host_func,
+                                            HostCodePiece code) {
+   std::lock_guard<std::mutex> lock(mutex_);
++  // apklayer patch (0103): a wrapper is published as non-chainable, so an exit translated later keeps the slot dispatch (see EmitChainableExit).
++  RegionChainsPublishScope chain_scope(
++      pc, /* guest_size */ 1, /* chainable */ false, code.code, code.size);
+ 
+   auto current = entry->host_code->load();
+ 
+@@ -178,6 +190,7 @@
+   entry->kind =
+       is_host_func ? GuestCodeEntry::Kind::kHostWrapped : GuestCodeEntry::Kind::kGuestWrapped;
+   // entry->guest_size remains from 'wrapping'.
++  chain_scope.MarkPublished();  // apklayer patch (0103)
+   CHECK_EQ(entry->guest_size, 1);
  }
+ 
+@@ -265,6 +278,9 @@
  
  bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
-+  // apklayer patch (0103): after the invalidation below (and the release of mutex_), unchain the exits that went to [start, end).
-+  RegionChainsInvalidateScope chain_scope(start, end);
    std::lock_guard<std::mutex> lock(mutex_);
-   bool invalidated = false;
- }
++  // apklayer patch (0103): runs after the invalidation below, still under the lock: unchains the exits that went to [start, end) and
++  // drops the sites of the regions overlapping it.
++  RegionChainsInvalidateScope chain_scope(start, end);
+ 
+   // Also invalidate all entries being translated, since they may possibly overlap with the
+   // start/end invalidation range. Technically, in the current implementation where we only
 --- /dev/null
 +++ b/base/include/berberis/base/chain_sites.h
 @@ -0,0 +1,67 @@
@@ -627,7 +705,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +#endif  // BERBERIS_BASE_CHAIN_SITES_H_
 --- /dev/null
 +++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,352 @@
 +/*
 + * Copyright (C) 2026 apklayer
 + *
@@ -688,6 +766,8 @@ Design (the invalidation rules, since this is the dangerous part):
 +#include "berberis/base/checks.h"
 +#include "berberis/base/exec_region.h"
 +#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
++#include "berberis/runtime_primitives/host_code.h"
 +
 +namespace berberis {
 +
@@ -730,8 +810,8 @@ Design (the invalidation rules, since this is the dangerous part):
 +    return stats_;
 +  }
 +
-+  // The region at `pc` (covering guest_size bytes) is published with host code [code, code + host_size).
-+  void OnPublished(GuestAddr pc, uint32_t guest_size, bool chainable, uint32_t code, uint32_t host_size) {
++  // The region at `pc` (covering guest_size bytes) is published with host code [code, code + host_size). Called under the cache lock.
++  void OnPublished(GuestAddr pc, uint32_t guest_size, bool chainable, HostCodeAddr code, uint32_t host_size) {
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    std::vector<SitePtr> fresh;
 +    // 1. The sites this thread installed since its last publication, inside this region's code, become its sites.
@@ -746,7 +826,12 @@ Design (the invalidation rules, since this is the dangerous part):
 +        site->disp = pending[i].disp;
 +        site->target = pending[i].target_pc;
 +        std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
-+        fresh.push_back(site);
++        // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
++        // memory that was reused, must never be patched).
++        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(addr) + 4);
++        if (site->disp[-1] == 0xe9 && site->orig_disp == exit_disp) {
++          fresh.push_back(site);
++        }
 +      } else {
 +        pending[kept++] = pending[i];  // another install of this thread, not published yet
 +      }
@@ -780,7 +865,31 @@ Design (the invalidation rules, since this is the dangerous part):
 +    }
 +  }
 +
-+  // Guest range [start, end) was invalidated (the cache has reset the slots of the entries overlapping it).
++  // The publication of `pc` was abandoned (the entry was invalidated while it was translated): drop the sites this thread installed for
++  // [code, code + host_size), forget the region published before at `pc` (the cache erased the entry: the slot is not translated again) and
++  // send the sites waiting on it back to the dispatcher exit. Called under the cache lock.
++  void OnDiscarded(GuestAddr pc, HostCodeAddr code, uint32_t host_size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto& pending = PendingChainSites();
++    const uintptr_t begin = code;
++    const uintptr_t end = begin + host_size;
++    size_t kept = 0;
++    for (size_t i = 0; i < pending.size(); i++) {
++      const uintptr_t addr = reinterpret_cast<uintptr_t>(pending[i].disp);
++      if (!(begin <= addr && addr + 4 <= end)) {
++        pending[kept++] = pending[i];
++      }
++    }
++    pending.resize(kept);
++    if (published_.erase(pc) != 0) {
++      auto waiting = by_target_.find(pc);
++      if (waiting != by_target_.end()) {
++        Apply(&waiting->second);
++      }
++    }
++  }
++
++  // Guest range [start, end) was invalidated (the cache has reset the slots of the entries overlapping it). Called under the cache lock.
 +  void OnInvalidated(GuestAddr start, GuestAddr end) {
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    // Published regions overlapping: forget them and unchain the sites that go there.
@@ -793,12 +902,13 @@ Design (the invalidation rules, since this is the dangerous part):
 +        ++it;
 +      }
 +    }
-+    // Source regions overlapping: their code is dead, drop their sites (chained or not; nobody patches them again).
++    // Source regions overlapping: their code is dead, drop their sites (nobody patches them again). A thread may still run the dead code, so
++    // a chained site goes back to the dispatcher exit first: that thread then leaves stale code at its next exit, like with the slot dispatch.
 +    for (auto it = sources_.lower_bound(Below(start, max_source_size_)); it != sources_.end() && it->first < end;) {
 +      if (Overlaps(it->first, it->second.guest_size, start, end)) {
 +        for (auto& site : it->second.sites) {
 +          site->dead = true;
-+          if (site->chained) stats_.live--;
++          Unchain(site.get());
 +        }
 +        it = sources_.erase(it);
 +      } else {
@@ -818,7 +928,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +    uint8_t* disp = nullptr;  // the rel32 field, exec address
 +    GuestAddr target = 0;
 +    int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
-+    uint32_t chained_to = 0;
++    HostCodeAddr chained_to = 0;
 +    bool chained = false;
 +    bool dead = false;  // its region was invalidated
 +  };
@@ -826,7 +936,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +  struct Published {
 +    uint32_t guest_size;
 +    bool chainable;
-+    uint32_t code;
++    HostCodeAddr code;
 +  };
 +  struct Source {
 +    uint32_t guest_size = 0;
@@ -858,13 +968,13 @@ Design (the invalidation rules, since this is the dangerous part):
 +  void Apply(Site* site) {
 +    auto it = published_.find(site->target);
 +    if (it != published_.end() && it->second.chainable) {
-+      const uint32_t code = it->second.code;
++      const HostCodeAddr code = it->second.code;
 +      if (site->chained && site->chained_to == code) {
 +        return;
 +      }
 +      const int64_t disp = static_cast<int64_t>(code) - (reinterpret_cast<int64_t>(site->disp) + 4);
 +      if (disp == static_cast<int32_t>(disp) &&
-+          ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)))) {
++          ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
 +        if (!site->chained) stats_.live++;
 +        site->chained = true;
 +        site->chained_to = code;
@@ -873,20 +983,26 @@ Design (the invalidation rules, since this is the dangerous part):
 +      }
 +      stats_.refused++;  // fall through: a site chained to older code must not stay there
 +    }
-+    if (site->chained) {
-+      if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(site->orig_disp))) {
-+        site->chained = false;
-+        site->chained_to = 0;
-+        stats_.live--;
-+        stats_.unchains++;
-+      } else {
-+        // Cannot happen: the alias that patched it is registered until the region is freed. A site that cannot be unchained would
-+        // run stale code, so stop here.
-+        LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
-+      }
-+    }
++    Unchain(site);
 +  }
 +
++  // Puts a chained site back on the dispatcher exit. Needs mutex_.
++  void Unchain(Site* site) {
++    if (!site->chained) {
++      return;
++    }
++    if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
++      site->chained = false;
++      site->chained_to = 0;
++      stats_.live--;
++      stats_.unchains++;
++    } else {
++      // Cannot happen: the alias that patched it is registered until the region is freed. A site that cannot be unchained would
++      // run stale code, so stop here.
++      LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
++    }
++  }
+++
 +  std::mutex mutex_;
 +  Stats stats_;
 +  std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
@@ -896,15 +1012,23 @@ Design (the invalidation rules, since this is the dangerous part):
 +  uint32_t max_source_size_ = 0;
 +};
 +
-+// The cache's hooks as scope guards: constructed at the top of SetTranslatedAndUnlock / InvalidateGuestRange, so they run after the
-+// function has done its work and released its own lock (locals are destroyed in reverse order).
++// The cache's hooks as scope guards: constructed right after the cache's lock_guard in SetTranslatedAndUnlock / SetWrappedAndUnlock /
++// InvalidateGuestRange, so they run after the function has done its work but while the cache lock is still held (locals are destroyed in
++// reverse order); the registry therefore sees publications and invalidations in the cache's own order.
 +class RegionChainsPublishScope {
 + public:
-+  RegionChainsPublishScope(GuestAddr pc, uint32_t guest_size, bool chainable, uint32_t code, uint32_t host_size)
++  RegionChainsPublishScope(GuestAddr pc, uint32_t guest_size, bool chainable, HostCodeAddr code, uint32_t host_size)
 +      : pc_(pc), guest_size_(guest_size), chainable_(chainable), code_(code), host_size_(host_size) {}
++  // The cache set the slot of pc to the new code.
++  void MarkPublished() { published_ = true; }
 +  ~RegionChainsPublishScope() {
-+    if (RegionChains::IsActive()) {
++    if (!RegionChains::IsActive()) {
++      return;
++    }
++    if (published_) {
 +      RegionChains::GetInstance()->OnPublished(pc_, guest_size_, chainable_, code_, host_size_);
++    } else {
++      RegionChains::GetInstance()->OnDiscarded(pc_, code_, host_size_);
 +    }
 +  }
 +
@@ -912,8 +1036,9 @@ Design (the invalidation rules, since this is the dangerous part):
 +  GuestAddr pc_;
 +  uint32_t guest_size_;
 +  bool chainable_;
-+  uint32_t code_;
++  HostCodeAddr code_;
 +  uint32_t host_size_;
++  bool published_ = false;
 +};
 +
 +class RegionChainsInvalidateScope {

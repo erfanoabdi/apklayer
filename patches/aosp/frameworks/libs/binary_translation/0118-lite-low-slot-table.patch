@@ -1,39 +1,43 @@
 From: apklayer <noreply@apklayer.invalid>
 Subject: [PATCH] apklayer patch: lite region exits jump through a low-memory (MAP_32BIT) slot, `jmp [abs32]` instead of movabs+mov+jmp (0118, berberis.low_slot_table)
 
-What: a lite region exit was `movabs rax,pc; cmp [pending],P; je exit; movabs rcx,slot; mov ecx,[rcx]; jmp rcx` (37 bytes) because the TranslationCache slot sits in a
-high mmap'd table block. Now every exit TARGET has one 8-byte slot in a small MAP_32BIT arena (LowSlotTable); the exit is `movabs rax,pc; cmp [pending],P; je exit;
-jmp qword [abs32]` (30 bytes, no rcx). The slot mirrors the published lite/heavy code of the pc (set by a hook after SetTranslatedAndUnlock, reset by one before/after
-InvalidateGuestRange); an unpublished/other-kind target holds kEntryExitGeneratedCode (rax = pc), so it goes through the dispatcher loop.
-Risk: MEDIUM-HIGH (a second, shadow table that must track the real one; stale entry = jump into dead code). Default ON; BERBERIS_LOW_SLOT_TABLE=off (property
-berberis.low_slot_table=off) emits the old form. Falls back to the old form by itself when no memory below 2 GB is available (arena 1 MB chunks, at most 16).
-Expected gain: -7 bytes per dispatching exit (about -19% of the exit, ~2-3% of lite code), and a shorter dependent chain (one load + indirect jmp, no pointer
-load/movabs decode). Not measured. The task's candidate (a) (move the TranslationCache table blocks themselves low) CANNOT be done blind: 64 MB blocks per 16 MB guest range,
-dozens of ranges for a game, MAP_32BIT offers only 1 GB of address space shared with the code pools; options (b) (table-base register / ThreadState field: costs a
-register or a load, needs translation_cache.cc) and (c) need the TranslationCache source. This patch is the compact-slot variant of (a)/(c): one slot per exit target,
-allocated at translation time (the target pc is a translation-time constant), reachable as abs32.
-How to test: new Arm64LiteLowSlotTest (slot low/stable/mirrors publish+invalidate incl. a region that began before the invalidated range; target published before and
-after the exit region; invalidated target is not entered; pending signal still leaves first; off switch emits larger code with the same behaviour), the existing
+What: a lite region exit was `movabs rax,pc; cmp [pending],P; je exit; movabs rcx,slot; mov ecx,[rcx]; jmp rcx` (37 bytes) because the TranslationCache slot (4-byte
+HostCodeAddr in a 64 MB memfd-backed child table of TableOfTables) sits in a high mmap'd block. Now every exit TARGET has one 8-byte slot in a small MAP_32BIT arena
+(LowSlotTable); the exit is `movabs rax,pc; cmp [pending],P; je exit; jmp qword [abs32]` (30 bytes, no rcx). The slot mirrors the published lite/heavy code of the pc
+and otherwise holds kEntryExitGeneratedCode (rax = pc), i.e. the dispatcher loop, which then reads the REAL slot (kEntryStop, wrappers, interpreter entries and
+"translating" keep their behaviour).
+Mirroring (exact, checked against the real translation_cache.{h,cc}): every real-slot transition is under TranslationCache::mutex_ and the two hooks run under it too:
+SetTranslatedAndUnlock (scope guard after the lock_guard, so it runs on every return incl. the kEntryInvalidating early return; shadow := real slot value if it equals the
+published lite/heavy code, else generic) and InvalidateGuestRange (first statement under the lock: shadow regions overlapping [start,end) with the cache's own overlap rule
+-> generic). Not mirrored on purpose: LockForTranslationUnsafe incl. gear-up (the old lite code stays valid; an abandoned gear-up ends in the early return above), wrapping
+(shadow generic), SetStop/TestingClearStop (only on not-translated pcs, shadow generic). No epoch/retry needed: no window between real and shadow change. A direct
+32-bit-reachable allocation of the real slot arrays is NOT possible (64 MB child tables per 16M guest pcs, memfd-backed, MAP_32BIT address space is 1 GB), hence the shadow.
+Risk: MEDIUM (a second table that must track the real one; stale entry = jump into old but valid code, host code is never freed). Default ON; BERBERIS_LOW_SLOT_TABLE=off
+(property berberis.low_slot_table=off) emits the old form. Falls back to the old form by itself when no memory below 2 GB is available (arena 1 MB chunks, at most 16) and
+on non-x86-64 hosts or with kDisableLinkJumpsBetweenRegions.
+Expected gain: -7 bytes per dispatching exit (about -19% of the exit, ~2-3% of lite code), and a shorter dependent chain (one load + indirect jmp, no pointer load/movabs
+decode). Not measured.
+How to test: new Arm64LiteLowSlotTest (slot low/stable/mirrors publish+invalidate incl. a region that began before the invalidated range; target published before and after
+the exit region; invalidated target is not entered; pending signal still leaves first; off switch emits larger code with the same behaviour), the existing
 Arm64LiteTranslateRegionDispatchTest cases, a game run with the default and with BERBERIS_LOW_SLOT_TABLE=off. Module libberberis_arm64. LiteDiffHarness (0114) not used.
-Dependencies/overlap: written against the 0099 state. It rewrites the same ExitRegion line as 0100 (shared tail), 0103 (chaining: keep 0103's EmitChainableExit call first,
-mine is the fallback before EmitDirectDispatch) and 0105 (check_pending_signals parameter: EmitLowSlotDispatch always emits the check; pass the flag through to drop it),
-and 0106 (out-of-line CBZ/TBZ stubs call EmitDirectDispatch: switch them to EmitLowSlotDispatch too). With 0100 the tail would be `jmp [abs32]` per target, which no
-longer shares one tail (the slot differs per target); keep 0100's tail only for targets for which SlotFor returns nullptr. The two translation_cache.cc scope guards go
-next to 0103's (same two functions); with 0103 both guards coexist, order does not matter. Heavy-tier exits keep EmitDirectDispatch.
-UNVERIFIED context: (1) translation_cache.cc hunks (guesses at the first lines of SetTranslatedAndUnlock/InvalidateGuestRange, as in 0103); other paths that reset
-or replace a slot without InvalidateGuestRange would leave a stale low slot (the semantic spec is in low_slot_table.h); (2) TranslationCache::GetHostCodePtr(pc)->load().code
-(upstream memory, one line in low_slot_table.h); (3) as_.Byte(...) variadic emitter being public (else use Emit8/Emit32 or Jmp(Operand{.disp=...})); the bytes are
-ff 24 25 <disp32> = jmp qword ptr [disp32] (SIB, no base, no index; disp32 is sign-extended, hence < 2 GB); (4) kEntryExitGeneratedCode visible through host_code.h /
-translation_cache.h; (5) GuestCodeEntry::Kind names, LiteTranslator::ExitRegion and header context from 0100/0103/0099 diffs; (6) the test file insertion point and the
-test fixtures' names (TestingRunGeneratedCode, AsHostCode, GetDefaultCodePoolInstance, kNoPendingSignals, ThreadState::pending_signals_status as used in 0100 and the stale copy);
-(7) the Android.bp/BUILD needs nothing: low_slot_table.h is header-only.
+Dependencies/overlap: checked to apply ALONE against the 0001-0099 working tree. Overlaps (re-anchor when stacked): 0100 (shared ExitRegion tail: keep its tail only for
+targets for which SlotFor returns nullptr), 0103 (chaining: its EmitChainableExit call first, mine the fallback before EmitDirectDispatch), 0105 (check_pending_signals
+parameter: EmitLowSlotDispatch always emits the check), 0106 (out-of-line CBZ/TBZ stubs call EmitDirectDispatch: switch them to EmitLowSlotDispatch too), and any patch that
+adds lines at the start of SetTranslatedAndUnlock/InvalidateGuestRange (0103). Heavy-tier exits keep EmitDirectDispatch.
+Verified against the real source: TranslationCache API (GetHostCodePtr returns const atomic<HostCodeAddr>*; HostCodeAddr is uint32_t on x86-64), GuestCodeEntry::Kind names,
+kEntryExitGeneratedCode via runtime_library.h, assembler Emit8/Emit32 public, Assembler::Cmpb/Jcc32 as used by EmitDirectDispatch, ExecuteGuest handling of kEntryStop.
+UNVERIFIED: (1) not compiled or run (git apply --check only); (2) the new tests' assumptions: TryLiteTranslateRegion stop_pc of a region ending in an unconditional b, that
+install_size() of the old form is larger (EXPECT_GT), SetPendingSignalsStatusAtomic/kPendingSignalsDisabled visible in the test TU, TestingRunGeneratedCode leaving the
+stub's real slot cleared (TestingClearStop) which is harmless for the shadow; (3) MAP_32BIT availability/behaviour under the Android bionic x86-64 host and that the host
+code pool (not the slots) is what must stay below 4 GB; (4) the `jmp [abs32]` encoding ff 24 25 disp32 (standard, unrun); (5) Android.bp/BUILD needs nothing:
+low_slot_table.h is header-only.
 
 ---
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
 new file mode 100644
 --- /dev/null
 +++ b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,225 @@
 +/*
 + * Copyright (C) 2026 apklayer
 + *
@@ -53,24 +57,32 @@ new file mode 100644
 +// apklayer patch (0118): the low-memory shadow of the translation-cache slots used by lite region exits.
 +//
 +// WHY. An exit of a lite region (EmitDirectDispatch) loads the code address of its target from the TranslationCache slot of that guest pc:
-+// `movabs rcx, slot; mov ecx, [rcx]; jmp rcx`. The slot lives in a per-16MB-guest-range table block that sits at a high mmap address, so
-+// the address needs the 10-byte movabs. Here every exit TARGET gets one 8-byte slot in a small arena mapped with MAP_32BIT (below 2 GB,
-+// so a sign-extended disp32 reaches it) and the exit is `jmp qword ptr [abs32]` (7 bytes, no rcx, no pointer to load first).
++// `movabs rcx, slot; mov ecx, [rcx]; jmp rcx`. The slot (a 4-byte HostCodeAddr in a 64 MB memfd-backed child table of TableOfTables) sits
++// at a high mmap address, so the address needs the 10-byte movabs. Here every exit TARGET gets one 8-byte slot in a small arena mapped
++// with MAP_32BIT (below 2 GB, so a sign-extended disp32 reaches it) and the exit is `jmp qword ptr [abs32]` (7 bytes, no rcx, no pointer
++// to load first). The slot is 8 bytes (the 32-bit HostCodeAddr zero-extended) so that one jmp loads it.
 +//
 +// WHAT THE SLOT HOLDS. Either the host code address of the lite/heavy region published for that pc, or kEntryExitGeneratedCode (the
-+// generic exit: rax = pc, the dispatcher loop looks the pc up, translates it, runs it). The exit code sets rax = pc first, so both are
-+// entered the way the real slot's content was. Everything else the real slot can hold (wrapper, interpreted entry, "being translated")
-+// is NOT mirrored: those targets take the dispatcher loop, which handles them as before. A target that is never published as lite/heavy
-+// code therefore costs one trip through the loop per exit, like 0103's unpatched chain sites.
++// generic exit: rax = pc, ExecuteGuest looks the pc up in the REAL slot, so kEntryStop, wrappers, interpreter entries, "translating"
++// all behave exactly as before, just one dispatcher trip later). Only kLiteTranslated / kHeavyOptimized publications are mirrored.
 +//
-+// KEEPING IT TRUE. TranslationCache::SetTranslatedAndUnlock calls OnPublished after the real slot is set (and its lock released);
-+// TranslationCache::InvalidateGuestRange calls OnInvalidated before and after its work. OnInvalidated resets every slot whose region
-+// overlaps [start, end) to the generic exit. An epoch counter closes the race "publish hook runs after a later invalidation": a publish
-+// re-reads the real slot and applies only if no invalidation happened between that read and the store (a bounded retry loop).
-+// One leaf mutex (never held while calling into the cache), slot stores are release stores of aligned 8 bytes.
++// KEEPING IT TRUE. All real slot transitions happen under TranslationCache::mutex_ (SetStop/TestingClearStop only touch a not-translated
++// pc, which the shadow holds as generic anyway). The two hooks run under that mutex too, so the shadow and the real slot change
++// atomically with respect to each other (lock order: cache mutex_ -> mutex_ here; nothing here calls back into the cache except the
++// lock-free GetHostCodePtr read):
++//   - SetTranslatedAndUnlock: OnPublished(pc, ...) on every return (also the early return of an invalidated translation): the shadow
++//     becomes the real slot value if that equals the published lite/heavy code, else the generic exit.
++//   - InvalidateGuestRange: OnInvalidated(start, end) resets every shadow region overlapping [start, end) (same overlap rule as the cache's
++//     loop: pc + guest_size > start && pc < end) to the generic exit.
++// Paths that change the real slot but are NOT mirrored, and why that is exact: LockForTranslationUnsafe (kEntryTranslating: also used by
++// gear-up, where the old lite region stays valid code until its replacement is published or the range is invalidated; a gear-up
++// translation abandoned by an unrelated invalidation ends in the early return of SetTranslatedAndUnlock, which resets the shadow),
++// AddAndLockForWrapping/SetWrappedAndUnlock (entry is new, the shadow is generic), AddUnsafe, SetStop/TestingClearStop.
++// Host code is never freed or reused (CodePool), so a thread that still jumps to an older lite region only runs valid, old code, exactly
++// as with a stale real-slot load.
 +//
-+// Falls back to EmitDirectDispatch when the arena cannot be mapped below 2 GB or is full. ON unless BERBERIS_LOW_SLOT_TABLE=off
-+// (property berberis.low_slot_table=off).
++// Falls back to EmitDirectDispatch when the arena cannot be mapped below 2 GB (or not on an x86-64 host) or is full. ON unless
++// BERBERIS_LOW_SLOT_TABLE=off (property berberis.low_slot_table=off).
 +
 +#ifndef BERBERIS_RUNTIME_PRIMITIVES_LOW_SLOT_TABLE_H_
 +#define BERBERIS_RUNTIME_PRIMITIVES_LOW_SLOT_TABLE_H_
@@ -82,10 +94,10 @@ new file mode 100644
 +#include <cstring>
 +#include <map>
 +#include <mutex>
-+#include <vector>
 +
 +#include "berberis/base/config_globals.h"
 +#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"
 +#include "berberis/runtime_primitives/host_code.h"
 +#include "berberis/runtime_primitives/translation_cache.h"
 +
@@ -126,46 +138,39 @@ new file mode 100644
 +    return entry.slot;
 +  }
 +
-+  // Runs after the real slot of pc was set. is_code: published as lite/heavy translated code (else the pc is not mirrored).
++  // Called by SetTranslatedAndUnlock with TranslationCache::mutex_ held, after the real slot of pc was (or was not) set.
++  // is_code: published as lite/heavy translated code (else the pc is not mirrored).
 +  void OnPublished(GuestAddr pc, uint32_t guest_size, bool is_code, HostCodeAddr code) {
-+    for (int attempt = 0; attempt < 8; ++attempt) {
-+      uint64_t epoch = epoch_.load(std::memory_order_acquire);
-+      bool still_current = is_code && RealSlotCode(pc) == code;
-+      std::lock_guard<std::mutex> lock(mutex_);
-+      if (epoch_.load(std::memory_order_relaxed) != epoch) {
-+        continue;  // an invalidation ran meanwhile: look at the real slot again
-+      }
-+      Entry& entry = entries_[pc];
-+      entry.size = guest_size;
-+      if (guest_size > max_size_) {
-+        max_size_ = guest_size;
-+      }
-+      entry.host = still_current ? code : 0;
-+      if (entry.slot != nullptr) {
-+        Store(entry.slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
-+      }
-+      return;
-+    }
-+    // Contended with invalidations 8 times: leave the pc on the generic exit (always safe).
 +    std::lock_guard<std::mutex> lock(mutex_);
-+    Entry& entry = entries_[pc];
-+    entry.host = 0;
++    auto it = entries_.find(pc);
++    if (it == entries_.end()) {
++      if (!is_code) {
++        return;  // not mirrored and nothing to reset
++      }
++      it = entries_.emplace(pc, Entry{}).first;
++    }
++    Entry& entry = it->second;
++    entry.size = guest_size;
++    if (guest_size > max_size_) {
++      max_size_ = guest_size;
++    }
++    entry.host = (is_code && RealSlotCode(pc) == code) ? code : 0;
 +    if (entry.slot != nullptr) {
-+      Store(entry.slot, kEntryExitGeneratedCode);
++      Store(entry.slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
 +    }
 +  }
 +
-+  // Every region overlapping [start, end) goes back to the generic exit.
++  // Called by InvalidateGuestRange with TranslationCache::mutex_ held, before it resets the real slots:
++  // every region overlapping [start, end) goes back to the generic exit.
 +  void OnInvalidated(GuestAddr start, GuestAddr end) {
 +    std::lock_guard<std::mutex> lock(mutex_);
-+    epoch_.fetch_add(1, std::memory_order_acq_rel);
 +    GuestAddr from = start > max_size_ ? start - max_size_ : 0;
 +    for (auto it = entries_.lower_bound(from); it != entries_.end() && it->first < end; ++it) {
 +      Entry& entry = it->second;
-+      if (entry.host == 0 && entry.slot == nullptr) {
-+        continue;
++      if (entry.host == 0) {
++        continue;  // nothing mirrored (the slot, if any, already holds the generic exit)
 +      }
-+      if (it->first + (entry.size != 0 ? entry.size : 1) <= start) {
++      if (it->first + entry.size <= start) {
 +        continue;
 +      }
 +      entry.host = 0;
@@ -189,10 +194,9 @@ new file mode 100644
 +    uint32_t size = 0;      // guest bytes of the region
 +  };
 +
-+  // UNVERIFIED: the accessor of the real slot (0100/0103 use TranslationCache::GetHostCodePtr(pc) returning a pointer to an atomic
-+  // HostCodePiece whose .code the generated dispatch loads). If the name or the type differs, this is the only line to change.
++  // The real slot (lock-free read of the TableOfTables cell, no TranslationCache lock).
 +  static HostCodeAddr RealSlotCode(GuestAddr pc) {
-+    return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load().code;
++    return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load();
 +  }
 +
 +  static void Store(uint64_t* slot, HostCodeAddr code) {
@@ -203,6 +207,7 @@ new file mode 100644
 +  static constexpr size_t kMaxChunks = 16;        // 16 MB of low address space at most, 2M targets
 +
 +  uint64_t* AllocateSlot() {  // mutex_ held
++#if defined(__x86_64__) && defined(MAP_32BIT)
 +    if (chunk_used_ == chunk_capacity_) {
 +      if (chunks_ >= kMaxChunks) {
 +        return nullptr;
@@ -224,11 +229,13 @@ new file mode 100644
 +    }
 +    ++used_;
 +    return &chunk_[chunk_used_++];
++#else
++    return nullptr;  // no low mapping on this host: callers fall back to EmitDirectDispatch
++#endif
 +  }
 +
 +  std::mutex mutex_;
 +  std::map<GuestAddr, Entry> entries_;
-+  std::atomic<uint64_t> epoch_{0};
 +  uint32_t max_size_ = 0;
 +  uint64_t* chunk_ = nullptr;
 +  size_t chunk_used_ = 0;
@@ -237,7 +244,7 @@ new file mode 100644
 +  size_t used_ = 0;
 +};
 +
-+// Scope guards for the two TranslationCache paths (declared before the cache's lock_guard, so they run after the lock is released).
++// Scope guard for SetTranslatedAndUnlock: declared right after its lock_guard, so it runs (on every return) with the cache mutex held.
 +class LowSlotPublishScope {
 + public:
 +  LowSlotPublishScope(GuestAddr pc, uint32_t guest_size, bool is_code, HostCodeAddr code)
@@ -253,55 +260,46 @@ new file mode 100644
 +  HostCodeAddr code_;
 +};
 +
-+class LowSlotInvalidateScope {
-+ public:
-+  LowSlotInvalidateScope(GuestAddr start, GuestAddr end) : start_(start), end_(end) {
-+    LowSlotTable::GetInstance()->OnInvalidated(start_, end_);  // before: no stale entry while the real slots are being reset
-+  }
-+  ~LowSlotInvalidateScope() { LowSlotTable::GetInstance()->OnInvalidated(start_, end_); }
-+  LowSlotInvalidateScope(const LowSlotInvalidateScope&) = delete;
-+  LowSlotInvalidateScope& operator=(const LowSlotInvalidateScope&) = delete;
-+
-+ private:
-+  GuestAddr start_;
-+  GuestAddr end_;
-+};
-+
 +}  // namespace berberis
 +
 +#endif  // BERBERIS_RUNTIME_PRIMITIVES_LOW_SLOT_TABLE_H_
 diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
 --- a/runtime_primitives/translation_cache.cc
 +++ b/runtime_primitives/translation_cache.cc
-@@ -3,6 +3,7 @@
- #include "berberis/base/config_globals.h"
- #include "berberis/base/forever_alloc.h"
+@@ -28,6 +28,7 @@
  #include "berberis/guest_state/guest_addr.h"
-+#include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
  #include "berberis/runtime_library/runtime_library.h"
  #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
  
-@@ -13,11 +14,16 @@
-                                               uint32_t guest_size,
-                                               GuestCodeEntry::Kind kind,
-                                               HostCodePiece code) {
-+  // apklayer patch (0118): after the work below and the release of mutex_ (destroyed first), mirror the slot into the low table.
-+  LowSlotPublishScope low_slot_scope(
-+      pc, guest_size, kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized, code.code);
+ namespace berberis {
+ 
+@@ -105,6 +106,12 @@
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
    std::lock_guard<std::mutex> lock(mutex_);
-   CHECK(entry);
- }
++  // apklayer patch (0118): runs on every return below, still under mutex_ (destroyed before `lock`): mirrors the real slot into the low table.
++  LowSlotPublishScope low_slot_scope(
++      pc,
++      guest_size,
++      kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++      code.code);
+ 
+   auto current = entry->host_code->load();
+ 
+@@ -265,6 +272,8 @@
  
  bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
-+  // apklayer patch (0118): the low slots of [start, end) go back to the generic exit before and after the real slots are reset.
-+  LowSlotInvalidateScope low_slot_invalidate_scope(start, end);
    std::lock_guard<std::mutex> lock(mutex_);
-   bool invalidated = false;
- }
++  // apklayer patch (0118): the low slots of the regions overlapping [start, end) go back to the generic exit, atomically with the real slots.
++  LowSlotTable::GetInstance()->OnInvalidated(start, end);
+ 
+   // Also invalidate all entries being translated, since they may possibly overlap with the
+   // start/end invalidation range. Technically, in the current implementation where we only
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -228,6 +228,8 @@
+@@ -192,6 +192,8 @@
  
    void ExitGeneratedCode(GuestAddr target);
    void ExitRegion(GuestAddr target);
@@ -321,30 +319,32 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/
  
  namespace berberis {
  
-@@ -133,12 +134,36 @@
-   fp_dirty_ = fp_dirty;
+@@ -138,11 +139,38 @@
    recovery_exits_.clear();
  }
  
 +// apklayer patch (0118): the dispatch of ExitRegion through the low slot of the target (runtime_primitives/low_slot_table.h):
 +//   movabs rax, target ; cmp byte [rbp+pending_signals_status], P ; je kEntryExitGeneratedCode ; jmp qword ptr [abs32 slot]
-+// 30 bytes against 37. The slot holds the target's published lite/heavy code, else kEntryExitGeneratedCode (rax = pc, the dispatcher
-+// loop resolves it). Same register contract as EmitDirectDispatch (rax = pc on every path; rcx is not touched, which is allowed: it is free).
++// 30 bytes against EmitDirectDispatch's 37. The slot holds the target's published lite/heavy code, else kEntryExitGeneratedCode (rax = pc,
++// the dispatcher loop resolves it). Same register contract as EmitDirectDispatch (rax = pc on every path; rcx is not touched, it is free).
 +bool LiteTranslator::EmitLowSlotDispatch(GuestAddr target) {
-+  if (!LowSlotTableEnabled()) {
++  if (!LowSlotTableEnabled() || IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
 +    return false;
 +  }
 +  uint64_t* slot = LowSlotTable::GetInstance()->SlotFor(target);
 +  if (slot == nullptr || !LowSlotTable::IsLowAddress(slot)) {
 +    return false;
 +  }
-+  const uint32_t abs32 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));
++  const int32_t abs32 = static_cast<int32_t>(reinterpret_cast<uintptr_t>(slot));
 +  as_.Movq(as_.rax, target);
 +  const int32_t offset = offsetof(ThreadState, pending_signals_status);
 +  as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
 +  as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
 +  // jmp qword ptr [disp32]: ff /4, ModRM 00 100 100 (SIB follows), SIB 00 100 101 (no index, no base: disp32), disp32 sign-extended.
-+  as_.Byte(0xff, 0x24, 0x25, abs32 & 0xff, (abs32 >> 8) & 0xff, (abs32 >> 16) & 0xff, (abs32 >> 24) & 0xff);
++  as_.Emit8(0xff);
++  as_.Emit8(0x24);
++  as_.Emit8(0x25);
++  as_.Emit32(abs32);
 +  return true;
 +}
 +
@@ -362,9 +362,19 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -37300,4 +37300,168 @@
+@@ -35,6 +35,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+@@ -50775,6 +50776,182 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
  
-++// apklayer patch (0118): exits through the low slot table (berberis.low_slot_table). The table is only touched through the real
++// apklayer patch (0118): exits through the low slot table (berberis.low_slot_table). The table is only touched through the real
 +// TranslationCache publish/invalidate paths, so these tests publish regions the way the runtime does.
 +class Arm64LiteLowSlotTest : public ::testing::Test {
 + protected:
@@ -375,7 +385,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +    MachineCode machine_code;
 +    auto [success, stop_pc] = TryLiteTranslateRegion(
 +        start, &machine_code, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true});
-+    if (!success || stop_pc != end_pc) {
++    if (!success || stop_pc <= start || stop_pc > end_pc) {
 +      return 0;
 +    }
 +    if (size != nullptr) {
@@ -387,20 +397,24 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +      return 0;
 +    }
 +    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
-+    cache->SetTranslatedAndUnlock(start, entry, static_cast<uint32_t>(end_pc - start),
++    cache->SetTranslatedAndUnlock(start,
++                                  entry,
++                                  static_cast<uint32_t>(stop_pc - start),
 +                                  GuestCodeEntry::Kind::kLiteTranslated,
 +                                  {host_code, machine_code.install_size()});
 +    return host_code;
 +  }
 +
++  // A stop stub as the other dispatch tests install it: runs nothing, leaves generated code with rax = pc.
 +  void PublishStop(GuestAddr pc) {
 +    auto* cache = TranslationCache::GetInstance();
 +    GuestCodeEntry* stub = cache->AddAndLockForTranslation(pc, 0);
 +    ASSERT_NE(stub, nullptr);
-+    cache->SetTranslatedAndUnlock(pc, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
++    cache->SetTranslatedAndUnlock(
++        pc, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
 +  }
 +
-+  ThreadState state_;
++  ThreadState state_{};
 +};
 +
 +TEST_F(Arm64LiteLowSlotTest, SlotIsLowStableAndMirrorsPublishAndInvalidate) {
@@ -418,13 +432,20 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +  HostCodeAddr host = TranslateAndPublish(start, start + 4);
 +  ASSERT_NE(host, 0u);
 +  EXPECT_EQ(*slot, uint64_t{host});
-+  // A slot created after the publication starts with the published code.
-+  uint64_t* late = table->SlotFor(start);
-+  EXPECT_EQ(late, slot);
 +  TranslationCache::GetInstance()->InvalidateGuestRange(start + 4, start + 8);  // does not overlap [0,4)
 +  EXPECT_EQ(*slot, uint64_t{host});
 +  TranslationCache::GetInstance()->InvalidateGuestRange(start + 2, start + 8);  // overlaps the region that began before it
 +  EXPECT_EQ(*slot, uint64_t{kEntryExitGeneratedCode});
++  // A slot created after the publication starts with the published code.
++  static const uint32_t code2[] = {0xd28000e1, 0xd503201f};
++  GuestAddr s2 = ToGuestAddr(code2);
++  HostCodeAddr host2 = TranslateAndPublish(s2, s2 + 4);
++  ASSERT_NE(host2, 0u);
++  uint64_t* slot2 = table->SlotFor(s2);
++  ASSERT_NE(slot2, nullptr);
++  EXPECT_EQ(*slot2, uint64_t{host2});
++  TranslationCache::GetInstance()->InvalidateGuestRange(s2, s2 + 4);
++  EXPECT_EQ(*slot2, uint64_t{kEntryExitGeneratedCode});
 +}
 +
 +// Region A: mov x1,#1 ; b -> B.  Region B: mov x2,#2, then a stop stub. Run A with B published before and after A was translated.
@@ -490,9 +511,9 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +  ASSERT_NE(host_a, 0u);
 +  state_.cpu.insn_addr = a;
 +  state_.cpu.x[2] = 0;
-+  state_.pending_signals_status = kPendingSignalsPresent;
++  SetPendingSignalsStatusAtomic(state_, kPendingSignalsPresent);
 +  TestingRunGeneratedCode(&state_, AsHostCode(host_a), b);
-+  state_.pending_signals_status = kNoPendingSignals;
++  SetPendingSignalsStatusAtomic(state_, kPendingSignalsDisabled);
 +  EXPECT_EQ(state_.cpu.insn_addr, b);
 +  EXPECT_EQ(state_.cpu.x[2], 0u);
 +  TranslationCache::GetInstance()->InvalidateGuestRange(a, a + 24);
@@ -518,7 +539,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +  LowSlotTableTestOverride().store(0);
 +  HostCodeAddr host_off = TranslateAndPublish(a, a + 8, &off_size);
 +  ASSERT_NE(host_off, 0u);
-+  EXPECT_GT(off_size, on_size);  // 7 bytes per dispatching exit (before any padding)
++  EXPECT_GT(off_size, on_size);  // 7 bytes per dispatching exit
 +  for (HostCodeAddr host : {host_on, host_off}) {
 +    state_.cpu.insn_addr = a;
 +    state_.cpu.x[1] = 0;
@@ -528,6 +549,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +  }
 +  TranslationCache::GetInstance()->InvalidateGuestRange(a, stop + 4);
 +}
++
  }  // namespace
  
  }  // namespace berberis

@@ -1,0 +1,461 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] 0124 code placement: THP-backed code pool regions, 32-byte aligned lite loop heads, separate contiguous hot pool for heavy code (berberis.code_placement, default ON)
+
+What: (a) executable pool regions >= 1 MiB are rounded up to 2 MiB multiples and their 2 MiB-aligned interior gets madvise(MADV_HUGEPAGE)
+(shmem THP; needs /sys/kernel/mm/transparent_hugepage/shmem_enabled=advise|always, else silently a no-op); (b) the lite loop head (in-region loop
+preload + back-edge target) gets multi-byte nops up to 24 bytes so it starts a 32 byte block; (c) heavy (gear-up) code, installed by
+InstallTranslated(..., "heavy"), goes to a third pool (GetHotCodePoolInstance, beside the default and cold pools), so it sits in its own
+contiguous run of regions; recovery lookups and ResetAllExecRegions cover it.
+Not needed, therefore not done: region-entry alignment. CodePool::Add already aligns every install to 64 bytes (AlignUp(current_address_, 64)), so
+every region start is a cache line and a 16/32 byte aligned branch target; the MachineCode offsets of an aligned loop head stay valid in memory.
+Risk: LOW-MEDIUM (a new pool in the install and fault-recovery paths) but no semantic change: only the install address of heavy code moves and
+a few nops appear before loop heads.
+Expected: speed 2-5% on Endfield if iTLB walks are the issue (15 MB = ~3700 4K pages > L1 iTLB 64, L2 iTLB ~2K; with THP 8 entries), 0-1% when
+shmem THP is off; loop head alignment and hot adjacency 1-3%; size: +0..24 bytes per loop region. Not measured (offline).
+Test: berberis_code_window_tests (now includes code_placement_test.cc: pure parse/padding/THP-interior tests + hot pool identity), run Endfield
+with the default, then with BERBERIS_CODE_PLACEMENT=off and =off,hugepage / =off,align / =off,hot (bisect); watch RSS (grep AnonHugePages and
+ShmemPmdMapped in /proc/PID/smaps_rollup) and `perf stat -e iTLB-load-misses,L1-icache-load-misses`.
+Off: BERBERIS_CODE_PLACEMENT=off (property berberis.code_placement=off). The value is a left-to-right list separated by , or space: `on` and
+`off` set all sub-knobs, `hugepage`, `align`, `hot` set one on, `nohugepage`, `noalign`, `nohot` one off: `off,hugepage` = only THP.
+
+Based on the 0099 state (hunks made against the real working tree, `git apply --check` clean alone). Overlaps: 0100/0106/0113/0118/0122 change
+what a region emits, not where it is installed: independent. 0103 (if applied): its write alias bookkeeping lives in ExecRegion and is created by
+the same factory for the hot pool; THP does not touch the alias (both mappings share the memfd pages). 0063/0090: the hot pool allocates through
+the same code window (GetExecutableMmapFlags, TryCreate/Create), regions are page aligned, the 2 MiB hugepage interior is only advised, no 2 MiB
+alignment is demanded of the window. Not touched: heavy loop heads (32 byte alignment there needs the heavy code generator), the riscv64
+translator (its InstallTranslated is separate), jcc-over-32-byte-boundary avoidance (Intel Skylake erratum only).
+
+Design notes (checked against the source): the hot pool is a second pool object, not a second region of one pool, because CodePool keeps one
+region and one recovery map. ResetExecRegion on it is safe (same detach logic as the cold pool; the fork path resets all three, and Add() already
+re-creates a region lazily after a plain fork via owner_pid_). The W^X alias is per region and the factory is shared, so nothing special is needed.
+FindRecoveryCode now also asks the hot pool: without that, a fault in heavy code would not find its recovery address.
+
+UNVERIFIED (not compiled here): the whole patch is only `git apply --check`ed. `as_.pc()` (public in assembler/common.h) and `as_.Nop()` are
+verified to exist in the working tree. The THP effect depends on the kernel shmem_enabled policy and on whether the 32-bit code window hands out
+2 MiB aligned mappings (interior may be empty for a 4 MiB region that is only 4 KiB aligned; then the madvise is a no-op). A hot pool maps one
+extra 4 MiB region (address space only) on first use. Heavy partial-prefix installs ("heavy" with a captured back-edge) are hot too, by prefix.
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -767,6 +767,7 @@
+     srcs: [
+         "base/mmap_test.cc",
+         "kernel_api/arm64/code_window_protection_test.cc",
++        "runtime_primitives/code_placement_test.cc",  // apklayer patch (0124)
+         "runtime_primitives/code_pool_test.cc",
+         "runtime_primitives/exec_region_anonymous_test.cc",
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -19,6 +19,7 @@
+ 
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>  // apklayer patch (0124): strcmp
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -50,7 +51,9 @@
+                                 GuestAddr pc,
+                                 size_t size,
+                                 const char* prefix) {
+-  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code);
++  // apklayer patch (0124): heavy (gear-up) code goes to the hot pool (the default pool when code_placement has `nohot`). Recovery lookups cover it.
++  auto* pool = strcmp(prefix, "heavy") == 0 ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
++  HostCodeAddr host_code = pool->Add(machine_code);
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   return {host_code, machine_code->install_size()};
+ }
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -20,6 +20,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ 
+ #if defined(__BIONIC__)
+@@ -42,6 +43,10 @@
+ void ResetAllExecRegions() {
+   GetDefaultCodePoolInstance()->ResetExecRegion();
+   GetColdCodePoolInstance()->ResetExecRegion();
++  // apklayer patch (0124): same as the others; with `nohot` it is the default pool again (a second reset just opens one more region).
++  if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) {
++    GetHotCodePoolInstance()->ResetExecRegion();
++  }
+   GetFunctionWrapperCodePoolInstance()->ResetExecRegion();
+ }
+ 
+@@ -55,6 +60,15 @@
+   return g_cold_code_pool;
+ }
+ 
++// apklayer patch (0124): created on first use (a CodePool maps its first region in the constructor), so with `nohot` nothing is mapped.
++CodePool<ExecRegionAnonymousFactory>* GetHotCodePoolInstance() {
++  if (!GetCodePlacement().hot) {
++    return GetDefaultCodePoolInstance();
++  }
++  static auto* g_hot_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
++  return g_hot_code_pool;
++}
++
+ #if defined(__BIONIC__)
+ CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance() {
+   static auto* g_code_pool = NewForever<CodePool<ExecRegionElfBackedFactory>>();
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -25,6 +25,7 @@
+ 
+ #include "berberis/base/fd.h"
+ #include "berberis/base/mmap.h"
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ 
+ namespace berberis {
+ 
+@@ -51,7 +52,8 @@
+ namespace {
+ 
+ ExecRegion CreateImpl(size_t size, bool fatal) {
+-  size = AlignUpPageSize(size);
++  // apklayer patch (0124): with huge pages a region of 1 MiB or more is a multiple of 2 MiB (see PlacementRegionSize).
++  size = AlignUpPageSize(PlacementRegionSize(size));
+ 
+   // region digitalis
+   // Reserve before creating a memfd, so an exhausted code window fails without
+@@ -109,6 +111,7 @@
+       return ExecRegion{};
+     }
+     CloseHostOwnedFdUnsafe(fd);
++    AdviseHugePages(exec, size);  // apklayer patch (0124): best effort, the write alias shares the memfd pages
+     return ExecRegion{static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size};
+   }
+   // endregion
+@@ -120,6 +123,8 @@
+       static_cast<uint8_t*>(MmapImplOrDie(
+           {.size = size, .prot = PROT_READ | PROT_WRITE, .flags = MAP_SHARED, .fd = fd})),
+       size};
++  // apklayer patch (0124): ask for transparent huge pages on the executable mapping. Best effort.
++  AdviseHugePages(result.begin(), size);
+ 
+   // region digitalis - close with the tag so the fdsan slot is left clean.
+   // CloseUnsafe(fd);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -211,6 +211,9 @@
+ // Use cold code pool to avoid interleaving cold code with hot code, as it induces more cache and
+ // TLB misses (see go/ndkt-two-gear-overhead).
+ [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetColdCodePoolInstance();
++// apklayer patch (0124): pool of heavy (gear-up) code, so it sits in its own contiguous run of regions. With code_placement `nohot`/`off` it is
++// the default pool itself.
++[[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetHotCodePoolInstance();
+ 
+ #if defined(__BIONIC__)
+ [[nodiscard]] CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance();
+diff --git a/runtime_primitives/recovery_code.cc b/runtime_primitives/recovery_code.cc
+--- a/runtime_primitives/recovery_code.cc
++++ b/runtime_primitives/recovery_code.cc
+@@ -70,6 +70,11 @@
+     if (recovery_addr) {
+       return recovery_addr;
+     }
++    // apklayer patch (0124): heavy code lives in the hot pool (the default pool again with `nohot`; a second lookup there just misses).
++    recovery_addr = GetHotCodePoolInstance()->FindRecoveryCode(fault_addr);
++    if (recovery_addr) {
++      return recovery_addr;
++    }
+   }
+   // Extra recovery code is in read-only mode after the init, so we don't need mutexes.
+   // Note, that we cannot simply add extra recovery code to CodePool, since these
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -22,6 +22,7 @@
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ 
+ namespace berberis {
+ 
+@@ -167,6 +168,15 @@
+     }
+   }
+   fp_dirty_ = state.fp_dirty;
++  // apklayer patch (0124): start the loop body on a 32 byte block, with one multi-byte nop run in front of it (executed once per region entry,
++  // never per iteration), only if at most 24 bytes are needed. CodePool::Add installs every region at a 64 byte aligned address, so an offset
++  // that is a multiple of 32 in the MachineCode is one in memory (a different install path only loses the alignment, never correctness).
++  if (GetCodePlacement().align) {
++    const uint32_t pad = PlacementPadding(as_.pc(), kPlacementLoopHeadAlign);
++    if (pad != 0 && pad <= kPlacementMaxLoopHeadPad) {
++      as_.Nop(pad);
++    }
++  }
+   loop_head_ = as_.MakeLabel();
+   as_.Bind(loop_head_);
+ }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_placement.h b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+new file mode 100644
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0124): where translated code is placed (huge pages, loop head alignment, hot pool). Header only, no state but the parsed knob.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_
++
++#include <sys/mman.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// berberis.code_placement / BERBERIS_CODE_PLACEMENT: ON unless `off`. A list (separated by ',' or ' '), evaluated left to right:
++// on / off set all three; hugepage, align, hot set one; nohugepage, noalign, nohot clear one. `off,hugepage` = only huge pages.
++struct CodePlacementConfig {
++  bool hugepage = true;  // madvise(MADV_HUGEPAGE) on the 2 MiB aligned interior of every executable region, sizes rounded up to 2 MiB
++  bool align = true;     // lite loop heads start a 32 byte block (the pool already starts every region on a 64 byte line)
++  bool hot = true;       // heavy (gear-up) code is installed into GetHotCodePoolInstance()
++};
++
++inline CodePlacementConfig ParseCodePlacement(const char* value) {
++  CodePlacementConfig cfg;
++  if (value == nullptr) {
++    return cfg;
++  }
++  const char* p = value;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ') {
++      p++;
++    }
++    const char* end = p;
++    while (*end != '\0' && *end != ',' && *end != ' ') {
++      end++;
++    }
++    const size_t n = static_cast<size_t>(end - p);
++    auto is = [&](const char* word) { return strlen(word) == n && strncmp(p, word, n) == 0; };
++    if (is("on")) {
++      cfg = CodePlacementConfig{};
++    } else if (is("off")) {
++      cfg = CodePlacementConfig{false, false, false};
++    } else if (is("hugepage")) {
++      cfg.hugepage = true;
++    } else if (is("align")) {
++      cfg.align = true;
++    } else if (is("hot")) {
++      cfg.hot = true;
++    } else if (is("nohugepage")) {
++      cfg.hugepage = false;
++    } else if (is("noalign")) {
++      cfg.align = false;
++    } else if (is("nohot")) {
++      cfg.hot = false;
++    }
++    p = end;
++  }
++  return cfg;
++}
++
++inline const CodePlacementConfig& GetCodePlacement() {
++  static const CodePlacementConfig cfg = []() {
++    static const ConfigStr config("BERBERIS_CODE_PLACEMENT", "berberis.code_placement");
++    return ParseCodePlacement(config.get());
++  }();
++  return cfg;
++}
++
++constexpr size_t kPlacementHugePageSize = size_t{2} << 20;
++constexpr uint32_t kPlacementLoopHeadAlign = 32;
++constexpr uint32_t kPlacementMaxLoopHeadPad = 24;  // a longer pad is not worth a 32 byte aligned loop head
++
++// Bytes to add to offset so that it is a multiple of align (a power of two).
++inline uint32_t PlacementPadding(uint32_t offset, uint32_t align) {
++  return (align - (offset & (align - 1))) & (align - 1);
++}
++
++// The part of [addr, addr + size) made of whole 2 MiB pages; false if it is empty.
++inline bool HugePageInterior(uintptr_t addr, size_t size, uintptr_t* begin, uintptr_t* end) {
++  const uintptr_t b = (addr + kPlacementHugePageSize - 1) & ~(kPlacementHugePageSize - 1);
++  const uintptr_t e = (addr + size) & ~(kPlacementHugePageSize - 1);
++  if (e <= b) {
++    return false;
++  }
++  *begin = b;
++  *end = e;
++  return true;
++}
++
++// Region size the exec factory should create for a request: with huge pages a size of 1 MiB or more is rounded up to a multiple of 2 MiB, so
++// that the pool's regions are made of whole huge pages. (Pages are only populated when touched; a THP fault populates 2 MiB at once.)
++inline size_t PlacementRegionSize(size_t size) {
++  if (GetCodePlacement().hugepage && size >= (size_t{1} << 20)) {
++    return (size + kPlacementHugePageSize - 1) & ~(kPlacementHugePageSize - 1);
++  }
++  return size;
++}
++
++// Asks for transparent huge pages on the aligned interior of an executable mapping. Best effort: the kernel ignores it for shmem unless
++// /sys/kernel/mm/transparent_hugepage/shmem_enabled is advise or always (a memfd mapping is shmem). A MAP_HUGETLB / MFD_HUGETLB pool is
++// deliberately not tried: it needs reserved hugetlb pages and fails with ENOMEM on most devices. Returns true if madvise accepted it.
++inline bool AdviseHugePages(const void* addr, size_t size) {
++  if (!GetCodePlacement().hugepage) {
++    return false;
++  }
++  uintptr_t b, e;
++  if (!HugePageInterior(reinterpret_cast<uintptr_t>(addr), size, &b, &e)) {
++    return false;
++  }
++  return madvise(reinterpret_cast<void*>(b), e - b, MADV_HUGEPAGE) == 0;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_PLACEMENT_H_
+diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
+new file mode 100644
+--- /dev/null
++++ b/runtime_primitives/code_placement_test.cc
+@@ -0,0 +1,119 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0124)
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/runtime_primitives/code_placement.h"
++#include "berberis/runtime_primitives/code_pool.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(CodePlacement, ParseDefaultsAndOff) {
++  for (const char* on : {static_cast<const char*>(nullptr), "", "on", "garbage"}) {
++    CodePlacementConfig cfg = ParseCodePlacement(on);
++    EXPECT_TRUE(cfg.hugepage && cfg.align && cfg.hot) << (on ? on : "(null)");
++  }
++  CodePlacementConfig off = ParseCodePlacement("off");
++  EXPECT_FALSE(off.hugepage || off.align || off.hot);
++}
++
++TEST(CodePlacement, ParseListIsLeftToRight) {
++  CodePlacementConfig cfg = ParseCodePlacement("off,hugepage");
++  EXPECT_TRUE(cfg.hugepage);
++  EXPECT_FALSE(cfg.align);
++  EXPECT_FALSE(cfg.hot);
++  cfg = ParseCodePlacement("off align");
++  EXPECT_FALSE(cfg.hugepage);
++  EXPECT_TRUE(cfg.align);
++  cfg = ParseCodePlacement("nohot,noalign");
++  EXPECT_TRUE(cfg.hugepage);
++  EXPECT_FALSE(cfg.align || cfg.hot);
++  cfg = ParseCodePlacement("hugepage,off");  // later wins
++  EXPECT_FALSE(cfg.hugepage);
++  cfg = ParseCodePlacement("off,on,nohot");
++  EXPECT_TRUE(cfg.hugepage && cfg.align);
++  EXPECT_FALSE(cfg.hot);
++}
++
++TEST(CodePlacement, Padding) {
++  EXPECT_EQ(PlacementPadding(0x1000, 32), 0u);
++  EXPECT_EQ(PlacementPadding(0x1001, 32), 31u);
++  EXPECT_EQ(PlacementPadding(0x101f, 32), 1u);
++  EXPECT_EQ(PlacementPadding(0x1010, 32), 16u);
++  for (uint32_t a = 0; a < 100; a++) {
++    EXPECT_EQ((a + PlacementPadding(a, 32)) % 32, 0u);
++    EXPECT_LT(PlacementPadding(a, 32), 32u);
++  }
++}
++
++TEST(CodePlacement, HugePageInterior) {
++  const uintptr_t m = kPlacementHugePageSize;
++  uintptr_t b = 0, e = 0;
++  EXPECT_FALSE(HugePageInterior(0x40000000 + 4096, m, &b, &e));  // less than one aligned page
++  EXPECT_FALSE(HugePageInterior(0x40000000 + 4096, 2 * m - 8192, &b, &e));
++  ASSERT_TRUE(HugePageInterior(0x40000000, 4 * m, &b, &e));
++  EXPECT_EQ(b, 0x40000000u);
++  EXPECT_EQ(e, 0x40000000u + 4 * m);
++  ASSERT_TRUE(HugePageInterior(0x40000000 + 4096, 4 * m, &b, &e));
++  EXPECT_EQ(b, 0x40000000u + m);
++  EXPECT_EQ(e, 0x40000000u + 4 * m);
++}
++
++TEST(CodePlacement, RegionSizeRounding) {
++  if (!GetCodePlacement().hugepage) {
++    EXPECT_EQ(PlacementRegionSize(3 << 20), size_t{3} << 20);
++    return;
++  }
++  EXPECT_EQ(PlacementRegionSize(64 << 10), size_t{64} << 10);  // small sizes are not inflated
++  EXPECT_EQ(PlacementRegionSize(1 << 20), kPlacementHugePageSize);
++  EXPECT_EQ(PlacementRegionSize(3 << 20), size_t{4} << 20);
++  EXPECT_EQ(PlacementRegionSize(4 << 20), size_t{4} << 20);
++}
++
++// madvise on a real anonymous mapping must not crash or change contents, whatever the kernel's THP policy (true or false is fine).
++TEST(CodePlacement, AdviseHugePagesIsHarmless) {
++  const size_t size = 8 * kPlacementHugePageSize;
++  void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(p, MAP_FAILED);
++  memset(p, 0x5a, 4096);
++  (void)AdviseHugePages(p, size);
++  EXPECT_FALSE(AdviseHugePages(p, 4096));  // no whole huge page inside
++  EXPECT_EQ(static_cast<uint8_t*>(p)[100], 0x5a);
++  munmap(p, size);
++}
++
++// The hot pool is a pool of its own unless `nohot`/`off` was asked for, and its code is installed at 64 byte aligned addresses like the default's.
++TEST(CodePlacement, HotPoolIsSeparate) {
++  if (GetCodePlacement().hot) {
++    EXPECT_NE(GetHotCodePoolInstance(), GetDefaultCodePoolInstance());
++    EXPECT_NE(GetHotCodePoolInstance(), GetColdCodePoolInstance());
++  } else {
++    EXPECT_EQ(GetHotCodePoolInstance(), GetDefaultCodePoolInstance());
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
