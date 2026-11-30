@@ -1,0 +1,567 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0201 chain-site patch churn (batched patches, retired sources, flat target table)
+
+What: audit of runtime_primitives/region_chain.h (0103/0150/0163/0187). Per patch ExecRegion::PatchU32 took the global alias mutex, did a
+std::map upper_bound and one plain 32-bit store (the fences are compiler-only on x86: no mfence, no mprotect). Findings:
+ (a) a republish of the same pc already retargets a chained site old code -> new code with ONE store (Apply compares chained_to; no
+     unchain/rechain pair). Nothing to change.
+ (b) NEW: Apply(list)/OnPublished/OnInvalidated queue their stores and write them in one pass, sorted by address, through
+     ExecRegion::PatchU32Many (one alias lock, one alias lookup per run). Same refusal rules, same single store per site; a refused chain
+     falls back to the immediate unchain as before. Site::pending guards against two queued stores for one site.
+ (c) NEW: by_target_ is a flat open-address table (TargetTable, linear probing, pc>>2 multiplicative hash, never erases) instead of
+     std::unordered_map<pc, vector>. Always on (pure data structure).
+ (d) Not done: a dispatch-only single caller still gains from the chain (28-byte exit, no slot load); never-chainable targets (wrappers)
+     are already left on the slot dispatch by QueryTarget/EmitChainableExit.
+ (e) PatchU32 refuses a rel32 whose address&63 > 60 (the field would straddle a line); 0174 ChainSitesFitAt picks install addresses so
+     no site does. No extra fences exist to remove.
+ Finding / fix: when pc was republished (gear-up, heavy, wrapper) the sites of the SUPERSEDED source stayed in sources_ and in by_target_
+ and were re-patched by every later publish/invalidation of their targets (churn, and the by_target_ lists only grew). Not a correctness
+ bug (they were kept exact, the old code is never freed). NEW: RetireSources(pc): at the republish the old source sites (including those of
+ forgotten 0163 versions) are unchained once and marked retired: Apply drops them from the lists, BindIndirect skips them. They stay
+ in sources_ (invalidation of the old range still marks them dead, Successors still lists them). A thread still inside the old code
+ leaves it at its next exit through the dispatcher, exactly as it does with the slot dispatch.
+Switch: berberis.chain_batch=off / BERBERIS_CHAIN_BATCH=off restores the immediate per-site Apply/Unchain and no retirement.
+Risk: (1) a retired region that is still running loses its chains (slower until it exits; correct). (2) the batch writes happen under
+the same mutex_ and before OnPublished/OnInvalidated return (cache lock still held), so invalidation exactness is unchanged: dead
+sites are queued as unchains and flushed before the function returns. (3) state (chained/live/stats) is committed at Flush; a
+pending site is skipped by a second Apply in the same batch.
+Expected gain (estimate): the publish path under the cache lock gets shorter (one lock instead of one per site; fewer lookups with a
+flat table); less memory growth of by_target_. Small in steady state, visible during warm-up bursts. Nothing in generated code changes.
+How to test: ExecRegion.PatchU32ManyMatchesPatchU32 (base/exec_region_test.cc); the 0103/0150/0163 chain tests; run with
+berberis.chain_batch=off and on and compare chain stats (chains/unchains/live): the unchain count rises by the retired sites.
+Dependencies/overlap: touches region_chain.h as a whole (0103, 0150, 0163, 0187 text); base/exec_region.cc PatchU32 (0103);
+chain_sites.h (new ChainBatchEnabled). 0190 (Write non-temporal) is in the same file but separate hunks.
+---
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -126,18 +126,25 @@
+   (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size, getpid()};
+ }
+ 
+-bool ExecRegion::PatchU32(void* exec_addr, uint32_t value, bool unchain) {
++namespace {
++// apklayer patch (0201): one store, AliasMutex held. `cached` remembers the alias of the previous item of a batch (sorted by address).
++bool PatchU32Locked(void* exec_addr, uint32_t value, bool unchain, std::map<uintptr_t, WriteAlias>::iterator* cached) {
+ #if defined(__x86_64__)
+   const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
+   if ((addr & 63) > 60) {
+     return false;
+   }
+-  std::lock_guard<std::mutex> lock(*AliasMutex());
+-  auto it = Aliases()->upper_bound(addr);
+-  if (it == Aliases()->begin()) {
+-    return false;
++  std::map<uintptr_t, WriteAlias>::iterator it;
++  if (cached != nullptr && *cached != Aliases()->end() && addr >= (*cached)->first && addr - (*cached)->first + 4 <= (*cached)->second.size) {
++    it = *cached;
++  } else {
++    it = Aliases()->upper_bound(addr);
++    if (it == Aliases()->begin()) {
++      return false;
++    }
++    --it;
++    if (cached != nullptr) *cached = it;
+   }
+-  --it;
+   const uintptr_t offset = addr - it->first;
+   if (offset + 4 > it->second.size) {
+     return false;
+@@ -148,17 +155,36 @@
+   // One 32-bit mov (the address may be unaligned but is inside one cache line, which x86 stores atomically). Not std::atomic: that needs
+   // 4-byte alignment and the compiler would call libatomic for an under-aligned object.
+   using UnalignedU32 = uint32_t __attribute__((aligned(1)));
+-  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+   *reinterpret_cast<volatile UnalignedU32*>(it->second.write + offset) = value;
+-  __atomic_thread_fence(__ATOMIC_RELEASE);
+   return true;
+ #else
+   (void)exec_addr;
+   (void)value;
+   (void)unchain;
++  (void)cached;
+   return false;
+ #endif
+ }
++}  // namespace
++
++bool ExecRegion::PatchU32(void* exec_addr, uint32_t value, bool unchain) {
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  __atomic_signal_fence(__ATOMIC_SEQ_CST);
++  const bool ok = PatchU32Locked(exec_addr, value, unchain, nullptr);
++  __atomic_thread_fence(__ATOMIC_RELEASE);
++  return ok;
++}
++
++// apklayer patch (0201): one lock and one alias lookup per run of items in the same region; plain stores in the given order (the caller sorts).
++void ExecRegion::PatchU32Many(const PatchU32Item* items, size_t count, bool* ok) {
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto cached = Aliases()->end();
++  __atomic_signal_fence(__ATOMIC_SEQ_CST);
++  for (size_t i = 0; i < count; i++) {
++    ok[i] = PatchU32Locked(items[i].exec_addr, items[i].value, items[i].unchain, &cached);
++  }
++  __atomic_thread_fence(__ATOMIC_RELEASE);
++}
+ 
+ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
+   CHECK_LE(begin(), dst);
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -43,6 +43,35 @@
+   other_exec.Free();
+ }
+ 
++// apklayer patch (0201): PatchU32Many agrees with PatchU32 item by item (refusals included), and writes in the given order.
++TEST(ExecRegion, PatchU32ManyMatchesPatchU32) {
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
++  uint8_t* base = const_cast<uint8_t*>(exec.begin());
++  uint32_t local = 0;
++  ExecRegion::PatchU32Item items[] = {
++      {base + 8, 0x11111111u, true},
++      {base + 64 + 61, 0x22222222u, true},  // crosses a cache line: refused
++      {base + 128, 0x33333333u, true},
++      {&local, 0x44444444u, true},  // in no region: refused
++      {base + 8, 0x55555555u, true},  // same address again: the later value wins
++  };
++  bool many[5];
++  ExecRegion::PatchU32Many(items, 5, many);
++  EXPECT_FALSE(many[1]);
++  EXPECT_FALSE(many[3]);
++  EXPECT_EQ(0u, local);
++  const bool first = many[0];
++  EXPECT_EQ(first, many[2]);
++  EXPECT_EQ(first, many[4]);
++  EXPECT_EQ(first, ExecRegion::PatchU32(base + 8, 0x66666666u, true));
++  if (first) {
++    uint32_t v;
++    memcpy(&v, base + 8, 4);
++    EXPECT_EQ(0x66666666u, v);
++  }
++  exec.Free();
++}
++
+ TEST(ExecRegion, SelfMove) {
+   ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
+   const uint8_t* begin = exec.begin();
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -40,6 +40,15 @@
+   return enabled;
+ }
+ 
++// apklayer patch (0201): batched chain-site patching (one alias lock per publish, retired sites unchained once). berberis.chain_batch=off.
++inline bool ChainBatchEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_CHAIN_BATCH", "berberis.chain_batch");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // True while the chaining registry (RegionChains) tracks publications. Starts as RegionChainingEnabled(); tests switch it on. Also read by
+ // ExecRegion::Detach (a write alias is kept for patching while it is true), so it must not be switched off once a region was chained.
+ inline std::atomic<bool>& RegionChainingActiveFlag() {
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -87,6 +87,14 @@
+   // with the parent); unchain == true (back to the dispatcher exit) is always allowed.
+   static bool PatchU32(void* exec_addr, uint32_t value, bool unchain);
+ 
++  // apklayer patch (0201): PatchU32 for `count` items under one lock; ok[i] is the result of items[i] (same rules, same atomicity).
++  struct PatchU32Item {
++    void* exec_addr;
++    uint32_t value;
++    bool unchain;
++  };
++  static void PatchU32Many(const PatchU32Item* items, size_t count, bool* ok);
++
+   void Detach();
+   void Free();
+ 
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -113,6 +113,7 @@
+   void OnPublished(GuestAddr pc, uint32_t guest_size, bool chainable, HostCodeAddr code, uint32_t host_size) {
+     std::lock_guard<std::mutex> lock(mutex_);
+     std::vector<SitePtr> fresh;
++    RetireSources(pc);  // apklayer patch (0201)
+     // 1. The sites this thread installed since its last publication, inside this region's code, become its sites.
+     CollectFresh(pc, code, host_size, &fresh);
+     if (!fresh.empty()) {
+@@ -124,7 +125,7 @@
+         if (site->ic != nullptr) {
+           indirect_[site->ic][site->way] = site;  // apklayer patch (0150)
+         } else {
+-          by_target_[site->target].push_back(site);
++          by_target_.Get(site->target).push_back(site);
+         }
+         stats_.sites++;
+       }
+@@ -134,15 +135,17 @@
+     if (guest_size > max_published_size_) max_published_size_ = guest_size;
+     ForgetSpecs(pc);  // apklayer patch (0163): the versions specialised from the previous generic code do not belong to this one
+     // 3. Sites waiting for pc (or chained to a region this one replaces), and the new sites to published targets.
+-    auto waiting = by_target_.find(pc);
+-    if (waiting != by_target_.end()) {
+-      Apply(&waiting->second);
++    auto* waiting = by_target_.Find(pc);
++    if (waiting != nullptr) {
++      Apply(waiting, /* flush */ false);
+     }
++    const bool defer = ChainBatchEnabled();
+     for (auto& site : fresh) {
+       if (site->ic == nullptr && site->target != pc) {
+-        Apply(site.get());
++        Apply(site.get(), defer);
+       }
+     }
++    Flush();
+   }
+ 
+   // apklayer patch (0187): the guest pcs the published sites of the region at `pc` go to (the static edges of the call / chain graph; duplicates
+@@ -162,11 +165,11 @@
+   // apklayer patch (0187): the guest pcs of the regions that have a site going to `target`.
+   void Predecessors(GuestAddr target, std::vector<GuestAddr>* out) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    auto it = by_target_.find(target);
+-    if (it == by_target_.end()) {
++    auto* list = by_target_.Find(target);
++    if (list == nullptr) {
+       return;
+     }
+-    for (auto& site : it->second) {
++    for (auto& site : *list) {
+       if (!site->dead && std::find(out->begin(), out->end(), site->source) == out->end()) {
+         out->push_back(site->source);
+       }
+@@ -191,9 +194,9 @@
+     pending.resize(kept);
+     if (published_.erase(pc) != 0) {
+       ForgetSpecs(pc);  // apklayer patch (0163)
+-      auto waiting = by_target_.find(pc);
+-      if (waiting != by_target_.end()) {
+-        Apply(&waiting->second);
++      auto* waiting = by_target_.Find(pc);
++      if (waiting != nullptr) {
++        Apply(waiting);
+       }
+     }
+   }
+@@ -217,7 +220,7 @@
+       if (Overlaps(it->first, it->second.guest_size, start, end)) {
+         for (auto& site : it->second.sites) {
+           site->dead = true;
+-          Unchain(site.get());
++          Unchain(site.get(), ChainBatchEnabled());
+           if (site->ic != nullptr) {
+             indirect_.erase(site->ic);  // apklayer patch (0150)
+           }
+@@ -227,6 +230,7 @@
+         ++it;
+       }
+     }
++    Flush();  // apklayer patch (0201)
+     // apklayer patch (0163): specialised versions whose guest span overlaps are dead (their sites went with the sources above); the sites that
+     // were chained to them go to the generic code, or to another version.
+     for (auto it = specs_.begin(); it != specs_.end();) {
+@@ -246,11 +250,12 @@
+       it = versions.empty() ? specs_.erase(it) : std::next(it);
+     }
+     for (GuestAddr pc : gone) {
+-      auto waiting = by_target_.find(pc);
+-      if (waiting != by_target_.end()) {
+-        Apply(&waiting->second);
++      auto* waiting = by_target_.Find(pc);
++      if (waiting != nullptr) {
++        Apply(waiting, /* flush */ false);
+       }
+     }
++    Flush();
+   }
+ 
+   // apklayer patch (0150): called by LiteIndirectIcFill (generated code, outside every lock) when the indirect exit that owns `e` missed with the
+@@ -286,7 +291,7 @@
+     }
+     for (int w = 0; w < 2; w++) {
+       SitePtr site = ways->second[w];
+-      if (site == nullptr || site->dead || __atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) != kIcEmpty) {
++      if (site == nullptr || site->dead || site->retired || __atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) != kIcEmpty) {
+         continue;
+       }
+       free_way = true;
+@@ -297,7 +302,7 @@
+         e->done = 1;
+         return false;
+       }
+-      by_target_[pc].push_back(site);
++      by_target_.Get(pc).push_back(site);
+       __atomic_store_n(&e->pc[w], pc, __ATOMIC_RELEASE);
+       if (w == 1 || ways->second[1] == nullptr) {
+         e->done = 1;
+@@ -394,17 +399,19 @@
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+-        by_target_[site->target].push_back(site);
++        by_target_.Get(site->target).push_back(site);
+         stats_.sites++;
+       }
+     }
+-    auto waiting = by_target_.find(job.pc);
+-    if (waiting != by_target_.end()) {
+-      Apply(&waiting->second);
++    auto* waiting = by_target_.Find(job.pc);
++    if (waiting != nullptr) {
++      Apply(waiting, /* flush */ false);
+     }
++    const bool defer = ChainBatchEnabled();
+     for (auto& site : fresh) {
+-      Apply(site.get());
++      Apply(site.get(), defer);
+     }
++    Flush();
+     return true;
+   }
+ 
+@@ -418,6 +425,8 @@
+     HostCodeAddr chained_to = 0;
+     bool chained = false;
+     bool dead = false;  // its region was invalidated
++    bool retired = false;   // apklayer patch (0201): its region was replaced at the same pc; the site is back on the dispatcher exit and never chained again
++    bool pending = false;   // apklayer patch (0201): a patch for it sits in ops_
+     IndirectIcEntry* ic = nullptr;  // apklayer patch (0150): the site is way `way` of this indirect inline cache; target is 0 until bound
+     uint8_t way = 0;
+   };
+@@ -539,21 +548,49 @@
+     return pc < end && start < pc + (size != 0 ? size : 1);
+   }
+ 
+-  // Makes the site match what is published for its target: chained to the published chainable region, else on the dispatcher exit.
+-  // Dead sites are dropped from the list. Needs mutex_.
+-  void Apply(std::vector<SitePtr>* sites) {
++  // apklayer patch (0201): a region published again at `pc`: the sites of the code it replaces (and of its specialised versions) are retired.
++  // They go back to the dispatcher exit once (a thread still inside that code leaves it at its next exit, exactly as with the slot
++  // dispatch) and are no longer patched by every publication or invalidation of their targets. They stay in sources_ (invalidation of the
++  // old code's guest range still drops them, Successors still lists them). Needs mutex_.
++  void RetireSources(GuestAddr pc) {
++    if (!ChainBatchEnabled()) {
++      return;
++    }
++    auto range = sources_.equal_range(pc);
++    for (auto it = range.first; it != range.second; ++it) {
++      for (auto& site : it->second.sites) {
++        if (!site->dead && !site->retired) {
++          site->retired = true;
++          Unchain(site.get(), /* defer */ true);
++        }
++      }
++    }
++    Flush();
++  }
++
++  // Makes the sites match what is published for their target: chained to the published chainable region, else on the dispatcher exit.
++  // Dead and retired sites are dropped from the list. Needs mutex_.
++  void Apply(std::vector<SitePtr>* sites, bool flush = true) {
++    const bool defer = ChainBatchEnabled();
+     size_t kept = 0;
+     for (auto& site : *sites) {
+-      if (site->dead) {
++      if (site->dead || site->retired) {
+         continue;
+       }
+-      Apply(site.get());
++      Apply(site.get(), defer);
+       (*sites)[kept++] = site;
+     }
+     sites->resize(kept);
++    if (flush) {
++      Flush();
++    }
+   }
+ 
+-  void Apply(Site* site) {
++  // defer: the store is queued in ops_ (Flush writes the queue); the site keeps its state until then.
++  void Apply(Site* site, bool defer = false) {
++    if (site->pending) {
++      return;
++    }
+     auto it = published_.find(site->target);
+     if (it != published_.end() && it->second.chainable) {
+       const HostCodeAddr code = ChooseTarget(site, it->second.code);  // apklayer patch (0163): a version specialised for the site's facts
+@@ -561,42 +598,160 @@
+         return;
+       }
+       const int64_t disp = static_cast<int64_t>(code) - (reinterpret_cast<int64_t>(site->disp) + 4);
+-      if (disp == static_cast<int32_t>(disp) &&
+-          ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+-        if (!site->chained) stats_.live++;
+-        site->chained = true;
+-        site->chained_to = code;
+-        stats_.chains++;
+-        if (code != it->second.code) stats_.spec_chains++;
+-        return;
++      if (disp == static_cast<int32_t>(disp)) {
++        if (defer) {
++          Queue(site, static_cast<uint32_t>(static_cast<int32_t>(disp)), code, /* unchain */ false);
++          return;
++        }
++        if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
++          CommitChain(site, code);
++          return;
++        }
+       }
+       stats_.refused++;  // fall through: a site chained to older code must not stay there
+     }
+-    Unchain(site);
++    Unchain(site, defer);
++  }
++
++  void CommitChain(Site* site, HostCodeAddr code) {
++    auto it = published_.find(site->target);
++    if (!site->chained) stats_.live++;
++    site->chained = true;
++    site->chained_to = code;
++    stats_.chains++;
++    if (it != published_.end() && code != it->second.code) stats_.spec_chains++;
++  }
++
++  void Queue(Site* site, uint32_t value, HostCodeAddr code, bool unchain) {
++    site->pending = true;
++    ops_.push_back(Op{site, value, code, unchain});
++  }
++
++  // Writes the queued patches: one pass sorted by address (same cache line / page together), one alias lock. A chain that cannot be made
++  // falls back to an immediate unchain, like the unbatched path. Needs mutex_.
++  void Flush() {
++    if (ops_.empty()) {
++      return;
++    }
++    std::sort(ops_.begin(), ops_.end(), [](const Op& a, const Op& b) { return a.site->disp < b.site->disp; });
++    items_.clear();
++    for (const Op& op : ops_) {
++      items_.push_back(ExecRegion::PatchU32Item{op.site->disp, op.value, op.unchain});
++    }
++    std::unique_ptr<bool[]> ok(new bool[ops_.size()]);
++    ExecRegion::PatchU32Many(items_.data(), items_.size(), ok.get());
++    std::vector<Op> ops;
++    ops.swap(ops_);
++    for (size_t i = 0; i < ops.size(); i++) {
++      Op& op = ops[i];
++      op.site->pending = false;
++      if (op.unchain) {
++        if (!ok[i]) {
++          LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", op.site->disp);
++        }
++        CommitUnchain(op.site);
++      } else if (ok[i]) {
++        CommitChain(op.site, op.code);
++      } else {
++        stats_.refused++;
++        Unchain(op.site);
++      }
++    }
+   }
+ 
+   // Puts a chained site back on the dispatcher exit. Needs mutex_.
+-  void Unchain(Site* site) {
+-    if (!site->chained) {
++  void Unchain(Site* site, bool defer = false) {
++    if (!site->chained || site->pending) {
++      return;
++    }
++    if (defer) {
++      Queue(site, static_cast<uint32_t>(site->orig_disp), 0, /* unchain */ true);
+       return;
+     }
+     if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
+-      site->chained = false;
+-      site->chained_to = 0;
+-      stats_.live--;
+-      stats_.unchains++;
++      CommitUnchain(site);
+     } else {
+       // Cannot happen: the alias that patched it is registered until the region is freed. A site that cannot be unchained would
+       // run stale code, so stop here.
+       LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
+     }
+   }
++
++  void CommitUnchain(Site* site) {
++    if (site->chained) {
++      site->chained = false;
++      site->chained_to = 0;
++      stats_.live--;
++      stats_.unchains++;
++    }
++  }
++
++  // apklayer patch (0201): by_target_ as a flat open-address table (linear probing, power-of-two size, never erases): target pc -> sites.
++  class TargetTable {
++   public:
++    std::vector<SitePtr>* Find(GuestAddr pc) {
++      if (slots_.empty()) return nullptr;
++      for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
++        if (slots_[i].used && slots_[i].pc == pc) return &slots_[i].sites;
++        if (!slots_[i].used) return nullptr;
++      }
++    }
++    // Creates the entry if needed (may move every list: no pointer from Find/Get may be held across a Get).
++    std::vector<SitePtr>& Get(GuestAddr pc) {
++      if (count_ * 2 >= slots_.size()) Grow();
++      for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
++        if (slots_[i].used && slots_[i].pc == pc) return slots_[i].sites;
++        if (!slots_[i].used) {
++          slots_[i].used = true;
++          slots_[i].pc = pc;
++          count_++;
++          return slots_[i].sites;
++        }
++      }
++    }
++
++   private:
++    struct Slot {
++      GuestAddr pc = 0;
++      bool used = false;
++      std::vector<SitePtr> sites;
++    };
++    static size_t Hash(GuestAddr pc) { return static_cast<size_t>(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 20); }
++    void Grow() {
++      std::vector<Slot> old;
++      old.swap(slots_);
++      slots_.resize(old.empty() ? 1024 : old.size() * 2);
++      mask_ = slots_.size() - 1;
++      for (Slot& slot : old) {
++        if (!slot.used) continue;
++        for (size_t i = Hash(slot.pc) & mask_;; i = (i + 1) & mask_) {
++          if (!slots_[i].used) {
++            slots_[i] = std::move(slot);
++            break;
++          }
++        }
++      }
++    }
++    std::vector<Slot> slots_;
++    size_t mask_ = 0;
++    size_t count_ = 0;
++  };
++
++  struct Op {
++    Site* site;
++    uint32_t value;
++    HostCodeAddr code;
++    bool unchain;
++  };
++
+   std::mutex mutex_;
+   Stats stats_;
+   std::unordered_map<IndirectIcEntry*, std::array<SitePtr, 2>> indirect_;  // apklayer patch (0150): the sites (ways) of each indirect cache
+   std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites
+-  std::unordered_map<GuestAddr, std::vector<SitePtr>> by_target_;  // target pc -> sites going there
++  TargetTable by_target_;  // target pc -> sites going there (apklayer patch 0201: flat table)
++  std::vector<Op> ops_;    // apklayer patch (0201): queued patches
++  std::vector<ExecRegion::PatchU32Item> items_;
+   uint32_t max_published_size_ = 0;
+   uint32_t max_source_size_ = 0;
+   // apklayer patch (0163): region entry-state cache.

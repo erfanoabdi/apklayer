@@ -1,0 +1,168 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: syscall fast path stage 2: more no-disabler syscalls, raw host call for blocking ones (0205, berberis.syscall_fast2)
+
+What: extends RunGuestSyscall (kernel_api/arm64/syscall_emulation.cc). Table 1 (joins 0142's TrySvcFast, no pending-signals disabler, one raw
+host syscall): lseek, pread64, pwrite64, getrusage, getcpu, getppid, sched_getaffinity, clock_getres, mincore, prlimit64, sysinfo, times. All
+scalar or kernel-dereferenced pointers (bad pointer = -EFAULT from the kernel, never a host SIGSEGV), same LP64 layout, plain syscall(N,...)
+in the generated table. pread64/pwrite64 fail ESPIPE at once on pipes/sockets/ttys and do not sleep interruptibly on files.
+Table 2 (keeps ScopedPendingSignalsDisabler, so a signal still runs its guest handler inside the blocked call and EINTR/restart behave as
+before): read, write, readv, writev, nanosleep, clock_nanosleep, ppoll, futex (incl. WAIT, after the existing BSS-pad workaround), recvfrom,
+sendto, fsync, fdatasync: the dispatch switch, glibc syscall() and errno write/restore are replaced by one raw syscall; x0 gets the kernel's
+-errno (identical to the generic -1/errno encoding). Skipped under BERBERIS_LOG_SYSCALLS and kInstrumentSyscalls.
+Already covered elsewhere (not redone): 0142 = getpid/gettid/getuid/sched_yield/madvise/futex WAKE without disabler; 0169 = getpid cache (placed
+first) and the thread lookup; clock_gettime/gettimeofday already use the host vDSO into a host buffer (existing code). Not moved out of the
+disabler on purpose: the store into the guest buffer can fault, and a host SIGSEGV with pending signals enabled and no recovery entry is
+fatal; the disabler is two uncontended CAS (~10 ns) so the loss is small. getcpu is raw here (the kernel writes the pointers), unlike a vDSO call.
+Left generic: epoll_pwait/ioctl/prctl/sigaltstack/mmap family (custom code or conversions), tgkill/kill (self-signal logging and delivery order).
+
+Risk: table 1: a signal arriving during the call is queued and delivered right after (as 0142). The one assumption is that pread64/pwrite64/
+lseek etc. do not block in an interruptible sleep; true for regular files, ESPIPE otherwise (a pread on an exotic blocking character device
+would delay a guest signal until it returns). Table 2: nothing changes for signals (disabler kept); only errno is no longer touched at all.
+Expected gain (estimate): 10-30 ns per table-2 call (of ~200+ ns), 40-80 ns per table-1 call (pread64 asset reads, lseek, getrusage/getcpu
+polling); small overall, the syscall itself dominates.
+
+How to test: SvcFast2.FileOffsetsAndErrors in kernel_api/arm64/svc_fast_test.cc (passes with BERBERIS_SYSCALL_FAST2=off); existing
+futex_eintr_test covers table 2 futex WAIT interruption. Switch: BERBERIS_SYSCALL_FAST2=off / berberis.syscall_fast2=off (or 0); default ON.
+
+Dependencies/overlap: requires 0142 (RawHostSyscall, TrySvcFast, SvcFastEnabled; BERBERIS_SVC_FAST=off also disables table 1). 0169 untouched.
+---
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -384,6 +384,63 @@
+   return ret;
+ }
+ 
++// apklayer patch (0205): second stage, berberis.syscall_fast2=off / BERBERIS_SYSCALL_FAST2=off (or 0) disables it (default ON).
++// Table 1: non-blocking syscalls whose arguments are scalars or pointers that only the KERNEL dereferences (a bad guest pointer is
++// EFAULT, never a host SIGSEGV), identical layout on arm64 and x86-64 (LP64), no translation in the generated table (plain syscall(N,...)).
++// They join 0142's list and run without the pending-signals disabler. pread64/pwrite64 return ESPIPE at once on pipes/sockets/ttys and do
++// not sleep interruptibly on files. Returns the host number or -1.
++inline long HostNrNonBlocking(long guest_nr) {
++  switch (guest_nr) {
++    case 62: return 8;     // lseek
++    case 67: return 17;    // pread64
++    case 68: return 18;    // pwrite64
++    case 165: return 98;   // getrusage
++    case 168: return 309;  // getcpu (the kernel stores the two ints)
++    case 173: return 110;  // getppid
++    case 123: return 204;  // sched_getaffinity
++    case 114: return 229;  // clock_getres
++    case 232: return 27;   // mincore
++    case 261: return 302;  // prlimit64
++    case 179: return 99;   // sysinfo
++    case 153: return 100;  // times
++    default: return -1;
++  }
++}
++
++// Table 2: syscalls that may sleep or be interrupted. They keep the ScopedPendingSignalsDisabler (a signal must run its guest handler at
++// once, inside the blocked call), so only the dispatch switch, glibc's syscall() and the errno round trip are skipped: one raw host syscall,
++// -errno straight into x0 (the generic path converts -1/errno to the same value). Every entry is a plain syscall(N,...) in the table.
++inline long HostNrBlocking(long guest_nr) {
++  switch (guest_nr) {
++    case 63: return 0;     // read
++    case 64: return 1;     // write
++    case 65: return 19;    // readv
++    case 66: return 20;    // writev
++    case 101: return 35;   // nanosleep
++    case 115: return 230;  // clock_nanosleep
++    case 73: return 271;   // ppoll
++    case 98: return 202;   // futex (the BSS workaround below still runs first)
++    case 207: return 45;   // recvfrom
++    case 206: return 44;   // sendto
++    case 82: return 74;    // fsync
++    case 83: return 75;    // fdatasync
++    default: return -1;
++  }
++}
++
++bool SvcFast2Enabled() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_SYSCALL_FAST2", "berberis.syscall_fast2");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
+ // Returns true and sets x0 when the syscall was handled. Host numbers: getpid 39, gettid 186, sched_yield 24, madvise 28, futex 202.
+ // Why each is safe without the generic wrapper (which exists for signals that interrupt a blocking call, errno hygiene and guest-memory
+ // faults): none of them blocks, so no EINTR/ERESTART exists; the helper dereferences no guest pointer, so no SIGSEGV can arrive here; a
+@@ -419,8 +476,13 @@
+                               static_cast<long>(x[4]), static_cast<long>(x[5]));
+       break;
+     }
+-    default:
+-      return false;
++    default: {
++      long host_nr = SvcFast2Enabled() ? HostNrNonBlocking(static_cast<long>(x[8])) : -1;  // apklayer patch (0205)
++      if (host_nr < 0) return false;
++      result = RawHostSyscall(host_nr, static_cast<long>(x[0]), static_cast<long>(x[1]), static_cast<long>(x[2]), static_cast<long>(x[3]),
++                              static_cast<long>(x[4]), static_cast<long>(x[5]));
++      break;
++    }
+   }
+   state->cpu.x[0] = result;
+   return true;
+@@ -599,6 +661,16 @@
+     }
+   }
+ 
++  // apklayer patch (0205): table 2, one raw host syscall under the disabler (see HostNrBlocking). Not with logging/instrumentation.
++  if (!kInstrumentSyscalls && SvcFast2Enabled() && !GuestSyscallLogEnabled()) {
++    long host_nr = HostNrBlocking(guest_nr);
++    if (host_nr >= 0) {
++      state->cpu.x[0] = RawHostSyscall(host_nr, state->cpu.x[0], state->cpu.x[1], (guest_nr == kGuestNrFutex) ? futex_arg3 : state->cpu.x[2],
++                                       state->cpu.x[3], state->cpu.x[4], state->cpu.x[5]);
++      return;
++    }
++  }
++
+   ReportGuestSyscall(state, guest_nr);  // apklayer patch: logging only (BERBERIS_LOG_SYSCALLS)
+   ReportGuestSelfSignal(state, guest_nr);  // apklayer patch: logs only, before the signal is sent (it may end the process)
+   long result = RunGuestSyscallImpl(guest_nr,
+diff --git a/kernel_api/arm64/svc_fast_test.cc b/kernel_api/arm64/svc_fast_test.cc
+--- a/kernel_api/arm64/svc_fast_test.cc
++++ b/kernel_api/arm64/svc_fast_test.cc
+@@ -23,6 +23,7 @@
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
++#include <cstdlib>
+ 
+ #include <cerrno>
+ #include <cstdint>
+@@ -75,6 +76,28 @@
+   EXPECT_EQ(Run(st, 98, 8, FUTEX_WAKE_PRIVATE, 1), static_cast<uint64_t>(-EFAULT));
+ }
+ 
++// apklayer patch (0205): table 1 (no GuestThread needed). Passes with BERBERIS_SYSCALL_FAST2=off too.
++TEST(SvcFast2, FileOffsetsAndErrors) {
++  ThreadState st{};
++  char path[] = "/tmp/svcfast2XXXXXX";
++  int fd = mkstemp(path);
++  ASSERT_GE(fd, 0);
++  unlink(path);
++  const char msg[] = "hello";
++  errno = 4321;
++  EXPECT_EQ(Run(st, 68, fd, reinterpret_cast<uint64_t>(msg), 5), 5u);
++  char buf[8] = {};
++  st.cpu.x[3] = 0;
++  EXPECT_EQ(Run(st, 67, fd, reinterpret_cast<uint64_t>(buf), 5), 5u);
++  EXPECT_STREQ(buf, "hello");
++  EXPECT_EQ(Run(st, 62, fd, 0, SEEK_END), 5u);
++  EXPECT_EQ(errno, 4321);
++  EXPECT_EQ(Run(st, 67, fd, 8, 5), static_cast<uint64_t>(-EFAULT));
++  EXPECT_EQ(Run(st, 62, 9999, 0, 0), static_cast<uint64_t>(-EBADF));
++  EXPECT_EQ(Run(st, 173), static_cast<uint64_t>(getppid()));
++  close(fd);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

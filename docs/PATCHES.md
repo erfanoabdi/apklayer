@@ -452,3 +452,18 @@ All default ON with a `berberis.<name>=off` switch unless noted.
 - 0191 `shadow_compact`: live shadow frames capped at 512 (8 KB), RMW depth update.
 - 0192 `lite_simd_compact`: shorter SSE equivalents (movups/xorps/..), xmm4-7 temps first, MaskLow64 as one movq, FP ops with memory operands. Overlaps 0155 (both subclass the assembler).
 Merge conflicts to settle first: 0150/0157/0167/0185 (indirect dispatch), 0170/0191/0158/0129 (BL/RET), 0177/0178/0182 (registers), 0183/0192/0137 (SIMD handlers), 0155/0192 (assembler subclass), insn JSON (0152/0153/0175).
+
+### binary_translation 0193-0208 (eighth/ninth batch: re-translation and overhead; written against the full merge, unbuilt)
+All default ON with a `berberis.<name>=off` switch. Reports so far (0193, 0196, 0198, 0200, 0203 still pending when written):
+- 0194 `tier_memory`: per-library-offset tier verdicts (heavy / settle-lite / cold) persisted next to 0156's hot list; regions start in their final tier; hot pool at first translation.
+- 0195 `lite_fwd_chain_unchecked`: forward chained exits without the pending-signals test (13 bytes less per exit).
+- 0197 `lean_bookkeeping`: telemetry clocks and perf-map records only in `berberis.telemetry=detail`; two small trims in 0163/0103.
+- 0199 `heavy_predict`: per-feature-bucket success statistics skip heavy compiles that never paid (probe every 16th).
+- 0201 `chain_batch`: batched chain-site stores (`ExecRegion::PatchU32Many`), retire superseded source sites, flat `by_target_`.
+- 0202 `interp_batch`: after two failed attempts keep interpreting through never-translated sequential pcs.
+- 0204 `thread_light`: ThreadState block cache (16 slots), fewer syscalls per guest thread, tid cache 512 slots.
+- 0205 `syscall_fast2`: raw host syscalls for lseek/pread/pwrite/... (no signal window) and read/write/futex/... (window kept).
+- 0206 `wrapper_fast`: gl*/egl*/vk* host calls skip the errno wrapper and the MXCSR mirror.
+- 0207 `tc_shard`: 16 shards of the translation state; lock order `mutex_` -> shards ascending -> module locks.
+- 0208 `translate_arena`: recycled per-region vectors, inline LazyValues.
+- fix-full-merge-detload.diff: `kWindowLo/Hi` as uint64_t (the i386 host variants of base/ failed to compile det_load.h).

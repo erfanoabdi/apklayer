@@ -1,0 +1,363 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0199 static predictor of heavy-tier benefit (skip heavy compiles that almost never paid)
+
+What: new runtime/arm64/heavy_predict.{h,cc}. When a hot lite region trips its counter (berberis_HandleLiteCounterThresholdReached, after
+0147's OnThreshold said kGearUp), the guest words of the region give a feature bucket (128 buckets: size class, backward branch, memory share
+>= 35%, FP/SIMD share >= 25%, has calls, 4+ conditional exits). A small atomic table counts per bucket the heavy outcomes and how many paid
+(heavy code installed and >= 20% smaller than the lite code of the region, from GearUpInfo.host_size). A bucket with >= 8 outcomes and
+paid*8 <= tries is skipped: skip_heavy = true, i.e. the same path as 0147's kSettle (settled lite, no counter, no bg_gearup Submit). Feedback
+is recorded in GearUpTranslateEx around HeavyOptimizeAndInstallRegion (a failed heavy compile, a compile the 0162 cost model answered with lite,
+and one that is not smaller all count as "did not pay"). Counters halve at 64 outcomes (adaptive). Every 16th skip of a bucket goes through
+anyway (probe), because skipped regions give no outcome. Never skipped: a region with a backward branch and >= 100 entries counted so far.
+Switch: berberis.heavy_predict=off / BERBERIS_HEAVY_PREDICT=off; BERBERIS_HEAVY_PREDICT_STATS=1 prints "HEAVY_PREDICT:" at exit.
+Not done: a pre-scan for instructions the heavy frontend does not support (no authoritative list in this tree; failures are learnt per bucket,
+and 0147/0162 keep the per-pc negative cache). "Kept being entered after heavy install" is not measurable (heavy code has no counter); the
+code-size ratio and success are the feedback signals.
+Risk: a bucket is skipped wrongly (heavy would have paid by speed, not size): the region runs settled lite code (correct, slower; lite is
+what 0147 kSettle already runs). Mitigations: probe every 16th, halving, loop/100 entries exemption, 8-outcome minimum. Races on the table
+are benign (statistics only). GetGearUpInfo takes the cache mutex once more per trip (and once in GearUpTranslateEx); it is called outside
+the entry lock in the handler and before the heavy compile in GearUpTranslateEx; if the entry is not lite there it returns false and the
+predictor does nothing.
+Expected gain (estimate): heavy compiles are 1-10 ms each; with tiering on, most heavy attempts are on straight-line regions whose lite code is
+already at the 3x floor of 0147; I expect 10-25% of heavy compiles skipped after warm-up on large games, 0 on loop-dominated apps, saving
+the same share of heavy compile time and the heavy code pool.
+How to test: heavy_predict_test.cc (Extract classes, buckets, rule, learn/probe/loop exemption); run an app with BERBERIS_HEAVY_PREDICT_STATS=1
+and compare asked/skipped/probes; with =off the behaviour is that of 0147/0162/0173.
+Dependencies/overlap: 0147 (hook point, tiering::OnThreshold untouched), 0162 (negative cache, cost model), 0173 (Submit is bypassed when
+skipped); touches the same handler and GearUpTranslateEx as 0147/0173 (small hunks).
+
+---
+diff -ruN '--exclude=.git' a/runtime/arm64/Android.bp ../w-0199/runtime/arm64/Android.bp
+--- a/runtime/arm64/Android.bp	2026-11-30 20:18:36.759305686 +0100
++++ b/runtime/arm64/Android.bp	2026-11-30 20:18:30.423622864 +0100
+@@ -30,6 +30,7 @@
+             srcs: [
+                 "bg_gearup.cc",  // apklayer patch (0173)
+                 "func_map.cc",  // apklayer patch (0166)
++                "heavy_predict.cc",  // apklayer patch (0199)
+                 "speculative_translate.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+                 "translator_x86_64.cc",
+@@ -71,6 +72,8 @@
+                 "bg_gearup_test.cc",  // apklayer patch (0173)
+                 "func_map.cc",  // apklayer patch (0166)
+                 "func_map_test.cc",  // apklayer patch (0166)
++                "heavy_predict.cc",  // apklayer patch (0199)
++                "heavy_predict_test.cc",  // apklayer patch (0199)
+                 "ic_ivau_invalidation_test.cc",
+                 "speculative_translate_test.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+diff -ruN '--exclude=.git' a/runtime/arm64/heavy_predict.cc ../w-0199/runtime/arm64/heavy_predict.cc
+--- a/runtime/arm64/heavy_predict.cc	1970-01-01 01:00:00.000000000 +0100
++++ b/runtime/arm64/heavy_predict.cc	2026-11-30 20:18:30.413741619 +0100
+@@ -0,0 +1,107 @@
++/* apklayer patch (0199): see heavy_predict.h. */
++#include "heavy_predict.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::heavy_predict {
++
++namespace {
++
++struct Table {
++  std::atomic<uint32_t> tries[kBuckets];
++  std::atomic<uint32_t> paid[kBuckets];
++  std::atomic<uint32_t> skipped_in_bucket[kBuckets];
++  std::atomic<uint64_t> asked{0}, skipped{0}, probes{0}, outcomes{0}, outcomes_paid{0};
++};
++
++Table& T() {
++  static Table* table = new Table;  // never destroyed: late threads and the exit-time line use it
++  return *table;
++}
++
++bool StatsOn() {
++  ConfigStr config("BERBERIS_HEAVY_PREDICT_STATS", "berberis.heavy_predict_stats");
++  const char* v = config.get();
++  return v != nullptr && *v != '\0' && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
++}
++
++void RegisterExitStats() {
++  static const bool registered = []() {
++    if (StatsOn()) {
++      atexit([]() {
++        Table& t = T();
++        fprintf(stderr, "HEAVY_PREDICT: asked=%llu skipped=%llu probes=%llu outcomes=%llu paid=%llu\n",
++                static_cast<unsigned long long>(t.asked.load()), static_cast<unsigned long long>(t.skipped.load()),
++                static_cast<unsigned long long>(t.probes.load()), static_cast<unsigned long long>(t.outcomes.load()),
++                static_cast<unsigned long long>(t.outcomes_paid.load()));
++      });
++    }
++    return true;
++  }();
++  (void)registered;
++}
++
++}  // namespace
++
++bool Enabled() {
++  static const bool enabled = []() {
++    ConfigStr config("BERBERIS_HEAVY_PREDICT", "berberis.heavy_predict");
++    const char* v = config.get();
++    return !(v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++  }();
++  return enabled;
++}
++
++bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries) {
++  if (!Enabled() || guest_size < 4) return false;
++  Table& t = T();
++  RegisterExitStats();
++  const Features f = Extract(code, guest_size / 4);
++  t.asked.fetch_add(1, std::memory_order_relaxed);
++  if (f.backedge && entries >= kLoopEntriesNeverSkip) return false;
++  const uint32_t b = Bucket(f);
++  if (!BucketSaysSkip(t.tries[b].load(std::memory_order_relaxed), t.paid[b].load(std::memory_order_relaxed))) return false;
++  if (t.skipped_in_bucket[b].fetch_add(1, std::memory_order_relaxed) % kProbeEvery == kProbeEvery - 1) {
++    t.probes.fetch_add(1, std::memory_order_relaxed);
++    return false;  // probe: the bucket may have changed its mind (no outcome arrives for skipped regions)
++  }
++  t.skipped.fetch_add(1, std::memory_order_relaxed);
++  return true;
++}
++
++void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes) {
++  if (!Enabled()) return;
++  Table& t = T();
++  const uint32_t b = Bucket(f);
++  const bool paid = installed_heavy && lite_bytes != 0 && heavy_bytes * 5 <= lite_bytes * 4;
++  t.outcomes.fetch_add(1, std::memory_order_relaxed);
++  if (paid) t.outcomes_paid.fetch_add(1, std::memory_order_relaxed);
++  // Racy halving is fine: the counters are statistics. Keeps the table adaptive.
++  if (t.tries[b].fetch_add(1, std::memory_order_relaxed) >= 63) {
++    t.tries[b].store(32, std::memory_order_relaxed);
++    t.paid[b].store(t.paid[b].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
++  }
++  if (paid) t.paid[b].fetch_add(1, std::memory_order_relaxed);
++}
++
++void ResetForTesting() {
++  Table& t = T();
++  for (uint32_t i = 0; i < kBuckets; i++) {
++    t.tries[i] = 0;
++    t.paid[i] = 0;
++    t.skipped_in_bucket[i] = 0;
++  }
++  t.asked = 0;
++  t.skipped = 0;
++  t.probes = 0;
++  t.outcomes = 0;
++  t.outcomes_paid = 0;
++}
++
++uint64_t SkippedForTesting() { return T().skipped.load(); }
++
++}  // namespace berberis::heavy_predict
+diff -ruN '--exclude=.git' a/runtime/arm64/heavy_predict.h ../w-0199/runtime/arm64/heavy_predict.h
+--- a/runtime/arm64/heavy_predict.h	1970-01-01 01:00:00.000000000 +0100
++++ b/runtime/arm64/heavy_predict.h	2026-11-30 20:18:30.412741601 +0100
+@@ -0,0 +1,84 @@
++/*
++ * apklayer patch (0199): static predictor of the benefit of the heavy tier, run before the heavy compile of a hot lite region.
++ *
++ * A hot first-gear lite region is translated again by the heavy optimizer (milliseconds each). 0147/0162 learn only after a failed or declined
++ * gear-up. Here the guest words of the region give a feature bucket (loop, size class, memory share, FP/SIMD share, calls, exits); a small table
++ * keeps per bucket how often a heavy compile paid (installed heavy code at least 20% smaller than the lite code; a failed, declined or
++ * not-smaller compile did not). A bucket with 8+ outcomes of which at most 1 in 8 paid is skipped: the region settles on lite code (as 0147's
++ * kSettle). Never skipped: a loop with 100+ entries. Every 16th skip of a bucket goes to the heavy tier anyway (probe), so a bucket recovers.
++ * BERBERIS_HEAVY_PREDICT=off / berberis.heavy_predict=off disables the predictor. BERBERIS_HEAVY_PREDICT_STATS=1 prints a line at exit.
++ */
++#ifndef BERBERIS_RUNTIME_ARM64_HEAVY_PREDICT_H_
++#define BERBERIS_RUNTIME_ARM64_HEAVY_PREDICT_H_
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++
++namespace berberis::heavy_predict {
++
++inline constexpr uint32_t kBuckets = 128;
++inline constexpr uint32_t kMaxScanInsns = 4096;
++inline constexpr uint32_t kLoopEntriesNeverSkip = 100;
++inline constexpr uint32_t kMinOutcomes = 8;  // outcomes of a bucket before it may be skipped
++inline constexpr uint32_t kProbeEvery = 16;
++
++struct Features {
++  uint32_t insns = 0;
++  bool backedge = false;
++  uint32_t mem = 0;    // loads/stores (including SIMD/FP ones)
++  uint32_t simd = 0;   // FP/SIMD data processing and SIMD/FP loads/stores
++  uint32_t calls = 0;  // BL, BLR
++  uint32_t exits = 0;  // conditional branches (B.cond, CBZ/CBNZ, TBZ/TBNZ)
++};
++
++// Pure: counts the classes over the guest words (up to kMaxScanInsns); whole region, no early stop at a terminator (the heavy compile sees all).
++inline Features Extract(const uint32_t* code, uint32_t max_insns) {
++  Features f;
++  const uint32_t n = std::min(max_insns, kMaxScanInsns);
++  f.insns = n;
++  for (uint32_t i = 0; i < n; i++) {
++    const uint32_t w = code[i];
++    const uint32_t op0 = (w >> 25) & 0xF;
++    if ((op0 & 5) == 4) {  // loads and stores
++      f.mem++;
++      if (w & (1u << 26)) f.simd++;  // V bit
++    } else if ((op0 & 7) == 7) {  // scalar FP and Advanced SIMD data processing
++      f.simd++;
++    } else if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u) {  // BL, BLR
++      f.calls++;
++    } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u || (w & 0x7E000000u) == 0x36000000u) {
++      f.exits++;
++      const int64_t imm = (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u
++                              ? (static_cast<int32_t>((w >> 5) << 13) >> 13)
++                              : (static_cast<int32_t>((w >> 5) << 18) >> 18);
++      if (imm < 0 && static_cast<int64_t>(i) + imm >= 0) f.backedge = true;
++    } else if ((w & 0xFC000000u) == 0x14000000u) {  // B
++      const int64_t imm = static_cast<int32_t>(w << 6) >> 6;
++      if (imm < 0 && static_cast<int64_t>(i) + imm >= 0) f.backedge = true;
++    }
++  }
++  return f;
++}
++
++inline uint32_t Bucket(const Features& f) {
++  const uint32_t n = std::max<uint32_t>(f.insns, 1);
++  const uint32_t size = f.insns < 16 ? 0 : f.insns < 48 ? 1 : f.insns < 160 ? 2 : 3;
++  return size | (f.backedge ? 4u : 0) | (f.mem * 100 >= n * 35 ? 8u : 0) | (f.simd * 100 >= n * 25 ? 16u : 0) | (f.calls != 0 ? 32u : 0) |
++         (f.exits >= 4 ? 64u : 0);
++}
++
++// Pure decision on a bucket's counters (tries = outcomes, paid = outcomes that paid).
++inline bool BucketSaysSkip(uint32_t tries, uint32_t paid) { return tries >= kMinOutcomes && paid * 8 <= tries; }
++
++bool Enabled();
++// True: do not compile this hot region with the heavy tier (settle on lite). `entries` = executions counted in the lite code so far.
++bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries);
++// After a heavy attempt on a region of these features: paid = heavy code installed and >= 20% smaller than the lite code (lite_bytes).
++void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes);
++void ResetForTesting();
++uint64_t SkippedForTesting();
++
++}  // namespace berberis::heavy_predict
++
++#endif  // BERBERIS_RUNTIME_ARM64_HEAVY_PREDICT_H_
+diff -ruN '--exclude=.git' a/runtime/arm64/heavy_predict_test.cc ../w-0199/runtime/arm64/heavy_predict_test.cc
+--- a/runtime/arm64/heavy_predict_test.cc	1970-01-01 01:00:00.000000000 +0100
++++ b/runtime/arm64/heavy_predict_test.cc	2026-11-30 20:18:30.414741638 +0100
+@@ -0,0 +1,65 @@
++/* apklayer patch (0199): tests of the heavy-tier benefit predictor (heavy_predict.h). */
++#include "gtest/gtest.h"
++
++#include <vector>
++
++#include "heavy_predict.h"
++
++namespace berberis::heavy_predict {
++namespace {
++
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kRet = 0xd65f03c0;
++constexpr uint32_t kLdr = 0xf9400000;   // ldr x0, [x0]
++constexpr uint32_t kFadd = 0x1e222820;  // fadd s0, s1, s2
++
++TEST(HeavyPredict, ExtractClasses) {
++  const uint32_t code[] = {kLdr, kFadd, 0x94000010 /* bl */, 0xd63f0100 /* blr x8 */, 0x35ffffe0 /* cbnz x0, .-4 */, kRet};
++  Features f = Extract(code, 6);
++  EXPECT_EQ(f.insns, 6u);
++  EXPECT_EQ(f.mem, 1u);
++  EXPECT_EQ(f.simd, 1u);
++  EXPECT_EQ(f.calls, 2u);
++  EXPECT_EQ(f.exits, 1u);
++  EXPECT_TRUE(f.backedge);
++}
++
++TEST(HeavyPredict, BucketsSeparateLoopsAndShares) {
++  const uint32_t line[] = {kNop, kNop, kRet};
++  const uint32_t loop[] = {kNop, 0x35ffffe0, kRet};
++  EXPECT_NE(Bucket(Extract(line, 3)), Bucket(Extract(loop, 3)));
++  EXPECT_LT(Bucket(Extract(line, 3)), kBuckets);
++}
++
++TEST(HeavyPredict, BucketRule) {
++  EXPECT_FALSE(BucketSaysSkip(7, 0));  // too few outcomes
++  EXPECT_TRUE(BucketSaysSkip(8, 1));
++  EXPECT_FALSE(BucketSaysSkip(8, 2));
++  EXPECT_TRUE(BucketSaysSkip(40, 0));
++}
++
++TEST(HeavyPredict, LearnsSkipsAndNeverSkipsHotLoops) {
++  ResetForTesting();
++  std::vector<uint32_t> line(40, kNop);
++  line.push_back(kRet);
++  std::vector<uint32_t> loop(40, kNop);
++  loop.push_back(0x35ffffe0);  // cbnz x0, .-4
++  const uint32_t bytes_line = static_cast<uint32_t>(line.size() * 4), bytes_loop = static_cast<uint32_t>(loop.size() * 4);
++  EXPECT_FALSE(ShouldSkip(line.data(), bytes_line, 1000));  // nothing learnt yet
++  for (int i = 0; i < 10; i++) NoteOutcome(Extract(line.data(), line.size()), true, 1000, 1000);  // heavy not smaller: did not pay
++  for (int i = 0; i < 10; i++) NoteOutcome(Extract(loop.data(), loop.size()), false, 0, 1000);
++  EXPECT_TRUE(ShouldSkip(line.data(), bytes_line, 1000));
++  EXPECT_FALSE(ShouldSkip(loop.data(), bytes_loop, 100));  // loop with 100+ entries: never
++  EXPECT_TRUE(ShouldSkip(loop.data(), bytes_loop, 99));
++  // probing: 1 in 16 skips of a bucket goes through
++  int through = 0;
++  for (int i = 0; i < 32; i++) through += !ShouldSkip(line.data(), bytes_line, 1000);
++  EXPECT_EQ(through, 2);
++  // a bucket that pays is not skipped
++  for (int i = 0; i < 40; i++) NoteOutcome(Extract(line.data(), line.size()), true, 500, 1000);
++  EXPECT_FALSE(ShouldSkip(line.data(), bytes_line, 1000));
++  ResetForTesting();
++}
++
++}  // namespace
++}  // namespace berberis::heavy_predict
+diff -ruN '--exclude=.git' a/runtime/arm64/translator_x86_64.cc ../w-0199/runtime/arm64/translator_x86_64.cc
+--- a/runtime/arm64/translator_x86_64.cc	2026-11-30 20:18:36.759577742 +0100
++++ b/runtime/arm64/translator_x86_64.cc	2026-11-30 20:18:30.423928693 +0100
+@@ -45,6 +45,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "heavy_predict.h"  // apklayer patch (0199)
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -516,8 +517,19 @@
+   if (!skip_heavy && !(NegCacheEnabled() && NegativeCache::GetInstance()->Has(pc, NegativeCache::kSettleLite))) {
+     // apklayer patch (0147): account the heavy compile (in flight, time, code bytes); remember a failure (negative cache).
+     tiering::HeavyScope heavy_scope;
++    // apklayer patch (0199): features and lite size of the region for the benefit statistics (before the heavy compile; the entry is still lite).
++    heavy_predict::Features predict_features;
++    bool have_predict = false;
++    TranslationCache::GearUpInfo predict_info;
++    if (heavy_predict::Enabled() && TranslationCache::GetInstance()->GetGearUpInfo(pc, &predict_info) && predict_info.guest_size >= 4) {
++      predict_features = heavy_predict::Extract(ToHostAddr<const uint32_t>(pc), predict_info.guest_size / 4);
++      have_predict = true;
++    }
+     uint64_t t_start = tiering::NowNs();
+     std::tie(success, *piece, *size, *kind) = HeavyOptimizeAndInstallRegion(pc);
++    if (have_predict) {
++      heavy_predict::NoteOutcome(predict_features, success && *kind == kHeavyOptimized, piece->size, predict_info.host_size);
++    }
+     tiering::NoteHeavyDone(success && *kind == kHeavyOptimized, piece->size, tiering::NowNs() - t_start);
+     if (!success && tiering::Enabled()) tiering::NoteHeavyFailed(pc, TieringCodeHash(pc));
+   }
+@@ -869,6 +881,14 @@
+       skip_heavy = trip.action == tiering::Action::kSettle;
+     }
+   }
++  // apklayer patch (0199): static benefit predictor (heavy_predict.h): a bucket of regions the heavy tier almost never paid for settles on lite.
++  if (!skip_heavy && heavy_predict::Enabled()) {
++    TranslationCache::GearUpInfo pinfo;
++    if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &pinfo) &&
++        heavy_predict::ShouldSkip(ToHostAddr<const uint32_t>(pc), pinfo.guest_size, pinfo.counter)) {
++      skip_heavy = true;
++    }
++  }
+   hot_list::NoteHot(pc);  // apklayer patch (0156): the region is going to gear up, remember its start for the next run
+   // apklayer patch (0173): the worker compiles; the guest thread keeps running the lite code (the counter is re-armed by Submit). False when
+   // off, no worker, or not a lite region: compile here as before. Not for kSettle: that is a cheap lite compile, done inline.

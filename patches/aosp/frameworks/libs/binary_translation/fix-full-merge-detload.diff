@@ -1,0 +1,32 @@
+--- a/base/det_load.cc
++++ b/base/det_load.cc
+@@ -63,11 +63,13 @@
+ }
+ 
+ uintptr_t Hint(uint64_t identity, size_t length, unsigned probe) {
+-  const uintptr_t window = kWindowHi - kWindowLo;
++  const uint64_t window = kWindowHi - kWindowLo;
+   if (length == 0 || length > window / 2) return 0;
+-  const uintptr_t slots = (window - length) / kGranule;
++  const uint64_t slots = (window - length) / kGranule;
+   const uint64_t h = Mix(identity ^ Mix(static_cast<uint64_t>(length) * 4 + probe));
+-  return kWindowLo + static_cast<uintptr_t>(h % slots) * kGranule;
++  const uint64_t hint = kWindowLo + (h % slots) * kGranule;
++  if (hint > UINTPTR_MAX) return 0;  // a 32-bit host has no such window
++  return static_cast<uintptr_t>(hint);
+ }
+ 
+ bool IsLibraryPath(const char* path) {
+--- a/base/include/berberis/base/det_load.h
++++ b/base/include/berberis/base/det_load.h
+@@ -32,8 +32,8 @@
+ 
+ // Window [kWindowLo, kWindowHi): below 2^39 (guests that assume a 39-bit VA stay happy), above the 2-4 GB code window and everything the
+ // host maps low (brk, non-PIE image), below where the host's top-down mmap area starts (0x7f..., minus up to 2^40 of ASLR).
+-constexpr uintptr_t kWindowLo = uintptr_t{0x40} << 32;
+-constexpr uintptr_t kWindowHi = uintptr_t{0x78} << 32;
++constexpr uint64_t kWindowLo = uint64_t{0x40} << 32;  // 64-bit: the 32-bit host variants only compile this, Hint() returns 0 there
++constexpr uint64_t kWindowHi = uint64_t{0x78} << 32;
+ constexpr size_t kGranule = 64 * 1024;
+ constexpr unsigned kProbes = 3;
+ constexpr size_t kMinReservation = 16 * 1024;

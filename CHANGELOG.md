@@ -5,6 +5,11 @@
 
 
 
+
+## 2026-11-30: the full 0131-0192 merge synced to the server; patches 0193-0208 (re-translation and overhead)
+- `docs/wip/binary_translation-full-merge-0131-0192-vs-0100-0130.diff` is the full merge as a diff against the merged 0100-0130 tree (179 files, 62 patches applied with `patch -F1`, 200 rejected hunks resolved by six agents by file, plus the crash fixes and the LiteSimdAssembler -> LitePeepholeAssembler chain). 0141 and 0157 are dropped (replaced by 0160 and 0185).
+- First compile of the full merge (`m libberberis_arm64 berberis_arm64_host_tests`, server, 4:36): only error so far `det_load.h` constexpr shifts (uintptr_t is 32 bits in the i386 host variants); fixed (fix-full-merge-detload.diff), build requeued. Compile errors from later files are expected: the build stops at the first failing step.
+- 16 more agents (0193-0208) on re-translation and overhead, reports in docs/PATCHES.md.
 ## 2026-11-30: Endfield A/B on mp100, merged 0100-0130 library (36c9d1eb) vs the installed one (83126a8b)
 - Same spot (owner got there each time; the first attempt was in the wrong place and is discarded), 100% render scale, `default` instance, runtime 0.5.8, normal lite mode, one session per side, 8 SurfaceFlinger frame-timeline dumps of 64 display frames each (`apklayer exec libapklayer_servicetool.so dump SurfaceFlinger --frametimeline -all`, fps = 63 intervals over the Expected present times). Installed 83126a8b: 29.91 fps (29.86-30.00), CPUs averaged 3680 MHz, UnityMain 82%. Merged 0100-0130 library: 28.43 fps (28.38-28.51), 3583 MHz, UnityMain 90%. -4.9% fps; per MHz -2.4%: so no gain, slightly slower (one session per side, scene differences between sessions not bounded).
 - Library 36c9d1eb includes the fixes of this day (0113 follows a forward `b` at <= end_pc, so the lite partial-translation CHECK no longer aborts at start; the earlier build af64bff2 aborted at startup).

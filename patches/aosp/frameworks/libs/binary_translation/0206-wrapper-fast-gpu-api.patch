@@ -1,0 +1,184 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0206 shorter guest->host call path for gl*/egl*/vk* entry points (berberis.wrapper_fast)
+
+What: a guest call into a host-implemented GPU API function (name gl[A-Z]*, egl[A-Z]*, vk[A-Z]*) skips two per-call costs of the generic
+trampoline: (1) the errno wrapper WrapHostCallForGuestErrno (GetGuestThread, GlibcHostRecords, an __errno_location call, two int copies and
+one extra indirect call, MakeTrampolineCallable), (2) the MXCSR->emulated_fpsr mirror of the adaptor (0138: stmxcsr and ~10 ALU ops).
+The signature marshalling was already a per-signature template and the host->guest wrapper lookup already cached (0159), so nothing else was
+left to cut without changing the ABI. Switch: BERBERIS_WRAPPER_FAST=off / berberis.wrapper_fast=off (read when a wrapper is generated).
+Risk: a GPU function that sets errno no longer updates the guest's errno (the guest's errno stays as before the call; GL/EGL/Vulkan report
+errors through glGetError/EGLint/VkResult); FP sticky flags raised inside the driver are mirrored at the next region exit instead of being
+separated from the guest's own (spurious inexact/invalid bits in FPSR, which only fetestexcept-style code can see).
+Expected gain (estimate): ~25-40 instructions and 3 of 4 indirect calls per GPU call; a few percent of UnityGfx time at most.
+How to test: gtest for IsGpuApiName in wrapper_fast_test.cc; Endfield/any GL or Vulkan game with and without the switch.
+Dependencies/overlap: 0087 (keeps_errno list), 0138 (mirror), 0164 (host_arg taken before the errno wrapper, unchanged).
+---
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -36,6 +36,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0185)
++#include "berberis/runtime_primitives/wrapper_fast.h"  // apklayer patch (0206)
+ 
+ namespace berberis {
+ 
+@@ -143,7 +144,8 @@
+ 
+   EmitStoreMappedRegsIfNeeded(&as);
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  EmitMxcsrToFpsrMirror(&as);  // apklayer patch (0138)
++  // apklayer patch (0206): not for GPU API calls (the host function's own FP flags, if any, are mirrored at the next region exit).
++  if (!IsFastGpuWrapper(name)) EmitMxcsrToFpsrMirror(&as);  // apklayer patch (0138)
+ #endif
+ 
+   // void Trampoline(void*, ThreadState*);
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -171,6 +171,7 @@
+         "signal_queue_test.cc",
+         "table_of_tables_test.cc",
+         "telemetry_test.cc",  // apklayer patch (0176)
++        "wrapper_fast_test.cc",  // apklayer patch (0206)
+     ],
+     header_libs: [
+         "berberis_test_utils_headers",
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/wrapper_fast.h"  // apklayer patch (0206)
+ 
+ namespace berberis {
+ 
+@@ -82,7 +83,9 @@
+       arg = new FrameMarkTarget{func, arg};  // leaked on purpose: lives as long as the wrapper
+       func = FrameMarkTrampoline;
+     }
+-    const bool keeps_errno = name && (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0);
++    // apklayer patch (0206): gl*/egl*/vk* entry points do not use errno either: skip the errno swap (a records lookup, an __errno_location call,
++    // two copies and one more indirect call per GPU call). The guest's errno stays as it was.
++    const bool keeps_errno = name && (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0 || IsFastGpuWrapper(name));
+     if (&WrapHostCallForGuestErrno != nullptr && !keeps_errno) {  // apklayer patch: also the proxy libraries' stubs (not is_host_func)
+       WrapHostCallForGuestErrno(&func, &arg);
+     }
+--- a/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h
+@@ -0,0 +1,63 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0206): shorter guest->host call path for GPU API entry points (gl*, egl*, vk*).
++// See host_function_wrapper_impl.cc and code_gen_lib.cc. ON unless BERBERIS_WRAPPER_FAST=off (property berberis.wrapper_fast=off).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_WRAPPER_FAST_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_WRAPPER_FAST_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++inline std::atomic<int>& WrapperFastTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool WrapperFastEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_WRAPPER_FAST", "berberis.wrapper_fast");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = WrapperFastTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++// "glXxx", "eglXxx", "vkXxx": the OpenGL ES / EGL / Vulkan C APIs. They never report through errno (glGetError, EGLint, VkResult do) and the
++// guest does not read FP exception flags across them.
++inline bool IsGpuApiName(const char* name) {
++  if (name == nullptr) return false;
++  const char* p = name;
++  if (p[0] == 'e' && p[1] == 'g' && p[2] == 'l') {
++    p += 3;
++  } else if ((p[0] == 'g' && p[1] == 'l') || (p[0] == 'v' && p[1] == 'k')) {
++    p += 2;
++  } else {
++    return false;
++  }
++  return p[0] >= 'A' && p[0] <= 'Z';
++}
++
++inline bool IsFastGpuWrapper(const char* name) { return IsGpuApiName(name) && WrapperFastEnabled(); }
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_WRAPPER_FAST_H_
+--- a/runtime_primitives/wrapper_fast_test.cc
++++ b/runtime_primitives/wrapper_fast_test.cc
+@@ -0,0 +1,49 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0206)
++#include "gtest/gtest.h"
++
++#include "berberis/runtime_primitives/wrapper_fast.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(WrapperFast, GpuApiNames) {
++  EXPECT_TRUE(IsGpuApiName("glDrawElements"));
++  EXPECT_TRUE(IsGpuApiName("eglSwapBuffers"));
++  EXPECT_TRUE(IsGpuApiName("vkQueueSubmit"));
++  EXPECT_FALSE(IsGpuApiName("glob"));
++  EXPECT_FALSE(IsGpuApiName("vkfoo"));
++  EXPECT_FALSE(IsGpuApiName("memcpy"));
++  EXPECT_FALSE(IsGpuApiName("pthread_create"));
++  EXPECT_FALSE(IsGpuApiName("gl"));
++  EXPECT_FALSE(IsGpuApiName(nullptr));
++}
++
++TEST(WrapperFast, Override) {
++  WrapperFastTestOverride() = 0;
++  EXPECT_FALSE(IsFastGpuWrapper("glFlush"));
++  WrapperFastTestOverride() = 1;
++  EXPECT_TRUE(IsFastGpuWrapper("glFlush"));
++  EXPECT_FALSE(IsFastGpuWrapper("open"));
++  WrapperFastTestOverride() = -1;
++}
++
++}  // namespace
++
++}  // namespace berberis

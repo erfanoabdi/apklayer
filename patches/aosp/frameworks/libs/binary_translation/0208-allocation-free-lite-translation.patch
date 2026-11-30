@@ -1,0 +1,302 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: allocation-free lite translation (0208)
+
+What: the per-region containers of LiteTranslator were std::vectors made and destroyed by every pass: cold_exits_, recovery_exits_, const_pool_,
+native_full_stubs_, ro_pages_ (and the driver's ro_pages), the join `edges` vector of JoinAtInsn (per guest instruction with pending edges) and the
+`emitted` std::vector<bool> of EmitColdExits. Each grew by doubling (log2(n) mallocs + element copies) and was freed again; ColdExit/RecoveryExit
+also held a std::vector<uint64_t> of lazy-constant values (one malloc per exit with lazy constants, another on every copy and every vector regrowth).
+New lite_scratch.h: LiteScratchVec<T, Tag> (a std::vector whose ctor takes the empty buffer from a thread-local cache and whose dtor clears and returns
+it; bounded: a buffer over 32 KB is freed, ~200 KB per thread over all kinds) and LazyValues (inline array of at most kNumSlots values, copy moves only
+the used prefix). Estimate of allocations per region: before ~25-45 (4 vectors x ~5 growths, + ro_pages + lazy vectors x exits, x1-3 passes), after 0 in
+steady state on a translating thread. MachineCode is untouched: its code/relocation/cost vectors and labels already live in its Arena (the 0168 driver
+reuses its buffers across passes); Install still copies the final code into the pool, and MachineCode objects kept by tests work as before.
+Switch: berberis.translate_arena=off (env BERBERIS_TRANSLATE_ARENA=off) = plain std::vector behaviour (the LazyValues type stays, it is only a cheaper
+container). Default ON.
+
+Risk: (1) a LiteTranslator that outlives another of the same kind on one thread: the second finds an empty cache and allocates itself, the
+destructor order only decides which buffer is kept (tested). (2) Stale elements: the destructor clears before caching, the constructor swaps in an
+empty vector. (3) LazyValues overflow: bounded by the const_lazy_ bitset, static_assert(kNumSlots <= kMaxLazyValues). (4) Tag collisions only share
+buffers of the same element type (harmless). Output code is byte identical: only where the containers' memory comes from changes.
+Expected gain (estimate): 1-3% of translation time on the first-run stutter (malloc/free + copies of ColdExit growth), more with many cold exits.
+How to test: gtest lite_scratch_tests.cc (buffer reuse, nesting, outlier shrink, LazyValues); run the whole lite_translate_region*_tests (unchanged
+results) with and without BERBERIS_TRANSLATE_ARENA=off; code bytes of a region equal in both modes.
+Dependencies/overlap: applies on the merge of 0100-0192; touches the declarations of cold_exits_ (0123/0135), recovery_exits_, const_pool_ (0181),
+native_full_stubs_ (0158), ro_pages_ (0165) and the LazySnapshot of 0130; no change to their logic.
+---
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -113,6 +113,7 @@
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
++        "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -736,7 +736,7 @@
+     return TryLiteTranslateRegionUncached(start_pc, machine_code, params, nullptr);
+   }
+   const uint64_t epoch = GuestRoMap::Get().Epoch();
+-  std::vector<uint64_t> ro_pages;
++  LiteScratchVec<uint64_t, 4> ro_pages;  // apklayer patch (0208)
+   auto result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, &ro_pages);
+   if (std::get<0>(result) && !ro_pages.empty()) {
+     *folded = true;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -363,7 +363,8 @@
+   // apklayer patch (0135): a realized edge was bound at its join; one that needs a conversion first (loads of the registers mapped since,
+   // lazy constants written out, dirty SIMD registers stored) gets the conversion here and jumps to the join. Unrealized exits that differ only
+   // in their join snapshot share one stub (all their labels are bound to it).
+-  std::vector<bool> emitted(cold_exits_.size(), false);
++  LiteScratchVec<uint8_t, 3> emitted;  // apklayer patch (0208)
++  emitted.assign(cold_exits_.size(), 0);
+   in_cold_exits_ = true;  // apklayer patch (0181): cold stubs only use pool entries that hot exits made
+   for (size_t k = 0; k < cold_exits_.size(); k++) {
+     const ColdExit& exit = cold_exits_[k];
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -56,6 +56,7 @@
+ #include "lite_provenance.h"  // apklayer patch (0133)
+ #include "lite_simd_assembler.h"  // apklayer patch (0192)
+ #include "lite_simd_compact.h"  // apklayer patch (0192)
++#include "lite_scratch.h"  // apklayer patch (0208)
+ #include "reg_liveness.h"  // apklayer patch (0151)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
+@@ -1275,14 +1276,14 @@
+     Assembler::Label* full;
+     Assembler::Label* plain;
+   };
+-  std::vector<NativeFullStub> native_full_stubs_;
++  LiteScratchVec<NativeFullStub> native_full_stubs_;  // apklayer patch (0208)
+   // apklayer patch (0181): the region's pool of 64-bit constants (value, label of its 8 bytes after the code) and whether the cold exit stubs
+   // are being emitted.
+   struct PoolConst {
+     uint64_t value;
+     Assembler::Label* label;
+   };
+-  std::vector<PoolConst> const_pool_;
++  LiteScratchVec<PoolConst> const_pool_;  // apklayer patch (0208)
+   bool in_cold_exits_ = false;
+   void NoteSpillLoad(int slot, Register reg) {
+     if (!success() || reg == no_register) return;
+@@ -1324,7 +1325,7 @@
+     uint32_t simd_dirty;  // apklayer patch (0125): mapped SIMD registers newer than ThreadState at the access
+     LazySnapshot lazy;  // apklayer patch (0130)
+   };
+-  std::vector<RecoveryExit> recovery_exits_;
++  LiteScratchVec<RecoveryExit> recovery_exits_;  // apklayer patch (0208)
+   // apklayer patch (0130): constant propagation state (see lite_translator_constprop.inc for the invariant). Per guest slot: the value is known at
+   // translation time (const_known_), the host register does not hold it yet (const_lazy_ implies known, mapped and modified).
+   std::bitset<kNumSlots> const_known_;
+@@ -1361,7 +1362,7 @@
+     std::bitset<kNumSlots> stub_consts{};
+     uint32_t stub_simd_store = 0;
+   };
+-  std::vector<ColdExit> cold_exits_;
++  LiteScratchVec<ColdExit> cold_exits_;  // apklayer patch (0208)
+   // apklayer patch (0163): guest registers loaded from ThreadState before any write (see LiveInMask).
+   std::bitset<kNumSlots> live_in_;
+   // apklayer patch (0135): number of joinable cold exits not realized yet; path_dead_: the code being translated is reachable only through
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -49,8 +49,9 @@
+   // The lazy slots and their values at one point of the code (kept by recovery stubs, which are emitted after the region).
+   struct LazySnapshot {
+     std::bitset<kNumSlots> bits;
+-    std::vector<uint64_t> values;  // in ascending slot order
++    LazyValues values;  // in ascending slot order (apklayer patch 0208: inline, was a std::vector)
+   };
++  static_assert(kNumSlots <= LazyValues::kMaxLazyValues, "LazyValues holds at most one value per slot");
+ 
+   LazySnapshot CaptureLazy() const {
+     LazySnapshot snapshot;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -90,7 +90,7 @@
+   void JoinAtInsn() {
+     if (join_pending_ == 0 || !success() || inline_ret_pc_ != 0) return;
+     const GuestAddr pc = GetInsnAddr();
+-    std::vector<size_t> edges;
++    LiteScratchVec<size_t, 2> edges;  // apklayer patch (0208)
+     for (size_t i = 0; i < cold_exits_.size(); i++) {
+       const ColdExit& e = cold_exits_[i];
+       if (e.joinable && !e.realized && e.target == pc) edges.push_back(i);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_ro_fold.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_ro_fold.inc
+@@ -21,7 +21,7 @@
+ // dispatch, exactly as for code invalidation.
+   // Pages (address >> GuestRoMap::kDepPageShift) this translation folded loads from, in discovery order without immediate repeats. The driver
+   // registers them for the region's guest range when the pass is the one whose code is kept.
+-  std::vector<uint64_t> ro_pages_;
++  LiteScratchVec<uint64_t, 1> ro_pages_;  // apklayer patch (0208)
+ 
+   const std::vector<uint64_t>& RoPages() const { return ro_pages_; }
+ 
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch.h
+@@ -0,0 +1,86 @@
++// apklayer patch (0208): allocation-free lite translation. The per-region containers of the translator (cold exits, recovery exits, constant
++// pool, native stubs, read-only pages, join edges) were std::vectors created and destroyed by every translation pass (a region takes 1-3
++// passes; 14,000+ regions per scene): each grew by doubling (log2(n) mallocs plus copies) and freed it all again. LiteScratchVec keeps the
++// capacity in a thread-local cache instead: the constructor takes the cached (empty) buffer of its (T, Tag), the destructor clears the
++// elements and hands the buffer back, so a thread's later passes append without calling the allocator. The cache is bounded (kMaxKeepBytes
++// per kind; a buffer grown past it by an outlier region is freed, the next translation starts small again). Nested or concurrent users of the
++// same kind on one thread are safe: the second one finds the cache empty and allocates on its own; only the last one to finish is kept.
++// LazyValues is the inline replacement of the lazy-constant vector inside every cold and recovery exit (one malloc per exit with lazy
++// constants, plus one on every copy). berberis.translate_arena=off (env BERBERIS_TRANSLATE_ARENA=off) restores the plain std::vector behaviour.
++
++#ifndef BERBERIS_LITE_TRANSLATOR_LITE_SCRATCH_H_
++#define BERBERIS_LITE_TRANSLATOR_LITE_SCRATCH_H_
++
++#include <cstdint>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++inline bool LiteTranslateArenaEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_TRANSLATE_ARENA", "berberis.translate_arena");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// std::vector whose buffer is recycled through a thread-local cache (see above). Drop-in for the members it replaces: it is a std::vector.
++template <typename T, int Tag = 0>
++class LiteScratchVec : public std::vector<T> {
++ public:
++  static constexpr size_t kMaxKeepBytes = 32 * 1024;  // per (T, Tag) and thread: about 200 KB over all kinds
++
++  LiteScratchVec() {
++    if (LiteTranslateArenaEnabled()) std::vector<T>::swap(Cache());
++  }
++  LiteScratchVec(const LiteScratchVec& other) : std::vector<T>(other) {}
++  LiteScratchVec& operator=(const LiteScratchVec& other) {
++    std::vector<T>::operator=(other);
++    return *this;
++  }
++  ~LiteScratchVec() {
++    if (!LiteTranslateArenaEnabled()) return;
++    this->clear();
++    if (this->capacity() * sizeof(T) > kMaxKeepBytes) std::vector<T>().swap(*this);
++    if (this->capacity() != 0) std::vector<T>::swap(Cache());
++  }
++
++ private:
++  static std::vector<T>& Cache() {
++    static thread_local std::vector<T> cache;
++    return cache;
++  }
++};
++
++// The values of the lazy constants at one point (in ascending slot order), at most kMaxLazyValues, stored inline. Only the used prefix is copied.
++class LazyValues {
++ public:
++  static constexpr unsigned kMaxLazyValues = 40;  // >= kNumSlots (checked where it is used)
++
++  LazyValues() = default;
++  LazyValues(const LazyValues& other) noexcept : size_(other.size_) { memcpy(v_, other.v_, size_ * sizeof(uint64_t)); }
++  LazyValues& operator=(const LazyValues& other) noexcept {
++    size_ = other.size_;
++    memcpy(v_, other.v_, size_ * sizeof(uint64_t));
++    return *this;
++  }
++  void push_back(uint64_t value) { v_[size_++] = value; }
++  [[nodiscard]] size_t size() const { return size_; }
++  [[nodiscard]] bool empty() const { return size_ == 0; }
++  uint64_t operator[](size_t i) const { return v_[i]; }
++  bool operator==(const LazyValues& other) const {
++    return size_ == other.size_ && memcmp(v_, other.v_, size_ * sizeof(uint64_t)) == 0;
++  }
++
++ private:
++  uint32_t size_ = 0;
++  uint64_t v_[kMaxLazyValues];
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_LITE_SCRATCH_H_
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch_tests.cc
+@@ -0,0 +1,72 @@
++// apklayer patch (0208): the recycled translation containers.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "lite_scratch.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(LiteScratch, VectorKeepsCapacityAcrossLifetimes) {
++  if (!LiteTranslateArenaEnabled()) GTEST_SKIP();
++  const uint64_t* first = nullptr;
++  {
++    LiteScratchVec<uint64_t, 77> v;
++    EXPECT_TRUE(v.empty());
++    for (uint64_t i = 0; i < 100; i++) v.push_back(i);
++    first = v.data();
++  }
++  LiteScratchVec<uint64_t, 77> w;
++  EXPECT_TRUE(w.empty());           // elements are gone,
++  EXPECT_GE(w.capacity(), 100u);    // the buffer is not
++  EXPECT_EQ(w.data(), first);
++}
++
++TEST(LiteScratch, NestedUsersAreIndependent) {
++  LiteScratchVec<int, 78> outer;
++  outer.push_back(1);
++  {
++    LiteScratchVec<int, 78> inner;
++    EXPECT_TRUE(inner.empty());
++    inner.push_back(2);
++    EXPECT_EQ(outer.size(), 1u);
++    EXPECT_EQ(outer[0], 1);
++  }
++  EXPECT_EQ(outer[0], 1);
++  LiteScratchVec<int, 78> copy(outer);  // a copy is an ordinary vector
++  EXPECT_EQ(copy.size(), 1u);
++}
++
++TEST(LiteScratch, OutlierBufferIsNotKept) {
++  if (!LiteTranslateArenaEnabled()) GTEST_SKIP();
++  using V = LiteScratchVec<uint64_t, 79>;
++  {
++    V v;
++    v.resize(V::kMaxKeepBytes);  // 8x the bound
++  }
++  V w;
++  EXPECT_LE(w.capacity() * sizeof(uint64_t), V::kMaxKeepBytes);
++}
++
++TEST(LiteScratch, LazyValuesCopyAndCompare) {
++  LazyValues a;
++  EXPECT_TRUE(a.empty());
++  a.push_back(5);
++  a.push_back(~uint64_t{0});
++  LazyValues b = a;
++  EXPECT_TRUE(a == b);
++  EXPECT_EQ(b.size(), 2u);
++  EXPECT_EQ(b[1], ~uint64_t{0});
++  b.push_back(1);
++  EXPECT_FALSE(a == b);
++  a = b;
++  EXPECT_TRUE(a == b);
++  EXPECT_TRUE(LazyValues() == LazyValues());
++}
++
++}  // namespace
++
++}  // namespace berberis

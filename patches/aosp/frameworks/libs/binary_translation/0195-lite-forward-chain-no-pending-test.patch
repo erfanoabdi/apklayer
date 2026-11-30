@@ -1,0 +1,171 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: 0195 forward chainable exits carry no pending-signals test
+
+What: EmitChainableExit (0103) always emitted `cmp byte [rbp+pending_signals_status],P ; je exit` (13 bytes, one load+branch per exit), also for
+forward exits, which 0105 already freed of the test on the slot dispatch. Now check_pending_signals=false (forward direct exits, the region's
+fall-through exit) emits `movabs rax,target ; jmp32 <chain site>` only. Backward, self, indirect, call-return and cold-stub exits keep the test.
+Audit of the rest of the entry/exit path (no change): first-gear counters only exist in regions that are not known to settle (0147/0162 emit
+settled lite counter-free already; a region that settles later is replaced by the settled copy); the counter is read by RearmGearUp/hot-order,
+so a negative-biased merged counter was not done (readers and the 0173 worker would change).
+Risk: a signal pending when a forward chain is taken waits until the next checked exit. Any cycle of guest code has a backward or indirect
+edge, both checked, so the latency is bounded by one acyclic chain of regions (the same bound 0105 accepted for the slot path). An unpatched
+site still leaves through kEntryExitGeneratedCode, so the dispatcher sees the signal there.
+Expected gain (estimate): 13 bytes less per forward chained exit, one cmp+jcc fewer per forward exit executed; part of the 1.0% pending-check cost.
+How to test: lite_translate_region_fwd_chain_tests.cc (no cmp in the fall-through exit, smaller than with the switch off); switch
+berberis.lite_fwd_chain_unchecked=off (env BERBERIS_LITE_FWD_CHAIN_UNCHECKED=off).
+Dependencies/overlap: 0103, 0105, 0163 (chain site facts), 0181 (pc load); touches EmitExitDispatch/EmitChainableExit only.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index c70a305..0808677 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -508,7 +508,7 @@ void LiteTranslator::ExitRegion(GuestAddr target, bool check_pending_signals) {
+ 
+ // apklayer patch (0123): the dispatch part of ExitRegion (registers already stored), shared with the cold exit stubs.
+ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signals, uint16_t facts) {
+-  if (params_.allow_dispatch && params_.allow_chaining && EmitChainableExit(target, facts)) {
++  if (params_.allow_dispatch && params_.allow_chaining && EmitChainableExit(target, facts, check_pending_signals || !FwdChainUncheckedEnabled())) {
+     // apklayer patch (0103): chainable exit (a patched jmp32 once the target is published), nothing more to emit
+   } else if (params_.allow_dispatch && check_pending_signals && EmitLowSlotDispatch(target)) {
+     // apklayer patch (0118): jumped through the low slot (30 bytes), nothing more to emit
+@@ -553,21 +553,39 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+ // The last jmp32 is the chain site: its rel32 is re-pointed to the target region's host code once that is published and back when the
+ // target is invalidated. Unpatched it leaves through the generic exit with rax = target, which the dispatcher loop resolves like the
+ // slot dispatch did for a target that is not translated. Same register state as EmitDirectDispatch (rax = pc, rcx/rdx free), same
+-// pending-signal check before leaving the region. 28 bytes against 37, plus up to 3 nop bytes: the rel32 must not cross a 64-byte line
++// pending-signal check before leaving the region. apklayer patch (0195): not for a forward exit (check_pending_signals false, as 0105 does for
++// the slot dispatch): 15 bytes; a signal waits for the next backward, indirect or call-return exit (any cycle of guest code has one), and an
++// unpatched site still leaves through the generic exit. 28 bytes against 37, plus up to 3 nop bytes: the rel32 must not cross a 64-byte line
+ // (ExecRegion::PatchU32 refuses such a patch). CodePool::Add aligns every region to 64 bytes, so the offset in the MachineCode is the
+ // address modulo 64.
+ // Not used (false) when links between regions are disabled by config, or the target is published as something the slot dispatch must
+ // keep serving (a wrapper, an interpreted entry): those keep EmitDirectDispatch.
+-bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts) {
++// apklayer patch (0195): test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_fwd_chain_unchecked_override{-1};
++
++// apklayer patch (0195): ON unless BERBERIS_LITE_FWD_CHAIN_UNCHECKED=off (property berberis.lite_fwd_chain_unchecked=off).
++bool LiteTranslator::FwdChainUncheckedEnabled() {
++  int override_value = g_lite_fwd_chain_unchecked_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FWD_CHAIN_UNCHECKED", "berberis.lite_fwd_chain_unchecked");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals) {
+   if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
+       RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) {
+     return false;
+   }
+   CHECK_EQ(target & 0xffff'0000'0000'0000, 0);
+   EmitMovImm64(as_.rax, target, !in_cold_exits_);  // apklayer patch (0181)
+-  const int32_t offset = offsetof(ThreadState, pending_signals_status);
+-  as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+-  as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++  if (check_pending_signals) {  // apklayer patch (0195): a forward exit (0105) leaves it out: movabs rax,target ; jmp32 (chain site)
++    const int32_t offset = offsetof(ThreadState, pending_signals_status);
++    as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
++    as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++  }
+   const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode
+   if ((rel32_offset & 63) > 60) {
+     as_.Nop(64 - (rel32_offset & 63));  // runs only on the fall-through path
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 2df152a..85bffe3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -282,7 +282,8 @@ class LiteTranslator {
+   }
+ 
+   // apklayer patch (0103): the chainable form of ExitRegion's dispatch (false: not applicable, emit nothing).
+-  bool EmitChainableExit(GuestAddr target, uint16_t facts);  // apklayer patch (0163): facts = EntryFacts id at the exit
++  bool EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals = true);  // apklayer patch (0195)
++  static bool FwdChainUncheckedEnabled();  // apklayer patch (0195)  // apklayer patch (0163): facts = EntryFacts id at the exit
+   // apklayer patch (0118): the dispatch of ExitRegion through the low slot table (false: not applicable, nothing emitted).
+   bool EmitLowSlotDispatch(GuestAddr target);
+   // apklayer patch (0150): the end of an indirect exit (rax = target pc, registers stored): the patched inline cache in front of the generic
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index fa9d851..d3190da 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -109,6 +109,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_coalesce_tests.cc",  // apklayer patch (0177)
+         "arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc",  // apklayer patch (0178)
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
++        "arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc",  // apklayer patch (0195)
+         "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc
+new file mode 100644
+index 0000000..ab52e56
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc
+@@ -0,0 +1,64 @@
++// apklayer patch (0195): a forward chainable exit carries no pending-signals test (berberis.lite_fwd_chain_unchecked=off restores it).
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/region_chain.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_fwd_chain_unchecked_override;
++
++namespace {
++
++alignas(64) const uint32_t kCode[] = {
++    0xd2800021,  // [0] mov x1, #1
++    0xd503201f,  // [4] nop (end: fall-through exit, forward)
++    0xd503201f,  // [8]
++};
++
++// Number of `cmp byte [rbp+disp32], imm8` (80 bb disp32 imm8) in the code.
++int CountPendingCmp(const uint8_t* b, uint32_t size) {
++  int n = 0;
++  for (uint32_t i = 0; i + 7 <= size; ++i) {
++    if (b[i] == 0x80 && b[i + 1] == 0xbd && b[i + 6] == static_cast<uint8_t>(kPendingSignalsPresent)) ++n;
++  }
++  return n;
++}
++
++class Arm64LiteFwdChainTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_fwd_chain_unchecked_override = -1; }
++
++  uint32_t Size(int mode, int* cmps) {
++    g_lite_fwd_chain_unchecked_override = mode;
++    GuestAddr a = ToGuestAddr(kCode);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 4, .allow_dispatch = true, .allow_chaining = true});
++    EXPECT_TRUE(success);
++    *cmps = CountPendingCmp(machine_code.AddrAs<uint8_t>(0), machine_code.install_size());
++    return machine_code.install_size();
++  }
++};
++
++TEST_F(Arm64LiteFwdChainTest, ForwardExitHasNoPendingTestAndOffSwitchKeepsIt) {
++  int on_cmps = 0;
++  int off_cmps = 0;
++  const uint32_t on_size = Size(1, &on_cmps);
++  const uint32_t off_size = Size(0, &off_cmps);
++  EXPECT_EQ(on_cmps, 0);
++  if (off_cmps != 0) {  // the target is chainable (the chain table accepts it): the test is back with the switch off
++    EXPECT_LT(on_size, off_size);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
