@@ -46,7 +46,7 @@ index 9a58126..498c796 100644
  uint32_t GetGearSwitchThreshold();
 +// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 512, 0 = none
 +uint32_t GetCodeCapMb();
- // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 512, 0 = do not follow
+ // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
  uint32_t GetLiteRegionMaxInsns();
  // apklayer patch (0123): lite regions keep rarely-taken exits out of line (BERBERIS_LITE_HOT_COLD / berberis.lite_hot_cold), default true, off/0 = old layout
 diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
