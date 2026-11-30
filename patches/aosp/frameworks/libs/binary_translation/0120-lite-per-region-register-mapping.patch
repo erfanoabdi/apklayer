@@ -1,0 +1,706 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite translator maps the most-used guest registers of each region (berberis.lite_region_regmap), reserve sized per region
+
+NOTE (what, risk, gain, test, off). What: the 7 permanent host registers of the lite tier went to the first 7 guest slots (x0-x30, SP) a
+region touched; x7-x30 then loaded/stored ThreadState on every use. Now a probe translation (mapping off, all spilled) counts uses/defs per slot
+(weight x8 per enclosing backward branch, up to 3 levels; mapped defs are charged one store per recovery exit after them) and the temporary
+reserve (high-water mark of live temporaries, clamped to 3..6, was fixed 6): the best 13 - reserve slots may be mapped (7 to 10 instead of 7).
+Risk: medium-high (pool and recovery logic), mitigated: the plan only chooses WHICH slots may enter the mapped state, the state machine and every
+store/preload loop (bitsets) are unchanged, and each plan pass runs first into scratch code; a failure or a different stop pc drops the plan and
+translates exactly as before. Gain (estimate, NOT BUILT, NOT MEASURED): regions with more than 7 live registers (Endfield game code: most of them)
+lose roughly a third to half of their spill loads/stores, ~3-6% code size and a few % speed there; regions with <= 7 slots are unchanged (no plan).
+Cost: one extra probe translation per such region, plus a scratch validation pass when the region has no loop (about 2-3x translation time for
+those regions; measure with 0114's size stats). Test: Arm64LiteTranslateRegionTest.PerRegionRegisterMappingDifferential (loop and straight,
+plan on/off, SP and STP/LDP, vs interpreter), RegmapPlanChoice (pure header), plus the existing IntegerRegMapDifferentialFuzz, the
+Arm64RegMappingDifferentialTest cases, lite loop/recovery tests, and 0114's LiteDiffHarness (assumed present, not used by this patch) with
+BERBERIS_LITE_REGION_REGMAP unset and =off. Turn off: berberis.lite_region_regmap=off or BERBERIS_LITE_REGION_REGMAP=off (default ON, owner rule
+2026-11-30); in code LiteTranslateParams::enable_regmap_plan = false.
+
+Pool accounting. Host GP pool = 13 registers (rbx rcx rsi rdi r8-r15 rdx). Not in the pool: rax (guest pc / scratch), rbp (ThreadState), rsp.
+Reserved for temporaries: now the last `reserve` registers (3..6, per region; was always 6). rdx, r14, r15 can never be mapped any more than
+before (they sit in the last 3); r11-r13 (pool indices 7-9) can now be mapped, they were temporaries only; grep on the stale copy shows
+nothing in arm64_to_x86_64/ names r8-r15 and only rbx (pushed/popped by the 128-bit exclusive sequences). Could be freed further: (a) reserve 2
+for regions whose probe high-water mark is 1-2 (needs the min clamp lowered; kept at 3 as a margin for exit/stub sequences), (b) pending-NZCV
+and exit sequences that borrow rcx/rax already save/restore, (c) no xmm help: guest V registers are not mapped, the 16 xmm are all temporaries.
+A real extra register would need a different ThreadState pointer scheme (rbp-relative is already one register) - not attempted.
+
+Invariants (also in regmap_plan.h):
+ I1 a slot is unmapped (memory authoritative) or mapped (host reg authoritative once loaded, memory stale iff modified); the plan only limits
+    which slots may become mapped, at their first use as before; exits, recovery stubs, EmitLoopHead and CaptureLoopEntryState keep working on
+    the mapped/modified bitsets, so any subset is correct. A slot rejected by the plan takes exactly the "pool full" path (success_ reset).
+ I2 mapped count <= 13 - reserve (Allocator::Alloc counts the per-translator reserve; AllocTemp unchanged).
+ I3 reserve >= the probe's temporaries high-water mark, which is an upper bound for every mapping choice (a mapped operand needs none), clamped
+    to [3,6] so an instruction that needed more than 6 temporaries still fails as before; validation catches the rest.
+ I4 the plan and the counter are set before the first instruction, never changed after; all passes of one region (probe, check, loop, final)
+    use the same plan, so the loop-head mapped set is always planned.
+Dependencies/overlap: written against the 0099 state. Applies without 0100-0114; overlaps in lite_translate_region.cc with 0103/0105/0113/0114
+(TranslatePass body, the TryLiteTranslateRegion split: with 0114 the size-stats hook goes after the final pass; with 0113 the AfterInsn
+call follows my NoteRegmapInsn line), in lite_translator.h with 0110 (GetReg/SetReg bodies: my NoteRegmapAccess line is the first statement
+after the success() check) and in LiteTranslateParams with 0103/0113 (new fields are independent). 0110's test assumes 7 pool mappings: with the
+plan on, x24-x27 may be mapped there; run it with the switch off or adapt it. 0106's out-of-line exit stubs key on the modified set: unaffected.
+UNVERIFIED context: all hunks. allocator.h and the driver/translator hunks come from the stale copy ~/apklayer-pgr-cpu/codesize-a6/orig_lt
+(0097, 0099, 0089 present; 0100-0114 absent); lite_translate_region.h from its include dir (0088 state may differ); ConfigStr and
+strcmp are assumed visible through config_globals.h as in 0103's region_chain.h; the test insertion point is before LdpBaseAliasesFirstDest
+and uses StpX/LdpX/SubImmX/CbnzX/AddRegX (defined earlier in that file) and designated initializers in field order
+(enable_regmap_plan sits after enable_reg_mapping). The probe assumes enable_reg_mapping=false is a working configuration of the translator
+(GetReg/SetReg/GetSp/SetSp take their temp/write-through paths; it is a LiteTranslateParams field used by tests) and that AddRecoveryExit
+creates its stub entry regardless of mapping. Needs a build to confirm: Allocator members, the new header compiling standalone.
+Module libberberis_arm64.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -121,7 +121,8 @@
+     // std::max(temp_regs_allocated, kReservedTempRegs): temps live right now
+     // (mid-instruction) may already reach below the reserve line; never hand
+     // out a register a live temp occupies.
+-    if (regs_allocated_ + std::max(temp_regs_allocated, kReservedTempRegs) >= kNumRegister) {
++    // apklayer patch (0120): the reserve is per translator (SetReserve), kReservedTempRegs by default.
++    if (regs_allocated_ + std::max(temp_regs_allocated, reserve_) >= kNumRegister) {
+       return std::nullopt;
+     }
+     return std::optional<RegType>(kAllocatableRegisters<RegType>[regs_allocated_++]);
+@@ -134,16 +135,25 @@
+     auto res = std::optional<RegType>(
+         kAllocatableRegisters<RegType>[kNumRegister - 1 - temp_regs_allocated]);
+     temp_regs_allocated++;
++    max_temp_regs_allocated_ = std::max(max_temp_regs_allocated_, temp_regs_allocated);  // apklayer patch (0120)
+     return res;
+   }
+ 
+   void FreeTemps() { temp_regs_allocated = 0; }
+ 
++  // apklayer patch (0120): per-region reserve (see regmap_plan.h). Call before the first Alloc(); the permanent mappings then number at most
++  // kNumRegister - reserve. Clamped to [3, kReservedTempRegs]: never fewer mappings than today's 7, never fewer than 3 temporaries.
++  void SetReserve(uint32_t reserve) { reserve_ = std::min(std::max(reserve, 3u), kReservedTempRegs); }
++  // Highest number of temporaries live at once so far (the region driver's probe pass sizes the reserve with it).
++  uint32_t MaxTempsAllocated() const { return max_temp_regs_allocated_; }
++
+  private:
+   inline static const uint32_t kNumRegister = std::size(kAllocatableRegisters<RegType>);
+ 
+   uint32_t regs_allocated_ = 0;
+   uint32_t temp_regs_allocated = 0;
++  uint32_t max_temp_regs_allocated_ = 0;  // apklayer patch (0120)
++  uint32_t reserve_ = kReservedTempRegs;  // apklayer patch (0120)
+ };
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ #include "arm64_to_x86_64/lite_translator.h"
++#include "arm64_to_x86_64/regmap_plan.h"  // apklayer patch (0120)
+ 
+ namespace berberis {
+ 
+@@ -60,11 +61,18 @@
+ 
+ // One translation of the region into machine_code. With loop_entry, the
+ // region starts with its preload and loop head (LiteTranslator::EmitLoopHead).
++//
++// apklayer patch (0120): with a plan, only the planned guest registers get host registers (regmap_plan.h); with a counter the pass is the
++// probe that records the register accesses (the caller turns register mapping off in params for it).
+ PassResult TranslatePass(GuestAddr start_pc,
+                          MachineCode* machine_code,
+                          const LiteTranslateParams& params,
+-                         const LiteTranslator::LoopEntryState* loop_entry) {
++                         const LiteTranslator::LoopEntryState* loop_entry,
++                         const RegmapPlan* plan = nullptr,
++                         RegmapCounter* counter = nullptr) {
+   LiteTranslator translator(machine_code, start_pc, params);
++  translator.SetRegmapPlan(plan);        // apklayer patch (0120)
++  translator.SetRegmapCounter(counter);  // apklayer patch (0120)
+   SemanticsPlayer sem_player(&translator);
+   Decoder decoder(&sem_player);
+ 
+@@ -84,6 +92,7 @@
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+     translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
++    translator.NoteRegmapInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0120)
+     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+     if (!translator.success()) {
+       // JIT break profiling
+@@ -109,21 +118,38 @@
+   // every back-edge leaves.
+   auto loop_state = translator.CaptureLoopEntryState();
+   Finalize(&translator, translator.GetInsnAddr());
++  translator.FinishRegmapCounter();  // apklayer patch (0120)
+ 
+   return {translator.success(), translator.GetInsnAddr(), translator.saw_self_back_edge(),
+           loop_state};
+ }
+ 
+-}  // namespace
++// apklayer patch (0120): the probe. Translates the region once into scratch code with register mapping off (every guest register access
++// spilled) and records the accesses; false when the probe fails (translate as before then) or no plan is worth using.
++bool ComputeRegmapPlan(GuestAddr start_pc, const LiteTranslateParams& params, RegmapPlan* plan) {
++  LiteTranslateParams probe_params = params;
++  probe_params.enable_reg_mapping = false;
++  probe_params.enable_self_profiling = false;  // the counter prologue writes *counter_location
++  probe_params.allow_in_region_loops = false;
++  MachineCode scratch;
++  RegmapCounter counter;
++  PassResult probe = TranslatePass(start_pc, &scratch, probe_params, nullptr, nullptr, &counter);
++  if (!probe.success) {
++    return false;
++  }
++  return ChooseRegmapPlan(counter, probe.stop_pc, plan);
++}
+ 
+-// Returns the success status and
+-// - in case of success, the pc of the next instruction past the translated region
+-// - in case of failure, the pc of the failed instruction
+-// Specifically, returns input pc if we cannot translate even the first instruction.
+-std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+-                                                   MachineCode* machine_code,
+-                                                   LiteTranslateParams params) {
++// One attempt at the whole translation (the loop probe passes and the final pass) with `plan` (may be null). With a plan, every pass is
++// first run into scratch code; if it fails or stops elsewhere than the plan's probe, *plan_failed is set and machine_code is untouched, so
++// the caller can start over without the plan.
++std::tuple<bool, GuestAddr> TryRegion(GuestAddr start_pc,
++                                      MachineCode* machine_code,
++                                      LiteTranslateParams params,
++                                      const RegmapPlan* plan,
++                                      bool* plan_failed) {
+   CHECK_LT(start_pc, params.end_pc);
++  bool plan_validated = (plan == nullptr);
+   if (params.allow_in_region_loops && !params.enable_self_profiling) {
+     // MachineCode cannot be reset, so the probing passes write scratch code.
+     // Pass 1 learns whether the region branches back to its start and the
+@@ -132,12 +158,19 @@
+     // leave fewer temps to early instructions). Only then is the looping
+     // version written to machine_code.
+     MachineCode probe_code;
+-    auto probe = TranslatePass(start_pc, &probe_code, params, nullptr);
++    auto probe = TranslatePass(start_pc, &probe_code, params, nullptr, plan);
++    if (plan != nullptr) {
++      if (!probe.success || probe.stop_pc != plan->stop_pc) {
++        *plan_failed = true;  // apklayer patch (0120)
++        return {false, start_pc};
++      }
++      plan_validated = true;  // the probe pass is the scratch run of the final non-loop pass too
++    }
+     if (probe.success && probe.saw_self_back_edge) {
+       MachineCode check_code;
+-      auto check = TranslatePass(start_pc, &check_code, params, &probe.loop_entry);
++      auto check = TranslatePass(start_pc, &check_code, params, &probe.loop_entry, plan);
+       if (check.success && check.stop_pc == probe.stop_pc) {
+-        auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
++        auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry, plan);
+         CHECK(looped.success);
+         CHECK_EQ(looped.stop_pc, probe.stop_pc);
+         return {true, looped.stop_pc};
+@@ -145,8 +178,43 @@
+     }
+   }
+   params.allow_in_region_loops = false;
+-  auto result = TranslatePass(start_pc, machine_code, params, nullptr);
++  if (!plan_validated) {
++    MachineCode trial_code;
++    auto trial = TranslatePass(start_pc, &trial_code, params, nullptr, plan);
++    if (!trial.success || trial.stop_pc != plan->stop_pc) {
++      *plan_failed = true;  // apklayer patch (0120)
++      return {false, start_pc};
++    }
++  }
++  auto result = TranslatePass(start_pc, machine_code, params, nullptr, plan);
+   return {result.success, result.stop_pc};
+ }
+ 
++}  // namespace
++
++// Returns the success status and
++// - in case of success, the pc of the next instruction past the translated region
++// - in case of failure, the pc of the failed instruction
++// Specifically, returns input pc if we cannot translate even the first instruction.
++//
++// apklayer patch (0120): with params.enable_regmap_plan (default on, berberis.lite_region_regmap=off turns it off) the guest registers that
++// get host registers are chosen per region (regmap_plan.h). A plan that fails validation is dropped and the region translated as before.
++std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
++                                                   MachineCode* machine_code,
++                                                   LiteTranslateParams params) {
++  CHECK_LT(start_pc, params.end_pc);
++  if (params.enable_regmap_plan && params.enable_reg_mapping) {
++    RegmapPlan plan;
++    if (ComputeRegmapPlan(start_pc, params, &plan)) {
++      bool plan_failed = false;
++      auto result = TryRegion(start_pc, machine_code, params, &plan, &plan_failed);
++      if (!plan_failed) {
++        return result;
++      }
++    }
++  }
++  bool unused = false;
++  return TryRegion(start_pc, machine_code, params, nullptr, &unused);
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -39,6 +39,8 @@
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#include "regmap_plan.h"  // apklayer patch (0120)
++
+ namespace berberis {
+ 
+ // Stub for ARM64 intrinsics init — not needed in JIT tests.
+@@ -6718,6 +6720,125 @@
+   uint32_t imm = static_cast<uint32_t>(imm7) & 0x7F;
+   return 0xA9400000 | (imm << 15) | (rt2 << 10) | (rn << 5) | rt1;
+ }
++// apklayer patch (0120): per-region register mapping. A region that uses 15 guest registers (x0-x6, x8-x13, x20, SP) most of them hot but not the
++// first ones it touches, with and without a back-edge to its start (in-region loop), with the plan on and off, against the interpreter:
++// registers, SP, flags and the stack words written must agree whatever set of registers the plan maps (invariant I1 of regmap_plan.h).
++TEST_F(Arm64LiteTranslateRegionTest, PerRegionRegisterMappingDifferential) {
++  static uint32_t code[96];
++  static uint64_t stack[16];
++  for (bool with_loop : {false, true}) {
++    size_t n = 0;
++    // Cold prologue touches x0-x6 once each (the default order would map exactly these).
++    code[n++] = AddRegX(0, 1, 2);
++    code[n++] = AddRegX(3, 4, 5);
++    code[n++] = AddRegX(6, 0, 3);
++    // Hot body on x8-x13 and SP-relative pairs (spilled by the default order).
++    for (int k = 0; k < 6; k++) {
++      code[n++] = AddRegX(8, 8, 9);
++      code[n++] = AddRegX(10, 10, 8);
++      code[n++] = AddRegX(11, 11, 10);
++      code[n++] = AddRegX(12, 12, 13);
++      code[n++] = AddRegX(13, 13, 11);
++      code[n++] = StpX(8, 11, 31, 2);   // STP x8, x11, [sp, #16]
++      code[n++] = LdpX(9, 12, 31, 2);   // LDP x9, x12, [sp, #16]
++    }
++    code[n++] = SubImmX(20, 20, 1);
++    if (with_loop) {
++      const int32_t back = -static_cast<int32_t>(n * 4);
++      code[n++] = CbnzX(20, back);  // back to the region start
++    }
++    const GuestAddr start = ToGuestAddr(&code[0]);
++    const GuestAddr end = start + n * 4;
++    for (bool plan_on : {false, true}) {
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++                                               LiteTranslateParams{.end_pc = end,
++                                                                   .allow_dispatch = false,
++                                                                   .enable_regmap_plan = plan_on,
++                                                                   .allow_in_region_loops = with_loop});
++      ASSERT_TRUE(ok) << "loop=" << with_loop << " plan=" << plan_on;
++      ASSERT_EQ(stop, end);
++      HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++      uint64_t seed = 0x9E3779B97F4A7C15ull ^ (with_loop ? 1 : 0);
++      for (int round = 0; round < 8; round++) {
++        auto init = [&](ThreadState* st) {
++          uint64_t r = seed + round * 0xD1B54A32D192ED03ull;
++          for (int i = 0; i < 31; i++) {
++            r = r * 6364136223846793005ull + 1442695040888963407ull;
++            st->cpu.x[i] = r >> 7;
++          }
++          st->cpu.x[20] = 1 + (round % 4);  // loop count
++          for (auto& w : stack) w = 0xA5A5A5A5A5A5A5A5ull ^ round;
++          st->cpu.sp = ToGuestAddr(&stack[0]);
++          st->cpu.flags = 0;
++          st->cpu.insn_addr = start;
++        };
++        init(&state_);
++        TestingRunGeneratedCode(&state_, AsHostCode(hc), end);
++        ThreadState jit = state_;
++        uint64_t jit_stack[16];
++        memcpy(jit_stack, stack, sizeof(stack));
++        init(&state_);
++        while (state_.cpu.insn_addr != end) InterpretInsn(&state_);
++        for (int i = 0; i < 31; i++) {
++          EXPECT_EQ(jit.cpu.x[i], state_.cpu.x[i]) << "x" << i << " loop=" << with_loop << " plan=" << plan_on << " round=" << round;
++        }
++        EXPECT_EQ(jit.cpu.sp, state_.cpu.sp);
++        EXPECT_EQ(0, memcmp(jit_stack, stack, sizeof(stack))) << "loop=" << with_loop << " plan=" << plan_on << " round=" << round;
++      }
++    }
++  }
++}
++
++// apklayer patch (0120): ChooseRegmapPlan on hand-made probe data: <= 7 slots gives no plan; hot slots beat first-touched cold ones; the
++// loop weight (a backward branch decoded by NoteInsn) lifts a slot used inside it; a slot defined once and followed by many recovery exits
++// is not worth a register; the reserve follows the probe's temporary high-water mark, clamped to [3, 6].
++TEST_F(Arm64LiteTranslateRegionTest, RegmapPlanChoice) {
++  RegmapPlan plan;
++  {
++    RegmapCounter c;
++    for (unsigned s = 0; s < 7; s++) c.Note(0x1000 + s * 4, RegmapCounter::kUse, s);
++    EXPECT_FALSE(ChooseRegmapPlan(c, 0x2000, &plan));  // everything fits the default pool
++  }
++  {
++    RegmapCounter c;
++    GuestAddr pc = 0x1000;
++    for (unsigned s = 0; s < 8; s++) c.Note(pc += 4, RegmapCounter::kUse, s);  // x0-x7 once each (gain 4 < minimum 8: cold)
++    for (int i = 0; i < 5; i++) {
++      c.Note(pc += 4, RegmapCounter::kUse, 20);  // x20: hot
++      c.Note(pc += 4, RegmapCounter::kUse, 21);
++    }
++    c.max_temps = 2;
++    ASSERT_TRUE(ChooseRegmapPlan(c, 0x2000, &plan));
++    EXPECT_TRUE(plan.allowed[20]);
++    EXPECT_TRUE(plan.allowed[21]);
++    EXPECT_FALSE(plan.allowed[0]);  // used once: a load for a load, no gain
++    EXPECT_EQ(plan.reserve, 3u);    // clamped up from 2
++    EXPECT_EQ(plan.stop_pc, 0x2000u);
++    c.max_temps = 9;
++    ASSERT_TRUE(ChooseRegmapPlan(c, 0x2000, &plan));
++    EXPECT_EQ(plan.reserve, 6u);  // clamped down: as before the patch
++  }
++  {
++    // Slots 0-7 used once, slot 9 used once inside a backward-branch range (weight 8: gain 32), slot 10 twice outside (gain 8) and slot 11
++    // defined first and then followed by 10 recovery exits (cost 20 > gain 4).
++    RegmapCounter c;
++    GuestAddr pc = 0x1000;
++    for (unsigned s = 0; s < 8; s++) c.Note(pc += 4, RegmapCounter::kUse, s);
++    c.NoteInsn(0x1100, 0x35FFFF80u);  // CBNZ x0, -4 words: target 0x10F0
++    EXPECT_EQ(c.back_branches.size(), 1u);
++    c.Note(0x10F4, RegmapCounter::kUse, 9);
++    c.Note(0x1200, RegmapCounter::kUse, 10);
++    c.Note(0x1204, RegmapCounter::kUse, 10);
++    c.Note(0x1208, RegmapCounter::kDef, 11);
++    for (int i = 0; i < 10; i++) c.Note(0x120C + 4 * i, RegmapCounter::kExit, 0);
++    ASSERT_TRUE(ChooseRegmapPlan(c, 0x2000, &plan));
++    EXPECT_TRUE(plan.allowed[9]);
++    EXPECT_TRUE(plan.allowed[10]);
++    EXPECT_FALSE(plan.allowed[11]);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, LdpBaseAliasesFirstDest) {
+   // LDP X0, X8, [X0] — base register aliases first destination.
+   // Slot 0 = obj[0] = pointer that, if used as base for slot 1's load, would
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -39,6 +39,7 @@
+ #include "berberis/runtime_primitives/platform.h"
+ 
+ #include "allocator.h"
++#include "regmap_plan.h"  // apklayer patch (0120)
+ #include "register_maintainer.h"
+ 
+ namespace berberis {
+@@ -86,6 +87,7 @@
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return no_register;
++    NoteRegmapAccess(RegmapCounter::kUse, reg);  // apklayer patch (0120)
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(reg);
+       // spill to temp when permanent pool is full
+@@ -110,6 +112,7 @@
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
++    NoteRegmapAccess(RegmapCounter::kDef, reg);  // apklayer patch (0120)
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+       if (success()) {
+@@ -129,6 +132,7 @@
+   // The result is read-only, as GetReg's.
+   static constexpr unsigned kSpSlot = kNumGuestRegs;
+   static constexpr unsigned kNumSlots = kNumGuestRegs + 1;
++  static_assert(kNumSlots <= kRegmapSlots, "apklayer patch (0120): regmap_plan.h sizes its slot bitsets with kRegmapSlots");
+   static int32_t SlotOffset(unsigned i) {
+     return i == kSpSlot ? static_cast<int32_t>(offsetof(ThreadState, cpu.sp))
+                         : static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + i * 8);
+@@ -136,6 +140,7 @@
+ 
+ 
+   Register GetSp() {
++    NoteRegmapAccess(RegmapCounter::kUse, kSpSlot);  // apklayer patch (0120)
+     if (IsRegMappingEnabled() && success()) {
+       auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(kSpSlot);
+       if (success()) {
+@@ -155,6 +160,7 @@
+   }
+ 
+   void SetSp(Register value) {
++    NoteRegmapAccess(RegmapCounter::kDef, kSpSlot);  // apklayer patch (0120)
+     if (IsRegMappingEnabled() && success()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
+       if (success()) {
+@@ -204,6 +210,7 @@
+   // far and mirrors MXCSR if FP work happened so far: exactly what an inline
+   // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
+   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
++    NoteRegmapAccess(RegmapCounter::kExit, 0);  // apklayer patch (0120)
+     recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
+   }
+ 
+@@ -330,10 +337,33 @@
+     }
+   }
+ 
++  // apklayer patch (0120): per-region register mapping (regmap_plan.h). With a plan only the planned slots may take a permanent host register
++  // (the others fail exactly like a full pool and spill through ThreadState) and the temporary reserve is the plan's. With a counter (the
++  // driver's probe pass, mapping off) every slot access and recovery exit is recorded. Both are set before the first instruction.
++  void SetRegmapPlan(const RegmapPlan* plan) {
++    regmap_plan_ = plan;
++    if (plan != nullptr) gp_allocator_.SetReserve(plan->reserve);
++  }
++  void SetRegmapCounter(RegmapCounter* counter) { regmap_counter_ = counter; }
++  void NoteRegmapInsn(uint32_t insn) {
++    if (regmap_counter_ != nullptr) regmap_counter_->NoteInsn(pc_, insn);
++  }
++  // Highest simultaneous temporaries so far; read by the driver after a probe pass.
++  void FinishRegmapCounter() {
++    if (regmap_counter_ != nullptr) regmap_counter_->max_temps = gp_allocator_.MaxTempsAllocated();
++  }
++  void NoteRegmapAccess(RegmapCounter::Kind kind, unsigned slot) {
++    if (regmap_counter_ != nullptr) regmap_counter_->Note(pc_, kind, slot);
++  }
++
+   std::tuple<Register, bool> GetMappedRegisterOrMap(int reg) {
+     if (gp_maintainer_.IsMapped(reg)) {
+       return {gp_maintainer_.GetMapped(reg), false};
+     }
++    if (regmap_plan_ != nullptr && !regmap_plan_->allowed[reg]) {  // apklayer patch (0120): not a planned slot: spill like a full pool
++      success_ = false;
++      return {Assembler::no_register, false};
++    }
+     if (auto alloc_result = gp_allocator_.Alloc()) {
+       gp_maintainer_.Map(reg, alloc_result.value());
+       if (loop_head_ != nullptr) {
+@@ -776,6 +806,8 @@
+   GuestAddr pc_;
+   const GuestAddr start_pc_;
+   Allocator<Register> gp_allocator_;
++  const RegmapPlan* regmap_plan_ = nullptr;     // apklayer patch (0120)
++  RegmapCounter* regmap_counter_ = nullptr;     // apklayer patch (0120)
+   RegisterFileMaintainer<Register, kNumSlots> gp_maintainer_;
+   Allocator<SimdRegister> simd_allocator_;
+   const LiteTranslateParams params_;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/regmap_plan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/regmap_plan.h
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/regmap_plan.h
+@@ -0,0 +1,185 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0120): per-region choice of the guest registers that get a permanent host register in the lite translator.
++//
++// Before: the first 7 guest slots (x0-x30, SP) a region touches took the 7 permanent host registers (13 pool registers minus
++// Allocator::kReservedTempRegs = 6 temporaries); everything else was loaded into a temporary on every use and written through on every
++// definition. Now the region driver translates the region once as a probe with register mapping OFF (every access spilled), which records
++//   - every use / definition of a slot and every recovery exit, in translation order (RegmapCounter::events),
++//   - the backward branches whose target lies in the region (RegmapCounter::back_branches), and
++//   - the most temporaries ever live at once (Allocator::MaxTempsAllocated); with every operand spilled this is an upper bound of the
++//     temporaries any mapping choice needs, because a mapped operand needs none.
++// ChooseRegmapPlan turns that into a RegmapPlan: the slots that may be mapped and the temporary reserve. The real passes then run with
++// the plan (LiteTranslator::SetRegmapPlan).
++//
++// Invariants (the recovery / stub store logic relies on exactly these and is unchanged):
++//  I1. A slot is either unmapped (ThreadState is authoritative: reads load it, writes go through) or mapped (the host register is
++//      authoritative once loaded; ThreadState is stale iff the slot is in the modified set). The plan only restricts WHICH slots may
++//      enter the mapped state, at their first use as before; no slot changes state later. Exits, recovery stubs and the loop head
++//      keep storing / preloading by the bitset of mapped/modified slots, so any plan (any subset of slots) is correct.
++//  I2. At most (13 - reserve) slots are mapped; the allocator hands out temporaries from the back of the pool, mappings from the front,
++//      and Alloc() refuses a mapping when fewer than `reserve` registers would remain, as before with reserve = 6.
++//  I3. reserve >= the probe's temporary high-water mark (clamped to [3, 6]); if a real pass still runs out of temporaries (or stops at
++//      another pc than the probe), the driver discards the plan and translates exactly as before (validation in
++//      TryLiteTranslateRegion). A region that fails with the plan therefore never differs from one that fails without it.
++//  I4. rax (guest pc), rbp (ThreadState) and rsp are not in the pool; rdx, r14 and r15 can never be mapped (reserve >= 3), so the
++//      "save rdx around DIV/MUL" and "save rcx around shifts" sequences see the same registers as before (rcx stays pool index 1).
++//      The mappings now reach r11, r12 and r13 (pool indices 7-9), which were always temporaries before; nothing in
++//      arm64_to_x86_64/ names them (checked with grep on the stale copy; only rbx is named, in the 128-bit exclusive sequences,
++//      which push/pop it).
++//
++// Cost model (units: about one host instruction): a use of a spilled slot costs a load (4), a definition a store (2); a MAPPED slot that is
++// defined is also stored by every exit and recovery stub emitted after its first definition (2 each, out of line). Uses and definitions
++// are weighted 8x per enclosing backward-branch range (up to 3 levels). A slot is mapped only when it gains at least kRegmapMinGain, and
++// only the best (13 - reserve) slots are kept.
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGMAP_PLAN_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGMAP_PLAN_H_
++
++#include <algorithm>
++#include <bitset>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <utility>
++#include <vector>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++inline constexpr unsigned kRegmapSlots = 32;         // x0-x30 and SP (LiteTranslator::kNumSlots)
++inline constexpr unsigned kRegmapPoolSize = 13;      // allocator.h static_assert
++inline constexpr unsigned kRegmapDefaultMapped = 7;  // kRegmapPoolSize - Allocator::kReservedTempRegs
++inline constexpr unsigned kRegmapMinReserve = 3;
++inline constexpr unsigned kRegmapMaxReserve = 6;  // Allocator::kReservedTempRegs
++inline constexpr size_t kRegmapMaxEvents = size_t{1} << 16;
++inline constexpr size_t kRegmapMaxBackBranches = 64;
++inline constexpr int64_t kRegmapMinGain = 8;  // two weighted spilled uses
++
++struct RegmapPlan {
++  std::bitset<kRegmapSlots> allowed;  // slots that may be mapped
++  unsigned reserve = kRegmapMaxReserve;
++  GuestAddr stop_pc = 0;  // where the probe stopped: a real pass must stop at the same pc
++};
++
++struct RegmapCounter {
++  enum Kind : uint8_t { kUse, kDef, kExit };
++  struct Event {
++    GuestAddr pc;
++    Kind kind;
++    uint8_t slot;
++  };
++  std::vector<Event> events;
++  std::vector<std::pair<GuestAddr, GuestAddr>> back_branches;  // {target, branch pc}, target <= branch pc
++  uint32_t max_temps = 0;
++  bool overflow = false;
++
++  void Note(GuestAddr pc, Kind kind, unsigned slot) {
++    if (events.size() >= kRegmapMaxEvents) {
++      overflow = true;
++      return;
++    }
++    events.push_back({pc, kind, static_cast<uint8_t>(slot)});
++  }
++
++  // Called by the region driver with each guest instruction word before it is translated. Records B, B.cond, CBZ/CBNZ and TBZ/TBNZ
++  // that branch backward (or to themselves): the instructions between target and pc form a loop body (or a retry loop).
++  void NoteInsn(GuestAddr pc, uint32_t insn) {
++    int64_t imm = 0;
++    if ((insn & 0xFC000000u) == 0x14000000u) {  // B
++      imm = static_cast<int32_t>(insn << 6) >> 6;
++    } else if ((insn & 0xFF000010u) == 0x54000000u || (insn & 0x7E000000u) == 0x34000000u) {  // B.cond, CBZ/CBNZ
++      imm = static_cast<int32_t>(insn << 8) >> 13;
++    } else if ((insn & 0x7E000000u) == 0x36000000u) {  // TBZ/TBNZ
++      imm = static_cast<int32_t>(insn << 13) >> 18;
++    } else {
++      return;
++    }
++    if (imm <= 0 && back_branches.size() < kRegmapMaxBackBranches) {
++      back_branches.push_back({static_cast<GuestAddr>(static_cast<int64_t>(pc) + imm * 4), pc});
++    }
++  }
++};
++
++// Returns true and fills *plan when a plan is worth using; false means "translate as before" (<= 7 distinct slots: the default already
++// maps all of them; or the probe was incomplete).
++inline bool ChooseRegmapPlan(const RegmapCounter& counter, GuestAddr stop_pc, RegmapPlan* plan) {
++  if (counter.overflow || counter.events.empty()) {
++    return false;
++  }
++  const size_t n = counter.events.size();
++  // exits_after[i]: recovery exits recorded after event i.
++  std::vector<uint32_t> exits_after(n + 1, 0);
++  for (size_t i = n; i-- > 0;) {
++    exits_after[i] = exits_after[i + 1] + (counter.events[i].kind == RegmapCounter::kExit ? 1 : 0);
++  }
++  int64_t gain[kRegmapSlots] = {};
++  size_t first_def[kRegmapSlots];
++  std::fill(std::begin(first_def), std::end(first_def), SIZE_MAX);
++  std::bitset<kRegmapSlots> touched;
++  for (size_t i = 0; i < n; i++) {
++    const RegmapCounter::Event& e = counter.events[i];
++    if (e.kind == RegmapCounter::kExit || e.slot >= kRegmapSlots) {
++      continue;
++    }
++    unsigned depth = 0;
++    for (const auto& range : counter.back_branches) {
++      depth += (e.pc >= range.first && e.pc <= range.second) ? 1 : 0;
++    }
++    const int64_t weight = int64_t{1} << (3 * std::min(depth, 3u));
++    touched.set(e.slot);
++    if (e.kind == RegmapCounter::kUse) {
++      gain[e.slot] += 4 * weight;
++    } else {
++      gain[e.slot] += 2 * weight;
++      first_def[e.slot] = std::min(first_def[e.slot], i);
++    }
++  }
++  if (touched.count() <= kRegmapDefaultMapped) {
++    return false;
++  }
++  std::vector<std::pair<int64_t, unsigned>> ranked;  // {net gain, slot}
++  for (unsigned s = 0; s < kRegmapSlots; s++) {
++    if (!touched[s]) {
++      continue;
++    }
++    const int64_t cost = first_def[s] == SIZE_MAX ? 0 : 2 * static_cast<int64_t>(exits_after[first_def[s]]);
++    if (gain[s] - cost >= kRegmapMinGain) {
++      ranked.push_back({gain[s] - cost, s});
++    }
++  }
++  std::sort(ranked.begin(), ranked.end(), [](const auto& l, const auto& r) {
++    return l.first != r.first ? l.first > r.first : l.second < r.second;
++  });
++  const unsigned reserve = std::min(std::max(counter.max_temps, kRegmapMinReserve), kRegmapMaxReserve);
++  const size_t pool = kRegmapPoolSize - reserve;
++  if (ranked.size() > pool) {
++    ranked.resize(pool);
++  }
++  plan->allowed.reset();
++  for (const auto& entry : ranked) {
++    plan->allowed.set(entry.second);
++  }
++  plan->reserve = reserve;
++  plan->stop_pc = stop_pc;
++  return true;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGMAP_PLAN_H_
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ #define BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ 
++#include <cstring>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -28,10 +29,22 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0120): per-region register mapping (arm64_to_x86_64/regmap_plan.h) is ON unless berberis.lite_region_regmap=off
++// (env BERBERIS_LITE_REGION_REGMAP=off).
++inline bool LiteRegionRegmapEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_REGION_REGMAP", "berberis.lite_region_regmap");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+   bool enable_reg_mapping = true;
++  // apklayer patch (0120): choose the mapped guest registers per region (needs enable_reg_mapping).
++  bool enable_regmap_plan = LiteRegionRegmapEnabled();
+   bool enable_self_profiling = false;
+   // Let a branch back to the region's start loop inside the region, with a
+   // pending-signals check per iteration, instead of exiting through dispatch.

@@ -1,0 +1,388 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: RET predicts its target from a per-thread return cache written at BL/BLR (0116, berberis.lite_ret_cache)
+
+WHAT: BL/BLR store (return pc, translation-cache slot of that pc) into a 128-entry direct-mapped table in ThreadState (index = (pc>>2)&127, a
+translation-time constant); RET (plain `ret`, lite tier, allow_dispatch) checks it with compare + signal check + two loads + `jmp`, else falls to the old
+EmitIndirectDispatch. It gives each RET its own predictable indirect jump instead of the shared dispatch trampoline.
+RISK: medium. A hit is only taken when the entry's key equals the ACTUAL return target, and the entry holds the translation-cache slot of that pc
+(the same slot EmitDirectDispatch jumps through), so a modified LR, longjmp, unwinding, signals, threads, gear-up and InvalidateGuestRange cannot run
+stale code: the slot always holds the current code of the pc. The one assumption that can bite is that cache entries (slots) are never freed.
+EXPECTED GAIN: speed, not size: fewer indirect-branch mispredicts and a shorter path per return (guess 0-3% on call-heavy Unity code, unmeasured, may
+be 0); size goes UP: BL/BLR +~34 bytes (4 stores, two movabs), RET +~40 bytes. Judge by fps A/B, not by LITE_SIZE_STATS (0114).
+HOW TO TEST: gtests RetCacheStoresAtBlAndBlr, RetCacheHitUsesCacheEntry, RetCacheMissModifiedLrAndCollision, RetCacheFollowsReplacedRegion
+(Arm64LiteTranslateRegionDispatchTest), then the lite/loop/recovery suites and Endfield/PGR A/B.
+HOW TO TURN OFF: berberis.lite_ret_cache=off (env BERBERIS_LITE_RET_CACHE=off); DEFAULT ON (owner rule 2026-11-30). Module libberberis_arm64.
+
+Design details (all of this is UNVERIFIED against the real source, see the end).
+ * Table: ThreadState::ret_cache[128] of {uint64_t pc; uint64_t slot}, zero filled (default member initializer; a zero key only matches x30 == 0,
+   then the load through the null slot faults: a RET to 0 faults on arm64 as well). Per thread because it lives in ThreadState (no sharing, no
+   locking). Signals run on the same ThreadState but only at dispatch points (pending flag), never between the two stores of a BL, and every
+   entry ever written is a consistent (pc, slot-of-pc) pair anyway.
+ * BL / BLR (EmitRetCacheStoreIfCall, called first in Branch() and BranchRegister(); the guest instruction word is read from guest memory to
+   recognise BL 0x94000000/0xfc000000 and BLR 0xd63f0000/0xfffffc1f): mov rax,pc; mov [rbp+key],rax; mov rax,slot; mov [rbp+slot],rax. rax is outside
+   the allocator pool (EmitCaptureNZCV already uses it as scratch), the flags are not touched by mov, and the driver has flushed a pending NZCV
+   (0089) before any non-B.cond instruction. slot = TranslationCache::GetHostCodePtr(pc + 4), as 0100 does for direct exits.
+ * RET (ExitRegionIndirect, only for `ret Xn` = 0xd65f0000/0xfffffc1f, not BR, not RETAA/RETAB): after the old code put the target in rax:
+       mov ecx,eax ; and ecx,0x1fc ; cmp rax,[rbp+rcx*4+key0] ; jne slow ; cmpb [rbp+pending],P ; je slow ;
+       mov rcx,[rbp+rcx*4+slot0] ; mov ecx,[rcx] ; jmp rcx ; slow: EmitIndirectDispatch(rax)
+   rax = pc stays as for every dispatch (an untranslated slot's stub expects it). A pending signal always takes the slow path, which is what ran
+   before. The key compare is against the full 64-bit target, so a tagged/odd/modified LR simply misses.
+ * Staleness: the entry never stores host code, only the slot, and the slot is the translation cache's single source of truth: SetTranslated (a new
+   region, gear-up replacement, 0103 chaining) and InvalidateGuestRange (slot reset to the not-translated stub) update it. A cache hit after an
+   invalidation therefore lands in the same stub the slow path would, and a re-translated pc is picked up at once. No generation counter needed.
+ * Not done: BR (switch tables) and heavy-tier BL/RET (a heavy RET misses and takes the slow path; a heavy BL writes nothing). RETs of regions that
+   were translated with allow_dispatch=false keep the plain exit.
+ * Memory: GetHostCodePtr(pc+4) makes one translation-cache entry per BL/BLR site at translation time.
+Overlap with 0100-0115: context-only conflicts, no semantic one. 0100 adds the same translation_cache.h include (drop mine if both apply) and
+rewrites ExitRegion (not ExitRegionIndirect); 0102 and this patch both add a ThreadState member after barrier_scratch (merge the two lines);
+0105/0103 touch ExitRegionIndirect's callers; 0113 changes Branch() (my call stays the FIRST statement, so a followed BL still stores) and adds a
+function after GetGearSwitchThreshold next to mine; 0111 explicitly left the return cache undone. LiteDiffHarness (0114) is NOT used by the tests
+below (they are plain Arm64LiteTranslateRegionDispatchTest cases in the style of 0100's SharedTailTwoExits); a differential variant (random call/return
+sequences with modified LR) should be added on top of the harness once it is built.
+UNVERIFIED context: EVERY hunk (line numbers guessed). Reconstructed from upstream memory and the series: (1) EmitIndirectDispatch(&as_, Register) and
+its contract (rax = pc, rcx/rdx scratch, no pending-signal duty beyond what it did); (2) TranslationCache::GetHostCodePtr(GuestAddr) returning the
+slot whose first 4 bytes are the HostCodeAddr, entries never freed (if InvalidateGuestRange erases entries, a cached slot would dangle: this must be
+checked in translation_cache.cc FIRST; the series 0100/0103 rely on the same); (3) Assembler: Cmpq(Register, Operand) with {.base,.index,.scale=
+kTimesFour,.disp} (Movl with that operand form is used in the old copy), Andl(Register, int32_t), Movl(Register, Register), Movq(Operand, Register);
+(4) reading the guest instruction word through GetInsnAddr() as a plain pointer; (5) ThreadState being a normal struct that accepts the new member
+(guest_state_arch.h anchored on 0075's barrier_scratch); (6) the fixture/test API copied from 0100's test (AddAndLockForTranslation,
+SetTranslatedAndUnlock, kEntryExitGeneratedCode stop stubs, TestingRunGeneratedCode(&state_, host, expected_stop)); re-translating a pc after
+InvalidateGuestRange in RetCacheFollowsReplacedRegion. Source I need to check before building: runtime_primitives/code_gen_lib.cc (EmitIndirectDispatch),
+runtime_primitives/translation_cache.{h,cc} (GetHostCodePtr, entry lifetime, InvalidateGuestRange).
+
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -266,8 +266,18 @@
+     return config::kGearSwitchThreshold;
+   }();
+   return value;
+ }
+ 
++// apklayer patch (0116): the lite tier's return cache; on unless berberis.lite_ret_cache=off.
++bool GetLiteRetCache() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_RET_CACHE", "berberis.lite_ret_cache");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -48,6 +48,8 @@
+ const char* GetProfilingConfig();
+ // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
+ uint32_t GetGearSwitchThreshold();
++// apklayer patch (0116): the lite tier's return cache (BERBERIS_LITE_RET_CACHE / berberis.lite_ret_cache), on unless "off"
++bool GetLiteRetCache();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -43,4 +43,6 @@
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+   HostCode counter_threshold_callback =
+       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
++  // apklayer patch (0116): BL/BLR fill the return cache, RET looks it up (ARM64 guest, needs allow_dispatch).
++  bool lite_ret_cache = GetLiteRetCache();
+ };
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -65,4 +65,13 @@
+   // Private host word for the locked instruction used as a full memory fence.
+   uint32_t barrier_scratch = 0;
++
++  // apklayer patch (0116): the lite tier's return cache. Entry i holds a return pc whose ((pc >> 2) & (kRetCacheSize - 1)) == i and the
++  // translation-cache slot of that pc (an address, never host code). Written by BL/BLR, read by RET, validated by the pc compare.
++  struct RetCacheEntry {
++    uint64_t pc;
++    uint64_t slot;
++  };
++  static constexpr unsigned kRetCacheSize = 128;
++  RetCacheEntry ret_cache[kRetCacheSize] = {};
+ };
+ 
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -229,5 +229,12 @@
+   void ExitGeneratedCode(GuestAddr target);
+   void ExitRegion(GuestAddr target);
+   void ExitRegionIndirect(Register target);
++
++  // apklayer patch (0116): return cache. CurrentInsnWord reads the guest instruction being translated; EmitRetCacheStoreIfCall emits the
++  // table store when it is BL or BLR (rax scratch); EmitRetCacheLookup emits the RET fast path (falls through to the slow dispatch on a miss).
++  uint32_t CurrentInsnWord() const { return *reinterpret_cast<const uint32_t*>(GetInsnAddr()); }
++  void EmitRetCacheStoreIfCall();
++  void EmitRetCacheLookup();
++
+   // Binds recovery_label (the fault handler of the memory access just emitted)
+   // to an exit to the current guest instruction. The exit stub goes out of
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,11 +16,14 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <bit>
+ #include <cstddef>
++#include <cstdint>
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (0116); 0100 adds the same line
+ 
+ namespace berberis {
+@@ -208,10 +210,57 @@
+   if (params_.allow_dispatch) {
++    // apklayer patch (0116): a plain `ret Xn` (not BR/BLR, not the pointer-authenticated forms) tries the return cache first.
++    if (params_.lite_ret_cache && (CurrentInsnWord() & 0xfffffc1fu) == 0xd65f0000u) {
++      EmitRetCacheLookup();
++    }
+     EmitIndirectDispatch(&as_, as_.rax);
+   } else {
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
+ }
+ 
++static_assert(sizeof(ThreadState::RetCacheEntry) == 16, "the RET fast path scales the index by 4 on a 4-byte-aligned pc: stride 16");
++static_assert((ThreadState::kRetCacheSize & (ThreadState::kRetCacheSize - 1)) == 0, "power of two");
++
++// apklayer patch (0116): BL/BLR: record (return pc, slot of the return pc) in the entry the pc maps to. Both are translation-time constants, so
++// the entry address is a constant disp32 off rbp. rax is scratch (not in the allocator pool); mov does not touch EFLAGS.
++void LiteTranslator::EmitRetCacheStoreIfCall() {
++  if (!params_.allow_dispatch || !params_.lite_ret_cache) {
++    return;
++  }
++  const uint32_t insn = CurrentInsnWord();
++  const bool is_bl = (insn & 0xfc000000u) == 0x94000000u;
++  const bool is_blr = (insn & 0xfffffc1fu) == 0xd63f0000u;
++  if (!is_bl && !is_blr) {
++    return;
++  }
++  const GuestAddr return_pc = GetInsnAddr() + 4;
++  const auto* slot = TranslationCache::GetInstance()->GetHostCodePtr(return_pc);
++  const int32_t entry = static_cast<int32_t>(offsetof(ThreadState, ret_cache)) +
++                        static_cast<int32_t>((return_pc >> 2) & (ThreadState::kRetCacheSize - 1)) * 16;
++  as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
++  as_.Movq({.base = Assembler::rbp, .disp = entry}, as_.rax);
++  as_.Movq(as_.rax, std::bit_cast<uint64_t>(slot));
++  as_.Movq({.base = Assembler::rbp, .disp = entry + 8}, as_.rax);
++}
++
++// apklayer patch (0116): RET fast path, rax = the target pc on entry (and on exit through the slow path). rcx = byte offset of the entry / 4.
++// Hit: the cached slot belongs to exactly this pc, so jumping through it equals the dispatcher's lookup (signals pending: take the slow path).
++void LiteTranslator::EmitRetCacheLookup() {
++  Assembler::Label* slow = as_.MakeLabel();
++  const int32_t entry = static_cast<int32_t>(offsetof(ThreadState, ret_cache));
++  as_.Movl(as_.rcx, as_.rax);
++  as_.Andl(as_.rcx, static_cast<int32_t>((ThreadState::kRetCacheSize - 1) << 2));
++  as_.Cmpq(as_.rax, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesFour, .disp = entry});
++  as_.Jcc(Condition::kNotEqual, *slow);
++  const int32_t pending = offsetof(ThreadState, pending_signals_status);
++  as_.Cmpb({.base = Assembler::rbp, .disp = pending}, kPendingSignalsPresent);
++  as_.Jcc(Condition::kEqual, *slow);
++  as_.Movq(as_.rcx, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesFour, .disp = entry + 8});
++  as_.Movl(as_.rcx, {.base = as_.rcx});
++  as_.Jmp(as_.rcx);
++  as_.Bind(slow);
++}
++
+ //
+ // BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+ //
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -416,11 +416,13 @@
+   void Branch(int32_t offset) {
++    EmitRetCacheStoreIfCall();  // apklayer patch (0116): BL fills the return cache (first statement, before 0113's follow decision)
+     is_region_end_reached_ = true;
+     ExitRegionOrLoop(GetInsnAddr() + offset);
+   }
+ 
+   void BranchCond(Decoder::Condition cond, int32_t offset);  // implemented in .cc
+ 
+   void BranchRegister(Register target) {
++    EmitRetCacheStoreIfCall();  // apklayer patch (0116): BLR fills the return cache (rax scratch; target is never rax)
+     is_region_end_reached_ = true;
+     ExitRegionIndirect(target);
+   }
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -37300,4 +37300,170 @@
+ 
++// apklayer patch (0116): return cache. Program (one array per test): [0] bl +16 (or blr x1, x1 = code+16), [4] movz x5,#1 (the return target,
++// region [4,8)), [8] stop A, [16] ret (region [16,20)), [24] movz x5,#2 (region [24,28)), [28] stop B. Regions of the targets are
++// installed with allow_dispatch=false (they exit plainly to the stop pcs), the bl and ret regions dispatch.
++constexpr size_t RetCacheIdx(GuestAddr pc) { return (pc >> 2) & (ThreadState::kRetCacheSize - 1); }
++
++HostCodeAddr RetCacheInstall(GuestAddr start, GuestAddr end_pc, bool allow_dispatch, bool ret_cache) {
++  MachineCode mc;
++  auto [ok, stop] = TryLiteTranslateRegion(
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = allow_dispatch, .lite_ret_cache = ret_cache});
++  EXPECT_TRUE(ok);
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(start, 0);
++  EXPECT_NE(entry, nullptr);
++  HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++  cache->SetTranslatedAndUnlock(start, entry, static_cast<uint32_t>(stop - start),
++                                GuestCodeEntry::Kind::kLiteTranslated, {hc, mc.install_size()});
++  return hc;
++}
++
++void RetCacheInstallStop(GuestAddr pc) {
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* stub = cache->AddAndLockForTranslation(pc, 0);
++  EXPECT_NE(stub, nullptr);
++  cache->SetTranslatedAndUnlock(pc, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
++}
++
++void RetCacheProgram(uint32_t* code, bool use_blr) {
++  const uint32_t prog[8] = {use_blr ? 0xd63f0020u : 0x94000004u, 0xd2800025u, kNop, kNop, 0xd65f03c0u, kNop, 0xd2800045u, kNop};
++  for (int i = 0; i < 8; i++) code[i] = prog[i];
++}
++
++// BL and BLR write (return pc, slot of the return pc) into the entry the pc maps to; with lite_ret_cache=false nothing is written.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, RetCacheStoresAtBlAndBlr) {
++  alignas(16) static uint32_t progs[4][8];
++  int n = 0;
++  for (bool use_blr : {false, true}) {
++    for (bool ret_cache : {true, false}) {
++      uint32_t* code = progs[n++];
++      RetCacheProgram(code, use_blr);
++      const GuestAddr start = ToGuestAddr(code);
++      RetCacheInstallStop(start + 16);
++      HostCodeAddr hc = RetCacheInstall(start, start + 4, /*allow_dispatch=*/true, ret_cache);
++      for (auto& e : state_.ret_cache) e = {};
++      state_.cpu.insn_addr = start;
++      state_.cpu.x[1] = start + 16;  // blr x1
++      state_.cpu.x[30] = 0;
++      TestingRunGeneratedCode(&state_, AsHostCode(hc), start + 16);
++      EXPECT_EQ(state_.cpu.insn_addr, start + 16);
++      EXPECT_EQ(state_.cpu.x[30], start + 4);
++      const auto& e = state_.ret_cache[RetCacheIdx(start + 4)];
++      if (ret_cache) {
++        EXPECT_EQ(e.pc, start + 4) << "blr=" << use_blr;
++        EXPECT_EQ(e.slot, std::bit_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(start + 4))) << "blr=" << use_blr;
++      } else {
++        EXPECT_EQ(e.pc, 0u) << "blr=" << use_blr;
++        EXPECT_EQ(e.slot, 0u) << "blr=" << use_blr;
++      }
++      TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 32);
++    }
++  }
++}
++
++// A hit goes through the cached slot, not through the dispatcher's lookup: poison the entry's slot with the slot of ANOTHER region (the one at
++// +24, x5=2): the ret must run it. With the cache off the same ret ignores the entry and runs the real target (x5=1). Also the normal flow
++// (bl, region at the return pc, back to stop A) with the cache on.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, RetCacheHitUsesCacheEntry) {
++  alignas(16) static uint32_t progs[2][8];
++  int n = 0;
++  for (bool ret_cache : {true, false}) {
++    uint32_t* code = progs[n++];
++    RetCacheProgram(code, /*use_blr=*/false);
++    const GuestAddr start = ToGuestAddr(code);
++    RetCacheInstallStop(start + 8);
++    RetCacheInstallStop(start + 28);
++    RetCacheInstall(start + 4, start + 8, false, ret_cache);
++    RetCacheInstall(start + 24, start + 28, false, ret_cache);
++    HostCodeAddr ret_region = RetCacheInstall(start + 16, start + 20, true, ret_cache);
++    HostCodeAddr bl_region = RetCacheInstall(start, start + 4, true, ret_cache);
++    for (auto& e : state_.ret_cache) e = {};
++    // normal flow: bl -> ret region -> ret (hit or miss) -> region at +4 -> stop A
++    state_.cpu.insn_addr = start;
++    state_.cpu.x[5] = 0;
++    TestingRunGeneratedCode(&state_, AsHostCode(bl_region), start + 8);
++    EXPECT_EQ(state_.cpu.insn_addr, start + 8) << ret_cache;
++    EXPECT_EQ(state_.cpu.x[5], 1u) << ret_cache;
++    // poisoned entry, ret region run directly with x30 = start + 4
++    auto& e = state_.ret_cache[RetCacheIdx(start + 4)];
++    e.pc = start + 4;
++    e.slot = std::bit_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(start + 24));
++    state_.cpu.insn_addr = start + 16;
++    state_.cpu.x[30] = start + 4;
++    state_.cpu.x[5] = 0;
++    const GuestAddr expect_stop = ret_cache ? start + 28 : start + 8;
++    TestingRunGeneratedCode(&state_, AsHostCode(ret_region), expect_stop);
++    EXPECT_EQ(state_.cpu.insn_addr, expect_stop) << ret_cache;
++    EXPECT_EQ(state_.cpu.x[5], ret_cache ? 2u : 1u) << ret_cache;
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 32);
++  }
++}
++
++// A miss takes the old dispatch: x30 modified to another region's pc (different entry), and x30 = a pc that maps to the SAME entry as a populated
++// one (pc differs by 512 bytes = 128 entries): the key compare fails, the target is dispatched as before.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, RetCacheMissModifiedLrAndCollision) {
++  alignas(16) static uint32_t code[8];
++  RetCacheProgram(code, /*use_blr=*/false);
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr collide = start + 4 + 4 * ThreadState::kRetCacheSize;
++  ASSERT_EQ(RetCacheIdx(collide), RetCacheIdx(start + 4));
++  RetCacheInstallStop(start + 8);
++  RetCacheInstallStop(start + 28);
++  RetCacheInstallStop(collide);
++  RetCacheInstall(start + 4, start + 8, false, true);
++  RetCacheInstall(start + 24, start + 28, false, true);
++  HostCodeAddr ret_region = RetCacheInstall(start + 16, start + 20, true, true);
++  for (auto& e : state_.ret_cache) e = {};
++  auto& e = state_.ret_cache[RetCacheIdx(start + 4)];
++  e.pc = start + 4;
++  e.slot = std::bit_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(start + 4));
++  // modified LR
++  state_.cpu.insn_addr = start + 16;
++  state_.cpu.x[30] = start + 24;
++  state_.cpu.x[5] = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(ret_region), start + 28);
++  EXPECT_EQ(state_.cpu.insn_addr, start + 28);
++  EXPECT_EQ(state_.cpu.x[5], 2u);
++  // same entry, other pc
++  state_.cpu.insn_addr = start + 16;
++  state_.cpu.x[30] = collide;
++  TestingRunGeneratedCode(&state_, AsHostCode(ret_region), collide);
++  EXPECT_EQ(state_.cpu.insn_addr, collide);
++  // the populated entry matches: a hit through the real slot ends where the dispatcher's lookup would (region at +4, x5=1, stop A)
++  state_.cpu.insn_addr = start + 16;
++  state_.cpu.x[30] = start + 4;
++  state_.cpu.x[5] = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(ret_region), start + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, start + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, collide + 4);
++}
++
++// The entry holds the slot, not code: after the region at the return pc is invalidated and a different one is translated there, a cached
++// entry written before reaches the NEW code (x5 = 3, not 1).
++TEST_F(Arm64LiteTranslateRegionDispatchTest, RetCacheFollowsReplacedRegion) {
++  alignas(16) static uint32_t code[8];
++  RetCacheProgram(code, /*use_blr=*/false);
++  const GuestAddr start = ToGuestAddr(code);
++  RetCacheInstallStop(start + 8);
++  RetCacheInstall(start + 4, start + 8, false, true);
++  HostCodeAddr ret_region = RetCacheInstall(start + 16, start + 20, true, true);
++  HostCodeAddr bl_region = RetCacheInstall(start, start + 4, true, true);
++  for (auto& e : state_.ret_cache) e = {};
++  state_.cpu.insn_addr = start;
++  state_.cpu.x[5] = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(bl_region), start + 8);
++  EXPECT_EQ(state_.cpu.x[5], 1u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start + 4, start + 8);
++  code[1] = 0xd2800065u;  // movz x5,#3
++  RetCacheInstall(start + 4, start + 8, false, true);
++  state_.cpu.insn_addr = start + 16;
++  state_.cpu.x[30] = start + 4;
++  state_.cpu.x[5] = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(ret_region), start + 8);
++  EXPECT_EQ(state_.cpu.x[5], 3u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 32);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

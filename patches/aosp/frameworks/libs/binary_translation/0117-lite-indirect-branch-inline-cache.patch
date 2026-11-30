@@ -1,0 +1,437 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier inline cache for indirect exits (BR/BLR/RET), berberis.lite_indirect_ic, ON by default (0117)
+
+WHAT: each lite indirect exit site keeps a per-site DATA entry {last target pc, translation-cache slot of that pc, miss count} (new header
+lite_indirect_ic.h; the code is never patched). Hit: movabs rcx,entry; cmp rax,[rcx]; jne; mov rdx,[rcx+8]; cmp rax,[rcx]; jne; pending-signal test;
+mov edx,[rdx]; jmp rdx. Miss: one shared stub per region calls LiteIndirectIcFill(pc, entry) (C++, mutex), then runs the old EmitIndirectDispatch (emitted once
+per region). After 64 fills a site is megamorphic and only runs the old dispatch.
+RISK: medium-high (a C call from generated code, shared mutable data read by all threads). Default ON (owner rule 2026-11-30); OFF: BERBERIS_LITE_INDIRECT_IC=off or
+berberis.lite_indirect_ic=off.
+EXPECTED GAIN: speed, not size. A hit replaces the dispatch's hash/table walk by 2 compares + a slot load (estimate 3-8 cycles per hit on BLR/BR and monomorphic RET).
+Polymorphic RETs go megamorphic after 64 misses and then cost about 4 more instructions than today. Size: a region with indirect exits gets ONE ~75-byte miss stub,
+each site is about as big as the old inline dispatch (+/-10 bytes): single-indirect-exit regions grow ~60-80 bytes, regions with several shrink. NOT measured: compare
+with 0114's size stats and a game run before keeping it.
+TEST: Arm64LiteIndirectIcTest (mono/poly/megamorphic site, replaced target not stale, pending signal on a hit, off switch emits the smaller plain exit) plus the existing
+Arm64LiteTranslateRegionDispatchTest cases; then a game run with the default and with the switch off.
+SAFETY: the entry holds the translation-cache SLOT, not the host code. The slot is what EmitDirectDispatch reads, and the cache already keeps it current on
+publication, gear-up replacement and InvalidateGuestRange (self-modifying code, munmap), so no generation counter or site registry is needed and a stale region cannot be
+entered. A fresh entry points at a static cell holding kEntryExitGeneratedCode (exit with rax = pc). Torn reads of the two words: the writer stores pc=empty, slot, pc in
+order (x86 TSO) under a mutex; the reader loads pc, slot, pc and takes the slot only if both pcs match (a slot is a function of its pc). Threads: entries are global per
+site, reads lock-free, fills under one mutex. Signals: the C call runs on the host stack (aligned, old rsp saved in the frame); a pending guest signal on a hit leaves
+through the generic exit before the target runs, as the direct dispatch does. Guest pcs >= 2^48, ~0 or not 4-aligned are never cached. Only a guest jump to pc ~0 can see
+the empty-key write window (a fault anyway). Entries (32 B per site) are never freed.
+NOT COVERED: heavy tier, riscv64, 2-way caches (a polymorphic site falls back to the plain dispatch), a cross-region miss stub (would save the per-region stub but needs
+generated code installed once in the code pool).
+DEPENDENCIES/OVERLAP: written against the 0099 state. Independent of 0100 (its tail is emitted at the end of EmitRecoveryExits, mine from the top), 0103 (direct exits
+only), 0105 (my ExitRegionIndirect hunk is the `EmitIndirectDispatch(&as_, as_.rax)` branch), 0111 (it lists this idea as NOT DONE because a cached host code needs an
+invalidation hook; this patch caches the slot instead, which needs none). The exec_tests.cc hunks (include after lite_translate_region.h, tests at the end of the file)
+may need an offset or a by-hand rebase after 0100/0103/0113; the fixture derives from Arm64LiteTranslateRegionDispatchTest (state_, TestingRunGeneratedCode as in 0100's
+SharedTailTwoExits). 0114's LiteDiffHarness is NOT used.
+UNVERIFIED context (nothing compiled, AOSP not on this PC): every hunk is reconstructed from the stale copy ~/apklayer-pgr-cpu/codesize-a6/src (before 0100-0114).
+Assumed Assembler calls: Cmpq(Register, Operand), Cmpl(Operand, int32), Jcc(kAboveEqual, Label), Call(Register), Andq(Register, int32), Movq(Operand, Register), Movq(Register,
+uint64), register names r11/rdi/rsi. Also assumed: TranslationCache::GetHostCodePtr(pc) (as 0100 assumes), kEntryExitGeneratedCode castable to uint32_t, the slot's first 4 bytes
+are the host code address, the include path berberis/lite_translator/lite_indirect_ic.h next to lite_translate_region.h, and that EmitIndirectDispatch has no side state
+(counters) the hit path would also have to keep. The call stub clobbers caller-saved registers and xmm, valid because all guest state is stored before an exit (ExitRegionIndirect
+calls StoreMappedRegs first); if the real exit leaves anything live (e.g. a mapped SIMD register), spill it in EmitIndirectIcTail. Also UNVERIFIED: the miss stub's call sits where
+rsp is a usable host stack (it is: ExitRegionIndirect already does `sub rsp,16` for the MXCSR mirror). Module libberberis_arm64.
+
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -22,6 +22,7 @@
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_indirect_ic.h"  // apklayer patch (0117)
+ 
+ namespace berberis {
+ 
+@@ -122,6 +123,7 @@
+ }
+ 
+ void LiteTranslator::EmitRecoveryExits() {
++  EmitIndirectIcTail();  // apklayer patch (0117)
+   // Each stub runs only after a fault, so it may use the capture-time state:
+   // the mappings it stores never change once made, and the MXCSR mirror is
+   // gated on the FP work done before the faulting access.
+@@ -208,12 +210,75 @@
+     as_.Addq(as_.rsp, int32_t{16});
+   }
+   if (params_.allow_dispatch) {
+-    EmitIndirectDispatch(&as_, as_.rax);
++    if (LiteIndirectIcEnabled()) {  // apklayer patch (0117)
++      EmitIndirectIcSite();
++    } else {
++      EmitIndirectDispatch(&as_, as_.rax);
++    }
+   } else {
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
+ }
+ 
++// apklayer patch (0117): an indirect exit with a per-site inline cache (lite_indirect_ic.h). On entry rax = guest target, all guest state
++// stored. Hit path (rax = pc stays, rcx = entry, rdx = slot):
++//   movabs rcx, entry ; cmp rax,[rcx] ; jne miss ; mov rdx,[rcx+8] ; cmp rax,[rcx] ; jne miss ;
++//   cmpb [rbp+pending], P ; je exit(rax = pc) ; mov edx,[rdx] ; jmp rdx
++// The second compare makes the read of the two words consistent against a concurrent refill. The pending-signal test is the one of the
++// direct dispatch (a loop of cached indirect exits must still see a signal). `miss` is the region's shared stub (EmitIndirectIcTail).
++void LiteTranslator::EmitIndirectIcSite() {
++  LiteIndirectIcEntry* entry =
++      AllocLiteIndirectIcEntry(static_cast<uint32_t>(kEntryExitGeneratedCode));
++  if (entry == nullptr) {
++    EmitIndirectDispatch(&as_, as_.rax);
++    return;
++  }
++  if (ic_miss_ == nullptr) {
++    ic_miss_ = as_.MakeLabel();
++  }
++  as_.Movq(as_.rcx, reinterpret_cast<uintptr_t>(entry));
++  as_.Cmpq(as_.rax, {.base = as_.rcx});
++  as_.Jcc(Condition::kNotEqual, *ic_miss_);
++  as_.Movq(as_.rdx,
++           {.base = as_.rcx, .disp = static_cast<int32_t>(offsetof(LiteIndirectIcEntry, slot))});
++  as_.Cmpq(as_.rax, {.base = as_.rcx});
++  as_.Jcc(Condition::kNotEqual, *ic_miss_);
++  const int32_t pending = offsetof(ThreadState, pending_signals_status);
++  as_.Cmpb({.base = Assembler::rbp, .disp = pending}, kPendingSignalsPresent);
++  as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++  as_.Movl(as_.rdx, {.base = as_.rdx});
++  as_.Jmp(as_.rdx);
++}
++
++// apklayer patch (0117): the miss stub shared by the indirect exits of the region (rax = pc, rcx = entry; nothing else is live, the guest
++// state is in ThreadState and rbp is callee-saved). A site below the miss limit calls LiteIndirectIcFill(pc, entry) on a 16-byte
++// aligned stack (the old rsp and the pc are kept in the new frame), then falls into the plain EmitIndirectDispatch, which is emitted
++// once per region and also serves megamorphic sites: a miss costs one call plus the old dispatch.
++void LiteTranslator::EmitIndirectIcTail() {
++  if (ic_miss_ == nullptr) {
++    return;
++  }
++  Assembler::Label* dispatch = as_.MakeLabel();
++  as_.Bind(ic_miss_);
++  as_.Cmpl({.base = as_.rcx, .disp = static_cast<int32_t>(offsetof(LiteIndirectIcEntry, misses))},
++           static_cast<int32_t>(kLiteIndirectIcMissLimit));
++  as_.Jcc(Condition::kAboveEqual, *dispatch);
++  as_.Movq(as_.rdx, as_.rsp);
++  as_.Andq(as_.rsp, int32_t{-16});
++  as_.Subq(as_.rsp, int32_t{16});
++  as_.Movq({.base = as_.rsp}, as_.rax);
++  as_.Movq({.base = as_.rsp, .disp = 8}, as_.rdx);
++  as_.Movq(as_.rdi, as_.rax);
++  as_.Movq(as_.rsi, as_.rcx);
++  as_.Movq(as_.r11, reinterpret_cast<uintptr_t>(&LiteIndirectIcFill));
++  as_.Call(as_.r11);
++  as_.Movq(as_.rax, {.base = as_.rsp});
++  as_.Movq(as_.rsp, {.base = as_.rsp, .disp = 8});
++  as_.Bind(dispatch);
++  EmitIndirectDispatch(&as_, as_.rax);
++  ic_miss_ = nullptr;
++}
++
+ //
+ // BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+ //
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -805,6 +805,11 @@
+     }
+   }
+ 
++  // apklayer patch (0117): inline cache for indirect exits (see lite_indirect_ic.h).
++  void EmitIndirectIcSite();
++  void EmitIndirectIcTail();
++  Assembler::Label* ic_miss_ = nullptr;
++
+   Assembler as_;
+   bool success_;
+   GuestAddr pc_;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -33,6 +33,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/lite_translator/lite_indirect_ic.h"  // apklayer patch (0117)
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
+@@ -50775,6 +50776,139 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0117): inline cache of the indirect exits (lite_indirect_ic.h). Region R is `br x0`; its targets are published as stop
++// stubs (leave for the dispatcher, so the run ends at the target) or as small regions that set x1 and then fall into a stop stub.
++class Arm64LiteIndirectIcTest : public Arm64LiteTranslateRegionDispatchTest {
++ protected:
++  void SetUp() override { SetLiteIndirectIcForTesting(1); }
++  void TearDown() override { SetLiteIndirectIcForTesting(-1); }
++
++  static HostCodeAddr Publish(GuestAddr pc, GuestAddr end_pc) {
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        pc, &machine_code, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true});
++    EXPECT_TRUE(success);
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++    EXPECT_NE(entry, nullptr);
++    if (!success || entry == nullptr) {
++      return 0;
++    }
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    cache->SetTranslatedAndUnlock(pc,
++                                  entry,
++                                  static_cast<uint32_t>(stop_pc - pc),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {host_code, machine_code.install_size()});
++    return host_code;
++  }
++
++  static void PublishStop(GuestAddr pc) {
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* stub = cache->AddAndLockForTranslation(pc, 0);
++    ASSERT_NE(stub, nullptr);
++    cache->SetTranslatedAndUnlock(
++        pc, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
++  }
++
++  // Runs R (host_code) with x0 = target; the run must end at stop_pc.
++  void RunBr(HostCodeAddr host_code, GuestAddr start, uint64_t target, GuestAddr stop_pc) {
++    state_.cpu.insn_addr = start;
++    state_.cpu.x[0] = target;
++    state_.cpu.x[1] = 0;
++    TestingRunGeneratedCode(&state_, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc) << "target=" << target;
++  }
++};
++
++// First dispatch fills the site, then hits, a second target refills it, alternating targets keep working past the megamorphic limit.
++TEST_F(Arm64LiteIndirectIcTest, MonoPolyAndMegamorphicSiteStaysCorrect) {
++  alignas(16) static uint32_t br_code[] = {0xd61f0000};  // br x0
++  alignas(16) static uint32_t targets[8] = {};
++  GuestAddr start = ToGuestAddr(br_code);
++  GuestAddr a = ToGuestAddr(&targets[0]);
++  GuestAddr b = ToGuestAddr(&targets[2]);
++  PublishStop(a);
++  PublishStop(b);
++  HostCodeAddr host = Publish(start, start + 4);
++  ASSERT_NE(host, 0u);
++  RunBr(host, start, a, a);  // miss, fills
++  RunBr(host, start, a, a);  // hit
++  RunBr(host, start, a, a);  // hit
++  RunBr(host, start, b, b);  // miss, refills with b
++  RunBr(host, start, b, b);  // hit
++  for (int i = 0; i < 200; i++) {  // a/b alternate: every dispatch misses until the site is megamorphic, then the plain dispatch
++    RunBr(host, start, (i & 1) ? a : b, (i & 1) ? a : b);
++  }
++  RunBr(host, start, a, a);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 4);
++  TranslationCache::GetInstance()->InvalidateGuestRange(a, b + 4);
++}
++
++// The cache holds the slot, not the code: replacing the target's region (guest code changed, invalidation, retranslation) must be seen at
++// once by a site that already cached it.
++TEST_F(Arm64LiteIndirectIcTest, ReplacedTargetIsNotStale) {
++  alignas(16) static uint32_t br_code[] = {0xd61f0000};  // br x0
++  alignas(16) static uint32_t target[] = {
++      0xd2800021,  // [0] mov x1, #1
++      0xd503201f,  // [4] nop  (the region ends before it; [4] is a stop stub)
++  };
++  GuestAddr start = ToGuestAddr(br_code);
++  GuestAddr t = ToGuestAddr(target);
++  PublishStop(t + 4);
++  ASSERT_NE(Publish(t, t + 4), 0u);
++  HostCodeAddr host = Publish(start, start + 4);
++  ASSERT_NE(host, 0u);
++  RunBr(host, start, t, t + 4);
++  EXPECT_EQ(state_.cpu.x[1], 1u);
++  RunBr(host, start, t, t + 4);  // hit
++  EXPECT_EQ(state_.cpu.x[1], 1u);
++
++  TranslationCache::GetInstance()->InvalidateGuestRange(t, t + 8);
++  target[0] = 0xd2800041;  // mov x1, #2
++  PublishStop(t + 4);
++  ASSERT_NE(Publish(t, t + 4), 0u);
++  RunBr(host, start, t, t + 4);  // the site's cached slot now holds the new region
++  EXPECT_EQ(state_.cpu.x[1], 2u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(t, t + 8);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 4);
++}
++
++// A pending signal on a cache hit leaves through the generic exit before the target runs (pc = target).
++TEST_F(Arm64LiteIndirectIcTest, PendingSignalOnHitExitsBeforeTarget) {
++  alignas(16) static uint32_t br_code[] = {0xd61f0000};  // br x0
++  alignas(16) static uint32_t target[] = {0xd2800021, 0xd503201f};
++  GuestAddr start = ToGuestAddr(br_code);
++  GuestAddr t = ToGuestAddr(target);
++  PublishStop(t + 4);
++  ASSERT_NE(Publish(t, t + 4), 0u);
++  HostCodeAddr host = Publish(start, start + 4);
++  ASSERT_NE(host, 0u);
++  RunBr(host, start, t, t + 4);  // fills
++  EXPECT_EQ(state_.cpu.x[1], 1u);
++  state_.pending_signals_status.store(kPendingSignalsPresent);
++  RunBr(host, start, t, t);  // hit with a pending signal: x1 stays 0
++  EXPECT_EQ(state_.cpu.x[1], 0u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 4);
++  TranslationCache::GetInstance()->InvalidateGuestRange(t, t + 8);
++}
++
++// The off switch (berberis.lite_indirect_ic=off) emits the plain dispatch: the one-site region is smaller than the cached one.
++TEST_F(Arm64LiteIndirectIcTest, OffSwitchEmitsPlainDispatch) {
++  alignas(16) static uint32_t br_code[] = {0xd61f0000};  // br x0
++  GuestAddr start = ToGuestAddr(br_code);
++  size_t sizes[2];
++  for (int mode = 0; mode < 2; mode++) {
++    SetLiteIndirectIcForTesting(mode);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + 4, .allow_dispatch = true});
++    ASSERT_TRUE(success);
++    sizes[mode] = machine_code.install_size();
++  }
++  EXPECT_LT(sizes[0], sizes[1]);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+--- /dev/null
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_indirect_ic.h
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0117): inline cache for the indirect exits (BR/BLR/RET) of lite regions. Header only (no build file change).
++//
++// Every indirect exit site owns one LiteIndirectIcEntry, a DATA record outside the code (the code is never patched):
++//   pc      guest target of the last dispatch through this site (kLiteIndirectIcEmptyKey if none yet)
++//   slot    address of that target's translation-cache slot (TranslationCache::GetHostCodePtr(pc)), whose first 4 bytes are the host
++//           code address of whatever is published for the pc: a region, a wrapper, or the stub that leaves for the dispatcher (rax = pc).
++//   misses  number of fills tried at this site; at kLiteIndirectIcMissLimit the site is megamorphic and only runs the plain dispatch.
++// The hit path is `cmp pc; jne miss; slot; cmp pc; jne miss; pending-signal test; mov edx,[slot]; jmp rdx`. Because the entry holds the
++// SLOT and not the host code, invalidation, replacement (gear-up), self-modifying code and region publication need nothing: the slot is
++// the one the direct dispatch (EmitDirectDispatch) reads too, and the translation cache keeps it current. There is no generation counter
++// and no registry of sites.
++//
++// Races: the entry is two words. A writer (LiteIndirectIcFill, one at a time under a mutex) stores pc=kEmptyKey, slot=new, pc=new in
++// this order; x86 keeps stores in order. A reader loads pc, slot, pc again and uses the slot only if both pcs equal the target, so it
++// never pairs a pc with another pc's slot (a slot is a function of its pc). Only a guest jump to pc ~0 (a fault anyway) can see the
++// empty-key window. The emitter is x86_64 only.
++
++#ifndef BERBERIS_LITE_TRANSLATOR_LITE_INDIRECT_IC_H_
++#define BERBERIS_LITE_TRANSLATOR_LITE_INDIRECT_IC_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++struct alignas(32) LiteIndirectIcEntry {
++  uint64_t pc;
++  uint64_t slot;
++  uint32_t misses;
++  uint32_t reserved;
++};
++static_assert(offsetof(LiteIndirectIcEntry, pc) == 0);
++static_assert(offsetof(LiteIndirectIcEntry, slot) == 8);
++static_assert(offsetof(LiteIndirectIcEntry, misses) == 16);
++
++constexpr uint64_t kLiteIndirectIcEmptyKey = ~uint64_t{0};
++// Fills tried per site before it counts as megamorphic (a RET of a function called from many places, a big switch).
++constexpr uint32_t kLiteIndirectIcMissLimit = 64;
++
++// -1: from BERBERIS_LITE_INDIRECT_IC / berberis.lite_indirect_ic (default on, "off" disables); 0/1: forced by a test.
++inline std::atomic<int>& LiteIndirectIcOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool LiteIndirectIcEnabled() {
++  int forced = LiteIndirectIcOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_INDIRECT_IC", "berberis.lite_indirect_ic");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void SetLiteIndirectIcForTesting(int mode) {
++  LiteIndirectIcOverride().store(mode, std::memory_order_relaxed);
++}
++
++inline std::mutex* LiteIndirectIcMutex() {
++  static std::mutex* mutex = new std::mutex();
++  return mutex;
++}
++
++// Entries are never freed (translated code is never freed either). `empty_host_code` is the host address that leaves for the dispatcher
++// with rax = pc (kEntryExitGeneratedCode); a fresh entry points at a static cell holding it, so even a hit on kEmptyKey is harmless.
++inline LiteIndirectIcEntry* AllocLiteIndirectIcEntry(uint32_t empty_host_code) {
++  static uint64_t* empty_cell = new uint64_t(empty_host_code);
++  static LiteIndirectIcEntry* chunk = nullptr;
++  static size_t left = 0;
++  std::lock_guard<std::mutex> lock(*LiteIndirectIcMutex());
++  if (left == 0) {
++    constexpr size_t kChunkEntries = 2048;  // 64 KiB
++    chunk = static_cast<LiteIndirectIcEntry*>(
++        aligned_alloc(alignof(LiteIndirectIcEntry), kChunkEntries * sizeof(LiteIndirectIcEntry)));
++    if (chunk == nullptr) {
++      return nullptr;
++    }
++    left = kChunkEntries;
++  }
++  LiteIndirectIcEntry* entry = chunk++;
++  left--;
++  entry->pc = kLiteIndirectIcEmptyKey;
++  entry->slot = reinterpret_cast<uintptr_t>(empty_cell);
++  entry->misses = 0;
++  entry->reserved = 0;
++  return entry;
++}
++
++// Called from the region's shared miss stub (System V ABI, rdi = pc, rsi = entry) with all guest state already stored. Records the
++// target if the site is not megamorphic yet. One mutex shared by all sites; fills are rare (64 per site at most).
++inline void LiteIndirectIcFill(uint64_t pc, LiteIndirectIcEntry* entry) {
++  std::lock_guard<std::mutex> lock(*LiteIndirectIcMutex());
++  const uint32_t misses = entry->misses;
++  if (misses >= kLiteIndirectIcMissLimit) {
++    return;
++  }
++  entry->misses = misses + 1;
++  if (pc == kLiteIndirectIcEmptyKey || (pc >> 48) != 0 || (pc & 3) != 0) {
++    return;  // not a code address the cache can hold; the plain dispatch deals with it
++  }
++  const uint64_t new_slot =
++      reinterpret_cast<uintptr_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc));
++  // Order matters, see the header comment.
++  __atomic_store_n(&entry->pc, kLiteIndirectIcEmptyKey, __ATOMIC_RELEASE);
++  __atomic_store_n(&entry->slot, new_slot, __ATOMIC_RELEASE);
++  __atomic_store_n(&entry->pc, pc, __ATOMIC_RELEASE);
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_LITE_INDIRECT_IC_H_

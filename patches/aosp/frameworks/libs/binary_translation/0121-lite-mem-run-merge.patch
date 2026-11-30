@@ -1,0 +1,348 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: ARM64 lite tier: runs of 2-3 LDR/STR off the same base share one TBI-masked base (0121, berberis.lite_mem_merge)
+
+WHAT: a run of 2..3 consecutive guest LDR/STR (GPR, 32/64-bit, unsigned-offset or LDUR/STUR form, no writeback), all loads or all stores, same
+base register, is translated as one unit: base fetched and TBI-masked once, every access `[masked + own disp]` (no per-access AddImm MOV/LEA, no
+per-access mask copy). Typical Unity/IL2CPP field access `ldr x0,[x8]; ldr x1,[x8,#8]; ldr x2,[x8,#16]`. Done in the region driver
+(TryMergeMemRun in lite_translator_integer_ctrl.inc, called before Decode) because the semantics player is not visible here.
+RISK: medium. Fault exactness kept: every member has its own recovery point with pc_ set to ITS guest address, a load is SetReg'd before the
+next access (modified-register capture sees it), so a fault in member k reports insn k and the state after members 0..k-1. A load whose rt is
+the base ends the run (the next access must see the new base); rt==31, writeback, reg-offset, byte/half, LDRSW, SIMD/FP, mixed kinds not merged.
+Mask applies to base, not base+disp: differs only if base+disp crosses bit 55 (never valid user addresses; both fault).
+GAIN: ~5 host insns / ~14 bytes per extra access (non-SP base; SP base saves the MOV/LEA only), i.e. ~2-4% of lite code in field-access-heavy
+Unity code; speed: fewer instructions and a shorter dependency chain (1 mask AND/shift chain per run, not per access). Estimate, NOT BUILT/MEASURED.
+(c) (merging two 8-byte loads into one 16-byte load) is NOT done: a 16-byte load crossing into an unmapped page faults without committing the
+first half and changes the fault address/pc granularity, and a split needs extra moves: no net gain on x86.
+TEST: lite_translate_region_exec_tests --gtest_filter='*MemRunMergeJitVsInterpreter*:*TaggedPointer*:*LoadsInterpreterVsExpected*:*Stores*'
+(interpreter vs JIT merge off vs on, tagged/untagged bases), lite_translate_region_recovery_tests '*MergedLoadRun*:*MergedStoreRun*' (mmap +
+PROT_NONE page), memory_differential_fuzz_tests; compare lite_codesize_tests before/after.
+OFF: BERBERIS_LITE_MEM_MERGE=off or property berberis.lite_mem_merge=off (default ON; ConfigStr). Tests use g_lite_mem_merge_override.
+DEPENDS ON 0097 (ApplyTbiUnlessSp, GetSp notes SP temp) and 0099 (SP mapped register); OVERLAPS 0102 (ApplyTbi becomes one AND; transparent here),
+0108 (AddImm LEA; merged runs bypass AddImm, unmerged accesses unchanged), 0110 (spilled load sharing; transparent), 0113 (forward B: the run reads
+guest words at pc+4k contiguously, no label inside a run), 0103 (chaining exits unaffected). Loop passes: a run starting at the region start sits
+after the loop head; recovery state per member is captured as for any access. Temps: base + mask + <=3 member temps <= the allocator reserve (6).
+UNVERIFIED context: ALL hunks (source tree not available; reconstructed from the stale ~/apklayer-pgr-cpu/codesize-a6/orig_lt copy that already
+contains 0097/0099): lite_translate_region.cc includes and the Decode line; the integer_ctrl.inc hunk is anchored on the comment above Svc();
+exec tests: include hunk and end-of-file hunk (line numbers guessed; the test re-opens the anonymous namespace to declare
+g_lite_mem_merge_override, defined in lite_translate_region.cc); recovery tests end-of-file hunk. ToHostAddr/GuestAddr/ConfigStr headers assumed
+reachable as in 0103 (base/config_globals.h). The interpreter must implement TBI like the JIT (0102's test assumes it).
+
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -15,12 +15,15 @@
+  */
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
++#include <atomic>
+ #include <bit>
+ #include <cstdint>
++#include <cstring>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -31,8 +34,21 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0121): test switch for the merging of adjacent loads/stores off one base: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_mem_merge_override{-1};
++
+ namespace {
+ 
++// apklayer patch (0121): ON unless BERBERIS_LITE_MEM_MERGE=off (property berberis.lite_mem_merge=off).
++bool LiteMemMergeEnabled() {
++  int override_value = g_lite_mem_merge_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_MEM_MERGE", "berberis.lite_mem_merge");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
+ 
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+   translator->ExitRegion(pc);
+@@ -75,6 +91,7 @@
+     translator.EmitLoopHead(*loop_entry);
+   }
+ 
++  const bool merge_mem = LiteMemMergeEnabled();  // apklayer patch (0121)
+   while (translator.GetInsnAddr() < params.end_pc && !translator.is_region_end_reached()) {
+     // No early termination on register pressure: the allocator reserves a
+     // fixed block of temp registers (Allocator::kReservedTempRegs) that
+@@ -84,7 +101,11 @@
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+     translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
+-    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    // apklayer patch (0121): a run of 2-3 LDR/STR off one base is emitted with one masked base (TryMergeMemRun, 0 when not a run).
++    uint8_t insn_size = merge_mem ? translator.TryMergeMemRun(params.end_pc) : 0;
++    if (insn_size == 0 && translator.success()) {
++      insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    }
+     if (!translator.success()) {
+       // JIT break profiling
+       static uint64_t break_count = 0;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -691,6 +691,85 @@
+     Store(size, addr, 0, data);
+   }
+ 
++  // apklayer patch (0121): a run of 2..kMemMergeMaxRun guest LDR/STR (64/32-bit, GPR, unsigned-offset or LDUR/STUR form, no writeback) off
++  // the same base register, all loads or all stores, is translated as one unit: the base is fetched and TBI-masked ONCE and every access
++  // uses [masked + its own displacement], instead of GetReg + AddImm (MOV/LEA) + ApplyTbi (MOV, 2 shifts) per access (about 5 host
++  // instructions and ~14 bytes saved per extra access; typical in Unity/IL2CPP field access: ldr x0,[x8]; ldr x1,[x8,#8]; ldr x2,[x8,#16]).
++  // Exactness: every access keeps its own recovery point and pc_ is set to ITS guest address before it is emitted, so a fault reports that
++  // instruction's pc and the registers modified by the earlier members (a load's SetReg happens before the next access, as in the
++  // architecture). Not merged: a load whose destination is the base ends the run (the next access must see the new base); rt == 31;
++  // writeback/register-offset/pre-post-index forms; SIMD/FP; sizes below 32 bit; mixed loads and stores. The run is at most
++  // kMemMergeMaxRun members so that the temporaries (base, mask, one per member) stay within the allocator's reserve (6). The mask is applied
++  // to the base, not to base+disp (the unmerged path masks base+disp): they differ only if base+disp crosses bit 55, which no valid
++  // user-space address does (both then fault).
++  // Returns the byte size of the run (0: not a run, nothing emitted, or failed: check success()); pc_ is unchanged on return.
++  static constexpr unsigned kMemMergeMaxRun = 3;
++
++  struct MemRunInsn {
++    bool is_load;
++    bool is_64bit;
++    uint8_t rt;
++    uint8_t rn;
++    int32_t disp;
++  };
++
++  static bool DecodeMemRunInsn(uint32_t insn, MemRunInsn* out) {
++    const uint32_t size = insn >> 30;
++    const uint32_t opc = (insn >> 22) & 3;
++    if (size < 2 || opc > 1) return false;  // 32/64-bit LDR/STR only (not LDRSW, PRFM, byte/half)
++    int32_t disp;
++    if ((insn & 0x3f000000u) == 0x39000000u) {  // LDR/STR (immediate), unsigned offset, V = 0
++      disp = static_cast<int32_t>(((insn >> 10) & 0xfffu) << size);
++    } else if ((insn & 0x3f200c00u) == 0x38000000u) {  // LDUR/STUR, V = 0
++      disp = static_cast<int32_t>(((insn >> 12) & 0x1ffu) << 23) >> 23;
++    } else {
++      return false;
++    }
++    out->is_load = opc == 1;
++    out->is_64bit = size == 3;
++    out->rt = insn & 31;
++    out->rn = (insn >> 5) & 31;
++    out->disp = disp;
++    return out->rt != 31;
++  }
++
++  uint8_t TryMergeMemRun(GuestAddr end_pc) {
++    if (!success()) return 0;
++    const GuestAddr start = pc_;
++    MemRunInsn run[kMemMergeMaxRun];
++    unsigned n = 0;
++    for (; n < kMemMergeMaxRun; n++) {
++      const GuestAddr addr = start + 4 * n;
++      if (addr + 4 > end_pc) break;
++      MemRunInsn m;
++      if (!DecodeMemRunInsn(*ToHostAddr<const uint32_t>(addr), &m)) break;
++      if (n > 0) {
++        if (m.is_load != run[0].is_load || m.rn != run[0].rn) break;
++        if (run[n - 1].is_load && run[n - 1].rt == run[0].rn) break;  // the previous load redefined the base
++      }
++      run[n] = m;
++    }
++    if (n < 2) return 0;
++
++    const Register base = run[0].rn == 31 ? GetSp() : GetReg(run[0].rn);
++    if (!success()) return 0;
++    const Register masked = ApplyTbiUnlessSp(base);
++    for (unsigned k = 0; k < n && success(); k++) {
++      pc_ = start + 4 * k;  // recovery exits report this member's pc
++      const MemRunInsn& m = run[k];
++      const auto size = m.is_64bit ? Decoder::LoadStoreSize::k64bit : Decoder::LoadStoreSize::k32bit;
++      if (m.is_load) {
++        Register res = LoadUntagged(size, /*is_signed=*/false, m.is_64bit, masked, m.disp);
++        if (success()) SetReg(m.rt, res);
++      } else {
++        Register data = GetReg(m.rt);
++        if (success()) StoreUntagged(size, masked, m.disp, data);
++      }
++    }
++    pc_ = start;
++    return success() ? static_cast<uint8_t>(4 * n) : 0;
++  }
++
+   // Emits the syscall inline and chains to the next instruction's region
+   // instead of bailing to the interpreter. Implemented in the .cc where
+   // code_gen_lib's EmitSyscall is in scope. See BranchCond for the same
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <atomic>
+ #include <bit>
+ #include <csetjmp>
+ #include <csignal>
+@@ -50775,6 +50776,95 @@
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0121): runs of LDR/STR off one base are emitted with one masked base. Each case runs through the JIT with the merge off and
++// on, and through the interpreter; registers, SP and the buffer must be identical (tagged and untagged bases, base redefined by a load inside
++// the run, data register equal to the base, 32-bit forms, LDUR/STUR with negative displacements, SP base, mixed kinds, runs longer than the cap).
++}  // namespace
++extern std::atomic<int> g_lite_mem_merge_override;
++namespace {
++
++constexpr uint32_t Ldur0121(bool is64, uint8_t rt, uint8_t rn, int imm9) {
++  return (is64 ? 0xF8400000u : 0xB8400000u) | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t Stur0121(bool is64, uint8_t rt, uint8_t rn, int imm9) {
++  return (is64 ? 0xF8000000u : 0xB8000000u) | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (rn << 5) | rt;
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, MemRunMergeJitVsInterpreter) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++  };
++  struct Result {
++    uint64_t x[31];
++    uint64_t sp;
++    uint64_t mem[24];
++  };
++  const std::vector<Case> cases = {
++      {"3 loads", {LdrXuoff(1, 0, 0), LdrXuoff(2, 0, 1), LdrXuoff(3, 0, 2)}},
++      {"load redefines base last then unmerged", {LdrXuoff(1, 0, 0), LdrXuoff(0, 0, 1), LdrXuoff(4, 0, 0)}},
++      {"load redefines base first", {LdrXuoff(0, 0, 0), LdrXuoff(1, 0, 1)}},
++      {"w loads", {LdrWuoff(1, 0, 0), LdrWuoff(2, 0, 1), LdrWuoff(3, 0, 2)}},
++      {"3 stores tagged x9", {StrXuoff(1, 9, 0), StrXuoff(2, 9, 1), StrXuoff(3, 9, 2)}},
++      {"w stores", {StrWuoff(1, 0, 0), StrWuoff(2, 0, 1)}},
++      {"ldur negative", {Ldur0121(true, 1, 9, -8), Ldur0121(true, 2, 9, -16), LdrXuoff(3, 9, 0)}},
++      {"stur negative", {Stur0121(true, 1, 9, -8), Stur0121(false, 2, 9, -12)}},
++      {"store data is base", {StrXuoff(0, 0, 0), StrXuoff(1, 0, 1)}},
++      {"sp base", {LdrXuoff(1, 31, 1), LdrXuoff(2, 31, 2)}},
++      {"sp stores", {StrXuoff(1, 31, 0), StrXuoff(2, 31, 3)}},
++      {"mixed kinds", {LdrXuoff(1, 0, 0), StrXuoff(2, 0, 1), LdrXuoff(3, 0, 2)}},
++      {"same rt", {LdrXuoff(1, 0, 0), LdrXuoff(1, 0, 1)}},
++      {"4 loads (cap 3)", {LdrXuoff(1, 0, 0), LdrXuoff(2, 0, 1), LdrXuoff(3, 0, 2), LdrXuoff(4, 0, 3)}},
++      {"different bases", {LdrXuoff(1, 0, 0), LdrXuoff(2, 9, 1)}},
++      {"xzr store not merged", {StrXuoff(31, 0, 0), StrXuoff(2, 0, 1)}},
++  };
++  // mode -1: interpreter; 0: JIT with the merge off; 1: JIT with the merge on. Pointers into the buffer are normalised to offsets so that
++  // runs on different buffers compare equal (the tag byte is kept).
++  auto exec = [&](const Case& c, uint64_t tag, int mode) {
++    alignas(16) uint64_t buf[24];
++    const uint64_t base = ToGuestAddr(buf);
++    for (int i = 0; i < 24; i++) buf[i] = base + 8 * ((i * 5 + 1) % 12);  // each word is a valid in-buffer address
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x1111111111111111ull * (i + 1);
++    state_.cpu.x[0] = base | (tag << 56);
++    state_.cpu.x[9] = (base + 64) | (tag << 56);
++    state_.cpu.sp = base + 8;
++    const size_t n = c.code.size();
++    const GuestAddr start = ToGuestAddr(c.code.data());
++    if (mode < 0) {
++      state_.cpu.insn_addr = start;
++      for (size_t k = 0; k < n; k++) InterpretInsn(&state_);
++    } else {
++      g_lite_mem_merge_override = mode;
++      EXPECT_TRUE(RunN(c.code.data(), n, start + 4 * n)) << c.name;
++      g_lite_mem_merge_override = -1;
++    }
++    auto norm = [&](uint64_t v) {
++      uint64_t a = v & 0x00FFFFFFFFFFFFFFull;
++      return a - base < sizeof(buf) ? ((v >> 56) << 56) | (1ull << 55) | (a - base) : v;
++    };
++    Result r;
++    for (int i = 0; i < 31; i++) r.x[i] = norm(state_.cpu.x[i]);
++    r.sp = norm(state_.cpu.sp);
++    for (int i = 0; i < 24; i++) r.mem[i] = norm(buf[i]);
++    return r;
++  };
++  for (uint64_t tag : {0x00ull, 0x5aull, 0xffull}) {
++    for (const Case& c : cases) {
++      const Result ref = exec(c, tag, -1);
++      for (int mode : {0, 1}) {
++        const Result got = exec(c, tag, mode);
++        for (int i = 0; i < 31; i++) {
++          EXPECT_EQ(got.x[i], ref.x[i]) << c.name << " x" << i << " merge=" << mode << " tag=" << std::hex << tag;
++        }
++        EXPECT_EQ(got.sp, ref.sp) << c.name << " sp merge=" << mode;
++        for (int i = 0; i < 24; i++) {
++          EXPECT_EQ(got.mem[i], ref.mem[i]) << c.name << " mem[" << i << "] merge=" << mode << " tag=" << std::hex << tag;
++        }
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -7,6 +7,8 @@
+ 
+ #include <csignal>
+ #include <cstdint>
++#include <cstring>
++#include <sys/mman.h>
+ #include <ucontext.h>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -132,6 +134,52 @@
+   EXPECT_EQ(state_.cpu.x[2], 2u);
+ }
+ 
++// apklayer patch (0121): in a merged run of loads (one masked base) the second access faults: the exit reports THAT instruction's pc, the first
++// load is already committed, the later ones are not.
++TEST_F(Arm64LiteRecoveryTest, FaultInsideMergedLoadRunReportsTheFaultingInstruction) {
++  static const uint32_t code[] = {0xf9400002u,   // ldr x2, [x0]
++                                  0xf9400403u,   // ldr x3, [x0, #8]
++                                  0xf9400804u};  // ldr x4, [x0, #16]
++  HostCode host_code = Translate(code);
++  const size_t page = 4096;
++  uint8_t* map = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  ASSERT_NE(map, MAP_FAILED);
++  ASSERT_EQ(mprotect(map + page, page, PROT_NONE), 0);
++  const uint64_t value = 0x1234'5678'9abc'def0ULL;
++  memcpy(map + page - 8, &value, 8);
++  state_.cpu.x[0] = ToGuestAddr(map + page - 8) | (0x5aULL << 56);  // tagged base: the first access is the last 8 bytes of the page
++  state_.cpu.x[2] = 2;
++  state_.cpu.x[3] = 3;
++  state_.cpu.x[4] = 4;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[2], value);
++  EXPECT_EQ(state_.cpu.x[3], 3u);
++  EXPECT_EQ(state_.cpu.x[4], 4u);
++  EXPECT_EQ(state_.cpu.x[0] >> 56, 0x5aULL);
++  munmap(map, 2 * page);
++}
++
++// Same for stores: the first store reaches memory, the second one faults and reports its own pc.
++TEST_F(Arm64LiteRecoveryTest, FaultInsideMergedStoreRunReportsTheFaultingInstruction) {
++  static const uint32_t code[] = {0xf9000001u,   // str x1, [x0]
++                                  0xf9000402u};  // str x2, [x0, #8]
++  HostCode host_code = Translate(code);
++  const size_t page = 4096;
++  uint8_t* map = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  ASSERT_NE(map, MAP_FAILED);
++  ASSERT_EQ(mprotect(map + page, page, PROT_NONE), 0);
++  state_.cpu.x[0] = ToGuestAddr(map + page - 8);
++  state_.cpu.x[1] = 0xaabbccddeeff0011ULL;
++  state_.cpu.x[2] = 0x2222;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  uint64_t stored;
++  memcpy(&stored, map + page - 8, 8);
++  EXPECT_EQ(stored, 0xaabbccddeeff0011ULL);
++  munmap(map, 2 * page);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
