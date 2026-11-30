@@ -4,7 +4,7 @@ Subject: [PATCH] apklayer patch: cap on translated code (0149, berberis.code_cap
 WHAT: InstallTranslated (runtime/arm64/translator.cc) refuses to install a region once the translation pools (default + cold + hot)
 already hold the cap: it returns a null host address, which every caller (lite, lite_range, heavy) already turns into "run it
 interpreted", the same path as a failed exec-region mapping. Code already installed stays valid; wrapper, trampoline and host-entry
-pools are not counted and never refused. Default 256 MB (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb, 0 = no cap). The pools only
+pools are not counted and never refused. Default 512 MB (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb, 0 = no cap). The pools only
 grow (regions are never freed), so beyond the cap hot regions that were not yet translated stay interpreted: slower, bounded memory.
 WHY: speculative translation (0140), region joins (0135), loops everywhere (0139) and tiering (0147) all spend memory for speed.
 RISK: low; the failure path exists. Over the cap a game runs partly interpreted (slow), so the default is generous. Unbuilt.
@@ -18,7 +18,7 @@ index 35f90aa..29f9653 100644
    return value;
  }
  
-+// apklayer patch (0149): megabytes of translated code the translation pools may hold, BERBERIS_CODE_CAP_MB / berberis.code_cap_mb; default 256, 0 = no cap.
++// apklayer patch (0149): megabytes of translated code the translation pools may hold, BERBERIS_CODE_CAP_MB / berberis.code_cap_mb; default 512, 0 = no cap.
 +uint32_t GetCodeCapMb() {
 +  static const uint32_t value = []() -> uint32_t {
 +    static ConfigStr var("BERBERIS_CODE_CAP_MB", "berberis.code_cap_mb");
@@ -28,7 +28,7 @@ index 35f90aa..29f9653 100644
 +      unsigned long parsed = strtoul(str, &end, 10);
 +      if (end != str && *end == '\0' && parsed < 0xffffUL) return static_cast<uint32_t>(parsed);
 +    }
-+    return 256;
++    return 512;
 +  }();
 +  return value;
 +}
@@ -44,9 +44,9 @@ index 9a58126..498c796 100644
  const char* GetProfilingConfig();
  // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
  uint32_t GetGearSwitchThreshold();
-+// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 256, 0 = none
++// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 512, 0 = none
 +uint32_t GetCodeCapMb();
- // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
+ // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 512, 0 = do not follow
  uint32_t GetLiteRegionMaxInsns();
  // apklayer patch (0123): lite regions keep rarely-taken exits out of line (BERBERIS_LITE_HOT_COLD / berberis.lite_hot_cold), default true, off/0 = old layout
 diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
