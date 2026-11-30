@@ -52,7 +52,8 @@ for line in orb.splitlines():
     if line.startswith("ro."): ident.append(line); continue
     h, p = line.split("  ", 1)
     d = apk if "vendor/apklayer" in p or p.startswith("out/apklayer-vulkan") else tree
-    if p.split("/")[-1] not in d or "/system/lib64/" in p: d[p.split("/")[-1]] = (h, p)  # system/lib64 wins over a same-named APEX copy
+    if p.split("/")[-1] not in d or "/system/lib64/" in p or "/apex/com.android.art.testing/" in d[p.split("/")[-1]][1]:
+        d[p.split("/")[-1]] = (h, p)  # system/lib64 wins over a same-named APEX copy; art.testing only holds stubs (art_fake_libstatspull)
 
 rows = []
 for p in sorted(sums):
