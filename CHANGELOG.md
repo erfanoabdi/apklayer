@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-11-30: LineageOS tree on the Hetzner server (`ubuntu@167.235.95.147:20018`, `~/los24`)
+
+- Tree: `repo init -b lineage-24.0` (Android 17, CP2A.260605.016), full history, `repo sync -c --no-tags`; `patches/apply aosp ~/los24` and `patches/apply robolectric ~/los24/external/robolectric` applied; `frameworks/libs/binary_translation` at Digitalis `abefbe2b` (fetched from GitHub; not in AOSP); `vendor/apklayer` mirrored with `SYNC_RUN="ssh -p 20018 ubuntu@167.235.95.147" SYNC_DEST=/home/ubuntu/los24/vendor/apklayer tools/sync-aosp.sh`; `vendor/extra/{product,BoardConfigExtra}.mk` hooks created. ANGLE stays built outside (`~/los24-deps/angle`, the tree's `external/angle` is unused). Patches 0091 and 0092 of binary_translation had no `---`/`+++` headers in git (git apply refused them): headers added, content unchanged.
+- Build log (`gsi_x86_64 userdebug`, first build on this tree, `out/` empty, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`): `m libberberis_arm64`. Why: check that the series builds on the server's tree. Result: see the entry below once finished.
+
 ## 2026-11-29: Prebuilts commit with 0092 + 0099; Endfield is front-end bound (mp100); mixed RAM measured
 
 - Build log (`gsi_x86_64 userdebug`, incremental, `flock ~/los24-build.lock`, Mac `~/los24`): `m libberberis_arm64 berberis_arm64_host_tests`, succeeded (9 min). The tree has 0092..0099 only (an untested 0100 edit and the benchmark switches were reverted; the first rebuild failed because the revert deleted the `ExitGeneratedCode` declaration, restored). Lite suite on the 5600: 2311 ok / 62 fail as before. Library `f83fba15` committed to `prebuilts` as `d6f25dc7` (not pushed). The test binary SIGBUSes in the Mac VM (same fault address with 0100 off), so run it on a real host.
