@@ -1,0 +1,1135 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: persistent on-disk cache of lite translations (0141, berberis.lite_code_cache, default ON)
+
+WHAT: a lite region translated in an earlier run of the app is installed again from <GetAppPrivateDir()>/berberis_lite_cache.bin instead of being translated
+(TryLiteTranslateRegion = cache lookup + the old body, renamed TryLiteTranslateRegionUncached; a successful translation is stored). New files
+arm64_to_x86_64/lite_code_cache.{h,cc}; MachineCode gets ExportTo/ImportFrom (code bytes + relocation list) and a non_portable flag. The installed code goes through the
+normal MachineCode::Install, so relocations (RelocAbsToDisp32 re-applied for the new address, RelocRecoveryPoint, RelocChainSite -> PendingChainSites/RegionChains) are
+produced exactly as for a fresh translation.
+ KEY: guest start pc + hash of every translation parameter (LiteTranslateParams incl. end_pc, the 0121/0130 switches, all ConfigFlags).
+ VALIDATION at install: hash of the guest bytes [start, min(end_pc, stop+64)) (the translator looks at most 12 insns past the end: NzcvDeadFrom; callees inlined by 0122 are
+ inside stop). Content hash instead of path+mtime+build-id: it is the stronger identity and needs no file lookup. Per record: length + hash of the payload.
+ STAMP (one hash in the file header): format version, hash of the executable segments of the objects holding the translator and the runtime entry points (any rebuild
+ invalidates), the ADDRESSES of those objects and of every kEntry* trampoline, all BERBERIS_* environment variables and (bionic) all berberis.* properties (a switch flipped
+ for bisection never meets code of another setting).
+ WHAT IS NOT RELOCATED: absolute host addresses inside the code bytes (Jmp(uintptr_t)/Call helper addresses, kEntry* operands) are not recorded by the assembler, so they cannot be
+ rebased; they are covered by the stamp (a moved library or trampoline = a different stamp = the file is ignored and replaced at the first flush). Therefore the cache hits only
+ when the host layout is stable between runs (zygote-forked app processes, ADDR_NO_RANDOMIZE, fixed-address loading) AND the guest libraries map at the same addresses; with
+ ASLR on both it never hits and costs one stamp computation (hash of a few MB of text, ~1 ms) plus one <=256 KB rewrite per run. Chain sites (0103) are kept and re-checked at
+ load: a region is rejected when a chain target is now TargetState::kOther.
+ NOT CACHED (never stored): self-profiling regions (counter address in the code), regions that embed a process-specific address (flagged with MachineCode::MarkNonPortable at the
+ emitter: slot dispatch 0100, low-slot dispatch 0118, exclusive epoch table 0084 (3 sites), SIMD estimate tables (2 sites)), cost-collecting gear-up candidates, regions < 16 bytes,
+ blobs > 1 MB. Since chaining is default ON most exits are chain sites and stay cacheable; regions with LDXR/STXR or FRECPE/URSQRTE-style estimates are the excluded ones.
+ FILE: 32-byte header {magic, stamp, committed}, then records {len, hash, payload}. Appends under flock; `committed` is raised after the data is written, so a crash or torn
+ write is invisible. Flush when 256 KB are pending and at exit. Cap BERBERIS_LITE_CODE_CACHE_MB / berberis.lite_code_cache_mb (default 16): a full file takes no new
+ records (no eviction). In memory only an index (key -> offset) is kept; a hit preads one record. After fork() the child never touches the cache (pthread_atfork).
+RISK: MEDIUM-HIGH. (1) Stale code served for changed guest bytes: closed by the 64-bit content hash of the exact bytes the translator read (a collision is 2^-64; the hash is not
+cryptographic, the file lives in the app's private dir). (2) Code embedding an absolute address that differs now: the stamp holds the addresses of all runtime helpers; process-
+specific heap/slot pointers are excluded via MarkNonPortable. A NEW emitter that embeds a heap pointer and forgets MarkNonPortable would be served stale by a later run: grep
+for `Movq(.*bit_cast|reinterpret_cast` in new lite code and mark it (documented in lite_code_cache.h). Unrecorded absolutes inside a stable-layout run are the case to test first.
+(3) Translator-state-dependent code: the choice of chain/slot exit depends on RegionChains/LowSlotTable state; slot/low-slot code is not cached, chain exits are re-validated.
+(4) Residual race: guest code changing between translation and Store makes the saved hash describe newer bytes than the code (microseconds; the runtime has the same window
+between translating and publishing; invalidation re-translates). (5) A concurrently running second process of the app: flock + commit protocol, last writer wins on a stamp reset.
+GAIN (estimate, NOT BUILT/MEASURED): saves the whole translation time of every region the second and later runs reach from the lite tier, i.e. the lite translation share of
+startup (the lite translator spends roughly 20-60 us per region; thousands of regions at app start = tens to a few hundred ms), IF the layout is stable; zero otherwise. Install,
+publish, chaining and gear-up are unchanged (profiling regions still translate, since their counter lives in the process).
+TEST: lite_code_cache_tests (MachineCodeBlobTest.*: round trip installs identical bytes/recovery map, malformed blobs and a refused chain target leave MachineCode empty;
+LiteCodeCacheTest.*: second run hits with identical bytes and runs, changed guest bytes -> rejected and the new code runs, a flipped byte in a record -> miss, a foreign stamp ->
+ignored then replaced and hit, self-profiling never stored); then lite_translate_region_exec_tests and the differential fuzzers with BERBERIS_LITE_CODE_CACHE=off and default
+(tests run without a private dir: the cache is off there). On a device: run the app twice with the same layout and compare LiteCodeCache stats (hits) and the guest result.
+OFF: BERBERIS_LITE_CODE_CACHE=off or property berberis.lite_code_cache=off (read once). Also off without GetAppPrivateDir() and in a forked child.
+
+DEPENDS ON nothing at runtime; compiles against 0103 (RegionChains::QueryTarget, RelocChainSite) and uses LiteTranslateParams fields up to 0129 (all hashed; a field added by
+a later patch must be added to LiteCodeCache::HashParams or it is not part of the key: 0131-0148 patches that add LiteTranslateParams fields or translator switches read
+elsewhere than ConfigStr-env/properties/ConfigFlags must extend `extra`/HashParams). OVERLAPS: 0125 (xmm map plan is skipped on a hit: the mask is part of the saved code),
+0114 (RecordLiteSizeStats is not called on a hit), 0118/0100 (their slot paths get MarkNonPortable, one line each), 0084 (3 MarkNonPortable lines), any patch touching the head
+of TryLiteTranslateRegion (the body moves to ...Uncached unchanged; a conflict there is mechanical).
+---
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 7e8b7af..18ce153 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -61,6 +61,9 @@ class AssemblerBase {
+ 
+   uint32_t pc() const { return code_->code_offset(); }
+ 
++  // apklayer patch (0141): the code emitted contains a process-specific absolute address; it is never saved to the persistent code cache.
++  void MarkNonPortable() { code_->MarkNonPortable(); }
++
+   // apklayer patch (0103): marks the rel32 field of the `jmp rel32` just emitted (the last 4 bytes) as a chain site for guest pc
+   // `target_pc` (RelocationType::RelocChainSite).
+   void MarkChainSite(uint64_t target_pc) {
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 14861f1..8028383 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -134,6 +134,18 @@ class MachineCode {
+   // Print generated code to stderr.
+   void DumpCode(InstructionSize insn_size) const;
+ 
++  // apklayer patch (0141): persistent code cache (lite_code_cache.h). The code bytes and the relocation list serialise to a blob and back;
++  // the relocations are applied at Install as always (rel32 displacements, recovery points, chain sites are offsets or guest pcs, not host
++  // addresses). Raw absolute host addresses inside the code bytes are not recorded: the emitter calls MarkNonPortable() for the ones that
++  // are process-specific (heap tables, translation-cache slots), such code is never cached.
++  void MarkNonPortable() { non_portable_ = true; }
++  [[nodiscard]] bool non_portable() const { return non_portable_; }
++  // Appends the serialised code and relocations to *out.
++  void ExportTo(std::string* out) const;
++  // Fills this (still empty) object from a blob of ExportTo. Validates everything first and changes nothing when it returns false.
++  // accept_chain_target (may be null) is asked for the guest pc of every chain site; a false answer rejects the blob.
++  [[nodiscard]] bool ImportFrom(const uint8_t* data, size_t size, bool (*accept_chain_target)(uint64_t guest_pc));
++
+  private:
+   struct Relocation {
+     uint32_t dst;
+@@ -155,6 +167,7 @@ class MachineCode {
+   RelocationList relocations_;
+   ArenaVector<CodeCostInsn> cost_insns_;
+   bool collect_cost_;
++  bool non_portable_ = false;  // apklayer patch (0141)
+ 
+   DISALLOW_COPY_AND_ASSIGN(MachineCode);
+ };
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index b9bc687..8e77d49 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/assembler/machine_code.h"
+ 
+ #include <bit>
++#include <cstring>  // apklayer patch (0141)
+ #include <string>
+ 
+ #include "berberis/base/bit_util.h"
+@@ -97,6 +98,75 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+   }
+ }
+ 
++// apklayer patch (0141): blob = u32 code_size, u32 relocation count, the code bytes, then per relocation u32 dst, u32 type, u32 pc, i64 data.
++namespace {
++constexpr uint32_t kMaxBlobCode = 1u << 24;
++constexpr size_t kRelocBlobSize = 20;
++}  // namespace
++
++void MachineCode::ExportTo(std::string* out) const {
++  const uint32_t code_size = code_.size();
++  const uint32_t count = relocations_.size();
++  out->append(reinterpret_cast<const char*>(&code_size), 4);
++  out->append(reinterpret_cast<const char*>(&count), 4);
++  if (code_size != 0) out->append(reinterpret_cast<const char*>(code_.data()), code_size);
++  for (const auto& rel : relocations_) {
++    const uint32_t type = static_cast<uint32_t>(rel.type);
++    const int64_t data = rel.data;
++    out->append(reinterpret_cast<const char*>(&rel.dst), 4);
++    out->append(reinterpret_cast<const char*>(&type), 4);
++    out->append(reinterpret_cast<const char*>(&rel.pc), 4);
++    out->append(reinterpret_cast<const char*>(&data), 8);
++  }
++}
++
++bool MachineCode::ImportFrom(const uint8_t* data, size_t size, bool (*accept_chain_target)(uint64_t)) {
++  if (!code_.empty() || !relocations_.empty() || size < 8) return false;
++  uint32_t code_size, count;
++  memcpy(&code_size, data, 4);
++  memcpy(&count, data + 4, 4);
++  if (code_size == 0 || code_size > kMaxBlobCode || count > code_size) return false;
++  if (size != 8 + static_cast<size_t>(code_size) + static_cast<size_t>(count) * kRelocBlobSize) return false;
++  const uint8_t* rels = data + 8 + code_size;
++  for (uint32_t i = 0; i < count; i++) {
++    uint32_t dst, type, pc;
++    int64_t value;
++    const uint8_t* r = rels + static_cast<size_t>(i) * kRelocBlobSize;
++    memcpy(&dst, r, 4);
++    memcpy(&type, r + 4, 4);
++    memcpy(&pc, r + 8, 4);
++    memcpy(&value, r + 12, 8);
++    if (pc > code_size) return false;
++    switch (static_cast<RelocationType>(type)) {
++      case RelocationType::RelocAbsToDisp32:
++        if (dst > code_size - 4) return false;
++        break;
++      case RelocationType::RelocRecoveryPoint:
++        if (value < 0 || value >= static_cast<int64_t>(code_size)) return false;
++        break;
++      case RelocationType::RelocChainSite:
++        if (dst > code_size - 4 || value < 0 || (static_cast<uint64_t>(value) >> 48) != 0) return false;
++        if (accept_chain_target != nullptr && !accept_chain_target(static_cast<uint64_t>(value))) return false;
++        break;
++      default:
++        return false;
++    }
++  }
++  const uint32_t old_size = Grow(code_size);
++  memcpy(AddrAs<uint8_t>(old_size), data + 8, code_size);
++  for (uint32_t i = 0; i < count; i++) {
++    uint32_t dst, type, pc;
++    int64_t value;
++    const uint8_t* r = rels + static_cast<size_t>(i) * kRelocBlobSize;
++    memcpy(&dst, r, 4);
++    memcpy(&type, r + 4, 4);
++    memcpy(&pc, r + 8, 4);
++    memcpy(&value, r + 12, 8);
++    AddRelocation(dst, static_cast<RelocationType>(type), pc, static_cast<intptr_t>(value));
++  }
++  return true;
++}
++
+ void MachineCode::DumpCode(InstructionSize insn_size) const {
+   std::string code_str;
+   AsString(&code_str, insn_size);
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..f12af4b 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -70,6 +70,7 @@ cc_library_static {
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
++        "arm64_to_x86_64/lite_code_cache.cc",  // apklayer patch (0141)
+         "arm64_to_x86_64/lite_translate_region.cc",
+         "arm64_to_x86_64/lite_translator.cc",
+     ],
+@@ -88,6 +89,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_code_cache_tests.cc",  // apklayer patch (0141)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.cc
+new file mode 100644
+index 0000000..96e5ff0
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.cc
+@@ -0,0 +1,475 @@
++// apklayer patch (0141): persistent cache of lite translations, see lite_code_cache.h for the design.
++#include "lite_code_cache.h"
++
++#include <fcntl.h>
++#include <link.h>
++#include <pthread.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#if defined(__BIONIC__)
++#include <sys/system_properties.h>
++#endif
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/runtime_primitives/region_chain.h"
++
++extern char** environ;
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kFormat = 0x4c43433030303101ULL;  // "LCC00001" (the record layout; bump with every change of the format or of the cached code's contract)
++constexpr uint64_t kMagic = 0x3130434343424c42ULL;
++constexpr size_t kHeaderSize = 32;                    // magic, stamp, committed, reserved
++constexpr size_t kRecordHeader = 16;                  // u32 len, u32 0, u64 hash(payload)
++constexpr size_t kPayloadPrefix = 40;                 // start, params, stop, guest_hash (u64 each), guest_len, blob_len (u32 each)
++constexpr size_t kMaxBlob = 1u << 20;
++constexpr size_t kFlushBytes = 256 * 1024;
++constexpr size_t kGuestSlack = 64;                    // the translator reads at most 12 instructions past a region end (NzcvDeadFrom)
++
++struct Key {
++  uint64_t start;
++  uint64_t params;
++  bool operator==(const Key& o) const { return start == o.start && params == o.params; }
++};
++struct KeyHash {
++  size_t operator()(const Key& k) const { return static_cast<size_t>(LiteCacheHash(&k, sizeof(k), 0x5bd1e995)); }
++};
++struct IndexEntry {
++  uint64_t offset;  // of the record header in the file
++  uint32_t len;     // payload size
++  uint32_t guest_len;
++  uint64_t guest_hash;
++  uint64_t stop;
++};
++
++struct State {
++  std::mutex mutex;
++  bool loaded = false;
++  uint64_t stamp = 0;  // 0: cannot be computed, the cache stays off
++  bool stamp_done = false;
++  std::string dir;
++  bool use_override = false;
++  int fd = -1;
++  std::unordered_map<Key, IndexEntry, KeyHash> index;
++  std::unordered_map<Key, uint64_t, KeyHash> pending_keys;  // -> guest hash
++  std::vector<std::string> pending;
++  size_t pending_bytes = 0;
++  bool full = false;
++  bool atexit_registered = false;
++  LiteCodeCacheStats stats;
++};
++
++State* GetState() {
++  static State* state = new State();  // never destroyed: atexit handlers and late translations may still use it
++  return state;
++}
++
++std::atomic<bool> g_off_in_child{false};
++std::atomic<bool> g_dir_override_active{false};
++
++void AtForkChild() {
++  // The mutex may have been held by another thread of the parent: never touch the state in the child again.
++  g_off_in_child.store(true);
++}
++
++bool SwitchOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_LITE_CODE_CACHE", "berberis.lite_code_cache");
++    pthread_atfork(nullptr, nullptr, AtForkChild);
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return on;
++}
++
++size_t CapBytes() {
++  static const size_t cap = []() -> size_t {
++    static const ConfigStr config("BERBERIS_LITE_CODE_CACHE_MB", "berberis.lite_code_cache_mb");
++    const char* s = config.get();
++    size_t mb = 0;
++    bool digits = false;
++    for (; s != nullptr && *s >= '0' && *s <= '9' && mb < 4096; s++) {
++      mb = mb * 10 + static_cast<size_t>(*s - '0');
++      digits = true;
++    }
++    if (!digits || *s != '\0' || mb == 0) mb = 16;
++    return mb << 20;
++  }();
++  return cap;
++}
++
++__attribute__((noinline, used)) void LiteCacheAnchor() {}
++
++struct TextCookie {
++  uintptr_t addr;
++  uint64_t hash;
++  bool found;
++};
++
++int HashObjectCallback(dl_phdr_info* info, size_t, void* cookie) {
++  auto* c = static_cast<TextCookie*>(cookie);
++  bool contains = false;
++  for (int i = 0; i < info->dlpi_phnum && !contains; i++) {
++    const ElfW(Phdr)& ph = info->dlpi_phdr[i];
++    const uintptr_t lo = info->dlpi_addr + ph.p_vaddr;
++    contains = ph.p_type == PT_LOAD && c->addr >= lo && c->addr < lo + ph.p_memsz;
++  }
++  if (!contains) return 0;
++  for (int i = 0; i < info->dlpi_phnum; i++) {
++    const ElfW(Phdr)& ph = info->dlpi_phdr[i];
++    if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0) {
++      c->hash = LiteCacheHash(reinterpret_cast<const void*>(info->dlpi_addr + ph.p_vaddr), ph.p_filesz, c->hash);
++    }
++  }
++  c->found = true;
++  return 1;
++}
++
++#if defined(__BIONIC__)
++void HashPropertyCallback(const prop_info* pi, void* cookie) {
++  __system_property_read_callback(
++      pi,
++      [](void* cookie, const char* name, const char* value, unsigned) {
++        if (strncmp(name, "berberis.", 9) == 0 || strncmp(name, "ro.berberis.", 12) == 0) {
++          *static_cast<uint64_t*>(cookie) += LiteCacheHash(value, strlen(value), LiteCacheHash(name, strlen(name)));
++        }
++      },
++      cookie);
++}
++#endif
++
++// One hash for everything that makes the cached bytes unusable for this process, see the header.
++uint64_t ComputeStamp() {
++  uint64_t h = kFormat;
++  const uintptr_t addrs[] = {
++      reinterpret_cast<uintptr_t>(&LiteCacheAnchor),
++      reinterpret_cast<uintptr_t>(&berberis_entry_HandleLiteCounterThresholdReached),
++  };
++  for (uintptr_t a : addrs) {
++    TextCookie cookie{a, h, false};
++    dl_iterate_phdr(HashObjectCallback, &cookie);
++    if (!cookie.found) return 0;
++    h = LiteCacheHash(&a, sizeof(a), cookie.hash);
++  }
++  const uint64_t entries[] = {kEntryInterpret, kEntryExitGeneratedCode, kEntryStop, kEntryNoExec,
++                              kEntryNotTranslated, kEntryTranslating, kEntryInvalidating, kEntryWrapping};
++  h = LiteCacheHash(entries, sizeof(entries), h);
++  uint64_t env_sum = 0;  // additive: independent of the order of the environment
++  for (char** e = environ; e != nullptr && *e != nullptr; e++) {
++    if (strncmp(*e, "BERBERIS_", 9) == 0) env_sum += LiteCacheHash(*e, strlen(*e));
++  }
++#if defined(__BIONIC__)
++  __system_property_foreach(HashPropertyCallback, &env_sum);
++#endif
++  h = LiteCacheHash(&env_sum, sizeof(env_sum), h);
++  return h == 0 ? 1 : h;
++}
++
++std::string PathLocked(State* s) {
++  const char* dir = s->use_override ? s->dir.c_str() : GetAppPrivateDir();
++  if (dir == nullptr || *dir == '\0') return std::string();
++  return std::string(dir) + "/berberis_lite_cache.bin";
++}
++
++bool PReadAll(int fd, void* buf, size_t size, off_t offset) {
++  auto* p = static_cast<uint8_t*>(buf);
++  while (size > 0) {
++    ssize_t n = pread(fd, p, size, offset);
++    if (n <= 0) return false;
++    p += n;
++    size -= static_cast<size_t>(n);
++    offset += n;
++  }
++  return true;
++}
++
++bool PWriteAll(int fd, const void* buf, size_t size, off_t offset) {
++  auto* p = static_cast<const uint8_t*>(buf);
++  while (size > 0) {
++    ssize_t n = pwrite(fd, p, size, offset);
++    if (n <= 0) return false;
++    p += n;
++    size -= static_cast<size_t>(n);
++    offset += n;
++  }
++  return true;
++}
++
++struct Header {
++  uint64_t magic;
++  uint64_t stamp;
++  uint64_t committed;
++  uint64_t reserved;
++};
++static_assert(sizeof(Header) == kHeaderSize);
++
++void EnsureLoadedLocked(State* s) {
++  if (s->loaded) return;
++  s->loaded = true;
++  s->index.clear();
++  if (!s->stamp_done) {
++    s->stamp = ComputeStamp();
++    s->stamp_done = true;
++  }
++  if (s->stamp == 0) return;
++  const std::string path = PathLocked(s);
++  if (path.empty()) return;
++  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return;
++  Header h;
++  struct stat st;
++  if (fstat(fd, &st) != 0 || !PReadAll(fd, &h, sizeof(h), 0) || h.magic != kMagic) {
++    close(fd);
++    return;
++  }
++  if (h.stamp != s->stamp) {
++    s->stats.stale_file++;  // another layout or build wrote it: ignored here, replaced at the first flush
++    close(fd);
++    return;
++  }
++  const uint64_t committed = std::min<uint64_t>(h.committed, std::min<uint64_t>(static_cast<uint64_t>(st.st_size), CapBytes()));
++  if (committed <= kHeaderSize) {
++    close(fd);
++    return;
++  }
++  std::string buf(committed - kHeaderSize, '\0');
++  if (!PReadAll(fd, buf.data(), buf.size(), kHeaderSize)) {
++    close(fd);
++    return;
++  }
++  size_t pos = 0;
++  while (pos + kRecordHeader + kPayloadPrefix <= buf.size()) {
++    uint32_t len;
++    memcpy(&len, buf.data() + pos, 4);
++    if (len < kPayloadPrefix || len > kMaxBlob + kPayloadPrefix || pos + kRecordHeader + len > buf.size()) break;
++    const char* pl = buf.data() + pos + kRecordHeader;
++    Key key;
++    IndexEntry e;
++    uint32_t guest_len, blob_len;
++    memcpy(&key.start, pl, 8);
++    memcpy(&key.params, pl + 8, 8);
++    memcpy(&e.stop, pl + 16, 8);
++    memcpy(&e.guest_hash, pl + 24, 8);
++    memcpy(&guest_len, pl + 32, 4);
++    memcpy(&blob_len, pl + 36, 4);
++    if (blob_len + kPayloadPrefix != len) break;
++    e.offset = kHeaderSize + pos;
++    e.len = len;
++    e.guest_len = guest_len;
++    s->index[key] = e;  // a later record replaces an earlier one
++    pos += kRecordHeader + len;
++  }
++  s->fd = fd;
++}
++
++bool AcceptChainTarget(uint64_t guest_pc) {
++  return RegionChains::GetInstance()->QueryTarget(guest_pc) != RegionChains::TargetState::kOther;
++}
++
++GuestAddr GuestHashEnd(GuestAddr end_pc, GuestAddr stop_pc) {
++  return std::min<GuestAddr>(end_pc, stop_pc + kGuestSlack);
++}
++
++void FlushLocked(State* s) {
++  if (s->pending.empty()) return;
++  std::vector<std::string> records;
++  records.swap(s->pending);
++  s->pending_bytes = 0;
++  s->pending_keys.clear();
++  if (s->stamp == 0) return;
++  const std::string path = PathLocked(s);
++  if (path.empty()) return;
++  int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++  if (fd < 0) return;
++  if (flock(fd, LOCK_EX) != 0) {
++    close(fd);
++    return;
++  }
++  Header h;
++  struct stat st;
++  uint64_t committed = kHeaderSize;
++  bool ok = fstat(fd, &st) == 0;
++  if (ok) {
++    if (PReadAll(fd, &h, sizeof(h), 0) && h.magic == kMagic && h.stamp == s->stamp && h.committed >= kHeaderSize &&
++        h.committed <= static_cast<uint64_t>(st.st_size)) {
++      committed = h.committed;
++    } else {
++      // empty, foreign or stale file (another stamp): start over
++      h = Header{kMagic, s->stamp, kHeaderSize, 0};
++      ok = ftruncate(fd, 0) == 0 && PWriteAll(fd, &h, sizeof(h), 0);
++    }
++  }
++  if (ok) {
++    std::string buf;
++    for (const std::string& r : records) {
++      if (committed + buf.size() + r.size() > CapBytes()) {
++        s->full = true;
++        break;
++      }
++      buf += r;
++    }
++    if (!buf.empty() && PWriteAll(fd, buf.data(), buf.size(), static_cast<off_t>(committed))) {
++      const uint64_t new_committed = committed + buf.size();
++      PWriteAll(fd, &new_committed, 8, offsetof(Header, committed));  // data first, then the commit
++    }
++  }
++  flock(fd, LOCK_UN);
++  close(fd);
++}
++
++}  // namespace
++
++bool LiteCodeCache::Enabled() {
++  if (!SwitchOn() || g_off_in_child.load(std::memory_order_relaxed)) return false;
++  return g_dir_override_active.load(std::memory_order_relaxed) || GetAppPrivateDir() != nullptr;
++}
++
++uint64_t LiteCodeCache::HashParams(const LiteTranslateParams& p, uint64_t extra) {
++  uint64_t fields[] = {
++      p.end_pc, p.allow_dispatch, p.allow_chaining, p.enable_reg_mapping, p.enable_self_profiling, p.allow_in_region_loops,
++      p.enable_xmm_map, p.xmm_map_force, p.xmm_map_mask, p.lite_region_max_insns, p.counter_threshold, p.hot_cold, p.lite_native_call,
++      p.lite_inline_leaf, p.lite_inline_max_insns, p.lite_inline_max_span, extra,
++  };
++  uint64_t h = LiteCacheHash(fields, sizeof(fields));
++  uint64_t flags = 0;
++  for (int f = 0; f < kNumConfigFlags && f < 64; f++) {
++    if (IsConfigFlagSet(static_cast<ConfigFlag>(f))) flags |= uint64_t{1} << f;
++  }
++  return LiteCacheHash(&flags, sizeof(flags), h);
++}
++
++bool LiteCodeCache::TryLoad(GuestAddr start_pc, GuestAddr end_pc, uint64_t params_hash, MachineCode* machine_code, GuestAddr* stop_pc) {
++  if (!Enabled()) return false;
++  State* s = GetState();
++  std::lock_guard<std::mutex> lock(s->mutex);
++  EnsureLoadedLocked(s);
++  const Key key{start_pc, params_hash};
++  auto it = s->index.find(key);
++  if (it == s->index.end() || s->fd < 0) {
++    s->stats.misses++;
++    return false;
++  }
++  const IndexEntry e = it->second;
++  auto reject = [&]() {
++    s->index.erase(key);  // the translation that follows is stored as a new record
++    s->stats.rejected++;
++    return false;
++  };
++  const GuestAddr stop = e.stop;
++  if (stop <= start_pc || stop > end_pc || GuestHashEnd(end_pc, stop) - start_pc != e.guest_len) return reject();
++  std::string rec(kRecordHeader + e.len, '\0');
++  if (!PReadAll(s->fd, rec.data(), rec.size(), static_cast<off_t>(e.offset))) return reject();
++  uint32_t len;
++  uint64_t hash;
++  memcpy(&len, rec.data(), 4);
++  memcpy(&hash, rec.data() + 8, 8);
++  const char* pl = rec.data() + kRecordHeader;
++  if (len != e.len || LiteCacheHash(pl, len) != hash) return reject();
++  uint64_t r_start, r_params, r_stop, r_guest_hash;
++  uint32_t r_guest_len, blob_len;
++  memcpy(&r_start, pl, 8);
++  memcpy(&r_params, pl + 8, 8);
++  memcpy(&r_stop, pl + 16, 8);
++  memcpy(&r_guest_hash, pl + 24, 8);
++  memcpy(&r_guest_len, pl + 32, 4);
++  memcpy(&blob_len, pl + 36, 4);
++  if (r_start != start_pc || r_params != params_hash || r_stop != stop || r_guest_hash != e.guest_hash || r_guest_len != e.guest_len ||
++      blob_len + kPayloadPrefix != len) {
++    return reject();
++  }
++  if (LiteCacheHash(ToHostAddr<const uint8_t>(start_pc), e.guest_len) != e.guest_hash) return reject();  // the code is not the code translated
++  if (!machine_code->ImportFrom(reinterpret_cast<const uint8_t*>(pl) + kPayloadPrefix, blob_len, AcceptChainTarget)) return reject();
++  s->stats.hits++;
++  *stop_pc = stop;
++  return true;
++}
++
++void LiteCodeCache::Store(GuestAddr start_pc, GuestAddr end_pc, uint64_t params_hash, GuestAddr stop_pc, const MachineCode& machine_code) {
++  if (!Enabled() || machine_code.non_portable() || machine_code.install_size() < 16 || stop_pc <= start_pc || stop_pc > end_pc) return;
++  std::string blob;
++  machine_code.ExportTo(&blob);
++  if (blob.size() > kMaxBlob) return;
++  const uint32_t guest_len = static_cast<uint32_t>(GuestHashEnd(end_pc, stop_pc) - start_pc);
++  const uint64_t guest_hash = LiteCacheHash(ToHostAddr<const uint8_t>(start_pc), guest_len);
++  State* s = GetState();
++  std::lock_guard<std::mutex> lock(s->mutex);
++  EnsureLoadedLocked(s);
++  if (s->stamp == 0 || s->full) return;
++  const Key key{start_pc, params_hash};
++  auto it = s->index.find(key);
++  if (it != s->index.end() && it->second.guest_hash == guest_hash && it->second.stop == stop_pc) return;
++  auto pk = s->pending_keys.find(key);
++  if (pk != s->pending_keys.end() && pk->second == guest_hash) return;
++  const uint32_t blob_len = static_cast<uint32_t>(blob.size());
++  const uint32_t len = static_cast<uint32_t>(kPayloadPrefix + blob_len);
++  std::string payload;
++  payload.reserve(len);
++  const uint64_t stop = stop_pc;
++  payload.append(reinterpret_cast<const char*>(&key.start), 8);
++  payload.append(reinterpret_cast<const char*>(&key.params), 8);
++  payload.append(reinterpret_cast<const char*>(&stop), 8);
++  payload.append(reinterpret_cast<const char*>(&guest_hash), 8);
++  payload.append(reinterpret_cast<const char*>(&guest_len), 4);
++  payload.append(reinterpret_cast<const char*>(&blob_len), 4);
++  payload += blob;
++  const uint64_t hash = LiteCacheHash(payload.data(), payload.size());
++  const uint32_t zero = 0;
++  std::string record;
++  record.reserve(kRecordHeader + len);
++  record.append(reinterpret_cast<const char*>(&len), 4);
++  record.append(reinterpret_cast<const char*>(&zero), 4);
++  record.append(reinterpret_cast<const char*>(&hash), 8);
++  record += payload;
++  s->pending_bytes += record.size();
++  s->pending.push_back(std::move(record));
++  s->pending_keys[key] = guest_hash;
++  s->stats.stores++;
++  if (!s->atexit_registered) {
++    s->atexit_registered = true;
++    atexit([]() { LiteCodeCache::Flush(); });
++  }
++  if (s->pending_bytes >= kFlushBytes) FlushLocked(s);
++}
++
++void LiteCodeCache::Flush() {
++  if (g_off_in_child.load(std::memory_order_relaxed)) return;
++  State* s = GetState();
++  std::lock_guard<std::mutex> lock(s->mutex);
++  FlushLocked(s);
++}
++
++LiteCodeCacheStats LiteCodeCache::GetStats() {
++  State* s = GetState();
++  std::lock_guard<std::mutex> lock(s->mutex);
++  return s->stats;
++}
++
++void LiteCodeCache::ResetForTesting(const char* dir) {
++  State* s = GetState();
++  std::lock_guard<std::mutex> lock(s->mutex);
++  if (s->fd >= 0) close(s->fd);
++  s->fd = -1;
++  s->loaded = false;
++  s->index.clear();
++  s->pending.clear();
++  s->pending_keys.clear();
++  s->pending_bytes = 0;
++  s->full = false;
++  s->stats = LiteCodeCacheStats();
++  s->use_override = dir != nullptr;
++  s->dir = dir != nullptr ? dir : "";
++  g_dir_override_active.store(dir != nullptr);
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.h
+new file mode 100644
+index 0000000..c3a6c6e
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache.h
+@@ -0,0 +1,81 @@
++// apklayer patch (0141): persistent on-disk cache of lite translations.
++//
++// A lite region translated in an earlier run of the app is installed again from <app private dir>/berberis_lite_cache.bin instead of being
++// translated, when it is provably the same translation:
++//   key        guest start pc + hash of every translation parameter (LiteTranslateParams, the 0121/0130 switches, ConfigFlags, end_pc);
++//   validation hash of the guest bytes [start, min(end_pc, stop + 64)) read at install time (the translator looks at most 12 instructions
++//              past the region end), so a changed library, a different file at that address or patched code is a miss; the file identity
++//              (path, mtime, build-id) is not needed, the bytes are the identity;
++//   stamp      one 64-bit hash for the whole file: format version, the executable segments of the objects holding the translator and the
++//              runtime entry points (every change of the translator invalidates), the addresses of those objects and of kEntryExitGeneratedCode
++//              (the code embeds absolute addresses of runtime helpers that the relocations do not record), all BERBERIS_* environment variables
++//              and, on bionic, all berberis.* properties (a switch flipped for bisection never meets cached code of another setting).
++// What is relocated: everything MachineCode already relocates at Install (rel32 to helpers, recovery points, chain sites): the blob keeps the
++// relocation list and the install step is the normal one. What is NOT relocated: absolute host addresses inside the code bytes cannot be told
++// from data, so a changed stamp (ASLR moved the library or the generated trampolines) makes the whole file stale: it is ignored and rewritten.
++// The cache therefore pays off when the layout is stable between runs (zygote-forked or ADDR_NO_RANDOMIZE hosts, same guest mapping addresses);
++// on a randomised layout it costs one hash of the stamp and a small rewrite and never hits.
++// Not cached: regions with self profiling (the counter address), regions that embed a heap/slot address (MachineCode::non_portable(): slot
++// dispatch 0100, low-slot dispatch 0118, exclusive epoch table 0084, SIMD estimate tables), cost-collecting translations (gear-up candidates).
++// Chain sites (0103) are cached; a cached region is rejected when one of its chain targets is now published as something the chain must not
++// patch (RegionChains::TargetState::kOther).
++// File: 32-byte header {magic, stamp, committed size}, then records {u32 len, u32 0, u64 hash(payload), payload}. Appends run under flock and
++// raise `committed` only after the data is written, so a crash or a torn write is invisible; a record with a bad hash is a miss. Cap:
++// BERBERIS_LITE_CODE_CACHE_MB / berberis.lite_code_cache_mb (default 16): a full file takes no more records. Off: BERBERIS_LITE_CODE_CACHE=off /
++// berberis.lite_code_cache=off. Needs GetAppPrivateDir() (no private dir: off).
++#ifndef BERBERIS_LITE_TRANSLATOR_LITE_CODE_CACHE_H_
++#define BERBERIS_LITE_TRANSLATOR_LITE_CODE_CACHE_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++
++namespace berberis {
++
++inline uint64_t LiteCacheHash(const void* data, size_t size, uint64_t seed = 0x9e3779b97f4a7c15ULL) {
++  const auto* p = static_cast<const uint8_t*>(data);
++  uint64_t h = seed ^ (size * 0xff51afd7ed558ccdULL);
++  for (; size >= 8; size -= 8, p += 8) {
++    uint64_t w;
++    memcpy(&w, p, 8);
++    h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
++    h ^= h >> 32;
++  }
++  uint64_t tail = 0;
++  memcpy(&tail, p, size);
++  h = (h ^ tail) * 0x9e3779b97f4a7c15ULL;
++  h ^= h >> 29;
++  h *= 0xbf58476d1ce4e5b9ULL;
++  return h ^ (h >> 32);
++}
++
++struct LiteCodeCacheStats {
++  uint64_t hits = 0;
++  uint64_t misses = 0;
++  uint64_t stores = 0;
++  uint64_t rejected = 0;  // guest bytes changed, bad record hash, bad blob, chain target not chainable
++  uint64_t stale_file = 0;  // header stamp differs from this process
++};
++
++class LiteCodeCache {
++ public:
++  static bool Enabled();
++  // The hash of the translation parameters; `extra` carries the switches the region translator keeps to itself.
++  static uint64_t HashParams(const LiteTranslateParams& params, uint64_t extra);
++  // True when a cached translation of [start_pc, *stop_pc) with these parameters was installed into the empty *machine_code.
++  static bool TryLoad(GuestAddr start_pc, GuestAddr end_pc, uint64_t params_hash, MachineCode* machine_code, GuestAddr* stop_pc);
++  static void Store(GuestAddr start_pc, GuestAddr end_pc, uint64_t params_hash, GuestAddr stop_pc, const MachineCode& machine_code);
++  // Appends the pending records to the file (also runs every 256 KB of new records and at exit).
++  static void Flush();
++  static LiteCodeCacheStats GetStats();
++  // Tests: use `dir` instead of GetAppPrivateDir() (nullptr = back to it), forget everything loaded and pending (nothing is flushed).
++  static void ResetForTesting(const char* dir);
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_LITE_CODE_CACHE_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache_tests.cc
+new file mode 100644
+index 0000000..e446941
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_code_cache_tests.cc
+@@ -0,0 +1,242 @@
++// apklayer patch (0141): the persistent cache of lite translations (lite_code_cache.h) and the MachineCode blob it stores.
++
++#include "gtest/gtest.h"
++
++#include <stdlib.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <tuple>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_code_cache.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kMovX0Imm7 = 0xd28000e0;  // mov x0, #7
++constexpr uint32_t kMovX0Imm9 = 0xd2800120;  // mov x0, #9
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kAddX2X2Imm1 = 0x91000842;  // add x2, x2, #1
++constexpr uint32_t kAddX3X3Imm1 = 0x91000c63;  // add x3, x3, #1
++
++void FillCode(MachineCode* mc, uint32_t abs_target_offset_from_buffer_start, uintptr_t buffer) {
++  for (int i = 0; i < 32; i++) mc->AddU8(static_cast<uint8_t>(0x90 + i));
++  mc->AddRelocation(4, RelocationType::RelocAbsToDisp32, 8, static_cast<intptr_t>(buffer + abs_target_offset_from_buffer_start));
++  mc->AddRelocation(0, RelocationType::RelocRecoveryPoint, 12, 20);
++  mc->AddRelocation(16, RelocationType::RelocChainSite, 20, 0x7000'1000);
++}
++
++class LiteCodeCacheTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    char tmpl[] = "/tmp/lite_code_cache_testXXXXXX";
++    ASSERT_NE(mkdtemp(tmpl), nullptr);
++    dir_ = tmpl;
++    LiteCodeCache::ResetForTesting(dir_.c_str());
++    if (!LiteCodeCache::Enabled()) GTEST_SKIP() << "BERBERIS_LITE_CODE_CACHE=off";
++  }
++
++  void TearDown() override {
++    LiteCodeCache::ResetForTesting(nullptr);
++    unlink(Path().c_str());
++    rmdir(dir_.c_str());
++  }
++
++  std::string Path() const { return dir_ + "/berberis_lite_cache.bin"; }
++
++  template <size_t N>
++  std::tuple<bool, GuestAddr> Translate(const uint32_t (&code)[N], MachineCode* mc) {
++    GuestAddr start = ToGuestAddr(code);
++    // No dispatch: exits go through the generic exit, nothing embeds a process-specific address, the region can be cached.
++    return TryLiteTranslateRegion(start, mc, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .allow_chaining = false});
++  }
++
++  void RunAndCheckX0(MachineCode* mc, GuestAddr exit_pc, uint64_t expected_x0) {
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(mc));
++    ThreadState state{};
++    TestingRunGeneratedCode(&state, host_code, exit_pc);
++    EXPECT_EQ(state.cpu.x[0], expected_x0);
++  }
++
++  // Next process: forget what this one loaded, keep the file.
++  void Restart() { LiteCodeCache::ResetForTesting(dir_.c_str()); }
++
++  std::string dir_;
++};
++
++}  // namespace
++
++TEST(MachineCodeBlobTest, RoundTripInstallsIdentically) {
++  alignas(64) static uint8_t buf_a[64];
++  alignas(64) static uint8_t buf_b[64];
++  MachineCode original;
++  FillCode(&original, 8, reinterpret_cast<uintptr_t>(buf_a));
++  std::string blob;
++  original.ExportTo(&blob);
++
++  MachineCode copy;
++  ASSERT_TRUE(copy.ImportFrom(reinterpret_cast<const uint8_t*>(blob.data()), blob.size(), nullptr));
++  EXPECT_EQ(copy.install_size(), original.install_size());
++
++  RecoveryMap map_a, map_b;
++  original.InstallUnsafe(buf_a, &map_a);
++  copy.InstallUnsafe(buf_b, &map_b);
++  PendingChainSites().clear();
++  // Both resolve to the same absolute target buf_a + 8, so the displacement differs by the buffer distance only.
++  EXPECT_EQ(memcmp(buf_a, buf_b, 4), 0);
++  EXPECT_EQ(memcmp(buf_a + 8, buf_b + 8, 24), 0);
++  EXPECT_EQ(map_a.size(), map_b.size());
++}
++
++TEST(MachineCodeBlobTest, ImportRejectsMalformedBlobs) {
++  alignas(64) static uint8_t buf[64];
++  MachineCode original;
++  FillCode(&original, 8, reinterpret_cast<uintptr_t>(buf));
++  std::string blob;
++  original.ExportTo(&blob);
++  const auto* data = reinterpret_cast<const uint8_t*>(blob.data());
++
++  MachineCode truncated;
++  EXPECT_FALSE(truncated.ImportFrom(data, blob.size() - 1, nullptr));
++  EXPECT_EQ(truncated.install_size(), 0u);
++  MachineCode empty;
++  EXPECT_FALSE(empty.ImportFrom(data, 4, nullptr));
++
++  std::string bad = blob;
++  bad[8 + 32 + 4] = 9;  // relocation type 9
++  MachineCode bad_type;
++  EXPECT_FALSE(bad_type.ImportFrom(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), nullptr));
++
++  bad = blob;
++  bad[8 + 32] = 31;  // first relocation: dst = 31, no room for a rel32
++  MachineCode bad_dst;
++  EXPECT_FALSE(bad_dst.ImportFrom(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), nullptr));
++
++  // A chain target the caller does not accept rejects the blob and leaves the object empty.
++  MachineCode refused;
++  EXPECT_FALSE(refused.ImportFrom(data, blob.size(), [](uint64_t pc) { return pc != 0x7000'1000; }));
++  EXPECT_EQ(refused.install_size(), 0u);
++  MachineCode accepted;
++  EXPECT_TRUE(accepted.ImportFrom(data, blob.size(), [](uint64_t) { return true; }));
++
++  MachineCode full;
++  ASSERT_TRUE(full.ImportFrom(data, blob.size(), nullptr));
++  EXPECT_FALSE(full.ImportFrom(data, blob.size(), nullptr)) << "import into a non-empty MachineCode";
++}
++
++TEST_F(LiteCodeCacheTest, SecondRunInstallsTheSavedTranslation) {
++  static const uint32_t code[] = {kMovX0Imm7, kAddX1X1Imm1, kAddX2X2Imm1, kAddX3X3Imm1};
++  MachineCode first;
++  auto [ok1, stop1] = Translate(code, &first);
++  ASSERT_TRUE(ok1);
++  EXPECT_EQ(LiteCodeCache::GetStats().stores, 1u);
++  EXPECT_FALSE(first.non_portable());
++  std::string bytes_first;
++  first.ExportTo(&bytes_first);
++  LiteCodeCache::Flush();
++
++  Restart();
++  MachineCode second;
++  auto [ok2, stop2] = Translate(code, &second);
++  ASSERT_TRUE(ok2);
++  EXPECT_EQ(LiteCodeCache::GetStats().hits, 1u);
++  EXPECT_EQ(LiteCodeCache::GetStats().stores, 0u);
++  EXPECT_EQ(stop2, stop1);
++  std::string bytes_second;
++  second.ExportTo(&bytes_second);
++  EXPECT_EQ(bytes_second, bytes_first);
++  RunAndCheckX0(&second, ToGuestAddr(code) + sizeof(code), 7);
++}
++
++TEST_F(LiteCodeCacheTest, ChangedGuestBytesAreNotServedFromTheCache) {
++  static uint32_t code[] = {kMovX0Imm7, kAddX1X1Imm1, kAddX2X2Imm1, kAddX3X3Imm1};
++  MachineCode first;
++  ASSERT_TRUE(std::get<0>(Translate(code, &first)));
++  LiteCodeCache::Flush();
++
++  code[0] = kMovX0Imm9;  // the same address now holds other code
++  Restart();
++  MachineCode second;
++  ASSERT_TRUE(std::get<0>(Translate(code, &second)));
++  EXPECT_EQ(LiteCodeCache::GetStats().hits, 0u);
++  EXPECT_EQ(LiteCodeCache::GetStats().rejected, 1u);
++  RunAndCheckX0(&second, ToGuestAddr(code) + sizeof(code), 9);
++  code[0] = kMovX0Imm7;
++}
++
++TEST_F(LiteCodeCacheTest, CorruptRecordIsAMissAndTheRegionStillTranslates) {
++  static const uint32_t code[] = {kMovX0Imm7, kAddX1X1Imm1, kAddX2X2Imm1, kAddX3X3Imm1};
++  MachineCode first;
++  ASSERT_TRUE(std::get<0>(Translate(code, &first)));
++  LiteCodeCache::Flush();
++
++  FILE* f = fopen(Path().c_str(), "r+b");
++  ASSERT_NE(f, nullptr);
++  ASSERT_EQ(fseek(f, -9, SEEK_END), 0);  // inside the last record's blob
++  int c = fgetc(f);
++  ASSERT_EQ(fseek(f, -1, SEEK_CUR), 0);
++  fputc(c ^ 0x55, f);
++  fclose(f);
++
++  Restart();
++  MachineCode second;
++  ASSERT_TRUE(std::get<0>(Translate(code, &second)));
++  EXPECT_EQ(LiteCodeCache::GetStats().hits, 0u);
++  EXPECT_EQ(LiteCodeCache::GetStats().rejected, 1u);
++  RunAndCheckX0(&second, ToGuestAddr(code) + sizeof(code), 7);
++}
++
++TEST_F(LiteCodeCacheTest, FileOfAnotherStampIsIgnoredAndReplaced) {
++  static const uint32_t code[] = {kMovX0Imm7, kAddX1X1Imm1, kAddX2X2Imm1, kAddX3X3Imm1};
++  MachineCode first;
++  ASSERT_TRUE(std::get<0>(Translate(code, &first)));
++  LiteCodeCache::Flush();
++
++  FILE* f = fopen(Path().c_str(), "r+b");
++  ASSERT_NE(f, nullptr);
++  ASSERT_EQ(fseek(f, 8, SEEK_SET), 0);  // the stamp
++  fputc(0x5a, f);
++  fputc(0xa5, f);
++  fclose(f);
++
++  Restart();
++  MachineCode second;
++  ASSERT_TRUE(std::get<0>(Translate(code, &second)));
++  EXPECT_EQ(LiteCodeCache::GetStats().hits, 0u);
++  EXPECT_EQ(LiteCodeCache::GetStats().stale_file, 1u);
++  LiteCodeCache::Flush();
++
++  Restart();  // the flush replaced the stale file with the current stamp: a hit now
++  MachineCode third;
++  ASSERT_TRUE(std::get<0>(Translate(code, &third)));
++  EXPECT_EQ(LiteCodeCache::GetStats().hits, 1u);
++}
++
++TEST_F(LiteCodeCacheTest, SelfProfilingRegionsAreNeverCached) {
++  static const uint32_t code[] = {kMovX0Imm7, kAddX1X1Imm1, kAddX2X2Imm1, kAddX3X3Imm1};
++  static uint32_t counter;
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  ASSERT_TRUE(std::get<0>(TryLiteTranslateRegion(start, &mc,
++                                                 LiteTranslateParams{.end_pc = start + sizeof(code),
++                                                                     .allow_dispatch = false,
++                                                                     .allow_chaining = false,
++                                                                     .enable_self_profiling = true,
++                                                                     .counter_location = &counter})));
++  EXPECT_EQ(LiteCodeCache::GetStats().stores, 0u);
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..7d909db 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -32,6 +32,7 @@
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
++#include "lite_code_cache.h"  // apklayer patch (0141)
+ #include "arm64_to_x86_64/lite_translator.h"
+ 
+ namespace berberis {
+@@ -266,6 +267,9 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+ 
+ }  // namespace
+ 
++// apklayer patch (0141): the translation proper, TryLiteTranslateRegion wraps it with the persistent code cache.
++std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr start_pc, MachineCode* machine_code, LiteTranslateParams params);
++
+ // Returns the success status and
+ // - in case of success, the pc of the next instruction past the translated region
+ // - in case of failure, the pc of the failed instruction
+@@ -274,6 +278,28 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+                                                    MachineCode* machine_code,
+                                                    LiteTranslateParams params) {
+   CHECK_LT(start_pc, params.end_pc);
++  // apklayer patch (0141): a translation of the same guest bytes with the same parameters saved by an earlier run is installed as is.
++  // Self-profiling regions (counter address), gear-up candidates (cost records) and non-empty MachineCode are always translated.
++  const bool use_code_cache = LiteCodeCache::Enabled() && !params.enable_self_profiling && params.counter_location == nullptr &&
++                              !machine_code->collect_cost() && machine_code->install_size() == 0;
++  uint64_t cache_params_hash = 0;
++  if (use_code_cache) {
++    cache_params_hash = LiteCodeCache::HashParams(params, (LiteConstPropEnabled() ? 1 : 0) | (LiteMemMergeEnabled() ? 2 : 0));
++    GuestAddr cached_stop;
++    if (LiteCodeCache::TryLoad(start_pc, params.end_pc, cache_params_hash, machine_code, &cached_stop)) {
++      return {true, cached_stop};
++    }
++  }
++  auto result = TryLiteTranslateRegionUncached(start_pc, machine_code, params);
++  if (use_code_cache && std::get<0>(result)) {
++    LiteCodeCache::Store(start_pc, params.end_pc, cache_params_hash, std::get<1>(result), *machine_code);
++  }
++  return result;
++}
++
++std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr start_pc,
++                                                           MachineCode* machine_code,
++                                                           LiteTranslateParams params) {
+   // apklayer patch (0125): choose the guest vector registers to keep in XMM registers (none: nothing changes). A region the mapped pass
+   // cannot translate (the temporaries left are fewer) is translated without the mapping, as before.
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..d84f1a2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -199,6 +199,7 @@ bool LiteTranslator::EmitLowSlotDispatch(GuestAddr target) {
+   if (slot == nullptr || !LowSlotTable::IsLowAddress(slot)) {
+     return false;
+   }
++  as_.MarkNonPortable();  // apklayer patch (0141): the slot address is embedded
+   const int32_t abs32 = static_cast<int32_t>(reinterpret_cast<uintptr_t>(slot));
+   as_.Movq(as_.rax, target);
+   const int32_t offset = offsetof(ThreadState, pending_signals_status);
+@@ -227,6 +228,7 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+   } else if (params_.allow_dispatch) {
+     // apklayer patch (0100): rax = pc, rcx = slot, then the region's shared tail (EmitDispatchTail)
+     auto* slot = TranslationCache::GetInstance()->GetHostCodePtr(target);
++    as_.MarkNonPortable();  // apklayer patch (0141): the slot address is embedded
+     as_.Movq(as_.rax, target);
+     as_.Movq(as_.rcx, std::bit_cast<uint64_t>(slot));
+     if (!check_pending_signals) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 17ddf93..f7e724f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -289,6 +289,7 @@
+     const bool w64 = m.is64;
+     Assembler::Operand mem{.base = base, .disp = 0};
+     uint32_t* excl_table = ExclEpochTable();
++    as_.MarkNonPortable();  // apklayer patch (0141): the epoch table address is embedded
+     const int32_t tbl = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table));
+     // Temps first: if the pool is short, take the normal path (nothing but register loads is emitted yet).
+     Register t_old = AllocTempReg();
+@@ -576,6 +577,7 @@
+         if (TryEmitFusedLlsc(args, base)) break;  // apklayer patch (0126): ldxr; alu; stxr; cbnz -> one locked instruction
+         // apklayer patch (0084): the address's epoch counter is read BEFORE the value and kept in the upper half of reservation_value.
+         uint32_t* excl_table = ExclEpochTable();
++    as_.MarkNonPortable();  // apklayer patch (0141): the epoch table address is embedded
+         if (excl_table) {
+           as_.Movq(Assembler::rax, base);
+           as_.Andq(Assembler::rax, static_cast<int32_t>(kExclEpochMask));
+@@ -629,6 +631,7 @@
+         // the counter LDXR saw is in the upper half of reservation_value). A store through an exclusive in between, even of the same value,
+         // clears the monitor on arm64.
+         uint32_t* excl_table = ExclEpochTable();
++    as_.MarkNonPortable();  // apklayer patch (0141): the epoch table address is embedded
+         const int32_t tbl = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table));
+         Register idx = Assembler::rax;
+         AssemblerBase::Label* fail_locked = as_.MakeLabel();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index bacb898..51f5911 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -101,6 +101,7 @@
+       }
+     };
+     as_.Movdqu(x0, {.base = Assembler::rbp, .disp = vn_off});
++    as_.MarkNonPortable();  // apklayer patch (0141): heap table address
+     as_.Movq(tbl, reinterpret_cast<int64_t>(FpEstimateTable32(is_rsqrt)));
+     as_.Pcmpeqd(x2, x2);
+     as_.Psrld(x2, static_cast<int8_t>(1));  // 0x7FFFFFFF
+@@ -287,6 +288,7 @@
+         }
+         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+         as_.Pxor(xres, xres);
++        as_.MarkNonPortable();  // apklayer patch (0141): heap table address
+         as_.Movq(tbl, reinterpret_cast<int64_t>(UnsignedEstimateTable(is_rsqrt)));
+         const int lanes = args.q ? 4 : 2;
+         for (int i = 0; i < lanes; ++i) {

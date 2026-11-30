@@ -1,0 +1,301 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier compare-and-branch fusion without NZCV materialisation (0131, berberis.lite_nzcv_fuse, default ON)
+
+WHAT: SUBS/CMP/ADDS/CMN/ANDS/TST followed by B.cond (also across 0119's pending CSEL/CSET) branch directly on the live x86 flags (Jcc on the matching
+x86 condition; to the cold exit when taken, or over the exit) with NO LAHF/SETO, no and/xor/store of NZCV and no add/sahf/cmc rebuild (0101 emitted ~9 insns,
+~28 bytes) when NZCV is dead on every path: BranchFlagsDead = NzcvDeadFrom(fall-through) && a scan of the first 12 instructions at the branch target (same
+page, or forward inside the region; unknown = live). NzcvDeadScan (new, replaces the 12-insn linear scan of 0119 when fusing is on, budget 24): overwriter
+(ADDS/SUBS/ANDS imm/shifted/ext) = dead, reader/unknown = live, additionally plain loads/stores (LDR/STR/LDUR/LDP/STP, register offset; not exclusives, not
+atomics) are neutral, an unconditional B is followed once, a CBZ/CBNZ/TBZ/TBNZ needs its target and its fall-through dead (so SUBS; CBNZ drops the store too).
+Everything else keeps the 0089/0101 path. HI/LS after ADDS/ANDS/CMN/TST (no x86 condition) and AL/NV keep the old path.
+RISK: HIGH, silent flag errors if the scan is wrong. Soundness argument: a store dropped because the NZCV is overwritten before anything reads it can only be seen by
+(a) a guest reader (the scan treats every unclassified instruction, BL/RET/BR/SVC/B.cond/CSEL/ADC/CCMP/MRS/FP/SIMD as a reader), (b) a signal or fault in between
+(handler sees/restores the stale NZCV; dead by the same scan, 0119 already accepts this for plain ALU code, here extended to plain loads/stores), (c) code that
+changes after translation (the target scan reads code outside the region: JIT-patched targets are not invalidated with this region; same exposure as 0103 chaining),
+(d) a debugger or crash dump. Scans never cross a page border and never read a branch target outside the page unless it lies inside the region.
+GAIN (estimate, not built, not measured): ~28 bytes and ~9 uops per compare-and-branch pair; B.cond after a flag setter is ~1 in 8 guest instructions of Unity
+code, about half of them fusable -> ~2-4% of lite code size, a few % in branchy loops (no LAHF partial-flag merge, no store-forward of the 16-bit flags).
+TEST: lite_translate_region_exec_tests --gtest_filter='*CompareAndBranchFusionDifferential*' (6 setters x 14 conditions x 4 variants: dead/dead, with plain loads,
+live on the fall-through (csel), live at the target; fused vs unfused vs interpreter: x0-x30, branch decision, NZCV where it is live or overwritten; fused code
+smaller); then the existing FlagSetterBranchDifferential, HotColdForwardBCondDifferential, the 0119 liveness tests, LiteDiffHarness and the fuzzers with the
+switch on and off.
+OFF: BERBERIS_LITE_NZCV_FUSE=off or property berberis.lite_nzcv_fuse=off (default ON; read once; also off when berberis.lite_nzcv_liveness=off). Off restores
+0119's scan and 0089/0101's branch exactly. Tests use LiteTranslator::SetNzcvFuseOverrideForTesting (-1 follow, 0 off, 1 on).
+DEPENDS ON 0089/0101/0119/0123 (pending_nzcv_, LiveFlagsMetCondition, AddColdExit(target, 0)). OVERLAPS: 0119 (ClassifyNzcvUse gets a `fuse` parameter; NzcvDeadFrom
+dispatches to the new scan), 0123 (BranchCond hot/cold shape reused), 0130 (its constant compares never set pending_nzcv_; FlushPendingNzcv scan now follows its
+CBZ/B removal as ordinary branches), 0101 (the old fused branch stays as the else branch). Merge risk: the BranchCond hunk context and the end-of-file block of
+lite_translator.cc.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..2b2deda 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -40,6 +40,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "arm64_to_x86_64/lite_translator.h"  // apklayer patch (0131): SetNzcvFuseOverrideForTesting (UNVERIFIED include path)
+ #include "arm64_to_x86_64/allocator.h"  // apklayer patch (0115): Allocator, LiteTbiRegMode (UNVERIFIED include path)
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0126)
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -53095,6 +53096,95 @@ TEST_F(Arm64LiteTranslateRegionTest, ConstProp0130FlushAndLoopDifferential) {
+   }
+ }
+ 
++// apklayer patch (0131): compare-and-branch fusion. setter; b.cond +16; fall-through overwrites NZCV (cmp), target overwrites NZCV (cmp or
++// adds after a plain load): NZCV is dead on both paths, so the branch uses the live x86 flags and stores nothing. Fused vs unfused vs the
++// interpreter: x registers and the branch decision always; NZCV on the fall-through path (the region overwrote it). Cases where the flags
++// are live (a csel / a b.cond after the branch, or the region ends) must still store NZCV. The fused code must be smaller.
++TEST_F(Arm64LiteTranslateRegionTest, CompareAndBranchFusionDifferential) {
++  const uint32_t setters[] = {0xEB01001Fu /* cmp x0,x1 */, 0x6B01001Fu /* cmp w0,w1 */, 0xEB010002u /* subs x2,x0,x1 */,
++                              0xAB01001Fu /* cmn x0,x1 */, 0xEA01001Fu /* tst x0,x1 */, 0x7100141Fu /* cmp w0,#5 */};
++  const uint32_t kCmpX4 = 0xF1001C9Fu;   // cmp x4,#7
++  const uint32_t kLdrX7X9 = 0xF9400127u;  // ldr x7,[x9]
++  const uint32_t kNop = 0xd503201fu;
++  const uint32_t kCselLive = 0x9a850083u;  // csel x3,x4,x5,eq (reads NZCV)
++  const uint64_t vals[] = {0, 1, 5, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  uint64_t scratch = 0x1234;
++  uint64_t n_taken = 0, n_fall = 0, n_smaller = 0, n_cases = 0;
++  // variant 0: dead both paths (fall: add; cmp; target: cmp)       variant 1: dead both paths with a plain load in front on both paths
++  // variant 2: live on the fall-through (csel)                     variant 3: live at the target (nop = reader of unknown kind)
++  for (int variant = 0; variant < 4; variant++) {
++    for (uint32_t setter : setters) {
++      for (uint32_t cond = 0; cond < 14; cond++) {
++        // [0] setter [1] b.cond +16 -> [5] [2] fall0 [3] fall1 [4] nop (end_pc) [5] target0 [6] target1
++        const uint32_t add_x5 = 0x910004A5u;
++        uint32_t fall0 = variant == 2 ? kCselLive : (variant == 1 ? kLdrX7X9 : add_x5);
++        uint32_t fall1 = variant == 2 ? add_x5 : kCmpX4;
++        uint32_t target0 = variant == 3 ? kNop : (variant == 1 ? kLdrX7X9 : kCmpX4);
++        std::vector<uint32_t> code = {setter, 0x54000000u | (4u << 5) | cond, fall0, fall1, kNop, target0, kCmpX4};
++        if (variant == 1) code[3] = kCmpX4;
++        GuestAddr start = ToGuestAddr(code.data());
++        GuestAddr fall_pc = start + 16;
++        GuestAddr taken_pc = start + 20;
++        HostCodeAddr hc[2];
++        size_t size[2];
++        for (int fuse = 0; fuse < 2; fuse++) {
++          LiteTranslator::SetNzcvFuseOverrideForTesting(fuse);
++          MachineCode mc;
++          auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = fall_pc, .allow_dispatch = false});
++          LiteTranslator::SetNzcvFuseOverrideForTesting(-1);
++          ASSERT_TRUE(ok);
++          size[fuse] = mc.install_size();
++          hc[fuse] = GetDefaultCodePoolInstance()->Add(&mc);
++        }
++        if (variant < 2 && size[1] < size[0]) n_smaller++;
++        if (variant >= 2) EXPECT_EQ(size[0], size[1]) << "variant " << variant;
++        n_cases++;
++        for (uint16_t stale : {uint16_t{0}, uint16_t{0xC101}}) {
++          for (uint64_t v0 : vals) {
++            for (uint64_t v1 : vals) {
++              auto run = [&](HostCodeAddr host_code, CPUState* out) {
++                memset(&state_.cpu, 0, sizeof(CPUState));
++                state_.cpu.x[0] = v0;
++                state_.cpu.x[1] = v1;
++                state_.cpu.x[4] = 0x1111;
++                state_.cpu.x[5] = 0x2222;
++                state_.cpu.x[9] = ToGuestAddr(&scratch);
++                state_.cpu.flags = stale;
++                state_.cpu.insn_addr = start;
++                if (host_code != 0) {
++                  TestingRunGeneratedCode(&state_, AsHostCode(host_code), start);
++                } else {
++                  for (int k = 0; k < 4 && state_.cpu.insn_addr != fall_pc && state_.cpu.insn_addr != taken_pc; k++) InterpretInsn(&state_);
++                }
++                memcpy(out, &state_.cpu, sizeof(CPUState));
++              };
++              CPUState fused, unfused, interp;
++              run(hc[1], &fused);
++              run(hc[0], &unfused);
++              run(0, &interp);
++              ASSERT_EQ(fused.insn_addr, unfused.insn_addr) << "variant=" << variant << " setter=" << std::hex << setter << " cond=" << cond;
++              ASSERT_EQ(fused.insn_addr, interp.insn_addr) << "variant=" << variant << " setter=" << std::hex << setter << " cond=" << cond;
++              for (int r = 0; r < 31; r++) {
++                ASSERT_EQ(fused.x[r], unfused.x[r]) << "x" << r << " variant=" << variant << " setter=" << std::hex << setter << " cond=" << cond;
++              }
++              const bool fall = fused.insn_addr == fall_pc;
++              (fall ? n_fall : n_taken)++;
++              // NZCV: always equal to the unfused code when the flags are live (variants 2, 3) or on the path whose code overwrote them.
++              if (variant >= 2 || fall) {
++                ASSERT_EQ(fused.flags & 0xC101, unfused.flags & 0xC101) << "variant=" << variant << " setter=" << std::hex << setter << " cond=" << cond;
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  EXPECT_GT(n_taken, 0u);
++  EXPECT_GT(n_fall, 0u);
++  // The fusion must really fire: most of the dead variants shrink (HI/LS after ADDS/ANDS/CMN/TST keep the old path).
++  EXPECT_GT(n_smaller, n_cases / 4);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..c732b40 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -547,7 +548,18 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+       case Decoder::Condition::kLe: not_met = Condition::kGreater; break;
+       default: break;
+     }
+-    if (not_met != Condition::kInvalidCondition) {
++    Condition met = Condition::kInvalidCondition;
++    if (not_met != Condition::kInvalidCondition && NzcvFuseEnabled() &&
++        LiveFlagsMetCondition(static_cast<unsigned>(cond), fused_is_sub, &met) && BranchFlagsDead(offset)) {
++      // apklayer patch (0131): NZCV is dead on both paths (overwritten before any reader after the branch and at its target): branch on the
++      // live x86 flags of the setter, no LAHF/SETO, no rebuild, no store. Nothing between the setter and here touched EFLAGS.
++      if (cold) {
++        as_.Jcc(met, *AddColdExit(GetInsnAddr() + offset, 0));
++      } else {
++        as_.Jcc(invert_x86(met), *cont);
++      }
++      fused = true;
++    } else if (not_met != Condition::kInvalidCondition) {
+       EmitCaptureNZCV();
+       EmitFinishNZCV(fused_is_sub);  // the only store; eax = N Z C(ARM) in ah, V in al (0 or 1)
+       as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));  // OF = (al == 1); clobbers SF/ZF/CF
+@@ -686,7 +698,7 @@ enum class NzcvUse { kNeutral, kOverwrites, kReads };
+ // What an instruction does to NZCV, for the instructions the lite translator handles without any fault, exit or flag read. Everything not
+ // listed is kReads (the conservative answer: loads/stores can fault and a signal handler may look at NZCV, branches/SVC leave the region,
+ // CSEL/ADC/CCMP read, FP compares and MSR/MRS touch NZCV in other ways, SIMD/FP are simply not worth classifying).
+-NzcvUse ClassifyNzcvUse(uint32_t w) {
++NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+   if ((w & 0x1c000000u) == 0x10000000u) {  // data processing, immediate
+     if ((w & 0x1f000000u) == 0x11000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ADDS/SUBS/CMP/CMN imm
+     if ((w & 0x1f800000u) == 0x12000000u) return ((w >> 29) & 3) == 3 ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ANDS/TST imm
+@@ -702,17 +714,68 @@ NzcvUse ClassifyNzcvUse(uint32_t w) {
+     if ((w & 0x5fe00000u) == 0x5ac00000u) return NzcvUse::kNeutral;  // RBIT/REV/CLZ/CLS (1 source)
+     if ((w & 0x1f000000u) == 0x1b000000u) return NzcvUse::kNeutral;  // MADD/MSUB/SMULH/UMULH...
+   }
++  // apklayer patch (0131): plain loads/stores (no exclusives, no atomics) neither read nor write NZCV. A fault or a signal in between only
++  // leaves the stale NZCV in memory, and the scan has shown that it is overwritten before anybody reads it.
++  if (fuse && (w & 0x0a000000u) == 0x08000000u) {
++    if ((w & 0x3b000000u) == 0x39000000u) return NzcvUse::kNeutral;                                  // unsigned offset
++    if ((w & 0x3a000000u) == 0x28000000u) return NzcvUse::kNeutral;                                  // pair (all index modes)
++    if ((w & 0x3b200000u) == 0x38000000u) return NzcvUse::kNeutral;                                  // unscaled/pre/post/unprivileged
++    if ((w & 0x3b200c00u) == 0x38200800u) return NzcvUse::kNeutral;                                  // register offset
++  }
+   return NzcvUse::kReads;
+ }
+ 
++// apklayer patch (0131): the scan of NzcvDeadFrom, which also looks through branches: an unconditional B is followed (depth), and a CBZ/CBNZ/
++// TBZ/TBNZ needs both its target and its fall-through dead (the target scan itself follows nothing). `limit`: the scan ends (live) at that
++// address; budget: instructions left, shared over all paths. The start address must be readable, a page border is not crossed.
++bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget, int depth) {
++  const GuestAddr page = addr & ~GuestAddr{0xfff};
++  for (;;) {
++    if (*budget <= 0 || addr >= limit || (addr & ~GuestAddr{0xfff}) != page) return false;
++    (*budget)--;
++    const uint32_t w = *ToHostAddr<const uint32_t>(addr);
++    switch (ClassifyNzcvUse(w, true)) {
++      case NzcvUse::kOverwrites: return true;
++      case NzcvUse::kNeutral: addr += 4; continue;
++      case NzcvUse::kReads: break;
++    }
++    GuestAddr target;
++    if ((w & 0xfc000000u) == 0x14000000u) {  // B imm26
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4);
++    } else if ((w & 0x7e000000u) == 0x34000000u) {  // CBZ/CBNZ imm19
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 8) >> 13) * 4);
++    } else if ((w & 0x7e000000u) == 0x36000000u) {  // TBZ/TBNZ imm14
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 13) >> 18) * 4);
++    } else {
++      return false;  // reads NZCV, or leaves the scan some other way (BL, RET, BR, SVC, B.cond, FP/SIMD, ...)
++    }
++    if (depth <= 0) return false;
++    // The target must be readable now: same page, or inside the region (forward) whose code the translator reads anyway.
++    if ((target & ~GuestAddr{0xfff}) != page && !(target > addr && target < end_pc)) return false;
++    if ((w & 0xfc000000u) == 0x14000000u) {
++      // B: only the target is executed next.
++      if ((target & ~GuestAddr{0xfff}) != page) return NzcvDeadScan(target, ~GuestAddr{0}, end_pc, budget, depth - 1);
++      addr = target;
++      depth--;
++      continue;
++    }
++    if (!NzcvDeadScan(target, ~GuestAddr{0}, end_pc, budget, 0)) return false;
++    addr += 4;  // not taken: the scan goes on
++  }
++}
++
+ }  // namespace
+ 
+ bool LiteTranslator::NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc) {
++  if (NzcvFuseEnabled()) {  // apklayer patch (0131): longer scan, through plain loads/stores and branches
++    int budget = 24;
++    return NzcvDeadScan(addr, end_pc, end_pc, &budget, 1);
++  }
+   constexpr int kMaxScan = 12;
+   for (int i = 0; i < kMaxScan; i++) {
+     // The region ends (the flags are live for whoever runs next) at end_pc, and a page border is not crossed (the next page may be unmapped).
+     if (addr >= end_pc || (i > 0 && (addr & 0xfff) == 0)) return false;
+-    switch (ClassifyNzcvUse(*ToHostAddr<const uint32_t>(addr))) {
++    switch (ClassifyNzcvUse(*ToHostAddr<const uint32_t>(addr), false)) {
+       case NzcvUse::kOverwrites: return true;
+       case NzcvUse::kReads: return false;
+       case NzcvUse::kNeutral: break;
+@@ -722,4 +785,35 @@ bool LiteTranslator::NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc) {
+   return false;
+ }
+ 
++// apklayer patch (0131): compare-and-branch fusion. On unless BERBERIS_LITE_NZCV_FUSE=off (property berberis.lite_nzcv_fuse=off): off keeps
++// 0089/0101/0119 (B.cond after a flag setter always stores NZCV). Needs berberis.lite_nzcv_liveness for the scan of the plain fall-through.
++namespace {
++std::atomic<int> g_lite_nzcv_fuse_override{-1};
++}  // namespace
++
++void LiteTranslator::SetNzcvFuseOverrideForTesting(int value) {
++  g_lite_nzcv_fuse_override.store(value, std::memory_order_relaxed);
++}
++
++bool LiteTranslator::NzcvFuseEnabled() {
++  int override_value = g_lite_nzcv_fuse_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0 && NzcvLivenessEnabled();
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_NZCV_FUSE", "berberis.lite_nzcv_fuse");
++    return (config.get() == nullptr || strcmp(config.get(), "off") != 0) && NzcvLivenessEnabled();
++  }();
++  return enabled;
++}
++
++// True when the NZCV of the pending flag setter is dead after the B.cond at GetInsnAddr(): overwritten before any reader on the fall-through
++// path and at the branch target (NzcvDeadScan: the first 8 instructions, a B and the CBZ family are looked through once).
++bool LiteTranslator::BranchFlagsDead(int32_t offset) {
++  const GuestAddr br = GetInsnAddr();
++  const GuestAddr target = br + offset;
++  if (!NzcvDeadFrom(br + 4, params_.end_pc)) return false;
++  if ((target & ~GuestAddr{0xfff}) != (br & ~GuestAddr{0xfff}) && !(target > br && target < params_.end_pc)) return false;
++  int budget = 12;
++  return NzcvDeadScan(target, ~GuestAddr{0}, params_.end_pc, &budget, 1);
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..e7b45ff 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -740,6 +740,13 @@ class LiteTranslator {
+     return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;
+   }
+   static bool NzcvLivenessEnabled();
++  // apklayer patch (0131): compare-and-branch fusion (berberis.lite_nzcv_fuse, default on; BranchCond branches on the live x86 flags without
++  // any NZCV store when BranchFlagsDead finds NZCV overwritten before any reader on both paths).
++ public:
++  static void SetNzcvFuseOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++ private:
++  static bool NzcvFuseEnabled();
++  bool BranchFlagsDead(int32_t offset);
+   // True when the NZCV written by the pending setter is overwritten before any reader: scans at most 12 instructions from addr, in the
+   // same page, below end_pc, over instructions that neither read flags nor can fault nor branch (see lite_translator.cc).
+   static bool NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc);

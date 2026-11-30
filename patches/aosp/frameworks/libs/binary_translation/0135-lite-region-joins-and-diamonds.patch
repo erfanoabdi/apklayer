@@ -1,0 +1,631 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] lite tier: larger regions, forward branch exits whose target the region reaches become joins; short if/else diamonds are translated in place (0135, berberis.lite_region_join)
+
+WHAT: since 0123 the taken side of a forward B.cond/CBZ/CBNZ/TBZ/TBNZ is a cold exit (stub: store registers, dispatch to the target as a NEW region) while the translation continues with the fall-through. In the common "if (c) { then } T:" shape the translation reaches T in the same region, so that exit, its 15-37 byte dispatch and the duplicate translation of T in the exit's region are pure overhead. Now every such exit is a join EDGE (ColdExit::joinable + JoinSnap, the translation state at the branch). New driver hook LiteTranslator::JoinAtInsn (lite_translator_join.inc), called before each guest instruction: if edges target the instruction, their labels are bound there (the branch jumps straight to the join: no register stores, no dispatch) or, when the state differs, to a short out-of-line conversion stub that jumps to the join. Edges whose target is never reached (region ends first, a followed B or merged run skips it) stay cold exits, i.e. exactly 0123. Second part, TryJoinDiamond (called from Branch): a plain forward B (not BL) right after a then block, when an edge targets the instruction after the B (the else block) and the else block is at most 32 straight-line instructions (no branch, call, return, exception), is emitted as an edge to its own target (jmp to a cold label), the live path is ended (path_dead_) and the translation continues in the else block (0113 would have followed the B and skipped it). Then block, else block and join are one region; the join is the meet of the then edge and the else fall-through.
+STATE AT A JOIN (the part that can go wrong; written out in the .inc header): guest register mapping and the modified set are monotone along the translation, so the join state is the latest one and an edge that arrived with fewer mappings loads the others from ThreadState in its stub (a register mapped on the other path only is unmodified on this one); lazy constants (0130) stay known only if all sources agree on the value, lazy only if all are lazy, the others are written into their registers (stub / inline) and become unknown; pending NZCV of the live path is stored before the join (edges have it in ThreadState, finish_nzcv is 0), the 0130 NZCV knowledge and 0107's known_const_/pending_const_ are cleared; mapped SIMD registers (0125) stay valid only if valid on every source, a dirty register not kept valid is stored by its source; the 0115 TBI cache entry is kept only if every source caches the same slot; fp_dirty_ is monotone. Edges share a label only with an identical snapshot; EmitRecoveryExits still emits one stub for exits that differ only in the snapshot, so code size does not grow when no join is made. No join inside an inlined leaf callee (0122: pc not monotone there).
+RISK: high. A wrong meet loses guest state silently only on the path that was NOT the live one at the join (the branch-taken path), which is rarely exercised by tests: lazy constant that is garbage in a host register, a mapped register not loaded on the edge, a dirty XMM not stored, a stale TBI-masked copy. Mitigations: the join is only made at an exact instruction boundary the translation reaches (anything else keeps the 0123 stub); every difference is converted explicitly in a stub, nothing is assumed equal except through the meet; mapping, modified and fp_dirty are monotone so no unmapping exists (recovery/cold stubs emitted at the end keep their meaning); the diamond kills the live path only when its edge exists and the else block is straight-line, so JoinAtInsn must realize it (pending NZCV is required to be stored, else no diamond). Region shape risk: only the diamond adds code (else block of at most 32 insns) and only where the whole else block is plain, so the region reaches the join.
+EXPECTED GAIN (estimate, unmeasured): each realized sequential join saves one cold stub (about 15-37 bytes of dispatch plus the register stores, say 25-60 bytes) and turns a region exit (indirect jump through the translation-cache slot, a new region's profiling and entry) into a direct forward jump; it also stops the target code being translated twice. Branchy code with short guards (null checks, early-outs, flag tests) is where Endfield's 12-13x expansion and front-end stalls come from, so estimate 5-10% fewer host bytes and a few percent fps there; diamonds add the else path to the region. Regions get longer (bounded by the 0113 instruction cap, 256 by default).
+TEST: new arm64_to_x86_64/lite_translate_region_join_tests.cc (added to the Android.bp test srcs): IfThenJoin, LazyConstantsMeet (lazy x8 differs on the two paths), SameConstantOnBothPaths, PendingFlagsAtJoin (flags from SUBS on the branch path, from a pending ADDS on the live path, read by CSET after the join), IfElseDiamond, DiamondWithRegistersMappedOnOnePath (x9 mapped only in the then block, x12/x13 only in the else block), ElseBlockWithBranchIsNotJoined, JoinOffKeepsColdExit; each runs with allow_dispatch off and requires the run to end at the end of the code in one entry (an unrealized edge would exit at its target). To run: the lite unit tests, then LiteDiffHarness (0114) and the lite exec tests with berberis.lite_region_join=off and on, then the size counter (BERBERIS_LITE_SIZE_STATS=1) on a game before/after.
+OFF: berberis.lite_region_join=off (env BERBERIS_LITE_REGION_JOIN=off). Default ON. LiteTranslateParams::lite_region_join for tests. Needs hot_cold (the edges are 0123's cold exits); with lite_hot_cold=off nothing changes. The diamond also needs 0113 (berberis.lite_region_max_insns != 0).
+
+STATE AND OVERLAPS: generated against the merged state of 0100-0130 (git apply --check clean on it); nothing is compiled or run. Module libberberis_arm64 (arm64_to_x86_64). Depends on 0123 (AddColdExit/cold_exits_), 0113 (insns_, follow_target_, lite_region_max_insns), 0130 (lazy constants: CaptureLazy, ConstMovImm, const_known_), 0125 (simd_valid_/simd_dirty_, EmitStoreSimdDirty), 0115 (tbi_cache_), 0119 (NzcvDeadFrom for the pending flag store), 0122 (inline_ret_pc_). Other batch-4 patches that add translator state that lives across guest instructions (a register cache, a known-flags tracker, an instruction-pair fuser) must be reset or met in JoinAtInsn (the single place) and snapshotted in JoinSnap; patches that change AddColdExit, EmitRecoveryExits' cold loop or Branch need a merge by hand. NOT DONE: continuing after an unconditional terminator (an early "if (x) return;" whose join is the instruction after the RET) needs a per-terminator "fall-through is dead" flag; the dead-path machinery (path_dead_, meet over edges only) is already here and only TryJoinDiamond uses it. Tail duplication of join blocks is not needed: the join is shared.
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..cfd302b 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_join_tests.cc",  // apklayer patch (0135)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..4f53032 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -118,6 +118,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+     // and translation continues to the region's natural end. Ending the region
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
++    translator.JoinAtInsn();  // apklayer patch (0135): a target of earlier forward branch edges becomes their join (before the NZCV flush)
+     translator.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()));  // apklayer patch (0089)
+     // apklayer patch (0119): CSET on the pending (live x86) flags is emitted by the translator itself, not by the decoder.
+     if (translator.TryFusedCset(*ToHostAddr<const uint32_t>(translator.GetInsnAddr()))) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc
+new file mode 100644
+index 0000000..0bef95a
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc
+@@ -0,0 +1,203 @@
++// apklayer patch (0135): joins of forward branch edges and if/else diamonds inside one lite region (LiteTranslateParams::lite_region_join).
++// With the joins on every program must run to the end of its code in one entry, with the registers and flags the guest program defines.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++// add xN, xN, #imm
++constexpr uint32_t AddImm(uint32_t n, uint32_t imm) {
++  return 0x91000000u | (imm << 10) | (n << 5) | n;
++}
++// movz xN, #imm
++constexpr uint32_t MovzX(uint32_t n, uint32_t imm) {
++  return 0xd2800000u | (imm << 5) | n;
++}
++// cbz x4, .+(insns * 4)
++constexpr uint32_t CbzX4(uint32_t insns) {
++  return 0xb4000004u | (insns << 5);
++}
++// b .+(insns * 4)
++constexpr uint32_t BFwd(uint32_t insns) {
++  return 0x14000000u | insns;
++}
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kAddsX2X2Imm1 = 0xb1000442;  // adds x2, x2, #1
++constexpr uint32_t kBeqFwd3 = 0x54000060;       // b.eq .+12
++constexpr uint32_t kCsetW7Eq = 0x1a9f17e7;      // cset w7, eq
++
++class Arm64LiteJoinTest : public ::testing::Test {
++ protected:
++  // Translates `code` as one region and runs it once from `start`; any region exit returns here (allow_dispatch is off). With the joins
++  // on, a branch whose target the region reaches no longer exits: the run ends at the end of the code (exit_insn = N) unless the test says
++  // where an edge that was not joined leaves (exit_insn = the target's index).
++  template <size_t N>
++  ThreadState Run(const uint32_t (&code)[N], const ThreadState& start, bool join = true, size_t exit_insn = N) {
++    GuestAddr start_pc = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start_pc,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = start_pc + N * 4,
++                                                         .allow_dispatch = false,
++                                                         .lite_region_join = join,
++                                                     });
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start_pc + N * 4);
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    ThreadState state = start;
++    TestingRunGeneratedCode(&state, host_code, start_pc + exit_insn * 4);
++    EXPECT_EQ(state.cpu.insn_addr, start_pc + exit_insn * 4);
++    return state;
++  }
++};
++
++// cbz x4, T; add x1; add x5; T: add x6
++TEST_F(Arm64LiteJoinTest, IfThenJoin) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), AddImm(5, 1), AddImm(6, 7)};
++  ThreadState start{};
++  start.cpu.x[1] = 10;
++  start.cpu.x[5] = 20;
++  start.cpu.x[6] = 30;
++  start.cpu.x[4] = 0;  // taken: skips the then block
++  ThreadState taken = Run(code, start);
++  EXPECT_EQ(taken.cpu.x[1], 10u);
++  EXPECT_EQ(taken.cpu.x[5], 20u);
++  EXPECT_EQ(taken.cpu.x[6], 37u);
++  start.cpu.x[4] = 1;
++  ThreadState not_taken = Run(code, start);
++  EXPECT_EQ(not_taken.cpu.x[1], 11u);
++  EXPECT_EQ(not_taken.cpu.x[5], 21u);
++  EXPECT_EQ(not_taken.cpu.x[6], 37u);
++}
++
++// Constants: x8 is lazy (known) before the branch; the then block overwrites it with another constant, the join reads it.
++TEST_F(Arm64LiteJoinTest, LazyConstantsMeet) {
++  // add x10, x8, #1
++  static const uint32_t code[] = {MovzX(8, 5), CbzX4(2), MovzX(8, 9), 0x91000500u | (8 << 5) | 10};
++  ThreadState start{};
++  start.cpu.x[4] = 0;
++  ThreadState taken = Run(code, start);
++  EXPECT_EQ(taken.cpu.x[8], 5u);
++  EXPECT_EQ(taken.cpu.x[10], 6u);
++  start.cpu.x[4] = 1;
++  ThreadState not_taken = Run(code, start);
++  EXPECT_EQ(not_taken.cpu.x[8], 9u);
++  EXPECT_EQ(not_taken.cpu.x[10], 10u);
++}
++
++// Same constant on both paths stays known and is stored at the exit.
++TEST_F(Arm64LiteJoinTest, SameConstantOnBothPaths) {
++  static const uint32_t code[] = {MovzX(8, 5), CbzX4(2), AddImm(1, 1), 0x91000500u | (8 << 5) | 10};
++  ThreadState start{};
++  start.cpu.x[4] = 0;
++  ThreadState taken = Run(code, start);
++  EXPECT_EQ(taken.cpu.x[8], 5u);
++  EXPECT_EQ(taken.cpu.x[10], 6u);
++  start.cpu.x[4] = 3;
++  ThreadState not_taken = Run(code, start);
++  EXPECT_EQ(not_taken.cpu.x[1], 1u);
++  EXPECT_EQ(not_taken.cpu.x[8], 5u);
++  EXPECT_EQ(not_taken.cpu.x[10], 6u);
++}
++
++// The condition flags at the join come from the branch path (subs) or from the then block (adds), which is still pending at the join.
++TEST_F(Arm64LiteJoinTest, PendingFlagsAtJoin) {
++  static const uint32_t code[] = {kSubsX0X0Imm1, kBeqFwd3, AddImm(1, 1), kAddsX2X2Imm1, kCsetW7Eq};
++  ThreadState start{};
++  start.cpu.x[0] = 1;  // subs gives 0: Z set, branch taken
++  start.cpu.x[2] = 5;
++  ThreadState taken = Run(code, start);
++  EXPECT_EQ(taken.cpu.x[7], 1u);
++  EXPECT_EQ(taken.cpu.x[1], 0u);
++  start.cpu.x[0] = 3;
++  ThreadState not_taken = Run(code, start);  // adds 5 + 1: Z clear
++  EXPECT_EQ(not_taken.cpu.x[7], 0u);
++  EXPECT_EQ(not_taken.cpu.x[1], 1u);
++  start.cpu.x[2] = ~uint64_t{0};  // adds -1 + 1 = 0: Z set
++  ThreadState not_taken_zero = Run(code, start);
++  EXPECT_EQ(not_taken_zero.cpu.x[7], 1u);
++}
++
++// cbz x4, ELSE; add x1; b END; ELSE: add x2; add x3; END: add x6
++TEST_F(Arm64LiteJoinTest, IfElseDiamond) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), BFwd(3), AddImm(2, 2), AddImm(3, 3), AddImm(6, 7), AddImm(7, 1)};
++  ThreadState start{};
++  start.cpu.x[4] = 0;  // else
++  ThreadState els = Run(code, start);
++  EXPECT_EQ(els.cpu.x[1], 0u);
++  EXPECT_EQ(els.cpu.x[2], 2u);
++  EXPECT_EQ(els.cpu.x[3], 3u);
++  EXPECT_EQ(els.cpu.x[6], 7u);
++  EXPECT_EQ(els.cpu.x[7], 1u);
++  start.cpu.x[4] = 1;  // then
++  ThreadState then = Run(code, start);
++  EXPECT_EQ(then.cpu.x[1], 1u);
++  EXPECT_EQ(then.cpu.x[2], 0u);
++  EXPECT_EQ(then.cpu.x[3], 0u);
++  EXPECT_EQ(then.cpu.x[6], 7u);
++  EXPECT_EQ(then.cpu.x[7], 1u);
++}
++
++// A register mapped only in the then block (x9) and one mapped only in the else block (x12) keep their values on the other path.
++TEST_F(Arm64LiteJoinTest, DiamondWithRegistersMappedOnOnePath) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(9, 1), BFwd(3), AddImm(12, 2), AddImm(13, 3), AddImm(9, 100), AddImm(12, 1000)};
++  ThreadState start{};
++  start.cpu.x[9] = 40;
++  start.cpu.x[12] = 50;
++  start.cpu.x[13] = 60;
++  start.cpu.x[4] = 0;
++  ThreadState els = Run(code, start);
++  EXPECT_EQ(els.cpu.x[9], 140u);
++  EXPECT_EQ(els.cpu.x[12], 1052u);
++  EXPECT_EQ(els.cpu.x[13], 63u);
++  start.cpu.x[4] = 7;
++  ThreadState then = Run(code, start);
++  EXPECT_EQ(then.cpu.x[9], 141u);
++  EXPECT_EQ(then.cpu.x[12], 1050u);
++  EXPECT_EQ(then.cpu.x[13], 60u);
++}
++
++// An else block with a branch is not translated in place: the B keeps following its target (0113), and the edge to the else block stays an
++// ordinary exit.
++TEST_F(Arm64LiteJoinTest, ElseBlockWithBranchIsNotJoined) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), BFwd(3), AddImm(2, 2), 0x14000001u /* b .+4 */, AddImm(6, 7), AddImm(7, 1)};
++  ThreadState start{};
++  start.cpu.x[4] = 0;
++  ThreadState els = Run(code, start, /*join=*/true, /*exit_insn=*/3);  // leaves at the else block
++  EXPECT_EQ(els.cpu.x[2], 0u);
++  start.cpu.x[4] = 1;
++  ThreadState then = Run(code, start);
++  EXPECT_EQ(then.cpu.x[1], 1u);
++  EXPECT_EQ(then.cpu.x[7], 1u);
++}
++
++// With the joins off the taken side of a forward branch leaves through its cold exit, as before.
++TEST_F(Arm64LiteJoinTest, JoinOffKeepsColdExit) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), AddImm(5, 1), AddImm(6, 7)};
++  ThreadState start{};
++  start.cpu.x[4] = 0;
++  ThreadState taken = Run(code, start, /*join=*/false, /*exit_insn=*/3);
++  EXPECT_EQ(taken.cpu.x[6], 0u);
++  start.cpu.x[4] = 1;
++  ThreadState not_taken = Run(code, start, /*join=*/false);
++  EXPECT_EQ(not_taken.cpu.x[1], 1u);
++  EXPECT_EQ(not_taken.cpu.x[6], 7u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..2ca9195 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -151,8 +151,37 @@ void LiteTranslator::EmitRecoveryExits() {
+   // apklayer patch (0123): the cold area. It follows the region's last exit and the recovery stubs, so the hot body is one dense run. Same
+   // code as ExitRegion(target) had at the branch, but only the registers modified AT the branch are stored (later mappings are not loaded
+   // on this path).
+-  for (const auto& exit : cold_exits_) {
++  // apklayer patch (0135): a realized edge was bound at its join; one that needs a conversion first (loads of the registers mapped since,
++  // lazy constants written out, dirty SIMD registers stored) gets the conversion here and jumps to the join. Unrealized exits that differ only
++  // in their join snapshot share one stub (all their labels are bound to it).
++  std::vector<bool> emitted(cold_exits_.size(), false);
++  for (size_t k = 0; k < cold_exits_.size(); k++) {
++    const ColdExit& exit = cold_exits_[k];
++    if (exit.realized) {
++      if (exit.join_label != nullptr) {
++        as_.Bind(exit.label);
++        for (unsigned i = 0; i < kNumSlots; i++) {
++          if (exit.stub_loads[i]) as_.Movq(gp_maintainer_.GetMapped(i), {.base = Assembler::rbp, .disp = SlotOffset(i)});
++        }
++        for (unsigned i = 0; i < kNumSlots; i++) {
++          if (exit.stub_consts[i]) ConstMovImm(gp_maintainer_.GetMapped(i), exit.snap.vals[i]);
++        }
++        EmitStoreSimdDirty(exit.stub_simd_store);
++        as_.Jmp(*exit.join_label);
++      }
++      continue;
++    }
++    if (emitted[k]) continue;
+     as_.Bind(exit.label);
++    for (size_t j = k + 1; j < cold_exits_.size(); j++) {
++      const ColdExit& other = cold_exits_[j];
++      if (!other.realized && !emitted[j] && other.target == exit.target && other.finish_nzcv == exit.finish_nzcv &&
++          other.fp_dirty == exit.fp_dirty && other.modified == exit.modified && other.simd_dirty == exit.simd_dirty &&
++          other.lazy.bits == exit.lazy.bits && other.lazy.values == exit.lazy.values) {
++        as_.Bind(other.label);
++        emitted[j] = true;
++      }
++    }
+     if (exit.finish_nzcv != 0) {
+       EmitFinishNZCV(exit.finish_nzcv == 2);
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..95661a9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -263,17 +263,59 @@ class LiteTranslator {
+   // when it is taken. EmitRecoveryExits emits the stub after the region body: [EmitFinishNZCV if finish_nzcv != 0 (1 = add-like, 2 =
+   // sub-like: EAX still holds the flags LAHF/SETO captured at the branch)], StoreMappedRegs of the registers modified at the branch, the
+   // MXCSR mirror if FP work happened, then the same exit as ExitRegion(target). Exits with the same target and state share one stub.
++  // apklayer patch (0135): the translation-time state a cold exit (a branch edge) leaves, besides what ColdExit keeps (modified registers,
++  // lazy constants, simd_dirty, fp_dirty): which guest registers are mapped, the known constants, the valid mapped SIMD registers and the
++  // TBI cache entry. JoinAtInsn meets the snapshots of all edges to a target (and the live path) into the state the code after the join assumes.
++  struct JoinSnap {
++    std::bitset<kNumSlots> mapped;
++    std::bitset<kNumSlots> known;  // const_known_ (lazy slots included)
++    uint64_t vals[kNumSlots] = {};  // const_val_ of the known slots, 0 elsewhere
++    uint32_t simd_valid = 0;
++    int tbi_slot = -1;
++    bool operator==(const JoinSnap& o) const {
++      if (mapped != o.mapped || known != o.known || simd_valid != o.simd_valid || tbi_slot != o.tbi_slot) return false;
++      for (unsigned i = 0; i < kNumSlots; i++) {
++        if (vals[i] != o.vals[i]) return false;
++      }
++      return true;
++    }
++  };
++
++  JoinSnap CaptureJoinSnap() const {
++    JoinSnap snap;
++    for (unsigned i = 0; i < kNumSlots; i++) {
++      snap.mapped[i] = gp_maintainer_.IsMapped(i);
++      if (const_known_[i]) snap.vals[i] = const_val_[i];
++    }
++    snap.known = const_known_;
++    snap.simd_valid = simd_valid_;
++    snap.tbi_slot = tbi_cache_[0].slot;
++    return snap;
++  }
++
+   Assembler::Label* AddColdExit(GuestAddr target, int finish_nzcv) {
+     std::bitset<kNumSlots> modified = ModifiedMappedRegs();
+     const LazySnapshot lazy = CaptureLazy();  // apklayer patch (0130)
++    // apklayer patch (0135): an exit the translation may reach later (a forward target inside the region) is a join edge: JoinAtInsn binds
++    // its label at the target instead of leaving through the stub. Exits share a label only with an identical snapshot (EmitRecoveryExits
++    // still emits one stub for exits that differ only in the snapshot).
++    const bool joinable = params_.lite_region_join && finish_nzcv == 0 && target > GetInsnAddr() && target < params_.end_pc;
++    JoinSnap snap;
++    if (joinable) snap = CaptureJoinSnap();
+     for (const ColdExit& exit : cold_exits_) {
+-      if (exit.target == target && exit.finish_nzcv == finish_nzcv && exit.fp_dirty == fp_dirty_ && exit.modified == modified &&
+-          exit.simd_dirty == simd_dirty_ && exit.lazy.bits == lazy.bits && exit.lazy.values == lazy.values) {
++      if (!exit.realized && exit.target == target && exit.finish_nzcv == finish_nzcv && exit.fp_dirty == fp_dirty_ && exit.modified == modified &&
++          exit.simd_dirty == simd_dirty_ && exit.lazy.bits == lazy.bits && exit.lazy.values == lazy.values &&
++          (!joinable || (exit.joinable && exit.snap == snap))) {
+         return exit.label;
+       }
+     }
+     Assembler::Label* label = as_.MakeLabel();
+-    cold_exits_.push_back({label, target, modified, fp_dirty_, finish_nzcv, simd_dirty_, CaptureLazy()});
++    cold_exits_.push_back({label, target, modified, fp_dirty_, finish_nzcv, simd_dirty_, lazy});
++    if (joinable) {
++      cold_exits_.back().joinable = true;
++      cold_exits_.back().snap = snap;
++      join_pending_++;
++    }
+     return label;
+   }
+ 
+@@ -300,6 +342,8 @@ class LiteTranslator {
+ #include "lite_translator_integer_ctrl.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+ #include "lite_translator_constprop.inc"
++  // apklayer patch (0135): joins of forward branch edges and the if/else diamond (see lite_translator_join.inc).
++#include "lite_translator_join.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+ #include "lite_translator_simd_fp_misc.inc"
+   // scalar floating-point handlers (see lite_translator_fp_scalar.inc).
+@@ -1021,8 +1065,22 @@ class LiteTranslator {
+     int finish_nzcv;
+     uint32_t simd_dirty;  // apklayer patch (0125)
+     LazySnapshot lazy;  // apklayer patch (0130)
++    // apklayer patch (0135): join edge state (see JoinSnap, JoinAtInsn). realized: the translation reached the target and bound the edge
++    // there; with join_label set the edge first runs a conversion stub (loads of the registers mapped since, lazy constants written out,
++    // dirty SIMD registers stored) and jumps to join_label.
++    bool joinable = false;
++    bool realized = false;
++    JoinSnap snap{};
++    Assembler::Label* join_label = nullptr;
++    std::bitset<kNumSlots> stub_loads{};
++    std::bitset<kNumSlots> stub_consts{};
++    uint32_t stub_simd_store = 0;
+   };
+   std::vector<ColdExit> cold_exits_;
++  // apklayer patch (0135): number of joinable cold exits not realized yet; path_dead_: the code being translated is reachable only through
++  // join edges (the guest B that ended the previous path was turned into an edge, see TryJoinDiamond).
++  unsigned join_pending_ = 0;
++  bool path_dead_ = false;
+   // apklayer patch (0122): leaf-call inlining state. inline_ret_pc_ != 0 while the instructions of an inlined callee are translated (the pc to
+   // continue at after its RET); inline_cover_end_ is the end of the highest callee read.
+   GuestAddr inline_ret_pc_ = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..51ed715 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -464,6 +464,7 @@
+ 
+   void Branch(int32_t offset) {
+     if (TryInlineLeafCall(offset)) return;  // apklayer patch (0122)
++    if (TryJoinDiamond(offset)) return;  // apklayer patch (0135): B over a short else block: an edge, the else block is translated in place
+     // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+     const GuestAddr follow_target = GetInsnAddr() + offset;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+new file mode 100644
+index 0000000..74a1ea8
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -0,0 +1,196 @@
++// apklayer patch (0135): joins of forward branch edges inside a lite region (berberis.lite_region_join, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_constprop.inc.
++//
++// WHAT. 0123 turned the taken side of every forward B.cond/CBZ/CBNZ/TBZ/TBNZ into a cold exit (AddColdExit): the branch jumps to an out-of-line
++// stub that stores the registers and dispatches to the target as a NEW region, while the translation goes on with the fall-through. When the
++// translation later reaches the target in the same region (the usual "if (c) { ... }" shape: the skipped block is translated, the target is
++// the join), that exit and the dispatch are pure overhead and the target's code is translated again in the region the exit starts. Now such
++// an exit is an EDGE: when JoinAtInsn finds the translation at the target of one or more edges, it makes the code there their join. The branch
++// then jumps straight to the join (no register stores, no dispatch), or through a short conversion stub that fixes up the state difference.
++// An edge whose target the translation never reaches (the region ends first, a followed B or a merged run skips it) stays what it was: its
++// stub is emitted by EmitRecoveryExits and exits to the target, exactly as 0123.
++//
++// The if/else diamond (TryJoinDiamond): a plain forward B right after the then-block, when an edge targets the instruction after the B (the
++// else block) and the else block is short and straight-line, is turned into an edge to its own target as well, and the translation goes on
++// at the else block (the B does not follow to its target as 0113 does): then-block, else-block and the join are one region.
++//
++// STATE AT A JOIN (what keeps the guest state exact). The translation state that differs between paths is made equal by the meet below; every
++// part is either monotone along the translation (so the join state is the latest one) or explicitly merged:
++//   - guest register mapping: monotone (a slot never loses its host register; recovery stubs rely on that). The state after the join maps every
++//     slot mapped at the join; an edge that arrived with fewer mappings loads the others from ThreadState in its conversion stub (a register
++//     mapped on the other path alone cannot be modified on this one, so memory is current).
++//   - modified set: monotone; the join state is the latest one. A register that is mapped but unmodified on a path holds the ThreadState value,
++//     so storing it at a later exit is harmless.
++//   - lazy constants (0130): a slot stays lazy / known only if EVERY source (each edge and the live path) knows the same value (lazy only when
++//     all are lazy); sources where it is lazy but the join state says "real" write it into the register (conversion stub, or inline on the
++//     live path). Everything else becomes unknown, with the register real (written out where it was lazy).
++//   - pending NZCV (0089/0119): the live path stores it before the join (the edges already have it in ThreadState: finish_nzcv is 0). The
++//     constants' NZCV knowledge and 0107's MOVK fold (known_const_/pending_const_) are cleared: they refer to the previous instruction.
++//   - mapped SIMD registers (0125): valid only if valid on every source; a dirty register a source has but the join state does not keep valid is
++//     stored by that source (stub or inline). The join's dirty set is the union (a register valid and clean equals ThreadState: a store is harmless).
++//   - TBI mask cache (0115): the entry is kept if every source caches the same slot; the cache register is a function of the guest register
++//     each path holds, so equal slots mean equal meaning.
++//   - fp_dirty_: monotone (a path that did no FP work gets a harmless MXCSR mirror).
++//   - spill-load and SP temporaries live within one guest instruction only.
++// A join is never made inside an inlined leaf callee (0122: the pc is not monotone there), and is not looked for when the live state is dead
++// (path_dead_) and no edge arrives (cannot happen: TryJoinDiamond only kills the path when the edge exists).
++
++  // Longest else block (guest instructions) the diamond translates in place of following the B.
++  static constexpr uint32_t kJoinElseMaxInsns = 32;
++
++  // An instruction that cannot end or leave the region: not a branch, a call, a return or an exception generator.
++  static bool IsPlainJoinInsn(uint32_t w) {
++    if ((w & 0x7c000000u) == 0x14000000u) return false;  // B, BL
++    if ((w & 0x7e000000u) == 0x34000000u) return false;  // CBZ, CBNZ
++    if ((w & 0x7e000000u) == 0x36000000u) return false;  // TBZ, TBNZ
++    if ((w & 0xff000000u) == 0x54000000u) return false;  // B.cond, BC.cond
++    if ((w & 0xfe000000u) == 0xd6000000u) return false;  // BR, BLR, RET, ERET, BRAA...
++    if ((w & 0xff000000u) == 0xd4000000u) return false;  // SVC, HVC, SMC, BRK, HLT
++    return true;
++  }
++
++  // Called by Branch for a plain B (not BL) before it would follow the target: when an edge targets the next instruction and the block up to
++  // the B's target is a short straight-line else block, emit the B as an edge to its target, end the live path and let the translation
++  // continue at the else block (the driver's JoinAtInsn makes it the join of the edges). false: nothing emitted, Branch goes on as before.
++  bool TryJoinDiamond(int32_t offset) {
++    if (!params_.lite_region_join || params_.lite_region_max_insns == 0 || join_pending_ == 0 || inline_ret_pc_ != 0 || !success_ ||
++        pending_nzcv_.valid) {
++      return false;
++    }
++    const GuestAddr y = GetInsnAddr();
++    if ((*ToHostAddr<const uint32_t>(y) & 0xfc000000u) != 0x14000000u ) return false;  // B only, not BL
++    if (offset <= 4 || (offset & 3) != 0) return false;
++    const GuestAddr else_start = y + 4;
++    const GuestAddr target = y + offset;
++    const uint32_t else_insns = static_cast<uint32_t>(offset - 4) / 4;
++    if (target >= params_.end_pc || else_insns > kJoinElseMaxInsns || insns_ + 1 + else_insns >= params_.lite_region_max_insns) return false;
++    bool has_edge = false;
++    for (const ColdExit& e : cold_exits_) {
++      if (e.joinable && !e.realized && e.target == else_start) {
++        has_edge = true;
++        break;
++      }
++    }
++    if (!has_edge) return false;
++    for (GuestAddr a = else_start; a < target; a += 4) {
++      if (!IsPlainJoinInsn(*ToHostAddr<const uint32_t>(a))) return false;
++    }
++    Assembler::Label* label = as_.MakeLabel();
++    cold_exits_.push_back({label, target, ModifiedMappedRegs(), fp_dirty_, 0, simd_dirty_, CaptureLazy()});
++    cold_exits_.back().joinable = true;
++    cold_exits_.back().snap = CaptureJoinSnap();
++    join_pending_++;
++    as_.Jmp(*label);
++    path_dead_ = true;
++    return true;
++  }
++
++  // Region driver hook: before each guest instruction (before the NZCV flush for it). If joinable edges target the instruction, makes its
++  // address their join; see the file comment.
++  void JoinAtInsn() {
++    if (join_pending_ == 0 || !success() || inline_ret_pc_ != 0) return;
++    const GuestAddr pc = GetInsnAddr();
++    std::vector<size_t> edges;
++    for (size_t i = 0; i < cold_exits_.size(); i++) {
++      const ColdExit& e = cold_exits_[i];
++      if (e.joinable && !e.realized && e.target == pc) edges.push_back(i);
++    }
++    if (edges.empty()) return;
++    const bool live = !path_dead_;
++
++    // The live path's NZCV goes to ThreadState (the edges' is there already); a dead path has nothing pending.
++    if (pending_nzcv_.valid) {
++      pending_nzcv_.valid = false;
++      if (live && !(NzcvLivenessEnabled() && NzcvDeadFrom(pc, params_.end_pc))) EmitStoreArmNZCV(pending_nzcv_.is_sub);
++    }
++
++    // The meet of the sources: known/lazy constants, valid/dirty SIMD registers, the TBI cache entry.
++    std::bitset<kNumSlots> p_known;
++    std::bitset<kNumSlots> p_lazy;
++    uint64_t p_val[kNumSlots] = {};
++    for (unsigned i = 0; i < kNumSlots; i++) {
++      bool all_known = true;
++      bool all_lazy = true;
++      bool first = true;
++      uint64_t v = 0;
++      auto consider = [&](bool known, bool lazy, uint64_t val) {
++        if (!known) {
++          all_known = false;
++          return;
++        }
++        if (first) {
++          v = val;
++          first = false;
++        } else if (v != val) {
++          all_known = false;
++        }
++        if (!lazy) all_lazy = false;
++      };
++      for (size_t idx : edges) consider(cold_exits_[idx].snap.known[i], cold_exits_[idx].lazy.bits[i], cold_exits_[idx].snap.vals[i]);
++      if (live) consider(const_known_[i], const_lazy_[i], const_val_[i]);
++      p_known[i] = all_known;
++      p_lazy[i] = all_known && all_lazy;
++      p_val[i] = all_known ? v : 0;
++    }
++    uint32_t p_valid = ~0u;
++    uint32_t p_dirty = 0;
++    int p_tbi = cold_exits_[edges[0]].snap.tbi_slot;
++    for (size_t idx : edges) {
++      p_valid &= cold_exits_[idx].snap.simd_valid;
++      p_dirty |= cold_exits_[idx].simd_dirty;
++      if (cold_exits_[idx].snap.tbi_slot != p_tbi) p_tbi = -1;
++    }
++    if (live) {
++      p_valid &= simd_valid_;
++      p_dirty |= simd_dirty_;
++      if (tbi_cache_[0].slot != p_tbi) p_tbi = -1;
++    }
++    p_dirty &= p_valid;
++
++    // Conversion of the live path (inline, before the join): constants the join state wants real, dirty SIMD registers it does not keep.
++    if (live) {
++      for (unsigned i = 0; i < kNumSlots; i++) {
++        if (const_lazy_[i] && !p_lazy[i]) ConstMovImm(gp_maintainer_.GetMapped(i), const_val_[i]);
++      }
++      EmitStoreSimdDirty(simd_dirty_ & ~p_valid);
++    }
++    const_known_ = p_known;
++    const_lazy_ = p_lazy;
++    for (unsigned i = 0; i < kNumSlots; i++) {
++      if (p_known[i]) const_val_[i] = p_val[i];
++    }
++    simd_valid_ = p_valid;
++    simd_dirty_ = p_dirty;
++    tbi_cache_[0].slot = p_tbi;
++    known_const_ = KnownConst();
++    pending_const_ = KnownConst();
++    nzcv_known_pc_ = ~GuestAddr{0};
++    path_dead_ = false;
++
++    // Bind the edges: straight to the join when nothing differs, else through a conversion stub (emitted by EmitRecoveryExits).
++    Assembler::Label* join_label = nullptr;
++    for (size_t idx : edges) {
++      ColdExit& e = cold_exits_[idx];
++      std::bitset<kNumSlots> loads;
++      std::bitset<kNumSlots> consts;
++      for (unsigned i = 0; i < kNumSlots; i++) {
++        if (gp_maintainer_.IsMapped(i) && !e.snap.mapped[i]) loads[i] = true;
++        if (e.lazy.bits[i] && !p_lazy[i]) consts[i] = true;
++      }
++      const uint32_t simd_store = e.simd_dirty & ~p_valid;
++      e.realized = true;
++      join_pending_--;
++      if (!loads.any() && !consts.any() && simd_store == 0) {
++        as_.Bind(e.label);
++      } else {
++        if (join_label == nullptr) {
++          join_label = as_.MakeLabel();
++          as_.Bind(join_label);
++        }
++        e.join_label = join_label;
++        e.stub_loads = loads;
++        e.stub_consts = consts;
++        e.stub_simd_store = simd_store;
++      }
++    }
++  }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..a82a6d8 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -67,6 +67,16 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0135): forward branch exits whose target the translation reaches in the same region become joins (arm64_to_x86_64/
++// lite_translator_join.inc) unless berberis.lite_region_join=off (env BERBERIS_LITE_REGION_JOIN=off).
++inline bool LiteRegionJoinEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_REGION_JOIN", "berberis.lite_region_join");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -104,6 +114,8 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (0135): joins of forward branch edges and if/else diamonds (needs hot_cold: the edges are its cold exits).
++  bool lite_region_join = LiteRegionJoinEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

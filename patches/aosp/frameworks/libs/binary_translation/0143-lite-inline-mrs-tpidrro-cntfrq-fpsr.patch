@@ -1,0 +1,135 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier inline MRS of TPIDRRO_EL0, CNTFRQ_EL0 and FPSR (0143, berberis.lite_mrs_inline, default ON)
+
+WHAT: Mrs() already resolved TPIDR_EL0, NZCV, FPCR, CTR_EL0, DCZID_EL0 and MIDR_EL1 inline (checked: all bit-identical to interpreter.h). Three reads still ended
+the region (interpreter round trip per read): TPIDRRO_EL0 (xor reg,reg = 0), CNTFRQ_EL0 (movq imm of the interpreter's TimerKnobs().frq: 19.2 MHz, or the
+berberis.cntfrq / BERBERIS_CNTFRQ value, read once at translation like MIDR) and FPSR (stmxcsr [rsp]; map MXCSR IE/DE/ZE/OE/UE/PE to IOC/IDC/DZC/OFC/UFC/IXC with the same
+shifts as EmitMxcsrToFpsrMirror; OR into emulated_fpsr; load it: exactly MirrorHostMxcsrToFpsr()+return emulated_fpsr).
+NOT DONE, on purpose: CNTVCT_EL0 (the interpreter counts steady_clock ns*frq/1e9/scale; a JIT rdtsc has another epoch/scale, so the counter would jump whenever a read
+moves between lite and interpreter or heavy tier, breaking monotonicity; a mid-region C call has no existing mechanism in lite) and the `mrs x0,tpidr_el0; ldr x1,[x0,#off]`
+fold (saves one reg-reg move at most; x0 must still be written and the TBI/fault rules of the load stay as they are). NZCV is already read from the stored flags
+(0089 flushes pending flags before any MRS: ClassifyNzcvUse treats it as kReads).
+RISK: LOW-MEDIUM. FPSR: reads MXCSR even when fp_dirty_ is false (interpreter FP before this region mirrors only at its own MRS); uses only allocated temps (rcx/rdx are guest
+homes mid-region) and the [rsp] frame slot the exit mirror and SVC already use; the OR is idempotent so later exit mirrors repeat it harmlessly.
+GAIN (estimate): removes one region exit + dispatch + interpreter batch per read; FPSR reads occur in libm/soft-float exception checks, CNTFRQ in timer setup (Unity, Oboe).
+Not built, not measured.
+TEST: lite_translate_region_exec_tests --gtest_filter='*MrsInlineTpidrroCntfrqFpsr*:*MrsCounterTimer*'; then the fpsr_mirror and differential fuzz sets.
+OFF: BERBERIS_LITE_MRS_INLINE=off or property berberis.lite_mrs_inline=off (default ON, read once). Off = the old Undefined() bail for these three registers.
+OVERLAPS: 0130 (const-prop: Mrs returns a temp, no interaction), 0089 (flags untouched). Touches only Mrs() in lite_translator_integer_ctrl.inc plus one test.
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..71aa098 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -25,6 +25,7 @@
+ #include <cmath>
+ #include <functional>
+ #include <cstdint>
++#include <xmmintrin.h>  // apklayer patch (0143)
+ #include <cstdio>
+ #include <cstring>
+ #include <limits>
+@@ -49090,6 +49091,24 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
+   // apklayer patch (0037): mrs x1, cntpct_el0 (0xd53be021) is an undefined instruction at EL0 on Linux, like hardware: no read here.
+ }
+ 
++// apklayer patch (0143): TPIDRRO_EL0, CNTFRQ_EL0 and FPSR are emitted inline; the values equal the interpreter's.
++TEST_F(Arm64LiteTranslateRegionTest, MrsInlineTpidrroCntfrqFpsr) {
++  static const uint32_t code[] = {
++      0xd53bd061u,  // mrs x1, tpidrro_el0
++      0xd53be002u,  // mrs x2, cntfrq_el0
++      0xd53b4423u,  // mrs x3, fpsr
++  };
++  state_.cpu.x[1] = ~0ULL;
++  state_.cpu.emulated_fpsr = 0x08000000u;  // QC
++  uint32_t mxcsr_save = _mm_getcsr();
++  _mm_setcsr(_mm_getcsr() & ~0x3fu);
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  _mm_setcsr(mxcsr_save);
++  EXPECT_EQ(state_.cpu.x[1], 0ULL);
++  EXPECT_EQ(state_.cpu.x[2], 19200000ULL);
++  EXPECT_EQ(state_.cpu.x[3], 0x08000000ULL);
++}
++
+ // DUP (general) from the zero register must broadcast zero, not call
+ // GetReg(31). `dup v.<T>, xzr/wzr` is a common compiler idiom to zero a vector;
+ // the JIT handler previously called GetReg(31) and aborted (CHECK 31<31),
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..ad44088 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1021,6 +1021,15 @@
+     success_ = false;
+   }
+ 
++  // apklayer patch (0143): ON unless BERBERIS_LITE_MRS_INLINE=off (property berberis.lite_mrs_inline=off).
++  static bool LiteMrsInlineEnabled() {
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_MRS_INLINE", "berberis.lite_mrs_inline");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
+   Register Mrs(Decoder::SystemReg sysreg) {
+     if (sysreg == Decoder::SystemReg::kTpidrEl0) {
+       // TPIDR_EL0: Thread-local storage pointer, stored in ThreadState.tls.
+@@ -1103,6 +1112,58 @@
+       as_.Movq(res, midr);
+       return res;
+     }
++    // apklayer patch (0143): the remaining side-effect-free system register reads are emitted inline instead of ending the region (an
++    // interpreter round trip) at every read. ON unless BERBERIS_LITE_MRS_INLINE=off (property berberis.lite_mrs_inline=off). CNTVCT_EL0
++    // stays an interpreter read: the interpreter's steady_clock count is the one time base, and a JIT-side rdtsc would make the counter
++    // jump when a read moves between the two paths.
++    if (LiteMrsInlineEnabled()) {
++      if (sysreg == Decoder::SystemReg::kTpidrroEl0) {
++        // Same as the interpreter: always 0 for a 64-bit Linux task.
++        Register res = AllocTempReg();
++        if (!success()) return no_register;
++        as_.Xorl(res, res);
++        return res;
++      }
++      if (sysreg == Decoder::SystemReg::kCntfrqEl0) {
++        // The interpreter's TimerKnobs().frq: 19.2 MHz unless berberis.cntfrq / BERBERIS_CNTFRQ sets another (read once, like MIDR).
++        static const uint64_t frq = [] {
++          ConfigStr cfg("BERBERIS_CNTFRQ", "berberis.cntfrq");
++          if (cfg.get() != nullptr && strtoull(cfg.get(), nullptr, 10) > 0) return strtoull(cfg.get(), nullptr, 10);
++          return uint64_t{19200000};
++        }();
++        Register res = AllocTempReg();
++        if (!success()) return no_register;
++        as_.Movq(res, frq);
++        return res;
++      }
++      if (sysreg == Decoder::SystemReg::kFpsr) {
++        // Interpreter: MirrorHostMxcsrToFpsr() then return emulated_fpsr. Always read MXCSR (not gated on fp_dirty_): interpreter FP
++        // code run before this region only mirrors at its own MRS. The mirror is idempotent (OR), so later exits repeat it harmlessly.
++        // [rsp] is the region frame's 4-byte scratch slot, as in EmitMxcsrToFpsrMirror; only allocated temps are used (rcx/rdx are
++        // guest-register homes mid-region).
++        Register res = AllocTempReg();
++        Register t1 = AllocTempReg();
++        Register t2 = AllocTempReg();
++        if (!success()) return no_register;
++        const int32_t fpsr_off = offsetof(ThreadState, cpu.emulated_fpsr);
++        as_.Stmxcsr({.base = as_.rsp, .disp = 0});
++        as_.Movzxbl(res, {.base = as_.rsp, .disp = 0});
++        as_.Andl(res, int32_t{0x3F});
++        as_.Movl(t1, res);  // IE -> IOC (bit 0)
++        as_.Andl(t1, int32_t{0x01});
++        as_.Movl(t2, res);  // ZE,OE,UE,PE (bits 2..5) -> bits 1..4
++        as_.Shrl(t2, int8_t{1});
++        as_.Andl(t2, int32_t{0x1E});
++        as_.Orl(t1, t2);
++        as_.Movl(t2, res);  // DE (bit 1) -> IDC (bit 7)
++        as_.Shll(t2, int8_t{6});
++        as_.Andl(t2, int32_t{0x80});
++        as_.Orl(t1, t2);
++        as_.Orl({.base = Assembler::rbp, .disp = fpsr_off}, t1);
++        as_.Movl(res, {.base = Assembler::rbp, .disp = fpsr_off});  // 32-bit load zero-extends
++        return res;
++      }
++    }
+     Undefined();
+     return no_register;
+   }

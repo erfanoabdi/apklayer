@@ -1,0 +1,680 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: adaptive tiering policy for the lite -> heavy gear-up (0147, berberis.tiering=off)
+
+WHAT: the fixed gear-up threshold (berberis.gear_threshold, 1000 executions for every lite region) becomes a per-region decision (runtime/arm64/tiering_policy.{h,cc}, hooked into translator_x86_64.cc). (1) First gear: a scan of the guest words (<=128 insns, up to the first B/BR/RET) finds a backward in-region branch; such loop regions emit the counter threshold base/4 (min 16) instead of base. (2) At a trip (berberis_HandleLiteCounterThresholdReached) the handler reads the region's guest size, lite host size and counter (new TranslationCache::GetGearUpInfo/RearmGearUp) and computes the total executions needed: loop = base/4, straight-line = base*(1+min(insns,128)/32), both scaled by 160/e (e = lite host bytes per guest byte *16, clamped x0.5..x2: strongly expanded lite code gears up sooner, compact code later). Not enough yet: the counter is re-armed (a per-pc record of the executions already counted lives in the policy) and the region keeps running lite; enough: heavy as before. NEVER (settle on lite directly, skipping the heavy compile that the length rule discarded anyway): straight-line regions under 8 insns or with lite code under 3x the guest size, regions the heavy tier failed or declined before (negative cache: pc + FNV hash of the first 64 guest words; also consulted at first translation: such a region is translated settled, without counter), and every region once the process's heavy code reached the byte cap (default 96 MB). Back-off: x2 when two or more heavy compiles are in flight, x4 when heavy compile time exceeds 25% of the process time (after 1 s); the need is capped at 64x base. Stats: BERBERIS_TIERING_STATS=1 / berberis.tiering_stats=1 prints "TIERING (exit|periodic): trips geared deferred forced loops settle_small settle_negative settle_cap backoff_inflight backoff_time heavy_failed heavy_bytes heavy_ms negative_entries" to stderr at exit and every 512th trip.
+RISK: medium. Only WHEN (and whether) the heavy tier is asked changes, never what any tier emits, so no semantic risk; the risk is performance: a hot straight-line region that needed the heavy tier gears up later (up to 5x base executions) or never (<8 insns, or lite code under 3x guest), a loop earlier (more heavy compiles on warm-up). The two run-time dependent inputs (in-flight count, time share) make decisions non-deterministic across runs; BERBERIS_TIERING_BUDGET_PCT=0 removes the time one (in-flight only matters with several guest threads). The negative cache is keyed by pc and a hash of the first 64 words, so a region at the same pc with different leading code is retried; code that differs only after word 64 is not. A deferred region pays the counter increment longer. TranslationCache::TriggerGearShift (no non-test caller in this tree) sets the counter to the base threshold; the policy treats a counter above the region's own threshold as forced (loop regions only), others as normal trips.
+EXPECTED GAIN (estimate, not measured): fewer heavy compiles of regions that never repay them (translation time and heavy code bytes down; the memory cap bounds the worst case), loops reach the heavy tier ~4x earlier, regions the heavy tier rejected stop counting and stop retrying after invalidation. Needs a run with the stats line to size it.
+TEST: runtime/arm64/tiering_policy_test.cc (ScanRegion on B/B.cond/CBZ/TBZ forms, thresholds, the need formula incl. never and back-off, defer-then-gear-up sequence with counters, negative cache, byte cap, loop record). On the VM: run an app with BERBERIS_TIERING_STATS=1 vs BERBERIS_TIERING=off and compare heavy_bytes / heavy_ms and frame times.
+OFF: berberis.tiering=off (env BERBERIS_TIERING=off; 0 also): fixed threshold, the old flow exactly. Knobs: berberis.tiering_heavy_mb (default 96, 0 = no cap), berberis.tiering_budget_pct (default 25, 0 = off), berberis.gear_threshold (the base, 0088).
+DEPENDENCIES / OVERLAPS: independent of 0100-0130 (touches translator_x86_64.cc TranslateRegion + the handler, translation_cache.{h,cc} end of class/file, runtime/arm64/Android.bp). 0088 (base threshold) is read through GetGearSwitchThreshold. 0114 expansion statistics are the model for the e factor; the policy measures the same ratio per region from the cache entry (host_size / guest_size) instead of the stats table. Patches that change the lite code size (0107-0112, 0121, 0125, 0130) shift e and so the timing of gear-up, not its correctness. 0103 chaining: a deferred region stays in the chain graph unchanged (its code is not replaced). Module libberberis_arm64 (libberberis_runtime_arm64 + its unit tests; the new .cc is added to the x86_64 srcs of both).
+
+---
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index fc2b833..d404c97 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -28,6 +28,7 @@ cc_library_static {
+     arch: {
+         x86_64: {
+             srcs: [
++                "tiering_policy.cc",
+                 "translator_x86_64.cc",
+             ],
+             header_libs: [
+@@ -64,6 +65,8 @@ cc_test_library {
+         x86_64: {
+             srcs: [
+                 "ic_ivau_invalidation_test.cc",
++                "tiering_policy.cc",
++                "tiering_policy_test.cc",
+                 "translator_x86_64_test.cc",
+             ],
+             header_libs: [
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+new file mode 100644
+index 0000000..42ecc4e
+--- /dev/null
++++ b/runtime/arm64/tiering_policy.cc
+@@ -0,0 +1,243 @@
++/* apklayer patch (0147): see tiering_policy.h. */
++#include "tiering_policy.h"
++
++#include <time.h>
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::tiering {
++
++namespace {
++
++struct Record {
++  uint32_t t0;        // threshold emitted into the lite code
++  uint32_t executed;  // executions counted by earlier trips
++};
++
++struct State {
++  std::mutex mutex;
++  std::unordered_map<GuestAddr, Record> records;
++  std::unordered_map<GuestAddr, uint64_t> negative;
++  std::atomic<uint32_t> record_count{0}, negative_count{0}, inflight{0};
++  std::atomic<uint64_t> heavy_bytes{0}, heavy_ns{0}, start_ns{0};
++  std::atomic<uint64_t> trips{0}, geared{0}, deferred{0}, forced{0}, settle_small{0}, settle_neg{0}, settle_cap{0};
++  std::atomic<uint64_t> backoff_inflight{0}, backoff_time{0}, loops{0}, failed{0};
++};
++
++State& S() {
++  static State* state = new State;  // never destroyed: the exit-time stats line and late threads use it
++  return *state;
++}
++
++bool EnvOff(const char* env, const char* prop) {
++  ConfigStr config(env, prop);
++  const char* v = config.get();
++  return v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
++}
++
++uint64_t EnvU64(const char* env, const char* prop, uint64_t def) {
++  ConfigStr config(env, prop);
++  const char* str = config.get();
++  if (str == nullptr) return def;
++  char* end = nullptr;
++  unsigned long long v = strtoull(str, &end, 10);
++  return (end != str && *end == '\0') ? v : def;
++}
++
++bool StatsOn() {
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_TIERING_STATS", "berberis.tiering_stats");
++    const char* v = config.get();
++    return v != nullptr && *v != '\0' && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
++  }();
++  return on;
++}
++
++void PrintStats(const char* why) {
++  State& s = S();
++  auto ld = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
++  fprintf(stderr,
++          "TIERING (%s): trips=%llu geared=%llu deferred=%llu forced=%llu loops=%llu settle_small=%llu settle_negative=%llu "
++          "settle_cap=%llu backoff_inflight=%llu backoff_time=%llu heavy_failed=%llu heavy_bytes=%llu heavy_ms=%llu negative_entries=%u\n",
++          why, ld(s.trips), ld(s.geared), ld(s.deferred), ld(s.forced), ld(s.loops), ld(s.settle_small), ld(s.settle_neg),
++          ld(s.settle_cap), ld(s.backoff_inflight), ld(s.backoff_time), ld(s.failed), ld(s.heavy_bytes), ld(s.heavy_ns) / 1000000,
++          s.negative_count.load(std::memory_order_relaxed));
++}
++
++void CountTrip() {
++  State& s = S();
++  static const bool registered = []() {
++    if (StatsOn()) atexit([]() { PrintStats("exit"); });
++    return true;
++  }();
++  (void)registered;
++  if (s.trips.fetch_add(1, std::memory_order_relaxed) % 512 == 511 && StatsOn()) PrintStats("periodic");
++}
++
++}  // namespace
++
++uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++bool Enabled() {
++  static const bool enabled = !EnvOff("BERBERIS_TIERING", "berberis.tiering");
++  return enabled;
++}
++
++Params ParamsFromConfig() {
++  static const Params params = []() {
++    Params p;
++    p.base = GetGearSwitchThreshold();
++    p.heavy_cap_bytes = EnvU64("BERBERIS_TIERING_HEAVY_MB", "berberis.tiering_heavy_mb", 96) << 20;
++    p.budget_pct = static_cast<uint32_t>(EnvU64("BERBERIS_TIERING_BUDGET_PCT", "berberis.tiering_budget_pct", 25));
++    return p;
++  }();
++  return params;
++}
++
++bool HasNegative() { return S().negative_count.load(std::memory_order_relaxed) != 0; }
++
++bool IsNegative(GuestAddr pc, uint64_t code_hash) {
++  State& s = S();
++  if (s.negative_count.load(std::memory_order_relaxed) == 0) return false;
++  std::lock_guard<std::mutex> lock(s.mutex);
++  auto it = s.negative.find(pc);
++  return it != s.negative.end() && it->second == code_hash;
++}
++
++uint32_t FirstGear(const Params& params, GuestAddr pc, const uint32_t* code, uint32_t max_insns) {
++  State& s = S();
++  Scan scan = ScanRegion(code, std::min(max_insns, kScanInsns));
++  uint32_t t0 = FirstThreshold(params.base, scan);
++  // A fresh translation of pc forgets what an earlier one (invalidated since) had counted.
++  if (t0 != params.base || s.record_count.load(std::memory_order_relaxed) != 0) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    if (t0 != params.base) {
++      s.records[pc] = Record{t0, 0};
++    } else {
++      s.records.erase(pc);
++    }
++    s.record_count.store(static_cast<uint32_t>(s.records.size()), std::memory_order_relaxed);
++  }
++  return t0;
++}
++
++void NoteHeavyFailed(GuestAddr pc, uint64_t code_hash) {
++  State& s = S();
++  s.failed.fetch_add(1, std::memory_order_relaxed);
++  std::lock_guard<std::mutex> lock(s.mutex);
++  s.negative[pc] = code_hash;
++  s.negative_count.store(static_cast<uint32_t>(s.negative.size()), std::memory_order_relaxed);
++  s.records.erase(pc);
++  s.record_count.store(static_cast<uint32_t>(s.records.size()), std::memory_order_relaxed);
++}
++
++void NoteHeavyDone(bool success, uint64_t heavy_host_bytes, uint64_t elapsed_ns) {
++  State& s = S();
++  s.heavy_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
++  if (success) s.heavy_bytes.fetch_add(heavy_host_bytes, std::memory_order_relaxed);
++}
++
++HeavyScope::HeavyScope() { S().inflight.fetch_add(1, std::memory_order_relaxed); }
++HeavyScope::~HeavyScope() { S().inflight.fetch_sub(1, std::memory_order_relaxed); }
++
++Trip OnThreshold(const Params& params, GuestAddr pc, const uint32_t* code, uint64_t code_hash, const EntryInfo& info) {
++  State& s = S();
++  CountTrip();
++  uint64_t now = 0;
++  if (s.start_ns.load(std::memory_order_relaxed) == 0) {
++    uint64_t zero = 0;
++    now = NowNs();
++    s.start_ns.compare_exchange_strong(zero, now, std::memory_order_relaxed);
++  }
++
++  Record rec{params.base, 0};
++  bool have_record = false;
++  bool negative = false;
++  {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    auto it = s.records.find(pc);
++    if (it != s.records.end()) {
++      rec = it->second;
++      have_record = true;
++    }
++    auto neg = s.negative.find(pc);
++    negative = neg != s.negative.end() && neg->second == code_hash;
++  }
++  const bool forced = info.counter > rec.t0 + 1;  // TranslationCache::TriggerGearShift sets the counter to the base threshold
++  if (forced) s.forced.fetch_add(1, std::memory_order_relaxed);
++  auto settle = [&](std::atomic<uint64_t>& why) {
++    why.fetch_add(1, std::memory_order_relaxed);
++    if (have_record) {
++      std::lock_guard<std::mutex> lock(s.mutex);
++      s.records.erase(pc);
++      s.record_count.store(static_cast<uint32_t>(s.records.size()), std::memory_order_relaxed);
++    }
++    return Trip{Action::kSettle, 0};
++  };
++
++  if (params.heavy_cap_bytes != 0 && s.heavy_bytes.load(std::memory_order_relaxed) >= params.heavy_cap_bytes) return settle(s.settle_cap);
++  if (negative) return settle(s.settle_neg);
++
++  Scan scan = ScanRegion(code, std::min<uint32_t>(info.guest_size / 4, 4096));
++  if (scan.backedge) s.loops.fetch_add(1, std::memory_order_relaxed);
++
++  uint32_t pressure16 = 16;
++  if (s.inflight.load(std::memory_order_relaxed) >= 2) {
++    pressure16 *= 2;
++    s.backoff_inflight.fetch_add(1, std::memory_order_relaxed);
++  }
++  if (params.budget_pct != 0) {
++    if (now == 0) now = NowNs();
++    uint64_t elapsed = now - s.start_ns.load(std::memory_order_relaxed);
++    if (elapsed > 1000000000ull && s.heavy_ns.load(std::memory_order_relaxed) * 100 > elapsed * params.budget_pct) {
++      pressure16 *= 4;
++      s.backoff_time.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  uint32_t need = RequiredExecutions(params.base, info.guest_size / 4, info.host_size, info.guest_size, scan.backedge, pressure16);
++  if (need == kNever) return settle(s.settle_small);
++
++  uint64_t executed = static_cast<uint64_t>(rec.executed) + std::min<uint32_t>(info.counter, rec.t0 + 1);
++  if (!forced && executed < need) {
++    uint64_t remaining = std::min<uint64_t>(need - executed, rec.t0 + 1);
++    {
++      std::lock_guard<std::mutex> lock(s.mutex);
++      s.records[pc] = Record{rec.t0, static_cast<uint32_t>(executed)};
++      s.record_count.store(static_cast<uint32_t>(s.records.size()), std::memory_order_relaxed);
++    }
++    s.deferred.fetch_add(1, std::memory_order_relaxed);
++    return Trip{Action::kDefer, static_cast<uint32_t>(rec.t0 + 1 - remaining)};
++  }
++  if (have_record) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    s.records.erase(pc);
++    s.record_count.store(static_cast<uint32_t>(s.records.size()), std::memory_order_relaxed);
++  }
++  s.geared.fetch_add(1, std::memory_order_relaxed);
++  return Trip{Action::kGearUp, 0};
++}
++
++void ResetForTesting() {
++  State& s = S();
++  std::lock_guard<std::mutex> lock(s.mutex);
++  s.records.clear();
++  s.negative.clear();
++  s.record_count = 0;
++  s.negative_count = 0;
++  s.heavy_bytes = 0;
++  s.heavy_ns = 0;
++  s.start_ns = 0;
++}
++
++}  // namespace berberis::tiering
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+new file mode 100644
+index 0000000..d12e1c3
+--- /dev/null
++++ b/runtime/arm64/tiering_policy.h
+@@ -0,0 +1,120 @@
++/*
++ * apklayer patch (0147): adaptive gear-up policy of the two-gear translator (lite -> heavy tier).
++ *
++ * Without it every lite region gears up after the same number of executions (berberis.gear_threshold, default 1000), wherever
++ * it is, however large, and however often the heavy tier already failed on it. With it the number of executions a region must have
++ * before the heavy tier is asked is
++ *   - lower for regions that contain a backward branch (loops: the counter counts one execution per iteration),
++ *   - higher for straight-line regions, growing with their size (heavy compile cost grows with the size, the benefit per run does not),
++ *   - lower where the lite code expanded a lot (host bytes per guest byte: heavy shrinks it), higher where it is already compact,
++ *   - multiplied when heavy compiles run on several threads at once or take more than a share of the process time (back-off),
++ *   - never reached for tiny straight-line regions, for regions the heavy tier failed or declined before (negative cache keyed by the
++ *     pc and a hash of the guest code) and once the heavy code of the process reaches a byte cap.
++ * The decision is a pure function of its inputs (RequiredExecutions); the only run-time dependent inputs are the back-off ones
++ * (BERBERIS_TIERING_BUDGET_PCT=0 turns the time one off). BERBERIS_TIERING=off / berberis.tiering=off restores the fixed threshold.
++ * BERBERIS_TIERING_STATS=1 / berberis.tiering_stats=1 prints a "TIERING:" line to stderr (at exit and every 512th threshold trip).
++ */
++#ifndef BERBERIS_RUNTIME_ARM64_TIERING_POLICY_H_
++#define BERBERIS_RUNTIME_ARM64_TIERING_POLICY_H_
++
++#include <algorithm>
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::tiering {
++
++inline constexpr uint32_t kNever = 0xffffffffu;
++inline constexpr uint32_t kScanInsns = 128;  // guest instructions the first-gear scan looks at
++
++struct Params {
++  uint32_t base = 1000;           // berberis.gear_threshold
++  uint64_t heavy_cap_bytes = 0;   // 0 = no cap
++  uint32_t budget_pct = 0;        // heavy compile time share of the process time before back-off, 0 = off
++};
++
++struct Scan {
++  uint32_t insns = 0;  // instructions looked at (up to and including the first unconditional terminator)
++  bool backedge = false;  // a conditional/unconditional branch to an address in [start, branch)
++};
++
++// Pure: scans guest words (pc = guest address of code[0]) for a backward in-region branch (B, B.cond, CBZ/CBNZ, TBZ/TBNZ); stops after
++// the first B, BR or RET (the end of a lite region as well, unless the region follows a forward B: then the scan sees a prefix only).
++inline Scan ScanRegion(const uint32_t* code, uint32_t max_insns) {
++  Scan scan;
++  for (uint32_t i = 0; i < max_insns; i++) {
++    uint32_t w = code[i];
++    scan.insns = i + 1;
++    int64_t imm_insns = 0;
++    bool is_branch = true;
++    bool terminator = false;
++    if ((w & 0xFC000000u) == 0x14000000u) {  // B
++      imm_insns = static_cast<int32_t>(w << 6) >> 6;
++      terminator = true;
++    } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {  // B.cond, CBZ/CBNZ
++      imm_insns = static_cast<int32_t>((w >> 5) << 13) >> 13;
++    } else if ((w & 0x7E000000u) == 0x36000000u) {  // TBZ/TBNZ
++      imm_insns = static_cast<int32_t>((w >> 5) << 18) >> 18;
++    } else {
++      is_branch = false;
++      terminator = (w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u;  // RET, BR
++    }
++    if (is_branch && imm_insns < 0 && static_cast<int64_t>(i) + imm_insns >= 0) scan.backedge = true;
++    if (terminator) break;
++  }
++  return scan;
++}
++
++// Executions after which a first-gear region of this scan is counted for gear-up (the threshold emitted into the lite code).
++inline uint32_t FirstThreshold(uint32_t base, const Scan& scan) {
++  if (!scan.backedge) return base;
++  return std::min(base, std::max<uint32_t>(base / 4, 16));
++}
++
++// Executions (total) a lite region must have before the heavy tier is asked, or kNever. `insns` = guest instructions of the lite region,
++// `host_bytes` / `guest_bytes` = its lite code size over its guest size. `pressure16` = 16 for no back-off (2x -> 32, ...).
++inline uint32_t RequiredExecutions(uint32_t base, uint32_t insns, uint64_t host_bytes, uint64_t guest_bytes, bool backedge,
++                                   uint32_t pressure16) {
++  uint64_t e16 = guest_bytes != 0 ? host_bytes * 16 / guest_bytes : 160;  // 16 = host as large as guest, ~220 measured on real apps
++  if (!backedge && (insns < 8 || (e16 != 0 && e16 <= 48))) return kNever;  // nothing for the heavy tier to win
++  uint64_t w16 = backedge ? 4 : 16 + 16 * std::min<uint64_t>(insns, 128) / 32;
++  uint64_t fac16 = e16 == 0 ? 16 : std::clamp<uint64_t>(16 * 160 / e16, 8, 32);
++  w16 = w16 * fac16 / 16;
++  uint64_t need = static_cast<uint64_t>(base) * w16 / 16;
++  need = need * pressure16 / 16;
++  return static_cast<uint32_t>(std::clamp<uint64_t>(need, 1, static_cast<uint64_t>(base) * 64));
++}
++
++bool Enabled();
++Params ParamsFromConfig();
++
++// First gear, before the lite translation of pc: true if the heavy tier failed on this code before (translate settled, no counter).
++bool HasNegative();  // cheap: any region recorded at all (skip hashing when none)
++bool IsNegative(GuestAddr pc, uint64_t code_hash);
++// Threshold to emit for pc (records it when it differs from the base: the handler needs it).
++uint32_t FirstGear(const Params& params, GuestAddr pc, const uint32_t* code, uint32_t max_insns);
++void NoteHeavyFailed(GuestAddr pc, uint64_t code_hash);
++void NoteHeavyDone(bool success, uint64_t heavy_host_bytes, uint64_t elapsed_ns);
++class HeavyScope {  // counts the heavy compiles in flight
++ public:
++  HeavyScope();
++  ~HeavyScope();
++};
++uint64_t NowNs();
++
++enum class Action { kGearUp, kDefer, kSettle };
++struct Trip {
++  Action action;
++  uint32_t new_counter;  // kDefer: the value to put into the region's counter
++};
++struct EntryInfo {
++  uint32_t guest_size, host_size, counter;
++};
++// The counter of a lite region tripped. code = the region's guest words, code_hash = hash of its first 64 words (negative cache key).
++Trip OnThreshold(const Params& params, GuestAddr pc, const uint32_t* code, uint64_t code_hash, const EntryInfo& info);
++
++void ResetForTesting();
++
++}  // namespace berberis::tiering
++
++#endif  // BERBERIS_RUNTIME_ARM64_TIERING_POLICY_H_
+diff --git a/runtime/arm64/tiering_policy_test.cc b/runtime/arm64/tiering_policy_test.cc
+new file mode 100644
+index 0000000..22c73d0
+--- /dev/null
++++ b/runtime/arm64/tiering_policy_test.cc
+@@ -0,0 +1,118 @@
++/* apklayer patch (0147): tests of the adaptive gear-up policy (tiering_policy.h). */
++#include "gtest/gtest.h"
++
++#include "tiering_policy.h"
++
++namespace berberis::tiering {
++namespace {
++
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kRet = 0xd65f03c0;
++
++TEST(TieringPolicy, ScanFindsBackwardBranches) {
++  const uint32_t loop[] = {kNop, kNop, 0x35ffffe0 /* cbnz x0, .-4 */, kRet};
++  Scan scan = ScanRegion(loop, 4);
++  EXPECT_TRUE(scan.backedge);
++  EXPECT_EQ(scan.insns, 4u);
++  const uint32_t b_back[] = {kNop, 0x17ffffff /* b .-4 */, kNop};
++  EXPECT_TRUE(ScanRegion(b_back, 3).backedge);
++  EXPECT_EQ(ScanRegion(b_back, 3).insns, 2u);  // stops after the B
++  const uint32_t straight[] = {kNop, 0x34000040 /* cbz x0, .+8 */, kNop, kRet, kNop};
++  Scan s2 = ScanRegion(straight, 5);
++  EXPECT_FALSE(s2.backedge);
++  EXPECT_EQ(s2.insns, 4u);
++  // a backward branch leaving the scanned prefix is not a loop of the region
++  const uint32_t outside[] = {0x35ffffe0 /* cbnz x0, .-4 */, kRet};
++  EXPECT_FALSE(ScanRegion(outside, 2).backedge);
++  const uint32_t bcond[] = {kNop, 0x54ffffe1 /* b.ne .-4 */, kRet};
++  EXPECT_TRUE(ScanRegion(bcond, 3).backedge);
++  const uint32_t tbz[] = {kNop, 0x3607ffe0 /* tbz w0, #0, .-4 */, kRet};
++  EXPECT_TRUE(ScanRegion(tbz, 3).backedge);
++}
++
++TEST(TieringPolicy, LoopsGearUpSooner) {
++  Scan loop;
++  loop.backedge = true;
++  Scan line;
++  EXPECT_EQ(FirstThreshold(1000, line), 1000u);
++  EXPECT_EQ(FirstThreshold(1000, loop), 250u);
++  EXPECT_EQ(FirstThreshold(40, loop), 16u);
++  EXPECT_EQ(FirstThreshold(8, loop), 8u);
++}
++
++TEST(TieringPolicy, RequiredExecutions) {
++  // neutral expansion (e16 = 160, i.e. 10x): a 32-insn straight-line region needs 2x the base, a loop a quarter.
++  EXPECT_EQ(RequiredExecutions(1000, 32, 32 * 4 * 10, 32 * 4, false, 16), 2000u);
++  EXPECT_EQ(RequiredExecutions(1000, 32, 32 * 4 * 10, 32 * 4, true, 16), 250u);
++  // bigger straight-line regions need more, up to 5x
++  EXPECT_GT(RequiredExecutions(1000, 64, 64 * 40, 64 * 4, false, 16), RequiredExecutions(1000, 32, 32 * 40, 32 * 4, false, 16));
++  EXPECT_EQ(RequiredExecutions(1000, 1000, 1000 * 40, 1000 * 4, false, 16), 5000u);
++  // large expansion promotes sooner, compact lite code later
++  EXPECT_LT(RequiredExecutions(1000, 32, 32 * 4 * 20, 32 * 4, false, 16), 2000u);
++  EXPECT_GT(RequiredExecutions(1000, 32, 32 * 4 * 5, 32 * 4, false, 16), 2000u);
++  // never: tiny straight-line, or lite already compact (< 3x)
++  EXPECT_EQ(RequiredExecutions(1000, 7, 7 * 40, 28, false, 16), kNever);
++  EXPECT_EQ(RequiredExecutions(1000, 32, 32 * 4 * 2, 32 * 4, false, 16), kNever);
++  EXPECT_NE(RequiredExecutions(1000, 4, 4 * 40, 16, true, 16), kNever);  // a tiny loop is still a candidate
++  // back-off multiplies, bounded by 64x the base
++  EXPECT_EQ(RequiredExecutions(1000, 32, 32 * 40, 32 * 4, false, 64), 8000u);
++  EXPECT_EQ(RequiredExecutions(1000, 1000, 1000 * 40, 4000, false, 1 << 20), 64000u);
++}
++
++TEST(TieringPolicy, DefersThenGearsUp) {
++  ResetForTesting();
++  Params p;
++  p.base = 100;
++  static const uint32_t code[64] = {kNop};  // 64 nops: straight-line, 64 insns
++  const GuestAddr pc = 0x1000;
++  uint32_t t0 = FirstGear(p, pc, code, 64);
++  EXPECT_EQ(t0, 100u);
++  EntryInfo info{64 * 4, 64 * 4 * 10, t0 + 1};
++  // 64 insns, e16 = 160: w16 = 16 + 32 = 48 -> 300 executions needed: two deferrals (101, 202), gear up at 303
++  Trip t = OnThreshold(p, pc, code, 1, info);
++  ASSERT_EQ(t.action, Action::kDefer);
++  EXPECT_EQ(t.new_counter, 0u);
++  info.counter = t.new_counter + 101;
++  t = OnThreshold(p, pc, code, 1, info);
++  ASSERT_EQ(t.action, Action::kDefer);
++  EXPECT_EQ(t.new_counter, 101u - 98u);  // 98 executions remain
++  info.counter = 101;
++  t = OnThreshold(p, pc, code, 1, info);
++  EXPECT_EQ(t.action, Action::kGearUp);
++}
++
++TEST(TieringPolicy, NegativeCacheCapAndSmall) {
++  ResetForTesting();
++  Params p;
++  p.base = 100;
++  static const uint32_t code[64] = {kNop};
++  EntryInfo info{64 * 4, 64 * 4 * 10, 101};
++  EXPECT_FALSE(HasNegative());
++  NoteHeavyFailed(0x2000, 77);
++  EXPECT_TRUE(HasNegative());
++  EXPECT_TRUE(IsNegative(0x2000, 77));
++  EXPECT_FALSE(IsNegative(0x2000, 78));  // other code at the same pc
++  EXPECT_EQ(OnThreshold(p, 0x2000, code, 77, info).action, Action::kSettle);
++  EXPECT_NE(OnThreshold(p, 0x2000, code, 78, info).action, Action::kSettle);
++  // tiny straight-line region never gears up
++  EntryInfo tiny{4 * 4, 4 * 40, 101};
++  EXPECT_EQ(OnThreshold(p, 0x3000, code, 1, tiny).action, Action::kSettle);
++  // byte cap
++  p.heavy_cap_bytes = 1000;
++  NoteHeavyDone(true, 1000, 5);
++  EXPECT_EQ(OnThreshold(p, 0x4000, code, 1, info).action, Action::kSettle);
++}
++
++TEST(TieringPolicy, LoopRegionThresholdIsRecorded) {
++  ResetForTesting();
++  Params p;
++  p.base = 1000;
++  const uint32_t loop[] = {kNop, kNop, 0x35ffffe0, kRet};
++  EXPECT_EQ(FirstGear(p, 0x5000, loop, 4), 250u);
++  // trips at 251 executions; a 4-insn loop needs base/4 = 250 -> gears up at the first trip
++  EntryInfo info{16, 16 * 10, 251};
++  EXPECT_EQ(OnThreshold(p, 0x5000, loop, 1, info).action, Action::kGearUp);
++}
++
++}  // namespace
++}  // namespace berberis::tiering
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..96805e5 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -18,7 +18,9 @@
+ 
+ #include "dump_hook.h"  // apklayer patch (0083)
+ #include "gate_trace.h"  // apklayer patch (0071)
++#include "tiering_policy.h"  // apklayer patch (0147)
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -349,8 +351,20 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   return HeavyOptimizeAndInstallRegion(pc, UseGearUpCostModel());
+ }
+ 
++// apklayer patch (0147): hash of the first guest words at pc (the negative cache key of the tiering policy).
++uint64_t TieringCodeHash(GuestAddr pc) {
++  const uint32_t* code = ToHostAddr<const uint32_t>(pc);
++  size_t n = std::min<size_t>(64, GetExecutableRegionSize(pc) / 4);
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (size_t i = 0; i < n; i++) {
++    h = (h ^ code[i]) * 0x100000001b3ull;
++  }
++  return h;
++}
++
++// skip_heavy (apklayer patch (0147)): the tiering policy declined the heavy tier for this hot region; settle on lite code right away.
+ template <TranslationGear kGear = TranslationGear::kFirst>
+-void TranslateRegion(GuestAddr pc) {
++void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+ 
+   GuestCodeEntry* entry;
+@@ -390,7 +404,14 @@ void TranslateRegion(GuestAddr pc) {
+     // Hot region gearing up: try the optimizing tier; if the heavy frontend
+     // bails on an instruction it does not yet handle, re-lite so the hot region
+     // stays JIT-compiled; only then interpret.
+-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
++    if (!skip_heavy) {
++      // apklayer patch (0147): account the heavy compile (in flight, time, code bytes); remember a failure (negative cache).
++      tiering::HeavyScope heavy_scope;
++      uint64_t t_start = tiering::NowNs();
++      std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
++      tiering::NoteHeavyDone(success && kind == kHeavyOptimized, host_code_piece.size, tiering::NowNs() - t_start);
++      if (!success && tiering::Enabled()) tiering::NoteHeavyFailed(pc, TieringCodeHash(pc));
++    }
+     if (!success) {
+       // The region is hot and settles on the lite tier for good (no
+       // self-profiling), so let a loop back to its start run in-region.
+@@ -408,6 +429,17 @@ void TranslateRegion(GuestAddr pc) {
+     if (g_translation_mode == TranslationMode::kTwoGear) {
+       params.enable_self_profiling = true;
+       params.counter_location = &entry->invocation_counter;
++      if (tiering::Enabled()) {
++        // apklayer patch (0147): loops count sooner; a region the heavy tier failed on before is translated settled (no counter).
++        const tiering::Params tp = tiering::ParamsFromConfig();
++        if (tiering::HasNegative() && tiering::IsNegative(pc, TieringCodeHash(pc))) {
++          params.enable_self_profiling = false;
++          params.allow_in_region_loops = true;
++        } else {
++          params.counter_threshold = tiering::FirstGear(
++              tp, pc, ToHostAddr<const uint32_t>(pc), static_cast<uint32_t>(GetExecutableRegionSize(pc) / 4));
++        }
++      }
+     }
+     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
+   }
+@@ -532,7 +564,26 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+-  TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
++  GuestAddr pc = state->cpu.insn_addr;
++  bool skip_heavy = false;
++  if (tiering::Enabled()) {
++    // apklayer patch (0147): adaptive gear-up (tiering_policy.h): defer (re-arm the counter), settle on lite, or go on to the heavy tier.
++    TranslationCache* cache = TranslationCache::GetInstance();
++    TranslationCache::GearUpInfo info;
++    if (cache->GetGearUpInfo(pc, &info)) {
++      tiering::Trip trip = tiering::OnThreshold(tiering::ParamsFromConfig(),
++                                                pc,
++                                                ToHostAddr<const uint32_t>(pc),
++                                                TieringCodeHash(pc),
++                                                {info.guest_size, info.host_size, info.counter});
++      if (trip.action == tiering::Action::kDefer) {
++        cache->RearmGearUp(pc, trip.new_counter);
++        return;
++      }
++      skip_heavy = trip.action == tiering::Action::kSettle;
++    }
++  }
++  TranslateRegion<TranslationGear::kSecond>(pc, skip_heavy);
+ }
+ 
+ // apklayer patch (0071): the weak seam of MakeTrampolineCallable (callee names of the gate trace).
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e..dbe41e8 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -173,6 +173,15 @@ class TranslationCache {
+   // target.
+   void TriggerGearShift(GuestAddr target, size_t range);
+ 
++  // apklayer patch (0147): sizes and counter of the lite region at pc (false if pc has no kLiteTranslated entry), and a new counter value for it.
++  struct GearUpInfo {
++    uint32_t guest_size;
++    uint32_t host_size;
++    uint32_t counter;
++  };
++  [[nodiscard]] bool GetGearUpInfo(GuestAddr pc, GearUpInfo* info);
++  bool RearmGearUp(GuestAddr pc, uint32_t counter);
++
+   [[nodiscard]] const std::atomic<std::atomic<HostCodeAddr>*>* main_table_ptr() const {
+     return address_map_.main_table();
+   }
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index c9a2e9a..c2d1895 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -362,4 +362,26 @@ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+   }
+ }
+ 
++// apklayer patch (0147)
++bool TranslationCache::GetGearUpInfo(GuestAddr pc, GearUpInfo* info) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    return false;
++  }
++  *info = {entry->guest_size, entry->host_size, entry->invocation_counter};
++  return true;
++}
++
++// apklayer patch (0147): the lite code increments the counter without a lock; a concurrent increment may be lost, which only delays the next trip.
++bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    return false;
++  }
++  *std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter) = counter;
++  return true;
++}
++
+ }  // namespace berberis

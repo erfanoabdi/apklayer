@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-30: patches 0131-0148 (fourth offline batch, 18 agents) and a hand-merged 0100-0130 tree
+
+- 18 new risky patches, on by default with off switches, list and risks in `docs/PATCHES.md`. Not built, not run. They apply only to the merged tree saved as `docs/wip/binary_translation-merged-0100-0130.diff` (466 KB; 25 of the 31 patches merged by `patch -F1` plus hand edits; left out 0102 0106 0116 0117 0120). The earlier "no failed hunks" count of the first fuzzy pass was wrong for patches without `diff --git` headers (my script skipped them); the second pass is the real one. Estimates only (about 8-15% less lite code from 0100-0130, a few percent more from the new batch); nothing measured.
+
 ## 2026-11-30: stacking check of patches 0100-0130 in the merge order (scratch copy on the server, deleted; nothing changed in the tree)
 
 - Applied one after another with `git apply`, failed ones skipped: 8 of 26 applied (0114 0107 0111 0100 0101 0112 0127 0128); 18 failed (0109 0108 0115 0110 0105 0118 0103 0119 0121 0113 0122 0116 0123 0124 0125 0126 0129 0130). Run used 0115 (not 0120), no 0102/0106, 0116 for RET. Failures are context mismatches in lite_translator.cc/.h, lite_translate_region.cc and the tail of lite_translate_region_exec_tests.cc (all patches append there); the skipping cascades. Real overlaps: 0109 vs 0107/0111, 0123 vs 0130, 0130 vs 0121, 0115/0110/0122 in lite_translator.h. Next: merge by hand in rounds, starting with the immediates.

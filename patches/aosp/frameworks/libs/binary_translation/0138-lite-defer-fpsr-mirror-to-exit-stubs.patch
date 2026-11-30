@@ -1,0 +1,379 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite: defer the MXCSR->FPSR mirror from every region exit to the exits to C++
+
+What: the lite translator emitted a ~14-instruction mirror (stmxcsr, 3 bit-field remaps, or into cpu.emulated_fpsr; ~45 bytes) at every
+region exit, recovery stub and cold exit of a region that did any FP/SIMD arithmetic. Now it emits none (LiteTranslator::
+EmitMxcsrToFpsrMirror returns at once; ExitRegionIndirect loses its 16-byte rsp spill scaffold). The same mirror code runs instead where
+generated code really calls into C++, where the caller-saved MXCSR flags could be clobbered: (1) END_GENERATED_CODE in
+runtime_library_x86_64.cc (arm64 guest branch; all berberis_entry_* exits, so also the NotTranslated/pending-signal/Stop paths),
+(2) berberis_entry_Interpret, (3) GenTrampolineAdaptor (guest->host calls, code_gen_lib.cc, arm64 guest only), (4) direct SVC keeps its
+inline mirror (forced). Region-to-region jumps (chained, low slot, dispatch tail) no longer mirror, the flags ride in MXCSR until the
+next exit to C++. Switch: berberis.lite_fpsr_defer=off / BERBERIS_LITE_FPSR_DEFER=off (the stubs then mirror too, idempotent OR).
+Tests: lite_translate_region_fpsr_defer_tests.cc (new), the old fpsr_mirror tests pin the switch to off.
+
+FPSR cumulative-flag behaviour that changes (exactly):
+ a) Mirror timing: emulated_fpsr is up to date only after an exit to C++ (it was up to date after each region exit). Only C++ reads it
+    (interpreter MRS, signal frame, ptrace-style readers), all after an exit, so no guest-visible change.
+ b) Every exit to C++ now ORs the live MXCSR flags, also from regions without FP work and from the trampoline adaptor and the
+    interpreter entry. Flags set in MXCSR by host C++ (runtime/libm code that ran between) can therefore reach guest FPSR where an
+    integer-only region used to skip the mirror (spurious IXC/IOC; sticky bits, guests rarely test them). The MRS read already OR-ed live
+    MXCSR, so this is the same class of leak.
+ c) Flags raised by a region and then cleared by host code before the next exit to C++ without passing a stub: only a host function
+    called by the trampoline, which is now mirrored first. No loss.
+ d) Not changed: the flag mapping, MSR FPSR write clearing MXCSR, direct SVC, FPCR handling, heavy tier (it now gets the stub mirror too).
+
+Risk: (1) any path leaving generated code for C++ not through a stub or the trampoline adaptor loses flags of FP work before it (found
+none: heavy EmitSyscall never mirrored; lite Svc forced). (2) the stub clobbers rcx/rdx/rax after insn_addr and the optimized-ABI stores
+(r8-r13 untouched); [rsp] is inside the reserved frame as for the old mirror. (3) the arm64 define must reach code_gen_lib (cflags
+of berberis_arm_or_arm64_defaults: yes for x86_64 hosts). Cannot be built here.
+Expected gain (estimate): 45 bytes per exit of FP regions (cold exits, recovery stubs included), 2-4% of host code of FP-heavy hot code,
+and one stmxcsr plus ~12 ALU ops per executed region transition; the cost moves to slow exits (~14 insns on each exit to C++).
+How to test: tests/run for the lite fp groups; gtest Arm64LiteFpsrDeferTest.*, Arm64LiteFpsrMirrorTest.*; guest: fdiv by zero, MRS FPSR
+after a chained loop of FP regions.
+Dependencies/overlap: touches EmitMxcsrToFpsrMirror and the exit paths also edited by 0100/0118/0123 (cold exits, recovery stubs):
+the hunks are only the function head and ExitRegionIndirect/Svc lines. Scalar FP lowering (FCMP/FCSEL/FMADD/movaps) NOT changed here.
+
+---
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 7415891..017e1b8 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -56,6 +56,29 @@ void EmitCheckSignalsAndMaybeReturn(x86_64::Assembler* as) {
+   as->Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// apklayer patch (0138): the lite translator no longer mirrors MXCSR exception bits into emulated_fpsr at every region exit (see
++// LiteFpsrDeferEnabled). Calls into C++ that do not leave generated code through a berberis_entry_* stub (the trampoline adaptor below)
++// mirror here instead. Same code as LiteTranslator::EmitMxcsrToFpsrMirror; rax, rcx, rdx are free at a region boundary and [rsp] is in
++// the frame reserved by berberis_RunGeneratedCode.
++void EmitMxcsrToFpsrMirror(x86_64::Assembler* as) {
++  as->Stmxcsr({.base = as->rsp, .disp = 0});
++  as->Movzxbl(as->rax, {.base = as->rsp, .disp = 0});
++  as->Andl(as->rax, int32_t{0x3F});
++  as->Movl(as->rdx, as->rax);
++  as->Andl(as->rdx, int32_t{0x01});
++  as->Movl(as->rcx, as->rax);
++  as->Shrl(as->rcx, int8_t{1});
++  as->Andl(as->rcx, int32_t{0x1E});
++  as->Orl(as->rdx, as->rcx);
++  as->Movl(as->rcx, as->rax);
++  as->Shll(as->rcx, int8_t{6});
++  as->Andl(as->rcx, int32_t{0x80});
++  as->Orl(as->rdx, as->rcx);
++  as->Orl({.base = as->rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.emulated_fpsr))}, as->rdx);
++}
++#endif
++
+ }  // namespace
+ 
+ void GenTrampolineAdaptor(MachineCode* mc,
+@@ -81,6 +104,9 @@ void GenTrampolineAdaptor(MachineCode* mc,
+   }
+ 
+   EmitStoreMappedRegsIfNeeded(&as);
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  EmitMxcsrToFpsrMirror(&as);  // apklayer patch (0138)
++#endif
+ 
+   // void Trampoline(void*, ThreadState*);
+   as.Movq(as.rdi, reinterpret_cast<intptr_t>(callee));
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..c5b0559 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -86,6 +86,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_exec_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_recovery_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
++        "arm64_to_x86_64/lite_translate_region_fpsr_defer_tests.cc",  // apklayer patch (0138)
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_defer_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_defer_tests.cc
+new file mode 100644
+index 0000000..0a4afb7
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_defer_tests.cc
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0138): the MXCSR -> FPSR mirror is not in the lite region exits (berberis.lite_fpsr_defer, on by default); the exit
++// stub berberis_entry_* does it when the generated code leaves for C++. The region has no stmxcsr, the FPSR flags still arrive.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <xmmintrin.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kLdrQ0X0 = 0x3dc00000;     // ldr q0, [x0]
++constexpr uint32_t kFdivS0S0S1 = 0x1e211800;  // fdiv s0, s0, s1
++constexpr uint32_t kAddX4X4Imm1 = 0x91000484;  // add x4, x4, #1
++constexpr uint64_t kFpsrDzc = 1u << 1;
++constexpr uint64_t kFpsrIxc = 1u << 4;
++constexpr uint32_t kMxcsrFlags = 0x3f;
++constexpr uint32_t kMxcsrPe = 1u << 5;
++constexpr uint8_t kStmxcsrRsp[] = {0x0f, 0xae, 0x1c, 0x24};
++
++class Arm64LiteFpsrDeferTest : public ::testing::Test {
++ protected:
++  void SetUp() override { g_lite_fpsr_defer_override = 1; }
++  void TearDown() override { g_lite_fpsr_defer_override = -1; }
++
++  template <size_t N>
++  HostCode Translate(const uint32_t (&code)[N], bool* has_mirror) {
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false});
++    EXPECT_TRUE(success);
++    const uint8_t* bytes = machine_code.AddrAs<uint8_t>(0);
++    const uint32_t size = machine_code.install_size();
++    *has_mirror = false;
++    for (uint32_t i = 0; i + sizeof(kStmxcsrRsp) <= size; ++i) {
++      if (memcmp(bytes + i, kStmxcsrRsp, sizeof(kStmxcsrRsp)) == 0) {
++        *has_mirror = true;
++      }
++    }
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void Run(HostCode host_code, GuestAddr stop_pc, uint32_t mxcsr_flags) {
++    _mm_setcsr((_mm_getcsr() & ~kMxcsrFlags) | mxcsr_flags);
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
++  }
++
++  ThreadState state_{};
++};
++
++TEST_F(Arm64LiteFpsrDeferTest, RegionHasNoMirrorStubStillReportsDivideByZero) {
++  static const uint32_t code[] = {kLdrQ0X0, kFdivS0S0S1, kAddX4X4Imm1};
++  bool has_mirror = true;
++  HostCode host_code = Translate(code, &has_mirror);
++  EXPECT_FALSE(has_mirror);
++
++  alignas(16) static float src[4] = {1.0f, 0.0f, 0.0f, 0.0f};
++  state_.cpu.x[0] = ToGuestAddr(src);
++  memset(&state_.cpu.v[1], 0, sizeof(state_.cpu.v[1]));  // s1 = +0.0
++  state_.cpu.emulated_fpsr = 0;
++  Run(host_code, ToGuestAddr(&code[3]), 0);
++  EXPECT_EQ(state_.cpu.emulated_fpsr & kFpsrDzc, kFpsrDzc);
++}
++
++TEST_F(Arm64LiteFpsrDeferTest, MxcsrFlagIsMirroredAtEveryExitToCpp) {
++  // The documented change: a flag in MXCSR reaches FPSR at any exit to C++, also from a region without FP work (inexact here).
++  static const uint32_t code[] = {kAddX4X4Imm1};
++  bool has_mirror = true;
++  HostCode host_code = Translate(code, &has_mirror);
++  EXPECT_FALSE(has_mirror);
++  state_.cpu.emulated_fpsr = 0;
++  Run(host_code, ToGuestAddr(&code[1]), kMxcsrPe);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, kFpsrIxc);
++}
++
++TEST_F(Arm64LiteFpsrDeferTest, OffSwitchRestoresPerExitMirror) {
++  g_lite_fpsr_defer_override = 0;
++  static const uint32_t code[] = {kLdrQ0X0, kFdivS0S0S1};
++  bool has_mirror = false;
++  Translate(code, &has_mirror);
++  EXPECT_TRUE(has_mirror);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+index 796b2f3..78a520e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+@@ -43,8 +43,13 @@ constexpr uint32_t kMxcsrPe = 1u << 5;
+ // stmxcsr [rsp], the mirror's first instruction.
+ constexpr uint8_t kStmxcsrRsp[] = {0x0f, 0xae, 0x1c, 0x24};
+ 
++// apklayer patch (0138): these tests describe the per-exit mirror (berberis.lite_fpsr_defer=off); the deferred one is tested in
++// lite_translate_region_fpsr_defer_tests.cc.
+ class Arm64LiteFpsrMirrorTest : public ::testing::Test {
+  protected:
++  void SetUp() override { g_lite_fpsr_defer_override = 0; }
++  void TearDown() override { g_lite_fpsr_defer_override = -1; }
++
+   template <size_t N>
+   HostCode Translate(const uint32_t (&code)[N], bool* has_mirror) {
+     GuestAddr start = ToGuestAddr(code);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..7123f71 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -70,7 +70,13 @@ using Condition = LiteTranslator::Condition;
+ // region boundary) and a 4-byte slot at [rsp] inside the JIT region's
+ // kFrameSizeAtTranslatedCode-byte frame (already reserved by
+ // berberis_RunGeneratedCode).
+-void LiteTranslator::EmitMxcsrToFpsrMirror() {
++void LiteTranslator::EmitMxcsrToFpsrMirror(bool force) {
++  // apklayer patch (0138): deferred. Every exit of generated code to C++ (berberis_entry_* in runtime_library_x86_64.cc, trampoline
++  // adaptors in code_gen_lib.cc) now performs this same mirror itself, while the region's MXCSR bits are still intact, so the region
++  // exits that only jump to another region need none. A direct SVC calls C++ without leaving, so it forces the mirror.
++  if (!force && LiteFpsrDeferEnabled()) {
++    return;
++  }
+   // skip mirror entirely if no SIMD/FP op was emitted in
+   // the region: MXCSR cannot have been dirtied by this region, so the mirror
+   // would only OR in already-stale bits (which are no-ops) at significant
+@@ -129,7 +135,7 @@ void LiteTranslator::Svc(uint16_t imm) {
+   // ends the region (like Branch). It does NOT exit to the SVC's own PC, which
+   // is what made an earlier attempt loop forever.
+   StoreMappedRegs();
+-  EmitMxcsrToFpsrMirror();
++  EmitMxcsrToFpsrMirror(/* force */ true);  // apklayer patch (0138): RunGuestSyscall is called, not exited to
+   is_region_end_reached_ = true;
+   EmitSyscall(&as_, GetInsnAddr());
+ }
+@@ -331,7 +337,7 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
+   StoreMappedRegs();
+   // skip the mirror-spill scaffolding entirely when no
+   // FP/SIMD work happened in this region (see EmitMxcsrToFpsrMirror comment).
+-  if (!fp_dirty_) {
++  if (!fp_dirty_ || LiteFpsrDeferEnabled()) {  // apklayer patch (0138): deferred mirror needs no spill
+     // Move target to rax directly; no spill needed.
+     if (target != as_.rax) {
+       as_.Movq(as_.rax, target);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..e40fa72 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -288,7 +288,8 @@ class LiteTranslator {
+   // positions. Called from every region-exit path: System V x86_64 ABI lets
+   // C++ runtime callees clobber MXCSR exception bits, so the capture must
+   // happen here in JIT context, not in the interpreter MRS-FPSR handler.
+-  void EmitMxcsrToFpsrMirror();
++  // apklayer patch (0138): `force` mirrors even when the mirror is deferred to the exit stubs (calls into C++ that do not leave through one).
++  void EmitMxcsrToFpsrMirror(bool force = false);
+ 
+   //
+   // Instruction implementations.
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c6a86f8..27b9a7d 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ #define BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
+ 
++#include <atomic>
+ #include <cstring>
+ #include <tuple>
+ 
+@@ -67,6 +68,20 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0138): the MXCSR -> FPSR mirror is not emitted at every lite region exit; the exits of generated code to C++ (the
++// berberis_entry_* stubs in runtime_library_x86_64.cc, the trampoline adaptors) mirror once instead. Unless berberis.lite_fpsr_defer=off
++// (env BERBERIS_LITE_FPSR_DEFER=off). g_lite_fpsr_defer_override is the test switch: -1 = follow the setting, 0 = off, 1 = on.
++inline std::atomic<int> g_lite_fpsr_defer_override{-1};
++inline bool LiteFpsrDeferEnabled() {
++  const int override_value = g_lite_fpsr_defer_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FPSR_DEFER", "berberis.lite_fpsr_defer");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+diff --git a/runtime/runtime_library/runtime_library_x86_64.cc b/runtime/runtime_library/runtime_library_x86_64.cc
+index 5770dbc..7a87c3e 100644
+--- a/runtime/runtime_library/runtime_library_x86_64.cc
++++ b/runtime/runtime_library/runtime_library_x86_64.cc
+@@ -21,6 +21,24 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ 
++// apklayer patch (0138): MXCSR exception bits -> emulated_fpsr at ARM FPSR positions (same mapping as LiteTranslator::EmitMxcsrToFpsrMirror),
++// run by every exit of generated code to C++ before C++ can clobber the caller-saved MXCSR flags. Uses rax, rcx, rdx and [rsp] (inside the
++// reserved frame); operand [Fpsr] must be offsetof(ThreadState, cpu.emulated_fpsr).
++#define MXCSR_TO_FPSR_ASM \
++  "stmxcsr (%%rsp)\n" \
++  "movzbl (%%rsp), %%eax\n" \
++  "and $0x3f, %%eax\n" \
++  "mov %%eax, %%edx\n" \
++  "and $1, %%edx\n" \
++  "mov %%eax, %%ecx\n" \
++  "shr $1, %%ecx\n" \
++  "and $0x1e, %%ecx\n" \
++  "or %%ecx, %%edx\n" \
++  "shl $6, %%eax\n" \
++  "and $0x80, %%eax\n" \
++  "or %%eax, %%edx\n" \
++  "or %%edx, %[Fpsr](%%rbp)\n"
++
+ // Perform all the steps needed to exit generated code except return, which is
+ // up to the users of this macro. The users of this macro may choose to perform
+ // a sibling call as necessary.
+@@ -39,6 +57,7 @@
+       "mov %%r12, %[X4](%%rbp)\n"                                       \
+       "mov %%r13, %[X5](%%rbp)\n"                                       \
+       "1:\n"                                                            \
++      MXCSR_TO_FPSR_ASM                                                 \
+       /* Set kOutsideGeneratedCode residence. */                        \
+       "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"             \
+                                                                         \
+@@ -67,6 +86,7 @@
+       [X3] "p"(offsetof(berberis::ThreadState, cpu.x[19])),             \
+       [X4] "p"(offsetof(berberis::ThreadState, cpu.x[30])),             \
+       [X5] "p"(offsetof(berberis::ThreadState, cpu.sp)),                \
++      [Fpsr] "p"(offsetof(berberis::ThreadState, cpu.emulated_fpsr)),   \
+       [Residence] "p"(offsetof(berberis::ThreadState, residence)),      \
+       [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),      \
+       [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode))
+@@ -223,6 +243,9 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+   asm(
+     // Sync insn_addr.
+     "mov %%rax, %[InsnAddr](%%rbp)\n"
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    MXCSR_TO_FPSR_ASM  // apklayer patch (0138)
++#endif
+     // Set kOutsideGeneratedCode residence.
+     "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"
+ 
+@@ -242,6 +265,9 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+ 
+     "jmp *%%rcx\n"
+     ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)),
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    [Fpsr] "p"(offsetof(berberis::ThreadState, cpu.emulated_fpsr)),  // apklayer patch (0138)
++#endif
+     [Residence] "p"(offsetof(berberis::ThreadState, residence)),
+     [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),
+     [InsideGeneratedCode] "J"(berberis::kInsideGeneratedCode),

@@ -1,0 +1,724 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite tier known value width of guest registers (0134, berberis.lite_known_bits, default ON)
+
+WHAT: per mapped guest register the translator remembers a fact about its VALUE: "below 2^zx" (zx <= 32 = upper half zero) and "equals the sign extension of its low
+32 bits". Facts come from the translator's own result code (LDRB/LDRH/LDR W/LDRSW/LDRSB/LDRSH widths, UBFM/SBFM field widths, AND-immediate masks, every W-form
+add/sub/logical result: the 32-bit x86 forms zero-extend, Copy32, 0130 constants) and go to SetReg through a pending fact keyed by result register + guest pc (like 0107's
+pending_const_). Consumers drop work the fact makes redundant and return the SOURCE register: UXTB/UXTH/UBFX #0/UXTW/SXTB/SXTH/SXTW/SBFX #0/AND-imm that keep every possible
+bit, and MOV Wd,Wn of a zero-extended value emit nothing (Rd == Rn) or one mov instead of copy+movzx+mov; ADD/SUB (extended register) skips the extension (operand used as it
+is) and `add xd, xn, wm, uxtw|sxtw #0..3` of a known operand is ONE lea; UMADDL/SMADDL skip the extension copy of an operand (the known one goes second). Narrower/other x86
+forms were checked and are already used (compares, TST, CBZ W, W ALU ops use cmpl/testl/32-bit ops); nothing widens a W compare to 64 in this tree.
+RISK: HIGH (a wrong fact silently corrupts a register). Argued in lite_translator_known_bits.inc: facts are tied to a slot and die in KillConst, which every writer of a
+guest register calls (SetReg, and 0130's direct add/sub writer); MOVK's in-place update ends in SetReg with no pending fact -> unknown; a fact is read only through
+TbiMappedSlotOf (the mapped register of a slot at that moment, never SP, never temporaries, hand-placed atomic/SIMD registers carry none); regions are straight-line (loop
+head and fresh translator start unknown; exits leave); generic MOV Xd,Xm does NOT copy facts (SetReg of a mapped register could be a hand-placed one). Known 0130 constants
+answer from their value. Identity results are the unchanged source register; ANDS never takes the identity (flags). Everything is gated by kb_enabled_: off = old code paths.
+GAIN: estimate 1-3% fewer host instructions in lite code (byte loads + masks, hash/CRC loops, array indexing `add x, x, w, uxtw #n`, 32x32->64 multiplies); every removed
+instruction is also a removed dependency. NOT BUILT, NOT MEASURED.
+TEST: new lite_translate_region_known_bits_tests.cc (--gtest_filter='LiteKnownBits0134*'): JIT switch off vs on vs interpreter, registers started with garbage upper halves:
+loaded bytes/halves then uxt/and/sxt (identity and not), ldrsw+sxtw/uxtw/mov w, add/sub extended (lea, flags, sub, W form, unknown operand), umaddl/smaddl operand
+combinations, facts dying at the next write. Then the lite exec tests and differential fuzzers. UNVERIFIED: compiles only by reading (no build in this session).
+OFF: BERBERIS_LITE_KNOWN_BITS=off or property berberis.lite_known_bits=off (default ON, read once). Tests use g_lite_known_bits_override (-1 follow, 0 off, 1 on).
+DEPENDS ON 0130 (const_known_/const_val_, KillConst hook), 0115 (TbiMappedSlotOf). OVERLAPS: 0107/0109 (AddSubImm/AddSubShiftedReg lea forms are wrapped, not changed),
+0130 (KillConst gets one line; SetReg gets 3 lines next to its KillConst), 0125/0123 none. Other 0131-0148 patches touching Bitfield/LogicalImm/Load/AddSubExtendedReg/
+DataProc3Src/Copy32/SetReg: the originals are renamed to *Impl and wrapped, so a text conflict is on the signature lines only.
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..cab77bb 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_known_bits_tests.cc",  // apklayer patch (0134)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_known_bits_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_known_bits_tests.cc
+new file mode 100644
+index 0000000..fcd1f9a
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_known_bits_tests.cc
+@@ -0,0 +1,181 @@
++// apklayer patch (0134): known value width of guest registers (lite_translator_known_bits.inc). Every case runs through the JIT with the
++// switch off and on and through the interpreter; x0-x30, SP, NZCV, the stop address and the memory the code touches must be identical.
++// The registers start with garbage in the upper halves, so a dropped extension shows.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_known_bits_override;
++
++namespace {
++
++constexpr uint32_t Ldr(uint8_t size, uint8_t opc, uint8_t rt, uint8_t rn, uint32_t disp) {
++  return (uint32_t{size} << 30) | 0x39000000u | (uint32_t{opc} << 22) | ((disp >> size) << 10) | (uint32_t{rn} << 5) | rt;
++}
++constexpr uint32_t Bfm(bool sf, bool is_signed, uint8_t immr, uint8_t imms, uint8_t rn, uint8_t rd) {
++  return (uint32_t{sf} << 31) | (is_signed ? 0x13000000u : 0x53000000u) | (uint32_t{sf} << 22) | (uint32_t{immr} << 16) |
++         (uint32_t{imms} << 10) | (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t LogImm(bool sf, uint8_t opc, uint8_t n, uint8_t immr, uint8_t imms, uint8_t rn, uint8_t rd) {
++  return (uint32_t{sf} << 31) | (uint32_t{opc} << 29) | 0x12000000u | (uint32_t{n} << 22) | (uint32_t{immr} << 16) | (uint32_t{imms} << 10) |
++         (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t OrrReg(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
++  return (uint32_t{sf} << 31) | 0x2A000000u | (uint32_t{rm} << 16) | (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t AddSubReg(bool sf, bool sub, bool set_flags, uint8_t rd, uint8_t rn, uint8_t rm) {
++  return (uint32_t{sf} << 31) | (uint32_t{sub} << 30) | (uint32_t{set_flags} << 29) | 0x0B000000u | (uint32_t{rm} << 16) | (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t AddSubImm(bool sf, bool sub, uint8_t rd, uint8_t rn, uint16_t imm12) {
++  return (uint32_t{sf} << 31) | (uint32_t{sub} << 30) | 0x11000000u | (uint32_t{imm12} << 10) | (uint32_t{rn} << 5) | rd;
++}
++// ADD/SUB (extended register): option = UXTB 0, UXTH 1, UXTW 2, UXTX 3, SXTB 4, SXTH 5, SXTW 6, SXTX 7.
++constexpr uint32_t AddSubExt(bool sf, bool sub, bool set_flags, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t option, uint8_t imm3) {
++  return (uint32_t{sf} << 31) | (uint32_t{sub} << 30) | (uint32_t{set_flags} << 29) | 0x0B200000u | (uint32_t{rm} << 16) |
++         (uint32_t{option} << 13) | (uint32_t{imm3} << 10) | (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t Madd3(uint32_t base, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
++  return base | (uint32_t{rm} << 16) | (uint32_t{ra} << 10) | (uint32_t{rn} << 5) | rd;
++}
++constexpr uint32_t kSmaddl = 0x9B200000u;
++constexpr uint32_t kUmaddl = 0x9BA00000u;
++
++// Runs code with the switch off, on, and in the interpreter, then compares.
++void Differential(const std::vector<uint32_t>& code, const std::string& what) {
++  alignas(16) static uint64_t buf[8];
++  constexpr uint16_t kMask = 0xC101;
++  const GuestAddr start = ToGuestAddr(code.data());
++  const GuestAddr end = start + 4 * code.size();
++  ThreadState st{};
++  auto reset = [&]() {
++    for (int i = 0; i < 31; i++) st.cpu.x[i] = 0xDEADBEEF00000000ULL ^ (0x0123456789ABCDEFULL * (i + 1)) ^ (i * 0x80000001ULL);
++    st.cpu.x[0] = ToGuestAddr(buf);
++    st.cpu.sp = 0x7000;
++    st.cpu.flags = 0;
++    st.cpu.insn_addr = start;
++    buf[0] = 0xFFFFFFFF80FF7FFEULL;  // bytes ..FE 7F FF 80, word 0x80FF7FFE, upper word 0xFFFFFFFF
++    buf[1] = 0x00000000000000F0ULL;
++    for (int i = 2; i < 8; i++) buf[i] = 0x1122334455667788ULL * i;
++  };
++  struct Result {
++    uint64_t x[31];
++    uint64_t sp;
++    uint16_t flags;
++    GuestAddr pc;
++    uint64_t mem[8];
++  } r[3];
++  auto capture = [&](Result* out) {
++    for (int i = 0; i < 31; i++) out->x[i] = st.cpu.x[i];
++    out->sp = st.cpu.sp;
++    out->flags = st.cpu.flags & kMask;
++    out->pc = st.cpu.insn_addr;
++    memcpy(out->mem, buf, sizeof(buf));
++  };
++  for (int mode = 0; mode < 2; mode++) {
++    g_lite_known_bits_override = mode;
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++    ASSERT_TRUE(ok) << what;
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    reset();
++    TestingRunGeneratedCode(&st, AsHostCode(hc), end);
++    capture(&r[mode]);
++  }
++  g_lite_known_bits_override = -1;
++  reset();
++  for (int steps = 0; steps < 4096 && st.cpu.insn_addr >= start && st.cpu.insn_addr < end; steps++) InterpretInsn(&st);
++  capture(&r[2]);
++  for (int mode = 0; mode < 2; mode++) {
++    for (int i = 0; i < 31; i++) EXPECT_EQ(r[mode].x[i], r[2].x[i]) << what << " mode=" << mode << " x" << i;
++    EXPECT_EQ(r[mode].sp, r[2].sp) << what << " mode=" << mode;
++    EXPECT_EQ(r[mode].flags, r[2].flags) << what << " mode=" << mode;
++    EXPECT_EQ(r[mode].pc, r[2].pc) << what << " mode=" << mode;
++    EXPECT_EQ(0, memcmp(r[mode].mem, r[2].mem, sizeof(buf))) << what << " mode=" << mode;
++  }
++}
++
++}  // namespace
++
++// ldrb/ldrh/ldr w then the extensions that are now the identity (and the ones that are not, of the same registers).
++TEST(LiteKnownBits0134, ExtensionsOfLoadedValues) {
++  Differential({Ldr(0, 1, 1, 0, 1),            // ldrb w1, [x0, #1]   = 0x7f... zx 8
++                Bfm(false, false, 0, 7, 1, 1),   // uxtb w1, w1
++                Bfm(false, false, 0, 15, 1, 2),  // uxth w2, w1
++                LogImm(false, 0, 0, 0, 7, 1, 3),   // and w3, w1, #0xff
++                LogImm(false, 0, 0, 0, 3, 1, 4),   // and w4, w1, #0xf (not the identity)
++                Bfm(true, true, 0, 7, 1, 5),     // sxtb x5, w1
++                Bfm(false, true, 0, 7, 1, 6),    // sxtb w6, w1
++                Bfm(true, true, 0, 15, 1, 7),    // sxth x7, w1
++                Ldr(0, 1, 8, 0, 0),            // ldrb w8, [x0]  = 0xfe
++                Bfm(true, true, 0, 7, 8, 9),     // sxtb x9, w8 (not the identity: top bit set)
++                Bfm(false, true, 0, 7, 8, 10),   // sxtb w10, w8
++                Ldr(1, 1, 11, 0, 0),           // ldrh w11, [x0]
++                Bfm(false, false, 0, 15, 11, 11)},  // uxth w11, w11 (nothing at all)
++               "ldrb/ldrh + uxt/and/sxt");
++}
++
++// ldrsw, W results and the 32-bit moves: mov w, w; uxtw; sxtw.
++TEST(LiteKnownBits0134, WidthOfWAndSignedResults) {
++  Differential({Ldr(2, 2, 1, 0, 0),            // ldrsw x1, [x0]  (0xffffffff80ff7ffe sign-extended: 0x80ff7ffe is negative)
++                Bfm(true, true, 0, 31, 1, 2),  // sxtw x2, w1  (identity: already sign-extended)
++                OrrReg(false, 3, 31, 1),       // mov w3, w1   (not zero-extended: copy)
++                Bfm(true, false, 0, 31, 3, 4),   // uxtw x4, w3 (identity)
++                OrrReg(false, 3, 31, 3),       // mov w3, w3 (nothing)
++                AddSubReg(false, false, false, 5, 1, 2),  // add w5, w1, w2 -> zx 32
++                OrrReg(false, 6, 31, 5),       // mov w6, w5 (identity)
++                AddSubImm(false, true, 7, 6, 3),   // sub w7, w6, #3
++                AddSubReg(true, false, false, 8, 1, 2)},  // add x8, x1, x2
++               "ldrsw + sxtw/uxtw/mov w");
++}
++
++// add/sub (extended register) and the widening multiplies with operands of known and unknown width.
++TEST(LiteKnownBits0134, ExtendedRegisterAndWideningMultiply) {
++  Differential({Ldr(1, 1, 1, 0, 0),                // ldrh w1 (zx 16)
++                Ldr(2, 2, 2, 0, 0),                // ldrsw x2 (sx32)
++                AddSubReg(false, false, false, 3, 2, 1),  // add w3 (zx 32)
++                AddSubExt(true, false, false, 4, 5, 1, 2, 2),   // add x4, x5, w1, uxtw #2   (lea)
++                AddSubExt(true, false, false, 6, 5, 2, 6, 3),   // add x6, x5, w2, sxtw #3   (lea)
++                AddSubExt(true, false, false, 7, 5, 3, 2, 0),   // add x7, x5, w3, uxtw      (lea)
++                AddSubExt(true, false, false, 8, 5, 9, 2, 1),   // add x8, x5, w9, uxtw #1   (w9 unknown: extension kept)
++                AddSubExt(true, true, false, 10, 5, 1, 1, 0),   // sub x10, x5, w1, uxth     (operand as it is)
++                AddSubExt(true, false, true, 11, 5, 3, 2, 0),   // adds x11, x5, w3, uxtw    (flags: operand as it is)
++                AddSubExt(false, false, false, 12, 5, 9, 6, 2), // add w12, w5, w9, sxtw #2  (W form)
++                Madd3(kUmaddl, 13, 1, 3, 5),       // umaddl x13, w1, w3, x5
++                Madd3(kUmaddl, 14, 9, 1, 5),       // umaddl x14, w9, w1, x5 (first unknown, second known)
++                Madd3(kUmaddl, 15, 9, 9, 5),       // umaddl x15, w9, w9, x5
++                Madd3(kSmaddl, 16, 2, 2, 5),       // smaddl x16, w2, w2, x5
++                Madd3(kSmaddl, 17, 9, 2, 5)},      // smaddl x17, w9, w2, x5
++               "extended register + umaddl/smaddl");
++}
++
++// The facts die with the next write of the register, also a write by an instruction that does not produce one.
++TEST(LiteKnownBits0134, FactsDieWithTheNextWrite) {
++  Differential({Ldr(0, 1, 1, 0, 0),                // ldrb w1 (zx 8)
++                OrrReg(true, 1, 31, 9),            // mov x1, x9: x1 is garbage now (upper half set)
++                Bfm(false, false, 0, 7, 1, 2),     // uxtb w2, w1 must really extend
++                Ldr(0, 1, 3, 0, 0),                // ldrb w3
++                Ldr(3, 1, 3, 0, 8),                // ldr x3, [x0, #8]... 64-bit load kills the fact
++                LogImm(false, 0, 0, 0, 7, 3, 4),   // and w4, w3, #0xff
++                Ldr(0, 1, 5, 0, 0),                // ldrb w5
++                Bfm(false, false, 4, 7, 5, 5),     // ubfx w5, w5, #4, #4 (not an identity)
++                Bfm(false, false, 0, 7, 5, 5)},    // uxtb w5, w5
++               "facts are killed");
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 18eef3b..f00fa20 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <atomic>  // apklayer patch (0134)
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -667,6 +668,20 @@ bool LiteTranslator::NzcvLivenessEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0134): test switch for the known-width tracking: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_known_bits_override{-1};
++
++// apklayer patch (0134): ON unless BERBERIS_LITE_KNOWN_BITS=off (property berberis.lite_known_bits=off).
++bool LiteTranslator::KnownBitsEnabled() {
++  int override_value = g_lite_known_bits_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_KNOWN_BITS", "berberis.lite_known_bits");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // CSET on the live flags: setcc + movzx, the pending NZCV stays pending. The region driver skips the decoder when this returns true.
+ bool LiteTranslator::TryFusedCset(uint32_t w) {
+   if (!pending_nzcv_.valid || !NzcvLivenessEnabled() || !IsFusableSelect(w) || (w & 0x7fff0fe0u) != 0x1a9f07e0u) return false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5c93d09..1d22685 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -17,10 +17,12 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ 
++#include <algorithm>  // apklayer patch (0134)
+ #include <bitset>
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (0021): strcmp
+ #include <tuple>
++#include <utility>  // apklayer patch (0134): std::swap
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -75,6 +77,7 @@ class LiteTranslator {
+         // integer work plus vector loads, stores and permutes elides it too.
+         fp_dirty_(false)
+         {
++    kb_enabled_ = KnownBitsEnabled();  // apklayer patch (0134)
+     InitSimdMap();  // apklayer patch (0125)
+   }
+ 
+@@ -87,6 +90,7 @@ class LiteTranslator {
+   // apklayer patch (0113): the region driver calls this after IncrementInsnAddr for every instruction: counts it and, if the instruction was a
+   // followed forward B (Branch set follow_target_), moves the translation address to the target.
+   void AfterInsn() {
++    kb_pending_ = KbPending();  // apklayer patch (0134)
+     ++insns_;
+     if (follow_target_ != 0) { pc_ = follow_target_; follow_target_ = 0; }
+   }
+@@ -126,6 +130,7 @@ class LiteTranslator {
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
++    const KbFact kb_new = KbTakeResult(value);  // apklayer patch (0134): taken before KillConst; stored once the write is done
+     KillConst(reg);  // apklayer patch (0130): the guest register no longer holds a known constant
+     TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
+     if (IsRegMappingEnabled()) {
+@@ -138,6 +143,7 @@ class LiteTranslator {
+           known_const_ = {mapped_reg, pending_const_.value, GetInsnAddr()};
+         }
+         gp_maintainer_.NoticeModified(reg);
++        kb_[reg] = kb_new;  // apklayer patch (0134)
+         return;
+       }
+       // spill: pool full, write through to ThreadState
+@@ -146,6 +152,7 @@ class LiteTranslator {
+     DropSpillLoad(reg);  // apklayer patch (0110): a temporary loaded earlier in this instruction is stale now
+     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
++    kb_[reg] = kb_new;  // apklayer patch (0134)
+   }
+ 
+   // apklayer patch (0099): SP is a mapped slot (kSpSlot) like x0-x30: loaded once per region, written back at exits and recovery stubs
+@@ -218,8 +225,19 @@ class LiteTranslator {
+   }
+ 
+   [[nodiscard]] Register Copy32(Register value) {
++    // apklayer patch (0134): a value known to have no bits above 32 is its own zero extension (MOV Wd, Wn, UXTW).
++    const KbFact known = KbOf(value);
++    if (known.zx <= 32) {
++      KbNote(value, known);
++      return value;
++    }
+     Register result = AllocTempReg();
+     as_.Movl(result, value);
++    if (kb_enabled_) {
++      KbFact f;
++      f.zx = 32;
++      KbNote(result, f);
++    }
+     return result;
+   }
+ 
+@@ -300,6 +318,8 @@ class LiteTranslator {
+ #include "lite_translator_integer_ctrl.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+ #include "lite_translator_constprop.inc"
++  // known value width of guest registers (see lite_translator_known_bits.inc; apklayer patch 0134).
++#include "lite_translator_known_bits.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+ #include "lite_translator_simd_fp_misc.inc"
+   // scalar floating-point handlers (see lite_translator_fp_scalar.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index cd93792..bb7c61d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -64,6 +64,7 @@
+   }
+ 
+   void KillConst(unsigned slot) {
++    KbKill(slot);  // apklayer patch (0134): every write of a guest register passes here
+     const_known_[slot] = false;
+     const_lazy_[slot] = false;
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..441d8f7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -28,8 +28,15 @@
+ //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
+ //   IcIvau, Undefined, MteDataProc, MteLoadStore
+ 
+-  Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
+-                     Register src, uint32_t imm) {
++  // apklayer patch (0134): every W-form result below is a 32-bit x86 operation, so its upper half is zero.
++  Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit, Register src, uint32_t imm) {
++    Register res = AddSubImmImpl(is_sub, set_flags, is_64bit, src, imm);
++    KbNoteW(res, is_64bit);
++    return res;
++  }
++
++  Register AddSubImmImpl(bool is_sub, bool set_flags, bool is_64bit,
++                         Register src, uint32_t imm) {
+     // apklayer patch (0109): without flags to set, ADD/SUB #imm is one LEA (no 'mov res,src; add res,imm'); LEA leaves EFLAGS alone and
+     // the 32-bit form zero-extends like Movl. imm is at most 0xFFF000, so -imm fits the displacement.
+     if (!set_flags && imm != 0) {
+@@ -86,8 +93,16 @@
+     return src;
+   }
+ 
+-  Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
+-                      Register src, uint64_t imm) {
++  // apklayer patch (0134): AND with a mask that keeps every bit the source can have is the source; the others note the width of the result.
++  Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit, Register src, uint64_t imm) {
++    if (Register same = KbLogicalImmIdentity(opcode, is_64bit, src, imm); same != no_register) return same;
++    Register res = LogicalImmImpl(opcode, is_64bit, src, imm);
++    if (success()) KbNoteLogicalImm(res, opcode, is_64bit, src, imm);
++    return res;
++  }
++
++  Register LogicalImmImpl(Decoder::LogicalImmOpcode opcode, bool is_64bit,
++                          Register src, uint64_t imm) {
+     Register res = AllocTempReg();
+     // apklayer patch (0107): a mask that is a sign-extended imm32 (every 32-bit one, and the 64-bit ones like 0xff, 0xfff...f0) is an
+     // immediate operand; only the other 64-bit masks need a register.
+@@ -217,8 +232,17 @@
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
++  // apklayer patch (0134): UXTB/UXTH/UBFX/SXT*/SBFX of a value whose known width already makes them the identity return the source register.
+   Register Bitfield(Decoder::BitfieldOpcode opcode, bool is_64bit,
+                     Register dst_val, Register src, uint8_t immr, uint8_t imms) {
++    if (Register same = KbBitfieldIdentity(opcode, is_64bit, src, immr, imms); same != no_register) return same;
++    Register res = BitfieldImpl(opcode, is_64bit, dst_val, src, immr, imms);
++    if (success()) KbNoteBitfield(res, opcode, is_64bit, immr, imms);
++    return res;
++  }
++
++  Register BitfieldImpl(Decoder::BitfieldOpcode opcode, bool is_64bit,
++                        Register dst_val, Register src, uint8_t immr, uint8_t imms) {
+     UNUSED(dst_val);
+     unsigned reg_size = is_64bit ? 64 : 32;
+ 
+@@ -748,7 +772,18 @@
+ 
+   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                 Register base, int32_t offset) {
+-    return LoadUntagged(size, is_signed, is_64bit_target, ApplyTbiUnlessSp(base), offset);
++    Register res = LoadUntagged(size, is_signed, is_64bit_target, ApplyTbiUnlessSp(base), offset);
++    // apklayer patch (0134): the width of what LoadUntagged's movzx/movsx/movl left in the register.
++    KbFact f;
++    switch (size) {
++      case Decoder::LoadStoreSize::k8bit: f.zx = is_signed ? (is_64bit_target ? 64 : 32) : 8; break;
++      case Decoder::LoadStoreSize::k16bit: f.zx = is_signed ? (is_64bit_target ? 64 : 32) : 16; break;
++      case Decoder::LoadStoreSize::k32bit: f.zx = (is_signed && is_64bit_target) ? 64 : 32; break;
++      default: break;
++    }
++    f.sx32 = is_signed && is_64bit_target && size != Decoder::LoadStoreSize::k64bit;
++    if (f.zx != 64 || f.sx32) KbNote(res, f);
++    return res;
+   }
+ 
+   Register LoadUntagged(Decoder::LoadStoreSize size,
+@@ -1147,6 +1182,14 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
++    Register res = LogicalShiftedRegImpl(opcode, is_64bit, invert, src1, src2, shift_type, shift_amount);
++    KbNoteW(res, is_64bit);  // apklayer patch (0134)
++    return res;
++  }
++
++  Register LogicalShiftedRegImpl(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
++                                 bool invert, Register src1, Register src2,
++                                 Decoder::ShiftType shift_type, uint8_t shift_amount) {
+     Register op2 = AllocTempReg();
+     EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+     if (invert) {
+@@ -1201,6 +1244,14 @@
+   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
++    Register res = AddSubShiftedRegImpl(is_sub, set_flags, is_64bit, src1, src2, shift_type, shift_amount);
++    KbNoteW(res, is_64bit);  // apklayer patch (0134)
++    return res;
++  }
++
++  Register AddSubShiftedRegImpl(bool is_sub, bool set_flags, bool is_64bit,
++                                Register src1, Register src2,
++                                Decoder::ShiftType shift_type, uint8_t shift_amount) {
+     // apklayer patch (0109): ADD Xd, Xn, Xm{, LSL #0..3} without flags is one LEA [n + m*scale] instead of mov/shl/mov/add.
+     if (!set_flags && !is_sub && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
+       Register lea_res = AllocTempReg();
+@@ -1243,15 +1294,42 @@
+   Register AddSubExtendedReg(bool is_sub, bool set_flags, bool is_64bit,
+                               Register src1, Register src2,
+                               uint8_t extend_type, uint8_t shift_amount) {
++    Register res = AddSubExtendedRegImpl(is_sub, set_flags, is_64bit, src1, src2, extend_type, shift_amount);
++    KbNoteW(res, is_64bit);  // apklayer patch (0134)
++    return res;
++  }
++
++  Register AddSubExtendedRegImpl(bool is_sub, bool set_flags, bool is_64bit,
++                                 Register src1, Register src2,
++                                 uint8_t extend_type, uint8_t shift_amount) {
+     if (shift_amount > 4) { Undefined(); return no_register; }
+ 
++    // apklayer patch (0134): the extension of an operand whose known width makes it the identity is skipped: the operand is used as it is,
++    // and `add xd, xn, wm, uxtw #0..3` (no flags, no subtract) is one LEA.
++    const bool ext_noop = KbExtendIsNoop(is_64bit, extend_type, src2);
++    if (ext_noop && !set_flags && !is_sub && shift_amount <= 3) {
++      Register lea_res = AllocTempReg();
++      if (!success()) return no_register;
++      const auto scale = shift_amount == 0   ? Assembler::kTimesOne
++                         : shift_amount == 1 ? Assembler::kTimesTwo
++                         : shift_amount == 2 ? Assembler::kTimesFour
++                                             : Assembler::kTimesEight;
++      if (is_64bit) {
++        as_.Leaq(lea_res, {.base = src1, .index = src2, .scale = scale});
++      } else {
++        as_.Leal(lea_res, {.base = src1, .index = src2, .scale = scale});
++      }
++      return lea_res;
++    }
++    const bool use_src2 = ext_noop && shift_amount == 0;
++
+     // Apply extension to src2 into a temp register.
+-    Register ext = AllocTempReg();
++    Register ext = use_src2 ? src2 : AllocTempReg();
+     if (!success()) return no_register;
+ 
+     // extend_type encoding: 000=UXTB, 001=UXTH, 010=UXTW, 011=UXTX,
+     //                       100=SXTB, 101=SXTH, 110=SXTW, 111=SXTX
+-    switch (extend_type) {
++    if (!use_src2) switch (extend_type) {
+       case 0b000:  // UXTB: zero-extend byte
+         as_.Movzxbl(ext, src2);
+         break;
+@@ -1605,12 +1683,19 @@
+       case Decoder::DataProc3SrcOpcode::kSmsubl: {
+         // SMADDL/SMSUBL: Xd = Xa ± (Wn * Wm) [signed 32×32→64]
+         // Sign-extend both 32-bit sources to 64-bit, then 64-bit multiply.
++        // apklayer patch (0134): an operand already equal to its sign extension is used as it is (ext2 is only read; ext1 is the
++        // destination of the imul, so it is always a copy: the known operand goes second).
++        bool known1 = KbOf(src1).Sx32(), known2 = KbOf(src2).Sx32();
++        if (known1 && !known2) { std::swap(src1, src2); std::swap(known1, known2); }
+         Register ext1 = AllocTempReg();
+         if (!success()) return no_register;
+-        as_.Movsxlq(ext1, src1);
+-        Register ext2 = AllocTempReg();
+-        if (!success()) return no_register;
+-        as_.Movsxlq(ext2, src2);
++        if (known1) as_.Movq(ext1, src1); else as_.Movsxlq(ext1, src1);
++        Register ext2 = src2;
++        if (!known2) {
++          ext2 = AllocTempReg();
++          if (!success()) return no_register;
++          as_.Movsxlq(ext2, src2);
++        }
+         as_.Imulq(ext1, ext2);
+         if (opcode == Decoder::DataProc3SrcOpcode::kSmaddl) {
+           as_.Movq(res, src3);
+@@ -1625,12 +1710,18 @@
+       case Decoder::DataProc3SrcOpcode::kUmsubl: {
+         // UMADDL/UMSUBL: Xd = Xa ± (Wn * Wm) [unsigned 32×32→64]
+         // Zero-extend both 32-bit sources to 64-bit, then 64-bit multiply.
++        // apklayer patch (0134): as above, for operands known to have a zero upper half.
++        bool known1 = KbOf(src1).zx <= 32, known2 = KbOf(src2).zx <= 32;
++        if (known1 && !known2) { std::swap(src1, src2); std::swap(known1, known2); }
+         Register ext1 = AllocTempReg();
+         if (!success()) return no_register;
+         as_.Movl(ext1, src1);  // 32-bit mov zero-extends
+-        Register ext2 = AllocTempReg();
+-        if (!success()) return no_register;
+-        as_.Movl(ext2, src2);
++        Register ext2 = src2;
++        if (!known2) {
++          ext2 = AllocTempReg();
++          if (!success()) return no_register;
++          as_.Movl(ext2, src2);
++        }
+         as_.Imulq(ext1, ext2);
+         if (opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
+           as_.Movq(res, src3);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_known_bits.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_known_bits.inc
+new file mode 100644
+index 0000000..88b2690
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_known_bits.inc
+@@ -0,0 +1,163 @@
++// apklayer patch (0134): known value width of guest registers inside a lite region (berberis.lite_known_bits, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_constprop.inc.
++//
++// WHAT. For every mapped guest register i < 31 the translator remembers what is known about the VALUE (not about the host register):
++//   zx   : the value is below 2^zx (zx = 64: nothing known). zx <= 32 means "upper 32 bits are zero".
++//   sx32 : the value equals the sign extension of its low 32 bits (also implied by zx <= 31).
++// Facts come from the translator's own result code (a load of a byte, a UXTB, an AND with a small mask, any W-form ALU result: the x86
++// 32-bit forms it emits zero-extend), travel from the producer to SetReg through kb_pending_ (keyed by result register and guest pc, like
++// 0107's pending_const_), and die with the next write of the slot (KillConst, which every writer of a guest register calls).
++// What they remove: UXTB/UXTH/UBFX #0/UXTW/MOV Wd,Wn (Copy32)/AND #mask/SXT*/SBFX #0 whose result is the source itself (no instruction, and
++// nothing at all when Rd == Rn), the zero/sign extension in add/sub (extended register), which becomes a plain operand or one LEA
++// (`add x0, x1, w2, uxtw #2` is one lea when w2 is known zero-extended), and the extension copies in UMADDL/SMADDL.
++//
++// INVARIANT. A fact about slot i is valid from the SetReg that created it to the next write of the slot, because (1) every write of a guest
++// register goes through SetReg or KillConst (the one direct writer, 0130's folded add/sub, calls KillConst; MOVK's in-place update is followed
++// by SetReg, which finds no pending fact and leaves the slot unknown), (2) a region is straight-line (no join point but the loop head, where a
++// fresh translator starts with nothing known, and the not-taken edge of a conditional branch), (3) hand-placed instructions (atomics, SIMD) set
++// registers only through SetReg with temporaries, which carry no pending fact. A fact is only ever used for a register that is the mapped
++// register of the slot at the time of the query (TbiMappedSlotOf), i.e. for the guest value itself; known 0130 constants answer from their
++// value. Consumers only skip work whose result is provably the value the fact describes, and return the SOURCE register as the result:
++// SetReg(rd, src) then emits a plain move or nothing, as 0107's MOV does.
++
++  struct KbFact {
++    uint8_t zx = 64;
++    bool sx32 = false;
++    bool Sx32() const { return sx32 || zx <= 31; }
++  };
++  struct KbPending {
++    Register reg = no_register;
++    KbFact fact;
++    GuestAddr pc = 0;
++  };
++  bool kb_enabled_ = false;
++  KbFact kb_[kNumSlots];
++  KbPending kb_pending_;
++
++  static bool KnownBitsEnabled();
++  static unsigned KbBits(uint64_t v) { return v == 0 ? 0 : 64 - static_cast<unsigned>(__builtin_clzll(v)); }
++
++  void KbKill(unsigned slot) { kb_[slot] = KbFact(); }
++
++  // The facts about the guest value in `reg` (unknown for temporaries, SP and anything not the mapped register of a slot).
++  KbFact KbOf(Register reg) {
++    KbFact f;
++    if (!kb_enabled_ || reg == no_register) return f;
++    const int slot = TbiMappedSlotOf(reg);
++    if (slot < 0) return f;
++    if (const_known_[slot]) {
++      const uint64_t v = const_val_[slot];
++      f.zx = static_cast<uint8_t>(KbBits(v));
++      f.sx32 = v == static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)));
++      return f;
++    }
++    return kb_[slot];
++  }
++
++  // The producer says: the value in `res` (the result of the current guest instruction) has facts `f`.
++  void KbNote(Register res, KbFact f) {
++    if (!kb_enabled_ || res == no_register || !success()) return;
++    kb_pending_ = {res, f, GetInsnAddr()};
++  }
++  void KbNoteW(Register res, bool is_64bit) {
++    if (!is_64bit) {
++      KbFact f;
++      f.zx = 32;
++      KbNote(res, f);
++    }
++  }
++
++  // SetReg(slot, value): the facts a producer attached to `value` for this instruction (once), else unknown.
++  KbFact KbTakeResult(Register value) {
++    KbFact f;
++    if (!kb_enabled_ || value == no_register) return f;
++    if (kb_pending_.reg == value && kb_pending_.pc == GetInsnAddr()) {
++      f = kb_pending_.fact;
++      kb_pending_ = KbPending();
++    }
++    return f;
++  }
++
++  // UXTB/UXTH/UBFX #0/UXTW/SXT*/SBFX #0/MOV Wd,Wn: the result is the source register itself when its facts already say so.
++  Register KbBitfieldIdentity(Decoder::BitfieldOpcode opcode, bool is_64bit, Register src, uint8_t immr, uint8_t imms) {
++    if (!kb_enabled_ || immr != 0) return no_register;
++    const unsigned w = imms + 1u;  // field width
++    if (w > (is_64bit ? 64u : 32u)) return no_register;
++    const KbFact f = KbOf(src);
++    bool same = false;
++    if (opcode == Decoder::BitfieldOpcode::kUbfm) {
++      same = f.zx <= w && (is_64bit || f.zx <= 32);
++    } else if (opcode == Decoder::BitfieldOpcode::kSbfm) {
++      same = f.zx + 1u <= w ||                          // top bit of the field and everything above it is zero
++             (w == 32 && is_64bit && f.Sx32()) ||       // SXTW of a value that is its own sign extension
++             (w == 32 && !is_64bit && f.zx <= 32);      // 32-bit field of a zero-extended W value
++    }
++    if (!same) return no_register;
++    KbNote(src, f);
++    return src;
++  }
++
++  // The facts of a Bitfield result computed by the original code.
++  void KbNoteBitfield(Register res, Decoder::BitfieldOpcode opcode, bool is_64bit, uint8_t immr, uint8_t imms) {
++    const unsigned reg_size = is_64bit ? 64 : 32;
++    KbFact f;
++    if (opcode == Decoder::BitfieldOpcode::kUbfm) {
++      f.zx = static_cast<uint8_t>(imms >= immr ? imms - immr + 1u : std::min(reg_size, imms + 1u + reg_size - immr));
++    } else if (opcode == Decoder::BitfieldOpcode::kSbfm) {
++      if (!is_64bit) {
++        f.zx = 32;
++      } else if (imms >= immr && imms - immr + 1u <= 32) {
++        f.sx32 = true;  // SBFX/SXTB/SXTH/SXTW: a sign-extended field of at most 32 bits
++      }
++    } else {
++      return;
++    }
++    KbNote(res, f);
++  }
++
++  // AND with an immediate that keeps every bit the source can have is the source. (ANDS is excluded: it sets the flags.)
++  Register KbLogicalImmIdentity(Decoder::LogicalImmOpcode opcode, bool is_64bit, Register src, uint64_t imm) {
++    if (!kb_enabled_ || opcode != Decoder::LogicalImmOpcode::kAnd) return no_register;
++    const KbFact f = KbOf(src);
++    if (!is_64bit && f.zx > 32) return no_register;
++    const uint64_t possible = f.zx >= 64 ? ~uint64_t{0} : ((uint64_t{1} << f.zx) - 1);
++    const uint64_t mask = is_64bit ? imm : (imm & 0xFFFFFFFFull);
++    if ((mask & possible) != possible) return no_register;
++    KbNote(src, f);
++    return src;
++  }
++
++  void KbNoteLogicalImm(Register res, Decoder::LogicalImmOpcode opcode, bool is_64bit, Register src, uint64_t imm) {
++    if (!kb_enabled_ || res == no_register) return;
++    const KbFact f = KbOf(src);
++    const unsigned reg_size = is_64bit ? 64 : 32;
++    const unsigned base = std::min<unsigned>(f.zx, reg_size);
++    const unsigned imm_bits = KbBits(is_64bit ? imm : (imm & 0xFFFFFFFFull));
++    KbFact r;
++    if (opcode == Decoder::LogicalImmOpcode::kAnd || opcode == Decoder::LogicalImmOpcode::kAnds) {
++      r.zx = static_cast<uint8_t>(std::min(base, imm_bits));
++    } else {
++      r.zx = static_cast<uint8_t>(std::max(base, imm_bits));
++    }
++    KbNote(res, r);
++  }
++
++  // Is the extension `extend_type` (the 3-bit option of ADD/SUB extended register) the identity on the operand's value, for the low 32 bits
++  // (W form) or all 64 bits (X form)?
++  bool KbExtendIsNoop(bool is_64bit, uint8_t extend_type, Register src) {
++    if (!kb_enabled_) return false;
++    switch (extend_type) {
++      case 0b011:
++      case 0b111:
++        return true;
++      case 0b010:
++      case 0b110:
++        if (!is_64bit) return true;
++        return extend_type == 0b010 ? KbOf(src).zx <= 32 : KbOf(src).Sx32();
++      case 0b000: return KbOf(src).zx <= 8;
++      case 0b001: return KbOf(src).zx <= 16;
++      case 0b100: return KbOf(src).zx <= 7;
++      case 0b101: return KbOf(src).zx <= 15;
++      default: return false;
++    }
++  }
