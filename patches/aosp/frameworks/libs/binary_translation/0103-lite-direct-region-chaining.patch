@@ -1,15 +1,15 @@
 From: apklayer <noreply@apklayer.invalid>
-Subject: [PATCH] apklayer patch: direct chaining of lite regions (patched jmp rel32 to the target region), off by default
+Subject: [PATCH] apklayer patch: direct chaining of lite regions (patched jmp rel32 to the target region), on by default (owner, 2026-11-30)
 
 What: a lite region exit becomes `movabs rax,pc; cmp [pending],P; je exit; jmp32 exit` (28 bytes, was 37); the last rel32 is a chain site. When the
 target region is published, RegionChains rewrites it (one 32-bit store through the code pool's write alias) to jump straight into the target's host code:
 no slot load, no indirect jump. Invalidation/replacement of the target puts it back on the dispatcher exit (rax = pc), so a stale region is never entered.
-Risk: HIGH. Self-modifying generated code on live threads, a new registry on the cache's publish/invalidate paths, write aliases kept mapped. Default OFF:
-BERBERIS_CHAIN_REGIONS=on (property berberis.chain_regions=on); with it off the code differs only by the unused hooks and the extra relocation type.
+Risk: HIGH. Self-modifying generated code on live threads, a new registry on the cache's publish/invalidate paths, write aliases kept mapped. Default ON (owner, 2026-11-30):
+BERBERIS_CHAIN_REGIONS=off (property berberis.chain_regions=off) turns it off; with it off the code differs only by the unused hooks and the extra relocation type.
 Size: -9 bytes per chainable exit (37 -> 28) when the target is not a wrapper/interpreted entry; no change otherwise. The gain is mainly speed on chained
 exits (no dependent load, a direct jump), not code size. An exit whose target is never chained takes the slow dispatcher loop instead of the slot.
 Test: new Arm64LiteRegionChainTest (target first / later, invalidation unchains and rechains, pending signal, non-chainable target); the MemsetAarch64 and
-other Arm64LiteTranslateRegionDispatchTest cases and a game run with BERBERIS_CHAIN_REGIONS=on (compare with 0100's shared tail: both rewrite ExitRegion).
+other Arm64LiteTranslateRegionDispatchTest cases and a game run with the default (on) and with BERBERIS_CHAIN_REGIONS=off (compare with 0100's shared tail: both rewrite ExitRegion).
 
 UNVERIFIED context (the AOSP tree is not on the authoring PC; reconstructed, apply may need offsets/rebasing by hand):
  - runtime_primitives/translation_cache.cc: the two hunks (include; first line of SetTranslatedAndUnlock and of InvalidateGuestRange) are from
@@ -275,7 +275,7 @@ Design (the invalidation rules, since this is the dangerous part):
    GuestAddr end_pc = GetGuestAddrRangeEnd();
    bool allow_dispatch = true;
 +  // apklayer patch (0103): region exits end in a patchable `jmp rel32` that RegionChains re-points to the target's host code once the
-+  // target is published (see runtime_primitives/region_chain.h). Off unless BERBERIS_CHAIN_REGIONS=on. Needs allow_dispatch.
++  // target is published (see runtime_primitives/region_chain.h). On unless BERBERIS_CHAIN_REGIONS=off. Needs allow_dispatch.
 +  bool allow_chaining = RegionChainingEnabled();
    bool enable_reg_mapping = true;
    bool enable_self_profiling = false;
@@ -588,11 +588,11 @@ Design (the invalidation rules, since this is the dangerous part):
 +
 +namespace berberis {
 +
-+// Direct chaining of lite regions is off unless BERBERIS_CHAIN_REGIONS=on (property berberis.chain_regions=on).
++// Direct chaining of lite regions is ON unless BERBERIS_CHAIN_REGIONS=off (property berberis.chain_regions=off).
 +inline bool RegionChainingEnabled() {
 +  static const bool enabled = []() {
 +    static const ConfigStr config("BERBERIS_CHAIN_REGIONS", "berberis.chain_regions");
-+    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
 +  }();
 +  return enabled;
 +}
@@ -669,7 +669,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +// a stale chained jump never lands in recycled memory. All registry state is under one leaf mutex; OnPublished/OnInvalidated run inside
 +// or after the cache's own lock and call nothing of the cache.
 +//
-+// Off unless BERBERIS_CHAIN_REGIONS=on (berberis.chain_regions=on): LiteTranslateParams::allow_chaining defaults to that, the hooks do
++// On unless BERBERIS_CHAIN_REGIONS=off (berberis.chain_regions=off): LiteTranslateParams::allow_chaining defaults to that, the hooks do
 +// nothing while IsActive() is false.
 +
 +#ifndef BERBERIS_RUNTIME_PRIMITIVES_REGION_CHAIN_H_
@@ -712,7 +712,7 @@ Design (the invalidation rules, since this is the dangerous part):
 +    return instance;
 +  }
 +
-+  // The hooks do nothing unless active. True when BERBERIS_CHAIN_REGIONS=on; tests switch it on.
++  // The hooks do nothing unless active. True unless BERBERIS_CHAIN_REGIONS=off.
 +  static bool IsActive() { return RegionChainingActiveFlag().load(std::memory_order_relaxed); }
 +  static void SetActiveForTesting(bool active) { RegionChainingActiveFlag().store(active); }
 +

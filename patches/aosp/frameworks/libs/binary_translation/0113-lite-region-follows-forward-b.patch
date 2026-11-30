@@ -12,8 +12,8 @@ caller retries/limits with end_pc = fail pc and the followed B then falls under 
 passes (allow_in_region_loops): only forward targets are followed, so a back-edge to start still ends the region. (4) a region is now longer
 (more code, one prologue-free body): the gear counter is still at the start only.
 Cap: LiteTranslateParams::lite_region_max_insns, default GetLiteRegionMaxInsns() = property berberis.lite_region_max_insns /
-BERBERIS_LITE_REGION_MAX_INSNS (decimal). Following B is allowed only while translated insns + 1 < cap. DEFAULT 0 = feature OFF; set e.g.
-256 to enable, and flip the default after the differential run is green.
+BERBERIS_LITE_REGION_MAX_INSNS (decimal). Following B is allowed only while translated insns + 1 < cap. DEFAULT 256 = ON (owner, 2026-11-30: every
+risky lite patch defaults on); 0 turns it off.
 Expected size gain: each followed B saves one StoreMappedRegs + MXCSR mirror + direct dispatch (about 30-60 bytes on the hot path) and one
 region prologue/epilogue pair for the target; a few percent of code size on branchy code, more dispatch-free execution.
 Test: gtest ForwardBranchFollow (B over skipped insns, cap 0 vs on, end_pc before the target, flags kept across the B, JIT vs interpreter),
@@ -36,7 +36,7 @@ lite_translator.h GetInsnAddr, integer_ctrl.inc Branch(), config_globals.{cc,h} 
 +      unsigned long parsed = strtoul(str, &end, 10);
 +      if (end != str && *end == '\0' && parsed < 0xffffffffUL) return static_cast<uint32_t>(parsed);
 +    }
-+    return 0;
++    return 0256;
 +  }();
 +  return value;
 +}
@@ -50,7 +50,7 @@ lite_translator.h GetInsnAddr, integer_ctrl.inc Branch(), config_globals.{cc,h} 
  const char* GetProfilingConfig();
  // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
  uint32_t GetGearSwitchThreshold();
-+// apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), 0 = do not follow
++// apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
 +uint32_t GetLiteRegionMaxInsns();
  
  uintptr_t GetEntryPointOverride();

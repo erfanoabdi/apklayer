@@ -15,8 +15,10 @@ ro.zygote=zygote64
 # is `berberis.cpuinfo=pixel8` below (Tensor G3: A510/A715/X3 ids, binary_translation 0086) (the translator's /proc/cpuinfo and MIDR_EL1). `apklayer prop set` overrides any of them per instance; tools/device-profile.sh
 # off sets the instance back to the generic desktop (profiles/desktop.prop). ro.hardware stays "apklayer": the graphics and gralloc modules are chosen by it.
 berberis.cpuinfo=pixel8
-# No berberis.mode here: the translator runs upstream's default (two-gear, with the heavy tier). One app that draws wrong can run lite with
-# `apklayer app <package> translation-mode lite` (berberis.mode.<package>, binary_translation 0008); BERBERIS_MODE still wins.
+# The translator runs the lite tier by default (owner, 2026-11-30; the heavy tier is two-gear's second gear): `lite-translate-or-interpret`.
+# One app that draws wrong can run upstream's two-gear mode with `apklayer prop set berberis.mode.<package> two-gear` (the manager's lite switch does the same; binary_translation 0008,
+# berberis.mode.<package>); BERBERIS_MODE still wins.
+berberis.mode=lite-translate-or-interpret
 ro.product.brand=google
 ro.product.manufacturer=Google
 ro.product.model=Pixel 8
