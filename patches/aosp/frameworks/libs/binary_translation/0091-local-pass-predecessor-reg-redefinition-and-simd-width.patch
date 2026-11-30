@@ -7,6 +7,8 @@ MOVSD zeroes them). Both found by code audit only (PGR home scene noise, passes 
 Module libberberis_arm64.
 
 diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
 @@ -100,8 +100,12 @@
      }
      MachineReg def_reg = insn->RegAt(i);
