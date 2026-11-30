@@ -1317,10 +1317,10 @@ index 0000000..ce1569e
 +#endif  // BERBERIS_LITE_DIFF_HARNESS_H_
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
 new file mode 100644
-index 0000000..c54eaee
+index 0000000..6699568
 --- /dev/null
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,72 @@
 +/*
 + * apklayer patch (0114): tests built on lite_diff_harness.h (lite JIT vs interpreter on random short guest sequences).
 + * Seed and iteration count: BERBERIS_LITE_DIFF_SEED, BERBERIS_LITE_DIFF_ITERS (default 3000 per test); the global
@@ -1334,6 +1334,7 @@ index 0000000..c54eaee
 +#include <cstdlib>
 +#include <string>
 +
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
 +#include "lite_diff_harness.h"
 +
 +namespace berberis {
@@ -1342,6 +1343,10 @@ index 0000000..c54eaee
 +
 +class LiteDiffHarnessTest : public ::testing::Test {
 + protected:
++  // apklayer patch (0128 test fix): no signal handler here, so tagged bases must be masked (lazy TBI off).
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
 +  static uint64_t EnvU64(const char* name, uint64_t def) {
 +    const char* e = getenv(name);
 +    return (e != nullptr && e[0] != '\0') ? strtoull(e, nullptr, 0) : def;
@@ -1640,7 +1645,7 @@ index b9fd725..5a73c8c 100644
  }
  
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index 24ea1ca..f727ab1 100644
+index 24ea1ca..4612a8e 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 @@ -16,16 +16,22 @@
@@ -2648,7 +2653,38 @@ index 24ea1ca..f727ab1 100644
  }
  
  // FRSQRTE .2D: FP64 mixed positive / negative / NaN.
-@@ -48894,7 +49630,9 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
+@@ -36766,6 +37502,30 @@ class Arm64LiteTranslateRegionDispatchTest : public ::testing::Test {
+       }
+       cur = stop_pc;
+     }
++    // apklayer patch (0113): a region follows a forward `b` and covers the code behind it, so the walk above can leave out a branch target in
++    // the middle of a region (it has no entry, and the dispatch to it would stop the run). Translate a region at every other word as well.
++    for (GuestAddr pc = code_start + 4; pc < code_end; pc += 4) {
++      MachineCode machine_code;
++      auto [success, stop_pc] = TryLiteTranslateRegion(pc,
++                                                       &machine_code,
++                                                       LiteTranslateParams{
++                                                           .end_pc = code_end,
++                                                           .allow_dispatch = true,
++                                                       });
++      if (!success || stop_pc > code_end || stop_pc == pc) {
++        continue;
++      }
++      GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++      if (!entry) {
++        continue;  // a region of the walk starts here
++      }
++      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++      cache->SetTranslatedAndUnlock(pc,
++                                    entry,
++                                    static_cast<uint32_t>(stop_pc - pc),
++                                    GuestCodeEntry::Kind::kLiteTranslated,
++                                    {host_code, machine_code.install_size()});
++    }
+ 
+     TestingRunGeneratedCode(&state_, AsHostCode(first_host_code), expected_stop_addr);
+     EXPECT_EQ(state_.cpu.insn_addr, expected_stop_addr);
+@@ -48894,7 +49654,9 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
    };
    // The conditional branch ends the lite region: the region exits at the
    // post-loop instruction, one insn short of the array end.
@@ -2659,7 +2695,7 @@ index 24ea1ca..f727ab1 100644
    EXPECT_EQ(counter, 8u);
    EXPECT_EQ(state_.cpu.x[10], 0u);
  }
-@@ -50759,6 +51497,75 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2S) {
+@@ -50759,6 +51521,75 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2S) {
    EXPECT_EQ(LaneF(state_.cpu, 0, 3), 0.0f);
  }
  
@@ -2735,7 +2771,7 @@ index 24ea1ca..f727ab1 100644
  // FADDP .2D — the FP64 form.
  TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
    const double n[2] = {1.0, 2.0};
-@@ -50775,6 +51582,1519 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
+@@ -50775,6 +51606,1539 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
    EXPECT_EQ(out[1], 7.0);  // 3+4
  }
  
@@ -3277,7 +3313,27 @@ index 24ea1ca..f727ab1 100644
 +  LowSlotTableTestOverride().store(0);
 +  HostCodeAddr host_off = TranslateAndPublish(a, a + 8, &off_size);
 +  ASSERT_NE(host_off, 0u);
-+  EXPECT_GT(off_size, on_size);  // 7 bytes per dispatching exit
++  // apklayer patch (0103/0105): the low slot is only used by an exit that checks pending signals (a backward one) and, with chaining on, a
++  // chainable exit comes first; a forward exit has neither. So the size is compared on a backward exit with chaining off: 7 bytes
++  // shorter per checked dispatching exit with the switch on.
++  static const uint32_t back_code[] = {kNop, 0x17ffffff /* b -4 */};
++  auto back_size = [&](int low_slot) {
++    LowSlotTableTestOverride().store(low_slot);
++    MachineCode machine_code;
++    GuestAddr start = ToGuestAddr(back_code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start,
++        &machine_code,
++        LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = true, .allow_chaining = false, .allow_in_region_loops = false});
++    EXPECT_TRUE(success);
++    return machine_code.install_size();
++  };
++  const size_t back_on = back_size(1);
++  const size_t back_off = back_size(0);
++  EXPECT_GT(back_off, back_on);
++  (void)off_size;
++  (void)on_size;
++  LowSlotTableTestOverride().store(0);
 +  for (HostCodeAddr host : {host_on, host_off}) {
 +    state_.cpu.insn_addr = a;
 +    state_.cpu.x[1] = 0;
@@ -4256,10 +4312,10 @@ index 24ea1ca..f727ab1 100644
  
  }  // namespace berberis
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
-index 5a14eff..42365b8 100644
+index 5a14eff..2cb5801 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
-@@ -246,6 +246,42 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+@@ -246,6 +246,43 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
              0);
  }
  
@@ -4276,6 +4332,7 @@ index 5a14eff..42365b8 100644
 +                                                     LiteTranslateParams{
 +                                                         .end_pc = start + bytes,
 +                                                         .allow_dispatch = true,
++                                                         .allow_chaining = false,  // apklayer patch (0103): a chainable exit always checks signals
 +                                                         .allow_in_region_loops = false,
 +                                                     });
 +    EXPECT_TRUE(success);
@@ -4585,10 +4642,10 @@ index 8bdd780..8d5afe7 100644
  }  // namespace berberis
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
 new file mode 100644
-index 0000000..a32169d
+index 0000000..f4fee4b
 --- /dev/null
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,355 @@
 +// apklayer patch (0125): guest SIMD/FP registers mapped to host XMM registers in the lite translator (lite_translator_simd_map.inc).
 +// The instruction classifier and the register planner are checked directly; the translator is checked by running the same guest code with
 +// the mapping forced on (LiteTranslateParams::xmm_map_force) and off and comparing every guest register and memory byte; faults in the
@@ -4712,11 +4769,18 @@ index 0000000..a32169d
 +    }
 +  }
 +
-+  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++  // dst_reg holds a different buffer address in the two runs (dst_on / dst_off): its offset into the buffer is compared instead.
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what, unsigned dst_reg, const void* dst_on, const void* dst_off) {
 +    for (unsigned v = 0; v < 32; v++) {
 +      EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
 +    }
-+    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    for (unsigned x = 0; x < 31; x++) {
++      if (x == dst_reg) {
++        EXPECT_EQ(on.cpu.x[x] - ToGuestAddr(dst_on), off.cpu.x[x] - ToGuestAddr(dst_off)) << what << ": x" << x << " (offset into dst)";
++      } else {
++        EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++      }
++    }
 +    EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
 +    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
 +    EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << what;
@@ -4822,11 +4886,11 @@ index 0000000..a32169d
 +    SeedVectors(&off);
 +    off.cpu.x[0] = ToGuestAddr(src);
 +    off.cpu.x[1] = ToGuestAddr(dst_off);
-+    on = off;
++    on.cpu = off.cpu;
 +    on.cpu.x[1] = ToGuestAddr(dst_on);
 +    Run(code, &off, 0, false, stop);
 +    Run(code, &on, set, false, stop);
-+    ExpectSameState(on, off, "straight-line");
++    ExpectSameState(on, off, "straight-line", 1, dst_on, dst_off);
 +    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
 +  }
 +}
@@ -4848,12 +4912,12 @@ index 0000000..a32169d
 +    off.cpu.x[0] = ToGuestAddr(src);
 +    off.cpu.x[2] = ToGuestAddr(dst_off);
 +    off.cpu.x[3] = 5;
-+    on = off;
++    on.cpu = off.cpu;
 +    on.cpu.x[2] = ToGuestAddr(dst_on);
 +    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
 +    Run(code, &off, 0, true, stop);
 +    Run(code, &on, set, true, stop);
-+    ExpectSameState(on, off, "loop");
++    ExpectSameState(on, off, "loop", 2, dst_on, dst_off);
 +    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
 +  }
 +}
@@ -4921,12 +4985,12 @@ index 0000000..a32169d
 +    SeedVectors(&off);
 +    off.cpu.x[0] = ToGuestAddr(src);
 +    off.cpu.x[1] = ToGuestAddr(dst_off);
-+    on = off;
++    on.cpu = off.cpu;
 +    on.cpu.x[1] = ToGuestAddr(dst_on);
 +    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
 +    Run(code, &off, 0, false, stop);
 +    Run(code, &on, set, false, stop);
-+    ExpectSameState(on, off, "bit patterns");
++    ExpectSameState(on, off, "bit patterns", 1, dst_on, dst_off);
 +    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0);
 +    uint64_t upper;
 +    std::memcpy(&upper, reinterpret_cast<uint8_t*>(&on.cpu.v[1]) + 8, 8);
@@ -6654,7 +6718,7 @@ index b70fcf9..17ddf93 100644
          uint32_t* excl_table = ExclEpochTable();
          if (excl_table) {
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-index 8a93e57..3933ce1 100644
+index 8a93e57..91b91a8 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 @@ -30,7 +30,25 @@
@@ -6799,7 +6863,7 @@ index 8a93e57..3933ce1 100644
      bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
      return Load(size, is_signed, is_64bit_target, addr, 0);
    }
-@@ -417,18 +463,112 @@
+@@ -417,18 +463,114 @@
    }
  
    void Branch(int32_t offset) {
@@ -6807,7 +6871,9 @@ index 8a93e57..3933ce1 100644
 +    // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
 +    // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
 +    const GuestAddr follow_target = GetInsnAddr() + offset;
-+    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc) {
++    // A BL is never followed (its callee may be a function the region should not swallow, 0129 turns it into a native call): only plain B.
++    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc &&
++        (NativeInsnWord() & 0xfc000000u) == 0x14000000u) {
 +      follow_target_ = follow_target;
 +      return;
 +    }
@@ -6912,7 +6978,7 @@ index 8a93e57..3933ce1 100644
      Assembler::Label* cont = as_.MakeLabel();
      // Test the register for zero/nonzero.
      if (is_64bit) {
-@@ -455,6 +595,16 @@
+@@ -455,6 +597,16 @@
    }
  
    void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
@@ -6929,7 +6995,7 @@ index 8a93e57..3933ce1 100644
      Assembler::Label* cont = as_.MakeLabel();
      // BT sets CF if the specified bit is set.
      if (bit >= 32) {
-@@ -488,7 +638,25 @@
+@@ -488,7 +640,25 @@
    // reach the top byte, so a base that is a temporary GetSp() loaded or AddImm() derived from one in this guest instruction needs no mask:
    // saves a register move and two shifts (which also write the flags) on every stack access. LoadUntagged/StoreUntagged only read
    // their base, so the temporary itself is used. Any other base still goes through ApplyTbi.
@@ -6956,7 +7022,7 @@ index 8a93e57..3933ce1 100644
  
    void NoteSpTemp(Register reg) { sp_temps_[sp_temps_next_++ % kSpTemps] = reg; }
  
-@@ -503,11 +671,78 @@
+@@ -503,11 +673,78 @@
      for (Register& sp : sp_temps_) sp = no_register;
    }
  
@@ -7037,7 +7103,7 @@ index 8a93e57..3933ce1 100644
      return tbi;
    }
  
-@@ -597,9 +832,11 @@
+@@ -597,9 +834,11 @@
  
    Register AddImm(Register base, int32_t offset) {
      Register result = AllocTempReg();
@@ -7051,7 +7117,7 @@ index 8a93e57..3933ce1 100644
      }
      if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
        NoteSpTemp(result);  // apklayer patch (0097)
-@@ -691,6 +928,85 @@
+@@ -691,6 +930,85 @@
      Store(size, addr, 0, data);
    }
  
@@ -7137,7 +7203,7 @@ index 8a93e57..3933ce1 100644
    // Emits the syscall inline and chains to the next instruction's region
    // instead of bailing to the interpreter. Implemented in the .cc where
    // code_gen_lib's EmitSyscall is in scope. See BranchCond for the same
-@@ -885,6 +1201,20 @@
+@@ -885,6 +1203,20 @@
    Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
                               Register src1, Register src2,
                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
@@ -7158,7 +7224,7 @@ index 8a93e57..3933ce1 100644
      Register op2 = AllocTempReg();
      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
      Register res = AllocTempReg();
-@@ -1000,6 +1330,38 @@
+@@ -1000,6 +1332,38 @@
  
    Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
                                Register src1, Register src2, Decoder::Condition cond) {
@@ -8169,6 +8235,25 @@ index b39056c..5cab21a 100644
    ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
    return {host_code, machine_code->install_size()};
  }
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 7623a34..1ae7cd3 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -135,8 +135,12 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
+   auto [success, host_code_piece, guest_size, kind] =
+       HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+ 
+-  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined.
+-  EXPECT_FALSE(success);
++  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined. With the cost policy (default) the lite candidate the policy
++  // built for the comparison may be installed instead (success, kLiteTranslated); the heavy code is never installed.
++  if (success) {
++    EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
++  }
++  EXPECT_NE(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
+ // A region above the gear-up threshold that the heavy optimizer fully translates
 diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
 new file mode 100644
 index 0000000..cd6b745

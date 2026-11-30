@@ -1,0 +1,171 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,7 +35,6 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
+-#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -453,10 +452,6 @@
+   }
+ 
+  protected:
+-  // apklayer patch (0128 test fix): these tests run the region through TestingRunGeneratedCode, which has no signal handler / recovery points,
+-  // so a tagged base left unmasked by the lazy scheme would be a fatal #GP; they test the masked code, so lazy TBI is off here.
+-  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
+-  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
+   ThreadState state_{};
+ };
+ 
+@@ -37507,6 +37502,30 @@
+       }
+       cur = stop_pc;
+     }
++    // apklayer patch (0113): a region follows a forward `b` and covers the code behind it, so the walk above can leave out a branch target in
++    // the middle of a region (it has no entry, and the dispatch to it would stop the run). Translate a region at every other word as well.
++    for (GuestAddr pc = code_start + 4; pc < code_end; pc += 4) {
++      MachineCode machine_code;
++      auto [success, stop_pc] = TryLiteTranslateRegion(pc,
++                                                       &machine_code,
++                                                       LiteTranslateParams{
++                                                           .end_pc = code_end,
++                                                           .allow_dispatch = true,
++                                                       });
++      if (!success || stop_pc > code_end || stop_pc == pc) {
++        continue;
++      }
++      GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++      if (!entry) {
++        continue;  // a region of the walk starts here
++      }
++      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++      cache->SetTranslatedAndUnlock(pc,
++                                    entry,
++                                    static_cast<uint32_t>(stop_pc - pc),
++                                    GuestCodeEntry::Kind::kLiteTranslated,
++                                    {host_code, machine_code.install_size()});
++    }
+ 
+     TestingRunGeneratedCode(&state_, AsHostCode(first_host_code), expected_stop_addr);
+     EXPECT_EQ(state_.cpu.insn_addr, expected_stop_addr);
+@@ -52125,7 +52144,27 @@
+   LowSlotTableTestOverride().store(0);
+   HostCodeAddr host_off = TranslateAndPublish(a, a + 8, &off_size);
+   ASSERT_NE(host_off, 0u);
+-  EXPECT_GT(off_size, on_size);  // 7 bytes per dispatching exit
++  // apklayer patch (0103/0105): the low slot is only used by an exit that checks pending signals (a backward one) and, with chaining on, a
++  // chainable exit comes first; a forward exit has neither. So the size is compared on a backward exit with chaining off: 7 bytes
++  // shorter per checked dispatching exit with the switch on.
++  static const uint32_t back_code[] = {kNop, 0x17ffffff /* b -4 */};
++  auto back_size = [&](int low_slot) {
++    LowSlotTableTestOverride().store(low_slot);
++    MachineCode machine_code;
++    GuestAddr start = ToGuestAddr(back_code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start,
++        &machine_code,
++        LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = true, .allow_chaining = false, .allow_in_region_loops = false});
++    EXPECT_TRUE(success);
++    return machine_code.install_size();
++  };
++  const size_t back_on = back_size(1);
++  const size_t back_off = back_size(0);
++  EXPECT_GT(back_off, back_on);
++  (void)off_size;
++  (void)on_size;
++  LowSlotTableTestOverride().store(0);
+   for (HostCodeAddr host : {host_on, host_off}) {
+     state_.cpu.insn_addr = a;
+     state_.cpu.x[1] = 0;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -259,6 +259,7 @@
+                                                      LiteTranslateParams{
+                                                          .end_pc = start + bytes,
+                                                          .allow_dispatch = true,
++                                                         .allow_chaining = false,  // apklayer patch (0103): a chainable exit always checks signals
+                                                          .allow_in_region_loops = false,
+                                                      });
+     EXPECT_TRUE(success);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -121,11 +121,18 @@
+     }
+   }
+ 
+-  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++  // dst_reg holds a different buffer address in the two runs (dst_on / dst_off): its offset into the buffer is compared instead.
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what, unsigned dst_reg, const void* dst_on, const void* dst_off) {
+     for (unsigned v = 0; v < 32; v++) {
+       EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
+     }
+-    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    for (unsigned x = 0; x < 31; x++) {
++      if (x == dst_reg) {
++        EXPECT_EQ(on.cpu.x[x] - ToGuestAddr(dst_on), off.cpu.x[x] - ToGuestAddr(dst_off)) << what << ": x" << x << " (offset into dst)";
++      } else {
++        EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++      }
++    }
+     EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
+     EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
+     EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << what;
+@@ -235,7 +242,7 @@
+     on.cpu.x[1] = ToGuestAddr(dst_on);
+     Run(code, &off, 0, false, stop);
+     Run(code, &on, set, false, stop);
+-    ExpectSameState(on, off, "straight-line");
++    ExpectSameState(on, off, "straight-line", 1, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
+   }
+ }
+@@ -262,7 +269,7 @@
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, 0, true, stop);
+     Run(code, &on, set, true, stop);
+-    ExpectSameState(on, off, "loop");
++    ExpectSameState(on, off, "loop", 2, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
+   }
+ }
+@@ -335,7 +342,7 @@
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, 0, false, stop);
+     Run(code, &on, set, false, stop);
+-    ExpectSameState(on, off, "bit patterns");
++    ExpectSameState(on, off, "bit patterns", 1, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0);
+     uint64_t upper;
+     std::memcpy(&upper, reinterpret_cast<uint8_t*>(&on.cpu.v[1]) + 8, 8);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -467,7 +467,9 @@
+     // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+     const GuestAddr follow_target = GetInsnAddr() + offset;
+-    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc) {
++    // A BL is never followed (its callee may be a function the region should not swallow, 0129 turns it into a native call): only plain B.
++    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc &&
++        (NativeInsnWord() & 0xfc000000u) == 0x14000000u) {
+       follow_target_ = follow_target;
+       return;
+     }
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -135,8 +135,12 @@
+   auto [success, host_code_piece, guest_size, kind] =
+       HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+ 
+-  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined.
+-  EXPECT_FALSE(success);
++  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined. With the cost policy (default) the lite candidate the policy
++  // built for the comparison may be installed instead (success, kLiteTranslated); the heavy code is never installed.
++  if (success) {
++    EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
++  }
++  EXPECT_NE(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
+ // A region above the gear-up threshold that the heavy optimizer fully translates

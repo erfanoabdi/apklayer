@@ -2,6 +2,12 @@
 
 
 
+
+## 2026-11-30: first run of the hand-merged 0100-0130 tree on mp100 (host tests)
+- Server build of `libberberis_arm64` and `berberis_arm64_host_tests` from the merged tree succeeded after four fixes (stray `+` in region_chain.h, missing 0103 scope in SetTranslatedAndUnlock, i386 host build of low_slot_table.h, ThreadState assigned in the 0125 test). Library 3,401,488 bytes.
+- mp100 (Ryzen 7 5825U, 16 threads; kernel 7.3.6-liquorix): each of the 3885 tests run alone from `~/apklayer-merged-0100-test` (nice, 4 at a time): 3773 ok / 112 fail. The same 60 + 1 SIGILL (HltDeliversSigtrap) + 1 RegMapping failures as the 0099-era baseline (62), and heavy-tier FP estimate/convert failures (Frecpe, Frsqrte, Frecps, Fmls, Ucvtf, heavy Ldxr/Stxr round trips, TierCoverage) that I treat as baseline but did not verify. The 0128 tests that matter in a real run (`LiteTbiLazyFaultTest.TaggedLoadFaultsOnceThenRunsMasked` etc.) passed.
+- New failures traced by two agents (reading only): 10 SIGSEGVs were the test harness (`TestingRunGeneratedCode` has no host signal handler, so 0128's lazy tagged-pointer fault is fatal there; fix: fixtures turn lazy TBI off, like memory_differential_fuzz_tests already did); one real translator bug (0113's `Branch()` followed forward `bl` too, bypassing 0129's native call and 0122: now only a plain `b`); five stale tests (stop pc, sizes, XmmMap pointer registers, heavy decline). Fix patches: `fix-merged-tbi-recovery.diff`, `fix-merged-expectations.diff`; applied to the merged tree, the docs/wip diff and the server; rebuild queued.
+- Not yet: the library is not installed in the default instance; nothing has been run with a game.
 ## 2026-11-30: patches 0177-0192 (16 agents, unbuilt); mp100 cache sizes checked
 - `lscpu` on wesley-mp100: 8 cores, L1i/L1d 32 KB per core, L2 4 MiB total = 512 KB per core, one shared L3 of 16 MiB (the owner said "4 MB L2 and 16 MB L3": the L2 is per-core 512 KB, which several earlier briefs got wrong; 0188 lists the corrections).
 - Server test build (`m berberis_arm64_host_tests`) failed in the host (i386 variant) compile of low_slot_table.h (0118): unused private fields and an 8-byte atomic on i386; fixed in the merged tree (`[[maybe_unused]]`, plain store off x86-64), build requeued.

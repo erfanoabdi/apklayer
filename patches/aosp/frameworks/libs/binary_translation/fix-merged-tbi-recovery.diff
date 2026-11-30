@@ -1,0 +1,46 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+index c54eaee..6699568 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <string>
+ 
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "lite_diff_harness.h"
+ 
+ namespace berberis {
+@@ -19,6 +20,10 @@ namespace {
+ 
+ class LiteDiffHarnessTest : public ::testing::Test {
+  protected:
++  // apklayer patch (0128 test fix): no signal handler here, so tagged bases must be masked (lazy TBI off).
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
+   static uint64_t EnvU64(const char* name, uint64_t def) {
+     const char* e = getenv(name);
+     return (e != nullptr && e[0] != '\0') ? strtoull(e, nullptr, 0) : def;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..797d564 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,6 +35,7 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -452,6 +453,10 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+   }
+ 
+  protected:
++  // apklayer patch (0128 test fix): these tests run the region through TestingRunGeneratedCode, which has no signal handler / recovery points,
++  // so a tagged base left unmasked by the lazy scheme would be a fatal #GP; they test the masked code, so lazy TBI is off here.
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
+   ThreadState state_{};
+ };
+ 
