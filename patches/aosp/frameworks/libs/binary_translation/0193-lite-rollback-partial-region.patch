@@ -1,0 +1,484 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: lite rollback, a region whose pass hits an untranslatable instruction ends there in the same pass instead of being translated again with end_pc clamped (0193, berberis.lite_rollback)
+
+WHAT: TryLiteTranslateAndInstallRegion (runtime/arm64/translator_x86_64.cc) translated a region whose first pass failed a second time with end_pc = the failing pc (and each call of TryLiteTranslateRegion can itself run 2-4 passes: 0125 xmm trial, 0139/0168 loop probe/check/final, 0184 no-loop final). Now the caller passes LiteTranslateParams::partial_fail_pc (new, default null); when the pass fails at an instruction that left no trace, TranslatePass ends the region before it (same Finalize as at the natural end: pending NZCV flushed, ExitRegion(fail pc), recovery/cold stubs, pool) and TryLiteTranslateRegion returns {true, fail pc} with *partial_fail_pc = fail pc. The caller records the NegativeCache entry as for a failed first pass (0162), installs as "lite_range" and skips the clamped call. CHECK semantics kept: CHECK_EQ(stop_pc, partial_fail), CHECK_LT(pc, partial_fail).
+"Left no trace" is checked, not assumed: LiteTranslator::RollbackStamp is taken at the instruction boundary (after 0135 JoinAtInsn, 0089 flag flush, 0119/0131 fused CSET; before 0136 fence note/0144/0125/0130/0132/0148/0121/0146/decoder) and compared after the failure: machine code size (covers every byte, relocation, chain site 0103, label bind, dispatch tail, 0150 IC miss, 0167 shared stub, 0174 prefetch), cold_exits_ / recovery_exits_ / const_pool_ (0181) / native_full_stubs_ counts, ModifiedMappedRegs (0151/0123 exit stores), const_known_/const_lazy_ (0130), simd_valid_/simd_dirty_/mapped count (0125), join_pending_/path_dead_ (0135), fp_dirty_, pending NZCV (0089). Anything else keeps the old clamped second pass: a failing instruction that emitted or changed any of it; a looped pass (loop_head_) or a pass that saw a self back-edge (0139); inside an inlined callee (0122); at the region start; a followed forward B in flight (0113); InlineCoverEnd() past the failing pc (0151 dead-store scan or inlined callee reported a range beyond it); and look-ahead decisions that used bytes at or after the failing pc (below).
+Look-ahead is what makes "the earlier code would be the same with end_pc = fail pc" untrue in general: the clamped pass stops every scan at end_pc. Three scans drop code from earlier instructions based on later guest bytes: NzcvDeadFrom/NzcvDeadScan/BranchTargetFlagsDead (0089/0119/0131/0135/0179: a dead NZCV store), MemDeadStoreAhead (0144: a dead store). New thread-local g_lite_lookahead_hi (reset per pass) records the highest address (exclusive) a scan read when it answered "dead" (a "live" answer is safe whatever lies beyond); TryRollbackFailedInsn refuses when it exceeds the failing pc. 0151 ElideDeadStores for the FINAL exit is switched off after a rollback (exact_exit_), because the clamped pass exits to target == end_pc, which it never scans; exits earlier in the region keep their elision (their targets' code is covered by InlineCoverEnd, checked above). Plans (PlanXmmMap/PlanGpMap/PlanGpHot of 0125/0137/0178/0182) were made over the longer range: a hint only, a mapping that is not needed costs a register, never correctness.
+Not rolled back (old behaviour exactly): passes with the XMM mapping (params.xmm_map_mask != 0): their failure may be the mapping's, and the driver retries without it over the whole region; the retry (mask 0) can roll back. Passes without partial_fail_pc (every other caller: gear-up, speculative, tests): unchanged. Relocatable code cache (0160): key gets a bit for "rollback caller" (a cached region is a plain one: *partial_fail_pc = 0 on a hit; the twin pass writes the output too, so TryLiteTranslateRegion restores it after Store).
+RISK: medium. (1) A state item the stamp misses would make the exit store/skip a register wrongly: the stamp is deliberately wider than ExitRegion's inputs (any change, not just relevant ones, refuses), the failing instruction must be emission-free and change none of it. Unknown to the stamp and judged harmless: gp mappings made without emission (never loaded or stored: not modified), live-in mask (conservative: a larger set), mem-elim/known-bits/provenance tables (only consulted by later instructions), fence_clean_ (only turns more conservative). (2) The failing instruction's temporaries stay allocated: FreeTempRegs() and success_ = true before Finalize. (3) Plans differ from the clamped pass (code can differ from the old output in register choice, not in behaviour); the test SameCodeAsTheClampedSecondPass checks byte equality on a small case. (4) Regions with a loop that is closed before the failing pc lose the in-region loop (fallback to the old path is taken when saw_self_back_edge_ is set, so they keep it). (5) bg_gearup_hooks consistency check of the second pass (stop != end_pc) no longer exists for rolled-back regions (the worker's guest code changing is caught by its own guard at install).
+EXPECTED GAIN (estimate): a typical partial region (no xmm mapping, no loop) costs now 1 pass in place of 2-3 passes (first call: probe/final fail, then clamped call: 1-3 passes more, plus 2 MachineCode scratch objects and both plan computations): about a 2-3x cut of translation time for such regions; with xmm mapping 2 passes (mapped fail, unmapped rollback) in place of 3-5. Share of partial regions is the NegativeCache count of kLiteFail records (MTE/IC IVAU/rare SIMD): small in steady state, large during startup of code with many exotic instructions. No change to run-time speed of the code.
+TEST: new arm64_to_x86_64/lite_translate_region_rollback_tests.cc (Android.bp test srcs): EndsBeforeTheFailingInsnInOnePass, SameCodeAsTheClampedSecondPass, PendingFlagsAreStoredAtTheExit, DeadFlagDecisionsBeforeTheFailureStay, FirstInsnFailureStaysAFailure, SwitchOffFailsAsBefore, NoPointerFailsAsBefore, CompleteRegionLeavesTheOutputZero. Then the lite exec tests and LiteDiffHarness with berberis.lite_rollback=off and default; on a device count "lite_range" installs (same) and region passes (BERBERIS_LITE_SIZE_STATS).
+OFF: berberis.lite_rollback=off (env BERBERIS_LITE_ROLLBACK=off). Default ON. Tests: g_lite_rollback_override (lite_translate_region.h).
+
+STATE AND OVERLAPS: generated against the full merge of 0100-0192 (m2 working tree; applies with patch -p1 --dry-run). Nothing compiled or run. Merge-sensitive hunks: lite_translate_region.cc (stamp before the TryMemElim line of the 0144/0125/0136 block; the break inside the `!translator.success()` check; the partial_fail_pc store next to 0163's live_in_out; the 0160 key/Store lines of TryLiteTranslateRegion), lite_translator.h (class preamble, before AfterInsn, first line of ElideDeadStores, one member), translator_x86_64.cc (0162 Clear/Record lines and the 0171 install label). Interacts with 0168 (fast driver: passes with mask 0 and without back-edge are final, no extra pass), 0139/0184 (a rolled-back pass never reports saw_self_back_edge, so no loop check pass; the 0184 no-loop final pass rolls back again, same result), 0135/0123/0167/0181 (stubs are emitted by the ordinary Finalize), 0166 (inline_end_pc: a callee inlined before the failure is inside end_pc; InlineCoverEnd check refuses otherwise), 0173 (guard check dropped for this path).
+---
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -113,6 +113,7 @@
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
++        "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -67,6 +67,7 @@
+ // apklayer patch (0184): see lite_translate_region.h.
+ std::atomic<LiteRegionEntryProbe> g_lite_region_entry_probe{nullptr};
+ std::atomic<int> g_lite_tail_share_override{-1};
++std::atomic<int> g_lite_rollback_override{-1};  // apklayer patch (0193): see lite_translate_region.h
+ std::atomic<uint64_t> g_lite_tail_splits{0};  // regions that ended early at an existing region's entry (read by the size statistics)
+ 
+ namespace {
+@@ -118,6 +119,17 @@
+   return enabled;
+ }
+ 
++// apklayer patch (0193): ON unless BERBERIS_LITE_ROLLBACK=off (property berberis.lite_rollback=off).
++bool LiteRollbackEnabled() {
++  int override_value = g_lite_rollback_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_ROLLBACK", "berberis.lite_rollback");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0184): ON unless BERBERIS_LITE_TAIL_SHARE=off (property berberis.lite_tail_share=off).
+ bool LiteTailShareEnabled() {
+   int override_value = g_lite_tail_share_override.load(std::memory_order_relaxed);
+@@ -275,6 +287,12 @@
+   const bool pair_xmm = LitePairXmmEnabled();  // apklayer patch (0132)
+   const bool frame_fuse = LiteFrameFuseEnabled();  // apklayer patch (0148)
+   translator.SetMemElim(LiteMemElimMode());  // apklayer patch (0144)
++  // apklayer patch (0193): a pass that fails at an instruction which touched nothing ends the region there instead of failing (see
++  // LiteTranslator::TryRollbackFailedInsn). Only for a caller that asked (partial_fail_pc), not in a pass with the XMM mapping (its failure
++  // may be the mapping's: the driver retries without it, and that retry must see the whole region), not in a looped pass.
++  const bool rollback = params.partial_fail_pc != nullptr && params.xmm_map_mask == 0 && loop_entry == nullptr && LiteRollbackEnabled();
++  bool rolled_back = false;
++  g_lite_lookahead_hi = 0;
+   // apklayer patch (0184): not for passes that may close an in-region loop (a split in the middle of a hot loop would make every iteration
+   // cross two regions); a loop region whose probe saw no back-edge is translated by the final pass with loops off, which does split.
+   const bool tail_share = !params.allow_in_region_loops && LiteTailShareEnabled();
+@@ -335,6 +353,7 @@
+     const uint32_t insn_word = *ToHostAddr<const uint32_t>(translator.GetInsnAddr());
+     translator.NoteInsnForFence(insn_word);  // apklayer patch (0136)
+     // apklayer patch (0144): eliminable loads and dead stores are translated by the table; every other instruction only updates it.
++    const LiteTranslator::RollbackStamp rollback_stamp = rollback ? translator.CaptureRollbackStamp() : LiteTranslator::RollbackStamp{};  // apklayer patch (0193)
+     uint8_t insn_size = translator.TryMemElim(insn_word, params.end_pc);
+     if (insn_size != 0) {
+       // translated (or dropped) by TryMemElim
+@@ -356,6 +375,10 @@
+     if (insn_size == 0 && translator.success()) {
+       insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+     }
++    if (!translator.success() && rollback && translator.TryRollbackFailedInsn(rollback_stamp)) {
++      rolled_back = true;  // apklayer patch (0193): the region ends before this instruction, exactly like the clamped second pass would
++      break;
++    }
+     if (!translator.success()) {
+       // JIT break profiling
+       static uint64_t break_count = 0;
+@@ -388,6 +411,7 @@
+   GuestAddr stop_pc = translator.GetInsnAddr();
+   if (translator.InlineCoverEnd() > stop_pc) stop_pc = translator.InlineCoverEnd();
+   if (params.live_in_out != nullptr) *params.live_in_out = translator.LiveInMask();  // apklayer patch (0163): the last pass written wins
++  if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = rolled_back ? translator.GetInsnAddr() : 0;  // apklayer patch (0193): likewise
+   if (ro_pages != nullptr) *ro_pages = translator.RoPages();  // apklayer patch (0165)
+   return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state, tail_split};
+ }
+@@ -757,9 +781,10 @@
+       machine_code->install_size() != 0) {
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+-  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u);
++  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 4u : 0u);  // apklayer patch (0193)
+   const uint64_t key = LiteRelocKey(start_pc, params, switches);
+   GuestAddr stop_pc;
++  if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
+     RecordLiteSizeStats(start_pc, stop_pc, machine_code, params.enable_self_profiling);
+     return {true, stop_pc};
+@@ -770,7 +795,9 @@
+   // apklayer patch (0165): a region that folded read-only loads depends on the page contents (GuestRoMap), which the cache key does not
+   // cover: it is not stored (a cache hit would skip CommitDeps).
+   if (std::get<0>(result) && !folded) {
++    const GuestAddr partial_fail = params.partial_fail_pc != nullptr ? *params.partial_fail_pc : 0;  // apklayer patch (0193): the twin's pass writes it too
+     cache->Store(key, start_pc, std::get<1>(result), original_params, *machine_code, TranslateTwin);
++    if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = partial_fail;
+   }
+   return result;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1366,11 +1366,15 @@
+ // apklayer patch (0131): the scan of NzcvDeadFrom, which also looks through branches: an unconditional B is followed (depth), and a CBZ/CBNZ/
+ // TBZ/TBNZ needs both its target and its fall-through dead (the target scan itself follows nothing). `limit`: the scan ends (live) at that
+ // address; budget: instructions left, shared over all paths. The start address must be readable, a page border is not crossed.
++// apklayer patch (0193): the highest address (exclusive) the current scan read; the callers note it (NoteLiteLookahead) when the answer is "dead".
++thread_local GuestAddr t_nzcv_scan_hi = 0;
++
+ bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget, int depth) {
+   const GuestAddr page = addr & ~GuestAddr{0xfff};
+   for (;;) {
+     if (*budget <= 0 || addr >= limit || (addr & ~GuestAddr{0xfff}) != page) return false;
+     (*budget)--;
++    if (addr + 4 > t_nzcv_scan_hi) t_nzcv_scan_hi = addr + 4;
+     const uint32_t w = *ToHostAddr<const uint32_t>(addr);
+     switch (ClassifyNzcvUse(w, true)) {
+       case NzcvUse::kOverwrites: return true;
+@@ -1407,14 +1411,17 @@
+ bool LiteTranslator::NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc) {
+   if (NzcvFuseEnabled()) {  // apklayer patch (0131): longer scan, through plain loads/stores and branches
+     int budget = 24;
+-    return NzcvDeadScan(addr, end_pc, end_pc, &budget, 1);
++    t_nzcv_scan_hi = 0;
++    const bool dead = NzcvDeadScan(addr, end_pc, end_pc, &budget, 1);
++    if (dead) NoteLiteLookahead(t_nzcv_scan_hi);  // apklayer patch (0193)
++    return dead;
+   }
+   constexpr int kMaxScan = 12;
+   for (int i = 0; i < kMaxScan; i++) {
+     // The region ends (the flags are live for whoever runs next) at end_pc, and a page border is not crossed (the next page may be unmapped).
+     if (addr >= end_pc || (i > 0 && (addr & 0xfff) == 0)) return false;
+     switch (ClassifyNzcvUse(*ToHostAddr<const uint32_t>(addr), false)) {
+-      case NzcvUse::kOverwrites: return true;
++      case NzcvUse::kOverwrites: NoteLiteLookahead(addr + 4); return true;  // apklayer patch (0193)
+       case NzcvUse::kReads: return false;
+       case NzcvUse::kNeutral: break;
+     }
+@@ -1455,7 +1462,10 @@
+   const GuestAddr target = br + offset;
+   if ((target & ~GuestAddr{0xfff}) != (br & ~GuestAddr{0xfff}) && !(target > br && target < params_.end_pc)) return false;
+   int budget = 12;
+-  return NzcvDeadScan(target, ~GuestAddr{0}, params_.end_pc, &budget, 1);
++  t_nzcv_scan_hi = 0;
++  const bool dead = NzcvDeadScan(target, ~GuestAddr{0}, params_.end_pc, &budget, 1);
++  if (dead) NoteLiteLookahead(t_nzcv_scan_hi);  // apklayer patch (0193)
++  return dead;
+ }
+ 
+ // apklayer patch (0179): minimal NZCV handling. On unless BERBERIS_LITE_NZCV_MIN=off (property berberis.lite_nzcv_min=off); also off with
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -63,6 +63,14 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0193): the highest guest address (exclusive) whose bytes justified a look-ahead decision that dropped code (a dead NZCV
++// store, a dead memory store) in the current pass. A pass that fails may only end the region at the failing instruction (rollback) when
++// every such decision rests on instructions before it. Reset by the region driver at the start of each pass.
++inline thread_local GuestAddr g_lite_lookahead_hi = 0;
++inline void NoteLiteLookahead(GuestAddr hi) {
++  if (hi > g_lite_lookahead_hi) g_lite_lookahead_hi = hi;
++}
++
+ class LiteTranslator {
+  public:
+   // Use x86_64::Assembler directly since there is no ARM64-specific MacroAssembler yet.
+@@ -141,6 +149,41 @@
+     return EntryFactsIntern(facts);
+   }
+ 
++  // apklayer patch (0193): checkpoint/rollback of a failing instruction. The stamp is everything that decides what an exit at the start of the
++  // instruction would emit or what the instruction can have left behind without emitting a byte: the code size (every emission, relocation,
++  // chain site, label and pool use changes it), the stub/pool lists, the modified/constant/SIMD state ExitRegion stores from, pending NZCV,
++  // fp_dirty_. The driver takes it at the instruction boundary (after the join and flag flush of the instruction) and, when the instruction
++  // fails, TryRollbackFailedInsn says whether the instruction touched none of it, so the region can simply end there (the same Finalize as at
++  // the natural end). Anything else (an instruction that emitted or changed state before failing) keeps the clamped second pass.
++  struct RollbackStamp {
++    uint32_t code_size;
++    GuestAddr pc;
++    size_t cold_exits, recovery_exits, pool_consts, native_full;
++    std::bitset<kNumGuestRegs + 1> modified, const_known, const_lazy;  // kNumSlots (declared further down)
++    uint32_t simd_valid, simd_dirty;
++    unsigned simd_mapped, join_pending;
++    bool fp_dirty, nzcv_valid, nzcv_sub, path_dead;
++    bool operator==(const RollbackStamp&) const = default;
++  };
++  RollbackStamp CaptureRollbackStamp() {
++    return {as_.pc(), pc_, cold_exits_.size(), recovery_exits_.size(), const_pool_.size(), native_full_stubs_.size(),
++            ModifiedMappedRegs(), const_known_, const_lazy_, simd_valid_, simd_dirty_, simd_mapped_count_, join_pending_,
++            fp_dirty_, pending_nzcv_.valid, pending_nzcv_.is_sub, path_dead_};
++  }
++  // True (and the translator is usable again: success, no temporaries) when the failed instruction left the state of `at_start`. Not in a
++  // looped pass or after a self back-edge (the loop machinery needs the failure), not inside an inlined callee (the exit would be into the
++  // callee), not at the region start (nothing to keep), not when the range reported past the failing pc (a dead-store scan or an inlined
++  // callee) or a dropped flag/store rests on bytes at or after it.
++  bool TryRollbackFailedInsn(const RollbackStamp& at_start) {
++    if (success_ || loop_head_ != nullptr || saw_self_back_edge_ || inline_ret_pc_ != 0 || pc_ <= start_pc_) return false;
++    if (inline_cover_end_ > pc_ || g_lite_lookahead_hi > pc_ || follow_target_ != 0) return false;
++    if (!(CaptureRollbackStamp() == at_start)) return false;
++    success_ = true;
++    FreeTempRegs();
++    exact_exit_ = true;
++    return true;
++  }
++
+   // apklayer patch (0113): the region driver calls this after IncrementInsnAddr for every instruction: counts it and, if the instruction was a
+   // followed forward B (Branch set follow_target_), moves the translation address to the target.
+   void AfterInsn() {
+@@ -389,6 +432,7 @@
+   // a change of that code invalidates this region too (at most 64 bytes past the end the region would have had). Only for a target inside
+   // [start_pc, end_pc) and less than 512 bytes ahead of the instruction being translated: far targets (callees) would inflate the range.
+   void ElideDeadStores(std::bitset<kNumSlots>* modified, GuestAddr target) {
++    if (exact_exit_) return;  // apklayer patch (0193): the exit after a rolled-back instruction is the clamped pass's (target == end_pc: no scan)
+     if (params_.lite_dead_regs == 0 || (params_.lite_dead_regs == 1 && !params_.allow_dispatch) || modified->none()) return;
+     if ((target & 3) != 0 || target < start_pc_ || target >= params_.end_pc || target >= GetInsnAddr() + 512) return;
+     GuestAddr scan_end = target;
+@@ -1242,6 +1286,7 @@
+   Allocator<SimdRegister> simd_allocator_;
+   const LiteTranslateParams params_;
+   bool is_region_end_reached_;
++  bool exact_exit_ = false;  // apklayer patch (0193): see TryRollbackFailedInsn
+   // apklayer patch (0113): translated instruction count and the pending target of a followed forward B (0 = none).
+   uint32_t insns_ = 0;
+   GuestAddr follow_target_ = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+@@ -333,7 +333,9 @@
+       } else {
+         return false;
+       }
+-      return d == disp && (1u << size) >= bytes;
++      const bool dead = d == disp && (1u << size) >= bytes;
++      if (dead) NoteLiteLookahead(addr + 4);  // apklayer patch (0193): the store that makes this one dead is part of the region
++      return dead;
+     }
+     return false;
+   }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -267,6 +267,11 @@
+ extern std::atomic<LiteRegionEntryProbe> g_lite_region_entry_probe;
+ extern std::atomic<int> g_lite_tail_share_override;
+ 
++// apklayer patch (0193): rollback of a failing instruction (see LiteTranslateParams::partial_fail_pc). ON unless BERBERIS_LITE_ROLLBACK=off
++// (property berberis.lite_rollback=off). g_lite_rollback_override (tests): -1 follow the setting, 0 off, 1 on.
++extern std::atomic<int> g_lite_rollback_override;
++bool LiteRollbackEnabled();
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -354,6 +359,11 @@
+   bool stub_dedup = LiteStubDedupEnabled();
+   // apklayer patch (0177): see LiteCoalesceEnabled (tests set it per translation).
+   bool lite_coalesce = LiteCoalesceEnabled();
++  // apklayer patch (0193): non-null = the caller takes a partial region. When an instruction cannot be translated but nothing of it was
++  // emitted or changed (LiteTranslator::TryRollbackFailedInsn), TryLiteTranslateRegion ends the region before it in the same pass and
++  // returns {true, stop_pc} with stop_pc == *partial_fail_pc == the pc of that instruction. Otherwise
++  // the result is as before ({false, failing pc} for a failure) and *partial_fail_pc is 0. A call with a cache hit leaves it 0.
++  GuestAddr* partial_fail_pc = nullptr;
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -202,19 +202,30 @@
+   uint32_t live_in = 0;  // apklayer patch (0163)
+   const bool note_generic = EntrySpecEnabled() && RegionChains::IsActive();
+   if (note_generic) params.live_in_out = &live_in;
++  // apklayer patch (0193): an instruction the lite tier cannot translate ends the region in this same pass when the translator can roll
++  // back to its start (partial_fail = its pc); otherwise the old way, a failing pass and the clamped second pass below.
++  GuestAddr partial_fail = 0;
++  if (LiteRollbackEnabled()) params.partial_fail_pc = &partial_fail;
+   auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
++  params.partial_fail_pc = nullptr;
+ 
+   size_t size = stop_pc - pc;
+ 
+ 
++  const bool rolled_back = success && partial_fail != 0;  // apklayer patch (0193)
++  if (rolled_back) {
++    CHECK_EQ(stop_pc, partial_fail);  // the same stop the clamped second pass has to make
++    CHECK_LT(pc, partial_fail);
++    if (neg) neg->Record(partial_fail, NegativeCache::kLiteFail, NegativeCache::kLiteFailSpan, neg_generation);  // as for a failing first pass (0162)
++  }
+   if (success) {
+-    if (neg) neg->Clear(pc, NegativeCache::kLiteFail);  // apklayer patch (0162): a region starts here, so the instruction translates
++    if (neg && !rolled_back) neg->Clear(pc, NegativeCache::kLiteFail);  // apklayer patch (0162): a region starts here, so the instruction translates
+     // region digitalis
+     // A null install means the code pool could not get an executable region
+     // (memory pressure). Report failure so the caller installs an interpreted
+     // entry -- never kill the app over a JIT allocation.
+     HostCodePiece piece =
+-        InstallTranslated(&machine_code, pc, size, g_installing_hot_region ? "lite_hot" : "lite");  // apklayer patch (0171)
++        InstallTranslated(&machine_code, pc, size, g_installing_hot_region ? "lite_hot" : (rolled_back ? "lite_range" : "lite"));  // apklayer patch (0171, 0193)
+     if (piece.code == kNullHostCodeAddr) {
+       return {false, {}, 0, {}};
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rollback_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rollback_tests.cc
+new file mode 100644
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_rollback_tests.cc
+@@ -0,0 +1,159 @@
++// apklayer patch (0193): a pass that fails at an instruction which touched nothing ends the region there (rollback to the instruction's
++// checkpoint) instead of failing and being translated again with end_pc clamped. The code must be the clamped pass's code.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;   // add x1, x1, #1
++constexpr uint32_t kAddX2X2Imm1 = 0x91000442;   // add x2, x2, #1
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kSubsX2X2Imm1 = 0xf1000442;  // subs x2, x2, #1
++constexpr uint32_t kIcIvauX0 = 0xd50b7520;      // ic ivau, x0: the lite translator bails out (the interpreter does it)
++constexpr uint64_t kFlagZ = 0x4000;
++
++class Arm64LiteRollbackTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_rollback_override = -1; }
++
++  // One call with rollback allowed. Returns the result; fail_pc receives partial_fail_pc.
++  template <size_t N>
++  std::tuple<bool, GuestAddr> Translate(const uint32_t (&code)[N], MachineCode* machine_code, GuestAddr* fail_pc) {
++    GuestAddr start = ToGuestAddr(code);
++    return TryLiteTranslateRegion(
++        start, machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .partial_fail_pc = fail_pc});
++  }
++
++  // The old way: a failing pass, then the pass clamped to the failing pc.
++  template <size_t N>
++  GuestAddr TranslateClamped(const uint32_t (&code)[N], MachineCode* machine_code) {
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode first;
++    auto [ok, fail] = TryLiteTranslateRegion(start, &first, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false});
++    EXPECT_FALSE(ok);
++    auto [ok2, stop] = TryLiteTranslateRegion(start, machine_code, LiteTranslateParams{.end_pc = fail, .allow_dispatch = false});
++    EXPECT_TRUE(ok2);
++    return stop;
++  }
++
++  std::vector<uint8_t> Bytes(const MachineCode& mc) {
++    const uint8_t* p = mc.AddrAs<uint8_t>(0);
++    return std::vector<uint8_t>(p, p + mc.install_size());
++  }
++
++  ThreadState state_{};
++};
++
++TEST_F(Arm64LiteRollbackTest, EndsBeforeTheFailingInsnInOnePass) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX1X1Imm1, kIcIvauX0, kAddX2X2Imm1};
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  GuestAddr fail = 0;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(stop, start + 8);
++  EXPECT_EQ(fail, start + 8);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  TestingRunGeneratedCode(&state_, host_code, start + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, start + 8);
++  EXPECT_EQ(state_.cpu.x[1], 2u);
++  EXPECT_EQ(state_.cpu.x[2], 0u);
++}
++
++TEST_F(Arm64LiteRollbackTest, SameCodeAsTheClampedSecondPass) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX2X2Imm1, kAddX1X1Imm1, kIcIvauX0, kAddX2X2Imm1};
++  MachineCode rolled, clamped;
++  GuestAddr fail = 0;
++  auto [ok, stop] = Translate(code, &rolled, &fail);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(TranslateClamped(code, &clamped), stop);
++  EXPECT_EQ(Bytes(rolled), Bytes(clamped));
++}
++
++TEST_F(Arm64LiteRollbackTest, PendingFlagsAreStoredAtTheExit) {
++  // subs leaves the flags pending (deferred NZCV); the failing instruction does not read them; the exit must store them.
++  static const uint32_t code[] = {kSubsX0X0Imm1, kIcIvauX0};
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  GuestAddr fail = 0;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(stop, start + 4);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  state_.cpu.x[0] = 1;
++  TestingRunGeneratedCode(&state_, host_code, start + 4);
++  EXPECT_EQ(state_.cpu.x[0], 0u);
++  EXPECT_NE(state_.cpu.flags & kFlagZ, 0u);
++}
++
++TEST_F(Arm64LiteRollbackTest, DeadFlagDecisionsBeforeTheFailureStay) {
++  // The first subs' flags are dead (the second one overwrites them, before the failing instruction): the rollback keeps that.
++  static const uint32_t code[] = {kSubsX0X0Imm1, kSubsX2X2Imm1, kIcIvauX0};
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  GuestAddr fail = 0;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(stop, start + 8);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  state_.cpu.x[0] = 5;
++  state_.cpu.x[2] = 1;
++  TestingRunGeneratedCode(&state_, host_code, start + 8);
++  EXPECT_EQ(state_.cpu.x[0], 4u);
++  EXPECT_NE(state_.cpu.flags & kFlagZ, 0u);  // from the second subs
++}
++
++TEST_F(Arm64LiteRollbackTest, FirstInsnFailureStaysAFailure) {
++  static const uint32_t code[] = {kIcIvauX0, kAddX1X1Imm1};
++  MachineCode mc;
++  GuestAddr fail = 7;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(stop, ToGuestAddr(code));
++}
++
++TEST_F(Arm64LiteRollbackTest, SwitchOffFailsAsBefore) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kIcIvauX0};
++  g_lite_rollback_override = 0;
++  MachineCode mc;
++  GuestAddr fail = 7;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(stop, ToGuestAddr(code) + 4);
++}
++
++TEST_F(Arm64LiteRollbackTest, NoPointerFailsAsBefore) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kIcIvauX0};
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = false});
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(stop, start + 4);
++}
++
++TEST_F(Arm64LiteRollbackTest, CompleteRegionLeavesTheOutputZero) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kAddX2X2Imm1};
++  MachineCode mc;
++  GuestAddr fail = 7;
++  auto [ok, stop] = Translate(code, &mc, &fail);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(stop, ToGuestAddr(code) + 8);
++  EXPECT_EQ(fail, 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis

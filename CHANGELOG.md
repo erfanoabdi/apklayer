@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-01: the full 0100-0209 merge compiles and passes 4033 of 4102 host tests (mp100)
+- Server builds 7-18 (`libberberis_arm64` + `berberis_arm64_host_tests`, about 3 min each): the library compiled early, the rounds were test-file errors (ThreadState copies, unused helpers, gtest name clash, designator order) and one real startup bug: `TranslationCache` was 132 KB (0196 bitmap) and `ForeverAllocator` aborts at a page (fixed by 0209).
+- Host suite on mp100 (each test alone, nice 10, 4 at a time): run 1 3970 ok / 130 fail; five fix agents (llsc, fuzz, crash, newp, fp) -> 4008 / 94 (11 new failures from a too-broad `Branch()` follow, reverted); two more agents (r2a, r2b) -> run 3 (build 18) 4033 ok / 69 fail, no new failures. Left: about 45 baseline heavy-tier FP estimate tests (0035/0041/0084 expectations), about 11 x86-vs-ARM default-NaN sign fuzz failures, HltDeliversSigtrap (SIGILL).
+- Real translator bugs fixed by the tests: lost-update claim in FusedLlsc was a test harness issue (failed STXR leaves the region), the others are listed in docs/PATCHES.md (0209 entry).
+- Upload limit raised by the owner to 1 GB; test binary and the full-merge library sent to mp100 (about 120 MB total).
+
 
 
 

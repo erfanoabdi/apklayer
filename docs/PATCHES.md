@@ -467,3 +467,6 @@ All default ON with a `berberis.<name>=off` switch. Reports so far (0193, 0196, 
 - 0207 `tc_shard`: 16 shards of the translation state; lock order `mutex_` -> shards ascending -> module locks.
 - 0208 `translate_arena`: recycled per-region vectors, inline LazyValues.
 - fix-full-merge-detload.diff: `kWindowLo/Hi` as uint64_t (the i386 host variants of base/ failed to compile det_load.h).
+- 0209 `forever_alloc` (apklayer patch, in the merged tree only): `AllocateForever` gives objects of one page or more their own anonymous mapping (was: abort `CHECK failed: size < 4096`); the 0196 code-page bitmap (128 KB) of `TranslationCache` is mmapped on the first mark. Without it the full merge aborted at the first translation.
+- Test-fix rounds of the full merge (docs/wip/fix-round1-failing-tests-build16.diff, fix-round2-failing-tests-build18.diff): real bugs found by the host tests: 0144 mem-elim (pair opc bits, kill queue for merged runs, join clears facts), 0121 merge vs 0144, 0152 SHA1RNDS4 round constant, 0150/0163 indirect chain-site flag lost in relocation unpack, 0166 inline_end_pc, 0137 MOVI decode, 0115 STXP W temp pressure; the rest were stale tests. Not fixed: x86 default-NaN sign (0xffc00000 vs ARM 0x7fc00000) in lite FDIV / heavy fsqrt, 0138 mirrors stale MXCSR flags into the guest FPSR at every C++ exit.
+

@@ -1,0 +1,777 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch (0196): invalidations that do not change the code (page fast path, parked regions, content revalidation)
+
+What: (1) TranslationCache::InvalidateGuestRange has a lock-free fast path: a sticky 2^20-bit page bitmap (code_pages_) marks every page
+ever covered by an entry; when translating_count_ == 0 and no page of the range is marked, nothing can overlap and the call only runs the
+leaf registries (RegionChains, LowSlotTable, NegativeCache, HostCallCache) without the cache mutex or the map walk (IC IVAU on lines nobody
+translated, loader relocation passes over fresh data). A seq_cst fence + seq_cst RMWs (mark before the slot shows code, count before the
+translator reads a byte) make it exact against concurrent translations. (2) The map walk was already region-exact (overlap of
+[pc, pc+guest_size) with the range), kept. (3) Content revalidation: new InvalidateGuestCodeRange (runtime_library.h) = "the bytes MAY have
+changed": used by IC IVAU (interpreter), ARM cacheflush / riscv flush_icache syscalls and GuestMapShadow::ClearExecutable (munmap/mprotect of
+code). A lite/heavy entry that carries a content hash is not dropped: its map node is re-keyed to pc|top-bit (parked, same node, so the profiling
+counter the old code increments stays coherent). TranslateRegion (first gear) and the speculative path call TryRevalidateRegion before
+translating: if the current bytes (rounded to 64-byte chunks, only from executable pages) hash like when the region was built,
+TranslationCache::RevalidateAndUnlock republishes the SAME host code through the same scopes as SetTranslatedAndUnlock (0118 low slot, 0185
+dense table, 0103 chains: sites waiting for pc chain to it again); else the parked region is dropped and translation goes on as before.
+The hash (guest_content_hash.h) is taken by the translating thread BEFORE translating (4 KB window, per-chunk hashes) and compared AFTER:
+a store that landed while translating (its flush may arrive after the publish) leaves no hash, so a hash never describes bytes the
+translator did not read (regions > 4 KB get none). (4) mprotect that keeps the page executable already did not invalidate (SetExecAddr
+reports no change); RX->RW->RX cycles now cost one hash instead of a retranslation.
+Hard callers keep InvalidateGuestRange and also erase parked regions overlapping: 0165 RoInvalidate/RoTaintFile (folded loads), the stale-constants
+discard (lite_translate_region.cc), the 0128 TBI fixup (same bytes, different translation).
+Risk: stale code revived. Excluded cases: any byte of the 64-byte-rounded span changed (hash), non-executable pages (checked first), a flush or
+unmap racing the republish (the locked entry is invalidated, RevalidateAndUnlock refuses), translations depending on non-code state (hard
+callers). Residual: an ABA store (value written and restored while a region is translated or while a bg gear-up compiles) is not detected;
+the republished region's own chain sites are not re-registered (they were unchained at the invalidation, so its exits use the dispatcher
+until it is re-translated by a gear-up; always correct). Not covered by tests I could run (nothing could be built here).
+Expected gain (estimate): benign flush/mprotect cycles stop re-translating: for Unity/IL2CPP loader and JIT-heavy startup, tens to hundreds
+of ms of translation per cycle; steady state unchanged.
+How to test: gtests in translation_cache_test.cc (no-op, park + republish with counter preserved, hard drop, no hash no park, hash
+sensitivity/snapshot); on device: telemetry kInvalidations vs translations, berberis.revalidate=off for A/B.
+Switch: berberis.revalidate=off / BERBERIS_REVALIDATE=off (no hashing, no parking, no fast path).
+Dependencies/overlap: 0103 (OnInvalidated unchains the old sites; republish via OnPublished), 0118/0185 (publish scopes reused), 0162/0164 (hooks still run in the fast path), 0165 (hard), 0128 (hard), 0171/0173 (PublishGearUp keeps the hash only for an equal span), 0185 dense table.
+---
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3444,7 +3444,7 @@
+     constexpr uint64_t kCacheLine = 64;
+     GuestAddr addr = state_->cpu.x[rt];
+     GuestAddr line = addr & ~(kCacheLine - 1);
+-    InvalidateGuestRange(line, line + kCacheLine);
++    InvalidateGuestCodeRange(line, line + kCacheLine);  // apklayer patch (0196)
+   }
+ 
+   void Undefined() {
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -214,7 +214,7 @@
+     pc += kGuestPageSize;
+   }
+   if (changed) {
+-    InvalidateGuestRange(start, end);
++    InvalidateGuestCodeRange(start, end);  // apklayer patch (0196): the bytes may come back unchanged (mprotect RX->RW->RX)
+   }
+ }
+ 
+--- a/kernel_api/arm/syscall_emulation.cc
++++ b/kernel_api/arm/syscall_emulation.cc
+@@ -70,7 +70,7 @@
+   }
+ 
+   TRACE("icache flush [0x%x, 0x%x)", start, end);
+-  InvalidateGuestRange(start, end);
++  InvalidateGuestCodeRange(start, end);  // apklayer patch (0196)
+   return 0;
+ }
+ 
+--- a/kernel_api/riscv64/syscall_emulation.cc
++++ b/kernel_api/riscv64/syscall_emulation.cc
+@@ -158,7 +158,7 @@
+ 
+   // Ignore kFlagsLocal because we do not have a per-thread cache to clear.
+   TRACE("icache flush: [0x%lx, 0x%lx)", start, end);
+-  InvalidateGuestRange(start, end);
++  InvalidateGuestCodeRange(start, end);  // apklayer patch (0196)
+   return 0;
+ #else
+   UNUSED(arg_1, arg_2, arg_3);
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -47,6 +47,7 @@
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/hot_order.h"  // apklayer patch (0187)
+@@ -535,6 +536,27 @@
+   return GearUpTranslateEx(pc, false, piece, size, kind);
+ }
+ 
++// apklayer patch (0196): the first dispatch to a pc whose lite/heavy region was invalidated by an icache flush / munmap / mprotect of code (parked as
++// "stale" by TranslationCache::InvalidateGuestRange(keep_content)): when its guest bytes hash the same as when it was built, the same host code is
++// published again (the entry, locked by the caller, is consumed: true). Otherwise the stale region is dropped and the caller translates as before.
++// Bytes are only read from executable (mapped) guest pages; a mismatch, a non-executable page or any doubt falls back to the translation.
++static bool TryRevalidateRegion(TranslationCache* cache, GuestAddr pc, GuestCodeEntry* entry) {
++  if (!RevalidateEnabled() || g_translation_mode == TranslationMode::kInterpretOnly) {
++    return false;
++  }
++  TranslationCache::StaleRegion stale;
++  if (!cache->PeekStale(pc, &stale)) {
++    return false;
++  }
++  auto [is_exec, exec_size] = GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
++  const size_t span = (static_cast<size_t>(stale.guest_size) + kContentChunk - 1) / kContentChunk * kContentChunk;
++  if (!is_exec || stale.content_hash == 0 || span > exec_size || GuestContentHash(pc, stale.guest_size) != stale.content_hash) {
++    cache->DropStale(pc, stale.host_code);
++    return false;
++  }
++  return cache->RevalidateAndUnlock(pc, entry, stale);
++}
++
+ // TranslateRegion flow (order matters; each step is one apklayer patch):
+ //  first gear (kFirst): AddAndLockForTranslation; non-executable / hook pcs end as special/interpreted entries; lite params: loops (0139),
+ //    func_map end clamp + known-lite-fail clamp inside TryLiteTranslateAndInstallRegion (0166, 0162); two-gear: a start known to settle on lite
+@@ -571,6 +593,13 @@
+     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
+     return;
+   }
++  if constexpr (kGear == TranslationGear::kFirst) {
++    if (TryRevalidateRegion(cache, pc, entry)) {  // apklayer patch (0196)
++      return;
++    }
++  }
++  GuestContentSnapshot content_snapshot;  // apklayer patch (0196)
++  content_snapshot.Take(pc, std::get<1>(guest_map_shadow->GetExecutableRegionSize(pc, config::kGuestPageSize)));
+   const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
+   bool success = false;
+   HostCodePiece host_code_piece{kEntryInterpret, 0};
+@@ -622,7 +651,11 @@
+     size = first_insn_size;
+     kind = kInterpreted;
+   }
++  const uint64_t content_hash = success && kind != kInterpreted ? content_snapshot.Finish(pc, size) : 0;  // apklayer patch (0196): before the publish
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
++  if (content_hash != 0) {
++    cache->NoteContentHash(pc, host_code_piece.code, content_hash);  // apklayer patch (0196)
++  }
+   if (telemetry_t0 != 0) {  // apklayer patch (0176): tier, bytes and wall time of this translation (lock wait included)
+     telemetry::NoteTranslation(!success ? telemetry::kTierInterp
+                                : kind == kHeavyOptimized ? telemetry::kTierHeavy : telemetry::kTierLite,
+@@ -699,6 +732,11 @@
+     cache->AbandonTranslationAndUnlock(pc, entry);
+     return 0;
+   }
++  if (TryRevalidateRegion(cache, pc, entry)) {  // apklayer patch (0196): the stale region is back; no new host bytes
++    return 0;
++  }
++  GuestContentSnapshot content_snapshot;  // apklayer patch (0196)
++  content_snapshot.Take(pc, exec_size);
+ 
+   LiteTranslateParams params;
+   params.end_pc = pc + exec_size;
+@@ -747,7 +785,11 @@
+     return 0;
+   }
+   // Under the cache lock: published, or dropped when the range was invalidated meanwhile (kEntryInvalidating).
++  const uint64_t content_hash = content_snapshot.Finish(pc, size);  // apklayer patch (0196): before the publish
+   cache->SetTranslatedAndUnlock(pc, entry, size, kLiteTranslated, piece);
++  if (content_hash != 0) {
++    cache->NoteContentHash(pc, piece.code, content_hash);  // apklayer patch (0196)
++  }
+   *host_bytes = piece.size;
+   return size;
+ }
+--- a/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h
++++ b/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h
+@@ -59,6 +59,11 @@
+ 
+ void InvalidateGuestRange(GuestAddr start, GuestAddr end);
+ 
++// apklayer patch (0196): same, for the callers that only know the code bytes MAY have changed (icache flush, munmap/mprotect of code): lite/heavy
++// regions are parked and republished by the next dispatch if the bytes hash the same. Any caller whose translation depends on more than the
++// bytes (read-only folds, TBI fixups, ...) keeps InvalidateGuestRange.
++void InvalidateGuestCodeRange(GuestAddr start, GuestAddr end);
++
+ // Don't pull in the dependency on guest_abi to runtime_primitives, since GuestArgumentBuffer is
+ // used strictly in opaque manner here.
+ struct GuestArgumentBuffer;
+--- a/runtime/runtime_library/runtime_library.cc
++++ b/runtime/runtime_library/runtime_library.cc
+@@ -84,8 +84,9 @@
+   syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), info.si_signo, &info);
+ }
+ 
+-// Invalidate regions overlapping with the range. Could be pretty slow.
+-void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
++namespace {
++
++void InvalidateGuestRangeImpl(GuestAddr start, GuestAddr end, bool keep_content) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+   // region digitalis
+   // Only flush the guest code cache if an already-translated region was
+@@ -96,7 +97,7 @@
+   // (mihoyo anti-tamper) -- repeatedly stalls all threads into an ANR. A range
+   // with no executable entry cannot leave any thread running stale code, so
+   // skipping the flush there is correct.
+-  if (cache->InvalidateGuestRange(start, end)) {
++  if (cache->InvalidateGuestRange(start, end, keep_content)) {
+     // endregion
+     // TODO(b/28081995): Specify region to avoid flushing too much.
+     FlushGuestCodeCache();
+@@ -105,4 +106,16 @@
+   // endregion
+ }
+ 
++}  // namespace
++
++// Invalidate regions overlapping with the range. Could be pretty slow.
++void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
++  InvalidateGuestRangeImpl(start, end, false);
++}
++
++// apklayer patch (0196)
++void InvalidateGuestCodeRange(GuestAddr start, GuestAddr end) {
++  InvalidateGuestRangeImpl(start, end, true);
++}
++
+ }  // namespace berberis
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -60,6 +60,11 @@
+ 
+   // The number of times this entry has been invoked.
+   uint32_t invocation_counter;
++
++  // apklayer patch (0196): hash of the guest bytes the published lite/heavy code was built from (guest_content_hash.h), 0 = none.
++  uint64_t content_hash = 0;
++  // apklayer patch (0196): only on a parked (stale) entry: the host code it published.
++  HostCodeAddr parked_code = 0;
+ };
+ 
+ // Cache of translated code regions:
+@@ -198,7 +203,28 @@
+   // with no translation in range returns false, letting the caller skip the
+   // very expensive FlushGuestCodeCache (which forces every guest thread to the
+   // dispatcher) — critical for large IC IVAU flush loops over decrypted code.
+-  bool InvalidateGuestRange(GuestAddr start, GuestAddr end);
++  // apklayer patch (0196): keep_content: the code bytes MAY have changed but the translation does not depend on anything else (icache flush,
++  // munmap / mprotect of code): the invalidated lite/heavy regions that carry a content hash are parked as "stale" and the next dispatch to
++  // them republishes the same host code when the guest bytes still hash the same. false (default): the regions are dropped for good.
++  bool InvalidateGuestRange(GuestAddr start, GuestAddr end, bool keep_content = false);
++
++  // apklayer patch (0196): a region invalidated with keep_content, see above.
++  struct StaleRegion {
++    HostCodeAddr host_code = 0;
++    uint32_t host_size = 0;
++    uint32_t guest_size = 0;
++    uint64_t content_hash = 0;
++  };
++  // Records the content hash of the region published at pc with `code` (no-op when pc holds other code now: it was invalidated meanwhile).
++  void NoteContentHash(GuestAddr pc, HostCodeAddr code, uint64_t hash);
++  // The stale region of pc, if any.
++  [[nodiscard]] bool PeekStale(GuestAddr pc, StaleRegion* out);
++  // Forgets the stale region of pc if it is the one with `code` (its bytes did not match).
++  void DropStale(GuestAddr pc, HostCodeAddr code);
++  // `entry` (locked by AddAndLockForTranslation for pc, first gear) is replaced by the parked entry of `stale`, which is published again with
++  // its old host code, exactly as SetTranslatedAndUnlock would. The caller has checked that the guest bytes hash to stale.content_hash. True:
++  // `entry` is consumed (like after SetTranslatedAndUnlock); false: nothing changed, `entry` is still locked.
++  [[nodiscard]] bool RevalidateAndUnlock(GuestAddr pc, GuestCodeEntry* entry, const StaleRegion& stale);
+ 
+   // Schedules gear shift translation for all lite-translated regions that are within range from
+   // target.
+@@ -249,6 +275,18 @@
+ 
+   void InvalidateEntriesBeingTranslatedUnsafe();
+ 
++  // apklayer patch (0196): marks the (sticky, hashed) pages of [pc, pc + size) as ever covered by an entry; InvalidateGuestRange skips
++  // everything (mutex, map walk) when no page of its range is marked and nothing is being translated.
++  void MarkCodePages(GuestAddr pc, size_t size);
++  [[nodiscard]] bool AnyCodePage(GuestAddr start, GuestAddr end) const;
++  static constexpr size_t kCodePageBits = 1u << 20;
++  std::atomic<uint64_t> code_pages_[kCodePageBits / 64] = {};
++  std::atomic<uint32_t> translating_count_{0};  // size of translating_, readable without the mutex
++
++  // apklayer patch (0196): the parked entries of invalidated regions stay in guest_entries_ under the key pc | kStaleTag (the map node is
++  // re-keyed, never copied: the old code keeps incrementing its profiling counter inside that very node). No guest address has its top bit set.
++  static constexpr GuestAddr kStaleTag = GuestAddr{1} << (sizeof(GuestAddr) * 8 - 1);
++
+   // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+   mutable std::mutex mutex_;
+ 
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (0171)
+@@ -129,6 +130,11 @@
+   TranslationDensePublishScope dense_scope(this == GetInstance(), pc, true, code.code, entry->host_code);
+   RegionChainsPublishScope chain_scope(pc, guest_size, true, code.code, code.size);
+   CHECK_GT(guest_size, 0);
++  MarkCodePages(pc, guest_size);  // apklayer patch (0196): before the slot shows the code
++  // apklayer patch (0196): the lite hash still describes the bytes when the span is the same (the entry was not invalidated since).
++  if (entry->guest_size != guest_size) {
++    entry->content_hash = 0;
++  }
+   entry->host_code->store(code.code);
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+@@ -146,6 +152,8 @@
+ 
+   bool inserted = translating_.insert(entry).second;
+   CHECK(inserted);
++  // apklayer patch (0196): seq_cst RMW before the translating thread reads any guest byte (pairs with the fence in InvalidateGuestRange).
++  translating_count_.fetch_add(1, std::memory_order_seq_cst);
+ }
+ 
+ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+@@ -195,16 +203,19 @@
+   CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+ 
+   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
++  MarkCodePages(pc, guest_size);  // apklayer patch (0196): before the slot shows the code
+   entry->host_code->store(code.code);
+ 
+   CHECK_GT(guest_size, 0);
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
++  entry->content_hash = 0;  // apklayer patch (0196): set by NoteContentHash for the new code
+   chain_scope.MarkPublished();  // apklayer patch (0103)
+ 
+   size_t num_erased = translating_.erase(entry);
+   CHECK_EQ(num_erased, 1);
++  translating_count_.fetch_sub(1, std::memory_order_seq_cst);  // apklayer patch (0196)
+ 
+   if (max_guest_size_ < guest_size) {
+     max_guest_size_ = guest_size;
+@@ -218,6 +229,7 @@
+   if (current == kEntryTranslating) {
+     size_t num_erased = translating_.erase(entry);
+     CHECK_EQ(num_erased, 1);
++    translating_count_.fetch_sub(1, std::memory_order_seq_cst);  // apklayer patch (0196)
+   } else {
+     // Invalidated while translating: InvalidateEntriesBeingTranslatedUnsafe already took it out of translating_.
+     CHECK_EQ(current, kEntryInvalidating);
+@@ -291,9 +303,10 @@
+                                             GuestCodeEntry::Kind kind,
+                                             bool* added) {
+   auto [it, inserted] = guest_entries_.emplace(
+-      std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
++      std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0, 0, 0}});
+ 
+   if (inserted) {
++    MarkCodePages(pc, guest_size);  // apklayer patch (0196)
+     host_code_ptr->store(host_code_piece.code);
+   }
+ 
+@@ -345,6 +358,9 @@
+   const auto pc_addr = AsHostCodeAddr(pc);
+ 
+   for (auto& it : guest_entries_) {
++    if ((it.first & kStaleTag) != 0) {
++      continue;  // apklayer patch (0196): parked entry, its slot is shared with the live one
++    }
+     auto* entry = &it.second;
+     auto host_code = entry->host_code->load();
+     // region digitalis
+@@ -368,9 +384,126 @@
+     // The entry will be erased on SetTranslatedAndUnlock.
+   }
+   translating_.clear();
++  translating_count_.store(0, std::memory_order_seq_cst);  // apklayer patch (0196): their output is discarded at the install
++}
++
++void TranslationCache::MarkCodePages(GuestAddr pc, size_t size) {
++  if (!RevalidateEnabled()) {
++    return;
++  }
++  const uint64_t first = pc >> 12;
++  const uint64_t last = (pc + (size == 0 ? 1 : size) - 1) >> 12;
++  for (uint64_t page = first; page <= last && page - first < kCodePageBits; page++) {
++    const uint64_t bit = page & (kCodePageBits - 1);
++    std::atomic<uint64_t>& word = code_pages_[bit / 64];
++    const uint64_t mask = uint64_t{1} << (bit % 64);
++    if ((word.load(std::memory_order_relaxed) & mask) == 0) {
++      word.fetch_or(mask, std::memory_order_seq_cst);
++    }
++  }
++}
++
++bool TranslationCache::AnyCodePage(GuestAddr start, GuestAddr end) const {
++  if (end <= start) {
++    return false;
++  }
++  const uint64_t first = start >> 12;
++  const uint64_t last = (end - 1) >> 12;
++  if (last - first >= kCodePageBits) {
++    return true;
++  }
++  for (uint64_t page = first; page <= last; page++) {
++    const uint64_t bit = page & (kCodePageBits - 1);
++    if ((code_pages_[bit / 64].load(std::memory_order_seq_cst) & (uint64_t{1} << (bit % 64))) != 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// apklayer patch (0196)
++void TranslationCache::NoteContentHash(GuestAddr pc, HostCodeAddr code, uint64_t hash) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->host_code->load() != code ||
++      (entry->kind != GuestCodeEntry::Kind::kLiteTranslated && entry->kind != GuestCodeEntry::Kind::kHeavyOptimized)) {
++    return;
++  }
++  entry->content_hash = hash;
++}
++
++bool TranslationCache::PeekStale(GuestAddr pc, StaleRegion* out) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto it = guest_entries_.find(pc | kStaleTag);
++  if (it == guest_entries_.end()) {
++    return false;
++  }
++  const GuestCodeEntry& e = it->second;
++  *out = {e.parked_code, e.host_size, e.guest_size, e.content_hash};
++  return true;
++}
++
++void TranslationCache::DropStale(GuestAddr pc, HostCodeAddr code) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto it = guest_entries_.find(pc | kStaleTag);
++  if (it != guest_entries_.end() && it->second.parked_code == code) {
++    guest_entries_.erase(it);
++  }
++}
++
++// Same scopes, same order, same final state as SetTranslatedAndUnlock(pc, entry, guest_size, kind, {code, host_size}); the entry node that
++// goes live is the parked one (the old code increments the profiling counter inside it), the fresh `entry` node is released.
++bool TranslationCache::RevalidateAndUnlock(GuestAddr pc, GuestCodeEntry* entry, const StaleRegion& stale) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto sit = guest_entries_.find(pc | kStaleTag);
++  if (sit == guest_entries_.end() || sit->second.parked_code != stale.host_code || entry->host_code->load() != kEntryTranslating) {
++    return false;  // gone, or the entry was invalidated meanwhile: the caller translates (and SetTranslatedAndUnlock discards)
++  }
++  LowSlotPublishScope low_slot_scope(pc, stale.guest_size, true, stale.host_code);
++  TranslationDensePublishScope dense_scope(this == GetInstance(), pc, true, stale.host_code, entry->host_code);
++  RegionChainsPublishScope chain_scope(pc, stale.guest_size, true, stale.host_code, stale.host_size);
++
++  CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++  size_t num_erased = translating_.erase(entry);
++  CHECK_EQ(num_erased, 1);
++  translating_count_.fetch_sub(1, std::memory_order_seq_cst);
++  std::atomic<HostCodeAddr>* slot = entry->host_code;
++  guest_entries_.erase(pc);  // `entry` is dead from here
++
++  auto node = guest_entries_.extract(sit);
++  node.key() = pc;
++  GuestCodeEntry& live = node.mapped();
++  CHECK(live.host_code == slot);
++  live.parked_code = 0;
++  const uint32_t guest_size = live.guest_size;
++  auto inserted = guest_entries_.insert(std::move(node));
++  CHECK(inserted.inserted);
++  MarkCodePages(pc, guest_size);
++  slot->store(stale.host_code);
++  chain_scope.MarkPublished();
++  if (max_guest_size_ < guest_size) {
++    max_guest_size_ = guest_size;
++  }
++  return true;
+ }
+ 
+-bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
++bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool keep_content) {
++  const bool fast = RevalidateEnabled();
++  if (fast) {
++    // apklayer patch (0196): StoreLoad against the guest's own code store before this call; pairs with the seq_cst RMWs that mark pages and
++    // count translating entries before a translation reads a byte. Count first, then the pages (a publication marks, then uncounts).
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (translating_count_.load(std::memory_order_seq_cst) == 0 && !AnyCodePage(start, end)) {
++      // Nothing ever translated, wrapped or looked up here, nothing in flight: no entry, slot or mirror can overlap. The leaf registries that
++      // are not tied to entries still see the call (they take their own locks only).
++      RegionChainsInvalidateScope chain_scope(start, end);
++      LowSlotTable::GetInstance()->OnInvalidated(start, end);
++      NegativeCache::GetInstance()->OnInvalidated(start, end);
++      HostCallCache::GetInstance()->OnInvalidated(start, end);
++      telemetry::Add(telemetry::kInvalidations);
++      return false;
++    }
++  }
+   std::lock_guard<std::mutex> lock(mutex_);
+   // apklayer patch (0103): runs after the invalidation below, still under the lock: unchains the exits that went to [start, end) and
+   // drops the sites of the regions overlapping it.
+@@ -434,11 +567,38 @@
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+-      guest_entries_.erase(curr);
++      // apklayer patch (0196): a lite/heavy region with a content hash is parked, not dropped (see RevalidateAndUnlock).
++      if (keep_content && entry->content_hash != 0 &&
++          (entry->kind == GuestCodeEntry::Kind::kLiteTranslated || entry->kind == GuestCodeEntry::Kind::kHeavyOptimized)) {
++        auto old = guest_entries_.find(guest_pc | kStaleTag);
++        if (old != guest_entries_.end()) {
++          if (old == first) {
++            ++first;  // the loop's next entry may be that very parked node
++          }
++          guest_entries_.erase(old);
++        }
++        auto node = guest_entries_.extract(curr);
++        node.key() = guest_pc | kStaleTag;
++        node.mapped().parked_code = current;
++        guest_entries_.insert(std::move(node));
++      } else {
++        guest_entries_.erase(curr);
++      }
+       telemetry::Add(telemetry::kInvalidatedEntries);  // apklayer patch (0176)
+       invalidated_executable = true;
+     }
+   }
++  if (!keep_content) {
++    // apklayer patch (0196): a hard invalidation (the translation depended on more than these bytes) also kills the parked regions.
++    for (auto it = guest_entries_.lower_bound(kStaleTag | (start <= max_guest_size_ ? 0 : start - max_guest_size_));
++         it != guest_entries_.end() && it->first < (kStaleTag | end);) {
++      if ((it->first & ~kStaleTag) + it->second.guest_size > start) {
++        it = guest_entries_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++  }
+   return invalidated_executable;
+ }
+ 
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/base/config.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntry*
++#include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+@@ -458,6 +459,85 @@
+   ASSERT_EQ(tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->invocation_counter, 0u);
+ }
+ 
++// apklayer patch (0196)
++TEST(TranslationCacheTest, InvalidateWithNothingTranslatedIsNoOp) {
++  TranslationCache tc;
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 64));
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 64, true));
++}
++
++TEST(TranslationCacheTest, KeepContentParksAndRepublishesSameCode) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 256, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 64});
++  tc.NoteContentHash(kGuestPC, kHostCodeStub, 0x1234);
++  GuestCodeEntry* live = tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC);
++  ASSERT_TRUE(live);
++  live->invocation_counter = 7;
++
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC + 8, kGuestPC + 16, true));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryNotTranslated);
++  TranslationCache::StaleRegion stale;
++  ASSERT_TRUE(tc.PeekStale(kGuestPC, &stale));
++  EXPECT_EQ(stale.host_code, kHostCodeStub);
++  EXPECT_EQ(stale.content_hash, 0x1234u);
++  EXPECT_EQ(stale.guest_size, 256u);
++
++  entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  ASSERT_TRUE(tc.RevalidateAndUnlock(kGuestPC, entry, stale));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kHostCodeStub);
++  EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 7u);  // the parked entry (with its counter) is the live one again
++  EXPECT_FALSE(tc.PeekStale(kGuestPC, &stale));
++}
++
++TEST(TranslationCacheTest, HardInvalidationDropsParkedRegion) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 256, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 64});
++  tc.NoteContentHash(kGuestPC, kHostCodeStub, 0x1234);
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4, true));
++  TranslationCache::StaleRegion stale;
++  ASSERT_TRUE(tc.PeekStale(kGuestPC, &stale));
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC + 100, kGuestPC + 104));  // nothing live, but the parked region overlaps
++  EXPECT_FALSE(tc.PeekStale(kGuestPC, &stale));
++}
++
++TEST(TranslationCacheTest, NoHashNoParking) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 256, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 64});
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4, true));
++  TranslationCache::StaleRegion stale;
++  EXPECT_FALSE(tc.PeekStale(kGuestPC, &stale));
++}
++
++TEST(GuestContentHashTest, ChangesWithEveryByteAndSnapshotDetectsStores) {
++  alignas(64) uint8_t code[256] = {};
++  for (size_t i = 0; i < sizeof(code); i++) code[i] = static_cast<uint8_t>(i * 7);
++  const GuestAddr pc = ToGuestAddr(code);
++  const uint64_t h = GuestContentHash(pc, 200);
++  EXPECT_NE(h, 0u);
++  for (size_t i = 0; i < 256; i += 13) {
++    code[i] ^= 1;
++    EXPECT_NE(GuestContentHash(pc, 200), h) << i;  // 200 rounds up to 256 bytes
++    code[i] ^= 1;
++  }
++  EXPECT_EQ(GuestContentHash(pc, 200), h);
++
++  GuestContentSnapshot snapshot;
++  snapshot.Take(pc, sizeof(code));
++  EXPECT_EQ(snapshot.Finish(pc, 200), h);
++  EXPECT_EQ(snapshot.Finish(pc, 100), GuestContentHash(pc, 100));
++  EXPECT_EQ(snapshot.Finish(pc, 4096 + 4), 0u);  // beyond the window
++  code[130] ^= 0x80;
++  EXPECT_EQ(snapshot.Finish(pc, 200), 0u);
++  EXPECT_NE(snapshot.Finish(pc, 100), 0u);  // the changed chunk is outside this region
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
+@@ -0,0 +1,147 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0196): content hash of the guest bytes of a translated region (invalidations that do not change the code).
++//
++// A region [pc, pc + guest_size) gets the hash of its bytes rounded up to 64-byte chunks (pc-relative). Two uses:
++//  - GuestContentSnapshot: the translating thread hashes the chunks of the first kWindow bytes BEFORE it translates and again AFTER; the
++//    region only gets a hash when both agree. A guest store that landed while the region was translated (its icache flush may arrive after the
++//    publication) therefore never produces a hash that describes bytes the translator did not read (ABA excluded).
++//  - GuestContentHash: the same fold over the CURRENT bytes, compared by the dispatcher with the hash of an invalidated ("stale") region before
++//    the old host code is republished.
++// The caller guarantees that [pc, pc + ceil64(size)) lies in executable (hence mapped) guest memory. Hash 0 means "none".
++//
++// On unless BERBERIS_REVALIDATE=off (property berberis.revalidate=off): then nothing is recorded, nothing republished, and the invalidation
++// keeps its mutex-first behaviour (no page-bitmap fast path).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_GUEST_CONTENT_HASH_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_GUEST_CONTENT_HASH_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++inline std::atomic<int>& RevalidateTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool RevalidateEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_REVALIDATE", "berberis.revalidate");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = RevalidateTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++constexpr size_t kContentChunk = 64;
++
++inline uint64_t GuestChunkHash(const uint8_t* p) {
++  uint64_t w[8];
++  memcpy(w, p, sizeof(w));
++  uint64_t h0 = 0x9e3779b97f4a7c15ull;
++  uint64_t h1 = 0xc2b2ae3d27d4eb4full;
++  uint64_t h2 = 0x165667b19e3779f9ull;
++  uint64_t h3 = 0x27d4eb2f165667c5ull;
++  h0 = (h0 ^ w[0]) * 0xff51afd7ed558ccdull;
++  h1 = (h1 ^ w[1]) * 0xc4ceb9fe1a85ec53ull;
++  h2 = (h2 ^ w[2]) * 0xff51afd7ed558ccdull;
++  h3 = (h3 ^ w[3]) * 0xc4ceb9fe1a85ec53ull;
++  h0 = ((h0 << 31) | (h0 >> 33)) ^ w[4];
++  h1 = ((h1 << 29) | (h1 >> 35)) ^ w[5];
++  h2 = ((h2 << 27) | (h2 >> 37)) ^ w[6];
++  h3 = ((h3 << 25) | (h3 >> 39)) ^ w[7];
++  h0 *= 0x9fb21c651e98df25ull;
++  h1 *= 0x9fb21c651e98df25ull;
++  h2 *= 0x9fb21c651e98df25ull;
++  h3 *= 0x9fb21c651e98df25ull;
++  uint64_t h = (h0 ^ (h1 >> 17)) + ((h2 << 13) ^ h3);
++  h ^= h >> 32;
++  h *= 0xd6e8feb86659fd93ull;
++  return h ^ (h >> 29);
++}
++
++inline uint64_t GuestChunkFold(uint64_t acc, uint64_t chunk_hash) {
++  acc = (acc ^ chunk_hash) * 0x9e3779b97f4a7c15ull;
++  return (acc << 23) | (acc >> 41);
++}
++
++inline uint64_t GuestChunkFinish(uint64_t acc, size_t chunks) {
++  return (acc ^ chunks ^ (acc >> 31)) | 1;  // never 0
++}
++
++// Hash of [pc, pc + ceil64(size)): the caller guarantees the bytes are readable.
++inline uint64_t GuestContentHash(GuestAddr pc, size_t size) {
++  const size_t chunks = (size + kContentChunk - 1) / kContentChunk;
++  const uint8_t* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pc));
++  uint64_t acc = 0;
++  for (size_t i = 0; i < chunks; i++) {
++    acc = GuestChunkFold(acc, GuestChunkHash(p + i * kContentChunk));
++  }
++  return GuestChunkFinish(acc, chunks);
++}
++
++class GuestContentSnapshot {
++ public:
++  static constexpr size_t kWindow = 4096;
++
++  // `exec_bytes`: the executable bytes from pc on (what the shadow reports). Call before the translation reads guest bytes.
++  void Take(GuestAddr pc, size_t exec_bytes) {
++    chunks_ = 0;
++    if (!RevalidateEnabled()) {
++      return;
++    }
++    const size_t n = (exec_bytes < kWindow ? exec_bytes : kWindow) / kContentChunk;
++    const uint8_t* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pc));
++    for (size_t i = 0; i < n; i++) {
++      pre_[i] = GuestChunkHash(p + i * kContentChunk);
++    }
++    chunks_ = n;
++  }
++
++  // After the translation of `size` bytes: the region hash, or 0 when the region is too big for the window or its bytes changed meanwhile.
++  uint64_t Finish(GuestAddr pc, size_t size) const {
++    const size_t need = (size + kContentChunk - 1) / kContentChunk;
++    if (chunks_ == 0 || need == 0 || need > chunks_) {
++      return 0;
++    }
++    const uint8_t* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pc));
++    uint64_t acc = 0;
++    for (size_t i = 0; i < need; i++) {
++      const uint64_t now = GuestChunkHash(p + i * kContentChunk);
++      if (now != pre_[i]) {
++        return 0;
++      }
++      acc = GuestChunkFold(acc, now);
++    }
++    return GuestChunkFinish(acc, need);
++  }
++
++ private:
++  size_t chunks_ = 0;
++  uint64_t pre_[kWindow / kContentChunk];
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_GUEST_CONTENT_HASH_H_

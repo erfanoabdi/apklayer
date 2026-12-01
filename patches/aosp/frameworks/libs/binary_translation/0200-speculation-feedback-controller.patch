@@ -1,0 +1,628 @@
+From: apklayer <noreply@apklayer.invalid>
+Subject: [PATCH] apklayer patch: feedback controller for speculative translation (0200, berberis.spec_feedback)
+
+WHAT: speculation (0140 worker; 0156 hot-list pcs arrive as depth-255 jobs) is now judged by its results. New speculative_feedback.h (pure, tested) keeps per source
+(fallthrough, branch/call target, hot list) a decayed hit rate (start 50%, rate += (hit - rate)/8). Every published speculative region is a sample: HIT when its entry
+counter is > 0 or it was already promoted (TranslationCache::GetGearUpCandidate, 0187), MISS when still unentered 2 s after publication, no verdict when invalidated.
+Samples are settled by the worker at most every 50 ms. The rate scales: queue share (rate * 128 jobs, min 4), successor depth (full 0140 depth only above 60%, else 1),
+translation rate (1 ms/region at 100%, 2 ms at 50%, 10 ms at 10%); a source under 10% is stopped except every 16th push (probe, so it can recover).
+Hard caps: speculative code not yet entered <= 2 MB (else the worker translates nothing until samples settle), code of misses <= 16 MB (then all speculation stops), plus 0140's 32 MB.
+GATES (translate jobs only, job stays queued): the worker waits while a guest thread translates on demand (SpeculativeDemandScope around TranslateRegion, both gears: 2 ms
+recheck), while the machine is busy (/proc/stat idle share of the last >= 500 ms under 10%; unreadable = not busy), and for the source's interval.
+DEDUPE / SINGLE FLIGHT: a pc already queued or being translated by the worker is dropped at Push; candidates with a 0162 kLiteFail/kCold verdict are dropped before queueing;
+WorthQueueing is re-checked when the job is popped (translated on demand meanwhile). A demand translation of a pc the worker is translating finds AddAndLockForTranslation
+returning null and returns (existing single flight; the caller dispatches again/interprets), so nothing is translated twice.
+TELEMETRY: 0176 weak hook BerberisTelemetryExtraCounters defined here: spec_pub spec_hit spec_miss spec_thr (deferred/dropped) spec_wkb (wasted KB) spec_stop (source bitmask).
+OFF: berberis.spec_feedback=off (env BERBERIS_SPEC_FEEDBACK=off, also 0): no limits, no gates, no samples (the dedupe and neg-cache drop stay: they are pure savings). Default ON.
+Not counted without two-gear mode (no entry counter): the controller then stays at its start rates and only the gates and caps work.
+
+RISK: LOW-MEDIUM. Only speculation is throttled, never correctness: a wrongly stopped source costs the saved first-execution stall of its regions (the probe re-opens it; hit
+detection by counter is exact for entries but if a chained entry skips the counter prologue the region reads as a miss, unverified). The worker waiting
+on g_demand cannot deadlock (it holds no cache lock while waiting; fork prepare waits for !busy and a waiting worker is not busy). Counter race: lite code increments unlocked;
+a lost increment can only turn a hit into a later hit. 0147 TriggerGearShift sets counters to the threshold: reads as a hit (harmless).
+EXPECTED GAIN (estimate): speculative regions that are never entered are typically 40-60% of 0140 output on branchy startup code; stopping them saves roughly that share of
+speculative code bytes (several MB of L2/L3 pressure over a session) and worker CPU, and removes cache-mutex contention bursts during demand translation. Stable hot paths unchanged.
+HOW TO TEST: speculative_feedback_test (pure controller: rates, window, probe, scaling, caps, overflow); speculative_translate_test still passes (test drain bypasses the gates and
+SpeculativeTranslateSetEnabledForTesting resets the controller). On device: logcat berberis-telemetry spec_* counters; compare spec_hit/spec_miss with berberis.spec_feedback=off.
+DEPENDENCIES/OVERLAP: builds on 0140 (+0156 depth 255 jobs when its rebase note is applied, 0162 NegativeCache, 0176 telemetry, 0187 GetGearUpCandidate). Touches
+runtime/arm64/{speculative_translate.cc,.h,translator_x86_64.cc,Android.bp}; translator hunks: one RAII line in TranslateRegion and two functions next to SpeculativeTranslateRegion.
+If another patch also defines BerberisTelemetryExtraCounters (only one definition may exist), merge the counters into one function (max 8 entries, line buffer 256 bytes).
+---
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -72,6 +72,7 @@
+                 "func_map.cc",  // apklayer patch (0166)
+                 "func_map_test.cc",  // apklayer patch (0166)
+                 "ic_ivau_invalidation_test.cc",
++                "speculative_feedback_test.cc",  // apklayer patch (0200)
+                 "speculative_translate_test.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+                 "tiering_policy_test.cc",  // apklayer patch (0147)
+--- a/runtime/arm64/speculative_translate.cc
++++ b/runtime/arm64/speculative_translate.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "speculative_translate.h"
+ 
++#include "speculative_feedback.h"  // apklayer patch (0200)
++
+ #include <pthread.h>
+ #include <sched.h>
+ #include <signal.h>
+@@ -25,6 +27,8 @@
+ #include <unistd.h>
+ 
+ #include <atomic>
++#include <chrono>
++#include <cstdio>
+ #include <condition_variable>
+ #include <cstring>
+ #include <mutex>
+@@ -32,11 +36,13 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/spec_translate_hooks.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0200)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryNotTranslated
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0200)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -53,6 +59,7 @@
+   GuestAddr pc;
+   uint32_t size;  // != 0: scan the already translated region [pc, pc + size) for successors; 0: translate pc
+   uint8_t depth;  // of a translate job: 1 = successor of a demanded region
++  uint8_t src = 0;  // apklayer patch (0200): spec_feedback::Source of a translate job (a depth 255 job is a hot-list one)
+ };
+ 
+ struct State {
+@@ -64,6 +71,7 @@
+   bool started = false;
+   int paused = 0;  // ForkPrepare calls not yet matched by ForkParent
+   bool busy = false;
++  GuestAddr current_pc = 0;  // apklayer patch (0200): the translate job the worker is running (single flight)
+ };
+ 
+ State* GetState() {
+@@ -75,6 +83,43 @@
+ std::atomic<bool> g_dead{false};      // fork child, thread start failure: off for good
+ std::atomic<bool> g_no_thread{false};  // tests: jobs are only queued, SpeculativeDrainForTesting runs them
+ std::atomic<uint64_t> g_bytes{0};
++std::atomic<int> g_demand{0};  // apklayer patch (0200)
++std::atomic<uint64_t> g_deferred_demand{0};
++std::atomic<uint64_t> g_deferred_busy{0};
++std::atomic<uint64_t> g_dedup{0};
++uint64_t g_last_translate_ns = 0;  // worker thread only
++
++// apklayer patch (0200): the feedback controller (see speculative_feedback.h). Pending samples are touched by the worker (or the test drain) only.
++spec_feedback::Controller* Ctl() {
++  static spec_feedback::Controller* ctl = NewForever<spec_feedback::Controller>();
++  return ctl;
++}
++bool FeedbackOn() { return spec_feedback::Enabled(); }
++uint64_t NowNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// apklayer patch (0200): "the helper CPU is busy": the machine-wide idle share of the last >= 500 ms (/proc/stat) is under 10%. Unreadable file
++// (Android may refuse it) = not busy. Worker thread only.
++bool CpuBusy(uint64_t now) {
++  static uint64_t last_ns = 0, last_idle = 0, last_total = 0;
++  static bool busy = false;
++  if (now - last_ns < 500000000ull) return busy;
++  last_ns = now;
++  FILE* f = fopen("/proc/stat", "re");
++  if (f == nullptr) return busy = false;
++  unsigned long long v[8] = {};
++  int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
++  fclose(f);
++  if (n < 5) return busy = false;
++  uint64_t total = 0;
++  for (int i = 0; i < n; i++) total += v[i];
++  const uint64_t idle = v[3] + v[4];
++  if (last_total != 0 && total > last_total) busy = (idle - last_idle) * 10 < (total - last_total);
++  last_idle = idle;
++  last_total = total;
++  return busy;
++}
+ 
+ // ON unless BERBERIS_SPEC_TRANSLATE=off (property berberis.spec_translate=off, also "0").
+ bool ConfigOn() {
+@@ -124,6 +169,8 @@
+ 
+ bool WorthQueueing(GuestAddr pc) {
+   if ((pc & 3) != 0 || !GuestMapShadow::GetInstance()->IsExecutable(pc, 4)) return false;
++  // apklayer patch (0200): a pc the negative cache knows cannot be lite translated (0162) or is cold is dropped before queueing.
++  if (NegCacheEnabled() && NegativeCache::GetInstance()->Has(pc, NegativeCache::kLiteFail | NegativeCache::kCold)) return false;
+   return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load() == kEntryNotTranslated;
+ }
+ 
+@@ -156,6 +203,26 @@
+   State* st = GetState();
+   std::lock_guard<std::mutex> lock(st->mu);
+   if (st->paused > 0 || st->count == kQueueCap) return;
++  if (job.size == 0) {
++    // apklayer patch (0200): single flight (not already queued, not the one running), then the feedback limits of the job's source.
++    if (job.pc == st->current_pc) return;
++    for (size_t i = 0; i < st->count; i++) {
++      const Job& q = st->queue[(st->head + i) % kQueueCap];
++      if (q.size == 0 && q.pc == job.pc) {
++        g_dedup.fetch_add(1, std::memory_order_relaxed);
++        return;
++      }
++    }
++    if (job.depth == 255) job.src = spec_feedback::kHotList;
++    if (FeedbackOn()) {
++      const auto src = static_cast<spec_feedback::Source>(job.src);
++      if (!Ctl()->Allow(src)) return;
++      if (st->count >= Ctl()->QueueLimit(src, kQueueCap)) {
++        Ctl()->NoteThrottled(src);
++        return;
++      }
++    }
++  }
+   if (!st->started && !g_no_thread.load(std::memory_order_relaxed)) {
+     if (!StartWorkerLocked()) {
+       g_dead.store(true, std::memory_order_relaxed);
+@@ -191,21 +258,35 @@
+   size_t n = 0;
+   uint8_t child_depth = 1;
+   bool published = false;
++  GuestAddr scan_pc = job.pc;
++  const bool fb = FeedbackOn();
++  const auto src = static_cast<spec_feedback::Source>(job.src);
+   if (job.size != 0) {
+     n = ScanGuarded(job.pc, job.size, cand);
+   } else {
+     if (g_bytes.load(std::memory_order_relaxed) >= kBudgetBytes) return false;
++    if (fb) {
++      // apklayer patch (0200): settle the samples (<= every 50 ms); speculative code nobody entered stays under 2 MB.
++      Ctl()->Resolve(NowNs(), Ctl()->OverUnprovenCap(), [](GuestAddr pc) { return SpeculativeRegionEntered(pc); });
++      if (Ctl()->OverUnprovenCap() || Ctl()->WastedBytes() >= spec_feedback::kWastedCapBytes) return false;
++    }
++    if (!WorthQueueing(job.pc)) return false;  // translated on demand / learned as untranslatable while it waited
+     uint64_t bytes = 0;
+     size_t size = SpeculativeTranslateRegion(job.pc, &bytes);
++    g_last_translate_ns = NowNs();
+     if (size == 0) return false;
+     published = true;
+     g_bytes.fetch_add(bytes, std::memory_order_relaxed);
+-    if (job.depth >= MaxDepth()) return true;
++    if (fb && SpeculativeRegionsCounted()) Ctl()->NotePublished(src, job.pc, g_last_translate_ns, static_cast<uint32_t>(bytes));
++    if (job.depth >= (fb ? Ctl()->MaxDepth(src, MaxDepth()) : MaxDepth())) return true;
+     child_depth = job.depth + 1;
+     n = ScanGuarded(job.pc, size, cand);
++    scan_pc = job.pc + size;  // the fall-through candidate
+   }
+   for (size_t i = 0; i < n; i++) {
+-    if (WorthQueueing(cand[i])) Push({cand[i], 0, child_depth});
++    if (!WorthQueueing(cand[i])) continue;
++    const bool fall = job.size != 0 ? cand[i] == job.pc + job.size : cand[i] == scan_pc;
++    Push({cand[i], 0, child_depth, static_cast<uint8_t>(fall ? spec_feedback::kFallthrough : spec_feedback::kBranch)});
+   }
+   return published;
+ }
+@@ -221,11 +302,33 @@
+   for (;;) {
+     Job job;
+     st->cv.wait(lock, [st] { return st->count > 0 && st->paused == 0; });
++    // apklayer patch (0200): translate jobs wait while a guest thread translates on demand, while the machine is busy and for the source's
++    // rate interval (the job stays queued; a scan job is cheap and never waits).
++    if (FeedbackOn() && st->queue[st->head].size == 0) {
++      const uint64_t now = NowNs();
++      const auto src = static_cast<spec_feedback::Source>(st->queue[st->head].src);
++      uint64_t wait_ns = 0;
++      if (g_demand.load(std::memory_order_relaxed) > 0) {
++        g_deferred_demand.fetch_add(1, std::memory_order_relaxed);
++        wait_ns = 2000000;
++      } else if (CpuBusy(now)) {
++        g_deferred_busy.fetch_add(1, std::memory_order_relaxed);
++        wait_ns = 50000000;
++      } else if (now - g_last_translate_ns < Ctl()->MinIntervalNs(src)) {
++        wait_ns = Ctl()->MinIntervalNs(src) - (now - g_last_translate_ns);
++      }
++      if (wait_ns != 0) {
++        st->cv.wait_for(lock, std::chrono::nanoseconds(wait_ns));
++        continue;
++      }
++    }
+     if (!Pop(st, &job)) continue;
+     st->busy = true;
++    st->current_pc = job.size == 0 ? job.pc : 0;
+     lock.unlock();
+     Process(job);
+     lock.lock();
++    st->current_pc = 0;
+     st->busy = false;
+     st->cv.notify_all();
+   }
+@@ -234,6 +337,33 @@
+ 
+ }  // namespace
+ 
++std::atomic<int>& SpeculativeDemandCount() { return g_demand; }
++
++// apklayer patch (0200): counters of the controller in the 0176 report line (short names: the line is 256 bytes).
++namespace telemetry {
++size_t BerberisTelemetryExtraCounters(NamedCounter* out, size_t max) {
++  if (max < 6 || !g_enabled.load(std::memory_order_relaxed)) return 0;
++  uint64_t pub = 0, hit = 0, miss = 0, thr = 0;
++  uint32_t stopped = 0;
++  for (int s = 0; s < spec_feedback::kSourceCount; s++) {
++    const auto src = static_cast<spec_feedback::Source>(s);
++    pub += Ctl()->Published(src);
++    hit += Ctl()->Hits(src);
++    miss += Ctl()->Misses(src);
++    thr += Ctl()->Throttled(src);
++    if (Ctl()->Stopped(src)) stopped |= 1u << s;
++  }
++  out[0] = {"spec_pub", pub};
++  out[1] = {"spec_hit", hit};
++  out[2] = {"spec_miss", miss};
++  out[3] = {"spec_thr", thr + g_dedup.load(std::memory_order_relaxed) + g_deferred_demand.load(std::memory_order_relaxed) +
++                            g_deferred_busy.load(std::memory_order_relaxed)};
++  out[4] = {"spec_wkb", Ctl()->WastedBytes() >> 10};
++  out[5] = {"spec_stop", stopped};
++  return 6;
++}
++}  // namespace telemetry
++
+ void InitSpeculativeTranslate() {
+   if (!ConfigOn()) return;
+   static std::once_flag once;
+@@ -308,6 +438,8 @@
+   g_no_thread.store(enabled, std::memory_order_relaxed);
+   g_enabled.store(enabled, std::memory_order_relaxed);
+   g_bytes.store(0, std::memory_order_relaxed);
++  Ctl()->Reset();  // apklayer patch (0200)
++  g_dedup.store(0, std::memory_order_relaxed);
+ }
+ 
+ }  // namespace berberis
+--- a/runtime/arm64/speculative_translate.h
++++ b/runtime/arm64/speculative_translate.h
+@@ -20,6 +20,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++#include <atomic>
++
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ namespace berberis {
+@@ -52,6 +54,19 @@
+ // translated, not executable, hook pc, failed, faulted). *host_bytes receives the installed code size.
+ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes);
+ 
++// apklayer patch (0200): number of guest-side translations in progress (TranslateRegion, both gears). The speculative worker does not translate while
++// it is not 0 (no lock contention with a demand translation); provided by speculative_translate.cc.
++std::atomic<int>& SpeculativeDemandCount();
++struct SpeculativeDemandScope {
++  SpeculativeDemandScope() { SpeculativeDemandCount().fetch_add(1, std::memory_order_relaxed); }
++  ~SpeculativeDemandScope() { SpeculativeDemandCount().fetch_sub(1, std::memory_order_relaxed); }
++};
++// Provided by translator_x86_64.cc: true when regions made by SpeculativeTranslateRegion carry an entry counter (two-gear mode), i.e. when
++// "was it entered" can be answered; without it the feedback controller stays idle.
++bool SpeculativeRegionsCounted();
++// 1: the region at pc was entered (counter > 0) or already promoted; 0: published but not entered; -1: gone.
++int SpeculativeRegionEntered(GuestAddr pc);
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_RUNTIME_ARM64_SPECULATIVE_TRANSLATE_H_
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -557,8 +557,9 @@
+     entry = cache->LockForGearUpTranslation(pc);
+   }
+   if (!entry) {
+-    return;
++    return;  // translated or being translated (maybe by the speculative worker): single flight, the caller interprets/retries
+   }
++  SpeculativeDemandScope speculative_demand_scope;  // apklayer patch (0200): the speculative worker pauses while this runs
+ 
+   GuestMapShadow* guest_map_shadow = GuestMapShadow::GetInstance();
+   auto [is_executable, first_insn_size] = IsPcExecutable(pc, guest_map_shadow);
+@@ -672,6 +673,18 @@
+ // A failure to translate the first instruction is recorded as an interpreted entry (as TranslateRegion does); a fault abandons the entry.
+ bool IsInterceptedGuestSymbol(GuestAddr pc) __attribute__((weak));
+ 
++// apklayer patch (0200): see speculative_translate.h.
++bool SpeculativeRegionsCounted() { return g_translation_mode == TranslationMode::kTwoGear; }
++
++int SpeculativeRegionEntered(GuestAddr pc) {
++  uint32_t counter = 0, host_size = 0;
++  if (TranslationCache::GetInstance()->GetGearUpCandidate(pc, &counter, &host_size)) {
++    return counter > 0 ? 1 : 0;
++  }
++  // Not a lite region any more: promoted (it ran a lot) unless the entry is gone (invalidated).
++  return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load() == kEntryNotTranslated ? -1 : 1;
++}
++
+ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+   if (g_translation_mode == TranslationMode::kInterpretOnly) {
+     return 0;
+--- /dev/null
++++ b/runtime/arm64/speculative_feedback.h
+@@ -0,0 +1,176 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_ARM64_SPECULATIVE_FEEDBACK_H_
++#define BERBERIS_RUNTIME_ARM64_SPECULATIVE_FEEDBACK_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::spec_feedback {
++
++// apklayer patch (0200): feedback controller of the speculative translation (0140 worker; 0156 hot list = kHotList). Every published
++// speculative region is a SAMPLE; it is a hit when the guest entered it (entry counter > 0, or the region was already promoted) and a miss when
++// it is still unentered kWindowNs after publication. Per source an exponentially decayed hit rate (fixed point, kOne = 100%) scales the queue
++// share, the successor depth, the translation rate and stops a useless source (probing 1 in kProbeEvery pushes so it can recover).
++// Pure logic (no clocks, no cache access: callers pass `now` and a probe function), tested in speculative_feedback_test.cc.
++// OFF: BERBERIS_SPEC_FEEDBACK=off / berberis.spec_feedback=off (also 0): rates stay at kOne, no limits other than 0140's.
++
++enum Source : uint8_t { kFallthrough = 0, kBranch = 1, kHotList = 2, kSourceCount = 3 };
++
++constexpr uint32_t kOne = 1024;
++constexpr uint32_t kInitRate = 512;           // a new source starts at 50%
++constexpr uint32_t kStopBelow = kOne / 10;    // < 10%: stopped
++constexpr uint32_t kFullDepthAbove = 600;     // below ~60% only depth 1
++constexpr uint32_t kProbeEvery = 16;
++constexpr uint64_t kWindowNs = 2000000000ull;
++constexpr uint64_t kBaseIntervalNs = 1000000;       // 1000 regions/s at 100%
++constexpr uint64_t kUnprovenCapBytes = 2ull << 20;  // speculative host code nobody entered yet
++constexpr uint64_t kWastedCapBytes = 16ull << 20;   // code of misses: all speculation stops beyond this
++constexpr size_t kMaxPending = 256;
++
++inline bool Enabled() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_SPEC_FEEDBACK", "berberis.spec_feedback");
++    const char* s = config.get();
++    return !(s != nullptr && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0));
++  }();
++  return on;
++}
++
++class Controller {
++ public:
++  Controller() { Reset(); }
++
++  void Reset() {
++    for (auto& r : rate_) r.store(kInitRate, std::memory_order_relaxed);
++    for (auto& c : published_) c.store(0, std::memory_order_relaxed);
++    for (auto& c : hits_) c.store(0, std::memory_order_relaxed);
++    for (auto& c : misses_) c.store(0, std::memory_order_relaxed);
++    for (auto& c : throttled_) c.store(0, std::memory_order_relaxed);
++    probe_ = 0;
++    unproven_.store(0, std::memory_order_relaxed);
++    wasted_.store(0, std::memory_order_relaxed);
++    n_ = 0;
++    last_resolve_ns_ = 0;
++  }
++
++  uint32_t Rate(Source s) const { return rate_[s].load(std::memory_order_relaxed); }
++  bool Stopped(Source s) const { return Rate(s) < kStopBelow || WastedBytes() >= kWastedCapBytes; }
++
++  // Guest thread, under the queue lock: may a new translate job of this source be queued? A stopped source lets every kProbeEvery-th through.
++  bool Allow(Source s) {
++    if (!Stopped(s)) return true;
++    if (WastedBytes() >= kWastedCapBytes) return false;
++    if ((probe_.fetch_add(1, std::memory_order_relaxed) % kProbeEvery) == 0) return true;
++    throttled_[s].fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  // Share of the queue this source may fill (at least 4 jobs).
++  size_t QueueLimit(Source s, size_t cap) const {
++    size_t lim = cap * Rate(s) / kOne;
++    return lim < 4 ? 4 : lim;
++  }
++  // Successor depth of a region of this source (1 = no successors of successors) when it is a weak source.
++  uint8_t MaxDepth(Source s, uint8_t base) const { return Rate(s) >= kFullDepthAbove ? base : 1; }
++  // Minimum time between two translations of this source (1 ms at 100%, 10 ms at the stop threshold).
++  uint64_t MinIntervalNs(Source s) const {
++    uint32_t r = Rate(s);
++    return kBaseIntervalNs * kOne / (r < kStopBelow ? kStopBelow : r);
++  }
++  void NoteThrottled(Source s) { throttled_[s].fetch_add(1, std::memory_order_relaxed); }
++
++  // Worker thread only from here on.
++  bool OverUnprovenCap() const { return unproven_.load(std::memory_order_relaxed) >= kUnprovenCapBytes; }
++  uint64_t UnprovenBytes() const { return unproven_.load(std::memory_order_relaxed); }
++  uint64_t WastedBytes() const { return wasted_.load(std::memory_order_relaxed); }
++  size_t PendingCount() const { return n_; }
++
++  void NotePublished(Source s, GuestAddr pc, uint64_t now, uint32_t bytes) {
++    published_[s].fetch_add(1, std::memory_order_relaxed);
++    if (n_ == kMaxPending) Settle(0, false);  // overflow: the oldest is declared a miss
++    pending_[n_++] = {pc, now, bytes, s};
++    unproven_.fetch_add(bytes, std::memory_order_relaxed);
++  }
++
++  // is_hit(pc): 1 = entered (or promoted), 0 = not yet, -1 = gone (invalidated: no verdict). At most every 50 ms unless forced.
++  template <typename F>
++  void Resolve(uint64_t now, bool force, F is_hit) {
++    if (!force && now - last_resolve_ns_ < 50000000ull) return;
++    last_resolve_ns_ = now;
++    for (size_t i = 0; i < n_;) {
++      int v = is_hit(pending_[i].pc);
++      if (v > 0) {
++        Settle(i, true);
++      } else if (v < 0) {
++        unproven_.fetch_sub(pending_[i].bytes, std::memory_order_relaxed);
++        pending_[i] = pending_[--n_];
++      } else if (now - pending_[i].t_ns >= kWindowNs) {
++        Settle(i, false);
++      } else {
++        i++;
++      }
++    }
++  }
++
++  uint64_t Published(Source s) const { return published_[s].load(std::memory_order_relaxed); }
++  uint64_t Hits(Source s) const { return hits_[s].load(std::memory_order_relaxed); }
++  uint64_t Misses(Source s) const { return misses_[s].load(std::memory_order_relaxed); }
++  uint64_t Throttled(Source s) const { return throttled_[s].load(std::memory_order_relaxed); }
++
++ private:
++  struct Sample {
++    GuestAddr pc;
++    uint64_t t_ns;
++    uint32_t bytes;
++    Source src;
++  };
++  // Removes sample i (swap with the last) and updates the decayed rate: rate += (target - rate) / 8.
++  void Settle(size_t i, bool hit) {
++    const Sample sm = pending_[i];
++    pending_[i] = pending_[--n_];
++    unproven_.fetch_sub(sm.bytes, std::memory_order_relaxed);
++    int32_t r = static_cast<int32_t>(Rate(sm.src));
++    r += ((hit ? static_cast<int32_t>(kOne) : 0) - r) / 8;
++    rate_[sm.src].store(static_cast<uint32_t>(r), std::memory_order_relaxed);
++    if (hit) {
++      hits_[sm.src].fetch_add(1, std::memory_order_relaxed);
++    } else {
++      misses_[sm.src].fetch_add(1, std::memory_order_relaxed);
++      wasted_.fetch_add(sm.bytes, std::memory_order_relaxed);
++    }
++  }
++
++  std::atomic<uint32_t> rate_[kSourceCount];
++  std::atomic<uint64_t> published_[kSourceCount];
++  std::atomic<uint64_t> hits_[kSourceCount];
++  std::atomic<uint64_t> misses_[kSourceCount];
++  std::atomic<uint64_t> throttled_[kSourceCount];
++  std::atomic<uint32_t> probe_;
++  Sample pending_[kMaxPending];
++  size_t n_;
++  std::atomic<uint64_t> unproven_;  // written by the worker thread only, read by guest threads and telemetry
++  std::atomic<uint64_t> wasted_;
++  uint64_t last_resolve_ns_;
++};
++
++}  // namespace berberis::spec_feedback
++
++#endif  // BERBERIS_RUNTIME_ARM64_SPECULATIVE_FEEDBACK_H_
+--- /dev/null
++++ b/runtime/arm64/speculative_feedback_test.cc
+@@ -0,0 +1,98 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0200): the pure feedback controller.
++
++#include "gtest/gtest.h"
++
++#include "speculative_feedback.h"
++
++namespace berberis {
++namespace {
++
++using namespace spec_feedback;
++
++TEST(SpecFeedback, HitsRaiseAndMissesLowerTheRate) {
++  Controller c;
++  EXPECT_EQ(c.Rate(kBranch), kInitRate);
++  for (GuestAddr pc = 0x1000; pc < 0x1000 + 4 * 20; pc += 4) c.NotePublished(kBranch, pc, 0, 100);
++  c.Resolve(10, true, [](GuestAddr) { return 1; });
++  EXPECT_GT(c.Rate(kBranch), 900u);
++  EXPECT_EQ(c.Hits(kBranch), 20u);
++  EXPECT_EQ(c.UnprovenBytes(), 0u);
++  // The other sources are untouched.
++  EXPECT_EQ(c.Rate(kFallthrough), kInitRate);
++}
++
++TEST(SpecFeedback, MissCountsOnlyAfterTheWindow) {
++  Controller c;
++  c.NotePublished(kFallthrough, 0x2000, 100, 64);
++  c.Resolve(100 + kWindowNs - 1, true, [](GuestAddr) { return 0; });
++  EXPECT_EQ(c.Misses(kFallthrough), 0u);
++  EXPECT_EQ(c.UnprovenBytes(), 64u);
++  c.Resolve(100 + kWindowNs, true, [](GuestAddr) { return 0; });
++  EXPECT_EQ(c.Misses(kFallthrough), 1u);
++  EXPECT_EQ(c.WastedBytes(), 64u);
++  EXPECT_LT(c.Rate(kFallthrough), kInitRate);
++}
++
++TEST(SpecFeedback, UselessSourceStopsButProbes) {
++  Controller c;
++  for (int i = 0; i < 40; i++) {
++    c.NotePublished(kBranch, 0x3000, 0, 1);
++    c.Resolve(kWindowNs, true, [](GuestAddr) { return 0; });
++  }
++  ASSERT_TRUE(c.Stopped(kBranch));
++  int allowed = 0;
++  for (int i = 0; i < 64; i++) allowed += c.Allow(kBranch) ? 1 : 0;
++  EXPECT_EQ(allowed, 64 / static_cast<int>(kProbeEvery));
++  EXPECT_FALSE(c.Stopped(kHotList));
++  EXPECT_TRUE(c.Allow(kHotList));
++}
++
++TEST(SpecFeedback, ScalesDepthQueueAndRate) {
++  Controller c;  // 50%: weak
++  EXPECT_EQ(c.MaxDepth(kBranch, 3), 1);
++  EXPECT_EQ(c.QueueLimit(kBranch, 128), 64u);
++  for (int i = 0; i < 30; i++) {
++    c.NotePublished(kBranch, 0x4000, 0, 1);
++    c.Resolve(0, true, [](GuestAddr) { return 1; });
++  }
++  EXPECT_EQ(c.MaxDepth(kBranch, 3), 3);
++  EXPECT_LT(c.MinIntervalNs(kBranch), 2 * kBaseIntervalNs);
++  EXPECT_GE(c.MinIntervalNs(kFallthrough), 2 * kBaseIntervalNs - 1);
++}
++
++TEST(SpecFeedback, GoneSamplesGiveNoVerdictAndUnprovenCapHolds) {
++  Controller c;
++  c.NotePublished(kBranch, 0x5000, 0, 1 << 20);
++  c.NotePublished(kBranch, 0x5004, 0, 1 << 20);
++  EXPECT_TRUE(c.OverUnprovenCap());
++  c.Resolve(1, true, [](GuestAddr pc) { return pc == 0x5000 ? -1 : 1; });
++  EXPECT_FALSE(c.OverUnprovenCap());
++  EXPECT_EQ(c.Hits(kBranch), 1u);
++  EXPECT_EQ(c.Misses(kBranch), 0u);
++}
++
++TEST(SpecFeedback, PendingOverflowSettlesTheOldestAsMiss) {
++  Controller c;
++  for (size_t i = 0; i < kMaxPending + 1; i++) c.NotePublished(kBranch, 0x6000 + 4 * i, 0, 1);
++  EXPECT_EQ(c.PendingCount(), kMaxPending);
++  EXPECT_EQ(c.Misses(kBranch), 1u);
++}
++
++}  // namespace
++}  // namespace berberis
