@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-01: footprint baseline: the original library holds 653 MB of translated code at the Endfield spot (same as the full merge); original 29.3-29.4 fps
+- Measured on mp100 at the spot (about 260 s up), original library 83126a8b: the translated code is in `/memfd:exec` (r-xs, 166 maps, 660 MB size, 653 MB rss), not in anonymous rwxp pages (14 MB). 8 frame-timeline dumps: 29.30-29.44 fps (the earlier A/B gave 29.91).
+- So the full merge (no cap: 511 MB host code, 590 MB def pool + 31 MB hot pool) is NOT bigger than the original; the large footprint is normal for this game and the 21.2 fps (-29%) is not explained by the cache footprint. Earlier "explosion" wording in the entries above is wrong in that respect (1.1 M lite regions is what demand translation of this game needs). Next: perf profile of both libraries at the spot (host instruction mix, top regions) to find where the extra time goes.
+
 ## 2026-12-01: first Endfield run of the full 0100-0209 merge (mp100): boots only with ENTRY_SPEC=off, 21.2 fps without the code cap (original 29.91)
 - Library 31483231 (build 18, m5) in the default instance (by rename, original 83126a8b restored afterwards, instance stopped). Same spot, 100% scale, 8 frame-timeline dumps each.
 - Default (patch 0163 entry_spec on): the app main thread spins at 100% right after libmain.so (lite flat ~40k, dispatch +7.5k/s, inval with every dispatch), never reaches `Surface: Creating surface`. A bisect agent: `BERBERIS_ENTRY_SPEC=off` alone boots (LITE_CONSTPROP=off too). Likely cause (read, unproven): LiteRelocKey of the 0160 relocatable cache lacks entry_facts, so the specialised code of a pc can be served for the generic translation (docs/wip fix agents' diff espec.diff, unbuilt).
