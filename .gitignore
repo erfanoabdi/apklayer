@@ -16,3 +16,4 @@ tests/corpus/results-subset.md
 .direnv/
 
 sunshine_virt_display
+/subprojects/.wraplock
