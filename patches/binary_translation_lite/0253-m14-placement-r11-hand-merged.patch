@@ -1,0 +1,184 @@
+From 01924bdc9728aa03adf43712d870676db3853a5d Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:27:15 +0100
+Subject: [PATCH] m14: placement-r11 (hand-merged)
+
+The hotprefetch word of layout-r12 sits beside the new hotpool word.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ runtime/arm64/code_cap_test.cc                      |  3 ++-
+ runtime/arm64/translator.cc                         |  3 ++-
+ runtime_primitives/code_placement_test.cc           |  8 +++++++-
+ runtime_primitives/code_pool.cc                     |  6 +++++-
+ runtime_primitives/code_pool_test.cc                |  8 ++++++++
+ .../berberis/runtime_primitives/code_layout.h       | 11 +++++++++--
+ .../berberis/runtime_primitives/hot_relocate.h      | 13 +++++++++++--
+ 7 files changed, 44 insertions(+), 8 deletions(-)
+
+diff --git a/runtime/arm64/code_cap_test.cc b/runtime/arm64/code_cap_test.cc
+index cbd2ef3..cdbc0bd 100644
+--- a/runtime/arm64/code_cap_test.cc
++++ b/runtime/arm64/code_cap_test.cc
+@@ -656,7 +656,8 @@ TEST_F(CodeCapInstall, HotPoolHasItsOwnCap) {
+   HostCodePiece heavy = Install("heavy");
+   ASSERT_NE(heavy.code, kNullHostCodeAddr);
+   EXPECT_GE(GetHotCodePoolInstance()->GetTotalSize(), hot0 + 2048) << "heavy code is not limited by the hot area cap";
+-  EXPECT_EQ(HotAreaBytes().load(), hot_cap + 2048);
++  // r11 placement: heavy code does not count against the lite_hot budget unless `legacy`.
++  EXPECT_EQ(HotAreaBytes().load(), GetHotRelocate().heavy_counts ? hot_cap + 2048 : hot_cap);
+ 
+   HotAreaBytes().store(0);  // room again
+   hot0 = GetHotCodePoolInstance()->GetTotalSize();
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 26133a4..4bf0266 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -80,7 +80,8 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+                                                                               : pool->Add(machine_code);
+   const uint32_t region_size = cold_code != kNullHostCodeAddr ? machine_code->hot_size() : machine_code->install_size();
+   if (host_code != kNullHostCodeAddr) CapNoteInstall(cap_kind, machine_code->install_size());  // apklayer patch (capevict)
+-  if ((heavy || lite_hot) && host_code != kNullHostCodeAddr) {
++  // apklayer patch (r11 placement): heavy code is not part of the lite_hot budget (HotRelocateConfig::heavy_counts restores the old accounting).
++  if ((lite_hot || (heavy && GetHotRelocate().heavy_counts)) && host_code != kNullHostCodeAddr) {
+     HotAreaBytes().fetch_add(region_size, std::memory_order_relaxed);
+   }
+   // apklayer patch (r14 hotdense): every region of the hot area is indexed for the sampler (a load of a constant when the knob is off). The lite regions of
+diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
+index c6676f6..e92371b 100644
+--- a/runtime_primitives/code_placement_test.cc
++++ b/runtime_primitives/code_placement_test.cc
+@@ -119,14 +119,20 @@ TEST(CodePlacement, HotPoolIsSeparate) {
+ TEST(HotRelocate, ParseConfig) {
+   HotRelocateConfig cfg = ParseHotRelocate(nullptr, nullptr);
+   EXPECT_TRUE(cfg.on && cfg.cold);
++  EXPECT_EQ(cfg.cap_bytes, size_t{64} << 20);
++  EXPECT_FALSE(cfg.heavy_counts);
++  cfg = ParseHotRelocate("legacy", nullptr);  // r11 placement
++  EXPECT_TRUE(cfg.on && cfg.heavy_counts);
+   EXPECT_EQ(cfg.cap_bytes, size_t{3} << 20);
++  cfg = ParseHotRelocate("legacy", "2048");
++  EXPECT_EQ(cfg.cap_bytes, size_t{2} << 20);
+   cfg = ParseHotRelocate("off", "1024");
+   EXPECT_FALSE(cfg.on || cfg.cold);
+   EXPECT_EQ(cfg.cap_bytes, size_t{1} << 20);
+   cfg = ParseHotRelocate("nocold", "bad");
+   EXPECT_TRUE(cfg.on);
+   EXPECT_FALSE(cfg.cold);
+-  EXPECT_EQ(cfg.cap_bytes, size_t{3} << 20);
++  EXPECT_EQ(cfg.cap_bytes, size_t{64} << 20);
+ }
+ 
+ // apklayer patch (itlb)
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index 02852a4..5a36a3b 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -82,7 +82,11 @@ CodePool<ExecRegionAnonymousFactory>* GetHotCodePoolInstance() {
+   if (!GetCodePlacement().hot) {
+     return GetDefaultCodePoolInstance();
+   }
+-  static auto* g_hot_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
++  static auto* g_hot_code_pool = []() {
++    auto* pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
++    if (GetCodeLayout().hotpool) pool->EnableCompact();  // apklayer patch (r11 placement): 16 byte packing of the small lite_hot copies
++    return pool;
++  }();
+   return g_hot_code_pool;
+ }
+ 
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index b186a01..961c5b8 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -244,6 +244,14 @@ TEST(CodeLayout, ParseHotPrefetch) {  // apklayer patch (r12 layout)
+   EXPECT_FALSE(LayoutTranslatingHotCopy());
+ }
+ 
++TEST(CodeLayout, ParseHotPool) {  // apklayer patch (r11 placement)
++  EXPECT_TRUE(ParseCodeLayout(nullptr).hotpool);
++  EXPECT_FALSE(ParseCodeLayout("nohotpool").hotpool);
++  EXPECT_FALSE(ParseCodeLayout("off").hotpool);
++  EXPECT_TRUE(ParseCodeLayout("off,hotpool").hotpool);
++  EXPECT_FALSE(ParseCodeLayout("off,hotpool").lane);
++}
++
+ TEST(CodeLayout, Parse) {
+   EXPECT_TRUE(ParseCodeLayout(nullptr).lane && ParseCodeLayout(nullptr).prefetch && ParseCodeLayout(nullptr).pack);
+   EXPECT_FALSE(ParseCodeLayout("off").lane || ParseCodeLayout("off").prefetch || ParseCodeLayout("off").pack);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_layout.h b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+index b4b5058..26d6e11 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+@@ -28,7 +28,7 @@
+ namespace berberis {
+ 
+ // berberis.code_layout / BERBERIS_CODE_LAYOUT: ON unless `off`. A list (separated by ',' or ' '), evaluated left to right:
+-// on / off set all; lane, prefetch, pack, hotprefetch set one; nolane, noprefetch, nopack, nohotprefetch clear one. `off,pack` = only packing.
++// on / off set all; lane, prefetch, pack, hotprefetch, hotpool set one; nolane, noprefetch, nopack, nohotprefetch, nohotpool clear one. `off,pack` = only packing.
+ struct CodeLayoutConfig {
+   bool lane = true;      // every thread bump-allocates its translations from its own 8 KiB chunk of the default pool (CodePool::Add)
+   bool prefetch = true;  // lite regions longer than ~100 bytes carry a `prefetcht1 [rip+256]` every ~200 bytes
+@@ -39,6 +39,9 @@ struct CodeLayoutConfig {
+   // (a thread's lane is in translation = first execution order: the next lines ARE the successors). Default true = as before (A/B switch, no
+   // measurement behind it yet). Only matters with `prefetch`.
+   bool hotprefetch = true;
++  // apklayer patch (r11 placement): the hot pool is compact too (16 byte packing and lanes for regions <= 1 KiB: lite_hot copies are ~300 bytes, a 64 byte
++  // line start wastes 32 bytes = ~10% of the dense hot area on average). Placement only. Words hotpool / nohotpool.
++  bool hotpool = true;
+ };
+ 
+ // apklayer patch (r12 layout): set (by the translator driver) while the lite code of a region that proved hot is translated; read by the lite
+@@ -67,7 +70,7 @@ inline CodeLayoutConfig ParseCodeLayout(const char* value) {
+     if (is("on")) {
+       cfg = CodeLayoutConfig{};
+     } else if (is("off")) {
+-      cfg = CodeLayoutConfig{false, false, false};
++      cfg = CodeLayoutConfig{false, false, false, false, false};
+     } else if (is("lane")) {
+       cfg.lane = true;
+     } else if (is("prefetch")) {
+@@ -84,6 +87,10 @@ inline CodeLayoutConfig ParseCodeLayout(const char* value) {
+       cfg.hotprefetch = true;
+     } else if (is("nohotprefetch")) {
+       cfg.hotprefetch = false;
++    } else if (is("hotpool")) {
++      cfg.hotpool = true;
++    } else if (is("nohotpool")) {
++      cfg.hotpool = false;
+     }
+     p = end;
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index 2a3da7b..22bcafb 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -46,10 +46,16 @@ struct HotRelocateConfig {
+   bool on = true;    // lite code of regions that proved hot is re-emitted into the dense hot pool
+   bool cold = true;  // MADV_COLD (a pure hint, never destructive) on whole pages of dead copies
+   bool cold_any = false;  // apklayer patch (itlb): MADV_COLD also on dead ranges that do not cover a whole 2 MiB page (splits PMD-mapped THP)
+-  size_t cap_bytes = size_t{3} << 20;  // budget of the dense hot area (mp100: 4 MB L2, 16 MB L3; leave room for data)
++  size_t cap_bytes = size_t{64} << 20;  // budget of lite_hot copies in the dense hot pool (r11 placement: heavy code no longer counts, see heavy_counts)
++  // apklayer patch (r11 placement): the hot area budget used to be 3 MB and heavy code counted against it, but heavy code alone fills the hot pool
++  // far beyond that (9.6k regions = 31 MB on Endfield), so the ~90% of gear-ups that settle on lite ("lite_hot", 83k copies) never found room and
++  // were installed into the thread's lane of the default pool: hot copies scattered over 590 MB of mostly cold code (hot working set spread over
++  // hundreds of 2 MiB pages: iTLB reach; every copy also left a dead twin there). Now only lite_hot bytes count against the budget (64 MB). Placement
++  // only, no semantic change. `legacy` (BERBERIS_HOT_RELOCATE=legacy) restores heavy counting and the 3 MB default budget.
++  bool heavy_counts = false;
+ };
+ 
+-// berberis.hot_relocate / BERBERIS_HOT_RELOCATE: `off`, `nocold`, anything else (or unset) = on. berberis.hot_relocate_cap_kb: budget in KiB.
++// berberis.hot_relocate / BERBERIS_HOT_RELOCATE: `off`, `nocold`, `coldany`, `legacy`, anything else (or unset) = on. berberis.hot_relocate_cap_kb: budget in KiB.
+ inline HotRelocateConfig ParseHotRelocate(const char* value, const char* cap_kb) {
+   HotRelocateConfig cfg;
+   if (value != nullptr) {
+@@ -60,6 +66,9 @@ inline HotRelocateConfig ParseHotRelocate(const char* value, const char* cap_kb)
+       cfg.cold = false;
+     } else if (strcmp(value, "coldany") == 0) {
+       cfg.cold_any = true;
++    } else if (strcmp(value, "legacy") == 0) {
++      cfg.heavy_counts = true;
++      cfg.cap_bytes = size_t{3} << 20;
+     }
+   }
+   if (cap_kb != nullptr) {

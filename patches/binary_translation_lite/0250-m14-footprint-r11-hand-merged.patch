@@ -1,0 +1,533 @@
+From 8f9ae1ea99f906694681516305970bf79234bba8 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:24:28 +0100
+Subject: [PATCH] m14: footprint-r11 (hand-merged)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../runtime_primitives/low_slot_table.h       | 88 ++++++++++++++++---
+ .../runtime_primitives/translation_cache.h    |  4 +
+ .../translation_dense_table.h                 | 61 ++++++++++++-
+ runtime_primitives/telemetry.cc               | 28 +++++-
+ runtime_primitives/translation_cache.cc       | 12 +++
+ runtime_primitives/translation_cache_test.cc  | 52 +++++++++++
+ .../translation_dense_table_test.cc           | 46 ++++++++++
+ 7 files changed, 278 insertions(+), 13 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+index adde2d2..488857b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+@@ -78,6 +78,19 @@ inline bool LowSlotTableEnabled() {
+   return override_value < 0 ? configured : override_value != 0;
+ }
+ 
++// apklayer patch (r11 footprint): berberis.low_slot_lazy=off (BERBERIS_LOW_SLOT_LAZY=off): OnPublished creates an entry for EVERY published lite/heavy pc (a std::map node of
++// 64 bytes, 81 MB for the 1.27 M regions of an Endfield load, plus a map insert under the cache lock per publication) although only the pcs that an exit
++// of the lite code goes through (SlotFor) ever need one (with chaining on, those are the targets that cannot be chained). On (default): only SlotFor creates an
++// entry, with the state the cache has at that moment (TranslationCache::GetLowSlotMirrorState; a publication or invalidation racing with it is detected by
++// epoch_ and the state is read again). Exactly the same slot contents as before at every point where a slot exists.
++inline bool LowSlotTableLazyEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_LOW_SLOT_LAZY", "berberis.low_slot_lazy");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
+ class LowSlotTable {
+  public:
+   static LowSlotTable* GetInstance() {
+@@ -87,27 +100,48 @@ class LowSlotTable {
+ 
+   // The 8-byte slot of `pc`, below 2 GB, or nullptr (no arena). Created on first use with the current state of the pc.
+   uint64_t* SlotFor(GuestAddr pc) {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    Entry& entry = entries_.GetOrCreate(pc);
+-    if (entry.slot == 0) {
+-      uint64_t* slot = AllocateSlot();
+-      if (slot == nullptr) {
+-        return nullptr;
++    if (!LowSlotTableLazyEnabled()) {
++      std::lock_guard<std::mutex> lock(mutex_);
++      return CreateSlotLocked(pc, 0, 0, /* use_state */ false);  // every published pc has an entry already (OnPublished)
++    }
++    for (int attempt = 0; attempt < kMaxStateAttempts; ++attempt) {
++      uint64_t epoch;
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (entries_.Find(pc) != nullptr) {
++          return CreateSlotLocked(pc, 0, 0, /* use_state */ false);  // the hooks keep its state
++        }
++        epoch = epoch_;
++      }
++      // No LowSlotTable lock held: the cache takes its shard lock (the lock order is cache -> here).
++      HostCodeAddr host = 0;
++      uint32_t size = 0;
++      if (!TranslationCache::GetInstance()->GetLowSlotMirrorState(pc, &host, &size)) {
++        host = 0;
++        size = 0;
++      }
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (entries_.Find(pc) != nullptr) {
++        return CreateSlotLocked(pc, 0, 0, /* use_state */ false);
++      }
++      if (epoch_ == epoch) {  // nothing was published or invalidated meanwhile: the state read is current
++        return CreateSlotLocked(pc, host, size, /* use_state */ true);
+       }
+-      entry.slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));  // below 2 GB (AllocateSlot checks), so 32 bits
+-      Store(slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
+     }
+-    return SlotPtr(entry);
++    // Busy: start on the generic exit (always correct); the next publication of pc mirrors it.
++    std::lock_guard<std::mutex> lock(mutex_);
++    return CreateSlotLocked(pc, 0, 0, /* use_state */ entries_.Find(pc) == nullptr);
+   }
+ 
+   // Called by SetTranslatedAndUnlock with TranslationCache::mutex_ held, after the real slot of pc was (or was not) set.
+   // is_code: published as lite/heavy translated code (else the pc is not mirrored).
+   void OnPublished(GuestAddr pc, uint32_t guest_size, bool is_code, HostCodeAddr code) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    ++epoch_;  // apklayer patch (r11 footprint): a SlotFor that read the state of a pc before this publication must read it again
+     Entry* found = entries_.Find(pc);
+     if (found == nullptr) {
+-      if (!is_code) {
+-        return;  // not mirrored and nothing to reset
++      if (!is_code || LowSlotTableLazyEnabled()) {
++        return;  // not mirrored and nothing to reset (lazy: a slot created later reads the state of the pc itself)
+       }
+       found = &entries_.GetOrCreate(pc);
+     }
+@@ -126,6 +160,7 @@ class LowSlotTable {
+   // every region overlapping [start, end) goes back to the generic exit.
+   void OnInvalidated(GuestAddr start, GuestAddr end) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    ++epoch_;  // apklayer patch (r11 footprint)
+     GuestAddr from = start > max_size_ ? start - max_size_ : 0;
+     for (EntryMap::Cursor it = entries_.LowerBound(from); entries_.Valid(it) && entries_.At(it).pc() < end; entries_.Next(&it)) {
+       Entry& entry = entries_.At(it);
+@@ -148,6 +183,10 @@ class LowSlotTable {
+     std::lock_guard<std::mutex> lock(mutex_);
+     return used_;
+   }
++  size_t entry_count() {  // apklayer patch (r11 footprint): map nodes (telemetry, tests)
++    std::lock_guard<std::mutex> lock(mutex_);
++    return entries_.size();
++  }
+ 
+  private:
+   // apklayer patch (r14 siteslab): 20 bytes in a chunked sorted array (was std::map<GuestAddr, Entry>: 24 byte payload + 32 byte node header, 64 bytes
+@@ -219,6 +258,7 @@ class LowSlotTable {
+       entry.pc_lo = static_cast<uint32_t>(pc);
+       entry.pc_hi = static_cast<uint32_t>(static_cast<uint64_t>(pc) >> 32);
+       chunk->count++;
++      size_++;  // apklayer patch (r11 footprint)
+       if (i == 0) firsts_[c] = static_cast<uint64_t>(pc);
+       return entry;
+     }
+@@ -230,6 +270,7 @@ class LowSlotTable {
+       const size_t i = LowerInChunk(chunk, pc);
+       return i < chunk.count ? Cursor{c, i} : Cursor{c + 1, 0};
+     }
++    size_t size() const { return size_; }  // apklayer patch (r11 footprint)
+     bool Valid(const Cursor& it) const { return it.chunk < chunks_.size(); }
+     Entry& At(const Cursor& it) { return chunks_[it.chunk]->entries[it.index]; }
+     void Next(Cursor* it) const {
+@@ -261,8 +302,32 @@ class LowSlotTable {
+     }
+     std::vector<Chunk*> chunks_;
+     std::vector<uint64_t> firsts_;
++    size_t size_ = 0;
+   };
+ 
++  static constexpr int kMaxStateAttempts = 4;
++
++  // mutex_ held. Creates the entry (with `use_state`: the published code and size just read) and its slot, as SlotFor always did.
++  uint64_t* CreateSlotLocked(GuestAddr pc, HostCodeAddr host, uint32_t size, bool use_state) {
++    Entry& entry = entries_.GetOrCreate(pc);
++    if (use_state) {
++      entry.host = host;
++      entry.size = size;
++      if (size > max_size_) {
++        max_size_ = size;
++      }
++    }
++    if (entry.slot == 0) {
++      uint64_t* slot = AllocateSlot();
++      if (slot == nullptr) {
++        return nullptr;
++      }
++      entry.slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));  // below 2 GB (AllocateSlot checks), so 32 bits
++      Store(slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
++    }
++    return SlotPtr(entry);
++  }
++
+   // The real slot (lock-free read of the TableOfTables cell, no TranslationCache lock).
+   static HostCodeAddr RealSlotCode(GuestAddr pc) {
+     return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load();
+@@ -311,6 +376,7 @@ class LowSlotTable {
+   std::mutex mutex_;
+   EntryMap entries_;  // apklayer patch (r14 siteslab): was std::map<GuestAddr, Entry>
+   uint32_t max_size_ = 0;
++  uint64_t epoch_ = 0;  // apklayer patch (r11 footprint): bumped by every OnPublished / OnInvalidated (under mutex_)
+   [[maybe_unused]] uint64_t* chunk_ = nullptr;
+   [[maybe_unused]] size_t chunk_used_ = 0;
+   [[maybe_unused]] size_t chunk_capacity_ = 0;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 7ea4ed8..4810a6c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -264,6 +264,10 @@ class TranslationCache {
+   // apklayer patch (0187): true if `pc` holds a published lite region (what a gear-up would re-translate); gives its entry counter and host code size.
+   [[nodiscard]] bool GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint32_t* host_size) const;
+ 
++  // apklayer patch (r11 footprint): the state LowSlotTable mirrors for pc: true (and the host code and guest size) iff pc holds a published lite or heavy region.
++  // Takes the shard lock of pc only; used by LowSlotTable::SlotFor, which holds no lock of its own while it calls.
++  [[nodiscard]] bool GetLowSlotMirrorState(GuestAddr pc, HostCodeAddr* code, uint32_t* guest_size) const;
++
+   // Find guest entry pc by a host pc.
+   // WARNING: SUPER SLOW! Use it with caution.
+   GuestAddr SlowLookupGuestCodeEntryPCByHostPC(HostCode pc);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index f334afe..a767277 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -78,6 +78,7 @@
+ #define BERBERIS_RUNTIME_PRIMITIVES_TRANSLATION_DENSE_TABLE_H_
+ 
+ #include <sys/mman.h>
++#include <time.h>
+ 
+ #include <atomic>
+ #include <cstddef>
+@@ -147,6 +148,18 @@ inline bool TranslationDenseAsyncGrowEnabled() {
+   return value;
+ }
+ 
++// apklayer patch (r11 footprint): berberis.dense_release=off (BERBERIS_DENSE_RELEASE=off): the pages of a retired (emptied) table stay resident for ever (as before).
++// On: kReleaseDelayNs after a retired table was emptied, its pages go back to the kernel (madvise DONTNEED, the mapping stays: a late reader sees zero
++// entries, which match no pc but 0 and are never an answer for a real guest pc). The emptied tables of a 2^19 line table are ~32 MB of resident memory
++// that nothing reads any more.
++inline bool TranslationDenseReleaseEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_DENSE_RELEASE", "berberis.dense_release");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
+ class TranslationDenseTable {
+  public:
+   static constexpr uint64_t kEmpty = ~uint64_t{0};
+@@ -313,7 +326,13 @@ class TranslationDenseTable {
+   // Cheap (one relaxed load) when nothing is requested. Several threads may call it: one runs a step, the others return at once.
+   using WriterLockFn = void (*)(void* arg);
+   bool GrowKick(WriterLockFn lock, WriterLockFn unlock, void* arg) {
+-    if (desc_ == nullptr || phase_.load(std::memory_order_relaxed) == kPhaseIdle) {
++    if (desc_ == nullptr) {
++      return false;
++    }
++    if (phase_.load(std::memory_order_relaxed) == kPhaseIdle) {
++      if (release_due_ns_.load(std::memory_order_relaxed) != 0) {
++        ReleaseRetiredIfDue();  // apklayer patch (r11 footprint)
++      }
+       return false;
+     }
+     if (kick_busy_.exchange(true, std::memory_order_acquire)) {
+@@ -366,6 +385,7 @@ class TranslationDenseTable {
+       case kPhaseEmptying:
+         if (EmptyChunk(empty_old_, &empty_pos_, kEmptyChunk)) {
+           empty_old_ = nullptr;
++          NoteRetiredEmptied();  // apklayer patch (r11 footprint)
+           phase_.store(kPhaseIdle, std::memory_order_release);
+         }
+         break;
+@@ -376,6 +396,11 @@ class TranslationDenseTable {
+     return true;
+   }
+ 
++  // apklayer patch (r11 footprint): tests. The delay (ns) before an emptied retired table is released; the number of tables released so far; the bytes a retired table holds resident.
++  void SetReleaseDelayForTesting(uint64_t ns) { release_delay_ns_ = ns; }
++  size_t ReleasedCountForTesting() const { return released_count_; }
++  size_t RetiredCountForTesting() const { return retired_count_; }
++  const Table* RetiredForTesting(size_t i) const { return retired_[i]; }
+   bool GrowPending() const { return phase_.load(std::memory_order_relaxed) != kPhaseIdle; }
+   // Tests (and a sanity check): a private instance with a smaller start of the incremental growth, or without it.
+   void SetIncrementalGrowForTesting(bool enabled, uint32_t min_lines) {
+@@ -618,6 +643,34 @@ class TranslationDenseTable {
+     e.pc.store(pc, std::memory_order_release);
+   }
+ 
++  // apklayer patch (r11 footprint): retired tables (kept mapped for a reader that loaded the old descriptor) give their pages back kReleaseDelayNs after they were
++  // emptied. emptied_count_ counts the retired tables that are completely emptied (they are emptied in order); released_count_ is the prefix already released
++  // (only the thread that wins the release_due_ns_ exchange touches it). A table that is being emptied is never released.
++  static constexpr uint64_t kReleaseDelayNs = 10ull * 1000 * 1000 * 1000;
++  static uint64_t CoarseNowNs() {
++    timespec ts;
++    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
++    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++  }
++  void NoteRetiredEmptied() {  // writer lock held, or the kick thread: the retired table at index emptied_count_ is empty now
++    if (!TranslationDenseReleaseEnabled()) {
++      return;
++    }
++    emptied_count_.fetch_add(1, std::memory_order_release);
++    release_due_ns_.store(CoarseNowNs() + release_delay_ns_, std::memory_order_release);
++  }
++  void ReleaseRetiredIfDue() {
++    uint64_t due = release_due_ns_.load(std::memory_order_acquire);
++    if (due == 0 || CoarseNowNs() < due || !release_due_ns_.compare_exchange_strong(due, 0, std::memory_order_acq_rel)) {
++      return;
++    }
++    const size_t emptied = emptied_count_.load(std::memory_order_acquire);
++    for (; released_count_ < emptied; ++released_count_) {
++      Table* table = retired_[released_count_];
++      madvise(table, TableBytes(table->lines), MADV_DONTNEED);  // anonymous private: the pages are freed, reads give zeros
++    }
++  }
++
+   // Doubles the table. False if at the maximum, out of memory or out of retired slots (the table then just stays full: overflowing
+   // pcs are served by the slow path).
+   bool Grow() {
+@@ -633,6 +686,7 @@ class TranslationDenseTable {
+       Table* retired = SwitchLocked();
+       size_t pos = 0;
+       EmptyChunk(retired, &pos, SIZE_MAX);
++      NoteRetiredEmptied();  // apklayer patch (r11 footprint)
+       return true;
+     }
+     stall::Scope stall_scope("dense-grow", "Grow", old_table->lines);  // apklayer patch (stall trace): under TranslationCache::mutex_ (up to 10-30 ms at 16 -> 32 MB)
+@@ -666,6 +720,7 @@ class TranslationDenseTable {
+       }
+     }
+     retired_[retired_count_++] = old_table;  // stays mapped: a reader may still be inside it
++    NoteRetiredEmptied();  // apklayer patch (r11 footprint)
+     return true;
+   }
+ 
+@@ -682,6 +737,10 @@ class TranslationDenseTable {
+   size_t overflow_ = 0;
+   Table* retired_[kMaxRetired] = {};
+   size_t retired_count_ = 0;
++  std::atomic<size_t> emptied_count_{0};      // apklayer patch (r11 footprint)
++  std::atomic<uint64_t> release_due_ns_{0};   // 0 = nothing to release
++  size_t released_count_ = 0;
++  uint64_t release_delay_ns_ = kReleaseDelayNs;
+   // Writer state (under the writer lock): the table being built and how far the copy is.
+   Table* next_ = nullptr;
+   size_t next_cursor_ = 0;
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 766c708..dbbe10d 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -36,6 +36,7 @@
+ #include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (deadcopies)
+ #include "berberis/runtime_primitives/region_chain.h"
+ #include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (capadaptive): entry counter histogram
++#include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (r11 footprint)
+ #include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0210b)
+ 
+ namespace berberis::telemetry {
+@@ -264,18 +265,43 @@ void LogLine(const char* tag = "berberis-telemetry") {
+     // regions, source regions, by-target lists, indirect caches) and its Site slab (live sites / slab kb). The forever-pool structures (cache
+     // entries, recovery map) are mmapped, not counted in heap_kb: they show in the process's anonymous mappings (smaps).
+     const RegionChains::Footprint f = RegionChains::GetInstance()->GetFootprint();
+-    unsigned long heap_kb = 0, mmap_kb = 0;
++    unsigned long heap_kb = 0, mmap_kb = 0, heap_free_kb = 0;
+ #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+ #if __GLIBC_PREREQ(2, 33)
+     if (HeapStats()) {  // apklayer patch (r12 instr): off by default, see telemetry.h
+       const struct mallinfo2 mi = mallinfo2();
+       heap_kb = static_cast<unsigned long>(mi.uordblks >> 10);
+       mmap_kb = static_cast<unsigned long>(mi.hblkhd >> 10);
++      heap_free_kb = static_cast<unsigned long>(mi.fordblks >> 10);  // apklayer patch (r11 footprint)
+     }
+ #endif
++#else
++    if (HeapStats()) {  // apklayer patch (r11 footprint): bionic (the Android build) has mallinfo() only: it reported heap_kb=0/0 before
++      const struct mallinfo mi = mallinfo();
++      heap_kb = static_cast<unsigned long>(mi.uordblks) >> 10;
++      mmap_kb = static_cast<unsigned long>(mi.hblkhd) >> 10;
++      heap_free_kb = static_cast<unsigned long>(mi.fordblks) >> 10;
++    }
+ #endif
+     w->Add(" heap_kb=%lu/%lu rc=%lu/%lu/%lu/%lu rc_sites=%lu/%lukb", heap_kb, mmap_kb, (unsigned long)f.published, (unsigned long)f.sources,
+            (unsigned long)f.target_lists, (unsigned long)f.indirect, (unsigned long)f.sites_live, (unsigned long)(f.site_chunk_bytes >> 10));
++    // apklayer patch (r11 footprint): heap_free_kb = free but retained by malloc (fragmentation); low_slots = slots/map entries of the LowSlotTable; rss_kb = this process
++    // RssAnon/RssShmem/RssFile (RssShmem counts the code pools TWICE: the executable alias and the write alias map the same memfd pages, see ExecRegion::Detach).
++    {
++      LowSlotTable* ls = LowSlotTable::GetInstance();
++      w->Add(" heap_free_kb=%lu low_slots=%lu/%lu", heap_free_kb, (unsigned long)ls->slot_count(), (unsigned long)ls->entry_count());
++      unsigned long anon = 0, shmem = 0, file = 0;
++      if (FILE* st = fopen("/proc/self/status", "re")) {
++        char line[160];
++        while (fgets(line, sizeof(line), st) != nullptr) {
++          if (strncmp(line, "RssAnon:", 8) == 0) anon = strtoul(line + 8, nullptr, 10);
++          else if (strncmp(line, "RssShmem:", 9) == 0) shmem = strtoul(line + 9, nullptr, 10);
++          else if (strncmp(line, "RssFile:", 8) == 0) file = strtoul(line + 8, nullptr, 10);
++        }
++        fclose(st);
++      }
++      w->Add(" rss_kb=%lu/%lu/%lu", anon, shmem, file);
++    }
+   }
+   NamedCounter nc[32];
+   size_t k = 0;
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index c262a7d..5beb363 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -508,6 +508,18 @@ bool TranslationCache::GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint3
+   return true;
+ }
+ 
++bool TranslationCache::GetLowSlotMirrorState(GuestAddr pc, HostCodeAddr* code, uint32_t* guest_size) const {
++  PcLock lock(this, pc, /* global */ false);
++  auto* entry = const_cast<TranslationCache*>(this)->LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr ||
++      (entry->kind != GuestCodeEntry::Kind::kLiteTranslated && entry->kind != GuestCodeEntry::Kind::kHeavyOptimized)) {
++    return false;
++  }
++  *code = entry->host_code->load();
++  *guest_size = entry->guest_size;
++  return true;
++}
++
+ GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
+   auto& entries = ShardOf(pc).guest_entries;  // apklayer patch (0207): the caller holds the shard lock of pc
+   auto it = entries.find(pc);
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 432963f..72986ca 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/runtime_library/runtime_library.h"  // kEntry*
+ #include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (r11 footprint)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -737,6 +738,57 @@ TEST(TranslationCacheTest, LineMapFirstAndMiddleLines) {
+   InvalLinesTestOverride().store(-1);
+ }
+ 
++// apklayer patch (r11 footprint): LowSlotTable creates an entry only for a pc an exit asks a slot for (lazy), with the state the cache has at that moment.
++namespace {
++HostCodeAddr PublishLite(TranslationCache* tc, GuestAddr pc, uint32_t guest_size, HostCodeAddr code, GuestCodeEntry::Kind kind) {
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
++  EXPECT_NE(entry, nullptr);
++  if (entry == nullptr) return 0;
++  tc->SetTranslatedAndUnlock(pc, entry, guest_size, kind, {code, 64});
++  return code;
++}
++}  // namespace
++
++TEST(TranslationCacheTest, LowSlotIsCreatedWithTheStateOfThePublishedRegion) {
++  auto* tc = TranslationCache::GetInstance();
++  auto* table = LowSlotTable::GetInstance();
++  constexpr GuestAddr kA = 0x5a00'0000'1000;
++  constexpr GuestAddr kB = 0x5a00'0000'2000;
++  constexpr GuestAddr kC = 0x5a00'0000'3000;
++  const size_t entries0 = table->entry_count();
++  PublishLite(tc, kA, 8, 0x30000, GuestCodeEntry::Kind::kLiteTranslated);
++  PublishLite(tc, kC, 8, 0x30100, GuestCodeEntry::Kind::kHeavyOptimized);
++  if (LowSlotTableLazyEnabled()) {
++    EXPECT_EQ(table->entry_count(), entries0);  // two publications, no entry
++  }
++  // A slot made after the publication starts with the published code; so does a heavy one.
++  uint64_t* slot_a = table->SlotFor(kA);
++  ASSERT_NE(slot_a, nullptr);
++  EXPECT_EQ(*slot_a, uint64_t{0x30000});
++  uint64_t* slot_c = table->SlotFor(kC);
++  ASSERT_NE(slot_c, nullptr);
++  EXPECT_EQ(*slot_c, uint64_t{0x30100});
++  EXPECT_EQ(slot_a, table->SlotFor(kA));
++  // A slot made before: generic, then the publication mirrors into it.
++  uint64_t* slot_b = table->SlotFor(kB);
++  ASSERT_NE(slot_b, nullptr);
++  EXPECT_EQ(*slot_b, uint64_t{kEntryExitGeneratedCode});
++  PublishLite(tc, kB, 8, 0x30200, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_EQ(*slot_b, uint64_t{0x30200});
++  // Invalidation: a range that does not overlap leaves the slot, one that overlaps the region (it begins before the range) resets it.
++  tc->InvalidateGuestRange(kA + 8, kA + 16);
++  EXPECT_EQ(*slot_a, uint64_t{0x30000});
++  tc->InvalidateGuestRange(kA + 4, kA + 16);
++  EXPECT_EQ(*slot_a, uint64_t{kEntryExitGeneratedCode});
++  // A slot for a pc whose region was invalidated is generic from the start; a special handler is not mirrored.
++  uint64_t* slot_a2 = table->SlotFor(kA);
++  EXPECT_EQ(*slot_a2, uint64_t{kEntryExitGeneratedCode});
++  constexpr GuestAddr kD = 0x5a00'0000'4000;
++  PublishLite(tc, kD, 4, 0x30300, GuestCodeEntry::Kind::kSpecialHandler);
++  EXPECT_EQ(*table->SlotFor(kD), uint64_t{kEntryExitGeneratedCode});
++  tc->InvalidateGuestRange(kA, kD + 64);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+index 484fcec..59285d9 100644
+--- a/runtime_primitives/translation_dense_table_test.cc
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -18,6 +18,8 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/mman.h>
++
+ #include <atomic>
+ #include <cstdint>
+ #include <map>
+@@ -304,6 +306,50 @@ TEST(TranslationDenseTable, IncrementalGrowthKeepsEverythingAndEmptiesTheOldTabl
+   EXPECT_EQ(TranslationDenseTable::LookupIn(static_cast<const TranslationDenseTable::Table*>(first_table), PcOf(4)), 0u);
+ }
+ 
++// apklayer patch (r11 footprint): an emptied retired table gives its pages back after the delay; the live table is untouched.
++TEST(TranslationDenseTable, RetiredTablesAreReleasedAfterTheDelay) {
++  if (!TranslationDenseReleaseEnabled()) GTEST_SKIP();
++  TranslationDenseTable table(kExit, 256);
++  table.SetIncrementalGrowForTesting(false, 0);
++  table.SetReleaseDelayForTesting(uint64_t{1} << 40);  // not due while the table grows
++  KickLock lock;
++  constexpr int kN = 12000;
++  for (int i = 0; i < kN; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  ASSERT_GE(table.RetiredCountForTesting(), 2u);
++  const auto resident = [](const TranslationDenseTable::Table* t, size_t bytes) {
++    std::vector<unsigned char> vec((bytes + 4095) / 4096);
++    EXPECT_EQ(mincore(const_cast<TranslationDenseTable::Table*>(t), bytes, vec.data()), 0);
++    size_t n = 0;
++    for (unsigned char c : vec) n += c & 1;
++    return n;
++  };
++  const TranslationDenseTable::Table* oldest = table.RetiredForTesting(0);
++  const TranslationDenseTable::Table* newest = table.RetiredForTesting(table.RetiredCountForTesting() - 1);
++  const size_t oldest_bytes = (size_t{oldest->lines} + 2) * 64 + 64;
++  const size_t newest_bytes = (size_t{newest->lines} + 2) * 64 + 64;
++  EXPECT_GT(resident(newest, newest_bytes), 0u);
++  table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);  // idle: the release check runs, nothing is due yet
++  EXPECT_EQ(table.ReleasedCountForTesting(), 0u);
++  EXPECT_GT(resident(newest, newest_bytes), 0u);
++  table.SetReleaseDelayForTesting(0);
++  // Another growth makes the delay 0 effective: publish until one more table is retired, then kick once.
++  const size_t retired_before = table.RetiredCountForTesting();
++  for (int i = kN; table.RetiredCountForTesting() == retired_before && i < 4 * kN; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);
++  EXPECT_EQ(table.ReleasedCountForTesting(), table.RetiredCountForTesting());
++  EXPECT_EQ(resident(oldest, oldest_bytes), 0u);
++  EXPECT_EQ(resident(newest, newest_bytes), 0u);
++  for (int i = 0; i < kN; i += 97) {  // the live table still answers
++    const HostCodeAddr h = table.Lookup(PcOf(i));
++    EXPECT_TRUE(h == 0 || h == HostOf(PcOf(i)));
++  }
++  EXPECT_GT(table.count(), 0u);
++}
++
+ TEST(TranslationDenseTable, FillStepsTakeNoWriterLockOnlyInstallAndCopyDo) {
+   TranslationDenseTable table(kExit, 16);
+   table.SetIncrementalGrowForTesting(true, 16);

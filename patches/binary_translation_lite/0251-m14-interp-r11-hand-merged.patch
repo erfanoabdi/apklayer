@@ -1,0 +1,279 @@
+From 05b9048572152d7468ce348b85435cdb0dccc486 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:25:03 +0100
+Subject: [PATCH] m14: interp-r11 (hand-merged)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ base/include/berberis/base/telemetry.h        | 29 +++++++++++++
+ .../arm64/interp_decode_cache_test.cc         | 23 ++++++++++
+ .../interpreter/arm64/interpreter-main.cc     | 43 +++++++++++++++----
+ .../berberis/interpreter/arm64/interp_batch.h | 16 +++++++
+ runtime/arm64/translator_x86_64.cc            | 37 +++++++++++++---
+ runtime_primitives/telemetry_test.cc          | 16 +++++++
+ 6 files changed, 148 insertions(+), 16 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index bd15507..da40867 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -83,6 +83,35 @@ inline bool HeapStats() { return g_heap_stats.load(std::memory_order_relaxed); }
+ inline void Add(Counter c, uint64_t v = 1) {
+   if (Enabled()) g_counters[c].fetch_add(v, std::memory_order_relaxed);
+ }
++// apklayer patch (r11 interp): counters of events that can come in the millions per second on every thread (interpreter entries): summed in a
++// per-thread block and added to the shared counter every 256 calls of the thread, so the hot path has no lock-prefixed RMW on a cache line shared
++// by all threads. At most 255 calls per thread are missing from the totals at any time.
++struct BatchedCounters {
++  uint64_t v[kNumCounters];
++  uint32_t calls;
++};
++inline thread_local BatchedCounters t_batched;  // constant-initialised
++inline void FlushBatched() {
++  BatchedCounters& b = t_batched;
++  for (unsigned c = 0; c < kNumCounters; c++) {
++    if (b.v[c] != 0) {
++      g_counters[c].fetch_add(b.v[c], std::memory_order_relaxed);
++      b.v[c] = 0;
++    }
++  }
++}
++inline void AddBatched(Counter c, uint64_t v = 1) {
++  if (!Enabled()) return;
++  BatchedCounters& b = t_batched;
++  b.v[c] += v;
++  if ((++b.calls & 255) == 0) FlushBatched();
++}
++// True for every 16th call of this thread (samples the clock reads of an event that is too frequent to time each one).
++inline bool SampleOneOf16() {
++  static thread_local uint32_t n = 0;
++  return (n++ & 15) == 0;
++}
++
+ // Raises a "max" counter (cold paths only).
+ inline void NoteMax(Counter c, uint64_t v) {
+   if (!Enabled()) return;
+diff --git a/cpu_emulation/interpreter/arm64/interp_decode_cache_test.cc b/cpu_emulation/interpreter/arm64/interp_decode_cache_test.cc
+index 21748b0..afc6564 100644
+--- a/cpu_emulation/interpreter/arm64/interp_decode_cache_test.cc
++++ b/cpu_emulation/interpreter/arm64/interp_decode_cache_test.cc
+@@ -303,6 +303,29 @@ TEST_F(InterpDecodeCacheTest, PendingSignalStopsBatchBeforeNextInsn) {
+   }
+ }
+ 
++// apklayer patch (r11 interp): the per-thread sums reach the totals (lean on) exactly as the per-batch adds do (lean off).
++TEST_F(InterpDecodeCacheTest, LeanTotalsEqualExactTotals) {
++  uint64_t d[2];
++  for (int lean = 0; lean < 2; lean++) {
++    InterpLeanTestOverride().store(lean);
++    uint64_t insns0, hits0, misses0, insns1, hits1, misses1;
++    GetDecodeReplayTotalsForTesting(&insns0, &hits0, &misses0);
++    Rng seeds{0x77ull};
++    int mismatches = 0;
++    size_t n = 0;
++    for (uint32_t word : kFuzzWords) {
++      if (ReadsPcRelativeOutsideScratch(word) || ++n % 8 != 0) continue;
++      CheckWord(word, seeds.Next() | 1, &mismatches);
++    }
++    EXPECT_EQ(0, mismatches);
++    GetDecodeReplayTotalsForTesting(&insns1, &hits1, &misses1);
++    EXPECT_EQ(insns1 - insns0, (hits1 - hits0) + (misses1 - misses0));
++    d[lean] = insns1 - insns0;
++  }
++  InterpLeanTestOverride().store(-1);
++  EXPECT_EQ(d[0], d[1]);
++}
++
+ TEST_F(InterpDecodeCacheTest, SwitchesAndBatchLimit) {
+   InterpFastPathTestOverride().store(1);
+   EXPECT_EQ(2000, InterpBatchMaxInsns());
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index ceb1f36..3db9af0 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -370,6 +370,31 @@ void InterpretInsn(ThreadState* state) {
+ 
+ namespace {
+ 
++void AddToTotals(uint64_t n_insns, uint64_t n_hits, uint64_t n_misses) {
++  DecodeReplayStats& totals = DecodeReplayTotals();
++  totals.hits.fetch_add(n_hits, std::memory_order_relaxed);
++  totals.misses.fetch_add(n_misses, std::memory_order_relaxed);
++  uint64_t before = totals.insns.fetch_add(n_insns, std::memory_order_relaxed);
++  if ((before >> 28) != ((before + n_insns) >> 28)) {  // every 268 M interpreted instructions
++    ALOGI("berberis: interpreter insns=%llu decode_cache hits=%llu misses=%llu",
++          (unsigned long long)(before + n_insns),
++          (unsigned long long)totals.hits.load(std::memory_order_relaxed),
++          (unsigned long long)totals.misses.load(std::memory_order_relaxed));
++  }
++}
++
++// apklayer patch (r11 interp): see InterpLeanEnabled.
++struct PendingStats {
++  uint64_t insns, hits, misses;
++};
++thread_local PendingStats t_pending;  // constant-initialised
++void FlushPendingStats() {
++  PendingStats& p = t_pending;
++  if (p.insns == 0) return;
++  AddToTotals(p.insns, p.hits, p.misses);
++  p = PendingStats{};
++}
++
+ // apklayer patch (r9 capinterp): the batch loop, with the lookup of the next pc as a parameter (InterpretBatch: the translation cache; the host tests:
+ // a table of their own). lookup(pc) returns the HostCodeAddr stored for pc.
+ template <class Lookup>
+@@ -463,15 +488,14 @@ void RunBatch(ThreadState* state, int max_insns, Lookup lookup, bool through_not
+     }
+   }
+   if (n_insns != 0) {
+-    DecodeReplayStats& totals = DecodeReplayTotals();
+-    totals.hits.fetch_add(n_hits, std::memory_order_relaxed);
+-    totals.misses.fetch_add(table != nullptr ? n_insns - n_hits : 0, std::memory_order_relaxed);
+-    uint64_t before = totals.insns.fetch_add(n_insns, std::memory_order_relaxed);
+-    if ((before >> 28) != ((before + n_insns) >> 28)) {  // every 268 M interpreted instructions
+-      ALOGI("berberis: interpreter insns=%llu decode_cache hits=%llu misses=%llu",
+-            (unsigned long long)(before + n_insns),
+-            (unsigned long long)totals.hits.load(std::memory_order_relaxed),
+-            (unsigned long long)totals.misses.load(std::memory_order_relaxed));
++    if (InterpLeanEnabled()) {  // apklayer patch (r11 interp): per-thread sums, added to the shared totals every 4096 instructions
++      PendingStats& p = t_pending;
++      p.insns += n_insns;
++      p.hits += n_hits;
++      p.misses += table != nullptr ? n_insns - n_hits : 0;
++      if (p.insns >= 4096) FlushPendingStats();
++    } else {
++      AddToTotals(n_insns, n_hits, table != nullptr ? n_insns - n_hits : 0);
+     }
+   }
+ }
+@@ -496,6 +520,7 @@ void InterpretInsnWithCache(ThreadState* state) {
+ 
+ void ClearDecodeReplayCacheForTesting() { ThisThreadDecodeReplayTable().Clear(); }
+ void GetDecodeReplayTotalsForTesting(uint64_t* insns, uint64_t* hits, uint64_t* misses) {
++  FlushPendingStats();  // this thread's share (apklayer patch (r11 interp))
+   DecodeReplayStats& totals = DecodeReplayTotals();
+   *insns = totals.insns.load();
+   *hits = totals.hits.load();
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
+index 1788225..a02ab5b 100644
+--- a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
+@@ -84,6 +84,22 @@ inline bool InterpFastPathEnabled() {
+   int override_value = InterpFastPathTestOverride().load(std::memory_order_relaxed);
+   return override_value < 0 ? configured : override_value != 0;
+ }
++// apklayer patch (r11 interp): BERBERIS_INTERP_LEAN=off (property berberis.interp_lean): the per-entry bookkeeping of an interpreter entry is exact again: the
++//   decode cache totals (3 shared atomics per batch), the telemetry counters kNotTranslated/kInterpEntries/kInterpNs (shared atomics) and two clock reads per
++//   entry. On (default): the totals and counters are summed per thread and added to the shared ones in groups, and only every 16th entry is timed (x16).
++//   Guest-visible behaviour is identical; only the telemetry/stat figures are estimates for the last few hundred events.
++inline std::atomic<int>& InterpLeanTestOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++inline bool InterpLeanEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_INTERP_LEAN", "berberis.interp_lean");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = InterpLeanTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
+ // Instructions per berberis_HandleInterpret entry. The batch stops earlier at every translated pc, taken branch to one, signal, fault; the limit only
+ // matters for a long run of interpreted code (the cap). Signals are polled before every instruction, so a larger batch delays nothing.
+ inline int InterpBatchMaxInsns() { return InterpFastPathEnabled() ? 2000 : 500; }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 1ad50a7..eba436b 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1304,6 +1304,27 @@ size_t EagerTranslateRegion(GuestAddr pc, uint64_t* host_bytes, bool* settled, i
+ // apklayer patch (0085): defined in the proxy loader (linked into the same library); weak so a build without it still links.
+ bool RestoreInterceptedGuestSymbol(GuestAddr pc) __attribute__((weak));
+ 
++namespace {
++// apklayer patch (r11 interp): kInterpEntries / kInterpNs of one interpreter entry. Exact (two clock reads, two shared RMW) with BERBERIS_INTERP_LEAN=off; otherwise
++// every 16th entry of a thread is timed and its time counted x16 (an unbiased estimate), and the counts go through the per-thread batch.
++// Since r12 instr the clock is read only with telemetry::InterpTime() (berberis.telemetry_interp_time): t0 == 0 means "not timed" and the entry is
++// still counted; t0 == 1 (lean only) = counted in this sample group, not timed.
++inline uint64_t InterpTimerStart() {
++  if (!telemetry::InterpTime()) return 0;
++  if (InterpLeanEnabled() && !telemetry::SampleOneOf16()) return 1;
++  return telemetry::NowNs();
++}
++inline void InterpTimerEnd(uint64_t t0) {
++  if (!InterpLeanEnabled()) {
++    telemetry::Add(telemetry::kInterpEntries);
++    if (t0 != 0) telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - t0);
++    return;
++  }
++  telemetry::AddBatched(telemetry::kInterpEntries);
++  if (t0 > 1) telemetry::AddBatched(telemetry::kInterpNs, (telemetry::NowNs() - t0) * 16);
++}
++}  // namespace
++
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
+     ThreadState* state) {
+   // apklayer patch (0085): the cache entry of a proxy library's stub function (slCreateEngine, ...) can be dropped by an invalidated range (IC IVAU or a protection
+@@ -1311,15 +1332,18 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   if (RestoreInterceptedGuestSymbol != nullptr && RestoreInterceptedGuestSymbol(state->cpu.insn_addr)) {
+     return;
+   }
+-  telemetry::Add(telemetry::kNotTranslated);  // apklayer patch (0176)
++  if (InterpLeanEnabled()) {
++    telemetry::AddBatched(telemetry::kNotTranslated);  // apklayer patch (r11 interp): no shared RMW per entry
++  } else {
++    telemetry::Add(telemetry::kNotTranslated);  // apklayer patch (0176)
++  }
+   TranslateRegion(state->cpu.insn_addr);
+   if (g_budget_deferred) {
+     // apklayer patch (capadaptive): the throttle did not translate this pc yet: run its straight-line block here (to the first branch, 64 instructions at most).
+     g_budget_deferred = false;
+-    const uint64_t t0 = telemetry::InterpTime() ? telemetry::NowNs() : 0;  // apklayer patch (r12 instr): clock reads only on request
++    const uint64_t t0 = InterpTimerStart();  // apklayer patch (r12 instr, r11 interp): clock reads only on request, one entry in 16
+     InterpretBatch(state, 64, TranslationCache::GetInstance(), /* through_not_translated */ true);
+-    telemetry::Add(telemetry::kInterpEntries);
+-    if (t0 != 0) telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - t0);
++    InterpTimerEnd(t0);
+   }
+ }
+ 
+@@ -1357,10 +1381,9 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+     fallback_stats::NoteInterp(ipc, (ipc & 3) == 0 ? *ToHostAddr<const uint32_t>(ipc) : 0);
+   }
+   // apklayer patch (0176): interpreted time and entries (two clock reads per 500-instruction batch).
+-  const uint64_t telemetry_t0 = telemetry::InterpTime() ? telemetry::NowNs() : 0;  // apklayer patch (r12 instr): clock reads only on request
++  const uint64_t telemetry_t0 = InterpTimerStart();  // apklayer patch (r12 instr, r11 interp): clock reads only on request, one entry in 16
+   InterpretBatch(state, InterpBatchMaxInsns(), TranslationCache::GetInstance());  // apklayer patch (r9 capinterp): 2000 (500 with BERBERIS_INTERP_FASTPATH=off)
+-  telemetry::Add(telemetry::kInterpEntries);
+-  if (telemetry_t0 != 0) telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - telemetry_t0);
++  InterpTimerEnd(telemetry_t0);
+   // post-SVC diagnostics
+   if (should_log && state->cpu.x[0] != pre_x0) {
+     TRACE_AND_ALOGD("berberis: post-interp x0=0x%lx (was 0x%lx) pc=0x%lx",
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index cee3722..8aa4f41 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -32,6 +32,22 @@ TEST(Telemetry, DispatchPerThread) {
+   EXPECT_EQ(v + 1, t_counters->dispatch.load());
+ }
+ 
++// apklayer patch (r11 interp): batched counters reach the shared counter in groups of 256 calls, FlushBatched adds the rest; sampling is 1 in 16.
++TEST(Telemetry, BatchedCounters) {
++  FlushBatched();
++  const uint64_t base = g_counters[kInterpEntries].load();
++  for (int i = 0; i < 100; i++) AddBatched(kInterpEntries);
++  FlushBatched();
++  EXPECT_EQ(base + 100, g_counters[kInterpEntries].load());
++  AddBatched(kInterpNs, 7);
++  FlushBatched();
++  FlushBatched();  // second flush adds nothing
++  EXPECT_EQ(base + 100, g_counters[kInterpEntries].load());
++  int sampled = 0;
++  for (int i = 0; i < 160; i++) sampled += SampleOneOf16();
++  EXPECT_EQ(10, sampled);
++}
++
+ TEST(Telemetry, FrameMarkAndRegionDoNotCrash) {
+   RecordRegion(&g_counters, 16, 0x1000, 8, kTierLite);
+   FrameMark();

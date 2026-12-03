@@ -1,0 +1,429 @@
+From c54153e46085945ee451098967e66b5db07a0551 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:26:31 +0100
+Subject: [PATCH] m14: memaccess-r11 (hand-merged)
+
+SimdLoadStoreReg fold dropped: r11 fpneon (SimdLoadStoreRegFast) already does it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../berberis/decoder/arm64/semantics_player.h |  35 +++++
+ .../arm64_to_x86_64/lite_translate_region.cc  |   5 +
+ .../lite_translate_region_bulk_mem_tests.cc   | 135 +++++++++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_int_carry_excl.inc        |  16 ++-
+ .../lite_translator_simd_fp_misc.inc          |  42 ++++--
+ 6 files changed, 217 insertions(+), 18 deletions(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 2058610..703d2a5 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -41,6 +41,14 @@ struct ListenerMemFold : std::false_type {};
+ template <class Listener>
+ struct ListenerMemFold<Listener, std::void_t<decltype(&Listener::MemFoldEnabled)>> : std::true_type {};
+ 
++// apklayer patch (r11 memaccess): a listener with `static bool SimdFoldEnabled()` (the lite translator) gets, while it returns true, the SIMD&FP
++// load/store pair with its signed or pre-index offset as an argument (SimdLoadStorePair(args, base, offset): the access uses [base + offset],
++// no lea temp) and the pre/post-index writeback of SIMD&FP LDR/STR/LDP/STP in place (access first, then AddImmInPlace, no mov of a temp).
++template <class Listener, class = void>
++struct ListenerSimdFold : std::false_type {};
++template <class Listener>
++struct ListenerSimdFold<Listener, std::void_t<decltype(&Listener::SimdFoldEnabled)>> : std::true_type {};
++
+ // apklayer patch (r6-mem): a listener with `static bool BitfieldNoDstEnabled()` and `NoRegister()` gets no_register as dst_val of SBFM/UBFM (only
+ // BFM reads it; the listener used to get a dead `mov temp, 0` per shift/extend/bitfield extract).
+ template <class Listener, class = void>
+@@ -539,6 +547,14 @@ class SemanticsPlayer {
+   void SimdLoadStoreImmPreIndex(const typename Decoder::SimdLoadStoreImmArgs& args) {
+     BERBERIS_ARM64_TAP(SimdLoadStoreImmPreIndex, args);  // apklayer patch (r9 capinterp)
+     Register base = GetRegOrSp(args.rn);
++    if constexpr (ListenerSimdFold<SemanticsListener>::value) {
++      if (SemanticsListener::SimdFoldEnabled()) {  // apklayer patch (r11 memaccess): [base + offset], then base += offset in place
++        listener_->SimdLoadStoreImm(args, base);
++        listener_->AddImmInPlace(base, args.offset);
++        SetRegOrSp(args.rn, base);
++        return;
++      }
++    }
+     Register new_base = listener_->AddImm(base, args.offset);
+     listener_->SimdLoadStoreImm(
+         {.rt = args.rt, .rn = args.rn, .offset = 0, .size = args.size, .is_store = args.is_store},
+@@ -549,6 +565,15 @@ class SemanticsPlayer {
+   void SimdLoadStoreImmPostIndex(const typename Decoder::SimdLoadStoreImmArgs& args) {
+     BERBERIS_ARM64_TAP(SimdLoadStoreImmPostIndex, args);  // apklayer patch (r9 capinterp)
+     Register base = GetRegOrSp(args.rn);
++    if constexpr (ListenerSimdFold<SemanticsListener>::value) {
++      if (SemanticsListener::SimdFoldEnabled()) {  // apklayer patch (r11 memaccess): [base], then base += offset in place
++        listener_->SimdLoadStoreImm(
++            {.rt = args.rt, .rn = args.rn, .offset = 0, .size = args.size, .is_store = args.is_store}, base);
++        listener_->AddImmInPlace(base, args.offset);
++        SetRegOrSp(args.rn, base);
++        return;
++      }
++    }
+     listener_->SimdLoadStoreImm(
+         {.rt = args.rt, .rn = args.rn, .offset = 0, .size = args.size, .is_store = args.is_store},
+         base);
+@@ -559,6 +584,16 @@ class SemanticsPlayer {
+   void SimdLoadStorePair(const typename Decoder::SimdLoadStorePairArgs& args) {
+     BERBERIS_ARM64_TAP(SimdLoadStorePair, args);  // apklayer patch (r9 capinterp)
+     Register base = GetRegOrSp(args.rn);
++    if constexpr (ListenerSimdFold<SemanticsListener>::value) {
++      if (SemanticsListener::SimdFoldEnabled()) {  // apklayer patch (r11 memaccess): the offset is the access displacement, no lea
++        listener_->SimdLoadStorePair(args, base, args.is_postindex ? 0 : static_cast<int32_t>(args.offset));
++        if (args.is_preindex || args.is_postindex) {
++          listener_->AddImmInPlace(base, static_cast<int32_t>(args.offset));
++          SetRegOrSp(args.rn, base);
++        }
++        return;
++      }
++    }
+ 
+     Register addr = base;
+     if (args.is_preindex || !args.is_postindex) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index c5ff2a2..4b8adb7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -71,6 +71,11 @@ std::atomic<int> g_lite_store_imm_override{-1};
+ // apklayer patch (r13 regalloc): test switch for the 8-byte store of a wide lazy constant at region exits: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_wide_const_store_override{-1};
+ 
++// apklayer patch (r11 memaccess): test switches for the SIMD&FP load/store folding (pair offset as displacement, in-place writeback, register
++// offset as one operand) and for LDAR/STLR through the lazy TBI mask: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_simd_fold_override{-1};
++std::atomic<int> g_lite_ldar_lazy_override{-1};
++
+ // apklayer patch (0148): test switch for the fused SP-based LDP/STP (frame idioms): -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_frame_fuse_override{-1};
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+index 54321a7..48378d2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+@@ -10,6 +10,7 @@
+ #include <sys/mman.h>
+ #include <ucontext.h>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
+ #include <vector>
+@@ -25,6 +26,9 @@
+ 
+ namespace berberis {
+ 
++extern std::atomic<int> g_lite_simd_fold_override;  // apklayer patch (r11 memaccess)
++extern std::atomic<int> g_lite_ldar_lazy_override;
++
+ namespace {
+ 
+ constexpr uint32_t PairImm(int off, unsigned scale) { return (static_cast<uint32_t>(off >> scale) & 0x7Fu) << 15; }
+@@ -46,6 +50,28 @@ static_assert(Ld1St1(true, true, false, 7, 0, 1, 0) == 0x4C407020u);  // ld1 {v0
+ 
+ constexpr uint64_t kFaultingAddr = 0x10;  // never mapped: the first page
+ 
++// apklayer patch (r11 memaccess): SIMD&FP forms of the folding. size: 0 B, 1 H, 2 S, 3 D, 4 Q.
++constexpr uint32_t SimdSizeBits(unsigned size) { return size == 4 ? 0x00800000u : (size << 30); }  // size field (Q: size 0, opc bit 1)
++constexpr uint32_t SimdRegOff(bool load, unsigned size, unsigned rt, unsigned rn, unsigned rm, unsigned option, unsigned s) {
++  return 0x3C200800u | SimdSizeBits(size) | (load ? 0x00400000u : 0u) | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t SimdImm9(bool load, unsigned size, unsigned rt, unsigned rn, int off, unsigned mode) {  // mode 1 post, 3 pre
++  return 0x3C000000u | SimdSizeBits(size) | (load ? 0x00400000u : 0u) | ((static_cast<uint32_t>(off) & 0x1FFu) << 12) | (mode << 10) | (rn << 5) | rt;
++}
++constexpr uint32_t SimdPair(bool load, unsigned size, unsigned rt, unsigned rt2, unsigned rn, int off, unsigned mode) {  // mode 1 post, 2 offset, 3 pre
++  const uint32_t opc = size == 4 ? 2u : size == 3 ? 1u : 0u;
++  const unsigned scale = size == 4 ? 4 : size == 3 ? 3 : 2;
++  return 0x2C000000u | (opc << 30) | (mode << 23) | (load ? 0x00400000u : 0u) |
++         ((static_cast<uint32_t>(off >> scale) & 0x7Fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++static_assert(SimdRegOff(true, 4, 0, 1, 2, 3, 1) == 0x3CE27820u);   // ldr q0, [x1, x2, lsl #4]
++static_assert(SimdRegOff(true, 3, 0, 1, 2, 3, 0) == 0xFC626820u);    // ldr d0, [x1, x2]
++static_assert(SimdRegOff(false, 4, 0, 1, 2, 3, 0) == 0x3CA26820u);   // str q0, [x1, x2]
++static_assert(SimdImm9(true, 4, 0, 1, 16, 1) == 0x3CC10420u);        // ldr q0, [x1], #16
++static_assert(SimdImm9(false, 4, 0, 1, -16, 3) == 0x3C9F0C20u);      // str q0, [x1, #-16]!
++static_assert(SimdPair(true, 4, 0, 1, 2, 32, 2) == 0xAD410440u);  // ldp q0, q1, [x2, #32]
++static_assert(SimdPair(true, 3, 0, 1, 2, 16, 1) == 0x6CC10440u);  // ldp d0, d1, [x2], #16
++
+ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+@@ -69,7 +95,8 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+   }
+   void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
+ 
+-  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool bulk, GuestAddr stop_pc) {
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool bulk, GuestAddr stop_pc, int fold = -1) {
++    g_lite_simd_fold_override = fold;
+     GuestAddr start = ToGuestAddr(code.data());
+     state->cpu.insn_addr = start;
+     MachineCode machine_code;
+@@ -86,6 +113,7 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+     g_recovery_rip = 0;
+     TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
+     EXPECT_EQ(state->cpu.insn_addr, stop_pc);
++    g_lite_simd_fold_override = -1;
+   }
+ 
+   static void SeedVectors(ThreadState* state) {
+@@ -108,7 +136,9 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+   // Runs `code` with the bulk idioms on and off from the same state; x0 = src, x1 = dst (src/dst point into one buffer so that overlapping
+   // copies can be built), x2 = dst + 0x40, x3 = 0x30 (a register post-index step). Returns the final memory of the "on" run.
+   // base_dst/base_src: offsets in the buffer of the initial x1/x0.
+-  void Differential(const char* what, const std::vector<uint32_t>& code, unsigned src_off, unsigned dst_off, uint8_t* final_on = nullptr) {
++  // fold_test: the two runs differ in the SIMD folding switch (bulk idioms off in both) instead of the bulk switch.
++  void Differential(const char* what, const std::vector<uint32_t>& code, unsigned src_off, unsigned dst_off, uint8_t* final_on = nullptr,
++                    bool fold_test = false) {
+     alignas(16) uint8_t buf_on[512], buf_off[512];
+     for (unsigned i = 0; i < sizeof(buf_on); i++) buf_on[i] = buf_off[i] = static_cast<uint8_t>(i * 7 + 11);
+     ThreadState off{}, on{};
+@@ -117,6 +147,8 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+     off.cpu.x[1] = ToGuestAddr(buf_off) + dst_off;
+     off.cpu.x[2] = ToGuestAddr(buf_off) + dst_off + 0x40;
+     off.cpu.x[3] = 0x30;
++    off.cpu.x[4] = 2;                      // a small index (apklayer patch (r11 memaccess))
++    off.cpu.x[5] = 0x1234FFFFFFFFFFFEull;  // w5 = -2 for SXTW; its upper half is garbage for UXTW/SXTW
+     off.cpu.sp = ToGuestAddr(buf_off) + 0x100;
+     on.cpu = off.cpu;
+     on.cpu.x[0] = ToGuestAddr(buf_on) + src_off;
+@@ -124,8 +156,8 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+     on.cpu.x[2] = ToGuestAddr(buf_on) + dst_off + 0x40;
+     on.cpu.sp = ToGuestAddr(buf_on) + 0x100;
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+-    Run(code, &off, false, stop);
+-    Run(code, &on, true, stop);
++    Run(code, &off, false, stop, fold_test ? 0 : -1);
++    Run(code, &on, !fold_test, stop, fold_test ? 1 : -1);
+     // Pointers differ between the two buffers: compare them as offsets.
+     for (unsigned r : {0u, 1u, 2u}) {
+       EXPECT_EQ(on.cpu.x[r] - ToGuestAddr(buf_on), off.cpu.x[r] - ToGuestAddr(buf_off)) << what << ": x" << r;
+@@ -298,6 +330,101 @@ TEST_F(Arm64LiteBulkMemTest, PlainVectorAccessesHaveRecoveryPoints) {
+   }
+ }
+ 
++// apklayer patch (r11 memaccess): BERBERIS_LITE_SIMD_FOLD. The pair offset is the access displacement, pre/post-index writeback is in place (the
++// register offset operand is r11 fpneon's): every state byte equal to the unfolded translation.
++TEST_F(Arm64LiteBulkMemTest, SimdFoldKeepsTheSemantics) {
++  const unsigned kSizes[] = {4, 3, 2};
++  for (unsigned size : kSizes) {
++    const int step = size == 4 ? 16 : size == 3 ? 8 : 4;
++    for (bool load : {true, false}) {
++      Differential("pair offset", {SimdPair(load, size, 2, 3, 0, 2 * step, 2), SimdPair(load, size, 5, 6, 1, -2 * step, 2)}, 64, 128, nullptr, true);
++      Differential("pair zero offset", {SimdPair(load, size, 2, 3, 0, 0, 2), SimdPair(load, size, 3, 2, 1, 0, 2)}, 64, 128, nullptr, true);
++      Differential("pair post", {SimdPair(load, size, 2, 3, 0, 2 * step, 1), SimdPair(load, size, 3, 4, 0, 2 * step, 1)}, 64, 128, nullptr, true);
++      Differential("pair pre", {SimdPair(load, size, 2, 3, 1, -2 * step, 3), SimdPair(load, size, 3, 4, 1, -2 * step, 3)}, 64, 192, nullptr, true);
++      Differential("pair pre sp", {SimdPair(load, size, 2, 3, 31, -2 * step, 3), SimdPair(load, size, 4, 5, 31, 2 * step, 1)}, 64, 128, nullptr, true);
++      Differential("single post", {SimdImm9(load, size, 2, 0, step, 1), SimdImm9(load, size, 2, 0, step, 1)}, 64, 128, nullptr, true);
++      Differential("single pre", {SimdImm9(load, size, 2, 1, -step, 3), SimdImm9(load, size, 3, 1, -step, 3)}, 64, 192, nullptr, true);
++      Differential("single pre sp", {SimdImm9(load, size, 2, 31, -step, 3), SimdImm9(load, size, 3, 31, step, 1)}, 64, 128, nullptr, true);
++      for (unsigned option : {3u, 2u, 6u}) {  // LSL, UXTW, SXTW
++        for (unsigned s : {0u, 1u}) {
++          Differential("reg offset", {SimdRegOff(load, size, 2, 2, 4, option, s), SimdRegOff(load, size, 3, 0, option == 6 ? 5 : 4, option, s)}, 64, 128,
++                       nullptr, true);
++        }
++      }
++    }
++  }
++  Differential("byte/half", {SimdRegOff(true, 0, 2, 0, 4, 3, 0), SimdRegOff(false, 0, 2, 1, 4, 3, 0), SimdRegOff(true, 1, 3, 0, 4, 3, 1),
++                             SimdRegOff(false, 1, 3, 1, 4, 3, 1)},
++               64, 128, nullptr, true);
++}
++
++// A fault of a folded access reports the instruction, leaves the registers and the base unchanged (pre/post-index, register offset).
++TEST_F(Arm64LiteBulkMemTest, SimdFoldFaultsKeepTheState) {
++  const std::vector<std::vector<uint32_t>> codes = {
++      {SimdPair(true, 4, 5, 6, 4, 16, 2)},  {SimdPair(true, 4, 5, 6, 4, 16, 3)}, {SimdPair(false, 4, 5, 6, 4, 16, 1)},
++      {SimdPair(true, 3, 5, 6, 4, 16, 3)},  {SimdImm9(true, 4, 5, 4, 16, 3)},    {SimdImm9(false, 3, 5, 4, 16, 1)},
++  };
++  // Register offset accesses have a recovery point only when folded (the unfolded translation, which always masks, has none).
++  const std::vector<std::vector<uint32_t>> reg_codes = {
++      {SimdRegOff(true, 4, 5, 4, 3, 3, 1)}, {SimdRegOff(true, 2, 5, 4, 3, 3, 0)}, {SimdRegOff(false, 3, 5, 4, 3, 2, 1)},
++      {SimdRegOff(true, 0, 5, 4, 3, 3, 0)}, {SimdRegOff(true, 1, 5, 4, 3, 3, 0)},
++  };
++  for (int fold : {0, 1}) {
++    std::vector<std::vector<uint32_t>> all = codes;
++    if (fold == 1) all.insert(all.end(), reg_codes.begin(), reg_codes.end());
++    for (const auto& code : all) {
++      ThreadState state{};
++      SeedVectors(&state);
++      state.cpu.x[4] = kFaultingAddr;
++      state.cpu.x[3] = 0;
++      const __uint128_t v5 = state.cpu.v[5], v6 = state.cpu.v[6];
++      Run(code, &state, false, ToGuestAddr(&code[0]), fold);
++      EXPECT_NE(g_recovery_rip, 0u) << std::hex << code[0] << " fold " << fold;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[5], &v5, 16), 0) << std::hex << code[0];
++      EXPECT_EQ(std::memcmp(&state.cpu.v[6], &v6, 16), 0) << std::hex << code[0];
++      EXPECT_EQ(state.cpu.x[4], kFaultingAddr) << std::hex << code[0];
++    }
++  }
++}
++
++// apklayer patch (r11 memaccess): BERBERIS_LITE_LDAR_LAZY. LDAR/LDARB/LDARH/STLR/STLRB use the base unmasked (lazy TBI) with the switch on: same
++// registers and memory, a fault still leaves the region at the instruction.
++TEST_F(Arm64LiteBulkMemTest, LdarStlrLazyTbi) {
++  constexpr uint32_t kLdarX = 0xC8DFFC00u, kLdarW = 0x88DFFC00u, kLdarB = 0x08DFFC00u, kLdarH = 0x48DFFC00u;
++  constexpr uint32_t kStlrX = 0xC89FFC00u, kStlrW = 0x889FFC00u, kStlrB = 0x089FFC00u;
++  auto enc = [](uint32_t op, unsigned rt, unsigned rn) { return op | (rn << 5) | rt; };
++  const std::vector<uint32_t> code = {enc(kLdarX, 2, 0),  enc(kLdarW, 3, 0), enc(kLdarB, 4, 0), enc(kLdarH, 5, 0),
++                                      enc(kStlrX, 2, 1),  enc(kStlrW, 3, 1), enc(kStlrB, 4, 1), enc(kStlrX, 31, 1),
++                                      enc(kLdarX, 6, 31), enc(kStlrX, 6, 31)};
++  ThreadState states[2]{};
++  uint8_t bufs[2][512];
++  for (int on = 0; on < 2; on++) {
++    for (unsigned i = 0; i < sizeof(bufs[on]); i++) bufs[on][i] = static_cast<uint8_t>(i * 7 + 11);
++    SeedVectors(&states[on]);
++    states[on].cpu.x[0] = ToGuestAddr(bufs[on]) + 64;
++    states[on].cpu.x[1] = ToGuestAddr(bufs[on]) + 128;
++    states[on].cpu.sp = ToGuestAddr(bufs[on]) + 256;
++    g_lite_ldar_lazy_override = on;
++    Run(code, &states[on], false, ToGuestAddr(code.data()) + code.size() * 4);
++  }
++  g_lite_ldar_lazy_override = -1;
++  for (unsigned x = 2; x < 7; x++) EXPECT_EQ(states[0].cpu.x[x], states[1].cpu.x[x]) << "x" << x;
++  EXPECT_EQ(std::memcmp(bufs[0], bufs[1], sizeof(bufs[0])), 0);
++  for (int on = 0; on < 2; on++) {
++    for (uint32_t op : {kLdarX, kStlrX}) {
++      const std::vector<uint32_t> fault = {enc(op, 5, 4)};
++      ThreadState state{};
++      state.cpu.x[4] = kFaultingAddr;
++      state.cpu.x[5] = 0x55;
++      g_lite_ldar_lazy_override = on;
++      Run(fault, &state, false, ToGuestAddr(&fault[0]));
++      g_lite_ldar_lazy_override = -1;
++      EXPECT_NE(g_recovery_rip, 0u) << std::hex << op << " on " << on;
++      EXPECT_EQ(state.cpu.x[5], 0x55u);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index da92021..c3a942f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -90,6 +90,8 @@ extern std::atomic<int> g_lite_mem_fold_override;
+ extern std::atomic<int> g_lite_bf_nodst_override;
+ extern std::atomic<int> g_lite_store_imm_override;  // apklayer patch (r12 memacc)
+ extern std::atomic<int> g_lite_wide_const_store_override;  // apklayer patch (r13 regalloc)
++extern std::atomic<int> g_lite_simd_fold_override;  // apklayer patch (r11 memaccess)
++extern std::atomic<int> g_lite_ldar_lazy_override;  // apklayer patch (r11 memaccess)
+ 
+ class LiteTranslator {
+  public:
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 7c0c6f5..6421da3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -665,10 +665,24 @@
+     return true;
+   }
+ 
++  static bool LdarLazyEnabled() {
++    const int override_value = g_lite_ldar_lazy_override.load(std::memory_order_relaxed);  // tests: -1 follow the setting, 0 off, 1 on
++    if (override_value >= 0) return override_value != 0;
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_LDAR_LAZY", "berberis.lite_ldar_lazy");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     // apply TBI mask before using base as memory operand.
+-    base = ApplyTbi(base);
++    // apklayer patch (r11 memaccess): LDAR/STLR are plain accesses with their own recovery point (and STLR's fence after it), so they take part in the
++    // lazy TBI scheme like LDR/STR (ApplyTbiUnlessSp: no mov + and for a base that is SP-derived, provably untagged or never seen tagged at this pc;
++    // LiteTbiInsnUsesTaggedBase accepts their encodings, so a tagged pointer still gets the fix-up and a masked retranslation). The read-modify-write
++    // and exclusive operations keep the mask (ApplyTbi: a fresh temporary they may clobber). Off: BERBERIS_LITE_LDAR_LAZY=off (berberis.lite_ldar_lazy=off).
++    base = (LdarLazyEnabled() && (args.op == Decoder::AtomicOp::kLdar || args.op == Decoder::AtomicOp::kStlr)) ? ApplyTbiUnlessSp(base) : ApplyTbi(base);
+     auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+     Assembler::Operand mem{.base = base, .disp = 0};
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index 4742c6c..b8f5411 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1276,6 +1276,20 @@
+     simd_literal_access_ = false;
+   }
+ 
++  // apklayer patch (r11 memaccess): SIMD&FP load/store folding (see SemanticsPlayer, ListenerSimdFold): the signed/pre-index offset of an LDP/STP is the
++  // access displacement (no `lea temp`) and pre/post-index writeback is `access; lea base,[base+off]` in place (no `mov base, temp`). (The register
++  // offset form is folded by r11 fpneon, lite_translator_simd_regoff.inc.)
++  // Off: BERBERIS_LITE_SIMD_FOLD=off (property berberis.lite_simd_fold=off) restores the old calls.
++  static bool SimdFoldEnabled() {
++    const int override_value = g_lite_simd_fold_override.load(std::memory_order_relaxed);  // tests: -1 follow the setting, 0 off, 1 on
++    if (override_value >= 0) return override_value != 0;
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_SIMD_FOLD", "berberis.lite_simd_fold");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+     NonRaisingSimdScope non_raising(this);
+     // apply TBI mask before using base as memory operand (apklayer patch (0112): not for SP-based bases, see ApplyTbiUnlessSp).
+@@ -1379,7 +1393,9 @@
+     Undefined();
+   }
+ 
+-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
++  // apklayer patch (r11 memaccess): off0 = displacement of the first element (the player passes the folded offset while SimdFoldEnabled(); the base
++  // is then the guest register itself and, like LoadPair/StorePair (0133), the TBI mask applies to the base, not to base + off0).
++  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr, int32_t off0 = 0) {
+     NonRaisingSimdScope non_raising(this);
+     // apply TBI mask before using addr as memory operand (apklayer patch (0112): not for SP-based bases).
+     addr = ApplyTbiUnlessSp(addr);
+@@ -1394,11 +1410,11 @@
+         int32_t vreg2_off = VRegOffset(args.rt2);
+         as_.Movups(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+         as_.Movups(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-        SimdAccess([&] { as_.Movups({.base = addr, .disp = 0}, xmm1); });
+-        SimdAccess([&] { as_.Movups({.base = addr, .disp = 16}, xmm2); });
++        SimdAccess([&] { as_.Movups({.base = addr, .disp = off0}, xmm1); });
++        SimdAccess([&] { as_.Movups({.base = addr, .disp = off0 + 16}, xmm2); });
+       } else {
+-        SimdAccess([&] { as_.Movups(xmm1, {.base = addr, .disp = 0}); });
+-        SimdAccess([&] { as_.Movups(xmm2, {.base = addr, .disp = 16}); });
++        SimdAccess([&] { as_.Movups(xmm1, {.base = addr, .disp = off0}); });
++        SimdAccess([&] { as_.Movups(xmm2, {.base = addr, .disp = off0 + 16}); });
+         int32_t vreg1_off = VRegOffset(args.rt1);
+         int32_t vreg2_off = VRegOffset(args.rt2);
+         as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+@@ -1424,11 +1440,11 @@
+         if (args.is_store) {
+           as_.Movsd(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+           as_.Movsd(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          SimdAccess([&] { as_.Movsd({.base = addr, .disp = 0}, xmm1); });
+-          SimdAccess([&] { as_.Movsd({.base = addr, .disp = element_size}, xmm2); });
++          SimdAccess([&] { as_.Movsd({.base = addr, .disp = off0}, xmm1); });
++          SimdAccess([&] { as_.Movsd({.base = addr, .disp = off0 + element_size}, xmm2); });
+         } else {
+-          SimdAccess([&] { as_.Movsd(xmm1, {.base = addr, .disp = 0}); });  // zero-extends upper 64
+-          SimdAccess([&] { as_.Movsd(xmm2, {.base = addr, .disp = element_size}); });
++          SimdAccess([&] { as_.Movsd(xmm1, {.base = addr, .disp = off0}); });  // zero-extends upper 64
++          SimdAccess([&] { as_.Movsd(xmm2, {.base = addr, .disp = off0 + element_size}); });
+           as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+           as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }
+@@ -1436,11 +1452,11 @@
+         if (args.is_store) {
+           as_.Movss(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+           as_.Movss(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          SimdAccess([&] { as_.Movss({.base = addr, .disp = 0}, xmm1); });
+-          SimdAccess([&] { as_.Movss({.base = addr, .disp = element_size}, xmm2); });
++          SimdAccess([&] { as_.Movss({.base = addr, .disp = off0}, xmm1); });
++          SimdAccess([&] { as_.Movss({.base = addr, .disp = off0 + element_size}, xmm2); });
+         } else {
+-          SimdAccess([&] { as_.Movss(xmm1, {.base = addr, .disp = 0}); });  // zero-extends upper 96
+-          SimdAccess([&] { as_.Movss(xmm2, {.base = addr, .disp = element_size}); });
++          SimdAccess([&] { as_.Movss(xmm1, {.base = addr, .disp = off0}); });  // zero-extends upper 96
++          SimdAccess([&] { as_.Movss(xmm2, {.base = addr, .disp = off0 + element_size}); });
+           as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+           as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }

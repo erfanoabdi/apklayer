@@ -1,0 +1,130 @@
+From 15178bb33aa7651c3e1c614f28865fcb2bd029df Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:23:10 +0100
+Subject: [PATCH] m14: chaining-r11 (hand-merged)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ base/include/berberis/base/chain_sites.h      |  9 +++++++
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |  2 +-
+ .../lite_translate_region_cold_split_tests.cc |  8 ++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  2 +-
+ .../runtime_primitives/region_chain.h         | 26 +++++++++++++++++++
+ 5 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 74eeaa2..9cdbe29 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -42,6 +42,15 @@ inline bool RegionChainingEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r11 chaining): RegionChains::IsOtherTarget answers from a lock free filter. ON unless BERBERIS_CHAIN_QUERY_FILTER=off (berberis.chain_query_filter=off).
++inline bool ChainQueryFilterEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_CHAIN_QUERY_FILTER", "berberis.chain_query_filter");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0201): batched chain-site patching (one alias lock per publish, retired sites unchained once). berberis.chain_batch=off.
+ inline bool ChainBatchEnabled() {
+   static const bool enabled = []() {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index 5285102..0cafe55 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -472,7 +472,7 @@ bool LiteRelocInstantiate(const LiteRelocView& rec, GuestAddr new_start, const L
+       case LiteRelocKind::kChain: {
+         if (e.dst > len || len - e.dst < 4 || e.pc > len) return false;
+         const uint64_t target = new_start + static_cast<uint64_t>(e.data);
+-        if ((target >> 48) != 0 || RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) return false;
++        if ((target >> 48) != 0 || RegionChains::GetInstance()->IsOtherTarget(target)) return false;
+         added.push_back({e.dst, RelocationType::RelocChainSite, e.pc, static_cast<intptr_t>(target)});
+         break;
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+index ec4cc9d..e5becc7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+@@ -314,6 +314,14 @@ TEST_F(Arm64LiteColdSplitChainTest, ChainSiteInTheColdChunkIsPatchedAndUnpatched
+   EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
+ }
+ 
++// apklayer patch (r11 chaining): IsOtherTarget agrees with QueryTarget (the filter only skips the lock for pcs never published non-chainable).
++TEST(RegionChainsFilterTest, IsOtherTargetMatchesQueryTarget) {
++  RegionChains* chains = RegionChains::GetInstance();
++  for (GuestAddr pc : {GuestAddr{0x1000}, GuestAddr{0x7a00'1234'5678}, GuestAddr{0x40}}) {
++    EXPECT_EQ(chains->IsOtherTarget(pc), chains->QueryTarget(pc) == RegionChains::TargetState::kOther);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index a14c266..acfac90 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -826,7 +826,7 @@ bool LiteTranslator::RetContUncheckedEnabled() {
+ 
+ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals, bool rax_holds_target) {
+   if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
+-      RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) {
++      RegionChains::GetInstance()->IsOtherTarget(target)) {
+     return false;
+   }
+   CHECK_EQ(target & 0xffff'0000'0000'0000, 0);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 962e5d4..979a1a9 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -132,6 +132,18 @@ class RegionChains {
+     return pub.chainable ? TargetState::kChainable : TargetState::kOther;
+   }
+ 
++  // apklayer patch (r11 chaining): QueryTarget(pc) == kOther without the global mutex and the std::map walk (a map of ~1M regions: ~20 cache
++  // missing nodes, per exit EMITTED, under the lock OnPublished/Flush hold). A lock free bit filter records every pc ever published as
++  // non-chainable (bits are never cleared: a false positive only takes the exact locked path). A clear bit means "never published as
++  // non-chainable", so the answer is not kOther (kUnknown or kChainable: both emit the chainable exit). Same answer as QueryTarget except for
++  // a race with a concurrent publication, which QueryTarget has as well. BERBERIS_CHAIN_QUERY_FILTER=off (berberis.chain_query_filter) restores the locked query.
++  bool IsOtherTarget(GuestAddr pc) {
++    if (ChainQueryFilterEnabled() && !OtherFilterTest(pc)) {
++      return false;
++    }
++    return QueryTarget(pc) == TargetState::kOther;
++  }
++
+   Stats GetStats() {
+     std::lock_guard<std::mutex> lock(mutex_);
+     Stats stats = stats_;
+@@ -192,6 +204,7 @@ class RegionChains {
+     const bool had_specs = specs_.find(pc) != specs_.end();
+     CancelDeferred(pc);  // a list still waiting for an older publication of pc is covered by what happens below
+     published_.Set(pc, Published{guest_size, chainable, code});
++    if (!chainable) OtherFilterSet(pc);  // apklayer patch (r11 chaining)
+     if (guest_size > max_published_size_) max_published_size_ = guest_size;
+     ForgetSpecs(pc);  // apklayer patch (0163): the versions specialised from the previous generic code do not belong to this one
+     // 3. Sites waiting for pc (or chained to a region this one replaces), and the new sites to published targets.
+@@ -1730,6 +1743,19 @@ class RegionChains {
+     uint8_t* disp = nullptr;  // apklayer patch (r12 dispatch): site->disp(), the sort key and the patch address (set by Queue)
+   };
+ 
++  // apklayer patch (r11 chaining): see IsOtherTarget. 2^16 bits, one hash of the pc.
++  static constexpr uint32_t kOtherFilterBits = 1u << 16;
++  static uint32_t OtherFilterIndex(GuestAddr pc) { return static_cast<uint32_t>((uint64_t{pc} * 0x9E3779B97F4A7C15ull) >> 48); }
++  void OtherFilterSet(GuestAddr pc) {
++    const uint32_t i = OtherFilterIndex(pc);
++    other_filter_[i / 32].fetch_or(1u << (i % 32), std::memory_order_release);
++  }
++  bool OtherFilterTest(GuestAddr pc) const {
++    const uint32_t i = OtherFilterIndex(pc);
++    return (other_filter_[i / 32].load(std::memory_order_acquire) >> (i % 32)) & 1u;
++  }
++  std::atomic<uint32_t> other_filter_[kOtherFilterBits / 32] = {};
++
+   std::mutex mutex_;
+   Stats stats_;
+   std::atomic<uint64_t> far_sites_{0};  // apklayer patch (r14 siteslab): see Stats::far_sites (CollectFresh runs outside mutex_)

@@ -1,0 +1,155 @@
+From e99830e60235e77073b1172bd426800c04705020 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:54 +0100
+Subject: [PATCH] m14: callret-r11 (hand-merged)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ...lite_translate_region_inline_cont_tests.cc | 25 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 22 +++++++++++++---
+ .../arm64_to_x86_64/lite_translator.h         | 13 +++++++++-
+ .../lite_translator_inline_cont.inc           |  2 +-
+ .../lite_translator_integer_ctrl.inc          |  4 +--
+ 5 files changed, 59 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+index aeb5d7c..ef5e673 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+@@ -18,6 +18,9 @@
+ #include "lite_translator.h"
+ 
+ namespace berberis {
++
++extern std::atomic<int> g_lite_bl_regpc_override;  // apklayer patch (r11 callret)
++
+ namespace {
+ 
+ constexpr uint32_t kNop = 0xd503201fu;
+@@ -277,5 +280,27 @@ TEST_F(Arm64LiteInlineContDedupTest, BytesPerRegionOnCallHeavyCode) {
+   }
+ }
+ 
++// apklayer patch (r11 callret, berberis.lite_bl_regpc): the shadow frame's pc comes from x30's host register: same results, same sdepth, and a
++// smaller caller region (the 10 byte movabs and the rax store become one 4 byte store), with and without the inline continuation.
++TEST_F(Arm64LiteInlineContTest, FramePcFromLinkRegister) {
++  for (uint32_t mode : {0u, 1u, 2u}) {
++    g_lite_bl_regpc_override = 0;
++    Result off = Run(mode, false, false, 1, false, 0);
++    g_lite_bl_regpc_override = 1;
++    Result on = Run(mode, false, false, 1, false, 0);
++    g_lite_bl_regpc_override = -1;
++    ExpectSame(off, on, "regpc");
++    EXPECT_EQ(on.x[0], 7u + 11u);
++    EXPECT_LE(on.size, off.size) << "mode " << mode;
++  }
++  g_lite_bl_regpc_override = 0;
++  Result off = Run(1, false, true, 1, false, 0);
++  g_lite_bl_regpc_override = 1;
++  Result on = Run(1, false, true, 1, false, 0);
++  g_lite_bl_regpc_override = -1;
++  ExpectSame(off, on, "regpc longjmp-like");
++}
++
++
+ }  // namespace
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 805d031..a14c266 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1538,7 +1538,19 @@ static HostCodeAddr LiteAdaptorRetStub() {
+ // (a full stack would make every RET scan 128 stale frames).
+ // apklayer patch (r9 blcont): inline_cont = the continuation is translated right after the `call` (lite_translator_inline_cont.inc): the site ends at
+ // `mov rsp,[hsp]` and the callee side (body / plain) is recorded in native_calls_ for EmitNativeCallStubs instead of being emitted here.
+-void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc, bool inline_cont) {
++std::atomic<int> g_lite_bl_regpc_override{-1};  // apklayer patch (r11 callret): test switch, -1 = follow the setting
++
++bool LiteTranslator::BlRegPcEnabled() {
++  int override_value = g_lite_bl_regpc_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_BL_REGPC", "berberis.lite_bl_regpc");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc, bool inline_cont, Register pc_reg) {
+   // apklayer patch (0170): outlined form, about 70 bytes smaller. The call below pushes the continuation on the host stack exactly as before
+   // (the host return-stack predictor gets the entry the callee's RET will pop), the shared helper moves it to the shadow stack and drops it
+   // from the host stack (ret 8), then the caller's plain exit follows. The helper's own call/ret pair is balanced.
+@@ -1585,8 +1597,12 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc, bool inline_cont)
+   if (compact) {
+     as_.Addq({.base = Assembler::rbp, .disp = sdepth}, int32_t{16});  // apklayer patch (0191): no dispatch point before the callee entry: the frame is complete below
+   }
+-  as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
+-  as_.Movq({.base = as_.rsp}, as_.rax);
++  if (pc_reg != no_register) {
++    as_.Movq({.base = as_.rsp}, pc_reg);  // apklayer patch (r11 callret): x30 holds the return pc (the BL/BLR just wrote it)
++  } else {
++    as_.Movq(as_.rax, static_cast<uint64_t>(return_pc));
++    as_.Movq({.base = as_.rsp}, as_.rax);
++  }
+   as_.Call(*body);
+   as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
+   if (inline_cont) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 4f28c86..da92021 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -440,7 +440,18 @@ class LiteTranslator {
+   // of a BL/BLR up to (not including) the normal exit to the callee, which the caller emits next (it is the shared "plain" path as well).
+   // EmitNativeRet emits the RET fast path (rax = target, registers stored); it falls through when the normal dispatch must run.
+   uint32_t NativeInsnWord() const { return *ToHostAddr<const uint32_t>(GetInsnAddr()); }
+-  void EmitNativeCallPrefix(GuestAddr return_pc, bool inline_cont = false);
++  // apklayer patch (r11 callret): pc_reg = the host register that holds the return pc (x30's, just written by the BL/BLR), no_register = none.
++  void EmitNativeCallPrefix(GuestAddr return_pc, bool inline_cont = false, Register pc_reg = no_register);
++  // apklayer patch (r11 callret): the shadow frame's guest pc is stored from x30's host register (`mov [rsp], r`, 4 bytes, one uop) instead of
++  // `mov rax, imm64 ; mov [rsp], rax` (14 bytes, two uops). ON unless BERBERIS_LITE_BL_REGPC=off (property berberis.lite_bl_regpc=off).
++  static bool BlRegPcEnabled();
++  // The host register holding x30 right after the SetReg(30) of a BL/BLR (the value is the return pc), or no_register when it cannot be used:
++  // x30 unmapped (pool full: written through), lazy, or in rax/rcx/rdx (the prefix and the MXCSR mirror clobber them).
++  Register LinkPcRegister() const {
++    if (!BlRegPcEnabled() || !IsRegMappingEnabled() || !gp_maintainer_.IsLoaded(30) || const_lazy_[30]) return no_register;
++    const Register r = gp_maintainer_.GetMapped(30);
++    return (r == as_.rax || r == as_.rcx || r == as_.rdx) ? no_register : r;
++  }
+   // apklayer patch (r9 blcont): inline continuation of a BL/BLR (berberis.lite_inline_cont). See lite_translator_inline_cont.inc.
+   bool CanInlineContinuation(GuestAddr return_pc) const;
+   // apklayer patch (r14 inlinecont): the instructions translated after the last inlined call reached params.lite_inline_cont_max (the driver ends the region).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
+index 14028ca..286c66f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
+@@ -96,7 +96,7 @@ void LiteTranslator::EmitInlineNativeCall(GuestAddr return_pc, GuestAddr target,
+     }
+   }
+   cont_start_insns_ = insns_ + 2;  // apklayer patch (r14 inlinecont): the cap of the continuation counts from here (+1: 0 = none; +1: the BL itself)
+-  EmitNativeCallPrefix(return_pc, /* inline_cont */ true);
++  EmitNativeCallPrefix(return_pc, /* inline_cont */ true, LinkPcRegister());  // apklayer patch (r11 callret)
+   NativeCallStub& stub = native_calls_.back();
+   stub.target = target;
+   stub.indirect = indirect;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 7e9d3c9..e152bf7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -656,7 +656,7 @@
+       EmitInlineNativeCall(GetInsnAddr() + 4, target, no_register);
+       return true;
+     }
+-    EmitNativeCallPrefix(GetInsnAddr() + 4);
++    EmitNativeCallPrefix(GetInsnAddr() + 4, false, LinkPcRegister());
+     ExitRegion(target);
+     after_native_call_ = true;  // apklayer patch (0163 fix 2)
+     return true;
+@@ -670,7 +670,7 @@
+       EmitInlineNativeCall(GetInsnAddr() + 4, 0, target);
+       return true;
+     }
+-    EmitNativeCallPrefix(GetInsnAddr() + 4);
++    EmitNativeCallPrefix(GetInsnAddr() + 4, false, LinkPcRegister());
+     ExitRegionIndirect(target);
+     after_native_call_ = true;  // apklayer patch (0163 fix 2)
+     return true;
