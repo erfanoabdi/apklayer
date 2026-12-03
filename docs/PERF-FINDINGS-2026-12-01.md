@@ -56,7 +56,7 @@ Rule of thumb that worked: look for hidden super-linear work (linear scans, O(n^
 7. Entry-spec boot hang: fix (0223) unverified in the game.
 
 ## Result of build 20 (2026-12-02, mp100, Endfield spot, same method)
-Build 20 = build 19 (0210) + round-5 merge (diff `docs/wip/binary_translation-build20-round5-on-build19.diff`; full tree diff `binary_translation-full-merge-build20-vs-0100-0130.diff`). Library sha256 2744f8fd...; host tests 4033 of 4102 pass (same 69 failures as build 18).
+Build 20 = build 19 (0210) + round-5 merge (diff `patches/binary_translation_lite/history/binary_translation-build20-round5-on-build19.patch`; full tree diff `binary_translation-full-merge-build20-vs-0100-0130.patch`). Library sha256 2744f8fd...; host tests 4033 of 4102 pass (same 69 failures as build 18).
 | Run | fps (8 dumps) | Notes |
 |---|---|---|
 | build 20, ENTRY_SPEC=off, cap 0, game 30 fps limit ON | 29.90 | limited by the game's own 30 fps cap, so not comparable with an uncapped number |
