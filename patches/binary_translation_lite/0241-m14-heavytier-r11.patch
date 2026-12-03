@@ -1,0 +1,207 @@
+From 3387f4c82405eaaccd6a9488907fe4298388d293 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: heavytier-r11
+
+---
+ runtime/arm64/heavy_predict.cc      | 65 +++++++++++++++++++++++++++++
+ runtime/arm64/heavy_predict.h       | 11 +++++
+ runtime/arm64/heavy_predict_test.cc | 19 +++++++++
+ runtime/arm64/translator_x86_64.cc  | 21 ++++++++--
+ 4 files changed, 112 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index d00e0f1..9030ff6 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -25,6 +25,29 @@ Table& T() {
+   return *table;
+ }
+ 
++// apklayer patch (heavyrecheck): see heavy_predict.h. Direct mapped, racy (a lost update only delays the compile by a trip; a collision evicts the older pc).
++namespace {
++constexpr uint32_t kRecheckSlots = 4096;
++struct RecheckSlot {
++  std::atomic<uint32_t> key{0};  // (pc >> 2) | 1: never 0
++  std::atomic<uint32_t> skips{0};
++};
++RecheckSlot g_recheck[kRecheckSlots];
++std::atomic<uint64_t> g_recheck_deferred{0}, g_recheck_compiled{0};
++int g_recheck_test = -1;
++
++uint32_t ParseRecheck() {
++  ConfigStr config("BERBERIS_HEAVY_RECHECK", "berberis.heavy_recheck");
++  const char* v = config.get();
++  if (v == nullptr || *v == '\0' || strcmp(v, "off") == 0) return 0;
++  if (strcmp(v, "on") == 0) return 8;
++  char* end = nullptr;
++  const unsigned long n = strtoul(v, &end, 10);
++  return (end != v && *end == '\0' && n <= 1000) ? static_cast<uint32_t>(n) : 0;
++}
++}  // namespace
++
++
+ // apklayer patch (heavycost): counters of the heavy compile by outcome kind, the bail histogram, the learned bail words (see heavy_predict.h).
+ constexpr uint32_t kKinds = static_cast<uint32_t>(HeavyKind::kCount);
+ constexpr uint32_t kClasses = static_cast<uint32_t>(BailClass::kCount);
+@@ -116,6 +139,10 @@ void PrintStats(const char* why) {
+           static_cast<unsigned long long>(t.probes.load()), static_cast<unsigned long long>(t.outcomes.load()),
+           static_cast<unsigned long long>(t.outcomes_paid.load()));
+   // apklayer patch (heavycost): one line per kind (count/ms), the bail classes, the shadow statistics, the pass times (detail telemetry only).
++  if (g_recheck_deferred.load() != 0 || g_recheck_compiled.load() != 0) {  // apklayer patch (heavyrecheck)
++    fprintf(stderr, "HEAVY_RECHECK (%s): trips=%u deferred=%llu compiled=%llu\n", why, RecheckTrips(),
++            static_cast<unsigned long long>(g_recheck_deferred.load()), static_cast<unsigned long long>(g_recheck_compiled.load()));
++  }
+   const CostTable& c = CT();
+   static const char* kKindNames[kKinds] = {"none", "precheck", "bail", "small", "cost_lite", "cost_heavy", "loop_heavy", "len_heavy", "install_fail"};
+   static const char* kClassNames[kClasses] = {"excl", "ldst", "simdldst", "simd", "fp", "dpreg", "dpimm", "branch", "other"};
+@@ -187,6 +214,37 @@ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries) {
+   return true;
+ }
+ 
++uint32_t RecheckTrips() {
++  if (g_recheck_test >= 0) return static_cast<uint32_t>(g_recheck_test);
++  static const uint32_t trips = ParseRecheck();
++  return trips;
++}
++
++void SetRecheckForTesting(int trips) { g_recheck_test = trips; }
++
++SkipAction RecheckAction(uint64_t pc) {
++  const uint32_t trips = RecheckTrips();
++  if (trips == 0) return SkipAction::kSettle;
++  RegisterExitStats();
++  const uint32_t key = static_cast<uint32_t>(pc >> 2) | 1u;
++  RecheckSlot& slot = g_recheck[(key * 0x9E3779B1u) >> 20];  // 12 bits
++  uint32_t n = 1;
++  if (slot.key.load(std::memory_order_relaxed) == key) {
++    n = slot.skips.load(std::memory_order_relaxed) + 1;
++  } else {
++    slot.key.store(key, std::memory_order_relaxed);
++  }
++  if (n >= trips) {
++    slot.key.store(0, std::memory_order_relaxed);
++    slot.skips.store(0, std::memory_order_relaxed);
++    g_recheck_compiled.fetch_add(1, std::memory_order_relaxed);
++    return SkipAction::kCompile;
++  }
++  slot.skips.store(n, std::memory_order_relaxed);
++  g_recheck_deferred.fetch_add(1, std::memory_order_relaxed);
++  return SkipAction::kDefer;
++}
++
+ void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes) {
+   NoteOutcomePaid(f, installed_heavy && lite_bytes != 0 && heavy_bytes * 5 <= lite_bytes * 4);
+ }
+@@ -315,6 +373,13 @@ void ResetForTesting() {
+   t.probes = 0;
+   t.outcomes = 0;
+   t.outcomes_paid = 0;
++  g_recheck_test = -1;
++  for (auto& s : g_recheck) {
++    s.key = 0;
++    s.skips = 0;
++  }
++  g_recheck_deferred = 0;
++  g_recheck_compiled = 0;
+ }
+ 
+ uint64_t SkippedForTesting() { return T().skipped.load(); }
+diff --git a/runtime/arm64/heavy_predict.h b/runtime/arm64/heavy_predict.h
+index 30aee16..84d8686 100644
+--- a/runtime/arm64/heavy_predict.h
++++ b/runtime/arm64/heavy_predict.h
+@@ -200,6 +200,17 @@ bool FeedbackIsCost();  // BERBERIS_HEAVY_PREDICT_FEEDBACK=cost (default: size)
+ bool Enabled();
+ // True: do not compile this hot region with the heavy tier (settle on lite). `entries` = executions counted in the lite code so far.
+ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries);
++// apklayer patch (heavyrecheck): a skip is a verdict on the BUCKET (the average region of that shape did not pay), taken after 1000 entries, and it settles the
++// region on lite for good, however hot it turns out to be (a skipped region that runs 10^8 times is never looked at again; the heavy gain of a region grows with its
++// heat, the bucket statistics do not know it). BERBERIS_HEAVY_RECHECK=N (property berberis.heavy_recheck; default off, "on" = 8): the first N-1 skips of a pc are
++// deferred instead (the counter is re-armed, the region keeps running its first-gear lite code and no compile is spent on it), the N-th trip of the same pc
++// is not skipped: the heavy tier is asked (cost model: heavy or settled lite). Regions that never trip again cost nothing; regions that do have proved N x the
++// threshold of executions. N <= 1: the predictor does not skip at all (N = 1 means "compile at the first skip").
++enum class SkipAction : uint8_t { kSettle, kDefer, kCompile };
++// Called when ShouldSkip (or the gain skip) said skip for pc. Counts. kSettle when the recheck is off.
++SkipAction RecheckAction(uint64_t pc);
++uint32_t RecheckTrips();  // 0 = off
++void SetRecheckForTesting(int trips);  // -1 = back to the configuration; reset by ResetForTesting
+ // After a heavy attempt on a region of these features: paid = heavy code installed and >= 20% smaller than the lite code (lite_bytes).
+ void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes);
+ // Prints the HEAVY_PREDICT counters line to stderr (BERBERIS_HEAVY_PREDICT_STATS or the tiering stats call it).
+diff --git a/runtime/arm64/heavy_predict_test.cc b/runtime/arm64/heavy_predict_test.cc
+index fdd2679..676a149 100644
+--- a/runtime/arm64/heavy_predict_test.cc
++++ b/runtime/arm64/heavy_predict_test.cc
+@@ -203,6 +203,25 @@ TEST(HeavyPredictPrecheck, CostFeedbackLearnsFromVerdicts) {
+   ResetForTesting();
+ }
+ 
++// apklayer patch (heavyrecheck): the first N-1 skips of a pc are deferred, the N-th asks the heavy tier; off = settle as before.
++TEST(HeavyPredict, RecheckDefersSkipsThenCompiles) {
++  ResetForTesting();
++  SetRecheckForTesting(0);  // the default (BERBERIS_HEAVY_RECHECK unset): off
++  EXPECT_EQ(RecheckTrips(), 0u);
++  EXPECT_EQ(RecheckAction(0x1000), SkipAction::kSettle);
++  SetRecheckForTesting(3);
++  EXPECT_EQ(RecheckAction(0x1000), SkipAction::kDefer);
++  EXPECT_EQ(RecheckAction(0x2000), SkipAction::kDefer);  // another pc counts on its own
++  EXPECT_EQ(RecheckAction(0x1000), SkipAction::kDefer);
++  EXPECT_EQ(RecheckAction(0x1000), SkipAction::kCompile);  // third trip of 0x1000
++  EXPECT_EQ(RecheckAction(0x1000), SkipAction::kDefer);   // the count starts again
++  EXPECT_EQ(RecheckAction(0x2000), SkipAction::kDefer);
++  EXPECT_EQ(RecheckAction(0x2000), SkipAction::kCompile);
++  SetRecheckForTesting(1);  // N = 1: compile at the first skip
++  EXPECT_EQ(RecheckAction(0x3000), SkipAction::kCompile);
++  ResetForTesting();
++}
++
+ // apklayer patch (tiering2): the stats line the periodic TIERING output carries.
+ TEST(HeavyPredict, PrintStatsLine) {
+   ResetForTesting();
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 55999df..1ad50a7 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1404,6 +1404,9 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
+   return AsHostCode(code);
+ }
+ 
++// apklayer patch (heavyrecheck): re-arm the first-gear counter of pc for another threshold's worth of executions (false: not a lite region any more).
++static bool cache_rearm_for_recheck(GuestAddr pc) { return TranslationCache::GetInstance()->RearmGearUp(pc, 0); }
++
+ extern "C" __attribute__((used, __visibility__("hidden"))) void
+ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+@@ -1434,8 +1437,14 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+     TranslationCache::GearUpInfo pinfo;
+     if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &pinfo) &&
+         heavy_predict::ShouldSkip(ToHostAddr<const uint32_t>(pc), pinfo.guest_size, pinfo.counter)) {
+-      skip_heavy = true;
+-      predictor_skip = true;
++      // apklayer patch (heavyrecheck): BERBERIS_HEAVY_RECHECK=N defers the first N-1 skips of a pc (counter re-armed, no compile, no settle) and asks the heavy tier on
++      // the N-th: a skip is a verdict on the bucket, taken at the threshold; a region that keeps running earns the compile.
++      const heavy_predict::SkipAction action = heavy_predict::RecheckAction(pc);
++      if (action == heavy_predict::SkipAction::kDefer && cache_rearm_for_recheck(pc)) return;
++      if (action != heavy_predict::SkipAction::kCompile) {
++        skip_heavy = true;
++        predictor_skip = true;
++      }
+     }
+   }
+   // apklayer patch (predictor2): gain-based skip (heavy_gain.h), BERBERIS_HEAVY_GAIN=on; shadow counts only. Off by default.
+@@ -1444,8 +1453,12 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+     if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &ginfo)) {
+       heavy_gain::NoteEntries(pc, ginfo.counter);
+       if (!skip_heavy && heavy_gain::ShouldSkip(ToHostAddr<const uint32_t>(pc), ginfo.guest_size, ginfo.counter)) {
+-        skip_heavy = true;
+-        predictor_skip = true;
++        const heavy_predict::SkipAction action = heavy_predict::RecheckAction(pc);  // apklayer patch (heavyrecheck)
++        if (action == heavy_predict::SkipAction::kDefer && cache_rearm_for_recheck(pc)) return;
++        if (action != heavy_predict::SkipAction::kCompile) {
++          skip_heavy = true;
++          predictor_skip = true;
++        }
+       }
+     }
+   }

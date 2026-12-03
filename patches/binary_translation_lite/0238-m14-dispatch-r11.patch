@@ -1,0 +1,138 @@
+From 09fcaf27d49fbc58245b516509e83236a94f5b0c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: dispatch-r11
+
+---
+ .../lite_translate_region_exec_tests.cc       | 36 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 30 +++++++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |  4 +++
+ 3 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 20394c9..4b67cbe 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -62,6 +62,7 @@ namespace berberis {
+ extern std::atomic<int> g_lite_mem_merge_override;
+ extern std::atomic<int> g_lite_frame_fuse_override;  // apklayer patch (0148)
+ extern std::atomic<int> g_lite_fwd_chain_unchecked_override;  // apklayer patch (0195)
++extern std::atomic<int> g_lite_ic_miss_inline_override;  // apklayer patch (r11 dispatch)
+ extern std::atomic<uint32_t> g_lite_ret_drain_flag;  // apklayer patch (perf round 6): the resync stub's RSB drain (0 = off)
+ 
+ // Stub for ARM64 intrinsics init — not needed in JIT tests.
+@@ -54419,6 +54420,41 @@ TEST_F(Arm64LiteRegionChainTest, IndirectIcBindsHitsAndFollowsInvalidation) {
+   EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
+ }
+ 
++// apklayer patch (r11 dispatch): the last way's miss in a hot region is its own dispatch (own indirect jmp) with the shared stub only for a site that
++// has not finished learning. Same behaviour with the switch on and off (the sites bind, hit, and a megamorphic target resolves); the code is bigger on.
++TEST_F(Arm64LiteRegionChainTest, IndirectIcMissInlineSameBehaviour) {
++  const GuestAddr code_start = ToGuestAddr(kIcCode);
++  auto* cache = TranslationCache::GetInstance();
++  PublishStop(code_start + 4);
++  PublishStop(code_start + 12);
++  PublishStop(code_start + 20);
++  TranslateAndPublish(code_start + 8, code_start + 12);
++  TranslateAndPublish(code_start + 16, code_start + 20);
++  size_t sizes[2] = {};
++  for (int on = 0; on <= 1; on++) {
++    g_lite_ic_miss_inline_override = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        code_start, &machine_code, LiteTranslateParams{.end_pc = code_start + 4, .allow_dispatch = true, .allow_chaining = true, .lite_patch_ic_ways = 2});
++    ASSERT_TRUE(success);
++    sizes[on] = machine_code.install_size();
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    for (GuestAddr target : {code_start + 8, code_start + 8, code_start + 16, code_start + 16, code_start + 4}) {
++      state_.cpu.insn_addr = code_start;
++      state_.cpu.x[9] = target;
++      state_.cpu.x[2] = 0;
++      state_.cpu.x[3] = 0;
++      state_.lite_ic_budget = 1;
++      TestingRunGeneratedCode(&state_, host, target == code_start + 8 ? code_start + 12 : target == code_start + 16 ? code_start + 20 : code_start + 4);
++      EXPECT_EQ(state_.cpu.x[2], target == code_start + 8 ? 2u : 0u) << "on=" << on;
++      EXPECT_EQ(state_.cpu.x[3], target == code_start + 16 ? 3u : 0u) << "on=" << on;
++    }
++  }
++  g_lite_ic_miss_inline_override = -1;
++  EXPECT_GT(sizes[1], sizes[0]);
++  cache->InvalidateGuestRange(code_start, code_start + 24);
++}
++
+ // With the cache off (0 ways) the exit has no chain sites at all.
+ TEST_F(Arm64LiteRegionChainTest, IndirectIcOffEmitsNoSites) {
+   const GuestAddr code_start = ToGuestAddr(kIcCode);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 82792ca..7f1f490 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1075,10 +1075,20 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+   }
+   as_.Movq(as_.rcx, std::bit_cast<uint64_t>(entry));
+   const bool stats = IcStatsEnabled();  // apklayer patch (0230)
++  // apklayer patch (r11 dispatch): the shared miss stub ends in ONE `jmp rcx` for the misses of every site of every region, so the host indirect predictor
++  // cannot learn per site (a site that misses is a polymorphic one: the one that needs it most). A hot region (same condition as the direct tails, 0158)
++  // gets its own dispatch at the last way's miss: `cmpl done,0 ; je32 shared stub (learning not finished: budget, fill) ; own generic dispatch`.
++  Assembler::Label* inline_miss = nullptr;
++  if (shared_miss != 0 && params_.bp_friendly && !params_.enable_self_profiling && ic_miss_inline_ < kBpMaxInlineTails && IcMissInlineEnabled()) {
++    ic_miss_inline_++;
++    inline_miss = as_.MakeLabel();
++  }
+   for (uint32_t w = 0; w < ways && w < kMaxIcWays; w++) {
+     Assembler::Label* next = (w + 1 < ways) ? as_.MakeLabel() : ic_miss_;
+     as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(kIcPcOffset + 8 * w)});  // apklayer patch (r8 cachemiss)
+-    if (w + 1 == ways && shared_miss != 0) {
++    if (w + 1 == ways && shared_miss != 0 && inline_miss != nullptr) {
++      as_.Jcc(Condition::kNotEqual, *inline_miss);  // apklayer patch (r11 dispatch): the miss code follows the hit path
++    } else if (w + 1 == ways && shared_miss != 0) {
+       as_.Jcc32(Condition::kNotEqual, shared_miss);  // apklayer patch (r8 codesize): 6 bytes instead of 2, the 130 byte body is not repeated
+     } else {
+       as_.Jcc(Condition::kNotEqual, *next);
+@@ -1096,6 +1106,12 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+       as_.Bind(next);
+     }
+   }
++  if (inline_miss != nullptr) {
++    as_.Bind(inline_miss);
++    as_.Cmpl({.base = as_.rcx, .disp = kIndirectIcDoneOffset}, int32_t{0});
++    as_.Jcc32(Condition::kEqual, shared_miss);
++    EmitIndirectDispatch(&as_, as_.rax);
++  }
+ }
+ 
+ // apklayer patch (0150): the region's shared miss path of its indirect inline caches. rax = target pc, rcx = the site's entry. A site that is
+@@ -1167,6 +1183,18 @@ bool LiteTranslator::IcMissShareEnabled() {
+   return enabled;
+ }
+ 
++std::atomic<int> g_lite_ic_miss_inline_override{-1};  // tests: -1 = follow the setting, 0 = off, 1 = on
++
++bool LiteTranslator::IcMissInlineEnabled() {
++  int override_value = g_lite_ic_miss_inline_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_IC_MISS_INLINE", "berberis.lite_ic_miss_inline");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (r8 codesize): same pattern as SharedDispatchTailStub (installed once, 16 byte aligned, never freed).
+ uintptr_t LiteTranslator::SharedIcMissStub() {
+   if (!IcMissShareEnabled() || IcStatsEnabled()) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 84d7c55..45684c0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -574,6 +574,10 @@ class LiteTranslator {
+   // off, IC statistics on, pool refused): the region emits its own copy. BERBERIS_LITE_IC_MISS_SHARE=off (property berberis.lite_ic_miss_share=off).
+   static uintptr_t SharedIcMissStub();
+   static bool IcMissShareEnabled();
++  // apklayer patch (r11 dispatch): a hot region's last IC way misses into its OWN copy of the generic dispatch (own `jmp rcx` for the host predictor); only a
++  // site whose learning is not done goes to the shared stub. BERBERIS_LITE_IC_MISS_INLINE=off (property berberis.lite_ic_miss_inline=off).
++  static bool IcMissInlineEnabled();
++  uint32_t ic_miss_inline_ = 0;
+   static void EmitIcMissBody(x86_64::Assembler& as_, bool stats);
+ 
+   // apklayer patch (0100): emits the region's shared dispatch tail (called at the end of EmitRecoveryExits; nothing if no exit used it).

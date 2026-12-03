@@ -1,0 +1,790 @@
+From bc8eff442d1cc3c0a94f3a425112ef9373f048c1 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: fpneon-r11
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_fp_fast_tests.cc     |  23 ++++
+ ...lite_translate_region_simd_regoff_tests.cc | 116 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_fp_dataproc.inc           |  17 +++
+ .../lite_translator_fp_scalar.inc             |  21 ++++
+ .../lite_translator_simd_copy.inc             |  25 +++-
+ .../lite_translator_simd_fp_misc.inc          |   4 +
+ .../lite_translator_simd_indexed.inc          |  18 +--
+ .../lite_translator_simd_regoff.inc           |  88 +++++++++++++
+ ..._translator_simd_scalar_pairwise_shift.inc |  42 +++----
+ ...lite_translator_simd_scalar_three_same.inc |   3 +-
+ .../lite_translator_simd_struct_ldst.inc      |   3 +-
+ .../lite_translator_simd_three_diff_perm.inc  |  18 +--
+ .../lite_translator_simd_two_reg_misc.inc     |   9 +-
+ .../arm64_to_x86_64/lite_vex.h                |  16 +++
+ 16 files changed, 340 insertions(+), 66 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 5ab3cfc..5722c41 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -101,6 +101,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc",  // apklayer patch (counterprologue)
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
+         "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
++        "arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc",  // apklayer patch (r11 fpneon)
+         "arm64_to_x86_64/lite_translate_region_provenance_tests.cc",  // apklayer patch (0133)
+         "arm64_to_x86_64/lite_translate_region_known_bits_tests.cc",  // apklayer patch (0134)
+         "arm64_to_x86_64/lite_translate_region_join_tests.cc",  // apklayer patch (0135)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_fast_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_fast_tests.cc
+index 1a6241f..2579627 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_fast_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_fast_tests.cc
+@@ -213,6 +213,29 @@ TEST_F(Arm64LiteFpFastTest, CompareSelectConvertMove) {
+   RunAll(cases);
+ }
+ 
++// apklayer patch (r11 fpneon): fmov (immediate) S / D, fcvt Dd,Sn, fcvt Sd,Dn (the 16-byte-store forms of LiteFpR11).
++TEST_F(Arm64LiteFpFastTest, FmovImmediateFcvt) {
++  std::vector<InsnCase> cases = {{0x1e22c020, false, kAlways, "fcvt d0,s1"}, {0x1e624020, true, kAlways, "fcvt s0,d1"}};
++  static char names[64][24];
++  unsigned n = 0;
++  for (uint32_t imm8 : {0x00u, 0x10u, 0x30u, 0x70u, 0x7fu, 0x80u, 0xf0u, 0xffu, 0x3fu, 0x40u, 0x5au, 0xc5u}) {
++    std::snprintf(names[n], sizeof(names[n]), "fmov s0,#0x%02x", imm8);
++    cases.push_back({0x1e201000u | (imm8 << 13), false, kAlways, names[n++]});
++    std::snprintf(names[n], sizeof(names[n]), "fmov d0,#0x%02x", imm8);
++    cases.push_back({0x1e601000u | (imm8 << 13), true, kAlways, names[n++]});
++  }
++  // dup (scalar) = mov b/h/s/d0, v1.<T>[i]: every element of every size.
++  static char dup_names[64][24];
++  unsigned d = 0;
++  for (unsigned size = 0; size < 4; size++) {
++    for (unsigned i = 0; i < (16u >> size); i++, d++) {
++      std::snprintf(dup_names[d], sizeof(dup_names[d]), "dup %c0,v1[%u]", "bhsd"[size], i);
++      cases.push_back({0x5e000420u | (((i << (size + 1)) | (1u << size)) << 16), size == 3, kAlways, dup_names[d]});
++    }
++  }
++  RunAll(cases);
++}
++
+ // fmadd / fmsub / fnmadd / fnmsub (scalar S and D).
+ TEST_F(Arm64LiteFpFastTest, ScalarFma) {
+   RunAll({
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc
+new file mode 100644
+index 0000000..fe6886e
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc
+@@ -0,0 +1,116 @@
++// apklayer patch (r11 fpneon): LDR/STR of B/H/S/D/Q registers with a register offset (lite_translator_simd_regoff.inc). Each case runs through the
++// JIT with the switch off (old sequence) and on; the vector register, the general registers and memory must be identical and equal to the expected bits.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_vex.h"
++
++namespace berberis {
++
++namespace {
++
++// size: 0 B, 1 H, 2 S, 3 D, 4 Q. option: 2 UXTW, 3 LSL, 6 SXTW, 7 SXTX. s: shift by the access size.
++constexpr uint32_t LdrStrReg(unsigned size, bool load, unsigned rt, unsigned rn, unsigned rm, unsigned option, unsigned s) {
++  const uint32_t sz = size == 4 ? 0u : size;
++  const uint32_t opc = size == 4 ? (load ? 3u : 2u) : (load ? 1u : 0u);
++  return 0x3C200800u | (sz << 30) | (opc << 22) | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt;
++}
++static_assert(LdrStrReg(1, false, 0, 1, 2, 3, 1) == 0x7C227820u);  // str h0, [x1, x2, lsl #1]
++
++using V128 = __uint128_t;
++
++class Arm64LiteSimdRegOffTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_fp_r11_override = -1; }
++
++  void Run(const std::vector<uint32_t>& code, int mode) {
++    g_lite_fp_r11_override = mode;
++    GuestAddr start = ToGuestAddr(code.data());
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + code.size() * 4, .allow_dispatch = false});
++    g_lite_fp_r11_override = -1;
++    ASSERT_TRUE(success);
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    TestingRunGeneratedCode(&state_, host_code, start + code.size() * 4);
++  }
++
++  ThreadState state_{};
++};
++
++constexpr V128 kJunk = (static_cast<V128>(0xF0F1F2F3F4F5F6F7ull) << 64) | 0xE0E1E2E3E4E5E6E7ull;
++
++TEST_F(Arm64LiteSimdRegOffTest, LoadsEveryWidthAndExtend) {
++  alignas(16) static uint8_t buf[256];
++  for (int i = 0; i < 256; i++) buf[i] = static_cast<uint8_t>(i * 7 + 3);
++  struct Case { unsigned size, option, s; uint64_t index; unsigned bytes; };
++  const Case cases[] = {
++      {0, 3, 0, 5, 1},  {1, 3, 1, 5, 2},  {2, 3, 1, 5, 4},  {2, 3, 0, 20, 4}, {3, 3, 1, 5, 8},  {4, 3, 1, 5, 16}, {4, 3, 0, 40, 16},
++      {2, 2, 1, 0xFFFFFFFF00000005ull, 4},  // UXTW: the upper half is ignored
++      {2, 6, 1, 0xFFFFFFFFFFFFFFFEull, 4},  // SXTW of -2 (w2 = 0xFFFFFFFE): base is the middle of the buffer
++      {3, 6, 1, 0x00000000FFFFFFFFull, 8},  // SXTW of -1
++      {3, 7, 1, static_cast<uint64_t>(-3), 8},
++  };
++  for (const Case& c : cases) {
++    const std::vector<uint32_t> code = {LdrStrReg(c.size, true, 0, 1, 2, c.option, c.s)};
++    static std::vector<uint32_t> keep;
++    keep = code;
++    V128 result[2];
++    for (int mode : {0, 1}) {
++      state_.cpu.x[1] = ToGuestAddr(&buf[128]);
++      state_.cpu.x[2] = c.index;
++      state_.cpu.v[0] = kJunk;
++      Run(keep, mode);
++      result[mode] = state_.cpu.v[0];
++      EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&buf[128]));
++      EXPECT_EQ(state_.cpu.x[2], c.index);
++    }
++    int64_t idx = c.option == 2 ? static_cast<int64_t>(c.index & 0xFFFFFFFFu)
++                  : c.option == 6 ? static_cast<int64_t>(static_cast<int32_t>(c.index)) : static_cast<int64_t>(c.index);
++    const unsigned shift = c.s ? (c.size == 4 ? 4 : c.size) : 0;
++    V128 expected = 0;
++    memcpy(&expected, &buf[128 + (idx << shift)], c.bytes);
++    EXPECT_TRUE(result[0] == expected) << "off: size " << c.size << " option " << c.option;
++    EXPECT_TRUE(result[1] == expected) << "on: size " << c.size << " option " << c.option;
++  }
++}
++
++TEST_F(Arm64LiteSimdRegOffTest, StoresEveryWidth) {
++  alignas(16) static uint8_t buf[128];
++  const V128 value = (static_cast<V128>(0x0123456789ABCDEFull) << 64) | 0xFEDCBA9876543210ull;
++  for (unsigned size = 0; size <= 4; size++) {
++    static std::vector<uint32_t> code;
++    code = {LdrStrReg(size, false, 3, 1, 2, 3, size == 0 ? 0 : 1)};
++    uint8_t result[2][128];
++    for (int mode : {0, 1}) {
++      memset(buf, 0xAA, sizeof(buf));
++      state_.cpu.x[1] = ToGuestAddr(&buf[16]);
++      state_.cpu.x[2] = 3;
++      state_.cpu.v[3] = value;
++      Run(code, mode);
++      memcpy(result[mode], buf, sizeof(buf));
++      EXPECT_TRUE(state_.cpu.v[3] == value);
++    }
++    EXPECT_EQ(memcmp(result[0], result[1], sizeof(buf)), 0) << "size " << size;
++    const unsigned bytes = size == 4 ? 16 : 1u << size;
++    const unsigned off = 16 + (size == 0 ? 3 : (3u << (size == 4 ? 4 : size)));
++    EXPECT_EQ(memcmp(&buf[off], &value, bytes), 0) << "size " << size;
++    EXPECT_EQ(buf[off - 1], 0xAA);
++    EXPECT_EQ(buf[off + bytes], 0xAA);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index f3a9e78..60212b9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -662,6 +662,8 @@ class LiteTranslator {
+ #include "lite_translator_vex.inc"
+   // apklayer patch (0132): LDP/STP of callee-saved X pairs as one 16-byte access (see lite_translator_pair_xmm.inc).
+ #include "lite_translator_pair_xmm.inc"
++  // apklayer patch (r11 fpneon): LDR/STR of V registers with a register offset (see lite_translator_simd_regoff.inc).
++#include "lite_translator_simd_regoff.inc"
+   //
+   // Accessor helpers.
+   //
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index 5805d58..45a3659 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -248,6 +248,15 @@
+     if (!is_double && args.opcode == 0b000101) {
+       // FCVT Dd, Sn — single -> double.  No F16C needed.
+       SimdRegister xmm_src = AllocTempSimdReg();
++      if (LiteFpR11()) {
++        if (!success()) { return; }
++        // apklayer patch (r11 fpneon, BERBERIS_LITE_FP_R11): MOVSS from memory zeroes bits 127:32 and CVTSS2SD keeps bits 127:64 of its destination,
++        // so converting in place leaves [double, 0] already: no second register, no PXOR (the same 128 bits).
++        as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
++        as_.Cvtss2sd(xmm_src, xmm_src);
++        as_.Movups({.base = Assembler::rbp, .disp = dst_offset}, xmm_src);
++        return;
++      }
+       SimdRegister xmm_dst = AllocTempSimdReg();
+       if (!success()) { return; }
+       as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
+@@ -1013,6 +1022,14 @@
+ 
+     // Zero dest register, then store result.
+     SimdRegister zero = AllocTempSimdReg();
++    if (zero != no_simd_register && LiteFpR11()) {
++      // apklayer patch (r11 fpneon, BERBERIS_LITE_FP_R11): zero + MOVSS/MOVSD zero,result (lane 0 replaced, the rest stays zero) + ONE 16-byte
++      // store: the same 128 bits as the zero store plus partial store below, without the store pair a later 16-byte read cannot forward from.
++      as_.Pxor(zero, zero);
++      if (is_double) as_.Movsd(zero, xmm_n); else as_.Movss(zero, xmm_n);
++      as_.Movups({.base = Assembler::rbp, .disp = dst_off}, zero);
++      return;
++    }
+     if (zero == no_simd_register) {
+       // Can reuse xmm_m since we're done with it.
+       as_.Pxor(xmm_m, xmm_m);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index 320055d..6c13f1a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -729,6 +729,27 @@
+       success_ = false;  // fallback to interpreter
+       return;
+     }
++    if (LiteFpR11() && (ftype == 0b00 || ftype == 0b01)) {
++      // apklayer patch (r11 fpneon, BERBERIS_LITE_FP_R11): the constant goes through a general register into the XMM (MOVD / MOVQ zero-extend to 128
++      // bits) and one 16-byte store, not a zero store followed by a 4/8-byte store (a later 16-byte read of the register cannot forward from both).
++      Register tmp = AllocTempReg();
++      if (!success()) { return; }
++      if (ftype == 0b00) {
++        const uint32_t sign = (imm8 >> 7) & 1;
++        const uint32_t exp6 = (imm8 >> 6) & 1;
++        const uint32_t exp = ((exp6 ? 0u : 1u) << 7) | ((exp6 ? 0b11111u : 0u) << 2) | ((imm8 >> 4) & 0b11u);
++        as_.Movl(tmp, static_cast<int32_t>((sign << 31) | (exp << 23) | ((imm8 & 0xFu) << 19)));
++        as_.Movd(xmm, tmp);
++      } else {
++        const uint64_t sign = (imm8 >> 7) & 1;
++        const uint64_t exp6 = (imm8 >> 6) & 1;
++        const uint64_t exp = ((exp6 ? 0ull : 1ull) << 10) | ((exp6 ? 0xFFull : 0ull) << 2) | ((imm8 >> 4) & 0b11u);
++        as_.Movq(tmp, static_cast<int64_t>((sign << 63) | (exp << 52) | (static_cast<uint64_t>(imm8 & 0xFu) << 48)));
++        as_.Movq(xmm, tmp);
++      }
++      as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++      return;
++    }
+     // Zero the full 128-bit register
+     as_.Pxor(xmm, xmm);
+     as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
+index bad7965..8e804f7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
+@@ -214,6 +214,25 @@
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
+       int32_t off_vn = VRegOffset(args.rn);
++      if (LiteFpR11()) {
++        // apklayer patch (r11 fpneon, BERBERIS_LITE_FP_R11): the element is loaded from its own bytes of ThreadState, which zero-extends it to 128
++        // bits (MOVSS / MOVQ from memory, or MOVZX + MOVD): `mov s1, v0.s[1]` is 2 instructions instead of MOVDQU, PSRLDQ, PSLLDQ, PSRLDQ + store (the
++        // same bits; the 16-byte load of a register just written by partial stores, e.g. INS, is gone too).
++        const int32_t elem_mem = off_vn + index * esize;
++        const Assembler::Operand elem = {.base = Assembler::rbp, .disp = elem_mem};
++        if (esize == 4) {
++          as_.Movss(xmm, elem);
++        } else if (esize == 8) {
++          as_.Movq(xmm, elem);
++        } else {
++          Register tmp = AllocTempReg();
++          if (tmp == no_register) { success_ = false; return; }
++          if (esize == 1) as_.Movzxbl(tmp, elem); else as_.Movzxwl(tmp, elem);
++          as_.Movd(xmm, tmp);
++        }
++        as_.Movups({.base = Assembler::rbp, .disp = VRegOffset(args.rd)}, xmm);
++        return;
++      }
+       as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = off_vn});
+       const int8_t elem_off = static_cast<int8_t>(index * esize);
+       if (elem_off != 0) {
+@@ -276,8 +295,7 @@
+ 
+       if (!args.q) {
+         // Zero upper 64 bits per ARM D-register semantics.
+-        as_.Pslldq(xmm, int8_t{8});
+-        as_.Psrldq(xmm, int8_t{8});
++        MaskLow64(xmm);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       int32_t off_vd = VRegOffset(args.rd);
+       as_.Movdqu({.base = Assembler::rbp, .disp = off_vd}, xmm);
+@@ -352,8 +370,7 @@
+         // For byte broadcast the upper half already holds the same byte;
+         // the shuttle is still needed to zero it.  For word broadcast the
+         // upper half holds two copies of the dword and must be zeroed.
+-        as_.Pslldq(xmm, int8_t{8});
+-        as_.Psrldq(xmm, int8_t{8});
++        MaskLow64(xmm);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       int32_t vreg_offset = VRegOffset(args.rd);
+       as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index 6e99ff9..4742c6c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1452,6 +1452,10 @@
+ 
+   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
+                         Register base, Register offset_reg) {
++    if (LiteFpR11()) {  // apklayer patch (r11 fpneon): see lite_translator_simd_regoff.inc
++      SimdLoadStoreRegFast(args, base, offset_reg);
++      return;
++    }
+     NonRaisingSimdScope non_raising(this);
+     // Handle SIMD load/store with register offset:
+     //   LDR/STR Vt, [Xn, (X|W)m{, extend{ #shift}}]
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+index 6e1963a..6d9c4f3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+@@ -130,8 +130,7 @@
+       }
+ 
+       if (!args.q) {
+-        as_.Pslldq(xmm_result, int8_t{8});
+-        as_.Psrldq(xmm_result, int8_t{8});
++        MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+       return;
+@@ -269,8 +268,7 @@
+       }
+ 
+       if (!args.q) {
+-        as_.Pslldq(xmm_result, int8_t{8});
+-        as_.Psrldq(xmm_result, int8_t{8});
++        MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+       return;
+@@ -474,8 +472,7 @@
+       }
+ 
+       if (!args.q) {
+-        as_.Pslldq(xmm_result, int8_t{8});
+-        as_.Psrldq(xmm_result, int8_t{8});
++        MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+       return;
+@@ -1319,8 +1316,7 @@
+     }
+     if (!args.q) {
+       // Zero upper 64 bits (D-register semantics).
+-      as_.Pslldq(xmm_result, int8_t{8});
+-      as_.Psrldq(xmm_result, int8_t{8});
++      MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+     }
+     as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+   }
+@@ -1630,8 +1626,7 @@
+ 
+       // Scalar destination: zero the upper lanes of Vd.
+       if (is_double) {
+-        as_.Pslldq(xmm_result, int8_t{8});
+-        as_.Psrldq(xmm_result, int8_t{8});
++        MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       } else {
+         as_.Pslldq(xmm_result, int8_t{12});
+         as_.Psrldq(xmm_result, int8_t{12});
+@@ -1726,8 +1721,7 @@
+     // 64 bits of Vd.
+     if (is_double) {
+       // PSLLDQ 8 + PSRLDQ 8 zeroes the upper 64 bits.
+-      as_.Pslldq(xmm_result, int8_t{8});
+-      as_.Psrldq(xmm_result, int8_t{8});
++      MaskLow64(xmm_result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+     } else {
+       // PSLLDQ 12 + PSRLDQ 12 zeroes the upper 96 bits.
+       as_.Pslldq(xmm_result, int8_t{12});
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
+new file mode 100644
+index 0000000..2880c00
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
+@@ -0,0 +1,88 @@
++// Textual fragment of class LiteTranslator; included by lite_translator.h inside the class body. Not a standalone header.
++//
++// apklayer patch (r11 fpneon): LDR/STR Bt/Ht/St/Dt/Qt, [Xn, Xm|Wm{, extend {#shift}}] (switch BERBERIS_LITE_FP_R11).
++// Before: address in a temporary (MOV/MOVSXD/MOVL, SHL, ADD, SHL 8, SHR 8: 5 instructions, ~16 bytes, 2 flag writes), no recovery point, and an S/H/B
++// load wrote a zero 16-byte store followed by a 4/2/1-byte store to the same slot (the next 16-byte read of the register cannot be store-forwarded
++// from two stores: ~12 cycle stall; ldr s0,[x0,x1,lsl #2] on float arrays is the typical IL2CPP use).
++// Now: when no TBI mask is needed (same test as the integer register-offset access: LoadReg, RegOffsetNeedsNoMask) the access is one host
++// instruction [base + index*scale] with a recovery point (SimdAccess; a tagged pointer faults once and enters the lazy-TBI table like every other
++// access); otherwise the old address computation. The S/H/B loads go through an XMM (MOVSS / MOVD of the zero-extended value) and one MOVUPS
++// store: the same 128 bits as before.
++
++  void SimdLoadStoreRegFast(const Decoder::SimdLoadStoreRegArgs& args, Register base, Register offset_reg) {
++    NonRaisingSimdScope non_raising(this);
++    Assembler::Operand mem;
++    bool direct = false;
++    if (prov_enabled_ && success() && RegOffsetNeedsNoMask(base, offset_reg, args.extend_type) &&
++        RegOffsetOperand(base, offset_reg, args.extend_type, args.shift_amount, &mem)) {
++      direct = true;
++    } else {
++      if (!success()) return;
++      Register addr = AllocTempReg();
++      if (addr == no_register) { Undefined(); return; }
++      ApplyOffsetExtend(addr, offset_reg, args.extend_type);
++      if (args.shift_amount > 0) as_.Shlq(addr, static_cast<int8_t>(args.shift_amount));
++      as_.Addq(addr, base);
++      as_.Shlq(addr, static_cast<int8_t>(8));  // TBI
++      as_.Shrq(addr, static_cast<int8_t>(8));
++      mem = Assembler::Operand{.base = addr, .disp = 0};
++    }
++    auto access = [&](auto emit) {
++      if (direct) {
++        SimdAccess(emit);
++      } else {
++        emit();
++      }
++    };
++    const Assembler::Operand vreg = {.base = Assembler::rbp, .disp = VRegOffset(args.rt)};
++    switch (args.size) {
++      case Decoder::SimdLoadStoreSize::k128bit:
++      case Decoder::SimdLoadStoreSize::k64bit: {
++        const bool q = args.size == Decoder::SimdLoadStoreSize::k128bit;
++        SimdRegister xmm = AllocTempSimdReg();
++        if (!success()) return;
++        if (args.is_store) {
++          if (q) as_.Movups(xmm, vreg); else as_.Movq(xmm, vreg);
++          access([&] { if (q) as_.Movups(mem, xmm); else as_.Movq(mem, xmm); });
++        } else {
++          access([&] { if (q) as_.Movups(xmm, mem); else as_.Movq(xmm, mem); });  // MOVQ zeroes bits 127:64
++          as_.Movups(vreg, xmm);
++        }
++        return;
++      }
++      case Decoder::SimdLoadStoreSize::k32bit: {
++        if (args.is_store) {
++          Register tmp = AllocTempReg();
++          if (tmp == no_register) { Undefined(); return; }
++          as_.Movl(tmp, vreg);
++          access([&] { as_.Movl(mem, tmp); });
++        } else {
++          SimdRegister xmm = AllocTempSimdReg();
++          if (!success()) return;
++          access([&] { as_.Movss(xmm, mem); });  // zeroes bits 127:32
++          as_.Movups(vreg, xmm);
++        }
++        return;
++      }
++      case Decoder::SimdLoadStoreSize::k16bit:
++      case Decoder::SimdLoadStoreSize::k8bit: {
++        const bool h = args.size == Decoder::SimdLoadStoreSize::k16bit;
++        Register tmp = AllocTempReg();
++        if (tmp == no_register) { Undefined(); return; }
++        if (args.is_store) {
++          as_.Movl(tmp, vreg);
++          access([&] { if (h) as_.Movw(mem, tmp); else as_.Movb(mem, tmp); });
++        } else {
++          SimdRegister xmm = AllocTempSimdReg();
++          if (!success()) return;
++          access([&] { if (h) as_.Movzxwl(tmp, mem); else as_.Movzxbl(tmp, mem); });
++          as_.Movd(xmm, tmp);  // zero-extends to 128 bits
++          as_.Movups(vreg, xmm);
++        }
++        return;
++      }
++      default:
++        Undefined();
++        return;
++    }
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+index 29223b8..62c59e9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+@@ -509,8 +509,7 @@
+           } else {
+             as_.Packsswb(xn_lo, xn_lo);
+             // Zero upper 64 bits of Vd (D-register semantics).
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_lo);
+           return;
+@@ -568,8 +567,7 @@
+           } else {
+             as_.Packuswb(xn_lo, xn_lo);
+             // Zero upper 64 bits of Vd (D-register semantics).
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_lo);
+           return;
+@@ -607,8 +605,7 @@
+           as_.Pand(xn, xmask);
+           if (!args.q) {
+             // Zero upper 64 bits of Vd (D-register semantics).
+-            as_.Pslldq(xn, int8_t{8});
+-            as_.Psrldq(xn, int8_t{8});
++            MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+           return;
+@@ -718,8 +715,7 @@
+         }
+         if (!args.q) {
+           // Zero upper 64 bits of Vd (D-register semantics).
+-          as_.Pslldq(xn, int8_t{8});
+-          as_.Psrldq(xn, int8_t{8});
++          MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+         }
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+@@ -818,8 +814,7 @@
+             // PACKSSWB(xn, xn) duplicates the 8 result bytes into both
+             // halves of xn_lo. Zero its upper half before PADDB so the
+             // upper 8 result bytes of Vd stay 0 (D-reg semantics).
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+             // Movq m64→xmm loads only the low 8 bytes of Vd and zeros
+             // xd[127:64].
+             as_.Movq(xd, {.base = Assembler::rbp, .disp = vd_off});
+@@ -899,8 +894,7 @@
+             // PACKUSWB(xn, xn) duplicates the 8 result bytes into both
+             // halves of xn_lo. Zero its upper half before PADDB so the
+             // upper 8 result bytes of Vd stay 0 (D-reg semantics).
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+             // Movq m64→xmm loads only the low 8 bytes of Vd and zeros
+             // xd[127:64].
+             as_.Movq(xd, {.base = Assembler::rbp, .disp = vd_off});
+@@ -947,8 +941,7 @@
+           as_.Por(xn, xmask);
+           if (!args.q) {
+             // Zero upper 64 bits of Vd (D-register semantics).
+-            as_.Pslldq(xn, int8_t{8});
+-            as_.Psrldq(xn, int8_t{8});
++            MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+           return;
+@@ -989,8 +982,7 @@
+           as_.Pandn(xmask, xd);  // xmask = ~mask & Vd = Vd[7:8-cnt]
+           as_.Por(xn, xmask);
+           if (!args.q) {
+-            as_.Pslldq(xn, int8_t{8});
+-            as_.Psrldq(xn, int8_t{8});
++            MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+           return;
+@@ -1158,8 +1150,7 @@
+         }
+         if (!args.q) {
+           // Zero upper 64 bits of Vd (D-register semantics).
+-          as_.Pslldq(xd, int8_t{8});
+-          as_.Psrldq(xd, int8_t{8});
++          MaskLow64(xd);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+         }
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
+         return;
+@@ -1318,8 +1309,7 @@
+           } else {
+             as_.Packuswb(xn_lo, xn_lo);
+             // Zero upper 64 bits (D-register semantics).
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_lo);
+           return;
+@@ -1377,8 +1367,7 @@
+             as_.Packsswb(xn_lo, xn_hi);
+           } else {
+             as_.Packsswb(xn_lo, xn_lo);
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           }
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_lo);
+           return;
+@@ -1429,8 +1418,7 @@
+             as_.Paddb(xd, xn_lo);
+           } else {
+             as_.Packsswb(xn_lo, xn_lo);
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+             as_.Movq(xd, {.base = Assembler::rbp, .disp = vd_off});
+             as_.Paddb(xd, xn_lo);
+           }
+@@ -1483,8 +1471,7 @@
+             as_.Paddb(xd, xn_lo);
+           } else {
+             as_.Packuswb(xn_lo, xn_lo);
+-            as_.Pslldq(xn_lo, int8_t{8});
+-            as_.Psrldq(xn_lo, int8_t{8});
++            MaskLow64(xn_lo);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+             as_.Movq(xd, {.base = Assembler::rbp, .disp = vd_off});
+             as_.Paddb(xd, xn_lo);
+           }
+@@ -1793,8 +1780,7 @@
+         SimdRegister result = is_accumulate ? xd : xn;
+         if (!args.q) {
+           // Zero upper 64 bits of Vd (D-register semantics).
+-          as_.Pslldq(result, int8_t{8});
+-          as_.Psrldq(result, int8_t{8});
++          MaskLow64(result);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+         }
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, result);
+         return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index fc8a00a..801d155 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -1768,8 +1768,7 @@
+       // Zero the upper 64 bits of the destination — scalar D form writes
+       // Vd[127:64] = 0, but PCMPEQQ and the inverted-PCMPGTQ paths leave
+       // 0xFFFF... in lane 1.
+-      as_.Pslldq(xn, int8_t{8});
+-      as_.Psrldq(xn, int8_t{8});
++      MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+       return;
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+index 164e862..76061d0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+@@ -288,8 +288,7 @@
+             break;
+         }
+         if (!args.q) {
+-          as_.Pslldq(xmm, int8_t{8});
+-          as_.Psrldq(xmm, int8_t{8});
++          MaskLow64(xmm);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+         }
+         as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(reg)}, xmm);
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+index f039536..f9695e8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+@@ -151,16 +151,14 @@
+         as_.Psrlq(xn, int8_t{32});         // high 32 of each lane -> low 32
+         as_.Pshufd(xn, xn, int8_t{0x08});  // {dword0, dword2} -> low 64
+         if (!args.q) {
+-          as_.Pslldq(xn, int8_t{8});       // zero upper 64
+-          as_.Psrldq(xn, int8_t{8});
++          MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_o}, xn);
+         } else {
+           as_.Pslldq(xn, int8_t{8});
+           SimdRegister xd = AllocTempSimdReg();
+           if (!success()) { return; }
+           as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_o});
+-          as_.Pslldq(xd, int8_t{8});
+-          as_.Psrldq(xd, int8_t{8});
++          MaskLow64(xd);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           as_.Por(xn, xd);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_o}, xn);
+         }
+@@ -184,8 +182,7 @@
+         SimdRegister xd = AllocTempSimdReg();
+         if (!success()) { return; }
+         as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_o});
+-        as_.Pslldq(xd, int8_t{8});  // mask Vd low 64
+-        as_.Psrldq(xd, int8_t{8});
++        MaskLow64(xd);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+         as_.Por(xn, xd);
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_o}, xn);
+       }
+@@ -622,8 +619,7 @@
+       if (LiteFpFast()) {
+         MaskLow64(xn_q0);  // apklayer patch (0227): one MOVQ xmm, xmm
+       } else {
+-        as_.Pslldq(xn_q0, int8_t{8});
+-        as_.Psrldq(xn_q0, int8_t{8});
++        MaskLow64(xn_q0);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off_q0}, xn_q0);
+       return;
+@@ -1004,8 +1000,7 @@
+       if (LiteFpFast()) {
+         MaskLow64(xn);  // apklayer patch (0227): one MOVQ xmm, xmm
+       } else {
+-        as_.Pslldq(xn, int8_t{8});
+-        as_.Psrldq(xn, int8_t{8});
++        MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+       }
+     }
+     as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+@@ -1120,8 +1115,7 @@
+ 
+     if (!q) {
+       // Q=0: zero the upper 64 bits per D-register semantics.
+-      as_.Pslldq(xmm_acc, int8_t{8});
+-      as_.Psrldq(xmm_acc, int8_t{8});
++      MaskLow64(xmm_acc);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+     }
+     as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_acc);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index 58f3bfc..a6a75cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -3020,8 +3020,7 @@
+             as_.Pshufd(xt, xn, static_cast<int8_t>(0xEE));
+             as_.Paddq(xn, xt);
+             // Keep only the low qword (8 bytes); zero the rest.
+-            as_.Pslldq(xn, int8_t{8});
+-            as_.Psrldq(xn, int8_t{8});
++            MaskLow64(xn);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+             break;
+           }
+           default:
+@@ -3231,14 +3230,12 @@
+ 
+         if (!args.q) {
+           // BFCVTN: zero the upper 64 bits before writing Vd.
+-          as_.Pslldq(xnan_val, int8_t{8});
+-          as_.Psrldq(xnan_val, int8_t{8});
++          MaskLow64(xnan_val);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xnan_val);
+         } else {
+           // BFCVTN2: write packed result into upper 64 of Vd, preserving lower 64.
+           as_.Movdqu(xtmp, {.base = Assembler::rbp, .disp = vd_off});
+-          as_.Pslldq(xtmp, int8_t{8});
+-          as_.Psrldq(xtmp, int8_t{8});            // keep low 64 of Vd, zero high 64.
++          MaskLow64(xtmp);  // apklayer patch (r11 fpneon): was PSLLDQ 8 + PSRLDQ 8 (10 bytes, 2 shuffles); MOVQ x,x zeroes bits 127:64 (BERBERIS_LITE_SIMD_COMPACT)
+           as_.Pslldq(xnan_val, int8_t{8});        // move packed bytes to high 64.
+           as_.Por(xnan_val, xtmp);
+           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xnan_val);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+index 8010b3d..df94068 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+@@ -76,6 +76,22 @@ inline bool LiteFpPairwise() {
+   return enabled;
+ }
+ 
++// apklayer patch (r11 fpneon): (1) LDR/STR of B/H/S/D/Q with a register offset (ldr s0,[x0,x1,lsl #2]: float arrays in IL2CPP code) as one host access
++// [base + index*scale] with a recovery point when no TBI mask is needed, and the S/H/B loads built in an XMM (one 16-byte store) instead of
++// zero-store + partial store; (2) scalar FMAX/FMIN/FMAXNM/FMINNM and FMOV (immediate) write the register with one 16-byte store (no 16-byte zero
++// store followed by a 4/8-byte store, which a later 16-byte read of the register cannot be forwarded from). ON unless BERBERIS_LITE_FP_R11=off / property berberis.lite_fp_r11=off. Test override as above.
++inline std::atomic<int> g_lite_fp_r11_override{-1};
++
++inline bool LiteFpR11() {
++  int override_value = g_lite_fp_r11_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FP_R11", "berberis.lite_fp_r11");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled && LiteFpFast();  // BERBERIS_LITE_FP_FAST=off (and the fp-fast test override) turns these off too
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_VEX_H_

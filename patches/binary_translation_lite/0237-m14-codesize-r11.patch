@@ -1,0 +1,264 @@
+From 9a3504cd882395d5cbff9d285358eeff6440345a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: codesize-r11
+
+---
+ .../arm64_to_x86_64/lite_atomics.h            |  7 ++
+ .../lite_translate_region_codesize_tests.cc   | 24 ++++++
+ .../lite_translate_region_exec_tests.cc       |  8 +-
+ .../arm64_to_x86_64/lite_translator.cc        |  1 +
+ .../arm64_to_x86_64/lite_translator.h         |  4 +-
+ .../lite_translator_int_carry_excl.inc        |  6 ++
+ .../lite_translator_llsc_cold.inc             | 83 +++++++++++++++++++
+ 7 files changed, 130 insertions(+), 3 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index cfd3808..6038dc9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -113,6 +113,13 @@ inline bool LiteAtomicsPrecheckEnabled() {
+   static bool ready = false, value = true;
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_PRECHECK", "berberis.lite_atomics_precheck", &ready, &value);
+ }
++// apklayer patch (r11 codesize): berberis.lite_atomics_cold (env BERBERIS_LITE_ATOMICS_COLD): the changed path of the silent ORR/AND in the cold chunk.
++inline int& LiteAtomicsColdTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsColdEnabled() {
++  if (LiteAtomicsColdTestOverride() >= 0) return LiteAtomicsColdTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_COLD", "berberis.lite_atomics_cold", &ready, &value);
++}
+ inline bool LiteAtomicsSpinEnabled() {
+   if (LiteAtomicsSpinTestOverride() >= 0) return LiteAtomicsSpinTestOverride() != 0;
+   static bool ready = false, value = true;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index 0e60344..275e418 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_atomics.h"  // apklayer patch (r11 codesize): LiteAtomicsColdTestOverride
+ 
+ #ifndef MAP_FIXED_NOREPLACE
+ #define MAP_FIXED_NOREPLACE 0x100000  // Linux 4.17: older bionic headers lack it
+@@ -262,6 +263,29 @@ TEST_F(Arm64LiteCodeSizeTest, WideLazyConstantIsOneEightByteStore) {
+   }
+ }
+ 
++// apklayer patch (r11 codesize): the changed path of a silent fused ORR (IL2CPP's write barrier) is emitted after the region (cold chunk), not behind a
++// jump in the hot body: same bytes minus the jump, hot part ~150 bytes smaller where the region is split. Behaviour is in FusedLlscSilentOrAnd.
++TEST_F(Arm64LiteCodeSizeTest, SilentLlscChangedPathIsCold) {
++  const uint32_t words[] = {0x885f7c08, 0x2a010109, 0x880a7c09, 0x35ffffaa, kNop};  // ldxr w8,[x0] ; orr w9,w8,w1 ; stxr w10,w9,[x0] ; cbnz w10 ; nop
++  uint32_t* code = MapCode(words, 5);
++  ASSERT_NE(code, nullptr);
++  const GuestAddr a = ToGuestAddr(code);
++  uint32_t total[2], hot[2];
++  for (int on = 0; on < 2; on++) {
++    LiteAtomicsColdTestOverride() = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 20, .allow_dispatch = false, .hot_cold = true});
++    ASSERT_TRUE(success);
++    total[on] = machine_code.install_size();
++    hot[on] = machine_code.hot_size();
++  }
++  LiteAtomicsColdTestOverride() = -1;
++  EXPECT_LE(total[1], total[0]);  // the `jmp tail` is gone
++  EXPECT_LE(hot[1], hot[0]);
++  if (hot[1] < total[1]) EXPECT_LT(hot[1] + 100, hot[0]);  // split: the locked path left the hot chunk
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1ef7576..20394c9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -1052,9 +1052,10 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscSilentOrAnd) {
+   struct Result {
+     uint64_t x1, x8, x9, x10, mem, resv, epoch;
+   };
+-  auto run = [&](const Case& c, bool fused, bool silent, bool unchanged) {
++  auto run = [&](const Case& c, bool fused, bool silent, bool unchanged, int cold = -1) {
+     LiteAtomicsScope scope(fused);
+     LiteAtomicsSilentTestOverride() = silent ? 1 : 0;
++    LiteAtomicsColdTestOverride() = cold;  // apklayer patch (r11 codesize): the changed path in the cold chunk (1) or inline (0)
+     const uint64_t operand = c.is64 ? 0x00F0000000000F0FULL : 0x00F00F0FULL;
+     // ORR: unchanged when the operand's bits are all set already; AND: unchanged when every bit outside the operand is already clear.
+     uint64_t init = c.is_or ? (unchanged ? (operand | 0x1100ULL) : 0x1100ULL) : (unchanged ? (operand & 0x00A00A05ULL) : (operand | 0x0000F000ULL));
+@@ -1073,13 +1074,15 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscSilentOrAnd) {
+     EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
+     const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
+     LiteAtomicsSilentTestOverride() = -1;
++    LiteAtomicsColdTestOverride() = -1;
+     return Result{state_.cpu.x[1], state_.cpu.x[8], state_.cpu.x[9], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before};
+   };
+   for (const Case& c : cases) {
+     for (bool unchanged : {true, false}) {
+       const Result loop = run(c, false, true, unchanged);
+       for (bool silent : {true, false}) {
+-        const Result fused = run(c, true, silent, unchanged);
++       for (int cold : {0, 1}) {  // apklayer patch (r11 codesize)
++        const Result fused = run(c, true, silent, unchanged, cold);
+         EXPECT_EQ(loop.x1, fused.x1) << c.name << unchanged << silent;
+         EXPECT_EQ(loop.x8, fused.x8) << c.name << unchanged << silent;
+         EXPECT_EQ(loop.x9, fused.x9) << c.name << unchanged << silent;
+@@ -1091,6 +1094,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscSilentOrAnd) {
+         else EXPECT_NE(fused.x9, fused.x8) << c.name << ": the case must change the value";
+         const bool is_silent = silent && unchanged && !c.ordered;
+         EXPECT_EQ(fused.epoch, ExclEpochTable() && !is_silent ? 1u : 0u) << c.name << unchanged << silent << ": only the silent path skips the bump";
++       }
+       }
+     }
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index a9a5eb0..82792ca 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -394,6 +394,7 @@ void LiteTranslator::EmitRecoveryExits() {
+     as_.SetSplit(hot_end);
+   }
+   as_.SetSectionMark(0, as_.pc());  // apklayer patch (0210b): perf map sections: recovery exits | cold exits | ic miss | dispatch tail | const pool
++  EmitLlscChangedColdAll();  // apklayer patch (r11 codesize): the changed paths of the silent fused ORR/AND
+   const bool alias = RecoveryAliasEnabled();  // apklayer patch (r8 prologue)
+   // apklayer patch (r9 recoverytable): the direct exits (no stub, see AddRecoveryExit) with the same captured state share one tail; every label of
+   // the group is bound to it. The access' recovery entry carries the guest pc (RelocRecoveryPointPc) and the handler sets rax before the tail runs.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 8943ec2..84d7c55 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -353,7 +353,7 @@ class LiteTranslator {
+   void SetFallExit(bool on) { fall_exit_ = on; }
+   [[nodiscard]] bool NoTrailingCode() const {
+     return recovery_exits_.empty() && cold_exits_.empty() && native_full_stubs_.empty() && native_calls_.empty() && const_pool_.empty() && dispatch_tail_ == nullptr &&
+-           ic_miss_ == nullptr;
++           ic_miss_ == nullptr && deferred_llsc_.empty();  // apklayer patch (r11 codesize)
+   }
+   // apklayer patch (r9 coldsplit): see LiteTranslator::ColdSplitApplies (lite_translator.cc).
+   [[nodiscard]] bool ColdSplitApplies() const;
+@@ -632,6 +632,8 @@ class LiteTranslator {
+ #include "lite_translator_simd_interleave.inc"
+   // integer carry, one-source, extract, cond-compare, exclusive/atomic handlers (see lite_translator_int_carry_excl.inc).
+ #include "lite_translator_int_carry_excl.inc"
++  // apklayer patch (r11 codesize): the changed path of the silent fused ORR/AND in the cold chunk (see lite_translator_llsc_cold.inc).
++#include "lite_translator_llsc_cold.inc"
+   // scalar FP data-processing / compare / estimate tables handlers (see lite_translator_fp_dataproc.inc).
+ #include "lite_translator_fp_dataproc.inc"
+   // SIMD two-register-misc vector handlers (see lite_translator_simd_two_reg_misc.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index f9b0127..7c0c6f5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -438,6 +438,11 @@
+       if (w64) as_.Cmpq(t_new, Assembler::rax); else as_.Cmpl(t_new, Assembler::rax);
+       as_.Jcc(Condition::kNotEqual, *changed);
+       if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);
++      if (LlscColdApplies()) {  // apklayer patch (r11 codesize): the changed path goes to the cold chunk (lite_translator_llsc_cold.inc); this path falls into the tail
++        deferred_llsc_.push_back({changed, tail, pc, w64, m.op == LlscIdiom::kAnd, excl_table != nullptr, base, t_old, t_new, idx, opr, tbl,
++                                  ModifiedMappedRegs(), CaptureLazy(), fp_dirty_});
++        goto llsc_tail;
++      }
+       as_.Jmp(*tail);
+       as_.Bind(changed);
+     }
+@@ -539,6 +544,7 @@
+       unlock();
+     }
+ 
++  llsc_tail:  // apklayer patch (r11 codesize)
+     if (silent) as_.Bind(tail);  // apklayer patch (0215): the unchanged ORR/AND joins here with t_old = t_new = the value
+     SetReg(m.old_reg, t_old);
+     if (m.op != LlscIdiom::kSwap) SetReg(m.new_reg, t_new);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+new file mode 100644
+index 0000000..0b78cb2
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+@@ -0,0 +1,83 @@
++  // apklayer patch (r11 codesize): the "value changed" path of a silent fused ORR/AND (TryEmitFusedLlsc, patch 0215) out of line. At ~330k
++  // sites of Endfield's libil2cpp (the IL2CPP write barrier) the hot check is load, or, cmp, jne (~26 bytes) and the path taken only when the bit was
++  // not set yet (entry lock spin, CMPXCHG loop, fault stubs, counter bump, unlock: 150-200 bytes) sat inline behind a `jmp tail`, so every execution
++  // jumped over it and the lines holding it were fetched for nothing. Now the site is `... cmp ; jne changed ; mov t_old,rax ; tail:` and the changed
++  // path is emitted by EmitRecoveryExits into the cold chunk (EmitLlscChangedCold), ending in `jmp tail`.
++  // The cold copy is the same instruction sequence the inline path emits for kOrr/kAnd. What it needs is captured at the site: the host registers (temps
++  // and the base stay allocated for the instruction and hold the same values at the jump), the guest pc, and what a fault exit stores (the mapped registers
++  // modified at the site, the lazy constants, fp_dirty_), exactly what ExitGeneratedCode computed at that point.
++  // ON unless BERBERIS_LITE_ATOMICS_COLD=off (property berberis.lite_atomics_cold=off); only with params_.hot_cold and no cost records.
++  struct LlscCold {
++    Assembler::Label* changed;
++    Assembler::Label* tail;
++    GuestAddr pc;
++    bool w64;
++    bool is_and;
++    bool has_table;
++    Register base, t_old, t_new, idx, opr;
++    int32_t tbl;
++    std::bitset<kNumSlots> modified;
++    LazySnapshot lazy;
++    bool fp_dirty;
++  };
++  std::vector<LlscCold> deferred_llsc_;
++
++  bool LlscColdApplies() const { return params_.hot_cold && !as_.CollectsCost() && LiteAtomicsColdEnabled(); }
++
++  void EmitLlscChangedCold(const LlscCold& c) {
++    Assembler::Operand mem{.base = c.base, .disp = 0};
++    const bool saved_fp_dirty = fp_dirty_;
++    auto unlock = [&]() {
++      if (c.has_table) as_.Movq({.base = c.idx, .disp = c.tbl + 8}, static_cast<int32_t>(0));
++    };
++    // As ExitGeneratedCode(pc) at the site: the stores of the state captured there, the mirror, then the exit.
++    auto fault_exit = [&](AssemblerBase::Label* recovery) {
++      AssemblerBase::Label* cont = as_.MakeLabel();
++      as_.Jmp(*cont);
++      as_.Bind(recovery);
++      unlock();
++      fp_dirty_ = c.fp_dirty;
++      StoreMappedRegs(c.modified, c.lazy);
++      EmitMxcsrToFpsrMirror();
++      as_.Movq(as_.rax, c.pc);
++      EmitExitGeneratedCode(&as_, as_.rax);
++      as_.Bind(cont);
++    };
++    as_.Bind(c.changed);
++    if (c.has_table) {
++      as_.Movq(c.idx, c.base);
++      EmitExclEpochOffset(as_, c.idx);
++      EmitEntryLockSpin(c.idx, c.tbl);
++    }
++    AssemblerBase::Label* load_recovery = as_.MakeLabel();
++    as_.SetRecoveryPoint(load_recovery);
++    if (c.w64) as_.Movq(Assembler::rax, mem); else as_.Movl(Assembler::rax, mem);
++    fault_exit(load_recovery);
++    AssemblerBase::Label* loop_top = as_.MakeLabel();
++    as_.Bind(loop_top);
++    if (c.w64) as_.Movq(c.t_new, Assembler::rax); else as_.Movl(c.t_new, Assembler::rax);
++    if (c.is_and) {
++      if (c.w64) as_.Andq(c.t_new, c.opr); else as_.Andl(c.t_new, c.opr);
++    } else {
++      if (c.w64) as_.Orq(c.t_new, c.opr); else as_.Orl(c.t_new, c.opr);
++    }
++    AssemblerBase::Label* recovery = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery);
++    if (c.w64) as_.LockCmpXchgq(mem, c.t_new); else as_.LockCmpXchgl(mem, c.t_new);
++    fault_exit(recovery);
++    as_.Jcc(Condition::kNotEqual, *loop_top);  // ZF = 0: RAX was refreshed from memory
++    if (c.w64) as_.Movq(c.t_old, Assembler::rax); else as_.Movl(c.t_old, Assembler::rax);
++    if (c.has_table) {  // the bump of a successful STXR, then unlock (as TryEmitFusedLlsc)
++      as_.Movl(Assembler::rax, {.base = c.idx, .disp = c.tbl});
++      as_.Addl(Assembler::rax, static_cast<int32_t>(1));
++      as_.Movl({.base = c.idx, .disp = c.tbl}, Assembler::rax);
++      unlock();
++    }
++    as_.Jmp(*c.tail);
++    fp_dirty_ = saved_fp_dirty;
++  }
++
++  void EmitLlscChangedColdAll() {
++    for (const LlscCold& c : deferred_llsc_) EmitLlscChangedCold(c);
++    deferred_llsc_.clear();
++  }

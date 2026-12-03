@@ -1,0 +1,80 @@
+From 561e741403b1a900d561404e172bb9383d70a7e0 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: hostcalls-r11
+
+---
+ .../host_function_wrapper_impl.cc             |  1 +
+ .../runtime_primitives/wrapper_fast.h         | 23 +++++++++++++++++++
+ runtime_primitives/wrapper_fast_test.cc       | 12 ++++++++++
+ 3 files changed, 36 insertions(+)
+
+diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
+index b37331d..ac44c4d 100644
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -86,6 +86,7 @@ void MakeTrampolineCallable(GuestAddr pc,
+     // apklayer patch (0206): gl*/egl*/vk* entry points do not use errno either: skip the errno swap (a records lookup, an __errno_location call,
+     // two copies and one more indirect call per GPU call). The guest's errno stays as it was.
+     const bool keeps_errno = name && (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0 || IsFastGpuWrapper(name) ||
++                              IsErrnoNeutralHostFunction(name) ||  // apklayer patch (R11 hostcalls)
+                               HostCallCache::IsErrnoFreeLeaf(name, host_arg));  // apklayer patch (0164 errno): mem*/str* never set errno
+     if (&WrapHostCallForGuestErrno != nullptr && !keeps_errno) {  // apklayer patch: also the proxy libraries' stubs (not is_host_func)
+       WrapHostCallForGuestErrno(&func, &arg);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h b/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h
+index 40c2f49..31dc14d 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/wrapper_fast.h
+@@ -58,6 +58,29 @@ inline bool IsGpuApiName(const char* name) {
+ 
+ inline bool IsFastGpuWrapper(const char* name) { return IsGpuApiName(name) && WrapperFastEnabled(); }
+ 
++// apklayer patch (R11 hostcalls): free() and malloc_usable_size() neither read errno nor are expected to set it (glibc >= 2.33 free preserves
++// errno; POSIX 2024 requires it), so the guest's errno must stay as it was: the errno swap (GetGuestThread + GlibcHostRecords, two copies and
++// one more indirect call per call) is skipped. Every guest free goes through here. ON unless BERBERIS_ERRNO_NEUTRAL=off
++// (property berberis.errno_neutral=off).
++inline std::atomic<int>& ErrnoNeutralTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool ErrnoNeutralEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_ERRNO_NEUTRAL", "berberis.errno_neutral");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = ErrnoNeutralTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++inline bool IsErrnoNeutralHostFunction(const char* name) {
++  return name != nullptr && ErrnoNeutralEnabled() &&
++         (strcmp(name, "free") == 0 || strcmp(name, "cfree") == 0 || strcmp(name, "malloc_usable_size") == 0);
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_RUNTIME_PRIMITIVES_WRAPPER_FAST_H_
+diff --git a/runtime_primitives/wrapper_fast_test.cc b/runtime_primitives/wrapper_fast_test.cc
+index 39a8a3e..a0e6dae 100644
+--- a/runtime_primitives/wrapper_fast_test.cc
++++ b/runtime_primitives/wrapper_fast_test.cc
+@@ -44,6 +44,18 @@ TEST(WrapperFast, Override) {
+   WrapperFastTestOverride() = -1;
+ }
+ 
++TEST(WrapperFast, ErrnoNeutral) {  // apklayer patch (R11 hostcalls)
++  ErrnoNeutralTestOverride() = 1;
++  EXPECT_TRUE(IsErrnoNeutralHostFunction("free"));
++  EXPECT_TRUE(IsErrnoNeutralHostFunction("malloc_usable_size"));
++  EXPECT_FALSE(IsErrnoNeutralHostFunction("malloc"));  // sets ENOMEM
++  EXPECT_FALSE(IsErrnoNeutralHostFunction("freeaddrinfo_x"));
++  EXPECT_FALSE(IsErrnoNeutralHostFunction(nullptr));
++  ErrnoNeutralTestOverride() = 0;
++  EXPECT_FALSE(IsErrnoNeutralHostFunction("free"));
++  ErrnoNeutralTestOverride() = -1;
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

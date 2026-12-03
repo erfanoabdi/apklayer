@@ -1,0 +1,114 @@
+From b2e5df80eec02cdf8c23a276fae5d094e63e0ad2 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: startup-r11
+
+---
+ runtime_primitives/code_budget_test.cc        | 34 +++++++++++++++++++
+ .../berberis/runtime_primitives/code_budget.h | 31 ++++++++++++++---
+ 2 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/runtime_primitives/code_budget_test.cc b/runtime_primitives/code_budget_test.cc
+index 2d1be19..34a34f6 100644
+--- a/runtime_primitives/code_budget_test.cc
++++ b/runtime_primitives/code_budget_test.cc
+@@ -235,5 +235,39 @@ TEST(CodeBudget, ModeOnAnswersWithTheInjectedCap) {
+   CapTestOverrideBytes().store(-1);
+ }
+ 
++// apklayer patch (startup, r11): BERBERIS_TRANSLATE_AFTER, a fixed K independent of memory.
++TEST(CodeBudget, FixedEntriesParse) {
++  EXPECT_EQ(1u, ParseFixedEntries(nullptr));
++  EXPECT_EQ(1u, ParseFixedEntries(""));
++  EXPECT_EQ(1u, ParseFixedEntries("0"));
++  EXPECT_EQ(2u, ParseFixedEntries("2"));
++  EXPECT_EQ(8u, ParseFixedEntries("8"));
++  EXPECT_EQ(1u, ParseFixedEntries("9"));
++  EXPECT_EQ(1u, ParseFixedEntries("22"));
++  EXPECT_EQ(1u, ParseFixedEntries("on"));
++}
++
++TEST(CodeBudget, FixedEntriesApplyInEveryModeAndCombineByMax) {
++  SamplerStarted().store(true);
++  CapTestOverrideBytes().store(static_cast<int64_t>(1000 * kMb));
++  St().level.store(static_cast<int>(Level::kNone));
++  FixedEntriesTestOverride().store(2);
++  ModeTestOverride().store(static_cast<int>(Mode::kOff));
++  EXPECT_TRUE(Active());
++  EXPECT_EQ(2u, EntriesBeforeTranslateNow(0));          // no floor: also the first megabytes
++  ModeTestOverride().store(static_cast<int>(Mode::kOn));
++  EXPECT_EQ(2u, EntriesBeforeTranslateNow(10 * kMb));   // below the throttle's own floor
++  EXPECT_EQ(4u, EntriesBeforeTranslateNow(700 * kMb));  // the throttle's K is larger: it wins
++  ModeTestOverride().store(static_cast<int>(Mode::kDry));
++  EXPECT_EQ(2u, EntriesBeforeTranslateNow(10 * kMb));   // dry answers the fixed K only
++  FixedEntriesTestOverride().store(1);
++  ModeTestOverride().store(static_cast<int>(Mode::kOff));
++  EXPECT_FALSE(Active());
++  EXPECT_EQ(1u, EntriesBeforeTranslateNow(0));
++  FixedEntriesTestOverride().store(-1);
++  ModeTestOverride().store(-1);
++  CapTestOverrideBytes().store(-1);
++}
++
+ }  // namespace
+ }  // namespace berberis::code_budget
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_budget.h b/runtime_primitives/include/berberis/runtime_primitives/code_budget.h
+index c431ebb..7559cb1 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_budget.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_budget.h
+@@ -269,6 +269,28 @@ inline std::atomic<int>& ModeTestOverride() {
+   static std::atomic<int> v{-1};
+   return v;
+ }
++// apklayer patch (startup, r11): BERBERIS_TRANSLATE_AFTER=K / berberis.translate_after=K (1..8, default 1 = off): a never-translated pc is translated on its
++// K-th entry whatever the memory state; the entries before that run in the interpreter (one straight-line block each, as the throttle above). K = 2 skips
++// the translation (~15-30 us, ~460 B of code) of every pc the guest enters once: init code, il2cpp metadata setup, library load. A pc entered twice pays one
++// interpreted block (~1 us). Combines with BERBERIS_CODE_BUDGET by taking the larger K. The interpreter is the lite tier's own fallback, so no new
++// semantics; off by default only because the share of once-entered regions in Endfield is not measured (A/B: 1 against 2, telemetry cb_def).
++inline std::atomic<int>& FixedEntriesTestOverride() {  // -1: none (tests)
++  static std::atomic<int> v{-1};
++  return v;
++}
++inline uint32_t ParseFixedEntries(const char* v) {
++  if (v == nullptr || v[0] < '1' || v[0] > '8' || v[1] != '\0') return 1;
++  return static_cast<uint32_t>(v[0] - '0');
++}
++inline uint32_t FixedEntries() {
++  static const uint32_t configured = []() {
++    static const ConfigStr var("BERBERIS_TRANSLATE_AFTER", "berberis.translate_after");
++    return ParseFixedEntries(var.get());
++  }();
++  const int o = FixedEntriesTestOverride().load(std::memory_order_relaxed);
++  return o < 0 ? configured : static_cast<uint32_t>(o);
++}
++
+ inline Mode GetMode() {
+   static const Mode configured = []() {
+     static const ConfigStr var("BERBERIS_CODE_BUDGET", "berberis.code_budget");
+@@ -359,21 +381,22 @@ inline void RegisterTelemetry();
+ // False in mode off (after registering the telemetry source once): callers skip the policy, and the work of preparing its arguments, entirely.
+ inline bool Active() {
+   RegisterTelemetry();  // the 10 s line carries the policy state in every mode (pure telemetry when off)
+-  return GetMode() != Mode::kOff;
++  return GetMode() != Mode::kOff || FixedEntries() > 1;  // apklayer patch (startup, r11)
+ }
+ 
+ inline uint32_t EntriesBeforeTranslateNow(uint64_t used) {
+   const Mode mode = GetMode();
+-  if (mode == Mode::kOff) return 1;
++  const uint32_t fixed = FixedEntries();  // apklayer patch (startup, r11)
++  if (mode == Mode::kOff) return fixed;
+   EnsureSampler();
+   State& st = St();
+   const uint32_t k = EntriesBeforeTranslate(used, CodeCapBytes(), static_cast<Level>(st.level.load(std::memory_order_relaxed)));
+   if (k != st.last_k.load(std::memory_order_relaxed)) st.last_k.store(k, std::memory_order_relaxed);
+   if (k > 1 && mode == Mode::kDry) {
+     st.would_defer.fetch_add(1, std::memory_order_relaxed);
+-    return 1;
++    return fixed;
+   }
+-  return k;
++  return k > fixed ? k : fixed;
+ }
+ 
+ inline bool OptionalWorkBlockedNow(uint64_t used) {

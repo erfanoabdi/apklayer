@@ -1,0 +1,245 @@
+From 92867f78194f835505fbf01eaf0fb2b1c6fc0bdb Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: signals-r11
+
+---
+ .../runtime_primitives/guest_content_hash.h   | 16 ++++
+ .../runtime_primitives/region_chain.h         |  2 +
+ .../runtime_primitives/translation_cache.h    | 15 ++++
+ runtime_primitives/translation_cache.cc       | 74 ++++++++++++++++++-
+ runtime_primitives/translation_cache_test.cc  | 33 +++++++++
+ 5 files changed, 136 insertions(+), 4 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h b/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
+index a4b7aaf..bac7f03 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
+@@ -54,6 +54,22 @@ inline bool RevalidateEnabled() {
+   return override_value < 0 ? configured : override_value != 0;
+ }
+ 
++inline std::atomic<int>& InvalLinesTestOverride() {  // -1: none, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++// apklayer patch (r11 signals): BERBERIS_INVAL_LINES=off (property berberis.inval_lines) turns the 64-byte line map and the registry skip of
++// TranslationCache::InvalidateGuestRange off (default on): an invalidation then decides on 4 KB pages only and always calls every registry.
++inline bool InvalLinesEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_INVAL_LINES", "berberis.inval_lines");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = InvalLinesTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
+ constexpr size_t kContentChunk = 64;
+ 
+ inline uint64_t GuestChunkHash(const uint8_t* p) {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index f01cbf7..962e5d4 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -76,6 +76,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (r11 signals): MarkCoveredRange
+ 
+ namespace berberis {
+ 
+@@ -561,6 +562,7 @@ class RegionChains {
+   // are repeated here under the registry mutex: OnPublished/OnInvalidated of the generic code take the same mutex.
+   bool OnSpecPublished(const SpecJob& job, uint32_t guest_size, HostCodeAddr code, uint32_t host_size) {
+     std::vector<SitePtr> fresh;
++    TranslationCache::GetInstance()->MarkCoveredRange(job.pc, guest_size);  // apklayer patch (r11 signals): before the version is visible (InvalidateGuestRange skips unmarked ranges)
+     CollectFresh(job.pc, code, host_size, &fresh);  // the sites of the new code are its own either way; dead ones are never patched (apklayer patch 0211: before the mutex)
+     std::lock_guard<std::mutex> lock(mutex_);
+     Published pub;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 332a99d..7ea4ed8 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -157,6 +157,9 @@ class TranslationCache {
+   TranslationCache& operator=(const TranslationCache&) = delete;
+ 
+   [[nodiscard]] static TranslationCache* GetInstance();
++  // apklayer patch (r11 signals): registers [pc, pc + size) as covered by a published object that lives outside the entry map (RegionChains spec versions),
++  // so the registry skip in InvalidateGuestRange sees it. Lock free.
++  void MarkCoveredRange(GuestAddr pc, size_t size) { MarkCodePages(pc, size); }
+ 
+   bool SetStop(GuestAddr pc) {
+     auto expected = kEntryNotTranslated;  // expect default value.
+@@ -357,6 +360,18 @@ class TranslationCache {
+   // everything (mutex, map walk) when no page of its range is marked and nothing is being translated. Lock free.
+   void MarkCodePages(GuestAddr pc, size_t size);
+   [[nodiscard]] bool AnyCodePage(GuestAddr start, GuestAddr end) const;
++  // apklayer patch (r11 signals): the same marks at 64-byte granularity (hashed, sticky, lock free). A guest IC IVAU / DC CVAU loop over code that shares
++  // 4 KB pages with translated code (a decrypter that runs the functions it just decrypted) used to take the all-locks slow path for every 64-byte line;
++  // an entry overlapping [start, end) covers at least one marked line inside it, so no marked line = nothing to visit. Marked together with the pages.
++  [[nodiscard]] bool AnyCodeLine(GuestAddr start, GuestAddr end) const;
++  static constexpr size_t kCodeLineBits = 1u << 23;
++ public:
++  static constexpr size_t kCodeLineBitsForHash = kCodeLineBits;
++ private:  // 1 MB of lazily touched zero pages, mmapped on the first mark
++  static constexpr uint64_t kMaxMarkLines = 1u << 16;  // a larger span marks `lines_all_` (every query answers "maybe")
++  std::atomic<std::atomic<uint64_t>*> code_lines_{nullptr};
++  std::atomic<bool> lines_all_{false};
++  [[nodiscard]] std::atomic<uint64_t>* CodeLinesForMark();
+   static constexpr size_t kCodePageBits = 1u << 20;
+   // The bitmap (kCodePageBits / 8 = 128 KB of zero pages) is mmapped on the first mark: TranslationCache lives in the forever allocator (< 1 page).
+   std::atomic<std::atomic<uint64_t>*> code_pages_{nullptr};
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index cf70e10..c262a7d 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -578,6 +578,10 @@ std::atomic<uint64_t>* TranslationCache::CodePagesForMark() {
+   return expected;
+ }
+ 
++namespace {
++inline uint64_t CodeLineBit(uint64_t line) { return (line ^ (line >> 23) ^ (line >> 46)) & (TranslationCache::kCodeLineBitsForHash - 1); }
++}  // namespace
++
+ void TranslationCache::MarkCodePages(GuestAddr pc, size_t size) {
+   if (!RevalidateEnabled()) {
+     return;
+@@ -593,6 +597,63 @@ void TranslationCache::MarkCodePages(GuestAddr pc, size_t size) {
+       word.fetch_or(mask, std::memory_order_seq_cst);
+     }
+   }
++  if (!InvalLinesEnabled()) {
++    return;
++  }
++  // apklayer patch (r11 signals): the 64-byte lines (after the pages: both are seq_cst RMWs before the slot shows code).
++  const uint64_t first_line = pc >> 6;
++  const uint64_t last_line = (pc + (size == 0 ? 1 : size) - 1) >> 6;
++  if (last_line - first_line >= kMaxMarkLines) {
++    lines_all_.store(true, std::memory_order_seq_cst);
++    return;
++  }
++  std::atomic<uint64_t>* const code_lines = CodeLinesForMark();
++  for (uint64_t line = first_line; line <= last_line; line++) {
++    const uint64_t bit = CodeLineBit(line);
++    std::atomic<uint64_t>& word = code_lines[bit / 64];
++    const uint64_t mask = uint64_t{1} << (bit % 64);
++    if ((word.load(std::memory_order_relaxed) & mask) == 0) {
++      word.fetch_or(mask, std::memory_order_seq_cst);
++    }
++  }
++}
++
++std::atomic<uint64_t>* TranslationCache::CodeLinesForMark() {
++  std::atomic<uint64_t>* p = code_lines_.load(std::memory_order_acquire);
++  if (p != nullptr) {
++    return p;
++  }
++  void* mem = MmapOrDie(kCodeLineBits / 8);  // anonymous: zero filled
++  auto* fresh = static_cast<std::atomic<uint64_t>*>(mem);
++  std::atomic<uint64_t>* expected = nullptr;
++  if (code_lines_.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
++    return fresh;
++  }
++  MunmapOrDie(mem, kCodeLineBits / 8);
++  return expected;
++}
++
++// True (maybe) when a line of [start, end) was ever marked. Only called when the page map said "maybe" (or lines are the only filter).
++bool TranslationCache::AnyCodeLine(GuestAddr start, GuestAddr end) const {
++  if (end <= start || !InvalLinesEnabled() || lines_all_.load(std::memory_order_seq_cst)) {
++    return true;
++  }
++  const uint64_t first = start >> 6;
++  const uint64_t last = (end - 1) >> 6;
++  if (last - first >= kMaxMarkLines) {
++    return true;
++  }
++  const std::atomic<uint64_t>* const code_lines = code_lines_.load(std::memory_order_acquire);
++  if (code_lines == nullptr) {
++    return false;  // nothing was ever marked (the page marks of this cache are then empty too)
++  }
++  for (uint64_t line = first; line <= last; line++) {
++    const uint64_t bit = CodeLineBit(line);
++    if ((code_lines[bit / 64].load(std::memory_order_seq_cst) & (uint64_t{1} << (bit % 64))) != 0) {
++      return true;
++    }
++  }
++  return false;
+ }
+ 
+ bool TranslationCache::AnyCodePage(GuestAddr start, GuestAddr end) const {
+@@ -697,11 +758,16 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+     // then uncounts). Sharding (0207) does not change it: claims bump the counter under their shard lock before reading bytes, publications mark under
+     // mutex_ + shard before the slot shows code.
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+-    if (translating_count_.load(std::memory_order_seq_cst) == 0 && !AnyCodePage(start, end)) {
++    if (translating_count_.load(std::memory_order_seq_cst) == 0 && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
+       // Nothing ever translated, wrapped or looked up here, nothing in flight: no entry, slot or mirror can overlap. The leaf registries that
+       // are not tied to entries still see the call (they take their own locks only).
+-      RegionChainsInvalidateScope chain_scope(start, end);
+-      LowSlotTable::GetInstance()->OnInvalidated(start, end);
++      // apklayer patch (r11 signals): the chain registry and the low slot table only hold objects that marked their pages and lines before they were
++      // published (every publication path, wrappers and spec versions included), so for the main cache they have nothing here either: no lock, no
++      // tree walk (two lower_bounds over ~1 M nodes and the full scan of specs_ per call; 5.85 M calls in the first 40 s of Endfield).
++      if (!(InvalLinesEnabled() && this == GetInstance())) {
++        RegionChainsInvalidateScope chain_scope(start, end);
++        LowSlotTable::GetInstance()->OnInvalidated(start, end);
++      }
+       NegativeCache::GetInstance()->OnInvalidated(start, end);
+       HostCallCache::GetInstance()->OnInvalidated(start, end);
+       telemetry::Add(telemetry::kInvalidations);
+@@ -745,7 +811,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+   // PublishGearUp (0171 hot relocation and the 0185 mirror go through it), RevalidateAndUnlock, the wrap path (AddUnsafe), and no other site stores code
+   // into a slot. An entry overlapping [start, end) shares a marked page with it, so no marked page = nothing to visit. Evaluated with every lock held (no
+   // mark can appear meanwhile). Entries being translated were already switched to kEntryInvalidating above (all that the walk would do to them).
+-  if (RevalidateEnabled() && !AnyCodePage(start, end)) {
++  if (RevalidateEnabled() && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
+     return false;
+   }
+ 
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 734c6fa..432963f 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -704,6 +704,39 @@ TEST(GuestContentHashTest, ChangesWithEveryByteAndSnapshotDetectsStores) {
+   EXPECT_NE(snapshot.Finish(pc, 100), 0u);  // the changed chunk is outside this region
+ }
+ 
++
++// apklayer patch (r11 signals): the 64-byte line map. A range on a marked 4 KB page but on no marked line must neither visit an entry nor ask for a flush;
++// a range that touches any covered line (first, middle, last) must still invalidate the whole region. Same answers with the map off.
++TEST(TranslationCacheTest, LineMapSkipsUnmarkedLinesOfMarkedPage) {
++  for (int lines_on = 0; lines_on <= 1; lines_on++) {
++    InvalLinesTestOverride().store(lines_on);
++    TranslationCache tc;
++    const GuestAddr base = 0x2000'0000;
++    ASSERT_TRUE(Translate(&tc, base + 128, 200, kHostCodeStub));  // lines 2..5 of the page
++    EXPECT_FALSE(tc.InvalidateGuestRange(base, base + 64));          // line 0
++    EXPECT_FALSE(tc.InvalidateGuestRange(base + 64, base + 128));    // line 1
++    EXPECT_FALSE(tc.InvalidateGuestRange(base + 1024, base + 1088));  // far line of the same page
++    EXPECT_FALSE(tc.InvalidateGuestRange(base + 328, base + 384));    // shares line 5 with the region's tail but starts after its end
++    EXPECT_EQ(tc.GetHostCodePtr(base + 128)->load(), kHostCodeStub);
++    EXPECT_TRUE(tc.InvalidateGuestRange(base + 320, base + 336));    // the last covered bytes (320..327)
++    EXPECT_EQ(tc.GetHostCodePtr(base + 128)->load(), kEntryNotTranslated);
++  }
++  InvalLinesTestOverride().store(-1);
++}
++
++TEST(TranslationCacheTest, LineMapFirstAndMiddleLines) {
++  InvalLinesTestOverride().store(1);
++  const GuestAddr base = 0x2100'0000;
++  const GuestAddr probes[] = {base + 130, base + 191, base + 192, base + 255, base + 300};
++  for (GuestAddr probe : probes) {
++    TranslationCache tc;
++    ASSERT_TRUE(Translate(&tc, base + 130, 190, kHostCodeStub));  // [130, 320)
++    EXPECT_TRUE(tc.InvalidateGuestRange(probe, probe + 1)) << probe - base;
++    EXPECT_EQ(tc.GetHostCodePtr(base + 130)->load(), kEntryNotTranslated);
++  }
++  InvalLinesTestOverride().store(-1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

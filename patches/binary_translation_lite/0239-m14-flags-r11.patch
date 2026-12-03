@@ -1,0 +1,387 @@
+From 1af518a199a5c5a8b61721d29020a2ccf9ed46a5 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: flags-r11
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_flags_test_tests.cc  | 174 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  29 ++-
+ .../arm64_to_x86_64/lite_translator.h         |  50 +++++
+ .../lite_translator_fp_scalar.inc             |  22 ++-
+ .../lite_translator_integer_ctrl.inc          |  22 ++-
+ 6 files changed, 293 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_flags_test_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index cd763cb..5ab3cfc 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -134,6 +134,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
+         "arm64_to_x86_64/lite_fp_pairwise_tests.cc",  // apklayer patch (r13 neonfp)
+         "arm64_to_x86_64/lite_fp_flags_tests.cc",  // apklayer patch (r8 fpflags)
++        "arm64_to_x86_64/lite_flags_test_tests.cc",  // apklayer patch (r11 flags)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/lite_neon_extra_tests.cc",  // apklayer patch (r14 interpgaps)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_flags_test_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_flags_test_tests.cc
+new file mode 100644
+index 0000000..be279a2
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_flags_test_tests.cc
+@@ -0,0 +1,174 @@
++// apklayer patch (r11 flags): berberis.lite_flags_test: the Arm condition of the stored NZCV word is evaluated into EFLAGS by TEST of one byte of
++// cpu.flags (single-bit conditions) or MOVZX / AND / ADD AL, 0x7f / SAHF (HI LS GE LT GT LE), CSEL / FCSEL select with CMOV instead of a jump over the
++// move, and CCMP stores its immediate NZCV with one MOVW. Every template runs over all 16 stored NZCV words with the switch off and on (with and without
++// hot/cold exits) and is compared with the interpreter bit for bit (x0..x3, v0..v2, NZCV).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_translator.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kRet = 0xD65F03C0;
++constexpr uint32_t kMovzX3One = 0xd2800023;  // movz x3, #1
++constexpr uint32_t kMovzX2Two = 0xd2800042;  // movz x2, #2
++constexpr uint32_t BCond(int words, unsigned cond) { return 0x54000000u | (static_cast<uint32_t>(words) << 5) | cond; }
++constexpr uint32_t CselX(unsigned cond) { return 0x9a820020u | (cond << 12); }  // csel x0, x1, x2, cond
++constexpr uint32_t CselW(unsigned cond) { return 0x1a820020u | (cond << 12); }  // csel w0, w1, w2, cond
++constexpr uint32_t CsincX(unsigned cond) { return 0x9a820420u | (cond << 12); }
++constexpr uint32_t CsinvW(unsigned cond) { return 0x5a820020u | (cond << 12); }
++constexpr uint32_t CsnegX(unsigned cond) { return 0xda820420u | (cond << 12); }
++constexpr uint32_t FcselS(unsigned cond) { return 0x1e220c20u | (cond << 12); }  // fcsel s0, s1, s2, cond
++constexpr uint32_t FcselD(unsigned cond) { return 0x1e620c20u | (cond << 12); }
++constexpr uint32_t CcmpX(unsigned cond, unsigned nzcv) { return 0xfa420020u | (cond << 12) | nzcv; }  // ccmp x1, x2, #nzcv, cond
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++
++struct Template {
++  std::vector<uint32_t> body;  // the code after the loads of v1 / v2, without the RET
++  const char* name;
++};
++
++class Arm64LiteFlagsTestTest : public ::testing::Test {
++ protected:
++  void TearDown() override { LiteTranslator::SetFlagsTestOverrideForTesting(-1); }
++
++  struct Compiled {
++    GuestAddr start = 0;
++    GuestAddr stop = 0;
++    HostCodeAddr host = 0;
++    uint32_t size = 0;
++  };
++
++  Compiled Compile(const std::vector<uint32_t>& body, int flags_test, bool hot_cold) {
++    std::vector<uint32_t> code = {LdrQ(1, 10, 0), LdrQ(2, 10, 16)};
++    code.insert(code.end(), body.begin(), body.end());
++    code.push_back(kRet);
++    codes_.push_back(code);
++    const uint32_t* p = codes_.back().data();
++    Compiled c;
++    c.start = ToGuestAddr(p);
++    c.stop = c.start + (code.size() - 1) * 4;
++    LiteTranslator::SetFlagsTestOverrideForTesting(flags_test);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(c.start,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = c.start + code.size() * 4,
++                                                         .allow_dispatch = false,
++                                                         .hot_cold = hot_cold,
++                                                     });
++    LiteTranslator::SetFlagsTestOverrideForTesting(-1);
++    EXPECT_TRUE(success);
++    if (success) {
++      c.size = machine_code.install_size();
++      c.host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    }
++    return c;
++  }
++
++  static void Prepare(ThreadState* state, const uint8_t* buf, uint16_t flags) {
++    std::memset(state, 0, sizeof(*state));
++    state->cpu.x[10] = ToGuestAddr(buf);
++    state->cpu.x[0] = 0x1122334455667788ull;
++    state->cpu.x[1] = 0x1111111182222222ull;
++    state->cpu.x[2] = 0xf333333344444444ull;
++    state->cpu.x[3] = 0x5555555566666666ull;
++    state->cpu.flags = flags;
++  }
++
++  // Every NZCV word (16 combinations) is stored in memory when the template starts: the flag readers take the stored-word path.
++  void RunTemplate(const Template& t) {
++    Compiled variants[4] = {Compile(t.body, 0, false), Compile(t.body, 1, false), Compile(t.body, 1, true), Compile(t.body, 0, true)};
++    for (const Compiled& v : variants) {
++      if (v.host == 0) return;
++    }
++    alignas(16) uint8_t buf[32];
++    const uint32_t lane[8] = {0x3f800000u, 0x12345678u, 0x9abcdef0u, 0x0badf00du, 0x40000000u, 0x11111111u, 0x22222222u, 0x33333333u};
++    std::memcpy(buf, lane, 32);
++    for (unsigned k = 0; k < 16; k++) {
++      const uint16_t flags = static_cast<uint16_t>(((k & 1) ? 0x8000 : 0) | ((k & 2) ? 0x4000 : 0) | ((k & 4) ? 0x100 : 0) | ((k & 8) ? 1 : 0));
++      ThreadState s_int;
++      Prepare(&s_int, buf, flags);
++      std::memcpy(&s_int.cpu.v[1], buf + 0, 16);
++      std::memcpy(&s_int.cpu.v[2], buf + 16, 16);
++      s_int.cpu.insn_addr = variants[0].start + 2 * 4;  // after the loads
++      for (int steps = 0; s_int.cpu.insn_addr != variants[0].stop && steps < 64; steps++) InterpretInsn(&s_int);
++      static const char* const kName[4] = {"flags_test off", "flags_test on", "flags_test on, hot/cold", "flags_test off, hot/cold"};
++      for (unsigned i = 0; i < 4; i++) {
++        ThreadState s;
++        Prepare(&s, buf, flags);
++        s.cpu.insn_addr = variants[i].start;
++        TestingRunGeneratedCode(&s, AsHostCode(variants[i].host), variants[i].stop);
++        // A taken forward branch without hot/cold leaves the region at its target; the interpreter finishes the code.
++        for (int steps = 0; s.cpu.insn_addr >= variants[i].start && s.cpu.insn_addr < variants[i].stop && steps < 64; steps++) InterpretInsn(&s);
++        for (unsigned v = 0; v < 3; v++) {
++          EXPECT_EQ(std::memcmp(&s.cpu.v[v], &s_int.cpu.v[v], 16), 0) << t.name << " " << kName[i] << " v" << v << " flags " << flags;
++        }
++        for (unsigned x = 0; x < 4; x++) EXPECT_EQ(s.cpu.x[x], s_int.cpu.x[x]) << t.name << " " << kName[i] << " x" << x << " flags " << flags;
++        EXPECT_EQ(s.cpu.flags, s_int.cpu.flags) << t.name << " " << kName[i] << " flags " << flags;
++      }
++    }
++  }
++
++  uint32_t SizeOf(const std::vector<uint32_t>& body, int flags_test) { return Compile(body, flags_test, true).size; }
++
++  std::deque<std::vector<uint32_t>> codes_;
++};
++
++static const char* const kCond[16] = {"eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"};
++
++const char* Name(const char* what, unsigned cond) {
++  static std::deque<std::string> names;
++  names.push_back(std::string(what) + " " + kCond[cond]);
++  return names.back().c_str();
++}
++
++}  // namespace
++
++// CSEL family on the stored word, all 16 condition codes (AL / NV included), 32 and 64 bit.
++TEST_F(Arm64LiteFlagsTestTest, IntegerSelects) {
++  for (unsigned c = 0; c < 16; c++) {
++    RunTemplate({{CselX(c)}, Name("csel x", c)});
++    RunTemplate({{CselW(c)}, Name("csel w", c)});
++    RunTemplate({{CsincX(c)}, Name("csinc x", c)});
++    RunTemplate({{CsinvW(c)}, Name("csinv w", c)});
++    RunTemplate({{CsnegX(c)}, Name("csneg x", c)});
++  }
++}
++
++// B.cond on the stored word (taken and not taken), CCMP (both outcomes) read back by a CSEL, FCSEL S / D.
++TEST_F(Arm64LiteFlagsTestTest, BranchesCompareAndFloatSelect) {
++  for (unsigned c = 0; c < 16; c++) {
++    RunTemplate({{BCond(2, c), kMovzX3One, kMovzX2Two}, Name("b.", c)});
++    if (c < 14) RunTemplate({{CcmpX(c, 5), CselX(1)}, Name("ccmp", c)});
++    RunTemplate({{FcselS(c)}, Name("fcsel s", c)});
++    RunTemplate({{FcselD(c)}, Name("fcsel d", c)});
++  }
++}
++
++// Fewer bytes: the signed / unsigned-higher conditions need no temporary registers and no two-step tests; CSEL needs no jump.
++TEST_F(Arm64LiteFlagsTestTest, SmallerCode) {
++  for (unsigned c : {0u, 8u, 10u, 12u, 13u}) {
++    EXPECT_LT(SizeOf({BCond(2, c), kMovzX3One, kMovzX2Two}, 1), SizeOf({BCond(2, c), kMovzX3One, kMovzX2Two}, 0)) << "b." << kCond[c];
++    EXPECT_LT(SizeOf({CselX(c)}, 1), SizeOf({CselX(c)}, 0)) << "csel " << kCond[c];
++  }
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 7f1f490..e0f54a1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1859,9 +1859,13 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+     if (nzcv & 0x4) flags_val |= CPUState::kFlagZero;
+     if (nzcv & 0x2) flags_val |= CPUState::kFlagCarry;
+     if (nzcv & 0x1) flags_val |= CPUState::kFlagOverflow;
+-    Register imm_reg = AllocTempReg();
+-    as_.Movl(imm_reg, static_cast<int32_t>(flags_val));
+-    as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);
++    if (FlagsTestEnabled()) {  // apklayer patch (r11 flags): one 16-bit store of the immediate (9 bytes, no temp register) instead of mov r32, imm32 + movw
++      as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int16_t>(flags_val));
++    } else {
++      Register imm_reg = AllocTempReg();
++      as_.Movl(imm_reg, static_cast<int32_t>(flags_val));
++      as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);
++    }
+   }
+   as_.Bind(done);
+   if (live_out) DeferStoreArmNZCV(/*is_sub=*/!is_neg);  // apklayer patch (r12 branchflags): the driver stores it, or the reader uses EFLAGS
+@@ -2124,6 +2128,25 @@ bool LiteTranslator::TbzSignEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r11 flags): see lite_translator.h (EmitStoredFlagsCondition). On unless BERBERIS_LITE_FLAGS_TEST=off (property berberis.lite_flags_test=off).
++namespace {
++std::atomic<int> g_lite_flags_test_override{-1};
++}  // namespace
++
++void LiteTranslator::SetFlagsTestOverrideForTesting(int value) {
++  g_lite_flags_test_override.store(value, std::memory_order_relaxed);
++}
++
++bool LiteTranslator::FlagsTestEnabled() {
++  int override_value = g_lite_flags_test_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FLAGS_TEST", "berberis.lite_flags_test");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (r8 fpflags): FCMP keeps its UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc). OFF unless
+ // BERBERIS_LITE_FP_FLAGS=on (property berberis.lite_fp_flags=on).
+ namespace {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 45684c0..f3a9e78 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -1268,7 +1268,57 @@ class LiteTranslator {
+   // ARM flag bit positions in cpu.flags: N=15, Z=14, C=8, V=0. Btw sets CF to
+   // the tested bit, so the Jcc polarity mirrors the previous Btl-on-register
+   // form exactly.
++  // apklayer patch (r11 flags): berberis.lite_flags_test (env BERBERIS_LITE_FLAGS_TEST=off switches it off; default on): the condition of the stored
++  // NZCV word is turned into x86 EFLAGS with no scratch register and at most four instructions (EmitStoredFlagsCondition below): one TEST of a byte of
++  // cpu.flags for the single-bit conditions (7 bytes, one fused uop; BT of a memory word is 9 bytes and slower), MOVZX / ADD AL,0x7f / SAHF for HI, LS,
++  // GE, LT, GT, LE (the rebuild BranchCond has used since 0101; replaces 2 BTs with 2 jumps, or MOVZX + MOV + SHR + XOR + BT + Jcc with 2 temps).
++ public:
++  static void SetFlagsTestOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++  static bool FlagsTestEnabled();
++ private:
++  // Emits the code that leaves EFLAGS so that the returned x86 condition `*met` holds exactly when the Arm condition holds on cpu.flags (N=15, Z=14,
++  // C=8, V=0; a stored word has no other bits except through a raw signal frame, so V is masked). Clobbers rax and EFLAGS only; false (AL/NV: always
++  // met): nothing emitted.
++  bool EmitStoredFlagsCondition(Decoder::Condition cond, Condition* met) {
++    const int32_t f = offsetof(ThreadState, cpu.flags);
++    const Assembler::Operand lo = {.base = Assembler::rbp, .disp = f};
++    const Assembler::Operand hi = {.base = Assembler::rbp, .disp = f + 1};
++    switch (cond) {
++      case Decoder::Condition::kEq: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagZero >> 8)); *met = Condition::kNotEqual; return true;
++      case Decoder::Condition::kNe: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagZero >> 8)); *met = Condition::kEqual; return true;
++      case Decoder::Condition::kCs: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagCarry >> 8)); *met = Condition::kNotEqual; return true;
++      case Decoder::Condition::kCc: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagCarry >> 8)); *met = Condition::kEqual; return true;
++      case Decoder::Condition::kMi: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagNegative >> 8)); *met = Condition::kNotEqual; return true;
++      case Decoder::Condition::kPl: as_.Testb(hi, static_cast<int8_t>(CPUState::kFlagNegative >> 8)); *met = Condition::kEqual; return true;
++      case Decoder::Condition::kVs: as_.Testb(lo, static_cast<int8_t>(CPUState::kFlagOverflow)); *met = Condition::kNotEqual; return true;
++      case Decoder::Condition::kVc: as_.Testb(lo, static_cast<int8_t>(CPUState::kFlagOverflow)); *met = Condition::kEqual; return true;
++      case Decoder::Condition::kAl:
++      case Decoder::Condition::kNv:
++        return false;
++      default:
++        break;
++    }
++    as_.Movzxwl(Assembler::rax, lo);
++    as_.Andb(Assembler::rax, static_cast<int8_t>(CPUState::kFlagOverflow));  // al = V
++    as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));                     // OF = V; clobbers SF/ZF/CF
++    as_.Sahf();                                                             // SF = N, ZF = Z, CF = C
++    switch (cond) {
++      case Decoder::Condition::kHi: as_.Cmc(); *met = Condition::kAbove; break;       // CF = !C: C && !Z
++      case Decoder::Condition::kLs: as_.Cmc(); *met = Condition::kBelowEqual; break;  // !C || Z
++      case Decoder::Condition::kGe: *met = Condition::kGreaterEqual; break;
++      case Decoder::Condition::kLt: *met = Condition::kLess; break;
++      case Decoder::Condition::kGt: *met = Condition::kGreater; break;
++      default: *met = Condition::kLessEqual; break;  // kLe
++    }
++    return true;
++  }
++
+   void EmitJumpIfCondNotMet(Decoder::Condition cond, const Assembler::Label& not_met) {
++    if (FlagsTestEnabled()) {
++      Condition met = Condition::kEqual;
++      if (EmitStoredFlagsCondition(cond, &met)) as_.Jcc(static_cast<Condition>(static_cast<int8_t>(met) ^ 1), not_met);
++      return;
++    }
+     const int32_t f = offsetof(ThreadState, cpu.flags);
+     // (N xor V) in CF, then jump to not_met with the given polarity. Used by
+     // the signed comparisons; needs flags in a scratch for the XOR.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index 18a6c5c..320055d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -30,12 +30,32 @@
+       return;
+     }
+     SimdRegister xmm = AllocTempSimdReg();
+-    Register flags_reg = AllocTempReg();
+     Register r_n = AllocTempReg();
+     Register r_m = AllocTempReg();
+     if (!success()) { return; }
+     const Assembler::Operand n_mem = {.base = Assembler::rbp, .disp = VRegOffset(rn)};
+     const Assembler::Operand m_mem = {.base = Assembler::rbp, .disp = VRegOffset(rm)};
++    if (FlagsTestEnabled()) {  // apklayer patch (r11 flags): the condition straight from the stored word (EmitStoredFlagsCondition), no flags / tmp registers
++      Condition met_t = Condition::kEqual;
++      const bool cond_needed = EmitStoredFlagsCondition(cond, &met_t);  // false: AL / NV, reserved on FCSEL, treated as always true
++      if (is_double) {
++        as_.Movq(r_n, n_mem);
++        if (cond_needed) as_.Movq(r_m, m_mem);
++      } else {
++        as_.Movl(r_n, n_mem);
++        if (cond_needed) as_.Movl(r_m, m_mem);
++      }
++      Register chosen_t = r_n;
++      if (cond_needed) {
++        if (is_double) as_.Cmovq(met_t, r_m, r_n); else as_.Cmovl(met_t, r_m, r_n);
++        chosen_t = r_m;
++      }
++      if (is_double) as_.Movq(xmm, chosen_t); else as_.Movd(xmm, chosen_t);
++      as_.Movups({.base = Assembler::rbp, .disp = VRegOffset(rd)}, xmm);
++      return;
++    }
++    Register flags_reg = AllocTempReg();
++    if (!success()) { return; }
+     Condition met = Condition::kEqual;  // the host condition that holds after the test below iff the Arm condition holds
+     bool always = false;
+     as_.Movzxwl(flags_reg, {.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index f11bced..7e9d3c9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -2106,7 +2106,27 @@
+         break;
+     }
+ 
+-    // Evaluate condition: if TRUE, overwrite result with src1. Jump over the
++    // apklayer patch (r11 flags): branch free on the stored NZCV (the old jump over the move is a misprediction per unpredictable select; the
++    // select exists because the compiler judged the condition unpredictable): the condition goes to EFLAGS (EmitStoredFlagsCondition) and one
++    // CMOV picks src1. The transformation above is done, so its EFLAGS writes are dead; a 32-bit CMOV zero-extends either way (the false value
++    // was moved with Movl above). AL / NV: always src1.
++    if (FlagsTestEnabled()) {
++      Condition met = Condition::kEqual;
++      if (!EmitStoredFlagsCondition(cond, &met)) {
++        if (is_64bit) {
++          as_.Movq(result, src1);
++        } else {
++          as_.Movl(result, src1);
++        }
++      } else if (is_64bit) {
++        as_.Cmovq(met, result, src1);
++      } else {
++        as_.Cmovl(met, result, src1);
++      }
++      return result;
++    }
++
++    // Evaluate condition: if TRUE, overwrite result with src1 (unmodified). Jump over the
+     // overwrite (to done) when the condition is not met.
+     Assembler::Label* done = as_.MakeLabel();
+     EmitJumpIfCondNotMet(cond, *done);

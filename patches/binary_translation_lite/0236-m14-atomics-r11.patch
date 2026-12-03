@@ -1,0 +1,184 @@
+From c07c12e48893de2e1b3b6fdd7b50815cad4bded7 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: atomics-r11
+
+---
+ .../__pycache__/asm_defs.cpython-312.pyc      |  0
+ .../arm64_to_x86_64/lite_atomics.h            | 12 ++++
+ .../lite_translate_region_exec_tests.cc       | 61 +++++++++++++++++++
+ .../lite_translator_int_carry_excl.inc        | 36 ++++++++---
+ 4 files changed, 101 insertions(+), 8 deletions(-)
+ create mode 100644 cpu_emulation/assembler/__pycache__/asm_defs.cpython-312.pyc
+
+diff --git a/cpu_emulation/assembler/__pycache__/asm_defs.cpython-312.pyc b/cpu_emulation/assembler/__pycache__/asm_defs.cpython-312.pyc
+new file mode 100644
+index 0000000..e69de29
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 9efd2dc..cfd3808 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -149,6 +149,18 @@ inline bool LiteAtomicsNolockEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r11 atomics): berberis.lite_atomics_compact (env BERBERIS_LITE_ATOMICS_COMPACT), ON unless "off" (also off with berberis.lite_atomics=off
++// for the fused code): the counter bump of the entry is ONE `add dword [entry], 1` (7 bytes, one RMW instruction) instead of load/add/store (17 bytes,
++// three instructions and a clobbered RAX), and the fused AND/ORR/EOR loop has ONE shared fault stub (unlock + exit) for its two recovery points instead
++// of two inline copies of the exit. Same result: the counter is only written under the entry's lock, LDXR reads it with one aligned 4-byte load.
++// Tests only: -1 = use the property, 0 = off, 1 = on.
++inline int& LiteAtomicsCompactTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsCompactEnabled() {
++  if (LiteAtomicsCompactTestOverride() >= 0) return LiteAtomicsCompactTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_COMPACT", "berberis.lite_atomics_compact", &ready, &value);
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 694e25a..1ef7576 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -941,6 +941,67 @@ TEST_F(Arm64LiteTranslateRegionTest, StAtomicsWithoutResult) {
+   }
+ }
+ 
++// apklayer patch (r11 atomics): the compact switch changes only the encoding of the counter bump and the number of fault stubs: results, memory,
++// monitor and the epoch delta equal the off form, and the code is smaller (add: the bump; orr/eor: the bump and one exit stub less).
++TEST_F(Arm64LiteTranslateRegionTest, FusedLlscCompactMatchesAndShrinks) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++    bool is64;
++  };
++  const uint32_t kCbnz12 = 0x35ffffaa;
++  const std::vector<Case> cases = {
++      {"add w", {0x885ffc08, 0x0b010109, 0x880afc09, kCbnz12}, false},
++      {"add x", {0xc85ffc08, 0x8b010109, 0xc80afc09, kCbnz12}, true},
++      {"orr w acq/rel", {0x885ffc08, 0x2a010109, 0x880afc09, kCbnz12}, false},
++      {"eor x plain", {0xc85f7c08, 0xca010109, 0xc80a7c09, kCbnz12}, true},
++      {"and w acq/rel", {0x885ffc08, 0x0a010109, 0x880afc09, kCbnz12}, false},
++  };
++  struct Result {
++    uint64_t x1, x8, x9, x10, mem, resv, epoch;
++    size_t bytes;
++  };
++  auto run = [&](const Case& c, bool compact) {
++    LiteAtomicsScope scope(true);
++    LiteAtomicsCompactTestOverride() = compact ? 1 : 0;
++    LiteAtomicsSilentTestOverride() = 0;
++    alignas(8) uint64_t mem = c.is64 ? 0x1122334455667788ULL : 0xAAAAAAAA11223344ULL;
++    alignas(16) uint32_t code[4];
++    for (size_t i = 0; i < 4; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[1] = 0x00F00F0F0F0F00F0ULL;
++    state_.cpu.reservation_address = 0x1234;
++    const GuestAddr start = ToGuestAddr(code);
++    size_t bytes = 0;
++    {
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 16, .allow_dispatch = false});
++      EXPECT_TRUE(ok) << c.name;
++      bytes = mc.install_size();
++    }
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    LiteAtomicsCompactTestOverride() = -1;
++    LiteAtomicsSilentTestOverride() = -1;
++    return Result{state_.cpu.x[1], state_.cpu.x[8], state_.cpu.x[9], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before, bytes};
++  };
++  for (const Case& c : cases) {
++    const Result off = run(c, false);
++    const Result on = run(c, true);
++    EXPECT_EQ(off.x1, on.x1) << c.name;
++    EXPECT_EQ(off.x8, on.x8) << c.name;
++    EXPECT_EQ(off.x9, on.x9) << c.name;
++    EXPECT_EQ(off.x10, on.x10) << c.name;
++    EXPECT_EQ(off.mem, on.mem) << c.name;
++    EXPECT_EQ(off.resv, on.resv) << c.name;
++    EXPECT_EQ(off.epoch, on.epoch) << c.name;
++    EXPECT_EQ(on.epoch, ExclEpochTable() ? 1u : 0u) << c.name;
++    if (ExclEpochTable()) EXPECT_LE(on.bytes + 10, off.bytes) << c.name << ": the bump alone is 10 bytes shorter";
++  }
++}
++
+ // A peer's LDXR..STXR on the same granule must fail after a fused op ran in between, even when it is an ABA change (patch 0084's epoch counter).
+ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscInvalidatesAPeerMonitor) {
+   if (!ExclEpochTable()) return;  // no counters without MAP_32BIT
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 0ca91c2..f9b0127 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -481,10 +481,13 @@
+       case LlscIdiom::kOrr:
+       case LlscIdiom::kEor: {
+         // No single locked instruction: LOCK CMPXCHG retry loop (as LDSET/LDEOR). RAX = the value last seen, t_new = what is stored.
++        // apklayer patch (r11 atomics): with the compact switch the load and the LOCK CMPXCHG share ONE fault stub (unlock + exit at the load's pc, the
++        // same code for both) emitted behind the loop, instead of an inline stub (with its own jump over it) after each of them.
++        const bool shared_stub = LiteAtomicsCompactEnabled();
+         AssemblerBase::Label* load_recovery = as_.MakeLabel();
+         as_.SetRecoveryPoint(load_recovery);
+         if (w64) as_.Movq(Assembler::rax, mem); else as_.Movl(Assembler::rax, mem);
+-        fault_exit(load_recovery);
++        if (!shared_stub) fault_exit(load_recovery);
+         AssemblerBase::Label* loop_top = as_.MakeLabel();
+         as_.Bind(loop_top);
+         if (w64) as_.Movq(t_new, Assembler::rax); else as_.Movl(t_new, Assembler::rax);
+@@ -496,9 +499,18 @@
+         AssemblerBase::Label* recovery = as_.MakeLabel();
+         as_.SetRecoveryPoint(recovery);
+         if (w64) as_.LockCmpXchgq(mem, t_new); else as_.LockCmpXchgl(mem, t_new);
+-        fault_exit(recovery);
++        if (!shared_stub) fault_exit(recovery);
+         as_.Jcc(Condition::kNotEqual, *loop_top);  // ZF = 0: RAX was refreshed from memory
+         if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);
++        if (shared_stub) {
++          AssemblerBase::Label* cont = as_.MakeLabel();
++          as_.Jmp(*cont);
++          as_.Bind(load_recovery);
++          as_.Bind(recovery);
++          unlock();
++          ExitGeneratedCode(GetInsnAddr());
++          as_.Bind(cont);
++        }
+         break;
+       }
+       case LlscIdiom::kSwap: {
+@@ -517,9 +529,13 @@
+     }
+ 
+     if (excl_table) {  // the bump of a successful STXR (after the data change: LDXR reads the counter first, then the value), then unlock
+-      as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
+-      as_.Addl(Assembler::rax, static_cast<int32_t>(1));
+-      as_.Movl({.base = idx, .disp = tbl}, Assembler::rax);
++      if (LiteAtomicsCompactEnabled()) {  // apklayer patch (r11 atomics): one RMW instruction under the lock
++        as_.Addl({.base = idx, .disp = tbl}, static_cast<int32_t>(1));
++      } else {
++        as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
++        as_.Addl(Assembler::rax, static_cast<int32_t>(1));
++        as_.Movl({.base = idx, .disp = tbl}, Assembler::rax);
++      }
+       unlock();
+     }
+ 
+@@ -906,9 +922,13 @@
+         // CMPXCHG sets ZF on success. Rs = 0 on success, 1 on failure.
+         as_.Jcc(Condition::kNotEqual, excl_table ? *fail_locked : *fail_label);
+         if (excl_table) {
+-          as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
+-          as_.Addl(Assembler::rax, static_cast<int32_t>(1));
+-          as_.Movl({.base = idx, .disp = tbl}, Assembler::rax);
++          if (LiteAtomicsCompactEnabled()) {  // apklayer patch (r11 atomics): one RMW instruction under the lock
++            as_.Addl({.base = idx, .disp = tbl}, static_cast<int32_t>(1));
++          } else {
++            as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
++            as_.Addl(Assembler::rax, static_cast<int32_t>(1));
++            as_.Movl({.base = idx, .disp = tbl}, Assembler::rax);
++          }
+           as_.Xorl(Assembler::rax, Assembler::rax);
+           as_.Movq({.base = idx, .disp = tbl + 8}, Assembler::rax);  // unlock
+         }

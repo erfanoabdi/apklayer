@@ -1,0 +1,413 @@
+From 273653a760fcf7502af112e737056808f9d54649 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: transtime-r11
+
+---
+ .../arm64_to_x86_64/lite_stub_dedup.h         | 13 +++
+ .../lite_translate_region_scan_tests.cc       | 49 +++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 25 ++++--
+ .../arm64_to_x86_64/lite_translator.h         | 21 ++---
+ .../arm64_to_x86_64/region_scan.h             | 82 +++++++++++--------
+ .../arm64_to_x86_64/register_maintainer.h     | 16 ++++
+ 6 files changed, 149 insertions(+), 57 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index 59a7657..406739d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -96,6 +96,19 @@ class LiteStubTable {
+     return !seen_.insert(hash).second;
+   }
+ 
++  // apklayer patch (r11 transtime): Find + NoteSeen under one lock and with one hash of the key (ShareTail ran both, in this order, every time).
++  // Returns the installed address (0 if none); then *seen_before = the key was met before (not recorded again when an address exists).
++  uintptr_t FindOrNoteSeen(const std::string& key, bool* seen_before) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = stubs_.find(key);
++    if (it != stubs_.end()) {
++      *seen_before = true;
++      return it->second;
++    }
++    *seen_before = !seen_.insert(std::hash<std::string>()(key)).second;
++    return 0;
++  }
++
+   // Remembers addr for key; when another thread was first, returns its address (the caller's copy is then just a duplicate in the pool).
+   uintptr_t Insert(const std::string& key, uintptr_t addr) {
+     std::lock_guard<std::mutex> lock(mutex_);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
+index 476df61..82afa32 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
+@@ -9,7 +9,10 @@
+ 
+ #include "berberis/guest_state/guest_addr.h"
+ 
++#include "berberis/assembler/x86_64.h"
++
+ #include "region_scan.h"
++#include "register_maintainer.h"
+ 
+ namespace berberis {
+ 
+@@ -80,6 +83,52 @@ TEST(LiteRegionScan, AnswersLongLivenessScansOnlyInsideAFullWindow) {
+   EXPECT_FALSE(scan.DeadGuestRegs(start, start + 4 * 1024, &e, &d));            // another end_pc
+ }
+ 
++// apklayer patch (r11 transtime): the per-word decodes run on first use, so the answer must not depend on which scan asks first or how often.
++TEST(LiteRegionScan, LazyDecodesGiveTheSameAnswersInAnyOrder) {
++  for (uint32_t seed = 21; seed <= 30; seed++) {
++    FillCode(seed, seed % 2 == 0 ? 90 + seed : 4096);
++    const GuestAddr start = ToGuestAddr(&g_code[3]);
++    const GuestAddr end = start + 4 * 700;
++    RegionScan late(start, end);  // dead registers first, then the planners, then again
++    GuestAddr e1 = 0, e2 = 0;
++    uint32_t d1 = 0, d2 = 0;
++    const bool a1 = late.DeadGuestRegs(start + 4 * 20, end, &e1, &d1);
++    EXPECT_EQ(late.PlanGpHot(4), PlanGpHot(start, end, 4));
++    EXPECT_EQ(late.PlanGpMap(5), PlanGpMap(start, end, 5));
++    const bool a2 = late.DeadGuestRegs(start + 4 * 20, end, &e2, &d2);
++    EXPECT_EQ(a1, a2);
++    EXPECT_EQ(d1, d2);
++    EXPECT_EQ(e1, e2);
++    EXPECT_EQ(late.PlanGpMap(5), PlanGpMap(start, end, 5));
++    EXPECT_TRUE(late.valid());
++  }
++}
++
++// apklayer patch (r11 transtime): RegisterFileMaintainer's bit words follow the per-slot flags through every mutator.
++TEST(LiteRegisterFileMaintainer, ModifiedAndStaleBitsFollowTheSlots) {
++  RegisterFileMaintainer<x86_64::Assembler::Register, 32> m;
++  EXPECT_EQ(m.ModifiedBits(), 0u);
++  EXPECT_EQ(m.StaleBits(), 0u);
++  m.Map(3, x86_64::Assembler::rbx);
++  m.NoticeModified(3);
++  m.NoticeModified(31);  // modified without a mapping, as the translator may before the map is made
++  EXPECT_EQ(m.ModifiedBits(), (1u << 3) | (1u << 31));
++  m.MarkStale(3);  // mapped: stale, no longer modified
++  m.MarkStale(7);  // not mapped: nothing
++  EXPECT_EQ(m.ModifiedBits(), 1u << 31);
++  EXPECT_EQ(m.StaleBits(), 1u << 3);
++  m.NoticeModified(3);  // a write makes it current again
++  EXPECT_EQ(m.StaleBits(), 0u);
++  m.MarkStale(3);
++  m.ClearStale(3);
++  EXPECT_EQ(m.StaleBits(), 0u);
++  EXPECT_EQ(m.ModifiedBits(), 1u << 31);
++  for (unsigned i = 0; i < 32; i++) {
++    EXPECT_EQ(((m.ModifiedBits() >> i) & 1) != 0, m.IsModified(i)) << i;
++    EXPECT_EQ(((m.StaleBits() >> i) & 1) != 0, m.IsStale(i)) << i;
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index e0f54a1..805d031 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -132,20 +132,24 @@ uintptr_t LiteTranslator::SharedDispatchTailStub() {
+ }
+ 
+ // apklayer patch (0167): see the declaration. The size rule: a tail shorter than kLiteStubMinBytes is not worth a jump.
+-bool LiteTranslator::ShareTail(uint32_t begin, bool call_form) {
++bool LiteTranslator::ShareTail(uint32_t begin, bool call_form, int* fingerprint) {
++  if (fingerprint != nullptr) *fingerprint = 0;
+   // apklayer patch (branch round 8): the call form (cold-exit prefixes, which run on every taken guest branch) has its own minimum.
+   if (!params_.stub_dedup || as_.pc() - begin < (call_form ? LiteStubCallMinBytes() : kLiteStubMinBytes)) {
+     return false;
+   }
+   std::string key;
+   if (!as_.StubFingerprint(begin, &key)) {
++    if (fingerprint != nullptr) *fingerprint = 2;
+     return false;
+   }
++  if (fingerprint != nullptr) *fingerprint = 1;
+   LiteStubTable* table = LiteStubTable::GetInstance();
+   const uint32_t size = as_.pc() - begin;
+-  uintptr_t addr = table->Find(key);
++  bool seen_before = false;
++  uintptr_t addr = table->FindOrNoteSeen(key, &seen_before);  // apklayer patch (r11 transtime): one lock and one hash for Find + NoteSeen
+   if (addr == 0) {
+-    if (!table->NoteSeen(key)) {
++    if (!seen_before) {
+       return false;  // first time: stays inline, a stub that is never repeated costs nothing extra
+     }
+     MachineCode stub;
+@@ -457,13 +461,22 @@ void LiteTranslator::EmitRecoveryExits() {
+         EmitStoreSimdDirty(exit.simd_dirty);
+         EmitMxcsrToFpsrMirror();
+         EmitExitGeneratedCode(&as_, as_.rax);
+-        if (ShareTail(split_tail, /* call_form */ false)) {
++        int fingerprint = 0;
++        if (ShareTail(split_tail, /* call_form */ false, &fingerprint)) {
+           continue;
+         }
+-        std::string key;
+-        if (!as_.StubFingerprint(begin, &key)) {
++        // apklayer patch (r11 transtime): the fingerprint of [begin, end) differs from the one ShareTail took of [split_tail, end) only by the
++        // `mov eax, imm32` at begin, which has no relocation: a taken fingerprint (1 ok, 2 refused) decides the same here; only a ShareTail that
++        // returned before taking one (the tail is short, dedup off) needs it.
++        if (fingerprint == 2) {
+           continue;  // has a fixup (a pool load) or cost records: cannot be cut, the split form stays inline
+         }
++        if (fingerprint == 0) {
++          std::string key;
++          if (!as_.StubFingerprint(begin, &key)) {
++            continue;
++          }
++        }
+         as_.TruncateStub(begin);  // falls through to the old form
+       }
+       as_.Movq(as_.rax, exit.pc);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 60212b9..4f28c86 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -565,7 +565,9 @@ class LiteTranslator {
+   // tail (call_form: ending in `ret`, else ending in a jump out of the region); if an identical installed copy exists (or this is the second
+   // time the key is met: it is installed now) the bytes are dropped for a jmp/call to the copy and true is returned.
+   // SharedMirrorStub / SharedDispatchTailStub: address of the installed MXCSR mirror subroutine / region dispatch tail (0: not available).
+-  bool ShareTail(uint32_t begin, bool call_form);
++  // apklayer patch (r11 transtime): *fingerprint (optional) = 0 when no fingerprint was taken (too short, dedup off), 1 when it was taken and the tail
++  // can be cut, 2 when it was taken and refused (a fixup inside).
++  bool ShareTail(uint32_t begin, bool call_form, int* fingerprint = nullptr);
+   static uintptr_t SharedMirrorStub();
+   static uintptr_t SharedDispatchTailStub();
+   // apklayer patch (r8 codesize): the miss path of the indirect inline caches (EmitIndirectIcMiss: done test, budget countdown, every 16th miss the fill
+@@ -783,24 +785,13 @@ class LiteTranslator {
+   bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
+ 
+   std::bitset<kNumSlots> ModifiedMappedRegs() {
+-    std::bitset<kNumSlots> modified;
+-    if (IsRegMappingEnabled()) {
+-      for (unsigned i = 0; i < kNumSlots; i++) {
+-        modified[i] = gp_maintainer_.IsModified(i);
+-      }
+-    }
+-    return modified;
++    // apklayer patch (r11 transtime): from the maintainer's bit word (same value as the loop over IsModified(i) it replaces).
++    return IsRegMappingEnabled() ? std::bitset<kNumSlots>(gp_maintainer_.ModifiedBits()) : std::bitset<kNumSlots>();
+   }
+ 
+   // apklayer patch (r9 blcont): the slots whose host register holds nothing after an inlined call (see RegMaintainer::MarkStale).
+   std::bitset<kNumSlots> StaleMappedRegs() {
+-    std::bitset<kNumSlots> stale;
+-    if (IsRegMappingEnabled()) {
+-      for (unsigned i = 0; i < kNumSlots; i++) {
+-        stale[i] = gp_maintainer_.IsStale(i);
+-      }
+-    }
+-    return stale;
++    return IsRegMappingEnabled() ? std::bitset<kNumSlots>(gp_maintainer_.StaleBits()) : std::bitset<kNumSlots>();  // apklayer patch (r11 transtime)
+   }
+ 
+   void StoreMappedRegs(const std::bitset<kNumSlots>& modified) { StoreMappedRegs(modified, CaptureLazy()); }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
+index a3e7c42..e0cbc7f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
+@@ -37,24 +37,28 @@ inline bool LiteRegionScanEnabled() {
+ 
+ struct RegionInsn {
+   uint32_t word;
+-  uint32_t use;       // ClassifyIntInsn: X<n> read
+-  uint32_t def;       // ClassifyIntInsn: X<n> fully written
+-  uint8_t map_use[5];   // PlanGpMap operands (0-30, 31 = SP), map_n valid
+-  uint8_t hot_use[5];   // PlanGpHot operands (0-31), hot_n valid
++  uint32_t use;       // ClassifyIntInsn: X<n> read (valid with kClassified)
++  uint32_t def;       // ClassifyIntInsn: X<n> fully written (valid with kClassified)
++  uint8_t map_use[5];   // PlanGpMap operands (0-30, 31 = SP), map_n valid (valid with kMapDone)
+   uint8_t map_n;
+-  uint8_t hot_n;
+   uint8_t flags;
+-  static constexpr uint8_t kKnown = 1;       // ClassifyIntInsn knows the word
+-  static constexpr uint8_t kEndsMap = 2;     // EndsRegionScan(word)
++  static constexpr uint8_t kKnown = 1;       // ClassifyIntInsn knows the word (valid with kClassified)
++  static constexpr uint8_t kEndsMap = 2;     // EndsRegionScan(word) (valid with kMapDone)
+   static constexpr uint8_t kEndsHot = 4;     // RET or BR
+-  static constexpr uint8_t kSpAccess = 8;    // a load/store based on SP (PlanGpMap)
++  static constexpr uint8_t kSpAccess = 8;    // a load/store based on SP (PlanGpMap) (valid with kMapDone)
++  // apklayer patch (r11 transtime): the use/def and PlanGpMap decodes of a word are done on first use (the window is up to 256 words, a region
++  // needs the first few for PlanGpMap and the neighbourhood of its exits for DeadGuestRegs); PlanGpHot scores the words directly.
++  static constexpr uint8_t kClassified = 16;
++  static constexpr uint8_t kMapDone = 32;
+ };
+ 
+ class RegionScan {
+  public:
+   static constexpr unsigned kMaxInsns = 256;
+ 
+-  // Decodes the window. Reads guest code like the old scans (ToHostAddr). valid() is false when a record could not hold an operand list.
++  // Finds the window (the words, the stop flags). Reads guest code like the old scans (ToHostAddr). The per-word decodes (use/def, PlanGpMap
++  // and PlanGpHot operand lists) run when a scan first needs them (apklayer patch r11 transtime; they were all done here for the whole window
++  // before). valid() is false only if a record could not hold an operand list (never, for any 32-bit word: tested).
+   RegionScan(GuestAddr start_pc, GuestAddr end_pc) : base_(start_pc), end_pc_(end_pc) {
+     GuestAddr pc = start_pc;
+     const GuestAddr first_page = pc >> 12;
+@@ -63,21 +67,10 @@ class RegionScan {
+       const uint32_t w = *ToHostAddr<const uint32_t>(pc);
+       RegionInsn& r = insn_[n_];
+       r.word = w;
+-      const IntInsnEffect e = ClassifyIntInsn(w);
+-      r.use = e.use;
+-      r.def = e.def;
+-      r.flags = e.known ? RegionInsn::kKnown : 0;
+-      if (EndsRegionScan(w)) r.flags |= RegionInsn::kEndsMap;
++      r.flags = 0;
+       const bool hot_end = (w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u;
+-      if (hot_end) r.flags |= RegionInsn::kEndsHot;
+-      MapSink map_sink{&r};
+-      ScoreGpInsnT(w, &map_sink);
+-      r.map_n = map_sink.n;
+-      HotSink hot_sink{&r};
+-      ScoreGpOperandsT(w, hot_sink);
+-      r.hot_n = hot_sink.n;
+-      if (map_sink.overflow || hot_sink.overflow) valid_ = false;
+       if (hot_end) {
++        r.flags = RegionInsn::kEndsHot;
+         n_++;
+         stopped = true;
+         break;
+@@ -90,13 +83,19 @@ class RegionScan {
+   unsigned size() const { return n_; }
+   GuestAddr start() const { return base_; }
+   GuestAddr end_pc() const { return end_pc_; }
+-  const RegionInsn& at(unsigned i) const { return insn_[i]; }
++  // The record i with the use/def and PlanGpMap decodes done.
++  const RegionInsn& at(unsigned i) const {
++    Classify(i);
++    MapDecode(i);
++    return insn_[i];
++  }
+ 
+-  // The same result as PlanGpMap(start, end_pc, pool).
++  // The same result as PlanGpMap(start, end, pool).
+   uint32_t PlanGpMap(unsigned pool) const {
+     if (pool == 0 || pool >= 32) return 0;
+     GpPlanScore s;
+     for (; s.n < n_; s.n++) {
++      MapDecode(s.n);
+       const RegionInsn& r = insn_[s.n];
+       for (unsigned k = 0; k < r.map_n; k++) s.Use(r.map_use[k], true);
+       if ((r.flags & RegionInsn::kSpAccess) != 0) s.SpAccess();
+@@ -110,7 +109,7 @@ class RegionScan {
+     unsigned score[32] = {};
+     for (unsigned i = 0; i < n_; i++) {
+       const RegionInsn& r = insn_[i];
+-      for (unsigned k = 0; k < r.hot_n; k++) score[r.hot_use[k]]++;
++      ScoreGpOperands(r.word, score);  // the direct scan's own routine (gp_plan.h): nothing is stored per word
+       if ((r.flags & RegionInsn::kEndsHot) != 0) break;
+     }
+     return PickGpHot(score, max_regs);
+@@ -131,6 +130,7 @@ class RegionScan {
+         if (truncated_) return false;
+         break;  // the window ended at the page or end_pc, where the old scan stops too (RET/BR end it with a record, unknown)
+       }
++      Classify(idx);
+       const RegionInsn& r = insn_[idx];
+       end = pc + 4;
+       if ((r.flags & RegionInsn::kKnown) == 0) break;
+@@ -156,22 +156,32 @@ class RegionScan {
+     }
+     void SpAccess() { r->flags |= RegionInsn::kSpAccess; }
+   };
+-  struct HotSink {
+-    RegionInsn* r;
+-    uint8_t n = 0;
+-    bool overflow = false;
+-    void operator()(unsigned reg) {
+-      if (n >= 5) { overflow = true; return; }
+-      r->hot_use[n++] = static_cast<uint8_t>(reg);
+-    }
+-  };
++  // The decodes are the same templates the direct scans run, on the stored word. The records are mutable caches (one RegionScan belongs to one
++  // translation call, never shared between threads).
++  void Classify(unsigned i) const {
++    RegionInsn& r = insn_[i];
++    if ((r.flags & RegionInsn::kClassified) != 0) return;
++    const IntInsnEffect e = ClassifyIntInsn(r.word);
++    r.use = e.use;
++    r.def = e.def;
++    r.flags |= RegionInsn::kClassified | (e.known ? RegionInsn::kKnown : 0);
++  }
++  void MapDecode(unsigned i) const {
++    RegionInsn& r = insn_[i];
++    if ((r.flags & RegionInsn::kMapDone) != 0) return;
++    MapSink sink{&r};
++    ScoreGpInsnT(r.word, &sink);
++    r.map_n = sink.n;
++    r.flags |= RegionInsn::kMapDone | (EndsRegionScan(r.word) ? RegionInsn::kEndsMap : 0);
++    if (sink.overflow) valid_ = false;
++  }
+ 
+   GuestAddr base_;
+   GuestAddr end_pc_;
+   unsigned n_ = 0;
+   bool truncated_ = false;
+-  bool valid_ = true;
+-  RegionInsn insn_[kMaxInsns];
++  mutable bool valid_ = true;
++  mutable RegionInsn insn_[kMaxInsns];
+ };
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/register_maintainer.h b/cpu_emulation/lite_translator/arm64_to_x86_64/register_maintainer.h
+index 472562b..8d91d72 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/register_maintainer.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/register_maintainer.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
+ 
++#include <cstdint>
+ #include <optional>
+ 
+ #include "berberis/base/checks.h"
+@@ -76,6 +77,8 @@ class RegisterFileMaintainer {
+   void NoticeModified(unsigned i) {
+     CHECK_LT(i, size);
+     arr_[i].NoticeModified();
++    modified_bits_ |= uint64_t{1} << i;  // apklayer patch (r11 transtime)
++    stale_bits_ &= ~(uint64_t{1} << i);
+   }
+ 
+   bool IsModified(unsigned i) const {
+@@ -87,6 +90,10 @@ class RegisterFileMaintainer {
+   void MarkStale(unsigned i) {
+     CHECK_LT(i, size);
+     arr_[i].MarkStale();
++    if (arr_[i].IsMapped()) {  // apklayer patch (r11 transtime): the same condition as RegMaintainer::MarkStale
++      stale_bits_ |= uint64_t{1} << i;
++      modified_bits_ &= ~(uint64_t{1} << i);
++    }
+   }
+ 
+   bool IsStale(unsigned i) const {
+@@ -97,15 +104,24 @@ class RegisterFileMaintainer {
+   void ClearStale(unsigned i) {
+     CHECK_LT(i, size);
+     arr_[i].ClearStale();
++    stale_bits_ &= ~(uint64_t{1} << i);  // apklayer patch (r11 transtime)
+   }
+ 
++  // apklayer patch (r11 transtime): bit i = IsModified(i) / IsStale(i), kept up to date by the mutators above. LiteTranslator read these as a loop
++  // over all slots (with a CHECK each) at every memory access, branch and, with rollback, every guest instruction.
++  uint64_t ModifiedBits() const { return modified_bits_; }
++  uint64_t StaleBits() const { return stale_bits_; }
++
+   bool IsLoaded(unsigned i) const {
+     CHECK_LT(i, size);
+     return arr_[i].IsMapped() && !arr_[i].IsStale();
+   }
+ 
+  private:
++  static_assert(size <= 64, "ModifiedBits/StaleBits");
+   RegMaintainer<RegType> arr_[size];
++  uint64_t modified_bits_ = 0;  // apklayer patch (r11 transtime)
++  uint64_t stale_bits_ = 0;
+ };
+ 
+ }  // namespace berberis

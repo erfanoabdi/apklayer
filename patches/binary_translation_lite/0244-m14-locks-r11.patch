@@ -1,0 +1,163 @@
+From 55ae80134aac7cd8fe4effefe377a6e16251d581 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: locks-r11
+
+---
+ base/include/berberis/base/telemetry.h        | 19 +++++++++++++------
+ .../runtime_primitives/translation_cache.h    | 10 +++++++---
+ runtime_primitives/telemetry_test.cc          | 19 +++++++++++++++++++
+ runtime_primitives/translation_cache.cc       |  7 +++++--
+ runtime_primitives/translation_cache_test.cc  | 16 ++++++++++++++++
+ 5 files changed, 60 insertions(+), 11 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index b3fe742..bd15507 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -51,15 +51,20 @@ enum Counter : unsigned {
+   kNumCounters,
+ };
+ 
+-inline std::atomic<bool> g_enabled{true};
+-inline std::atomic<uint64_t> g_counters[kNumCounters];
+-inline std::atomic<uint64_t> g_worst_trans_ns{0};  // worst single translation since start
+-inline std::atomic<uint64_t> g_frame_worst_ns{0};  // worst single translation since the last frame mark
++// apklayer patch (r11 locks): every shared word starts its own 64 byte line. g_enabled (and g_detail below) are READ on hot paths by every thread
++// (Add, NoteDispatch, NoteTranslation); g_counters[0] (kLite) and the worst-time words are WRITTEN by every translating thread, and without the
++// alignment the linker packs them into the same line, so each translation invalidated the flag line of all dispatching threads. The counter
++// array is padded to whole lines for the same reason (the next variable must not start inside its last line).
++inline constexpr size_t kCounterSlots = (static_cast<size_t>(kNumCounters) + 7) / 8 * 8;
++alignas(64) inline std::atomic<bool> g_enabled{true};
++alignas(64) inline std::atomic<uint64_t> g_counters[kCounterSlots];
++alignas(64) inline std::atomic<uint64_t> g_worst_trans_ns{0};  // worst single translation since start
++alignas(64) inline std::atomic<uint64_t> g_frame_worst_ns{0};  // worst single translation since the last frame mark
+ 
+ inline bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
+ // apklayer patch (0197): the costly part of the telemetry (per-translation wall clock, worst-time CAS, per-region perf-map records with a
+ // mutex and a 40 byte record) is on only with berberis.lean_bookkeeping=off, or berberis.telemetry=detail. The counters stay on.
+-inline std::atomic<bool> g_detail{false};
++alignas(64) inline std::atomic<bool> g_detail{false};  // apklayer patch (r11 locks): own line, see g_enabled
+ inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
+ // apklayer patch (r12 instr): two more costs of the default telemetry, now opt-in (Init() sets them; detail turns both on).
+ //  * BERBERIS_TELEMETRY_INTERP_TIME=on / berberis.telemetry_interp_time=on: two clock_gettime per interpreter entry for the interp_n=<n>/<ms> field
+@@ -135,7 +140,9 @@ inline void RecordStub(const void* host, uint32_t size, CodeKind kind, uint64_t
+ // berberis.telemetry=detail or berberis.lean_bookkeeping=off; usable before Init() (config only).
+ bool DetailRequested();
+ 
+-struct ThreadCounters {
++// apklayer patch (r11 locks): one 64 byte line per thread. `new ThreadCounters` (48 bytes) put the counters of neighbouring threads (created
++// back to back at startup) into one malloc line, and each thread stores to `dispatch` on every slow dispatch: 16 threads = one line bouncing.
++struct alignas(64) ThreadCounters {
+   std::atomic<uint64_t> dispatch{0};  // single writer (the owner thread): load+store, no RMW
+   // apklayer patch (0210b): translations made by this thread (same single writer rule; ns only with berberis.telemetry=detail).
+   std::atomic<uint64_t> trans_n{0}, trans_ns{0};
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 2ac9a64..332a99d 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -361,7 +361,9 @@ class TranslationCache {
+   // The bitmap (kCodePageBits / 8 = 128 KB of zero pages) is mmapped on the first mark: TranslationCache lives in the forever allocator (< 1 page).
+   std::atomic<std::atomic<uint64_t>*> code_pages_{nullptr};
+   [[nodiscard]] std::atomic<uint64_t>* CodePagesForMark();
+-  std::atomic<uint32_t> translating_count_{0};  // total size of the shards' translating sets, readable without any lock
++  // apklayer patch (r11 locks): own line. Every claim and publication does a seq_cst RMW on it, while InvalidateGuestRange (20k/s in Unity) reads it
++  // together with code_pages_ on its lock free fast path; sharing a line with them made each claim invalidate the readers' copy.
++  alignas(64) std::atomic<uint32_t> translating_count_{0};  // total size of the shards' translating sets, readable without any lock
+ 
+   // apklayer patch (0196): the parked entries of invalidated regions stay in their shard's guest_entries under the key pc | kStaleTag (the map node is
+   // re-keyed, never copied: the old code keeps incrementing its profiling counter inside that very node). No guest address has its top bit set;
+@@ -372,7 +374,9 @@ class TranslationCache {
+   // the lock of the shard of its pc; mutex_ keeps serializing publication, invalidation and the 0103/0118/0185 mirrors (and, with berberis.tc_shard=off, the
+   // claim path too).
+   static constexpr size_t kShardCount = 16;
+-  struct Shard {
++  // apklayer patch (r11 locks): alignas(64): the 16 shards were packed back to back (mutex 40 bytes + two containers), so the mutex words of different
++  // shards shared lines and threads claiming different pcs still bounced one line (the point of 0207 was that they never meet).
++  struct alignas(64) Shard {
+     std::mutex mutex;
+     // Entries of this shard that are in Translating state. These will also be in guest_entries.
+     ForeverSet<GuestCodeEntry*> translating;
+@@ -392,7 +396,7 @@ class TranslationCache {
+   class AllLock;
+ 
+   // ATTENTION: all GuestCodeEntry state transitions must be protected by the shard lock (and mutex_ for the publishing ones)!
+-  mutable std::mutex mutex_;
++  alignas(64) mutable std::mutex mutex_;  // apklayer patch (r11 locks): own line (publications), not shared with the shard 0 header or translating_count_
+   mutable Shard shards_[kShardCount];
+ 
+   // Maps guest code addresses to the host address of the translated code.
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 788c041..cee3722 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -119,5 +119,24 @@ TEST(Telemetry, TransTimeDefaultOnSwitchableOffWithTelemetryOff) {
+   g_enabled.store(true);
+ }
+ 
++// apklayer patch (r11 locks): the hot read-mostly flags and the written counters never share a 64 byte line, and a thread's counters own a line.
++TEST(Telemetry, SharedWordsDoNotShareLines) {
++  auto line = [](const void* p) { return reinterpret_cast<uintptr_t>(p) / 64; };
++  const uintptr_t first = line(&g_counters[0]);
++  const uintptr_t last = line(&g_counters[kNumCounters - 1]);
++  for (const void* flag : {static_cast<const void*>(&g_enabled), static_cast<const void*>(&g_detail)}) {
++    EXPECT_TRUE(line(flag) < first || line(flag) > last);
++  }
++  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(&g_counters[0]) % 64);
++  EXPECT_NE(line(&g_enabled), line(&g_detail));
++  EXPECT_EQ(64u, alignof(ThreadCounters));
++  EXPECT_EQ(0u, sizeof(ThreadCounters) % 64);
++  ThreadCounters* a = new ThreadCounters;
++  ThreadCounters* b = new ThreadCounters;
++  EXPECT_NE(line(a), line(b));
++  delete a;
++  delete b;
++}
++
+ }  // namespace
+ }  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 3476fa3..cf70e10 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -461,8 +461,11 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+                                             uint32_t guest_size,
+                                             GuestCodeEntry::Kind kind,
+                                             bool* added) {
+-  auto [it, inserted] = ShardOf(pc).guest_entries.emplace(
+-      std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
++  // apklayer patch (r11 locks): try_emplace builds the map node only when the key is absent. emplace allocated (ForeverPool: a Pop on the global lock
++  // free stack shared by all shards) and, for an existing entry, freed it again (a Push on the same stack): two contended CASes per claim of a pc
++  // that is already known, i.e. on every counted visit below the translation threshold. Same result, same state.
++  auto [it, inserted] = ShardOf(pc).guest_entries.try_emplace(
++      pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0});
+ 
+   if (inserted) {
+     MarkCodePages(pc, guest_size);  // apklayer patch (0196)
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index e06a616..734c6fa 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -75,6 +75,22 @@ TEST(TranslationCacheTest, UpdateInvocationCounter) {
+   EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 42U);
+ }
+ 
++// apklayer patch (r11 locks): claiming a pc that already has an entry (try_emplace, no node) counts toward the threshold and keeps one entry.
++TEST(TranslationCacheTest, RepeatedClaimBelowThresholdCountsOnTheSameEntry) {
++  TranslationCache tc;
++  bool deferred = false;
++  for (uint32_t i = 0; i < 3; i++) {
++    EXPECT_EQ(tc.AddAndLockForTranslation(kGuestPC, 3, &deferred), nullptr);
++    EXPECT_TRUE(deferred);
++    EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), i + 1);
++  }
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 3, &deferred);
++  ASSERT_TRUE(entry);
++  EXPECT_FALSE(deferred);
++  EXPECT_EQ(entry, tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC));
++  tc.AbandonTranslationAndUnlock(kGuestPC, entry);
++}
++
+ TEST(TranslationCacheTest, AddAndLockForTranslation) {
+   TranslationCache tc;
+ 

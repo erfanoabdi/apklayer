@@ -1,0 +1,37 @@
+From 9e4bba24e2f1484e6e5dc6bbc5d94d232da3ef89 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:22:01 +0100
+Subject: [PATCH] m14: instrumentation-r11
+
+---
+ runtime_primitives/counter_slab.cc                             | 3 ++-
+ .../include/berberis/runtime_primitives/counter_slab.h         | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/runtime_primitives/counter_slab.cc b/runtime_primitives/counter_slab.cc
+index 372d1c8..a2a74a5 100644
+--- a/runtime_primitives/counter_slab.cc
++++ b/runtime_primitives/counter_slab.cc
+@@ -68,7 +68,8 @@ bool SwitchOn() {
+   if (override_value >= 0) return override_value != 0;
+   static const bool on = []() {
+     static const ConfigStr config("BERBERIS_COUNTER_SLAB", "berberis.counter_slab");
+-    return config.get() != nullptr && (strcmp(config.get(), "on") == 0 || strcmp(config.get(), "1") == 0);
++    // apklayer patch (r11 instrumentation): ON unless off/0 (was opt-in: the 1.2 M first-tier regions of a game counted in heap nodes, one line each).
++    return config.get() == nullptr || !(strcmp(config.get(), "off") == 0 || strcmp(config.get(), "0") == 0);
+   }();
+   return on;
+ }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h b/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
+index de137bd..6d06548 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
+@@ -46,7 +46,7 @@ constexpr int32_t kNeverValue = INT32_MAX;
+ extern std::atomic<uintptr_t> g_begin;  // the slab's address range, [0, 0) until it exists
+ extern std::atomic<uintptr_t> g_end;
+ 
+-// BERBERIS_COUNTER_SLAB / berberis.counter_slab: `on` (or 1) enables, anything else/unset = off. The tests override it.
++// BERBERIS_COUNTER_SLAB / berberis.counter_slab: `off` (or 0) disables, anything else/unset = on (r11). The tests override it.
+ bool SwitchOn();
+ // SwitchOn() and the slab could be mapped (x86-64 host only). Creates the slab on first call.
+ bool Enabled();
