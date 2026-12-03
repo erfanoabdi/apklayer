@@ -4,6 +4,8 @@
 // after it (gfxstream rebinds the pipeline and the sets).
 #include "TextureState.h"
 
+#include "TexturePerf.h"
+
 #include <cstring>
 
 namespace apklayer::vulkan::textures {
@@ -77,13 +79,13 @@ VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice device, VkCommandPool poo
 
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer buffer, const VkCommandBufferBeginInfo* info) {
     if (Command* c = findCommand(buffer)) c->reset();
-    return host<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(buffer, info);
+    return APKLAYER_VK_HOST_FN(PFN_vkBeginCommandBuffer, hostSymbol("vkBeginCommandBuffer"))(buffer, info);
 }
 
 VKAPI_ATTR void VKAPI_CALL cmdBindPipeline(VkCommandBuffer buffer, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_COMPUTE)
         if (Command* c = findCommand(buffer)) c->compute = pipeline;
-    host<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(buffer, point, pipeline);
+    APKLAYER_VK_HOST_FN(PFN_vkCmdBindPipeline, hostSymbol("vkCmdBindPipeline"))(buffer, point, pipeline);
 }
 
 VKAPI_ATTR void VKAPI_CALL cmdBindDescriptorSets(VkCommandBuffer buffer, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first,
@@ -91,7 +93,7 @@ VKAPI_ATTR void VKAPI_CALL cmdBindDescriptorSets(VkCommandBuffer buffer, VkPipel
     if (point == VK_PIPELINE_BIND_POINT_COMPUTE)
         if (Command* c = findCommand(buffer))
             keep(c->sets, SetBind{layout, first, {sets, sets + count}, {offsets, offsets + offsetCount}});
-    host<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(buffer, point, layout, first, count, sets, offsetCount, offsets);
+    APKLAYER_VK_HOST_FN(PFN_vkCmdBindDescriptorSets, hostSymbol("vkCmdBindDescriptorSets"))(buffer, point, layout, first, count, sets, offsetCount, offsets);
 }
 
 VKAPI_ATTR void VKAPI_CALL cmdPushConstants(VkCommandBuffer buffer, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
@@ -101,12 +103,12 @@ VKAPI_ATTR void VKAPI_CALL cmdPushConstants(VkCommandBuffer buffer, VkPipelineLa
             auto* bytes = static_cast<const uint8_t*>(values);
             keep(c->pushes, Push{layout, stages, offset, {bytes, bytes + size}});
         }
-    host<PFN_vkCmdPushConstants>("vkCmdPushConstants")(buffer, layout, stages, offset, size, values);
+    APKLAYER_VK_HOST_FN(PFN_vkCmdPushConstants, hostSymbol("vkCmdPushConstants"))(buffer, layout, stages, offset, size, values);
 }
 
 VKAPI_ATTR void VKAPI_CALL cmdCopyBufferToImage(VkCommandBuffer buffer, VkBuffer src, VkImage dst, VkImageLayout layout, uint32_t count,
                                                 const VkBufferImageCopy* regions) {
-    auto fn = host<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage");
+    auto fn = APKLAYER_VK_HOST_FN(PFN_vkCmdCopyBufferToImage, hostSymbol("vkCmdCopyBufferToImage"));
     CompressedImageInfo* info = findImage(dst, nullptr);
     if (!info) return fn(buffer, src, dst, layout, count, regions);
     TRACE("vkCmdCopyBufferToImage image %p layout %d regions %u (first: offset %llu mip %u %ux%u)", (void*)dst, layout, count,
@@ -143,7 +145,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyBufferToImage2(VkCommandBuffer buffer, const V
 
 VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer(VkCommandBuffer buffer, VkImage src, VkImageLayout layout, VkBuffer dst, uint32_t count,
                                                 const VkBufferImageCopy* regions) {
-    auto fn = host<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer");
+    auto fn = APKLAYER_VK_HOST_FN(PFN_vkCmdCopyImageToBuffer, hostSymbol("vkCmdCopyImageToBuffer"));
     CompressedImageInfo* info = findImage(src, nullptr);
     if (!info) return fn(buffer, src, layout, dst, count, regions);
     TRACE("vkCmdCopyImageToBuffer image %p regions %u", (void*)src, count);
@@ -171,7 +173,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer2(VkCommandBuffer buffer, const V
 
 VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer buffer, VkImage src, VkImageLayout srcLayout, VkImage dst, VkImageLayout dstLayout,
                                         uint32_t count, const VkImageCopy* regions) {
-    auto fn = host<PFN_vkCmdCopyImage>("vkCmdCopyImage");
+    auto fn = APKLAYER_VK_HOST_FN(PFN_vkCmdCopyImage, hostSymbol("vkCmdCopyImage"));
     CompressedImageInfo* from = findImage(src, nullptr);
     CompressedImageInfo* to = findImage(dst, nullptr);
     if (!from && !to) return fn(buffer, src, srcLayout, dst, dstLayout, count, regions);
@@ -208,7 +210,10 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImage2(VkCommandBuffer buffer, const VkCopyIma
 // true when the decoder ran (the app's compute state is then bound again)
 bool decode(VkCommandBuffer buffer, VkPipelineStageFlags src, VkPipelineStageFlags dst, const VkImageMemoryBarrier& barrier,
             CompressedImageInfo* info, Device* d, std::vector<VkImageMemoryBarrier>& out) {
+    uint64_t waitStart = perf::enabled() ? perf::nowNs() : 0;
     std::lock_guard<std::mutex> lock(d->decoding);
+    if (waitStart) perf::record(perf::kDecodeLockWait, perf::nowNs() - waitStart);
+    perf::Scope timing(perf::kDecodeRecord);
     bool ran = false;
     if (skipDecode()) out.push_back(barrier);
     else ran = info->decompressIfNeeded(&d->vk, buffer, src, dst, barrier, out);
@@ -222,7 +227,7 @@ VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier(VkCommandBuffer buffer, VkPipeline
                                               VkDependencyFlags flags, uint32_t memoryCount, const VkMemoryBarrier* memory,
                                               uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, uint32_t imageCount,
                                               const VkImageMemoryBarrier* images) {
-    auto fn = host<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    auto fn = APKLAYER_VK_HOST_FN(PFN_vkCmdPipelineBarrier, hostSymbol("vkCmdPipelineBarrier"));
     bool any = false;
     for (uint32_t i = 0; i < imageCount && !any; i++) any = findImage(images[i].image, nullptr) != nullptr;
     if (!any) return fn(buffer, src, dst, flags, memoryCount, memory, bufferCount, buffers, imageCount, images);
@@ -281,14 +286,28 @@ VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier2(VkCommandBuffer buffer, const VkD
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
-    VkResult result = host<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence);
+    uint64_t pixels = 0, start = 0;
+    if (perf::enabled()) {  // the decode work this submit carries, and how long the host driver's call takes
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < submits[i].commandBufferCount; j++) pixels += perf::takePixels(submits[i].pCommandBuffers[j]);
+        start = perf::nowNs();
+    }
+    VkResult result = APKLAYER_VK_HOST_FN(PFN_vkQueueSubmit, hostSymbol("vkQueueSubmit"))(queue, count, submits, fence);
+    if (pixels) perf::record(perf::kSubmit, perf::nowNs() - start, pixels);
     if (result != VK_SUCCESS || !dumping()) return result;
     for (uint32_t i = 0; i < count; i++) dumpSubmitted(queue, submits[i].commandBufferCount, submits[i].pCommandBuffers);
     return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
-    VkResult result = host<PFN_vkQueueSubmit2>("vkQueueSubmit2")(queue, count, submits, fence);
+    uint64_t pixels = 0, start = 0;
+    if (perf::enabled()) {
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++) pixels += perf::takePixels(submits[i].pCommandBufferInfos[j].commandBuffer);
+        start = perf::nowNs();
+    }
+    VkResult result = APKLAYER_VK_HOST_FN(PFN_vkQueueSubmit2, hostSymbol("vkQueueSubmit2"))(queue, count, submits, fence);
+    if (pixels) perf::record(perf::kSubmit, perf::nowNs() - start, pixels);
     if (result != VK_SUCCESS || !dumping()) return result;
     for (uint32_t i = 0; i < count; i++) {
         std::vector<VkCommandBuffer> cmds;

@@ -1,0 +1,165 @@
+From: apklayer
+Subject: [PATCH] pthread: the readiness tag (0035) for semaphores and rwlocks too; set at init; APKLAYER_COND_SIGNAL
+
+0035 replaced mincore() (one syscall, ~1 us measured here) on every mutex and condition-variable call by a tag compare. sem_post/wait/trywait/
+timedwait/clockwait/getvalue and rwlock rdlock/wrlock/unlock still asked the kernel on every call. They use the tag now (LP64: sem_t is 16
+bytes, the rwlock 56; the tag takes bytes 8..16 as for the mutex), destroy clears it, and init sets it, also for mutex and cond (the first
+use skips the check). Same semantics: an untagged object takes the old check first.
+pthread_cond_signal: still wakes all (0015); APKLAYER_COND_SIGNAL=1 selects glibc's one-waiter signal (default off, 0015's hang was not reproduced).
+
+apklayer patch: 0088 of patches/bionic_translation.
+---
+--- a/pthread_wrapper/libpthread.c	2026-12-03 14:16:04.719468045 +0100
++++ b/pthread_wrapper/libpthread.c	2026-12-03 14:16:04.720578889 +0100
+@@ -1,4 +1,5 @@
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <stdbool.h>
+ #include <unistd.h>
+ #include <memory.h>
+@@ -162,9 +163,11 @@
+ 	if (!(x)->glibc || READY_TAG(x) != ~(uintptr_t)(x)->glibc) { INIT_IF_NOT_MAPPED(x, init); READY_TAG(x) = ~(uintptr_t)(x)->glibc; } \
+ } while (0)
+ #define CLEAR_READY(x) (READY_TAG(x) = 0)
++#define SET_READY(x) (READY_TAG(x) = ~(uintptr_t)(x)->glibc)
+ #else
+ #define INIT_IF_NOT_READY(x, init) INIT_IF_NOT_MAPPED(x, init)
+ #define CLEAR_READY(x) ((void)0)
++#define SET_READY(x) ((void)0)
+ #endif
+ 
+ static bool is_mapped(void *mem, const size_t sz)
+@@ -227,6 +230,7 @@
+ 	if (IS_MAPPED(sem)) {
+ 		ret = sem_destroy(sem->glibc);
+ 		munmap(sem->glibc, sizeof(*sem->glibc));
++		CLEAR_READY(sem);
+ 	}
+ 	return ret;
+ }
+@@ -245,34 +249,35 @@
+ 	// Initializing a semaphore that has already been initialized results in underined behavior.
+ 	*sem = (bionic_sem_t){0};
+ 	sem->glibc = mmap(NULL, sizeof(*sem->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	SET_READY(sem);
+ 	return sem_init(sem->glibc, pshared, value);
+ }
+ 
+ int bionic_sem_post(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_post(sem->glibc);
+ }
+ 
+ int bionic_sem_wait(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_wait(sem->glibc);
+ }
+ 
+ int bionic_sem_trywait(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_trywait(sem->glibc);
+ }
+ 
+ int bionic_sem_timedwait(bionic_sem_t *sem, const struct timespec *abs_timeout)
+ {
+ 	assert(sem && abs_timeout);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_timedwait(sem->glibc, abs_timeout);
+ }
+ 
+@@ -281,7 +286,7 @@
+ int bionic_sem_clockwait(bionic_sem_t *sem, clockid_t clock, const struct timespec *abs_timeout)
+ {
+ 	assert(sem && abs_timeout);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_clockwait(sem->glibc, clock, abs_timeout);
+ }
+ 
+@@ -293,7 +298,7 @@
+ int bionic_sem_getvalue(bionic_sem_t *sem, int *value)
+ {
+ 	assert(sem && value);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
++	INIT_IF_NOT_READY(sem, default_sem_init);
+ 	return sem_getvalue(sem->glibc, value);
+ }
+ 
+@@ -310,6 +315,7 @@
+ 	if (IS_MAPPED(rwlock)) {
+ 		ret = pthread_rwlock_destroy(rwlock->glibc);
+ 		munmap(rwlock->glibc, sizeof(*rwlock->glibc));
++		CLEAR_READY(rwlock);
+ 	}
+ 	return ret;
+ 
+@@ -326,27 +332,28 @@
+ {
+ 	assert(rwlock);
+ 	rwlock->glibc = mmap(NULL, sizeof(*rwlock->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	SET_READY(rwlock);
+ 	return pthread_rwlock_init(rwlock->glibc, (pthread_rwlockattr_t *)attr);
+ }
+ 
+ int bionic_pthread_rwlock_rdlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
+ 	return pthread_rwlock_rdlock(rwlock->glibc);
+ }
+ 
+ int bionic_pthread_rwlock_unlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
+ 	return pthread_rwlock_unlock(rwlock->glibc);
+ }
+ 
+ int bionic_pthread_rwlock_wrlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
+ 	return pthread_rwlock_wrlock(rwlock->glibc);
+ }
+ 
+@@ -658,6 +665,7 @@
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+ 	*mutex = (bionic_mutex_t){0};
+ 	mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	SET_READY(mutex);
+ 	return pthread_mutex_init(mutex->glibc, (attr ? attr->glibc : NULL));
+ }
+ 
+@@ -774,6 +782,7 @@
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+ 	*cond = (bionic_cond_t){0};
+ 	cond->glibc = mmap(NULL, sizeof(struct apklayer_cond), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	SET_READY(cond);
+ 	return pthread_cond_init(cond->glibc, (attr ? attr->glibc : NULL));
+ }
+ 
+@@ -788,7 +797,10 @@
+ {
+ 	assert(cond);
+ 	INIT_IF_NOT_READY(cond, default_pthread_cond_init);
+-	return pthread_cond_broadcast(cond->glibc); /* apklayer patch: see docs/PATCHES.md */
++	/* apklayer patch (0015): waking every waiter is the default; APKLAYER_COND_SIGNAL=1 wakes one (glibc's own pthread_cond_signal) */
++	static int one_waiter = -1;
++	if (one_waiter < 0) { const char *e = getenv("APKLAYER_COND_SIGNAL"); one_waiter = e && e[0] == '1'; }
++	return one_waiter ? pthread_cond_signal(cond->glibc) : pthread_cond_broadcast(cond->glibc);
+ }
+ 
+ int

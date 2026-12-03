@@ -14,12 +14,16 @@
 
 #include "compressed_image_info.h"
 
+#include <atomic>
+#include <cstring>
+
 #include "gfxstream/ArraySize.h"
 #include "gfxstream/common/logging.h"
 #include "vulkan/vk_format_utils.h"
 #include "vulkan/emulated_textures/shaders/decompression_shaders.h"
 #include "vulkan/vk_format_utils.h"
 #include "vulkan/vk_enum_string_helper.h"
+#include "../../../TexturePerf.h"  // apklayer patch (round 14): per-stage timing
 
 namespace gfxstream {
 namespace host {
@@ -162,7 +166,11 @@ bool imageWillBecomeReadable(const VkImageMemoryBarrier& barrier) {
 
     // TODO(gregschlom) This doesn't take into account that the GENERAL layout is both readable and
     //  writable, so this warning could incorrectly trigger some times.
-    if (fromReadable && toWritable) {
+    // apklayer patch (round 14): Endfield makes this transition for hundreds of images in a load (860 lines in 230 s on mp100, each one a synchronous log
+    // write on the gfx thread); the first 4 and then every 512th are logged (APKLAYER_VULKAN_TEXTURE_WARN=all: every one)
+    static std::atomic<uint64_t> warned{0};
+    static const bool all = [] { const char* v = apklayer::hostGetenv("APKLAYER_VULKAN_TEXTURE_WARN"); return v && !strcmp(v, "all"); }();
+    if (fromReadable && toWritable && (all || (warned++ < 4 || warned % 512 == 0))) {
         GFXSTREAM_WARNING(
             "Compressed image is being transitioned from readable (%s) to writable (%s). This may "
             "lead to unexpected results.",
@@ -661,6 +669,7 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
     if (mDecompPipelineInitialized) {
         return VK_SUCCESS;
     }
+    apklayer::vulkan::perf::Scope timing(apklayer::vulkan::perf::kImageSetup, mMipLevels);
 
     mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType);
     if (mDecompPipeline == nullptr) {
@@ -783,6 +792,7 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                                     mDecompPipeline->pipelineLayout(), 0, 1,
                                     mDecompDescriptorSets.data() + i, 0, nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
+        apklayer::vulkan::perf::addPixels(commandBuffer, uint64_t(extent.width) * extent.height * dispatchZ);
         vk->vkCmdDispatch(commandBuffer, ceil_div(extent.width, 8), ceil_div(extent.height, 8),
                           dispatchZ);
     }

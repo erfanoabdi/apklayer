@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *const prefixes[] = {
@@ -29,6 +30,8 @@ static const char *const prefixes[] = {
 static char root_buf[PATH_MAX];
 static const char *inst_env, *own_env, *storage_env = "", *data_env = "", *host_binder_env, *host_hwbinder_env;
 static int debug_env;
+static int proc_verdict_cache_env;  /* APKLAYER_PROC_VERDICT_CACHE=on: the verdict for a /proc/<pid> is kept for 2 s while the pid's /proc directory is the same one (apklayer_proc_pid_hidden) */
+static int own_cgroup_cache_env = 1;  /* APKLAYER_PROC_CGROUP_CACHE=off: the own cgroup is read again for every /proc/<pid> probe (apklayer_proc_pid_hidden) */
 
 static const char *copy_env(const char *name, const char *fallback) { const char *v = getenv(name); return v ? strdup(v) : fallback; }
 
@@ -50,6 +53,8 @@ __attribute__((constructor)) static void read_env(void)
     storage_env = copy_env("APKLAYER_STORAGE", "");
     data_env = copy_env("APKLAYER_DATA", "");
     debug_env = getenv("APKLAYER_PATHS_DEBUG") != NULL;
+    { const char *c = getenv("APKLAYER_PROC_VERDICT_CACHE"); proc_verdict_cache_env = c && !strcmp(c, "on"); }
+    { const char *c = getenv("APKLAYER_PROC_CGROUP_CACHE"); own_cgroup_cache_env = !(c && !strcmp(c, "off")); }
     own_data_from_env();
 }
 
@@ -375,6 +380,38 @@ static int cgroup_read(long pid, char *out, size_t n)
     return 0;
 }
 
+/* apklayer patch (r13 hostside): the process's own cgroup, read at most once per second instead of once per /proc/<pid> probe. Tencent ACE walks /proc of the whole
+ * desktop on a thread of its own (Endfield on mp100: thread "Thread-1854", 3.8% of all samples of the process, 14.5% of a core, kernel path walks and readlinks);
+ * each hidden-pid check opened, read and closed /proc/<own pid>/cgroup (3 syscalls) next to the same three for the probed pid. A process's scope does not change
+ * while it runs (systemd places the app's scope before the JVM starts; a re-read after 1 s catches a move anyway). Lock-free seqlock, signal-safe: a reader that sees
+ * a write in progress reads the file itself. Cached only on success. APKLAYER_PROC_CGROUP_CACHE=off reads it every time. */
+static struct { unsigned seq; long pid; long long until_ms; char text[1024]; } own_cg;
+static int own_cgroup(long pid, char *out, size_t n)
+{
+    if (!own_cgroup_cache_env) return cgroup_read(pid, out, n);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    unsigned s1 = __atomic_load_n(&own_cg.seq, __ATOMIC_ACQUIRE);
+    if (!(s1 & 1) && own_cg.pid == pid && now < own_cg.until_ms) {
+        size_t len = strnlen(own_cg.text, sizeof own_cg.text - 1);
+        if (len < n) {
+            memcpy(out, own_cg.text, len); out[len] = 0;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&own_cg.seq, __ATOMIC_RELAXED) == s1) return 0;
+        }
+    }
+    if (cgroup_read(pid, out, n)) return -1;
+    unsigned s = __atomic_load_n(&own_cg.seq, __ATOMIC_RELAXED);
+    if (!(s & 1) && strlen(out) < sizeof own_cg.text && __atomic_compare_exchange_n(&own_cg.seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);  /* the odd seq is visible before the data stores (an acquire-only RMW does not order later stores on arm64) */
+        own_cg.pid = pid; own_cg.until_ms = now + 1000;
+        strcpy(own_cg.text, out);
+        __atomic_store_n(&own_cg.seq, s + 2, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
 /* apklayer's own tooling that shares the app's scope: the `apklayer run` wrapper and the CLI it started live in the app's systemd scope next to the app's JVMs, and
  * their command lines name the host (`/usr/lib/apklayer/cli/apklayer --no-daemon --instance default run <package>`). Android shows an app its own processes only: the
  * app's JVMs (java) stay, the host's tools (an executable named apklayer*) do not. Raw syscall: the wrappers call this. */
@@ -390,6 +427,53 @@ static int host_tool_process(long pid)
     return !strncmp(base, "apklayer", 8);
 }
 
+/* apklayer patch (r14 vkhal): per-pid verdict cache. The anti-cheat's /proc scan (Tencent ACE, thread "Thread-1854": 3.8% of the samples of Endfield, mp100) lists
+ * /proc and probes every pid again and again; each probe cost the pid's cgroup (open, read, close) and, for an app process, its exe (readlink). A verdict is
+ * kept for kVerdictTtlMs, keyed by the pid AND the identity of its /proc/<pid> directory: one newfstatat of the directory returns its ctime, which the kernel
+ * sets when the dentry's inode is made; a process that exits drops the dentry (d_invalidate in proc_flush_pid) and a reused pid gets a new inode with a new
+ * ctime, so a pid reused after the entry was made misses (it would need the same ctime tick, 1-4 ms, within the TTL, and a pid wrap-around in between). A
+ * stat that fails (the process is gone) never uses the cache. What the TTL can miss: a process of the same pid that moves cgroup or execs another binary within
+ * 2 s. Direct-mapped table, one seqlock per slot (signal-safe, lock-free); the own pid is part of the key (a fork child has its own cgroup read). Default off. */
+#define VERDICT_SLOTS 2048
+#define VERDICT_TTL_MS 2000
+static struct verdict { unsigned seq; long pid, self; long long sec, until_ms; long nsec; int hidden; } verdicts[VERDICT_SLOTS];
+
+static int stamp_pid_dir(long pid, long long *sec, long *nsec)
+{
+    char p[32];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%ld", pid);
+    apklayer_proc_raw = 1;
+    long r = syscall(SYS_newfstatat, AT_FDCWD, p, &st, 0);
+    apklayer_proc_raw = 0;
+    if (r) return -1;
+    *sec = st.st_ctim.tv_sec; *nsec = st.st_ctim.tv_nsec;
+    return 0;
+}
+
+static int verdict_lookup(long pid, long self, long long sec, long nsec, long long now, int *hidden)
+{
+    struct verdict *v = &verdicts[pid & (VERDICT_SLOTS - 1)];
+    unsigned s1 = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1) return 0;
+    long vp = v->pid, vs = v->self, vn = v->nsec; long long vsec = v->sec, vu = v->until_ms; int vh = v->hidden;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) != s1) return 0;
+    if (vp != pid || vs != self || vsec != sec || vn != nsec || now >= vu) return 0;
+    *hidden = vh;
+    return 1;
+}
+
+static void verdict_store(long pid, long self, long long sec, long nsec, long long now, int hidden)
+{
+    struct verdict *v = &verdicts[pid & (VERDICT_SLOTS - 1)];
+    unsigned s = __atomic_load_n(&v->seq, __ATOMIC_RELAXED);
+    if ((s & 1) || !__atomic_compare_exchange_n(&v->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);  /* as in own_cgroup */
+    v->pid = pid; v->self = self; v->sec = sec; v->nsec = nsec; v->until_ms = now + VERDICT_TTL_MS; v->hidden = hidden;
+    __atomic_store_n(&v->seq, s + 2, __ATOMIC_RELEASE);
+}
+
 /* whether /proc/<pid> (the digits at *name, ended by '/' or the end) is a process of another app or of the desktop */
 int apklayer_proc_pid_hidden(const char *name)
 {
@@ -399,11 +483,24 @@ int apklayer_proc_pid_hidden(const char *name)
     if (host_view || busy || !__atomic_load_n(&own_data, __ATOMIC_ACQUIRE)) return 0;
     char *end;
     long pid = strtol(name, &end, 10);
-    if (end == name || (*end && *end != '/') || pid == getpid()) return 0;
+    if (end == name || (*end && *end != '/')) return 0;
+    long self = getpid();
+    if (pid == self) return 0;
     char mine[1024], theirs[1024];
     busy = 1;
-    int hidden = !cgroup_read(getpid(), mine, sizeof mine) && strstr(mine, "/") && (cgroup_read(pid, theirs, sizeof theirs) || strcmp(mine, theirs));
-    if (!hidden && pid != getpid()) hidden = host_tool_process(pid);  /* same scope: the app's own JVMs stay, the host's tools go */
+    int hidden, stamped = 0;
+    long long sec = 0, now = 0;
+    long nsec = 0;
+    if (proc_verdict_cache_env && !stamp_pid_dir(pid, &sec, &nsec)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+        now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (verdict_lookup(pid, self, sec, nsec, now, &hidden)) { busy = 0; return hidden; }
+        stamped = 1;
+    }
+    hidden = !own_cgroup(self, mine, sizeof mine) && strstr(mine, "/") && (cgroup_read(pid, theirs, sizeof theirs) || strcmp(mine, theirs));
+    if (!hidden) hidden = host_tool_process(pid);  /* same scope: the app's own JVMs stay, the host's tools go */
+    if (stamped) verdict_store(pid, self, sec, nsec, now, hidden);
     busy = 0;
     return hidden;
 }

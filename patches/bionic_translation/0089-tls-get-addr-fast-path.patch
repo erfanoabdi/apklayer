@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Thu, 3 Dec 2026 00:00:00 +0000
+Subject: [PATCH 89/89] apklayer: tls-get-addr-fast-path
+
+bionic___tls_get_addr (every thread_local access of a library loaded by dl_bio, e.g. libberberis_arm64.so: 188 call sites in build 32, 21 in the original; TryLiteTranslateRegion alone 73) ran pthread_once + pthread_getspecific on each call: 6.7 ns. The thread's module table is now also kept in a __thread pointer (cleared by the key's destructor on the owning thread): 1.4 ns for an allocated block, same results, same slow path for a module's first access in a thread (gcc -O2 micro-benchmark, tests/bionic_translation/tls_get_addr_test.c).
+
+Also fixes two races of the slow path found by that test under ASan: the table was sized from global_module_registry.count and then filled up to a count read again (a __tls_register_module in between, i.e. a dlopen of a library with TLS while another thread makes its table: heap overflow), and the module descriptor was copied without the registry lock (the registry array may be moved by a concurrent registration).
+
+apklayer patch: patch 0089 of patches/bionic_translation.
+---
+ linker/linker_tls.c | 1 file changed, 28 insertions(+), 9 deletions(-)
+ 1 file changed
+
+diff --git a/linker/linker_tls.c b/linker/linker_tls.c
+index 52b4b47..c395207 100644
+--- a/linker/linker_tls.c
++++ b/linker/linker_tls.c
+@@ -33,11 +33,23 @@ static tls_module_registry_t global_module_registry = {
+ };
+ 
+ /* per-thread TLS module tracking key */
++struct thread_modules_table
++{
++	size_t count;
++	void *table[];
++};
++
+ static pthread_key_t tls_module_key;
+ static pthread_once_t tls_module_key_once = PTHREAD_ONCE_INIT;
+ 
++/* apklayer patch (tls-get-addr-fast-path): this thread's module table, cached so that a lookup of an already allocated block is three loads
++ * (the key's pthread_once and pthread_getspecific, two calls, ran on every thread_local access of every bionic library: libberberis alone
++ * has 190 call sites, about 100 per translated region). The key's destructor clears it on the owning thread, as the key's value is. */
++static __thread struct thread_modules_table *tls_modules_cache;
++
+ static void tls_module_key_destructor(void *ptr)
+ {
++	tls_modules_cache = NULL;
+ 	free(ptr);
+ }
+ 
+@@ -82,21 +94,25 @@ size_t __tls_register_module(void *template_base, size_t template_size, size_t s
+ 	return slot;
+ }
+ 
+-struct thread_modules_table
+-{
+-	size_t count;
+-	void *table[];
+-};
+-
+ /* look up TLS module for current thread */
+ void *__tls_get_module(size_t slot)
+ {
++	struct thread_modules_table *cached = tls_modules_cache;
++	if (__builtin_expect(cached != NULL && slot < cached->count, 1)) {
++		void *block = cached->table[slot];
++		if (__builtin_expect(block != NULL, 1))
++			return block;
++	}
++
+ 	pthread_once(&tls_module_key_once, create_tls_module_key);
+ 
+ 	// Fetch or create/grow per-thread module tracking
+ 	struct thread_modules_table *thread_modules = pthread_getspecific(tls_module_key);
+-	if (!thread_modules || thread_modules->count < global_module_registry.count) {
+-		size_t new_size = sizeof(*thread_modules) + sizeof(thread_modules->table[0]) * global_module_registry.count;
++	/* the registry grows while threads run (a library with TLS is dlopened): one snapshot of its size, or the table is sized for fewer
++	 * modules than the loop below fills (a heap overflow when __tls_register_module ran in between) */
++	size_t registered = __atomic_load_n(&global_module_registry.count, __ATOMIC_ACQUIRE);
++	if (!thread_modules || thread_modules->count < registered) {
++		size_t new_size = sizeof(*thread_modules) + sizeof(thread_modules->table[0]) * registered;
+ 		bool need_init = !thread_modules;
+ 
+ 		thread_modules = realloc(thread_modules, new_size);
+@@ -106,17 +122,20 @@ void *__tls_get_module(size_t slot)
+ 		if (need_init)
+ 			thread_modules->count = 0;
+ 
+-		while (thread_modules->count < global_module_registry.count)
++		while (thread_modules->count < registered)
+ 			thread_modules->table[thread_modules->count++] = NULL;
+ 
+ 		pthread_setspecific(tls_module_key, thread_modules);
+ 	}
++	tls_modules_cache = thread_modules;
+ 
+ 	if (slot >= thread_modules->count)
+ 		return NULL;
+ 
+ 	if (!thread_modules->table[slot]) {
++		pthread_mutex_lock(&global_module_registry.lock);  /* modules may be moved by a concurrent registration */
+ 		tls_module_desc_t desc = global_module_registry.modules[slot];
++		pthread_mutex_unlock(&global_module_registry.lock);
+ 
+ 		// Allocate thread-local storage for this module
+ 		void *tls_block = memalign(desc.align, desc.size);

@@ -8,10 +8,12 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "HostSymbols.h"
 #include "gfxstream/common/logging.h"
 #include "vulkan/emulated_textures/compressed_image_info.h"
 #include "vulkan/vk_format_utils.h"
@@ -37,6 +39,7 @@ struct Device {
     PFN_vkCmdCopyImageToBuffer2 copyImageToBuffer2 = nullptr;
     PFN_vkCmdPipelineBarrier2 pipelineBarrier2 = nullptr;
     std::unique_ptr<GpuDecompressionPipelineManager> pipelines;
+    std::thread precreate;  // APKLAYER_VULKAN_TEXTURE_PRECREATE: makes the decoder pipelines (joined by destroyed())
     std::mutex decoding;  // gfxstream's pipeline manager is not thread-safe (its callers hold the global lock)
 };
 
@@ -53,6 +56,10 @@ extern std::atomic<int> gEmulatedImages;  // 0: nothing to look up
 void* hostSymbol(const char* name);  // the host loader's export (it dispatches on the handle)
 template<class T> T host(const char* name) { return reinterpret_cast<T>(hostSymbol(name)); }
 Device* findDevice(VkDevice device);
+bool imageFilterEnabled();  // APKLAYER_VK_IMAGE_FILTER=off: every findImage takes gLock again (TextureEmulation.cpp)
+void imageAdded(VkImage image);    // the filter below: with gLock held, around the gImages insert/erase
+void imageRemoved(VkImage image);
+bool imageMaybeEmulated(VkImage image);  // false: certainly not in gImages (lock-free)
 CompressedImageInfo* findImage(VkImage image, Device** device);  // null: not emulated
 
 // a pNext chain without the given structs for the length of a host call (the app's structs are relinked back after)

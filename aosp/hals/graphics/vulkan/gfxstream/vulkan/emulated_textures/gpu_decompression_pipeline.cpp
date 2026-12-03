@@ -18,6 +18,7 @@
 #include <cstring>
 
 #include "../../../../../HostEnvironment.h"
+#include "../../../TexturePerf.h"  // apklayer patch (round 14): per-stage timing
 
 #include "gfxstream/common/logging.h"
 #include "vulkan/vk_format_utils.h"
@@ -213,7 +214,11 @@ bool GpuDecompressionPipeline::initialize() {
         .pCode = shaderData->code,
     };
     VkShaderModule shader;
-    VkResult result = mVk->vkCreateShaderModule(mDevice, &shaderInfo, nullptr, &shader);
+    VkResult result;
+    {
+        apklayer::vulkan::perf::Scope timing(apklayer::vulkan::perf::kPipelineShader);
+        result = mVk->vkCreateShaderModule(mDevice, &shaderInfo, nullptr, &shader);
+    }
     if (result != VK_SUCCESS) {
         GFXSTREAM_WARNING("GPU decompression: error calling vkCreateShaderModule: %d", result);
         return false;
@@ -227,8 +232,10 @@ bool GpuDecompressionPipeline::initialize() {
                   .pName = "main"},
         .layout = mPipelineLayout,
     };
-    result = mVk->vkCreateComputePipelines(mDevice, nullptr, 1, &computePipelineInfo, nullptr,
-                                           &mPipeline);
+    {
+        apklayer::vulkan::perf::Scope timing(apklayer::vulkan::perf::kPipelineCompute);  // the driver compiles the shader here: tens to hundreds of ms
+        result = mVk->vkCreateComputePipelines(mDevice, nullptr, 1, &computePipelineInfo, nullptr, &mPipeline);
+    }
     mVk->vkDestroyShaderModule(mDevice, shader, nullptr);
     if (result != VK_SUCCESS) {
         GFXSTREAM_WARNING("GPU decompression: error calling vkCreateComputePipelines: %d", result);
@@ -252,8 +259,12 @@ GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch*
                                                                  VkDevice device)
     : mVk(vk), mDevice(device) {}
 
+// apklayer patch (round 14): the manager is called by the decoder (under the device's decode lock) and by the pre-creation thread
+// (TextureEmulation.cpp, APKLAYER_VULKAN_TEXTURE_PRECREATE): mMutex serializes them; a decode that needs a pipeline still being made waits for it, as
+// it would have made it itself. The two set/pipeline layouts are made once (they were made again, and the old ones leaked, for every new pipeline).
 GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compressedFormat,
                                                                VkImageType imageType) {
+    std::lock_guard<std::mutex> lock(mMutex);
     auto& pipeline = mPipelines[getDecompressionShader(compressedFormat, imageType)];
     if (!pipeline) {
         VkDescriptorSetLayout descriptorSetLayout = getDescriptorSetLayout();
@@ -269,6 +280,7 @@ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compress
 }
 
 VkDescriptorSetLayout GpuDecompressionPipelineManager::getDescriptorSetLayout() {
+    if (mDescriptorSetLayout != VK_NULL_HANDLE) return mDescriptorSetLayout;
     VkDescriptorSetLayoutBinding dsLayoutBindings[] = {
         {
             .binding = 0,
@@ -309,6 +321,7 @@ VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout(VkFormat for
         pipelineLayout = &mEtc2PipelineLayout;
         pushConstant.size = sizeof(Etc2PushConstant);
     }
+    if (*pipelineLayout != VK_NULL_HANDLE) return *pipelineLayout;
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -329,6 +342,7 @@ VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout(VkFormat for
 }
 
 void GpuDecompressionPipelineManager::clear() {
+    std::lock_guard<std::mutex> lock(mMutex);
     mPipelines.clear();
     if (mVk && mDevice) {
         mVk->vkDestroyDescriptorSetLayout(mDevice, mDescriptorSetLayout, nullptr);

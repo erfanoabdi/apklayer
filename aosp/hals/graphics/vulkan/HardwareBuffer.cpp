@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "HostSymbols.h"
 #include "gralloc_handle.h"
 
 namespace apklayer::vulkan::hardware_buffer {
@@ -30,7 +31,7 @@ constexpr uint64_t kModInvalid = 0x00ffffffffffffffull;  // DRM_FORMAT_MOD_INVAL
 
 template<class T> T host(const char* name) {
     static void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    return reinterpret_cast<T>(library ? dlsym(library, name) : nullptr);
+    return reinterpret_cast<T>(apklayer::vulkan::cachedHostSymbol(library, name));
 }
 
 struct Device {

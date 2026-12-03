@@ -1,0 +1,236 @@
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -17,6 +17,7 @@
+ #include <gelf.h>
+ #include <link.h>
+ #include <pthread.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -167,6 +168,46 @@
+ 
+ #define MIN(a, b) (((a) < (b)) ? (a) : (b))
+ 
++/* apklayer patch (0087): positive results of dlsym(RTLD_DEFAULT or one of our handles, name), as the render thread asks for the same few
++ * hundred names again and again (each miss of the cache is two host dlsym calls and a walk of every library's hash table). An entry
++ * counts only for the lookup generation it was made in (linker.c: bumped when a soinfo is added, linked or freed); the key has the
++ * caller's namespace too. Host handles and RTLD_NEXT (depends on the caller's place) are not cached. All under apkenv_dl_lock.
++ * Switch off: APKLAYER_DLSYM_CACHE=0. */
++#define DLSYM_CACHE_SLOTS 256
++#define DLSYM_CACHE_NAME 120
++static struct dlsym_cache_entry {
++	unsigned long gen;
++	void *handle, *ret;
++	bool app;
++	char name[DLSYM_CACHE_NAME];
++} dlsym_cache[DLSYM_CACHE_SLOTS];
++
++static struct dlsym_cache_entry *dlsym_cache_slot(void *handle, const char *symbol, size_t len)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		const char *e = getenv("APKLAYER_DLSYM_CACHE");
++		enabled = !(e && e[0] == '0');
++	}
++	if (!enabled || len >= DLSYM_CACHE_NAME)
++		return NULL;
++	uint32_t h = 2166136261u ^ (uint32_t)((uintptr_t)handle >> 4);
++	for (size_t i = 0; i < len; i++)
++		h = (h ^ (unsigned char)symbol[i]) * 16777619u;
++	return &dlsym_cache[h % DLSYM_CACHE_SLOTS];
++}
++
++static void dlsym_cache_put(struct dlsym_cache_entry *e, void *handle, const char *symbol, bool app, void *ret)
++{
++	if (!e)
++		return;
++	e->gen = apkenv_lookup_generation;
++	e->handle = handle;
++	e->ret = ret;
++	e->app = app;
++	strcpy(e->name, symbol);
++}
++
+ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *caller)
+ {
+ 	(void)caller;
+@@ -193,6 +234,21 @@
+ 		goto err;
+ 	}
+ 
++	struct dlsym_cache_entry *ce = NULL;
++	bool ce_app = false;
++	if (handle != RTLD_NEXT && (handle == RTLD_DEFAULT || do_we_have_this_handle(handle))) {
++		size_t len = strlen(symbol);
++		ce = dlsym_cache_slot(handle, symbol, len);
++		if (ce) {
++			ce_app = apkenv_in_app_namespace(caller);
++			if (ce->gen == apkenv_lookup_generation && ce->handle == handle && ce->app == ce_app && !strcmp(ce->name, symbol)) {
++				void *ret = ce->ret;
++				pthread_mutex_unlock(&apkenv_dl_lock);
++				return ret;
++			}
++		}
++	}
++
+ 	char wrap_sym_name[1024] = {'b', 'i', 'o', 'n', 'i', 'c', '_'};
+ 	memcpy(wrap_sym_name + 7, symbol, MIN(sizeof(wrap_sym_name) - 7, strlen(symbol)));
+ 
+@@ -228,6 +284,7 @@
+ 	if ((sym = dlsym(RTLD_DEFAULT, wrap_sym_name))) {
+ 		pthread_mutex_unlock(&apkenv_dl_lock);
+ 		verbose("RTLD_DEFAULT: found bionic_ version");
++		dlsym_cache_put(ce, handle, symbol, ce_app, sym);
+ 		return wrapper_create(symbol, sym);
+ 	} else {
+ 		verbose("RTLD_DEFAULT: haven't found bionic_ nor system version; dlerror: >%s<", dlerror());
+@@ -238,6 +295,7 @@
+ 		if (!sym) { /* apklayer patch: the host libraries too, as Android's RTLD_DEFAULT finds libc's symbols (glibc's here) */
+ 			void *host = apkenv_in_app_namespace(caller) && apkenv_app_symbol_hidden(symbol) ? NULL : dlsym(RTLD_DEFAULT, symbol);
+ 			if (host) {
++				dlsym_cache_put(ce, handle, symbol, ce_app, host);
+ 				pthread_mutex_unlock(&apkenv_dl_lock);
+ 				return wrapper_create(symbol, host);
+ 			}
+@@ -269,6 +327,7 @@
+ 
+ 		if (likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
+ 			intptr_t ret = sym->st_value + found->base;
++			dlsym_cache_put(ce, handle, symbol, ce_app, (void *)ret);
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			return wrapper_create((char *)symbol, (void *)ret);
+ 		}
+diff --git a/linker/linker.c b/linker/linker.c
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -134,15 +134,27 @@
+ static soinfo *apkenv_somain; /* main process, always the one after apkenv_libdl_info */
+ #endif
+ 
+-bool do_we_have_this_handle(void *handle)
++/* apklayer patch (0087): dlsym/dlopen ask "is this a soinfo of ours" and "which library holds this address" on every call (Unity's render
++ * thread: 0.5% of all samples in a profile, two linear walks of the whole list). Pool slot s is in apkenv_solist exactly while
++ * apkenv_in_list[s] (set in apkenv_alloc_info, cleared in apkenv_free_info, under apkenv_dl_lock); apkenv_libdl_info always is. */
++static bool apkenv_in_list[SO_MAX];
++/* bumped whenever the set of symbols a lookup sees can change (a soinfo is added, finished linking or removed): dlfcn.c's result cache */
++unsigned long apkenv_lookup_generation = 1;
++
++static inline int apkenv_pool_slot(const void *p)
+ {
+-	soinfo *si;
+-	for (si = apkenv_solist; si != NULL; si = si->next) {
+-		if (si == handle)
+-			return true;
+-	}
++	uintptr_t d = (uintptr_t)p - (uintptr_t)apkenv_sopool;
++	if ((uintptr_t)p < (uintptr_t)apkenv_sopool || d >= sizeof(apkenv_sopool) || d % sizeof(soinfo))
++		return -1;
++	return (int)(d / sizeof(soinfo));
++}
+ 
+-	return false;
++bool do_we_have_this_handle(void *handle)
++{
++	if (handle == &apkenv_libdl_info)
++		return true;
++	int slot = apkenv_pool_slot(handle);
++	return slot >= 0 && __atomic_load_n(&apkenv_in_list[slot], __ATOMIC_RELAXED);
+ }
+ 
+ static inline int apkenv_validate_soinfo(soinfo *si)
+@@ -364,6 +376,8 @@
+ 	si->next = NULL;
+ 	si->refcount = 0;
+ 	apkenv_sonext = si;
++	apkenv_in_list[si - apkenv_sopool] = true;
++	apkenv_lookup_generation++;
+ 
+ 	TRACE("%5d name %s: allocated soinfo @ %p\n", apkenv_pid, name, si);
+ 	return si;
+@@ -400,6 +414,8 @@
+ 		apkenv_sonext = prev;
+ 	si->next = apkenv_freelist;
+ 	apkenv_freelist = si;
++	apkenv_in_list[si - apkenv_sopool] = false;
++	apkenv_lookup_generation++;
+ }
+ 
+ /* For a given PC, find the .so that it belongs to.
+@@ -826,10 +842,18 @@
+ 
+ soinfo *apkenv_find_containing_library(const void *addr)
+ {
+-	soinfo *si;
++	/* apklayer patch (0087): the thread's last hit first (a thread calls dlsym/dlopen from the same few libraries); a slot that
++	 * was freed or reused fails the in-list or range test, and the libraries do not overlap, so the answer is the list walk's */
++	static __thread soinfo *last;
++	soinfo *si = last;
++	int slot;
++	if (si && (slot = apkenv_pool_slot(si)) >= 0 && __atomic_load_n(&apkenv_in_list[slot], __ATOMIC_RELAXED) &&
++	    (intptr_t)addr >= si->base && (intptr_t)addr - si->base < si->size)
++		return si;
+ 
+ 	for (si = apkenv_solist; si != NULL; si = si->next) {
+ 		if ((intptr_t)addr >= si->base && (intptr_t)addr - si->base < si->size) {
++			last = si;
+ 			return si;
+ 		}
+ 	}
+@@ -3138,6 +3162,7 @@
+ 	apkenv_create_latehook_wrappers(si);
+ 
+ 	si->flags |= FLAG_LINKED;
++	apkenv_lookup_generation++;
+ 	DEBUG("[ %5d finished linking %s ]\n", apkenv_pid, si->name);
+ 
+ #if 0
+diff --git a/linker/linker.h b/linker/linker.h
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -306,5 +306,7 @@
+ int apkenv_add_sopath(const char *path);
+ 
+ bool do_we_have_this_handle(void *handle);
++/* apklayer patch (0087): see linker.c */
++extern unsigned long apkenv_lookup_generation;
+ 
+ #endif
+diff --git a/tests/dlsym_cache_test.c b/tests/dlsym_cache_test.c
+new file mode 100644
+--- /dev/null
++++ b/tests/dlsym_cache_test.c
+@@ -0,0 +1,22 @@
++/* host check: bionic_dlsym(RTLD_DEFAULT, ...) gives the same answer cached and uncached, and a miss stays a miss. */
++#include <dlfcn.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++void *bionic_dlsym(void *, const char *);
++void *bionic_dlopen(const char *, int);
++int bionic_dlclose(void *);
++int main(void) {
++	void *a = bionic_dlsym(RTLD_DEFAULT, "getpid"), *b = bionic_dlsym(RTLD_DEFAULT, "getpid");
++	void *n1 = bionic_dlsym(RTLD_DEFAULT, "no_such_symbol_xyz"), *n2 = bionic_dlsym(RTLD_DEFAULT, "no_such_symbol_xyz");
++	if (!a || a != b || a != dlsym(RTLD_DEFAULT, "getpid") || n1 || n2) { puts("FAIL default"); return 1; }
++	void *h = bionic_dlopen("libm.so.6", RTLD_NOW);
++	void *c = h ? bionic_dlsym(h, "cos") : 0;
++	if (!h || !c || c != dlsym(h, "cos") || c != bionic_dlsym(h, "cos")) { puts("FAIL handle"); return 1; }
++	bionic_dlclose(h);
++	struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
++	for (int i = 0; i < 200000; i++) bionic_dlsym(RTLD_DEFAULT, i & 1 ? "getpid" : "malloc");
++	clock_gettime(CLOCK_MONOTONIC, &t1);
++	printf("PASS %.1f ns/call\n", ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 200000);
++	return 0;
++}
+diff --git a/tests/meson.build b/tests/meson.build
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -42,3 +42,6 @@
+ 		'LINKER_IGNORE_UNKNOWN_RELOCS='
+ 	],
+ )
++
++dlsym_cache_test = executable('dlsym_cache_test', 'dlsym_cache_test.c', link_with: dl_bio)
++test('dlsym_cache', dlsym_cache_test)

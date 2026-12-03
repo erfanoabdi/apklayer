@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "goldfish_vk_dispatch.h"
@@ -90,7 +91,7 @@ enum class AstcDecoder{Old, NewRgb, NewBc3};
 // Acts as a cache for GpuDecompressionPipeline objects
 // Currently no eviction strategy, but the maximum number of entries is bounded by the number of
 // compressed formats that we emulate.
-// Thread-safety: not thread safe. Access to members of this class must be synchronized externally.
+// Thread-safety: get() and clear() are serialized by an internal mutex (apklayer patch, round 14).
 class GpuDecompressionPipelineManager {
    public:
     // TODO(gregschlom) remove this once we fully remove the old decoder
@@ -118,6 +119,7 @@ class GpuDecompressionPipelineManager {
     VkDescriptorSetLayout getDescriptorSetLayout();
     VkPipelineLayout getPipelineLayout(VkFormat format);
 
+    std::mutex mMutex;  // apklayer patch (round 14), see get()
     std::unordered_map<const ShaderData*, std::unique_ptr<GpuDecompressionPipeline>> mPipelines;
 
     VulkanDispatch* mVk = nullptr;

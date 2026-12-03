@@ -3,6 +3,9 @@
 // Follows gfxstream's VkDecoderGlobalState (on_vkCreateImage, on_vkBindImageMemory, on_vkCreateImageView, the format queries).
 #include "TextureState.h"
 
+#include "HostSymbols.h"
+#include "TexturePerf.h"
+
 #include <dlfcn.h>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +23,7 @@ std::atomic<int> gEmulatedImages{0};
 
 void* hostSymbol(const char* name) {
     static void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    return library ? dlsym(library, name) : nullptr;
+    return apklayer::vulkan::cachedHostSymbol(library, name);  // HostSymbols.h: the wrappers call this on every vkCmd*
 }
 
 Device* findDevice(VkDevice device) {
@@ -29,8 +32,24 @@ Device* findDevice(VkDevice device) {
     return it == gDevices.end() ? nullptr : it->second.get();
 }
 
+// A counting filter over the emulated images' handles (apklayer patch, round 14): the barrier, copy and bind wrappers ask findImage about EVERY image of the
+// app, and nearly all are not emulated (Endfield: 250 emulated images among thousands of barriers per frame, every one of them took the global gLock, which
+// the other render threads and the command-buffer map share). A handle whose bucket counts 0 is certainly not in gImages. The counts change under gLock,
+// before the insert and after the erase, so a handle the app can use (its vkCreateImage has returned) is counted. 16384 buckets of 2 bytes, ~1.5% false
+// positives at 250 images (they take the lock as before). APKLAYER_VK_IMAGE_FILTER=off: every lookup takes the lock.
+namespace {
+constexpr size_t kFilterBuckets = 16384;
+std::atomic<uint16_t> gFilter[kFilterBuckets];
+inline size_t filterBucket(VkImage image) { return (size_t)(((uint64_t)image * 0x9E3779B97F4A7C15ull) >> 50); }
+}  // namespace
+void imageAdded(VkImage image) { gFilter[filterBucket(image)].fetch_add(1, std::memory_order_acq_rel); }
+void imageRemoved(VkImage image) { gFilter[filterBucket(image)].fetch_sub(1, std::memory_order_acq_rel); }
+bool imageMaybeEmulated(VkImage image) { return gFilter[filterBucket(image)].load(std::memory_order_acquire) != 0; }
+
 CompressedImageInfo* findImage(VkImage image, Device** device) {
     if (gEmulatedImages.load(std::memory_order_relaxed) == 0 || image == VK_NULL_HANDLE) return nullptr;
+    static const bool filter = imageFilterEnabled();
+    if (filter && !imageMaybeEmulated(image)) return nullptr;
     std::lock_guard<std::mutex> lock(gLock);
     auto it = gImages.find(image);
     if (it == gImages.end()) return nullptr;
@@ -69,6 +88,10 @@ struct Emulation { bool astc = false, etc2 = false; };
 bool tracing() {
     static const bool on = [] { const char* v = environment("APKLAYER_VULKAN_TEXTURE_TRACE"); return v && *v && strcmp(v, "0"); }();
     return on;
+}
+bool imageFilterEnabled() {
+    const char* v = environment("APKLAYER_VK_IMAGE_FILTER");
+    return !(v && !strcmp(v, "off"));
 }
 // APKLAYER_VULKAN_TEXTURE_TRACE=nodecode (diagnostic): traced, and the decoder never runs (the app's barrier reaches the decoded image as is)
 bool skipDecode() {
@@ -256,6 +279,7 @@ VKAPI_ATTR void VKAPI_CALL getDeviceImageMemoryRequirements(VkDevice device, con
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL bindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+    perf::Scope timing(perf::kImageBind);
     VkResult result = host<PFN_vkBindImageMemory>("vkBindImageMemory")(device, image, memory, offset);
     Device* d = nullptr;
     CompressedImageInfo* info = findImage(image, &d);
@@ -271,6 +295,7 @@ VKAPI_ATTR VkResult VKAPI_CALL bindImageMemory2(VkDevice device, uint32_t count,
     bool any = false;
     for (uint32_t i = 0; i < count && !any; i++) any = findImage(binds[i].image, nullptr) != nullptr;
     if (!any) return d->bindImageMemory2(device, count, binds);
+    perf::Scope timing(perf::kImageBind, count);
     for (uint32_t i = 0; i < count; i++) {  // one at a time, as gfxstream's performBindImageMemory
         VkResult result = d->bindImageMemory2(device, 1, &binds[i]);
         CompressedImageInfo* info = findImage(binds[i].image, nullptr);
@@ -343,6 +368,17 @@ void prepare(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, DeviceRe
         if (link->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) clear(&reinterpret_cast<const VkPhysicalDeviceFeatures2*>(link)->features);
 }
 
+// APKLAYER_VULKAN_TEXTURE_PRECREATE=astc|all|off (default off, round 14): a worker thread makes the ASTC (and with "all" the ETC2) 2D decoder pipeline at device
+// creation instead of the app's gfx thread at its first decode. The output is the same; the manager is locked, a decode meanwhile waits for it.
+int precreateMode() {
+    static const int mode = [] {
+        const char* v = environment("APKLAYER_VULKAN_TEXTURE_PRECREATE");
+        if (!v) return 0;
+        return !strcmp(v, "all") ? 2 : (!strcmp(v, "astc") || !strcmp(v, "on") || !strcmp(v, "1")) ? 1 : 0;
+    }();
+    return mode;
+}
+
 void created(VkPhysicalDevice physical, VkDevice device, DeviceRequest* request, VkResult result) {
     for (int i = 0; i < request->count; i++) *request->cleared[i] = VK_TRUE;
     Emulation e = emulation(physical);
@@ -369,6 +405,17 @@ void created(VkPhysicalDevice physical, VkDevice device, DeviceRequest* request,
     d->copyImageToBuffer2 = reinterpret_cast<PFN_vkCmdCopyImageToBuffer2>(get("vkCmdCopyImageToBuffer2", "vkCmdCopyImageToBuffer2KHR"));
     d->pipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(get("vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR"));
     d->pipelines = std::make_unique<GpuDecompressionPipelineManager>(&d->vk, device);
+    if (precreateMode()) {  // the first decode of a game finds the pipeline made (the driver's compile of the decoder shader is off the gfx thread)
+        Device* raw = d.get();
+        d->precreate = std::thread([raw] {
+            perf::Scope timing(perf::kImageSetup, 0);  // reported as image.setup items=0: the pre-creation's own time
+            if (raw->astc) raw->pipelines->get(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_2D);  // all 2D ASTC formats share this pipeline
+            if (raw->etc2 && precreateMode() == 2) {
+                raw->pipelines->get(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_TYPE_2D);
+                raw->pipelines->get(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_TYPE_2D);
+            }
+        });
+    }
     std::lock_guard<std::mutex> lock(gLock);
     gDevices[device] = std::move(d);
 }
@@ -385,12 +432,14 @@ void destroyed(VkDevice device) {
         for (auto image = gImages.begin(); image != gImages.end();) {
             if (image->second.device == d.get()) {
                 leftovers.push_back(std::move(image->second.info));
+                imageRemoved(image->first);
                 image = gImages.erase(image);
                 gEmulatedImages--;
             } else ++image;
         }
         forgetCommands(d.get());
     }
+    if (d->precreate.joinable()) d->precreate.join();  // before anything of the device goes
     for (auto& info : leftovers) info->destroy(&d->vk);  // images the app did not destroy (a device may only be destroyed without any)
     d->pipelines->clear();
 }
@@ -398,6 +447,7 @@ void destroyed(VkDevice device) {
 bool createImage(VkDevice device, const VkImageCreateInfo* create, VkImage* image, VkResult* result) {
     Device* d = findDevice(device);
     if (!d || !emulated({d->astc, d->etc2}, create->format)) return false;
+    perf::Scope timing(perf::kImageCreate, create->mipLevels);
     auto info = std::make_unique<CompressedImageInfo>(device, *create, d->pipelines.get());
     VkImageCreateInfo output = info->getOutputCreateInfo(*create);
     // a format list naming the compressed format does not fit the decoded image: dropped (MUTABLE_FORMAT allows the views made here)
@@ -412,12 +462,16 @@ bool createImage(VkDevice device, const VkImageCreateInfo* create, VkImage* imag
     info->setOutputImage(*image);
     info->createCompressedMipmapImages(&d->vk, output);
     std::lock_guard<std::mutex> lock(gLock);
+    imageAdded(*image);  // before the insert: findImage's filter must never miss an image in the map
     gImages[*image] = {d, std::move(info)};
     gEmulatedImages++;
     return true;
 }
 
 bool destroyImage(VkDevice, VkImage image) {
+    if (gEmulatedImages.load(std::memory_order_relaxed) == 0) return false;  // nothing emulated: vkDestroyImage of every other image skips the lock
+    static const bool filter = imageFilterEnabled();
+    if (filter && !imageMaybeEmulated(image)) return false;
     std::unique_ptr<CompressedImageInfo> info;
     Device* d;
     {
@@ -428,6 +482,7 @@ bool destroyImage(VkDevice, VkImage image) {
         d = it->second.device;
         info = std::move(it->second.info);
         gImages.erase(it);
+        imageRemoved(image);
         gEmulatedImages--;
     }
     info->destroy(&d->vk);  // the block images, the decoder's views and descriptors, and the output image

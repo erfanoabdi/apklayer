@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "DeviceSelect.h"
+#include "HostSymbols.h"
 #include "HardwareBuffer.h"
 #include "TextureEmulation.h"
 #include "gralloc_handle.h"
@@ -35,7 +36,7 @@ void* hostLibrary() {
     return library;
 }
 template<class T> T host(const char* name) {
-    return reinterpret_cast<T>(hostLibrary() ? dlsym(hostLibrary(), name) : nullptr);
+    return reinterpret_cast<T>(apklayer::vulkan::cachedHostSymbol(hostLibrary(), name));
 }
 
 
