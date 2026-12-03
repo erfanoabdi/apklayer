@@ -1,0 +1,114 @@
+From 6ad6c13f9f16d22ad44a6f1647b4a592f17a7a6c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: guardchecks-r13
+
+---
+ .../lite_translate_region_backcond_tests.cc   | 31 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 30 +++++++++++++++---
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
+index 62061a8..097964d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
+@@ -20,6 +20,7 @@ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_backcond_override;
+ extern std::atomic<int> g_lite_ret_cont_unchecked_override;
++extern std::atomic<int> g_lite_ret_nocheck_override;  // apklayer patch (r13 guardchecks)
+ 
+ namespace {
+ 
+@@ -192,6 +193,36 @@ TEST_F(Arm64LiteRetContTest, ContinuationHasNoPendingTestAndOffSwitchKeepsIt) {
+   }
+ }
+ 
++// apklayer patch (r13 guardchecks): a RET site with its own fast path (lite_outline off) carries one pending-signals test, none with
++// berberis.lite_ret_nocheck=on (default off).
++class Arm64LiteRetNoCheckTest : public Arm64LiteRetContTest {
++ protected:
++  void TearDown() override {
++    g_lite_ret_nocheck_override = -1;
++    Arm64LiteRetContTest::TearDown();
++  }
++
++  int RetCmps(int mode) {
++    alignas(64) static const uint32_t code[] = {0xd65f03c0 /* ret */, 0xd503201f};
++    g_lite_ret_nocheck_override = mode;
++    GuestAddr a = ToGuestAddr(code);
++    MachineCode machine_code;
++    LiteTranslateParams params{.end_pc = a + 4, .allow_dispatch = true, .allow_chaining = true};
++    params.lite_native_call = true;
++    params.lite_outline = false;
++    auto [success, stop_pc] = TryLiteTranslateRegion(a, &machine_code, params);
++    EXPECT_TRUE(success);
++    return CountPendingCmp(machine_code.AddrAs<uint8_t>(0), machine_code.install_size());
++  }
++};
++
++TEST_F(Arm64LiteRetNoCheckTest, OnDropsExactlyTheRetFastPathTest) {
++  const int off = RetCmps(0);
++  const int on = RetCmps(1);
++  EXPECT_GE(off, 1);
++  EXPECT_EQ(on, off - 1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 133a3e0..e05cedd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -846,6 +846,24 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+   ExitRegion(target, /* check_pending_signals */ target <= GetInsnAddr());
+ }
+ 
++// apklayer patch (r13 guardchecks): berberis.lite_ret_nocheck (BERBERIS_LITE_RET_NOCHECK=on), OFF unless "on": the RET hit path (RET stub, per-site
++// EmitNativeRet) carries no pending-signals test. Argument (as 0195 for forward exits): a RET hit pops a frame some BL of this thread pushed, and
++// a BL is a forward chained exit (unchecked) or a backward one (checked); every other lower-going transfer (backward B / B.cond / loop back-edge,
++// BR/BLR/indirect, a miss or empty stack at the RET) keeps its test. A cycle of guest code that visits its lowest pc m must arrive there by a lower-going
++// transfer; by RET only if the BL site m - 4 is in the cycle too (it pushed that frame), which contradicts m being the lowest. So every unbounded
++// run passes a checked exit, a signal waits at most one acyclic stretch more. Saves cmp [mem],imm8 + jcc (2 uops) per RET. Off by default: the
++// tests that pin "pending at a RET that would match leaves" (NativeCallPendingSignalOnBlAndRet) describe the old behaviour.
++std::atomic<int> g_lite_ret_nocheck_override{-1};  // tests: -1 follow the setting, 0 off, 1 on (read when a RET site is emitted; the shared stub follows the setting)
++static bool LiteRetNoCheckEnabled() {
++  const int override_value = g_lite_ret_nocheck_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_RET_NOCHECK", "berberis.lite_ret_nocheck");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0170): the shared outline helpers, defined below next to the 0129 stubs.
+ struct LiteOutlineStubs {
+   HostCodeAddr push = kNullHostCodeAddr;
+@@ -1278,8 +1296,10 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     // 14 byte absolute jump with a TAKEN branch. Lean: a not-taken jne to a label, the absolute jump to the resync stub sits after the slow path.
+     const bool lean = GetLiteRetLean();
+     A::Label* to_resync = as.MakeLabel();
+-    as.Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+-    as.Jcc(Condition::kEqual, *slow);
++    if (!LiteRetNoCheckEnabled()) {  // apklayer patch (r13 guardchecks)
++      as.Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++      as.Jcc(Condition::kEqual, *slow);
++    }
+     as.Movq(as.rcx, {.base = A::rbp, .disp = sdepth});
+     as.Cmpq(as.rcx, int32_t{0});
+     as.Jcc(Condition::kEqual, *slow);
+@@ -1480,8 +1500,10 @@ void LiteTranslator::EmitNativeRet() {
+   Assembler::Label* slow = as_.MakeLabel();
+   const int32_t sdepth = NativeSdepthOff();
+   const int32_t end = NativeShadowEnd();
+-  as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+-  as_.Jcc(Condition::kEqual, *slow);
++  if (!LiteRetNoCheckEnabled()) {  // apklayer patch (r13 guardchecks)
++    as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as_.Jcc(Condition::kEqual, *slow);
++  }
+   as_.Movq(as_.rcx, {.base = Assembler::rbp, .disp = sdepth});
+   as_.Cmpq(as_.rcx, int32_t{0});
+   as_.Jcc(Condition::kEqual, *slow);

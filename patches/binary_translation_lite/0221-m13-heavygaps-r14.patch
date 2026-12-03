@@ -1,0 +1,170 @@
+From a0c774f5aa698e6a437864c985fc37fecb2f420b Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: heavygaps-r14
+
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 50 +++++++++++++++-
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 59 +++++++++++++++++++
+ 2 files changed, 107 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 20dce45..99ab966 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -23,6 +23,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>
+ 
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/backend/common/machine_ir.h"
+@@ -39,6 +40,27 @@ namespace berberis {
+ 
+ namespace {
+ 
++// apklayer patch (tiergaps): BERBERIS_TIER_GAPS=off (property berberis.tier_gaps) turns off the heavy-tier lowerings added to close gaps against
++// lite (LDR S/D/Q literal, MRS of the constant / cached system registers): the regions bail to lite as before. Semantics-preserving: ON.
++bool TierGapsEnabled() {
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_TIER_GAPS", "berberis.tier_gaps");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// CNTFRQ_EL0 as lite and the interpreter return it (19.2 MHz unless the knob sets another). MIDR_EL1 stays a bail (it is startup-only, and the
++// unit tests use it as the stable bailing instruction).
++uint64_t TierGapsCntfrq() {
++  static const uint64_t frq = [] {
++    ConfigStr cfg("BERBERIS_CNTFRQ", "berberis.cntfrq");
++    if (cfg.get() != nullptr && strtoull(cfg.get(), nullptr, 10) > 0) return static_cast<uint64_t>(strtoull(cfg.get(), nullptr, 10));
++    return uint64_t{19200000};
++  }();
++  return frq;
++}
++
+ // Process-global heavy-tier bail histogram. Relaxed atomics: best-effort
+ // diagnostic counters, not a synchronization point. Only mutated under
+ // Tracing::IsOn(), so production builds never touch it.
+@@ -3589,6 +3611,20 @@ Register HeavyOptimizerFrontend::Mrs(Decoder::SystemReg sysreg) {
+     }
+     return res;
+   }
++  if (TierGapsEnabled()) {  // apklayer patch (tiergaps): the reads lite resolves inline (same values as lite and the interpreter)
++    switch (sysreg) {
++      case Decoder::SystemReg::kTpidrroEl0: return GetImm(0);
++      case Decoder::SystemReg::kCtrEl0: return GetImm(0x8444c004ULL);
++      case Decoder::SystemReg::kDczidEl0: return GetImm(0x10ULL);
++      case Decoder::SystemReg::kCntfrqEl0: return GetImm(TierGapsCntfrq());
++      case Decoder::SystemReg::kFpcr: {
++        if (!success()) return AllocTempReg();
++        return std::get<0>(Gen<x86_64::MovlRegOp>(  // 32-bit load zero-extends, as lite's Movl
++            {.base = x86_64::kMachineRegRBP, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.cached_fpcr))}));
++      }
++      default: break;
++    }
++  }
+   UndefinedReturningReg();
+   UNUSED_ARGS(sysreg);
+   return AllocTempReg();
+@@ -5811,9 +5847,19 @@ void HeavyOptimizerFrontend::SimdModifiedImm(const Decoder::SimdModifiedImmArgs&
+   }
+ }
+ 
++// apklayer patch (tiergaps): LDR S/D/Q (literal) was a bail (every region with an `ldr q0, label` stayed lite: 142k such words in libunity.so,
++// 1.48M in libil2cpp.so, 2.3% / 1.8% of their code words). The address is the instruction's own pc plus a constant, so it is the
++// SimdLoadStoreImm load at disp 0 from a materialized address (mirrors lite_translator_simd_fp_misc.inc::SimdLoadLiteral).
+ void HeavyOptimizerFrontend::SimdLoadLiteral(const Decoder::SimdLoadLiteralArgs& args) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(args);
++  if (!TierGapsEnabled()) {
++    UndefinedReturningVoid();
++    return;
++  }
++  if (!success()) {
++    return;
++  }
++  SimdLoadStoreImm({.rt = args.rt, .rn = 0, .offset = 0, .size = args.size, .is_store = false},
++                   GetImm(static_cast<uint64_t>(GetInsnAddr() + args.offset)));
+ }
+ 
+ void HeavyOptimizerFrontend::EmitSimdLoadStoreNarrow(bool is_store,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index c584584..32e7f65 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -491,6 +491,12 @@ constexpr uint32_t LdrswLiteral(uint8_t rt, int32_t off) {
+   uint32_t imm19 = static_cast<uint32_t>(off / 4) & 0x7FFFF;
+   return 0x98000000 | (imm19 << 5) | rt;
+ }
++// LDR St/Dt/Qt, label (SIMD&FP literal): opc 00 = S, 01 = D, 10 = Q.
++constexpr uint32_t LdrSimdLiteral(uint8_t opc, uint8_t rt, int32_t off) {
++  uint32_t imm19 = static_cast<uint32_t>(off / 4) & 0x7FFFF;
++  return 0x1C000000 | (static_cast<uint32_t>(opc) << 30) | (imm19 << 5) | rt;
++}
++static_assert(LdrSimdLiteral(2, 0, 16) == 0x9C000080u);  // ldr q0, #16
+ 
+ // --- Conditional select / compare encoders (same forms as the lite-translator
+ // tests). cond is the 4-bit ARM condition (kCond* above).
+@@ -1757,6 +1763,59 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, MrsTpidrEl0) {
+   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1234567890ABCDEFULL});
+ }
+ 
++// apklayer patch (tiergaps): MRS of the constant / cached system registers lite resolves inline (the same values as lite and the interpreter).
++TEST_F(Arm64HeavyOptimizerFrontendTest, MrsConstantSystemRegisters) {
++  static const struct { uint32_t insn; uint64_t expected; } kCases[] = {
++      {0xD53B0020, 0x8444c004},  // MRS X0, CTR_EL0
++      {0xD53B00E0, 0x10},        // MRS X0, DCZID_EL0
++      {0xD53BD060, 0},           // MRS X0, TPIDRRO_EL0
++      {0xD53BE000, 19200000},    // MRS X0, CNTFRQ_EL0
++      {0xD53B4400, 0x01400000},  // MRS X0, FPCR
++  };
++  for (const auto& c : kCases) {
++    static uint32_t code[1];
++    code[0] = c.insn;
++    state_.cpu.x[0] = 0xABABABABABABABABULL;
++    state_.cpu.cached_fpcr = 0x01400000;
++    state_.cpu.insn_addr = ToGuestAddr(code);
++    ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code))) << std::hex << c.insn;
++    EXPECT_EQ(state_.cpu.x[0], c.expected) << std::hex << c.insn;
++  }
++}
++
++// apklayer patch (tiergaps): LDR S/D/Q (literal) lowers in the heavy tier; the unused lanes are zeroed.
++TEST_F(Arm64HeavyOptimizerFrontendTest, LdrQLiteral) {
++  alignas(16) static const uint32_t code[] = {LdrSimdLiteral(2, 0, 16), 0xD503201Fu, 0xD503201Fu, 0xD503201Fu,
++                                               0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
++  std::memset(&state_.cpu.v[0], 0xAB, 16);
++  state_.cpu.insn_addr = ToGuestAddr(code);
++  ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + 4));
++  EXPECT_EQ(0, std::memcmp(&state_.cpu.v[0], &code[4], 16));
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, LdrDLiteralZeroesUpper) {
++  alignas(16) static const uint32_t code[] = {LdrSimdLiteral(1, 1, 8), 0xD503201Fu, 0x11223344u, 0x55667788u};
++  std::memset(&state_.cpu.v[1], 0xAB, 16);
++  state_.cpu.insn_addr = ToGuestAddr(code);
++  ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + 4));
++  uint64_t r[2];
++  std::memcpy(r, &state_.cpu.v[1], 16);
++  EXPECT_EQ(r[0], uint64_t{0x5566778811223344ULL});
++  EXPECT_EQ(r[1], uint64_t{0});
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, LdrSLiteralZeroesUpperBackward) {
++  // A backward (negative) offset: the literal precedes the load.
++  alignas(16) static const uint32_t code[] = {0xAABBCCDDu, 0xD503201Fu, LdrSimdLiteral(0, 2, -8)};
++  std::memset(&state_.cpu.v[2], 0xAB, 16);
++  state_.cpu.insn_addr = ToGuestAddr(&code[2]);
++  ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(&code[2]) + 4));
++  uint32_t r[4];
++  std::memcpy(r, &state_.cpu.v[2], 16);
++  EXPECT_EQ(r[0], uint32_t{0xAABBCCDDu});
++  EXPECT_EQ(r[1] | r[2] | r[3], uint32_t{0});
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, BfmBfi64) {
+   // BFI X0, X1, #8, #8: insert low 8 bits of X1 at bit 8, keep other X0 bits.
+   // == BFM X0, X1, #(64-8)=#56, #(8-1)=#7.

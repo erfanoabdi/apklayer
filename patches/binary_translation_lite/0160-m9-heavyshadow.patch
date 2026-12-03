@@ -1,0 +1,690 @@
+From d12b215295c8a372202e030fe335f0d511bc6a43 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:39 +0100
+Subject: [PATCH] m9: heavyshadow
+
+---
+ base/config_globals.cc                        |  11 ++
+ base/include/berberis/base/config_globals.h   |   2 +
+ .../backend/common/machine_ir_debug.cc        |   2 +-
+ .../berberis/backend/common/machine_ir.h      |  15 ++
+ cpu_emulation/backend/x86_64/code.cc          |  20 ++-
+ cpu_emulation/backend/x86_64/code_emit.cc     |  14 ++
+ .../arm64_to_x86_64/code_gen_lib.cc           | 101 +++++++++++++
+ .../berberis/code_gen_lib/code_gen_lib.h      |  13 ++
+ .../riscv64_to_x86_64/code_gen_lib.cc         |  15 ++
+ .../heavy_optimizer/arm64/frontend.cc         |  29 +++-
+ .../heavy_optimizer/arm64/frontend.h          |   7 +-
+ .../arm64/heavy_optimize_region.cc            |   1 +
+ .../arm64/heavy_optimize_region.h             |   4 +
+ .../arm64_to_x86_64/lite_translator.cc        |   5 +
+ runtime/arm64/translator_x86_64_test.cc       | 141 ++++++++++++++++++
+ 15 files changed, 372 insertions(+), 8 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index e971a93..d74bdfa 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -338,6 +338,17 @@ bool GetLiteVex() {
+   return value;
+ }
+ 
++// apklayer patch (heavyshadow): the heavy tier's BL/BLR push and its RET pops the lite tier's call/return shadow stack; OFF unless
++// berberis.heavy_shadow=on (and only with lite_native_call on).
++bool GetHeavyShadow() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_HEAVY_SHADOW", "berberis.heavy_shadow");
++    const char* str = var.get();
++    return str != nullptr && str[0] == 'o' && str[1] == 'n' && str[2] == '\0';
++  }();
++  return value;
++}
++
+ // apklayer patch (0129): the lite tier's native call/ret on a shadow stack; on unless berberis.lite_native_call=off.
+ bool GetLiteNativeCall() {
+   static const bool value = []() -> bool {
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 4422682..43ca208 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -56,6 +56,8 @@ uint32_t GetLiteRegionMaxInsns();
+ bool GetLiteHotCold();
+ // apklayer patch (0204): cheaper guest thread create/exit (BERBERIS_THREAD_LIGHT / berberis.thread_light), on unless "off"/"0"; read once at InitGuestThreadManager
+ bool GetThreadLight();
++// apklayer patch (heavyshadow): BERBERIS_HEAVY_SHADOW / berberis.heavy_shadow, OFF unless "on": heavy-tier BL/BLR/RET maintain the lite shadow stack.
++bool GetHeavyShadow();
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
+ // apklayer patch (0170): BERBERIS_LITE_OUTLINE / berberis.lite_outline, on unless "off".
+diff --git a/cpu_emulation/backend/common/machine_ir_debug.cc b/cpu_emulation/backend/common/machine_ir_debug.cc
+index f715b01..cb887b2 100644
+--- a/cpu_emulation/backend/common/machine_ir_debug.cc
++++ b/cpu_emulation/backend/common/machine_ir_debug.cc
+@@ -168,7 +168,7 @@ std::string Jump::GetDebugString() const {
+       suffix = "_EXIT_GEN_CODE";
+       break;
+   }
+-  std::string out = StringPrintf("JUMP%s ", suffix);
++  std::string out = StringPrintf("JUMP%s%s ", link_pc_ != 0 ? "_CALL" : "", suffix);  // apklayer patch (heavyshadow)
+   out += IsConfigFlagSet(kDeterministicTracing) ? std::string("<ADDR STRIPPED>")
+                                                 : StringPrintf("0x%" PRIxPTR, target_);
+   if (IsConfigFlagSet(kOptimizedInterRegionABI)) {
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+index b6f4753..ce68680 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+@@ -563,12 +563,16 @@ class Jump final : public MachineInsn {
+   Jump(GuestAddr target,
+              WithOptimizedABI tag,
+              Kind kind = Kind::kJumpWithPendingSignalsCheck);
++  // apklayer patch (heavyshadow): a call exit (guest BL): pushes a lite shadow-stack frame {continuation, link_pc} and leaves to `target`; the
++  // continuation (reached by the callee's RET through the lite RET stub) dispatches to link_pc. link_pc != 0 marks the call form.
++  Jump(GuestAddr target, Kind kind, GuestAddr link_pc);
+ 
+   std::string GetDebugString() const override;
+   void Emit(CodeEmitter* as) const override;
+ 
+   GuestAddr target() const { return target_; }
+   Kind kind() const { return kind_; }
++  GuestAddr link_pc() const { return link_pc_; }
+ 
+  private:
+   friend Jump* NewInArena<Jump, const Jump&>(Arena*, const Jump&);
+@@ -577,6 +581,7 @@ class Jump final : public MachineInsn {
+   MachineInsnList Lower(Arena* arena) const override;
+   GuestAddr target_;
+   Kind kind_;
++  GuestAddr link_pc_ = 0;  // apklayer patch (heavyshadow)
+   // ABI outputs.
+   MachineReg args_[6];
+ };
+@@ -585,8 +590,16 @@ class IndirectJump final : public MachineInsn {
+  public:
+   struct WithOptimizedABI {};
+ 
++  // apklayer patch (heavyshadow): kRet = a guest RET (tries the lite shadow-stack return first), kCall = a guest BLR (pushes a frame whose
++  // continuation dispatches to link_pc, then leaves to the register).
++  enum class Mode { kPlain, kRet, kCall };
++
+   explicit IndirectJump(MachineReg src);
+   IndirectJump(MachineReg src, WithOptimizedABI tag);
++  IndirectJump(MachineReg src, Mode mode, GuestAddr link_pc);
++
++  Mode mode() const { return mode_; }
++  GuestAddr link_pc() const { return link_pc_; }
+ 
+   [[nodiscard]] std::string GetDebugString() const override;
+   void Emit(CodeEmitter* as) const override;
+@@ -600,6 +613,8 @@ class IndirectJump final : public MachineInsn {
+   MachineInsnList Lower(Arena* arena) const override;
+   // Target and ABI outputs.
+   MachineReg regs_[1 + 6];
++  Mode mode_ = Mode::kPlain;  // apklayer patch (heavyshadow)
++  GuestAddr link_pc_ = 0;
+ };
+ 
+ // Copy the value of given size between registers/memory.
+diff --git a/cpu_emulation/backend/x86_64/code.cc b/cpu_emulation/backend/x86_64/code.cc
+index 4f0d06f..40c7255 100644
+--- a/cpu_emulation/backend/x86_64/code.cc
++++ b/cpu_emulation/backend/x86_64/code.cc
+@@ -136,6 +136,12 @@ Jump::Jump(GuestAddr target, WithOptimizedABI, Kind kind)
+       target_(target),
+       kind_(kind) {}
+ 
++Jump::Jump(GuestAddr target, Kind kind, GuestAddr link_pc)
++    : MachineInsn(kMachineOpJump, 0, nullptr, nullptr, kMachineInsnSideEffects),
++      target_(target),
++      kind_(kind),
++      link_pc_(link_pc) {}
++
+ MachineInsn* Jump::Clone(Arena* arena) const {
+   return NewInArena<Jump, const Jump&>(arena, *this);
+ }
+@@ -162,7 +168,19 @@ IndirectJump::IndirectJump(MachineReg target, WithOptimizedABI)
+   regs_[0] = target;
+ }
+ 
+-IndirectJump::IndirectJump(const IndirectJump& insn) : MachineInsn(insn, regs_) {
++IndirectJump::IndirectJump(MachineReg target, Mode mode, GuestAddr link_pc)
++    : MachineInsn(kMachineOpIndirectJump,
++                  1,
++                  x86_64::kIndirectJumpInfo,
++                  regs_,
++                  kMachineInsnSideEffects),
++      mode_(mode),
++      link_pc_(link_pc) {
++  regs_[0] = target;
++}
++
++IndirectJump::IndirectJump(const IndirectJump& insn)
++    : MachineInsn(insn, regs_), mode_(insn.mode_), link_pc_(insn.link_pc_) {
+   for (size_t i = 0; i < arraysize(regs_); i++) {
+     regs_[i] = insn.regs_[i];
+   }
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 563c84a..40ebd63 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -270,6 +270,11 @@ void Jump::Emit(CodeEmitter* as) const {
+     return;
+   }
+ 
++  if (link_pc_ != 0) {  // apklayer patch (heavyshadow): a guest BL with a lite shadow-stack frame
++    EmitShadowCall(as, target_, link_pc_, kind_ == Kind::kJumpWithPendingSignalsCheck);
++    return;
++  }
++
+   switch (kind_) {
+     case Kind::kJumpWithPendingSignalsCheck:
+       EmitDirectDispatch(as, target_, true);
+@@ -296,6 +301,15 @@ void IndirectJump::Emit(CodeEmitter* as) const {
+     as->Jmp(*as->exit_label_for_testing());
+     return;
+   }
++  // apklayer patch (heavyshadow): a guest RET / BLR with the lite shadow stack.
++  if (mode_ == Mode::kRet) {
++    EmitShadowRet(as, x86_64::GetGReg(RegAt(0)));
++    return;
++  }
++  if (mode_ == Mode::kCall) {
++    EmitShadowCallIndirect(as, x86_64::GetGReg(RegAt(0)), link_pc_);
++    return;
++  }
+   EmitIndirectDispatch(as, x86_64::GetGReg(RegAt(0)));
+ }
+ 
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index e54a922..e80939c 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ 
++#include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ 
+ #include "berberis/assembler/x86_64.h"
+@@ -60,4 +62,103 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as) {
+   as->Bind(end_label);
+ }
+ 
++
++// apklayer patch (heavyshadow): the heavy tier's calls and returns on the lite tier's shadow stack (ThreadState::lite_shadow, 0129; layout and
++// the push/pop protocol are LiteTranslator::EmitNativeCallPrefix / EmitNativeRet / the shared RET stub, GetLiteOutlineStubs). A frame is 16
++// bytes {host continuation, guest return pc}, lite_sdepth counts the bytes in use, the stack grows down from the end of lite_shadow.
++namespace {
++
++std::atomic<HostCodeAddr (*)()> g_shadow_ret_stub_provider{nullptr};
++
++int32_t ShadowSdepthOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_sdepth)); }
++int32_t ShadowHspOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_hsp)); }
++int32_t ShadowEndOff() {
++  return static_cast<int32_t>(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow));
++}
++
++// Same live-frame cap as the lite BL prefix (kLiteShadowCompactBytes = 512 frames, the lite header is not visible here).
++constexpr uint32_t kShadowCompactBytes = 512 * 16;
++static_assert(kShadowCompactBytes <= ThreadState::kLiteShadowMaxBytes);
++
++// Whether this assembler may embed the absolute address of the RET stub / run on a swapped rsp: not for relocatable (code cache) translations.
++bool ShadowUsable(const x86_64::Assembler* as) { return !as->relocatable() && !as->twin(); }
++
++// The BL prefix of the lite translator (EmitNativeCallPrefix, compact form, inline) followed by the plain exit `emit_exit`:
++//     mov rax,[sdepth]; cmp rax,MAX; jae full
++//     mov [hsp],rsp; neg rax; lea rsp,[rbp+rax+END-8]; add [sdepth],16
++//     mov rax,return_pc; mov [rsp],rax; call body       the call pushes the continuation below the pc slot, on the shadow stack
++//   cont: mov rsp,[hsp]; dispatch to return_pc          the lite RET stub `ret`s here (its swap-back is this mov), rax = return_pc
++//   body: mov rsp,[hsp]
++//   plain: emit_exit()
++//   full: sdepth = 0 (forget all frames, no frame for this call); jmp plain
++// No pending-signals test at `cont`: it is reached only by the RET stub's fast path, which tested the flag just before (as the lite prefix).
++template <typename ExitFn>
++void EmitShadowCallImpl(x86_64::Assembler* as, GuestAddr return_pc, ExitFn emit_exit) {
++  using A = x86_64::Assembler;
++  A::Label* plain = as->MakeLabel();
++  A::Label* body = as->MakeLabel();
++  A::Label* full = as->MakeLabel();
++  const int32_t sdepth = ShadowSdepthOff();
++  const int32_t hsp = ShadowHspOff();
++  as->Movq(as->rax, {.base = A::rbp, .disp = sdepth});
++  as->Cmpq(as->rax, static_cast<int32_t>(GetLiteShadowCompact() ? kShadowCompactBytes : ThreadState::kLiteShadowMaxBytes));
++  as->Jcc(A::Condition::kAboveEqual, *full);
++  as->Movq({.base = A::rbp, .disp = hsp}, as->rsp);
++  as->Negq(as->rax);
++  as->Leaq(as->rsp, {.base = A::rbp, .index = as->rax, .scale = A::kTimesOne, .disp = ShadowEndOff() - 8});
++  as->Addq({.base = A::rbp, .disp = sdepth}, int32_t{16});
++  as->Movq(as->rax, static_cast<uint64_t>(return_pc));
++  as->Movq({.base = as->rsp}, as->rax);
++  as->Call(*body);
++  as->Movq(as->rsp, {.base = A::rbp, .disp = hsp});
++  EmitDirectDispatch(as, return_pc, /* check_pending_signals */ false);
++  as->Bind(body);
++  as->Movq(as->rsp, {.base = A::rbp, .disp = hsp});
++  as->Bind(plain);
++  emit_exit();
++  as->Bind(full);
++  as->Xorl(as->rax, as->rax);
++  as->Movq({.base = A::rbp, .disp = sdepth}, as->rax);
++  as->Jmp(*plain);
++}
++
++}  // namespace
++
++void SetShadowRetStubProvider(HostCodeAddr (*provider)()) {
++  g_shadow_ret_stub_provider.store(provider, std::memory_order_release);
++}
++
++void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr return_pc, bool check_pending_signals) {
++  if (!ShadowUsable(as)) {
++    EmitDirectDispatch(as, target, check_pending_signals);
++    return;
++  }
++  EmitShadowCallImpl(as, return_pc, [&]() { EmitDirectDispatch(as, target, check_pending_signals); });
++}
++
++// `target` may be any register but is moved to rdx first: the prefix uses rax, and the cont path (rax = return pc) never touches rdx.
++void EmitShadowCallIndirect(x86_64::Assembler* as, x86_64::Assembler::Register target, GuestAddr return_pc) {
++  if (!ShadowUsable(as)) {
++    EmitIndirectDispatch(as, target);
++    return;
++  }
++  if (target != as->rdx) {
++    as->Movq(as->rdx, target);
++  }
++  EmitShadowCallImpl(as, return_pc, [&]() { EmitIndirectDispatch(as, as->rdx); });
++}
++
++void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  HostCodeAddr (*provider)() = g_shadow_ret_stub_provider.load(std::memory_order_acquire);
++  const HostCodeAddr stub = (provider != nullptr && ShadowUsable(as)) ? provider() : kNullHostCodeAddr;
++  if (stub == kNullHostCodeAddr) {
++    EmitIndirectDispatch(as, target);
++    return;
++  }
++  if (target != as->rax) {
++    as->Movq(as->rax, target);
++  }
++  as->Jmp(static_cast<uintptr_t>(stub));  // absolute: the stub sits in the hot pool, possibly beyond rel32 reach
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index 72f837b..8916820 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_CODE_GEN_LIB_CODE_GEN_LIB_H_
+ 
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_code.h"  // apklayer patch (heavyshadow): HostCodeAddr
+ 
+ #if defined(__i386__)
+ #include "berberis/assembler/x86_32.h"
+@@ -52,6 +53,18 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size);
+ void EmitFreeStackFrame(x86_64::Assembler* as, uint32_t frame_size);
++
++// apklayer patch (heavyshadow): heavy-tier region exits that keep the lite tier's call/return shadow stack (ThreadState::lite_shadow, 0129).
++// All three are used where EmitDirectDispatch / EmitIndirectDispatch would be (host stack frame freed, guest registers stored, rax/rcx/rdx
++// scratch). EmitShadowCall: push the frame {continuation = dispatch to return_pc, return_pc} (not on a full stack: that forgets all frames),
++// then leave to `target` like EmitDirectDispatch. EmitShadowCallIndirect: the same, leaving to the guest pc in `target`. EmitShadowRet: guest
++// pc in `target`; the lite RET stub (pops and validates the top frame, resyncs, else dispatches), plain EmitIndirectDispatch when the lite tier
++// has no such stub. Without a shadow stack (riscv64) they are the plain dispatches.
++void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr return_pc, bool check_pending_signals);
++void EmitShadowCallIndirect(x86_64::Assembler* as, x86_64::Assembler::Register target, GuestAddr return_pc);
++void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target);
++// The lite translator registers the provider of its shared RET stub address (kNullHostCodeAddr = none) at start-up.
++void SetShadowRetStubProvider(HostCodeAddr (*provider)());
+ #elif defined(__riscv)
+ void EmitDirectDispatch(rv64i::Assembler* as, GuestAddr pc, bool check_pending_signals);
+ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register target);
+diff --git a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+index 50c9760..1689864 100644
+--- a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+@@ -28,4 +28,19 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* /*as*/) {
+   // This feature is not currently enabled for riscv64.
+ }
+ 
++// apklayer patch (heavyshadow): riscv64 has no call/return shadow stack: plain dispatches.
++void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr /*return_pc*/, bool check_pending_signals) {
++  EmitDirectDispatch(as, target, check_pending_signals);
++}
++
++void EmitShadowCallIndirect(x86_64::Assembler* as, x86_64::Assembler::Register target, GuestAddr /*return_pc*/) {
++  EmitIndirectDispatch(as, target);
++}
++
++void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  EmitIndirectDispatch(as, target);
++}
++
++void SetShadowRetStubProvider(HostCodeAddr (*/*provider*/)()) {}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 81fca84..26314e7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -206,7 +206,7 @@ int32_t HeavyOptimizerFrontend::GetThreadStateSpOffset() {
+   return static_cast<int32_t>(offsetof(ThreadState, cpu.sp));
+ }
+ 
+-void HeavyOptimizerFrontend::GenJump(GuestAddr target) {
++void HeavyOptimizerFrontend::GenJump(GuestAddr target, GuestAddr link_pc) {
+   auto map_it = branch_targets_.find(target);
+   if (map_it == branch_targets_.end()) {
+     // Remember that this address was taken to help region formation. If we
+@@ -219,6 +219,10 @@ void HeavyOptimizerFrontend::GenJump(GuestAddr target) {
+   auto kind = target <= GetInsnAddr() ? Jump::Kind::kJumpWithPendingSignalsCheck
+                                       : Jump::Kind::kJumpWithoutPendingSignalsCheck;
+ 
++  if (link_pc != 0) {  // apklayer patch (heavyshadow): a BL with a shadow-stack frame; never resolved into an in-region branch
++    builder_.Gen<Jump>(target, kind, link_pc);
++    return;
++  }
+   builder_.Gen<Jump>(target, kind);
+ }
+ 
+@@ -264,7 +268,9 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
+     return;
+   }
+   is_uncond_branch_ = true;
+-  GenJump(GetInsnAddr() + offset);
++  // apklayer patch (heavyshadow): BL (0x94000000 | imm26), not B (0x14000000 | imm26)
++  const bool is_bl = shadow_calls_ && (*ToHostAddr<const uint32_t>(GetInsnAddr()) & 0xfc000000u) == 0x94000000u;
++  GenJump(GetInsnAddr() + offset, is_bl ? GetInsnAddr() + 4 : 0);
+ }
+ 
+ // BR / RET / BLR (indirect). SemanticsPlayer has already written X30 for BLR.
+@@ -275,6 +281,17 @@ void HeavyOptimizerFrontend::BranchRegister(Register target) {
+     return;
+   }
+   is_uncond_branch_ = true;
++  if (shadow_calls_) {  // apklayer patch (heavyshadow): same encodings as the lite tier (NativeInsnWord): plain RET Xn, BLR Xn
++    const uint32_t insn = *ToHostAddr<const uint32_t>(GetInsnAddr());
++    if ((insn & 0xfffffc1fu) == 0xd65f0000u) {
++      builder_.Gen<IndirectJump>(target, IndirectJump::Mode::kRet, GuestAddr{0});
++      return;
++    }
++    if ((insn & 0xfffffc1fu) == 0xd63f0000u) {
++      builder_.Gen<IndirectJump>(target, IndirectJump::Mode::kCall, GetInsnAddr() + 4);
++      return;
++    }
++  }
+   ExitRegionIndirect(target);
+ }
+ 
+@@ -732,7 +749,8 @@ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
+       continue;
+     }
+     auto* jump = static_cast<const Jump*>(last_insn);
+-    if (jump->kind() == Jump::Kind::kSyscall || jump->kind() == Jump::Kind::kExitGeneratedCode) {
++    if (jump->kind() == Jump::Kind::kSyscall || jump->kind() == Jump::Kind::kExitGeneratedCode ||
++        jump->link_pc() != 0) {  // apklayer patch (heavyshadow): a call leaves the region
+       continue;
+     }
+     jump_targets.insert(jump->target());
+@@ -2708,8 +2726,9 @@ void HeavyOptimizerFrontend::ResolveJumps() {
+     }
+ 
+     auto* jump = static_cast<const Jump*>(last_insn);
+-    if (jump->kind() == Jump::Kind::kSyscall || jump->kind() == Jump::Kind::kExitGeneratedCode) {
+-      // Syscall or generated-code exit must always exit the region.
++    if (jump->kind() == Jump::Kind::kSyscall || jump->kind() == Jump::Kind::kExitGeneratedCode ||
++        jump->link_pc() != 0) {
++      // Syscall or generated-code exit must always exit the region. So must a call (apklayer patch (heavyshadow)): it pushes a shadow frame.
+       continue;
+     }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 92699c8..ac2faa2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -242,6 +242,10 @@ class HeavyOptimizerFrontend {
+   // B (unconditional). The SemanticsPlayer writes X30 for BL before this runs.
+   void Branch(int32_t offset);
+ 
++  // apklayer patch (heavyshadow): BL / BLR / RET keep the lite tier's call/return shadow stack (code_gen_lib EmitShadowCall, EmitShadowRet) when
++  // on (HeavyOptimizeParams::shadow_calls, default BERBERIS_HEAVY_SHADOW=on together with lite_native_call).
++  void set_shadow_calls(bool on) { shadow_calls_ = on; }
++
+   // B.cond (conditional). AL/NV are unconditional.
+   void BranchCond(Decoder::Condition cond, int32_t offset);
+ 
+@@ -1101,7 +1105,7 @@ class HeavyOptimizerFrontend {
+     Undefined(reason);
+   }
+ 
+-  void GenJump(GuestAddr target);
++  void GenJump(GuestAddr target, GuestAddr link_pc = 0);  // apklayer patch (heavyshadow): link_pc != 0 = a BL call exit
+   void ExitGeneratedCode(GuestAddr target);
+   void ExitRegionIndirect(Register target);
+ 
+@@ -1130,6 +1134,7 @@ class HeavyOptimizerFrontend {
+   x86_64::MachineIRBuilder builder_;
+   MachineReg flag_register_;
+   bool is_uncond_branch_;
++  bool shadow_calls_ = false;  // apklayer patch (heavyshadow)
+   // Set when ResolveJumps links a backward branch into an in-region loop
+   // (a real hot loop captured in this region). Used by the runtime to decide
+   // whether a small region — or a region that later bailed — is still worth
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index dd0c679..d61de5e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -138,6 +138,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+   HeavyOptimizerFrontend frontend(&machine_ir, pc);
++  frontend.set_shadow_calls(params.shadow_calls);  // apklayer patch (heavyshadow)
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 23ec272..d4aeba5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -21,6 +21,7 @@
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (heavyshadow)
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ namespace berberis {
+@@ -30,6 +31,9 @@ struct HeavyOptimizeParams {
+   // use grows with region length, so cap region size like the riscv64 tier.
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  // apklayer patch (heavyshadow): BL / BLR push and RET pops the lite tier's call/return shadow stack (BERBERIS_HEAVY_SHADOW=on, needs
++  // lite_native_call and no optimized inter-region ABI). Tests set it per translation.
++  bool shadow_calls = GetHeavyShadow() && GetLiteNativeCall() && !IsConfigFlagSet(kOptimizedInterRegionABI);
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 4bb1030..6346541 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1265,6 +1265,11 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+   return stubs;
+ }
+ 
++// apklayer patch (heavyshadow): the heavy tier's RET exits jump to the shared RET stub (code_gen_lib EmitShadowRet); this hands out its address
++// (created on first use) when the heavy tier translates a RET, and registers itself at start-up.
++static HostCodeAddr LiteRetStubForHeavy() { return GetLiteOutlineStubs().ret; }
++[[maybe_unused]] static const bool g_lite_ret_stub_registered = (SetShadowRetStubProvider(&LiteRetStubForHeavy), true);
++
+ // BL/BLR prefix. Layout (rax scratch, flags dead: pending NZCV was flushed by the driver and the exit code clobbers them anyway):
+ //     mov rax,[sdepth]; cmp rax,MAX; jb push              full: forget all frames (sdepth = 0), no frame for this call, plain exit
+ //     push: mov [hsp],rsp; neg rax; lea rsp,[rbp+rax+END-8]    rsp = shadow, one slot for the guest pc
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 8650af9..0f2866c 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -23,12 +23,17 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
++#include <string>
+ #include <tuple>
+ 
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_guest_exec_region.h"
+@@ -334,6 +339,142 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLoopExitingIntoSvc) {
+   close(pipefd[1]);
+ }
+ 
++
++// apklayer patch (heavyshadow): the heavy tier's BL / BLR / RET keep the lite call/return shadow stack. Every region of a small call program is
++// translated by the lite or the heavy tier (all 2^5 mixes) and installed by hand; the architectural result must not depend on the mix, and with
++// the heavy shadow on the shadow stack is balanced (empty) again after the program: a heavy callee pops the frame of its lite caller, a heavy
++// caller pushes the frame a lite callee pops. Off (shadow_calls = false) only the result is checked (a heavy RET is then a plain dispatch).
++constexpr uint32_t kHsNop = 0xd503201fu;
++constexpr uint32_t kHsRet = 0xd65f03c0u;
++constexpr uint32_t kHsMovX30X28 = 0xaa1c03feu;
++
++void HsFill(uint32_t* w, bool longjmp_like) {
++  for (int i = 0; i < 16; i++) w[i] = kHsNop;
++  w[0] = 0x94000006u;  // bl w[6]
++  w[1] = 0xd2800025u;  // movz x5, #1
++  w[6] = 0xaa1e03fcu;  // mov x28, x30
++  w[7] = 0x94000005u;  // bl w[12]
++  w[8] = 0xd2800046u;  // movz x6, #2
++  w[9] = kHsMovX30X28;
++  w[10] = kHsRet;
++  w[12] = longjmp_like ? kHsMovX30X28 : 0xd2800067u /* movz x7, #3 */;
++  w[13] = kHsRet;
++}
++
++// Translates [start, end_pc) with the heavy (heavy = true) or the lite tier and publishes it in the translation cache.
++HostCodeAddr HsInstall(GuestAddr start, GuestAddr end_pc, bool heavy, bool shadow) {
++  MachineCode mc;
++  GuestAddr stop = 0;
++  bool ok = false;
++  if (heavy) {
++    size_t n = 0;
++    std::tie(stop, ok, n) =
++        HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end_pc, .shadow_calls = shadow});
++  } else {
++    std::tie(ok, stop) =
++        TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true});
++  }
++  EXPECT_TRUE(ok);
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(start, 0);
++  EXPECT_NE(entry, nullptr);
++  HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++  cache->SetTranslatedAndUnlock(start,
++                                entry,
++                                static_cast<uint32_t>(stop - start),
++                                heavy ? GuestCodeEntry::Kind::kHeavyOptimized : GuestCodeEntry::Kind::kLiteTranslated,
++                                {hc, mc.install_size()});
++  return hc;
++}
++
++void HsReset(ThreadState* state, GuestAddr pc) {
++  memset(&state->cpu, 0, sizeof(state->cpu));
++  state->lite_sdepth = 0;
++  state->lite_hsp = 0;
++  state->pending_signals_status.store(kPendingSignalsDisabled);
++  state->cpu.insn_addr = pc;
++}
++
++TEST_F(Arm64RuntimeTranslator, HeavyShadowStackMixedTiers) {
++  if (!GetLiteNativeCall()) GTEST_SKIP() << "the lite tier does not use the shadow stack";
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  // regions: A = bl (w0), B = movz x5 (w1), F1 = mov x28,x30; bl (w6-7), F1c = movz x6; mov x30,x28; ret (w8-10), G = w12-13
++  const GuestAddr starts[5] = {s, s + 4, s + 24, s + 32, s + 48};
++  const GuestAddr ends[5] = {s + 4, s + 8, s + 32, s + 44, s + 56};
++  for (bool longjmp_like : {false, true}) {
++    for (bool shadow : {false, true}) {
++      for (unsigned mix = 0; mix < 32; mix++) {
++        HsFill(w, longjmp_like);
++        TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++        HostCodeAddr entry_code = kNullHostCodeAddr;
++        for (int r = 0; r < 5; r++) {
++          HostCodeAddr hc = HsInstall(starts[r], ends[r], /*heavy=*/((mix >> r) & 1) != 0, shadow);
++          if (r == 0) entry_code = hc;
++        }
++        ThreadState state{};
++        for (int round = 0; round < 2; round++) {  // the second round runs over whatever the first left behind
++          HsReset(&state, s);
++          TestingRunGeneratedCode(&state, AsHostCode(entry_code), s + 8);
++          const std::string desc = "longjmp_like=" + std::to_string(longjmp_like) + " shadow=" + std::to_string(shadow) +
++                                   " mix=" + std::to_string(mix) + " round=" + std::to_string(round);
++          EXPECT_EQ(state.cpu.insn_addr, s + 8) << desc;
++          EXPECT_EQ(state.cpu.x[5], 1u) << desc;
++          EXPECT_EQ(state.cpu.x[6], longjmp_like ? 0u : 2u) << desc;
++          EXPECT_EQ(state.cpu.x[7], longjmp_like ? 0u : 3u) << desc;
++          if (shadow) EXPECT_EQ(state.lite_sdepth, 0u) << desc;
++        }
++        TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++      }
++    }
++  }
++}
++
++// Calls nested deeper than the shadow stack (the full-stack path of the push) and BLR / RET Xn forms, in every tier mix of the three regions
++// (entry caller, the function's first half up to its BL, the rest). The function recurses `x0` times saving x30 on the guest stack.
++TEST_F(Arm64RuntimeTranslator, HeavyShadowStackDeepRecursionAndBlr) {
++  if (!GetLiteNativeCall()) GTEST_SKIP() << "the lite tier does not use the shadow stack";
++  alignas(16) static uint32_t w[16];
++  alignas(16) static uint64_t stack[2048];
++  const GuestAddr s = ToGuestAddr(w);
++  for (bool use_blr : {false, true}) {
++    for (bool shadow : {false, true}) {
++      for (unsigned mix = 0; mix < 8; mix++) {
++        for (int i = 0; i < 16; i++) w[i] = kHsNop;
++        w[0] = 0xf81f0ffeu;  // str x30, [sp, #-16]!       f:
++        w[1] = 0xf1000400u;  // subs x0, x0, #1
++        w[2] = 0x54000080u;  // b.eq w[6]
++        w[3] = use_blr ? 0xd63f0140u /* blr x10 */ : 0x97fffffdu /* bl w[0] */;
++        w[4] = 0x91000421u;  // add x1, x1, #1
++        w[5] = kHsNop;
++        w[6] = 0xf84107feu;  // ldr x30, [sp], #16
++        w[7] = kHsRet;
++        w[8] = 0x97fffff8u;  // bl w[0]                      entry caller (w[8] -> w[0] = -8 words)
++        w[9] = 0xd2800025u;  // movz x5, #1                  continuation (stop pc = w[10])
++        TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++        HostCodeAddr entry_code = HsInstall(s + 32, s + 36, (mix & 1) != 0, shadow);
++        HsInstall(s + 36, s + 40, (mix & 1) != 0, shadow);
++        HsInstall(s, s + 16, (mix & 2) != 0, shadow);       // f up to and including the call
++        HsInstall(s + 16, s + 24, (mix & 4) != 0, shadow);  // add; nop; falls into the epilogue
++        HsInstall(s + 24, s + 32, (mix & 4) != 0, shadow);  // ldr x30; ret
++        ThreadState state{};
++        HsReset(&state, s + 32);
++        state.cpu.x[0] = 600;  // more than the 512 frames of the compact shadow stack
++        state.cpu.x[10] = s;   // BLR target
++        state.cpu.sp = ToGuestAddr(&stack[2048]);
++        TestingRunGeneratedCode(&state, AsHostCode(entry_code), s + 40);
++        const std::string desc = "blr=" + std::to_string(use_blr) + " shadow=" + std::to_string(shadow) + " mix=" + std::to_string(mix);
++        EXPECT_EQ(state.cpu.insn_addr, s + 40) << desc;
++        EXPECT_EQ(state.cpu.x[5], 1u) << desc;
++        EXPECT_EQ(state.cpu.x[1], 599u) << desc;
++        EXPECT_EQ(state.cpu.sp, ToGuestAddr(&stack[2048])) << desc;
++        if (shadow) EXPECT_EQ(state.lite_sdepth, 0u) << desc;
++        TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

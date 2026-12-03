@@ -1,0 +1,403 @@
+From 22ef46ab83dc33f0b374c2689a4df0901d72f58d Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0204
+
+---
+ base/config_globals.cc                        | 14 +++++
+ base/include/berberis/base/block_cache.h      | 57 +++++++++++++++++++
+ base/include/berberis/base/config_globals.h   |  2 +
+ guest_os_primitives/guest_thread.cc           | 33 ++++++++++-
+ guest_os_primitives/guest_thread_clone.cc     | 11 +++-
+ guest_os_primitives/guest_thread_manager.cc   | 15 ++++-
+ .../guest_thread_manager_impl.h               |  3 +
+ guest_os_primitives/guest_thread_map.h        |  2 +-
+ guest_os_primitives/guest_thread_test.cc      | 24 ++++++++
+ guest_state/guest_state.cc                    | 24 +++++++-
+ 10 files changed, 175 insertions(+), 10 deletions(-)
+ create mode 100644 base/include/berberis/base/block_cache.h
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 14ad476..98de41a 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -310,6 +310,20 @@ bool GetLiteHotCold() {
+   return value;
+ }
+ 
++// apklayer patch (0204): see config_globals.h.
++bool GetThreadLight() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_THREAD_LIGHT", "berberis.thread_light");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
+ // apklayer patch (0183): VEX three-operand SIMD, BMI2 shifts and LZCNT in the lite tier; on unless berberis.lite_vex=off (or 0).
+ bool GetLiteVex() {
+   static const bool value = []() -> bool {
+diff --git a/base/include/berberis/base/block_cache.h b/base/include/berberis/base/block_cache.h
+new file mode 100644
+index 0000000..62234c3
+--- /dev/null
++++ b/base/include/berberis/base/block_cache.h
+@@ -0,0 +1,57 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_BLOCK_CACHE_H_
++#define BERBERIS_BASE_BLOCK_CACHE_H_
++
++#include <atomic>
++#include <cstddef>
++
++namespace berberis {
++
++// apklayer patch (0204): a small bounded set of freed, equally sized mappings kept for the next thread. Lock-free and allocation-free
++// (usable from a host signal handler that attaches a thread): a slot is taken by exchange, so no block is handed out twice. Must be a
++// namespace-scope object (constant-initialised, no constructor needed).
++template <size_t kSlots>
++class BlockCache {
++ public:
++  // nullptr if empty.
++  void* Pop() {
++    for (auto& slot : slots_) {
++      if (slot.load(std::memory_order_relaxed) == nullptr) continue;
++      if (void* p = slot.exchange(nullptr, std::memory_order_acquire)) return p;
++    }
++    return nullptr;
++  }
++  // false if full: the caller unmaps the block itself.
++  bool Push(void* block) {
++    for (auto& slot : slots_) {
++      void* expected = nullptr;
++      if (slot.load(std::memory_order_relaxed) == nullptr &&
++          slot.compare_exchange_strong(expected, block, std::memory_order_release, std::memory_order_relaxed)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++ private:
++  std::atomic<void*> slots_[kSlots] = {};
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_BLOCK_CACHE_H_
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index c7ab215..3a46d5d 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -54,6 +54,8 @@ uint32_t GetCodeCapMb();
+ uint32_t GetLiteRegionMaxInsns();
+ // apklayer patch (0123): lite regions keep rarely-taken exits out of line (BERBERIS_LITE_HOT_COLD / berberis.lite_hot_cold), default true, off/0 = old layout
+ bool GetLiteHotCold();
++// apklayer patch (0204): cheaper guest thread create/exit (BERBERIS_THREAD_LIGHT / berberis.thread_light), on unless "off"/"0"; read once at InitGuestThreadManager
++bool GetThreadLight();
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
+ // apklayer patch (0170): BERBERIS_LITE_OUTLINE / berberis.lite_outline, on unless "off".
+diff --git a/guest_os_primitives/guest_thread.cc b/guest_os_primitives/guest_thread.cc
+index 09c5f20..4f9e80a 100644
+--- a/guest_os_primitives/guest_thread.cc
++++ b/guest_os_primitives/guest_thread.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <sys/mman.h>  // mprotect
+ #include <bit>
++#include <cstring>  // apklayer patch (0204): memset
+ #include <mutex>  // apklayer patch: exited records
+ #include <cerrno>  // apklayer patch: WrapHostCallForGuestErrno
+ 
+@@ -32,6 +33,7 @@
+ #endif
+ 
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/block_cache.h"  // apklayer patch (0204)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/mmap.h"
+@@ -152,6 +154,25 @@ void EraseRecordLocked(ExitedRecords* kept, const void* record) {
+ 
+ const size_t kGuestThreadPageAlignedSize = AlignUpPageSize(sizeof(GuestThread));
+ 
++// apklayer patch (0204): the page of a destroyed GuestThread, kept for the next thread (see CreateThreadState for the same with the state).
++BlockCache<16> g_guest_thread_page_cache;
++
++void* AllocGuestThreadPage() {
++  if (GetThreadLight()) {
++    if (void* page = g_guest_thread_page_cache.Pop()) {
++      memset(page, 0, kGuestThreadPageAlignedSize);  // as zero as a fresh mapping (GuestThread's members rely on it)
++      return page;
++    }
++  }
++  return Mmap(kGuestThreadPageAlignedSize);
++}
++
++void FreeGuestThreadPage(void* page) {
++  if (!GetThreadLight() || !g_guest_thread_page_cache.Push(page)) {
++    MunmapOrDie(page, kGuestThreadPageAlignedSize);
++  }
++}
++
+ // region digitalis
+ std::atomic<uint64_t> g_next_guest_thread_serial{1};
+ // endregion
+@@ -166,7 +187,7 @@ GuestThread* GuestThread::Create() {
+   //
+   // ATTENTION: Bionic allocates thread internal data together with thread stack.
+   // In case of user provided stack, thread internal data goes there.
+-  void* thread_storage = Mmap(kGuestThreadPageAlignedSize);
++  void* thread_storage = AllocGuestThreadPage();
+   if (thread_storage == MAP_FAILED) {
+     return nullptr;
+   }
+@@ -199,6 +220,11 @@ GuestThread* GuestThread::CreateClone(const GuestThread* parent, bool share_sign
+ 
+   // Reserve 2 extra pages for bottom and top guard pages.
+   size_t host_stack_size = GetStackSizeForTranslation() + 2 * kPageSize;
++  if (GetThreadLight()) {
++    // apklayer patch (0204): map it all PROT_NONE and open the middle: one mprotect instead of two (same guard pages, same VMAs).
++    thread->host_stack_ = MmapImplOrDie({.size = host_stack_size, .prot = PROT_NONE});
++    MprotectOrDie(std::bit_cast<char*>(thread->host_stack_) + kPageSize, GetStackSizeForTranslation(), PROT_READ | PROT_WRITE);
++  } else {
+   thread->host_stack_ = MmapOrDie(host_stack_size);
+   if (thread->host_stack_ == MAP_FAILED) {
+     TRACE("failed to allocate host stack!");
+@@ -212,6 +238,7 @@ GuestThread* GuestThread::CreateClone(const GuestThread* parent, bool share_sign
+   void* top_guard_addr =
+       std::bit_cast<char*>(thread->host_stack_) + kPageSize + GetStackSizeForTranslation();
+   MprotectOrDie(top_guard_addr, kPageSize, PROT_NONE);
++  }
+ 
+   SetCPUState(*thread->state(), GetCPUState(*parent->state()));
+   SetTlsAddr(*thread->state(), GetTlsAddr(*parent->state()));
+@@ -261,7 +288,7 @@ GuestThread* GuestThread::CreatePthread(void* stack, size_t stack_size, size_t g
+ 
+ // static
+ GuestThread* GuestThread::CreateForTest(ThreadState* state) {
+-  void* thread_storage = Mmap(kGuestThreadPageAlignedSize);
++  void* thread_storage = AllocGuestThreadPage();
+   if (thread_storage == MAP_FAILED) {
+     return nullptr;
+   }
+@@ -316,7 +343,7 @@ void GuestThread::Destroy(GuestThread* thread) {
+   if (thread->state_) {
+     DestroyThreadState(thread->state_);
+   }
+-  MunmapOrDie(thread, kGuestThreadPageAlignedSize);
++  FreeGuestThreadPage(thread);
+ }
+ 
+ // static
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 8924ad3..fc162ed 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -21,6 +21,7 @@
+ #include <cstring>  // strerror
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (0204)
+ #include "berberis/base/tracing.h"
+ #include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/guest_os_primitives/guest_signal.h"
+@@ -99,7 +100,13 @@ int RunClonedGuestThread(void* arg) {
+ 
+   // Cannot use host pthread_key!
+   // TODO(b/280551726): Clear guest thread in exit syscall.
+-  InsertCurrentThread(thread, false);
++  // apklayer patch (0204): the parent blocked every host signal before the clone and the child inherited that mask (the SETMASK below
++  // restores the parent's): InsertCurrentThread's own block/restore pair would only be two more syscalls.
++  if (GetThreadLight()) {
++    InsertCurrentThreadSignalsBlocked(thread, false);
++  } else {
++    InsertCurrentThread(thread, false);
++  }
+ 
+   // ExecuteGuest requires pending signals enabled.
+   ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
+@@ -114,7 +121,7 @@ int RunClonedGuestThread(void* arg) {
+   // - dispose info
+   SemPostOrDie(&info->sem);
+   // TODO(b/77574158): Ensure caller has a chance to handle the notification.
+-  sched_yield();
++  if (!GetThreadLight()) sched_yield();  // apklayer patch (0204): the yield only delays this thread's own start
+ 
+   ExecuteGuest(thread->state());
+ 
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 1d67e7c..ba7e560 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -114,6 +114,7 @@ void InitGuestThreadManager() {
+   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+   // apklayer patch (0169): read the switch now; a fork by the host's libc (not our clone path) also drops the cached pid.
+   SysCacheEnabled();
++  GetThreadLight();  // apklayer patch (0204): read now, not first inside a signal handler
+   pthread_atfork(nullptr, nullptr, ResetCachedPidAfterFork);
+ }
+ 
+@@ -306,7 +307,11 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached, bool from_s
+   CHECK(thread);
+ 
+   if (!register_dtor) thread->SetTransientRecords();  // apklayer patch (0039)
+-  InsertCurrentThread(thread, register_dtor);
++  if (GetThreadLight()) {
++    InsertCurrentThreadSignalsBlocked(thread, register_dtor);  // apklayer patch (0204): signal_blocker above is still in scope
++  } else {
++    InsertCurrentThread(thread, register_dtor);
++  }
+   thread->InitStaticTls();
+ 
+   // If thread is attached in HandleHostSignal we must run guest handler
+@@ -321,10 +326,14 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached, bool from_s
+ }
+ 
+ void InsertCurrentThread(GuestThread* thread, bool register_dtor) {
+-  pid_t tid = GettidSyscall();
+-
+   // The following code is not reentrant!
+   ScopedSignalBlocker signal_blocker;
++  InsertCurrentThreadSignalsBlocked(thread, register_dtor);
++}
++
++// apklayer patch (0204): the body of InsertCurrentThread, without its own signal blocker.
++void InsertCurrentThreadSignalsBlocked(GuestThread* thread, bool register_dtor) {
++  pid_t tid = GettidSyscall();
+ 
+   // region digitalis
+   pid_t pid = GetpidSyscall();
+diff --git a/guest_os_primitives/guest_thread_manager_impl.h b/guest_os_primitives/guest_thread_manager_impl.h
+index a3e2ec2..07f67f1 100644
+--- a/guest_os_primitives/guest_thread_manager_impl.h
++++ b/guest_os_primitives/guest_thread_manager_impl.h
+@@ -25,6 +25,9 @@ namespace berberis {
+ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached, bool from_signal_handler = false);
+ void DetachCurrentThread();
+ void InsertCurrentThread(GuestThread* thread, bool register_dtor);
++// apklayer patch (0204): the same for a caller whose host signals are already blocked (its own ScopedSignalBlocker, or a cloned child that
++// inherited the fully blocked mask): no second sigprocmask pair.
++void InsertCurrentThreadSignalsBlocked(GuestThread* thread, bool register_dtor);
+ 
+ }  // namespace berberis
+ 
+diff --git a/guest_os_primitives/guest_thread_map.h b/guest_os_primitives/guest_thread_map.h
+index 63598dc..f81e512 100644
+--- a/guest_os_primitives/guest_thread_map.h
++++ b/guest_os_primitives/guest_thread_map.h
+@@ -81,7 +81,7 @@ class GuestThreadMap {
+     std::atomic<pid_t> tid{0};
+     std::atomic<GuestThread*> thread{nullptr};
+   };
+-  static constexpr size_t kCacheSlots = 128;
++  static constexpr size_t kCacheSlots = 512;  // apklayer patch (0204): was 128; a process with a few hundred threads (Unity) evicted entries of live threads
+   static size_t CacheIndex(pid_t tid) { return static_cast<uint32_t>(tid) % kCacheSlots; }
+   void CachePut(pid_t tid, GuestThread* thread);  // mutex_ held
+   void CacheDrop(pid_t tid);                      // mutex_ held
+diff --git a/guest_os_primitives/guest_thread_test.cc b/guest_os_primitives/guest_thread_test.cc
+index eef8201..6d4f7f3 100644
+--- a/guest_os_primitives/guest_thread_test.cc
++++ b/guest_os_primitives/guest_thread_test.cc
+@@ -181,6 +181,30 @@ TEST(GuestThreadTest, HostStackGuardPage) {
+   GuestThread::Destroy(parent);
+ }
+ 
++// apklayer patch (0204): a reused state/GuestThread page starts as clean as a fresh mapping, whether or not the cache hands it back.
++TEST(GuestThreadTest, ReusedThreadStateIsClean) {
++  for (int i = 0; i < 40; i++) {  // more than the cache holds
++    ThreadState* state = CreateThreadState();
++    ASSERT_NE(nullptr, state);
++    EXPECT_EQ(0u, GetTlsAddr(*state));
++    EXPECT_EQ(nullptr, GetGuestThread(*state));
++    SetTlsAddr(*state, 0x1234 + i);
++    SetStackRegister(GetCPUState(*state), 0x5678 + i);
++    GuestThread* parent = GuestThread::CreateForTest(state);
++    ASSERT_NE(nullptr, parent);
++    GuestThread* child = GuestThread::CreateClone(parent, true);
++    ASSERT_NE(nullptr, child);
++    EXPECT_EQ(0x1234u + i, GetTlsAddr(*child->state()));
++    GuestThread::Destroy(child);
++    GuestThread::Destroy(parent);
++  }
++  ThreadState* state = CreateThreadState();
++  ASSERT_NE(nullptr, state);
++  EXPECT_EQ(0u, GetTlsAddr(*state));
++  EXPECT_EQ(0u, GetStackRegister(GetCPUState(*state)));
++  DestroyThreadState(state);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/guest_state/guest_state.cc b/guest_state/guest_state.cc
+index c075785..cbe607f 100644
+--- a/guest_state/guest_state.cc
++++ b/guest_state/guest_state.cc
+@@ -23,6 +23,7 @@
+ #include <new>
+ 
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/block_cache.h"  // apklayer patch (0204)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/mmap.h"
+@@ -94,8 +95,26 @@ void InitializeNativeBridgeGuestStateHeader(NativeBridgeGuestStateHeader* guest_
+ 
+ }  // namespace
+ 
++// apklayer patch (0204): storages of destroyed threads, kept for the next thread (a fresh mmap of ~100 KB and its munmap are the main cost of a
++// short-lived thread). The touched pages stay resident: at most kThreadStateCacheSlots of them.
++constexpr size_t kThreadStateCacheSlots = 16;
++BlockCache<kThreadStateCacheSlots> g_thread_state_cache;
++
+ ThreadState* CreateThreadState() {
+-  void* storage = Mmap(kThreadStateStoragePageAlignedSize);
++  void* storage = GetThreadLight() ? g_thread_state_cache.Pop() : nullptr;
++  if (storage != nullptr) {
++    // A fresh mapping is all zero and `new ThreadState` only sets the members that have initializers: give the reused one the same start.
++    // Everything before lite_shadow is cleared; the shadow stack itself is never read above lite_sdepth (reset by the initializers).
++    uint8_t* state_addr = AlignUp(reinterpret_cast<uint8_t*>(storage) + sizeof(NativeBridgeGuestStateHeader), alignof(ThreadState));
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    uint8_t* clear_end = state_addr + offsetof(ThreadState, lite_shadow);
++#else
++    uint8_t* clear_end = state_addr + sizeof(ThreadState);
++#endif
++    memset(storage, 0, clear_end - reinterpret_cast<uint8_t*>(storage));
++  } else {
++    storage = Mmap(kThreadStateStoragePageAlignedSize);
++  }
+   if (storage == MAP_FAILED) {
+     return nullptr;
+   }
+@@ -115,6 +134,9 @@ ThreadState* CreateThreadState() {
+ 
+ void DestroyThreadState(ThreadState* state) {
+   CHECK(state);
++  if (GetThreadLight() && g_thread_state_cache.Push(state->thread_state_storage)) {  // apklayer patch (0204)
++    return;
++  }
+   MunmapOrDie(state->thread_state_storage, kThreadStateStoragePageAlignedSize);
+ }
+ 

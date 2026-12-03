@@ -1,0 +1,126 @@
+From 1be867c95620c8aeb50aab1786d244ddadbc091b Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:42:46 +0100
+Subject: [PATCH] m7: tiering2 (perf-map kinds superseded by telemetry2)
+
+---
+ base/include/berberis/base/telemetry.h |  5 ++++-
+ runtime/arm64/heavy_predict.cc         | 23 ++++++++++++++---------
+ runtime/arm64/heavy_predict.h          |  2 ++
+ runtime/arm64/heavy_predict_test.cc    | 10 ++++++++++
+ runtime/arm64/tiering_policy.cc        |  2 ++
+ 5 files changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index dce9307..60b551c 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -77,7 +77,10 @@ inline uint64_t NowNs() {
+   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+ }
+ 
+-enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2 };
++// apklayer patch (tiering2): kTierLiteHot / kTierLiteSpec only label the perf-map records (RecordRegion); the counters (NoteTranslation) still
++// see them as kTierLite. lite = first gear (hotness counter in the code, or a range copy), lite_hot = settled lite code of a region that proved
++// hot (no counter, 0171), lite_spec = speculative successor (0140). A perf profile then shows what share of the time runs counted, settled and heavy.
++enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2, kTierLiteHot = 3, kTierLiteSpec = 4 };
+ 
+ // apklayer patch (0210b): what a perf map entry is. Regions first (the tiers and the lite sub-kinds InstallTranslated is given), then the
+ // generated stubs, one kind per purpose. kNames in telemetry_perf_map.cc must follow this order.
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index c3b7158..52df6eb 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -40,18 +40,23 @@ size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
+   return 3;
+ }
+ 
++}  // namespace
++
++// apklayer patch (tiering2): also called from the periodic TIERING line (a game run is usually ended without a clean exit, so the atexit line is lost).
++void PrintStats(const char* why) {
++  Table& t = T();
++  fprintf(stderr, "HEAVY_PREDICT (%s): asked=%llu skipped=%llu probes=%llu outcomes=%llu paid=%llu\n", why,
++          static_cast<unsigned long long>(t.asked.load()), static_cast<unsigned long long>(t.skipped.load()),
++          static_cast<unsigned long long>(t.probes.load()), static_cast<unsigned long long>(t.outcomes.load()),
++          static_cast<unsigned long long>(t.outcomes_paid.load()));
++}
++
++namespace {
++
+ void RegisterExitStats() {
+   static const bool registered = []() {
+     telemetry::RegisterExtraSource(TelemetrySource);
+-    if (StatsOn()) {
+-      atexit([]() {
+-        Table& t = T();
+-        fprintf(stderr, "HEAVY_PREDICT: asked=%llu skipped=%llu probes=%llu outcomes=%llu paid=%llu\n",
+-                static_cast<unsigned long long>(t.asked.load()), static_cast<unsigned long long>(t.skipped.load()),
+-                static_cast<unsigned long long>(t.probes.load()), static_cast<unsigned long long>(t.outcomes.load()),
+-                static_cast<unsigned long long>(t.outcomes_paid.load()));
+-      });
+-    }
++    if (StatsOn()) atexit([]() { PrintStats("exit"); });
+     return true;
+   }();
+   (void)registered;
+diff --git a/runtime/arm64/heavy_predict.h b/runtime/arm64/heavy_predict.h
+index 10be7ff..1be6091 100644
+--- a/runtime/arm64/heavy_predict.h
++++ b/runtime/arm64/heavy_predict.h
+@@ -82,6 +82,8 @@ bool Enabled();
+ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries);
+ // After a heavy attempt on a region of these features: paid = heavy code installed and >= 20% smaller than the lite code (lite_bytes).
+ void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes);
++// Prints the HEAVY_PREDICT counters line to stderr (BERBERIS_HEAVY_PREDICT_STATS or the tiering stats call it).
++void PrintStats(const char* why);
+ void ResetForTesting();
+ uint64_t SkippedForTesting();
+ 
+diff --git a/runtime/arm64/heavy_predict_test.cc b/runtime/arm64/heavy_predict_test.cc
+index de16665..e0ceb34 100644
+--- a/runtime/arm64/heavy_predict_test.cc
++++ b/runtime/arm64/heavy_predict_test.cc
+@@ -1,6 +1,7 @@
+ /* apklayer patch (0199): tests of the heavy-tier benefit predictor (heavy_predict.h). */
+ #include "gtest/gtest.h"
+ 
++#include <string>
+ #include <vector>
+ 
+ #include "heavy_predict.h"
+@@ -79,5 +80,14 @@ TEST(HeavyPredict, SimdDominatedRegionsAreNeverSkipped) {
+   ResetForTesting();
+ }
+ 
++// apklayer patch (tiering2): the stats line the periodic TIERING output carries.
++TEST(HeavyPredict, PrintStatsLine) {
++  ResetForTesting();
++  testing::internal::CaptureStderr();
++  PrintStats("periodic");
++  const std::string out = testing::internal::GetCapturedStderr();
++  EXPECT_NE(out.find("HEAVY_PREDICT (periodic): asked=0 skipped=0 probes=0 outcomes=0 paid=0"), std::string::npos) << out;
++}
++
+ }  // namespace
+ }  // namespace berberis::heavy_predict
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 1d1b41d..3f2f0f8 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -12,6 +12,7 @@
+ 
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
++#include "heavy_predict.h"  // apklayer patch (tiering2)
+ 
+ namespace berberis::tiering {
+ 
+@@ -92,6 +93,7 @@ void PrintStats(const char* why) {
+           why, ld(s.trips), ld(s.geared), ld(s.deferred), ld(s.forced), ld(s.loops), ld(s.settle_small), ld(s.settle_neg),
+           ld(s.settle_cap), ld(s.backoff_inflight), ld(s.backoff_time), ld(s.failed), ld(s.heavy_bytes), ld(s.heavy_ns) / 1000000,
+           s.negative_count.load(std::memory_order_relaxed));
++  heavy_predict::PrintStats(why);  // apklayer patch (tiering2): the predictor's asked/skipped/probes with every periodic TIERING line
+ }
+ 
+ void CountTrip() {

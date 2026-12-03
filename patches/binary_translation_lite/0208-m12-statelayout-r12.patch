@@ -1,0 +1,131 @@
+From a73bf0a67453f373fbef81f3d98f66adcfcdf8f9 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: statelayout-r12
+
+---
+ guest_state/arm64/get_cpu_state_test.cc       |  5 ++
+ guest_state/arm64/guest_state_arch.cc         | 23 +++++++++
+ .../berberis/guest_state/guest_state_arch.h   | 49 +++++++++++++++++++
+ 3 files changed, 77 insertions(+)
+
+diff --git a/guest_state/arm64/get_cpu_state_test.cc b/guest_state/arm64/get_cpu_state_test.cc
+index 8ea6bbc..8c0fb6f 100644
+--- a/guest_state/arm64/get_cpu_state_test.cc
++++ b/guest_state/arm64/get_cpu_state_test.cc
+@@ -60,6 +60,11 @@ TEST(GetArm64CpuStateTest, TestErrorArch) {
+   EXPECT_EQ(res, NATIVE_BRIDGE_GUEST_STATE_ACCESSOR_ERROR_UNSUPPORTED_ARCH);
+ }
+ 
++// apklayer patch (r12 statelayout): the ABI hash the library exports is the one this header computes (the load-time check of every library relies on it).
++TEST(GetArm64CpuStateTest, ThreadStateAbiMatchesLibrary) {
++  EXPECT_EQ(GetThreadStateAbi(), kThreadStateAbi);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+\ No newline at end of file
+diff --git a/guest_state/arm64/guest_state_arch.cc b/guest_state/arm64/guest_state_arch.cc
+index 1e7f967..f4782b2 100644
+--- a/guest_state/arm64/guest_state_arch.cc
++++ b/guest_state/arm64/guest_state_arch.cc
+@@ -19,8 +19,31 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstdlib>
++
+ namespace berberis {
+ 
++uint64_t GetThreadStateAbi() {
++  return kThreadStateAbi;
++}
++
++namespace thread_state_abi_internal {
++void Fail(uint64_t mine, uint64_t runtime) {
++  char buf[200];
++  int n = snprintf(buf, sizeof buf,
++                   "berberis: ThreadState layout mismatch (this library %016llx, libberberis %016llx): rebuild it against the same headers "
++                   "(BERBERIS_ABI_CHECK=off skips the check)\n",
++                   static_cast<unsigned long long>(mine), static_cast<unsigned long long>(runtime));
++  if (n > 0) {
++    (void)!write(2, buf, static_cast<size_t>(n) < sizeof buf ? n : sizeof buf - 1);
++  }
++  abort();
++}
++}  // namespace thread_state_abi_internal
++
+ void SetReturnValueRegister(CPUState& cpu, GuestAddr val) {
+   cpu.x[0] = val;
+ }
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 0635982..98f84be 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -21,6 +21,8 @@
+ #include <cstddef>
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "berberis/base/config.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -116,6 +118,53 @@ static_assert(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shad
+                   sizeof(ThreadState) - (offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow)) < 64,
+               "lite_shadow is the last member (only tail padding follows)");
+ 
++// apklayer patch (r12 statelayout): ABI guard. ThreadState is read by code in OTHER libraries built from this header (proxy libs, tests, tools): a layout
++// change (build 24-32) crashed at boot until all of them were rebuilt. kThreadStateAbi is a constexpr hash of sizeof/alignof/offsetof of every member the
++// generated code and the proxies address (and of the CPUState fields they use); every TU that includes this header carries one load-time check
++// (below) that compares its own hash with the one libberberis_arm64 was built with (GetThreadStateAbi, exported) and aborts with a message naming both,
++// instead of crashing somewhere later. Add a member to the list when you add one to the struct. BERBERIS_ABI_CHECK=off disables the check.
++constexpr uint64_t ThreadStateAbiHash() {
++  uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a over 64-bit values
++  const uint64_t v[] = {
++      sizeof(ThreadState), alignof(ThreadState), sizeof(CPUState),
++      offsetof(ThreadState, cpu), offsetof(ThreadState, pending_signals_status),
++      offsetof(ThreadState, is_optimized_inter_region_abi_enabled), offsetof(ThreadState, residence),
++      offsetof(ThreadState, barrier_scratch), offsetof(ThreadState, lite_sdepth), offsetof(ThreadState, lite_hsp),
++      offsetof(ThreadState, thread), offsetof(ThreadState, tls), offsetof(ThreadState, intrinsics_scratch_area),
++      offsetof(ThreadState, instrument_data), offsetof(ThreadState, thread_state_storage),
++      offsetof(ThreadState, lite_ic_budget), offsetof(ThreadState, lite_shadow),
++      offsetof(ThreadState, cpu.x), offsetof(ThreadState, cpu.sp), offsetof(ThreadState, cpu.insn_addr),
++      offsetof(ThreadState, cpu.flags), offsetof(ThreadState, cpu.v), offsetof(ThreadState, cpu.emulated_fpsr),
++      offsetof(ThreadState, cpu.reservation_value),
++  };
++  for (uint64_t x : v) {
++    h = (h ^ x) * 0x100000001b3ULL;
++  }
++  return h;
++}
++inline constexpr uint64_t kThreadStateAbi = ThreadStateAbiHash();
++
++// The hash libberberis_arm64 itself was built with (guest_state_arch.cc).
++uint64_t GetThreadStateAbi();
++
++namespace thread_state_abi_internal {
++// Out of line only on mismatch (cold): prints both hashes and aborts.
++[[noreturn]] void Fail(uint64_t mine, uint64_t runtime);
++inline bool Check() {
++  const uint64_t runtime = GetThreadStateAbi();
++  if (runtime != kThreadStateAbi) {
++    const char* off = std::getenv("BERBERIS_ABI_CHECK");
++    if (off == nullptr || std::strcmp(off, "off") != 0) {
++      Fail(kThreadStateAbi, runtime);
++    }
++  }
++  return true;
++}
++// Internal linkage: one instance per translation unit, i.e. per library that includes this header (an inline variable would be merged by the
++// dynamic linker across libraries and only the first definition would run).
++[[maybe_unused]] static const bool g_checked = Check();
++}  // namespace thread_state_abi_internal
++
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+ inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
+ 

@@ -1,0 +1,22 @@
+From f26bd095cfb4eff5e8ae1ccecd4c777ca6cafb35 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 17:27:58 +0100
+Subject: [PATCH] m9: IsRoForCode shared lock
+
+---
+ base/include/berberis/base/guest_ro_map.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/base/include/berberis/base/guest_ro_map.h b/base/include/berberis/base/guest_ro_map.h
+index 3e021d7..01546a3 100644
+--- a/base/include/berberis/base/guest_ro_map.h
++++ b/base/include/berberis/base/guest_ro_map.h
+@@ -137,7 +137,7 @@ class GuestRoMap {
+   // apklayer patch (r8 inlineleaf): true when [addr, addr + size) is entirely in R and the dependency table has room (half of kMaxDeps: the
+   // folds of ReadIfRo keep priority). The translator then reads guest CODE there (a far inlined leaf callee) and registers the pages.
+   bool IsRoForCode(uint64_t addr, uint64_t size) {
+-    std::lock_guard<std::mutex> lock(mutex_);
++    std::shared_lock<std::shared_mutex> lock(mutex_);  // apklayer patch (load merge): the mutex is a shared_mutex
+     return deps_.size() < kMaxDeps / 2 && size != 0 && addr + size > addr && CoversLocked(addr, addr + size);
+   }
+ 

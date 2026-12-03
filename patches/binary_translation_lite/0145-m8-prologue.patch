@@ -1,0 +1,256 @@
+From 494153fa84bc797499b2ecc1e1488875879aa620 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: prologue
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ ...e_translate_region_recovery_alias_tests.cc | 175 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  32 +++-
+ 3 files changed, 207 insertions(+), 1 deletion(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 7b03abf..eae3637 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -113,6 +113,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
+         "arm64_to_x86_64/lite_translate_region_codesize_tests.cc",  // apklayer patch (r8 codesize)
+         "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
++        "arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc",  // apklayer patch (r8 prologue)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
+new file mode 100644
+index 0000000..82dbb76
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
+@@ -0,0 +1,175 @@
++// apklayer patch (r8 prologue): the two accesses of one LDP/STP that captured the same state share one recovery stub (EmitRecoveryExits binds
++// both labels at it). Each case runs through the JIT with the sharing off and on: the code is smaller, and a fault on the first or the second
++// element (guard page) leaves exactly the same state: exit pc of the pair, registers modified before it flushed, memory of the earlier pairs.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_recovery_alias_override;
++
++namespace {
++
++// mode: 1 post-index, 2 signed offset, 3 pre-index. 64-bit pair.
++constexpr uint32_t Pair(bool load, unsigned mode, unsigned rt, unsigned rt2, unsigned rn, int off) {
++  return 0xA8000000u | (mode << 23) | (load ? (1u << 22) : 0u) | ((static_cast<uint32_t>(off / 8) & 0x7Fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++constexpr uint32_t Stp(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(false, 2, rt, rt2, rn, off); }
++constexpr uint32_t Ldp(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(true, 2, rt, rt2, rn, off); }
++constexpr uint32_t kAddX5X5Imm1 = 0x910004a5;
++constexpr uint32_t kAddX19X19Imm1 = 0x91000673;
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++struct Outcome {
++  uint64_t x[31];
++  uint64_t sp;
++  GuestAddr insn_addr;
++  uintptr_t recovery_rip;
++  uint32_t size;
++};
++
++class Arm64LiteRecoveryAliasTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    page_ = 4096;
++    map_ = static_cast<uint8_t*>(mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(map_, MAP_FAILED);
++    ASSERT_EQ(mprotect(map_ + page_, page_, PROT_NONE), 0);
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    munmap(map_, 2 * page_);
++    g_lite_recovery_alias_override = -1;
++  }
++
++  // Translates `code` (static storage) with the switch at `mode` and runs it up to `stop_pc`; x0 and sp point `from_end` bytes before the
++  // guard page.
++  Outcome Run(const std::vector<uint32_t>& code, int mode, GuestAddr stop_pc, size_t from_end) {
++    memset(map_, 0, page_);
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x300 + i;
++    state_.cpu.sp = ToGuestAddr(map_ + page_ - from_end);
++    state_.cpu.x[0] = ToGuestAddr(map_ + page_ - from_end);
++    GuestAddr start = ToGuestAddr(code.data());
++    MachineCode machine_code;
++    g_lite_recovery_alias_override = mode;
++    auto [success, end] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + code.size() * 4, .allow_dispatch = false});
++    g_lite_recovery_alias_override = -1;
++    EXPECT_TRUE(success);
++    EXPECT_EQ(end, start + code.size() * 4);
++    Outcome o{};
++    o.size = machine_code.install_size();
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    g_recovery_rip = 0;
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    o.recovery_rip = g_recovery_rip;
++    memcpy(o.x, state_.cpu.x, sizeof(o.x));
++    o.sp = state_.cpu.sp;
++    o.insn_addr = state_.cpu.insn_addr;
++    return o;
++  }
++
++  static void ExpectSame(const Outcome& a, const Outcome& b, const char* what) {
++    for (int i = 0; i < 31; i++) EXPECT_EQ(a.x[i], b.x[i]) << what << " x" << i;
++    EXPECT_EQ(a.sp, b.sp) << what << " sp";
++    EXPECT_EQ(a.insn_addr, b.insn_addr) << what << " pc";
++    EXPECT_EQ(a.recovery_rip != 0, b.recovery_rip != 0) << what << " fault";
++  }
++
++  size_t page_ = 0;
++  uint8_t* map_ = nullptr;
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++// Pairs off SP (the fused path), off another base (the decoder path) and a zero pair: no fault, smaller code, same result.
++TEST_F(Arm64LiteRecoveryAliasTest, SmallerAndSameResult) {
++  // Two accesses each, no 16-byte merge: x19/x30 and x1/x2 off SP (the fused path), x0/x3 and the load into x5/x6 off x0 (the decoder path).
++  // x23/x24 (one 16-byte access) and the zero pair (one access) have a single recovery point: nothing to share.
++  static const std::vector<uint32_t> code = {kAddX19X19Imm1, Stp(19, 30, 31, -64), Stp(23, 24, 31, -48), Stp(1, 2, 31, -96), Stp(0, 3, 0, -32),
++                                             Stp(31, 31, 0, -16), Ldp(19, 30, 31, -64), Ldp(5, 6, 0, -32)};
++  const GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++  Outcome off = Run(code, 0, stop, 128);
++  uint8_t mem_off[256];
++  memcpy(mem_off, map_ + page_ - 256, 256);
++  Outcome on = Run(code, 1, stop, 128);
++  ExpectSame(off, on, "no fault");
++  EXPECT_EQ(memcmp(mem_off, map_ + page_ - 256, 256), 0);
++  EXPECT_EQ(off.recovery_rip, 0u);
++  EXPECT_LE(on.size + 5 * 5, off.size);  // five two-access pairs: at least 5 bytes each (a stub is a pc load of 5-10 bytes and a jump)
++}
++
++// A pair whose first element is on the guard page, whose second element is (first on the mapped page), in the middle of a run.
++TEST_F(Arm64LiteRecoveryAliasTest, FaultsReportThePairAndTheStateBeforeIt) {
++  // x19/x30 and x1..x4, x6..x9 are two 8-byte accesses (the fused path); the last pair (x27/x28 would be one 16-byte access) uses x8/x9.
++  static const std::vector<uint32_t> stores = {kAddX5X5Imm1, Stp(19, 30, 31, -48), Stp(1, 2, 31, -32), Stp(3, 4, 31, -16), Stp(8, 9, 31, 0),
++                                               kAddX5X5Imm1};
++  static const std::vector<uint32_t> loads = {kAddX5X5Imm1, Ldp(19, 30, 31, -48), Ldp(1, 2, 31, -32), Ldp(3, 4, 31, -16), Ldp(8, 9, 31, 0),
++                                              kAddX5X5Imm1};
++  static const std::vector<uint32_t> via_x0 = {kAddX5X5Imm1, Stp(1, 2, 0, -16), Stp(3, 4, 0, 0), Ldp(6, 7, 0, 8), kAddX5X5Imm1};
++  struct Case {
++    const std::vector<uint32_t>* code;
++    size_t from_end;  // the guard page starts this many bytes after sp
++    int fault_index;  // the instruction expected to fault
++    const char* name;
++  };
++  const Case cases[] = {
++      {&stores, 0, 4, "stp, first element on the guard page"},  // x8 at sp+0 faults
++      {&stores, 8, 4, "stp, second element on the guard page"},  // x8 at sp+0 is the last word of the page, x9 at sp+8 faults
++      {&loads, 0, 4, "ldp, first element on the guard page"},
++      {&loads, 8, 4, "ldp, second element on the guard page"},
++      {&via_x0, 8, 2, "stp x3,x4 [x0] second element"},
++      {&via_x0, 16, 3, "ldp x6,x7 [x0+8] second element, after the stores"},
++  };
++  for (const Case& c : cases) {
++    const std::vector<uint32_t>& code = *c.code;
++    const GuestAddr fault_pc = ToGuestAddr(&code[c.fault_index]);
++    Outcome out[2];
++    uint8_t mem[2][128];
++    for (int mode : {0, 1}) {
++      out[mode] = Run(code, mode, fault_pc, c.from_end);
++      memcpy(mem[mode], map_ + page_ - 128, 128);
++      EXPECT_NE(out[mode].recovery_rip, 0u) << c.name << " mode " << mode;
++      EXPECT_EQ(out[mode].insn_addr, fault_pc) << c.name << " mode " << mode;
++      EXPECT_EQ(out[mode].x[5], 0x305u + 1) << c.name << " mode " << mode;  // the add before it was flushed, the one after did not run
++    }
++    ExpectSame(out[0], out[1], c.name);
++    EXPECT_EQ(memcmp(mem[0], mem[1], 128), 0) << c.name;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index de36c1d..44586cf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -247,6 +247,20 @@ void LiteTranslator::EmitMxcsrToFpsrMirror(bool force) {
+   as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
+ }
+ 
++// apklayer patch (r8 prologue): test switch for the shared recovery stubs: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_recovery_alias_override{-1};
++
++// apklayer patch (r8 prologue): ON unless BERBERIS_LITE_RECOVERY_ALIAS=off (property berberis.lite_recovery_alias=off).
++static bool RecoveryAliasEnabled() {
++  int override_value = g_lite_recovery_alias_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_RECOVERY_ALIAS", "berberis.lite_recovery_alias");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0181): test switch for the compact exits: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_compact_exit_override{-1};
+ 
+@@ -340,8 +354,24 @@ void LiteTranslator::EmitRecoveryExits() {
+   // gated on the FP work done before the faulting access.
+   bool fp_dirty = fp_dirty_;
+   as_.SetSectionMark(0, as_.pc());  // apklayer patch (0210b): perf map sections: recovery exits | cold exits | ic miss | dispatch tail | const pool
+-  for (const auto& exit : recovery_exits_) {
++  const bool alias = RecoveryAliasEnabled();  // apklayer patch (r8 prologue)
++  for (size_t ri = 0; ri < recovery_exits_.size(); ri++) {
++    const auto& exit = recovery_exits_[ri];
+     as_.Bind(exit.label);
++    // apklayer patch (r8 prologue): the accesses of ONE guest instruction (the two elements of an LDP/STP, the members of a structure
++    // load) that captured the same state need the same stub: same guest pc, same modified registers, same lazy constants, same dirty
++    // SIMD/FP flags. Their labels are bound here, at the one stub, instead of each getting its own `mov rax, pc; jmp tail` (15 bytes;
++    // the recovery map still has one entry per host access, so the fault lookup is unchanged). Only ADJACENT records are compared: the
++    // accesses of one instruction are pushed back to back, and an equal record never differs in anything the stub reads.
++    while (alias && ri + 1 < recovery_exits_.size()) {
++      const auto& next = recovery_exits_[ri + 1];
++      if (next.pc != exit.pc || next.modified != exit.modified || next.fp_dirty != exit.fp_dirty || next.simd_dirty != exit.simd_dirty ||
++          next.lazy.bits != exit.lazy.bits || !(next.lazy.values == exit.lazy.values)) {
++        break;
++      }
++      as_.Bind(next.label);
++      ri++;
++    }
+     if (params_.stub_dedup) {
+       // apklayer patch (0167): the pc is set first (the tail below preserves rax) so the rest, the register stores, the mirror and the
+       // exit, is the same bytes for every site with the same state and is shared (ShareTail, jump form).

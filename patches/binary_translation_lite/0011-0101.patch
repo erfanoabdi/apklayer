@@ -1,0 +1,137 @@
+From 88ee9ae0dfbab34d7509a288d1701e9b09ff5868 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:38:08 +0100
+Subject: [PATCH] 0101
+
+---
+ .../lite_translate_region_exec_tests.cc       | 49 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 23 +++++----
+ 2 files changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 202c726..73f3f11 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4344,6 +4344,55 @@ TEST_F(Arm64LiteTranslateRegionTest, ConditionalBranchEvalDifferential) {
+   }
+ }
+ 
++// apklayer patch (0101): fused B.cond with garbage NZCV before the setter: the single store must overwrite it on both paths, for every
++// condition (HI/LS go through CMC), JIT vs interpreter.
++TEST_F(Arm64LiteTranslateRegionTest, FlagSetterBranchStaleFlagsDifferential) {
++  const uint32_t setters[] = {0xEB010002 /* subs x2,x0,x1 */, 0xEB01001F /* cmp x0,x1 */, 0x6B01001F /* cmp w0,w1 */,
++                              0xAB010002 /* adds x2,x0,x1 */, 0x2B01001F /* cmn w0,w1 */, 0xEA010002 /* ands x2,x0,x1 */,
++                              0x6A01001F /* tst w0,w1 */};
++  const uint64_t vals[] = {0, 1, 5, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  const uint16_t stale[] = {0x0000, 0xC101, 0x8000, 0x4001};
++  constexpr uint16_t kMask = 0xC101;
++  uint32_t code[3];
++  uint64_t taken = 0, not_taken = 0;
++  for (uint32_t setter : setters) {
++    for (uint32_t cond = 0; cond < 14; cond++) {
++      code[0] = setter;
++      code[1] = 0x54000000u | (2u << 5) | cond;  // b.cond +8
++      code[2] = 0xd503201f;
++      GuestAddr start = ToGuestAddr(&code[0]);
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = false});
++      ASSERT_TRUE(ok);
++      HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++      for (uint16_t f0 : stale) {
++        for (uint64_t x0 : vals) {
++          for (uint64_t x1 : vals) {
++            auto setup = [&]() {
++              for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++              state_.cpu.x[0] = x0;
++              state_.cpu.x[1] = x1;
++              state_.cpu.flags = f0;
++              state_.cpu.insn_addr = start;
++            };
++            setup();
++            TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++            uint64_t j_off = state_.cpu.insn_addr - start;
++            uint16_t j_flags = state_.cpu.flags & kMask;
++            setup();
++            for (int k = 0; k < 2; k++) InterpretInsn(&state_);
++            (j_off == 12 ? taken : not_taken)++;
++            EXPECT_EQ(j_off, state_.cpu.insn_addr - start) << std::hex << setter << " cond=" << cond << " x0=" << x0 << " x1=" << x1;
++            EXPECT_EQ(j_flags, state_.cpu.flags & kMask) << std::hex << setter << " cond=" << cond << " f0=" << f0 << " x0=" << x0 << " x1=" << x1;
++          }
++        }
++      }
++    }
++  }
++  EXPECT_GT(taken, 1000u);
++  EXPECT_GT(not_taken, 1000u);
++}
++
+ // apklayer patch (0089): a flag-setting instruction followed by B.cond branches on the live x86 flags and stores NZCV on both paths. Every
+ // flag setter x every condition x edge operands, JIT vs interpreter: where the branch goes, the NZCV left behind and the setter's result;
+ // also the setter followed by a CSEL (the store must reach memory first) and a setter that ends the region.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 4b025ad..fedb633 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -265,24 +265,26 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+ 
+   // Jump over the branch-taken path (to cont) when the condition is not
+   // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
+-  // apklayer patch (0089): right after a flag-setting instruction the x86 flags are live: branch on them, and store NZCV on both paths.
++  // apklayer patch (0089, 0101): right after a flag-setting instruction the x86 flags are live: capture them, store NZCV once, rebuild the
++  // x86 flags from eax (OF from al, SF/ZF/CF from ah; CF is the ARM C bit after the store's inversion) and branch on them.
+   bool fused = false;
+   bool fused_is_sub = false;
+   if (pending_nzcv_.valid) {
+     fused_is_sub = pending_nzcv_.is_sub;
+     pending_nzcv_.valid = false;
+     Condition not_met = Condition::kInvalidCondition;
++    bool need_cmc = false;  // x86 Above/BelowEqual compare CF = borrow, ARM's C is its inverse
+     switch (cond) {
+       case Decoder::Condition::kEq: not_met = Condition::kNotEqual; break;
+       case Decoder::Condition::kNe: not_met = Condition::kEqual; break;
+-      case Decoder::Condition::kCs: not_met = fused_is_sub ? Condition::kBelow : Condition::kAboveEqual; break;
+-      case Decoder::Condition::kCc: not_met = fused_is_sub ? Condition::kAboveEqual : Condition::kBelow; break;
++      case Decoder::Condition::kCs: not_met = Condition::kAboveEqual; break;
++      case Decoder::Condition::kCc: not_met = Condition::kBelow; break;
+       case Decoder::Condition::kMi: not_met = Condition::kPositiveOrZero; break;
+       case Decoder::Condition::kPl: not_met = Condition::kNegative; break;
+       case Decoder::Condition::kVs: not_met = Condition::kNoOverflow; break;
+       case Decoder::Condition::kVc: not_met = Condition::kOverflow; break;
+-      case Decoder::Condition::kHi: if (fused_is_sub) not_met = Condition::kBelowEqual; break;
+-      case Decoder::Condition::kLs: if (fused_is_sub) not_met = Condition::kAbove; break;
++      case Decoder::Condition::kHi: not_met = Condition::kBelowEqual; need_cmc = true; break;
++      case Decoder::Condition::kLs: not_met = Condition::kAbove; need_cmc = true; break;
+       case Decoder::Condition::kGe: not_met = Condition::kLess; break;
+       case Decoder::Condition::kLt: not_met = Condition::kGreaterEqual; break;
+       case Decoder::Condition::kGt: not_met = Condition::kLessEqual; break;
+@@ -290,16 +292,18 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+       default: break;
+     }
+     if (not_met != Condition::kInvalidCondition) {
+-      EmitCaptureNZCV();  // LAHF/SETO keep EFLAGS
++      EmitCaptureNZCV();
++      EmitFinishNZCV(fused_is_sub);  // the only store; eax = N Z C(ARM) in ah, V in al (0 or 1)
++      as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));  // OF = (al == 1); clobbers SF/ZF/CF
++      as_.Sahf();                                          // SF/ZF/CF from ah; OF stays
++      if (need_cmc) as_.Cmc();
+       as_.Jcc(not_met, *cont);
+       fused = true;
+     } else {
+       EmitStoreArmNZCV(fused_is_sub);
+     }
+   }
+-  if (fused) {
+-    EmitFinishNZCV(fused_is_sub);  // taken path: eax still holds the captured flags
+-  } else {
++  if (!fused) {
+     EmitJumpIfCondNotMet(cond, *cont);
+   }
+ 
+@@ -313,7 +317,6 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   ExitRegionOrLoop(target);
+   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
+   as_.Bind(cont);
+-  if (fused) EmitFinishNZCV(fused_is_sub);  // not-taken path: the jump came straight from the compare, eax is intact
+ }
+ 
+ //

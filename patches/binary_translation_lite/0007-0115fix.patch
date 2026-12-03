@@ -1,0 +1,38 @@
+From d06ab1f2f0a0306efb1a41e5cfb2d2d613ce3d41 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:32 +0100
+Subject: [PATCH] 0115fix
+
+---
+ .../lite_translator/arm64_to_x86_64/lite_translator.h    | 1 +
+ .../arm64_to_x86_64/lite_translator.h.rej                | 9 ---------
+ 2 files changed, 1 insertion(+), 9 deletions(-)
+ delete mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 50f3147..4190b37 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -109,6 +109,7 @@ class LiteTranslator {
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
++    TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+       if (success()) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
+deleted file mode 100644
+index e0134e8..0000000
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
++++ /dev/null
+@@ -1,9 +0,0 @@
+---- cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+-+++ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+-@@ -152,5 +164,6 @@
+-     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+-     // bail early if already in error state (e.g. from Undefined())
+-     if (!success()) return;
+-+    TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
+-     if (IsRegMappingEnabled()) {
+-       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);

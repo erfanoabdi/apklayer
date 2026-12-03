@@ -1,0 +1,52 @@
+From c099b20d3e2cbba8e2f648d3546d08223eaefa54 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 20:01:08 +0100
+Subject: [PATCH] m11: EpochLoad64 for the shadow stack words (32-bit)
+
+---
+ .../berberis/runtime_primitives/code_epoch.h      | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+index ecbe56e..7cdc16b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+@@ -72,6 +72,7 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_EPOCH_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_CODE_EPOCH_H_
+ 
++#include <cstring>
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
+@@ -85,7 +86,15 @@
+ namespace berberis {
+ 
+ // apklayer patch (r9 quiescence): uint64_t is 4-byte aligned on x86-32; the guest shadow-stack words are 8-byte aligned, so the atomic loads say so.
+-using EpochAlignedU64 = uint64_t __attribute__((aligned(8)));
++inline uint64_t EpochLoad64(const void* p) {
++#if defined(__LP64__)
++  return __atomic_load_n(static_cast<const uint64_t*>(p), __ATOMIC_RELAXED);
++#else
++  uint64_t v;  // the 32-bit host variant only runs the unit tests, single threaded: a plain copy of the word
++  memcpy(&v, p, sizeof(v));
++  return v;
++#endif
++}
+ 
+ 
+ class CodeEpoch {
+@@ -325,11 +334,11 @@ class CodeEpoch {
+       if ((s1 & 1) != 0) {
+         frames.clear();
+         if (n->sdepth != nullptr && n->frames_end != nullptr) {
+-          uint64_t depth = __atomic_load_n(reinterpret_cast<const EpochAlignedU64*>(n->sdepth), __ATOMIC_RELAXED);
++          uint64_t depth = EpochLoad64(n->sdepth);
+           depth = std::min<uint64_t>(depth, uint64_t{kMaxShadowBytes});
+           const uint8_t* top = n->frames_end - depth;
+           for (uint64_t off = 0; off + kShadowFrameBytes <= depth; off += kShadowFrameBytes) {
+-            frames.push_back(__atomic_load_n(reinterpret_cast<const EpochAlignedU64*>(top + off), __ATOMIC_RELAXED));
++            frames.push_back(EpochLoad64(top + off));
+           }
+         }
+         std::atomic_thread_fence(std::memory_order_acquire);

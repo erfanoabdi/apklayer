@@ -1,0 +1,21 @@
+From 1dc88b452168517284cf5519a3e92a4cc3ab6bb3 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:11:42 +0100
+Subject: [PATCH] m7: unused total_size
+
+---
+ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index d1e6da7..6aa20cb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1118,7 +1118,6 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     as.Bind(to_resync);  // unreachable by fall-through: the dispatch above ends in a jump
+     as.Jmp(static_cast<uintptr_t>(resync));
+     as.Finalize();
+-    const uint32_t total_size = mc.install_size();
+     const HostCodeAddr base = GetHotCodePoolInstance()->Add(&mc);
+     if (base != kNullHostCodeAddr) {
+       result.push = base;

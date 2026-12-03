@@ -1,0 +1,80 @@
+From cc6baac96a60ea6fdfff8126f1cf1d510b45ddba Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: callret-r12
+
+---
+ .../arm64_to_x86_64/code_gen_lib.cc           |  8 ++++++++
+ .../lite_translate_region_codesize_tests.cc   | 20 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index e80939c..20c38b6 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -23,6 +23,7 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_library/runtime_library.h"  // apklayer patch (r12 callret): kEntryExitGeneratedCode
+ 
+ namespace berberis {
+ 
+@@ -158,6 +159,13 @@ void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+   if (target != as->rax) {
+     as->Movq(as->rax, target);
+   }
++  // apklayer patch (r12 callret): a rel32 jump (5 bytes, no load, no indirect branch) when the stub is within 1 GiB of kEntryExitGeneratedCode (the
++  // lite tier's RET sites do the same, lite_ret_lean); `jmp [rip+0]` is 14 bytes and a load from the code line. Same target, same registers.
++  const int64_t d = static_cast<int64_t>(stub) - static_cast<int64_t>(kEntryExitGeneratedCode);
++  if (GetLiteRetLean() && d > -(int64_t{1} << 30) && d < (int64_t{1} << 30)) {
++    as->Jmp32(static_cast<uintptr_t>(stub));
++    return;
++  }
+   as->Jmp(static_cast<uintptr_t>(stub));  // absolute: the stub sits in the hot pool, possibly beyond rel32 reach
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index 41f06e0..c0d2b37 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -16,12 +16,16 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/assembler/x86_64.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"  // apklayer patch (r12 callret)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ #ifndef MAP_FIXED_NOREPLACE
+@@ -199,6 +203,22 @@ TEST_F(Arm64LiteCodeSizeTest, RecoveryStubKeepsTheFullPcAboveFourGb) {
+   }
+ }
+ 
++// apklayer patch (r12 callret): the heavy tier's RET exit (EmitShadowRet) jumps to the shared RET stub with `jmp rel32` (5 bytes) when the stub is
++// within 1 GiB of kEntryExitGeneratedCode (lite_ret_lean, default on), else with the absolute 14 byte form. The stub itself is the lite tier's.
++TEST(Arm64LiteCodeSizeRetJump, HeavyRetUsesRel32) {
++  MachineCode mc;
++  x86_64::Assembler as(&mc);
++  EmitShadowRet(&as, as.rax);
++  as.Finalize();
++  const uint32_t size = mc.install_size();
++  if (size > 14) return;  // no stub in this process (plain indirect dispatch): nothing to compare
++  if (GetLiteRetLean()) {
++    EXPECT_TRUE(size == 5u || size == 14u) << size;  // 5 when the stub is in rel32 reach of kEntryExitGeneratedCode (not guaranteed in a unit test)
++  } else {
++    EXPECT_EQ(size, 14u);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

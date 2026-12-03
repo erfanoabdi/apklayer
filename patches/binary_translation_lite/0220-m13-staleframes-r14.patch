@@ -1,0 +1,217 @@
+From efa18995bc546f6549aa4843eac6b29bedbd2599 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: staleframes-r14
+
+---
+ base/config_globals.cc                        | 24 +++++++
+ base/include/berberis/base/config_globals.h   |  4 ++
+ .../lite_translate_region_exec_tests.cc       | 37 ++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 69 ++++++++++++++-----
+ 4 files changed, 115 insertions(+), 19 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index ae30841..e52e7de 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -393,6 +393,30 @@ bool GetLiteRetDrain() {
+   return value;
+ }
+ 
++// apklayer patch (r14 staleframes): see config_globals.h. Same frames examined by both loops; "fast" only drops the per-frame depth test and counter.
++bool GetRetScanFast() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_RET_SCAN", "berberis.ret_scan");
++    const char* str = var.get();
++    return !(str != nullptr && strcmp(str, "orig") == 0);
++  }();
++  return value;
++}
++
++uint32_t GetRetResyncMax() {
++  static const uint32_t value = []() -> uint32_t {
++    static ConfigStr var("BERBERIS_RET_RESYNC_MAX", "berberis.ret_resync_max");
++    const char* str = var.get();
++    if (str) {
++      char* end = nullptr;
++      unsigned long parsed = strtoul(str, &end, 10);
++      if (end != str && *end == '\0' && parsed >= 1 && parsed <= 128) return static_cast<uint32_t>(parsed);
++    }
++    return 16;
++  }();
++  return value;
++}
++
+ // apklayer patch (0170): shared out-of-line helpers for the BL/BLR shadow-frame push and the RET fast path; on unless berberis.lite_outline=off.
+ // apklayer patch (perf round 5): the BL/BLR frame push stays inline unless berberis.lite_outline_push=on (the RET stub is outlined either way).
+ bool GetLiteOutlinePush() {
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 9419098..398055c 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -72,6 +72,10 @@ bool GetLiteRetLean();
+ uint32_t GetLiteInlineCont();
+ // apklayer patch (perf round 6): BERBERIS_RET_DRAIN / berberis.ret_drain, OFF unless "on".
+ bool GetLiteRetDrain();
++// apklayer patch (r14 staleframes): BERBERIS_RET_SCAN / berberis.ret_scan: the RET resync scan loop with a precomputed bound ("fast", default; "orig" = the
++// old loop with two tests per frame). BERBERIS_RET_RESYNC_MAX / berberis.ret_resync_max: frames the scan examines below the top one (default 16, 1..128).
++bool GetRetScanFast();
++uint32_t GetRetResyncMax();
+ // apklayer patch (0183): VEX/BMI2/LZCNT forms in the lite tier (BERBERIS_LITE_VEX / berberis.lite_vex), on unless "off" or "0"
+ bool GetLiteVex();
+ // apklayer patch (0190): ExecRegion::Write of >= 256 bytes uses non-temporal stores (BERBERIS_INSTALL_NT / berberis.install_nt), on unless off/0
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index bde302c..694e25a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -36,6 +36,7 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (r14 staleframes): GetRetResyncMax
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -53696,6 +53697,42 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallRetWithEmptyOrForeignStac
+   TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+ }
+ 
++// apklayer patch (r14 staleframes): the resync scan with k stale frames above the real one (BERBERIS_RET_SCAN fast or orig, the same frames are
++// examined): the real frame is frame m = k below the top. Found for k <= GetRetResyncMax(): everything above and the frame go, the continuation runs
++// (x5 = 1, depth 0); k beyond the bound: not found, plain dispatch to the same pc (x5 = 1) with every frame still there. The real frame comes from a BL
++// stopped by a pending signal (depth 16, valid continuation); the stale ones are written above it.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallResyncScanBound) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  const uint32_t max = GetRetResyncMax();
++  for (uint32_t drain : {0u, 1u, 0u}) {
++    g_lite_ret_drain_flag.store(drain);
++    NativeCallHosts h = NativeCallSetup(w, true, false);
++    for (uint32_t k : {1u, 2u, 5u, max - 1, max, max + 1, max + 20u}) {
++      if (k == 0 || 16 * (k + 1) > ThreadState::kLiteShadowMaxBytes) continue;
++      NativeCallReset(&state_, s);
++      state_.pending_signals_status.store(kPendingSignalsPresent);
++      TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++      ASSERT_EQ(state_.lite_sdepth, 16u);
++      uint8_t* end = reinterpret_cast<uint8_t*>(&state_) + offsetof(ThreadState, lite_shadow) + sizeof(state_.lite_shadow);
++      for (uint32_t i = 0; i < k; i++) {  // stale frames above the real one: no continuation, a pc that no RET targets
++        memset(end - 16 * (i + 2), 0, 16);
++        *reinterpret_cast<uint64_t*>(end - 16 * (i + 2) + 8) = s + 100 + 4 * i;
++      }
++      state_.lite_sdepth = 16 * (k + 1);
++      state_.pending_signals_status.store(kPendingSignalsDisabled);
++      state_.cpu.x[28] = s + 4;
++      state_.cpu.x[5] = 0;
++      state_.cpu.insn_addr = s + 32;
++      TestingRunGeneratedCode(&state_, AsHostCode(h.r8), s + 8);
++      EXPECT_EQ(state_.cpu.x[5], 1u) << "k=" << k << " drain=" << drain;
++      EXPECT_EQ(state_.lite_sdepth, k <= max ? 0u : 16 * (k + 1)) << "k=" << k << " drain=" << drain;
++    }
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++  }
++  g_lite_ret_drain_flag.store(0);
++}
++
+ // Signals. (1) pending at the BL: the callee exit takes the pending exit at the callee start (insn_addr = w6), the frame is already pushed (depth 16).
+ // (2) pending at a RET that WOULD match: normal dispatch, exits at the return pc (w1) with the frame still there. (3) signal handled (flag cleared),
+ // the same RET now hits: depth 0 and the continuation reaches the stop with x5 = 1.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index e05cedd..5399396 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1169,7 +1169,7 @@ static int32_t NativeShadowEnd() {
+ // apklayer patch (perf round 4): 16, was 128. Frames of callees that never RET through a lite RET (heavy-tier callees, callers translated before the
+ // call) stay on the shadow stack until it is full, so a RET whose frame was never pushed scanned up to 128 stale frames (~6 insns each, ~770 insns
+ // per RET) before the normal dispatch it ends in anyway. A real longjmp / unwinding skip is a few frames; a deeper one dispatches normally (correct).
+-static constexpr uint32_t kNativeResyncMaxFrames = 16;
++// apklayer patch (r14 staleframes): the bound is GetRetResyncMax() (BERBERIS_RET_RESYNC_MAX, default 16), read when the stub is generated.
+ 
+ // apklayer patch (perf round 6): berberis.ret_drain=on. Every BL `call`s, so the host return-stack buffer (RSB) holds one entry per live shadow frame.
+ // A frame whose callee never returned through a lite RET (heavy-tier callee, longjmp-like unwinding) stays in the RSB; the resync that discards it
+@@ -1193,37 +1193,68 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     A::Label* loop = as.MakeLabel();
+     A::Label* not_found = as.MakeLabel();
+     A::Label* found = as.MakeLabel();
+-    as.Movq(as.rcx, {.base = A::rbp, .disp = NativeSdepthOff()});
+-    as.Negq(as.rcx);                    // rcx = -depth; frame m's pc slot is at rbp + END + (-depth + 16 m) + 8
+-    as.Addq(as.rcx, int32_t{16});       // start at frame 1 (frame 0 is the one that just missed)
+-    as.Movl(as.rsi, static_cast<int32_t>(kNativeResyncMaxFrames));
+-    as.Bind(loop);
+-    as.Cmpq(as.rcx, int32_t{0});
+-    as.Jcc(Condition::kGreaterEqual, *not_found);  // frame m exists iff -depth + 16 m < 0
+-    as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
+-    as.Jcc(Condition::kEqual, *found);
+-    as.Addq(as.rcx, int32_t{16});
+-    as.Subq(as.rsi, int32_t{1});
+-    as.Jcc(Condition::kNotEqual, *loop);
++    const uint32_t max_frames = GetRetResyncMax();
++    const bool fast = GetRetScanFast();
++    if (fast) {
++      // apklayer patch (r14 staleframes): precomputed bound. rsi = -depth (frame 0), rcx = frame 1, rdx = one past the last frame to examine
++      // (frame max_frames, clamped to 0 = the end of the stack). The loop is cmp/je/add/cmp/jl (5 insns per frame, was 7). Same frames examined.
++      A::Label* clamped = as.MakeLabel();
++      as.Movq(as.rsi, {.base = A::rbp, .disp = NativeSdepthOff()});
++      as.Negq(as.rsi);
++      as.Leaq(as.rcx, {.base = A::rsi, .disp = 16});
++      as.Leaq(as.rdx, {.base = A::rsi, .disp = static_cast<int32_t>(16 * (max_frames + 1))});
++      as.Cmpq(as.rdx, int32_t{0});
++      as.Jcc(Condition::kLessEqual, *clamped);
++      as.Xorl(as.rdx, as.rdx);
++      as.Bind(clamped);
++      as.Cmpq(as.rcx, as.rdx);
++      as.Jcc(Condition::kGreaterEqual, *not_found);  // no frame 1 (or nothing to examine)
++      as.Bind(loop);
++      as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
++      as.Jcc(Condition::kEqual, *found);
++      as.Addq(as.rcx, int32_t{16});
++      as.Cmpq(as.rcx, as.rdx);
++      as.Jcc(Condition::kLess, *loop);
++    } else {
++      as.Movq(as.rcx, {.base = A::rbp, .disp = NativeSdepthOff()});
++      as.Negq(as.rcx);                    // rcx = -depth; frame m's pc slot is at rbp + END + (-depth + 16 m) + 8
++      as.Addq(as.rcx, int32_t{16});       // start at frame 1 (frame 0 is the one that just missed)
++      as.Movl(as.rsi, static_cast<int32_t>(max_frames));
++      as.Bind(loop);
++      as.Cmpq(as.rcx, int32_t{0});
++      as.Jcc(Condition::kGreaterEqual, *not_found);  // frame m exists iff -depth + 16 m < 0
++      as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
++      as.Jcc(Condition::kEqual, *found);
++      as.Addq(as.rcx, int32_t{16});
++      as.Subq(as.rsi, int32_t{1});
++      as.Jcc(Condition::kNotEqual, *loop);
++    }
+     as.Bind(not_found);
+-    if (IcStatsEnabled()) EmitStatBump(&as, as.rsi, &ic_stats::g_ret[ic_stats::kRetNotFound]);  // apklayer patch (0230)
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rdx, &ic_stats::g_ret[ic_stats::kRetNotFound]);  // apklayer patch (0230)
+     EmitIndirectDispatch(&as, as.rax);
+     as.Bind(found);
+-    if (IcStatsEnabled()) EmitStatBump(&as, as.rsi, &ic_stats::g_ret[ic_stats::kRetResyncFound]);  // apklayer patch (0230)
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rdx, &ic_stats::g_ret[ic_stats::kRetResyncFound]);  // apklayer patch (0230; r14: rdx, rsi is live)
+     as.Leaq(as.rdx, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});  // address of frame m
++    if (fast) {  // rsi = -depth: m = (rcx - rsi) / 16 frames were passed (the drain below wants m)
++      as.Subq(as.rsi, as.rcx);  // -16 m
++      as.Negq(as.rsi);
++      as.Shrq(as.rsi, int8_t{4});
++    }
+     as.Negq(as.rcx);
+     as.Subq(as.rcx, int32_t{16});       // new depth = depth - 16 m - 16: frame m and everything above it are gone
+     as.Movq({.base = A::rbp, .disp = NativeSdepthOff()}, as.rcx);
+     as.Movq({.base = A::rbp, .disp = NativeHspOff()}, as.rsp);
+-    // apklayer patch (perf round 6): drain the RSB entries of the m discarded frames (m = kNativeResyncMaxFrames + 1 - rsi; rsi counted down from
+-    // kNativeResyncMaxFrames and was not decremented for the matching frame). Host rsp is still the host stack here: `push; ret` pops it again.
++    // apklayer patch (perf round 6): drain the RSB entries of the m discarded frames (orig loop: m = max + 1 - rsi; rsi counted down from
++    // max and was not decremented for the matching frame). Host rsp is still the host stack here: `push; ret` pops it again.
+     A::Label* go = as.MakeLabel();
+     A::Label* drain = as.MakeLabel();
+     as.Movq(as.rcx, reinterpret_cast<uint64_t>(&g_lite_ret_drain_flag));
+     as.Cmpl({.base = A::rcx}, int32_t{0});
+     as.Jcc(Condition::kEqual, *go);
+-    as.Negq(as.rsi);
+-    as.Addq(as.rsi, static_cast<int32_t>(kNativeResyncMaxFrames + 1));
++    if (!fast) {
++      as.Negq(as.rsi);
++      as.Addq(as.rsi, static_cast<int32_t>(max_frames + 1));
++    }
+     as.Bind(drain);
+     as.Movq(as.rcx, reinterpret_cast<uint64_t>(&g_ret_drain_target));
+     as.Movq(as.rcx, {.base = A::rcx});

@@ -1,0 +1,291 @@
+From 369966394f411691b81741ebafe6fd65ec261579 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:51 +0100
+Subject: [PATCH] m7: dispatch
+
+---
+ .../all_to_x86_64/code_gen_lib.cc             |  9 +-
+ .../translation_dense_table.h                 | 84 ++++++++++++++++++-
+ runtime_primitives/translation_cache.cc       |  7 +-
+ .../translation_dense_table_test.cc           | 60 +++++++++++++
+ 4 files changed, 150 insertions(+), 10 deletions(-)
+
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 5b3e8f9..0e7c1de 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -252,7 +252,6 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+   if (TranslationDenseTable* dense = as->relocatable() ? nullptr : TranslationDenseTable::GetInstance()) {
+     using A = x86_64::Assembler;
+     const HostCodeAddr stub = GetDenseMissStub();
+-    A::Label* slow = as->MakeLabel();
+     as->Imulq(as->rdx, as->rax, TranslationDenseTable::kHashMulImm);
+     as->Shrq(as->rdx, int8_t{TranslationDenseTable::kAsmShift});
+     as->Movq(as->rcx, {.disp = dense->desc_disp32()});  // the current Table*
+@@ -262,14 +261,14 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+               .index = as->rdx,
+               .scale = A::kTimesOne,
+               .disp = TranslationDenseTable::kLinesOffset});
++    // apklayer patch (perf round 6): the miss branches go straight to the stub (rel32, both in the low 2 GB): was `jne slow` to an adjacent `jmp32 stub`, a second taken
++    // branch on every miss (about 60% of the lookups that reach the table, see translation_dense_table.h Promote).
+     as->Cmpq(as->rax, {.base = as->rdx});
+-    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Jcc32(A::Condition::kNotEqual, stub);
+     as->Movl(as->rcx, {.base = as->rdx, .disp = 8});
+     as->Cmpq(as->rax, {.base = as->rdx});
+-    as->Jcc(A::Condition::kNotEqual, *slow);
++    as->Jcc32(A::Condition::kNotEqual, stub);
+     as->Jmp(as->rcx);
+-    as->Bind(slow);
+-    as->Jmp32(stub);
+     return;
+   }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index 308eaf3..063e217 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -94,6 +94,35 @@ inline bool TranslationDenseTableEnabled() {
+   return override_value < 0 ? configured : override_value != 0;
+ }
+ 
++// apklayer patch (perf round 6): berberis.dense_promote=off (BERBERIS_DENSE_PROMOTE=off): a gear-up republication does not move the pc to the first entry of its home
++// line (see TranslationDenseTable::Promote).
++inline bool TranslationDensePromoteEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_DENSE_PROMOTE", "berberis.dense_promote");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
++// apklayer patch (perf round 6): berberis.dense_hugepage=off (BERBERIS_DENSE_HUGEPAGE=off): tables stay on 4 KB pages (see NewTable).
++inline bool TranslationDenseHugepageEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_DENSE_HUGEPAGE", "berberis.dense_hugepage");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
++// apklayer patch (perf round 6): berberis.dense_wrappers=off (BERBERIS_DENSE_WRAPPERS=off): wrapper entries (host functions called by guest pointer, guest functions
++// called from the host) are not mirrored (as before): every indirect dispatch to one probes all 12 entries, then walks the sparse table.
++inline bool TranslationDenseWrappersEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_DENSE_WRAPPERS", "berberis.dense_wrappers");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
+ class TranslationDenseTable {
+  public:
+   static constexpr uint64_t kEmpty = ~uint64_t{0};
+@@ -205,13 +234,18 @@ class TranslationDenseTable {
+   int32_t desc_disp32() const { return static_cast<int32_t>(reinterpret_cast<uintptr_t>(desc_)); }
+ 
+   // Writers: the caller holds TranslationCache::mutex_ (single writer).
+-  void Publish(GuestAddr pc, HostCodeAddr host) {
++  // hot: the pc is a gear-up republication (its entry counter passed the threshold, so it is a hot dispatch target): it is moved to the first
++  // entry of its home line, the only one the generated code probes inline (the others cost the jump to the shared stub and a compare chain).
++  void Publish(GuestAddr pc, HostCodeAddr host, bool hot = false) {
+     if (desc_ == nullptr || pc == kEmpty || host == 0) {
+       return;
+     }
+     Table* table = Current();
+     if (Entry* e = Find(table, pc)) {
+       Write(*e, pc, host);
++      if (hot) {
++        Promote(table, pc, e);
++      }
+       return;
+     }
+     if (count_ + 1 > static_cast<size_t>(table->lines) * (kEntriesPerLine / 2) && Grow()) {
+@@ -224,6 +258,9 @@ class TranslationDenseTable {
+     }
+     Write(*e, pc, host);
+     ++count_;
++    if (hot) {
++      Promote(table, pc, e);
++    }
+   }
+ 
+   void Clear(GuestAddr pc) {
+@@ -286,6 +323,12 @@ class TranslationDenseTable {
+     if (p == MAP_FAILED) {
+       return nullptr;
+     }
++    // apklayer patch (perf round 6): a big table on 2 MB pages. The hot dispatch targets are spread over the whole table (a hash), one line each: on 4 KB pages a
++    // 32 MB table is 8192 pages (more than the 2048 entry L2 DTLB, which also holds the guest's data), on 2 MB pages 16. The fill below touches every page anyway
++    // (the resident size does not change). No-op where THP is off or not in madvise/always mode; BERBERIS_DENSE_HUGEPAGE=off keeps 4 KB pages.
++    if (lines >= (1u << 16) && TranslationDenseHugepageEnabled()) {
++      madvise(p, TableBytes(lines), MADV_HUGEPAGE);
++    }
+     Table* table = static_cast<Table*>(p);
+     table->mask_bytes = (lines - 1) * sizeof(Line);
+     table->lines = lines;
+@@ -298,6 +341,36 @@ class TranslationDenseTable {
+     return table;
+   }
+ 
++  // apklayer patch (perf round 6): moves the entry `e` of `pc` to entry 0 of its home line. The first entry's occupant (if any) takes the place of `e`, but
++  // only if that stays inside the occupant's own probe window (home line .. home line + kProbeLines - 1); else nothing moves. Writer only
++  // (cache mutex_). Lock free readers scan entries in the order home line entry 0, 1, 2, 3, next line...: the occupant B is written into e's place
++  // (later in that order) BEFORE pc replaces it in entry 0, so B is found at every instant; pc itself is absent between the two writes (nanoseconds:
++  // a reader that misses takes the slow path, which reads the real slot, correct but slow). An empty entry 0 just receives pc (copy first, then clear e).
++  void Promote(Table* table, GuestAddr pc, Entry* e) {
++    if (!TranslationDensePromoteEnabled()) {
++      return;
++    }
++    Line* lines = LinesOf(table);
++    Entry* first = &lines[HomeLine(table, pc)].entry[0];
++    if (e == first) {
++      return;
++    }
++    const uint32_t host = e->host.load(std::memory_order_relaxed);
++    const uint64_t other_pc = first->pc.load(std::memory_order_relaxed);
++    if (other_pc == kEmpty) {
++      Write(*first, pc, host);
++      Write(*e, kEmpty, empty_host_);
++      return;
++    }
++    const int64_t e_line = (reinterpret_cast<const uint8_t*>(e) - reinterpret_cast<const uint8_t*>(lines)) / static_cast<int64_t>(sizeof(Line));
++    const int64_t other_offset = e_line - static_cast<int64_t>(HomeLine(table, other_pc));
++    if (other_offset < 0 || other_offset >= static_cast<int64_t>(kProbeLines)) {
++      return;
++    }
++    Write(*e, other_pc, first->host.load(std::memory_order_relaxed));
++    Write(*first, pc, host);
++  }
++
+   // The entry of pc: only the home line and the next one are searched.
+   Entry* Find(Table* table, GuestAddr pc) {
+     Line* line = LinesOf(table) + HomeLine(table, pc);
+@@ -387,18 +460,20 @@ class TranslationDensePublishScope {
+                                GuestAddr pc,
+                                bool is_code,
+                                HostCodeAddr code,
+-                               const std::atomic<HostCodeAddr>* real_slot)
++                               const std::atomic<HostCodeAddr>* real_slot,
++                               bool hot = false)
+       : table_(enabled ? TranslationDenseTable::GetInstanceForHooks() : nullptr),
+         pc_(pc),
+         is_code_(is_code),
+         code_(code),
+-        real_slot_(real_slot) {}
++        real_slot_(real_slot),
++        hot_(hot) {}
+   ~TranslationDensePublishScope() {
+     if (table_ == nullptr) {
+       return;
+     }
+     if (is_code_ && real_slot_->load(std::memory_order_relaxed) == code_) {
+-      table_->Publish(pc_, code_);
++      table_->Publish(pc_, code_, hot_);
+     } else {
+       table_->Clear(pc_);
+     }
+@@ -412,6 +487,7 @@ class TranslationDensePublishScope {
+   bool is_code_;
+   HostCodeAddr code_;
+   const std::atomic<HostCodeAddr>* real_slot_;
++  bool hot_;  // apklayer patch (perf round 6): a gear-up republication
+ };
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index d90bf82..bec0588 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -189,7 +189,7 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+   // Same scopes, same order as SetTranslatedAndUnlock (0118 low slot, 0103 chains; destroyed before `lock`).
+   LowSlotPublishScope low_slot_scope(pc, guest_size, true, code.code);
+   // apklayer patch (0185): the dense table mirrors the replaced slot too (merge: 0185 did not know PublishGearUp).
+-  TranslationDensePublishScope dense_scope(this == GetInstance(), pc, true, code.code, entry->host_code);
++  TranslationDensePublishScope dense_scope(this == GetInstance(), pc, true, code.code, entry->host_code, /* hot */ true);
+   RegionChainsPublishScope chain_scope(pc, guest_size, true, code.code, code.size);
+   CHECK_GT(guest_size, 0);
+   MarkCodePages(pc, guest_size);  // apklayer patch (0196): before the slot shows the code
+@@ -322,6 +322,11 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+                                            bool is_host_func,
+                                            HostCodePiece code) {
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
++  // apklayer patch (perf round 6): the dense table mirrors the wrapper too (on every return, under mutex_, like SetTranslatedAndUnlock's scope): an indirect
++  // dispatch to a wrapper (a function pointer to libc/GLES/JNI code) is then one probe, not the 12 entry miss chain plus the sparse walk. The generated code
++  // jumps to the same address the sparse walk reads from the slot. InvalidateGuestRange clears it with every entry it visits (wrappers included).
++  TranslationDensePublishScope dense_scope(
++      this == GetInstance() && TranslationDenseWrappersEnabled(), pc, /* is_code */ true, code.code, entry->host_code);
+   // apklayer patch (0103): a wrapper is published as non-chainable, so an exit translated later keeps the slot dispatch (see EmitChainableExit).
+   RegionChainsPublishScope chain_scope(
+       pc, /* guest_size */ 1, /* chainable */ false, code.code, code.size);
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+index a13e6d5..c08c470 100644
+--- a/runtime_primitives/translation_dense_table_test.cc
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -125,6 +125,66 @@ TEST(TranslationDenseTable, CollidingKeysUseAllProbeLines) {
+   EXPECT_EQ(table.overflow(), 1u);
+ }
+ 
++// apklayer patch (perf round 6): a hot (gear-up) publication moves the pc to the first entry of its home line; the displaced pc stays reachable.
++// The first entry of the home line is entry 0 of line HomeLine; Lookup alone cannot tell the position, so read the entry through the table memory.
++static uint64_t FirstEntryPc(const TranslationDenseTable::Table* t, uint64_t pc) {
++  const auto* lines = reinterpret_cast<const TranslationDenseTable::Line*>(reinterpret_cast<const uint8_t*>(t) + TranslationDenseTable::kLinesOffset);
++  return lines[TranslationDenseTable::HomeLine(t, pc)].entry[0].pc.load();
++}
++
++TEST(TranslationDenseTable, HotPublishMovesToFirstEntryAndKeepsTheOthers) {
++  TranslationDenseTable table(kExit, 16);
++  const auto* t = table.Current();
++  std::vector<uint64_t> same;
++  for (uint64_t pc = 0x400000; same.size() < 4; pc += 4) {
++    if (TranslationDenseTable::HomeLine(t, pc) == 5) {
++      same.push_back(pc);
++    }
++  }
++  for (size_t i = 0; i < 4; ++i) {
++    table.Publish(same[i], 0x8000 + i);  // cold: entries 0..3 in order
++  }
++  EXPECT_EQ(FirstEntryPc(t, same[0]), same[0]);
++  table.Publish(same[3], 0x9000, /* hot */ true);  // gear-up: new code, moves to entry 0
++  EXPECT_EQ(FirstEntryPc(t, same[3]), same[3]);
++  EXPECT_EQ(table.Lookup(same[3]), 0x9000u);
++  for (size_t i = 0; i < 3; ++i) {
++    EXPECT_EQ(table.Lookup(same[i]), 0x8000 + i);  // the displaced one is still found
++  }
++  EXPECT_EQ(table.count(), 4u);
++  table.Publish(same[3], 0xa000, /* hot */ true);  // already first: only rewritten
++  EXPECT_EQ(table.Lookup(same[3]), 0xa000u);
++  for (size_t i = 0; i < 4; ++i) {
++    table.Clear(same[i]);
++    EXPECT_EQ(table.Lookup(same[i]), 0u);
++  }
++  EXPECT_EQ(table.count(), 0u);
++}
++
++TEST(TranslationDenseTable, HotPublishOfANewPcAndOfASpilledOneStaysInProbeRange) {
++  TranslationDenseTable table(kExit, 16);
++  const auto* t = table.Current();
++  std::vector<uint64_t> same;
++  for (uint64_t pc = 0x400000; same.size() < 12; pc += 4) {
++    if (TranslationDenseTable::HomeLine(t, pc) == 3) {
++      same.push_back(pc);
++    }
++  }
++  for (size_t i = 0; i < 12; ++i) {
++    table.Publish(same[i], 0x8000 + i, /* hot */ (i % 3) == 0);  // new pcs, some hot: all 12 places are used, none is lost
++  }
++  for (size_t i = 0; i < 12; ++i) {
++    EXPECT_EQ(table.Lookup(same[i]), 0x8000 + i) << i;
++  }
++  table.Publish(same[11], 0xb000, /* hot */ true);  // in the last line: swaps with entry 0 of the home line
++  EXPECT_EQ(FirstEntryPc(t, same[11]), same[11]);
++  for (size_t i = 0; i < 11; ++i) {
++    EXPECT_EQ(table.Lookup(same[i]), 0x8000 + i) << i;
++  }
++  EXPECT_EQ(table.Lookup(same[11]), 0xb000u);
++  EXPECT_EQ(table.count(), 12u);
++}
++
+ #endif  // defined(__x86_64__)
+ 
+ }  // namespace

@@ -1,0 +1,27 @@
+From 29c8a33902b2d6bb3879fe907e91f570c546bb47 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 17:01:12 +0100
+Subject: [PATCH] m9: remove unused Mix
+
+---
+ base/demand_order.cc | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/base/demand_order.cc b/base/demand_order.cc
+index 7fac24a..d6067cc 100644
+--- a/base/demand_order.cc
++++ b/base/demand_order.cc
+@@ -58,13 +58,6 @@ std::atomic<bool> g_testing_on{false};  // tests: verdicts and prefetch without
+ // Event = pc | tag in the low 2 bits (pcs are multiples of 4; 0 = empty slot).
+ enum Tag : uint64_t { kTagOrder = 0, kTagOrderSettle = 1, kTagHeavy = 2, kTagSettle = 3 };
+ 
+-uint64_t Mix(uint64_t x) {
+-  x += 0x9e3779b97f4a7c15ull;
+-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+-  return x ^ (x >> 31);
+-}
+-
+ uint64_t Fnv(const void* data, size_t size, uint64_t h = 0xcbf29ce484222325ull) {
+   const uint8_t* p = static_cast<const uint8_t*>(data);
+   for (size_t i = 0; i < size; i++) h = (h ^ p[i]) * 0x100000001b3ull;

@@ -1,0 +1,155 @@
+From 1532a6683f6f5613e309c0d8d3f0194befbf6cfd Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: regalloc-r13
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  3 ++
+ .../lite_translate_region_codesize_tests.cc   | 43 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         | 13 +++++-
+ .../lite_translator_constprop.inc             | 12 ++++++
+ 4 files changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 8dd537d..ac246ba 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -68,6 +68,9 @@ std::atomic<int> g_lite_bf_nodst_override{-1};
+ // apklayer patch (r12 memacc): test switch for the store of a lazy constant as an immediate: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_store_imm_override{-1};
+ 
++// apklayer patch (r13 regalloc): test switch for the 8-byte store of a wide lazy constant at region exits: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_wide_const_store_override{-1};
++
+ // apklayer patch (0148): test switch for the fused SP-based LDP/STP (frame idioms): -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_frame_fuse_override{-1};
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index c0d2b37..0e60344 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -11,6 +11,7 @@
+ 
+ #include <atomic>
+ #include <csignal>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ #include <vector>
+@@ -38,6 +39,7 @@ extern std::atomic<int> g_lite_cold_fwd_unchecked_override;
+ extern std::atomic<int> g_lite_ic_miss_share_override;
+ extern std::atomic<int> g_lite_recovery_pc_split_override;
+ extern std::atomic<int> g_lite_direct_recovery_override;  // apklayer patch (r9 recoverytable)
++extern std::atomic<int> g_lite_wide_const_store_override;  // apklayer patch (r13 regalloc)
+ 
+ namespace {
+ 
+@@ -67,6 +69,7 @@ class Arm64LiteCodeSizeTest : public ::testing::Test {
+     g_lite_ic_miss_share_override = -1;
+     g_lite_recovery_pc_split_override = -1;
+     g_lite_direct_recovery_override = -1;  // apklayer patch (r9 recoverytable)
++    g_lite_wide_const_store_override = -1;  // apklayer patch (r13 regalloc)
+   }
+ 
+   // Guest code in a fresh mapping (its address is above 4 GB, as every real guest pc).
+@@ -219,6 +222,46 @@ TEST(Arm64LiteCodeSizeRetJump, HeavyRetUsesRel32) {
+   }
+ }
+ 
++
++// apklayer patch (r13 regalloc): a lazy constant (MOVZ/MOVK, ADRP: the register is never written by the region) that is not a sign-extended imm32 is stored at
++// the exit as ONE 8-byte store from the slot's own host register (switch on) instead of two `mov dword [rbp+x], imm32` (off): the next region's 8-byte load of
++// the slot cannot be forwarded from two stores. Same guest state either way; no 4-byte immediate store of the slot remains; the narrow constant keeps its
++// single `mov qword [rbp+x], imm32`.
++TEST_F(Arm64LiteCodeSizeTest, WideLazyConstantIsOneEightByteStore) {
++  const uint32_t words[] = {0xD2822220u /* movz x0, #0x1111 */, 0xF2C44440u /* movk x0, #0x2222, lsl #32 */, 0xD28000A1u /* movz x1, #5 */, kNop};
++  uint32_t* code = MapCode(words, 4);
++  ASSERT_NE(code, nullptr);
++  const GuestAddr a = ToGuestAddr(code);
++  constexpr int32_t kX0 = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]));
++  static_assert(kX0 + 8 < 120, "the test searches disp8 forms");
++  int dword_stores[2] = {};
++  uint32_t size[2] = {};
++  for (int on = 0; on < 2; on++) {
++    g_lite_wide_const_store_override = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(a, &machine_code, LiteTranslateParams{.end_pc = a + 16, .allow_dispatch = false});
++    ASSERT_TRUE(success);
++    size[on] = machine_code.install_size();
++    const uint8_t* b = machine_code.AddrAs<uint8_t>(0);
++    for (uint32_t i = 0; i + 7 <= size[on]; ++i) {  // C7 45 disp8 imm32: mov dword [rbp+disp8], imm32 (x0 low / high half)
++      if (b[i] == 0xC7 && b[i + 1] == 0x45 && (b[i + 2] == kX0 || b[i + 2] == kX0 + 4)) ++dword_stores[on];
++    }
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    ThreadState state{};
++    state.cpu.x[0] = 0xdead;
++    state.cpu.x[1] = 0xbeef;
++    TestingRunGeneratedCode(&state, host, a + 16);
++    EXPECT_EQ(state.cpu.x[0], 0x0000'2222'0000'1111ull) << "on=" << on;
++    EXPECT_EQ(state.cpu.x[1], 5u) << "on=" << on;
++    EXPECT_EQ(state.cpu.insn_addr, a + 16) << "on=" << on;
++  }
++  EXPECT_EQ(dword_stores[1], 0);
++  if (dword_stores[0] != 0) {  // constant propagation is on: the off form is the two half stores
++    EXPECT_EQ(dword_stores[0], 2);
++    EXPECT_LE(size[1], size[0]);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index d5345f2..50af56c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -86,6 +86,7 @@ inline thread_local bool g_lite_far_inlined = false;
+ extern std::atomic<int> g_lite_mem_fold_override;
+ extern std::atomic<int> g_lite_bf_nodst_override;
+ extern std::atomic<int> g_lite_store_imm_override;  // apklayer patch (r12 memacc)
++extern std::atomic<int> g_lite_wide_const_store_override;  // apklayer patch (r13 regalloc)
+ 
+ class LiteTranslator {
+  public:
+@@ -781,7 +782,17 @@ class LiteTranslator {
+       if (modified[i]) {
+         int32_t offset = SlotOffset(i);
+         if (is_lazy) {
+-          StoreConstSlot(offset, lazy_value);
++          // apklayer patch (r13 regalloc): a constant that is not a sign-extended imm32 (every guest pointer: ADRP/ADD, MOVZ/MOVK of 3+ halves) went out as two
++          // 4-byte stores, which the callee's or continuation's 8-byte load of the slot cannot be forwarded from (store-to-load forwarding needs one store that
++          // covers the load: the load waits for both stores to commit). The slot's own host register holds garbage by contract (lazy), so it is the free scratch:
++          // movabs + one 8-byte store. The register then holds the true value, which every reader of a lazy slot (MaterializeConst) writes anyway.
++          if (WideConstStoreEnabled() && static_cast<int64_t>(lazy_value) != static_cast<int32_t>(lazy_value) && gp_maintainer_.IsMapped(i)) {
++            const auto host = gp_maintainer_.GetMapped(i);
++            as_.Movq(host, static_cast<int64_t>(lazy_value));
++            as_.Movq({.base = Assembler::rbp, .disp = offset}, host);
++          } else {
++            StoreConstSlot(offset, lazy_value);
++          }
+         } else {
+           auto mapped_reg = gp_maintainer_.GetMapped(i);
+           as_.Movq({.base = Assembler::rbp, .disp = offset}, mapped_reg);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index 222c8fb..c815491 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -46,6 +46,18 @@
+     }
+   }
+ 
++  // apklayer patch (r13 regalloc): BERBERIS_LITE_WIDE_CONST_STORE, ON unless "off" (property berberis.lite_wide_const_store=off): see StoreMappedRegs.
++  // Tests: g_lite_wide_const_store_override (-1 follow the setting, 0 off, 1 on).
++  static bool WideConstStoreEnabled() {
++    const int override_value = g_lite_wide_const_store_override.load(std::memory_order_relaxed);
++    if (override_value >= 0) return override_value != 0;
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_WIDE_CONST_STORE", "berberis.lite_wide_const_store");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
+   // The lazy slots and their values at one point of the code (kept by recovery stubs, which are emitted after the region).
+   struct LazySnapshot {
+     std::bitset<kNumSlots> bits;

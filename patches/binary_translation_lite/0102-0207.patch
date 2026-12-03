@@ -1,0 +1,523 @@
+From 64be4710ed9be15e4b3b4044103d8da654156802 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0207
+
+---
+ .../runtime_primitives/translation_cache.h    |  32 +++-
+ runtime_primitives/translation_cache.cc       | 179 ++++++++++++------
+ runtime_primitives/translation_cache_test.cc  |  41 ++++
+ 3 files changed, 189 insertions(+), 63 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 3d5a756..d853721 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -245,18 +245,36 @@ class TranslationCache {
+                                           GuestCodeEntry::Kind kind,
+                                           bool* added);
+ 
+-  void LockForTranslationUnsafe(GuestCodeEntry* entry);
++  void LockForTranslationUnsafe(GuestAddr entry_pc, GuestCodeEntry* entry);
+ 
+   void InvalidateEntriesBeingTranslatedUnsafe();
+ 
+-  // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+-  mutable std::mutex mutex_;
++  // apklayer patch (0207): the entry state is sharded by pc (see translation_cache.cc "LOCK ORDER"). A GuestCodeEntry and its translating_ record are protected by
++  // the lock of the shard of its pc; mutex_ keeps serializing publication, invalidation and the 0103/0118/0185 mirrors (and, with berberis.tc_shard=off, the
++  // claim path too).
++  static constexpr size_t kShardCount = 16;
++  struct Shard {
++    std::mutex mutex;
++    // Entries of this shard that are in Translating state. These will also be in guest_entries.
++    ForeverSet<GuestCodeEntry*> translating;
++    // Guest code entries for the guest PCs of this shard ever looked up.
++    ForeverMap<GuestAddr, GuestCodeEntry> guest_entries;
++  };
++  [[nodiscard]] static size_t ShardIndex(GuestAddr pc) {
++    // Same 48 bits as the table split (TBI/PAC tags alias to one slot, so they must share a shard).
++    const uint64_t p = static_cast<uint64_t>(pc) & ((uint64_t{1} << 48) - 1);
++    return static_cast<size_t>((p >> 2) ^ (p >> 6) ^ (p >> 12) ^ (p >> 20)) & (kShardCount - 1);
++  }
++  [[nodiscard]] Shard& ShardOf(GuestAddr pc) const { return const_cast<Shard&>(shards_[ShardIndex(pc)]); }
+ 
+-  // Stores guest entries that are in Translating state. These will also be in guest_entries_.
+-  ForeverSet<GuestCodeEntry*> translating_;
++  // apklayer patch (0207): lock holders, defined in translation_cache.cc. PcLock: the shard of one pc (plus mutex_ first when `global`, or when sharding is
++  // off). AllLock: mutex_, then every shard in index order.
++  class PcLock;
++  class AllLock;
+ 
+-  // Guest code entries for all guest PCs ever looked up.
+-  ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
++  // ATTENTION: all GuestCodeEntry state transitions must be protected by the shard lock (and mutex_ for the publishing ones)!
++  mutable std::mutex mutex_;
++  mutable Shard shards_[kShardCount];
+ 
+   // Maps guest code addresses to the host address of the translated code.
+   TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated};
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 7d575ab..be4f0f1 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -38,6 +38,66 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0207): berberis.tc_shard=off (or 0) / BERBERIS_TC_SHARD=off: the claim path and the entry readers take mutex_ again (single lock).
++static bool TcShardEnabled() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_TC_SHARD", "berberis.tc_shard");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
++// apklayer patch (0207): LOCK ORDER (outermost first), valid for every thread:
++//   mutex_  ->  Shard::mutex in ascending index  ->  { RegionChains, LowSlotTable, TranslationDenseTable, HotRelocate, NegativeCache, HostCallCache,
++//   telemetry } own locks  (CodePool::mutex_ is never taken with a cache lock held: the install happens before SetTranslatedAndUnlock, the caches below
++//   only read the lock free slot table).
++// The claim path (AddAndLockForTranslation) and the pure entry readers/counter writers take ONLY their shard (no mutex_), so threads that look up,
++// claim or read different pcs never meet, and none of them waits for a translation: nothing is held across decoding, emission or CodePool::Add (those
++// run between AddAndLock... and SetTranslatedAndUnlock with no cache lock). Publication (SetTranslatedAndUnlock, PublishGearUp), wrapping,
++// abandon and gear-up locking take mutex_ and then their shard; invalidation, TriggerGearShift and the host-pc scan take mutex_ and then all shards.
++// No code that holds a lock of the third level calls back into the cache's locked methods (0103/0118/0185 comments: lock free reads only), so no
++// cycle exists: every thread acquires in the order above, and a shard-only thread never waits for mutex_ while holding a shard.
++class TranslationCache::PcLock {
++ public:
++  PcLock(const TranslationCache* cache, GuestAddr pc, bool global)
++      : global_(cache->mutex_, std::defer_lock), shard_(cache->ShardOf(pc).mutex, std::defer_lock) {
++    if (global || !TcShardEnabled()) {
++      global_.lock();
++    }
++    shard_.lock();
++  }
++
++ private:
++  std::unique_lock<std::mutex> global_;
++  std::unique_lock<std::mutex> shard_;
++};
++
++class TranslationCache::AllLock {
++ public:
++  explicit AllLock(const TranslationCache* cache) : global_(cache->mutex_) {
++    for (size_t i = 0; i < kShardCount; ++i) {
++      cache->shards_[i].mutex.lock();
++    }
++    cache_ = cache;
++  }
++  ~AllLock() {
++    for (size_t i = kShardCount; i-- > 0;) {
++      cache_->shards_[i].mutex.unlock();
++    }
++  }
++  AllLock(const AllLock&) = delete;
++  AllLock& operator=(const AllLock&) = delete;
++
++ private:
++  std::lock_guard<std::mutex> global_;  // destroyed after the shards are released
++  const TranslationCache* cache_;
++};
++
+ TranslationCache* TranslationCache::GetInstance() {
+   static auto* g_translation_cache = NewForever<TranslationCache>();
+   return g_translation_cache;
+@@ -47,7 +107,8 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+                                                            uint32_t counter_threshold) {
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+-  std::lock_guard<std::mutex> lock(mutex_);
++  // apklayer patch (0207): shard lock only (state transitions of this pc); a second thread that finds the entry Translating gets nullptr and interprets.
++  PcLock lock(this, pc, /* global */ false);
+ 
+   auto* host_code_ptr = GetHostCodePtrWritable(pc);
+   bool added;
+@@ -70,12 +131,12 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+     return nullptr;
+   }
+ 
+-  LockForTranslationUnsafe(entry);
++  LockForTranslationUnsafe(pc, entry);
+   return entry;
+ }
+ 
+ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207): HotRelocateNoteDead below is serialized by mutex_ as before
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry) {
+     // Entry could have been invalidated and erased.
+@@ -92,7 +153,7 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+   // stays mapped and valid for threads still inside it, only unreferenced (chain sites are re-pointed by RegionChains at publication).
+   HotRelocateNoteDead(entry->host_code->load(), entry->host_size);
+ 
+-  LockForTranslationUnsafe(entry);
++  LockForTranslationUnsafe(pc, entry);
+   return entry;
+ }
+ 
+@@ -100,7 +161,7 @@ bool TranslationCache::BeginBackgroundGearUp(GuestAddr pc,
+                                              uint32_t new_counter,
+                                              HostCodeAddr* lite_code,
+                                              uint32_t* guest_size) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+@@ -117,7 +178,7 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+                                      GuestCodeEntry::Kind kind,
+                                      HostCodePiece code) {
+   CHECK(kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized);
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated ||
+       entry->host_code->load() != expected_lite_code) {
+@@ -140,11 +201,11 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+   return true;
+ }
+ 
+-void TranslationCache::LockForTranslationUnsafe(GuestCodeEntry* entry) {
++void TranslationCache::LockForTranslationUnsafe(GuestAddr entry_pc, GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+ 
+-  bool inserted = translating_.insert(entry).second;
++  bool inserted = ShardOf(entry_pc).translating.insert(entry).second;
+   CHECK(inserted);
+ }
+ 
+@@ -158,7 +219,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207): mutex_ (mirrors are single writer) and the shard of pc
+   // apklayer patch (0118): runs on every return below, still under mutex_ (destroyed before `lock`): mirrors the real slot into the low table.
+   LowSlotPublishScope low_slot_scope(
+       pc,
+@@ -186,7 +247,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   if (current == kEntryInvalidating) {
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+-    guest_entries_.erase(pc);
++    ShardOf(pc).guest_entries.erase(pc);
+     return;
+   }
+ 
+@@ -203,7 +264,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->kind = kind;
+   chain_scope.MarkPublished();  // apklayer patch (0103)
+ 
+-  size_t num_erased = translating_.erase(entry);
++  size_t num_erased = ShardOf(pc).translating.erase(entry);
+   CHECK_EQ(num_erased, 1);
+ 
+   if (max_guest_size_ < guest_size) {
+@@ -213,10 +274,10 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+ 
+ // apklayer patch (0140): nothing was published, so no chain/low-slot scope is needed.
+ void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry* entry) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+   auto current = entry->host_code->load();
+   if (current == kEntryTranslating) {
+-    size_t num_erased = translating_.erase(entry);
++    size_t num_erased = ShardOf(pc).translating.erase(entry);
+     CHECK_EQ(num_erased, 1);
+   } else {
+     // Invalidated while translating: InvalidateEntriesBeingTranslatedUnsafe already took it out of translating_.
+@@ -224,12 +285,12 @@ void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry*
+   }
+   // ATTENTION: all transitions from kEntryTranslating / kEntryInvalidating are protected by mutex!
+   entry->host_code->store(kEntryNotTranslated);
+-  guest_entries_.erase(pc);
++  ShardOf(pc).guest_entries.erase(pc);
+ }
+ 
+ GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
+   // This should be relatively rare, don't need a fast pass.
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+ 
+   // ATTENTION: kEntryWrapping is a locked state, can return the entry.
+   bool locked;
+@@ -246,7 +307,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+                                            GuestCodeEntry* entry,
+                                            bool is_host_func,
+                                            HostCodePiece code) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+   // apklayer patch (0103): a wrapper is published as non-chainable, so an exit translated later keeps the slot dispatch (see EmitChainableExit).
+   RegionChainsPublishScope chain_scope(
+       pc, /* guest_size */ 1, /* chainable */ false, code.code, code.size);
+@@ -257,7 +318,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+   if (current == kEntryInvalidating) {
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+-    guest_entries_.erase(pc);
++    ShardOf(pc).guest_entries.erase(pc);
+     return;
+   }
+ 
+@@ -277,7 +338,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+ }
+ 
+ bool TranslationCache::IsHostFunctionWrapped(GuestAddr pc) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   if (auto* entry = LookupGuestCodeEntryUnsafe(pc)) {
+     return entry->kind == GuestCodeEntry::Kind::kHostWrapped;
+   }
+@@ -290,7 +351,7 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+                                             uint32_t guest_size,
+                                             GuestCodeEntry::Kind kind,
+                                             bool* added) {
+-  auto [it, inserted] = guest_entries_.emplace(
++  auto [it, inserted] = ShardOf(pc).guest_entries.emplace(
+       std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
+ 
+   if (inserted) {
+@@ -302,12 +363,12 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+ }
+ 
+ GuestCodeEntry* TranslationCache::ProfilerLookupGuestCodeEntryByGuestPC(GuestAddr pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   return LookupGuestCodeEntryUnsafe(pc);
+ }
+ 
+ uint32_t TranslationCache::GetInvocationCounter(GuestAddr pc) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (entry == nullptr) {
+     return 0;
+@@ -317,7 +378,7 @@ uint32_t TranslationCache::GetInvocationCounter(GuestAddr pc) const {
+ 
+ // apklayer patch (0187)
+ bool TranslationCache::GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint32_t* host_size) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = const_cast<TranslationCache*>(this)->LookupGuestCodeEntryUnsafe(pc);
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+@@ -328,8 +389,9 @@ bool TranslationCache::GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint3
+ }
+ 
+ GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
+-  auto it = guest_entries_.find(pc);
+-  if (it != std::end(guest_entries_)) {
++  auto& entries = ShardOf(pc).guest_entries;  // apklayer patch (0207): the caller holds the shard lock of pc
++  auto it = entries.find(pc);
++  if (it != std::end(entries)) {
+     return &it->second;
+   }
+ 
+@@ -341,37 +403,43 @@ const GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc)
+ }
+ 
+ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  AllLock lock(this);  // apklayer patch (0207)
+   const auto pc_addr = AsHostCodeAddr(pc);
+ 
+-  for (auto& it : guest_entries_) {
+-    auto* entry = &it.second;
+-    auto host_code = entry->host_code->load();
+-    // region digitalis
+-    // if (host_code <= pc_addr && pc_addr < host_code + entry->host_size) {
+-    const uint64_t end = static_cast<uint64_t>(host_code) + entry->host_size;
+-    if (host_code <= pc_addr && pc_addr < end) {
+-      // endregion
+-      return it.first;
++  for (auto& shard : shards_) {
++    for (auto& it : shard.guest_entries) {
++      auto* entry = &it.second;
++      auto host_code = entry->host_code->load();
++      // region digitalis
++      // if (host_code <= pc_addr && pc_addr < host_code + entry->host_size) {
++      const uint64_t end = static_cast<uint64_t>(host_code) + entry->host_size;
++      if (host_code <= pc_addr && pc_addr < end) {
++        // endregion
++        return it.first;
++      }
+     }
+   }
+   return 0;
+ }
+ 
+ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+-  for (GuestCodeEntry* entry : translating_) {
+-    CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+-    CHECK_EQ(entry->host_code->load(), kEntryTranslating);
+-    entry->host_code->store(kEntryInvalidating);
+-    entry->host_size = 0;  // TODO(b/232598137): set true host_size?
+-    // entry->guest_size and entry->kind remain from 'translating'.
+-    // The entry will be erased on SetTranslatedAndUnlock.
++  // apklayer patch (0207): the caller holds mutex_ and every shard.
++  for (auto& shard : shards_) {
++    for (GuestCodeEntry* entry : shard.translating) {
++      CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++      CHECK_EQ(entry->host_code->load(), kEntryTranslating);
++      entry->host_code->store(kEntryInvalidating);
++      entry->host_size = 0;  // TODO(b/232598137): set true host_size?
++      // entry->guest_size and entry->kind remain from 'translating'.
++      // The entry will be erased on SetTranslatedAndUnlock.
++    }
++    shard.translating.clear();
+   }
+-  translating_.clear();
+ }
+ 
+ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  // apklayer patch (0207): mutex_ and all shards from the start, so no claim or publication interleaves with the invalidation (as with the single lock).
++  AllLock lock(this);
+   // apklayer patch (0103): runs after the invalidation below, still under the lock: unchains the exits that went to [start, end) and
+   // drops the sites of the regions overlapping it.
+   RegionChainsInvalidateScope chain_scope(start, end);
+@@ -389,13 +457,6 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // later e.g. to follow static jumps.
+   InvalidateEntriesBeingTranslatedUnsafe();
+ 
+-  std::map<GuestAddr, GuestCodeEntry>::iterator first;
+-  if (start <= max_guest_size_) {
+-    first = guest_entries_.begin();
+-  } else {
+-    first = guest_entries_.upper_bound(start - max_guest_size_);
+-  }
+-
+   // Tracks whether we invalidated any entry that a running thread might still be
+   // executing (already-translated or being-wrapped). Only then must the caller
+   // flush the guest code cache; a range with no such entry (e.g. freshly-written
+@@ -406,7 +467,10 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // apklayer patch (0185): the dense table is cleared for exactly the entries visited below, before their real slot changes.
+   TranslationDenseTable* dense = this == GetInstance() ? TranslationDenseTable::GetInstanceForHooks() : nullptr;
+ 
+-  while (first != guest_entries_.end()) {
++  for (auto& shard : shards_) {
++  auto& guest_entries = shard.guest_entries;
++  auto first = start <= max_guest_size_ ? guest_entries.begin() : guest_entries.upper_bound(start - max_guest_size_);
++  while (first != guest_entries.end()) {
+     auto curr = first++;
+     auto guest_pc = curr->first;
+     GuestCodeEntry* entry = &curr->second;
+@@ -434,19 +498,21 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+-      guest_entries_.erase(curr);
++      guest_entries.erase(curr);
+       telemetry::Add(telemetry::kInvalidatedEntries);  // apklayer patch (0176)
+       invalidated_executable = true;
+     }
+   }
++  }
+   return invalidated_executable;
+ }
+ 
+ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  AllLock lock(this);  // apklayer patch (0207)
+   GuestAddr start = (target > range) ? target - range : kNullGuestAddr;
+ 
+-  for (auto it = guest_entries_.lower_bound(start); it != guest_entries_.end(); ++it) {
++  for (auto& shard : shards_) {
++  for (auto it = shard.guest_entries.lower_bound(start); it != shard.guest_entries.end(); ++it) {
+     auto& [guest_pc, entry] = *it;
+     CHECK_GT(entry.guest_size, 0);
+     if ((guest_pc > target) && ((guest_pc - target) > range)) {
+@@ -459,11 +525,12 @@ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+       *counter = GetGearSwitchThreshold();
+     }
+   }
++  }
+ }
+ 
+ // apklayer patch (0147)
+ bool TranslationCache::GetGearUpInfo(GuestAddr pc, GearUpInfo* info) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+@@ -474,7 +541,7 @@ bool TranslationCache::GetGearUpInfo(GuestAddr pc, GearUpInfo* info) {
+ 
+ // apklayer patch (0147): the lite code increments the counter without a lock; a concurrent increment may be lost, which only delays the next trip.
+ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 49af367..e22024f 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -16,10 +16,12 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <atomic>  // apklayer patch (0207)
+ #include <chrono>  // chrono_literals::operator""ms
+ #include <initializer_list>
+ #include <string>
+ #include <thread>  // this_thread::sleep_for
++#include <vector>
+ 
+ #include "berberis/base/config.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -458,6 +460,45 @@ TEST(TranslationCacheTest, TriggerGearShiftDoesNotAffectNotLiteTranslated) {
+   ASSERT_EQ(tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->invocation_counter, 0u);
+ }
+ 
++// apklayer patch (0207): sharded state. Many threads claim the same pc: exactly one wins (single flight), the others get nullptr at once.
++TEST(TranslationCacheTest, ShardedClaimSingleFlight) {
++  TranslationCache tc;
++  std::atomic<int> winners{0};
++  std::vector<std::thread> threads;
++  for (int i = 0; i < 8; ++i) {
++    threads.emplace_back([&] {
++      if (tc.AddAndLockForTranslation(kGuestPC, 0) != nullptr) {
++        ++winners;
++      }
++    });
++  }
++  for (auto& t : threads) {
++    t.join();
++  }
++  EXPECT_EQ(winners.load(), 1);
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryTranslating);
++}
++
++// Entries in different shards, invalidated by one range spanning all of them; a region being translated in another shard is dropped too.
++TEST(TranslationCacheTest, ShardedInvalidateAcrossShards) {
++  TranslationCache tc;
++  for (GuestAddr pc = kGuestPC; pc < kGuestPC + 4 * 40; pc += 4) {
++    ASSERT_TRUE(Translate(&tc, pc, 4, kHostCodeStub));
++  }
++  GuestAddr translating_pc = kGuestPC + 4 * 41;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(translating_pc, 0);
++  ASSERT_TRUE(entry);
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4 * 40));
++  for (GuestAddr pc = kGuestPC; pc < kGuestPC + 4 * 40; pc += 4) {
++    EXPECT_EQ(tc.GetHostCodePtr(pc)->load(), kEntryNotTranslated);
++    EXPECT_EQ(tc.LookupGuestCodeEntryUnsafeForTesting(pc), nullptr);
++  }
++  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kEntryInvalidating);
++  tc.SetTranslatedAndUnlock(translating_pc, entry, 4, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 4});
++  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kEntryNotTranslated);
++  EXPECT_EQ(tc.SlowLookupGuestCodeEntryPCByHostPC(AsHostCode(kHostCodeStub)), 0u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

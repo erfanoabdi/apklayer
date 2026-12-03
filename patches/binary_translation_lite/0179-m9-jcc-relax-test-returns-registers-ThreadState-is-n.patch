@@ -1,0 +1,57 @@
+From 3159941c01a06cb99d23c42ae097ffe8351a005a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 17:59:07 +0100
+Subject: [PATCH] m9: jcc relax test returns registers, ThreadState is not
+ copyable
+
+---
+ .../lite_translate_region_jcc_relax_tests.cc  | 20 +++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
+index 98ecfe2..5bd8325 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
+@@ -45,7 +45,12 @@ class Arm64LiteJccRelaxTest : public ::testing::Test {
+     return mc->install_size();
+   }
+ 
+-  ThreadState Run(MachineCode* mc, GuestAddr start, GuestAddr stop, uint64_t x0, uint64_t x2, uint64_t flags) {
++  struct Result {
++    uint64_t x[5];
++    GuestAddr insn_addr;
++  };
++
++  Result Run(MachineCode* mc, GuestAddr start, GuestAddr stop, uint64_t x0, uint64_t x2, uint64_t flags) {
+     ThreadState state{};
+     state.cpu.insn_addr = start;
+     state.cpu.x[0] = x0;
+@@ -53,7 +58,10 @@ class Arm64LiteJccRelaxTest : public ::testing::Test {
+     state.cpu.flags = flags;
+     HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(mc));
+     TestingRunGeneratedCode(&state, host_code, stop);
+-    return state;
++    Result result{};
++    for (int i = 0; i < 5; i++) result.x[i] = state.cpu.x[i];
++    result.insn_addr = state.cpu.insn_addr;
++    return result;
+   }
+ };
+ 
+@@ -70,12 +78,12 @@ TEST_F(Arm64LiteJccRelaxTest, SameResultsAndSmaller) {
+         EXPECT_EQ(stop_plain, stop_relaxed);
+         EXPECT_LT(size_relaxed, size_plain);
+         EXPECT_TRUE(relaxed.ChainSitesFitAt(0));
+-        ThreadState a = Run(&plain, start, stop_plain, x0, x2, flags);
+-        ThreadState b = Run(&relaxed, start, stop_relaxed, x0, x2, flags);
++        Result a = Run(&plain, start, stop_plain, x0, x2, flags);
++        Result b = Run(&relaxed, start, stop_relaxed, x0, x2, flags);
+         for (int i = 0; i < 5; i++) {
+-          EXPECT_EQ(a.cpu.x[i], b.cpu.x[i]) << "x" << i;
++          EXPECT_EQ(a.x[i], b.x[i]) << "x" << i;
+         }
+-        EXPECT_EQ(a.cpu.insn_addr, b.cpu.insn_addr);
++        EXPECT_EQ(a.insn_addr, b.insn_addr);
+       }
+     }
+   }

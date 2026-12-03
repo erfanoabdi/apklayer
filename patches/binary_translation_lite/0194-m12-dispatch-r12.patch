@@ -1,0 +1,334 @@
+From 7439ecef6971f1511f287e3b1abe6eb15f2938fb Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: dispatch-r12
+
+---
+ base/exec_region.cc                           |  11 +-
+ base/exec_region_test.cc                      |  20 ++++
+ base/include/berberis/base/cheap_pid.h        | 104 ++++++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   |   7 +-
+ .../runtime_primitives/region_chain.h         |  30 +++--
+ 5 files changed, 154 insertions(+), 18 deletions(-)
+ create mode 100644 base/include/berberis/base/cheap_pid.h
+
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index f2a8d4c..64cb4a8 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -27,6 +27,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0103)
++#include "berberis/base/cheap_pid.h"  // apklayer patch (r12 dispatch)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0190)
+ #include "berberis/base/mmap.h"
+ 
+@@ -123,7 +124,7 @@ void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size) {
+     return;
+   }
+   std::lock_guard<std::mutex> lock(*AliasMutex());
+-  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size, getpid()};
++  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size, CheapGetpid()};
+ }
+ 
+ namespace {
+@@ -149,7 +150,7 @@ bool PatchU32Locked(void* exec_addr, uint32_t value, bool unchain, std::map<uint
+   if (offset + 4 > it->second.size) {
+     return false;
+   }
+-  if (!unchain && it->second.owner != getpid()) {
++  if (!unchain && it->second.owner != CheapGetpid()) {
+     return false;
+   }
+   // One 32-bit mov (the address may be unaligned but is inside one cache line, which x86 stores atomically). Not std::atomic: that needs
+@@ -210,7 +211,7 @@ bool ExecRegion::PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unc
+   if (word < it->first || offset + 8 > it->second.size) {
+     return false;
+   }
+-  if (!unchain && it->second.owner != getpid()) {
++  if (!unchain && it->second.owner != CheapGetpid()) {
+     return false;
+   }
+   uint8_t bytes[5];
+@@ -250,7 +251,7 @@ bool ExecRegion::FillBytes(void* exec_addr, uint8_t byte, size_t size) {
+   }
+   --it;
+   const uintptr_t offset = addr - it->first;
+-  if (offset + size > it->second.size || it->second.owner != getpid()) {
++  if (offset + size > it->second.size || it->second.owner != CheapGetpid()) {
+     return false;
+   }
+   memset(it->second.write + offset, byte, size);
+@@ -270,7 +271,7 @@ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+   }
+   --it;
+   const uintptr_t offset = addr - it->first;
+-  if (offset + size > it->second.size || it->second.owner != getpid()) {
++  if (offset + size > it->second.size || it->second.owner != CheapGetpid()) {
+     return false;
+   }
+   static const uint8_t kNops[9][9] = {
+diff --git a/base/exec_region_test.cc b/base/exec_region_test.cc
+index 1e9afa8..b2fd104 100644
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -16,11 +16,15 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/wait.h>
++#include <unistd.h>
++
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+ 
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0203)
++#include "berberis/base/cheap_pid.h"  // apklayer patch (r12 dispatch)
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/exec_region_anonymous.h"
+ 
+@@ -141,6 +145,22 @@ TEST(ExecRegion, PatchJmp5NopAndBack) {
+   exec.Free();
+ }
+ 
++// apklayer patch (r12 dispatch): CheapGetpid is getpid() in the parent, in threads, and in a fork child (the wiped page makes the child ask again).
++TEST(CheapPid, MatchesGetpidAlsoAfterFork) {
++  EXPECT_EQ(getpid(), CheapGetpid());
++  EXPECT_EQ(getpid(), CheapGetpid());
++  pid_t child = fork();
++  ASSERT_GE(child, 0);
++  if (child == 0) {
++    _exit(CheapGetpid() == getpid() && CheapGetpid() != 0 ? 0 : 1);
++  }
++  int status = 0;
++  ASSERT_EQ(child, waitpid(child, &status, 0));
++  EXPECT_TRUE(WIFEXITED(status));
++  EXPECT_EQ(0, WEXITSTATUS(status));
++  EXPECT_EQ(getpid(), CheapGetpid());  // the parent's cell is untouched by the child
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/base/include/berberis/base/cheap_pid.h b/base/include/berberis/base/cheap_pid.h
+new file mode 100644
+index 0000000..7a5b7da
+--- /dev/null
++++ b/base/include/berberis/base/cheap_pid.h
+@@ -0,0 +1,104 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_CHEAP_PID_H_
++#define BERBERIS_BASE_CHEAP_PID_H_
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <new>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// apklayer patch (r12 dispatch): getpid() without the syscall. glibc does not cache the pid, so every getpid() is a system call (288 ns measured on the
++// Ryzen 7 5825U host, kernel 6.17); the code pool calls it for every install (fork detection, code_pool.h) and ExecRegion::PatchU32 for every chain patch
++// (owner check): ~4 M calls, ~1.2 s of CPU while Endfield loads, a good part of it with AliasMutex, the pool mutex and the translation-cache lock held.
++// The pid sits in one anonymous page advised MADV_WIPEONFORK (Linux 4.14+): the kernel gives a fork child (fork, vfork-less clone, any path, also a raw
++// syscall that runs no atfork handler, which is why the callers compare pids at all) a zero page, so the first read in the child sees 0 and asks the
++// kernel again. Threads share the page (same pid). A clone(CLONE_VM) child that is not a thread shares the page and keeps the parent's pid (getpid()
++// would differ there; it shares the address space, so it is the same owner of the same code pool). madvise refused (old kernel, seccomp): every call is a plain
++// getpid(). BERBERIS_CHEAP_PID=off (property berberis.cheap_pid=off) is plain getpid() everywhere.
++inline bool CheapPidEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_CHEAP_PID", "berberis.cheap_pid");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++#ifndef MADV_WIPEONFORK
++#define MADV_WIPEONFORK 18
++#endif
++
++namespace cheap_pid_internal {
++// nullptr: not tried yet; Unavailable(): tried, not usable.
++inline std::atomic<std::atomic<pid_t>*>& Cell() {
++  static std::atomic<std::atomic<pid_t>*> cell{nullptr};  // constant initialized: no guard variable
++  return cell;
++}
++inline std::atomic<pid_t>* Unavailable() { return reinterpret_cast<std::atomic<pid_t>*>(uintptr_t{1}); }
++
++inline std::atomic<pid_t>* MapCell() {
++  void* mem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  std::atomic<pid_t>* fresh = Unavailable();
++  if (mem != MAP_FAILED) {
++    if (madvise(mem, 4096, MADV_WIPEONFORK) == 0) {
++      fresh = new (mem) std::atomic<pid_t>(0);
++    } else {
++      munmap(mem, 4096);
++    }
++  }
++  std::atomic<pid_t>* expected = nullptr;
++  if (Cell().compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
++    return fresh;
++  }
++  if (fresh != Unavailable()) {
++    munmap(fresh, 4096);  // another thread was first
++  }
++  return expected;
++}
++}  // namespace cheap_pid_internal
++
++inline pid_t CheapGetpid() {
++  std::atomic<pid_t>* cell = cheap_pid_internal::Cell().load(std::memory_order_acquire);
++  if (cell == nullptr) {
++    cell = CheapPidEnabled() ? cheap_pid_internal::MapCell() : cheap_pid_internal::Unavailable();
++    if (cell == cheap_pid_internal::Unavailable()) {
++      // Remember the decision (the switch is read once, the mapping may have failed).
++      std::atomic<pid_t>* expected = nullptr;
++      cheap_pid_internal::Cell().compare_exchange_strong(expected, cell, std::memory_order_acq_rel);
++    }
++  }
++  if (cell == cheap_pid_internal::Unavailable()) {
++    return getpid();
++  }
++  pid_t pid = cell->load(std::memory_order_relaxed);
++  if (pid == 0) {
++    pid = getpid();
++    cell->store(pid, std::memory_order_relaxed);
++  }
++  return pid;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_CHEAP_PID_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index d524461..f4a6986 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -33,6 +33,7 @@
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/cheap_pid.h"  // apklayer patch (r12 dispatch)
+ #include "berberis/base/cold_split.h"  // apklayer patch (r9 coldsplit)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/exec_region.h"
+@@ -66,7 +67,7 @@ class CodePool {
+         current_address_{exec_.begin()},
+         detached_size_{0},
+         // region digitalis
+-        owner_pid_{getpid()} {
++        owner_pid_{CheapGetpid()} {
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
+     PublishTotalSize();  // apklayer patch (captests)
+   }
+@@ -115,7 +116,7 @@ class CodePool {
+     // this process a fresh private region. Parent translations stay valid: their
+     // executable alias remains mapped read-only and their recovery_map_ entries
+     // (inherited copy-on-write) still resolve.
+-    pid_t cur_pid = getpid();
++    pid_t cur_pid = CheapGetpid();
+     if (cur_pid != owner_pid_) {
+       ResetExecRegion();
+       owner_pid_ = cur_pid;
+@@ -234,7 +235,7 @@ class CodePool {
+   // Bump allocation of a cold chunk: it starts on the 64 byte line grid plus `skew` (< 64), so that it is congruent to the code offset it has in the
+   // MachineCode (the chain sites were padded for that grid). The pool is not compact: no lane, no packing. nullptr = no space (and no new exec region).
+   const uint8_t* PlaceColdLocked(uint32_t size, uint32_t skew) {
+-    const pid_t cur_pid = getpid();
++    const pid_t cur_pid = CheapGetpid();
+     if (cur_pid != owner_pid_) {  // fork safety, as in AddImpl
+       ResetExecRegion();
+       owner_pid_ = cur_pid;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 9782be5..6274a51 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -1036,7 +1036,7 @@ class RegionChains {
+ 
+   void Queue(Site* site, uint32_t value, HostCodeAddr code, bool spec, bool unchain) {
+     site->pending = true;
+-    ops_.push_back(Op{site, value, code, unchain, spec});
++    ops_.push_back(Op{site, value, code, unchain, spec, site->disp});
+   }
+ 
+   // Writes the queued patches: one pass sorted by address (same cache line / page together), one alias lock. A chain that cannot be made
+@@ -1048,17 +1048,22 @@ class RegionChains {
+     const uint64_t flush_t0 = telemetry::Detail() ? telemetry::NowNs() : 0;  // apklayer patch (0210b): wall time only with berberis.telemetry=detail
+     stats_.flushes++;
+     stats_.flush_sites += ops_.size();
+-    std::sort(ops_.begin(), ops_.end(), [](const Op& a, const Op& b) { return a.site->disp < b.site->disp; });
++    // apklayer patch (r12 dispatch): no allocation per flush (937 k flushes while Endfield loads, each did `new bool[n]` and gave ops_'s buffer away, so the
++    // next Queue allocated again, all under mutex_ and the cache lock), and the sort key is in the Op (the comparator no longer loads two Sites per compare).
++    std::sort(ops_.begin(), ops_.end(), [](const Op& a, const Op& b) { return a.disp < b.disp; });
+     items_.clear();
+     for (const Op& op : ops_) {
+-      items_.push_back(ExecRegion::PatchU32Item{op.site->disp, op.value, op.unchain});
+-    }
+-    std::unique_ptr<bool[]> ok(new bool[ops_.size()]);
+-    ExecRegion::PatchU32Many(items_.data(), items_.size(), ok.get());
+-    std::vector<Op> ops;
+-    ops.swap(ops_);
+-    for (size_t i = 0; i < ops.size(); i++) {
+-      Op& op = ops[i];
++      items_.push_back(ExecRegion::PatchU32Item{op.disp, op.value, op.unchain});
++    }
++    if (ok_capacity_ < ops_.size()) {
++      ok_capacity_ = std::max<size_t>(ops_.size(), 2 * ok_capacity_);
++      ok_buffer_.reset(new bool[ok_capacity_]);
++    }
++    bool* const ok = ok_buffer_.get();
++    ExecRegion::PatchU32Many(items_.data(), items_.size(), ok);
++    flushing_.swap(ops_);  // both vectors keep their capacity; nothing below queues (Unchain is immediate here)
++    for (size_t i = 0; i < flushing_.size(); i++) {
++      Op& op = flushing_[i];
+       op.site->pending = false;
+       if (op.unchain) {
+         if (!ok[i]) {
+@@ -1072,6 +1077,7 @@ class RegionChains {
+         Unchain(op.site);
+       }
+     }
++    flushing_.clear();
+     if (flush_t0 != 0) {  // apklayer patch (0210b)
+       const uint64_t ns = telemetry::NowNs() - flush_t0;
+       stats_.flush_ns += ns;
+@@ -1201,6 +1207,7 @@ class RegionChains {
+     HostCodeAddr code;
+     bool unchain;
+     bool spec = false;  // apklayer patch (0211)
++    uint8_t* disp = nullptr;  // apklayer patch (r12 dispatch): site->disp, the sort key and the patch address (set by Queue)
+   };
+ 
+   std::mutex mutex_;
+@@ -1210,6 +1217,9 @@ class RegionChains {
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites
+   TargetTable by_target_;  // target pc -> sites going there (apklayer patch 0201: flat table)
+   std::vector<Op> ops_;    // apklayer patch (0201): queued patches
++  std::vector<Op> flushing_;                 // apklayer patch (r12 dispatch): Flush's working copy (capacity kept between flushes)
++  std::unique_ptr<bool[]> ok_buffer_;        // apklayer patch (r12 dispatch): the results of PatchU32Many (grows, never shrinks)
++  size_t ok_capacity_ = 0;
+   std::deque<Deferred> deferred_;       // apklayer patch (publish lock): lists to patch after the locks are released
+   std::atomic<bool> has_deferred_{false};  // apklayer patch (publish lock): lock free hint for DrainDeferred
+   std::vector<ExecRegion::PatchU32Item> items_;

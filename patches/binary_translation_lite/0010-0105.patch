@@ -1,0 +1,142 @@
+From 183046c779a7d13179e3794d9e3c9c1ac2255a9c Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:38:04 +0100
+Subject: [PATCH] 0105
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  2 +-
+ .../lite_translate_region_loop_tests.cc       | 36 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 18 +++++++---
+ .../arm64_to_x86_64/lite_translator.h         |  6 ++--
+ 4 files changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index fdae4b4..cd78bfd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -39,7 +39,7 @@ namespace berberis {
+ namespace {
+ 
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+-  translator->ExitRegion(pc);
++  translator->ExitRegion(pc, /* check_pending_signals */ false);  // apklayer patch (0105): forward fall-through exit
+   translator->EmitRecoveryExits();
+   translator->as()->Finalize();
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index 5a14eff..42365b8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -246,6 +246,42 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+             0);
+ }
+ 
++// apklayer patch (0105): with dispatch on, a forward direct exit has no pending-signals test and a backward one has it. Both bodies are
++// add + b and end with the same Finalize fall-through exit, so only the b exit differs and the backward region must be larger.
++TEST_F(Arm64LiteLoopTest, ForwardExitHasNoPendingSignalCheck) {
++  static const uint32_t forward[] = {kAddX1X1Imm1, 0x14000002};   // add x1, x1, #1; b .+8
++  static const uint32_t backward[] = {kAddX1X1Imm1, 0x17ffffff};  // add x1, x1, #1; b .-4
++  auto size_of = [](const uint32_t* code, size_t bytes) {
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = start + bytes,
++                                                         .allow_dispatch = true,
++                                                         .allow_in_region_loops = false,
++                                                     });
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + bytes);
++    return machine_code.install_size();
++  };
++  EXPECT_LT(size_of(forward, sizeof(forward)), size_of(backward, sizeof(backward)));
++}
++
++// The in-region back-edge still sees a pending signal while the forward side exit (cbz, now without the check) is not taken.
++// allow_dispatch is off here, so this guards the loop-head check only, not the dispatch flag.
++TEST_F(Arm64LiteLoopTest, PendingSignalStillExitsAtBackEdgeWithForwardSideExit) {
++  static const uint32_t code[] = {kCbzX4Fwd16, kAddX1X1Imm1, kSubX4X4Imm1, kBack3};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[1] = 10;
++  state_.cpu.x[4] = 3;
++  state_.pending_signals_status.store(kPendingSignalsPresent);
++  // One iteration, then the back-edge exits to the start.
++  RunOnce(host_code, ToGuestAddr(code));
++  EXPECT_EQ(state_.cpu.x[1], 11u);
++  EXPECT_EQ(state_.cpu.x[4], 2u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index e1c1be2..4b025ad 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -159,7 +159,7 @@ void LiteTranslator::EmitDispatchTail() {
+   dispatch_tail_ = nullptr;
+ }
+ 
+-void LiteTranslator::ExitRegion(GuestAddr target) {
++void LiteTranslator::ExitRegion(GuestAddr target, bool check_pending_signals) {
+   StoreMappedRegs();
+   EmitMxcsrToFpsrMirror();
+   if (params_.allow_dispatch) {
+@@ -167,10 +167,16 @@ void LiteTranslator::ExitRegion(GuestAddr target) {
+     auto* slot = TranslationCache::GetInstance()->GetHostCodePtr(target);
+     as_.Movq(as_.rax, target);
+     as_.Movq(as_.rcx, std::bit_cast<uint64_t>(slot));
+-    if (dispatch_tail_ == nullptr) {
+-      dispatch_tail_ = as_.MakeLabel();
++    if (!check_pending_signals) {
++      // apklayer patch (0105): forward exit, no pending-signals test: jump straight to the code the slot holds.
++      as_.Movl(as_.rcx, {.base = as_.rcx});
++      as_.Jmp(as_.rcx);
++    } else {
++      if (dispatch_tail_ == nullptr) {
++        dispatch_tail_ = as_.MakeLabel();
++      }
++      as_.Jmp(*dispatch_tail_);
+     }
+-    as_.Jmp(*dispatch_tail_);
+   } else {
+     as_.Movq(as_.rax, target);
+     EmitExitGeneratedCode(&as_, as_.rax);
+@@ -211,7 +217,9 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+       as_.Jcc(Condition::kNotEqual, *loop_head_);
+     }
+   }
+-  ExitRegion(target);
++  // apklayer patch (0105): only a backward (or self) target needs the pending-signals test; a forward exit cannot loop without
++  // passing a checked backward or indirect exit later.
++  ExitRegion(target, /* check_pending_signals */ target <= GetInsnAddr());
+ }
+ 
+ void LiteTranslator::ExitRegionIndirect(Register target) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 622ddb4..c40a4fb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -211,7 +211,9 @@ class LiteTranslator {
+   //
+ 
+   void ExitGeneratedCode(GuestAddr target);
+-  void ExitRegion(GuestAddr target);
++  // apklayer patch (0105): check_pending_signals false for forward exits (a cycle always has a checked backward or indirect exit).
++  // Default true: any other caller keeps the check.
++  void ExitRegion(GuestAddr target, bool check_pending_signals = true);
+   void ExitRegionIndirect(Register target);
+ 
+   // Binds recovery_label (the fault handler of the memory access just emitted)
+@@ -819,9 +821,9 @@ class LiteTranslator {
+       if (e.slot == slot) return e.reg;
+     }
+     return no_register;
++  }
+   // apklayer patch (0100): the label of the shared dispatch tail, created by the first ExitRegion that dispatches.
+   Assembler::Label* dispatch_tail_ = nullptr;
+-  }
+   void NoteSpillLoad(int slot, Register reg) {
+     if (!success() || reg == no_register) return;
+     spill_loads_[spill_loads_next_++ % kSpillLoads] = {slot, reg};

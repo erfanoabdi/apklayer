@@ -1,0 +1,385 @@
+From 38c67f57daca6d112f9cf311b2d0a16e8f728baf Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:39:24 +0100
+Subject: [PATCH] 0122
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |   7 +-
+ .../lite_translate_region_exec_tests.cc       | 137 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  29 ++++
+ .../arm64_to_x86_64/lite_translator.h         |  10 ++
+ .../lite_translator_integer_ctrl.inc          |  57 ++++++++
+ .../lite_translator/lite_translate_region.h   |  33 +++++
+ 6 files changed, 271 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index a1f041b..331f9b5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -141,8 +141,11 @@ PassResult TranslatePass(GuestAddr start_pc,
+   auto loop_state = translator.CaptureLoopEntryState();
+   Finalize(&translator, translator.GetInsnAddr());
+ 
+-  return {translator.success(), translator.GetInsnAddr(), translator.saw_self_back_edge(),
+-          loop_state};
++  // apklayer patch (0122): the reported stop (the end of the region's guest range) covers the leaf callees inlined into it. The exit above
++  // still goes to the real next pc; the bytes between that pc and the callee are not executed by this region.
++  GuestAddr stop_pc = translator.GetInsnAddr();
++  if (translator.InlineCoverEnd() > stop_pc) stop_pc = translator.InlineCoverEnd();
++  return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state};
+ }
+ 
+ }  // namespace
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 33fd640..bfdfc2d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4690,6 +4690,143 @@ TEST_F(Arm64LiteTranslateRegionTest, ForwardBranchFollow) {
+   }
+ }
+ 
++// apklayer patch (0122): BL to a short leaf function is inlined into the region (berberis.lite_inline_leaf). Every case runs the region and the
++// interpreter from the same state (x0/x1 from a value set, x5 = a 2-cell buffer, x30 preset) and compares x0-x30, NZCV, the buffer, the exit pc
++// and the reported stop. Layout: word 0 add x2,x0,x1; word 1 bl -> word 4; word 2 add x1,x0,#1; word 3 b -> end; callee from word 4.
++class Arm64LiteInlineLeafTest : public Arm64LiteTranslateRegionTest {
++ protected:
++  static constexpr uint32_t kRetX30 = 0xd65f03c0u;
++
++  void Init(GuestAddr start, uint64_t x0, uint64_t x1) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = x1;
++    state_.cpu.x[5] = ToGuestAddr(&buf_[0]);
++    state_.cpu.x[30] = 0x1234;
++    state_.cpu.flags = 0;
++    state_.cpu.insn_addr = start;
++    buf_[0] = 0xdead;
++    buf_[1] = 0x1122334455667788ULL;
++  }
++
++  // Translates `code` (end_pc = end_words words from its start), checks the reported stop and runs JIT vs interpreter up to the exit pc.
++  void CheckRegion(const std::vector<uint32_t>& code,
++                   bool inline_on,
++                   uint32_t max_insns,
++                   uint32_t max_span,
++                   uint32_t end_words,
++                   uint32_t expect_stop_words,
++                   uint32_t expect_pc_words,
++                   const std::string& name) {
++    const GuestAddr start = ToGuestAddr(code.data());
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start,
++                                             &mc,
++                                             LiteTranslateParams{.end_pc = start + 4 * end_words,
++                                                                 .allow_dispatch = false,
++                                                                 .lite_inline_leaf = inline_on,
++                                                                 .lite_inline_max_insns = max_insns,
++                                                                 .lite_inline_max_span = max_span});
++    ASSERT_TRUE(ok) << name;
++    EXPECT_EQ(stop, start + 4 * expect_stop_words) << name;
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    const GuestAddr expect_pc = start + 4 * expect_pc_words;
++    const uint64_t vals[] = {0, 3, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++    for (uint64_t x0 : vals) {
++      for (uint64_t x1 : vals) {
++        Init(start, x0, x1);
++        TestingRunGeneratedCode(&state_, AsHostCode(hc), expect_pc);
++        uint64_t j[31];
++        for (int i = 0; i < 31; i++) j[i] = state_.cpu.x[i];
++        const uint16_t j_flags = state_.cpu.flags & 0xC101;
++        const GuestAddr j_pc = state_.cpu.insn_addr;
++        const uint64_t j_buf0 = buf_[0];
++        Init(start, x0, x1);
++        int guard = 0;
++        while (state_.cpu.insn_addr != expect_pc && guard++ < 64) InterpretInsn(&state_);
++        ASSERT_LT(guard, 64) << name;
++        EXPECT_EQ(j_pc, expect_pc) << name;
++        for (int i = 0; i < 31; i++) {
++          EXPECT_EQ(j[i], state_.cpu.x[i]) << name << " x" << i << std::hex << " x0=" << x0 << " x1=" << x1;
++        }
++        EXPECT_EQ(j_flags, state_.cpu.flags & 0xC101) << name << std::hex << " x0=" << x0 << " x1=" << x1;
++        EXPECT_EQ(j_buf0, buf_[0]) << name << std::hex << " x0=" << x0 << " x1=" << x1;
++      }
++    }
++  }
++
++  // The standard layout around `callee` (RET included).
++  static std::vector<uint32_t> Around(const std::vector<uint32_t>& callee) {
++    const uint32_t end = 4 + static_cast<uint32_t>(callee.size());
++    std::vector<uint32_t> code = {0x8b010002u,                    // add x2, x0, x1
++                                  0x94000003u,                    // bl +3 words (word 4)
++                                  0x91000401u,                    // add x1, x0, #1
++                                  0x14000000u | (end - 3)};       // b -> end
++    code.insert(code.end(), callee.begin(), callee.end());
++    return code;
++  }
++
++  uint64_t buf_[2];
++};
++
++TEST_F(Arm64LiteInlineLeafTest, AcceptanceTable) {
++  struct Callee {
++    const char* name;
++    std::vector<uint32_t> words;
++    bool inlined;
++  };
++  const std::vector<Callee> callees = {
++      {"add", {0x91002800u /* add x0,x0,#10 */, kRetX30}, true},
++      {"empty", {kRetX30}, true},
++      {"alu", {0xca010002u /* eor x2,x0,x1 */, 0xd37ef403u /* lsl x3,x0,#2 */, 0x91002800u, kRetX30}, true},
++      {"load", {0xf94004a4u /* ldr x4,[x5,#8] */, kRetX30}, true},
++      {"store", {0xf90000a0u /* str x0,[x5] */, kRetX30}, true},
++      {"flags", {0xf1000c06u /* subs x6,x0,#3 */, 0x9a81b007u /* csel x7,x0,x1,lt */, kRetX30}, true},
++      {"nop", {kNop, kRetX30}, true},
++      {"writes_x30", {0xaa0003feu /* mov x30,x0 */, kRetX30}, false},
++      {"ldp_x30", {0xa8c17bfdu /* ldp x29,x30,[sp],#16 */, kRetX30}, false},
++      {"nested_bl", {0x94000002u /* bl +8 */, kRetX30}, false},
++      {"b_cond", {0x54000040u /* b.eq +8 */, 0x91002800u, kRetX30}, false},
++      {"cbz", {0xb4000040u /* cbz x0,+8 */, 0x91002800u, kRetX30}, false},
++      {"svc", {0xd4000001u /* svc #0 */, kRetX30}, false},
++      {"paciasp", {0xd503233fu /* paciasp */, kRetX30}, false},
++      {"br_not_ret", {0x91002800u, 0xd61f0200u /* br x16 */}, false},
++      {"ret_x16", {0x91002800u, 0xd65f0200u /* ret x16 */}, false},
++  };
++  for (const Callee& c : callees) {
++    const std::vector<uint32_t> code = Around(c.words);
++    const uint32_t end = 4 + static_cast<uint32_t>(c.words.size());
++    // Inlined: the region runs call, callee, return and the caller's tail, exits at `end` and reports the callee's end as its stop.
++    // Not inlined: it ends at the BL (stop = next word, exit = the callee's address).
++    CheckRegion(code, true, 24, 16384, end, c.inlined ? end : 2, c.inlined ? end : 4, c.name);
++  }
++}
++
++TEST_F(Arm64LiteInlineLeafTest, SwitchesAndLimits) {
++  const std::vector<uint32_t> code = Around({0x91002800u, kRetX30});  // add x0,x0,#10; ret (callee words 4-5, end 6)
++  CheckRegion(code, true, 24, 16384, 6, 6, 6, "on");
++  CheckRegion(code, false, 24, 16384, 6, 2, 4, "switch off");
++  CheckRegion(code, true, 2, 16384, 6, 6, 6, "max insns equal to callee size");
++  CheckRegion(code, true, 1, 16384, 6, 2, 4, "max insns below callee size");
++  CheckRegion(code, true, 0, 16384, 6, 2, 4, "max insns 0");
++  CheckRegion(code, true, 24, 16384, 5, 2, 4, "callee ends past end_pc");
++  CheckRegion(code, true, 24, 16, 6, 2, 4, "callee ends beyond max_span (24 bytes from the start)");
++  CheckRegion(code, true, 24, 24, 6, 6, 6, "callee ends exactly at max_span");
++}
++
++// Two calls of one leaf in a region: both inline, x30 holds each call's own return address when the callee runs and at the end.
++TEST_F(Arm64LiteInlineLeafTest, TwoCallsToOneLeaf) {
++  const std::vector<uint32_t> code = {0x8b010002u,   // 0: add x2,x0,x1
++                                      0x94000004u,   // 1: bl +4 words (word 5)
++                                      0x94000003u,   // 2: bl +3 words (word 5)
++                                      0x14000004u,   // 3: b +4 words (word 7)
++                                      kNop,          // 4: not executed
++                                      0x91002800u,   // 5: add x0,x0,#10
++                                      kRetX30};      // 6: ret
++  CheckRegion(code, true, 24, 16384, 7, 7, 7, "two calls inlined");
++  CheckRegion(code, false, 24, 16384, 7, 2, 5, "two calls, switch off (ends at the first bl)");
++}
++
+ // Memory-backed GP load/store differential fuzzer with WRITEBACK. The Skia
+ // rasterizer advances row/source pointers with post/pre-indexed loads and stores
+ // (`ldrb w,[src],#1`, `str ...,[dst],#stride`); a wrong writeback or address
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index a72df82..ee944ea 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -24,6 +24,8 @@
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/decoder/arm64/decoder.h"  // apklayer patch (0122)
++#include "berberis/decoder/arm64/semantics_player.h"  // apklayer patch (0122)
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
+@@ -313,6 +315,33 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
+   }
+ }
+ 
++// apklayer patch (0122): trial translation of an inlining candidate. The callee's first `body_insns` instructions (all but its RET) go through
++// a fresh translator whose machine code is thrown away (as the failure path of TranslatePass does, nothing is finalized): an instruction the
++// lite translator cannot handle, or one that ends the region, makes the call stay a normal BL instead of cutting the caller's region at the callee.
++bool LiteTranslator::CalleeTranslates(GuestAddr target, uint32_t body_insns) const {
++  LiteTranslateParams p = params_;
++  p.allow_dispatch = false;
++  p.enable_self_profiling = false;
++  p.allow_in_region_loops = false;
++  p.lite_inline_leaf = false;
++  p.end_pc = target + 4ull * (body_insns + 1);
++  MachineCode scratch;
++  LiteTranslator trial(&scratch, target, p);
++  SemanticsPlayer sem_player(&trial);
++  Decoder decoder(&sem_player);
++  for (uint32_t i = 0; i < body_insns; i++) {
++    trial.FlushPendingNzcvAtInsn(*ToHostAddr<const uint32_t>(trial.GetInsnAddr()));
++    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(trial.GetInsnAddr()));
++    if (!trial.success() || trial.is_region_end_reached() || insn_size != 4) return false;
++    trial.FreeTempRegs();
++    trial.IncrementInsnAddr(insn_size);
++  }
++  return true;
++}
++
++//
++// BranchCond: evaluate ARM64 condition code from stored NZCV flags.
++
+ //
+ // BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+ //
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index c8fc404..504d87b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -295,6 +295,11 @@ class LiteTranslator {
+   [[nodiscard]] bool success() const { return success_; }
+   bool is_region_end_reached() const { return is_region_end_reached_; }
+   void FlushPendingNzcvAtInsn(uint32_t next_insn) { FlushPendingNzcv(next_insn); }  // apklayer patch (0089): for the region driver
++  // apklayer patch (0122): end of the highest callee inlined so far (0 = none): the region driver raises the stop pc it reports to it.
++  GuestAddr InlineCoverEnd() const { return inline_cover_end_; }
++  // apklayer patch (0122): true if the `body_insns` guest instructions at `target` translate as plain straight-line code in a throw-away
++  // translator (no failure, no region end). Defined in lite_translator.cc.
++  bool CalleeTranslates(GuestAddr target, uint32_t body_insns) const;
+   // apklayer patch (0119): CSET on the pending (live x86) flags, emitted here instead of by the decoder; false = not handled (decode as usual).
+   bool TryFusedCset(uint32_t insn);
+ 
+@@ -928,6 +933,11 @@ class LiteTranslator {
+     bool fp_dirty;
+   };
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0122): leaf-call inlining state. inline_ret_pc_ != 0 while the instructions of an inlined callee are translated (the pc to
++  // continue at after its RET); inline_cover_end_ is the end of the highest callee read.
++  GuestAddr inline_ret_pc_ = 0;
++  GuestAddr inline_cover_end_ = 0;
++  // In-region loop state (see LoopEntryState).
+   // apklayer patch (0115): the TBI mask register (kLiteTbiReg) holds 0x00FFFFFFFFFFFFFF from EmitTbiRegSetup on (region entry); without it
+   // ApplyTbi falls back to the shifts. tbi_cache_: one permanently allocated register holding the masked value of a guest register that
+   // is mapped to a host register, valid until that guest register is written (SetReg) and for the rest of the region (no join points).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index afba970..2e759b6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -463,6 +463,7 @@
+   }
+ 
+   void Branch(int32_t offset) {
++    if (TryInlineLeafCall(offset)) return;  // apklayer patch (0122)
+     // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+     const GuestAddr follow_target = GetInsnAddr() + offset;
+@@ -477,10 +478,66 @@
+   void BranchCond(Decoder::Condition cond, int32_t offset);  // implemented in .cc
+ 
+   void BranchRegister(Register target) {
++    if (inline_ret_pc_ != 0) {  // apklayer patch (0122): the RET of an inlined leaf falls through to the return address (x30 holds it)
++      pc_ = inline_ret_pc_ - 4;  // the driver adds the RET's 4 bytes
++      inline_ret_pc_ = 0;
++      return;
++    }
+     is_region_end_reached_ = true;
+     ExitRegionIndirect(target);
+   }
+ 
++  // apklayer patch (0122): leaf-call inlining. A BL whose target is a short straight-line function ending in RET x30 that cannot change x30
++  // does not end the region: the translation continues in the callee (pc_ is set so that the driver's IncrementInsnAddr lands on its first
++  // instruction), and the callee's RET (BranchRegister) continues at the return address. No exit, dispatch or register store is emitted for
++  // the call and the return. x30 stays exact: the BL wrote the link register before calling Branch and the callee does not write it.
++  // The region's guest range must cover the callee: the callee lies in [start_pc_, end_pc) and ends within lite_inline_max_span of the start,
++  // and the driver raises the stop pc it returns to InlineCoverEnd() (the bytes in between are never executed by the region; a superset
++  // range only invalidates more).
++  static constexpr uint32_t kRetX30 = 0xd65f03c0u;
++
++  // Conservative: false for anything that is not plain straight-line code that leaves x30 alone. Fields 4:0 (Rd/Rt), 9:5 (Rn: writeback),
++  // 14:10 (Rt2) and 20:16 (Rs: exclusive/atomic status) are all checked for the load/store class, only Rd for the others; false positives are fine.
++  static bool IsInlinableLeafInsn(uint32_t w) {
++    if ((w >> 24) == 0xd5u) return w == 0xd503201fu;       // system class: only NOP (PACIASP/AUTIASP write x30; MSR/SYS/barriers stay out)
++    if ((w & 0x7c000000u) == 0x14000000u) return false;    // B, BL
++    if ((w & 0xff000000u) == 0x54000000u) return false;    // B.cond, BC.cond
++    if ((w & 0x7e000000u) == 0x34000000u) return false;    // CBZ, CBNZ
++    if ((w & 0x7e000000u) == 0x36000000u) return false;    // TBZ, TBNZ
++    if ((w & 0xfe000000u) == 0xd6000000u) return false;    // BR, BLR, RET, ERET and the pointer-authenticated forms
++    if ((w & 0xff000000u) == 0xd4000000u) return false;    // SVC, HVC, SMC, BRK, HLT
++    if ((w & 0x0a000000u) == 0x08000000u) {                // loads and stores
++      return (w & 0x1f) != 30 && ((w >> 5) & 0x1f) != 30 && ((w >> 10) & 0x1f) != 30 && ((w >> 16) & 0x1f) != 30;
++    }
++    return (w & 0x1f) != 30;
++  }
++
++  // Called by Branch(): true if the BL being translated was inlined (the caller then emits nothing).
++  bool TryInlineLeafCall(int32_t offset) {
++    if (!params_.lite_inline_leaf || inline_ret_pc_ != 0 || !success_) return false;
++    const GuestAddr call_pc = GetInsnAddr();
++    if ((*ToHostAddr<const uint32_t>(call_pc) & 0xfc000000u) != 0x94000000u) return false;  // BL only, not B
++    const GuestAddr ret_pc = call_pc + 4;
++    const GuestAddr target = call_pc + offset;
++    if ((target & 3) != 0 || target <= start_pc_ || ret_pc >= params_.end_pc) return false;
++    const uint32_t* code = ToHostAddr<const uint32_t>(target);
++    uint32_t n = 0;  // instructions of the callee, RET included
++    for (;;) {
++      if (n >= params_.lite_inline_max_insns || target + 4ull * (n + 1) > params_.end_pc) return false;
++      const uint32_t w = code[n++];
++      if (w == kRetX30) break;
++      if (!IsInlinableLeafInsn(w)) return false;
++    }
++    const GuestAddr callee_end = target + 4ull * n;
++    // Inside [start_pc_, call_pc) the callee is already within the region's range; otherwise it extends it (see above).
++    if (callee_end > call_pc && callee_end - start_pc_ > params_.lite_inline_max_span) return false;
++    if (!CalleeTranslates(target, n - 1)) return false;
++    inline_ret_pc_ = ret_pc;
++    if (callee_end > inline_cover_end_) inline_cover_end_ = callee_end;
++    pc_ = target - 4;  // the driver adds the BL's 4 bytes: the next instruction is the callee's first
++    return true;
++  }
++
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
+     Assembler::Label* cont = as_.MakeLabel();
+     // Test the register for zero/nonzero.
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index e6cbf0b..b7dfab0 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -29,6 +29,33 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0122): inlining of short leaf functions called by BL (see LiteTranslator::TryInlineLeafCall). ON unless
++// BERBERIS_LITE_INLINE_LEAF=off (property berberis.lite_inline_leaf=off). The callee limit, RET included, is BERBERIS_LITE_INLINE_MAX_INSNS /
++// berberis.lite_inline_max_insns (decimal, default 24).
++inline bool GetLiteInlineLeaf() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_INLINE_LEAF", "berberis.lite_inline_leaf");
++    const char* s = config.get();
++    return !(s != nullptr && s[0] == 'o' && s[1] == 'f' && s[2] == 'f' && s[3] == '\0');
++  }();
++  return enabled;
++}
++
++inline uint32_t GetLiteInlineMaxInsns() {
++  static const uint32_t value = []() -> uint32_t {
++    static const ConfigStr config("BERBERIS_LITE_INLINE_MAX_INSNS", "berberis.lite_inline_max_insns");
++    const char* s = config.get();
++    uint32_t parsed = 0;
++    bool digits = false;
++    for (; s != nullptr && *s >= '0' && *s <= '9' && parsed < 100000; s++) {
++      parsed = parsed * 10 + static_cast<uint32_t>(*s - '0');
++      digits = true;
++    }
++    return (digits && *s == '\0') ? parsed : 24;
++  }();
++  return value;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -50,6 +77,12 @@ struct LiteTranslateParams {
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+   HostCode counter_threshold_callback =
+       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
++  // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
++  // callee instead of ending it. The callee must end within lite_inline_max_span bytes of the region start (the reported stop pc, i.e. the
++  // guest range of the region, is raised to cover it); 0 limits inlining to callees inside [start, call pc).
++  bool lite_inline_leaf = GetLiteInlineLeaf();
++  uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
++  uint32_t lite_inline_max_span = 16384;
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

@@ -1,0 +1,360 @@
+From b9f439d1f642c44439ddea4591b7dd1896142731 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0179
+
+---
+ .../arm64_to_x86_64/lite_diff_harness.h       | 44 ++++++++++-
+ .../lite_diff_harness_tests.cc                | 74 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 39 +++++++++-
+ .../arm64_to_x86_64/lite_translator.h         | 36 +++++++++
+ .../lite_translator_int_carry_excl.inc        | 28 +++++--
+ 5 files changed, 213 insertions(+), 8 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
+index ce1569e..24ef356 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
+@@ -51,6 +51,7 @@ class LiteDiffHarness {
+     kBranch = 16,  // cbz/cbnz/tbz/tbnz/b.cond, forward over 0-2 instructions
+     kSp = 32,      // add/sub sp, sp, #imm and mov x, sp
+     kAll = 63,
++    kNzcv = 64,    // apklayer patch (0179): flag setters, CCMP/CCMN, ADC/SBC(S), CSEL/CSET, B.cond (all 15 conditions), SIMD/FP neutrals, FCMP, MRS NZCV, loads
+   };
+   static constexpr int kMaxInsns = 20;  // drift of a base by writeback / sp arithmetic is <= 64 per instruction: 1280 + 568 offset < kBase
+   static constexpr size_t kScratchBytes = 4096;
+@@ -238,9 +239,9 @@ class LiteDiffHarness {
+   uint32_t Cond() { return static_cast<uint32_t>(Rnd() % 15); }
+ 
+   uint32_t GenOne(int i, int len, uint32_t cats, Stats* st) {
+-    uint32_t avail[6];
++    uint32_t avail[7];
+     int na = 0;
+-    for (uint32_t c = 1; c <= kSp; c <<= 1) {
++    for (uint32_t c = 1; c <= kNzcv; c <<= 1) {
+       if (cats & c) avail[na++] = c;
+     }
+     uint32_t cat = na ? avail[Rnd() % na] : kAlu;
+@@ -320,6 +321,45 @@ class LiteDiffHarness {
+           default: return 0x54000000u | (imm << 5) | Cond();
+         }
+       }
++      case kNzcv: {
++        // apklayer patch (0179): a dense mix around NZCV. Operand registers come from x0-x7/x12-x15 and now and then xzr (the translator keeps
++        // the flags pending only without a zero-register operand).
++        uint32_t zn = Rnd() % 8 == 0 ? 31u : rn, zm = Rnd() % 8 == 0 ? 31u : rm;
++        uint32_t sf = (Rnd() & 1) ? 0x80000000u : 0u;
++        uint32_t fr = static_cast<uint32_t>(Rnd() % 8), fa = static_cast<uint32_t>(Rnd() % 8), fb = static_cast<uint32_t>(Rnd() % 8);
++        switch (Rnd() % 22) {
++          case 0: case 1: return 0x6B000000u | sf | (zm << 16) | (rn << 5) | ((Rnd() % 3 == 0) ? 31u : rd);   // subs / cmp (register)
++          case 2: return 0x2B000000u | sf | (zm << 16) | (rn << 5) | ((Rnd() % 3 == 0) ? 31u : rd);           // adds / cmn
++          case 3: return 0x6A000000u | sf | (zm << 16) | (rn << 5) | ((Rnd() % 3 == 0) ? 31u : rd);           // ands / tst
++          case 4: return 0x71000000u | sf | (static_cast<uint32_t>(Rnd() % 4096) << 10) | (rn << 5) | rd;     // subs imm
++          case 5: return 0x31000000u | sf | (static_cast<uint32_t>(Rnd() % 4096) << 10) | (rn << 5) | rd;     // adds imm
++          case 6: case 7:                                                                                      // ccmp / ccmn, register
++            return 0x3A400000u | ((Rnd() & 1) ? 0x40000000u : 0u) | sf | (zm << 16) | (Cond() << 12) | (zn << 5) | static_cast<uint32_t>(Rnd() % 16);
++          case 8: case 9:                                                                                      // ccmp / ccmn, immediate
++            return 0x3A400800u | ((Rnd() & 1) ? 0x40000000u : 0u) | sf | (static_cast<uint32_t>(Rnd() % 32) << 16) | (Cond() << 12) |
++                   (zn << 5) | static_cast<uint32_t>(Rnd() % 16);
++          case 10: case 11:                                                                                    // adcs / sbcs
++            return 0x3A000000u | ((Rnd() & 1) ? 0x40000000u : 0u) | sf | (zm << 16) | (zn << 5) | rd;
++          case 12: return 0x1A000000u | ((Rnd() & 1) ? 0x40000000u : 0u) | sf | (zm << 16) | (zn << 5) | rd;  // adc / sbc
++          case 13: return 0x1A800000u | ((Rnd() & 1) ? 0x400u : 0u) | ((Rnd() & 1) ? 0x40000000u : 0u) | sf | (rm << 16) | (Cond() << 12) |
++                          (rn << 5) | rd;                                                                      // csel/csinc/csinv/csneg
++          case 14: return 0x1A9F07E0u | sf | (Cond() << 12) | rd;                                           // cset (csinc rd, zr, zr, !cond)
++          case 15: {  // forward b.cond over 0-2 instructions, any condition
++            int left = len - i - 1;
++            int skip = static_cast<int>(Rnd() % 3);
++            if (skip > left) skip = left;
++            if (st) st->branches++;
++            return 0x54000000u | (static_cast<uint32_t>(skip + 1) << 5) | Cond();
++          }
++          case 16: return 0x4EA08400u | (fa << 16) | (fb << 5) | fr;                       // add v.4s (SIMD neutral)
++          case 17: return 0x1E602800u | (fa << 16) | (fb << 5) | fr;                        // fadd d (FP neutral)
++          case 18: return 0x1E602000u | (fa << 16) | (fb << 5) | ((Rnd() & 1) ? 0x10u : 0u);  // fcmp / fcmpe d (writes NZCV)
++          case 19: return 0x1E600C00u | (fa << 16) | (Cond() << 12) | (fb << 5) | fr;       // fcsel d (reads NZCV)
++          case 20: return (Rnd() & 1) ? (0xD53B4200u | rd)                                  // mrs xd, nzcv
++                                      : (0xF9400000u | (static_cast<uint32_t>(Rnd() % 64) << 10) | (10u << 5) | rd);  // ldr xd, [x10, #imm]
++          default: return 0xAA0003E0u | (rm << 16) | rd;                                    // mov x, x
++        }
++      }
+       default:  // kSp
+         switch (Rnd() % 3) {
+           case 0: return 0x910003FFu | (static_cast<uint32_t>(Rnd() % 32) << 10);  // add sp, sp, #imm
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+index 6699568..920dca7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+@@ -58,6 +58,80 @@ TEST_F(LiteDiffHarnessTest, CompareBranchesAndFlagBranches) {
+ }
+ TEST_F(LiteDiffHarnessTest, Everything) { RunCategories(LiteDiffHarness::kAll, 0xA106); }
+ 
++// apklayer patch (0179): minimal NZCV handling (lite_nzcv_min) against the interpreter, on and off, on dense flag code (flag setters, CCMP/
++// CCMN, ADCS/SBCS, CSEL/CSET, B.cond with all conditions, SIMD/FP neutrals, FCMP/FCSEL, MRS NZCV, loads), alone and with the other categories.
++class NzcvOverrideScope {
++ public:
++  explicit NzcvOverrideScope(int value) { LiteTranslator::SetNzcvMinOverrideForTesting(value); }
++  ~NzcvOverrideScope() { LiteTranslator::SetNzcvMinOverrideForTesting(-1); }
++};
++TEST_F(LiteDiffHarnessTest, NzcvMinOn) {
++  NzcvOverrideScope scope(1);
++  RunCategories(LiteDiffHarness::kNzcv, 0xA107);
++  RunCategories(LiteDiffHarness::kNzcv | LiteDiffHarness::kAlu | LiteDiffHarness::kMem, 0xA108);
++}
++TEST_F(LiteDiffHarnessTest, NzcvMinOff) {
++  NzcvOverrideScope scope(0);
++  RunCategories(LiteDiffHarness::kNzcv, 0xA107);
++}
++TEST_F(LiteDiffHarnessTest, NzcvMinOnEverything) {
++  NzcvOverrideScope scope(1);
++  RunCategories(LiteDiffHarness::kAll | LiteDiffHarness::kNzcv, 0xA109);
++}
++
++// Hand-written chains: every ARM condition after each flag setter, then ccmp / adcs / sbcs / cset / b.cond on the live flags, with the
++// NZCV live or dead afterwards (a final subs overwrites it). Each sequence runs from 300 random states with the switch on and off; the
++// result must match the interpreter.
++TEST_F(LiteDiffHarnessTest, NzcvHandWrittenChains) {
++  const uint32_t kSetters[] = {0xEB02001Fu /* cmp x0, x2 */, 0xAB02001Fu /* cmn x0, x2 */, 0xEA02001Fu /* tst x0, x2 */, 0x6B02001Fu /* cmp w0, w2 */,
++                               0x2B02001Fu /* cmn w0, w2 */, 0xF100501Fu /* cmp x0, #20 */, 0xBA020020u /* adcs x0, x1, x2 */,
++                               0xFA020020u /* sbcs x0, x1, x2 */};
++  uint32_t checked = 0;
++  for (int mode = 1; mode >= 0; mode--) {
++    NzcvOverrideScope scope(mode);
++    for (uint32_t setter : kSetters) {
++      for (uint32_t cond = 0; cond < 15; cond++) {
++        for (int shape = 0; shape < 5; shape++) {
++          alignas(4) uint32_t code[8];
++          int n = 0;
++          code[n++] = setter;
++          switch (shape) {
++            case 0:  // b.cond over one instruction, flags overwritten afterwards (dead on both paths)
++              code[n++] = 0x54000000u | (2u << 5) | cond;
++              code[n++] = 0xAA0603E5u;  // mov x5, x6
++              code[n++] = 0xEB09011Fu;  // cmp x8, x9
++              break;
++            case 1:  // b.cond over one instruction, flags stay live (the last instruction before the end is not a writer)
++              code[n++] = 0x54000000u | (2u << 5) | cond;
++              code[n++] = 0xAA0603E5u;
++              break;
++            case 2:  // ccmp x2, x3, #nzcv, cond ; then csel on the result
++              code[n++] = 0xFA400000u | (3u << 16) | (cond << 12) | (2u << 5) | 5u;
++              code[n++] = 0x9A810064u | (cond << 12);  // csel x4, x3, x1, cond
++              break;
++            case 3:  // adcs or sbcs x7, x8, x9, then cset w10: the carry from the live flags
++              code[n++] = (cond & 1) ? 0xFA090107u : 0xBA090107u;  // sbcs / adcs x7, x8, x9
++              code[n++] = 0x1A9F07EAu | (cond << 12);  // cset w10, cond
++              break;
++            default:  // ccmn w2, #7, #nzcv, cond ; then b.cond (the conditions of the second pair differ)
++              code[n++] = 0x3A400800u | (7u << 16) | (cond << 12) | (2u << 5) | 9u;
++              code[n++] = 0x54000000u | (2u << 5) | ((cond + 3) % 15);
++              code[n++] = 0xAA0603E5u;
++              break;
++          }
++          h_.Seed(0xC000 + checked++);
++          for (int rep = 0; rep < 300; rep++) {
++            LiteDiffHarness::InitState in = h_.RandomInit();
++            std::string desc;
++            EXPECT_NE(h_.RunDifferential(code, n, in, &desc), LiteDiffHarness::kDiverge)
++                << "mode " << mode << " setter " << std::hex << setter << " cond " << cond << " shape " << shape << ": " << desc;
++          }
++        }
++      }
++    }
++  }
++}
++
+ // The harness itself: a hand-written sequence through RunDifferential (add x0, x0, x1; str x0, [sp, #8]; ldr x2, [x11, #8]) matches.
+ TEST_F(LiteDiffHarnessTest, HandWrittenSequence) {
+   alignas(4) uint32_t code[3] = {0x8B010000u, 0xF90007E0u, 0xF9400562u};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index ce726cc..e5e29ed 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -935,6 +935,7 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   const Decoder::Condition inverse_cond = static_cast<Decoder::Condition>(static_cast<uint8_t>(cond) ^ 1);
+   bool fused = false;
+   bool fused_is_sub = false;
++  bool finish_fall_through = false;  // apklayer patch (0179): EAX holds the captured flags; store them at `cont` (the not-taken path)
+   if (pending_nzcv_.valid) {
+     fused_is_sub = pending_nzcv_.is_sub;
+     pending_nzcv_.valid = false;
+@@ -968,6 +969,9 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+         as_.Jcc(invert_x86(met), *cont);
+       }
+       fused = true;
++    } else if (NzcvMinEnabled() && EmitBranchOnLiveFlags(cond, offset, cold, cont, fused_is_sub, &finish_fall_through)) {
++      // apklayer patch (0179): branched on the live x86 flags; the NZCV store is emitted on the paths where NZCV is live only.
++      fused = true;
+     } else if (not_met != Condition::kInvalidCondition) {
+       EmitCaptureNZCV();
+       EmitFinishNZCV(fused_is_sub);  // the only store; eax = N Z C(ARM) in ah, V in al (0 or 1)
+@@ -1007,6 +1011,7 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   }
+   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
+   as_.Bind(cont);
++  if (finish_fall_through) EmitFinishNZCV(fused_is_sub);  // apklayer patch (0179)
+ }
+ 
+ //
+@@ -1027,7 +1032,19 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+   // Evaluate condition — jump to cond_false if NOT met. Tests cpu.flags in
+   // memory directly (shared with BranchCond / CSEL); flags_offset is still
+   // used below to write the immediate-nzcv result on the false path.
+-  EmitJumpIfCondNotMet(cond, *cond_false);
++  // apklayer patch (0179): the flag setter right before (its NZCV store is still pending, EFLAGS live; the driver kept it pending because
++  // LiveFlagsMetCondition holds for `cond`): branch on the x86 flags, no NZCV store, no bt on memory.
++  Condition live_met = Condition::kInvalidCondition;
++  if (pending_nzcv_.valid && NzcvMinEnabled() && LiveFlagsMetCondition(static_cast<unsigned>(cond), pending_nzcv_.is_sub, &live_met)) {
++    pending_nzcv_.valid = false;
++    as_.Jcc(static_cast<Condition>(static_cast<int8_t>(live_met) ^ 1), *cond_false);
++  } else {
++    if (pending_nzcv_.valid) {  // not reachable (the driver gates on the same predicate); the store is kept as a safety net
++      pending_nzcv_.valid = false;
++      EmitStoreArmNZCV(pending_nzcv_.is_sub);
++    }
++    EmitJumpIfCondNotMet(cond, *cond_false);
++  }
+ 
+   // Condition is true: perform CMP (is_neg=false) or CMN (is_neg=true).
+   // CMN is non-destructive (it only sets NZCV from rn+rm), but x86 has no
+@@ -1121,6 +1138,8 @@ enum class NzcvUse { kNeutral, kOverwrites, kReads };
+ // What an instruction does to NZCV, for the instructions the lite translator handles without any fault, exit or flag read. Everything not
+ // listed is kReads (the conservative answer: loads/stores can fault and a signal handler may look at NZCV, branches/SVC leave the region,
+ // CSEL/ADC/CCMP read, FP compares and MSR/MRS touch NZCV in other ways, SIMD/FP are simply not worth classifying).
++bool NzcvMinOn() { return LiteTranslator::NzcvMinEnabledForScan(); }
++
+ NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+   if ((w & 0x1c000000u) == 0x10000000u) {  // data processing, immediate
+     if ((w & 0x1f000000u) == 0x11000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ADDS/SUBS/CMP/CMN imm
+@@ -1137,6 +1156,24 @@ NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+     if ((w & 0x5fe00000u) == 0x5ac00000u) return NzcvUse::kNeutral;  // RBIT/REV/CLZ/CLS (1 source)
+     if ((w & 0x1f000000u) == 0x1b000000u) return NzcvUse::kNeutral;  // MADD/MSUB/SMULH/UMULH...
+   }
++  // apklayer patch (0179): AdvSIMD data processing and scalar FP arithmetic/conversion/move neither read nor write NZCV (only FCMP/FCMPE, FCCMP/
++  // FCCMPE and FCSEL of the scalar FP group do, and they stay kReads; the interpreter and the translator keep NZCV in ThreadState, which
++  // these instructions do not touch). SIMD/FP loads and stores are covered by the 0131 patterns below (bit 26 is not part of their masks).
++  if (fuse && NzcvMinOn()) {
++    if ((w & 0x9e000000u) == 0x0e000000u) return NzcvUse::kNeutral;  // AdvSIMD vector (three same, two-reg misc, copy, permute, by element...)
++    if ((w & 0xdf000000u) == 0x5e000000u) return NzcvUse::kNeutral;  // AdvSIMD scalar
++    if ((w & 0x5f000000u) == 0x1f000000u) return NzcvUse::kNeutral;  // FP data processing, 3 source (FMADD...)
++    if ((w & 0x5f000000u) == 0x1e000000u) {                           // scalar FP / FP<->integer / fixed-point conversion
++      if ((w & 0x00200000u) == 0) return NzcvUse::kNeutral;          // fixed-point conversion (SCVTF/FCVTZS #fbits)
++      switch ((w >> 10) & 3) {
++        case 2: return NzcvUse::kNeutral;                            // 2 source (FADD FMUL FDIV FSUB FMAX FMIN FNMUL ..)
++        case 0:
++          if (((w >> 10) & 15) == 8) return NzcvUse::kReads;         // FCMP/FCMPE
++          return NzcvUse::kNeutral;                                  // 1 source, conversions, FMOV (register/immediate)
++        default: return NzcvUse::kReads;                             // FCCMP/FCCMPE (1), FCSEL (3)
++      }
++    }
++  }
+   // apklayer patch (0131): plain loads/stores (no exclusives, no atomics) neither read nor write NZCV. A fault or a signal in between only
+   // leaves the stale NZCV in memory, and the scan has shown that it is overwritten before anybody reads it.
+   if (fuse && (w & 0x0a000000u) == 0x08000000u) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index faeee12..4e40f2b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -874,6 +874,15 @@ class LiteTranslator {
+     as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, Assembler::rax);
+   }
+   void EmitStoreArmNZCV(bool is_sub) {
++    // apklayer patch (0179): every caller is done with EFLAGS here, so the ARM carry of a subtraction (x86 CF is the borrow) is inverted by
++    // a 1-byte CMC before LAHF instead of the 5-byte XOR of EmitFinishNZCV (the same bits are stored).
++    if (is_sub && NzcvMinEnabled()) {
++      as_.Cmc();
++      EmitCaptureNZCV();
++      as_.Andl(Assembler::rax, static_cast<int32_t>(kFlagsNZCVMask));
++      as_.Movw({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))}, Assembler::rax);
++      return;
++    }
+     EmitCaptureNZCV();
+     EmitFinishNZCV(is_sub);
+   }
+@@ -895,6 +904,7 @@ class LiteTranslator {
+     if ((next_insn & 0xff000010u) == 0x54000000u) return;  // B.cond
+     if (next_insn != 0 && NzcvLivenessEnabled()) {
+       if (IsFusableSelect(next_insn)) return;
++      if (IsLiveFlagsConsumer(next_insn)) return;  // apklayer patch (0179)
+       if (NzcvDeadFrom(pc_, params_.end_pc)) {
+         pending_nzcv_.valid = false;
+         return;
+@@ -938,6 +948,32 @@ class LiteTranslator {
+     return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;
+   }
+   static bool NzcvLivenessEnabled();
++  // apklayer patch (0179): minimal NZCV handling (berberis.lite_nzcv_min, default on; needs berberis.lite_nzcv_liveness): B.cond branches on the
++  // live x86 flags with the NZCV store only on the paths where it is live (HI/LS after ADDS/ANDS through a CMC), CCMP/CCMN and ADCS/SBCS read
++  // the pending flags, the subtraction store uses CMC instead of XOR, and the liveness scan looks through SIMD/FP data processing.
++ public:
++  static void SetNzcvMinOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++ private:
++  static bool NzcvMinEnabled();
++ public:
++  static bool NzcvMinEnabledForScan() { return NzcvMinEnabled(); }  // for the liveness scan in lite_translator.cc's anonymous namespace
++ private:
++  // The next instruction (word w) is ADCS/SBCS, or CCMP/CCMN with a condition and operands that can read the pending (live) flags.
++  bool IsLiveFlagsConsumer(uint32_t w) const {
++    if (!NzcvMinEnabled()) return false;
++    if ((w & 0x3fe0fc00u) == 0x3a000000u) return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;  // ADCS/SBCS, no zero-register operand
++    if ((w & 0x3fe00410u) == 0x3a400000u) {  // CCMN/CCMP, immediate (bit 11) or register form
++      Condition met = Condition::kEqual;
++      if (!LiveFlagsMetCondition((w >> 12) & 15, pending_nzcv_.is_sub, &met)) return false;
++      if (((w >> 5) & 31) == 31) return false;                                  // Rn = zero register: GetImm(0)
++      return (w & 0x800u) != 0 || ((w >> 16) & 31) != 31;                        // Rm = zero register: GetImm(0)
++    }
++    return false;
++  }
++  // Emits the branch of a B.cond on the live flags of the pending setter (the pending state is already cleared by the caller): see 0179 in
++  // lite_translator.cc. false: nothing emitted.
++  bool EmitBranchOnLiveFlags(Decoder::Condition cond, int32_t offset, bool cold, Assembler::Label* cont, bool is_sub, bool* finish_fall_through);
++  bool BranchTargetFlagsDead(int32_t offset);
+   // apklayer patch (0131): compare-and-branch fusion (berberis.lite_nzcv_fuse, default on; BranchCond branches on the live x86 flags without
+   // any NZCV store when BranchFlagsDead finds NZCV overwritten before any reader on both paths).
+  public:
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index fa06aef..cd50cdd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -46,10 +46,24 @@
+     } else {
+       as_.Movl(res, src1);
+     }
+-    const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+-    as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
+-    if (is_sub) {
+-      as_.Cmc();  // SBB wants CF = !(ARM carry).
++    // apklayer patch (0179): ADCS/SBCS right after a flag setter whose NZCV store is still pending read the carry from the live x86 CF (the
++    // driver kept it pending, IsLiveFlagsConsumer; the operand fetches before this call are MOVs): CF is the ARM C after ADDS/ANDS/ADCS and
++    // its inverse after SUBS/CMP/SBCS, so one CMC only when the setter's polarity differs from the one this instruction wants. The result
++    // flags are deferred as well. A pending setter before a non-flag-setting ADC/SBC (not kept pending by the driver) is stored first.
++    const bool live_carry = pending_nzcv_.valid && set_flags && NzcvMinEnabled();
++    if (pending_nzcv_.valid && !live_carry) {
++      pending_nzcv_.valid = false;
++      EmitStoreArmNZCV(pending_nzcv_.is_sub);
++    }
++    if (live_carry) {
++      if (pending_nzcv_.is_sub != is_sub) as_.Cmc();
++      pending_nzcv_.valid = false;
++    } else {
++      const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
++      as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
++      if (is_sub) {
++        as_.Cmc();  // SBB wants CF = !(ARM carry).
++      }
+     }
+     if (is_64bit) {
+       if (is_sub) {
+@@ -65,7 +79,11 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      if (NzcvMinEnabled() && NzcvLivenessEnabled()) {
++        DeferStoreArmNZCV(is_sub);  // apklayer patch (0179): only SetReg's MOV follows before the driver resolves it
++      } else {
++        EmitStoreArmNZCV(is_sub);
++      }
+     }
+     return res;
+   }

@@ -1,0 +1,371 @@
+From a76ab4537cc6699b483da2fd0c23f80cc4d27ca7 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0178
+
+---
+ .../arm64_to_x86_64/allocator.h               |   6 +
+ .../lite_translator/arm64_to_x86_64/gp_map.h  | 128 +++++++++++++++++
+ .../lite_translate_region_gp_plan_tests.cc    | 131 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |   2 +-
+ .../arm64_to_x86_64/lite_translator.h         |  19 ++-
+ .../lite_translator/lite_translate_region.h   |  10 ++
+ 6 files changed, 294 insertions(+), 2 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index a61a349..dc98646 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -172,6 +172,12 @@ class Allocator {
+ 
+   void FreeTemps() { temp_regs_allocated = 0; }
+ 
++  // apklayer patch (0178): how many more permanent registers Alloc() would hand out right now.
++  uint32_t PermanentFree() const {
++    const uint32_t reserve = std::max(temp_regs_allocated, kReservedTempRegs);
++    return regs_allocated_ + reserve >= num_registers_ ? 0 : num_registers_ - reserve - regs_allocated_;
++  }
++
+   // apklayer patch (0115): true when kLiteTbiReg is not handed out (the lite translator then keeps the TBI mask in it).
+   bool tbi_reg_reserved() const { return reserved_index_ != kNoIndex; }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+new file mode 100644
+index 0000000..e5a0dd8
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+@@ -0,0 +1,128 @@
++/*
++ * apklayer patch (0178): choice of the guest general registers that get a permanent host register in a region (the "mapping pool").
++ *
++ * Before: first come, first served. The pool holds at most 6-7 guest registers (13 allocatable host registers, minus r15 for the TBI mask,
++ * minus 6 temporaries); the first registers a region touches took them, the others went through [rbp+x] for the rest of the region. Endfield
++ * profile: 32% of the host instructions are such context accesses, the single hottest one the SP load (9%).
++ *
++ * Now: PlanGpMap scans the region's instruction words once (like PlanXmmMap) and counts, per guest register, the uses (reads and writes,
++ * SP is bit 31). When more registers are used than the pool holds, the highest counts are the plan; the translator then refuses a permanent
++ * mapping to any other register while that would take the last pool entry a still unmapped planned register needs (no code is emitted up
++ * front: a planned register is mapped by its first access, so a path that never runs costs nothing). SP is always planned when the region
++ * has two or more SP-based accesses (it is a base the translator reads for every one).
++ *
++ * No loop weights: a region has one entry and a backward branch to anything but its start ends it (EndsRegionScan), so every instruction
++ * in the scan runs the same number of times per entry and a uniform loop factor would not change the order.
++ * Instruction fields are decoded loosely (a wrong guess costs speed, never correctness: the plan only decides who gets a host register).
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_MAP_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_MAP_H_
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++#include "simd_map.h"  // EndsRegionScan
++
++namespace berberis {
++
++inline constexpr unsigned kGpPlanSpBit = 31;  // the plan's bit for SP (the translator's kSpSlot, static_assert in lite_translator.h)
++
++struct GpPlanScore {
++  unsigned count[32] = {};
++  unsigned first[32] = {};  // instruction index of the first use (tie break: earlier wins, the old order)
++  unsigned sp_accesses = 0;
++  unsigned n = 0;           // current instruction index
++
++  // reg 0-30: x register; 31: SP when sp_ok, else ZR (ignored).
++  void Use(unsigned reg, bool sp_ok = false) {
++    if (reg == 31) {
++      if (!sp_ok) return;
++      reg = kGpPlanSpBit;
++    }
++    if (count[reg]++ == 0) first[reg] = n;
++  }
++};
++
++// Counts the general registers an instruction word names. Fields only, no semantics.
++inline void ScoreGpInsn(uint32_t w, GpPlanScore* s) {
++  const unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
++  if ((w & 0x0A000000u) == 0x08000000u) {  // loads and stores (bits 27 set, 25 clear)
++    const bool vec = (w & 0x04000000u) != 0;
++    if ((w & 0x3B000000u) == 0x18000000u) {  // LDR (literal): no base
++      if (!vec) s->Use(rd);
++      return;
++    }
++    s->Use(rn, true);
++    if (rn == 31) s->sp_accesses++;
++    if (!vec) {
++      s->Use(rd);
++      if ((w & 0x3A000000u) == 0x28000000u) s->Use((w >> 10) & 31);        // pair: Rt2
++    }
++    if ((w & 0x3B200C00u) == 0x38200800u) s->Use(rm);                      // register offset
++    return;
++  }
++  if ((w & 0x1C000000u) == 0x10000000u) {  // data processing, immediate
++    if ((w & 0x1F000000u) == 0x10000000u) { s->Use(rd); return; }          // ADR / ADRP
++    if ((w & 0x1F800000u) == 0x12800000u) { s->Use(rd); return; }          // MOVN / MOVZ / MOVK
++    const bool addsub = (w & 0x1F000000u) == 0x11000000u;
++    const bool logical = (w & 0x1F800000u) == 0x12000000u;
++    const bool sets_flags = (w & 0x20000000u) != 0;
++    s->Use(rn, addsub);
++    s->Use(rd, (addsub && !sets_flags) || (logical && ((w >> 29) & 3) != 3));
++    return;
++  }
++  if ((w & 0x0E000000u) == 0x0A000000u) {  // data processing, register
++    const bool ext = (w & 0x1F200000u) == 0x0B200000u;  // add/sub extended register: Rn, Rd may be SP
++    s->Use(rn, ext);
++    s->Use(rd, ext && (w & 0x20000000u) == 0);
++    s->Use(rm);
++    if ((w & 0x1F000000u) == 0x1B000000u) s->Use((w >> 10) & 31);          // 3-source: Ra
++    return;
++  }
++  if ((w & 0x7E000000u) == 0x34000000u || (w & 0x7E000000u) == 0x36000000u) {  // CBZ/CBNZ, TBZ/TBNZ
++    s->Use(rd);
++    return;
++  }
++  if ((w & 0xFE000000u) == 0xD6000000u) { s->Use(rn); return; }            // BR / BLR / RET
++  if ((w & 0xFC000000u) == 0x94000000u) { s->Use(30); return; }            // BL writes x30
++}
++
++// Returns the plan (bit r = x register r, bit 31 = SP) for a region starting at pc when it uses more guest registers than `pool` (the host
++// registers a permanent mapping can take); 0 = no plan (everything fits: first come first served is already optimal, or pool is 0).
++inline uint32_t PlanGpMap(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
++  constexpr unsigned kScanLimit = 256;
++  if (pool == 0 || pool >= 32) return 0;
++  GpPlanScore s;
++  const GuestAddr first_page = pc >> 12;
++  for (; s.n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; s.n++, pc += 4) {
++    uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    ScoreGpInsn(w, &s);
++    if (EndsRegionScan(w)) break;
++  }
++  unsigned used = 0;
++  for (unsigned r = 0; r < 32; r++) used += s.count[r] != 0;
++  if (used <= pool) return 0;
++  uint32_t plan = 0;
++  unsigned picked = 0;
++  if (s.sp_accesses >= 2) {
++    plan |= 1u << kGpPlanSpBit;
++    picked++;
++  }
++  while (picked < pool) {
++    unsigned best = 32;
++    for (unsigned r = 0; r < 32; r++) {
++      if ((plan >> r & 1) || s.count[r] == 0) continue;
++      if (best == 32 || s.count[r] > s.count[best] || (s.count[r] == s.count[best] && s.first[r] < s.first[best])) best = r;
++    }
++    if (best == 32) break;
++    plan |= 1u << best;
++    picked++;
++  }
++  return plan;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_MAP_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+new file mode 100644
+index 0000000..f117d56
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+@@ -0,0 +1,131 @@
++// apklayer patch (0178): choice of the permanently mapped guest general registers by use count (gp_map.h, LiteTranslator::GpPlanRefuses).
++// PlanGpMap is checked directly; the translator is checked by running the same guest code with a plan forced
++// (LiteTranslateParams::gp_plan_force, good and bad ones) and with the plan off, comparing every guest register and memory byte.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "gp_map.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t AddReg(unsigned rd, unsigned rn, unsigned rm) { return 0x8B000000u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t LdrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t kRet = 0xD65F03C0;
++
++static_assert(AddReg(1, 1, 2) == 0x8B020021u);  // add x1, x1, x2
++static_assert(LdrX(1, 31, 8) == 0xF94007E1u);   // ldr x1, [sp, #8]
++static_assert(StrX(3, 31, 16) == 0xF9000BE3u);  // str x3, [sp, #16]
++
++TEST(Arm64LiteGpPlan, PicksTheRegistersUsedMost) {
++  static const uint32_t code[] = {
++      LdrX(1, 31, 0), LdrX(2, 31, 8), AddReg(1, 1, 2), AddReg(1, 1, 1), AddReg(5, 6, 7), AddReg(8, 9, 10), kRet,
++  };
++  GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  EXPECT_EQ(PlanGpMap(start, end, 2), (1u << kGpPlanSpBit) | (1u << 1));  // SP (two accesses) and x1 (6 uses)
++  EXPECT_EQ(PlanGpMap(start, end, 3), (1u << kGpPlanSpBit) | (1u << 1) | (1u << 2));
++  EXPECT_EQ(PlanGpMap(start, end, 16), 0u);  // everything fits: no plan
++  EXPECT_EQ(PlanGpMap(start, end, 0), 0u);
++  static const uint32_t one_sp_access[] = {LdrX(1, 31, 0), AddReg(1, 1, 1), AddReg(5, 6, 7), AddReg(8, 9, 10), kRet};
++  GuestAddr start2 = ToGuestAddr(one_sp_access);
++  EXPECT_EQ(PlanGpMap(start2, start2 + sizeof(one_sp_access), 1), 1u << 1);  // one SP access: no forced SP
++  static const uint32_t after_ret[] = {kRet, LdrX(1, 31, 0), LdrX(2, 31, 8), AddReg(5, 6, 7), AddReg(8, 9, 10)};
++  GuestAddr start3 = ToGuestAddr(after_ret);
++  EXPECT_EQ(PlanGpMap(start3, start3 + sizeof(after_ret), 1), 0u);  // the scan ends at the RET
++}
++
++class Arm64LiteGpPlanTest : public ::testing::Test {
++ protected:
++  // plan_force 0 with enable false: the old first-come order. Runs code on state until stop_pc.
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool enable, uint32_t plan_force, bool loops, GuestAddr stop_pc) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .allow_in_region_loops = loops,
++                                                      .enable_gp_plan = enable,
++                                                      .gp_plan_force = plan_force,
++                                                  });
++    ASSERT_TRUE(success);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(state->cpu.insn_addr, stop_pc);
++  }
++
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
++    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
++  }
++};
++
++// Ten guest registers and SP in one straight-line region (more than the pool holds): every plan, including bad ones (a register the region
++// never uses, SP left out, all registers), leaves the guest state and memory exactly as without a plan.
++TEST_F(Arm64LiteGpPlanTest, StraightLineMatchesFirstComeFirstServed) {
++  std::vector<uint32_t> code = {
++      LdrX(1, 31, 0),  LdrX(2, 31, 8),  AddReg(3, 1, 2),  AddReg(4, 3, 1),  AddReg(5, 4, 2),   AddReg(6, 5, 3),
++      AddReg(7, 6, 4), AddReg(8, 7, 5), AddReg(9, 8, 6),  StrX(3, 31, 16),  StrX(9, 31, 24),   LdrX(10, 31, 32),
++      AddReg(11, 10, 9), StrX(11, 31, 40), AddReg(0, 0, 9), AddReg(1, 1, 1),  StrX(1, 31, 48),
++  };
++  const uint32_t kPlans[] = {0, 1u << 31, (1u << 31) | 2u, 0x7FFFFFFFu, 0xFFFFFFFFu, (1u << 20) | (1u << 21), 0x600u, (1u << 31) | (1u << 1) | (1u << 2) | (1u << 9)};
++  for (uint32_t plan : kPlans) {
++    alignas(16) uint64_t mem_off[16], mem_on[16];
++    for (unsigned i = 0; i < 16; i++) mem_off[i] = mem_on[i] = 0x1111111111111111ull * (i + 1);
++    ThreadState off{}, on{};
++    off.cpu.sp = ToGuestAddr(mem_off);
++    off.cpu.x[0] = 3;
++    on = off;
++    on.cpu.sp = ToGuestAddr(mem_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, false, 0, false, stop);
++    Run(code, &on, true, plan, false, stop);
++    ExpectSameState(on, off, "straight-line");
++    on.cpu.sp = ToGuestAddr(mem_off);
++    EXPECT_EQ(std::memcmp(mem_on, mem_off, sizeof(mem_on)), 0) << "memory, plan 0x" << std::hex << plan;
++  }
++}
++
++// The same with a loop in the region (the loop head preload maps what the first pass held, whatever the plan refused).
++TEST_F(Arm64LiteGpPlanTest, InRegionLoopMatchesFirstComeFirstServed) {
++  std::vector<uint32_t> code = {
++      LdrX(1, 31, 0),   AddReg(2, 2, 1),  AddReg(3, 3, 2),  AddReg(4, 4, 3),  AddReg(5, 5, 4),  AddReg(6, 6, 5),
++      AddReg(7, 7, 6),  StrX(7, 31, 8),   0xF1000508u /* subs x8, x8, #1 */, 0x54000001u | (((0x80000u - 8) & 0x7ffffu) << 5),
++  };
++  for (uint32_t plan : {0u, (1u << 31) | (1u << 7), 0x1F0u, 0xFFFFFFFFu}) {
++    alignas(16) uint64_t mem_off[4] = {7, 0, 0, 0}, mem_on[4] = {7, 0, 0, 0};
++    ThreadState off{}, on{};
++    off.cpu.sp = ToGuestAddr(mem_off);
++    off.cpu.x[8] = 6;
++    on = off;
++    on.cpu.sp = ToGuestAddr(mem_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, false, 0, true, stop);
++    Run(code, &on, true, plan, true, stop);
++    ExpectSameState(on, off, "loop");
++    on.cpu.sp = ToGuestAddr(mem_off);
++    EXPECT_EQ(std::memcmp(mem_on, mem_off, sizeof(mem_on)), 0) << "memory, plan 0x" << std::hex << plan;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 6d42e69..ce726cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -489,7 +489,7 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+     }
+     // The first pass held all these mappings at once, at its end, with no
+     // temps live, so the pool fits them here too.
+-    auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i);
++    auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i, /* force */ true);  // apklayer patch (0178)
+     CHECK(success());
+     CHECK(is_new_mapping);
+     int32_t offset = SlotOffset(i);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index a2c8dd4..faeee12 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -606,10 +606,27 @@ class LiteTranslator {
+     }
+   }
+ 
+-  std::tuple<Register, bool> GetMappedRegisterOrMap(int reg) {
++  // apklayer patch (0178): with a plan (params_.gp_plan_mask) a register outside it is refused (as if the pool were full) when mapping it
++  // would take the last pool entry a planned register that is not mapped yet needs. `force`: the loop head preload, which maps what the
++  // first pass held, in slot order.
++  bool GpPlanRefuses(int reg) {
++    const uint32_t plan = params_.gp_plan_mask;
++    if (plan == 0 || (plan >> reg & 1u)) return false;
++    unsigned unmapped = 0;
++    for (unsigned i = 0; i < kNumSlots; i++) {
++      if ((plan >> i & 1u) && !gp_maintainer_.IsMapped(i)) unmapped++;
++    }
++    return gp_allocator_.PermanentFree() <= unmapped;
++  }
++
++  std::tuple<Register, bool> GetMappedRegisterOrMap(int reg, bool force = false) {
+     if (gp_maintainer_.IsMapped(reg)) {
+       return {gp_maintainer_.GetMapped(reg), false};
+     }
++    if (!force && GpPlanRefuses(reg)) {
++      success_ = false;
++      return {Assembler::no_register, false};
++    }
+     if (auto alloc_result = gp_allocator_.Alloc()) {
+       gp_maintainer_.Map(reg, alloc_result.value());
+       if (loop_head_ != nullptr) {
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 9355e95..4c8a3b0 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -235,6 +235,16 @@ inline bool LiteCoalesceEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0178): the guest registers that get host registers are chosen per region by use count (arm64_to_x86_64/gp_map.h) instead of
++// first come first served, unless berberis.lite_regassign=off (env BERBERIS_LITE_REGASSIGN=off).
++inline bool LiteRegAssignEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_REGASSIGN", "berberis.lite_regassign");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

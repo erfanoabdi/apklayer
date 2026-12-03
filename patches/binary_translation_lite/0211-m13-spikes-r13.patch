@@ -1,0 +1,77 @@
+From 8f69d5cd797e8fec3919d7c6a4029b2ea862c54a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: spikes-r13
+
+---
+ base/include/berberis/base/telemetry.h |  5 +++++
+ runtime/arm64/translator_x86_64.cc     |  2 +-
+ runtime_primitives/telemetry.cc        |  2 ++
+ runtime_primitives/telemetry_test.cc   | 15 +++++++++++++++
+ 4 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 238fba9..b3fe742 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -67,6 +67,11 @@ inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
+ //  * BERBERIS_TELEMETRY_HEAP=on / berberis.telemetry_heap=on: mallinfo2() in the 10 s line (heap_kb=). glibc's mallinfo2 takes every malloc arena
+ //    lock in turn and walks all free chunks (millions at the Endfield spot), stalling any thread that allocates meanwhile; off prints 0/0.
+ inline std::atomic<bool> g_interp_time{false};
++// apklayer patch (r13 spikes): wall time per translation (two clock reads, ~50 ns of ~30 us) is ON by default: without it trans_ms, worst_us,
++// the per-frame translation share and so spikes_trans (frame-time spikes that translation explains) are always 0 in the standard runs.
++// BERBERIS_TELEMETRY_TRANS_TIME=off / berberis.telemetry_trans_time=off: the old behaviour (ns = 0 unless detail).
++inline std::atomic<bool> g_trans_time{true};
++inline bool TransTime() { return Enabled() && (g_trans_time.load(std::memory_order_relaxed) || g_detail.load(std::memory_order_relaxed)); }
+ inline std::atomic<bool> g_heap_stats{false};
+ inline bool InterpTime() { return Enabled() && g_interp_time.load(std::memory_order_relaxed); }
+ inline bool HeapStats() { return g_heap_stats.load(std::memory_order_relaxed); }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 909d37f..4751531 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -942,7 +942,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   content_snapshot.Take(pc, std::get<1>(guest_map_shadow->GetExecutableRegionSize(pc, config::kGuestPageSize)));
+   // apklayer patch (0197): the two clock reads and the worst-time CAS only in detail mode; the counters are always updated (ns = 0).
+   const bool telemetry_on = telemetry::Enabled();
+-  const uint64_t telemetry_t0 = telemetry_on && telemetry::Detail() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
++  const uint64_t telemetry_t0 = telemetry_on && telemetry::TransTime() ? telemetry::NowNs() : 0;  // apklayer patch (0176, r13 spikes: also without detail)
+   bool success = false;
+   HostCodePiece host_code_piece{kEntryInterpret, 0};
+   size_t size = first_insn_size;
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 48116fa..417ab5d 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -435,6 +435,8 @@ void Init() {
+     static ConfigStr interp_time("BERBERIS_TELEMETRY_INTERP_TIME", "berberis.telemetry_interp_time");
+     static ConfigStr heap("BERBERIS_TELEMETRY_HEAP", "berberis.telemetry_heap");
+     auto on = [](const ConfigStr& c) { return c.get() != nullptr && (strcmp(c.get(), "on") == 0 || strcmp(c.get(), "1") == 0); };
++    static ConfigStr trans_time("BERBERIS_TELEMETRY_TRANS_TIME", "berberis.telemetry_trans_time");  // apklayer patch (r13 spikes)
++    g_trans_time.store(trans_time.get() == nullptr || strcmp(trans_time.get(), "off") != 0);
+     g_interp_time.store(on(interp_time) || g_detail.load());
+     g_heap_stats.store(on(heap) || g_detail.load());
+   }
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 4aa2f1d..9bda1ed 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -106,3 +106,18 @@ TEST(Telemetry, InterpTimeAndHeapAreOptIn) {
+ 
+ }  // namespace
+ }  // namespace berberis
++
++// apklayer patch (r13 spikes): the per-translation wall time is on by default (so trans_ms / spikes_trans work), switchable, and telemetry=off wins.
++TEST(Telemetry, TransTimeDefaultOnSwitchableOffWithTelemetryOff) {
++  g_detail.store(false);
++  EXPECT_TRUE(TransTime());
++  g_trans_time.store(false);
++  EXPECT_FALSE(TransTime());
++  g_detail.store(true);
++  EXPECT_TRUE(TransTime());  // detail always times
++  g_detail.store(false);
++  g_trans_time.store(true);
++  g_enabled.store(false);
++  EXPECT_FALSE(TransTime());
++  g_enabled.store(true);
++}

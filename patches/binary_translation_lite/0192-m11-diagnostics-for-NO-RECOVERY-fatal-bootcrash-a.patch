@@ -1,0 +1,44 @@
+From 6e4a122a3fea9bcfbfb643b0f0dc129ba4f6a579 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 21:06:00 +0100
+Subject: [PATCH] m11: diagnostics for NO-RECOVERY fatal (bootcrash-a)
+
+---
+ guest_os_primitives/guest_signal_handling.cc | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 7363125..879f587 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <dlfcn.h>  // apklayer patch (bootcrash-a): dladdr in the NO-RECOVERY report
+ #include <sys/syscall.h>
+ #include <sys/uio.h>
+ #include <ucontext.h>
+@@ -354,6 +355,22 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+               depth, sig, (unsigned long)addr,
+               info->si_addr, info->si_code,
+               (unsigned long)cpu.insn_addr);
++          // apklayer patch (bootcrash-a): where host_pc is. A pc in a code pool is a translated access without recovery entry; a pc in a
++          // shared object (the runtime itself, e.g. GuestThread::ProcessAndDisablePendingSignals called with a bad `this`) is a bug of the
++          // runtime, which no recovery entry can cover. dladdr takes no lock that a signal handler could deadlock on.
++          {
++            Dl_info dli = {};
++            const bool in_dso = dladdr(reinterpret_cast<void*>(addr), &dli) != 0 && dli.dli_fname != nullptr;
++            __android_log_print(ANDROID_LOG_ERROR, "berberis",
++                "  host_pc in %s+0x%lx (%s) residence=%d state=%p state->thread=%p current thread=%p",
++                in_dso ? dli.dli_fname : "(no dso: code pool or anonymous)",
++                in_dso ? static_cast<unsigned long>(addr - reinterpret_cast<uintptr_t>(dli.dli_fbase)) : 0ul,
++                (in_dso && dli.dli_sname != nullptr) ? dli.dli_sname : "?",
++                static_cast<int>(GetResidence(*thread->state())),
++                static_cast<void*>(thread->state()),
++                static_cast<void*>(GetGuestThread(*thread->state())),
++                static_cast<void*>(thread));
++          }
+           __android_log_print(ANDROID_LOG_ERROR, "berberis",
+               "  x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x4=0x%lx x5=0x%lx "
+               "x6=0x%lx x7=0x%lx",

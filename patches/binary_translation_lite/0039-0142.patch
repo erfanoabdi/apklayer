@@ -1,0 +1,204 @@
+From cf75a26e206521398a35a7042a5e1747a376a503 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0142
+
+---
+ kernel_api/Android.bp                 |  1 +
+ kernel_api/arm64/svc_fast_test.cc     | 80 +++++++++++++++++++++++++++
+ kernel_api/arm64/syscall_emulation.cc | 80 +++++++++++++++++++++++++++
+ 3 files changed, 161 insertions(+)
+ create mode 100644 kernel_api/arm64/svc_fast_test.cc
+
+diff --git a/kernel_api/Android.bp b/kernel_api/Android.bp
+index 1ce46ad..616abdc 100644
+--- a/kernel_api/Android.bp
++++ b/kernel_api/Android.bp
+@@ -314,6 +314,7 @@ cc_test_library {
+         "arm64/futex_eintr_test.cc",
+         "arm64/mmap_bss_zero_test.cc",
+         "arm64/seccomp_neuter_test.cc",
++        "arm64/svc_fast_test.cc",
+     ],
+     header_libs: [
+         "libberberis_base_headers",
+diff --git a/kernel_api/arm64/svc_fast_test.cc b/kernel_api/arm64/svc_fast_test.cc
+new file mode 100644
+index 0000000..67256fa
+--- /dev/null
++++ b/kernel_api/arm64/svc_fast_test.cc
+@@ -0,0 +1,80 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0142): the SVC fast path in RunGuestSyscall answers the same as the generic path. These tests pass in both modes
++// (BERBERIS_SVC_FAST=off too): they pin results, errno encoding and that the host errno is not clobbered.
++
++#include "gtest/gtest.h"
++
++#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdint>
++
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/kernel_api/run_guest_syscall.h"
++
++namespace berberis {
++
++namespace {
++
++// No GuestThread: the fast syscalls need none (the generic ones for these numbers use it only for the pending-signals pair, which the
++// tests do not exercise).
++uint64_t Run(ThreadState& st, long nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0) {
++  st.cpu.x[0] = a0;
++  st.cpu.x[1] = a1;
++  st.cpu.x[2] = a2;
++  st.cpu.x[3] = st.cpu.x[4] = st.cpu.x[5] = 0;
++  st.cpu.x[8] = nr;
++  RunGuestSyscall(&st);
++  return st.cpu.x[0];
++}
++
++TEST(SvcFast, IdsAndYield) {
++  ThreadState st{};
++  EXPECT_EQ(Run(st, 172), static_cast<uint64_t>(getpid()));
++  EXPECT_EQ(Run(st, 178), static_cast<uint64_t>(syscall(SYS_gettid)));
++  EXPECT_EQ(Run(st, 174), static_cast<uint64_t>(getuid()));
++  EXPECT_EQ(Run(st, 124), 0u);
++}
++
++TEST(SvcFast, MadviseErrorsAreNegativeErrno) {
++  ThreadState st{};
++  void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(page, MAP_FAILED);
++  errno = 1234;
++  EXPECT_EQ(Run(st, 233, reinterpret_cast<uint64_t>(page), 4096, MADV_NORMAL), 0u);
++  EXPECT_EQ(errno, 1234);  // the host errno is untouched
++  // Unaligned address: EINVAL, encoded as -EINVAL in x0.
++  EXPECT_EQ(Run(st, 233, reinterpret_cast<uint64_t>(page) + 1, 4096, MADV_NORMAL), static_cast<uint64_t>(-EINVAL));
++  munmap(page, 4096);
++}
++
++TEST(SvcFast, FutexWakeCountsWaiters) {
++  ThreadState st{};
++  uint32_t word = 0;
++  // Nobody waits: zero woken.
++  EXPECT_EQ(Run(st, 98, reinterpret_cast<uint64_t>(&word), FUTEX_WAKE_PRIVATE, 1), 0u);
++  // Bad address: EFAULT from the kernel, not a crash in the helper.
++  EXPECT_EQ(Run(st, 98, 8, FUTEX_WAKE_PRIVATE, 1), static_cast<uint64_t>(-EFAULT));
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index 7f2c677..46bb32a 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -347,9 +347,89 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
+ #error "Unsupported host arch"
+ #endif
+ 
++// apklayer patch (0142): SVC fast path. A short list of syscalls that never block, never read or write guest memory in this process (the
++// kernel does, and answers EFAULT), cannot be interrupted, and need no translation (same layout and result on arm64 and x86-64) skip the
++// generic wrapper: no pending-signals disable/enable pair, no ScopedErrno, no dispatch switch, no glibc syscall(). Default ON;
++// BERBERIS_SVC_FAST=off / berberis.svc_fast=off (or 0) restores the generic path for every syscall.
++constexpr long kGuestNrMadvise = 233;       // asm-generic __NR_madvise
++constexpr long kGuestNrSchedYield = 124;    // asm-generic __NR_sched_yield
++constexpr long kGuestNrGetpid = 172;        // asm-generic __NR_getpid
++constexpr long kGuestNrGettid = 178;        // asm-generic __NR_gettid
++constexpr long kGuestNrGetuid = 174;        // asm-generic __NR_getuid
++
++bool SvcFastEnabled() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_SVC_FAST", "berberis.svc_fast");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
++// Raw host syscall: returns the kernel's value (-errno in [-4095, -1] on failure) and never touches errno, so no ScopedErrno is needed.
++inline long RawHostSyscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6) {
++  long ret;
++  register long r10 asm("r10") = a4;
++  register long r8 asm("r8") = a5;
++  register long r9 asm("r9") = a6;
++  asm volatile("syscall"
++               : "=a"(ret)
++               : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
++               : "rcx", "r11", "memory");
++  return ret;
++}
++
++// Returns true and sets x0 when the syscall was handled. Host numbers: getpid 39, gettid 186, sched_yield 24, madvise 28, futex 202.
++// Why each is safe without the generic wrapper (which exists for signals that interrupt a blocking call, errno hygiene and guest-memory
++// faults): none of them blocks, so no EINTR/ERESTART exists; the helper dereferences no guest pointer, so no SIGSEGV can arrive here; a
++// host signal that arrives meanwhile is queued (pending signals stay enabled, EnqueueSignalFromHost) and runs at the pending-signals
++// check that EmitSyscall/the interpreter does right after the return, with the guest pc already past the SVC and x0 already written.
++// Left out on purpose: rt_sigprocmask (a queued signal would be delivered AFTER the guest blocked it instead of before), futex WAIT,
++// read/write/ppoll (blocking, EINTR/restart handling), clock_gettime/gettimeofday (write a guest pointer: a fault must be handled with
++// pending signals disabled).
++inline bool TrySvcFast(ThreadState* state) {
++  if (kInstrumentSyscalls || !SvcFastEnabled() || GuestSyscallLogEnabled()) return false;
++  const auto& x = state->cpu.x;
++  long result;
++  switch (static_cast<long>(x[8])) {
++    case kGuestNrGetpid:
++      result = RawHostSyscall(39, 0, 0, 0, 0, 0, 0);
++      break;
++    case kGuestNrGettid:
++      result = RawHostSyscall(186, 0, 0, 0, 0, 0, 0);
++      break;
++    case kGuestNrGetuid:
++      result = static_cast<long>(getuid());  // the app's id, as in the generic table (apklayer patch 0015)
++      break;
++    case kGuestNrSchedYield:
++      result = RawHostSyscall(24, 0, 0, 0, 0, 0, 0);
++      break;
++    case kGuestNrMadvise:
++      result = RawHostSyscall(28, static_cast<long>(x[0]), static_cast<long>(x[1]), static_cast<long>(x[2]), 0, 0, 0);
++      break;
++    case kGuestNrFutex: {
++      // Only FUTEX_WAKE (private or shared): never sleeps, never reads uaddr in user mode.
++      if ((static_cast<int>(x[1]) & FUTEX_CMD_MASK) != FUTEX_WAKE) return false;
++      result = RawHostSyscall(202, static_cast<long>(x[0]), static_cast<long>(x[1]), static_cast<long>(x[2]), static_cast<long>(x[3]),
++                              static_cast<long>(x[4]), static_cast<long>(x[5]));
++      break;
++    }
++    default:
++      return false;
++  }
++  state->cpu.x[0] = result;
++  return true;
++}
++
+ }  // namespace
+ 
+ void RunGuestSyscall(ThreadState* state) {
++  if (TrySvcFast(state)) return;  // apklayer patch (0142)
++
+   // ATTENTION: run guest signal handlers instantly!
+   // If signal arrives while in a syscall, syscall should immediately return with EINTR.
+   // In this case pending signals are OK, as guest handlers will run on return from syscall.

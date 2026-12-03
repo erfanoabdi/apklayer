@@ -1,0 +1,94 @@
+From bc52a4d9fac51272eccec26c896df5a47020e082 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 20:15:32 +0100
+Subject: [PATCH] m11: round 10b (fpflags test, region size test, excl epoch
+ shift in heavy llsc)
+
+---
+ cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc |  5 +++++
+ .../arm64_to_x86_64/lite_fp_flags_tests.cc           |  4 ++--
+ .../lite_translate_region_inline_cont_tests.cc       | 12 +++++++++---
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+index 12adc2d..11b3a0a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+@@ -153,6 +153,11 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+   // Entry lock of exclusive_epoch.h ([0] counter, [8] lock word): idx = address & kExclEpochMask, spin on XCHG(lock, 1) until it returns 0.
+   Register idx = Copy(base);
+   idx = std::get<0>(GenInPlace<x86_64::AndqRegImm>(idx, static_cast<int32_t>(kExclEpochMask)));
++  // The entries are spread one per cache line by default (exclusive_epoch.h: EmitExclEpochOffset): the same shift as the interpreter and the lite tier,
++  // or the fused code locks and bumps another entry than the monitor the others use.
++  if (ExclEpochShift() != 0) {
++    idx = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(idx, static_cast<int8_t>(ExclEpochShift())));
++  }
+   {
+     auto* spin_bb = ir->NewBasicBlock();
+     auto* got_bb = ir->NewBasicBlock();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
+index 6d42e91..42c2120 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
+@@ -149,8 +149,8 @@ class Arm64LiteFpFlagsTest : public ::testing::Test {
+           s.cpu.insn_addr = variants[i].start;
+           TestingRunGeneratedCode(&s, AsHostCode(variants[i].host), variants[i].stop);
+           // Without hot/cold (and without joins, which need it) a taken forward branch leaves the region at its target (allow_dispatch is off, so the
+-          // run ends there). The rest is what the dispatcher would do: the interpreter finishes the code, from the registers the exit stored.
+-          for (int steps = 0; s.cpu.insn_addr != variants[i].stop && steps < 64; steps++) InterpretInsn(&s);
++          // run ends there). The rest is what the dispatcher would do: the interpreter finishes the code, from the registers the exit stored (only from a pc inside the code: a run that reached the RET leaves pc = x30).
++          for (int steps = 0; s.cpu.insn_addr >= variants[i].start && s.cpu.insn_addr < variants[i].stop && steps < 64; steps++) InterpretInsn(&s);
+           ExpectSame(s, s_int, kName[i], t.name, k);
+         }
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+index 111aa0b..0c8c0f2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+@@ -49,7 +49,7 @@ void Fill(uint32_t* w, bool longjmp_like) {
+   w[15] = kRet;
+ }
+ 
+-HostCodeAddr Install(GuestAddr start, GuestAddr end_pc, uint32_t inline_cont, bool outline_push, size_t* size = nullptr) {
++HostCodeAddr Install(GuestAddr start, GuestAddr end_pc, uint32_t inline_cont, bool outline_push, size_t* size = nullptr, GuestAddr* span_end = nullptr) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
+                                            LiteTranslateParams{.end_pc = end_pc,
+@@ -59,6 +59,7 @@ HostCodeAddr Install(GuestAddr start, GuestAddr end_pc, uint32_t inline_cont, bo
+                                                                .lite_inline_cont = inline_cont});
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
++  if (span_end != nullptr) *span_end = stop;
+   auto* cache = TranslationCache::GetInstance();
+   GuestCodeEntry* entry = cache->AddAndLockForTranslation(start, 0);
+   EXPECT_NE(entry, nullptr);
+@@ -74,6 +75,7 @@ class Arm64LiteInlineContTest : public ::testing::Test {
+     uint64_t pc;
+     uint64_t sdepth;
+     size_t size;
++    GuestAddr end;  // where the caller region stopped translating
+   };
+ 
+   // The callee regions are separate lite regions (the continuation lives only in the caller's). The caller region covers w0..w7.
+@@ -89,7 +91,7 @@ class Arm64LiteInlineContTest : public ::testing::Test {
+     Install(s + 36, s + 52, inline_cont, outline_push);  // w9..w12: the callee's own call to the leaf
+     Install(s + 32, s + 36, inline_cont, outline_push);
+     Result r{};
+-    HostCodeAddr hc = Install(s, s + 28, inline_cont, outline_push, &r.size);
++    HostCodeAddr hc = Install(s, s + 28, inline_cont, outline_push, &r.size, &r.end);
+     ThreadState state{};
+     state.cpu.insn_addr = s;
+     state.cpu.x[0] = x0;
+@@ -141,7 +143,11 @@ TEST_F(Arm64LiteInlineContTest, PendingSignalAtCall) {
+ TEST_F(Arm64LiteInlineContTest, RegionSize) {
+   Result off = Run(0, false, false, 1, false, 0);
+   Result on = Run(1, false, false, 1, false, 0);
+-  EXPECT_GT(on.size, off.size);  // it holds 6 more guest instructions
++  // apklayer patch (r9 blcont): the region with the switch on holds the continuation (6 more guest instructions: it ends at the region end, not at
++  // the BL). Its code is not bigger than the separate form: the callee side of the call is the same, but the continuation has no chain exit of its
++  // own (and the direct recovery points of r9 left no stubs to grow), so only the span is a stable measure of "inlined".
++  EXPECT_GT(on.end, off.end);
++  EXPECT_LE(on.size, off.size + 64);
+ }
+ 
+ }  // namespace

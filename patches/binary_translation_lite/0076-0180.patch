@@ -1,0 +1,231 @@
+From 75f2587919eb80dbf8378568b82eddb247895fd5 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0180
+
+---
+ base/include/berberis/base/lite_tbi_lazy.h    | 41 ++++++++++-
+ .../lite_translate_region_recovery_tests.cc   | 68 ++++++++++++++++++-
+ .../lite_translator_integer_ctrl.inc          | 18 +++++
+ 3 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/base/include/berberis/base/lite_tbi_lazy.h b/base/include/berberis/base/lite_tbi_lazy.h
+index 0be91f8..93f5bbc 100644
+--- a/base/include/berberis/base/lite_tbi_lazy.h
++++ b/base/include/berberis/base/lite_tbi_lazy.h
+@@ -37,6 +37,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "berberis/base/config_globals.h"
+ 
+@@ -60,6 +61,23 @@ inline bool LiteTbiLazyEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0180): the optimistic extensions of 0128 (taint of the base register within a region, merged runs unmasked, the larger table).
++// ON unless BERBERIS_LITE_TBI_OPTIMISTIC=off (property berberis.lite_tbi_optimistic=off); off = exactly the 0128 behaviour. Needs 0128's switch on.
++inline std::atomic<int>& LiteTbiOptimisticOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool LiteTbiOptimisticEnabled() {
++  int forced = LiteTbiOptimisticOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_TBI_OPTIMISTIC", "berberis.lite_tbi_optimistic");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ inline void LiteTbiLazySetEnabledForTest(int forced) {  // -1 back to the knob
+   lite_tbi_lazy_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
+ }
+@@ -71,6 +89,10 @@ class LiteTbiLazyTable {
+  public:
+   static constexpr unsigned kMaxFixupsPerPc = 8;  // a second thread may still run the old code: a few repeats are not a real fault
+   static constexpr size_t kMaxPcs = 1024;         // more tagged instructions than this: tagged pointers are the rule, mask everything
++  // apklayer patch (0180): with the region-local taint (one fault per cluster of accesses off the same base, not one per access) a tagged
++  // heap needs far fewer fix-ups per tagged pointer use, so the "tagged is the rule" verdict is given later: 4096 distinct pcs.
++  static constexpr size_t kMaxPcsOptimistic = 4096;
++  static size_t MaxPcs() { return LiteTbiOptimisticEnabled() ? kMaxPcsOptimistic : kMaxPcs; }
+ 
+   static LiteTbiLazyTable& Instance() {
+     static LiteTbiLazyTable table;
+@@ -94,12 +116,13 @@ class LiteTbiLazyTable {
+     std::lock_guard<std::mutex> lock(mutex_);
+     auto it = fixups_.find(pc);
+     if (it == fixups_.end()) {
+-      if (fixups_.size() >= kMaxPcs) {
++      const size_t max_pcs = MaxPcs();  // apklayer patch (0180)
++      if (fixups_.size() >= max_pcs) {
+         if (!all_masked_.load(std::memory_order_relaxed)) {
+           all_masked_.store(true, std::memory_order_release);
+           fprintf(stderr, "berberis: lite_tbi_lazy: %zu tagged instructions, masking every access from now on\n", fixups_.size());
+         }
+-        if (fixups_.size() >= 4 * kMaxPcs) return false;  // bounded memory; a real fault storm is delivered
++        if (fixups_.size() >= 4 * max_pcs) return false;  // bounded memory; a real fault storm is delivered
+       }
+       it = fixups_.emplace(pc, 0u).first;
+     }
+@@ -109,6 +132,20 @@ class LiteTbiLazyTable {
+     return true;
+   }
+ 
++  // apklayer patch (0180): the seam for a persister (0156-style hot list, keyed by file and file offset, not absolute pcs): Snapshot lists the
++  // pcs that met a tag, Seed pre-loads pcs known from an earlier run (they cost no fault and no code-cache flush). Seeding is only a hint:
++  // a pc seeded wrongly is merely translated masked. Seeded pcs keep a full fix-up budget and count towards MaxPcs().
++  void Snapshot(std::vector<uint64_t>* out) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (const auto& entry : fixups_) out->push_back(entry.first);
++  }
++
++  void Seed(const uint64_t* pcs, size_t n) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (size_t i = 0; i < n && fixups_.size() < MaxPcs(); i++) fixups_.emplace(pcs[i], 0u);
++    count_.store(fixups_.size(), std::memory_order_release);
++  }
++
+   size_t Size() {
+     std::lock_guard<std::mutex> lock(mutex_);
+     return fixups_.size();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+index 8d5afe7..1367d0f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -12,6 +12,8 @@
+ #include <sys/mman.h>
+ #include <ucontext.h>
+ 
++#include <vector>  // apklayer patch (0180)
++
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/guest_state/guest_addr.h"
+@@ -232,7 +234,7 @@ TEST(LiteTbiLazyTest, OnlyNonCanonicalSegvQualifiesAndTheBudgetIsBounded) {
+ TEST(LiteTbiLazyTest, TableGoesAllMaskedPastTheLimitAndStaysBounded) {
+   auto& table = LiteTbiLazyTable::Instance();
+   table.ResetForTest();
+-  for (uint64_t i = 0; i < LiteTbiLazyTable::kMaxPcs; i++) EXPECT_TRUE(table.Note(0x10000 + i * 4));
++  for (uint64_t i = 0; i < LiteTbiLazyTable::MaxPcs(); i++) EXPECT_TRUE(table.Note(0x10000 + i * 4));
+   EXPECT_FALSE(table.AllMasked());
+   EXPECT_TRUE(table.IsTagged(0x10000));
+   EXPECT_FALSE(table.IsTagged(0x900000));
+@@ -245,6 +247,28 @@ TEST(LiteTbiLazyTest, TableGoesAllMaskedPastTheLimitAndStaysBounded) {
+   EXPECT_FALSE(table.IsTagged(0x10000));
+ }
+ 
++// apklayer patch (0180): the limit follows the optimistic switch; Snapshot/Seed round-trip; a seeded pc is translated masked without a fault.
++TEST(LiteTbiLazyTest, OptimisticLimitSeedAndSnapshot) {
++  auto& table = LiteTbiLazyTable::Instance();
++  table.ResetForTest();
++  LiteTbiOptimisticOverride().store(0);
++  EXPECT_EQ(LiteTbiLazyTable::MaxPcs(), LiteTbiLazyTable::kMaxPcs);
++  LiteTbiOptimisticOverride().store(1);
++  EXPECT_EQ(LiteTbiLazyTable::MaxPcs(), LiteTbiLazyTable::kMaxPcsOptimistic);
++  const uint64_t pcs[] = {0x1000, 0x1004, 0x2000};
++  table.Seed(pcs, 3);
++  EXPECT_TRUE(table.IsTagged(0x1004));
++  EXPECT_FALSE(table.IsTagged(0x1008));
++  EXPECT_FALSE(table.AllMasked());
++  std::vector<uint64_t> out;
++  table.Snapshot(&out);
++  EXPECT_EQ(out.size(), 3u);
++  for (unsigned i = 0; i < LiteTbiLazyTable::kMaxFixupsPerPc; i++) EXPECT_TRUE(table.Note(0x1000));  // a seeded pc has its full budget
++  EXPECT_FALSE(table.Note(0x1000));
++  LiteTbiOptimisticOverride().store(-1);
++  table.ResetForTest();
++}
++
+ class LiteTbiLazyFaultTest : public Arm64LiteRecoveryTest {
+  protected:
+   void SetUp() override {
+@@ -300,6 +324,48 @@ TEST_F(LiteTbiLazyFaultTest, TaggedLoadFaultsOnceThenRunsMasked) {
+   EXPECT_FALSE(LiteTbiLazyHandleFault(state_.cpu.insn_addr, kLdrX2X0, state_.cpu.x, SIGSEGV, g_fault_si_code));
+ }
+ 
++// apklayer patch (0180): a merged run (ldr x2,[x0]; ldr x3,[x0,#8]) is unmasked while untagged; a tagged base faults at the FIRST member, whose pc
++// enters the table; the retranslation masks the whole run. Then the taint: a pc in the table masks the later accesses off the same register at
++// once (no second fault at the non-adjacent access); with the optimistic switch off the second access faults on its own, as in 0128.
++constexpr uint32_t kLdrX3X0Off8 = 0xf9400403;  // ldr x3, [x0, #8]
++
++TEST_F(LiteTbiLazyFaultTest, MergedRunUnmaskedFaultsAtFirstMemberThenMasked) {
++  static const uint32_t code[] = {kLdrX2X0, kLdrX3X0Off8};
++  alignas(16) static uint64_t cells[2] = {0x1111, 0x2222};
++  HostCode unmasked = Translate(code);
++  state_.cpu.x[0] = ToGuestAddr(&cells[0]) | kTag;
++  RunUntil(unmasked, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(g_fault_si_code, SI_KERNEL);
++  ASSERT_TRUE(LiteTbiLazyHandleFault(state_.cpu.insn_addr, kLdrX2X0, state_.cpu.x, SIGSEGV, g_fault_si_code));
++  HostCode masked = Translate(code);
++  RunUntil(masked, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[2], 0x1111u);
++  EXPECT_EQ(state_.cpu.x[3], 0x2222u);
++}
++
++TEST_F(LiteTbiLazyFaultTest, TaintMasksLaterAccessesOffTheSameRegister) {
++  static const uint32_t code[] = {kLdrX2X0, kAddX1X1Imm1, kLdrX3X0Off8};
++  alignas(16) static uint64_t cells[2] = {0x1111, 0x2222};
++  for (int optimistic = 0; optimistic < 2; optimistic++) {
++    LiteTbiOptimisticOverride().store(optimistic);
++    LiteTbiLazyTable::Instance().ResetForTest();
++    LiteTbiLazyTable::Instance().Note(ToGuestAddr(&code[0]));  // the first access met a tag in an earlier run
++    HostCode host_code = Translate(code);
++    state_.cpu.x[0] = ToGuestAddr(&cells[0]) | kTag;
++    RunUntil(host_code, optimistic ? ToGuestAddr(code) + sizeof(code) : ToGuestAddr(&code[2]));
++    if (optimistic) {
++      EXPECT_EQ(g_recovery_rip, 0u);
++      EXPECT_EQ(state_.cpu.x[3], 0x2222u);
++    } else {
++      ASSERT_NE(g_recovery_rip, 0u);  // 0128: the second access is unmasked and faults on its own
++      EXPECT_EQ(g_fault_si_code, SI_KERNEL);
++    }
++  }
++  LiteTbiOptimisticOverride().store(-1);
++}
++
+ // Store, pair and the off switch with the same fixture: untagged runs unmasked, a pc in the table is masked, off is masked.
+ TEST_F(LiteTbiLazyFaultTest, MaskedWhenInTableOrDisabledUnmaskedOtherwise) {
+   static const uint32_t code[] = {kStrX2X3};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 307f78d..dc9adb9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -765,6 +765,23 @@
+     return LiteTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(pc_);
+   }
+ 
++  // apklayer patch (0180): LazyTbiUnmasked with the region-local taint. A guest register that met a tagged access in this region (the pc is in
++  // the table) and was not written since keeps the same value, so the accesses that follow off the same register are masked at once: a cluster
++  // (ldr x0,[x8]; ldr x1,[x8,#8]; str x2,[x8,#16], the Unity field access pattern) costs one fault instead of one per access. Heuristic only:
++  // masking is always correct, so a wrong guess costs two host instructions, never behaviour. The slot is found only for a mapped register.
++  bool LazyTbiUnmasked(Register base) {
++    if (!LiteTbiOptimisticEnabled()) return LazyTbiUnmasked();
++    if (!LiteTbiLazyEnabled()) return false;
++    const bool tagged = LiteTbiLazyTable::Instance().IsTagged(pc_);
++    if (!tagged && tbi_tagged_slots_ == 0) return true;  // the common case: nothing tagged so far in this region
++    const int slot = TbiMappedSlotOf(base);
++    if (tagged) {
++      if (slot >= 0) tbi_tagged_slots_ |= uint32_t{1} << slot;
++      return false;
++    }
++    return slot < 0 || (tbi_tagged_slots_ & (uint32_t{1} << slot)) == 0;
++  }
++
+   void NoteSpTemp(Register reg) { sp_temps_[sp_temps_next_++ % kSpTemps] = reg; }
+ 
+   bool IsSpTemp(Register reg) const {
+@@ -834,6 +851,7 @@
+   void TbiInvalidate(unsigned slot) {
+     if (slot >= kNumSlots) return;
+     tbi_uses_[slot] = 0;
++    tbi_tagged_slots_ &= ~(uint32_t{1} << slot);  // apklayer patch (0180): a new value, untagged until a fault says otherwise
+     for (TbiCacheEntry& entry : tbi_cache_) {
+       if (entry.slot == static_cast<int>(slot)) entry.slot = -1;
+     }

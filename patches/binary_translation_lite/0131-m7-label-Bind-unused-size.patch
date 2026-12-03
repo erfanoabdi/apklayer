@@ -1,0 +1,44 @@
+From 6bd924bed74768876cfbb26f1db0310256b55b78 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:56:00 +0100
+Subject: [PATCH] m7: label Bind, unused size
+
+---
+ .../lite_translator/arm64_to_x86_64/lite_stub_dedup.h         | 1 -
+ .../arm64_to_x86_64/lite_translator_int_carry_excl.inc        | 4 ++--
+ 2 files changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index 72ef16b..e45ea41 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -105,7 +105,6 @@ inline uintptr_t LiteStubInstall(MachineCode* stub, telemetry::CodeKind kind = t
+   if (TranslationPoolsOverCap(stub->install_size())) {
+     return 0;
+   }
+-  const uint32_t size = stub->install_size();
+   const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(stub, 16);
+   if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
+     return 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 9b3216e..87c0dd4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -483,7 +483,7 @@
+       unlock();
+     }
+ 
+-    if (silent) as_.Bind(*tail);  // apklayer patch (0215): the unchanged ORR/AND joins here with t_old = t_new = the value
++    if (silent) as_.Bind(tail);  // apklayer patch (0215): the unchanged ORR/AND joins here with t_old = t_new = the value
+     SetReg(m.old_reg, t_old);
+     if (m.op != LlscIdiom::kSwap) SetReg(m.new_reg, t_new);
+     as_.Xorl(t_new, t_new);
+@@ -582,7 +582,7 @@
+     unlock();
+ 
+     if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);  // RAX: the value found (a failed CMPXCHG loads it)
+-    if (have_old) as_.Bind(*have_old);  // apklayer patch (0215): the failed pre-check arrives with t_old = the value
++    if (have_old) as_.Bind(have_old);  // apklayer patch (0215): the failed pre-check arrives with t_old = the value
+     SetReg(m.old_reg, t_old);
+     SetReg(m.status_reg, t_st);
+     as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));

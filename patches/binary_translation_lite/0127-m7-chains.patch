@@ -1,0 +1,536 @@
+From 03c87c6025a6ec5f0bb1b54da9cffdcae37b3445 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:41:43 +0100
+Subject: [PATCH] m7: chains
+
+---
+ base/include/berberis/base/chain_sites.h      |  15 +-
+ .../lite_translate_region_exec_tests.cc       | 102 +++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  39 +++-
+ .../berberis/runtime_primitives/ic_stats.h    | 171 ++++++++++++++++++
+ .../runtime_primitives/region_chain.h         |  14 +-
+ 5 files changed, 329 insertions(+), 12 deletions(-)
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/ic_stats.h
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 083c6f5..51e6c3c 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -86,7 +86,9 @@ inline std::vector<PendingChainSite>& PendingChainSites() {
+ }
+ 
+ // apklayer patch (0150): per-site patched inline cache of an indirect exit (BR/BLR/RET fallback), see runtime_primitives/region_chain.h.
+-// berberis.lite_patch_ic: off = no cache, 1 = one way, anything else (default) = two ways per site.
++// berberis.lite_patch_ic: off = no cache, 1, 3 or 4 = that many ways (apklayer patch 0230: 3 and 4 are A/B settings), anything else (default) = two ways
++// per site.
++inline constexpr uint32_t kMaxIcWays = 4;
+ inline uint32_t LitePatchIcWays() {
+   static const uint32_t ways = []() -> uint32_t {
+     static const ConfigStr config("BERBERIS_LITE_PATCH_IC", "berberis.lite_patch_ic");
+@@ -94,6 +96,8 @@ inline uint32_t LitePatchIcWays() {
+     if (s == nullptr) return 2;
+     if (strcmp(s, "off") == 0) return 0;
+     if (strcmp(s, "1") == 0) return 1;
++    if (strcmp(s, "3") == 0) return 3;  // apklayer patch (0230)
++    if (strcmp(s, "4") == 0) return 4;  // apklayer patch (0230)
+     return 2;
+   }();
+   return ways;
+@@ -106,11 +110,11 @@ inline uint32_t LitePatchIcWays() {
+ inline constexpr uint64_t kIcEmpty = 1;  // not 4-aligned: never a guest pc the cache binds
+ inline constexpr uint64_t kIndirectSiteFlag = 1ull << 63;  // in PendingChainSite::target_pc: entry address | way, not a guest pc
+ struct alignas(32) IndirectIcEntry {
+-  uint64_t pc[2];
++  uint64_t pc[kMaxIcWays];  // apklayer patch (0230): 4 slots, was 2 (a site uses the first `ways` of them; the entry is 64 bytes, was 32)
+   uint32_t done;      // written with a store, read by the generated miss path
+   uint32_t attempts;  // fills that found the target not published (under the registry mutex)
+ };
+-inline constexpr int32_t kIndirectIcDoneOffset = 16;
++inline constexpr int32_t kIndirectIcDoneOffset = 8 * kMaxIcWays;
+ static_assert(offsetof(IndirectIcEntry, done) == kIndirectIcDoneOffset);
+ 
+ inline IndirectIcEntry* AllocIndirectIcEntry() {
+@@ -129,8 +133,9 @@ inline IndirectIcEntry* AllocIndirectIcEntry() {
+   }
+   IndirectIcEntry* e = next++;
+   left--;
+-  e->pc[0] = kIcEmpty;
+-  e->pc[1] = kIcEmpty;
++  for (uint32_t w = 0; w < kMaxIcWays; w++) {
++    e->pc[w] = kIcEmpty;  // apklayer patch (0230)
++  }
+   e->done = 0;
+   e->attempts = 0;
+   return e;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 03a81a0..6725680 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -48,6 +48,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/runtime_primitives/ic_stats.h"  // apklayer patch (0230)
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+@@ -53929,6 +53930,107 @@ TEST_F(Arm64LiteRegionChainTest, IndirectIcOffEmitsNoSites) {
+   cache->InvalidateGuestRange(code_start, code_start + 24);
+ }
+ 
++// apklayer patch (0230): four-way indirect inline cache. Region A is `br x9` (four ways); B..E (code+8, +16, +24, +32) each set one register and
++// are followed by stop stubs, F (code+40) is a fifth target. The first four targets bind one way each (every first run misses and fills, the
++// second hits), the fifth finds no free way: it stays on the generic dispatch and still runs the right code; invalidation unchains every way.
++static const uint32_t kIc4Code[] = {
++    0xd61f0120,  // [0]  br x9
++    0xd503201f,  // [4]  nop (stop stub)
++    0xd2800042,  // [8]  mov x2, #2 (B)
++    0xd503201f,  // [12] stop stub
++    0xd2800063,  // [16] mov x3, #3 (C)
++    0xd503201f,  // [20] stop stub
++    0xd2800084,  // [24] mov x4, #4 (D)
++    0xd503201f,  // [28] stop stub
++    0xd28000a5,  // [32] mov x5, #5 (E)
++    0xd503201f,  // [36] stop stub
++    0xd28000c6,  // [40] mov x6, #6 (F)
++    0xd503201f,  // [44] stop stub
++};
++
++TEST_F(Arm64LiteRegionChainTest, IndirectIcFourWays) {
++  const GuestAddr code_start = ToGuestAddr(kIc4Code);
++  auto* cache = TranslationCache::GetInstance();
++  PublishStop(code_start + 4);
++  for (uint32_t i = 0; i < 5; i++) {
++    PublishStop(code_start + 12 + 8 * i);
++    TranslateAndPublish(code_start + 8 + 8 * i, code_start + 12 + 8 * i);
++  }
++  auto before = RegionChains::GetInstance()->GetStats();
++  HostCodeAddr host_a = TranslateAndPublish(code_start, code_start + 4, /* ic_ways */ 4);
++  ASSERT_NE(host_a, 0u);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().sites, before.sites + 4);  // one chain site per way
++
++  auto run = [&](uint32_t i) {
++    const GuestAddr stop = code_start + 12 + 8 * i;
++    state_.cpu.insn_addr = code_start;
++    state_.cpu.x[9] = code_start + 8 + 8 * i;
++    for (int r = 2; r <= 6; r++) state_.cpu.x[r] = 0;
++    state_.lite_ic_budget = 1;  // the next miss calls the fill function
++    TestingRunGeneratedCode(&state_, AsHostCode(host_a), stop);
++    EXPECT_EQ(state_.cpu.insn_addr, stop);
++    EXPECT_EQ(state_.cpu.x[2 + i], 2u + i);
++  };
++  run(0);
++  if (RegionChains::GetInstance()->GetStats().refused != before.refused) {
++    cache->InvalidateGuestRange(code_start, code_start + 48);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  for (uint32_t i = 0; i < 4; i++) {
++    run(i);  // binds way i (way 0 is already bound: a hit)
++    run(i);  // hit
++    EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + i + 1);
++  }
++  // The fifth target finds no free way: nothing more is chained, it still runs through the generic dispatch (twice: the second call would
++  // be a hit of a way if one were bound).
++  run(4);
++  run(4);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 4);
++  for (uint32_t i = 0; i < 4; i++) {
++    run(i);  // the four bound ways still hit
++  }
++  // Invalidating C: its way goes back to the dispatcher exit, the others stay chained.
++  cache->InvalidateGuestRange(code_start + 16, code_start + 20);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live + 3);
++  PublishStop(code_start + 16);
++  state_.cpu.insn_addr = code_start;
++  state_.cpu.x[9] = code_start + 16;
++  state_.cpu.x[3] = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(host_a), code_start + 16);
++  EXPECT_EQ(state_.cpu.x[3], 0u);  // the old code of C did not run
++  cache->InvalidateGuestRange(code_start, code_start + 48);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++}
++
++// apklayer patch (0230): the miss statistics function (called by generated code only with BERBERIS_IC_STATS=on) counts every miss, samples one
++// in eight into the per-site table, and logs without crashing.
++TEST(IcStatsTest, CountsMissesAndSamples) {
++  IndirectIcEntry* e = AllocIndirectIcEntry();
++  ASSERT_NE(e, nullptr);
++  EXPECT_EQ(e->done, 0u);
++  static_assert(sizeof(IndirectIcEntry) == 64);
++  static_assert(alignof(IndirectIcEntry) == 32);
++  const uint64_t before = ic_stats::g_misses.load();
++  const uint64_t before_done = ic_stats::g_misses_done.load();
++  for (uint64_t i = 0; i < 64; i++) {
++    ic_stats::LiteIndirectIcMissStat(0x1000 + 4 * (i % 3), e);
++  }
++  EXPECT_EQ(ic_stats::g_misses.load(), before + 64);
++  EXPECT_EQ(ic_stats::g_misses_done.load(), before_done);
++  e->done = 1;
++  ic_stats::LiteIndirectIcMissStat(0x1000, e);
++  EXPECT_EQ(ic_stats::g_misses_done.load(), before_done + 1);
++  {
++    auto& st = ic_stats::GetState();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    auto it = st.sites.find(e);
++    ASSERT_NE(it, st.sites.end());
++    EXPECT_GE(it->second.misses, 8u);  // 65 misses, one in eight sampled (the sampling is on the global count, so at least 8 of these)
++    EXPECT_LE(it->second.targets.size(), 3u);
++    ic_stats::LogLocked(st, ic_stats::NowNs());  // must not crash; the line is read by hand
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index d187240..210b329 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "lite_translator.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <bit>  // apklayer patch (0150)
+ #include <cstddef>
+@@ -36,6 +37,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/kernel_api/run_guest_syscall.h"  // apklayer patch (0160)
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
++#include "berberis/runtime_primitives/ic_stats.h"  // apklayer patch (0230)
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
+ #include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0129): GetDefaultCodePoolInstance
+@@ -828,7 +830,7 @@ bool LiteTranslator::EmitSwitchDispatch() {
+ // rewritten as a pair (a way binds once). The pending-signal test stays on every hit (a loop of cached jumps must notice a signal).
+ // Cost of a hit: movabs, cmp mem, jne, cmpb mem, je, jmp: no dependent load chain, a direct jump the predictor sees per site.
+ void LiteTranslator::EmitIndirectExitDispatch() {
+-  const uint32_t ways = params_.lite_patch_ic_ways;
++  const uint32_t ways = std::min(params_.lite_patch_ic_ways, kMaxIcWays);  // apklayer patch (0230)
+   IndirectIcEntry* entry = nullptr;
+   if (ways != 0 && params_.allow_dispatch && params_.allow_chaining && !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) &&
+       RegionChains::IsActive()) {
+@@ -842,10 +844,15 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+     ic_miss_ = as_.MakeLabel();
+   }
+   as_.Movq(as_.rcx, std::bit_cast<uint64_t>(entry));
+-  for (uint32_t w = 0; w < ways; w++) {
++  const bool stats = IcStatsEnabled();  // apklayer patch (0230)
++  for (uint32_t w = 0; w < ways && w < kMaxIcWays; w++) {
+     Assembler::Label* next = (w + 1 < ways) ? as_.MakeLabel() : ic_miss_;
+     as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(8 * w)});
+     as_.Jcc(Condition::kNotEqual, *next);
++    if (stats) {  // apklayer patch (0230): count the hit of way w (BERBERIS_IC_STATS=on only); rdx is scratch at an exit
++      as_.Movq(as_.rdx, reinterpret_cast<uint64_t>(&ic_stats::g_hits[w]));
++      as_.Addq({.base = as_.rdx}, int32_t{1});
++    }
+     as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+     as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+     const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode; the rel32 must not cross a 64-byte line (ExecRegion::PatchU32)
+@@ -872,6 +879,22 @@ void LiteTranslator::EmitIndirectIcMiss() {
+   }
+   Assembler::Label* generic = as_.MakeLabel();
+   as_.Bind(ic_miss_);
++  if (IcStatsEnabled()) {
++    // apklayer patch (0230): count the miss (BERBERIS_IC_STATS=on only). Same call sequence as the fill below; rax and rcx are kept.
++    as_.Movq(as_.rdi, as_.rax);
++    as_.Movq(as_.rsi, as_.rcx);
++    as_.Movq(as_.rdx, as_.rsp);
++    as_.Andq(as_.rsp, int32_t{-16});
++    as_.Subq(as_.rsp, int32_t{32});
++    as_.Movq({.base = as_.rsp}, as_.rdx);
++    as_.Movq({.base = as_.rsp, .disp = 8}, as_.rax);
++    as_.Movq({.base = as_.rsp, .disp = 16}, as_.rcx);
++    as_.Movq(as_.rdx, reinterpret_cast<uint64_t>(&ic_stats::LiteIndirectIcMissStat));
++    as_.Call(as_.rdx);
++    as_.Movq(as_.rax, {.base = as_.rsp, .disp = 8});
++    as_.Movq(as_.rcx, {.base = as_.rsp, .disp = 16});
++    as_.Movq(as_.rsp, {.base = as_.rsp});
++  }
+   as_.Cmpl({.base = as_.rcx, .disp = kIndirectIcDoneOffset}, int32_t{0});
+   as_.Jcc(Condition::kNotEqual, *generic);
+   const int32_t budget = static_cast<int32_t>(offsetof(ThreadState, lite_ic_budget));
+@@ -918,6 +941,12 @@ bool LiteTranslator::CalleeTranslates(GuestAddr target, uint32_t body_insns) con
+   return true;
+ }
+ 
++// apklayer patch (0230): `add qword [counter], 1` through a scratch register, for the BERBERIS_IC_STATS=on code only (ic_stats.h).
++static void EmitStatBump(x86_64::Assembler* as, x86_64::Assembler::Register scratch, uint64_t* counter) {
++  as->Movq(scratch, reinterpret_cast<uint64_t>(counter));
++  as->Addq({.base = scratch}, int32_t{1});
++}
++
+ // apklayer patch (0129): native call/ret on the per-thread shadow stack in ThreadState (design: see the commit message). Offsets are rbp-relative.
+ static int32_t NativeSdepthOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_sdepth)); }
+ static int32_t NativeHspOff() { return static_cast<int32_t>(offsetof(ThreadState, lite_hsp)); }
+@@ -965,8 +994,10 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     as.Subq(as.rsi, int32_t{1});
+     as.Jcc(Condition::kNotEqual, *loop);
+     as.Bind(not_found);
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rsi, &ic_stats::g_ret[ic_stats::kRetNotFound]);  // apklayer patch (0230)
+     EmitIndirectDispatch(&as, as.rax);
+     as.Bind(found);
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rsi, &ic_stats::g_ret[ic_stats::kRetResyncFound]);  // apklayer patch (0230)
+     as.Leaq(as.rdx, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});  // address of frame m
+     as.Negq(as.rcx);
+     as.Subq(as.rcx, int32_t{16});       // new depth = depth - 16 m - 16: frame m and everything above it are gone
+@@ -1066,6 +1097,7 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     } else {
+       as.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));
+     }
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rdx, &ic_stats::g_ret[ic_stats::kRetHit]);  // apklayer patch (0230)
+     if (compact) {
+       as.Subq({.base = A::rbp, .disp = sdepth}, int32_t{16});  // apklayer patch (0191)
+     } else {
+@@ -1077,6 +1109,7 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     as.Leaq(as.rsp, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});
+     as.Ret();
+     as.Bind(slow);
++    if (IcStatsEnabled()) EmitStatBump(&as, as.rdx, &ic_stats::g_ret[ic_stats::kRetSlow]);  // apklayer patch (0230)
+     EmitIndirectDispatch(&as, as.rax);
+     as.Bind(to_resync);  // unreachable by fall-through: the dispatch above ends in a jump
+     as.Jmp(static_cast<uintptr_t>(resync));
+@@ -1200,6 +1233,7 @@ void LiteTranslator::EmitNativeRet() {
+   as_.Cmpq(as_.rax, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end + 8});
+   as_.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));  // absolute jump: the stub may sit in an older exec region, beyond rel32 reach
+   as_.MarkHostJumpSymbol(HostSymbol::kResyncStub, 0);  // apklayer patch (0160)
++  if (IcStatsEnabled()) EmitStatBump(&as_, as_.rdx, &ic_stats::g_ret[ic_stats::kRetHit]);  // apklayer patch (0230)
+   if (params_.lite_shadow_compact) {
+     as_.Subq({.base = Assembler::rbp, .disp = sdepth}, int32_t{16});  // apklayer patch (0191): one read-modify-write instead of load/sub/store
+   } else {
+@@ -1211,6 +1245,7 @@ void LiteTranslator::EmitNativeRet() {
+   as_.Leaq(as_.rsp, {.base = Assembler::rbp, .index = as_.rcx, .scale = Assembler::kTimesOne, .disp = end});
+   as_.Ret();  // pops the continuation the BL's call pushed; its first instruction restores the host rsp
+   as_.Bind(slow);
++  if (IcStatsEnabled()) EmitStatBump(&as_, as_.rdx, &ic_stats::g_ret[ic_stats::kRetSlow]);  // apklayer patch (0230)
+ }
+ 
+ // apklayer patch (0164 tail form): what a plain `ret x30` does at the end of ExitRegionIndirect (shadow-stack RET, else indirect dispatch), for a
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/ic_stats.h b/runtime_primitives/include/berberis/runtime_primitives/ic_stats.h
+new file mode 100644
+index 0000000..9e72d6b
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/ic_stats.h
+@@ -0,0 +1,171 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0230): statistics of the indirect-exit inline caches (0150), for deciding between 2 and 4 ways and for counting how many
++// indirect branches fall out of the cache. ONLY with BERBERIS_IC_STATS=on (berberis.ic_stats=on), read when a region is translated: the
++// generated code of an indirect exit then (a) counts every way hit in g_hits[way] with a plain (non atomic, approximate) `add [mem],1`, and
++// (b) calls LiteIndirectIcMissStat(pc, entry) on every miss, before the fill logic. Without the switch nothing is emitted: the cost is zero.
++//
++// Every miss is counted exactly (g_misses; g_misses_done = misses of sites whose cache stopped learning, i.e. megamorphic or never published);
++// one miss in 8 is sampled into a per-site table of (target pc -> count). Every 10 s a line "berberis-ic-stats ..." is logged (cumulative):
++//   hit0..hit3  executions that hit way w            miss, miss_done   executions that went to the generic dispatch (dense table probe)
++//   sites       sites with at least one sampled miss  d1 d2 d3_4 d5p    sampled misses by number of distinct missed targets of their site
++//   ret_hit ret_slow ret_found ret_notfound   RET through the shadow stack: top frame matched / plain dispatch (signal, empty stack) / resync scan
++//                                             matched / resync scan failed (plain dispatch)
++//   cov1 cov2 cov4  sampled misses that 1, 2 or 4 MORE ways (bound to each site's most frequent missed targets) would turn into hits
++// "miss" / ("miss" + sum of hits) is the miss rate of the caches; cov2/miss is what a 4-way cache (2 more ways) could still win at best.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_IC_STATS_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_IC_STATS_H_
++
++#include <time.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "berberis/base/chain_sites.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/base/logging.h"
++
++namespace berberis {
++
++inline bool IcStatsEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_IC_STATS", "berberis.ic_stats");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
++namespace ic_stats {
++
++inline uint64_t g_hits[kMaxIcWays];  // bumped by generated code (racy on purpose)
++// RET through the shadow stack (0129/0170), bumped by generated code like g_hits: kRetHit = the top frame matched, kRetSlow = signal pending or empty
++// stack (plain dispatch), kRetResyncFound = a frame below the top matched (resync scan), kRetNotFound = the scan failed (plain dispatch).
++enum RetStat : uint32_t { kRetHit, kRetSlow, kRetResyncFound, kRetNotFound, kNumRetStats };
++inline uint64_t g_ret[kNumRetStats];
++inline std::atomic<uint64_t> g_misses{0};
++inline std::atomic<uint64_t> g_misses_done{0};
++
++struct SiteStat {
++  uint64_t misses = 0;                                  // sampled
++  uint64_t other = 0;                                   // sampled misses whose target did not fit in `targets`
++  std::vector<std::pair<uint64_t, uint64_t>> targets;  // (pc, sampled count), at most kMaxTargets
++};
++
++struct State {
++  std::mutex mutex;
++  std::unordered_map<const IndirectIcEntry*, SiteStat> sites;
++  uint64_t start_ns = 0;
++  uint64_t last_log_ns = 0;
++};
++
++inline State& GetState() {
++  static State* state = new State();  // leaked: generated code may run during exit
++  return *state;
++}
++
++inline uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++// Called with State::mutex held.
++inline void LogLocked(State& st, uint64_t now) {
++  uint64_t sampled = 0, d1 = 0, d2 = 0, d3_4 = 0, d5p = 0, cov1 = 0, cov2 = 0, cov4 = 0;
++  for (auto& kv : st.sites) {
++    SiteStat& s = kv.second;
++    sampled += s.misses;
++    std::vector<uint64_t> counts;
++    counts.reserve(s.targets.size());
++    for (auto& t : s.targets) counts.push_back(t.second);
++    std::sort(counts.begin(), counts.end(), std::greater<uint64_t>());
++    const size_t distinct = counts.size() + (s.other != 0 ? 1 : 0);
++    (distinct <= 1 ? d1 : distinct == 2 ? d2 : distinct <= 4 ? d3_4 : d5p) += s.misses;
++    uint64_t sum = 0;
++    for (size_t i = 0; i < counts.size() && i < 4; i++) {
++      sum += counts[i];
++      if (i == 0) cov1 += sum;
++      if (i == 1) cov2 += sum;
++      if (i == 3) cov4 += sum;
++    }
++    if (counts.size() < 4) cov4 += sum;  // fewer than 4 distinct sampled targets: all of them
++    if (counts.size() < 2) cov2 += sum;
++  }
++  ALOGI("berberis-ic-stats t_s=%lu hit0=%lu hit1=%lu hit2=%lu hit3=%lu miss=%lu miss_done=%lu sites=%zu sampled=%lu d1=%lu d2=%lu d3_4=%lu "
++        "d5p=%lu cov1=%lu cov2=%lu cov4=%lu ret_hit=%lu ret_slow=%lu ret_found=%lu ret_notfound=%lu",
++        static_cast<unsigned long>((now - st.start_ns) / 1000000000ull), static_cast<unsigned long>(g_hits[0]),
++        static_cast<unsigned long>(g_hits[1]), static_cast<unsigned long>(g_hits[2]), static_cast<unsigned long>(g_hits[3]),
++        static_cast<unsigned long>(g_misses.load(std::memory_order_relaxed)),
++        static_cast<unsigned long>(g_misses_done.load(std::memory_order_relaxed)), st.sites.size(), static_cast<unsigned long>(sampled),
++        static_cast<unsigned long>(d1), static_cast<unsigned long>(d2), static_cast<unsigned long>(d3_4), static_cast<unsigned long>(d5p),
++        static_cast<unsigned long>(cov1), static_cast<unsigned long>(cov2), static_cast<unsigned long>(cov4),
++        static_cast<unsigned long>(g_ret[kRetHit]), static_cast<unsigned long>(g_ret[kRetSlow]),
++        static_cast<unsigned long>(g_ret[kRetResyncFound]), static_cast<unsigned long>(g_ret[kRetNotFound]));
++}
++
++// The miss path of an indirect inline cache calls this (SysV ABI) with the missed guest pc and the site's entry, on EVERY miss, when the
++// stats are on. Takes only its own mutex (never a registry or cache lock).
++inline void LiteIndirectIcMissStat(uint64_t pc, IndirectIcEntry* e) {
++  constexpr size_t kMaxTargets = 64;
++  const uint64_t n = g_misses.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (__atomic_load_n(&e->done, __ATOMIC_RELAXED) != 0) {
++    g_misses_done.fetch_add(1, std::memory_order_relaxed);
++  }
++  if ((n & 7) != 0) {
++    return;
++  }
++  State& st = GetState();
++  std::lock_guard<std::mutex> lock(st.mutex);
++  SiteStat& s = st.sites[e];
++  s.misses++;
++  bool found = false;
++  for (auto& t : s.targets) {
++    if (t.first == pc) {
++      t.second++;
++      found = true;
++      break;
++    }
++  }
++  if (!found) {
++    if (s.targets.size() < kMaxTargets) {
++      s.targets.emplace_back(pc, 1);
++    } else {
++      s.other++;
++    }
++  }
++  const uint64_t now = NowNs();
++  if (st.start_ns == 0) {
++    st.start_ns = st.last_log_ns = now;
++  }
++  if (now - st.last_log_ns >= 10'000'000'000ull) {
++    st.last_log_ns = now;
++    LogLocked(st, now);
++  }
++}
++
++}  // namespace ic_stats
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_IC_STATS_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 728b455..9009e0a 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -321,12 +321,12 @@ class RegionChains {
+       return false;
+     }
+     bool free_way = false;
+-    for (int w = 0; w < 2; w++) {
++    for (uint32_t w = 0; w < kMaxIcWays; w++) {  // apklayer patch (0230): was 2 ways
+       if (__atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) == pc) {
+         return true;
+       }
+     }
+-    for (int w = 0; w < 2; w++) {
++    for (uint32_t w = 0; w < kMaxIcWays; w++) {
+       SitePtr site = ways->second[w];
+       if (site == nullptr || site->dead || site->retired || __atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) != kIcEmpty) {
+         continue;
+@@ -341,7 +341,11 @@ class RegionChains {
+       }
+       by_target_.Get(pc).push_back(site);
+       __atomic_store_n(&e->pc[w], pc, __ATOMIC_RELEASE);
+-      if (w == 1 || ways->second[1] == nullptr) {
++      bool more = false;  // apklayer patch (0230): a later way of this site that exists (ways are bound in order)
++      for (uint32_t k = w + 1; k < kMaxIcWays; k++) {
++        more = more || ways->second[k] != nullptr;
++      }
++      if (!more) {
+         e->done = 1;
+       }
+       return true;
+@@ -541,7 +545,7 @@ class RegionChains {
+           // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
+           const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
+           site->ic = reinterpret_cast<IndirectIcEntry*>(v & ~uint64_t{31});
+-          site->way = static_cast<uint8_t>(v & 1);
++          site->way = static_cast<uint8_t>(v & 31);  // apklayer patch (0230): the way is below kMaxIcWays (entries are 32 byte aligned)
+           site->target = 0;
+         } else {
+           site->target = pending[i].target_pc;
+@@ -916,7 +920,7 @@ class RegionChains {
+ 
+   std::mutex mutex_;
+   Stats stats_;
+-  std::unordered_map<IndirectIcEntry*, std::array<SitePtr, 2>> indirect_;  // apklayer patch (0150): the sites (ways) of each indirect cache
++  std::unordered_map<IndirectIcEntry*, std::array<SitePtr, kMaxIcWays>> indirect_;  // apklayer patch (0150): the sites (ways) of each indirect cache
+   std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites
+   TargetTable by_target_;  // target pc -> sites going there (apklayer patch 0201: flat table)

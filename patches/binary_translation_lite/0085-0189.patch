@@ -1,0 +1,678 @@
+From 5c7c2365b93a48f2259c2c85f038557942c26268 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0189
+
+---
+ base/helper_thread_placement.cc               | 437 ++++++++++++++++++
+ base/helper_thread_placement_test.cc          | 140 ++++++
+ .../berberis/base/helper_thread_placement.h   |  69 +++
+ 3 files changed, 646 insertions(+)
+ create mode 100644 base/helper_thread_placement.cc
+ create mode 100644 base/helper_thread_placement_test.cc
+ create mode 100644 base/include/berberis/base/helper_thread_placement.h
+
+diff --git a/base/helper_thread_placement.cc b/base/helper_thread_placement.cc
+new file mode 100644
+index 0000000..66e6679
+--- /dev/null
++++ b/base/helper_thread_placement.cc
+@@ -0,0 +1,437 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0189): see helper_thread_placement.h.
++
++#include "berberis/base/helper_thread_placement.h"
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
++#include <sys/prctl.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/gettid.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr int kMaskWords = kHelperMaxCpus / 64;
++constexpr int kMaxThreads = 256;
++constexpr int kMaxHelpers = 16;
++constexpr int64_t kSampleIntervalNs = 2'000'000'000;
++constexpr int kPlaceEverySamples = 5;       // ~10 s
++constexpr uint64_t kHotTicksPer2s = 20;     // 10% of one cpu (CLK_TCK 100)
++constexpr int kHotThreads = 2;
++
++}  // namespace
++
++int ParseHelperCpuList(const char* text, bool* out, int max) {
++  int lowest = -1;
++  const char* p = text;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ' || *p == '\n') p++;
++    if (*p < '0' || *p > '9') break;
++    int a = 0;
++    while (*p >= '0' && *p <= '9') a = a * 10 + (*p++ - '0');
++    int b = a;
++    if (*p == '-') {
++      p++;
++      b = 0;
++      while (*p >= '0' && *p <= '9') b = b * 10 + (*p++ - '0');
++    }
++    for (int c = a; c <= b && c < max; c++) {
++      out[c] = true;
++      if (lowest < 0 || c < lowest) lowest = c;
++    }
++  }
++  return lowest;
++}
++
++bool ParseHelperStatLine(const char* line, char* state, uint64_t* ticks, int* cpu) {
++  const char* p = strrchr(line, ')');  // comm may contain spaces and parentheses
++  if (p == nullptr || p[1] != ' ') return false;
++  p += 2;
++  *state = *p;
++  // Fields after ')' are numbered from 3 (state). Needed: 14 utime, 15 stime, 39 processor.
++  uint64_t utime = 0, stime = 0, processor = 0;
++  bool have_u = false, have_s = false, have_p = false;
++  for (int field = 3; *p != '\0' && *p != '\n'; field++) {
++    while (*p == ' ') p++;
++    const char* start = p;
++    uint64_t v = 0;
++    while (*p >= '0' && *p <= '9') v = v * 10 + static_cast<uint64_t>(*p++ - '0');
++    bool numeric = p != start;
++    while (*p != ' ' && *p != '\0' && *p != '\n') p++;
++    if (field == 14 && numeric) { utime = v; have_u = true; }
++    if (field == 15 && numeric) { stime = v; have_s = true; }
++    if (field == 39 && numeric) { processor = v; have_p = true; break; }
++  }
++  if (!have_u || !have_s || !have_p) return false;
++  *ticks = utime + stime;
++  *cpu = static_cast<int>(processor);
++  return true;
++}
++
++int ChooseHelperCpu(const HelperTopology& topo, const int* hot_cpus, int hot_count, const int* helpers_on_cpu, int current) {
++  if (topo.allowed_count < 3) return -1;
++  for (int level = 0; level < 2; level++) {  // 0: exclude hot L2 groups, 1: exclude hot cores only
++    bool candidate[kHelperMaxCpus];
++    int n = 0;
++    for (int c = 0; c < topo.max_cpu; c++) {
++      bool ok = topo.allowed[c];
++      for (int h = 0; ok && h < hot_count; h++) {
++        int hc = hot_cpus[h];
++        if (hc < 0 || hc >= topo.max_cpu) continue;
++        if (c == hc || topo.core[c] == topo.core[hc] || (level == 0 && topo.l2[c] == topo.l2[hc])) ok = false;
++      }
++      candidate[c] = ok;
++      n += ok ? 1 : 0;
++    }
++    if (n == 0) continue;
++    if (current >= 0 && current < topo.max_cpu && candidate[current]) return current;
++    int group_load[kHelperMaxCpus] = {};
++    if (helpers_on_cpu != nullptr) {
++      for (int c = 0; c < topo.max_cpu; c++) {
++        if (candidate[c]) group_load[topo.l2[c]] += helpers_on_cpu[c];
++      }
++    }
++    int best = -1;
++    for (int c = 0; c < topo.max_cpu; c++) {
++      if (!candidate[c]) continue;
++      if (best < 0) { best = c; continue; }
++      int gl = group_load[topo.l2[c]], bl = group_load[topo.l2[best]];
++      int cl = helpers_on_cpu ? helpers_on_cpu[c] : 0, bcl = helpers_on_cpu ? helpers_on_cpu[best] : 0;
++      if (gl > bl || (gl == bl && cl < bcl)) best = c;
++    }
++    return best;
++  }
++  return -1;
++}
++
++namespace {
++
++bool Enabled() {
++  static const bool value = [] {
++    static ConfigStr var("BERBERIS_HELPER_PLACE", "berberis.helper_place");
++    const char* s = var.get();
++    if (s == nullptr) return true;
++    if (s[0] == 'o' && s[1] == 'f' && s[2] == 'f' && s[3] == '\0') return false;
++    if (s[0] == '0' && s[1] == '\0') return false;
++    return true;
++  }();
++  return value;
++}
++
++// Reads a small sysfs/procfs file without allocating. Returns the length or -1.
++int ReadSmallFile(const char* path, char* buf, int size) {
++  int fd = open(path, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return -1;
++  ssize_t n = read(fd, buf, static_cast<size_t>(size) - 1);
++  close(fd);
++  if (n < 0) return -1;
++  buf[n] = '\0';
++  return static_cast<int>(n);
++}
++
++struct ThreadScore {
++  int tid;
++  uint64_t prev_ticks;
++  uint64_t score;  // ticks per 2 s, smoothed
++  int cpu;
++  bool seen;
++};
++
++struct State {
++  std::mutex mu;
++  bool init = false;
++  bool pin_failed = false;
++  pid_t pid = 0;
++  HelperTopology topo;
++  uint64_t orig_mask[kMaskWords] = {};
++  int orig_bytes = 0;
++  int64_t last_sample_ns = 0;
++  int samples = 0;
++  int prev_hot[kHotThreads] = {-1, -1};
++  int hot[kHotThreads] = {-1, -1};
++  ThreadScore threads[kMaxThreads];
++  int thread_count = 0;
++  struct Helper { int tid; int cpu; } helpers[kMaxHelpers];
++  int helper_count = 0;
++  int helpers_on_cpu[kHelperMaxCpus] = {};
++};
++
++State& S() {
++  static State* state = new State;  // never destroyed: helpers may run during exit
++  return *state;
++}
++
++std::atomic<int64_t> g_next_tick_ns{0};
++std::atomic<bool> g_atfork_registered{false};
++
++int64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
++}
++
++bool IsHelperTid(const State& s, int tid) {
++  for (int i = 0; i < s.helper_count; i++) {
++    if (s.helpers[i].tid == tid) return true;
++  }
++  return false;
++}
++
++void ReadTopology(State& s) {
++  HelperTopology& t = s.topo;
++  t = HelperTopology();
++  s.orig_bytes = static_cast<int>(syscall(SYS_sched_getaffinity, 0, sizeof(s.orig_mask), s.orig_mask));
++  if (s.orig_bytes > 0) {
++    for (int c = 0; c < kHelperMaxCpus && c < s.orig_bytes * 8; c++) {
++      if ((s.orig_mask[c / 64] >> (c % 64)) & 1) {
++        t.allowed[c] = true;
++        t.allowed_count++;
++        t.max_cpu = c + 1;
++      }
++    }
++  }
++  for (int c = 0; c < t.max_cpu; c++) {
++    t.core[c] = c;
++    t.l2[c] = c;
++  }
++  // The topology is optional: an app sandbox may hide sysfs. Unknown means every cpu is its own core and L2 group.
++  char path[96];
++  char buf[256];
++  for (int c = 0; c < t.max_cpu; c++) {
++    if (!t.allowed[c]) continue;
++    bool sib[kHelperMaxCpus] = {};
++    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
++    if (ReadSmallFile(path, buf, sizeof(buf)) > 0) {
++      int low = ParseHelperCpuList(buf, sib, kHelperMaxCpus);
++      if (low >= 0) t.core[c] = low;
++    }
++    t.l2[c] = t.core[c];
++    for (int idx = 0; idx < 6; idx++) {
++      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", c, idx);
++      if (ReadSmallFile(path, buf, sizeof(buf)) <= 0) break;
++      if (buf[0] != '2') continue;
++      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", c, idx);
++      if (ReadSmallFile(path, buf, sizeof(buf)) > 0) {
++        bool shared[kHelperMaxCpus] = {};
++        int low = ParseHelperCpuList(buf, shared, kHelperMaxCpus);
++        if (low >= 0 && low <= c) t.l2[c] = low;
++      }
++      break;
++    }
++  }
++  // A group id must be shared by all members: use the lowest id even when the lowest member is not allowed.
++}
++
++// Samples every thread of the process: smoothed ticks, last cpu. Sets s.hot to the cpus of the busiest non-helper threads.
++void SampleThreads(State& s, int64_t elapsed_ns) {
++  for (int i = 0; i < s.thread_count; i++) s.threads[i].seen = false;
++  int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (fd < 0) return;
++  alignas(8) char dents[2048];
++  for (;;) {
++    long n = syscall(SYS_getdents64, fd, dents, sizeof(dents));
++    if (n <= 0) break;
++    for (long off = 0; off < n;) {
++      // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
++      uint16_t reclen;
++      memcpy(&reclen, dents + off + 16, sizeof(reclen));
++      const char* name = dents + off + 19;
++      off += reclen;
++      if (name[0] < '1' || name[0] > '9') continue;
++      int tid = 0;
++      for (const char* p = name; *p >= '0' && *p <= '9'; p++) tid = tid * 10 + (*p - '0');
++      char path[48];
++      char buf[1024];
++      snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
++      if (ReadSmallFile(path, buf, sizeof(buf)) <= 0) continue;
++      char state;
++      uint64_t ticks;
++      int cpu;
++      if (!ParseHelperStatLine(buf, &state, &ticks, &cpu)) continue;
++      ThreadScore* e = nullptr;
++      for (int i = 0; i < s.thread_count; i++) {
++        if (s.threads[i].tid == tid) { e = &s.threads[i]; break; }
++      }
++      if (e == nullptr) {
++        if (s.thread_count == kMaxThreads) continue;
++        e = &s.threads[s.thread_count++];
++        *e = ThreadScore{tid, ticks, 0, cpu, true};
++        // First sight: no delta yet, a running thread counts as hot (the first placement happens before the first delta).
++        e->score = state == 'R' ? kHotTicksPer2s : 0;
++        continue;
++      }
++      uint64_t delta = ticks >= e->prev_ticks ? ticks - e->prev_ticks : 0;
++      uint64_t norm = elapsed_ns > 0 ? delta * static_cast<uint64_t>(kSampleIntervalNs) / static_cast<uint64_t>(elapsed_ns) : 0;
++      e->score = (e->score + norm) / 2;
++      e->prev_ticks = ticks;
++      e->cpu = cpu;
++      e->seen = true;
++    }
++  }
++  close(fd);
++  int kept = 0;
++  for (int i = 0; i < s.thread_count; i++) {
++    if (s.threads[i].seen) s.threads[kept++] = s.threads[i];
++  }
++  s.thread_count = kept;
++  s.prev_hot[0] = s.hot[0];
++  s.prev_hot[1] = s.hot[1];
++  s.hot[0] = s.hot[1] = -1;
++  uint64_t best_score[kHotThreads] = {0, 0};
++  for (int i = 0; i < s.thread_count; i++) {
++    const ThreadScore& t = s.threads[i];
++    if (t.score < kHotTicksPer2s || IsHelperTid(s, t.tid)) continue;
++    if (t.score > best_score[0]) {
++      best_score[1] = best_score[0]; s.hot[1] = s.hot[0];
++      best_score[0] = t.score; s.hot[0] = t.cpu;
++    } else if (t.score > best_score[1]) {
++      best_score[1] = t.score; s.hot[1] = t.cpu;
++    }
++  }
++}
++
++bool SetAffinity(State& s, int tid, int cpu) {  // cpu < 0: back to the original mask
++  uint64_t mask[kMaskWords] = {};
++  size_t bytes = sizeof(mask);
++  if (cpu >= 0) {
++    mask[cpu / 64] = 1ull << (cpu % 64);
++  } else {
++    memcpy(mask, s.orig_mask, sizeof(mask));
++  }
++  return syscall(SYS_sched_setaffinity, tid, bytes, mask) == 0;
++}
++
++// Chooses and applies the cpu of helper i (mu held). Returns false if the helper's thread is gone.
++bool PlaceOne(State& s, int i) {
++  State::Helper& h = s.helpers[i];
++  int hot[2 * kHotThreads] = {s.hot[0], s.hot[1], s.prev_hot[0], s.prev_hot[1]};
++  if (h.cpu >= 0) s.helpers_on_cpu[h.cpu]--;
++  int cpu = -1;
++  if (!s.pin_failed) {
++    // The union with the previous sample avoids flapping; if it leaves no cpu (small machines) only the current hot cpus count.
++    cpu = ChooseHelperCpu(s.topo, hot, 2 * kHotThreads, s.helpers_on_cpu, h.cpu);
++    if (cpu < 0) cpu = ChooseHelperCpu(s.topo, hot, kHotThreads, s.helpers_on_cpu, h.cpu);
++  }
++  if (cpu != h.cpu && !s.pin_failed) {
++    if (!SetAffinity(s, h.tid, cpu)) {
++      if (errno == ESRCH) { h.cpu = -1; return false; }
++      s.pin_failed = true;  // the sandbox forbids it: stop trying, leave the thread where it is
++      cpu = h.cpu;
++    }
++  }
++  h.cpu = cpu;
++  if (cpu >= 0) s.helpers_on_cpu[cpu]++;
++  return true;
++}
++
++void PlaceAll(State& s) {
++  for (int i = 0; i < s.helper_count;) {
++    if (PlaceOne(s, i)) { i++; continue; }
++    s.helpers[i] = s.helpers[--s.helper_count];  // thread gone
++  }
++}
++
++void ResetForChild(State& s) {
++  s.helper_count = 0;
++  memset(s.helpers_on_cpu, 0, sizeof(s.helpers_on_cpu));
++  s.thread_count = 0;
++  s.pid = GetpidSyscall();
++  g_next_tick_ns.store(0);
++}
++
++void AtforkPrepare() { S().mu.lock(); }
++void AtforkParent() { S().mu.unlock(); }
++void AtforkChild() {
++  State& s = S();
++  ResetForChild(s);  // the helper threads do not exist in the child
++  s.mu.unlock();
++}
++
++void Sample(State& s, int64_t now) {
++  int64_t elapsed = s.last_sample_ns != 0 ? now - s.last_sample_ns : kSampleIntervalNs;
++  s.last_sample_ns = now;
++  SampleThreads(s, elapsed);
++  s.samples++;
++}
++
++}  // namespace
++
++void PlaceHelperThread(const char* name) {
++  if (!Enabled()) return;
++  pid_t tid = GettidSyscall();
++  if (name != nullptr) prctl(PR_SET_NAME, name, 0, 0, 0);
++  // Priority first: it is independent of the topology and must hold even when pinning is impossible.
++  sched_param param = {};
++  if (sched_setscheduler(tid, SCHED_IDLE, &param) != 0) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 19);
++  if (!g_atfork_registered.exchange(true)) pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);
++  State& s = S();
++  std::lock_guard<std::mutex> lock(s.mu);
++  if (!s.init) {
++    s.init = true;
++    s.pid = GetpidSyscall();
++    ReadTopology(s);
++  }
++  if (s.pid != GetpidSyscall()) ResetForChild(s);
++  if (s.helper_count == kMaxHelpers || IsHelperTid(s, tid)) return;
++  s.helpers[s.helper_count++] = State::Helper{tid, -1};
++  if (s.samples == 0) Sample(s, NowNs());  // first placement: running threads count as hot
++  PlaceOne(s, s.helper_count - 1);
++  g_next_tick_ns.store(NowNs() + kSampleIntervalNs, std::memory_order_relaxed);
++}
++
++void HelperThreadTick() {
++  if (!Enabled()) return;
++  int64_t now = NowNs();
++  int64_t due = g_next_tick_ns.load(std::memory_order_relaxed);
++  if (due == 0 || now < due) return;  // 0: no helper registered yet
++  State& s = S();
++  std::unique_lock<std::mutex> lock(s.mu, std::try_to_lock);
++  if (!lock.owns_lock() || s.helper_count == 0) return;
++  if (!g_next_tick_ns.compare_exchange_strong(due, now + kSampleIntervalNs)) return;
++  Sample(s, now);
++  if (s.samples % kPlaceEverySamples == 0) PlaceAll(s);
++}
++
++void ForgetHelperThread() {
++  if (!Enabled()) return;
++  State& s = S();
++  std::lock_guard<std::mutex> lock(s.mu);
++  pid_t tid = GettidSyscall();
++  for (int i = 0; i < s.helper_count; i++) {
++    if (s.helpers[i].tid != tid) continue;
++    if (s.helpers[i].cpu >= 0) s.helpers_on_cpu[s.helpers[i].cpu]--;
++    s.helpers[i] = s.helpers[--s.helper_count];
++    break;
++  }
++}
++
++}  // namespace berberis
+diff --git a/base/helper_thread_placement_test.cc b/base/helper_thread_placement_test.cc
+new file mode 100644
+index 0000000..7735247
+--- /dev/null
++++ b/base/helper_thread_placement_test.cc
+@@ -0,0 +1,140 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0189)
++
++#include "gtest/gtest.h"
++
++#include <thread>
++
++#include "berberis/base/helper_thread_placement.h"
++
++namespace berberis {
++
++namespace {
++
++// 8 logical cpus: 4 cores (siblings 0/1, 2/3, 4/5, 6/7), one L2 per core.
++HelperTopology SmtTopology() {
++  HelperTopology t;
++  t.max_cpu = 8;
++  for (int c = 0; c < 8; c++) {
++    t.allowed[c] = true;
++    t.core[c] = c & ~1;
++    t.l2[c] = c & ~1;
++  }
++  t.allowed_count = 8;
++  return t;
++}
++
++TEST(HelperThreadPlacement, ParseCpuList) {
++  bool set[16] = {};
++  EXPECT_EQ(ParseHelperCpuList("2-3,8,10-11\n", set, 16), 2);
++  for (int c = 0; c < 16; c++) {
++    EXPECT_EQ(set[c], c == 2 || c == 3 || c == 8 || c == 10 || c == 11) << c;
++  }
++  bool none[4] = {};
++  EXPECT_EQ(ParseHelperCpuList("", none, 4), -1);
++}
++
++TEST(HelperThreadPlacement, ParseStatLine) {
++  // comm with a space and a parenthesis; fields 14, 15 are 120 and 30; field 39 is 5.
++  const char* line =
++      "1234 (Render (Th) 1) R 1 2 3 4 5 6 7 8 9 10 120 30 0 0 20 0 9 0 100 200 300 400 500 600 700 800 900 1000 1100 1200 1300 1400 0 0 17 5 0 0\n";
++  char state = 0;
++  uint64_t ticks = 0;
++  int cpu = -1;
++  ASSERT_TRUE(ParseHelperStatLine(line, &state, &ticks, &cpu));
++  EXPECT_EQ(state, 'R');
++  EXPECT_EQ(ticks, 150u);
++  EXPECT_EQ(cpu, 5);
++  EXPECT_FALSE(ParseHelperStatLine("1 (x) S 1 2 3\n", &state, &ticks, &cpu));
++  EXPECT_FALSE(ParseHelperStatLine("garbage", &state, &ticks, &cpu));
++}
++
++TEST(HelperThreadPlacement, AvoidsCoreAndSmtSibling) {
++  HelperTopology t = SmtTopology();
++  int hot[2] = {0, 5};  // cores 0/1 and 4/5
++  for (int cur = -1; cur < 1; cur++) {
++    int cpu = ChooseHelperCpu(t, hot, 2, nullptr, cur);
++    ASSERT_GE(cpu, 0);
++    EXPECT_NE(cpu & ~1, 0);
++    EXPECT_NE(cpu & ~1, 4);
++  }
++}
++
++TEST(HelperThreadPlacement, KeepsCurrentWhileOutsideHotGroups) {
++  HelperTopology t = SmtTopology();
++  int hot[2] = {0, 2};
++  EXPECT_EQ(ChooseHelperCpu(t, hot, 2, nullptr, 7), 7);
++  EXPECT_NE(ChooseHelperCpu(t, hot, 2, nullptr, 3), 3);  // sibling of a hot cpu: must move
++}
++
++TEST(HelperThreadPlacement, HelpersShareOneL2Group) {
++  HelperTopology t = SmtTopology();
++  int hot[1] = {0};
++  int on[kHelperMaxCpus] = {};
++  on[6] = 1;  // one helper already on core 6/7
++  int cpu = ChooseHelperCpu(t, hot, 1, on, -1);
++  EXPECT_EQ(cpu, 7);  // same L2 group, the unloaded sibling
++}
++
++TEST(HelperThreadPlacement, DifferentL2WithoutSmtInfo) {
++  HelperTopology t;  // sysfs unreadable: every cpu its own core and L2
++  t.max_cpu = 4;
++  t.allowed_count = 4;
++  for (int c = 0; c < 4; c++) { t.allowed[c] = true; t.core[c] = c; t.l2[c] = c; }
++  int hot[2] = {1, 2};
++  int cpu = ChooseHelperCpu(t, hot, 2, nullptr, -1);
++  EXPECT_TRUE(cpu == 0 || cpu == 3);
++}
++
++TEST(HelperThreadPlacement, FallsBackToCoreOnlyThenNoPin) {
++  // Two cores of two threads with a shared L2: both hot cores' L2 cover everything.
++  HelperTopology t;
++  t.max_cpu = 8;
++  t.allowed_count = 8;
++  for (int c = 0; c < 8; c++) { t.allowed[c] = true; t.core[c] = c & ~1; t.l2[c] = c < 4 ? 0 : 4; }
++  int hot[2] = {0, 4};  // both L2 groups hot: strict level empty, core level leaves 2,3,6,7
++  int cpu = ChooseHelperCpu(t, hot, 2, nullptr, -1);
++  ASSERT_GE(cpu, 0);
++  EXPECT_NE(cpu & ~1, 0);
++  EXPECT_NE(cpu & ~1, 4);
++  int all_hot[4] = {0, 2, 4, 6};  // every core hot
++  EXPECT_EQ(ChooseHelperCpu(t, all_hot, 4, nullptr, -1), -1);
++}
++
++TEST(HelperThreadPlacement, TooFewCpusNoPin) {
++  HelperTopology t;
++  t.max_cpu = 2;
++  t.allowed_count = 2;
++  t.allowed[0] = t.allowed[1] = true;
++  t.core[1] = t.l2[1] = 1;
++  int hot[1] = {0};
++  EXPECT_EQ(ChooseHelperCpu(t, hot, 1, nullptr, -1), -1);
++}
++
++TEST(HelperThreadPlacement, PlaceSmoke) {
++  std::thread th([] {
++    PlaceHelperThread("berberis-test");
++    HelperThreadTick();
++    ForgetHelperThread();
++  });
++  th.join();
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/base/include/berberis/base/helper_thread_placement.h b/base/include/berberis/base/helper_thread_placement.h
+new file mode 100644
+index 0000000..715d284
+--- /dev/null
++++ b/base/include/berberis/base/helper_thread_placement.h
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_HELPER_THREAD_PLACEMENT_H_
++#define BERBERIS_BASE_HELPER_THREAD_PLACEMENT_H_
++
++// apklayer patch (0189): keep Berberis' own helper threads (background gear-up worker, speculative translator, telemetry reporter, ...)
++// out of the caches of the game's hottest threads. A helper runs translator code and touches IR/arena data; on the core (L1/L2) or the SMT
++// sibling of a game thread that evicts the game's lines. The helper pins itself to a CPU that is not on the core or L2 group of the 2 busiest
++// other threads of the process, and runs SCHED_IDLE (else nice 19).
++//
++// Usage, from the helper thread itself, first thing in its main function:
++//     berberis::PlaceHelperThread("berberis-gearup");
++// and, at an idle point between two jobs (holding no lock, no allocation in flight), cheap when nothing is due:
++//     berberis::HelperThreadTick();
++// Tick re-samples the process' threads (every 2 s) and re-places all registered helpers (every ~10 s, with hysteresis: a helper stays
++// where it is while that CPU is still outside the hot groups). Without ticks a helper keeps its first placement.
++// berberis.helper_place=off (env BERBERIS_HELPER_PLACE=off, 0 also): both calls do nothing, no affinity or scheduling is touched.
++
++#include <cstdint>
++
++namespace berberis {
++
++constexpr int kHelperMaxCpus = 256;
++
++void PlaceHelperThread(const char* name);
++void HelperThreadTick();
++// The calling helper is exiting: forget its tid (a later thread may reuse it).
++void ForgetHelperThread();
++
++// ---- the pure parts (public for tests) ----
++
++struct HelperTopology {
++  int max_cpu = 0;                  // cpus 0..max_cpu-1 are looked at
++  bool allowed[kHelperMaxCpus] = {};  // in the process' affinity mask
++  int core[kHelperMaxCpus] = {};      // SMT group id (lowest sibling); own id when unknown
++  int l2[kHelperMaxCpus] = {};        // L2 group id (lowest cpu sharing the L2); the core id when unknown
++  int allowed_count = 0;
++};
++
++// "0-1,8,10-11" -> sets out[cpu]; returns the lowest cpu set, or -1 (nothing parsed).
++int ParseHelperCpuList(const char* text, bool* out, int max);
++
++// One /proc/<pid>/task/<tid>/stat line: state letter, utime+stime in ticks, last cpu. False when malformed.
++bool ParseHelperStatLine(const char* line, char* state, uint64_t* ticks, int* cpu);
++
++// The CPU a helper should run on, or -1 for "do not pin" (fewer than 3 usable cpus, or every cpu is on a hot core).
++// hot_cpus: the cpus of the busiest game threads. helpers_on_cpu[cpu]: helpers already placed there (may be null).
++// current: the helper's current pin (or -1): kept while it is still outside the hot groups (hysteresis).
++// Strict level excludes the hot threads' L2 groups; if that leaves nothing, only their cores (SMT siblings) are excluded.
++// Among the remaining cpus the L2 group that already holds most helpers wins (helpers share one dirty L2), then the least loaded cpu.
++int ChooseHelperCpu(const HelperTopology& topo, const int* hot_cpus, int hot_count, const int* helpers_on_cpu, int current);
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_HELPER_THREAD_PLACEMENT_H_

@@ -1,0 +1,30 @@
+From efcdaf0d9e80019dbcc43d67435db0b58d3efcb4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: reviewr13-r14
+
+---
+ runtime_primitives/telemetry_test.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 9bda1ed..788c041 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -104,9 +104,6 @@ TEST(Telemetry, InterpTimeAndHeapAreOptIn) {
+   g_heap_stats.store(false);
+ }
+ 
+-}  // namespace
+-}  // namespace berberis
+-
+ // apklayer patch (r13 spikes): the per-translation wall time is on by default (so trans_ms / spikes_trans work), switchable, and telemetry=off wins.
+ TEST(Telemetry, TransTimeDefaultOnSwitchableOffWithTelemetryOff) {
+   g_detail.store(false);
+@@ -121,3 +118,6 @@ TEST(Telemetry, TransTimeDefaultOnSwitchableOffWithTelemetryOff) {
+   EXPECT_FALSE(TransTime());
+   g_enabled.store(true);
+ }
++
++}  // namespace
++}  // namespace berberis

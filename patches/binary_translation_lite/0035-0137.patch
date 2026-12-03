@@ -1,0 +1,783 @@
+From 25c48d9de5255f5852cb472f45c117d65c8e977e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0137
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  13 +-
+ .../lite_translate_region_xmm_map_tests.cc    | 183 ++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |   3 +-
+ .../lite_translator_simd_map.inc              |   3 +-
+ .../lite_translator_simd_map_alu.inc          | 288 ++++++++++++++++++
+ .../arm64_to_x86_64/simd_map.h                | 123 +++++++-
+ .../lite_translator/lite_translate_region.h   |  24 ++
+ 7 files changed, 632 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index f34e435..d714559 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -296,12 +296,23 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   // apklayer patch (0125): choose the guest vector registers to keep in XMM registers (none: nothing changes). A region the mapped pass
+   // cannot translate (the temporaries left are fewer) is translated without the mapping, as before.
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+-    params.xmm_map_mask = params.xmm_map_force != 0 ? params.xmm_map_force : PlanXmmMap(start_pc, params.end_pc, 4);
++    params.xmm_map_mask = params.xmm_map_force != 0
++        ? params.xmm_map_force
++        : PlanXmmMap(start_pc, params.end_pc, params.enable_xmm_alu ? params.xmm_map_regs : 4, params.enable_xmm_alu);  // apklayer patch (0137)
+   }
+   if (params.xmm_map_mask != 0) {
+     MachineCode trial_code;
+     if (!TranslatePass(start_pc, &trial_code, params, nullptr).success) {
++      // apklayer patch (0137): more than 4 mapped registers leave fewer temporaries; retry with the 4 best (the 0125 width) before giving up.
++      const bool wide = __builtin_popcount(params.xmm_map_mask) > 4;
+       params.xmm_map_mask = 0;
++      if (wide && params.enable_xmm_alu && params.xmm_map_force == 0) {
++        params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true);
++        MachineCode trial_code4;
++        if (params.xmm_map_mask != 0 && !TranslatePass(start_pc, &trial_code4, params, nullptr).success) {
++          params.xmm_map_mask = 0;
++        }
++      }
+     }
+   }
+   if (params.allow_in_region_loops && !params.enable_self_profiling) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index f4fee4b..bb9aeaa 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -45,6 +45,42 @@ constexpr uint32_t OrrV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x4EA
+ constexpr uint32_t EorV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x6E201C00u | (rm << 16) | (rn << 5) | rd; }
+ constexpr uint32_t Ld1V16B(unsigned rt, unsigned rn) { return 0x4C407000u | (rn << 5) | rt; }
+ constexpr uint32_t TblV16B(unsigned rd, unsigned rn, unsigned rm) { return 0x4E000000u | (rm << 16) | (rn << 5) | rd; }
++// apklayer patch (0137): the vector ALU forms the translator emits on the mapped registers.
++constexpr uint32_t ThreeSame(uint32_t base, unsigned rd, unsigned rn, unsigned rm) { return base | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t AddV4S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4EA08400u, rd, rn, rm); }
++constexpr uint32_t AddV8B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x0E208400u, rd, rn, rm); }
++constexpr uint32_t SubV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6EE08400u, rd, rn, rm); }
++constexpr uint32_t AndV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E201C00u, rd, rn, rm); }
++constexpr uint32_t BicV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E601C00u, rd, rn, rm); }
++constexpr uint32_t OrnV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4EE01C00u, rd, rn, rm); }
++constexpr uint32_t OrrV8B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x0EA01C00u, rd, rn, rm); }
++constexpr uint32_t BslV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6E601C00u, rd, rn, rm); }
++constexpr uint32_t BitV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6EA01C00u, rd, rn, rm); }
++constexpr uint32_t BifV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6EE01C00u, rd, rn, rm); }
++constexpr uint32_t FaddV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E60D400u, rd, rn, rm); }
++constexpr uint32_t FsubV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4EE0D400u, rd, rn, rm); }
++constexpr uint32_t FsubV2S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x0EA0D400u, rd, rn, rm); }
++constexpr uint32_t FmulV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6E60DC00u, rd, rn, rm); }
++constexpr uint32_t FmlaV4S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E20CC00u, rd, rn, rm); }
++constexpr uint32_t FmlaV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E60CC00u, rd, rn, rm); }
++constexpr uint32_t FmlaV2S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x0E20CC00u, rd, rn, rm); }
++constexpr uint32_t FmlsV4S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4EA0CC00u, rd, rn, rm); }
++constexpr uint32_t ShlImm(unsigned q, unsigned immhb, unsigned rd, unsigned rn) { return 0x0F005400u | (q << 30) | (immhb << 16) | (rn << 5) | rd; }
++constexpr uint32_t UshrImm(unsigned q, unsigned immhb, unsigned rd, unsigned rn) { return 0x2F000400u | (q << 30) | (immhb << 16) | (rn << 5) | rd; }
++constexpr uint32_t Movi(unsigned q, unsigned op, unsigned cmode, unsigned imm8, unsigned rd) {
++  return 0x0F000400u | (q << 30) | (op << 29) | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 31) << 5) | rd;
++}
++constexpr uint32_t DupElem(unsigned q, unsigned imm5, unsigned rd, unsigned rn) { return 0x0E000400u | (q << 30) | (imm5 << 16) | (rn << 5) | rd; }
++constexpr uint32_t DupGen(unsigned q, unsigned imm5, unsigned rd, unsigned rn) { return 0x0E000C00u | (q << 30) | (imm5 << 16) | (rn << 5) | rd; }
++
++static_assert(AddV4S(0, 1, 2) == 0x4EA28420u);    // add v0.4s, v1.4s, v2.4s
++static_assert(BslV16B(3, 4, 5) == 0x6E651C83u);   // bsl v3.16b, v4.16b, v5.16b
++static_assert(FmlaV4S(0, 1, 2) == 0x4E22CC20u);   // fmla v0.4s, v1.4s, v2.4s
++static_assert(ShlImm(1, 35, 0, 1) == 0x4F235420u);  // shl v0.4s, v1.4s, #3
++static_assert(UshrImm(1, 61, 0, 1) == 0x6F3D0420u);  // ushr v0.4s, v1.4s, #3
++static_assert(DupElem(1, 0x14, 0, 1) == 0x4E140420u);  // dup v0.4s, v1.s[2]
++static_assert(DupGen(1, 8, 0, 1) == 0x4E080C20u);  // dup v0.2d, x1
++
+ constexpr uint32_t kAddX0X0Imm32 = 0x91008000;
+ constexpr uint32_t kAddX2X2Imm32 = 0x91008042;
+ constexpr uint32_t kSubsX3X3Imm1 = 0xF1000463;
+@@ -85,7 +121,7 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+   void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
+ 
+   // xmm_force 0: mapping off. Runs code[0..n) on state until stop_pc.
+-  void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force, bool loops, GuestAddr stop_pc) {
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force, bool loops, GuestAddr stop_pc, bool alu = true) {
+     GuestAddr start = ToGuestAddr(code.data());
+     state->cpu.insn_addr = start;
+     MachineCode machine_code;
+@@ -97,6 +133,7 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+                                                       .allow_in_region_loops = loops,
+                                                       .enable_xmm_map = xmm_force != 0,
+                                                       .xmm_map_force = xmm_force,
++                                                      .enable_xmm_alu = alu,
+                                                   });
+     ASSERT_TRUE(success);
+     ASSERT_LE(stop, start + code.size() * 4);
+@@ -350,6 +387,150 @@ TEST_F(Arm64LiteXmmMapTest, BitPatternsAndUpperLanes) {
+   }
+ }
+ 
++// apklayer patch (0137): the ALU forms.
++TEST(Arm64LiteXmmMapAluDecode, TakenAndLeftForms) {
++  EXPECT_EQ(DecodeSimdAlu(AddV4S(1, 2, 3)).kind, SimdAluKind::kAdd);
++  EXPECT_EQ(DecodeSimdAlu(SubV2D(1, 2, 3)).kind, SimdAluKind::kSub);
++  EXPECT_EQ(DecodeSimdAlu(0x0EE08400u).kind, SimdAluKind::kNone);  // add v0.1d: reserved, the handler decides
++  EXPECT_EQ(DecodeSimdAlu(OrrV16B(1, 2, 3)).kind, SimdAluKind::kOrr);
++  EXPECT_EQ(DecodeSimdAlu(BifV16B(1, 2, 3)).kind, SimdAluKind::kBif);
++  EXPECT_EQ(DecodeSimdAlu(FaddV4S(1, 2, 3)).kind, SimdAluKind::kFadd);
++  EXPECT_EQ(DecodeSimdAlu(FsubV2D(1, 2, 3)).kind, SimdAluKind::kFsub);
++  EXPECT_EQ(DecodeSimdAlu(FmulV4S(1, 2, 3)).kind, SimdAluKind::kFmul);
++  EXPECT_EQ(DecodeSimdAlu(0x0E62DC20u).kind, SimdAluKind::kNone);  // fmulx v0.1d: U=0 opcode 11011
++  EXPECT_EQ(DecodeSimdAlu(FmlaV2D(1, 2, 3)).kind, SimdAluKind::kFmla);
++  EXPECT_EQ(DecodeSimdAlu(FmlaV2D(1, 2, 3) & ~0x40000000u).kind, SimdAluKind::kNone);  // .1d reserved
++  EXPECT_EQ(DecodeSimdAlu(FmlsV4S(1, 2, 3)).kind, SimdAluKind::kNone);  // FMLS stays with the handler (Arm NaN fix-up)
++  EXPECT_EQ(DecodeSimdAlu(0x0E401400u).kind, SimdAluKind::kNone);  // fp16 three same
++  EXPECT_EQ(DecodeSimdAlu(0x5EE08400u).kind, SimdAluKind::kNone);  // scalar add d
++  EXPECT_EQ(DecodeSimdAlu(TblV16B(0, 1, 2)).kind, SimdAluKind::kNone);
++  EXPECT_EQ(DecodeSimdAlu(LdrQ(2, 1, 0)).kind, SimdAluKind::kNone);
++  SimdAlu shl = DecodeSimdAlu(ShlImm(1, 35, 4, 5));
++  EXPECT_EQ(shl.kind, SimdAluKind::kShl);
++  EXPECT_EQ(shl.imm, 3u);
++  EXPECT_EQ(shl.size, 2u);
++  SimdAlu ushr = DecodeSimdAlu(UshrImm(1, 61, 4, 5));
++  EXPECT_EQ(ushr.kind, SimdAluKind::kUshr);
++  EXPECT_EQ(ushr.imm, 3u);
++  EXPECT_EQ(DecodeSimdAlu(UshrImm(1, 0x0D, 4, 5)).kind, SimdAluKind::kNone);  // immh = 0001: byte lanes stay with the handler
++  EXPECT_EQ(DecodeSimdAlu(UshrImm(0, 0x7D, 4, 5)).kind, SimdAluKind::kNone);  // .1d reserved
++  EXPECT_EQ(DecodeSimdAlu(Movi(1, 0, 0, 0xA5, 3)).kind, SimdAluKind::kMovi);
++  EXPECT_EQ(DecodeSimdAlu(Movi(1, 0, 1, 0xA5, 3)).kind, SimdAluKind::kNone);  // orr (vector, immediate)
++  EXPECT_EQ(DecodeSimdAlu(Movi(0, 1, 15, 0x70, 3)).kind, SimdAluKind::kNone);  // fmov double with Q=0
++  EXPECT_EQ(DecodeSimdAlu(DupElem(1, 0x14, 0, 1)).kind, SimdAluKind::kDupElem);
++  EXPECT_EQ(DecodeSimdAlu(DupElem(1, 0x12, 0, 1)).kind, SimdAluKind::kNone);  // halfword lanes: not taken
++  EXPECT_EQ(DecodeSimdAlu(DupElem(0, 0x18, 0, 1)).kind, SimdAluKind::kNone);  // .1d reserved
++  EXPECT_EQ(DecodeSimdAlu(DupGen(1, 8, 0, 1)).kind, SimdAluKind::kDupGen);
++  EXPECT_EQ(DecodeSimdAlu(DupGen(1, 8, 0, 31)).kind, SimdAluKind::kNone);  // xzr source
++  EXPECT_EQ(DecodeSimdAlu(DupGen(1, 4, 0, 31)).kind, SimdAluKind::kNone);
++}
++
++TEST(Arm64LiteXmmMapAluPlan, AluOnlyRegionIsMappedOnlyWithAlu) {
++  static const uint32_t code[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
++  GuestAddr start = ToGuestAddr(code);
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 4, false), 0u);
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true), 0x3u);
++  static const uint32_t many[] = {LdpQ(0, 1, 0, 0), LdpQ(2, 3, 0, 32), LdpQ(4, 5, 0, 64), LdpQ(6, 7, 0, 96), LdpQ(8, 9, 0, 128),
++                                  AddV4S(0, 0, 1), AddV4S(2, 2, 3), AddV4S(4, 4, 5), AddV4S(6, 6, 7), AddV4S(8, 8, 9), kRet};
++  GuestAddr start2 = ToGuestAddr(many);
++  EXPECT_EQ(__builtin_popcount(PlanXmmMap(start2, start2 + sizeof(many), 8, true)), 8);
++  EXPECT_EQ(__builtin_popcount(PlanXmmMap(start2, start2 + sizeof(many), 4, true)), 4);
++}
++
++// Every ALU form with mapped destination / sources, aliasing (rd == rn, rd == rm, rn == rm) and Q=0 forms, on seeded registers and registers
++// loaded from memory with NaN payloads, denormals and infinities: all guest state equal with the mapping (4 and 8 registers, ALU forms on
++// and off) and without.
++TEST_F(Arm64LiteXmmMapTest, AluFormsMatchUnmapped) {
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),         LdpQ(2, 3, 0, 32),        LdrQ(4, 0, 64),           LdrD(5, 0, 80),
++      AddV4S(6, 0, 1),          AddV4S(0, 0, 2),          AddV4S(1, 3, 1),          AddV8B(7, 6, 5),
++      SubV2D(8, 6, 0),          SubV2D(2, 3, 2),          SubV2D(3, 3, 3),          AndV16B(9, 4, 5),
++      BicV16B(10, 4, 5),        BicV16B(4, 4, 4),         OrnV16B(11, 6, 7),        OrrV8B(12, 6, 7),
++      OrrV8B(7, 7, 7),          BslV16B(13, 0, 1),        BslV16B(0, 0, 0),         BitV16B(14, 2, 3),
++      BifV16B(15, 4, 5),        BifV16B(5, 5, 4),         FaddV4S(16, 0, 1),        FsubV2D(17, 0, 1),
++      FsubV2D(0, 2, 0),         FmulV2D(18, 2, 3),        FmulV4S(19, 4, 5),        FmlaV4S(16, 2, 3),
++      FmlaV2D(17, 0, 1),        FmlaV2S(20, 0, 1),        FmlsV4S(21, 0, 1),        FsubV2S(22, 16, 17),
++      ShlImm(1, 35, 23, 6),     ShlImm(0, 21, 24, 7),     UshrImm(1, 61, 25, 8),    UshrImm(1, 0x7F, 26, 9),
++      UshrImm(1, 0x41, 27, 10), ShlImm(1, 0x7F, 28, 11),  UshrImm(0, 0x3F, 29, 12), Movi(1, 0, 0, 0xA5, 30),
++      Movi(1, 1, 14, 0x5A, 31), Movi(0, 0, 0, 0x11, 4),   Movi(1, 0, 15, 0x70, 5),  DupElem(1, 0x14, 6, 0),
++      DupElem(0, 0x0C, 7, 1),   DupElem(1, 0x18, 8, 2),   DupGen(1, 4, 9, 1),       DupGen(0, 4, 10, 1),
++      DupGen(1, 8, 11, 1),      AddV4S(0, 30, 31),        StpQ(16, 17, 2, 0),       StpQ(18, 19, 2, 32),
++      StpQ(20, 21, 2, 64),      StpQ(22, 23, 2, 96),      StpQ(24, 25, 2, 128),     StpQ(26, 27, 2, 160),
++      StpQ(28, 29, 2, 192),     StpQ(30, 31, 2, 224),     StpQ(4, 5, 2, 256),       StpQ(6, 7, 2, 288),
++      StpQ(8, 9, 2, 320),       StpQ(10, 11, 2, 352),     StpQ(12, 13, 2, 384),     StpQ(14, 15, 2, 416),
++      StpQ(0, 1, 2, 448),       StpQ(2, 3, 2, 480),
++  };
++  const uint32_t kSets[] = {0xFFu, 0xFF00u, 0xF0F0F0u, 0x3FFFFFFFu, 0x0Fu, 0xC00003C0u, 0x2AAAAAAu, 0x1u, 0xFFFFFFFFu};
++  alignas(16) uint8_t src[128];
++  FillSource(src, sizeof(src));
++  for (unsigned variant = 0; variant < 3; variant++) {
++    for (uint32_t set : kSets) {
++      // variant 0: the mapped registers as given, ALU on; 1: ALU forms off (the 0125 behaviour); 2: ALU on with a second seed.
++      ThreadState off{}, on{};
++      alignas(16) uint8_t dst_off[512], dst_on[512];
++      std::memset(dst_off, 0xEE, sizeof(dst_off));
++      std::memset(dst_on, 0xEE, sizeof(dst_on));
++      SeedVectors(&off);
++      if (variant == 2) {
++        for (unsigned v = 0; v < 32; v++) std::memcpy(&off.cpu.v[v], src + (v % 7) * 4, 16);
++      }
++      off.cpu.x[0] = ToGuestAddr(src);
++      off.cpu.x[1] = 0x1122334455667788ull;
++      off.cpu.x[2] = ToGuestAddr(dst_off);
++      on = off;
++      on.cpu.x[2] = ToGuestAddr(dst_on);
++      GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++      Run(code, &off, 0, false, stop);
++      Run(code, &on, set, false, stop, variant != 1);
++      ExpectSameState(on, off, "alu forms");
++      EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set << " variant " << variant;
++    }
++  }
++}
++
++// An accumulating loop: the dirty ALU results are stored at the back-edge and reloaded lazily by the next iteration.
++TEST_F(Arm64LiteXmmMapTest, AluLoopMatchesUnmapped) {
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),  FmlaV4S(2, 0, 1),  AddV4S(3, 3, 0),  EorV16B(4, 4, 3),  UshrImm(1, 61, 5, 4),  StpQ(2, 5, 2, 0),
++      kAddX0X0Imm32,     kAddX2X2Imm32,     kSubsX3X3Imm1,    BneBack(8),
++  };
++  for (uint32_t set : {0xFFu, 0x3Fu, 0x2Cu}) {
++    alignas(16) uint8_t src[256];
++    alignas(16) uint8_t dst_off[256], dst_on[256];
++    FillSource(src, sizeof(src));
++    std::memset(dst_off, 0xEE, sizeof(dst_off));
++    std::memset(dst_on, 0xEE, sizeof(dst_on));
++    ThreadState off{}, on{};
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(src);
++    off.cpu.x[2] = ToGuestAddr(dst_off);
++    off.cpu.x[3] = 5;
++    on = off;
++    on.cpu.x[2] = ToGuestAddr(dst_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, 0, true, stop);
++    Run(code, &on, set, true, stop);
++    ExpectSameState(on, off, "alu loop");
++    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
++  }
++}
++
++// A load that faults after ALU results are dirty in XMM registers: the recovery stub stores them.
++TEST_F(Arm64LiteXmmMapTest, AluResultsSurviveAFault) {
++  std::vector<uint32_t> code = {LdrQ(0, 0, 0), LdrQ(1, 0, 16), AddV4S(2, 0, 1), FmulV4S(3, 2, 1), LdrQ(4, 3, 0), AddV4S(5, 4, 4)};
++  alignas(16) uint8_t src[64];
++  FillSource(src, sizeof(src));
++  ThreadState off{}, on{};
++  SeedVectors(&off);
++  off.cpu.x[0] = ToGuestAddr(src);
++  off.cpu.x[3] = kFaultingAddr;
++  on = off;
++  Run(code, &off, 0, false, ToGuestAddr(&code[4]));
++  Run(code, &on, 0xFu, false, ToGuestAddr(&code[4]));
++  EXPECT_NE(g_recovery_rip, 0u);
++  ExpectSameState(on, off, "fault after alu");
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 38e41e2..908351e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -1082,7 +1082,8 @@ class LiteTranslator {
+   ConstNzcv nzcv_known_ = {};
+   // apklayer patch (0125): the XMM mapping of guest vector registers (see lite_translator_simd_map.inc).
+   int8_t simd_slot_[32];
+-  SimdRegister simd_regs_[4] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register};
++  SimdRegister simd_regs_[8] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register,
++                                no_simd_register, no_simd_register, no_simd_register, no_simd_register};  // apklayer patch (0137): 8 (was 4)
+   unsigned simd_mapped_count_ = 0;
+   uint32_t simd_valid_ = 0;
+   uint32_t simd_dirty_ = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+index 26e2194..3ae3c35 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+@@ -27,7 +27,7 @@
+  * are not touched.
+  */
+ 
+-  static constexpr unsigned kMaxMappedSimd = 4;
++  static constexpr unsigned kMaxMappedSimd = 8;  // apklayer patch (0137): was 4; xmm0..xmm7 (the temporaries keep xmm8..xmm15)
+ 
+   bool SimdMapActive() const { return simd_mapped_count_ != 0; }
+   bool SimdMapped(unsigned v) const { return v < 32 && simd_slot_[v] >= 0; }
+@@ -107,6 +107,7 @@
+   // success() tells whether it worked.
+   bool TryMappedSimd(uint32_t w) {
+     if (!SimdMapActive() || !success()) return false;
++    if (params_.enable_xmm_alu && TryMappedSimdAlu(w)) return true;  // apklayer patch (0137): vector ALU forms on the mapped registers
+     unsigned rt;
+     int rt2;
+     if (!IsMappableSimdMemory(w, &rt, &rt2)) return false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
+new file mode 100644
+index 0000000..25562c9
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
+@@ -0,0 +1,288 @@
++/*
++ * apklayer patch (0137): vector ALU instructions emitted directly on the mapped XMM registers (extends 0125, lite_translator_simd_map.inc).
++ *
++ * Model. TryMappedSimdAlu runs in the driver hook of TryMappedSimd, before the decoder and before SimdFence. It takes an instruction
++ * only when DecodeSimdAlu knows the form (simd_map.h) and at least one of its vector operands is mapped (the destination, or a source whose
++ * XMM is valid); everything else takes the 0125 path (fence + handler) unchanged. A taken instruction is complete here: the fence is not
++ * needed because the instruction never reads or writes a guest vector register through ThreadState except to load a source that has no
++ * valid XMM copy (ThreadState is then current, by the definition of "valid") and to store a result whose destination is not mapped.
++ *   source operand v:  valid mapped XMM -> that register, read in place; otherwise a Movdqu of ThreadState into a temporary.
++ *   destination rd:    mapped -> the result is built in rd's own XMM (or moved into it) and rd becomes valid and dirty (the full 128-bit
++ *                      architectural value, upper half zeroed for the D/2S forms like the handlers); not mapped -> StoreVReg to ThreadState.
++ * The emitted host instructions are those of the handlers (lite_translator_simd_three_same.inc, simd_copy.inc, simd_fp_misc.inc,
++ * simd_scalar_pairwise_shift.inc), operand for operand, so NaN propagation, MXCSR rounding / flush modes, lane widths and the Q=0 zeroing are
++ * the handlers' (not re-derived). Two differences, both semantically neutral: the integer/bitwise forms run inside a NonRaisingSimdScope
++ * (they cannot raise an MXCSR flag, so a region of only these keeps the MXCSR->FPSR mirror elided); the FP forms call MarkFpDirty() because
++ * a temp-free form (all operands mapped) never reaches AllocTempSimdReg, which is where the handlers set fp_dirty_.
++ * No instruction here faults, calls out, or touches EFLAGS (SSE moves/ALU/shuffles; GetReg for DUP general is the usual GP access).
++ */
++
++  void SimdAluLoad(SimdRegister x, unsigned v) {
++    if (SimdValid(v)) {
++      if (SimdMappedReg(v) != x) as_.Movdqa(x, SimdMappedReg(v));
++    } else {
++      as_.Movdqu(x, {.base = Assembler::rbp, .disp = VRegOffset(v)});
++    }
++  }
++
++  // Read-only operand: the valid mapped register itself, else a temporary holding the value. no_simd_register (success() false) on pressure.
++  SimdRegister SimdAluSrc(unsigned v) {
++    if (SimdValid(v)) return SimdMappedReg(v);
++    SimdRegister t = AllocTempSimdReg();
++    if (!success()) return no_simd_register;
++    SimdAluLoad(t, v);
++    return t;
++  }
++
++  // A temporary that holds a copy of v (the instruction modifies it).
++  SimdRegister SimdAluCopy(unsigned v) {
++    SimdRegister t = AllocTempSimdReg();
++    if (!success()) return no_simd_register;
++    SimdAluLoad(t, v);
++    return t;
++  }
++
++  // The result register to build in: rd's own XMM when it is mapped, else a temporary. `blocked`: rd's XMM may not be used (it is still read).
++  SimdRegister SimdAluTarget(unsigned rd, bool blocked) {
++    if (SimdMapped(rd) && !blocked) return SimdMappedReg(rd);
++    return AllocTempSimdReg();
++  }
++
++  // The result is complete in res (full 128 bits except the Q=0 zeroing, done here). Records it as the new value of rd.
++  void SimdAluFinish(unsigned rd, SimdRegister res, bool q) {
++    if (!q) MaskLow64(res);
++    if (SimdMapped(rd)) {
++      if (res != SimdMappedReg(rd)) as_.Movdqa(SimdMappedReg(rd), res);
++      MarkSimdDirty(rd);
++    } else {
++      StoreVReg(rd, res);
++    }
++  }
++
++  // Vd = Vn op Vm with a two-operand host instruction (dst = dst op src). `commutative`: Vn and Vm may swap (integer ops only: the FP NaN
++  // rules of the host instruction depend on the operand order and must stay the handler's).
++  template <typename Op>
++  void SimdAluBinary(const SimdAlu& a, bool commutative, Op op) {
++    unsigned rn = a.rn, rm = a.rm;
++    if (commutative && rm == a.rd && rn != a.rd && SimdValid(a.rd)) std::swap(rn, rm);
++    SimdRegister m = SimdAluSrc(rm);
++    if (!success()) return;
++    const bool rm_is_dest_reg = SimdMapped(a.rd) && SimdValid(rm) && SimdMappedReg(rm) == SimdMappedReg(a.rd);
++    SimdRegister t = SimdAluTarget(a.rd, rm_is_dest_reg);
++    if (!success()) return;
++    if (!(t == SimdMappedReg_or_none(a.rd) && rn == a.rd && SimdValid(a.rd))) SimdAluLoad(t, rn);  // dst already holds Vn
++    op(t, m);
++    SimdAluFinish(a.rd, t, a.q);
++  }
++
++  SimdRegister SimdMappedReg_or_none(unsigned v) const { return SimdMapped(v) ? SimdMappedReg(v) : no_simd_register; }
++
++  // Vd = f(Vn): shifts and DUP element.
++  template <typename Op>
++  void SimdAluUnary(const SimdAlu& a, Op op) {
++    SimdRegister t = SimdAluTarget(a.rd, false);
++    if (!success()) return;
++    if (!(t == SimdMappedReg_or_none(a.rd) && a.rn == a.rd && SimdValid(a.rd))) SimdAluLoad(t, a.rn);
++    op(t);
++    SimdAluFinish(a.rd, t, a.q);
++  }
++
++  bool TryMappedSimdAlu(uint32_t w) {
++    const SimdAlu a = DecodeSimdAlu(w);
++    if (a.kind == SimdAluKind::kNone) return false;
++    const bool vec_rn = a.kind != SimdAluKind::kMovi && a.kind != SimdAluKind::kDupGen;
++    const bool vec_rm = a.rm < 32;
++    bool profitable = SimdMapped(a.rd);
++    if (vec_rn && SimdMapped(a.rn) && SimdValid(a.rn)) profitable = true;
++    if (vec_rm && SimdMapped(a.rm) && SimdValid(a.rm)) profitable = true;
++    if (!profitable) return false;
++    if (a.kind == SimdAluKind::kFmla && !host_platform::kHasFMA) return false;  // the handler's own failure path
++    if ((a.kind == SimdAluKind::kMovi || a.kind == SimdAluKind::kDupGen) && !SimdMapped(a.rd)) return false;  // nothing to save
++    const bool fp = a.kind >= SimdAluKind::kFadd && a.kind <= SimdAluKind::kFmla;
++    if (fp) MarkFpDirty();
++    NonRaisingSimdScope non_raising(this, !fp);
++    switch (a.kind) {
++      case SimdAluKind::kAdd:
++        SimdAluBinary(a, true, [&](SimdRegister d, SimdRegister s) {
++          switch (a.size) {
++            case 0: as_.Paddb(d, s); break;
++            case 1: as_.Paddw(d, s); break;
++            case 2: as_.Paddd(d, s); break;
++            default: as_.Paddq(d, s); break;
++          }
++        });
++        return true;
++      case SimdAluKind::kSub:
++        SimdAluBinary(a, false, [&](SimdRegister d, SimdRegister s) {
++          switch (a.size) {
++            case 0: as_.Psubb(d, s); break;
++            case 1: as_.Psubw(d, s); break;
++            case 2: as_.Psubd(d, s); break;
++            default: as_.Psubq(d, s); break;
++          }
++        });
++        return true;
++      case SimdAluKind::kAnd:
++        SimdAluBinary(a, true, [&](SimdRegister d, SimdRegister s) { as_.Pand(d, s); });
++        return true;
++      case SimdAluKind::kOrr:
++        SimdAluBinary(a, true, [&](SimdRegister d, SimdRegister s) { as_.Por(d, s); });
++        return true;
++      case SimdAluKind::kEor:
++        SimdAluBinary(a, true, [&](SimdRegister d, SimdRegister s) { as_.Pxor(d, s); });
++        return true;
++      case SimdAluKind::kFadd:
++      case SimdAluKind::kFsub:
++      case SimdAluKind::kFmul: {
++        const bool dbl = (a.size & 1) != 0;
++        SimdAluBinary(a, false, [&](SimdRegister d, SimdRegister s) {
++          if (a.kind == SimdAluKind::kFadd) {
++            if (dbl) as_.Addpd(d, s); else as_.Addps(d, s);
++          } else if (a.kind == SimdAluKind::kFsub) {
++            if (dbl) as_.Subpd(d, s); else as_.Subps(d, s);
++          } else {
++            if (dbl) as_.Mulpd(d, s); else as_.Mulps(d, s);
++          }
++        });
++        return true;
++      }
++      case SimdAluKind::kBic: {  // Vn AND NOT Vm: PANDN(copy of Vm, Vn)
++        SimdRegister n = SimdAluSrc(a.rn);
++        if (!success()) return true;
++        SimdRegister t = SimdAluCopy(a.rm);
++        if (!success()) return true;
++        as_.Pandn(t, n);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kOrn: {  // Vn OR NOT Vm
++        SimdRegister n = SimdAluSrc(a.rn);
++        if (!success()) return true;
++        SimdRegister t = SimdAluCopy(a.rm);
++        SimdRegister ones = AllocTempSimdReg();
++        if (!success()) return true;
++        as_.Pcmpeqd(ones, ones);
++        as_.Pxor(t, ones);
++        as_.Por(t, n);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kBsl: {  // ((Vn ^ Vm) & Vd) ^ Vm
++        SimdRegister m = SimdAluSrc(a.rm);
++        SimdRegister d = success() ? SimdAluSrc(a.rd) : no_simd_register;
++        SimdRegister t = success() ? SimdAluCopy(a.rn) : no_simd_register;
++        if (!success()) return true;
++        as_.Pxor(t, m);
++        as_.Pand(t, d);
++        as_.Pxor(t, m);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kBit: {  // ((Vd ^ Vn) & Vm) ^ Vd
++        SimdRegister m = SimdAluSrc(a.rm);
++        SimdRegister d = success() ? SimdAluSrc(a.rd) : no_simd_register;
++        SimdRegister t = success() ? SimdAluCopy(a.rn) : no_simd_register;
++        if (!success()) return true;
++        as_.Pxor(t, d);
++        as_.Pand(t, m);
++        as_.Pxor(t, d);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kBif: {  // ((Vd ^ Vn) & ~Vm) ^ Vd
++        SimdRegister d = SimdAluSrc(a.rd);
++        SimdRegister t = success() ? SimdAluCopy(a.rn) : no_simd_register;
++        SimdRegister nm = success() ? SimdAluCopy(a.rm) : no_simd_register;
++        if (!success()) return true;
++        as_.Pxor(t, d);
++        as_.Pandn(nm, t);  // ~Vm & (Vd ^ Vn)
++        as_.Pxor(nm, d);
++        SimdAluFinish(a.rd, nm, a.q);
++        return true;
++      }
++      case SimdAluKind::kFmla: {  // Vd + Vn * Vm, fused: VFMADD231 into a copy of Vd
++        const bool dbl = (a.size & 1) != 0;
++        SimdRegister n = SimdAluSrc(a.rn);
++        SimdRegister m = success() ? SimdAluSrc(a.rm) : no_simd_register;
++        if (!success()) return true;
++        SimdRegister t = SimdAluTarget(a.rd, false);
++        if (!success()) return true;
++        if (!(t == SimdMappedReg_or_none(a.rd) && SimdValid(a.rd))) SimdAluLoad(t, a.rd);
++        if (dbl) as_.Vfmadd231pd(t, n, m); else as_.Vfmadd231ps(t, n, m);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kShl:
++      case SimdAluKind::kUshr: {
++        const int8_t cnt = static_cast<int8_t>(a.imm);
++        SimdAluUnary(a, [&](SimdRegister t) {
++          if (cnt == 0) return;
++          if (a.kind == SimdAluKind::kShl) {
++            switch (a.size) {
++              case 1: as_.Psllw(t, cnt); break;
++              case 2: as_.Pslld(t, cnt); break;
++              default: as_.Psllq(t, cnt); break;
++            }
++          } else {
++            switch (a.size) {
++              case 1: as_.Psrlw(t, cnt); break;
++              case 2: as_.Psrld(t, cnt); break;
++              default: as_.Psrlq(t, cnt); break;
++            }
++          }
++        });
++        return true;
++      }
++      case SimdAluKind::kDupElem: {
++        SimdRegister n = SimdAluSrc(a.rn);
++        if (!success()) return true;
++        SimdRegister t = SimdAluTarget(a.rd, false);
++        if (!success()) return true;
++        const uint8_t imm = a.size == 3 ? (a.imm == 0 ? 0x44 : 0xEE) : static_cast<uint8_t>(a.imm * 0x55);
++        as_.Pshufd(t, n, static_cast<int8_t>(imm));
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kDupGen: {
++        Register src = GetReg(a.rn);
++        if (!success()) return true;
++        SimdRegister t = SimdAluTarget(a.rd, false);
++        if (!success()) return true;
++        if (a.size == 3) {
++          as_.Movq(t, src);
++          as_.Pshufd(t, t, static_cast<int8_t>(0x44));
++        } else {
++          as_.Movd(t, src);
++          as_.Pshufd(t, t, static_cast<int8_t>(0));
++        }
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
++      case SimdAluKind::kMovi: {
++        const uint8_t cmode = (a.imm >> 8) & 15, op = (a.imm >> 12) & 1;
++        const __uint128_t value = ExpandSimdModifiedImmJit(op, cmode, (a.imm >> 5) & 7, a.imm & 31, a.q);
++        const uint64_t lo = static_cast<uint64_t>(value);
++        const uint64_t hi = a.q ? static_cast<uint64_t>(value >> 64) : 0;  // Q=0: the upper half is zeroed
++        SimdRegister t = SimdAluTarget(a.rd, false);
++        if (!success()) return true;
++        if (lo == 0 && hi == 0) {
++          as_.Pxor(t, t);
++        } else {
++          Register tmp = AllocTempReg();
++          if (tmp == no_register) return true;
++          as_.Movq(tmp, static_cast<int64_t>(lo));
++          as_.Movq(t, tmp);  // zero-extends: upper 64 = 0
++          if (hi == lo) {
++            as_.Punpcklqdq(t, t);
++          } else if (hi != 0) {
++            as_.Movq(tmp, static_cast<int64_t>(hi));
++            as_.Pinsrq(t, tmp, int8_t{1});
++          }
++        }
++        SimdAluFinish(a.rd, t, true);
++        return true;
++      }
++      default:
++        return false;
++    }
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+index 8c60d02..2fc62bf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+@@ -62,6 +62,120 @@ inline SimdInsnEffect ClassifySimdInsn(uint32_t w) {
+   return e;
+ }
+ 
++
++// apklayer patch (0137): the vector ALU instructions the translator emits itself on the mapped XMM registers (TryMappedSimdAlu). Decoded from
++// the encoding word alone; kNone for everything else, and for every encoding the existing handlers treat as reserved/unsupported (those stay
++// with the handlers and the fence). The forms are exactly the ones whose handler lowering is reproduced instruction by instruction:
++// AdvSIMD three-same ADD SUB AND BIC ORR ORN EOR BSL BIT BIF (size 3 with Q=0 excluded), FADD FSUB FMUL FMLA (not FP16, not FMLS, .2D needs Q=1),
++// shift-by-immediate SHL USHR (16/32/64-bit lanes), modified immediate MOVI/MVNI/FMOV replace forms, DUP (element, 32/64-bit) and DUP (general,
++// 32/64-bit, Rn != 31).
++enum class SimdAluKind : uint8_t {
++  kNone, kAdd, kSub, kAnd, kBic, kOrr, kOrn, kEor, kBsl, kBit, kBif, kFadd, kFsub, kFmul, kFmla, kShl, kUshr, kMovi, kDupElem, kDupGen,
++};
++
++struct SimdAlu {
++  SimdAluKind kind = SimdAluKind::kNone;
++  unsigned rd = 0;
++  unsigned rn = 32;   // 32 = not a vector source of this form
++  unsigned rm = 32;
++  bool q = false;
++  unsigned size = 0;  // three-same: the size field (lane = 1 << size bytes; FP: bit 0 = double); shifts/DUP: lane bytes log2 (1..3)
++  unsigned imm = 0;   // SHL/USHR: the shift count; DUP element: the lane index; MOVI: imm8 | cmode << 8 | op << 12
++};
++
++inline SimdAlu DecodeSimdAlu(uint32_t w) {
++  SimdAlu a;
++  a.rd = w & 31;
++  a.q = ((w >> 30) & 1u) != 0;
++  const unsigned u = (w >> 29) & 1u;
++  if ((w & 0x9F200400u) == 0x0E200400u) {  // AdvSIMD three same (bit 21 = 1, bit 10 = 1; FP16 and three-same-extra have bit 21 = 0)
++    const unsigned size = (w >> 22) & 3u, opcode = (w >> 11) & 31u;
++    a.rn = (w >> 5) & 31;
++    a.rm = (w >> 16) & 31;
++    a.size = size;
++    switch (opcode) {
++      case 0x10:  // ADD / SUB
++        if (size == 3 && !a.q) break;  // .1D: reserved, left to the handler
++        a.kind = u ? SimdAluKind::kSub : SimdAluKind::kAdd;
++        break;
++      case 0x03:  // logic
++        a.kind = u ? (size == 0 ? SimdAluKind::kEor : size == 1 ? SimdAluKind::kBsl : size == 2 ? SimdAluKind::kBit : SimdAluKind::kBif)
++                   : (size == 0 ? SimdAluKind::kAnd : size == 1 ? SimdAluKind::kBic : size == 2 ? SimdAluKind::kOrr : SimdAluKind::kOrn);
++        break;
++      case 0x1A:  // FADD (U=0) / FSUB (U=0, bit 23)
++        if (u) break;
++        a.kind = (size & 2) ? SimdAluKind::kFsub : SimdAluKind::kFadd;
++        break;
++      case 0x1B:  // FMUL (U=1, bit 23 = 0); U=0 is FMULX
++        if (u && !(size & 2)) a.kind = SimdAluKind::kFmul;
++        break;
++      case 0x19:  // FMLA (U=0, bit 23 = 0); bit 23 = 1 is FMLS
++        if (!u && !(size & 2)) a.kind = SimdAluKind::kFmla;
++        break;
++      default: break;
++    }
++    if (a.kind >= SimdAluKind::kFadd && a.kind <= SimdAluKind::kFmla && (size & 1) && !a.q) a.kind = SimdAluKind::kNone;  // .1D reserved
++    if (a.kind == SimdAluKind::kNone) { a.rn = a.rm = 32; }
++    return a;
++  }
++  if ((w & 0x9F800400u) == 0x0F000400u) {  // AdvSIMD shift by immediate
++    const unsigned immh = (w >> 19) & 15u, immb = (w >> 16) & 7u, opcode = (w >> 11) & 31u;
++    if (immh == 0 || immh == 1) return a;  // modified immediate / byte lanes (no packed byte shift on x86: the handler's recipes stay)
++    if ((immh & 8) && !a.q) return a;      // .1D reserved
++    const unsigned esize_bits = (immh & 8) ? 64 : (immh & 4) ? 32 : 16;
++    const unsigned immhb = (immh << 3) | immb;
++    if (opcode == 0x0A && !u) {
++      a.kind = SimdAluKind::kShl;
++      a.imm = immhb - esize_bits;
++    } else if (opcode == 0x00 && u) {
++      a.kind = SimdAluKind::kUshr;
++      a.imm = 2 * esize_bits - immhb;
++    } else {
++      return a;
++    }
++    a.size = esize_bits == 64 ? 3 : esize_bits == 32 ? 2 : 1;
++    a.rn = (w >> 5) & 31;
++    return a;
++  }
++  if ((w & 0x9FF80C00u) == 0x0F000400u) {  // AdvSIMD modified immediate
++    const unsigned cmode = (w >> 12) & 15u, op = u;
++    const bool orr_bic = (cmode & 1) && ((cmode & 0xC) != 0xC);
++    if (orr_bic) return a;                           // read-modify-write forms stay with the handler
++    if (op == 1 && cmode == 15 && !a.q) return a;    // FMOV double with Q=0 is reserved
++    a.kind = SimdAluKind::kMovi;
++    a.imm = (((w >> 16) & 7u) << 5) | ((w >> 5) & 31u) | (cmode << 8) | (op << 12);
++    return a;
++  }
++  if ((w & 0xBFE08400u) == 0x0E000400u && (((w >> 11) & 15u) == 0 || ((w >> 11) & 15u) == 1)) {
++    // DUP: 0 Q 0 01110000 imm5 0 imm4 1 Rn Rd: imm4 = 0000 element, 0001 general (bits 14:11)
++    const unsigned imm5 = (w >> 16) & 31u, imm4 = (w >> 11) & 15u;
++    unsigned esize = 0, index = 0;
++    if (imm5 & 1) esize = 1; else if (imm5 & 2) esize = 2;
++    else if (imm5 & 4) { esize = 4; index = (imm5 >> 3) & 3u; }
++    else if (imm5 & 8) { esize = 8; index = (imm5 >> 4) & 1u; }
++    if (esize != 4 && esize != 8) return a;
++    if (esize == 8 && !a.q) return a;
++    a.size = esize == 8 ? 3 : 2;
++    a.imm = index;
++    if (imm4 == 0) {
++      a.kind = SimdAluKind::kDupElem;
++      a.rn = (w >> 5) & 31;
++    } else {
++      if (((w >> 5) & 31) == 31) return a;  // WZR/XZR source: the handler's zero idiom
++      a.kind = SimdAluKind::kDupGen;
++      a.imm = 0;
++      a.rn = (w >> 5) & 31;  // a general register here, not a vector one
++    }
++    return a;
++  }
++  return a;
++}
++
++// Which guest vector registers an ALU form reads (bit v) besides Rd as plain destination.
++inline bool SimdAluReadsRd(SimdAluKind k) {
++  return k == SimdAluKind::kBsl || k == SimdAluKind::kBit || k == SimdAluKind::kBif || k == SimdAluKind::kFmla;
++}
++
+ // A branch the region cannot follow past: unconditional B/BL/BR/BLR/RET, SVC, and any backward branch (the region ends there or loops).
+ inline bool EndsRegionScan(uint32_t w) {
+   if ((w & 0x7C000000u) == 0x14000000u) return true;                       // B, BL
+@@ -96,7 +210,7 @@ inline bool IsMappableSimdMemory(uint32_t w, unsigned* rt, int* rt2) {
+ // maps itself, 1 per read as Rn or Rm of other AdvSIMD/FP instructions. Needs one mappable access and a total of at least 4. The scan
+ // stops at the first branch the region cannot follow (EndsRegionScan) or after kScanLimit words; it only steers a choice, a wrong guess costs
+ // speed, never correctness. Reads the guest code like the translator does.
+-inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
++inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bool alu = false) {
+   constexpr unsigned kScanLimit = 256;
+   unsigned score[32] = {};
+   unsigned mappable_accesses = 0;
+@@ -105,10 +219,17 @@ inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
+     uint32_t w = *ToHostAddr<const uint32_t>(pc);
+     unsigned rt;
+     int rt2;
++    SimdAlu alu_insn;
++    if (alu) alu_insn = DecodeSimdAlu(w);  // apklayer patch (0137): the ALU forms the translator emits itself count like mapped accesses
+     if (IsMappableSimdMemory(w, &rt, &rt2)) {
+       mappable_accesses++;
+       score[rt] += 2;
+       if (rt2 >= 0) score[rt2] += 2;
++    } else if (alu_insn.kind != SimdAluKind::kNone) {
++      mappable_accesses++;
++      score[alu_insn.rd] += 2;
++      if (alu_insn.kind != SimdAluKind::kDupGen && alu_insn.rn < 32) score[alu_insn.rn] += 2;
++      if (alu_insn.rm < 32) score[alu_insn.rm] += 2;
+     } else if ((w & 0x0E000000u) == 0x0E000000u) {  // AdvSIMD / FP data processing
+       score[(w >> 5) & 31]++;
+       score[(w >> 16) & 31]++;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c7346c8..731e8bf 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -94,6 +94,27 @@ inline bool LiteTsoFenceEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0137): vector ALU instructions (ADD SUB AND BIC ORR ORN EOR BSL BIT BIF FADD FSUB FMUL FMLA SHL USHR MOVI DUP) are emitted
++// directly on the mapped XMM registers (arm64_to_x86_64/lite_translator_simd_map_alu.inc) unless berberis.lite_xmm_alu=off (env
++// BERBERIS_LITE_XMM_ALU=off). The register planner maps up to LiteXmmMapRegs() guest vector registers (berberis.lite_xmm_map_regs, 4..8,
++// default 8; 4 is the 0125 width); a region whose temporaries do not fit with that many is retried with 4, then without a mapping.
++inline bool LiteXmmAluEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_ALU", "berberis.lite_xmm_alu");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline unsigned LiteXmmMapRegs() {
++  static const unsigned value = []() -> unsigned {
++    static const ConfigStr config("BERBERIS_LITE_XMM_MAP_REGS", "berberis.lite_xmm_map_regs");
++    const char* s = config.get();
++    return (s != nullptr && s[0] >= '4' && s[0] <= '8' && s[1] == '\0') ? static_cast<unsigned>(s[0] - '0') : 8u;
++  }();
++  return value;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -113,6 +134,9 @@ struct LiteTranslateParams {
+   bool enable_xmm_map = LiteXmmMapEnabled();
+   uint32_t xmm_map_force = 0;
+   uint32_t xmm_map_mask = 0;
++  // apklayer patch (0137): vector ALU forms on the mapped registers, and the widest mapping the planner may choose.
++  bool enable_xmm_alu = LiteXmmAluEnabled();
++  unsigned xmm_map_regs = LiteXmmMapRegs();
+   // apklayer patch (0113): a forward unconditional B to a target below end_pc continues the region while the translated instruction count
+   // stays under this cap (0 = a B always ends the region).
+   uint32_t lite_region_max_insns = GetLiteRegionMaxInsns();

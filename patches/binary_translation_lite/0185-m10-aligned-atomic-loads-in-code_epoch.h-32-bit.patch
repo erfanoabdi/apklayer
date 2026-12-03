@@ -1,0 +1,38 @@
+From 912c7ef7c180e59101a6947a93b1e3533ea41d5a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 19:10:23 +0100
+Subject: [PATCH] m10: aligned atomic loads in code_epoch.h (32-bit)
+
+---
+ .../include/berberis/runtime_primitives/code_epoch.h      | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+index a21f952..ecbe56e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+@@ -84,6 +84,10 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (r9 quiescence): uint64_t is 4-byte aligned on x86-32; the guest shadow-stack words are 8-byte aligned, so the atomic loads say so.
++using EpochAlignedU64 = uint64_t __attribute__((aligned(8)));
++
++
+ class CodeEpoch {
+  public:
+   static constexpr uint32_t kMaxPins = 32;
+@@ -321,11 +325,11 @@ class CodeEpoch {
+       if ((s1 & 1) != 0) {
+         frames.clear();
+         if (n->sdepth != nullptr && n->frames_end != nullptr) {
+-          uint64_t depth = __atomic_load_n(n->sdepth, __ATOMIC_RELAXED);
++          uint64_t depth = __atomic_load_n(reinterpret_cast<const EpochAlignedU64*>(n->sdepth), __ATOMIC_RELAXED);
+           depth = std::min<uint64_t>(depth, uint64_t{kMaxShadowBytes});
+           const uint8_t* top = n->frames_end - depth;
+           for (uint64_t off = 0; off + kShadowFrameBytes <= depth; off += kShadowFrameBytes) {
+-            frames.push_back(__atomic_load_n(reinterpret_cast<const uint64_t*>(top + off), __ATOMIC_RELAXED));
++            frames.push_back(__atomic_load_n(reinterpret_cast<const EpochAlignedU64*>(top + off), __ATOMIC_RELAXED));
+           }
+         }
+         std::atomic_thread_fence(std::memory_order_acquire);

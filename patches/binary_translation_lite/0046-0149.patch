@@ -1,0 +1,79 @@
+From bbed48d4d05e59b83a268b4b95f5e94aa12f70e6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0149
+
+---
+ base/config_globals.cc                      | 15 +++++++++++++++
+ base/include/berberis/base/config_globals.h |  2 ++
+ runtime/arm64/translator.cc                 | 11 +++++++++++
+ 3 files changed, 28 insertions(+)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 35f90aa..3e780e7 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -267,6 +267,21 @@ uint32_t GetGearSwitchThreshold() {
+   return value;
+ }
+ 
++// apklayer patch (0149): megabytes of translated code the translation pools may hold, BERBERIS_CODE_CAP_MB / berberis.code_cap_mb; default 512, 0 = no cap.
++uint32_t GetCodeCapMb() {
++  static const uint32_t value = []() -> uint32_t {
++    static ConfigStr var("BERBERIS_CODE_CAP_MB", "berberis.code_cap_mb");
++    const char* str = var.get();
++    if (str) {
++      char* end = nullptr;
++      unsigned long parsed = strtoul(str, &end, 10);
++      if (end != str && *end == '\0' && parsed < 0xffffUL) return static_cast<uint32_t>(parsed);
++    }
++    return 512;
++  }();
++  return value;
++}
++
+ uint32_t GetLiteRegionMaxInsns() {
+   static const uint32_t value = []() -> uint32_t {
+     static ConfigStr var("BERBERIS_LITE_REGION_MAX_INSNS", "berberis.lite_region_max_insns");
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 9a58126..d075dcd 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -48,6 +48,8 @@ const char* GetTranslationModeConfig();
+ const char* GetProfilingConfig();
+ // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
+ uint32_t GetGearSwitchThreshold();
++// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 512, 0 = none
++uint32_t GetCodeCapMb();
+ // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
+ uint32_t GetLiteRegionMaxInsns();
+ // apklayer patch (0123): lite regions keep rarely-taken exits out of line (BERBERIS_LITE_HOT_COLD / berberis.lite_hot_cold), default true, off/0 = old layout
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 5cab21a..b1f7f2b 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -23,6 +23,7 @@
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (0149)
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -53,6 +54,16 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+                                 const char* prefix) {
+   // apklayer patch (0124): heavy (gear-up) code goes to the hot pool (the default pool when code_placement has `nohot`). Recovery lookups cover it.
+   auto* pool = strcmp(prefix, "heavy") == 0 ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
++  // apklayer patch (0149): over the cap the region is not installed (null address): every caller then runs it interpreted, like a failed mapping.
++  // Code already installed stays valid. Only the translation pools count; wrapper and trampoline pools are never refused.
++  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  if (cap != 0) {
++    size_t used = GetDefaultCodePoolInstance()->GetTotalSize() + GetColdCodePoolInstance()->GetTotalSize();
++    if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) used += GetHotCodePoolInstance()->GetTotalSize();
++    if (used + machine_code->install_size() > cap) {
++      return {kNullHostCodeAddr, 0};
++    }
++  }
+   HostCodeAddr host_code = pool->Add(machine_code);
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   return {host_code, machine_code->install_size()};

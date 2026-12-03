@@ -1,0 +1,488 @@
+From eca77f1fe3a1777f64eb9773b1951976a84e0564 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0155
+
+---
+ .../include/berberis/assembler/common.h       |  12 +-
+ .../include/berberis/assembler/machine_code.h |  11 ++
+ .../berberis/assembler/x86_32_or_x86_64.h     |  15 ++
+ .../arm64_to_x86_64/lite_peephole_assembler.h | 160 ++++++++++++++++
+ .../lite_peephole_assembler_tests.cc          | 180 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translate_region.cc  |   1 +
+ .../arm64_to_x86_64/lite_translator.h         |   2 +-
+ 7 files changed, 379 insertions(+), 2 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler_tests.cc
+
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 7e8b7af..24f19c9 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -128,7 +128,13 @@ class AssemblerBase {
+     code_->AddSequence(v, sizeof(T) * count);
+   }
+ 
+-  void Bind(Label* label) { label->Bind(pc()); }
++  // apklayer patch (0155): remembers the position of the last bound label (the peephole must not change code a label points into).
++  void Bind(Label* label) {
++    last_bound_pc_ = pc();
++    label->Bind(pc());
++  }
++
++  uint32_t last_bound_pc() const { return last_bound_pc_; }
+ 
+   Label* MakeLabel() { return NewInArena<Label>(code_->arena()); }
+ 
+@@ -142,6 +148,9 @@ class AssemblerBase {
+     return code_->AddrAs<T>(offset);
+   }
+ 
++  // apklayer patch (0155)
++  bool TruncateCode(uint32_t size) { return code_->TruncateTo(size); }
++
+   void AddRelocation(uint32_t dst, RelocationType type, uint32_t pc, intptr_t data) {
+     code_->AddRelocation(dst, type, pc, data);
+   }
+@@ -170,6 +179,7 @@ class AssemblerBase {
+   JumpList jumps_;
+ 
+  private:
++  uint32_t last_bound_pc_ = 0xffff'ffff;  // apklayer patch (0155)
+   MachineCode* code_;
+ 
+   DISALLOW_IMPLICIT_CONSTRUCTORS(AssemblerBase);
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 14861f1..0e89f9e 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -109,6 +109,17 @@ class MachineCode {
+ 
+   void AddU8(uint8_t v) { code_.push_back(v); }
+ 
++  // apklayer patch (0155): drops the code after `size` (the peephole removes a just-emitted jump). Refused (false, nothing changed) if a
++  // relocation was recorded past `size`. Cost records starting at or after `size` are dropped.
++  bool TruncateTo(uint32_t size) {
++    if (size > code_.size()) return false;
++    if (!relocations_.empty() && (relocations_.back().dst >= size || relocations_.back().pc > size)) return false;
++    while (!cost_insns_.empty() && cost_insns_.back().begin >= size) cost_insns_.pop_back();
++    if (!cost_insns_.empty() && cost_insns_.back().end > size) return false;
++    code_.resize(size);
++    return true;
++  }
++
+   void AsString(std::string* result, InstructionSize insn_size) const;
+ 
+   void AddRelocation(uint32_t dst, RelocationType type, uint32_t pc, intptr_t data) {
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 54f9ea4..3954dd1 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -291,6 +291,9 @@ class Assembler : public AssemblerBase {
+     }
+   }
+ 
++  uint32_t last_insn_start_ = 0;  // apklayer patch (0155)
++  uint32_t last_insn_end_ = 0;    // apklayer patch (0155)
++
+ // Instructions.
+ #include "berberis/assembler/gen_assembler_x86_32_or_x86_64-inl.h"  // NOLINT generated file
+ 
+@@ -542,8 +545,20 @@ class Assembler : public AssemblerBase {
+   // Note: if you change this function (or any of the helper functions) then remove --fast
+   // option from ExhaustiveAssemblerTest to run full blackbox comparison to clang.
+ 
++  // apklayer patch (0155): the byte range [start, end) of the instruction EmitInstruction emitted last (a peephole decodes it).
++  uint32_t last_insn_start() const { return last_insn_start_; }
++  uint32_t last_insn_end() const { return last_insn_end_; }
++
+   template <uint8_t... kOpcodes, typename... ArgumentsTypes>
+   void EmitInstruction(ArgumentsTypes... arguments) {
++    struct InsnRange {  // apklayer patch (0155)
++      Assembler* as;
++      uint32_t start;
++      ~InsnRange() {
++        as->last_insn_start_ = start;
++        as->last_insn_end_ = as->pc();
++      }
++    } insn_range{this, pc()};
+     static constexpr auto kOpcodesArray = std::array{kOpcodes...};
+     static constexpr size_t kLegacyPrefixesCount = []() {
+       size_t legacy_prefixes_count = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
+new file mode 100644
+index 0000000..e00d0be
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
+@@ -0,0 +1,160 @@
++// apklayer patch (0155): emission-time peepholes of the lite translator's host code.
++//
++// The assembler writes bytes straight into MachineCode and keeps fixups (jumps_, relocations, recovery points, cost records) as byte offsets,
++// so a pass over the finished code would have to shift all of them. These peepholes instead look at the code just emitted, while nothing was
++// emitted after it. Every one is off unless SetPeephole(true) (LiteTranslator turns it on, BERBERIS_LITE_PEEPHOLE=off keeps it off).
++//
++//  * mov r,r (same register), movdqa/movdqu/movaps/movups x,x: not emitted.
++//  * mov a,b right after mov b,a (or mov a,b): not emitted, unless a label was bound between them.
++//  * test r,r right after and/or/xor on r of the same width: not emitted (and/or/xor set ZF/SF/PF from the result and clear CF/OF, exactly
++//    like test; AF is undefined for both). add/sub are NOT accepted: they set CF/OF differently and 0089 may keep NZCV in EFLAGS.
++//  * jmp L right before the Bind of L: the jmp is removed.
++//  * jcc L1; jmp L2; L1: -> jncc L2 (one jump less, the fall-through is the old L1).
++// None of them changes a flag the following code can read, none moves a label (the Bind checks that no label is bound at the removed code).
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_PEEPHOLE_ASSEMBLER_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_PEEPHOLE_ASSEMBLER_H_
++
++#include <cstdint>
++
++#include "berberis/assembler/x86_64.h"
++
++namespace berberis {
++
++class LitePeepholeAssembler : public x86_64::Assembler {
++ public:
++  explicit LitePeepholeAssembler(MachineCode* code) : x86_64::Assembler(code) {}
++
++  using x86_64::Assembler::Movdqa;
++  using x86_64::Assembler::Movdqu;
++  using x86_64::Assembler::Movaps;
++  using x86_64::Assembler::Movups;
++  using x86_64::Assembler::Movq;
++  using x86_64::Assembler::Testl;
++  using x86_64::Assembler::Testq;
++
++  void SetPeephole(bool on) { peephole_ = on; }
++  bool peephole() const { return peephole_; }
++
++  void Movq(Register dest, Register src) {
++    if (peephole_) {
++      if (dest == src) return;
++      if (pc() == last_mov_end_ && last_bound_pc() != pc() &&
++          ((dest == last_mov_dest_ && src == last_mov_src_) || (dest == last_mov_src_ && src == last_mov_dest_))) {
++        return;
++      }
++    }
++    x86_64::Assembler::Movq(dest, src);
++    last_mov_dest_ = dest;
++    last_mov_src_ = src;
++    last_mov_end_ = pc();
++  }
++
++  void Movdqa(XMMRegister dest, XMMRegister src) {
++    if (!(peephole_ && dest == src)) x86_64::Assembler::Movdqa(dest, src);
++  }
++  void Movdqu(XMMRegister dest, XMMRegister src) {
++    if (!(peephole_ && dest == src)) x86_64::Assembler::Movdqu(dest, src);
++  }
++  void Movaps(XMMRegister dest, XMMRegister src) {
++    if (!(peephole_ && dest == src)) x86_64::Assembler::Movaps(dest, src);
++  }
++  void Movups(XMMRegister dest, XMMRegister src) {
++    if (!(peephole_ && dest == src)) x86_64::Assembler::Movups(dest, src);
++  }
++
++  void Testq(Register dest, Register src) {
++    if (peephole_ && dest == src && LastInsnSetsFlagsLikeTest(dest, /* is64 */ true)) return;
++    x86_64::Assembler::Testq(dest, src);
++  }
++  void Testl(Register dest, Register src) {
++    if (peephole_ && dest == src && LastInsnSetsFlagsLikeTest(dest, /* is64 */ false)) return;
++    x86_64::Assembler::Testl(dest, src);
++  }
++
++  void Bind(Label* label) {
++    if (peephole_) RemoveJumpToNext(label);
++    x86_64::Assembler::Bind(label);
++  }
++
++ private:
++  // True if the instruction emitted last (and ending here, no label bound here) is `and/or/xor` of the register `reg` (register form or
++  // immediate form, the register as destination) of the given width. Decoded from the bytes: [REX] opcode modrm(mod=3) [imm8|imm32].
++  bool LastInsnSetsFlagsLikeTest(Register reg, bool is64) {
++    const uint32_t start = last_insn_start();
++    const uint32_t end = last_insn_end();
++    if (end != pc() || last_bound_pc() == end || end <= start || end - start > 7) return false;
++    const uint8_t* p = AddrAs<uint8_t>(start);
++    uint32_t len = end - start;
++    uint8_t rex = 0;
++    if ((p[0] & 0xf0) == 0x40) {
++      rex = p[0];
++      ++p;
++      --len;
++    }
++    if (((rex & 8) != 0) != is64) return false;
++    if (len < 2) return false;
++    const uint8_t opcode = p[0];
++    const uint8_t modrm = p[1];
++    if ((modrm & 0xc0) != 0xc0) return false;
++    uint32_t dest_num;
++    uint32_t want_len;
++    switch (opcode) {
++      case 0x21:  // and r/m, r
++      case 0x09:  // or  r/m, r
++      case 0x31:  // xor r/m, r
++        dest_num = (modrm & 7) | ((rex & 1) << 3);
++        want_len = 2;
++        break;
++      case 0x23:  // and r, r/m
++      case 0x0b:  // or  r, r/m
++      case 0x33:  // xor r, r/m
++        dest_num = ((modrm >> 3) & 7) | ((rex & 4) << 1);
++        want_len = 2;
++        break;
++      case 0x81:  // group 1, imm32
++      case 0x83: {  // group 1, imm8
++        const uint32_t ext = (modrm >> 3) & 7;
++        if (ext != 1 && ext != 4 && ext != 6) return false;  // or, and, xor
++        dest_num = (modrm & 7) | ((rex & 1) << 3);
++        want_len = opcode == 0x81 ? 6 : 3;
++        break;
++      }
++      default:
++        return false;
++    }
++    return len == want_len && dest_num == reg.GetPhysicalIndex();
++  }
++
++  // See the header comment: `jmp L; L:` and `jcc L1; jmp L2; L1:`. The jump is recognised from its fixup (the last entry of jumps_ points at the
++  // last 4 bytes of the code) and its opcode byte, so jumps emitted through x86_64::Assembler* elsewhere are found too.
++  void RemoveJumpToNext(Label* label) {
++    const uint32_t end = pc();
++    if (end < 5 || last_bound_pc() == end || jumps_.empty()) return;
++    const Jump jmp = jumps_.back();
++    if (jmp.label_type != Jump::kDefault || jmp.pc != end - 4 || *AddrAs<uint8_t>(end - 5) != 0xe9) return;
++    const uint32_t start = end - 5;
++    if (jmp.label == label) {
++      if (!TruncateCode(start)) return;
++      jumps_.pop_back();
++      return;
++    }
++    if (jumps_.size() < 2 || start < 6 || last_bound_pc() == start) return;
++    const Jump jcc = jumps_[jumps_.size() - 2];
++    if (jcc.label != label || jcc.label_type != Jump::kDefault || jcc.pc != start - 4) return;
++    const uint8_t cc_op = *AddrAs<uint8_t>(start - 5);
++    if (*AddrAs<uint8_t>(start - 6) != 0x0f || (cc_op & 0xf0) != 0x80) return;
++    if (!TruncateCode(start)) return;
++    jumps_.pop_back();
++    jumps_.back().label = jmp.label;
++    *AddrAs<uint8_t>(start - 5) = cc_op ^ 1;
++  }
++
++  bool peephole_ = false;
++  Register last_mov_dest_ = no_register;
++  Register last_mov_src_ = no_register;
++  uint32_t last_mov_end_ = 0xffff'ffff;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_PEEPHOLE_ASSEMBLER_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler_tests.cc
+new file mode 100644
+index 0000000..3400d9d
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler_tests.cc
+@@ -0,0 +1,180 @@
++// apklayer patch (0155): the emission-time peepholes of LitePeepholeAssembler (sizes and bytes of what is emitted, with the switch on and off).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++
++#include "lite_peephole_assembler.h"
++
++namespace berberis {
++
++namespace {
++
++using A = LitePeepholeAssembler;
++
++TEST(LitePeephole, MovSameRegisterIsDropped) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  as.Movq(A::rax, A::rax);
++  as.Movdqa(A::xmm1, A::xmm1);
++  as.Movaps(A::xmm2, A::xmm2);
++  EXPECT_EQ(0u, mc.code_offset());
++  as.Movq(A::rax, A::rcx);
++  EXPECT_NE(0u, mc.code_offset());
++}
++
++TEST(LitePeephole, MovBackAndForth) {
++  MachineCode mc_ref;
++  A ref(&mc_ref);
++  ref.Movq(A::rax, A::rcx);
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  as.Movq(A::rax, A::rcx);
++  as.Movq(A::rcx, A::rax);
++  as.Movq(A::rax, A::rcx);
++  EXPECT_EQ(mc_ref.code_offset(), mc.code_offset());
++  as.Movq(A::rdx, A::rcx);  // another register: emitted
++  EXPECT_GT(mc.code_offset(), mc_ref.code_offset());
++}
++
++TEST(LitePeephole, MovAfterBindIsKept) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  A::Label label;
++  as.Movq(A::rax, A::rcx);
++  const uint32_t one = mc.code_offset();
++  as.Bind(&label);
++  as.Movq(A::rcx, A::rax);
++  EXPECT_EQ(2 * one, mc.code_offset());
++}
++
++TEST(LitePeephole, TestAfterLogicIsDroppedAddKept) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  as.Andq(A::r9, A::rcx);
++  const uint32_t after_and = mc.code_offset();
++  as.Testq(A::r9, A::r9);
++  EXPECT_EQ(after_and, mc.code_offset());
++  as.Xorl(A::rdx, A::rax);
++  const uint32_t after_xor = mc.code_offset();
++  as.Testl(A::rdx, A::rdx);
++  EXPECT_EQ(after_xor, mc.code_offset());
++  as.Orl(A::rsi, 0x1234);
++  const uint32_t after_or = mc.code_offset();
++  as.Testl(A::rsi, A::rsi);
++  EXPECT_EQ(after_or, mc.code_offset());
++  // Different register, different width, or an add: the test stays.
++  as.Andq(A::r9, A::rcx);
++  uint32_t before = mc.code_offset();
++  as.Testq(A::rcx, A::rcx);
++  EXPECT_GT(mc.code_offset(), before);
++  as.Andl(A::rax, A::rcx);
++  before = mc.code_offset();
++  as.Testq(A::rax, A::rax);
++  EXPECT_GT(mc.code_offset(), before);
++  as.Addq(A::rax, A::rcx);
++  before = mc.code_offset();
++  as.Testq(A::rax, A::rax);
++  EXPECT_GT(mc.code_offset(), before);
++  // A label bound between: the test stays.
++  A::Label label;
++  as.Andq(A::rax, A::rcx);
++  as.Bind(&label);
++  before = mc.code_offset();
++  as.Testq(A::rax, A::rax);
++  EXPECT_GT(mc.code_offset(), before);
++}
++
++TEST(LitePeephole, JumpToNextIsRemoved) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  A::Label label;
++  as.Movq(A::rax, A::rcx);
++  const uint32_t before = mc.code_offset();
++  as.Jmp(label);
++  as.Bind(&label);
++  EXPECT_EQ(before, mc.code_offset());
++  EXPECT_EQ(before, label.position());
++  as.Finalize();
++}
++
++TEST(LitePeephole, JumpToNextIsKeptWhenAnotherLabelIsHere) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  A::Label a, b;
++  as.Jmp(a);
++  as.Bind(&b);
++  as.Bind(&a);
++  EXPECT_EQ(5u, mc.code_offset());
++  as.Finalize();
++}
++
++TEST(LitePeephole, JccOverJmp) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  A::Label l1, l2;
++  as.Jcc(A::Condition::kEqual, l1);
++  as.Jmp(l2);
++  as.Bind(&l1);
++  as.Movq(A::rax, A::rcx);
++  const uint32_t mov_size = mc.code_offset() - 6;
++  as.Bind(&l2);
++  as.Finalize();
++  ASSERT_EQ(6u + mov_size, mc.code_offset());
++  const uint8_t* code = mc.AddrAs<uint8_t>(0);
++  EXPECT_EQ(0x0f, code[0]);
++  EXPECT_EQ(0x85, code[1]);  // jne
++  int32_t rel;
++  memcpy(&rel, code + 2, 4);
++  EXPECT_EQ(static_cast<int32_t>(mov_size), rel);
++  EXPECT_EQ(6u, l1.position());
++}
++
++TEST(LitePeephole, JccOverJmpKeptWhenLabelBetween) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetPeephole(true);
++  A::Label l1, l2, between;
++  as.Jcc(A::Condition::kEqual, l1);
++  as.Bind(&between);
++  as.Jmp(l2);
++  as.Bind(&l1);
++  as.Bind(&l2);
++  EXPECT_EQ(11u, mc.code_offset());
++  as.Finalize();
++}
++
++TEST(LitePeephole, OffChangesNothing) {
++  MachineCode mc;
++  A as(&mc);
++  A::Label label;
++  as.Movq(A::rax, A::rax);
++  as.Andq(A::rax, A::rcx);
++  as.Testq(A::rax, A::rax);
++  as.Jmp(label);
++  as.Bind(&label);
++  MachineCode mc_ref;
++  x86_64::Assembler ref(&mc_ref);
++  x86_64::Assembler::Label ref_label;
++  ref.Movq(A::rax, A::rax);
++  ref.Andq(A::rax, A::rcx);
++  ref.Testq(A::rax, A::rax);
++  ref.Jmp(ref_label);
++  ref.Bind(&ref_label);
++  EXPECT_EQ(mc_ref.code_offset(), mc.code_offset());
++  as.Finalize();
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 92fb97a..d6cd286 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -136,6 +136,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+                          const LiteTranslateParams& params,
+                          const LiteTranslator::LoopEntryState* loop_entry) {
+   LiteTranslator translator(machine_code, start_pc, params);
++  translator.as()->SetPeephole(LitePeepholeEnabled());  // apklayer patch (0155)
+   SemanticsPlayer sem_player(&translator);
+   Decoder decoder(&sem_player);
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 6ea55fd..559d019 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -50,7 +50,7 @@ namespace berberis {
+ class LiteTranslator {
+  public:
+   // Use x86_64::Assembler directly since there is no ARM64-specific MacroAssembler yet.
+-  using Assembler = x86_64::Assembler;
++  using Assembler = LitePeepholeAssembler;  // apklayer patch (0155): x86_64::Assembler plus emission-time peepholes (off until SetPeephole)
+   using Decoder = Decoder<SemanticsPlayer<LiteTranslator>>;
+   using Register = Assembler::Register;
+   static constexpr auto no_register = Assembler::no_register;

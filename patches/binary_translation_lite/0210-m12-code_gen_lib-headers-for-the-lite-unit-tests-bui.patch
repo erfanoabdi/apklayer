@@ -1,0 +1,22 @@
+From cd12d30973709a04dfa7ab6ade4c9daef085796a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:26:23 +0100
+Subject: [PATCH] m12: code_gen_lib headers for the lite unit tests (build 33
+ fix)
+
+---
+ cpu_emulation/lite_translator/Android.bp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 56f8a62..e90c88d 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -147,6 +147,7 @@ cc_test_library {
+     ],
+     header_libs: [
+         "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",  // apklayer patch (r12 hostcall): host_call tests include code_gen_lib.h
+         "libberberis_decoder_arm64_headers",
+         "libberberis_guest_os_primitives_headers",
+         "libberberis_guest_state_arm64_headers",

@@ -1,0 +1,43 @@
+From 8c8537a7f63a20fbc23d2c6c25ec0fceff85fb53 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:21 +0100
+Subject: [PATCH] m12: tiering-r12 (hand-merged after cap-r12)
+
+---
+ runtime/arm64/translator_x86_64.cc | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 6dbbf0d..909d37f 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -214,6 +214,20 @@ static unsigned GearUpBackoffPercent() {
+   return pct;
+ }
+ 
++// apklayer patch (settleinplace): BERBERIS_SETTLE_INPLACE=on / berberis.settle_inplace=on: a hot region that settles on lite (the heavy tier is skipped: policy,
++// predictor, negative cache) keeps its first-gear copy and only gets its counter parked (kCounterNever, the branch the code cap already uses) instead of
++// being translated a second time into the hot pool (second lite compile + publish under the cache lock + a dead copy of every such region: ~90% of
++// the 92k gear-ups of Endfield settle). Costs: the region keeps its counter prologue and stays in the cold pool (no hot-pool locality, no pulled
++// successors). Not provably a win: default off.
++static bool SettleInPlaceEnabled() {
++  static const bool on = []() {
++    static const ConfigStr var("BERBERIS_SETTLE_INPLACE", "berberis.settle_inplace");
++    const char* v = var.get();
++    return v != nullptr && (strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
++  }();
++  return on;
++}
++
+ // apklayer patch (capadaptive): optional growth (speculation, pulled gear-ups) stops near the cap (as before) and, with BERBERIS_CODE_BUDGET=on, at high memory pressure.
+ static bool CodeGrowthBlocked() {
+   return TranslationPoolsAtPercentOfCap(GearUpBackoffPercent()) ||
+@@ -1413,7 +1427,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+       return;
+     }
+   }
+-  if (TranslationPoolsAtPercentOfCap(GearUpBackoffPercent())) {
++  if (TranslationPoolsAtPercentOfCap(GearUpBackoffPercent()) || (skip_heavy && SettleInPlaceEnabled())) {  // apklayer patch (settleinplace)
+     if (TranslationCache::GetInstance()->RearmGearUp(pc, bg_gearup::kCounterNever)) {
+       if (skip_heavy && !g_tier_memory_no_record && tier_memory::Enabled()) {
+         tier_memory::Note(pc, tier_memory::kSettleLite, TierGuestHash(pc));

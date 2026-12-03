@@ -1,0 +1,153 @@
+From 9a74b2cc2963744833863d7d21cdd0a7d70ec9c2 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: atomicsmajor-r13
+
+---
+ .../arm64_to_x86_64/lite_atomics.h            | 18 ++++++
+ .../lite_translate_region_exec_tests.cc       | 61 +++++++++++++++++++
+ .../lite_translator_int_carry_excl.inc        | 10 +--
+ 3 files changed, 85 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 35d77ea..9efd2dc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -131,6 +131,24 @@ inline bool LiteAtomicsLogImmEnabled() {
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_LOGIMM", "berberis.lite_atomics_logimm", &ready, &value);
+ }
+ 
++// apklayer patch (r13 atomicsmajor): berberis.lite_atomics_nolock (env BERBERIS_LITE_ATOMICS_NOLOCK), OFF unless the value is "on" (also off with
++// berberis.lite_atomics=off). The fused LL/SC and compare-exchange code takes the address entry's lock (a LOCKed XCHG on the table line), does its
++// own locked instruction and bumps the counter, so every non-silent fused read-modify-write costs TWO locked instructions plus the spin/unlock code
++// (the original library: one LOCK CMPXCHG, no counters). With nolock the fused code skips the entry lock and the unlock: ONE locked instruction on
++// the data plus a plain `add dword [entry], 1` after it. Not provably equal to the locked form: a peer's LDXR..STXR (which does hold the lock) can
++// miss an ABA sequence of two fused operations that both land between its counter check and its compare-and-swap, and the plain bump of two
++// concurrent fused operations can count once. Every single change of the value is still seen (the peer's compare-and-swap fails on the changed
++// value). Default off for that reason. Tests only: -1 = use the property, 0 = off, 1 = on.
++inline int& LiteAtomicsNolockTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsNolockEnabled() {
++  if (LiteAtomicsNolockTestOverride() >= 0) return LiteAtomicsNolockTestOverride() != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_ATOMICS_NOLOCK", "berberis.lite_atomics_nolock");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 9cac330..bde302c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -1034,6 +1034,67 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscSilentOrAnd) {
+   }
+ }
+ 
++// apklayer patch (r13 atomicsmajor): berberis.lite_atomics_nolock (default off) drops the entry lock and the unlock of the fused code (one locked
++// instruction on the data and a plain counter bump). Registers, memory, monitor and the epoch delta equal the locked form; the code is shorter.
++TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsNolockMatchesAndShrinks) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++    bool is64;
++  };
++  const uint32_t kCbnz12 = 0x35ffffaa;
++  const std::vector<Case> cases = {
++      {"add w", {0x885ffc08, 0x0b010109, 0x880afc09, kCbnz12}, false},
++      {"sub x", {0xc85ffc08, 0xcb010109, 0xc80afc09, kCbnz12}, true},
++      {"orr w", {0x885f7c08, 0x2a010109, 0x880a7c09, kCbnz12}, false},
++      {"eor x", {0xc85f7c08, 0xca010109, 0xc80a7c09, kCbnz12}, true},
++      {"swap w", {0x885f7c08, 0x880a7c09, 0x35ffffca, 0xd503201f}, false},
++  };
++  struct Result {
++    uint64_t x1, x8, x9, x10, mem, resv, epoch;
++    size_t bytes;
++  };
++  auto run = [&](const Case& c, bool nolock) {
++    LiteAtomicsScope scope(true);
++    LiteAtomicsSilentTestOverride() = 0;
++    LiteAtomicsNolockTestOverride() = nolock ? 1 : 0;
++    alignas(8) uint64_t mem = c.is64 ? 0x1122334455667788ULL : 0xAAAAAAAA11223344ULL;
++    alignas(16) uint32_t code[4];
++    for (size_t i = 0; i < 4; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[1] = 0x00F00F0F0F0F00F0ULL;
++    state_.cpu.reservation_address = 0x1234;
++    const GuestAddr start = ToGuestAddr(code);
++    size_t bytes = 0;
++    {
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 16, .allow_dispatch = false});
++      EXPECT_TRUE(ok) << c.name;
++      bytes = mc.install_size();
++    }
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    LiteAtomicsNolockTestOverride() = -1;
++    LiteAtomicsSilentTestOverride() = -1;
++    return Result{state_.cpu.x[1], state_.cpu.x[8], state_.cpu.x[9], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before, bytes};
++  };
++  for (const Case& c : cases) {
++    const Result locked = run(c, false);
++    const Result nolock = run(c, true);
++    EXPECT_EQ(locked.x1, nolock.x1) << c.name;
++    EXPECT_EQ(locked.x8, nolock.x8) << c.name;
++    EXPECT_EQ(locked.x9, nolock.x9) << c.name;
++    EXPECT_EQ(locked.x10, nolock.x10) << c.name;
++    EXPECT_EQ(locked.mem, nolock.mem) << c.name;
++    EXPECT_EQ(locked.resv, nolock.resv) << c.name;
++    EXPECT_EQ(locked.epoch, nolock.epoch) << c.name;
++    EXPECT_EQ(nolock.epoch, ExclEpochTable() ? 1u : 0u) << c.name;
++    if (ExclEpochTable()) EXPECT_LT(nolock.bytes, locked.bytes) << c.name << ": no spin loop and no unlock";
++  }
++}
++
+ // apklayer patch (0215): a DMB right after a fused atomic that ran a locked instruction is redundant (no store in between); after the silent
+ // path (no locked instruction) and after the unfused emulation it is kept.
+ TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsElideTheFollowingDmb) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index a7cbf29..0ca91c2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -396,8 +396,9 @@
+     }
+     if (m.has_logimm) as_.Movq(opr, static_cast<int64_t>(m.logimm));
+ 
++    const bool nolock = excl_table && LiteAtomicsNolockEnabled();  // apklayer patch (r13 atomicsmajor): no entry lock, a plain bump
+     auto unlock = [&]() {
+-      if (excl_table) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
++      if (excl_table && !nolock) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
+     };
+     // Emitted right after the instruction at `recovery` (SetRecoveryPoint was called just before it): the fault-free path jumps over the stub
+     // (JMP keeps the flags), a fault unlocks the entry and exits at the load's pc.
+@@ -445,7 +446,7 @@
+     if (excl_table) {
+       as_.Movq(idx, base);
+       EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
+-      EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
++      if (!nolock) EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215), (r13 atomicsmajor)
+     }
+ 
+     switch (m.op) {
+@@ -589,13 +590,14 @@
+       as_.Jcc(Condition::kNotEqual, *have_old);
+     }
+ 
++    const bool nolock = excl_table && LiteAtomicsNolockEnabled();  // apklayer patch (r13 atomicsmajor): see lite_atomics.h
+     if (excl_table) {  // the entry lock of STXR (exclusive_epoch.h: [0] counter, [1] lock)
+       as_.Movq(idx, base);
+       EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
+-      EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
++      if (!nolock) EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215), (r13 atomicsmajor)
+     }
+     auto unlock = [&]() {
+-      if (excl_table) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
++      if (excl_table && !nolock) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
+     };
+     if (m.has_imm) {
+       as_.Movq(Assembler::rax, static_cast<int64_t>(m.imm));

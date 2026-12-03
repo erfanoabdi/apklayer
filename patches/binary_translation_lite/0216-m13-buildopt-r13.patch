@@ -1,0 +1,25 @@
+From d5e6a83858e34e9faa5aa308c301326954ecf1bd Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: buildopt-r13
+
+---
+ Android.bp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Android.bp b/Android.bp
+index e4f61e7..fac278f 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -690,6 +690,11 @@ cc_library_shared {
+     shared_libs: [
+         "liblog",
+     ],
++    // apklayer patch (r13 buildopt): 734 of the 1085 PLT slots of build 32 are calls from this library to its own exported functions (default
++    // visibility: preemptible, so each call is `call foo@plt; jmp *GOT(foo)`, 17.9 k call sites, a 17 KB .plt competing for L1i/iTLB with the hot
++    // helpers). -Bsymbolic-functions makes the linker bind them at link time (direct calls, the PLT slots go away); nothing interposes this
++    // library's functions (the proxy libraries and the guest call it, never the other way round).
++    ldflags: ["-Wl,-Bsymbolic-functions"],
+     arch: {
+         x86_64: {
+             static_libs: [

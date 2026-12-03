@@ -1,0 +1,476 @@
+From f155892c77ea585e18b362185b3e63e61a7fa456 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:54 +0100
+Subject: [PATCH] m8: inlineleaf (reloc key bit 2048 for lite_inline_far, 1024
+ stays gp_plan_path)
+
+---
+ base/include/berberis/base/guest_ro_map.h     |   7 +
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |   3 +-
+ .../arm64_to_x86_64/lite_translate_region.cc  |  10 +
+ .../lite_translate_region_inline_far_tests.cc | 255 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   4 +
+ .../lite_translator_integer_ctrl.inc          |  61 ++++-
+ .../lite_translator/lite_translate_region.h   |  15 ++
+ 8 files changed, 344 insertions(+), 12 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
+
+diff --git a/base/include/berberis/base/guest_ro_map.h b/base/include/berberis/base/guest_ro_map.h
+index 126a91c..c2901e4 100644
+--- a/base/include/berberis/base/guest_ro_map.h
++++ b/base/include/berberis/base/guest_ro_map.h
+@@ -132,6 +132,13 @@ class GuestRoMap {
+     return true;
+   }
+ 
++  // apklayer patch (r8 inlineleaf): true when [addr, addr + size) is entirely in R and the dependency table has room (half of kMaxDeps: the
++  // folds of ReadIfRo keep priority). The translator then reads guest CODE there (a far inlined leaf callee) and registers the pages.
++  bool IsRoForCode(uint64_t addr, uint64_t size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return deps_.size() < kMaxDeps / 2 && size != 0 && addr + size > addr && CoversLocked(addr, addr + size);
++  }
++
+   // The finished region [code_start, code_end) folded loads from `pages` (addresses >> kDepPageShift, any order). False: a page left R since
+   // `epoch` was read, so the region may hold stale values and must be discarded.
+   bool CommitDeps(uint64_t epoch, uint64_t code_start, uint64_t code_end, const std::vector<uint64_t>& pages) {
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 0ce9d18..2e174a4 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -104,6 +104,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc",  // apklayer patch (0163)
+         "arm64_to_x86_64/lite_translate_region_host_call_tests.cc",  // apklayer patch (0164)
+         "arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc",  // apklayer patch (0165)
++        "arm64_to_x86_64/lite_translate_region_inline_far_tests.cc",  // apklayer patch (r8 inlineleaf)
+         "arm64_to_x86_64/lite_stub_dedup_tests.cc",  // apklayer patch (0167)
+         "arm64_to_x86_64/lite_mem_hints_tests.cc",  // apklayer patch (0175)
+         "arm64_to_x86_64/lite_translate_region_coalesce_tests.cc",  // apklayer patch (0177)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index 3d42907..8b24a9c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -289,7 +289,8 @@ uint64_t LiteRelocKey(GuestAddr start, const LiteTranslateParams& p, uint64_t sw
+   // Every field of LiteTranslateParams but the host addresses (counter_location, counter_threshold_callback: symbols) and end_pc (below).
+   h = Mix(h, (p.allow_dispatch ? 1u : 0u) | (p.allow_chaining ? 2u : 0u) | (p.enable_reg_mapping ? 4u : 0u) | (p.enable_self_profiling ? 8u : 0u) |
+                  (p.allow_in_region_loops ? 16u : 0u) | (p.enable_xmm_map ? 32u : 0u) | (p.hot_cold ? 64u : 0u) | (p.lite_native_call ? 128u : 0u) |
+-                 (p.lite_inline_leaf ? 256u : 0u) | (p.counter_location != nullptr ? 512u : 0u) | (p.gp_plan_path ? 1024u : 0u));
++                 (p.lite_inline_leaf ? 256u : 0u) | (p.counter_location != nullptr ? 512u : 0u) | (p.gp_plan_path ? 1024u : 0u) |
++                 (p.lite_inline_far ? 2048u : 0u));  // apklayer patch (r8 inlineleaf)
+   h = Mix(h, p.xmm_map_force);
+   h = Mix(h, p.xmm_map_mask);
+   h = Mix(h, p.lite_region_max_insns);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 3869c1d..6429f40 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -827,11 +827,21 @@ static std::tuple<bool, GuestAddr> TranslateWithRoDeps(GuestAddr start_pc,
+                                                        bool* folded) {
+   *folded = false;
+   if (!params.ro_fold) {
++    params.lite_inline_far = false;  // apklayer patch (r8 inlineleaf): a far inlined callee needs the dependencies registered below
+     return TryLiteTranslateRegionUncached(start_pc, machine_code, params, nullptr);
+   }
+   const uint64_t epoch = GuestRoMap::Get().Epoch();
+   LiteScratchVec<uint64_t, 4> ro_pages;  // apklayer patch (0208)
++  g_lite_far_inlined = false;  // apklayer patch (r8 inlineleaf)
+   auto result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, &ro_pages);
++  if (!std::get<0>(result) && g_lite_far_inlined) {
++    // apklayer patch (r8 inlineleaf): a failure after (or inside) a far inlined callee: its stop pc may lie below the region start. Translate
++    // again without far inlining; the failure then has the pc the translation without this patch reports.
++    params.lite_inline_far = false;
++    ro_pages.clear();
++    g_lite_far_inlined = false;
++    result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, &ro_pages);
++  }
+   if (std::get<0>(result) && !ro_pages.empty()) {
+     *folded = true;
+     if (!GuestRoMap::Get().CommitDeps(epoch, start_pc, std::get<1>(result), ro_pages)) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
+new file mode 100644
+index 0000000..75c7ab7
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
+@@ -0,0 +1,255 @@
++// apklayer patch (r8 inlineleaf): leaf callees outside the region's guest range are inlined when their bytes are on read-only pages
++// (LiteTranslateParams::lite_inline_far, lite_translator_integer_ctrl.inc TryInlineFarLeaf). Layout of the mmap'ed page pair: page 0 holds the
++// callee (registered with GuestRoMap as a read-only file page by hand), page 1 the caller region. Every run is compared with the interpreter.
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/guest_ro_map.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr size_t kPage = 4096;
++constexpr uint32_t kRet = 0xd65f03c0u;
++constexpr uint32_t kAddX0X0Imm10 = 0x91002800u;  // add x0, x0, #10
++constexpr uint32_t kAddX2X0X1 = 0x8b010002u;     // add x2, x0, x1
++constexpr uint32_t kAddX1X0Imm1 = 0x91000401u;   // add x1, x0, #1
++constexpr uint32_t kLdrX4X5 = 0xf94000a4u;       // ldr x4, [x5]
++constexpr uint32_t kStrX0X5Off8 = 0xf90004a0u;   // str x0, [x5, #8]
++constexpr uint32_t kLdrX4X6 = 0xf94000c4u;       // ldr x4, [x6]
++constexpr uint32_t kNop = 0xd503201fu;
++
++uintptr_t g_fault_rip;
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64LiteInlineFarTest : public ::testing::Test {
++ protected:
++  static constexpr size_t kCalleeAt = 0x100;  // byte offsets inside the pages
++  static constexpr size_t kCallerAt = kPage + 0x40;
++
++  void SetUp() override {
++    LiteTbiLazySetEnabledForTest(0);
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    base_ = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(base_, MAP_FAILED);
++    static uint64_t next_ino = 0x71a0000;
++    ino_ = next_ino++;
++  }
++
++  void TearDown() override {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Unmapped(ToGuestAddr(base_), ToGuestAddr(base_) + 2 * kPage, &deps);
++    munmap(base_, 2 * kPage);
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    LiteTbiLazySetEnabledForTest(-1);
++  }
++
++  void RegisterCalleePageReadOnly() {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Mapped(ToGuestAddr(base_), ToGuestAddr(base_) + kPage, 0xFA2, ino_, /*read_only=*/true, &deps);
++  }
++
++  GuestAddr Callee() const { return ToGuestAddr(base_ + kCalleeAt); }
++  GuestAddr Caller() const { return ToGuestAddr(base_ + kCallerAt); }
++
++  // The callee words at kCalleeAt; the caller at kCallerAt: add x2,x0,x1; bl callee; add x1,x0,#1; nop (end_pc = 4 words).
++  void Write(const std::vector<uint32_t>& callee) {
++    std::memcpy(base_ + kCalleeAt, callee.data(), callee.size() * 4);
++    const int64_t bl_off = static_cast<int64_t>(Callee()) - static_cast<int64_t>(Caller() + 4);
++    const uint32_t caller[] = {kAddX2X0X1, 0x94000000u | static_cast<uint32_t>((bl_off / 4) & 0x3ffffff), kAddX1X0Imm1, kNop};
++    std::memcpy(base_ + kCallerAt, caller, sizeof(caller));
++  }
++
++  struct Result {
++    bool ok;
++    GuestAddr stop;
++    HostCodeAddr host_code;
++  };
++
++  Result Translate(bool far, bool ro_fold = true) {
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(Caller(),
++                                             &mc,
++                                             LiteTranslateParams{.end_pc = Caller() + 16,
++                                                                 .allow_dispatch = false,
++                                                                 .lite_inline_leaf = true,
++                                                                 .lite_inline_far = far,
++                                                                 .ro_fold = ro_fold});
++    return {ok, stop, ok ? GetDefaultCodePoolInstance()->Add(&mc) : 0};
++  }
++
++  void Init(uint64_t x0, uint64_t x1, uint64_t x6) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = x1;
++    state_.cpu.x[5] = ToGuestAddr(&buf_[0]);
++    state_.cpu.x[6] = x6;
++    state_.cpu.x[30] = 0x1234;
++    state_.cpu.flags = 0;
++    state_.cpu.insn_addr = Caller();
++    buf_[0] = 0xdead;
++    buf_[1] = 0x1122334455667788ULL;
++  }
++
++  // Runs the region and the interpreter from the same state up to `expect_pc` and compares registers, flags and the buffer.
++  void CompareWithInterpreter(const Result& r, GuestAddr expect_pc, const char* name) {
++    const uint64_t vals[] = {0, 3, 0x7fffffffffffffffULL, ~0ULL};
++    for (uint64_t x0 : vals) {
++      for (uint64_t x1 : vals) {
++        Init(x0, x1, 0);
++        TestingRunGeneratedCode(&state_, AsHostCode(r.host_code), expect_pc);
++        uint64_t j[31];
++        for (int i = 0; i < 31; i++) j[i] = state_.cpu.x[i];
++        const uint16_t j_flags = state_.cpu.flags & 0xC101;
++        const GuestAddr j_pc = state_.cpu.insn_addr;
++        const uint64_t j_buf[2] = {buf_[0], buf_[1]};
++        Init(x0, x1, 0);
++        int guard = 0;
++        while (state_.cpu.insn_addr != expect_pc && guard++ < 64) InterpretInsn(&state_);
++        ASSERT_LT(guard, 64) << name;
++        EXPECT_EQ(j_pc, expect_pc) << name;
++        for (int i = 0; i < 31; i++) {
++          EXPECT_EQ(j[i], state_.cpu.x[i]) << name << " x" << i << std::hex << " x0=" << x0 << " x1=" << x1;
++        }
++        EXPECT_EQ(j_flags, state_.cpu.flags & 0xC101) << name;
++        EXPECT_EQ(j_buf[0], buf_[0]) << name;
++        EXPECT_EQ(j_buf[1], buf_[1]) << name;
++      }
++    }
++  }
++
++  uint8_t* base_ = nullptr;
++  uint64_t ino_ = 0;
++  uint64_t buf_[2];
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++// A callee below the region (page 0, the region on page 1): inlined, the range stays the caller's four words, x30 holds the return address.
++TEST_F(Arm64LiteInlineFarTest, BackwardCalleeIsInlined) {
++  Write({kAddX0X0Imm10, kLdrX4X5, kStrX0X5Off8, kRet});
++  RegisterCalleePageReadOnly();
++  const Result r = Translate(/*far=*/true);
++  ASSERT_TRUE(r.ok);
++  EXPECT_EQ(r.stop, Caller() + 16);
++  CompareWithInterpreter(r, Caller() + 16, "far backward callee");
++}
++
++// The same code with the switch off, without read-only pages, and without ro_fold (no dependencies could be registered): the BL ends the region.
++TEST_F(Arm64LiteInlineFarTest, NotInlinedWithoutSwitchPagesOrRoFold) {
++  Write({kAddX0X0Imm10, kRet});
++  RegisterCalleePageReadOnly();
++  Result r = Translate(/*far=*/false);
++  ASSERT_TRUE(r.ok);
++  EXPECT_EQ(r.stop, Caller() + 8) << "switch off";
++  r = Translate(/*far=*/true, /*ro_fold=*/false);
++  ASSERT_TRUE(r.ok);
++  EXPECT_EQ(r.stop, Caller() + 8) << "ro_fold off";
++  std::vector<GuestRoMap::CodeRange> deps;
++  GuestRoMap::Get().Unmapped(ToGuestAddr(base_), ToGuestAddr(base_) + kPage, &deps);
++  r = Translate(/*far=*/true);
++  ASSERT_TRUE(r.ok);
++  EXPECT_EQ(r.stop, Caller() + 8) << "page not read-only";
++}
++
++// Callees that are not leaf functions stay plain calls, as in the range inliner.
++TEST_F(Arm64LiteInlineFarTest, NonLeafCalleesAreRejected) {
++  const std::vector<std::vector<uint32_t>> callees = {
++      {0xaa0003feu /* mov x30,x0 */, kRet}, {0x54000040u /* b.eq +8 */, kAddX0X0Imm10, kRet}, {0x94000002u /* bl +8 */, kRet},
++      {kAddX0X0Imm10, 0xd61f0200u /* br x16 */}};
++  RegisterCalleePageReadOnly();
++  for (const auto& callee : callees) {
++    Write(callee);
++    const Result r = Translate(/*far=*/true);
++    ASSERT_TRUE(r.ok);
++    EXPECT_EQ(r.stop, Caller() + 8);
++  }
++}
++
++// A callee whose window (the callee and the look-ahead margin) is not entirely on read-only pages is not inlined.
++TEST_F(Arm64LiteInlineFarTest, CalleeAtPageEndIsRejected) {
++  Write({kAddX0X0Imm10, kRet});
++  std::memcpy(base_ + kPage - 8, base_ + kCalleeAt, 8);  // the callee in the last two words of page 0
++  const GuestAddr callee = ToGuestAddr(base_ + kPage - 8);
++  const int64_t bl_off = static_cast<int64_t>(callee) - static_cast<int64_t>(Caller() + 4);
++  const uint32_t bl = 0x94000000u | static_cast<uint32_t>((bl_off / 4) & 0x3ffffff);
++  std::memcpy(base_ + kCallerAt + 4, &bl, 4);
++  RegisterCalleePageReadOnly();  // page 1 is not registered: the margin after the callee is not read-only
++  const Result r = Translate(/*far=*/true);
++  ASSERT_TRUE(r.ok);
++  EXPECT_EQ(r.stop, Caller() + 8);
++}
++
++// The region depends on the callee's page: when it leaves the read-only set, the region's range is handed back for invalidation.
++TEST_F(Arm64LiteInlineFarTest, RegionIsInvalidatedWhenTheCalleePageChanges) {
++  Write({kAddX0X0Imm10, kRet});
++  RegisterCalleePageReadOnly();
++  const Result r = Translate(/*far=*/true);
++  ASSERT_TRUE(r.ok);
++  ASSERT_EQ(r.stop, Caller() + 16);
++  std::vector<GuestRoMap::CodeRange> deps;
++  EXPECT_TRUE(GuestRoMap::Get().MakeWritable(ToGuestAddr(base_), ToGuestAddr(base_) + kPage, &deps));
++  bool found = false;
++  for (const auto& range : deps) found |= range.first == Caller() && range.second == Caller() + 16;
++  EXPECT_TRUE(found);
++}
++
++// A fault in the callee reports the callee's own pc, with x30 = the return address and the registers written before it flushed.
++TEST_F(Arm64LiteInlineFarTest, FaultInTheCalleeReportsTheCalleePc) {
++  Write({kAddX0X0Imm10, kLdrX4X6, kRet});
++  RegisterCalleePageReadOnly();
++  const Result r = Translate(/*far=*/true);
++  ASSERT_TRUE(r.ok);
++  ASSERT_EQ(r.stop, Caller() + 16);
++  const GuestAddr fault_pc = Callee() + 4;
++  Init(7, 9, /*x6=*/0x10);  // the first page is never mapped
++  g_fault_rip = g_recovery_rip = 0;
++  TestingRunGeneratedCode(&state_, AsHostCode(r.host_code), fault_pc);
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.insn_addr, fault_pc);
++  EXPECT_EQ(state_.cpu.x[30], Caller() + 8);
++  EXPECT_EQ(state_.cpu.x[2], 16u);  // add x2,x0,x1 of the caller
++  EXPECT_EQ(state_.cpu.x[0], 17u);  // add x0,x0,#10 of the callee
++  EXPECT_EQ(state_.cpu.x[4], 0u);
++  // The interpreter agrees.
++  Init(7, 9, 0x10);
++  while (state_.cpu.insn_addr != fault_pc) InterpretInsn(&state_);
++  EXPECT_EQ(state_.cpu.x[0], 17u);
++  EXPECT_EQ(state_.cpu.x[30], Caller() + 8);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 7a30db2..d2e8d20 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -76,6 +76,10 @@ inline thread_local GuestAddr g_lite_lookahead_hi = 0;
+ inline void NoteLiteLookahead(GuestAddr hi) {
+   if (hi > g_lite_lookahead_hi) g_lite_lookahead_hi = hi;
+ }
++// apklayer patch (r8 inlineleaf): set when a pass inlined a leaf callee outside the region's guest range (TryInlineFarLeaf). Reset by
++// TranslateWithRoDeps; a translation that fails with it set is repeated once without far inlining (a failure inside such a callee would report
++// a stop pc below the region start).
++inline thread_local bool g_lite_far_inlined = false;
+ 
+ // apklayer patch (r6-mem): test switches (-1 = follow BERBERIS_LITE_MEM_FOLD / BERBERIS_LITE_BF_NOZERO, 0 = off, 1 = on); defined in
+ // lite_translate_region.cc.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index efdee6f..12dd8c7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -641,6 +641,50 @@
+     return (w & 0x1f) != 30;
+   }
+ 
++  // The number of instructions (RET included) of the leaf function at `target`, 0 if it is none: at most lite_inline_max_insns of them, all
++  // inside [target, limit), plain straight-line code up to a RET x30. Reads only words below `limit`.
++  uint32_t LeafCalleeInsns(GuestAddr target, GuestAddr limit) const {
++    const uint32_t* code = ToHostAddr<const uint32_t>(target);
++    uint32_t n = 0;
++    for (;;) {
++      if (n >= params_.lite_inline_max_insns || target + 4ull * (n + 1) > limit) return 0;
++      const uint32_t w = code[n++];
++      if (w == kRetX30) return n;
++      if (!IsInlinableLeafInsn(w)) return 0;
++    }
++  }
++
++  // apklayer patch (r8 inlineleaf): the leaf callee lies OUTSIDE the region's guest range (entirely below start_pc_, or at/after the range
++  // limit), so the range cannot cover it. Its bytes are read only when [target, target + window) lies on read-only file pages (GuestRoMap::
++  // IsRoForCode, one lookup under the map's lock); the pages go to ro_pages_, which the driver registers as dependencies of the region
++  // (CommitDeps): they leave the set before a write, mprotect, munmap or remap of them takes effect, and the region is then invalidated, exactly
++  // as for a folded constant. The window is the callee plus kFarMarginInsns words: the look-ahead scans of the per-instruction rewriters (merge
++  // runs, dead stores, flags) read a few words past the instruction they translate, never beyond the callee's RET. A region translated this way is
++  // never stored by the relocatable code cache (it has dependencies). Needs ro_fold (without it the driver registers nothing).
++  static constexpr uint32_t kFarMarginInsns = 16;
++  static constexpr uint32_t kFarMaxInsns = 32;
++
++  bool TryInlineFarLeaf(GuestAddr call_pc, GuestAddr target, GuestAddr range_limit) {
++    if (!params_.lite_inline_far || !params_.ro_fold) return false;
++    if (target >= start_pc_ && target < range_limit) return false;  // inside the range: the ordinary path decides
++    const uint32_t max_insns = params_.lite_inline_max_insns < kFarMaxInsns ? params_.lite_inline_max_insns : kFarMaxInsns;
++    if (max_insns == 0) return false;
++    const uint64_t window = 4ull * (max_insns + kFarMarginInsns);
++    if (target < start_pc_ && target + window > start_pc_) return false;  // the window would run into the region
++    if (target + window < target) return false;
++    if (!GuestRoMap::Get().IsRoForCode(target, window)) return false;
++    // The callee must be translatable and end in RET within the window; every word read is below target + 4 * max_insns.
++    const uint32_t n = LeafCalleeInsns(target, target + 4ull * max_insns);
++    if (n == 0 || !CalleeTranslates(target, n - 1)) return false;
++    for (uint64_t page = target >> GuestRoMap::kDepPageShift; page <= (target + window - 1) >> GuestRoMap::kDepPageShift; page++) {
++      if (ro_pages_.empty() || ro_pages_.back() != page) ro_pages_.push_back(page);
++    }
++    g_lite_far_inlined = true;
++    inline_ret_pc_ = call_pc + 4;
++    pc_ = target - 4;  // the driver adds the BL's 4 bytes: the next instruction is the callee's first
++    return true;
++  }
++
+   // Called by Branch(): true if the BL being translated was inlined (the caller then emits nothing).
+   bool TryInlineLeafCall(int32_t offset) {
+     if (!params_.lite_inline_leaf || inline_ret_pc_ != 0 || !success_) return false;
+@@ -648,17 +692,12 @@
+     if ((*ToHostAddr<const uint32_t>(call_pc) & 0xfc000000u) != 0x94000000u) return false;  // BL only, not B
+     const GuestAddr ret_pc = call_pc + 4;
+     const GuestAddr target = call_pc + offset;
+-    if ((target & 3) != 0 || target <= start_pc_ || ret_pc >= params_.end_pc) return false;
+-    const uint32_t* code = ToHostAddr<const uint32_t>(target);
+-    uint32_t n = 0;  // instructions of the callee, RET included
+-    for (;;) {
+-      // apklayer patch (0166): the callee body may extend past a function-entry clamped end_pc, up to inline_end_pc.
+-      const GuestAddr callee_limit = params_.inline_end_pc > params_.end_pc ? params_.inline_end_pc : params_.end_pc;
+-      if (n >= params_.lite_inline_max_insns || target + 4ull * (n + 1) > callee_limit) return false;
+-      const uint32_t w = code[n++];
+-      if (w == kRetX30) break;
+-      if (!IsInlinableLeafInsn(w)) return false;
+-    }
++    if ((target & 3) != 0 || ret_pc >= params_.end_pc || target == start_pc_) return false;
++    // apklayer patch (0166): the callee body may extend past a function-entry clamped end_pc, up to inline_end_pc.
++    const GuestAddr callee_limit = params_.inline_end_pc > params_.end_pc ? params_.inline_end_pc : params_.end_pc;
++    if (target < start_pc_ || target >= callee_limit) return TryInlineFarLeaf(call_pc, target, callee_limit);  // apklayer patch (r8 inlineleaf)
++    const uint32_t n = LeafCalleeInsns(target, callee_limit);
++    if (n == 0) return false;
+     const GuestAddr callee_end = target + 4ull * n;
+     // Inside [start_pc_, call_pc) the callee is already within the region's range; otherwise it extends it (see above).
+     if (callee_end > call_pc && callee_end - start_pc_ > params_.lite_inline_max_span) return false;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 5381aba..133a410 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -49,6 +49,19 @@ inline bool GetLiteInlineLeaf() {
+   return enabled;
+ }
+ 
++// apklayer patch (r8 inlineleaf): leaf callees OUTSIDE the region's guest range (below the region start, or past the range / the span limit),
++// the case of 4 of 5 BL sites in libil2cpp. Their bytes must lie on read-only file pages (GuestRoMap, 0165): the pages are registered as
++// dependencies of the region (they leave the set before any write or unmap can touch them, and the region is invalidated then), so the range
++// needs no cover. OFF unless BERBERIS_LITE_INLINE_FAR=on (property berberis.lite_inline_far=on); needs lite_inline_leaf, ro_fold.
++inline bool GetLiteInlineFar() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_INLINE_FAR", "berberis.lite_inline_far");
++    const char* s = config.get();
++    return s != nullptr && s[0] == 'o' && s[1] == 'n' && s[2] == '\0';
++  }();
++  return enabled;
++}
++
+ inline uint32_t GetLiteInlineMaxInsns() {
+   static const uint32_t value = []() -> uint32_t {
+     static const ConfigStr config("BERBERIS_LITE_INLINE_MAX_INSNS", "berberis.lite_inline_max_insns");
+@@ -379,6 +392,8 @@ struct LiteTranslateParams {
+   bool lite_inline_leaf = GetLiteInlineLeaf();
+   uint32_t lite_inline_max_insns = GetLiteInlineMaxInsns();
+   uint32_t lite_inline_max_span = 16384;
++  // apklayer patch (r8 inlineleaf): see GetLiteInlineFar.
++  bool lite_inline_far = GetLiteInlineFar();
+   // apklayer patch (0135): joins of forward branch edges and if/else diamonds (needs hot_cold: the edges are its cold exits).
+   bool lite_region_join = LiteRegionJoinEnabled();
+   // apklayer patch (0145): see LiteSwitchTableEnabled (ARM64 guest, needs allow_dispatch).

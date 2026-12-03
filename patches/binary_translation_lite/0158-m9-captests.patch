@@ -1,0 +1,1068 @@
+From 46b52ee597b1028a4563f3a3c16df6c3a6dc75c0 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:12 +0100
+Subject: [PATCH] m9: captests
+
+---
+ runtime/arm64/Android.bp                      |   1 +
+ runtime/arm64/code_cap_test.cc                | 691 ++++++++++++++++++
+ runtime/arm64/translator_x86_64.cc            |  31 +-
+ .../berberis/runtime_primitives/code_pool.h   |  67 +-
+ .../runtime_primitives/translation_cache.h    |  10 +-
+ runtime_primitives/translation_cache.cc       |  24 +-
+ runtime_primitives/translation_cache_test.cc  |  46 ++
+ 7 files changed, 859 insertions(+), 11 deletions(-)
+ create mode 100644 runtime/arm64/code_cap_test.cc
+
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index 9aa127f..8285bef 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -70,6 +70,7 @@ cc_test_library {
+             srcs: [
+                 "bg_gearup.cc",  // apklayer patch (0173)
+                 "bg_gearup_test.cc",  // apklayer patch (0173)
++                "code_cap_test.cc",  // apklayer patch (captests)
+                 "func_map.cc",  // apklayer patch (0166)
+                 "func_map_test.cc",  // apklayer patch (0166)
+                 "heavy_predict.cc",  // apklayer patch (0199)
+diff --git a/runtime/arm64/code_cap_test.cc b/runtime/arm64/code_cap_test.cc
+new file mode 100644
+index 0000000..cbd2ef3
+--- /dev/null
++++ b/runtime/arm64/code_cap_test.cc
+@@ -0,0 +1,691 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (captests): end-to-end tests of what the translator does at the translated-code cap (0149 / 0224).
++//
++// The cap is read once by the production code (berberis.code_cap_mb, megabytes), so these tests use the override of code_pool.h
++// (SetCodeCapForTesting: bytes, counted from the pool size at the start of the test). They run real guest code through ExecuteGuest, with the real
++// translator, the real code pools and the real interpreter, and check every result against a model of the guest functions (the guest code only
++// uses add/eor/lsl/mul/subs and branches, so the model is exact): translated and interpreted execution must agree with it.
++//
++// What the cap does (the thresholds are percentages of the cap; "used" = bytes of the default, cold and hot pools):
++//   below 85%   everything: first-gear lite regions, gear-ups (heavy or settled lite), speculative translation, stubs.
++//   85%..100%   first-gear lite regions are still translated; gear-ups (the counter handler and the successors a promoted region pulls) and the
++//               speculative worker stop; the hot lite copy stays and its counter is parked (kCounterNever).
++//   100%        first-gear translation of a new pc does not even decode (TranslateRegion early out): the pc is published as interpreted. An install
++//               that would pass the cap is refused (InstallTranslated returns a null address): the region runs interpreted, the shared stubs stay inline,
++//               a gear-up that cannot install keeps the lite copy (this patch; it used to leave the region interpreted).
++//   Already translated regions are never touched; invalidation frees nothing (the pools only grow), so dead copies keep counting.
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <memory>
++#include <string>
++#include <thread>
++#include <tuple>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntryInterpret, kEntryNotTranslated
++#include "berberis/runtime_primitives/code_layout.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/hot_relocate.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_guest_exec_region.h"
++#include "berberis/test_utils/translation_test.h"
++
++#include "bg_gearup.h"
++#include "speculative_translate.h"
++#include "translator.h"
++
++namespace berberis {
++
++// Defined in runtime/arm64/translator_x86_64.cc with external linkage ("exported for testing only"), no header.
++bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);
++void HandleLiteCounterThresholdForTesting(ThreadState* state);
++void TranslateRegionGearUpForTesting(GuestAddr pc, bool skip_heavy);
++
++namespace {
++
++// ---- exact byte filler -------------------------------------------------------------------------------------------------------------------------
++
++// Adds exactly `bytes` dead bytes to the default pool (align 1: not the compact pool's lanes, so the pool grows by exactly that much).
++void PadPool(size_t bytes) {
++  while (bytes > 0) {
++    const size_t n = std::min<size_t>(bytes, 16384);
++    const std::string pad(n, '\xcc');
++    MachineCode mc;
++    mc.AddSequence(pad.data(), static_cast<uint32_t>(n));
++    const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc, 1);
++    ASSERT_NE(addr, kNullHostCodeAddr);
++    bytes -= n;
++  }
++}
++
++// Fills the pools until the bytes counted by the cap are `target`.
++void PadCapUsedTo(size_t target) {
++  const size_t used = TranslationPoolsCapUsedBytes();
++  if (used < target) {
++    PadPool(target - used);
++  }
++}
++
++// ---- cap hook and policy -----------------------------------------------------------------------------------------------------------------------
++
++class CodeCapPolicy : public ::testing::Test {
++ protected:
++  void TearDown() override { SetCodeCapForTesting(-1); }
++};
++
++TEST_F(CodeCapPolicy, ThresholdsAreExact) {
++  SetCodeCapForTesting(1000, TranslationPoolsUsedBytes());
++  EXPECT_EQ(TranslationPoolsCapUsedBytes(), 0u);
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(1));
++  const size_t refused0 = CodeCapRefusalCount().load();
++  EXPECT_FALSE(TranslationPoolsOverCap(1000));  // exactly the cap fits
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0);
++  EXPECT_TRUE(TranslationPoolsOverCap(1001));
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0 + 1);
++
++  PadPool(849);
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(85));  // gear-ups still run (850 is the threshold)
++  PadPool(1);
++  EXPECT_TRUE(TranslationPoolsAtPercentOfCap(85));  // back-off starts
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(100));
++  EXPECT_FALSE(TranslationPoolsOverCap(150));  // a stub that fits is installed (stubs only look at the cap itself, not at 85%)
++  EXPECT_TRUE(TranslationPoolsOverCap(151));
++
++  PadPool(150);
++  EXPECT_TRUE(TranslationPoolsAtPercentOfCap(100));  // first gear stops
++  EXPECT_FALSE(TranslationPoolsOverCap(0));
++  EXPECT_TRUE(TranslationPoolsOverCap(1));
++}
++
++TEST_F(CodeCapPolicy, NoCapAndRestore) {
++  SetCodeCapForTesting(0, TranslationPoolsUsedBytes());  // 0 = no cap
++  PadPool(4096);
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(85));
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(100));
++  EXPECT_FALSE(TranslationPoolsOverCap(size_t{1} << 40));
++  SetCodeCapForTesting(-1);  // configured cap again (default 1024 MB): the pools of a unit test process are far below it
++  EXPECT_EQ(CodeCapBytes(), static_cast<size_t>(GetCodeCapMb()) << 20);
++  EXPECT_EQ(TranslationPoolsCapUsedBytes(), TranslationPoolsUsedBytes());  // no base any more
++}
++
++// 100 bytes of cap are not 99: the old `cap / 100 * percent` rounded the 100% threshold down by up to 99 bytes.
++TEST_F(CodeCapPolicy, PercentDoesNotRoundDown) {
++  SetCodeCapForTesting(1099, TranslationPoolsUsedBytes());
++  PadPool(1098);
++  EXPECT_FALSE(TranslationPoolsAtPercentOfCap(100));
++  PadPool(1);
++  EXPECT_TRUE(TranslationPoolsAtPercentOfCap(100));
++}
++
++// ---- the guest program -------------------------------------------------------------------------------------------------------------------------
++
++// 2048 guest functions of 32 words each in one mmap'ed buffer, plus a page for the stop address. Function k (slot k):
++//   k % 4 == 1 or 3: n ops, ret.
++//   k % 4 == 0:      n ops, tbnz x2,#0 -> slot k+1, ret. (A conditional exit to a pc nobody translated yet.)
++//   k % 4 == 2:      loop: add x0,x0,#imm; subs x3,x3,#1; b.ne loop; ret (an in-region loop: a gear-up candidate).
++// Ops: add x0,x0,#imm / eor x0,x0,x1 / lsl x0,x0,#3 / mul x0,x0,x2, chosen by k and the position. A slot can be rewritten with another `variant`
++// (different immediates) to test code that changes. Inputs x1, x2, x3; result x0; every function returns to x30 = the stop address.
++constexpr size_t kSlotWords = 32;
++constexpr size_t kSlots = 2048;
++constexpr size_t kCodeBytes = kSlots * kSlotWords * sizeof(uint32_t);
++constexpr size_t kBufBytes = kCodeBytes + 4096;
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kRet = 0xd65f03c0;
++
++unsigned NumOps(size_t k) { return 6 + static_cast<unsigned>(k % 7); }
++unsigned OpKind(size_t k, unsigned i) { return static_cast<unsigned>((k * 5 + i) % 4); }
++uint32_t OpImm(size_t k, unsigned i, unsigned variant) { return static_cast<uint32_t>((k + i + variant * 13) % 97 + 1); }
++
++uint32_t OpWord(size_t k, unsigned i, unsigned variant) {
++  switch (OpKind(k, i)) {
++    case 0:
++      return 0x91000000u | (OpImm(k, i, variant) << 10);  // add x0, x0, #imm
++    case 1:
++      return 0xca010000u;  // eor x0, x0, x1
++    case 2:
++      return 0xd37df000u;  // lsl x0, x0, #3
++    default:
++      return 0x9b027c00u;  // mul x0, x0, x2
++  }
++}
++
++uint64_t ApplyOp(size_t k, unsigned i, unsigned variant, uint64_t x0, uint64_t x1, uint64_t x2) {
++  switch (OpKind(k, i)) {
++    case 0:
++      return x0 + OpImm(k, i, variant);
++    case 1:
++      return x0 ^ x1;
++    case 2:
++      return x0 << 3;
++    default:
++      return x0 * x2;
++  }
++}
++
++class GuestProgram {
++ public:
++  GuestProgram() : variant_(kSlots, 0) {
++    void* p = mmap(nullptr, kBufBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    words_ = p == MAP_FAILED ? nullptr : static_cast<uint32_t*>(p);
++    if (words_ != nullptr) {
++      for (size_t k = 0; k < kSlots; k++) Emit(k);
++    }
++  }
++  ~GuestProgram() {
++    if (words_ != nullptr) munmap(words_, kBufBytes);
++  }
++  GuestProgram(const GuestProgram&) = delete;
++  GuestProgram& operator=(const GuestProgram&) = delete;
++
++  bool ok() const { return words_ != nullptr; }
++  GuestAddr Base() const { return ToGuestAddr(words_); }
++  GuestAddr Addr(size_t k) const { return ToGuestAddr(words_ + k * kSlotWords); }
++  GuestAddr StopPc() const { return Base() + kCodeBytes; }
++
++  // Guest size in bytes of the code of slot k (what the region covers).
++  size_t Bytes(size_t k) const {
++    switch (k % 4) {
++      case 2:
++        return 4 * 4;
++      case 0:
++        return (NumOps(k) + 2) * 4;
++      default:
++        return (NumOps(k) + 1) * 4;
++    }
++  }
++
++  // (Re)writes slot k. Does not invalidate anything: the caller does, like a guest does with `ic ivau`.
++  void Emit(size_t k) {
++    uint32_t* w = words_ + k * kSlotWords;
++    std::fill(w, w + kSlotWords, kNop);
++    const unsigned variant = variant_[k];
++    size_t n = 0;
++    if (k % 4 == 2) {
++      w[n++] = 0x91000000u | ((static_cast<uint32_t>(k % 50) + 1 + variant) << 10);  // add x0, x0, #imm
++      w[n++] = 0xf1000463u;                                                         // subs x3, x3, #1
++      w[n++] = 0x54ffffc1u;                                                         // b.ne .-8 (to the add)
++      w[n++] = kRet;
++      return;
++    }
++    for (unsigned i = 0; i < NumOps(k); i++) w[n++] = OpWord(k, i, variant);
++    if (k % 4 == 0) {
++      const size_t offset_words = kSlotWords - n;  // from the tbnz to the first word of slot k + 1
++      w[n++] = 0x37000002u | ((static_cast<uint32_t>(offset_words) & 0x3fffu) << 5);  // tbnz x2, #0, slot k+1
++    }
++    w[n++] = kRet;
++  }
++
++  void SetVariant(size_t k, unsigned variant) {
++    variant_[k] = static_cast<uint8_t>(variant);
++    Emit(k);
++  }
++
++  // The result x0 of function k. x3 >= 1 for loop functions.
++  uint64_t Model(size_t k, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) const {
++    const unsigned variant = variant_[k];
++    if (k % 4 == 2) {
++      return x0 + static_cast<uint64_t>((k % 50) + 1 + variant) * x3;
++    }
++    for (unsigned i = 0; i < NumOps(k); i++) x0 = ApplyOp(k, i, variant, x0, x1, x2);
++    if (k % 4 == 0 && (x2 & 1) != 0) {
++      return Model(k + 1, x0, x1, x2, x3);
++    }
++    return x0;
++  }
++
++ private:
++  uint32_t* words_ = nullptr;
++  std::vector<uint8_t> variant_;
++};
++
++// Runs function k on the calling thread (a guest thread is attached on first use); true when the result equals the model.
++bool RunAndCheck(const GuestProgram& prog, size_t k, uint64_t x2 = 2) {
++  GuestThread* thread = GetCurrentGuestThread();
++  auto& cpu = thread->state()->cpu;
++  const uint64_t x0 = 0x1234 + k;
++  const uint64_t x1 = 0x9e3779b97f4a7c15ull ^ (k * 0x10001);
++  const uint64_t x3 = 1 + k % 4;
++  cpu.insn_addr = prog.Addr(k);
++  cpu.x[0] = x0;
++  cpu.x[1] = x1;
++  cpu.x[2] = x2;
++  cpu.x[3] = x3;
++  cpu.x[30] = prog.StopPc();
++  ExecuteGuest(thread->state());
++  return cpu.x[0] == prog.Model(k, x0, x1, x2, x3);
++}
++
++TranslationCache* Cache() { return TranslationCache::GetInstance(); }
++bool IsTranslated(const GuestProgram& prog, size_t k) { return Cache()->HasRegionEntryAt(prog.Addr(k)); }
++bool IsInterpreted(const GuestProgram& prog, size_t k) { return Cache()->GetHostCodePtr(prog.Addr(k))->load() == kEntryInterpret; }
++bool IsNotTranslated(const GuestProgram& prog, size_t k) { return Cache()->GetHostCodePtr(prog.Addr(k))->load() == kEntryNotTranslated; }
++GuestCodeEntry* EntryOf(const GuestProgram& prog, size_t k) { return Cache()->LookupGuestCodeEntryUnsafeForTesting(prog.Addr(k)); }
++bool IsLite(const GuestProgram& prog, size_t k) {
++  GuestCodeEntry* entry = EntryOf(prog, k);
++  return entry != nullptr && entry->kind == GuestCodeEntry::Kind::kLiteTranslated && IsTranslated(prog, k);
++}
++
++// Calls the counter-threshold handler for the region at slot k as the lite code does when its hotness counter trips.
++void TripCounter(const GuestProgram& prog, size_t k) {
++  GuestThread* thread = GetCurrentGuestThread();
++  thread->state()->cpu.insn_addr = prog.Addr(k);
++  HandleLiteCounterThresholdForTesting(thread->state());
++}
++
++class CodeCapEndToEnd : public TranslationTest {
++ protected:
++  // 512 KB of cap above the pool size the test starts with.
++  static constexpr size_t kCap = 512 * 1024;
++
++  void SetUp() override {
++    TranslationTest::SetUp();
++    // Deterministic: no background translation. (The other tests of the binary leave both switched off too.)
++    SpeculativeTranslateSetEnabledForTesting(false);
++    bg_gearup::SetEnabledForTesting(false, 4096, &GearUpTranslate);
++    prog_ = std::make_unique<GuestProgram>();
++    ASSERT_TRUE(prog_->ok());
++    exec_ = std::make_unique<ScopedGuestExecRegion>(prog_->Base(), kBufBytes);
++    Cache()->SetStop(prog_->StopPc());
++    // A fresh 4 MB exec region in each translation pool: the pools roll over to a new region at unpredictable moments, and a rollover counts the unused
++    // tail of the old region (up to 4 MB) at once, which would end the test in the middle of a phase.
++    GetDefaultCodePoolInstance()->ResetExecRegion();
++    if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) GetHotCodePoolInstance()->ResetExecRegion();
++    // One function of each kind first: the shared helpers (return resync stub, dispatch tails) are installed before the cap starts counting.
++    for (size_t k = 0; k < 4; k++) ASSERT_TRUE(RunAndCheck(*prog_, k, 3));
++    base_ = TranslationPoolsUsedBytes();
++  }
++
++  void TearDown() override {
++    SetCodeCapForTesting(-1);
++    if (prog_ != nullptr) {
++      Cache()->InvalidateGuestRange(prog_->Base(), prog_->Base() + kBufBytes);
++      Cache()->TestingClearStop(prog_->StopPc());
++    }
++    exec_.reset();
++    prog_.reset();
++    TranslationTest::TearDown();
++  }
++
++  void StartCap(size_t cap = kCap) { SetCodeCapForTesting(static_cast<int64_t>(cap), base_); }
++  size_t Used() const { return TranslationPoolsCapUsedBytes(); }
++  size_t Percent(unsigned p) const { return kCap * p / 100; }
++
++  std::unique_ptr<GuestProgram> prog_;
++  std::unique_ptr<ScopedGuestExecRegion> exec_;
++  size_t base_ = 0;
++};
++
++// (a)+(b)+(c)+(d)+(e): the whole life of a pool that fills up, step by step.
++TEST_F(CodeCapEndToEnd, FillsStepByStep) {
++  const GuestProgram& prog = *prog_;
++  StartCap();
++  const size_t refused0 = CodeCapRefusalCount().load();
++
++  // ---- below 85%: all tiers work. Slots 4..67 run (loops with x3 <= 4: no counter trip), everything is translated.
++  for (size_t k = 4; k < 68; k++) {
++    ASSERT_TRUE(RunAndCheck(prog, k, k % 3)) << "slot " << k;  // x2 = 0, 1, 2: the tbnz of the k % 4 == 0 functions goes both ways
++    EXPECT_TRUE(IsLite(prog, k)) << "slot " << k;
++  }
++  ASSERT_LT(Used(), Percent(85)) << "the test's own translations are larger than expected; raise kCap";
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0);
++
++  // A gear-up below 85% compiles and installs (control of the 85% checks below). Slot 6 is a loop.
++  {
++    const size_t before = Used();
++    HostCodePiece piece{kNullHostCodeAddr, 0};
++    size_t size = 0;
++    GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kLiteTranslated;
++    EXPECT_TRUE(GearUpTranslate(prog.Addr(6), &piece, &size, &kind));
++    EXPECT_NE(piece.code, kNullHostCodeAddr);
++    EXPECT_GT(Used(), before);
++  }
++  // Speculative translation below 85%: the successor (slot 101: the tbnz target of the function in slot 100) is translated ahead.
++  {
++    ASSERT_TRUE(RunAndCheck(prog, 100, 2));  // x2 even: the target is not taken, slot 101 stays untranslated
++    ASSERT_TRUE(IsNotTranslated(prog, 101));
++    SpeculativeTranslateSetEnabledForTesting(true);
++    SpeculativeTranslateNoteRegion(prog.Addr(100), prog.Bytes(100));
++    const size_t published = SpeculativeDrainForTesting();
++    SpeculativeTranslateSetEnabledForTesting(false);
++    EXPECT_GE(published, 1u);
++    EXPECT_TRUE(IsTranslated(prog, 101));
++  }
++
++  // ---- 85%..100%: new pcs are still translated (first gear), gear-ups and speculation have stopped.
++  PadCapUsedTo(Percent(85) + 1);
++  ASSERT_TRUE(TranslationPoolsAtPercentOfCap(85));
++  ASSERT_FALSE(TranslationPoolsAtPercentOfCap(100));
++  std::vector<size_t> phase2;
++  for (size_t k = 200; k < 232; k++) {
++    if (k % 4 == 1) continue;  // the tbnz targets stay untranslated for the chain test below
++    phase2.push_back(k);
++    ASSERT_TRUE(RunAndCheck(prog, k, 2)) << "slot " << k;  // x2 even
++    EXPECT_TRUE(IsLite(prog, k)) << "new pc at 85%+ is translated: slot " << k;
++  }
++  ASSERT_LT(Used(), Percent(100) - 4096) << "phase 2 used up the headroom; raise kCap";
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0);
++
++  {  // the counter handler: no gear-up, the lite copy stays, nothing is installed
++    const size_t before = Used();
++    const HostCodeAddr lite_code = Cache()->GetHostCodePtr(prog.Addr(10))->load();
++    for (size_t k = 6; k < 68; k += 4) {  // the loops of phase 1 (slot 6 has a heavy copy installed by the control above, not published)
++      TripCounter(prog, k);
++      EXPECT_TRUE(IsLite(prog, k)) << "slot " << k;
++    }
++    EXPECT_EQ(Used(), before) << "a gear-up compiled and installed code at 85%";
++    EXPECT_EQ(Cache()->GetHostCodePtr(prog.Addr(10))->load(), lite_code);
++  }
++  {  // speculation: queued, but the worker declines (the successor of slot 220, slot 221, stays untranslated)
++    ASSERT_TRUE(IsNotTranslated(prog, 221));
++    const size_t before = Used();
++    SpeculativeTranslateSetEnabledForTesting(true);
++    SpeculativeTranslateNoteRegion(prog.Addr(220), prog.Bytes(220));
++    const size_t published = SpeculativeDrainForTesting();
++    SpeculativeTranslateSetEnabledForTesting(false);
++    EXPECT_EQ(published, 0u);
++    EXPECT_TRUE(IsNotTranslated(prog, 221));
++    EXPECT_EQ(Used(), before);
++  }
++  {  // stubs only look at the cap itself: still allowed at 85%
++    EXPECT_FALSE(TranslationPoolsOverCap(64));
++    EXPECT_EQ(CodeCapRefusalCount().load(), refused0);
++  }
++
++  // ---- at the cap, install refusal path: the pools have room for less than any region (the early out is not reached: used < cap), so every new pc
++  // is decoded, emitted and refused at the install, and ends interpreted.
++  PadCapUsedTo(kCap - 32);
++  ASSERT_FALSE(TranslationPoolsAtPercentOfCap(100));
++  {
++    const size_t before = Used();
++    const size_t refused_before = CodeCapRefusalCount().load();
++    for (size_t k = 300; k < 332; k++) {
++      ASSERT_TRUE(RunAndCheck(prog, k, k % 3)) << "slot " << k;
++      EXPECT_TRUE(IsInterpreted(prog, k)) << "slot " << k;
++      EXPECT_FALSE(IsTranslated(prog, k)) << "slot " << k;
++    }
++    EXPECT_GE(CodeCapRefusalCount().load(), refused_before + 32) << "every new pc is refused (and counted) at its install";
++    EXPECT_LE(Used(), before + 4096) << "the pools grew at the cap";
++  }
++
++  // ---- at the cap, early-out path: 100% reached, a new pc is not even translated.
++  PadCapUsedTo(kCap);
++  ASSERT_TRUE(TranslationPoolsAtPercentOfCap(100));
++  {
++    const size_t before = Used();
++    const size_t refused_before = CodeCapRefusalCount().load();
++    for (size_t k = 400; k < 432; k++) {
++      ASSERT_TRUE(RunAndCheck(prog, k, k % 3)) << "slot " << k;
++      EXPECT_TRUE(IsInterpreted(prog, k)) << "slot " << k;
++    }
++    EXPECT_EQ(CodeCapRefusalCount().load(), refused_before) << "the early out does not try to install";
++    EXPECT_LE(Used(), before + 4096);
++  }
++
++  // (c) already translated regions keep running translated, and their results stay right.
++  {
++    const size_t before = Used();
++    for (size_t k = 4; k < 68; k++) {
++      ASSERT_TRUE(RunAndCheck(prog, k, (k + 1) % 3)) << "slot " << k;
++      EXPECT_TRUE(IsTranslated(prog, k)) << "slot " << k;
++    }
++    for (size_t k : phase2) {
++      ASSERT_TRUE(RunAndCheck(prog, k, 2)) << "slot " << k;
++      EXPECT_TRUE(IsTranslated(prog, k)) << "slot " << k;
++    }
++    // Chain exits of translated regions into pcs that were never seen: slot k + 1 of the phase-2 functions with k % 4 == 0 (x2 odd takes the tbnz).
++    for (size_t k : phase2) {
++      if (k % 4 != 0) continue;
++      ASSERT_TRUE(IsNotTranslated(prog, k + 1)) << "slot " << k + 1;
++      ASSERT_TRUE(RunAndCheck(prog, k, 3)) << "slot " << k;
++      EXPECT_TRUE(IsTranslated(prog, k)) << "slot " << k;
++      EXPECT_TRUE(IsInterpreted(prog, k + 1)) << "the exit target runs interpreted: slot " << k + 1;
++    }
++    EXPECT_LE(Used(), before + 4096);
++  }
++
++  // (d) the second gear at the cap: heavy and settled lite are both refused; the lite copy stays and is not replaced by an interpreted entry.
++  {
++    const size_t before = Used();
++    const size_t refused_before = CodeCapRefusalCount().load();
++    HostCodePiece piece{kNullHostCodeAddr, 0};
++    size_t size = 0;
++    GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kLiteTranslated;
++    EXPECT_FALSE(GearUpTranslate(prog.Addr(10), &piece, &size, &kind)) << "gear-up installed code at the cap";
++    EXPECT_GT(CodeCapRefusalCount().load(), refused_before);
++
++    for (size_t k : {size_t{14}, size_t{18}}) {
++      const HostCodeAddr lite_code = Cache()->GetHostCodePtr(prog.Addr(k))->load();
++      TranslateRegionGearUpForTesting(prog.Addr(k), /*skip_heavy=*/k == 18);
++      EXPECT_TRUE(IsLite(prog, k)) << "slot " << k << ": the failed gear-up must keep the lite copy";
++      EXPECT_EQ(Cache()->GetHostCodePtr(prog.Addr(k))->load(), lite_code);
++      EXPECT_EQ(EntryOf(prog, k)->invocation_counter, bg_gearup::kCounterNever) << "the counter is parked";
++      ASSERT_TRUE(RunAndCheck(prog, k, 2)) << "slot " << k;
++      EXPECT_TRUE(IsLite(prog, k));
++    }
++    EXPECT_LE(Used(), before + 4096);
++  }
++}
++
++// (f) code that changes at the cap. Invalidation frees nothing: the dead copies keep counting, the new code does not fit and runs interpreted, with
++// the NEW semantics; once there is room again (cap lifted) and the range is invalidated again, it is translated.
++TEST_F(CodeCapEndToEnd, RewrittenCodeAtTheCap) {
++  GuestProgram& prog = *prog_;
++  StartCap();
++  const size_t refused0 = CodeCapRefusalCount().load();
++
++  // Below the cap: rewrite + invalidate + run translates the new code (it fits).
++  for (size_t k = 4; k < 20; k++) ASSERT_TRUE(RunAndCheck(prog, k, 2));
++  prog.SetVariant(9, 1);
++  Cache()->InvalidateGuestRange(prog.Addr(9), prog.Addr(9) + kSlotWords * 4);
++  EXPECT_TRUE(IsNotTranslated(prog, 9));
++  ASSERT_TRUE(RunAndCheck(prog, 9, 2));  // would fail on stale translated code: the old immediates
++  EXPECT_TRUE(IsLite(prog, 9));
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0);
++
++  // At the cap.
++  PadCapUsedTo(kCap);
++  const size_t used_at_cap = Used();
++  ASSERT_GE(used_at_cap, kCap);
++  // A translated function is rewritten: the old code is dead, the new one does not fit.
++  prog.SetVariant(13, 1);
++  Cache()->InvalidateGuestRange(prog.Addr(13), prog.Addr(13) + kSlotWords * 4);
++  EXPECT_TRUE(IsNotTranslated(prog, 13));
++  EXPECT_GE(Used(), used_at_cap) << "the pools do not free dead code";
++  ASSERT_TRUE(RunAndCheck(prog, 13, 2)) << "the interpreter must run the new code";
++  EXPECT_TRUE(IsInterpreted(prog, 13));
++  // An interpreted function is rewritten: the new code is what runs (no stale interpreted entry, no translation).
++  ASSERT_TRUE(RunAndCheck(prog, 700, 2));
++  EXPECT_TRUE(IsInterpreted(prog, 700));
++  prog.SetVariant(700, 2);
++  Cache()->InvalidateGuestRange(prog.Addr(700), prog.Addr(700) + kSlotWords * 4);
++  ASSERT_TRUE(RunAndCheck(prog, 700, 2));
++  EXPECT_TRUE(IsInterpreted(prog, 700));
++  // A rewritten loop (the shape of a hot region), run many times.
++  ASSERT_TRUE(RunAndCheck(prog, 6, 2));
++  prog.SetVariant(6, 3);
++  Cache()->InvalidateGuestRange(prog.Addr(6), prog.Addr(6) + kSlotWords * 4);
++  for (int i = 0; i < 20; i++) ASSERT_TRUE(RunAndCheck(prog, 6, 2));
++  EXPECT_LE(Used(), used_at_cap + 4096);
++
++  // The cap is lifted (a bigger cap): a refused pc stays interpreted until its range is invalidated, then it is translated.
++  StartCap(kCap * 4);
++  prog.SetVariant(13, 2);
++  Cache()->InvalidateGuestRange(prog.Addr(13), prog.Addr(13) + kSlotWords * 4);
++  ASSERT_TRUE(RunAndCheck(prog, 13, 2));
++  EXPECT_TRUE(IsLite(prog, 13));
++  prog.SetVariant(700, 3);
++  Cache()->InvalidateGuestRange(prog.Addr(700), prog.Addr(700) + kSlotWords * 4);
++  ASSERT_TRUE(RunAndCheck(prog, 700, 2));
++  EXPECT_TRUE(IsLite(prog, 700));
++}
++
++// (g) four guest threads translate new pcs and share a few hot ones while the pool crosses 85% and 100%, and a fifth thread keeps gearing the shared
++// loops up. Everything must be correct, and the pools must not overshoot the cap by more than the unavoidable slack.
++TEST_F(CodeCapEndToEnd, ThreadsCrossTheCap) {
++  const GuestProgram& prog = *prog_;
++  constexpr size_t kThreads = 4;
++  constexpr size_t kPerThread = 400;  // 1600 functions of at least ~0.1 KB each: more than the cap below
++  constexpr size_t kThreadCap = 128 * 1024;
++  StartCap(kThreadCap);
++
++  std::atomic<bool> go{false};
++  std::atomic<unsigned> wrong{0};
++  std::atomic<bool> done{false};
++  std::vector<std::thread> threads;
++  for (size_t t = 0; t < kThreads; t++) {
++    threads.emplace_back([&, t] {
++      (void)GetCurrentGuestThread();
++      while (!go.load()) std::this_thread::yield();
++      for (size_t i = 0; i < kPerThread; i++) {
++        const size_t own = 40 + t * kPerThread + i;  // slots 40..1639: distinct per thread
++        const size_t shared = 4 + (i % 32);            // slots 4..35: all threads, translated early, run all the time
++        if (!RunAndCheck(prog, own, (own + i) % 3)) wrong++;
++        if (!RunAndCheck(prog, shared, i % 3)) wrong++;
++      }
++    });
++  }
++  std::thread gearup([&] {
++    (void)GetCurrentGuestThread();
++    while (!go.load()) std::this_thread::yield();
++    for (int round = 0; round < 300 && !done.load(); round++) {
++      for (size_t k = 6; k < 36; k += 4) {  // the shared loops: a no-op once gone (kind != lite), else heavy/settled lite, or refused at the cap
++        TranslateRegionGearUpForTesting(prog.Addr(k), /*skip_heavy=*/(k & 8) != 0);
++      }
++      usleep(200);
++    }
++  });
++  go.store(true);
++  for (auto& t : threads) t.join();
++  done.store(true);
++  gearup.join();
++
++  EXPECT_EQ(wrong.load(), 0u) << "a thread got a wrong result around the cap";
++  // Slack: one region per thread passes the check before the add (a few hundred bytes), each thread's lane chunk is reserved ahead of use, the gear-up
++  // thread installs one more region, plus alignment.
++  const size_t slack = (kThreads + 2) * (kLaneChunkSize + 4096) + 4096;
++  EXPECT_LE(Used(), kThreadCap + slack);
++  // The cap was crossed: some new pcs ran interpreted, some translated.
++  size_t translated = 0, interpreted = 0;
++  for (size_t k = 40; k < 40 + kThreads * kPerThread; k++) {
++    if (IsTranslated(prog, k)) translated++;
++    if (IsInterpreted(prog, k)) interpreted++;
++  }
++  EXPECT_GT(translated, 0u);
++  EXPECT_GT(interpreted, 0u);
++  EXPECT_GT(CodeCapRefusalCount().load(), 0u);
++  // Every function still gives the right result afterwards, translated or interpreted.
++  SetCodeCapForTesting(-1);
++  for (size_t k = 4; k < 36; k++) ASSERT_TRUE(RunAndCheck(prog, k, 1)) << "slot " << k;
++  for (size_t k = 40; k < 40 + kThreads * kPerThread; k += 7) ASSERT_TRUE(RunAndCheck(prog, k, 1)) << "slot " << k;
++}
++
++// ---- the install of InstallTranslated: which pool, and refusal ---------------------------------------------------------------------------------
++
++class CodeCapInstall : public TranslationTest {
++ protected:
++  void TearDown() override {
++    SetCodeCapForTesting(-1);
++    HotAreaBytes().store(saved_hot_area_);
++    TranslationTest::TearDown();
++  }
++  void SetUp() override {
++    TranslationTest::SetUp();
++    saved_hot_area_ = HotAreaBytes().load();
++    // A fresh exec region (a rollover inside the padding would count the unused tail of the old 4 MB region at once).
++    GetDefaultCodePoolInstance()->ResetExecRegion();
++    if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) GetHotCodePoolInstance()->ResetExecRegion();
++  }
++  static HostCodePiece Install(const char* prefix, size_t bytes = 2048) {
++    const std::string code(bytes, '\xcc');  // never executed
++    MachineCode mc;
++    mc.AddSequence(code.data(), static_cast<uint32_t>(bytes));
++    return InstallTranslated(&mc, 0x1000, 4, prefix);
++  }
++  size_t saved_hot_area_ = 0;
++};
++
++// The hot area has its own, smaller cap: lite_hot code beyond it goes to the default pool, heavy code always goes to the hot pool (its limits are the
++// 96 MB heavy budget of the tiering policy and the code cap).
++TEST_F(CodeCapInstall, HotPoolHasItsOwnCap) {
++  if (GetHotCodePoolInstance() == GetDefaultCodePoolInstance() || !GetHotRelocate().on) {
++    GTEST_SKIP() << "no separate hot pool (code_placement nohot or hot_relocate off)";
++  }
++  const size_t hot_cap = GetHotRelocate().cap_bytes;
++  HotAreaBytes().store(hot_cap);  // the hot area is full
++
++  size_t hot0 = GetHotCodePoolInstance()->GetTotalSize();
++  size_t def0 = GetDefaultCodePoolInstance()->GetTotalSize();
++  HostCodePiece lite_hot = Install("lite_hot");
++  ASSERT_NE(lite_hot.code, kNullHostCodeAddr);
++  EXPECT_EQ(GetHotCodePoolInstance()->GetTotalSize(), hot0) << "lite_hot beyond the hot area cap must not grow the hot pool";
++  EXPECT_GE(GetDefaultCodePoolInstance()->GetTotalSize(), def0 + 2048);
++  EXPECT_EQ(HotAreaBytes().load(), hot_cap);
++
++  hot0 = GetHotCodePoolInstance()->GetTotalSize();
++  HostCodePiece heavy = Install("heavy");
++  ASSERT_NE(heavy.code, kNullHostCodeAddr);
++  EXPECT_GE(GetHotCodePoolInstance()->GetTotalSize(), hot0 + 2048) << "heavy code is not limited by the hot area cap";
++  EXPECT_EQ(HotAreaBytes().load(), hot_cap + 2048);
++
++  HotAreaBytes().store(0);  // room again
++  hot0 = GetHotCodePoolInstance()->GetTotalSize();
++  HostCodePiece lite_hot2 = Install("lite_hot");
++  ASSERT_NE(lite_hot2.code, kNullHostCodeAddr);
++  EXPECT_GE(GetHotCodePoolInstance()->GetTotalSize(), hot0 + 2048);
++  EXPECT_EQ(HotAreaBytes().load(), 2048u);
++}
++
++// At the cap no kind of install goes through: a null address, the pools unchanged, the hot area unchanged, every refusal counted.
++TEST_F(CodeCapInstall, RefusedAtTheCap) {
++  SetCodeCapForTesting(256 * 1024, TranslationPoolsUsedBytes());
++  PadCapUsedTo(256 * 1024 - 1024);  // room for less than the 2 KB installs below
++  const size_t used = TranslationPoolsUsedBytes();
++  const size_t hot_area = HotAreaBytes().load();
++  const size_t refused0 = CodeCapRefusalCount().load();
++  for (const char* prefix : {"lite", "lite_range", "lite_hot", "lite_spec", "heavy"}) {
++    const HostCodePiece piece = Install(prefix);
++    EXPECT_EQ(piece.code, kNullHostCodeAddr) << prefix;
++    EXPECT_EQ(piece.size, 0u) << prefix;
++  }
++  EXPECT_EQ(TranslationPoolsUsedBytes(), used);
++  EXPECT_EQ(HotAreaBytes().load(), hot_area);
++  EXPECT_EQ(CodeCapRefusalCount().load(), refused0 + 5);
++  // What still fits is installed (the check is on bytes, not "is the cap reached").
++  const HostCodePiece small = Install("lite", 512);
++  EXPECT_NE(small.code, kNullHostCodeAddr);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index b876901..7d1b0d3 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -183,6 +183,16 @@ void InitTranslatorArch() {
+   }
+ }
+ 
++// apklayer patch (captests): BERBERIS_GEARUP_KEEP_LITE=off / berberis.gearup_keep_lite=off turns the "failed gear-up keeps its lite copy" fix off.
++static bool GearUpKeepLiteEnabled() {
++  static const bool on = []() {
++    static const ConfigStr var("BERBERIS_GEARUP_KEEP_LITE", "berberis.gearup_keep_lite");
++    const char* v = var.get();
++    return !(v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++  }();
++  return on;
++}
++
+ // apklayer patch (tier fix): gear-ups (and the successors they pull) stop when the translation pools hold this percent of the code cap (0149).
+ static constexpr unsigned kGearUpBackoffPercent = 85;
+ 
+@@ -639,11 +649,12 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+ 
+   GuestCodeEntry* entry;
++  HostCodeAddr old_lite_code = kNullHostCodeAddr;  // apklayer patch (captests): the lite copy a gear-up replaces
+   if constexpr (kGear == TranslationGear::kFirst) {
+     entry = cache->AddAndLockForTranslation(pc, 0);
+   } else {
+     CHECK(g_translation_mode == TranslationMode::kTwoGear);
+-    entry = cache->LockForGearUpTranslation(pc);
++    entry = cache->LockForGearUpTranslation(pc, &old_lite_code);
+   }
+   if (!entry) {
+     return;  // translated or being translated (maybe by the speculative worker): single flight, the caller interprets/retries
+@@ -740,6 +751,19 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     }
+   }
+ 
++  // apklayer patch (captests): a gear-up that produced nothing (the code cap refused heavy and settled lite code, or the translation failed) must not
++  // turn the hot region into an interpreted one: the lite copy it replaced is valid and stays the slot (the counter never fires again).
++  // Before this, a gear-up that started below the 85% back-off and met the cap in its install left the region interpreted for good (10-50x slower).
++  // BERBERIS_GEARUP_KEEP_LITE=off / berberis.gearup_keep_lite=off: the old behaviour.
++  if constexpr (kGear == TranslationGear::kSecond) {
++    if (!success && old_lite_code != kNullHostCodeAddr && GearUpKeepLiteEnabled()) {
++      cache->RestoreLiteAfterFailedGearUpAndUnlock(pc, entry, old_lite_code);
++      (void)cache->RearmGearUp(pc, bg_gearup::kCounterNever);
++      g_translation_stats.jit_failures++;
++      g_translation_stats.total_translations++;
++      return;
++    }
++  }
+   if (!success) {
+     host_code_piece = {kEntryInterpret, 0};
+     size = first_insn_size;
+@@ -1067,6 +1091,11 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   g_tier_memory_no_record = false;  // apklayer patch (0194)
+ }
+ 
++// apklayer patch (captests): exported for testing only (code_cap_test.cc). The counter-threshold handler as the lite code calls it, and the synchronous
++// second gear (lock, heavy attempt, settled lite, publish or restore) without the back-off the handler applies near the code cap.
++void HandleLiteCounterThresholdForTesting(ThreadState* state) { berberis_HandleLiteCounterThresholdReached(state); }
++void TranslateRegionGearUpForTesting(GuestAddr pc, bool skip_heavy) { TranslateRegion<TranslationGear::kSecond>(pc, skip_heavy); }
++
+ // apklayer patch (0071): the weak seam of MakeTrampolineCallable (callee names of the gate trace).
+ void GateTraceNoteName(GuestAddr pc, const char* name) { gate_trace::NoteName(pc, name); }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 2fbd409..f1d85a5 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -59,6 +59,7 @@ class CodePool {
+         // region digitalis
+         owner_pid_{getpid()} {
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    PublishTotalSize();  // apklayer patch (captests)
+   }
+         // endregion
+ 
+@@ -119,6 +120,7 @@ class CodePool {
+         // attached (current_address_ still points into it) so previously
+         // installed code stays valid and a later Add can retry.
+         if (!TryResetExecRegion(size)) {
++          PublishTotalSize();  // apklayer patch (captests): PlaceCompact may have given a lane back
+           return kNullHostCodeAddr;
+         }
+         // endregion
+@@ -129,6 +131,7 @@ class CodePool {
+     }
+ 
+     code->Install(&exec_, result, &recovery_map_);
++    PublishTotalSize();  // apklayer patch (captests)
+     PrefaultAhead();  // apklayer patch (0186)
+ 
+     if (IsConfigFlagSet(kPrintCodePoolSize)) {
+@@ -161,6 +164,7 @@ class CodePool {
+     exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+     current_address_ = exec_.begin();
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    PublishTotalSize();  // apklayer patch (captests)
+   }
+ 
+   // region digitalis
+@@ -191,11 +195,15 @@ class CodePool {
+     exec_ = std::move(fresh);
+     current_address_ = exec_.begin();
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    PublishTotalSize();  // apklayer patch (captests)
+     return true;
+   }
+   // endregion
+ 
+-  size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
++  // apklayer patch (captests): readable without the lock (the code cap checks run on every install, from every thread). It used to add detached_size_ and
++  // current_address_ - exec_.begin() unlocked: while a region was swapped it could see the old region counted twice (or a wrapped difference) and
++  // the cap would refuse regions for good (a refused first-gear pc stays interpreted). Now a snapshot published under the lock.
++  size_t GetTotalSize() const { return total_size_.load(std::memory_order_relaxed); }
+ 
+  private:
+   // apklayer patch (0186): only the anonymous factory populates new regions (the ELF-backed prebuilt region and test mocks do not).
+@@ -292,6 +300,12 @@ class CodePool {
+     return nullptr;
+   }
+ 
++  // Called with mutex_ held (or in the constructor) after every change of detached_size_, exec_ or current_address_.
++  void PublishTotalSize() {
++    total_size_.store(detached_size_ + static_cast<size_t>(current_address_ - exec_.begin()), std::memory_order_relaxed);
++  }
++
++  std::atomic<size_t> total_size_{0};  // apklayer patch (captests)
+   bool compact_ = false;
+   unsigned lane_slot_ = kMaxLaneSlots;
+   std::atomic<uint64_t> epoch_{1};
+@@ -355,6 +369,41 @@ inline size_t TranslationPoolsUsedBytes() {
+   return used;
+ }
+ 
++// apklayer patch (captests): the code cap in bytes. berberis.code_cap_mb (read once) unless a test installed an override (SetCodeCapForTesting):
++// the tests need caps of a few hundred KB, and the process-wide pools have already grown by the earlier tests (and roll over to a new 4 MB region at
++// unpredictable moments), so an override also names the pool size the cap counts from. One relaxed load per decision.
++inline std::atomic<int64_t>& CodeCapOverrideBytes() {
++  static std::atomic<int64_t> bytes{-1};
++  return bytes;
++}
++inline std::atomic<size_t>& CodeCapUsedBase() {
++  static std::atomic<size_t> bytes{0};
++  return bytes;
++}
++// Tests: cap_bytes >= 0 replaces the cap (0 = no cap), -1 goes back to the configured one. The cap then counts the pool bytes added since the pools held
++// `used_base` (pass TranslationPoolsUsedBytes() at the start of the test); set the base together with the cap, with no translation running.
++inline void SetCodeCapForTesting(int64_t cap_bytes, size_t used_base = 0) {
++  CodeCapUsedBase().store(cap_bytes >= 0 ? used_base : 0, std::memory_order_relaxed);
++  CodeCapOverrideBytes().store(cap_bytes, std::memory_order_relaxed);
++}
++inline size_t CodeCapBytes() {
++  const int64_t override_bytes = CodeCapOverrideBytes().load(std::memory_order_relaxed);
++  if (override_bytes >= 0) return static_cast<size_t>(override_bytes);
++  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  return cap;
++}
++// Installs refused because they would pass the cap, for tests (CapRefusals() holds the telemetry counts).
++inline std::atomic<size_t>& CodeCapRefusalCount() {
++  static std::atomic<size_t> count{0};
++  return count;
++}
++// The pool bytes the cap is measured against (everything the translation pools hold; in a test, what they gained since its base).
++inline size_t TranslationPoolsCapUsedBytes() {
++  const size_t used = TranslationPoolsUsedBytes();
++  const size_t base = CodeCapUsedBase().load(std::memory_order_relaxed);
++  return used > base ? used - base : 0;
++}
++
+ // apklayer patch (capevict): BERBERIS_CODE_CAP_LITE_PCT / berberis.code_cap_lite_pct, default 0 (off): percent of the cap added as a soft zone in
+ // which plain lite regions are still translated (no heavy, hot copies or stubs), instead of every new pc running interpreted at the cap.
+ inline unsigned CodeCapLitePct() {
+@@ -367,24 +416,26 @@ inline unsigned CodeCapLitePct() {
+ 
+ // True when `extra` more bytes of `kind` would pass the code cap (berberis.code_cap_mb, 0 = no cap). Counts the refusal for the telemetry.
+ inline bool TranslationPoolsOverCap(size_t extra, CapKind kind = CapKind::kOther) {
+-  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  const size_t cap = CodeCapBytes();
+   if (cap == 0) return false;
+-  const bool over = CapRefuses(TranslationPoolsUsedBytes(), extra, cap, CodeCapLitePct(), kind);
+-  if (over) CapRefusals()[CapKindIsPlainLite(kind) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
++  const bool over = CapRefuses(TranslationPoolsCapUsedBytes(), extra, cap, CodeCapLitePct(), kind);
++  if (over) {
++    CapRefusals()[CapKindIsPlainLite(kind) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
++    CodeCapRefusalCount().fetch_add(1, std::memory_order_relaxed);
++  }
+   return over;
+ }
+ 
+ // True when first-gear translation of a new pc is pointless (the pools are at the limit plain lite code may reach).
+ inline bool TranslationPoolsLiteFull() {
+-  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
+-  return CapLiteFull(TranslationPoolsUsedBytes(), cap, CodeCapLitePct());
++  return CapLiteFull(TranslationPoolsCapUsedBytes(), CodeCapBytes(), CodeCapLitePct());
+ }
+ 
+ // True when the pools hold at least `percent` percent of the cap (never with no cap): background and duplicating work backs off here, so the
+ // headroom left is for demand translation.
+ inline bool TranslationPoolsAtPercentOfCap(unsigned percent) {
+-  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
+-  return cap != 0 && TranslationPoolsUsedBytes() >= cap / 100 * percent;
++  const size_t cap = CodeCapBytes();
++  return cap != 0 && TranslationPoolsCapUsedBytes() >= cap * percent / 100;  // apklayer patch (captests): cap / 100 * percent lost up to 99 bytes at 100
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index ae352cf..8d5e06c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -144,7 +144,9 @@ class TranslationCache {
+ 
+   // Locks entry for the given PC for translation if it's currently in LiteTranslated state.
+   // If successful returns the locked entry, otherwise returns nullptr.
+-  [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
++  // apklayer patch (captests): `old_lite_code` (optional) receives the lite copy the slot pointed at before it was locked, for
++  // RestoreLiteAfterFailedGearUpAndUnlock.
++  [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc, HostCodeAddr* old_lite_code = nullptr);
+ 
+   // apklayer patch (0173): background gear-up. Does NOT lock the entry (the lite code keeps running). If pc is a published lite region,
+   // returns true, reports its host code and guest size and stores new_counter into its hotness counter. Under the cache lock.
+@@ -174,6 +176,12 @@ class TranslationCache {
+   // failed or faulted): the entry is erased, the slot goes back to NotTranslated, so the first real execution translates (or interprets) normally.
+   void AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry* entry);
+ 
++  // apklayer patch (captests): the gear-up (entry from LockForGearUpTranslation) produced no code (heavy and settled lite both refused by the code cap,
++  // or failed): the lite copy `lite_code` is the slot again, as before the lock. Nothing is published (the chain registry, the mirrors and the
++  // counters are as the lock left them); the caller re-arms the counter. When the entry was invalidated meanwhile it is dropped like
++  // AbandonTranslationAndUnlock does.
++  void RestoreLiteAfterFailedGearUpAndUnlock(GuestAddr pc, GuestCodeEntry* entry, HostCodeAddr lite_code);
++
+   // ATTENTION: interpreter doesn't handle code that is being wrapped!
+   [[nodiscard]] GuestCodeEntry* AddAndLockForWrapping(GuestAddr pc);
+ 
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index dbfb5e4..e72b8d8 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -170,7 +170,7 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+   return entry;
+ }
+ 
+-GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
++GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc, HostCodeAddr* old_lite_code) {
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207): HotRelocateNoteDead below is serialized by mutex_ as before
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry) {
+@@ -186,6 +186,9 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+ 
+   // apklayer patch (0171): the slot stops pointing at this lite copy now (kEntryTranslating); its replacement goes to the hot pool. The old copy
+   // stays mapped and valid for threads still inside it, only unreferenced (chain sites are re-pointed by RegionChains at publication).
++  if (old_lite_code != nullptr) {
++    *old_lite_code = entry->host_code->load();  // apklayer patch (captests)
++  }
+   HotRelocateNoteDead(entry->host_code->load(), entry->host_size);
+ 
+   LockForTranslationUnsafe(pc, entry);
+@@ -338,6 +341,25 @@ void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry*
+   ShardOf(pc).guest_entries.erase(pc);
+ }
+ 
++// apklayer patch (captests): see the declaration.
++void TranslationCache::RestoreLiteAfterFailedGearUpAndUnlock(GuestAddr pc, GuestCodeEntry* entry, HostCodeAddr lite_code) {
++  PcLock lock(this, pc, /* global */ true);
++  auto current = entry->host_code->load();
++  if (current == kEntryTranslating) {
++    size_t num_erased = ShardOf(pc).translating.erase(entry);
++    CHECK_EQ(num_erased, 1);
++    translating_count_.fetch_sub(1, std::memory_order_seq_cst);
++    // guest_size, host_size, content_hash and the counter were not touched by the lock.
++    entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++    entry->host_code->store(lite_code);
++    return;
++  }
++  // Invalidated while translating: InvalidateEntriesBeingTranslatedUnsafe already took it out of translating_ (as in AbandonTranslationAndUnlock).
++  CHECK_EQ(current, kEntryInvalidating);
++  entry->host_code->store(kEntryNotTranslated);
++  ShardOf(pc).guest_entries.erase(pc);
++}
++
+ GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
+   // This should be relatively rare, don't need a fast pass.
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index cbb55d2..e685d11 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -326,6 +326,52 @@ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+   ASSERT_FALSE(tc.AddAndLockForTranslation(kGuestPC, 0));
+ }
+ 
++// apklayer patch (captests): a gear-up that produced no code (code cap) puts the lite copy back instead of publishing an interpreted entry.
++TEST(TranslationCacheTest, RestoreLiteAfterFailedGearUp) {
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));
++  GuestCodeEntry* entry = tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC);
++  ASSERT_TRUE(entry);
++  entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  entry->invocation_counter = 77;
++
++  HostCodeAddr old_lite = 0;
++  entry = tc.LockForGearUpTranslation(kGuestPC, &old_lite);
++  ASSERT_TRUE(entry);
++  EXPECT_EQ(old_lite, kHostCodeStub);
++  EXPECT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
++  EXPECT_FALSE(tc.LockForGearUpTranslation(kGuestPC));  // single flight
++
++  tc.RestoreLiteAfterFailedGearUpAndUnlock(kGuestPC, entry, old_lite);
++  EXPECT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC)->load());
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_EQ(entry->guest_size, 8u);
++  EXPECT_EQ(entry->host_size, 4u);
++  TranslationCache::GearUpInfo info;
++  EXPECT_TRUE(tc.GetGearUpInfo(kGuestPC, &info));  // a lite region again: it can be gear-up locked and published again
++  EXPECT_TRUE(tc.RearmGearUp(kGuestPC, 5));
++  EXPECT_EQ(entry->invocation_counter, 5u);
++  EXPECT_TRUE(tc.LockForGearUpTranslation(kGuestPC));
++}
++
++// The range was invalidated while the gear-up ran: the entry is dropped like AbandonTranslationAndUnlock does, the old lite copy is not resurrected.
++TEST(TranslationCacheTest, RestoreLiteAfterFailedGearUpInvalidatedMeanwhile) {
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));
++  GuestCodeEntry* entry = tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC);
++  ASSERT_TRUE(entry);
++  entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  HostCodeAddr old_lite = 0;
++  entry = tc.LockForGearUpTranslation(kGuestPC, &old_lite);
++  ASSERT_TRUE(entry);
++
++  tc.InvalidateGuestRange(kGuestPC, kGuestPC + 8);
++  tc.RestoreLiteAfterFailedGearUpAndUnlock(kGuestPC, entry, old_lite);
++  EXPECT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
++  EXPECT_FALSE(tc.LockForGearUpTranslation(kGuestPC));
++  EXPECT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));  // free for a new translation
++}
++
+ TEST(TranslationCacheTest, InvalidateRange) {
+   TranslationCache tc;
+ 

@@ -1,0 +1,163 @@
+From 07bf67675e9a3f1b2ba745d0bef797a0ea3f15fc Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0197
+
+---
+ base/include/berberis/base/telemetry.h             |  4 ++++
+ runtime/arm64/translator_x86_64.cc                 | 10 ++++++----
+ .../berberis/runtime_primitives/region_chain.h     | 13 +++++++++++++
+ runtime_primitives/telemetry.cc                    |  8 +++++++-
+ runtime_primitives/telemetry_test.cc               | 14 ++++++++++++++
+ 5 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 172e84f..4826ecf 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -39,6 +39,10 @@ inline std::atomic<uint64_t> g_worst_trans_ns{0};  // worst single translation s
+ inline std::atomic<uint64_t> g_frame_worst_ns{0};  // worst single translation since the last frame mark
+ 
+ inline bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
++// apklayer patch (0197): the costly part of the telemetry (per-translation wall clock, worst-time CAS, per-region perf-map records with a
++// mutex and a 40 byte record) is on only with berberis.lean_bookkeeping=off, or berberis.telemetry=detail. The counters stay on.
++inline std::atomic<bool> g_detail{false};
++inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
+ inline void Add(Counter c, uint64_t v = 1) {
+   if (Enabled()) g_counters[c].fetch_add(v, std::memory_order_relaxed);
+ }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 7f89cdd..46e5354 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -515,7 +515,7 @@ static void BuildEntrySpecVersion(const RegionChains::SpecJob& job) {
+ }
+ 
+ static void EntrySpecDrain() {
+-  if (!EntrySpecEnabled() || !RegionChains::IsActive()) {
++  if (!EntrySpecEnabled() || !RegionChains::IsActive() || !RegionChains::GetInstance()->MaybeHasSpecRequests()) {  // apklayer patch (0197): no lock when nothing was asked
+     return;
+   }
+   // At most two versions per translation of a region, so the extra latency per guest thread stays bounded.
+@@ -594,7 +594,9 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
+     return;
+   }
+-  const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
++  // apklayer patch (0197): the two clock reads and the worst-time CAS only in detail mode; the counters are always updated (ns = 0).
++  const bool telemetry_on = telemetry::Enabled();
++  const uint64_t telemetry_t0 = telemetry_on && telemetry::Detail() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
+   bool success = false;
+   HostCodePiece host_code_piece{kEntryInterpret, 0};
+   size_t size = first_insn_size;
+@@ -662,10 +664,10 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     kind = kInterpreted;
+   }
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
+-  if (telemetry_t0 != 0) {  // apklayer patch (0176): tier, bytes and wall time of this translation (lock wait included)
++  if (telemetry_on) {  // apklayer patch (0176): tier, bytes and wall time of this translation (lock wait included)
+     telemetry::NoteTranslation(!success ? telemetry::kTierInterp
+                                : kind == kHeavyOptimized ? telemetry::kTierHeavy : telemetry::kTierLite,
+-                               success ? host_code_piece.size : 0, size, telemetry::NowNs() - telemetry_t0,
++                               success ? host_code_piece.size : 0, size, telemetry_t0 != 0 ? telemetry::NowNs() - telemetry_t0 : 0,
+                                kGear == TranslationGear::kSecond);
+   }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 14e19a1..0c3cf1e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -332,8 +332,15 @@ class RegionChains {
+ 
+   // The next specialisation to build (false: none). Skips what is stale, useless or over the limits. The caller translates it OUTSIDE every
+   // lock and reports through OnSpecPublished.
++  // apklayer patch (0197): lock-free hint for the drain after every translation: false = requests_ is empty (set under mutex_, read relaxed).
++  bool MaybeHasSpecRequests() const { return has_requests_.load(std::memory_order_relaxed); }
++
+   bool TakeSpecJob(SpecJob* job) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    struct HintScope {  // runs under mutex_ (destroyed before the lock_guard)
++      RegionChains* self;
++      ~HintScope() { self->has_requests_.store(!self->requests_.empty(), std::memory_order_relaxed); }
++    } hint_scope{this};
+     while (!requests_.empty()) {
+       const SpecRequest request = requests_.back();
+       requests_.pop_back();
+@@ -455,6 +462,10 @@ class RegionChains {
+   // dispatcher exit); the others stay pending (another install of this thread, not published yet).
+   void CollectFresh(GuestAddr pc, HostCodeAddr code, uint32_t host_size, std::vector<SitePtr>* fresh) {
+     auto& pending = PendingChainSites();
++    if (pending.empty()) {  // apklayer patch (0197): most installs have no chain site of this thread pending
++      return;
++    }
++    fresh->reserve(pending.size());
+     const uintptr_t begin = code;
+     const uintptr_t end = begin + host_size;
+     size_t kept = 0;
+@@ -529,6 +540,7 @@ class RegionChains {
+     const uint64_t asked_key = (uint64_t{site->target} << 16) | site->facts;
+     if (requests_.size() < 256 && asked_.size() < 65536 && spec_bytes_ < kSpecBudgetBytes && asked_.insert(asked_key).second) {
+       requests_.push_back(SpecRequest{site->target, site->facts});
++      has_requests_.store(true, std::memory_order_relaxed);  // apklayer patch (0197)
+     }
+     return generic;
+   }
+@@ -602,6 +614,7 @@ class RegionChains {
+   // apklayer patch (0163): region entry-state cache.
+   std::map<GuestAddr, std::vector<Spec>> specs_;     // pc -> specialised versions (<= kMaxSpecVersions), reachable only through chain sites
+   std::unordered_map<GuestAddr, Generic> generics_;  // pc -> the generic lite code last built there
++  std::atomic<bool> has_requests_{false};            // apklayer patch (0197)
+   std::vector<SpecRequest> requests_;                // versions asked for by Apply, taken by TakeSpecJob
+   std::set<uint64_t> asked_;                         // (pc << 16 | facts id) already requested
+   uint64_t spec_bytes_ = 0;                          // host bytes of all versions installed so far
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 05fd0e4..bd09154 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -320,6 +320,12 @@ void Init() {
+   static ConfigStr sig("BERBERIS_TELEMETRY_SIGNAL", "berberis.telemetry.signal");
+   const char* m = mode.get();
+   if (m && strcmp(m, "off") == 0) g_enabled.store(false);
++  {  // apklayer patch (0197): detail (wall clock per translation, perf map records) only when asked for or with lean_bookkeeping=off
++    static ConfigStr lean("BERBERIS_LEAN_BOOKKEEPING", "berberis.lean_bookkeeping");
++    const char* l = lean.get();
++    const bool lean_off = l != nullptr && (strcmp(l, "off") == 0 || strcmp(l, "0") == 0);
++    g_detail.store(lean_off || (m != nullptr && strcmp(m, "detail") == 0));
++  }
+   const char* s = sig.get();
+   g_signal_on = s && strcmp(s, "on") == 0;  // SIGUSR2 dump is opt-in: the guest may use SIGUSR2 itself
+   g_start_ns = NowNs();
+@@ -345,7 +351,7 @@ void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint6
+ }
+ 
+ void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier) {
+-  if (!Enabled()) return;
++  if (!Enabled() || !Detail()) return;  // apklayer patch (0197)
+   std::lock_guard<std::mutex> lock(g_region_mutex);
+   if (g_region_count >= kChunk * kMaxChunks) {
+     g_region_overflow.fetch_add(1, std::memory_order_relaxed);
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 5480e74..2e04e6f 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -34,6 +34,20 @@ TEST(Telemetry, FrameMarkAndRegionDoNotCrash) {
+   FrameMark();
+ }
+ 
++// apklayer patch (0197): the perf-map records are detail; counters are not.
++TEST(Telemetry, LeanSkipsRegionRecordsKeepsCounters) {
++  g_detail.store(false);
++  const uint64_t lite = g_counters[kLite].load();
++  RecordRegion(&g_counters, 16, 0x2000, 8, kTierLite);  // returns before the mutex and the record
++  NoteTranslation(kTierLite, 10, 4, 0, false);
++  EXPECT_EQ(lite + 1, g_counters[kLite].load());
++  EXPECT_FALSE(Detail());
++  g_detail.store(true);
++  EXPECT_TRUE(Detail());
++  RecordRegion(&g_counters, 16, 0x3000, 8, kTierLite);
++  g_detail.store(false);
++}
++
+ TEST(Telemetry, DisabledCountsNothing) {
+   g_enabled.store(false);
+   uint64_t before = g_counters[kInvalidations].load();

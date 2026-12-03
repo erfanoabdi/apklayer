@@ -1,0 +1,275 @@
+From 7a1b7ef74fa3aae4ad0517938f7353310c72edfc Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: deadcopies
+
+---
+ base/include/berberis/base/tier_memory.h      | 13 +++++--
+ base/tier_memory.cc                           | 34 ++++++++++++++++---
+ base/tier_memory_test.cc                      | 32 +++++++++++++++++
+ runtime_primitives/code_placement_test.cc     | 22 ++++++++++++
+ .../runtime_primitives/hot_relocate.h         | 15 ++++++++
+ runtime_primitives/telemetry.cc               |  7 ++++
+ runtime_primitives/translation_cache.cc       |  3 ++
+ 7 files changed, 120 insertions(+), 6 deletions(-)
+
+diff --git a/base/include/berberis/base/tier_memory.h b/base/include/berberis/base/tier_memory.h
+index 07d2bf4..aa3125f 100644
+--- a/base/include/berberis/base/tier_memory.h
++++ b/base/include/berberis/base/tier_memory.h
+@@ -43,8 +43,9 @@ struct Entry {
+ };
+ static_assert(sizeof(Entry) == 24);
+ 
+-constexpr size_t kMaxFileEntries = 4096;
+-constexpr size_t kMaxParsedEntries = 8192;
++constexpr size_t kMaxFileEntries = 4096;  // default capacity of the file; see MaxFileEntries()
++constexpr size_t kMaxParsedEntries = 262144;  // apklayer patch (deadcopies): accepts files written with berberis.tier_memory_max up to kMaxConfigEntries
++constexpr size_t kMaxConfigEntries = 131072;  // upper limit of berberis.tier_memory_max (3 MB file)
+ constexpr size_t kMaxSpeculative = 8192;
+ constexpr size_t kMaxColdEntries = 2048;
+ constexpr uint64_t kColdAgeNs = 15'000'000'000ull;
+@@ -59,6 +60,14 @@ inline uint32_t HashWords(const uint32_t* code, size_t words) {
+ 
+ bool Enabled();
+ 
++// apklayer patch (deadcopies): capacity of the verdict file in entries. A region with a kSettleLite/kHeavy verdict skips the first-gear copy (it is
++// emitted settled in the hot pool, or goes straight to the heavy tier), so no dead lite copy is left in the default pool. The 4096 default covers
++// ~4% of the ~96k gear-ups of an Endfield run; berberis.tier_memory_max / BERBERIS_TIER_MEMORY_MAX raises it (clamped to [4096, kMaxConfigEntries]).
++// Pure parse: nullptr, garbage or a value below 4096 give kMaxFileEntries.
++size_t ParseMaxEntries(const char* value);
++size_t MaxFileEntries();
++void SetMaxFileEntriesForTesting(size_t n);  // 0 = back to the configured value
++
+ // The verdict earlier runs left for the region starting at pc. `hash_at(pc)` is called only when a stored verdict exists and must return the
+ // current HashWords of pc (0 = unreadable); a mismatch (stale verdict) gives kNone. Cheap (one atomic load) when no verdict was loaded.
+ using HashFn = uint32_t (*)(uintptr_t pc);
+diff --git a/base/tier_memory.cc b/base/tier_memory.cc
+index a4f807c..e6a51ad 100644
+--- a/base/tier_memory.cc
++++ b/base/tier_memory.cc
+@@ -42,6 +42,11 @@ constexpr size_t kHeaderSize = 24;
+ constexpr size_t kMaxFileSize = kHeaderSize + kMaxParsedEntries * sizeof(Entry);
+ constexpr uint64_t kWriteIntervalNs = 5'000'000'000ull;
+ constexpr size_t kWriteMinNew = 16;
++// apklayer patch (deadcopies): a large file (a write copies and checksums up to 3 MB on a guest thread, under mu) is written less often.
++constexpr size_t kBigFileEntries = 8192;
++constexpr uint64_t kWriteIntervalBigNs = 30'000'000'000ull;
++constexpr size_t kWriteMinNewBig = 256;
++std::atomic<size_t> g_max_entries_override{0};
+ constexpr const char* kFileName = "berberis_tier_memory.bin";
+ 
+ uint64_t Mix(uint64_t x) {
+@@ -187,7 +192,7 @@ void NoteLocked(State& s, uint64_t key, uint64_t off, Verdict v, uint32_t hash,
+     }
+     return;
+   }
+-  if (s.recorded.size() >= kMaxFileEntries) return;
++  if (s.recorded.size() >= MaxFileEntries()) return;
+   uint8_t runs = 1;
+   auto old = s.loaded_index.find(id);
+   if (old != s.loaded_index.end()) {
+@@ -231,7 +236,7 @@ void Write(State& s) {
+     size_t colds = 0;
+     for (const Entry& e : out) colds += e.verdict == kCold;
+     for (const Entry& e : s.loaded) {
+-      if (out.size() >= kMaxFileEntries) break;
++      if (out.size() >= MaxFileEntries()) break;
+       if (s.rec_index.count(Id(e.key, e.off)) != 0) continue;
+       if (e.verdict == kCold && colds >= kMaxColdEntries) continue;
+       colds += e.verdict == kCold;
+@@ -266,6 +271,26 @@ void Write(State& s) {
+ 
+ bool Enabled() { return ConfigOn(); }
+ 
++size_t ParseMaxEntries(const char* value) {
++  if (value == nullptr) return kMaxFileEntries;
++  char* end = nullptr;
++  const unsigned long n = strtoul(value, &end, 10);
++  if (end == value || *end != '\0' || n < kMaxFileEntries) return kMaxFileEntries;
++  return n > kMaxConfigEntries ? kMaxConfigEntries : static_cast<size_t>(n);
++}
++
++size_t MaxFileEntries() {
++  const size_t o = g_max_entries_override.load(std::memory_order_relaxed);
++  if (o != 0) return o;
++  static const size_t configured = []() {
++    static const ConfigStr config("BERBERIS_TIER_MEMORY_MAX", "berberis.tier_memory_max");
++    return ParseMaxEntries(config.get());
++  }();
++  return configured;
++}
++
++void SetMaxFileEntriesForTesting(size_t n) { g_max_entries_override.store(n, std::memory_order_relaxed); }
++
+ void Serialize(const std::vector<Entry>& entries, std::string* out) {
+   const uint32_t version = kVersion;
+   const uint32_t count = static_cast<uint32_t>(entries.size());
+@@ -346,9 +371,10 @@ void MaybeWrite() {
+   const uint64_t now = NowNs(s);
+   {
+     std::lock_guard<std::mutex> lock(s.mu);
+-    if (now - s.last_write_ns < kWriteIntervalNs) return;
++    const bool big = s.recorded.size() + s.loaded.size() > kBigFileEntries;  // apklayer patch (deadcopies)
++    if (now - s.last_write_ns < (big ? kWriteIntervalBigNs : kWriteIntervalNs)) return;
+     const bool aged = !s.spec.empty() && s.spec.front().second + kColdAgeNs <= now;
+-    if (s.dirty < kWriteMinNew && !aged) return;
++    if (s.dirty < (big ? kWriteMinNewBig : kWriteMinNew) && !aged) return;
+   }
+   JudgeSpeculative(s, now);
+   Write(s);
+diff --git a/base/tier_memory_test.cc b/base/tier_memory_test.cc
+index c1b27f4..4b12b5b 100644
+--- a/base/tier_memory_test.cc
++++ b/base/tier_memory_test.cc
+@@ -170,6 +170,38 @@ TEST_F(TierMemoryTest, OffMeansInert) {
+   EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
+ }
+ 
++TEST(TierMemoryCapacity, ParseClampsAndDefaults) {
++  EXPECT_EQ(ParseMaxEntries(nullptr), kMaxFileEntries);
++  EXPECT_EQ(ParseMaxEntries(""), kMaxFileEntries);
++  EXPECT_EQ(ParseMaxEntries("junk"), kMaxFileEntries);
++  EXPECT_EQ(ParseMaxEntries("12x"), kMaxFileEntries);
++  EXPECT_EQ(ParseMaxEntries("100"), kMaxFileEntries);
++  EXPECT_EQ(ParseMaxEntries("4096"), size_t{4096});
++  EXPECT_EQ(ParseMaxEntries("65536"), size_t{65536});
++  EXPECT_EQ(ParseMaxEntries("99999999"), kMaxConfigEntries);
++  EXPECT_LE(kMaxConfigEntries, kMaxParsedEntries);
++}
++
++// A raised capacity keeps more verdicts than the default 4096 and a file of that size is parsed back.
++TEST_F(TierMemoryTest, RaisedCapacityKeepsMoreVerdicts) {
++  struct Restore {
++    ~Restore() { SetMaxFileEntriesForTesting(0); }
++  } restore;
++  SetMaxFileEntriesForTesting(6);
++  for (uintptr_t i = 0; i < 10; i++) Note(kBase + 0x100 + i * 4, kSettleLite, 0x1234);
++  EXPECT_EQ(RecordedCountForTesting(), 6u);
++  WriteNowForTesting(0);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kSettleLite);
++  EXPECT_EQ(Lookup(kBase + 0x100 + 5 * 4, &FakeHash), kSettleLite);
++  EXPECT_EQ(Lookup(kBase + 0x100 + 6 * 4, &FakeHash), kNone);  // over the capacity: not kept
++  SetMaxFileEntriesForTesting(10);
++  for (uintptr_t i = 0; i < 10; i++) Note(kBase + 0x100 + i * 4, kSettleLite, 0x1234);
++  WriteNowForTesting(0);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100 + 9 * 4, &FakeHash), kSettleLite);
++}
++
+ TEST(TierMemoryHash, NeverZeroAndSensitive) {
+   uint32_t a[4] = {1, 2, 3, 4};
+   uint32_t b[4] = {1, 2, 3, 5};
+diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
+index ffef88f..4e97fbb 100644
+--- a/runtime_primitives/code_placement_test.cc
++++ b/runtime_primitives/code_placement_test.cc
+@@ -144,6 +144,28 @@ TEST(HotRelocate, DeadRangesMergeAcrossPaddingOnly) {
+   EXPECT_EQ(map.dead_bytes(), size_t{0x200 + 0xc00 + 0x40 + 0x11c0});
+ }
+ 
++// apklayer patch (deadcopies): the dead-copy counters of the telemetry line.
++TEST(HotRelocate, DeadCopyStatsCount) {
++  if (!GetHotRelocate().on) GTEST_SKIP();
++  void* m = mmap(nullptr, 16 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(m, MAP_FAILED);
++  const uintptr_t b = reinterpret_cast<uintptr_t>(m);
++  DeadCopyStats& st = GetDeadCopyStats();
++  const size_t n0 = st.copies.load(), bytes0 = st.bytes.load(), cold0 = st.cold_bytes.load();
++  HotRelocateNoteDead(b + 64, 0x200);  // no whole page
++  EXPECT_EQ(st.copies.load(), n0 + 1);
++  EXPECT_EQ(st.bytes.load(), bytes0 + 0x200);
++  EXPECT_EQ(st.cold_bytes.load(), cold0);
++  HotRelocateNoteDead(b + 0x240, 3 * 4096);  // merges with the first: whole pages [b + 0x1000, b + 0x3000)
++  EXPECT_EQ(st.copies.load(), n0 + 2);
++  EXPECT_EQ(st.bytes.load(), bytes0 + 0x200 + 3 * 4096);
++  EXPECT_EQ(st.cold_bytes.load(), cold0 + (GetHotRelocate().cold ? size_t{0x2000} : size_t{0}));
++  HotRelocateNoteDead(0, 100);  // ignored
++  HotRelocateNoteDead(b, 0);
++  EXPECT_EQ(st.copies.load(), n0 + 2);
++  munmap(m, 16 * 4096);
++}
++
+ TEST(HotRelocate, HotAreaCap) {
+   HotAreaBytes().store(0);
+   EXPECT_TRUE(HotAreaHasRoom() || !GetHotRelocate().on);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index 31b66b3..2254c82 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -83,6 +83,18 @@ inline std::atomic<size_t>& HotAreaBytes() {
+   return bytes;
+ }
+ 
++// apklayer patch (deadcopies): what the dead lite copies amount to (telemetry fields dead_n, dead_kb, cold_kb): copies noted dead, their bytes, and the
++// bytes of whole dead pages advised MADV_COLD. Always counted (relaxed adds under the cache's global lock).
++struct DeadCopyStats {
++  std::atomic<size_t> copies{0};
++  std::atomic<size_t> bytes{0};
++  std::atomic<size_t> cold_bytes{0};
++};
++inline DeadCopyStats& GetDeadCopyStats() {
++  static DeadCopyStats stats;
++  return stats;
++}
++
+ inline bool HotAreaHasRoom() {
+   const HotRelocateConfig& cfg = GetHotRelocate();
+   return cfg.on && HotAreaBytes().load(std::memory_order_relaxed) < cfg.cap_bytes;
+@@ -144,6 +156,8 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+   static DeadRangeMap* map = new DeadRangeMap();
+   uintptr_t pb, pe;
+   bool pages;
++  GetDeadCopyStats().copies.fetch_add(1, std::memory_order_relaxed);
++  GetDeadCopyStats().bytes.fetch_add(size, std::memory_order_relaxed);
+   {
+     std::lock_guard<std::mutex> lock(mutex);
+     pages = map->Add(code, size, &pb, &pe);
+@@ -159,6 +173,7 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+     if (pe > pb) {
+       stall::Scope stall_scope("madv-cold", "HotRelocateNoteDead", pe - pb);  // apklayer patch (stall trace): runs under the cache's global lock
+       madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
++      GetDeadCopyStats().cold_bytes.fetch_add(pe - pb, std::memory_order_relaxed);
+     }
+   }
+ }
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 86cdd02..4b7fe18 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/base/maps_snapshot.h"
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (deadcopies)
+ #include "berberis/runtime_primitives/region_chain.h"
+ #include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0210b)
+ 
+@@ -217,6 +218,12 @@ void LogLine(const char* tag = "berberis-telemetry") {
+   //   tr_*, pred_*  tiering policy (0147) and heavy predictor (0199), see tiering_policy.cc
+   //   thr=<threads that translated>/main:<pct of regions>%:<ms>/top:<tid>:<pct of regions>%:<ms>  (ms only with berberis.telemetry=detail)
+   w->Add(" inval_fast=%lu", (unsigned long)C(kInvalFast));
++  {
++    // apklayer patch (deadcopies): lite copies replaced by a gear-up (dead code in the default pool): count, KB, KB of whole pages advised MADV_COLD.
++    const DeadCopyStats& dc = GetDeadCopyStats();
++    w->Add(" dead_n=%lu dead_kb=%lu cold_kb=%lu", (unsigned long)dc.copies.load(std::memory_order_relaxed),
++           (unsigned long)(dc.bytes.load(std::memory_order_relaxed) >> 10), (unsigned long)(dc.cold_bytes.load(std::memory_order_relaxed) >> 10));
++  }
+   if (const TranslationDenseTable* d = TranslationDenseTable::GetInstanceIfCreated()) {
+     // count_/overflow_ are plain fields written under the cache lock: read racily, they are statistics.
+     w->Add(" dense_lines=%u dense_n=%lu dense_ovf=%lu dense_grow=%lu", d->lines(), (unsigned long)d->count(),
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 6e984b8..dbfb5e4 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -230,6 +230,9 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+   if (entry->guest_size != guest_size) {
+     entry->content_hash = 0;
+   }
++  // apklayer patch (deadcopies): the background gear-up replaces the lite copy too (LockForGearUpTranslation noted it only on the synchronous path): same
++  // bookkeeping and MADV_COLD hint on its whole dead pages (content stays valid for threads still inside it).
++  HotRelocateNoteDead(entry->host_code->load(), entry->host_size);
+   entry->host_code->store(code.code);
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;

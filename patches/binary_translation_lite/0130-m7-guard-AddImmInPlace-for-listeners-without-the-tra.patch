@@ -1,0 +1,24 @@
+From dcd6d832c7e1bb71f39bccd43eea785e6ee07f6a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:48:13 +0100
+Subject: [PATCH] m7: guard AddImmInPlace for listeners without the trait
+
+---
+ .../decoder/include/berberis/decoder/arm64/semantics_player.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 2769210..60ae252 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -239,7 +239,9 @@ class SemanticsPlayer {
+       } else {
+         listener_->LoadPair(args.size, base, access_offset, args.rt1, args.rt2, pair_scale, args.is_signed);
+       }
+-      listener_->AddImmInPlace(base, args.offset);
++      if constexpr (ListenerMemFold<SemanticsListener>::value) {
++        listener_->AddImmInPlace(base, args.offset);
++      }
+       SetRegOrSp(args.rn, base);
+       return;
+     }

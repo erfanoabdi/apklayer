@@ -1,0 +1,865 @@
+From 5f7deddde4ffdc5d099184dd462283fad981f1c4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:07 +0100
+Subject: [PATCH] 0133
+
+---
+ .../berberis/decoder/arm64/semantics_player.h |  23 +-
+ .../arm64_to_x86_64/lite_provenance.h         | 176 ++++++++++++
+ .../lite_translate_region_provenance_tests.cc | 269 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |  13 +-
+ .../lite_translator_constprop.inc             |   6 +
+ .../lite_translator_integer_ctrl.inc          |  65 ++++-
+ .../lite_translator_provenance.inc            |  77 +++++
+ 7 files changed, 612 insertions(+), 17 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_provenance.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_provenance_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 340608c..ed8d260 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -17,10 +17,20 @@
+ #ifndef BERBERIS_DECODER_ARM64_SEMANTICS_PLAYER_H_
+ #define BERBERIS_DECODER_ARM64_SEMANTICS_PLAYER_H_
+ 
++#include <type_traits>  // apklayer patch (0133)
++
+ #include "berberis/decoder/arm64/decoder.h"
+ 
+ namespace berberis {
+ 
++// apklayer patch (0133): a listener with `static constexpr bool kFoldPairOffset = true` gets the signed offset of an LDP/STP as the `offset`
++// argument of LoadPair/StorePair (the base register is passed as is: no AddImm). Every other listener keeps the old protocol (offset 0).
++template <class Listener, class = void>
++struct ListenerFoldsPairOffset : std::false_type {};
++template <class Listener>
++struct ListenerFoldsPairOffset<Listener, std::void_t<decltype(Listener::kFoldPairOffset)>>
++    : std::bool_constant<Listener::kFoldPairOffset> {};
++
+ // This class expresses the semantics of ARM64 instructions by calling a sequence of
+ // SemanticsListener callbacks.
+ template <class SemanticsListener>
+@@ -198,11 +208,16 @@ class SemanticsPlayer {
+     //   addr = listener_->AddImm(base, args.offset);
+     // }
+     Register addr = base;
++    int32_t folded_offset = 0;  // apklayer patch (0133)
+     if (args.is_preindex) {
+       addr = listener_->AddImm(base, args.offset);
+     } else if (!args.is_postindex && args.offset != 0) {
+-      // Signed-offset: apply offset without writeback.
+-      addr = listener_->AddImm(base, args.offset);
++      if constexpr (ListenerFoldsPairOffset<SemanticsListener>::value) {
++        folded_offset = args.offset;  // apklayer patch (0133): the listener adds it to each access
++      } else {
++        // Signed-offset: apply offset without writeback.
++        addr = listener_->AddImm(base, args.offset);
++      }
+     }
+ 
+     uint8_t scale = (args.size == Decoder::LoadStoreSize::k64bit) ? 8 : 4;
+@@ -210,9 +225,9 @@ class SemanticsPlayer {
+     if (args.is_store) {
+       Register data1 = GetRegOrZero(args.rt1);
+       Register data2 = GetRegOrZero(args.rt2);
+-      listener_->StorePair(args.size, addr, 0, data1, data2, scale);
++      listener_->StorePair(args.size, addr, folded_offset, data1, data2, scale);
+     } else {
+-      listener_->LoadPair(args.size, addr, 0, args.rt1, args.rt2, scale, args.is_signed);
++      listener_->LoadPair(args.size, addr, folded_offset, args.rt1, args.rt2, scale, args.is_signed);
+     }
+ 
+     // Write back for pre-index and post-index.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_provenance.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_provenance.h
+new file mode 100644
+index 0000000..92709b7
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_provenance.h
+@@ -0,0 +1,176 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0133): pointer provenance for the lite translator (pure logic, no translator dependency).
++//
++// Per guest register the translator keeps a fact about the VALUE the register holds at the point being translated, valid on the straight-line
++// code of a region (no join points but the region start, where every fact is "none"):
++//   kProvTopClear: bits 63..56 are zero (the value is not a TBI-tagged pointer: no mask needed).
++//   kProvSmall:    bits 63..32 are zero (implies kProvTopClear).
++// LiteProvResultFact derives the fact of the register an instruction writes from the instruction word alone and the facts of its source
++// registers, so it does not depend on how the handler emits code; every handler of the covered classes writes through SetReg, which is
++// where the translator evaluates it (the old fact of the written register is dropped there, so an unlisted write can only lose a fact).
++// Off: BERBERIS_LITE_PROVENANCE=off (property berberis.lite_provenance=off).
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_LITE_PROVENANCE_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_LITE_PROVENANCE_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace lite_prov_internal {
++inline std::atomic<int>& EnabledOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++}  // namespace lite_prov_internal
++
++// ON unless BERBERIS_LITE_PROVENANCE=off (property berberis.lite_provenance=off).
++inline bool LiteProvEnabled() {
++  int forced = lite_prov_internal::EnabledOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_PROVENANCE", "berberis.lite_provenance");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void LiteProvSetEnabledForTest(int forced) {  // -1 back to the knob
++  lite_prov_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
++}
++
++enum LiteProvFact : uint8_t { kProvNone = 0, kProvTopClear = 1, kProvSmall = 2 };
++
++// The value of a constant known at translation time.
++inline uint8_t LiteProvFactOfValue(uint64_t value) {
++  return value <= 0xFFFFFFFFull ? kProvSmall : (value >> 56) == 0 ? kProvTopClear : kProvNone;
++}
++
++// The wmask of a logical-immediate encoding (ARM DecodeBitMasks), false for the reserved encodings. Same as LiteTranslator::ConstDecodeLogicalImm
++// (a private static member of the class this header must not depend on).
++inline bool LiteProvDecodeLogicalImm(bool is_64bit, unsigned n, unsigned imms, unsigned immr, uint64_t* out) {
++  if (!is_64bit && n != 0) return false;
++  unsigned x = (n << 6) | (~imms & 0x3Fu);
++  if (x == 0) return false;
++  unsigned len = 31 - __builtin_clz(x);
++  if (len < 1) return false;
++  unsigned esize = 1u << len;
++  unsigned levels = esize - 1;
++  unsigned s = imms & levels;
++  unsigned r = immr & levels;
++  if (s == levels) return false;
++  uint64_t esize_mask = esize == 64 ? ~0ull : ((1ull << esize) - 1);
++  uint64_t welem = (1ull << (s + 1)) - 1;
++  uint64_t elem = r == 0 ? welem : (((welem >> r) | (welem << (esize - r))) & esize_mask);
++  uint64_t value = 0;
++  for (unsigned i = 0; i < 64; i += esize) value |= elem << i;
++  *out = is_64bit ? value : (value & 0xFFFFFFFFull);
++  return true;
++}
++
++// The fact about guest register `reg` (0..30) after the instruction `insn` wrote it (`reg` is the register the translator passes to SetReg
++// while it translates insn). fact_of(r, r31_is_sp) is the fact about source register r BEFORE the instruction (r == 31: SP when r31_is_sp,
++// else XZR). kProvNone when the instruction is not one of the listed classes or does not write `reg` as its destination.
++template <class OperandFact>
++inline uint8_t LiteProvResultFact(uint32_t insn, unsigned reg, OperandFact&& fact_of) {
++  const unsigned rd = insn & 31;
++  const unsigned rn = (insn >> 5) & 31;
++  const unsigned rm = (insn >> 16) & 31;
++  const bool sf = insn >> 31;
++
++  // Base-register writeback of a pre/post-indexed load/store (single or pair, GPR or SIMD): the base moves by less than 4 KiB.
++  const bool single_wb = (insn & 0x3B200000u) == 0x38000000u && (((insn >> 10) & 3) == 1 || ((insn >> 10) & 3) == 3);
++  const bool pair_wb = (insn & 0x3A000000u) == 0x28000000u && (((insn >> 23) & 3) == 1 || ((insn >> 23) & 3) == 3);
++  if ((single_wb || pair_wb) && reg == rn && reg != rd) {
++    return fact_of(rn, true) >= kProvTopClear ? kProvTopClear : kProvNone;
++  }
++  if (reg != rd || rd == 31) return kProvNone;
++
++  if ((insn & 0x1F000000u) == 0x10000000u) return kProvTopClear;  // ADR/ADRP: the pc (a host address) +- 4 GiB
++
++  const unsigned op0 = (insn >> 25) & 0xF;
++  if ((op0 & 0xE) == 0x8 || (op0 & 0x7) == 0x5) {  // data processing, immediate / register
++    if (!sf) return kProvSmall;                      // every W write zero-extends
++    if ((insn & 0x1F800000u) == 0x11000000u && !(insn & 0x20000000u)) {  // ADD/SUB (immediate), no flags
++      return fact_of(rn, true) >= kProvTopClear ? kProvTopClear : kProvNone;
++    }
++    if ((insn & 0x1F800000u) == 0x12000000u) {  // AND/ORR/EOR/ANDS (immediate)
++      const unsigned opc = (insn >> 29) & 3;
++      uint64_t imm;
++      if (!LiteProvDecodeLogicalImm(true, (insn >> 22) & 1, (insn >> 10) & 63, (insn >> 16) & 63, &imm)) return kProvNone;
++      if (opc == 0 || opc == 3) return LiteProvFactOfValue(imm);              // AND: the result is a subset of imm
++      if (opc == 1 && rn == 31) return LiteProvFactOfValue(imm);              // ORR Xd, XZR, #imm
++      return kProvNone;
++    }
++    if ((insn & 0x1F800000u) == 0x12800000u) {  // MOVZ / MOVK
++      const unsigned opc = (insn >> 29) & 3;
++      const unsigned hw = (insn >> 21) & 3;
++      if (opc == 2) return hw <= 1 ? kProvSmall : hw == 2 ? kProvTopClear : kProvNone;
++      if (opc == 3) {
++        const uint8_t old = fact_of(rd, false);
++        if (old == kProvNone || hw == 3) return kProvNone;
++        return (old == kProvSmall && hw <= 1) ? kProvSmall : kProvTopClear;
++      }
++      return kProvNone;  // MOVN
++    }
++    if ((insn & 0xFFC00000u) == 0xD3400000u) {  // UBFM, 64-bit (LSR, UBFX, UBFIZ)
++      const unsigned immr = (insn >> 16) & 63;
++      const unsigned imms = (insn >> 10) & 63;
++      const unsigned top = imms >= immr ? imms - immr + 1 : imms + 1 + (64 - immr);  // the result is below 2^top
++      return top <= 32 ? kProvSmall : top <= 56 ? kProvTopClear : kProvNone;
++    }
++    if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) return fact_of(rm, false);  // ORR Xd, XZR, Xm (MOV)
++    if ((insn & 0xFF200000u) == 0x8B000000u) {  // ADD (shifted register), no flags
++      const unsigned shift_type = (insn >> 22) & 3;
++      const unsigned imm6 = (insn >> 10) & 63;
++      if (shift_type != 0) return kProvNone;
++      const uint8_t fa = fact_of(rn, false);
++      const uint8_t fb = fact_of(rm, false);
++      if (fa >= kProvTopClear && fb == kProvSmall && imm6 <= 24) return kProvTopClear;  // pointer + (index << n)
++      if (fb >= kProvTopClear && imm6 == 0 && fa == kProvSmall) return kProvTopClear;
++      return kProvNone;
++    }
++    if ((insn & 0xFFE00000u) == 0x8B200000u) {  // ADD (extended register), no flags
++      const unsigned option = (insn >> 13) & 7;
++      const unsigned imm3 = (insn >> 10) & 7;
++      if (imm3 > 4) return kProvNone;
++      if (fact_of(rn, true) < kProvTopClear) return kProvNone;
++      if (option != 3 && option != 7) return kProvTopClear;  // a 32-bit or narrower extended index
++      return fact_of(rm, false) == kProvSmall ? kProvTopClear : kProvNone;
++    }
++    return kProvNone;
++  }
++
++  if ((insn & 0x3E000000u) == 0x38000000u) {  // load/store register, GPR (V = 0): unsigned offset, imm9 forms, register offset
++    if (!(insn & 0x01000000u) && (insn & 0x00200000u) && ((insn >> 10) & 3) != 2) return kProvNone;  // atomics, PAC loads
++    const unsigned size = insn >> 30;
++    const unsigned opc = (insn >> 22) & 3;
++    if ((size <= 2 && opc == 1) || (size <= 1 && opc == 3)) return kProvSmall;  // LDRB/LDRH/LDR W, LDRSB/LDRSH to W: zero-extended
++    return kProvNone;
++  }
++  if ((insn & 0x3F000000u) == 0x18000000u) return (insn >> 30) == 0 ? kProvSmall : kProvNone;  // LDR Wt, literal
++  return kProvNone;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_LITE_PROVENANCE_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_provenance_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_provenance_tests.cc
+new file mode 100644
+index 0000000..a67ba02
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_provenance_tests.cc
+@@ -0,0 +1,269 @@
++// apklayer patch (0133): pointer provenance of the lite translator (lite_provenance.h, lite_translator_provenance.inc). The facts must (1) be
++// derived exactly (pure decode tests), (2) never skip a mask for a pointer that can be tagged (a tagged base through an unknown register, a
++// stale fact after a write), (3) leave results unchanged with the switch off, and (4) make the code smaller where a fact exists.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <sys/mman.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_provenance.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kTag = 0xABull << 56;
++
++uint8_t Fact(uint32_t insn, unsigned reg, uint8_t fact_rn = kProvNone, uint8_t fact_rm = kProvNone, uint8_t fact_sp = kProvTopClear) {
++  return LiteProvResultFact(insn, reg, [&](unsigned r, bool r31_is_sp) -> uint8_t {
++    if (r == 31) return r31_is_sp ? fact_sp : kProvSmall;
++    return r == ((insn >> 5) & 31) ? fact_rn : fact_rm;
++  });
++}
++
++TEST(LiteProvenanceTest, WRegisterWritesAreSmallAndPcRelativeIsTopClear) {
++  EXPECT_EQ(Fact(0x0B020020, 0), kProvSmall);       // add w0, w1, w2
++  EXPECT_EQ(Fact(0x2A0503E0, 0), kProvSmall);       // mov w0, w5
++  EXPECT_EQ(Fact(0x11000420, 0), kProvSmall);       // add w0, w1, #1
++  EXPECT_EQ(Fact(0x0B020020, 1), kProvNone);        // not the destination
++  EXPECT_EQ(Fact(0x90000003, 3), kProvTopClear);    // adrp x3, #0
++  EXPECT_EQ(Fact(0x10000041, 1), kProvTopClear);    // adr x1, #8 (bit 31 is op, not sf)
++  EXPECT_EQ(Fact(0xD2800020, 0), kProvSmall);       // movz x0, #1
++  EXPECT_EQ(Fact(0xD2A00020, 0), kProvSmall);       // movz x0, #1, lsl #16
++  EXPECT_EQ(Fact(0xD2C00020, 0), kProvTopClear);    // movz x0, #1, lsl #32
++  EXPECT_EQ(Fact(0xD2E00020, 0), kProvNone);        // movz x0, #1, lsl #48: may be a tag
++  EXPECT_EQ(Fact(0x92800020, 0), kProvNone);        // movn x0, #1
++}
++
++TEST(LiteProvenanceTest, SixtyFourBitDerivations) {
++  EXPECT_EQ(Fact(0x910003E1, 1), kProvTopClear);                              // mov x1, sp
++  EXPECT_EQ(Fact(0x91004020, 0, kProvNone), kProvNone);                       // add x0, x1, #16: x1 unknown
++  EXPECT_EQ(Fact(0x91004020, 0, kProvTopClear), kProvTopClear);               // x1 untagged
++  EXPECT_EQ(Fact(0xB1004020, 0, kProvTopClear), kProvNone);                   // adds: not covered
++  EXPECT_EQ(Fact(0x9240DC01, 1), kProvTopClear);                              // and x1, x0, #0x00ffffffffffffff
++  EXPECT_EQ(Fact(0xD348FC01, 1), kProvTopClear);                              // lsr x1, x0, #8
++  EXPECT_EQ(Fact(0xD360FC01, 1), kProvSmall);                                 // lsr x1, x0, #32
++  EXPECT_EQ(Fact(0xD340FC01, 1), kProvNone);                                  // lsr x1, x0, #0 (= ubfm 0, 63: full width)
++  EXPECT_EQ(Fact(0xAA0103E0, 0, kProvNone, kProvTopClear), kProvTopClear);    // mov x0, x1 copies the fact of x1 (rm = 1 here)
++  EXPECT_EQ(Fact(0x8B020C20, 0, kProvTopClear, kProvSmall), kProvTopClear);   // add x0, x1, x2, lsl #3: pointer + index
++  EXPECT_EQ(Fact(0x8B020C20, 0, kProvTopClear, kProvTopClear), kProvNone);    // two pointers: no fact
++  EXPECT_EQ(Fact(0x8B224BE0, 0), kProvTopClear);                              // add x0, sp, w2, uxtw #2
++}
++
++TEST(LiteProvenanceTest, LoadsAndWritebacks) {
++  EXPECT_EQ(Fact(0x39400020, 0), kProvSmall);   // ldrb w0, [x1]
++  EXPECT_EQ(Fact(0xB9400020, 0), kProvSmall);   // ldr w0, [x1]
++  EXPECT_EQ(Fact(0x39C00020, 0), kProvSmall);   // ldrsb w0, [x1]
++  EXPECT_EQ(Fact(0xF9400020, 0), kProvNone);    // ldr x0, [x1]: a loaded pointer may be tagged
++  EXPECT_EQ(Fact(0xB9800020, 0), kProvNone);    // ldrsw x0, [x1]
++  EXPECT_EQ(Fact(0xF8408420, 0), kProvNone);    // ldr x0, [x1], #8: x0 is a loaded value
++  EXPECT_EQ(Fact(0xF8408420, 1, kProvTopClear), kProvTopClear);  // ... x1 moves by 8
++  EXPECT_EQ(Fact(0xF8408420, 1, kProvNone), kProvNone);
++  EXPECT_EQ(Fact(0xA9C10C22, 1, kProvTopClear), kProvTopClear);  // ldp x2, x3, [x1, #16]! writeback
++  EXPECT_EQ(Fact(0xB8E00020, 0), kProvNone);                     // ldadd (atomic): not a plain load
++}
++
++// ---- translated code ----
++
++class Arm64LiteProvTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    LiteTbiLazySetEnabledForTest(0);  // every access is masked unless provenance says otherwise
++    page_ = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
++    ASSERT_NE(page_, MAP_FAILED);
++  }
++  void TearDown() override {
++    LiteTbiLazySetEnabledForTest(-1);
++    LiteProvSetEnabledForTest(-1);
++    munmap(page_, 4096);
++  }
++
++  // Translates the first n_insns words of `code` (the words after them are data) with provenance on or off.
++  HostCode Translate(const uint32_t* code, size_t n_insns, bool prov, uint32_t* size) {
++    LiteProvSetEnabledForTest(prov ? 1 : 0);
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] =
++        TryLiteTranslateRegion(start, &machine_code, LiteTranslateParams{.end_pc = start + n_insns * 4, .allow_dispatch = false});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + n_insns * 4);
++    *size = machine_code.install_size();
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void Run(HostCode host_code, GuestAddr stop_pc) {
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
++  }
++
++  uint64_t* Cells() { return reinterpret_cast<uint64_t*>(page_ + 64); }
++
++  uint8_t* page_ = nullptr;
++  ThreadState state_{};
++};
++
++TEST_F(Arm64LiteProvTest, WRegisterBaseNeedsNoMaskAndTaggedUnknownBaseStillDoes) {
++  static const uint32_t code[] = {0x2A0003E1,   // mov w1, w0
++                                  0xF9400022};  // ldr x2, [x1]
++  uint32_t size_on = 0, size_off = 0;
++  HostCode on = Translate(code, 2, true, &size_on);
++  HostCode off = Translate(code, 2, false, &size_off);
++  EXPECT_LT(size_on, size_off);
++  Cells()[0] = 0x1122334455667788ULL;
++  for (HostCode host_code : {on, off}) {
++    // Garbage in bits 63..32 (a tag and more) that the W move drops: the address is the low 32 bits.
++    state_.cpu.x[0] = (reinterpret_cast<uint64_t>(Cells()) & 0xFFFFFFFFull) | kTag | (0x12ull << 40);
++    state_.cpu.x[2] = 0;
++    Run(host_code, ToGuestAddr(&code[2]));
++    EXPECT_EQ(state_.cpu.x[1], reinterpret_cast<uint64_t>(Cells()));
++    EXPECT_EQ(state_.cpu.x[2], 0x1122334455667788ULL);
++  }
++  // A 64-bit register of unknown origin holding a tagged pointer must still be masked.
++  static const uint32_t unknown[] = {0xF9400002};  // ldr x2, [x0]
++  uint32_t size = 0;
++  HostCode host_code = Translate(unknown, 1, true, &size);
++  state_.cpu.x[0] = reinterpret_cast<uint64_t>(Cells()) | kTag;
++  Run(host_code, ToGuestAddr(&unknown[1]));
++  EXPECT_EQ(state_.cpu.x[2], 0x1122334455667788ULL);
++}
++
++TEST_F(Arm64LiteProvTest, StaleFactAfterAWriteIsDropped) {
++  static const uint32_t code[] = {0x2A0003E1,   // mov w1, w0          x1 is Small
++                                  0xF9400022,   // ldr x2, [x1]
++                                  0xAA030021,   // orr x1, x1, x3      x1 may be tagged now
++                                  0xF9400024};  // ldr x4, [x1]
++  Cells()[0] = 0x0123456789ABCDEFULL;
++  for (bool prov : {true, false}) {
++    uint32_t size = 0;
++    HostCode host_code = Translate(code, 4, prov, &size);
++    state_.cpu.x[0] = reinterpret_cast<uint64_t>(Cells());
++    state_.cpu.x[3] = kTag;
++    state_.cpu.x[4] = 0;
++    Run(host_code, ToGuestAddr(&code[4]));
++    EXPECT_EQ(state_.cpu.x[2], 0x0123456789ABCDEFULL);
++    EXPECT_EQ(state_.cpu.x[4], 0x0123456789ABCDEFULL) << "prov " << prov;  // the tagged x1 was masked
++  }
++}
++
++TEST_F(Arm64LiteProvTest, AdrAndStackBasesAreUntagged) {
++  static const uint32_t adr[] = {0x10000041,    // adr x1, #8
++                                 0xF9400022,    // ldr x2, [x1]
++                                 0x89ABCDEF, 0x01234567};
++  uint32_t size_on = 0, size_off = 0;
++  HostCode on = Translate(adr, 2, true, &size_on);
++  HostCode off = Translate(adr, 2, false, &size_off);
++  EXPECT_LT(size_on, size_off);
++  for (HostCode host_code : {on, off}) {
++    state_.cpu.x[2] = 0;
++    Run(host_code, ToGuestAddr(&adr[2]));
++    EXPECT_EQ(state_.cpu.x[2], 0x0123456789ABCDEFULL);
++  }
++
++  static const uint32_t stack[] = {0x910003E1,   // mov x1, sp
++                                   0xF9400422};  // ldr x2, [x1, #8]
++  Cells()[1] = 0x5566778899AABBCCULL;
++  on = Translate(stack, 2, true, &size_on);
++  off = Translate(stack, 2, false, &size_off);
++  EXPECT_LT(size_on, size_off);
++  for (HostCode host_code : {on, off}) {
++    state_.cpu.sp = reinterpret_cast<uint64_t>(Cells());
++    state_.cpu.x[2] = 0;
++    Run(host_code, ToGuestAddr(&stack[2]));
++    EXPECT_EQ(state_.cpu.x[2], 0x5566778899AABBCCULL);
++  }
++}
++
++TEST_F(Arm64LiteProvTest, PairOffsetsAreTheDisplacementMaskedAndUnmasked) {
++  static const uint32_t code[] = {0xA9410C02,   // ldp x2, x3, [x0, #16]
++                                  0xA9021404,   // stp x4, x5, [x0, #32]
++                                  0xA9010FE2,   // stp x2, x3, [sp, #16]
++                                  0xA9411FE6};  // ldp x6, x7, [sp, #16]
++  uint32_t size_on = 0, size_off = 0;
++  HostCode on = Translate(code, 4, true, &size_on);
++  HostCode off = Translate(code, 4, false, &size_off);
++  EXPECT_LT(size_on, size_off);
++  for (HostCode host_code : {on, off}) {
++    uint64_t* cells = Cells();
++    for (int i = 0; i < 16; i++) cells[i] = 0x100 + i;
++    state_.cpu.x[0] = reinterpret_cast<uint64_t>(cells) | kTag;  // tagged: masked, the displacement added to the masked base
++    state_.cpu.x[4] = 0xAAAA;
++    state_.cpu.x[5] = 0xBBBB;
++    state_.cpu.sp = reinterpret_cast<uint64_t>(cells + 8);
++    Run(host_code, ToGuestAddr(&code[4]));
++    EXPECT_EQ(state_.cpu.x[2], 0x102u);
++    EXPECT_EQ(state_.cpu.x[3], 0x103u);
++    EXPECT_EQ(cells[4], 0xAAAAu);
++    EXPECT_EQ(cells[5], 0xBBBBu);
++    EXPECT_EQ(cells[10], 0x102u);  // sp + 16 = cells + 10
++    EXPECT_EQ(cells[11], 0x103u);
++    EXPECT_EQ(state_.cpu.x[6], 0x102u);
++    EXPECT_EQ(state_.cpu.x[7], 0x103u);
++  }
++}
++
++TEST_F(Arm64LiteProvTest, RegisterOffsetAccessIsOneOperandForANarrowIndex) {
++  static const uint32_t code[] = {0x2A0503E0,   // mov w0, w5           x0 Small
++                                  0xF8615802,   // ldr x2, [x0, w1, uxtw #3]
++                                  0xF8617803,   // ldr x3, [x0, x1, lsl #3]   (64-bit index of unknown origin: masked path)
++                                  0xF861D804,   // ldr x4, [x0, w1, sxtw #3]
++                                  0xF8215806};  // str x6, [x0, w1, uxtw #3]
++  uint32_t size_on = 0, size_off = 0;
++  HostCode on = Translate(code, 5, true, &size_on);
++  HostCode off = Translate(code, 5, false, &size_off);
++  EXPECT_LT(size_on, size_off);
++  for (HostCode host_code : {on, off}) {
++    uint64_t* cells = Cells();
++    for (int i = 0; i < 8; i++) cells[i] = 0x200 + i;
++    state_.cpu.x[5] = reinterpret_cast<uint64_t>(cells) | (0xAB12ull << 40);  // garbage above bit 32: the W move drops it
++    state_.cpu.x[1] = 3;
++    state_.cpu.x[6] = 0x7777;
++    Run(host_code, ToGuestAddr(&code[5]));
++    EXPECT_EQ(state_.cpu.x[2], 0x203u);
++    EXPECT_EQ(state_.cpu.x[3], 0x203u);
++    EXPECT_EQ(state_.cpu.x[4], 0x203u);
++    EXPECT_EQ(cells[3], 0x7777u);
++  }
++  static const uint32_t negative[] = {0x2A0503E0, 0xF861D804};  // mov w0, w5; ldr x4, [x0, w1, sxtw #3]
++  HostCode host_code = Translate(negative, 2, true, &size_on);
++  uint64_t* cells = Cells();
++  cells[0] = 0x31;
++  state_.cpu.x[5] = reinterpret_cast<uint64_t>(cells + 4);
++  state_.cpu.x[1] = 0xFFFFFFFCull;  // w1 = -4
++  Run(host_code, ToGuestAddr(&negative[2]));
++  EXPECT_EQ(state_.cpu.x[4], 0x31u);
++}
++
++// The 0115 masked-base cache must not survive a write that const-prop (0130) makes without SetReg (found while writing 0133).
++TEST_F(Arm64LiteProvTest, MaskedBaseCacheIsInvalidatedByAConstPropDirectAdd) {
++  static const uint32_t code[] = {0xF9400022, 0x910004C6,   // ldr x2, [x1]; add x6, x6, #1
++                                  0xF9400022, 0x910004C6,   // (the second use)
++                                  0xF9400022, 0x910004C6,   // (the third use fills the cache)
++                                  0xD2800105,               // movz x5, #8 (a known constant)
++                                  0x8B050021,               // add x1, x1, x5 (direct write of x1)
++                                  0xF9400023};              // ldr x3, [x1]
++  uint64_t* cells = Cells();
++  cells[0] = 0x1111;
++  cells[1] = 0x2222;
++  for (bool prov : {true, false}) {
++    uint32_t size = 0;
++    HostCode host_code = Translate(code, 9, prov, &size);
++    state_.cpu.x[1] = reinterpret_cast<uint64_t>(cells) | kTag;  // tagged: every access goes through the masked copy
++    Run(host_code, ToGuestAddr(&code[9]));
++    EXPECT_EQ(state_.cpu.x[2], 0x1111u);
++    EXPECT_EQ(state_.cpu.x[3], 0x2222u) << "prov " << prov;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5eda488..5a0e40f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ 
++#include <algorithm>  // apklayer patch (0133)
+ #include <bitset>
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (0021): strcmp
+@@ -40,6 +41,7 @@
+ #include "berberis/runtime_primitives/platform.h"
+ 
+ #include "allocator.h"
++#include "lite_provenance.h"  // apklayer patch (0133)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
+ 
+@@ -126,8 +128,10 @@ class LiteTranslator {
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
+-    KillConst(reg);  // apklayer patch (0130): the guest register no longer holds a known constant
++    const uint8_t prov_fact = ProvDerive(reg);  // apklayer patch (0133): from the facts before this write
++    KillConst(reg);  // apklayer patch (0130): the guest register no longer holds a known constant (also drops its 0133 fact, 0115 cache)
+     TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
++    ProvSet(reg, prov_fact);  // apklayer patch (0133)
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+       if (success()) {
+@@ -152,6 +156,8 @@ class LiteTranslator {
+   // when modified. It used to be reloaded from ThreadState into a temp for every access (9% of UnityMain's translated time in Endfield).
+   // The result is read-only, as GetReg's.
+   static constexpr unsigned kSpSlot = kNumGuestRegs;
++  // apklayer patch (0133): tells SemanticsPlayer to pass an LDP/STP signed offset to LoadPair/StorePair instead of computing the address.
++  static constexpr bool kFoldPairOffset = true;
+   static constexpr unsigned kNumSlots = kNumGuestRegs + 1;
+   static int32_t SlotOffset(unsigned i) {
+     return i == kSpSlot ? static_cast<int32_t>(offsetof(ThreadState, cpu.sp))
+@@ -300,6 +306,8 @@ class LiteTranslator {
+ #include "lite_translator_integer_ctrl.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+ #include "lite_translator_constprop.inc"
++  // pointer provenance (see lite_translator_provenance.inc; apklayer patch 0133).
++#include "lite_translator_provenance.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+ #include "lite_translator_simd_fp_misc.inc"
+   // scalar floating-point handlers (see lite_translator_fp_scalar.inc).
+@@ -1049,6 +1057,9 @@ class LiteTranslator {
+   };
+   TbiCacheEntry tbi_cache_[1];
+   uint8_t tbi_uses_[kNumSlots] = {};
++  // apklayer patch (0133): provenance facts per guest register (lite_translator_provenance.inc), empty at the region start.
++  bool prov_enabled_ = LiteProvEnabled();
++  uint8_t prov_[kNumSlots] = {};
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index cd93792..57f0c82 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -66,6 +66,8 @@
+   void KillConst(unsigned slot) {
+     const_known_[slot] = false;
+     const_lazy_[slot] = false;
++    if (slot < kNumSlots) prov_[slot] = kProvNone;  // apklayer patch (0133): the write also ends the provenance fact ...
++    TbiInvalidate(slot);                            // ... and the 0115 masked copy (the direct writes below bypass SetReg)
+   }
+ 
+   // Writes the constant of a lazy slot into its host register and makes the slot known-but-real.
+@@ -93,6 +95,8 @@
+   // The guest register `slot` (< 31) now holds `value`, known at translation time. Emits nothing when the register is mapped (lazy).
+   void SetConst(unsigned slot, uint64_t value) {
+     bool mapped = IsRegMappingEnabled();
++    prov_[slot] = kProvNone;  // apklayer patch (0133): the constant itself is the fact now (ProvFactOfSlot) ...
++    TbiInvalidate(slot);      // ... and a 0115 masked copy of the old value is stale
+     if (mapped) {
+       GetMappedRegisterOrMap(slot);
+       if (!success()) mapped = false;  // pool full (GetMappedRegisterOrMap cleared success_, restored below)
+@@ -441,8 +445,10 @@
+         as_.Addl(dst, disp);
+       }
+       if (direct) {
++        const uint8_t prov_fact = ProvDerive(rd);  // apklayer patch (0133): before KillConst drops the old fact (a const operand is a fact too)
+         gp_maintainer_.NoticeModified(rd);
+         KillConst(rd);
++        ProvSet(rd, prov_fact);
+       } else {
+         SetReg(rd, dst);
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 91b91a8..311d7fd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -214,6 +214,8 @@
+     Register addr = AllocTempReg();
+     EmitMovImm(addr, target);
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
++    // apklayer patch (0133): the address is the pc of this instruction +- 1 MiB, a host code address: never tagged.
++    if (prov_enabled_) return LoadUntagged(size, is_signed, is_64bit_target, addr, 0);
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
+@@ -646,8 +648,10 @@
+   // apklayer patch (0128): and so does every other base while LazyTbiUnmasked() (the code at this pc never met a tagged pointer): the access
+   // is emitted with the base register itself; a tagged pointer then raises #GP, the fault path (base/lite_tbi_lazy.h, guest_signal_handling.cc)
+   // invalidates this region and the retranslation masks the instruction. The result is only read (a mapped guest register or a temporary).
++  // apklayer patch (0133): and so does a base with the provenance fact "top byte clear" (ProvUntagged: derived from SP, ADR/ADRP, a mask, a W write,
++  // a 32-bit load, ... see lite_translator_provenance.inc), whether or not 0128's table has seen a tag at this pc.
+   Register ApplyTbiUnlessSp(Register base) {
+-    if (IsSpTemp(base) || LazyTbiUnmasked()) return base;
++    if (IsSpTemp(base) || LazyTbiUnmasked() || ProvUntagged(base)) return base;  // apklayer patch (0133): ... or base is provably untagged
+     if (Register cached = TbiCachedMask(base); cached != no_register) return cached;
+     return ApplyTbi(base);
+   }
+@@ -758,11 +762,15 @@
+                         bool is_64bit_target,
+                         Register masked,
+                         int32_t offset) {
++    return LoadMem(size, is_signed, is_64bit_target, Assembler::Operand{.base = masked, .disp = offset});
++  }
++
++  // apklayer patch (0133): the access of LoadUntagged with any address operand (a register offset access is one [base + index * scale]).
++  Register LoadMem(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target, Assembler::Operand mem) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+     Register res = AllocTempReg();
+-    Assembler::Operand mem{.base = masked, .disp = offset};
+     switch (size) {
+       case Decoder::LoadStoreSize::k64bit:
+         as_.Movq(res, mem);
+@@ -809,10 +817,14 @@
+   }
+ 
+   void StoreUntagged(Decoder::LoadStoreSize size, Register masked, int32_t offset, Register data) {
++    StoreMem(size, Assembler::Operand{.base = masked, .disp = offset}, data);
++  }
++
++  // apklayer patch (0133): the access of StoreUntagged with any address operand.
++  void StoreMem(Decoder::LoadStoreSize size, Assembler::Operand mem, Register data) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+-    Assembler::Operand mem{.base = masked, .disp = offset};
+     switch (size) {
+       case Decoder::LoadStoreSize::k64bit:
+         as_.Movq(mem, data);
+@@ -840,15 +852,15 @@
+     } else {
+       as_.Movq(result, base);
+     }
+-    if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
+-      NoteSpTemp(result);  // apklayer patch (0097)
++    if ((IsSpTemp(base) || ProvUntagged(base)) && offset > -(1 << 24) && offset < (1 << 24)) {
++      NoteSpTemp(result);  // apklayer patch (0097), (0133): also an untagged base plus a small offset
+     }
+     return result;
+   }
+ 
+   void LoadPair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                 uint8_t rt1, uint8_t rt2, uint8_t scale, bool is_signed) {
+-    UNUSED(offset);  // Already applied by caller in semantics_player.
++    // apklayer patch (0133): offset is the signed offset of the LDP when the player folds it (kFoldPairOffset), else 0 (already applied).
+     // LDP Xt1, Xt2, [Xn]: when Xt1 (or Xt2) aliases Xn, the
+     // ARM64 architecture loads BOTH pair elements using the *original* base
+     // (post-index/writeback are decoded separately into base updates). The
+@@ -860,11 +872,15 @@
+     // Fix: load both halves into temps first, then commit both via SetReg.
+     // LDPSW sign-extends each 32-bit element into its 64-bit target register.
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
++    if (offset != 0 && !prov_enabled_) {  // switched off: the old address computation
++      base = AddImm(base, offset);
++      offset = 0;
++    }
+     Register masked = ApplyTbiUnlessSp(base);
+-    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, 0);
++    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset);
+     if (!success()) return;
+     Register val2 =
+-        LoadUntagged(size, is_signed, is_64bit_target, masked, static_cast<int32_t>(scale));
++        LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale));
+     if (!success()) return;
+     if (rt1 != 31) SetReg(rt1, val1);
+     if (rt2 != 31) SetReg(rt2, val2);
+@@ -872,11 +888,15 @@
+ 
+   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                  Register data1, Register data2, uint8_t scale) {
+-    UNUSED(offset);  // Already applied by caller in semantics_player.
++    // apklayer patch (0133): offset as in LoadPair.
++    if (offset != 0 && !prov_enabled_) {
++      base = AddImm(base, offset);
++      offset = 0;
++    }
+     Register masked = ApplyTbiUnlessSp(base);
+-    StoreUntagged(size, masked, 0, data1);
++    StoreUntagged(size, masked, offset, data1);
+     if (!success()) return;
+-    StoreUntagged(size, masked, static_cast<int32_t>(scale), data2);
++    StoreUntagged(size, masked, offset + static_cast<int32_t>(scale), data2);
+   }
+ 
+   // Apply the correct 32->64 extension to the offset
+@@ -906,6 +926,12 @@
+   Register LoadReg(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                    Register base, Register offset_reg, uint8_t extend_type,
+                    uint8_t shift_amount) {
++    // apklayer patch (0133): an access that needs no TBI mask is one [base + index * scale] (no address temporary, no shift, no add).
++    Assembler::Operand mem;
++    if (prov_enabled_ && success() && RegOffsetNeedsNoMask(base, offset_reg, extend_type) &&
++        RegOffsetOperand(base, offset_reg, extend_type, shift_amount, &mem)) {
++      return LoadMem(size, is_signed, is_64bit_target, mem);
++    }
+     // Compute address: base + extend(offset_reg) << shift_amount
+     Register addr = AllocTempReg();
+     if (!success()) return no_register;
+@@ -919,6 +945,13 @@
+ 
+   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
+                 uint8_t extend_type, uint8_t shift_amount, Register data) {
++    // apklayer patch (0133): see LoadReg.
++    Assembler::Operand mem;
++    if (prov_enabled_ && success() && RegOffsetNeedsNoMask(base, offset_reg, extend_type) &&
++        RegOffsetOperand(base, offset_reg, extend_type, shift_amount, &mem)) {
++      StoreMem(size, mem, data);
++      return;
++    }
+     // Compute address: base + extend(offset_reg) << shift_amount
+     Register addr = AllocTempReg();
+     if (!success()) return;
+@@ -992,7 +1025,15 @@
+ 
+     const Register base = GetReg(run[0].rn);
+     if (!success()) return 0;
+-    const Register masked = ApplyTbi(base);
++    // apklayer patch (0133): the base itself when no member needs the mask (untagged by provenance, or 0128 never saw a tag at any member's pc).
++    bool unmasked = prov_enabled_ && ProvUntagged(base);
++    if (prov_enabled_ && !unmasked && LiteTbiLazyEnabled()) {
++      unmasked = true;
++      for (unsigned k = 0; k < n; k++) {
++        if (LiteTbiLazyTable::Instance().IsTagged(start + 4 * k)) unmasked = false;
++      }
++    }
++    const Register masked = unmasked ? base : ApplyTbi(base);
+     for (unsigned k = 0; k < n && success(); k++) {
+       pc_ = start + 4 * k;  // recovery exits report this member's pc
+       const MemRunInsn& m = run[k];
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
+new file mode 100644
+index 0000000..4bc8bc1
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
+@@ -0,0 +1,77 @@
++// apklayer patch (0133): pointer provenance. Included inside class LiteTranslator (lite_translator.h), after the integer and const-prop files.
++//
++// prov_[slot] (lite_provenance.h: kProvNone / kProvTopClear / kProvSmall) is a fact about the value the guest register holds at the point of the
++// straight-line region being translated. It is set by SetReg from the decode of the guest instruction being translated (pc_), dropped by every
++// write that is not a listed class (SetReg, KillConst, SetConst: the same places that invalidate the 0115 masked-base cache and the 0130
++// constants) and starts empty at the region start / loop head (a new translator per pass), so no fact survives a join. A register holding a
++// constant known at translation time (0130) is classified by its value instead. What the facts buy: ApplyTbiUnlessSp skips the TBI mask of a
++// base that cannot be tagged (also where 0128's table says the pc met tagged pointers), AddImm of such a base is itself untagged, a register
++// offset access with an untagged base and a narrow index is one [base + index * scale] operand, an LDP/STP signed offset is the access
++// displacement (no lea), and a merged LDR/STR run (0121) uses its base unmasked.
++
++  // The fact about guest register `slot` now.
++  uint8_t ProvFactOfSlot(unsigned slot) const {
++    if (slot >= kNumGuestRegs) return kProvNone;
++    uint8_t fact = prov_[slot];
++    if (const_known_[slot]) fact = std::max<uint8_t>(fact, LiteProvFactOfValue(const_val_[slot]));
++    return fact;
++  }
++
++  // The fact about the value of a source operand of the instruction being translated: register 31 is SP (never tagged) or XZR (zero).
++  uint8_t ProvOperandFact(unsigned reg, bool r31_is_sp) const {
++    if (reg == 31) return r31_is_sp ? kProvTopClear : kProvSmall;
++    return ProvFactOfSlot(reg);
++  }
++
++  // The fact about the value in host register `reg`: an SP-derived temporary, or the host register a guest register is mapped to.
++  uint8_t ProvFactOfRegister(Register reg) {
++    if (!prov_enabled_ || reg == no_register) return kProvNone;
++    if (IsSpTemp(reg)) return kProvTopClear;
++    int slot = TbiMappedSlotOf(reg);
++    return slot < 0 ? kProvNone : ProvFactOfSlot(static_cast<unsigned>(slot));
++  }
++
++  bool ProvUntagged(Register reg) { return ProvFactOfRegister(reg) >= kProvTopClear; }
++
++  // The fact SetReg(reg, ...) will leave, derived from the instruction at pc_ and the facts BEFORE the write.
++  uint8_t ProvDerive(unsigned reg) const {
++    if (!prov_enabled_ || reg >= kNumGuestRegs) return kProvNone;
++    return LiteProvResultFact(*ToHostAddr<const uint32_t>(pc_), reg,
++                              [this](unsigned r, bool r31_is_sp) { return ProvOperandFact(r, r31_is_sp); });
++  }
++
++  void ProvSet(unsigned slot, uint8_t fact) {
++    if (slot < kNumGuestRegs) prov_[slot] = fact;
++  }
++
++  // A register offset access (LDR/STR Xt, [Xn, Xm{, extend #s}]): true when [base + index * scale] needs no mask. The sum of an untagged base and a
++  // 32-bit (or known small) index is untagged; with 0128's table the sum is checked by the hardware (a tag makes it non-canonical).
++  bool RegOffsetNeedsNoMask(Register base, Register offset_reg, uint8_t extend_type) {
++    if (LiteTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(pc_)) return true;
++    if (!ProvUntagged(base) && !IsSpTemp(base)) return false;
++    const bool narrow_index = extend_type == 0b010 || extend_type == 0b110;  // UXTW, SXTW
++    return narrow_index || ProvFactOfRegister(offset_reg) == kProvSmall;
++  }
++
++  // The operand [base + extend(offset_reg) << shift] (shift <= 3: one x86 scale). A 32-bit extension that is not free takes one temporary.
++  bool RegOffsetOperand(Register base, Register offset_reg, uint8_t extend_type, uint8_t shift_amount, Assembler::Operand* out) {
++    if (shift_amount > 3 || !success()) return false;
++    Register index = offset_reg;
++    if (extend_type == 0b010) {  // UXTW
++      if (ProvFactOfRegister(offset_reg) != kProvSmall) {
++        index = AllocTempReg();
++        if (!success()) return false;
++        as_.Movl(index, offset_reg);
++      }
++    } else if (extend_type == 0b110) {  // SXTW
++      index = AllocTempReg();
++      if (!success()) return false;
++      as_.Movsxlq(index, offset_reg);
++    }
++    const auto scale = shift_amount == 0   ? Assembler::kTimesOne
++                       : shift_amount == 1 ? Assembler::kTimesTwo
++                       : shift_amount == 2 ? Assembler::kTimesFour
++                                           : Assembler::kTimesEight;
++    *out = Assembler::Operand{.base = base, .index = index, .scale = scale, .disp = 0};
++    return true;
++  }

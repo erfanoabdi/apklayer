@@ -1,0 +1,211 @@
+From 2d51d2fa67e51a8c4db6dec797a9fe113d348f9b Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: exitbytes-r14
+
+---
+ ...ite_translate_region_compact_exit_tests.cc | 49 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 49 ++++++++++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |  9 ++++
+ 3 files changed, 105 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+index 3c69f67..aec99ee 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+@@ -1,3 +1,4 @@
++// apklayer patch (r14 exitbytes): berberis.lite_exit_compact=on lets cold exits to one target share one dispatch sequence (second fixture below).
+ // apklayer patch (0181): compact exits. A guest pc above 4 GB is loaded at a region exit from the region's constant pool
+ // (`mov rax, [rip + disp32]`, 7 bytes) instead of a 10-byte movabs; berberis.lite_compact_exit=off emits the movabs.
+ 
+@@ -18,6 +19,7 @@
+ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_compact_exit_override;
++extern std::atomic<int> g_lite_exit_compact_override;  // apklayer patch (r14 exitbytes)
+ 
+ namespace {
+ 
+@@ -83,6 +85,53 @@ TEST_F(Arm64LiteCompactExitTest, HighPcComesFromThePoolAndOffSwitchKeepsMovabs)
+   EXPECT_TRUE(off_movabs);
+ }
+ 
++// apklayer patch (r14 exitbytes): two cold exits to one target that store different registers (x1 | x1, x2) are two stubs; with the switch on
++// the second ends in a jmp to the dispatch sequence of the first.
++alignas(64) const uint32_t kCodeTwoExits[] = {
++    0xf9400001,  // [0]  ldr x1, [x0]
++    0xb5000804,  // [4]  cbnz x4, +0x100 -> [0x104]
++    0xf9400402,  // [8]  ldr x2, [x0, #8]
++    0xb50007c0,  // [12] cbnz x0, +0xf8 -> [0x104]
++    0xd503201f,  // [16] nop (end)
++};
++
++class Arm64LiteExitCompactTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_exit_compact_override = -1; }
++
++  // Translates with the switch at `mode` and runs both exits (x4 != 0: the first, else the second); returns the install size.
++  uint32_t Run(int mode) {
++    g_lite_exit_compact_override = mode;
++    GuestAddr a = ToGuestAddr(kCodeTwoExits);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 20, .allow_dispatch = true, .allow_chaining = false});
++    EXPECT_TRUE(success);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    uint64_t memory[2] = {5, 6};
++    for (uint64_t x4 : {uint64_t{1}, uint64_t{0}}) {
++      ThreadState state;
++      state.cpu.insn_addr = a;
++      state.cpu.x[0] = ToGuestAddr(memory);
++      state.cpu.x[1] = 0;
++      state.cpu.x[2] = 77;
++      state.cpu.x[4] = x4;
++      TestingRunGeneratedCode(&state, AsHostCode(host), a + 0x104);
++      EXPECT_EQ(state.cpu.insn_addr, a + 0x104);
++      EXPECT_EQ(state.cpu.x[1], 5u);
++      EXPECT_EQ(state.cpu.x[2], x4 != 0 ? 77u : 6u);
++    }
++    return size;
++  }
++};
++
++TEST_F(Arm64LiteExitCompactTest, SecondColdExitJumpsToTheFirstDispatchAndBehavesTheSame) {
++  const uint32_t on_size = Run(1);
++  const uint32_t off_size = Run(0);
++  EXPECT_LT(on_size, off_size);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 14c3742..2ab8e9e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -290,6 +290,23 @@ bool LiteTranslator::CompactExitEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r14 exitbytes): test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_exit_compact_override{-1};
++
++// apklayer patch (r14 exitbytes): OFF unless BERBERIS_LITE_EXIT_COMPACT=on (property berberis.lite_exit_compact=on). Cold exits (EmitRecoveryExits) of
++// one region that go to the same target with the same check and entry facts but store different registers (so the 0123 stub merge cannot join
++// them) end in ONE copy of the dispatch sequence (EmitExitDispatch, 12-30 bytes, with its chain site): the later exits emit `jmp rel` to it
++// (2 bytes when it is within 127 bytes, else 5). Fewer bytes and fewer chain sites (56 byte Site each in RegionChains).
++bool LiteTranslator::ExitCompactEnabled() {
++  int override_value = g_lite_exit_compact_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_EXIT_COMPACT", "berberis.lite_exit_compact");
++    return config.get() != nullptr && (strcmp(config.get(), "on") == 0 || strcmp(config.get(), "1") == 0);
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0181): `mov reg, imm64` for a value that needs the 10-byte movabs. With the switch on, such a value is loaded with
+ // `mov reg, [rip + disp32]` (7 bytes, one op instead of an imm64) from the region's constant pool (EmitConstPool, after the last code of
+ // the region). A value gets its pool entry when a HOT exit needs it (allow_new) and later uses of it, hot or cold, load from the pool;
+@@ -474,6 +491,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   emitted.assign(cold_exits_.size(), 0);
+   as_.SetSectionMark(1, as_.pc());  // apklayer patch (0210b)
+   in_cold_exits_ = true;  // apklayer patch (0181): cold stubs only use pool entries that hot exits made
++  LiteScratchVec<SharedDispatch, 5> shared_dispatch;  // apklayer patch (r14 exitbytes): the dispatch sequences emitted so far, see EmitColdExitDispatch
+   for (size_t k = 0; k < cold_exits_.size(); k++) {
+     const ColdExit& exit = cold_exits_[k];
+     if (exit.realized) {
+@@ -517,7 +535,7 @@ void LiteTranslator::EmitRecoveryExits() {
+       if (!ShareTail(prefix, /* call_form */ true)) {
+         as_.TruncateStub(as_.pc() - 1);  // the ret
+       }
+-      EmitExitDispatch(exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize)
++      EmitColdExitDispatch(&shared_dispatch, exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize, r14 exitbytes)
+       continue;
+     }
+     if (exit.finish_nzcv != 0) {
+@@ -527,7 +545,7 @@ void LiteTranslator::EmitRecoveryExits() {
+     EmitStoreSimdDirty(exit.simd_dirty);  // apklayer patch (0125)
+     fp_dirty_ = exit.fp_dirty;
+     EmitMxcsrToFpsrMirror();
+-    EmitExitDispatch(exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize)
++    EmitColdExitDispatch(&shared_dispatch, exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize, r14 exitbytes)
+   }
+   in_cold_exits_ = false;
+   // apklayer patch (0158): the BL prefixes' "shadow stack full" case (forget all frames, plain exit), out of line so the push path falls through.
+@@ -627,6 +645,32 @@ void LiteTranslator::ExitRegion(GuestAddr target, bool check_pending_signals) {
+   EmitExitDispatch(target, check_pending_signals, facts);
+ }
+ 
++// apklayer patch (r14 exitbytes): EmitExitDispatch for a cold exit, with the sequence shared by every later cold exit of the region that has the
++// same (target, check, facts). Every form EmitExitDispatch emits is a function of those three only (it sets rax, and rcx for the slot forms, itself,
++// reads nothing the stub's register stores left behind) and ends in an unconditional jump, so a `jmp` to the first copy, taken after this exit's own
++// stores, does exactly what its own copy would. Not shared: the 0158 inline tail (its own jmp rcx per exit is its purpose; it sets
++// dispatch_unshareable_), a twin or relocatable translation (kept byte-identical to the plain form, which the code cache compares), cost records.
++void LiteTranslator::EmitColdExitDispatch(LiteScratchVec<SharedDispatch, 5>* shared, GuestAddr target, bool check_pending_signals, uint16_t facts) {
++  if (!ExitCompactEnabled() || as_.relocatable() || as_.twin() || as_.CollectsCost()) {
++    EmitExitDispatch(target, check_pending_signals, facts);
++    return;
++  }
++  for (const SharedDispatch& s : *shared) {
++    if (s.target == target && s.facts == facts && s.check == check_pending_signals) {
++      as_.Jmp(*s.label);
++      return;
++    }
++  }
++  Assembler::Label* label = as_.MakeLabel();
++  as_.Bind(label);
++  dispatch_unshareable_ = false;
++  EmitExitDispatch(target, check_pending_signals, facts);
++  if (!dispatch_unshareable_) {
++    shared->push_back({target, facts, check_pending_signals, label});
++  }
++  dispatch_unshareable_ = false;
++}
++
+ // apklayer patch (0123): the dispatch part of ExitRegion (registers already stored), shared with the cold exit stubs.
+ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signals, uint16_t facts) {
+   if (params_.allow_dispatch && params_.allow_chaining && EmitChainableExit(target, facts, check_pending_signals || !FwdChainUncheckedEnabled())) {
+@@ -648,6 +692,7 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+       // against 25 + the shared 18), so this exit has its own `jmp rcx` in the host branch predictor instead of sharing one with every
+       // other exit of the region. The first kBpMaxInlineTails exits of a region only; the rest share the tail.
+       bp_inline_tails_++;
++      dispatch_unshareable_ = true;  // apklayer patch (r14 exitbytes): this exit's own `jmp rcx` is the point of the form
+       const int32_t offset = offsetof(ThreadState, pending_signals_status);
+       as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+       as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index d3cc782..8890b38 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -336,6 +336,7 @@ class LiteTranslator {
+ 
+   // apklayer patch (0181): the 64-bit constant forms (see EmitMovImm64 in lite_translator.cc).
+   static bool CompactExitEnabled();
++  static bool ExitCompactEnabled();  // apklayer patch (r14 exitbytes): cold exits to one target share one dispatch sequence
+   void EmitMovImm64(Register reg, uint64_t value, bool allow_new);
+   void EmitConstPool();
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+@@ -424,6 +425,13 @@ class LiteTranslator {
+   // Default true: any other caller keeps the check.
+   void ExitRegion(GuestAddr target, bool check_pending_signals = true);
+   void EmitExitDispatch(GuestAddr target, bool check_pending_signals, uint16_t facts = 0);  // apklayer patch (0123, 0163)
++  struct SharedDispatch {  // apklayer patch (r14 exitbytes)
++    GuestAddr target;
++    uint16_t facts;
++    bool check;
++    Assembler::Label* label;
++  };
++  void EmitColdExitDispatch(LiteScratchVec<SharedDispatch, 5>* shared, GuestAddr target, bool check_pending_signals, uint16_t facts);  // apklayer patch (r14 exitbytes)
+   void ExitRegionIndirect(Register target);
+   bool EmitSwitchDispatch();  // apklayer patch (0145)
+ 
+@@ -1508,6 +1516,7 @@ class LiteTranslator {
+   };
+   LiteScratchVec<PoolConst> const_pool_;  // apklayer patch (0208)
+   bool in_cold_exits_ = false;
++  bool dispatch_unshareable_ = false;  // apklayer patch (r14 exitbytes): set by EmitExitDispatch when the sequence it emitted must not be jumped to (0158 per-site tail)
+   bool fall_exit_ = false;  // apklayer patch (0203)
+   // apklayer patch (0163 fix 2): set once a BL/BLR was emitted as a native call (it ends the region): the exit Finalize emits after it (dead code,
+   // the call's own exits jump away) must not claim the constants known before the call.

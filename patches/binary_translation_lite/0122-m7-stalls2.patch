@@ -1,0 +1,660 @@
+From 6a40804290c110f979e64644698d33aff0aa7196 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:56 +0100
+Subject: [PATCH] m7: stalls2
+
+---
+ base/Android.bp                               |   1 +
+ base/include/berberis/base/stall_trace.h      | 124 ++++++++++++++++++
+ base/include/berberis/base/worker_sched.h     |  77 +++++++++++
+ base/stall_trace_test.cc                      | 101 ++++++++++++++
+ runtime/arm64/bg_gearup.cc                    |   5 +-
+ runtime/arm64/speculative_translate.cc        |   5 +-
+ .../berberis/runtime_primitives/code_pool.h   |   4 +
+ .../runtime_primitives/hot_relocate.h         |   2 +
+ .../runtime_primitives/region_chain.h         |  10 ++
+ .../runtime_primitives/table_of_tables.h      |   3 +
+ .../translation_dense_table.h                 |   2 +
+ runtime_primitives/telemetry.cc               |  15 +++
+ runtime_primitives/translation_cache.cc       |  15 ++-
+ 13 files changed, 355 insertions(+), 9 deletions(-)
+ create mode 100644 base/include/berberis/base/stall_trace.h
+ create mode 100644 base/include/berberis/base/worker_sched.h
+ create mode 100644 base/stall_trace_test.cc
+
+diff --git a/base/Android.bp b/base/Android.bp
+index f38e0c6..500c6f8 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -114,6 +114,7 @@ cc_test_library {
+         "mmap_test.cc",
+         "pointer_and_counter_test.cc",
+         "prefault_test.cc",  // apklayer patch (0186)
++        "stall_trace_test.cc",  // apklayer patch (stall trace)
+         "string_literal_test.cc",
+         "tuple_processing_test.cc",
+     ],
+diff --git a/base/include/berberis/base/stall_trace.h b/base/include/berberis/base/stall_trace.h
+new file mode 100644
+index 0000000..dd7e21b
+--- /dev/null
++++ b/base/include/berberis/base/stall_trace.h
+@@ -0,0 +1,124 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (stall trace): names the lock or step behind a frame-time spike. OFF unless BERBERIS_STALL_TRACE / berberis.stall_trace is set
++// ("on" = 2000 us, a number = threshold in microseconds). Off it costs one load of a static bool per scope (no clock read, no lock).
++// A Scope covers a critical section: it is constructed BEFORE the lock (declared first, so it is destroyed after the unlock), Acquired() is
++// called right after the lock was taken, the destructor reports `wait` (construction -> Acquired) and `hold` (Acquired -> destruction)
++// when either reaches the threshold. A Scope without Acquired() is a plain timer: its whole duration is `hold`. The report goes to a sink
++// installed by telemetry::Init (logcat line "berberis-stall"); nothing is logged from inside a lock (the destructor runs after it).
++#ifndef BERBERIS_BASE_STALL_TRACE_H_
++#define BERBERIS_BASE_STALL_TRACE_H_
++
++#include <atomic>
++#include <cstdint>
++#include <ctime>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::stall {
++
++struct Event {
++  const char* site;  // the lock / step ("tc", "tc-all", "codepool", "chains", "dense-grow", ...)
++  const char* fn;    // the calling function (__builtin_FUNCTION at the call site), may be null
++  uint64_t wait_ns;
++  uint64_t hold_ns;
++  uint64_t arg;  // site specific: bytes, sites, lines
++};
++
++// "off" / "0" / null = 0 (disabled); "on" = 2 ms; a decimal number = microseconds (clamped to >= 100 us); anything else = 2 ms.
++inline uint64_t ParseThresholdNs(const char* value) {
++  if (value == nullptr || value[0] == '\0') {
++    return 0;
++  }
++  if (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && value[3] == '\0') {
++    return 0;
++  }
++  if (value[0] == '0' && value[1] == '\0') {
++    return 0;
++  }
++  uint64_t us = 0;
++  const char* p = value;
++  while (*p >= '0' && *p <= '9' && us < (1ull << 40)) {
++    us = us * 10 + static_cast<uint64_t>(*p - '0');
++    p++;
++  }
++  if (p == value || *p != '\0') {
++    return 2000ull * 1000;
++  }
++  return (us < 100 ? 100 : us) * 1000;
++}
++
++// Tests set this (-1 = use the configuration).
++inline std::atomic<int64_t> g_threshold_override_ns{-1};
++using SinkFn = void (*)(const Event&);
++inline std::atomic<SinkFn> g_sink{nullptr};
++
++inline uint64_t ThresholdNs() {
++  static const uint64_t configured = []() {
++    static const ConfigStr config("BERBERIS_STALL_TRACE", "berberis.stall_trace");
++    return ParseThresholdNs(config.get());
++  }();
++  const int64_t o = g_threshold_override_ns.load(std::memory_order_relaxed);
++  return o >= 0 ? static_cast<uint64_t>(o) : configured;
++}
++
++inline uint64_t Now() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++class Scope {
++ public:
++  explicit Scope(const char* site, const char* fn = nullptr, uint64_t arg = 0)
++      : site_(site), fn_(fn), arg_(arg), threshold_(ThresholdNs()), t0_(threshold_ != 0 ? Now() : 0) {}
++  Scope(const Scope&) = delete;
++  Scope& operator=(const Scope&) = delete;
++
++  void Acquired() {
++    if (t0_ != 0) {
++      t1_ = Now();
++    }
++  }
++  void SetArg(uint64_t arg) { arg_ = arg; }
++
++  ~Scope() {
++    if (t0_ == 0) {
++      return;
++    }
++    const uint64_t t2 = Now();
++    const uint64_t wait = t1_ != 0 ? t1_ - t0_ : 0;
++    const uint64_t hold = t2 - (t1_ != 0 ? t1_ : t0_);
++    if (wait >= threshold_ || hold >= threshold_) {
++      if (SinkFn sink = g_sink.load(std::memory_order_acquire)) {
++        sink(Event{site_, fn_, wait, hold, arg_});
++      }
++    }
++  }
++
++ private:
++  const char* site_;
++  const char* fn_;
++  uint64_t arg_;
++  uint64_t threshold_;
++  uint64_t t0_;
++  uint64_t t1_ = 0;
++};
++
++}  // namespace berberis::stall
++
++#endif  // BERBERIS_BASE_STALL_TRACE_H_
+diff --git a/base/include/berberis/base/worker_sched.h b/base/include/berberis/base/worker_sched.h
+new file mode 100644
+index 0000000..9c325c0
+--- /dev/null
++++ b/base/include/berberis/base/worker_sched.h
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (stall trace): the scheduling class of the translator's background workers (berberis-gearup, berberis-spec). They take the
++// translation cache's global lock, the region-chain lock and the code pool lock when they publish; a SCHED_IDLE thread that is preempted
++// inside one of those sections keeps it until a CPU is idle again, and every guest thread that needs the lock (each demand translation,
++// each indirect-cache miss) waits for that. berberis.worker_sched / BERBERIS_WORKER_SCHED selects:
++//   idle    (default, as before) SCHED_IDLE and nice 19
++//   nice    SCHED_OTHER with nice 19 (a preempted holder still gets a slice every scheduling period)
++//   normal  no change (SCHED_OTHER, nice 0)
++// A switch for A/B runs (use with berberis.stall_trace to see the waits); the default keeps the old behaviour.
++#ifndef BERBERIS_BASE_WORKER_SCHED_H_
++#define BERBERIS_BASE_WORKER_SCHED_H_
++
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++enum class WorkerSched { kIdle, kNice, kNormal };
++
++inline WorkerSched ParseWorkerSched(const char* value) {
++  if (value == nullptr) {
++    return WorkerSched::kIdle;
++  }
++  if (strcmp(value, "nice") == 0) {
++    return WorkerSched::kNice;
++  }
++  if (strcmp(value, "normal") == 0 || strcmp(value, "off") == 0) {
++    return WorkerSched::kNormal;
++  }
++  return WorkerSched::kIdle;
++}
++
++inline WorkerSched GetWorkerSched() {
++  static const WorkerSched mode = []() {
++    static const ConfigStr config("BERBERIS_WORKER_SCHED", "berberis.worker_sched");
++    return ParseWorkerSched(config.get());
++  }();
++  return mode;
++}
++
++// Called by the worker thread itself, first thing in its main function.
++inline void ApplyWorkerSched() {
++  const WorkerSched mode = GetWorkerSched();
++  if (mode == WorkerSched::kNormal) {
++    return;
++  }
++  if (mode == WorkerSched::kIdle) {
++    sched_param param = {};
++    sched_setscheduler(0, SCHED_IDLE, &param);
++  }
++  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(__NR_gettid)), 19);
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_WORKER_SCHED_H_
+diff --git a/base/stall_trace_test.cc b/base/stall_trace_test.cc
+new file mode 100644
+index 0000000..31a2679
+--- /dev/null
++++ b/base/stall_trace_test.cc
+@@ -0,0 +1,101 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++// apklayer patch (stall trace)
++
++#include "gtest/gtest.h"
++
++#include <time.h>
++
++#include "berberis/base/stall_trace.h"
++#include "berberis/base/worker_sched.h"
++
++namespace berberis {
++namespace {
++
++TEST(StallTrace, ParseThreshold) {
++  EXPECT_EQ(0u, stall::ParseThresholdNs(nullptr));
++  EXPECT_EQ(0u, stall::ParseThresholdNs(""));
++  EXPECT_EQ(0u, stall::ParseThresholdNs("off"));
++  EXPECT_EQ(0u, stall::ParseThresholdNs("0"));
++  EXPECT_EQ(2000000u, stall::ParseThresholdNs("on"));
++  EXPECT_EQ(5000000u, stall::ParseThresholdNs("5000"));
++  EXPECT_EQ(100000u, stall::ParseThresholdNs("7"));  // clamped to 100 us
++  EXPECT_EQ(2000000u, stall::ParseThresholdNs("12x"));
++}
++
++stall::Event g_last;
++int g_events = 0;
++void Sink(const stall::Event& e) {
++  g_last = e;
++  g_events++;
++}
++
++TEST(StallTrace, ScopeReportsWaitAndHoldOverThreshold) {
++  stall::g_sink.store(&Sink);
++  g_events = 0;
++  stall::g_threshold_override_ns.store(0);  // 0 = disabled
++  {
++    stall::Scope scope("test", "fn");
++    scope.Acquired();
++  }
++  EXPECT_EQ(0, g_events);
++
++  stall::g_threshold_override_ns.store(1000000);  // 1 ms
++  {
++    stall::Scope scope("test", "fast", 7);
++    scope.Acquired();
++  }
++  EXPECT_EQ(0, g_events);  // far below the threshold
++
++  {
++    stall::Scope scope("test", "slow", 5);
++    struct timespec ts = {0, 3000000};
++    nanosleep(&ts, nullptr);  // waiting for the lock
++    scope.Acquired();
++    nanosleep(&ts, nullptr);  // holding it
++    scope.SetArg(9);
++  }
++  EXPECT_EQ(1, g_events);
++  EXPECT_STREQ("test", g_last.site);
++  EXPECT_STREQ("slow", g_last.fn);
++  EXPECT_EQ(9u, g_last.arg);
++  EXPECT_GE(g_last.wait_ns, 1000000u);
++  EXPECT_GE(g_last.hold_ns, 1000000u);
++
++  {  // no Acquired(): a plain timer, the whole duration is `hold`
++    stall::Scope scope("timer");
++    struct timespec ts = {0, 2000000};
++    nanosleep(&ts, nullptr);
++  }
++  EXPECT_EQ(2, g_events);
++  EXPECT_EQ(0u, g_last.wait_ns);
++  EXPECT_GE(g_last.hold_ns, 1000000u);
++
++  stall::g_threshold_override_ns.store(-1);
++  stall::g_sink.store(nullptr);
++}
++
++TEST(WorkerSched, Parse) {
++  EXPECT_EQ(WorkerSched::kIdle, ParseWorkerSched(nullptr));
++  EXPECT_EQ(WorkerSched::kIdle, ParseWorkerSched("idle"));
++  EXPECT_EQ(WorkerSched::kIdle, ParseWorkerSched("garbage"));
++  EXPECT_EQ(WorkerSched::kNice, ParseWorkerSched("nice"));
++  EXPECT_EQ(WorkerSched::kNormal, ParseWorkerSched("normal"));
++  EXPECT_EQ(WorkerSched::kNormal, ParseWorkerSched("off"));
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index ca883a1..9d6c946 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -45,6 +45,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/base/worker_sched.h"  // apklayer patch (stall trace)
+ 
+ namespace berberis::bg_gearup {
+ 
+@@ -199,9 +200,7 @@ void PinToLittleCores() {
+ 
+ void* WorkerMain(void*) {
+   prctl(PR_SET_NAME, "berberis-gearup");
+-  sched_param param = {};
+-  sched_setscheduler(0, SCHED_IDLE, &param);
+-  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(__NR_gettid)), 19);
++  ApplyWorkerSched();  // apklayer patch (stall trace): was SCHED_IDLE + nice 19; berberis.worker_sched selects (default unchanged)
+   PinToLittleCores();
+   State* st = GetState();
+   std::unique_lock<std::mutex> lock(st->mu);
+diff --git a/runtime/arm64/speculative_translate.cc b/runtime/arm64/speculative_translate.cc
+index ed85d19..ad56f8e 100644
+--- a/runtime/arm64/speculative_translate.cc
++++ b/runtime/arm64/speculative_translate.cc
+@@ -39,6 +39,7 @@
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/spec_translate_hooks.h"
+ #include "berberis/base/telemetry.h"  // apklayer patch (0200)
++#include "berberis/base/worker_sched.h"  // apklayer patch (stall trace)
+ #include "berberis/base/tier_memory.h"  // apklayer patch (0194)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+@@ -317,9 +318,7 @@ bool Process(const Job& job) {
+ void* WorkerMain(void*) {
+   prctl(PR_SET_NAME, "berberis-spec");
+   // Lowest priority: idle scheduling class (it only runs on otherwise idle CPU time), nice 19 as the fallback where SCHED_IDLE is refused.
+-  sched_param param = {};
+-  sched_setscheduler(0, SCHED_IDLE, &param);
+-  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(__NR_gettid)), 19);
++  ApplyWorkerSched();  // apklayer patch (stall trace): berberis.worker_sched (default idle = the two calls that were here)
+   State* st = GetState();
+   std::unique_lock<std::mutex> lock(st->mu);
+   for (;;) {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index c5db8a4..4b59e88 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -34,6 +34,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/prefault.h"  // apklayer patch (0186)
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/base/tracing.h"
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+@@ -68,7 +69,9 @@ class CodePool {
+ 
+   // apklayer patch (0167): `align` (a power of two, default 64) is the alignment of the new code; shared stubs use 16.
+   [[nodiscard]] HostCodeAddr Add(MachineCode* code, uint32_t align = 64) {
++    stall::Scope stall_scope("codepool", "Add", code->install_size());  // apklayer patch (stall trace): declared before the lock = reports after it is released
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+ 
+     // region digitalis
+     // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
+@@ -218,6 +221,7 @@ class CodePool {
+       // Pages below the bump pointer's page were already written by Install().
+       const size_t from = std::max(prefaulted_, off & ~(prefault::kPageSize - 1));
+       prefaulted_ = limit;
++      stall::Scope stall_scope("prefault", "PrefaultAhead", limit - from);  // apklayer patch (stall trace): a THP page is allocated and zeroed (2 MB) by the first window in it
+       prefault::PrefaultRangeMaybeAsync(exec_.begin(), exec_.write_begin(), from, limit - from);
+     }
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index f15076a..f46cca2 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -32,6 +32,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ 
+ #ifndef MADV_COLD
+ #define MADV_COLD 20
+@@ -154,6 +155,7 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+     pb = std::max(pb, lo);
+     pe = std::min(pe, hi);
+     if (pe > pb) {
++      stall::Scope stall_scope("madv-cold", "HotRelocateNoteDead", pe - pb);  // apklayer patch (stall trace): runs under the cache's global lock
+       madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
+     }
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index c002d46..728b455 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -64,6 +64,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/base/exec_region.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -98,7 +99,9 @@ class RegionChains {
+   static void SetActiveForTesting(bool active) { RegionChainingActiveFlag().store(active); }
+ 
+   TargetState QueryTarget(GuestAddr pc) {
++    stall::Scope stall_scope("chains", "QueryTarget");  // apklayer patch (stall trace): called by a translating guest thread, outside the cache lock
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+     auto it = published_.find(pc);
+     if (it == published_.end()) {
+       return TargetState::kUnknown;
+@@ -117,7 +120,9 @@ class RegionChains {
+     // runs before the global mutex is taken.
+     std::vector<SitePtr> fresh;
+     CollectFresh(pc, code, host_size, &fresh);
++    stall::Scope stall_scope("chains", "OnPublished", fresh.size());  // apklayer patch (stall trace): arg = new sites; the waiting list is patched below
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+     RetireSources(pc);  // apklayer patch (0201)
+     // 1. The sites this thread installed since its last publication, inside this region's code, become its sites.
+     if (!fresh.empty()) {
+@@ -141,6 +146,7 @@ class RegionChains {
+     // 3. Sites waiting for pc (or chained to a region this one replaces), and the new sites to published targets.
+     auto* waiting = by_target_.Find(pc);
+     if (waiting != nullptr) {
++      stall_scope.SetArg(fresh.size() + waiting->size() * 1000000);  // apklayer patch (stall trace): arg = waiting sites * 1e6 + new sites
+       Apply(waiting, /* flush */ false);
+     }
+     const bool defer = ChainBatchEnabled();
+@@ -230,7 +236,9 @@ class RegionChains {
+ 
+   // Guest range [start, end) was invalidated (the cache has reset the slots of the entries overlapping it). Called under the cache lock.
+   void OnInvalidated(GuestAddr start, GuestAddr end) {
++    stall::Scope stall_scope("chains", "OnInvalidated", end - start);  // apklayer patch (stall trace)
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+     // Published regions overlapping: forget them and unchain the sites that go there.
+     std::vector<GuestAddr> gone;
+     for (auto it = published_.lower_bound(Below(start, max_published_size_)); it != published_.end() && it->first < end;) {
+@@ -294,7 +302,9 @@ class RegionChains {
+   // many fills while the target was never published).
+   bool BindIndirect(IndirectIcEntry* e, GuestAddr pc) {
+     static constexpr uint32_t kMaxAttempts = 8;
++    stall::Scope stall_scope("chains", "BindIndirect");  // apklayer patch (stall trace): runs on the guest thread that missed an indirect cache
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+     auto ways = indirect_.find(e);
+     if (ways == indirect_.end()) {
+       e->done = 1;  // the region of this site was invalidated or never published
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index dc9bf83..bfc137b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -30,6 +30,7 @@
+ // endregion
+ #include "berberis/base/logging.h"
+ #include "berberis/base/memfd_backed_mmap.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/base/mmap.h"
+ 
+ namespace berberis {
+@@ -172,7 +173,9 @@ class TableOfTables {
+       return;
+     }
+ 
++    stall::Scope stall_scope("table-alloc", "AllocateIfNecessary", high_word);  // apklayer patch (stall trace): first use of a 16 M-entry child table
+     std::lock_guard<std::mutex> lock(mutex_);
++    stall_scope.Acquired();
+     // Check again since the value could have been modified by other threads.
+     if (main_table_[high_word] == default_table_) {
+       auto tmp = static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index 063e217..797fb94 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -74,6 +74,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -411,6 +412,7 @@ class TranslationDenseTable {
+     if (old_table->lines >= kMaxLines || retired_count_ >= kMaxRetired) {
+       return false;
+     }
++    stall::Scope stall_scope("dense-grow", "Grow", old_table->lines);  // apklayer patch (stall trace): under TranslationCache::mutex_ (up to 10-30 ms at 16 -> 32 MB)
+     Table* fresh = NewTable(old_table->lines * 2);
+     if (fresh == nullptr) {
+       return false;
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index f58e1a3..66e70fc 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -7,6 +7,7 @@
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <signal.h>
++#include <sys/prctl.h>  // apklayer patch (stall trace)
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -20,8 +21,10 @@
+ #endif
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/gettid.h"  // apklayer patch (stall trace)
+ #include "berberis/base/logging.h"
+ #include "berberis/base/maps_snapshot.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+ 
+@@ -309,6 +312,17 @@ void EnsureReporter() {
+   if (g_signal_on) signal(SIGUSR2, SignalHandler);
+ }
+ 
++// apklayer patch (stall trace): one logcat line per wait or hold of a scope that reached the threshold (stall_trace.h). At most 400 lines per process.
++void LogStall(const stall::Event& e) {
++  static std::atomic<uint32_t> lines{0};
++  if (lines.fetch_add(1, std::memory_order_relaxed) >= 400) return;
++  char name[24] = {};
++  prctl(PR_GET_NAME, reinterpret_cast<unsigned long>(name), 0, 0, 0);
++  ALOGI("berberis-stall up_s=%lu site=%s fn=%s tid=%d thread=%s wait_us=%lu hold_us=%lu arg=%lu",
++        (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), e.site, e.fn != nullptr ? e.fn : "-", GettidSyscall(), name,
++        (unsigned long)(e.wait_ns / 1000), (unsigned long)(e.hold_ns / 1000), (unsigned long)e.arg);
++}
++
+ }  // namespace
+ 
+ ThreadCounters* NewThreadCounters() {
+@@ -333,6 +347,7 @@ void Init() {
+   const char* s = sig.get();
+   g_signal_on = s && strcmp(s, "on") == 0;  // SIGUSR2 dump is opt-in: the guest may use SIGUSR2 itself
+   g_start_ns = NowNs();
++  stall::g_sink.store(&LogStall, std::memory_order_release);  // apklayer patch (stall trace): reports only when berberis.stall_trace is set
+ }
+ 
+ void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint64_t ns, bool gear_up) {
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index bec0588..3191658 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -26,6 +26,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/mmap.h"
++#include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+@@ -66,26 +67,33 @@ static bool TcShardEnabled() {
+ // cycle exists: every thread acquires in the order above, and a shard-only thread never waits for mutex_ while holding a shard.
+ class TranslationCache::PcLock {
+  public:
+-  PcLock(const TranslationCache* cache, GuestAddr pc, bool global)
+-      : global_(cache->mutex_, std::defer_lock), shard_(cache->ShardOf(pc).mutex, std::defer_lock) {
++  // apklayer patch (stall trace): stall_ is the first member, so it is destroyed after both locks were released (it logs there, never under a lock).
++  PcLock(const TranslationCache* cache, GuestAddr pc, bool global, const char* fn = __builtin_FUNCTION())
++      : stall_("tc", fn, global ? 1 : 0),
++        global_(cache->mutex_, std::defer_lock),
++        shard_(cache->ShardOf(pc).mutex, std::defer_lock) {
+     if (global || !TcShardEnabled()) {
+       global_.lock();
+     }
+     shard_.lock();
++    stall_.Acquired();
+   }
+ 
+  private:
++  stall::Scope stall_;
+   std::unique_lock<std::mutex> global_;
+   std::unique_lock<std::mutex> shard_;
+ };
+ 
+ class TranslationCache::AllLock {
+  public:
+-  explicit AllLock(const TranslationCache* cache) : global_(cache->mutex_) {
++  explicit AllLock(const TranslationCache* cache, const char* fn = __builtin_FUNCTION())
++      : stall_("tc-all", fn), global_(cache->mutex_) {
+     for (size_t i = 0; i < kShardCount; ++i) {
+       cache->shards_[i].mutex.lock();
+     }
+     cache_ = cache;
++    stall_.Acquired();  // apklayer patch (stall trace)
+   }
+   ~AllLock() {
+     for (size_t i = kShardCount; i-- > 0;) {
+@@ -96,6 +104,7 @@ class TranslationCache::AllLock {
+   AllLock& operator=(const AllLock&) = delete;
+ 
+  private:
++  stall::Scope stall_;  // apklayer patch (stall trace): first member = destroyed last, after every lock is released
+   std::lock_guard<std::mutex> global_;  // destroyed after the shards are released
+   const TranslationCache* cache_;
+ };

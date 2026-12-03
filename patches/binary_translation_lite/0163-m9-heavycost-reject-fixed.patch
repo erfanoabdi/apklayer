@@ -1,0 +1,53 @@
+From c98ae2cc3e6873f6ee53d28ce45f2ca9aefd26a3 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:49 +0100
+Subject: [PATCH] m9: heavycost reject fixed
+
+---
+ .../arm64/heavy_optimize_region.h               |  8 ++++++++
+ .../arm64/heavy_optimize_region.h.rej           | 17 -----------------
+ 2 files changed, 8 insertions(+), 17 deletions(-)
+ delete mode 100644 cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 2b0b5d7..d70bbc4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -35,6 +35,14 @@ struct HeavyOptimizeParams {
+   // apklayer patch (heavyshadow): BL / BLR push and RET pops the lite tier's call/return shadow stack (BERBERIS_HEAVY_SHADOW=on, needs
+   // lite_native_call and no optimized inter-region ABI). Tests set it per translation.
+   bool shadow_calls = GetHeavyShadow() && GetLiteNativeCall() && !IsConfigFlagSet(kOptimizedInterRegionABI);
++  // apklayer patch (heavycost): when the frontend bails and no in-region loop back-edge was captured the caller discards the region: skip
++  // the whole backend (GenCode: passes, register allocation, emit) for the prefix. Off (false) keeps the old behaviour (tests inspect the code).
++  bool skip_codegen_on_bail = false;
++  // apklayer patch (heavycost): regions of this many guest insns or more (0 = never) get GenCodeParams::cheap = cheap_level (BERBERIS_HEAVY_BIG).
++  size_t cheap_above_insns = 0;
++  uint8_t cheap_level = 2;
++  // apklayer patch (heavycost): GenCodeParams::cheap = 1 for every region (no CheckMachineIR; BERBERIS_HEAVY_IR_CHECK=off).
++  bool no_ir_check = false;
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
+deleted file mode 100644
+index 7c47dfe..0000000
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
++++ /dev/null
+@@ -1,17 +0,0 @@
+---- cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+-+++ cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+-@@ -31,6 +32,14 @@ struct HeavyOptimizeParams {
+-   // use grows with region length, so cap region size like the riscv64 tier.
+-   size_t max_number_of_instructions = 200;
+-   GuestAddr end_pc = GetGuestAddrRangeEnd();
+-+  // apklayer patch (heavycost): when the frontend bails and no in-region loop back-edge was captured the caller discards the region: skip
+-+  // the whole backend (GenCode: passes, register allocation, emit) for the prefix. Off (false) keeps the old behaviour (tests inspect the code).
+-+  bool skip_codegen_on_bail = false;
+-+  // apklayer patch (heavycost): regions of this many guest insns or more (0 = never) get GenCodeParams::cheap = cheap_level (BERBERIS_HEAVY_BIG).
+-+  size_t cheap_above_insns = 0;
+-+  uint8_t cheap_level = 2;
+-+  // apklayer patch (heavycost): GenCodeParams::cheap = 1 for every region (no CheckMachineIR; BERBERIS_HEAVY_IR_CHECK=off).
+-+  bool no_ir_check = false;
+- };
+- 
+- // Optimizing (second-gear) translation of the ARM64 region at `pc` into

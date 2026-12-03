@@ -1,0 +1,969 @@
+From 4e193774a3b9c309c1a529837341ed0a7937626f Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:27 +0100
+Subject: [PATCH] m8: auditfault
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../lite_translate_region_faultaudit_tests.cc | 567 ++++++++++++++++++
+ .../guest_signal_action_test.cc               |  35 ++
+ guest_os_primitives/guest_signal_handling.cc  |  16 +
+ .../guest_os_primitives/guest_signal.h        |   5 +
+ runtime/arm64/Android.bp                      |   1 +
+ runtime/arm64/bg_gearup_test.cc               |  44 ++
+ runtime/arm64/tbi_lazy_end_to_end_test.cc     | 183 ++++++
+ 8 files changed, 852 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
+ create mode 100644 runtime/arm64/tbi_lazy_end_to_end_test.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index fa61bd3..47df07c 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -121,6 +121,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc",  // apklayer patch (r6-mem)
++        "arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc",  // apklayer patch (audit fault)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
+new file mode 100644
+index 0000000..b13eb79
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
+@@ -0,0 +1,567 @@
++// apklayer patch (audit fault): precision of the guest state at a fault inside the round-6 memory fast paths, and the pending-signal latency of the
++// unchecked exits.
++//
++// (1) A guest SIGSEGV (IL2CPP's implicit null check, a GC write-watch fault) must be reported with the faulting instruction's pc and with the guest
++//     registers of the instructions before it, whichever fast path emitted the access: LDP straight into the destination registers (r6-mem), the
++//     pre/post-index forms with the base updated in place (r6-mem), zero stores (r6-mem), the SP frame pair (0148). The second access of a pair that
++//     faults leaves the first destination UNKNOWN (the architecture allows either), but never the base or the second destination, so the retry of the
++//     instruction (the handler maps the page and returns) loads both again from the same base.
++// (2) A pending signal (a GC suspension, a profiling timer) must leave the generated code within a bounded number of loop iterations although the
++//     forward exits (0195) and the continuation of a BL (r6 regionio) carry no pending-signals test: every cycle of guest code has a checked exit
++//     (a backward or self branch, a BL, a RET, an indirect branch). The loops below set the flag from the guest itself (a store to the flag byte at
++//     iteration kSetAt, as another thread would) and count the iterations that still ran, and from another thread (the run must return).
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <chrono>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <sys/mman.h>
++#include <thread>
++#include <ucontext.h>
++#include <unistd.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/region_chain.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kLdpX2X3X0 = 0xa9400c02;    // ldp x2, x3, [x0]
++constexpr uint32_t kLdpX0X2X0 = 0xa9400800;    // ldp x0, x2, [x0]
++constexpr uint32_t kLdpX2X0X0 = 0xa9400002;    // ldp x2, x0, [x0]
++constexpr uint32_t kLdrX2X0Pre8 = 0xf8408c02;  // ldr x2, [x0, #8]!
++constexpr uint32_t kStrX2X0Post8 = 0xf8008402;  // str x2, [x0], #8
++constexpr uint32_t kStpX1X2X0Post16 = 0xa8810801;  // stp x1, x2, [x0], #16
++constexpr uint32_t kStrXzrX0 = 0xf900001f;     // str xzr, [x0]
++constexpr uint32_t kStpXzrXzrX0 = 0xa9007c1f;  // stp xzr, xzr, [x0]
++constexpr uint32_t kLdpX29X30Sp = 0xa9407bfd;  // ldp x29, x30, [sp]
++
++constexpr uint64_t kFaultingAddr = 0x10;  // never mapped: the first page
++
++uintptr_t g_fault_rip;
++uintptr_t g_recovery_rip;
++
++// What the runtime's host fault handler does for a fault inside generated code: continue at the access's recovery code.
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64LiteFaultAuditTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    LiteTbiLazySetEnabledForTest(0);  // this handler only recovers: tagged bases stay masked
++    map_ = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(map_, MAP_FAILED);
++    ASSERT_EQ(mprotect(map_ + kPage, kPage, PROT_NONE), 0);
++    memset(map_, 0, kPage);
++  }
++
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    LiteTbiLazySetEnabledForTest(-1);
++    munmap(map_, 2 * kPage);
++  }
++
++  // The last 8 bytes of the readable page: an 8 byte access there works, the next one (the second element of a pair) faults.
++  uint64_t Edge() const { return ToGuestAddr(map_ + kPage - 8); }
++  void OpenSecondPage() { ASSERT_EQ(mprotect(map_ + kPage, kPage, PROT_READ | PROT_WRITE), 0); }
++
++  template <size_t N>
++  HostCode Translate(const uint32_t (&code)[N]) {
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + N * 4);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void RunUntil(HostCode host_code, GuestAddr stop_pc) {
++    g_fault_rip = 0;
++    g_recovery_rip = 0;
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
++  }
++
++  static constexpr size_t kPage = 4096;
++  uint8_t* map_ = nullptr;
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++// ldp x2, x3, [x0] whose second element is on an unmapped page: the exit reports the LDP's pc with the registers before it stored, the base and the
++// second destination are untouched. x2 (the first destination) may hold the first element or the old value (UNKNOWN on a faulting LDP). Mapping the
++// page and running the instruction again loads both elements.
++TEST_F(Arm64LiteFaultAuditTest, LdpSecondLoadFaultKeepsBaseAndSecondDestination) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kLdpX2X3X0};
++  HostCode host_code = Translate(code);
++  const uint64_t first = 0x1111'2222'3333'4444ULL;
++  memcpy(map_ + kPage - 8, &first, 8);
++  state_.cpu.x[0] = Edge();
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 2;
++  state_.cpu.x[3] = 3;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++  EXPECT_EQ(state_.cpu.x[0], Edge());
++  EXPECT_EQ(state_.cpu.x[3], 3u);
++  EXPECT_TRUE(state_.cpu.x[2] == 2u || state_.cpu.x[2] == first) << std::hex << state_.cpu.x[2];
++
++  OpenSecondPage();
++  const uint64_t second = 0x5555'6666'7777'8888ULL;
++  memcpy(map_ + kPage, &second, 8);
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 2;
++  state_.cpu.x[3] = 3;
++  RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++  EXPECT_EQ(state_.cpu.x[2], first);
++  EXPECT_EQ(state_.cpu.x[3], second);
++}
++
++// ldp x0, x2, [x0]: the first destination IS the base. A faulting second load must see the original base (the first load goes through a temporary),
++// so the base register is intact for the retry and for the guest's handler.
++TEST_F(Arm64LiteFaultAuditTest, LdpFirstDestinationIsTheBase) {
++  static const uint32_t code[] = {kLdpX0X2X0};
++  HostCode host_code = Translate(code);
++  const uint64_t first = 0x1111'2222'3333'4444ULL;
++  memcpy(map_ + kPage - 8, &first, 8);
++  state_.cpu.x[0] = Edge();
++  state_.cpu.x[2] = 2;
++  RunUntil(host_code, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], Edge());
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++
++  OpenSecondPage();
++  const uint64_t second = 0x5555'6666'7777'8888ULL;
++  memcpy(map_ + kPage, &second, 8);
++  RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], first);
++  EXPECT_EQ(state_.cpu.x[2], second);
++}
++
++// ldp x2, x0, [x0]: the second destination is the base, written after the second load only.
++TEST_F(Arm64LiteFaultAuditTest, LdpSecondDestinationIsTheBase) {
++  static const uint32_t code[] = {kLdpX2X0X0};
++  HostCode host_code = Translate(code);
++  const uint64_t first = 0x1111'2222'3333'4444ULL;
++  memcpy(map_ + kPage - 8, &first, 8);
++  state_.cpu.x[0] = Edge();
++  state_.cpu.x[2] = 2;
++  RunUntil(host_code, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], Edge());
++
++  OpenSecondPage();
++  const uint64_t second = 0x5555'6666'7777'8888ULL;
++  memcpy(map_ + kPage, &second, 8);
++  RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(state_.cpu.x[2], first);
++  EXPECT_EQ(state_.cpu.x[0], second);
++}
++
++// ldr x2, [x0, #8]! with the access on an unmapped page: no register changes, in particular the base is not written back.
++TEST_F(Arm64LiteFaultAuditTest, PreIndexLoadFaultDoesNotWriteBack) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0Pre8};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = Edge();  // + 8 = the unmapped page
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 2;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], Edge());
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++
++  OpenSecondPage();
++  const uint64_t value = 0x0123'4567'89ab'cdefULL;
++  memcpy(map_ + kPage, &value, 8);
++  state_.cpu.x[1] = 41;
++  RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], Edge() + 8);  // written back after the access
++  EXPECT_EQ(state_.cpu.x[2], value);
++}
++
++// str x2, [x0], #8 to an unmapped address: the base keeps its value; to a mapped one the base moves after the store.
++TEST_F(Arm64LiteFaultAuditTest, PostIndexStoreFaultDoesNotWriteBack) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kStrX2X0Post8};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = kFaultingAddr;
++  state_.cpu.x[1] = 41;
++  state_.cpu.x[2] = 0xabcd;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], kFaultingAddr);
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++
++  state_.cpu.x[0] = ToGuestAddr(map_);
++  RunUntil(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(map_) + 8);
++  uint64_t stored;
++  memcpy(&stored, map_, 8);
++  EXPECT_EQ(stored, 0xabcdu);
++}
++
++// stp x1, x2, [x0], #16: the first store reaches memory, the second faults; the base is not advanced.
++TEST_F(Arm64LiteFaultAuditTest, PostIndexPairStoreSecondStoreFaults) {
++  static const uint32_t code[] = {kStpX1X2X0Post16};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = Edge();
++  state_.cpu.x[1] = 0xaabb'ccdd'eeff'0011ULL;
++  state_.cpu.x[2] = 0x2222;
++  RunUntil(host_code, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], Edge());
++  uint64_t stored;
++  memcpy(&stored, map_ + kPage - 8, 8);
++  EXPECT_EQ(stored, 0xaabb'ccdd'eeff'0011ULL);
++}
++
++// str xzr, [x0] and stp xzr, xzr, [x0] (immediate stores of 0): the fault reports the instruction's pc and the registers before it.
++TEST_F(Arm64LiteFaultAuditTest, ZeroStoresFaultAtTheirOwnPc) {
++  static const uint32_t code[] = {kAddX1X1Imm1, kStrXzrX0, kAddX1X1Imm1, kStpXzrXzrX0};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = kFaultingAddr;
++  state_.cpu.x[1] = 41;
++  RunUntil(host_code, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[1], 42u);
++
++  state_.cpu.x[0] = Edge();  // str xzr works, the pair's second half is on the unmapped page
++  state_.cpu.x[1] = 41;
++  memset(map_ + kPage - 8, 0xff, 8);
++  RunUntil(host_code, ToGuestAddr(&code[3]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[1], 43u);
++  uint64_t stored;
++  memcpy(&stored, map_ + kPage - 8, 8);
++  EXPECT_EQ(stored, 0u);  // the str xzr of the first instruction
++}
++
++// ldp x29, x30, [sp] (the SP frame pair, loaded straight into the mapped registers) with the second load faulting: SP and x30 keep their values.
++TEST_F(Arm64LiteFaultAuditTest, FramePairSecondLoadFault) {
++  static const uint32_t code[] = {kLdpX29X30Sp};
++  HostCode host_code = Translate(code);
++  state_.cpu.sp = Edge();
++  state_.cpu.x[29] = 29;
++  state_.cpu.x[30] = 30;
++  RunUntil(host_code, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.sp, Edge());
++  EXPECT_EQ(state_.cpu.x[30], 30u);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------------------------------
++// Pending-signal latency.
++
++constexpr uint32_t kBneFwd8 = 0x54000041;      // b.ne .+8
++constexpr uint32_t kStrbW4X3 = 0x39000064;     // strb w4, [x3]
++constexpr uint32_t kBSelf = 0x14000000;        // b .
++constexpr uint32_t kRet = 0xd65f03c0;          // ret
++constexpr uint32_t kMovX30X28 = 0xaa1c03fe;    // mov x30, x28
++constexpr uint32_t kBrX28 = 0xd61f0380;        // br x28
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kSetAt = 100;      // the guest raises the flag when x1 reaches this ...
++constexpr uint32_t kSetAtDeep = 3000;  // ... and in the recursion test this (6000 frames: past the shadow stack of 512 or 4096 frames)
++
++constexpr uint32_t CmpX1(uint32_t imm) { return 0xf100003fu | (imm << 10); }  // cmp x1, #imm (imm < 4096)
++constexpr uint32_t Bl(int words) { return 0x94000000u | (static_cast<uint32_t>(words) & 0x03ffffffu); }
++constexpr uint32_t B(int words) { return 0x14000000u | (static_cast<uint32_t>(words) & 0x03ffffffu); }
++
++// A run that does not return within 20 s is a hang: the signal was never taken. Report and leave the process (nothing else can stop generated code).
++class Watchdog {
++ public:
++  explicit Watchdog(const char* what)
++      : what_(what), thread_([this] {
++          for (int i = 0; i < 400; i++) {
++            if (done_.load()) return;
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++          }
++          if (done_.load()) return;
++          fprintf(stderr, "FAULTAUDIT HANG: %s did not leave the generated code after the pending signal was set\n", what_);
++          _exit(3);
++        }) {}
++  ~Watchdog() {
++    done_.store(true);
++    thread_.join();
++  }
++
++ private:
++  const char* what_;
++  std::atomic<bool> done_{false};
++  std::thread thread_;
++};
++
++class Arm64LiteSignalLatencyTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    RegionChains::SetActiveForTesting(true);
++    refused_before_ = RegionChains::GetInstance()->GetStats().refused;
++  }
++
++  void TearDown() override {
++    state_.pending_signals_status.store(kPendingSignalsDisabled);
++    Reset();
++  }
++
++  void Reset() { TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(w_), ToGuestAddr(w_) + sizeof(w_)); }
++
++  // A chain patch the code pool refused (no write alias) leaves the site on the dispatcher exit: correct, but the run stops there.
++  bool ChainRefused() const { return RegionChains::GetInstance()->GetStats().refused != refused_before_; }
++
++  static constexpr size_t kWords = 32;
++
++  // Publishes a region at `pc` (end `end_pc`); false when the translation refused it or an entry exists already.
++  bool Publish(GuestAddr pc, GuestAddr end_pc, bool chain, bool in_region_loops, GuestAddr* stop) {
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(pc,
++                                                     &machine_code,
++                                                     LiteTranslateParams{.end_pc = end_pc,
++                                                                         .allow_dispatch = true,
++                                                                         .allow_chaining = chain,
++                                                                         .allow_in_region_loops = in_region_loops,
++                                                                         .lite_native_call = true});
++    if (!success || stop_pc <= pc || stop_pc > end_pc) return false;
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++    if (entry == nullptr) return false;
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    cache->SetTranslatedAndUnlock(pc,
++                                  entry,
++                                  static_cast<uint32_t>(stop_pc - pc),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {host_code, machine_code.install_size()});
++    *stop = stop_pc;
++    last_host_ = host_code;
++    return true;
++  }
++
++  // Translates every region of the words [begin, end): first the walk from `begin`, then a region at every other word (a branch target in the
++  // middle of a followed region has no entry otherwise). `stop_word` stays untranslated: the run stops there if it ever gets that far. Returns the
++  // host code of the region at `entry`; 0 when the walk failed.
++  HostCodeAddr PublishProgram(size_t begin, size_t end, size_t entry, size_t stop_word, bool chain, bool in_region_loops) {
++    const GuestAddr base = ToGuestAddr(w_);
++    const GuestAddr end_pc = base + end * 4;
++    HostCodeAddr entry_host = 0;
++    GuestAddr cur = base + begin * 4;
++    while (cur < end_pc) {
++      GuestAddr stop = 0;
++      if (cur == base + stop_word * 4 || !Publish(cur, end_pc, chain, in_region_loops, &stop)) return 0;
++      if (cur == base + entry * 4) entry_host = last_host_;
++      cur = stop;
++    }
++    for (GuestAddr pc = base + begin * 4; pc < end_pc; pc += 4) {
++      if (pc == base + stop_word * 4) continue;
++      GuestAddr stop = 0;
++      if (Publish(pc, end_pc, chain, in_region_loops, &stop) && pc == base + entry * 4) entry_host = last_host_;  // false: a region of the walk starts here
++    }
++    return entry_host;
++  }
++
++  // The guest counts in x1 and raises the pending flag itself when x1 == set_at: x3 = the flag byte, x4 = kPendingSignalsPresent. x28 and x30 = head.
++  void InitRegisters(size_t head_word) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[3] = reinterpret_cast<uint64_t>(&state_.pending_signals_status);
++    state_.cpu.x[4] = kPendingSignalsPresent;
++    state_.cpu.x[28] = ToGuestAddr(&w_[head_word]);
++    state_.cpu.x[30] = ToGuestAddr(&w_[head_word]);
++    state_.lite_sdepth = 0;
++    state_.lite_hsp = 0;
++    state_.pending_signals_status.store(kPendingSignalsDisabled);
++    state_.cpu.insn_addr = ToGuestAddr(&w_[head_word]);
++  }
++
++  // Runs from the region `host`; the exit must come with the flag still set and the counter at most `slack` iterations past set_at.
++  void RunAndExpectDelivery(HostCodeAddr host, size_t head_word, size_t stop_word, uint32_t set_at, uint64_t slack, const char* what) {
++    InitRegisters(head_word);
++    {
++      Watchdog watchdog(what);
++      TestingRunGeneratedCode(&state_, AsHostCode(host), ToGuestAddr(&w_[stop_word]));
++    }
++    EXPECT_EQ(state_.pending_signals_status.load(), kPendingSignalsPresent) << what;
++    EXPECT_NE(state_.cpu.insn_addr, ToGuestAddr(&w_[stop_word])) << what << ": ran to the stop";
++    EXPECT_GE(state_.cpu.x[1], set_at) << what;
++    EXPECT_LE(state_.cpu.x[1], set_at + slack) << what << ": iterations after the flag was raised";
++  }
++
++  // Common head of the counting loops: w[at..at+3] = add x1; cmp x1,#set_at; b.ne .+8; strb w4,[x3].
++  void CountHead(size_t at, uint32_t set_at) {
++    w_[at] = kAddX1X1Imm1;
++    w_[at + 1] = CmpX1(set_at);
++    w_[at + 2] = kBneFwd8;
++    w_[at + 3] = kStrbW4X3;
++  }
++
++  void Fill() {
++    for (size_t i = 0; i < kWords; i++) w_[i] = kNop;
++  }
++
++  alignas(64) uint32_t w_[kWords];
++  HostCodeAddr last_host_ = 0;
++  uint64_t refused_before_ = 0;
++  ThreadState state_{};
++};
++
++// loop: add; cmp; b.ne .+8; strb; b loop. Backward branch to the region start: in-region loop (the jump back tests the flag) or a chained / slot exit.
++TEST_F(Arm64LiteSignalLatencyTest, BranchBackToTheStartLoop) {
++  for (bool chain : {false, true}) {
++    for (bool loops : {false, true}) {
++      Fill();
++      CountHead(0, kSetAt);
++      w_[4] = B(-4);
++      HostCodeAddr host = PublishProgram(0, 5, 0, 31, chain, loops);
++      ASSERT_NE(host, 0u);
++      if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++      RunAndExpectDelivery(host, 0, 31, kSetAt, 3, "b loop");
++      Reset();
++    }
++  }
++}
++
++// `b .` alone, the flag raised by another thread.
++TEST_F(Arm64LiteSignalLatencyTest, SelfBranchLeavesWhenAnotherThreadRaisesTheFlag) {
++  for (bool chain : {false, true}) {
++    for (bool loops : {false, true}) {
++      Fill();
++      w_[0] = kBSelf;
++      HostCodeAddr host = PublishProgram(0, 1, 0, 31, chain, loops);
++      ASSERT_NE(host, 0u);
++      if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++      InitRegisters(0);
++      std::thread raiser([this] {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++        state_.pending_signals_status.store(kPendingSignalsPresent);
++      });
++      {
++        Watchdog watchdog("b .");
++        TestingRunGeneratedCode(&state_, AsHostCode(host), ToGuestAddr(&w_[31]));
++      }
++      raiser.join();
++      EXPECT_EQ(state_.pending_signals_status.load(), kPendingSignalsPresent);
++      EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(&w_[0]));
++      Reset();
++    }
++  }
++}
++
++// A BL to a leaf function (RET) in a loop, the leaf above and below the loop: the BL exit, the RET fast path and the unchecked continuation.
++TEST_F(Arm64LiteSignalLatencyTest, LeafCallAndReturnLoop) {
++  for (bool leaf_above : {false, true}) {
++    for (bool chain : {false, true}) {
++      Fill();
++      const size_t leaf = leaf_above ? 16 : 0;
++      const size_t loop = leaf_above ? 0 : 4;
++      w_[leaf] = kRet;
++      CountHead(loop, kSetAt);
++      w_[loop + 4] = Bl(static_cast<int>(leaf) - static_cast<int>(loop + 4));
++      w_[loop + 5] = B(-5);  // b loop
++      const size_t end = leaf_above ? 20 : 10;
++      HostCodeAddr host = PublishProgram(0, end, loop, 31, chain, false);
++      ASSERT_NE(host, 0u);
++      if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++      RunAndExpectDelivery(host, loop, 31, kSetAt, 3, leaf_above ? "bl leaf (above) + ret loop" : "bl leaf (below) + ret loop");
++      Reset();
++    }
++  }
++}
++
++// The RET is the only way back: loop: add; cmp; b.ne; strb; bl leaf; leaf: mov x30, x28; ret (x28 = loop). No direct backward branch, and the RET
++// finds no matching frame (resync search, then the indirect dispatch).
++TEST_F(Arm64LiteSignalLatencyTest, ReturnIsTheOnlyBackEdge) {
++  for (bool chain : {false, true}) {
++    Fill();
++    CountHead(0, kSetAt);
++    w_[4] = Bl(8 - 4);  // bl leaf at word 8
++    w_[8] = kMovX30X28;
++    w_[9] = kRet;
++    HostCodeAddr host = PublishProgram(0, 10, 0, 31, chain, false);
++    ASSERT_NE(host, 0u);
++    if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++    RunAndExpectDelivery(host, 0, 31, kSetAt, 3, "ret to the loop head");
++    Reset();
++  }
++}
++
++// A RET with an empty shadow stack as the back edge: x30 = loop.
++TEST_F(Arm64LiteSignalLatencyTest, PlainReturnLoop) {
++  for (bool chain : {false, true}) {
++    Fill();
++    CountHead(0, kSetAt);
++    w_[4] = kRet;
++    HostCodeAddr host = PublishProgram(0, 5, 0, 31, chain, false);
++    ASSERT_NE(host, 0u);
++    if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++    RunAndExpectDelivery(host, 0, 31, kSetAt, 3, "ret loop");
++    Reset();
++  }
++}
++
++// An indirect branch as the back edge (the patched inline cache of the exit tests the flag on every hit).
++TEST_F(Arm64LiteSignalLatencyTest, IndirectBranchLoop) {
++  for (bool chain : {false, true}) {
++    Fill();
++    CountHead(0, kSetAt);
++    w_[4] = kBrX28;
++    HostCodeAddr host = PublishProgram(0, 5, 0, 31, chain, false);
++    ASSERT_NE(host, 0u);
++    if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++    RunAndExpectDelivery(host, 0, 31, kSetAt, 3, "br loop");
++    Reset();
++  }
++}
++
++// Mutually recursive functions with no way back but their own calls: entry: bl f. f: add; cmp; b.ne; strb; bl g; ret. g: bl f; ret. 3000 calls of
++// f are 6000 frames, past the shadow stack, so the "stack full" path is crossed too.
++TEST_F(Arm64LiteSignalLatencyTest, MutualRecursion) {
++  for (bool chain : {false, true}) {
++    Fill();
++    w_[0] = Bl(8);
++    CountHead(8, kSetAtDeep);
++    w_[12] = Bl(16 - 12);
++    w_[13] = kRet;
++    w_[16] = Bl(8 - 16);
++    w_[17] = kRet;
++    HostCodeAddr host = PublishProgram(0, 18, 0, 31, chain, false);
++    ASSERT_NE(host, 0u);
++    if (chain && ChainRefused()) GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++    RunAndExpectDelivery(host, 0, 31, kSetAtDeep, 3, "mutual recursion");
++    Reset();
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/guest_os_primitives/guest_signal_action_test.cc b/guest_os_primitives/guest_signal_action_test.cc
+index 07f163f..ad26964 100644
+--- a/guest_os_primitives/guest_signal_action_test.cc
++++ b/guest_os_primitives/guest_signal_action_test.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <signal.h>
+ 
++#include "berberis/base/config_globals.h"  // apklayer patch (audit fault)
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
+@@ -209,6 +210,40 @@ TEST(GuestSignalActionTest, SetNullAction) {
+   EXPECT_EQ(0u, old_sa.guest_sa_sigaction);
+ }
+ 
++// apklayer patch (audit fault): HandleHostSignal looks up recovery code (which locks the code pools) only for faults of the kernel; an asynchronous
++// signal (a GC suspension, a profiling timer, tgkill) that lands in generated code is just queued.
++TEST(GuestSignalHandlingTest, OnlyKernelFaultsNeedTheRecoveryLookup) {
++  if (IsConfigFlagSet(kAccurateSigsegv)) GTEST_SKIP() << "berberis.accurate_sigsegv looks every signal up";
++  auto info = [](int signo, int code, int err = 0) {
++    siginfo_t si{};
++    si.si_signo = signo;
++    si.si_code = code;
++    si.si_errno = err;
++    return si;
++  };
++  siginfo_t si = info(SIGUSR1, SI_TKILL);
++  EXPECT_FALSE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGUSR2, SI_USER);
++  EXPECT_FALSE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGPROF, SI_TIMER);
++  EXPECT_FALSE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGSEGV, SI_TKILL);  // sent by a process: continues until the next pending-signals check
++  EXPECT_FALSE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGILL, ILL_ILLOPC, 0x41504b);  // the translator's own SIGILL of an undefined guest instruction
++  EXPECT_FALSE(HostSignalNeedsRecoveryLookup(&si));
++
++  si = info(SIGSEGV, SEGV_MAPERR);
++  EXPECT_TRUE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGSEGV, SI_KERNEL);  // the #GP of a tagged pointer (lazy TBI)
++  EXPECT_TRUE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGBUS, BUS_ADRALN);
++  EXPECT_TRUE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGFPE, FPE_INTDIV);
++  EXPECT_TRUE(HostSignalNeedsRecoveryLookup(&si));
++  si = info(SIGILL, ILL_ILLOPC);
++  EXPECT_TRUE(HostSignalNeedsRecoveryLookup(&si));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 52a7a06..82e9aeb 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -210,6 +210,17 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+     // We can't make signals pendings as we need to detach the thread!
+     CHECK(!attached);
+ 
++    // apklayer patch (audit fault): an asynchronous signal (a GC suspension, a profiling timer, tgkill) that landed in generated code is queued and
++    // taken at the next pending-signals check; whether its host pc has recovery code decides nothing for it (without kAccurateSigsegv both
++    // outcomes below end in `leave(); return;`). The lookup takes the three code pool mutexes in a signal handler: a background worker
++    // (SCHED_IDLE) that holds one while it installs code made the handler, and with it the suspension, wait for as long as the worker is not
++    // scheduled. Faults (kernel-sent SIGSEGV/SIGBUS/SIGILL/SIGFPE) and kAccurateSigsegv keep the lookup.
++    if (!HostSignalNeedsRecoveryLookup(info)) {
++      TRACE("guest signal handler suspended, continue");
++      leave();
++      return;
++    }
++
+     // Run recovery code to restore precise context and exit generated code.
+     uintptr_t addr = GetHostRegIP(ucontext);
+     uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
+@@ -438,6 +449,11 @@ bool ReportFatalStubAsOldAction() {
+ 
+ }  // namespace
+ 
++// apklayer patch (audit fault): see HandleHostSignal.
++bool HostSignalNeedsRecoveryLookup(siginfo_t* info) {
++  return IsConfigFlagSet(kAccurateSigsegv) || IsPendingSignalWithoutRecoveryCodeFatal(info);
++}
++
+ void InitGuestSignalHandling() {
+   g_default_signal_actions = NewForever<GuestSignalActionsTable>();
+   // apklayer patch (0039): made once here: a shared_ptr with a deleter allocates, and SetDefaultSignalActionsTable runs when a signal
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
+index 2a655eb..e5e2d7e 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
+@@ -85,6 +85,11 @@ GuestAddr WrapHostSigactionForGuest(const HostStructSigaction& host_sa);
+ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_siginfo_t* info);
+ 
+ void InitGuestSignalHandling();
++
++// apklayer patch (audit fault): true if HandleHostSignal must look up recovery code for a host signal that landed in generated code: a fault of
++// the kernel (SIGSEGV/SIGBUS/SIGILL/SIGFPE with si_code > 0, fatal without recovery code) or berberis.accurate_sigsegv. An asynchronous signal
++// (tgkill, a timer, a suspension) is only queued and needs no lookup (the lookup locks the code pools: not for a signal handler).
++bool HostSignalNeedsRecoveryLookup(siginfo_t* info);
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+ // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index fb29ead..9aa127f 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -77,6 +77,7 @@ cc_test_library {
+                 "ic_ivau_invalidation_test.cc",
+                 "speculative_feedback_test.cc",  // apklayer patch (0200)
+                 "speculative_translate_test.cc",  // apklayer patch (0140)
++                "tbi_lazy_end_to_end_test.cc",  // apklayer patch (audit fault)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+                 "tiering_policy_test.cc",  // apklayer patch (0147)
+                 "translator_x86_64_test.cc",
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index 0d3be01..7055431 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -21,6 +21,7 @@
+ #include <cstdint>
+ 
+ #include "bg_gearup.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (audit fault)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -89,6 +90,49 @@ TEST(BgGearUp, ReplacedWhileQueuedIsDropped) {
+   EXPECT_EQ(tc->GetHostCodePtr(kPc)->load(), kLiteCode + 0x100);  // the new lite code stays
+ }
+ 
++// apklayer patch (audit fault): a guest thread takes the lazy TBI fault of the code being compiled (the pc is noted, the range invalidated) while the
++// worker compiles. What the worker made was made from the table as it was before the note (an unmasked access): it must not be published, neither
++// over an empty slot nor over a new lite region that was installed meanwhile (PublishGearUp compares the lite code the job was made for).
++bool CompileWhileInvalidated(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  LiteTbiLazyTable::Instance().Note(pc);
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 4);
++  return FakeCompileOk(pc, piece, size, kind);
++}
++
++bool CompileWhileReplaced(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  LiteTbiLazyTable::Instance().Note(pc);
++  auto* tc = TranslationCache::GetInstance();
++  tc->InvalidateGuestRange(pc, pc + 4);
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
++  if (entry != nullptr) {
++    tc->SetTranslatedAndUnlock(pc, entry, 64, GuestCodeEntry::Kind::kLiteTranslated, {kLiteCode + 0x200, 16});
++  }
++  return FakeCompileOk(pc, piece, size, kind);
++}
++
++TEST(BgGearUp, InvalidatedWhileCompilingIsDropped) {
++  bg_gearup::SetEnabledForTesting(true, 4096, CompileWhileInvalidated);
++  constexpr GuestAddr kPc = 0x7000'0700;
++  MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kEntryNotTranslated);
++  EXPECT_TRUE(LiteTbiLazyTable::Instance().IsTagged(kPc));
++  LiteTbiLazyTable::Instance().ResetForTest();
++}
++
++TEST(BgGearUp, ReplacedWhileCompilingIsDropped) {
++  bg_gearup::SetEnabledForTesting(true, 4096, CompileWhileReplaced);
++  constexpr GuestAddr kPc = 0x7000'0800;
++  MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  auto* tc = TranslationCache::GetInstance();
++  EXPECT_EQ(tc->GetHostCodePtr(kPc)->load(), kLiteCode + 0x200);  // the new (masked) lite code stays, the heavy copy of the old table state is gone
++  tc->InvalidateGuestRange(kPc, kPc + 4);
++  LiteTbiLazyTable::Instance().ResetForTest();
++}
++
+ TEST(BgGearUp, TooBigStaysLiteForGood) {
+   bg_gearup::SetEnabledForTesting(true, 8, FakeCompileOk);  // 8 insns max
+   constexpr GuestAddr kPc = 0x7000'0400;
+diff --git a/runtime/arm64/tbi_lazy_end_to_end_test.cc b/runtime/arm64/tbi_lazy_end_to_end_test.cc
+new file mode 100644
+index 0000000..4cbf11a
+--- /dev/null
++++ b/runtime/arm64/tbi_lazy_end_to_end_test.cc
+@@ -0,0 +1,183 @@
++// apklayer patch (audit fault): the lazy TBI fix-up (0128, heavy tier 0227) end to end through the REAL host signal path.
++//
++// The other tests of the fix-up either skip the signal (LiteTbiLazyHandleFault called by hand) or install their own SIGSEGV handler. Here the guest
++// runs through ExecuteGuest with the runtime's own handlers (InitBerberis): a tagged pointer in an unmasked load raises the #GP, the handler finds the
++// recovery stub by host pc, the pending signal is taken at the dispatcher, LiteTbiLazyFixup puts the pc in the table, invalidates the region and the
++// guest continues at the same pc, retranslated with the access masked. Checked: the result is right (so the registers written before the load were
++// stored by the recovery stub and not executed twice), exactly one fault is taken (kRecoveryFaults), the retranslation (lite and heavy) masks, and a
++// second run with another tag does not fault any more. The heavy variant installs the region the same way the gear-up does (the heavy translation of
++// the code, published as a kHeavyOptimized entry).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <tuple>
++
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/base/telemetry.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/berberis.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++// runtime/arm64/translator_x86_64.cc ("Exported for testing only", see translator_x86_64_test.cc).
++std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(GuestAddr pc);
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kLdrX2X0 = 0xf9400002;      // ldr x2, [x0]
++constexpr uint32_t kBrX5 = 0xd61f00a0;         // br x5
++constexpr size_t kInsns = 26;                  // 2 adds, the load, 22 adds, br: heavy-sized
++constexpr size_t kLoadIndex = 2;
++constexpr uint64_t kAdds = 24;
++
++alignas(64) uint32_t g_code[kInsns];
++alignas(8) uint64_t g_cell = 0x1234'5678'9abc'def0ULL;
++
++uint64_t RecoveryFaults() { return telemetry::g_counters[telemetry::kRecoveryFaults].load(); }
++
++class Arm64TbiLazyEndToEnd : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    InitBerberis();
++    for (size_t i = 0; i < kInsns; i++) g_code[i] = kAddX1X1Imm1;
++    g_code[kLoadIndex] = kLdrX2X0;
++    g_code[kInsns - 1] = kBrX5;
++    pc_ = ToGuestAddr(g_code);
++    end_ = pc_ + sizeof(g_code);
++    GuestMapShadow::GetInstance()->SetExecutable(pc_, sizeof(g_code));
++    TranslationCache::GetInstance()->InvalidateGuestRange(pc_, end_);
++    LiteTbiLazyTable::Instance().ResetForTest();
++    LiteTbiLazySetEnabledForTest(-1);
++    HeavyTbiLazySetEnabledForTest(-1);
++  }
++
++  void TearDown() override {
++    TranslationCache::GetInstance()->InvalidateGuestRange(pc_, end_);
++    GuestMapShadow::GetInstance()->ClearExecutable(pc_, sizeof(g_code));
++    LiteTbiLazyTable::Instance().ResetForTest();
++  }
++
++  // Publishes the heavy translation of the code as the entry of pc_ (what the gear-up installs). False: the heavy tier declined the region (the
++  // cost model preferred lite code): the test is skipped.
++  bool PublishHeavy() {
++    auto [ok, piece, size, kind] = HeavyOptimizeAndInstallRegion(pc_);
++    if (!ok || kind != GuestCodeEntry::Kind::kHeavyOptimized) return false;
++    return PublishPiece(piece, size, kind);
++  }
++
++  bool PublishPiece(HostCodePiece piece, size_t size, GuestCodeEntry::Kind kind) {
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc_, 0);
++    if (entry == nullptr) return false;
++    cache->SetTranslatedAndUnlock(pc_, entry, static_cast<uint32_t>(size), kind, piece);
++    return true;
++  }
++
++  // Runs the code with x0 = `pointer`; returns the number of faults the runtime resolved through a recovery stub.
++  uint64_t Run(uint64_t pointer) {
++    GuestThread* thread = GetCurrentGuestThread();
++    auto& cpu = thread->state()->cpu;
++    cpu.insn_addr = pc_;
++    cpu.x[0] = pointer;
++    cpu.x[1] = 0;
++    cpu.x[2] = 0xdead;
++    cpu.x[5] = end_;
++    auto* cache = TranslationCache::GetInstance();
++    cache->SetStop(end_);
++    const uint64_t before = RecoveryFaults();
++    ExecuteGuest(thread->state());
++    const uint64_t faults = RecoveryFaults() - before;
++    cache->TestingClearStop(end_);
++    return faults;
++  }
++
++  void ExpectResult(uint64_t pointer) {
++    auto& cpu = GetCurrentGuestThread()->state()->cpu;
++    EXPECT_EQ(cpu.x[0], pointer);  // the tag stays in the guest register
++    EXPECT_EQ(cpu.x[1], kAdds);    // the adds before the load were stored by the stub, none ran twice or was lost
++    EXPECT_EQ(cpu.x[2], g_cell);
++  }
++
++  GuestAddr pc_ = 0;
++  GuestAddr end_ = 0;
++};
++
++constexpr uint64_t kTagA = 0x5aULL << 56;
++constexpr uint64_t kTagB = 0xb4ULL << 56;
++
++// Lite: the first run translates the load unmasked, takes exactly one fault, retranslates masked; the second run (another tag) takes none.
++TEST_F(Arm64TbiLazyEndToEnd, LiteTaggedLoadIsFixedUpOnce) {
++  if (!LiteTbiLazyEnabled()) GTEST_SKIP() << "lazy TBI is off (BERBERIS_LITE_TBI_LAZY=off)";
++  const uint64_t cell = ToGuestAddr(&g_cell);
++  EXPECT_EQ(Run(cell | kTagA), 1u);
++  ExpectResult(cell | kTagA);
++  EXPECT_TRUE(LiteTbiLazyTable::Instance().IsTagged(pc_ + 4 * kLoadIndex));
++  EXPECT_FALSE(LiteTbiLazyTable::Instance().IsTagged(pc_));  // only the load is masked
++  EXPECT_EQ(LiteTbiLazyTable::Instance().Size(), 1u);
++  EXPECT_EQ(Run(cell | kTagB), 0u);
++  ExpectResult(cell | kTagB);
++  EXPECT_EQ(Run(cell), 0u);  // an untagged pointer runs the masked code as well
++  ExpectResult(cell);
++}
++
++// Heavy: same, with the region published as heavy code. The fault exits at the load's pc with the adds stored; the fix-up invalidates the heavy
++// entry; the retranslation, lite from the dispatcher or heavy again, masks it.
++TEST_F(Arm64TbiLazyEndToEnd, HeavyTaggedLoadIsFixedUpOnceAndTheHeavyRetranslationMasks) {
++  if (!HeavyTbiLazyEnabled()) GTEST_SKIP() << "heavy lazy TBI is off (BERBERIS_HEAVY_TBI_LAZY=off)";
++  const uint64_t cell = ToGuestAddr(&g_cell);
++  if (!PublishHeavy()) GTEST_SKIP() << "the heavy tier declined the region";
++  EXPECT_EQ(Run(cell | kTagA), 1u);
++  ExpectResult(cell | kTagA);
++  EXPECT_TRUE(LiteTbiLazyTable::Instance().IsTagged(pc_ + 4 * kLoadIndex));
++  EXPECT_EQ(LiteTbiLazyTable::Instance().Size(), 1u);
++
++  // A new heavy translation (the gear-up compiling the region again) sees the pc in the table: masked, no fault with another tag.
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc_, end_);
++  ASSERT_TRUE(PublishHeavy());
++  EXPECT_EQ(Run(cell | kTagB), 0u);
++  ExpectResult(cell | kTagB);
++  EXPECT_EQ(LiteTbiLazyTable::Instance().Size(), 1u);
++}
++
++// Heavy code with an untagged pointer never faults and leaves the table empty (the unmasked access is the fast path).
++TEST_F(Arm64TbiLazyEndToEnd, HeavyUntaggedLoadTakesNoFault) {
++  if (!HeavyTbiLazyEnabled()) GTEST_SKIP() << "heavy lazy TBI is off (BERBERIS_HEAVY_TBI_LAZY=off)";
++  const uint64_t cell = ToGuestAddr(&g_cell);
++  if (!PublishHeavy()) GTEST_SKIP() << "the heavy tier declined the region";
++  EXPECT_EQ(Run(cell), 0u);
++  ExpectResult(cell);
++  EXPECT_EQ(LiteTbiLazyTable::Instance().Size(), 0u);
++}
++
++// The heavy region was compiled before the fault (another thread, or the background worker) and is published after it: the fix-up's invalidation
++// must not leave that stale unmasked code behind. Simulated by publishing, taking the fault through a first heavy copy, and publishing a second copy
++// that was translated while the table was still empty (its code is the unmasked one: made before the pc was noted).
++TEST_F(Arm64TbiLazyEndToEnd, StaleUnmaskedHeavyCopyFaultsAgainWithinTheBudgetAndThenRunsMasked) {
++  if (!HeavyTbiLazyEnabled()) GTEST_SKIP() << "heavy lazy TBI is off (BERBERIS_HEAVY_TBI_LAZY=off)";
++  const uint64_t cell = ToGuestAddr(&g_cell);
++  // Translated now, with the table empty: the unmasked version.
++  auto [ok, piece, size, kind] = HeavyOptimizeAndInstallRegion(pc_);
++  if (!ok || kind != GuestCodeEntry::Kind::kHeavyOptimized) GTEST_SKIP() << "the heavy tier declined the region";
++  for (unsigned round = 0; round < 3; round++) {
++    ASSERT_TRUE(PublishPiece(piece, size, kind));
++    // Every stale copy takes one fault and is invalidated; the pc stays in the table, the result stays right, and the budget (8 per pc) is not spent.
++    EXPECT_EQ(Run(cell | kTagA), 1u) << "round " << round;
++    ExpectResult(cell | kTagA);
++    EXPECT_EQ(LiteTbiLazyTable::Instance().Size(), 1u);
++    TranslationCache::GetInstance()->InvalidateGuestRange(pc_, end_);
++  }
++  EXPECT_EQ(Run(cell | kTagB), 0u);  // the dispatcher's own translation is masked
++  ExpectResult(cell | kTagB);
++}
++
++}  // namespace
++
++}  // namespace berberis

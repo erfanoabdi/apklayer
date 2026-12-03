@@ -1,0 +1,125 @@
+From 827499aced239b26434de9e7ae5be56508c359c4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:51 +0100
+Subject: [PATCH] m7: hotpage
+
+---
+ base/include/berberis/base/telemetry.h               |  6 +++++-
+ .../arm64_to_x86_64/lite_stub_dedup.h                |  5 +++++
+ .../arm64_to_x86_64/lite_translator.cc               | 12 +++++++++++-
+ runtime_primitives/telemetry.cc                      |  8 ++++++--
+ 4 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 4826ecf..de25ccc 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -52,7 +52,11 @@ inline uint64_t NowNs() {
+   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+ }
+ 
+-enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2 };
++// apklayer patch (hotpage): kTierStub is only used by RecordRegion for the shared stubs (perf map lines "stub:<name>+0x0_stub_g<id>+0"); it is
++// never passed to NoteTranslation. Stub ids (the guest pc field): 1 ret_outline, 2 push_outline, 3 resync, 4 shared_stub (mirror, dispatch tail,
++// deduplicated exit tails of 0167).
++enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2, kTierStub = 3 };
++enum StubId : uint64_t { kStubRetOutline = 1, kStubPushOutline = 2, kStubResync = 3, kStubShared = 4 };
+ 
+ struct ThreadCounters {
+   std::atomic<uint64_t> dispatch{0};  // single writer (the owner thread): load+store, no RMW
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index 5e488c4..dde24ba 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -36,8 +36,10 @@
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (hotpage)
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"  // apklayer patch (hotpage): AsHostCode
+ 
+ namespace berberis {
+ 
+@@ -103,10 +105,13 @@ inline uintptr_t LiteStubInstall(MachineCode* stub) {
+   if (TranslationPoolsOverCap(stub->install_size())) {
+     return 0;
+   }
++  const uint32_t size = stub->install_size();
+   const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(stub, 16);
+   if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
+     return 0;
+   }
++  // apklayer patch (hotpage): name the stub in the perf map (detail telemetry only; a no-op otherwise).
++  telemetry::RecordRegion(AsHostCode(addr), size, telemetry::kStubShared, 0, telemetry::kTierStub);
+   return addr;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index e905da9..b7da75b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0103)
+ #include "berberis/base/macros.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (hotpage)
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "lite_switch_table.h"  // apklayer patch (0145)
+@@ -931,7 +932,12 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     as.Movq(as.rsp, as.rdx);
+     as.Ret();
+     as.Finalize();
+-    return GetDefaultCodePoolInstance()->Add(&mc);
++    const uint32_t size = mc.install_size();
++    const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc);
++    if (addr != kNullHostCodeAddr) {  // apklayer patch (hotpage): perf map label
++      telemetry::RecordRegion(AsHostCode(addr), size, telemetry::kStubResync, 0, telemetry::kTierStub);
++    }
++    return addr;
+   }();
+   return stub;
+ }
+@@ -1002,10 +1008,14 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     as.Bind(slow);
+     EmitIndirectDispatch(&as, as.rax);
+     as.Finalize();
++    const uint32_t total_size = mc.install_size();
+     const HostCodeAddr base = GetHotCodePoolInstance()->Add(&mc);
+     if (base != kNullHostCodeAddr) {
+       result.push = base;
+       result.ret = base + ret_offset;
++      // apklayer patch (hotpage): perf map labels for the two stubs.
++      telemetry::RecordRegion(AsHostCode(base), ret_offset, telemetry::kStubPushOutline, 0, telemetry::kTierStub);
++      telemetry::RecordRegion(AsHostCode(base + ret_offset), total_size - ret_offset, telemetry::kStubRetOutline, 0, telemetry::kTierStub);
+     }
+     return result;
+   }();
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 121bf90..f58e1a3 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -203,7 +203,8 @@ int OpenPerfMap() {
+ size_t WritePerfMap() {
+   int fd = OpenPerfMap();
+   if (fd < 0) return 0;
+-  static const char* const kTierNames[] = {"lite", "heavy", "interp"};
++  static const char* const kTierNames[] = {"lite", "heavy", "interp", "stub"};
++  static const char* const kStubNames[] = {"?", "ret_outline", "push_outline", "resync", "shared_stub"};  // apklayer patch (hotpage)
+   std::lock_guard<std::mutex> lock(g_region_mutex);
+   char buf[16384];
+   size_t used = 0, lines = 0;
+@@ -211,7 +212,10 @@ size_t WritePerfMap() {
+     const RegionRec& r = g_chunks[i / kChunk][i % kChunk];
+     char mod[24] = "?";
+     uintptr_t off = r.guest_pc;
+-    if (auto rec = MapsSnapshot::GetInstance()->GetMappedObjectRecordOrUpdateAndRetry(r.guest_pc)) {
++    if (r.tier == kTierStub) {  // apklayer patch (hotpage): a shared stub, not guest code; guest_pc is the stub id
++      snprintf(mod, sizeof(mod), "stub:%s", kStubNames[r.guest_pc < 5 ? r.guest_pc : 0]);
++      off = 0;
++    } else if (auto rec = MapsSnapshot::GetInstance()->GetMappedObjectRecordOrUpdateAndRetry(r.guest_pc)) {
+       const char* name = rec->pathname.c_str();
+       size_t len = strlen(name);
+       snprintf(mod, sizeof(mod), "%s", len > 16 ? name + len - 16 : name);

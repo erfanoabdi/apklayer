@@ -1,0 +1,331 @@
+From 29a686eefa472ce01ebec3917e1e4ba58e202ac0 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:41:36 +0100
+Subject: [PATCH] m7: retstack
+
+---
+ base/config_globals.cc                        | 21 ++++++
+ base/include/berberis/base/config_globals.h   |  4 ++
+ .../lite_translate_region_exec_tests.cc       | 68 ++++++++++++++++---
+ .../arm64_to_x86_64/lite_translator.cc        | 63 +++++++++++++++--
+ .../arm64_to_x86_64/lite_translator.h         |  2 +-
+ .../lite_translator/lite_translate_region.h   |  3 +
+ 6 files changed, 147 insertions(+), 14 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index e7ac1e7..e971a93 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -348,6 +348,27 @@ bool GetLiteNativeCall() {
+   return value;
+ }
+ 
++// apklayer patch (perf round 6): lean RET path (rel32 jump to the RET stub, stub without a taken branch on a hit, BL continuation without the
++// duplicate pending-signals test and pc load); on unless berberis.lite_ret_lean=off.
++bool GetLiteRetLean() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_RET_LEAN", "berberis.lite_ret_lean");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
++// apklayer patch (perf round 6): the resync stub pops the return-stack-buffer entries of the frames it discards; OFF unless berberis.ret_drain=on.
++bool GetLiteRetDrain() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_RET_DRAIN", "berberis.ret_drain");
++    const char* str = var.get();
++    return str != nullptr && str[0] == 'o' && str[1] == 'n' && str[2] == '\0';
++  }();
++  return value;
++}
++
+ // apklayer patch (0170): shared out-of-line helpers for the BL/BLR shadow-frame push and the RET fast path; on unless berberis.lite_outline=off.
+ // apklayer patch (perf round 5): the BL/BLR frame push stays inline unless berberis.lite_outline_push=on (the RET stub is outlined either way).
+ bool GetLiteOutlinePush() {
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 79be749..4422682 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -62,6 +62,10 @@ bool GetLiteNativeCall();
+ bool GetLiteOutline();
+ // apklayer patch (perf round 5): BERBERIS_LITE_OUTLINE_PUSH / berberis.lite_outline_push, OFF unless "on": outlined BL/BLR push stub (0170).
+ bool GetLiteOutlinePush();
++// apklayer patch (perf round 6): BERBERIS_LITE_RET_LEAN / berberis.lite_ret_lean, on unless "off".
++bool GetLiteRetLean();
++// apklayer patch (perf round 6): BERBERIS_RET_DRAIN / berberis.ret_drain, OFF unless "on".
++bool GetLiteRetDrain();
+ // apklayer patch (0183): VEX/BMI2/LZCNT forms in the lite tier (BERBERIS_LITE_VEX / berberis.lite_vex), on unless "off" or "0"
+ bool GetLiteVex();
+ // apklayer patch (0190): ExecRegion::Write of >= 256 bytes uses non-temporal stores (BERBERIS_INSTALL_NT / berberis.install_nt), on unless off/0
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f2063ae..03a81a0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -60,6 +60,7 @@ namespace berberis {
+ extern std::atomic<int> g_lite_mem_merge_override;
+ extern std::atomic<int> g_lite_frame_fuse_override;  // apklayer patch (0148)
+ extern std::atomic<int> g_lite_fwd_chain_unchecked_override;  // apklayer patch (0195)
++extern std::atomic<uint32_t> g_lite_ret_drain_flag;  // apklayer patch (perf round 6): the resync stub's RSB drain (0 = off)
+ 
+ // Stub for ARM64 intrinsics init — not needed in JIT tests.
+ namespace intrinsics {
+@@ -53108,10 +53109,10 @@ struct NativeCallHosts {
+ };
+ 
+ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, size_t* size = nullptr, bool outline = true,
+-                            bool compact = true) {
++                            bool compact = true, bool lean = true) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(
+-      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact, .lite_outline = outline, .lite_outline_push = outline});
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact, .lite_outline = outline, .lite_outline_push = outline, .lite_ret_lean = lean});
+                           
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
+@@ -53124,15 +53125,15 @@ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, s
+   return hc;
+ }
+ 
+-NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like, bool outline = true, bool compact = true) {
++NativeCallHosts NativeCallSetup(uint32_t* w, bool native, bool longjmp_like, bool outline = true, bool compact = true, bool lean = true) {
+   NativeCallFill(w, longjmp_like);
+   const GuestAddr s = ToGuestAddr(w);
+   NativeCallHosts h{};
+-  NativeCallInstall(s + 4, s + 8, native, nullptr, outline, compact);
+-  NativeCallInstall(s + 24, s + 32, native, nullptr, outline, compact);
+-  h.r8 = NativeCallInstall(s + 32, s + 44, native, nullptr, outline, compact);
+-  NativeCallInstall(s + 48, s + 56, native, nullptr, outline, compact);
+-  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size, outline, compact);
++  NativeCallInstall(s + 4, s + 8, native, nullptr, outline, compact, lean);
++  NativeCallInstall(s + 24, s + 32, native, nullptr, outline, compact, lean);
++  h.r8 = NativeCallInstall(s + 32, s + 44, native, nullptr, outline, compact, lean);
++  NativeCallInstall(s + 48, s + 56, native, nullptr, outline, compact, lean);
++  h.r0 = NativeCallInstall(s, s + 4, native, &h.r0_size, outline, compact, lean);
+   return h;
+ }
+ 
+@@ -53218,6 +53219,57 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallLongjmpLikeLrOverwrite) {
+   TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+ }
+ 
++// apklayer patch (perf round 6): lean RET path on/off (rel32 RET site, BL continuation without the second pending test and the pc load) gives the same
++// results (pairs, longjmp-like resync, pending signal at the BL and at the RET), and the lean regions are not larger.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallLeanSwitch) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  size_t sizes[2];
++  for (bool longjmp_like : {false, true}) {
++    for (int i = 0; i < 2; i++) {
++      for (bool outline : {true, false}) {
++        NativeCallHosts h = NativeCallSetup(w, true, longjmp_like, outline, /*compact=*/true, /*lean=*/i == 0);
++        sizes[i] = h.r0_size;
++        NativeCallReset(&state_, s);
++        TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++        EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++        EXPECT_EQ(state_.cpu.x[5], 1u);
++        EXPECT_EQ(state_.cpu.x[6], longjmp_like ? 0u : 2u);
++        EXPECT_EQ(state_.lite_sdepth, 0u);
++        // pending signal at the BL: the callee exit leaves at the callee start with the frame already pushed (as NativeCallPendingSignalOnBlAndRet)
++        NativeCallReset(&state_, s);
++        state_.pending_signals_status.store(kPendingSignalsPresent);
++        TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++        EXPECT_EQ(state_.cpu.insn_addr, s + 24);
++        EXPECT_EQ(state_.lite_sdepth, 16u);
++        TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++      }
++    }
++    EXPECT_LE(sizes[0], sizes[1]);  // lean (i == 0) vs not lean
++  }
++}
++
++// apklayer patch (perf round 6): the resync stub with the RSB drain on gives the longjmp-like result of NativeCallLongjmpLikeLrOverwrite (host rsp and
++// shadow depth intact: the push/ret pairs of the drain are balanced).
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallResyncDrain) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  for (uint32_t drain : {0u, 1u, 0u}) {
++    g_lite_ret_drain_flag.store(drain);
++    NativeCallHosts h = NativeCallSetup(w, true, /*longjmp_like=*/true);
++    for (int round = 0; round < 3; round++) {
++      NativeCallReset(&state_, s);
++      TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++      EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++      EXPECT_EQ(state_.cpu.x[5], 1u);
++      EXPECT_EQ(state_.cpu.x[6], 0u);
++      EXPECT_EQ(state_.lite_sdepth, 0u);
++    }
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++  }
++  g_lite_ret_drain_flag.store(0);
++}
++
+ // Mismatch with nothing to find, and an empty stack: the ret dispatches normally and the stack is left alone. R8 is run directly with x28 = the
+ // outer return pc (it executes movz x6; mov x30,x28; ret).
+ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallRetWithEmptyOrForeignStack) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 864d59b..d187240 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -602,7 +602,7 @@ bool LiteTranslator::RetContUncheckedEnabled() {
+   return enabled;
+ }
+ 
+-bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals) {
++bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals, bool rax_holds_target) {
+   if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
+       RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) {
+     return false;
+@@ -612,7 +612,9 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool ch
+   // the pool (RegionChains, region_chain.h): no pool entry (data after the code), jmp opcode at offset % 8 <= 3.
+   const bool fall = fall_exit_;
+   fall_exit_ = false;
+-  EmitMovImm64(as_.rax, target, !in_cold_exits_ && !fall);  // apklayer patch (0181)
++  if (!rax_holds_target) {  // apklayer patch (perf round 6): the BL continuation arrives with rax = target
++    EmitMovImm64(as_.rax, target, !in_cold_exits_ && !fall);  // apklayer patch (0181)
++  }
+   if (check_pending_signals) {  // apklayer patch (0195): a forward exit (0105) leaves it out: movabs rax,target ; jmp32 (chain site)
+     const int32_t offset = offsetof(ThreadState, pending_signals_status);
+     as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+@@ -730,7 +732,14 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
+     if (native_ret) {
+       // apklayer patch (0170): the whole RET path (fast path, resync, normal dispatch) is one shared stub: the site is a single absolute jump.
+       if (params_.lite_outline && GetLiteOutlineStubs().ret != kNullHostCodeAddr) {
+-        as_.Jmp(static_cast<uintptr_t>(GetLiteOutlineStubs().ret));
++        const uintptr_t ret_stub = static_cast<uintptr_t>(GetLiteOutlineStubs().ret);
++        // apklayer patch (perf round 6): a rel32 jump (5 bytes, no load, no indirect branch) instead of `jmp [rip+0]` (14 bytes, a load from the
++        // code line, which then also sits in L1d). Code and stub are both in the 32-bit code window (< 2 GiB apart, as for the kEntryExit exits).
++        if (params_.lite_ret_lean && LiteStubReachable(ret_stub)) {
++          as_.Jmp32(ret_stub);
++        } else {
++          as_.Jmp(ret_stub);
++        }
+         return;
+       }
+       EmitNativeRet();
+@@ -921,6 +930,14 @@ static int32_t NativeShadowEnd() {
+ // per RET) before the normal dispatch it ends in anyway. A real longjmp / unwinding skip is a few frames; a deeper one dispatches normally (correct).
+ static constexpr uint32_t kNativeResyncMaxFrames = 16;
+ 
++// apklayer patch (perf round 6): berberis.ret_drain=on. Every BL `call`s, so the host return-stack buffer (RSB) holds one entry per live shadow frame.
++// A frame whose callee never returned through a lite RET (heavy-tier callee, longjmp-like unwinding) stays in the RSB; the resync that discards it
++// then `ret`s through a deeper frame, the RSB top is the stale entry (a mispredict), and every later RET of that chain pops one entry too few
++// (all mispredict until the chain ends, at most the RSB depth). The found path below executes one `ret` per discarded frame (to a landing pad;
++// each pops one RSB entry, the cost is one mispredict each) so that the final `ret` and all later ones are predicted again. Flag word: tests flip it.
++std::atomic<uint32_t> g_lite_ret_drain_flag{0};
++static uint64_t g_ret_drain_target = 0;  // address of the landing pad, set once the resync stub is installed
++
+ // The shared resync stub, generated once (thread-safe static) into the default code pool; its address stays valid for the life of the process (a
+ // code pool never frees or reuses a detached exec region). Returns kNullHostCodeAddr if the pool is full: the RET then keeps the plain dispatch.
+ // Entered by an absolute jump from a RET site that missed the top frame: rax = target pc, host rsp, registers stored (only rax and rbp are live;
+@@ -955,6 +972,24 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     as.Subq(as.rcx, int32_t{16});       // new depth = depth - 16 m - 16: frame m and everything above it are gone
+     as.Movq({.base = A::rbp, .disp = NativeSdepthOff()}, as.rcx);
+     as.Movq({.base = A::rbp, .disp = NativeHspOff()}, as.rsp);
++    // apklayer patch (perf round 6): drain the RSB entries of the m discarded frames (m = kNativeResyncMaxFrames + 1 - rsi; rsi counted down from
++    // kNativeResyncMaxFrames and was not decremented for the matching frame). Host rsp is still the host stack here: `push; ret` pops it again.
++    A::Label* go = as.MakeLabel();
++    A::Label* drain = as.MakeLabel();
++    as.Movq(as.rcx, reinterpret_cast<uint64_t>(&g_lite_ret_drain_flag));
++    as.Cmpl({.base = A::rcx}, int32_t{0});
++    as.Jcc(Condition::kEqual, *go);
++    as.Negq(as.rsi);
++    as.Addq(as.rsi, static_cast<int32_t>(kNativeResyncMaxFrames + 1));
++    as.Bind(drain);
++    as.Movq(as.rcx, reinterpret_cast<uint64_t>(&g_ret_drain_target));
++    as.Movq(as.rcx, {.base = A::rcx});
++    as.Push(as.rcx);
++    as.Ret();  // predicted to the stale frame's continuation, goes to the landing pad: pops one RSB entry
++    const uint32_t pad_offset = as.pc();
++    as.Subq(as.rsi, int32_t{1});
++    as.Jcc(Condition::kNotEqual, *drain);
++    as.Bind(go);
+     as.Movq(as.rsp, as.rdx);
+     as.Ret();
+     as.Finalize();
+@@ -962,6 +997,8 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc);
+     if (addr != kNullHostCodeAddr) {  // apklayer patch (hotpage): perf map label
+       telemetry::RecordRegion(AsHostCode(addr), size, telemetry::kStubResync, 0, telemetry::kTierStub);
++      g_ret_drain_target = static_cast<uint64_t>(addr) + pad_offset;  // apklayer patch (perf round 6)
++      if (GetLiteRetDrain()) g_lite_ret_drain_flag.store(1);
+     }
+     return addr;
+   }();
+@@ -1013,6 +1050,10 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     if (const uint32_t pad = (16 - (as.pc() & 15)) & 15; pad != 0) as.Nop(pad);
+     const uint32_t ret_offset = as.pc();
+     A::Label* slow = as.MakeLabel();
++    // apklayer patch (perf round 6): `Jcc(cc, uintptr_t)` is `j!cc +14; jmp [rip+0]; imm64`, so the hit path (the common one) jumped over the
++    // 14 byte absolute jump with a TAKEN branch. Lean: a not-taken jne to a label, the absolute jump to the resync stub sits after the slow path.
++    const bool lean = GetLiteRetLean();
++    A::Label* to_resync = as.MakeLabel();
+     as.Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+     as.Jcc(Condition::kEqual, *slow);
+     as.Movq(as.rcx, {.base = A::rbp, .disp = sdepth});
+@@ -1020,7 +1061,11 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     as.Jcc(Condition::kEqual, *slow);
+     as.Negq(as.rcx);
+     as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
+-    as.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));
++    if (lean) {
++      as.Jcc(Condition::kNotEqual, *to_resync);
++    } else {
++      as.Jcc(Condition::kNotEqual, static_cast<uintptr_t>(resync));
++    }
+     if (compact) {
+       as.Subq({.base = A::rbp, .disp = sdepth}, int32_t{16});  // apklayer patch (0191)
+     } else {
+@@ -1033,6 +1078,8 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     as.Ret();
+     as.Bind(slow);
+     EmitIndirectDispatch(&as, as.rax);
++    as.Bind(to_resync);  // unreachable by fall-through: the dispatch above ends in a jump
++    as.Jmp(static_cast<uintptr_t>(resync));
+     as.Finalize();
+     const uint32_t total_size = mc.install_size();
+     const HostCodeAddr base = GetHotCodePoolInstance()->Add(&mc);
+@@ -1114,8 +1161,14 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   // apklayer patch (r6 regionio): no pending-signals test here: the continuation is reached only by the lite RET fast path (EmitNativeRet / the
+   // shared ret stub), which tested the flag just before; a signal that arrives in between is taken at the next checked exit (a backward or indirect
+   // exit, a call, a RET: every cycle of guest code has one), exactly as for a forward exit (0195).
++  // apklayer patch (perf round 6): lean = no second pending-signals test (every path to the continuation passed the RET path's own test a few
++  // instructions ago; a forward exit carries none since 0195, a signal waits for the next backward, indirect or call-return exit) and no pc load
++  // (the RET paths compare rax = the target with the frame's return pc, so rax already equals return_pc here).
++  const bool lean_cont = params_.lite_ret_lean;
++  const bool unchecked_cont = RetContUncheckedEnabled() || (lean_cont && FwdChainUncheckedEnabled());
+   if (!(params_.bp_friendly && params_.allow_chaining &&
+-        EmitChainableExit(return_pc, /* facts */ 0, !RetContUncheckedEnabled()))) {
++        EmitChainableExit(return_pc, /* facts */ 0, /* check_pending_signals */ !unchecked_cont,
++                          /* rax_holds_target */ lean_cont))) {
+     EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
+   }
+   as_.Bind(body);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 97e078d..bdd7e60 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -336,7 +336,7 @@ class LiteTranslator {
+   }
+ 
+   // apklayer patch (0103): the chainable form of ExitRegion's dispatch (false: not applicable, emit nothing).
+-  bool EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals = true);  // apklayer patch (0195)
++  bool EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals = true, bool rax_holds_target = false);  // apklayer patch (0195, perf round 6)
+   // apklayer patch (0203): Finalize's fall-through exit. SetFallExit(true) makes the next chainable exit the last code of the region (jmp opcode
+   // placed so its 5 bytes lie in one aligned 8-byte word, no constant pool entry made for it) when nothing is emitted after it (NoTrailingCode).
+   void SetFallExit(bool on) { fall_exit_ = on; }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index e36e9ba..968c1fb 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -343,6 +343,9 @@ struct LiteTranslateParams {
+   // The stub costs ~19 host instructions and 13 memory accesses per call (two extra call/ret pairs, push/pop of rcx/rdx, a copy of the continuation);
+   // the inline form (0191) is ~11 instructions, 6 memory accesses, +70 bytes per site. Measured on mp100 (Zen3): 0.8-1.2 ns (~4 cycles) per call+ret pair.
+   bool lite_outline_push = GetLiteOutlinePush();
++  // apklayer patch (perf round 6): lean RET path: the RET site is a rel32 jump to the shared stub (was a 14 byte `jmp [rip+0]`), the BL continuation
++  // (reached only after a pending-signals test of the RET path and with rax already holding the return pc) has neither the second test nor the pc load.
++  bool lite_ret_lean = GetLiteRetLean();
+   // apklayer patch (0146): see LiteBulkMemEnabled (tests set it per translation).
+   bool lite_bulk_mem = LiteBulkMemEnabled();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the

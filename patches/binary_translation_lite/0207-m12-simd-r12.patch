@@ -1,0 +1,480 @@
+From 1200111a8ff9cea3a2f5655bcdc48e9ecedb3cd8 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: simd-r12
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |   7 +-
+ .../lite_translate_region_xmm_map_tests.cc    | 134 +++++++++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_simd_map.inc              |   1 +
+ .../lite_translator_simd_map_scalar.inc       | 119 ++++++++++++++++
+ .../arm64_to_x86_64/simd_map.h                |  47 +++++-
+ .../lite_translator/lite_translate_region.h   |  12 ++
+ 7 files changed, 317 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_scalar.inc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index aea079a..8dd537d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -691,7 +691,7 @@ std::tuple<bool, GuestAddr> TranslateRegionFastEmit(GuestAddr start_pc,
+     params.xmm_map_mask = 0;
+     bool done = false;
+     if (wide && params.enable_xmm_alu && params.xmm_map_force == 0) {
+-      params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true);
++      params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar);
+       if (params.xmm_map_mask != 0) {
+         machine_code->Reset();
+         result = TranslatePass(start_pc, machine_code, params, nullptr, ro_pages);
+@@ -751,7 +751,8 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+   if (params.enable_xmm_map && params.xmm_map_mask == 0) {
+     params.xmm_map_mask = params.xmm_map_force != 0
+         ? params.xmm_map_force
+-        : PlanXmmMap(start_pc, params.end_pc, params.enable_xmm_alu ? params.xmm_map_regs : 4, params.enable_xmm_alu);  // apklayer patch (0137)
++        : PlanXmmMap(start_pc, params.end_pc, params.enable_xmm_alu ? params.xmm_map_regs : 4, params.enable_xmm_alu,
++                      params.enable_xmm_alu && params.enable_xmm_scalar);  // apklayer patch (0137)
+   }
+   // apklayer patch (0198): ONE decode of the region's first words for the plans below and the dead-register scans of the passes (the old
+   // scans each decoded them again). Off with berberis.region_scan=off. Heap, not stack: 256 records of 28 bytes.
+@@ -799,7 +800,7 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+       const bool wide = __builtin_popcount(params.xmm_map_mask) > 4;
+       params.xmm_map_mask = 0;
+       if (wide && params.enable_xmm_alu && params.xmm_map_force == 0) {
+-        params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true);
++        params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar);
+         if (params.xmm_map_mask != 0) {
+           MachineCode trial_code4;
+           probe = TranslatePass(start_pc, &trial_code4, params, nullptr);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index 2424255..dfd04d3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -18,6 +18,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/platform.h"  // apklayer patch (r12 simd): host_platform::kHasFMA
+ #include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -72,6 +73,17 @@ constexpr uint32_t Movi(unsigned q, unsigned op, unsigned cmode, unsigned imm8,
+   return 0x0F000400u | (q << 30) | (op << 29) | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 31) << 5) | rd;
+ }
+ constexpr uint32_t DupElem(unsigned q, unsigned imm5, unsigned rd, unsigned rn) { return 0x0E000400u | (q << 30) | (imm5 << 16) | (rn << 5) | rd; }
++// apklayer patch (r12 simd): scalar FP arithmetic (S: dbl = 0, D: dbl = 1).
++constexpr uint32_t SFadd(unsigned dbl, unsigned rd, unsigned rn, unsigned rm) { return 0x1E202800u | (dbl << 22) | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t SFsub(unsigned dbl, unsigned rd, unsigned rn, unsigned rm) { return 0x1E203800u | (dbl << 22) | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t SFmul(unsigned dbl, unsigned rd, unsigned rn, unsigned rm) { return 0x1E200800u | (dbl << 22) | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t SFma(unsigned dbl, unsigned o1, unsigned o0, unsigned rd, unsigned rn, unsigned rm, unsigned ra) {
++  return 0x1F000000u | (dbl << 22) | (o1 << 21) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd;
++}
++static_assert(SFadd(0, 0, 1, 2) == 0x1E222820u);  // fadd s0, s1, s2
++static_assert(SFmul(1, 0, 1, 2) == 0x1E620820u);  // fmul d0, d1, d2
++static_assert(SFsub(0, 0, 1, 2) == 0x1E223820u);  // fsub s0, s1, s2
++static_assert(SFma(1, 0, 0, 0, 1, 2, 3) == 0x1F420C20u);  // fmadd d0, d1, d2, d3
+ constexpr uint32_t DupGen(unsigned q, unsigned imm5, unsigned rd, unsigned rn) { return 0x0E000C00u | (q << 30) | (imm5 << 16) | (rn << 5) | rd; }
+ 
+ static_assert(AddV4S(0, 1, 2) == 0x4EA28420u);    // add v0.4s, v1.4s, v2.4s
+@@ -122,7 +134,7 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+   void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
+ 
+   // xmm_force 0: mapping off. Runs code[0..n) on state until stop_pc.
+-  void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force, bool loops, GuestAddr stop_pc, bool alu = true) {
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force, bool loops, GuestAddr stop_pc, bool alu = true, bool scalar = false) {
+     GuestAddr start = ToGuestAddr(code.data());
+     state->cpu.insn_addr = start;
+     MachineCode machine_code;
+@@ -135,6 +147,7 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+                                                       .enable_xmm_map = xmm_force != 0,
+                                                       .xmm_map_force = xmm_force,
+                                                       .enable_xmm_alu = alu,
++                                                      .enable_xmm_scalar = scalar,  // apklayer patch (r12 simd)
+                                                   });
+     ASSERT_TRUE(success);
+     ASSERT_LE(stop, start + code.size() * 4);
+@@ -532,6 +545,125 @@ TEST_F(Arm64LiteXmmMapTest, AluResultsSurviveAFault) {
+   ExpectSameState(on, off, "fault after alu");
+ }
+ 
++// apklayer patch (r12 simd): scalar FP arithmetic on the mapped registers (BERBERIS_LITE_XMM_SCALAR).
++TEST(Arm64LiteXmmMapScalarDecode, FormsAndPlan) {
++  SimdScalarAlu a = DecodeSimdScalarAlu(SFadd(0, 3, 4, 5));
++  EXPECT_EQ(a.kind, SimdAluKind::kSFadd);
++  EXPECT_EQ(a.rd, 3u);
++  EXPECT_EQ(a.rn, 4u);
++  EXPECT_EQ(a.rm, 5u);
++  EXPECT_FALSE(a.dbl);
++  EXPECT_EQ(DecodeSimdScalarAlu(SFsub(1, 3, 4, 5)).kind, SimdAluKind::kSFsub);
++  EXPECT_TRUE(DecodeSimdScalarAlu(SFsub(1, 3, 4, 5)).dbl);
++  EXPECT_EQ(DecodeSimdScalarAlu(SFmul(1, 3, 4, 5)).kind, SimdAluKind::kSFmul);
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1E221820u).kind, SimdAluKind::kNone);   // fdiv s0, s1, s2 (opcode 1): the handler's NaN fix-up
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1E228820u).kind, SimdAluKind::kNone);   // fnmul s0, s1, s2
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1E224820u).kind, SimdAluKind::kNone);   // fmax s0, s1, s2
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1EE22820u).kind, SimdAluKind::kNone);   // fadd h0, h1, h2
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1EA22820u).kind, SimdAluKind::kNone);   // ftype 10: reserved
++  SimdScalarAlu m = DecodeSimdScalarAlu(SFma(1, 1, 0, 6, 7, 8, 9));
++  EXPECT_EQ(m.kind, SimdAluKind::kSFma);
++  EXPECT_EQ(m.rd, 6u);
++  EXPECT_EQ(m.rn, 7u);
++  EXPECT_EQ(m.rm, 8u);
++  EXPECT_EQ(m.ra, 9u);
++  EXPECT_EQ(m.o1o0, 2u);
++  EXPECT_TRUE(m.dbl);
++  EXPECT_EQ(DecodeSimdScalarAlu(0x1FC20C20u).kind, SimdAluKind::kNone);  // fmadd h0, h1, h2, h3
++  EXPECT_EQ(DecodeSimdScalarAlu(AddV4S(0, 1, 2)).kind, SimdAluKind::kNone);
++  EXPECT_EQ(DecodeSimdScalarAlu(LdrS(0, 1, 0)).kind, SimdAluKind::kNone);
++  // The planner counts them only on request.
++  static const uint32_t code[] = {SFadd(0, 4, 0, 1), SFmul(0, 5, 0, 1), SFadd(0, 6, 0, 1), SFmul(0, 7, 0, 1), kRet};
++  GuestAddr start = ToGuestAddr(code);
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true, false), 0u);
++  EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true, true), 0x3u);
++}
++
++// Every scalar form with mapped / unmapped destination and sources, all aliasing (rd == rn, rd == rm, rn == rm, rd == ra, ra == rn, ...), registers
++// holding full vectors (nonzero upper lanes) loaded with ldr q, NaN payloads, denormals and infinities: all guest state equal with the scalar
++// forms on, with them off, and without any mapping.
++TEST_F(Arm64LiteXmmMapTest, ScalarFormsMatchUnmapped) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),         LdpQ(2, 3, 0, 32),        LdrQ(4, 0, 64),           LdrD(5, 0, 80),          LdrS(6, 0, 96),
++      SFadd(0, 7, 0, 1),        SFadd(0, 0, 0, 2),        SFadd(0, 1, 3, 1),        SFadd(0, 2, 2, 2),       SFsub(0, 8, 0, 1),
++      SFsub(0, 3, 4, 3),        SFmul(0, 9, 4, 5),        SFmul(0, 4, 4, 4),        SFadd(1, 10, 0, 1),      SFadd(1, 5, 5, 6),
++      SFsub(1, 6, 2, 6),        SFmul(1, 11, 0, 3),       SFmul(1, 0, 0, 0),        SFma(0, 0, 0, 12, 0, 1, 2),
++      SFma(0, 0, 1, 13, 1, 2, 3), SFma(0, 1, 0, 14, 2, 3, 4), SFma(0, 1, 1, 15, 3, 4, 5), SFma(1, 0, 0, 16, 4, 5, 6),
++      SFma(1, 0, 1, 17, 5, 6, 0), SFma(1, 1, 0, 18, 6, 0, 1), SFma(1, 1, 1, 19, 0, 1, 2),
++      SFma(0, 0, 0, 1, 1, 1, 1), SFma(0, 0, 1, 2, 3, 2, 2),  SFma(1, 0, 0, 3, 3, 4, 3),  SFma(1, 1, 0, 4, 5, 4, 5),
++      SFma(0, 0, 0, 20, 21, 22, 23), SFadd(1, 24, 20, 21), SFmul(0, 25, 22, 23), SFadd(0, 20, 20, 24),
++      StpQ(0, 1, 2, 0),         StpQ(2, 3, 2, 32),        StpQ(4, 5, 2, 64),        StpQ(6, 7, 2, 96),       StpQ(8, 9, 2, 128),
++      StpQ(10, 11, 2, 160),     StpQ(12, 13, 2, 192),     StpQ(14, 15, 2, 224),     StpQ(16, 17, 2, 256),    StpQ(18, 19, 2, 288),
++      StpQ(20, 21, 2, 320),     StpQ(22, 23, 2, 352),     StpQ(24, 25, 2, 384),
++  };
++  const uint32_t kSets[] = {0xFFu, 0x7Fu, 0x3Fu, 0xF0F0u, 0x5555u, 0x1u, 0x2Au, 0xAAAAAu, 0xFFFFFu, 0x3FFFFFFFu};
++  alignas(16) uint8_t src[128];
++  FillSource(src, sizeof(src));
++  for (unsigned variant = 0; variant < 3; variant++) {
++    for (uint32_t set : kSets) {
++      ThreadState off{}, on{};
++      alignas(16) uint8_t dst_off[512], dst_on[512];
++      std::memset(dst_off, 0xEE, sizeof(dst_off));
++      std::memset(dst_on, 0xEE, sizeof(dst_on));
++      SeedVectors(&off);
++      if (variant == 2) {
++        for (unsigned v = 0; v < 32; v++) std::memcpy(&off.cpu.v[v], src + (v % 7) * 4, 16);
++      }
++      off.cpu.x[0] = ToGuestAddr(src);
++      off.cpu.x[2] = ToGuestAddr(dst_off);
++      on.cpu = off.cpu;
++      on.cpu.x[2] = ToGuestAddr(dst_on);
++      GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++      Run(code, &off, 0, false, stop);
++      // variant 1: scalar forms off (the 0137 behaviour); 0 and 2: on.
++      Run(code, &on, set, false, stop, true, variant != 1);
++      ExpectSameState(on, off, "scalar forms", 2, dst_on, dst_off);
++      EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set << " variant " << variant;
++    }
++  }
++}
++
++// A scalar accumulation loop (the result of one iteration is the input of the next) and a fault after dirty scalar results.
++TEST_F(Arm64LiteXmmMapTest, ScalarLoopAndFault) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  std::vector<uint32_t> code = {
++      LdrS(0, 0, 0),     LdrS(1, 0, 4),     SFma(0, 0, 0, 2, 0, 1, 2),  SFadd(0, 3, 3, 0),  SFmul(1, 4, 4, 4),  StrD(3, 2, 0),
++      kAddX0X0Imm32,     kAddX2X2Imm32,     kSubsX3X3Imm1,              BneBack(9),
++  };
++  for (uint32_t set : {0xFFu, 0xFu, 0x6u}) {
++    alignas(16) uint8_t src[256];
++    alignas(16) uint8_t dst_off[256], dst_on[256];
++    FillSource(src, sizeof(src));
++    std::memset(dst_off, 0xEE, sizeof(dst_off));
++    std::memset(dst_on, 0xEE, sizeof(dst_on));
++    ThreadState off{}, on{};
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(src);
++    off.cpu.x[2] = ToGuestAddr(dst_off);
++    off.cpu.x[3] = 5;
++    on.cpu = off.cpu;
++    on.cpu.x[2] = ToGuestAddr(dst_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, 0, true, stop);
++    Run(code, &on, set, true, stop, true, true);
++    ExpectSameState(on, off, "scalar loop", 2, dst_on, dst_off);
++    EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
++  }
++  std::vector<uint32_t> fault = {LdrQ(0, 0, 0), LdrQ(1, 0, 16), SFadd(0, 2, 0, 1), SFmul(0, 3, 2, 1), LdrQ(4, 3, 0), SFadd(0, 5, 4, 4)};
++  alignas(16) uint8_t src[64];
++  FillSource(src, sizeof(src));
++  ThreadState off{}, on{};
++  SeedVectors(&off);
++  off.cpu.x[0] = ToGuestAddr(src);
++  off.cpu.x[3] = kFaultingAddr;
++  on.cpu = off.cpu;
++  Run(fault, &off, 0, false, ToGuestAddr(&fault[4]));
++  Run(fault, &on, 0xFu, false, ToGuestAddr(&fault[4]), true, true);
++  EXPECT_NE(g_recovery_rip, 0u);
++  ExpectSameState(on, off, "fault after scalar");
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 76ad60d..d5345f2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -623,6 +623,8 @@ class LiteTranslator {
+ #include "lite_translator_simd_map.inc"
+   // apklayer patch (0137): vector ALU instructions on the mapped XMM registers.
+ #include "lite_translator_simd_map_alu.inc"
++  // apklayer patch (r12 simd): scalar FP arithmetic on the mapped registers.
++#include "lite_translator_simd_map_scalar.inc"
+   // apklayer patch (0146): bulk-memory idioms (see lite_translator_bulk_mem.inc).
+ #include "lite_translator_bulk_mem.inc"
+   // apklayer patch (0183): VEX three-operand forms (see lite_translator_vex.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+index 3ae3c35..a73ad75 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+@@ -108,6 +108,7 @@
+   bool TryMappedSimd(uint32_t w) {
+     if (!SimdMapActive() || !success()) return false;
+     if (params_.enable_xmm_alu && TryMappedSimdAlu(w)) return true;  // apklayer patch (0137): vector ALU forms on the mapped registers
++    if (params_.enable_xmm_alu && params_.enable_xmm_scalar && TryMappedSimdScalar(w)) return true;  // apklayer patch (r12 simd): scalar FP forms
+     unsigned rt;
+     int rt2;
+     if (!IsMappableSimdMemory(w, &rt, &rt2)) return false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_scalar.inc
+new file mode 100644
+index 0000000..804121c
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_scalar.inc
+@@ -0,0 +1,119 @@
++/*
++ * apklayer patch (r12 simd, BERBERIS_LITE_XMM_SCALAR=on, default off): scalar single/double FADD FSUB FMUL FMADD FMSUB FNMADD FNMSUB on the mapped
++ * XMM registers (extends 0137, lite_translator_simd_map_alu.inc).
++ *
++ * Why. Those instructions are not vector ALU forms, so with a mapped operand SimdFence stored every dirty mapped source (a 16-byte store each),
++ * the handler reloaded it (MOVSS), computed and stored the result to ThreadState, and dropped the destination's XMM: a chain of scalar FP
++ * (ldr s0; ldr s1; fmul; fadd; str) paid two stores and a load per instruction plus a store-forwarding round trip (~5 cycles) per dependency.
++ *
++ * What. Same host instruction as the handler (lite_translator_fp_dataproc.inc FpDataProc2 / lite_translator_fp_scalar.inc FpDataProc3, operand
++ * for operand: MULSS/ADDSS/SUBSS (SD) t, m with t = Sn, and VFMADD231SS t, n, m with t = Sa; same NaN choice, rounding, flush modes), on registers:
++ *   - a source with a valid XMM is read in place, any other is loaded from ThreadState with MOVSS/MOVSD (zero-extends: the value of lane 0);
++ *   - the result is built in rd's own XMM when no source needs it, else in a temporary and moved; it becomes valid and dirty (rd unmapped: stored);
++ *   - the result register is a zero-extended copy of the first operand (Sn, or Sa for the FMA): MOVQ xmm,xmm (D) or PXOR + MOVSS (S); built in
++ *     place on a valid XMM it also needs bits 127:32 / 127:64 cleared (PSLLDQ / PSRLDQ, MOVQ) because the scalar ops keep the upper lanes;
++ *   - FP arithmetic: MarkFpDirty (the MXCSR mirror stays), not in a NonRaisingSimdScope.
++ * Not taken: FDIV (Arm default-NaN fix-up of the handler), FNMUL, min/max, half precision, and no mapped operand at all (nothing to save).
++ */
++
++  // The register that holds the scalar lane 0 of guest vector register v: its valid XMM, else a temporary loaded from ThreadState (zero-extended).
++  SimdRegister SimdScalarOperand(unsigned v, bool dbl) {
++    if (SimdValid(v)) return SimdMappedReg(v);
++    SimdRegister t = AllocTempSimdReg();
++    if (!success()) return no_simd_register;
++    if (dbl) as_.Movsd(t, {.base = Assembler::rbp, .disp = VRegOffset(v)});
++    else as_.Movss(t, {.base = Assembler::rbp, .disp = VRegOffset(v)});
++    return t;
++  }
++
++  // The instruction emitted on the result register t: op(t, first source, second source or no_simd_register).
++  template <typename Op>
++  bool EmitMappedScalar(unsigned rd, unsigned first, unsigned src1, int src2, bool dbl, Op op) {
++    SimdRegister a = SimdScalarOperand(src1, dbl);
++    if (!success()) return true;
++    SimdRegister b = no_simd_register;
++    if (src2 >= 0) {
++      if (static_cast<unsigned>(src2) == src1) {
++        b = a;
++      } else {
++        b = SimdScalarOperand(static_cast<unsigned>(src2), dbl);
++        if (!success()) return true;
++      }
++    }
++    // rd's own XMM takes the result unless a source other than `first` lives in it (it is overwritten by the copy of `first`).
++    const bool rd_mapped = SimdMapped(rd);
++    bool own = rd_mapped;
++    if (own && src1 == rd && src1 != first) own = false;
++    if (own && src2 >= 0 && static_cast<unsigned>(src2) == rd && static_cast<unsigned>(src2) != first) own = false;
++    SimdRegister t = own ? SimdMappedReg(rd) : AllocTempSimdReg();
++    if (!success()) return true;
++    bool upper_dirty = false;  // t holds the whole of `first`: bits above the scalar lane are not zero
++    if (SimdValid(first)) {
++      SimdRegister f = SimdMappedReg(first);
++      if (f == t) {
++        upper_dirty = true;
++      } else if (dbl) {
++        as_.Movq(t, f);  // MOVQ xmm, xmm: low 64 bits, upper zeroed
++      } else {
++        as_.Pxor(t, t);
++        as_.Movss(t, f);  // merges lane 0 into the zeroed t
++      }
++    } else if (dbl) {
++      as_.Movsd(t, {.base = Assembler::rbp, .disp = VRegOffset(first)});
++    } else {
++      as_.Movss(t, {.base = Assembler::rbp, .disp = VRegOffset(first)});
++    }
++    op(t, a, b);
++    if (upper_dirty) {
++      if (dbl) {
++        as_.Movq(t, t);
++      } else {
++        as_.Pslldq(t, int8_t{12});
++        as_.Psrldq(t, int8_t{12});
++      }
++    }
++    if (rd_mapped) {
++      if (t != SimdMappedReg(rd)) as_.Movdqa(SimdMappedReg(rd), t);
++      MarkSimdDirty(rd);
++    } else {
++      StoreVReg(rd, t);
++    }
++    return true;
++  }
++
++  bool TryMappedSimdScalar(uint32_t w) {
++    const SimdScalarAlu a = DecodeSimdScalarAlu(w);
++    if (a.kind == SimdAluKind::kNone) return false;
++    auto live = [&](unsigned v) { return SimdMapped(v) && SimdValid(v); };
++    const bool is_fma = a.kind == SimdAluKind::kSFma;
++    // Profitable when the destination is mapped or a source already lives in an XMM.
++    if (!(SimdMapped(a.rd) || live(a.rn) || live(a.rm) || (is_fma && live(a.ra)))) return false;
++    if (is_fma && !host_platform::kHasFMA) return false;  // the handler's own failure path
++    MarkFpDirty();
++    const bool dbl = a.dbl;
++    switch (a.kind) {
++      case SimdAluKind::kSFadd:
++      case SimdAluKind::kSFsub:
++      case SimdAluKind::kSFmul:
++        return EmitMappedScalar(a.rd, a.rn, a.rm, -1, dbl, [&](SimdRegister t, SimdRegister m, SimdRegister) {
++          if (a.kind == SimdAluKind::kSFadd) {
++            if (dbl) as_.Addsd(t, m); else as_.Addss(t, m);
++          } else if (a.kind == SimdAluKind::kSFsub) {
++            if (dbl) as_.Subsd(t, m); else as_.Subss(t, m);
++          } else {
++            if (dbl) as_.Mulsd(t, m); else as_.Mulss(t, m);
++          }
++        });
++      case SimdAluKind::kSFma:
++        return EmitMappedScalar(a.rd, a.ra, a.rn, static_cast<int>(a.rm), dbl, [&](SimdRegister t, SimdRegister n, SimdRegister m) {
++          switch (a.o1o0) {  // as FpDataProc3: Rn * Rm combined with Ra
++            case 0: if (dbl) as_.Vfmadd231sd(t, n, m); else as_.Vfmadd231ss(t, n, m); break;    // FMADD   Ra + Rn*Rm
++            case 1: if (dbl) as_.Vfnmadd231sd(t, n, m); else as_.Vfnmadd231ss(t, n, m); break;  // FMSUB   Ra - Rn*Rm
++            case 2: if (dbl) as_.Vfnmsub231sd(t, n, m); else as_.Vfnmsub231ss(t, n, m); break;  // FNMADD  -Ra - Rn*Rm
++            default: if (dbl) as_.Vfmsub231sd(t, n, m); else as_.Vfmsub231ss(t, n, m); break;   // FNMSUB  Rn*Rm - Ra
++          }
++        });
++      default:
++        return false;
++    }
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+index 76f1be2..cc26b3e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+@@ -71,6 +71,8 @@ inline SimdInsnEffect ClassifySimdInsn(uint32_t w) {
+ // 32/64-bit, Rn != 31).
+ enum class SimdAluKind : uint8_t {
+   kNone, kAdd, kSub, kAnd, kBic, kOrr, kOrn, kEor, kBsl, kBit, kBif, kFadd, kFsub, kFmul, kFmla, kShl, kUshr, kMovi, kDupElem, kDupGen,
++  // apklayer patch (r12 simd, BERBERIS_LITE_XMM_SCALAR): scalar S/D FADD FSUB FMUL and FMADD FMSUB FNMADD FNMSUB (DecodeSimdScalarAlu).
++  kSFadd, kSFsub, kSFmul, kSFma,
+ };
+ 
+ struct SimdAlu {
+@@ -173,6 +175,42 @@ inline SimdAlu DecodeSimdAlu(uint32_t w) {
+   return a;
+ }
+ 
++// apklayer patch (r12 simd): the scalar single/double forms the translator emits itself on the mapped registers (lite_translator_simd_map_scalar.inc):
++// FADD FSUB FMUL (S, D; FDIV, FNMUL, min/max and the half forms stay with the handlers) and FMADD FMSUB FNMADD FNMSUB (S, D). size bit 0 = double.
++// kSFma: o1o0 = o1 << 1 | o0 (0 FMADD, 1 FMSUB, 2 FNMADD, 3 FNMSUB), ra = the addend register.
++struct SimdScalarAlu {
++  SimdAluKind kind = SimdAluKind::kNone;
++  unsigned rd = 0, rn = 32, rm = 32, ra = 32;
++  bool dbl = false;
++  unsigned o1o0 = 0;
++};
++
++inline SimdScalarAlu DecodeSimdScalarAlu(uint32_t w) {
++  SimdScalarAlu a;
++  if ((w & 0xFFA00C00u) == 0x1E200800u) {  // floating-point data-processing (2 source), type 00 / 01
++    const unsigned opcode = (w >> 12) & 15u;
++    if (opcode == 0) a.kind = SimdAluKind::kSFmul;
++    else if (opcode == 2) a.kind = SimdAluKind::kSFadd;
++    else if (opcode == 3) a.kind = SimdAluKind::kSFsub;
++    else return a;
++    a.dbl = ((w >> 22) & 1u) != 0;
++    a.rd = w & 31;
++    a.rn = (w >> 5) & 31;
++    a.rm = (w >> 16) & 31;
++    return a;
++  }
++  if ((w & 0xFF800000u) == 0x1F000000u) {  // floating-point data-processing (3 source), type 00 / 01
++    a.kind = SimdAluKind::kSFma;
++    a.dbl = ((w >> 22) & 1u) != 0;
++    a.rd = w & 31;
++    a.rn = (w >> 5) & 31;
++    a.ra = (w >> 10) & 31;
++    a.rm = (w >> 16) & 31;
++    a.o1o0 = (((w >> 21) & 1u) << 1) | ((w >> 15) & 1u);
++  }
++  return a;
++}
++
+ // Which guest vector registers an ALU form reads (bit v) besides Rd as plain destination.
+ inline bool SimdAluReadsRd(SimdAluKind k) {
+   return k == SimdAluKind::kBsl || k == SimdAluKind::kBit || k == SimdAluKind::kBif || k == SimdAluKind::kFmla;
+@@ -212,7 +250,7 @@ inline bool IsMappableSimdMemory(uint32_t w, unsigned* rt, int* rt2) {
+ // maps itself, 1 per read as Rn or Rm of other AdvSIMD/FP instructions. Needs one mappable access and a total of at least 4. The scan
+ // stops at the first branch the region cannot follow (EndsRegionScan) or after kScanLimit words; it only steers a choice, a wrong guess costs
+ // speed, never correctness. Reads the guest code like the translator does.
+-inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bool alu = false) {
++inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bool alu = false, bool scalar = false) {
+   constexpr unsigned kScanLimit = 256;
+   unsigned score[32] = {};
+   unsigned mappable_accesses = 0;
+@@ -232,6 +270,13 @@ inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bo
+       score[alu_insn.rd] += 2;
+       if (alu_insn.kind != SimdAluKind::kDupGen && alu_insn.rn < 32) score[alu_insn.rn] += 2;
+       if (alu_insn.rm < 32) score[alu_insn.rm] += 2;
++    } else if (scalar && DecodeSimdScalarAlu(w).kind != SimdAluKind::kNone) {  // apklayer patch (r12 simd): scalar FP forms count like the vector ALU ones
++      const SimdScalarAlu sc = DecodeSimdScalarAlu(w);
++      mappable_accesses++;
++      score[sc.rd] += 2;
++      score[sc.rn] += 2;
++      score[sc.rm] += 2;
++      if (sc.kind == SimdAluKind::kSFma) score[sc.ra] += 2;
+     } else if ((w & 0x0E000000u) == 0x0E000000u) {  // AdvSIMD / FP data processing
+       score[(w >> 5) & 31]++;
+       score[(w >> 16) & 31]++;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index ae6da04..8fdcaf6 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -126,6 +126,17 @@ inline bool LiteXmmAluEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r12 simd): scalar single/double FADD FSUB FMUL FMADD FMSUB FNMADD FNMSUB are emitted on the mapped XMM registers too
++// (arm64_to_x86_64/lite_translator_simd_map_scalar.inc), only with berberis.lite_xmm_scalar=on (env BERBERIS_LITE_XMM_SCALAR=on; default off
++// until measured). Needs the ALU path (berberis.lite_xmm_alu).
++inline bool LiteXmmScalarEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_SCALAR", "berberis.lite_xmm_scalar");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ inline unsigned LiteXmmMapRegs() {
+   static const unsigned value = []() -> unsigned {
+     static const ConfigStr config("BERBERIS_LITE_XMM_MAP_REGS", "berberis.lite_xmm_map_regs");
+@@ -383,6 +394,7 @@ struct LiteTranslateParams {
+   // apklayer patch (0137): vector ALU forms on the mapped registers, and the widest mapping the planner may choose.
+   bool enable_xmm_alu = LiteXmmAluEnabled();
+   unsigned xmm_map_regs = LiteXmmMapRegs();
++  bool enable_xmm_scalar = LiteXmmScalarEnabled();  // apklayer patch (r12 simd)
+   // apklayer patch (0113): a forward unconditional B to a target below end_pc continues the region while the translated instruction count
+   // stays under this cap (0 = a B always ends the region).
+   uint32_t lite_region_max_insns = GetLiteRegionMaxInsns();

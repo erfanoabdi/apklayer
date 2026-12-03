@@ -1,0 +1,309 @@
+From 267b7db5df393b0a8a2e367bf7319c0811d96789 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0171
+
+---
+ runtime/arm64/translator.cc                   |   1 +
+ runtime/arm64/translator_x86_64.cc            |  12 +-
+ runtime_primitives/code_placement_test.cc     |  38 +++++
+ .../runtime_primitives/hot_relocate.h         | 155 ++++++++++++++++++
+ runtime_primitives/translation_cache.cc       |   4 +
+ 5 files changed, 206 insertions(+), 4 deletions(-)
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index b1f7f2b..8055064 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (0171)
+ #include "berberis/runtime_primitives/profiler_interface.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/virtual_guest_call_frame.h"
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index ad1040a..74a1268 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -129,6 +129,9 @@ void InitTranslatorArch() {
+   }
+ }
+ 
++// apklayer patch (0171): set while a region gears up (it proved hot): the lite code it settles on is installed with the "lite_hot" prefix.
++static thread_local bool g_installing_hot_region = false;
++
+ // Exported for testing only.
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAndInstallRegion(
+     GuestAddr pc,
+@@ -174,7 +177,8 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     // A null install means the code pool could not get an executable region
+     // (memory pressure). Report failure so the caller installs an interpreted
+     // entry -- never kill the app over a JIT allocation.
+-    HostCodePiece piece = InstallTranslated(&machine_code, pc, size, "lite");
++    HostCodePiece piece =
++        InstallTranslated(&machine_code, pc, size, g_installing_hot_region ? "lite_hot" : "lite");  // apklayer patch (0171)
+     if (piece.code == kNullHostCodeAddr) {
+       return {false, {}, 0, {}};
+     }
+@@ -201,7 +205,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   CHECK_EQ(stop_pc, params.end_pc);
+ 
+   // region digitalis
+-  HostCodePiece range_piece = InstallTranslated(&another_machine_code, pc, size, "lite_range");
++  HostCodePiece range_piece = InstallTranslated(&another_machine_code, pc, size, g_installing_hot_region ? "lite_hot" : "lite_range");  // apklayer patch (0171)
+   if (range_piece.code == kNullHostCodeAddr) {
+     return {false, {}, 0, {}};
+   }
+@@ -353,7 +357,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+               g_gearup_cost_stats.promoted_short.load(std::memory_order_relaxed),
+               g_gearup_cost_stats.declined_long.load(std::memory_order_relaxed));
+         auto* chosen = prefer_heavy ? &machine_code : &lite_code;
+-        auto piece = InstallTranslated(chosen, pc, size, prefer_heavy ? "heavy" : "lite");
++        auto piece = InstallTranslated(chosen, pc, size, prefer_heavy ? "heavy" : "lite_hot");  // apklayer patch (0171)
+         if (piece.code == kNullHostCodeAddr) {
+           return {false, {}, 0, {}};
+         }
+@@ -364,7 +368,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+       // even if its natural boundary differs, instead of translating it again.
+       if (lite_success && number_of_instructions < GetGearUpMinInsns()) {
+         size_t lite_size = lite_stop - pc;
+-        auto piece = InstallTranslated(&lite_code, pc, lite_size, "lite");
++        auto piece = InstallTranslated(&lite_code, pc, lite_size, "lite_hot");  // apklayer patch (0171)
+         if (piece.code == kNullHostCodeAddr) {
+           return {false, {}, 0, {}};
+         }
+diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
+index cd6b745..ffef88f 100644
+--- a/runtime_primitives/code_placement_test.cc
++++ b/runtime_primitives/code_placement_test.cc
+@@ -25,6 +25,7 @@
+ 
+ #include "berberis/runtime_primitives/code_placement.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (0171)
+ 
+ namespace berberis {
+ 
+@@ -114,6 +115,43 @@ TEST(CodePlacement, HotPoolIsSeparate) {
+   }
+ }
+ 
++// apklayer patch (0171)
++TEST(HotRelocate, ParseConfig) {
++  HotRelocateConfig cfg = ParseHotRelocate(nullptr, nullptr);
++  EXPECT_TRUE(cfg.on && cfg.cold);
++  EXPECT_EQ(cfg.cap_bytes, size_t{3} << 20);
++  cfg = ParseHotRelocate("off", "1024");
++  EXPECT_FALSE(cfg.on || cfg.cold);
++  EXPECT_EQ(cfg.cap_bytes, size_t{1} << 20);
++  cfg = ParseHotRelocate("nocold", "bad");
++  EXPECT_TRUE(cfg.on);
++  EXPECT_FALSE(cfg.cold);
++  EXPECT_EQ(cfg.cap_bytes, size_t{3} << 20);
++}
++
++TEST(HotRelocate, DeadRangesMergeAcrossPaddingOnly) {
++  DeadRangeMap map;
++  uintptr_t pb = 0, pe = 0;
++  // 0x1000..0x1300 and 0x1340..0x2100 (64 byte aligned start, gap 0x40 > padding max 63): two ranges, no whole page in the first.
++  EXPECT_FALSE(map.Add(0x10000 + 0x100, 0x200, &pb, &pe));
++  EXPECT_FALSE(map.Add(0x10000 + 0x340, 0xc00, &pb, &pe));  // [0x340, 0xf40): gap of 0x40 to [0x100, 0x300): not merged
++  // A copy filling the 0x40 gap minus alignment (starts at 0x300, ends 0x340) joins all three: [0x100, 0xf40) still has no whole page.
++  EXPECT_FALSE(map.Add(0x10000 + 0x300, 0x40, &pb, &pe));
++  // Extending to 0x2100 makes pages 0x11000..0x12000 (after merge [0x10100, 0x12100)) whole: page 0x11000 only.
++  EXPECT_TRUE(map.Add(0x10000 + 0xf40, 0x11c0, &pb, &pe));
++  EXPECT_EQ(pb, uintptr_t{0x11000});
++  EXPECT_EQ(pe, uintptr_t{0x12000});
++  EXPECT_EQ(map.dead_bytes(), size_t{0x200 + 0xc00 + 0x40 + 0x11c0});
++}
++
++TEST(HotRelocate, HotAreaCap) {
++  HotAreaBytes().store(0);
++  EXPECT_TRUE(HotAreaHasRoom() || !GetHotRelocate().on);
++  HotAreaBytes().store(GetHotRelocate().cap_bytes);
++  EXPECT_FALSE(HotAreaHasRoom());
++  HotAreaBytes().store(0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+new file mode 100644
+index 0000000..69390bd
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -0,0 +1,155 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0171): keep only hot code in the caches. See the patch header for the design.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOT_RELOCATE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOT_RELOCATE_H_
++
++#include <sys/mman.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <map>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++
++#ifndef MADV_COLD
++#define MADV_COLD 20
++#endif
++
++namespace berberis {
++
++struct HotRelocateConfig {
++  bool on = true;    // lite code of regions that proved hot is re-emitted into the dense hot pool
++  bool cold = true;  // MADV_COLD (a pure hint, never destructive) on whole pages of dead copies
++  size_t cap_bytes = size_t{3} << 20;  // budget of the dense hot area (mp100: 4 MB L2, 16 MB L3; leave room for data)
++};
++
++// berberis.hot_relocate / BERBERIS_HOT_RELOCATE: `off`, `nocold`, anything else (or unset) = on. berberis.hot_relocate_cap_kb: budget in KiB.
++inline HotRelocateConfig ParseHotRelocate(const char* value, const char* cap_kb) {
++  HotRelocateConfig cfg;
++  if (value != nullptr) {
++    if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++      cfg.on = false;
++      cfg.cold = false;
++    } else if (strcmp(value, "nocold") == 0) {
++      cfg.cold = false;
++    }
++  }
++  if (cap_kb != nullptr) {
++    char* end = nullptr;
++    unsigned long kb = strtoul(cap_kb, &end, 10);
++    if (end != cap_kb && *end == '\0' && kb > 0 && kb < (1ul << 22)) {
++      cfg.cap_bytes = static_cast<size_t>(kb) << 10;
++    }
++  }
++  return cfg;
++}
++
++inline const HotRelocateConfig& GetHotRelocate() {
++  static const HotRelocateConfig cfg = []() {
++    static const ConfigStr on("BERBERIS_HOT_RELOCATE", "berberis.hot_relocate");
++    static const ConfigStr cap("BERBERIS_HOT_RELOCATE_CAP_KB", "berberis.hot_relocate_cap_kb");
++    return ParseHotRelocate(on.get(), cap.get());
++  }();
++  return cfg;
++}
++
++// Bytes installed into the hot pool so far (heavy and relocated lite code). Relocation stops when it reaches the cap.
++inline std::atomic<size_t>& HotAreaBytes() {
++  static std::atomic<size_t> bytes{0};
++  return bytes;
++}
++
++inline bool HotAreaHasRoom() {
++  const HotRelocateConfig& cfg = GetHotRelocate();
++  return cfg.on && HotAreaBytes().load(std::memory_order_relaxed) < cfg.cap_bytes;
++}
++
++// Dead copies: host ranges of code that no slot, chain site or RegionChains entry references any more (a lite region that was replaced
++// by its hot copy). Pure bookkeeping: ranges separated by less than the pool's 64 byte alignment merge (such a gap is padding, never
++// live code: every region starts on a 64 byte boundary).
++class DeadRangeMap {
++ public:
++  static constexpr uintptr_t kPage = 4096;
++  static constexpr uintptr_t kMergeGap = 64;
++
++  // Adds [begin, begin + size). Returns true and the whole pages [*page_begin, *page_end) inside the merged range it is now part of.
++  bool Add(uintptr_t begin, size_t size, uintptr_t* page_begin, uintptr_t* page_end) {
++    uintptr_t end = begin + size;
++    dead_bytes_ += size;
++    auto it = ranges_.upper_bound(begin);
++    if (it != ranges_.begin()) {
++      auto prev = std::prev(it);
++      if (prev->second + kMergeGap > begin) {
++        begin = std::min(begin, prev->first);
++        end = std::max(end, prev->second);
++        ranges_.erase(prev);
++      }
++    }
++    for (it = ranges_.lower_bound(begin); it != ranges_.end() && it->first <= end + kMergeGap - 1;) {
++      end = std::max(end, it->second);
++      it = ranges_.erase(it);
++    }
++    ranges_[begin] = end;
++    const uintptr_t pb = (begin + kPage - 1) & ~(kPage - 1);
++    const uintptr_t pe = end & ~(kPage - 1);
++    if (pe <= pb) {
++      return false;
++    }
++    *page_begin = pb;
++    *page_end = pe;
++    return true;
++  }
++
++  size_t dead_bytes() const { return dead_bytes_; }
++
++ private:
++  std::map<uintptr_t, uintptr_t> ranges_;  // begin -> end, disjoint and more than kMergeGap apart
++  size_t dead_bytes_ = 0;
++};
++
++// Called when the host copy [code, code + size) stops being referenced by the slot (a gear-up of the region starts). The bytes stay mapped
++// and valid (a thread may still run there, or return into it); only whole dead pages get MADV_COLD, which on a shared mapping never drops
++// content: a later touch just refaults the same bytes.
++inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
++  const HotRelocateConfig& cfg = GetHotRelocate();
++  if (!cfg.on || code == 0 || size == 0) {
++    return;
++  }
++  static std::mutex mutex;
++  static DeadRangeMap* map = new DeadRangeMap();
++  uintptr_t pb, pe;
++  bool pages;
++  {
++    std::lock_guard<std::mutex> lock(mutex);
++    pages = map->Add(code, size, &pb, &pe);
++  }
++  if (pages && cfg.cold) {
++    madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
++  }
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOT_RELOCATE_H_
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index b1bcb62..4e6d032 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -85,6 +85,10 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+     return nullptr;
+   }
+ 
++  // apklayer patch (0171): the slot stops pointing at this lite copy now (kEntryTranslating); its replacement goes to the hot pool. The old copy
++  // stays mapped and valid for threads still inside it, only unreferenced (chain sites are re-pointed by RegionChains at publication).
++  HotRelocateNoteDead(entry->host_code->load(), entry->host_size);
++
+   LockForTranslationUnsafe(entry);
+   return entry;
+ }

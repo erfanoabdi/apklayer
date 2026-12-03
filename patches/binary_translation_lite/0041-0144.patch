@@ -1,0 +1,751 @@
+From 8053a9746b5abbb6d7b064d8ca0f6998a245d9a9 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0144
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |   1 +
+ .../lite_translate_region_mem_elim_tests.cc   | 271 +++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   1 +
+ .../lite_translator_memelim.inc               | 430 ++++++++++++++++++
+ 4 files changed, 703 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 23c7120..c175c3b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -199,6 +199,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+       }
+       return {false, translator.GetInsnAddr(), false, {}};
+     }
++    if (insn_size > 4) translator.MemNoteRun(insn_size);  // apklayer patch (0144): a unit of several instructions (0121 merge, ...): the table sees the members after the first
+     translator.FreeTempRegs();
+     translator.IncrementInsnAddr(insn_size);
+     translator.AfterInsn();  // apklayer patch (0113)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+new file mode 100644
+index 0000000..cb2fa2f
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+@@ -0,0 +1,271 @@
++// apklayer patch (0144): redundant memory access elimination in the lite translator (lite_translator_memelim.inc).
++// Every case runs the same guest code with the elimination off and on (g_lite_mem_elim_override) and compares all guest registers and the
++// memory it works on; the cases that must eliminate something also compare the size of the generated code, the cases that must NOT (a
++// barrier, an aliasing store, a write of the base) check that the size is unchanged.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <ucontext.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_mem_elim_override;
++
++namespace {
++
++constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrW(unsigned rt, unsigned rn, unsigned off) { return 0xB9000000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrW(unsigned rt, unsigned rn, unsigned off) { return 0xB9400000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t Imm7(int off) { return (static_cast<uint32_t>(off >> 3) & 0x7Fu) << 15; }
++constexpr uint32_t StpX(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9000000u | Imm7(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpX(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9400000u | Imm7(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpXPre(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9800000u | Imm7(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpXPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA8C00000u | Imm7(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t AddImm(unsigned rd, unsigned rn, unsigned imm) { return 0x91000000u | (imm << 10) | (rn << 5) | rd; }
++constexpr uint32_t SubImm(unsigned rd, unsigned rn, unsigned imm) { return 0xD1000000u | (imm << 10) | (rn << 5) | rd; }
++constexpr uint32_t MovReg(unsigned rd, unsigned rm) { return 0xAA0003E0u | (rm << 16) | rd; }  // orr xd, xzr, xm
++constexpr uint32_t LdarX(unsigned rt, unsigned rn) { return 0xC8DFFC00u | (rn << 5) | rt; }
++constexpr uint32_t kDmbIsh = 0xD5033BBF;
++constexpr uint32_t kNop = 0xD503201F;
++
++static_assert(StrX(1, 0, 16) == 0xF9000801u);  // str x1, [x0, #16]
++static_assert(LdrW(2, 0, 4) == 0xB9400402u);   // ldr w2, [x0, #4]
++static_assert(StpX(1, 2, 31, 16) == 0xA9010BE1u);  // stp x1, x2, [sp, #16]
++static_assert(LdpXPost(29, 30, 31, 16) == 0xA8C17BFDu);  // ldp x29, x30, [sp], #16
++static_assert(StpXPre(29, 30, 31, -16) == 0xA9BF7BFDu);  // stp x29, x30, [sp, #-16]!
++static_assert(SubImm(31, 31, 32) == 0xD10083FFu);  // sub sp, sp, #32
++
++uintptr_t g_elim_recovery_rip;
++
++void ElimSegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_elim_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_elim_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_elim_recovery_rip;
++}
++
++struct Outcome {
++  ThreadState state;
++  uint8_t mem[256];
++  uint8_t sp_mem[256];
++  size_t code_size;
++};
++
++class Arm64LiteMemElimTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = ElimSegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    g_lite_mem_elim_override = -1;
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++  }
++
++  // mode: 0 off, 1 on, 2 on without dead stores. x0 points at mem (patterned), x4 = x0 + 16 (an alias of [x0, #16]), x20 at mem + 128, sp in
++  // the middle of sp_mem. fault_x5: x5 = an unmapped address.
++  void Run(const std::vector<uint32_t>& code, int mode, bool fault_x5, GuestAddr stop_pc, Outcome* out) {
++    g_lite_mem_elim_override = mode;
++    for (unsigned i = 0; i < sizeof(out->mem); i++) out->mem[i] = static_cast<uint8_t>(i * 5 + 3);
++    for (unsigned i = 0; i < sizeof(out->sp_mem); i++) out->sp_mem[i] = static_cast<uint8_t>(i * 11 + 7);
++    out->state = ThreadState{};
++    for (unsigned i = 1; i < 31; i++) out->state.cpu.x[i] = 0x0101010101010101ull * i + i;
++    out->state.cpu.x[0] = ToGuestAddr(out->mem);
++    out->state.cpu.x[4] = ToGuestAddr(out->mem) + 16;
++    out->state.cpu.x[20] = ToGuestAddr(out->mem) + 128;
++    out->state.cpu.x[5] = fault_x5 ? 0x10 : ToGuestAddr(out->mem) + 40;
++    out->state.cpu.sp = ToGuestAddr(out->sp_mem) + 128;
++    GuestAddr start = ToGuestAddr(code.data());
++    out->state.cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .allow_in_region_loops = false,
++                                                  });
++    ASSERT_TRUE(success);
++    out->code_size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    g_elim_recovery_rip = 0;
++    TestingRunGeneratedCode(&out->state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(out->state.cpu.insn_addr, stop_pc);
++    g_lite_mem_elim_override = -1;
++  }
++
++  static void ExpectSame(const Outcome& a, const Outcome& b, const char* what) {
++    // Pointers into the two buffers differ: compare the registers after subtracting the buffer base.
++    for (unsigned x = 0; x < 31; x++) {
++      uint64_t va = a.state.cpu.x[x], vb = b.state.cpu.x[x];
++      if (va - ToGuestAddr(a.mem) < 256) va = va - ToGuestAddr(a.mem) + 0xB0000000ull;
++      if (vb - ToGuestAddr(b.mem) < 256) vb = vb - ToGuestAddr(b.mem) + 0xB0000000ull;
++      EXPECT_EQ(va, vb) << what << ": x" << x;
++    }
++    EXPECT_EQ(a.state.cpu.sp - ToGuestAddr(a.sp_mem), b.state.cpu.sp - ToGuestAddr(b.sp_mem)) << what << ": sp";
++    EXPECT_EQ(std::memcmp(a.mem, b.mem, sizeof(a.mem)), 0) << what << ": memory";
++    EXPECT_EQ(std::memcmp(a.sp_mem, b.sp_mem, sizeof(a.sp_mem)), 0) << what << ": stack memory";
++  }
++
++  // Runs off and on (and "no dead stores"); returns the two code sizes.
++  void Compare(const std::vector<uint32_t>& code, const char* what, size_t* size_off, size_t* size_on, bool fault_x5 = false,
++               GuestAddr stop_pc = 0) {
++    if (stop_pc == 0) stop_pc = ToGuestAddr(code.data()) + code.size() * 4;
++    Outcome off, on, nodse;
++    Run(code, 0, fault_x5, stop_pc, &off);
++    Run(code, 1, fault_x5, stop_pc, &on);
++    Run(code, 2, fault_x5, stop_pc, &nodse);
++    ExpectSame(on, off, what);
++    ExpectSame(nodse, off, what);
++    *size_off = off.code_size;
++    *size_on = on.code_size;
++    last_nodse_size_ = nodse.code_size;
++  }
++
++  size_t last_nodse_size_ = 0;
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64LiteMemElimTest, StoreToLoadForwarding) {
++  std::vector<uint32_t> code = {
++      StrX(1, 0, 16), LdrX(2, 0, 16),  // x2 = x1
++      StrW(3, 0, 24), LdrW(6, 0, 24),  // w6 = w3 (upper half of x3 does not leak)
++      LdrX(7, 0, 8),  LdrX(8, 0, 8),   // redundant reload
++      LdrW(9, 0, 8),                   // low half of the 8-byte fact
++      LdrW(10, 0, 12),                 // not covered: loaded
++      LdrX(11, 0, 24),                 // the 4-byte fact is too small: loaded
++  };
++  size_t off, on;
++  Compare(code, "forwarding", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, StoreThroughAnotherBaseKills) {
++  // [x4] is [x0, #16]: the store through x4 must be seen by the reload.
++  std::vector<uint32_t> code = {StrX(1, 0, 16), StrX(3, 4, 0), LdrX(2, 0, 16)};
++  size_t off, on;
++  Outcome run;
++  Compare(code, "alias", &off, &on);
++  EXPECT_EQ(on, off);  // nothing eliminated
++  Run(code, 1, false, ToGuestAddr(code.data()) + 12, &run);
++  EXPECT_EQ(run.state.cpu.x[2], run.state.cpu.x[3]);
++}
++
++TEST_F(Arm64LiteMemElimTest, SameBaseOtherOffsetKeepsTheFact) {
++  std::vector<uint32_t> code = {StrX(1, 0, 16), StrX(3, 0, 32), StrW(5, 0, 12), LdrX(2, 0, 16), StrW(6, 0, 20), LdrX(7, 0, 16)};
++  size_t off, on;
++  Compare(code, "other offset", &off, &on);
++  EXPECT_LT(on, off);
++  // An overlapping store (4 bytes into the middle of the 8-byte fact) drops it.
++  std::vector<uint32_t> overlap = {StrX(1, 0, 16), StrW(3, 0, 20), LdrX(2, 0, 16)};
++  Compare(overlap, "overlap", &off, &on);
++  EXPECT_EQ(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, BarriersAndOrderedAccessesForgetEverything) {
++  size_t off, on;
++  Compare({StrX(1, 0, 16), kDmbIsh, LdrX(2, 0, 16)}, "dmb", &off, &on);
++  EXPECT_EQ(on, off);
++  Compare({LdrX(7, 0, 8), LdarX(9, 4), LdrX(8, 0, 8)}, "ldar", &off, &on);
++  EXPECT_EQ(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, WriteOfBaseOrValueRegisterDropsTheFact) {
++  size_t off, on;
++  // base rewritten by a move, then by an add (rebased: the old fact moves with the base)
++  Compare({StrX(1, 0, 16), MovReg(0, 20), LdrX(2, 0, 16)}, "base moved", &off, &on);
++  EXPECT_EQ(on, off);
++  Compare({StrX(1, 0, 16), AddImm(0, 0, 8), LdrX(2, 0, 8)}, "base added (rebased)", &off, &on);
++  EXPECT_LT(on, off);
++  Compare({StrX(1, 0, 16), AddImm(0, 0, 8), LdrX(2, 0, 16)}, "base added (other address)", &off, &on);
++  EXPECT_EQ(on, off);
++  // value register overwritten
++  Compare({StrX(1, 0, 16), AddImm(1, 1, 5), LdrX(2, 0, 16)}, "value changed", &off, &on);
++  EXPECT_EQ(on, off);
++  // the same register loaded twice: the second load is a self-move, nothing is emitted
++  Compare({LdrX(7, 0, 8), LdrX(7, 0, 8)}, "same register twice", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, StackFrameForwardingAndSpAdjust) {
++  std::vector<uint32_t> code = {
++      StpXPre(29, 30, 31, -16),            // stp x29, x30, [sp, #-16]!
++      SubImm(31, 31, 32),                  // sub sp, sp, #32
++      StpX(1, 2, 31, 8),                   // stp x1, x2, [sp, #8]
++      AddImm(3, 3, 1),  AddImm(3, 3, 2),
++      LdpX(10, 11, 31, 8),                 // both known: no memory access
++      LdrX(12, 31, 16),                    // known
++      0x910083FFu,                         // add sp, sp, #32
++      LdpXPost(13, 14, 31, 16),            // ldp x13, x14, [sp], #16: the pre-index store's facts
++      StrX(5, 31, 8),                      // a store at the rebased address: replaces the fact there
++      LdrX(15, 31, 8),
++  };
++  size_t off, on;
++  Compare(code, "frame", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, LoadPairReuse) {
++  // One element known: only the other is loaded; the swapped destination registers are read before they are written.
++  std::vector<uint32_t> code = {LdrX(1, 0, 8), LdpX(2, 1, 0, 0), LdpX(3, 4, 0, 8), StrX(9, 0, 40), LdpX(6, 7, 0, 40)};
++  size_t off, on;
++  Compare(code, "ldp", &off, &on);
++  EXPECT_LT(on, off);
++  std::vector<uint32_t> swap = {StpX(1, 2, 0, 16), LdpX(2, 1, 0, 16)};  // x2 = old x1... the pair is swapped
++  Compare(swap, "ldp swap", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemElimTest, DeadStores) {
++  // The third store overwrites the second; the first one proves the page writable. Nothing between but integer data processing.
++  std::vector<uint32_t> code = {StrX(9, 0, 8), AddImm(3, 3, 1), StrX(1, 0, 8), AddImm(3, 3, 1), StrX(2, 0, 8), LdrX(6, 0, 8)};
++  size_t off, on;
++  Compare(code, "dead store", &off, &on);
++  EXPECT_LT(on, off);
++  EXPECT_LT(on, last_nodse_size_);  // the dead store is dropped, not only the load forwarded
++  // Not dead: a load of the slot in between, a different size (smaller), the base rewritten, an unproven first store.
++  Compare({StrX(9, 0, 8), StrX(1, 0, 8), LdrX(6, 0, 8), StrX(2, 0, 8)}, "read between", &off, &on);
++  Compare({StrX(9, 0, 8), StrX(1, 0, 8), AddImm(3, 3, 1), StrW(2, 0, 8)}, "smaller overwrite", &off, &on);
++  EXPECT_EQ(on, off);
++  Compare({StrX(9, 0, 8), StrX(1, 0, 8), AddImm(0, 0, 8), StrX(2, 0, 0)}, "base rewritten", &off, &on);
++  Compare({StrX(1, 0, 8), AddImm(3, 3, 1), StrX(2, 0, 8)}, "unproven", &off, &on);
++  EXPECT_EQ(on, off);
++}
++
++// An access that can fault is never the eliminated one: the faulting load through x5 keeps its recovery stub, and the registers and memory
++// written before it are as without the elimination.
++TEST_F(Arm64LiteMemElimTest, FaultingAccessIsNotEliminated) {
++  std::vector<uint32_t> code = {StrX(1, 0, 16), LdrX(2, 0, 16), LdrX(3, 5, 0), LdrX(4, 0, 16)};
++  GuestAddr stop = ToGuestAddr(code.data()) + 8;  // the fault leaves at the load through x5
++  Outcome off, on;
++  Run(code, 0, true, stop, &off);
++  EXPECT_NE(g_elim_recovery_rip, 0u);
++  Run(code, 1, true, stop, &on);
++  EXPECT_NE(g_elim_recovery_rip, 0u);
++  ExpectSame(on, off, "fault");
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index f983e5a..cb3c386 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -188,6 +188,7 @@ class LiteTranslator {
+   }
+ 
+   void SetSp(Register value) {
++    MemKillSlot(kSpSlot);  // apklayer patch (0144)
+     if (IsRegMappingEnabled() && success()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
+       if (success()) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+new file mode 100644
+index 0000000..52004a3
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+@@ -0,0 +1,430 @@
++// apklayer patch (0144): redundant memory access elimination inside a lite region (berberis.lite_mem_elim, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_constprop.inc.
++//
++// WHAT. The translator keeps a small table of memory facts, "the 4 or 8 bytes at [guest register Xb + disp] equal guest register Xv (low 32
++// bits for 4)", learned from the 32/64-bit GPR loads and stores (LDR/STR/LDUR/STUR, LDP/STP, with and without writeback) it has translated
++// so far in the region. The region driver calls TryMemElim() before each guest instruction:
++//   - LDR/LDUR Xt/Wt [Xb, #d] and LDP with a fact for the same (Xb, d), size not larger than the fact's: no memory access is emitted, the
++//     value is a register move from Xv (store-to-load forwarding when the fact came from a store, redundant reload when from a load).
++//     LDP with one of its two elements known loads only the other element.
++//   - STR/STUR whose fact says the very bytes were already STORED in this region (so the page was writable) and that is overwritten by a
++//     later STR/STUR of the same address with at least the same size, with nothing but integer data processing in between that does not
++//     write Xb: the first store is dropped (dead store elimination; switch value "nodse" keeps loads only).
++//
++// FAULTS. An eliminated access can no longer fault, and it is only eliminated when an earlier access of the same address in the same region
++// invocation has already succeeded (the fact exists only after the access that created it was emitted, and a fault at it leaves the region
++// through its recovery stub, where the table is gone). A dropped store additionally needs a fact created by a STORE (a load only proves the
++// page readable). The second store of a dead pair would fault at the same address, so the architectural pc of a fault is never replaced by a
++// different one that a handler could treat differently (skip the instruction, map and retry).
++//
++// WHAT OBSERVES MEMORY. Recovery stubs, every region exit, SVC and other threads. Exits and the stubs leave at instruction boundaries, so a
++// dropped store is never between two points that observe memory: the instructions between it and the store that overwrites it are integer
++// data processing, which cannot fault, branch or exit (the loop in MemDeadStoreAhead checks the class of every one), and the overwriting store
++// lies inside the region (end_pc). Signals are delivered only at region exits (pending-signal check before dispatch), never inside a region;
++// a synchronous fault exits through a stub, which knows nothing of the table. Another thread may see the old value for a few instructions
++// longer than before, which the architecture allows (nothing orders two plain stores to the same address against a plain load elsewhere).
++//
++// ALIASING. A fact is keyed by the guest register that holds the base and the displacement. Two different base registers may alias, so a
++// store through ANY other base register than the fact's drops the fact; a store through the same base drops the facts whose byte range
++// overlaps it. Stores whose address is unknown (register offset), stores of an unknown form, exclusive/ordered/atomic accesses, LDAPR/STLUR,
++// MTE tag stores, DC/IC/DMB/DSB/ISB/SVC/MSR (all branches and system instructions except B, B.cond, CBZ/CBNZ, TBZ/TBNZ), unallocated
++// encodings and the SVE class drop ALL facts. Loads that are not ordered change no memory and keep the table. The write of a guest register
++// (SetReg, SetSp, SetConst, the direct write of ConstProp: all reach MemKillSlot through KillConst/SetSp/SetConst) drops the facts that use it
++// as base or value. Acquire/release/exclusive/barrier therefore forget everything, which keeps eliminated loads from reordering across them.
++// Two loads of one address with no barrier between are allowed by the memory model to return the same value (coherence only forbids going back).
++//
++// SP. SP is slot kSpSlot. ADD/SUB immediate with Rd == Rn (64-bit, no flags) and the pre/post-index forms rebase the facts of that base
++// (disp -= delta) instead of dropping them: the instruction queues the rebased copies, the writer's kill removes the originals, and
++// MemApply (called from AfterInsn) re-adds the copies together with the instruction's own facts. Any other write of SP drops them.
++// A frame pointer copy (MOV x29, SP) is a different base register and is not related to SP.
++//
++// JOINS. A region is straight-line apart from the loop head (the table is empty there: facts only come from instructions translated after it,
++// which every later instruction of the iteration follows) and the not-taken edge of a conditional branch (the taken edge leaves the region).
++// A followed forward B keeps the table; BL/BR/BLR/RET (also an inlined leaf call) drop it.
++//
++// TBI. Two accesses off the same register value have the same tag; the mask applies to the base register in every access form, so a fact for
++// (Xb, d) is the same address for every access that names it. (ADD/SUB rebasing assumes the add does not carry into the top byte, as 0121 does.)
++//
++// Tests: lite_translate_region_mem_elim_tests.cc.
++
++  static constexpr unsigned kMemFacts = 8;
++  static constexpr unsigned kMemOps = 16;
++
++  struct MemFact {
++    int8_t base = -1;  // guest slot (0..30, kSpSlot); -1: free
++    int8_t val = -1;   // guest register 0..30 holding the value
++    uint8_t bytes = 0;
++    bool written = false;  // a store to these bytes succeeded in this region
++    int32_t disp = 0;
++  };
++
++  enum MemOpKind : uint8_t { kMemOpAdd, kMemOpKillRange, kMemOpKillAll, kMemOpKillSlot };
++  struct MemOp {
++    MemOpKind kind;
++    MemFact fact;
++  };
++
++  // 0: off, 1: on, 2: on without dead store elimination. Set by the region driver (SetMemElim).
++  uint8_t mem_mode_ = 0;
++  MemFact mem_facts_[kMemFacts];
++  unsigned mem_next_ = 0;
++  MemOp mem_ops_[kMemOps];
++  unsigned mem_ops_n_ = 0;
++  bool mem_ops_overflow_ = false;
++
++  void SetMemElim(uint8_t mode) { mem_mode_ = mode; }
++
++  void MemKillSlot(unsigned slot) {
++    if (mem_mode_ == 0) return;
++    for (MemFact& f : mem_facts_) {
++      if (f.base >= 0 && (f.base == static_cast<int>(slot) || f.val == static_cast<int>(slot))) f = MemFact();
++    }
++  }
++
++  static bool MemOverlaps(const MemFact& f, int64_t disp, unsigned bytes) {
++    return static_cast<int64_t>(f.disp) < disp + bytes && disp < static_cast<int64_t>(f.disp) + f.bytes;
++  }
++
++  const MemFact* MemFind(unsigned base, int64_t disp, unsigned bytes) const {
++    for (const MemFact& f : mem_facts_) {
++      if (f.base == static_cast<int>(base) && f.disp == disp && f.bytes >= bytes) return &f;
++    }
++    return nullptr;
++  }
++
++  void MemQueue(MemOpKind kind, int base, int64_t disp, unsigned bytes, int val, bool written) {
++    if (mem_ops_n_ == kMemOps || disp != static_cast<int32_t>(disp)) {
++      mem_ops_overflow_ = true;  // too much to track: MemApply drops everything
++      return;
++    }
++    MemFact f;
++    f.base = static_cast<int8_t>(base);
++    f.val = static_cast<int8_t>(val);
++    f.bytes = static_cast<uint8_t>(bytes);
++    f.written = written;
++    f.disp = static_cast<int32_t>(disp);
++    mem_ops_[mem_ops_n_++] = {kind, f};
++  }
++
++  // Applies the queued operations of the guest instruction(s) just translated (called from AfterInsn, after the instruction's own SetReg kills).
++  void MemApply() {
++    if (mem_ops_n_ == 0 && !mem_ops_overflow_) return;
++    if (mem_ops_overflow_) {
++      for (MemFact& f : mem_facts_) f = MemFact();
++    } else {
++      for (unsigned i = 0; i < mem_ops_n_; i++) {
++        const MemOp& op = mem_ops_[i];
++        switch (op.kind) {
++          case kMemOpKillAll:
++            for (MemFact& f : mem_facts_) f = MemFact();
++            break;
++          case kMemOpKillSlot:
++            for (MemFact& f : mem_facts_) {
++              if (f.base == op.fact.base) f = MemFact();
++            }
++            break;
++          case kMemOpKillRange:
++            for (MemFact& f : mem_facts_) {
++              if (f.base < 0) continue;
++              if (f.base != op.fact.base || MemOverlaps(f, op.fact.disp, op.fact.bytes)) f = MemFact();
++            }
++            break;
++          case kMemOpAdd: {
++            MemFact add = op.fact;
++            for (MemFact& f : mem_facts_) {
++              if (f.base != add.base || !MemOverlaps(f, add.disp, add.bytes)) continue;
++              if (f.disp == add.disp && f.bytes >= add.bytes && f.written) add.written = true;  // the same bytes were stored before
++              f = MemFact();
++            }
++            MemFact* slot = nullptr;
++            for (MemFact& f : mem_facts_) {
++              if (f.base < 0) {
++                slot = &f;
++                break;
++              }
++            }
++            if (slot == nullptr) slot = &mem_facts_[mem_next_++ % kMemFacts];
++            *slot = add;
++            break;
++          }
++        }
++      }
++    }
++    mem_ops_n_ = 0;
++    mem_ops_overflow_ = false;
++  }
++
++  // The facts of `slot` shifted for a base that moves by `delta`: queued as drop-all-of-the-base plus the shifted copies (those whose value
++  // register is not written by the instruction: skip1/skip2, and the base itself).
++  void MemRebase(unsigned slot, int64_t delta, int skip1, int skip2) {
++    MemQueue(kMemOpKillSlot, static_cast<int>(slot), 0, 0, -1, false);
++    for (const MemFact& f : mem_facts_) {
++      if (f.base != static_cast<int>(slot) || f.val == skip1 || f.val == skip2 || f.val == static_cast<int>(slot)) continue;
++      MemQueue(kMemOpAdd, f.base, static_cast<int64_t>(f.disp) - delta, f.bytes, f.val, f.written);
++    }
++  }
++
++  void MemKillAllQueued() { MemQueue(kMemOpKillAll, 0, 0, 0, -1, false); }
++
++  // Bookkeeping for the guest instruction `insn` (translated by the callee of the driver chain or by TryMemElim itself): queues the effect on
++  // the table. dropped_store: the store is not emitted (dead store), so it creates no fact.
++  void MemNote(uint32_t insn, bool dropped_store = false) {
++    switch ((insn >> 25) & 0xF) {
++      case 0x8:
++      case 0x9:  // data processing (immediate)
++        MemNoteAddSubImm(insn);
++        return;
++      case 0x5:
++      case 0xD:  // data processing (register)
++      case 0x7:
++      case 0xF:  // SIMD and floating point data processing
++        return;
++      case 0xA:
++      case 0xB:  // branches, exception generation, system
++        if ((insn & 0xFC000000u) == 0x14000000u || (insn & 0xFF000000u) == 0x54000000u || (insn & 0x7E000000u) == 0x34000000u ||
++            (insn & 0x7E000000u) == 0x36000000u) {
++          return;  // B, B.cond, CBZ/CBNZ, TBZ/TBNZ: the taken edge leaves the region or follows a straight B
++        }
++        MemKillAllQueued();
++        return;
++      case 0x4:
++      case 0x6:
++      case 0xC:
++      case 0xE:
++        MemNoteLoadStore(insn, dropped_store);
++        return;
++      default:
++        MemKillAllQueued();
++        return;
++    }
++  }
++
++  void MemNoteAddSubImm(uint32_t insn) {
++    const uint32_t top = insn & 0xFF800000u;  // sf = 1, S = 0
++    if (top != 0x91000000u && top != 0xD1000000u) return;
++    const unsigned rd = insn & 31, rn = (insn >> 5) & 31;
++    if (rd != rn) return;
++    int64_t delta = (insn >> 10) & 0xFFF;
++    if (insn & (1u << 22)) delta <<= 12;
++    if (top == 0xD1000000u) delta = -delta;
++    MemRebase(MemSlotOf(rn), delta, -1, -1);
++  }
++
++  static unsigned MemSlotOf(unsigned rn) { return rn == 31 ? kSpSlot : rn; }
++
++  void MemNoteLoadStore(uint32_t insn, bool dropped_store) {
++    if ((insn & 0x3F000000u) == 0x08000000u ||    // exclusive, ordered (LDAR/STLR/...), CAS
++        (insn & 0x3F000000u) == 0x19000000u ||    // LDAPUR/STLUR (acquire/release), MTE tag stores
++        (insn & 0x3F200C00u) == 0x38200000u ||    // atomic memory operations
++        (insn & 0x3F200400u) == 0x38200400u) {    // pointer-authenticated loads
++      MemKillAllQueued();
++      return;
++    }
++    const bool v = insn & 0x04000000u;
++    const unsigned size = insn >> 30, opc = (insn >> 22) & 3;
++    const unsigned rt = insn & 31, rn = (insn >> 5) & 31, rt2 = (insn >> 10) & 31;
++    const unsigned base = MemSlotOf(rn);
++    bool pair = false, writeback = false, post = false, is_store = false;
++    int64_t disp = 0;   // of the first element, relative to the base AFTER the writeback
++    int64_t delta = 0;  // writeback amount
++    unsigned elem_bytes = 0;
++    if ((insn & 0x3B000000u) == 0x39000000u) {  // unsigned offset
++      const unsigned shift = (v && size == 0 && (opc & 2)) ? 4 : size;
++      disp = static_cast<int64_t>((insn >> 10) & 0xFFF) << shift;
++      is_store = v ? ((opc & 1) == 0) : (opc == 0);
++      elem_bytes = 1u << shift;
++    } else if ((insn & 0x3B200000u) == 0x38000000u) {  // unscaled, post/pre-index, unprivileged
++      const int64_t imm9 = static_cast<int32_t>((insn >> 12) << 23) >> 23;
++      const unsigned kind = (insn >> 10) & 3;
++      writeback = kind == 1 || kind == 3;
++      post = kind == 1;
++      delta = writeback ? imm9 : 0;
++      disp = writeback ? (post ? -imm9 : 0) : imm9;
++      is_store = v ? ((opc & 1) == 0) : (opc == 0);
++      elem_bytes = 1u << ((v && size == 0 && (opc & 2)) ? 4 : size);
++    } else if ((insn & 0x3B200C00u) == 0x38200800u) {  // register offset: the address is unknown
++      is_store = v ? ((opc & 1) == 0) : (opc == 0);
++      if (is_store) MemKillAllQueued();
++      return;
++    } else if ((insn & 0x3B000000u) == 0x18000000u) {  // literal: a load
++      return;
++    } else if ((insn & 0x3A000000u) == 0x28000000u) {  // pair
++      pair = true;
++      is_store = ((insn >> 22) & 1) == 0;
++      unsigned scale_shift;
++      if (v) {
++        if (opc == 3) { MemKillAllQueued(); return; }
++        scale_shift = 2 + opc;
++      } else if (opc == 0 || opc == 2) {
++        scale_shift = 2 + opc / 2;
++      } else if (opc == 1 && !is_store) {  // LDPSW
++        scale_shift = 2;
++      } else {  // STGP, unallocated
++        MemKillAllQueued();
++        return;
++      }
++      const int64_t imm7 = static_cast<int32_t>(((insn >> 15) & 0x7F) << 25) >> 25;
++      const unsigned kind = (insn >> 23) & 3;  // 0 no-allocate, 1 post, 2 offset, 3 pre
++      writeback = kind == 1 || kind == 3;
++      post = kind == 1;
++      delta = writeback ? (imm7 << scale_shift) : 0;
++      disp = writeback ? (post ? -delta : 0) : (imm7 << scale_shift);
++      elem_bytes = 1u << scale_shift;
++    } else {  // structure loads/stores and everything else
++      MemKillAllQueued();
++      return;
++    }
++    // A writeback whose base is also a transferred register is unpredictable: forget everything.
++    if (writeback && rn != 31 && (rt == rn || (pair && rt2 == rn))) {
++      MemKillAllQueued();
++      return;
++    }
++    const unsigned total = pair ? 2 * elem_bytes : elem_bytes;
++    const bool gpr_word = !v && !(pair ? (opc == 1) : (size < 2 || (!is_store && opc != 1)));  // LDR/STR W/X, LDP/STP W/X
++    if (writeback) {
++      MemRebase(base, delta, is_store ? -1 : static_cast<int>(rt), (is_store || !pair) ? -1 : static_cast<int>(rt2));
++    }
++    if (is_store) {
++      MemQueue(kMemOpKillRange, static_cast<int>(base), disp, total, -1, false);
++      if (dropped_store || !gpr_word) return;
++      if (rt != 31) MemQueue(kMemOpAdd, static_cast<int>(base), disp, elem_bytes, static_cast<int>(rt), true);
++      if (pair && rt2 != 31) MemQueue(kMemOpAdd, static_cast<int>(base), disp + elem_bytes, elem_bytes, static_cast<int>(rt2), true);
++      return;
++    }
++    if (!gpr_word) return;
++    // A load into the base register (or of the same register twice) leaves no usable fact.
++    const bool base_is_gpr = rn != 31;
++    if (rt != 31 && !(base_is_gpr && rt == rn) && !(pair && rt == rt2)) {
++      MemQueue(kMemOpAdd, static_cast<int>(base), disp, elem_bytes, static_cast<int>(rt), false);
++    }
++    if (pair && rt2 != 31 && !(base_is_gpr && rt2 == rn) && rt != rt2) {
++      MemQueue(kMemOpAdd, static_cast<int>(base), disp + elem_bytes, elem_bytes, static_cast<int>(rt2), false);
++    }
++  }
++
++  // Integer data processing in a dead-store window: does not touch memory, cannot fault, branch or exit, and writes only Rd.
++  static bool MemPlainDataProc(uint32_t w, unsigned rn_base) {
++    switch ((w >> 25) & 0xF) {
++      case 0x8:
++      case 0x9:
++      case 0x5:
++      case 0xD:
++        return (w & 31) != rn_base;
++      default:
++        return false;
++    }
++  }
++
++  // True if a later STR/STUR (W/X) of the same address and at least `bytes` follows within 6 instructions inside the region, separated only
++  // by integer data processing that does not write the base register.
++  bool MemDeadStoreAhead(unsigned rn, int64_t disp, unsigned bytes, GuestAddr end_pc) const {
++    for (unsigned k = 1; k <= 6; k++) {
++      const GuestAddr addr = pc_ + 4 * k;
++      if (addr + 4 > end_pc) return false;
++      const uint32_t w = *ToHostAddr<const uint32_t>(addr);
++      if (MemPlainDataProc(w, rn)) continue;
++      const unsigned size = w >> 30;
++      if (size < 2 || (w & 0x04000000u) != 0 || ((w >> 22) & 3) != 0 || ((w >> 5) & 31) != rn) return false;  // not an STR W/X off rn
++      int64_t d;
++      if ((w & 0x3F000000u) == 0x39000000u) {
++        d = static_cast<int64_t>((w >> 10) & 0xFFF) << size;
++      } else if ((w & 0x3F200C00u) == 0x38000000u) {
++        d = static_cast<int32_t>((w >> 12) << 23) >> 23;
++      } else {
++        return false;
++      }
++      return d == disp && (1u << size) >= bytes;
++    }
++    return false;
++  }
++
++  // Emits the move for an eliminated 32/64-bit load element: a temporary holding the value of the fact's register (low 32 bits for 4 bytes).
++  Register MemForwardValue(const MemFact& f, unsigned bytes) {
++    Register src = GetReg(static_cast<uint8_t>(f.val));
++    Register res = AllocTempReg();
++    if (!success()) return no_register;
++    if (bytes == 8) {
++      as_.Movq(res, src);
++    } else {
++      as_.Movl(res, src);  // zero-extends
++    }
++    return res;
++  }
++
++  // The driver's entry point: translates the guest instruction at pc_ itself when it is an eliminable load or a dead store (returns its size, 4);
++  // returns 0 with nothing emitted otherwise (the caller translates it as usual). Either way the instruction's effect on the table is queued.
++  uint8_t TryMemElim(uint32_t insn, GuestAddr end_pc) {
++    if (mem_mode_ == 0 || !success()) return 0;
++    bool dropped_store = false;
++    const uint8_t size = MemTryEliminate(insn, end_pc, &dropped_store);
++    MemNote(insn, dropped_store);
++    return size;
++  }
++
++  // The instructions after the first of a run the driver translated as one unit (0121): bookkeeping only.
++  void MemNoteRun(uint8_t run_bytes) {
++    if (mem_mode_ == 0) return;
++    for (unsigned off = 4; off < run_bytes; off += 4) MemNote(*ToHostAddr<const uint32_t>(pc_ + off));
++  }
++
++  uint8_t MemTryEliminate(uint32_t insn, GuestAddr end_pc, bool* dropped_store) {
++    const unsigned size = insn >> 30, opc = (insn >> 22) & 3;
++    const unsigned rt = insn & 31, rn = (insn >> 5) & 31;
++    if ((insn & 0x7FC00000u) == 0x29400000u) {  // LDP W/X, signed offset
++      const unsigned rt2 = (insn >> 10) & 31;
++      if (rt == 31 || rt2 == 31 || rt == rt2) return 0;
++      const unsigned bytes = (insn >> 31) ? 8 : 4;
++      const int64_t d1 = (static_cast<int32_t>(((insn >> 15) & 0x7F) << 25) >> 25) * static_cast<int64_t>(bytes);
++      const unsigned base = MemSlotOf(rn);
++      const MemFact* f1 = MemFind(base, d1, bytes);
++      const MemFact* f2 = MemFind(base, d1 + bytes, bytes);
++      if (f1 == nullptr && f2 == nullptr) return 0;
++      const MemFact c1 = f1 != nullptr ? *f1 : MemFact();
++      const MemFact c2 = f2 != nullptr ? *f2 : MemFact();
++      Register v1 = no_register, v2 = no_register;
++      if (f1 != nullptr) v1 = MemForwardValue(c1, bytes);
++      if (success() && f2 != nullptr) v2 = MemForwardValue(c2, bytes);
++      if (success() && (f1 == nullptr || f2 == nullptr)) {
++        // One element is known: load the other with the usual access (base read before any register is written).
++        const int64_t d = f1 == nullptr ? d1 : d1 + bytes;
++        Register b = rn == 31 ? GetSp() : GetReg(rn);
++        if (success()) {
++          Register masked = ApplyTbiUnlessSp(b);
++          Register res = LoadUntagged(bytes == 8 ? Decoder::LoadStoreSize::k64bit : Decoder::LoadStoreSize::k32bit, /*is_signed=*/false,
++                                      bytes == 8, masked, static_cast<int32_t>(d));
++          if (f1 == nullptr) v1 = res; else v2 = res;
++        }
++      }
++      if (success()) {
++        SetReg(rt, v1);
++        SetReg(rt2, v2);
++      }
++      return 4;
++    }
++    // LDR/LDUR W/X (not LDRSW), STR/STUR W/X: no writeback, no vector.
++    const bool unsigned_form = (insn & 0x3F000000u) == 0x39000000u;
++    if (!unsigned_form && (insn & 0x3F200C00u) != 0x38000000u) return 0;
++    if (size < 2 || opc > 1) return 0;
++    const unsigned bytes = 1u << size;
++    const int64_t disp = unsigned_form ? static_cast<int64_t>((insn >> 10) & 0xFFF) << size : (static_cast<int32_t>((insn >> 12) << 23) >> 23);
++    const unsigned base = MemSlotOf(rn);
++    if (opc == 1) {  // load
++      if (rt == 31) return 0;
++      const MemFact* f = MemFind(base, disp, bytes);
++      if (f == nullptr) return 0;
++      const int val = f->val;
++      if (bytes == 8) {
++        Register src = GetReg(static_cast<uint8_t>(val));  // SetReg copies it into rt's register (nothing when it is the same one)
++        if (success()) SetReg(rt, src);
++      } else {
++        Register res = MemForwardValue(*f, bytes);
++        if (success()) SetReg(rt, res);
++      }
++      return 4;
++    }
++    if (mem_mode_ != 1) return 0;  // dead store elimination off
++    const MemFact* f = MemFind(base, disp, bytes);
++    if (f == nullptr || !f->written || !MemDeadStoreAhead(rn, disp, bytes, end_pc)) return 0;
++    *dropped_store = true;
++    return 4;
++  }

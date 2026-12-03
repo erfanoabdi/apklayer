@@ -1,0 +1,293 @@
+From cac6a5580874790de1d213f0d552a8eb0cbdcdae Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: neonfp-r13
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_fp_pairwise_tests.cc | 183 ++++++++++++++++++
+ .../lite_translator_simd_three_same.inc       |  42 ++++
+ .../arm64_to_x86_64/lite_vex.h                |  15 ++
+ 4 files changed, 241 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_pairwise_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index e90c88d..64af0e8 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -129,6 +129,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc",  // apklayer patch (r8 prologue)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
++        "arm64_to_x86_64/lite_fp_pairwise_tests.cc",  // apklayer patch (r13 neonfp)
+         "arm64_to_x86_64/lite_fp_flags_tests.cc",  // apklayer patch (r8 fpflags)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_pairwise_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_pairwise_tests.cc
+new file mode 100644
+index 0000000..b22c5f2
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_pairwise_tests.cc
+@@ -0,0 +1,183 @@
++// apklayer patch (r13 neonfp): FMAXP / FMINP / FMAXNMP / FMINNMP (vector .2S .4S .2D) in the lite translator (lite_vex.h LiteFpPairwise, switch
++// BERBERIS_LITE_FP_PAIRWISE). Three checks over a grid of special values (+-0, denormals, +-1, max, +-inf, quiet / signalling / negative NaNs) in every
++// lane, once with the vector registers loaded from memory and once with v0..v3 mapped to host XMM registers:
++//   * the translated pairwise instruction equals the same operation built from UZP1 + UZP2 + FMAX / FMIN / FMAXNM / FMINNM (translated by the
++//     existing handlers: every lane including NaN selection and +-0 ties),
++//   * where no operand is a NaN it also equals the interpreter bit for bit,
++//   * with the switch off the region does not translate (the instruction goes to the interpreter as before).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <array>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_vex.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t kRet = 0xD65F03C0;
++
++const uint32_t kF32[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x40000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u,
++                         0x7fa00000u, 0xffa00000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x7f7fffffu, 0xff7fffffu, 0x4b800000u};
++const uint64_t kF64[] = {0x0000000000000000ull, 0x8000000000000000ull, 0x3ff0000000000000ull, 0xbff0000000000000ull, 0x7ff0000000000000ull,
++                         0xfff0000000000000ull, 0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff4000000000000ull, 0x0000000000000001ull,
++                         0x800fffffffffffffull, 0x7fefffffffffffffull, 0x4330000000000000ull};
++
++bool IsNanF32(uint32_t b) { return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0; }
++bool IsNanF64(uint64_t b) { return (b & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (b & 0x000fffffffffffffull) != 0; }
++
++// The pairwise instruction (v0 = op(v1, v2)) and the lane operation it is made of (v0 = op(v4, v5)).
++struct Shape {
++  const char* name;
++  uint32_t pairwise;  // FMAXP etc. with Rd = 0, Rn = 1, Rm = 2
++  uint32_t lane_op;   // FMAX etc. with Rd = 0, Rn = 4, Rm = 5, the same Q and size
++  bool q;
++  bool dbl;
++};
++
++class Arm64LiteFpPairwiseTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_fp_pairwise_override.store(-1); }
++
++  struct Compiled {
++    GuestAddr start = 0;
++    GuestAddr stop = 0;
++    HostCodeAddr host = 0;
++  };
++
++  Compiled Compile(const std::array<uint32_t, 8>& code_in, unsigned count, int pairwise_switch, uint32_t xmm_force, bool expect_success) {
++    codes_.push_back(code_in);
++    const uint32_t* code = codes_.back().data();
++    Compiled c;
++    c.start = ToGuestAddr(code);
++    c.stop = c.start + (count - 1) * 4;
++    g_lite_fp_pairwise_override.store(pairwise_switch);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(c.start,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = c.start + count * 4,
++                                                         .allow_dispatch = false,
++                                                         .enable_xmm_map = xmm_force != 0,
++                                                         .xmm_map_force = xmm_force,
++                                                     });
++    g_lite_fp_pairwise_override.store(-1);
++    EXPECT_EQ(success, expect_success);
++    if (success) c.host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    return c;
++  }
++
++  static void Prepare(ThreadState* state, const uint8_t* buf) {
++    std::memset(state, 0, sizeof(*state));
++    state->cpu.x[10] = ToGuestAddr(buf);
++    state->cpu.x[0] = 0x1122334455667788ull;
++  }
++
++  static void Run(const Compiled& c, ThreadState* state) {
++    state->cpu.insn_addr = c.start;
++    TestingRunGeneratedCode(state, AsHostCode(c.host), c.stop);
++  }
++
++  void RunShape(const Shape& s, uint32_t xmm_force) {
++    // LDR q1, q2 (the operands), the instruction, RET.
++    const Compiled pw = Compile({LdrQ(1, 10, 0), LdrQ(2, 10, 16), s.pairwise, kRet, 0, 0, 0, 0}, 4, 1, xmm_force, true);
++    // LDR q1, q2, UZP1 v4 / UZP2 v5 (even / odd elements of v1:v2), the lane operation, RET.
++    const unsigned size = s.dbl ? 3u : 2u;
++    const uint32_t uzp = 0x0e001800u | (s.q ? 0x40000000u : 0u) | (size << 22) | (2u << 16) | (1u << 5);
++    const Compiled ref = Compile({LdrQ(1, 10, 0), LdrQ(2, 10, 16), uzp | 4u, (uzp | 0x4000u) | 5u, s.lane_op, kRet, 0, 0}, 6, -1, xmm_force, true);
++    // Switch off: the instruction is not translated (a region that starts with it does not translate at all).
++    if (xmm_force == 0) {
++      Compile({s.pairwise, kRet, 0, 0, 0, 0, 0, 0}, 2, 0, 0, false);
++    }
++    if (pw.host == 0 || ref.host == 0) return;
++    const unsigned n = s.dbl ? sizeof(kF64) / sizeof(kF64[0]) : sizeof(kF32) / sizeof(kF32[0]);
++    alignas(16) uint8_t buf[32];
++    unsigned k = 0;
++    for (unsigned a = 0; a < n; a++) {
++      for (unsigned b = 0; b < n; b++, k++) {
++        bool has_nan = false;
++        if (s.dbl) {
++          uint64_t lane[4];
++          for (unsigned i = 0; i < 4; i++) {
++            lane[i] = kF64[((i < 2 ? a : b) + i * 5 + (i & 1) * b) % n];
++            has_nan |= IsNanF64(lane[i]);
++          }
++          std::memcpy(buf, lane, 32);
++        } else {
++          uint32_t lane[8];
++          for (unsigned i = 0; i < 8; i++) {
++            lane[i] = kF32[((i < 4 ? a : b) + i * 5 + (i & 1) * b) % n];
++            has_nan |= IsNanF32(lane[i]);
++          }
++          std::memcpy(buf, lane, 32);
++        }
++        ThreadState s_pw, s_ref;
++        Prepare(&s_pw, buf);
++        Prepare(&s_ref, buf);
++        Run(pw, &s_pw);
++        Run(ref, &s_ref);
++        EXPECT_EQ(std::memcmp(&s_pw.cpu.v[0], &s_ref.cpu.v[0], 16), 0) << s.name << " vs uzp+op case " << k;
++        EXPECT_EQ(s_pw.cpu.x[0], s_ref.cpu.x[0]) << s.name << " x0 case " << k;
++        if (!has_nan) {
++          ThreadState s_int;
++          Prepare(&s_int, buf);
++          std::memcpy(&s_int.cpu.v[1], buf, 16);
++          std::memcpy(&s_int.cpu.v[2], buf + 16, 16);
++          static uint32_t word;
++          word = s.pairwise;
++          s_int.cpu.insn_addr = ToGuestAddr(&word);
++          InterpretInsn(&s_int);
++          EXPECT_EQ(std::memcmp(&s_pw.cpu.v[0], &s_int.cpu.v[0], 16), 0) << s.name << " vs interpreter case " << k;
++        }
++      }
++    }
++  }
++
++  std::deque<std::array<uint32_t, 8>> codes_;
++};
++
++// Q, size: .4s (1, 0), .2s (0, 0), .2d (1, 1).
++TEST_F(Arm64LiteFpPairwiseTest, AllForms) {
++  const struct {
++    const char* name;
++    uint32_t pairwise_base;  // .4s
++    uint32_t lane_base;
++  } ops[] = {{"fmaxp", 0x6e20f400u, 0x4e20f400u}, {"fminp", 0x6ea0f400u, 0x4ea0f400u}, {"fmaxnmp", 0x6e20c400u, 0x4e20c400u},
++             {"fminnmp", 0x6ea0c400u, 0x4ea0c400u}};
++  static char names[16][24];
++  unsigned n = 0;
++  for (const auto& op : ops) {
++    for (unsigned form = 0; form < 3; form++) {
++      const bool q = form != 1;
++      const bool dbl = form == 2;
++      uint32_t pw = op.pairwise_base | (2u << 16) | (1u << 5);  // Rd 0, Rn 1, Rm 2
++      uint32_t lane = op.lane_base | (5u << 16) | (4u << 5);    // Rd 0, Rn 4, Rm 5
++      if (!q) { pw &= ~0x40000000u; lane &= ~0x40000000u; }
++      if (dbl) { pw |= 0x400000u; lane |= 0x400000u; }
++      std::snprintf(names[n], sizeof(names[n]), "%s %s", op.name, form == 0 ? ".4s" : form == 1 ? ".2s" : ".2d");
++      const Shape s = {names[n], pw, lane, q, dbl};
++      n++;
++      RunShape(s, 0);
++      RunShape(s, (1u << 0) | (1u << 1) | (1u << 2));
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 453733c..f417694 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -5617,6 +5617,48 @@
+         return;
+       }
+ 
++      // apklayer patch (r13 neonfp): FMAXP / FMINP / FMAXNMP / FMINNMP (vector, FP32 .2S .4S and FP64 .2D). Result lane k = op(cat[2k], cat[2k+1]) of the
++      // concatenation cat = Vn:Vm (interpreter/arm64/interpreter.h). The even elements and the odd elements of cat go into two vectors, and the lane
++      // operation is the FMAX / FMIN / FMAXNM / FMINNM one (EmitArmFpMinMax: Arm NaN selection, +-0 ties), the even element being the first operand as
++      // in the interpreter's FmaxScalar(a, b). Unity's Burst code uses them for bounds and min / max of float2: without this each one was an
++      // interpreter entry (~330 ns, 289 M of them in a 1 h 45 min Endfield run) and ended the region. FP16 (.4H / .8H) stays with the interpreter.
++      // Switch BERBERIS_LITE_FP_PAIRWISE=off restores that.
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminnmpV: {
++        if (args.is_fp16 || !LiteFpPairwise()) { Undefined(); return; }
++        const bool is_double = (args.size & 1);
++        if (is_double && !args.q) { Undefined(); return; }  // reserved .1D
++        const bool is_max = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV);
++        const bool is_nm  = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kFminnmpV);
++        SimdRegister xe = AllocTempSimdReg();  // even elements of Vn:Vm, then the result
++        SimdRegister xo = AllocTempSimdReg();  // odd elements
++        SimdRegister xm = AllocTempSimdReg();
++        if (!success()) { return; }
++        LoadVReg(xe, args.rn);
++        LoadVReg(xm, args.rm);
++        if (is_double) {
++          as_.Movdqa(xo, xe);
++          as_.Punpckhqdq(xo, xm);  // {n1, m1}
++          as_.Punpcklqdq(xe, xm);  // {n0, m0}
++        } else if (args.q) {
++          as_.Movdqa(xo, xe);
++          as_.Shufps(xo, xm, static_cast<int8_t>(0xDD));  // {n1, n3, m1, m3}
++          as_.Shufps(xe, xm, static_cast<int8_t>(0x88));  // {n0, n2, m0, m2}
++        } else {
++          as_.Punpcklqdq(xe, xm);                         // {n0, n1, m0, m1}
++          as_.Pshufd(xo, xe, static_cast<int8_t>(0xDD));  // {n1, m1, n1, m1}
++          as_.Pshufd(xe, xe, static_cast<int8_t>(0x88));  // {n0, m0, n0, m0}
++        }
++        if (!EmitArmFpMinMax(xe, xo, is_max, is_nm, is_double)) { return; }
++        if (!args.q) MaskLow64(xe);
++        StoreVReg(args.rd, xe);
++        return;
++      }
++
+       default:
+         Undefined();
+         return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+index 313f97f..8010b3d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+@@ -61,6 +61,21 @@ inline bool LiteFpFast() {
+   return enabled;
+ }
+ 
++// apklayer patch (r13 neonfp): FMAXP / FMINP / FMAXNMP / FMINNMP (vector .2S .4S .2D) translated instead of interpreted (BERBERIS_LITE_FP_PAIRWISE,
++// berberis.lite_fp_pairwise, default on). Bit-exact: the pairs are gathered into an even and an odd vector and go through EmitArmFpMinMax, the helper
++// of the vector FMAX / FMIN / FMAXNM / FMINNM. Test override as above: -1 follow the setting, 0 off, 1 on.
++inline std::atomic<int> g_lite_fp_pairwise_override{-1};
++
++inline bool LiteFpPairwise() {
++  int override_value = g_lite_fp_pairwise_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FP_PAIRWISE", "berberis.lite_fp_pairwise");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_VEX_H_

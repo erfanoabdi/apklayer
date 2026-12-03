@@ -1,0 +1,136 @@
+From 482cc44d86c7292c82ac740896fcf3ecdfa91a0c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:41:13 +0100
+Subject: [PATCH] m7: threadstate
+
+---
+ .../berberis/decoder/arm64/semantics_player.h |  1 +
+ .../differential_fuzz_tests.cc                | 34 +++++++++++++++++++
+ .../lite_translator_integer_ctrl.inc          | 15 ++++----
+ 3 files changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 4fb5c6d..2769210 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -313,6 +313,7 @@ class SemanticsPlayer {
+   }
+ 
+   void Mrs(const typename Decoder::MrsArgs& args) {
++    if (args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0230): the one-instruction reads (TPIDR_EL0, FPCR, constants) write rd's host register
+     Register result = listener_->Mrs(args.sysreg);
+     SetRegOrIgnore(args.dst, result);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index a73920e..fdd2e85 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -1212,6 +1212,40 @@ TEST_F(Arm64DifferentialFuzz, MrsFpcr) {
+   EXPECT_GT(compared, 400);
+ }
+ 
++// apklayer patch (0230): the one-instruction system register reads (TPIDR_EL0, TPIDRRO_EL0, FPCR, CNTFRQ_EL0, CTR_EL0, DCZID_EL0, MIDR_EL1) write
++// the destination guest register's host register directly (PrepareDest/TakeDest). Two reads into random registers (possibly the same one) and an
++// ADD that consumes both, against the interpreter: a result left in a temporary, a lost write or a clobbered register shows as a register difference.
++TEST_F(Arm64DifferentialFuzz, MrsDirectDest) {
++  static const uint32_t kMrs[] = {0xD53BD040u, 0xD53BD060u, 0xD53B4400u, 0xD53BE000u, 0xD53B0020u, 0xD53B00E0u, 0xD5380000u};
++  Seed(0x230D5ULL);
++  int compared = 0;
++  for (int iter = 0; iter < 1024; iter++) {
++    const uint32_t ra = static_cast<uint32_t>(Rnd() % 31);
++    const uint32_t rb = static_cast<uint32_t>(Rnd() % 31);
++    const uint32_t rc = static_cast<uint32_t>(Rnd() % 31);
++    uint32_t code[3] = {kMrs[Rnd() % 7] | ra, kMrs[Rnd() % 7] | rb,
++                        0x8B000000u | (rb << 16) | (ra << 5) | rc};  // add xc, xa, xb
++    const int n = 2 + static_cast<int>(Rnd() % 2);
++    InitState in = RandomInit();
++    std::string desc;
++    state_.tls = Rnd64() & 0x00FFFFFFFFFFFFFFULL;
++    state_.cpu.cached_fpcr = static_cast<uint32_t>(Rnd64());
++    const auto tls = state_.tls;
++    const uint32_t fpcr = state_.cpu.cached_fpcr;
++    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
++    state_.tls = tls;
++    state_.cpu.cached_fpcr = fpcr;
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      return;
++    }
++  }
++  fprintf(stderr, "MrsDirectDest: compared=%d\n", compared);
++  EXPECT_GT(compared, 800);
++}
++
+ 
+ // SHA-256 (SHA256H/H2/SU0/SU1) lite-vs-interpreter. Bit-exact hashing is the
+ // point; inputs are fully random V-registers. The lite lowering stages the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index d560f2a..fd5ff84 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1414,7 +1414,8 @@
+   Register Mrs(Decoder::SystemReg sysreg) {
+     if (sysreg == Decoder::SystemReg::kTpidrEl0) {
+       // TPIDR_EL0: Thread-local storage pointer, stored in ThreadState.tls.
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
++      if (!success()) return no_register;
+       int32_t tls_offset = offsetof(ThreadState, tls);
+       as_.Movq(res, {.base = Assembler::rbp, .disp = tls_offset});
+       return res;
+@@ -1453,7 +1454,7 @@
+       // Soft-float code reads FPCR for the rounding mode on every operation
+       // -- strtod and long-double emulation round-tripped the interpreter
+       // here on each call before this was JIT-resolved.
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       int32_t fpcr_offset = offsetof(ThreadState, cpu.cached_fpcr);
+       as_.Movl(res, {.base = Assembler::rbp, .disp = fpcr_offset});  // 32-bit load zero-extends
+@@ -1461,7 +1462,7 @@
+     }
+     if (sysreg == Decoder::SystemReg::kCtrEl0) {
+       // CTR_EL0: Cache Type Register - constant value matching interpreter.
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       as_.Movq(res, 0x8444c004ULL);
+       return res;
+@@ -1469,7 +1470,7 @@
+     if (sysreg == Decoder::SystemReg::kDczidEl0) {
+       // DCZID_EL0: Data Cache Zero ID Register.
+       // DZP=1 (DC ZVA prohibited), BS=0. Matches interpreter value.
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       as_.Movq(res, 0x10ULL);
+       return res;
+@@ -1488,7 +1489,7 @@
+         if (profile.get() != nullptr && strcmp(profile.get(), "pixel8") == 0) return 0x411FD461ULL;
+         return 0x410FD034ULL;
+       }();
+-      Register res = AllocTempReg();
++      Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       as_.Movq(res, midr);
+       return res;
+@@ -1500,7 +1501,7 @@
+     if (LiteMrsInlineEnabled()) {
+       if (sysreg == Decoder::SystemReg::kTpidrroEl0) {
+         // Same as the interpreter: always 0 for a 64-bit Linux task.
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+         if (!success()) return no_register;
+         as_.Xorl(res, res);
+         return res;
+@@ -1512,7 +1513,7 @@
+           if (cfg.get() != nullptr && strtoull(cfg.get(), nullptr, 10) > 0) return strtoull(cfg.get(), nullptr, 10);
+           return uint64_t{19200000};
+         }();
+-        Register res = AllocTempReg();
++        Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+         if (!success()) return no_register;
+         as_.Movq(res, frq);
+         return res;

@@ -1,0 +1,849 @@
+From 3a0c73d83849987e33681acf38cf61ff016069f5 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: poolgap-r14
+
+---
+ base/exec_region.cc                           |  34 +++
+ base/exec_region_test.cc                      |  33 +++
+ base/include/berberis/base/exec_region.h      |   6 +
+ runtime_primitives/code_pool.cc               |   1 +
+ runtime_primitives/code_pool_test.cc          | 232 ++++++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   | 126 +++++++++-
+ .../berberis/runtime_primitives/pool_reuse.h  | 190 ++++++++++++++
+ runtime_primitives/telemetry.cc               |   9 +
+ 8 files changed, 622 insertions(+), 9 deletions(-)
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/pool_reuse.h
+
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index 64d8163..9825e78 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -373,6 +373,40 @@ bool ExecRegion::FillBytes(void* exec_addr, uint8_t byte, size_t size) {
+   return true;
+ }
+ 
++// apklayer patch (poolgap): installing code into a part of a Detach()ed region (a thread's lane or a free block that outlived the region swap).
++bool ExecRegion::HasWriteAlias(const void* exec_addr, size_t size) {
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  return addr - it->first + size <= it->second.size && it->second.owner == CheapGetpid();
++}
++
++bool ExecRegion::WriteDetached(const uint8_t* dst, const void* src, size_t size) {
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  const uintptr_t offset = addr - it->first;
++  if (offset + size > it->second.size || it->second.owner != CheapGetpid()) {
++    return false;
++  }
++#if defined(__x86_64__)
++  if (size >= kInstallNtMinBytes && GetInstallNt()) {
++    InstallNonTemporal(it->second.write + offset, src, size);
++    return true;
++  }
++#endif
++  memcpy(it->second.write + offset, src, size);
++  return true;
++}
++
+ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+ #if defined(__x86_64__)
+   if (size > 15) {
+diff --git a/base/exec_region_test.cc b/base/exec_region_test.cc
+index 76dd310..abfa99b 100644
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -279,6 +279,39 @@ TEST(ExecRegion, PatchJmp5NopAndBack) {
+   exec.Free();
+ }
+ 
++// apklayer patch (poolgap): a Detach()ed region (alias kept) is still written by WriteDetached; ranges outside any region, over its end, or of a region
++// whose alias was not kept are refused with nothing written.
++TEST(ExecRegion, WriteDetachedNeedsRetainedAlias) {
++  RegionChainingActiveFlag().store(true);
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
++  const uint8_t* begin = exec.begin();
++  const size_t size = exec.size();
++  std::vector<uint8_t> src(600);
++  for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 5 + 3);
++  EXPECT_TRUE(ExecRegion::HasWriteAlias(begin + 64, 16));
++  exec.Detach();  // chaining is on: the alias stays registered
++  EXPECT_TRUE(ExecRegion::HasWriteAlias(begin + 64, 16));
++  EXPECT_FALSE(ExecRegion::HasWriteAlias(begin + size - 8, 16));  // crosses the end
++  ASSERT_TRUE(ExecRegion::WriteDetached(begin + 100, src.data(), 20));    // plain store
++  ASSERT_TRUE(ExecRegion::WriteDetached(begin + 130, src.data(), 600));   // bulk (non-temporal when on)
++  EXPECT_EQ(0, std::memcmp(begin + 100, src.data(), 20));
++  EXPECT_EQ(0, std::memcmp(begin + 130, src.data(), 600));
++  EXPECT_FALSE(ExecRegion::WriteDetached(begin + size - 4, src.data(), 8));
++  uint8_t outside[8];
++  EXPECT_FALSE(ExecRegion::HasWriteAlias(outside, 8));
++  EXPECT_FALSE(ExecRegion::WriteDetached(outside, src.data(), 8));
++  ExecRegion::FillBytes(const_cast<uint8_t*>(begin) + 100, 0xcc, 20);  // keeps the registry honest for the next test
++  exec.Free();
++  // Without chaining the alias is dropped at Detach(): the region can no longer be installed into.
++  RegionChainingActiveFlag().store(false);
++  ExecRegion other = ExecRegionAnonymousFactory::Create(1);
++  const uint8_t* other_begin = other.begin();
++  other.Detach();
++  EXPECT_FALSE(ExecRegion::HasWriteAlias(other_begin + 64, 16));
++  EXPECT_FALSE(ExecRegion::WriteDetached(other_begin + 64, src.data(), 16));
++  RegionChainingActiveFlag().store(true);
++}
++
+ // apklayer patch (r12 dispatch): CheapGetpid is getpid() in the parent, in threads, and in a fork child (the wiped page makes the child ask again).
+ TEST(CheapPid, MatchesGetpidAlsoAfterFork) {
+   EXPECT_EQ(getpid(), CheapGetpid());
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 13b6c60..d149d5f 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -126,6 +126,12 @@ class ExecRegion {
+   // reclaimed code: int3). False (nothing written) if the range is in no region with a live alias or the alias belongs to another process.
+   static bool FillBytes(void* exec_addr, uint8_t byte, size_t size);
+ 
++  // apklayer patch (poolgap): HasWriteAlias: [exec_addr, exec_addr + size) lies inside ONE registered region (current or Detach()ed with its alias
++  // kept) created by this process. WriteDetached: Write() for such a range of ANY registered region (the CodePool's lanes and free blocks in
++  // regions it no longer allocates from); false (nothing written) under the same conditions as FillBytes.
++  static bool HasWriteAlias(const void* exec_addr, size_t size);
++  static bool WriteDetached(const uint8_t* dst, const void* src, size_t size);
++
+   void Detach();
+   void Free();
+ 
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index de72289..64d042f 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -57,6 +57,7 @@ void CodeEpochReclaimAction(uintptr_t begin, size_t size, bool poison) {
+   GetColdCodePoolInstance()->EraseRecovery(begin, size);
+   if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) GetHotCodePoolInstance()->EraseRecovery(begin, size);
+   if (poison) ExecRegion::FillBytes(reinterpret_cast<void*>(begin), 0xCC, size);
++  GetDefaultCodePoolInstance()->ReclaimRange(begin, size);  // apklayer patch (poolgap): BERBERIS_POOL_REUSE=dead hands the space out again
+ }
+ 
+ CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance() {
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index 2e9000e..b186a01 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -19,7 +19,10 @@
+ 
+ #include <bit>
+ #include <cstddef>
++#include <string>
+ #include <string_view>
++#include <thread>
++#include <vector>
+ 
+ // region digitalis
+ #include <sys/wait.h>
+@@ -284,6 +287,235 @@ TEST(CodePool, CompactPacksSmallRegions) {
+   PendingChainSites().clear();
+ }
+ 
++// apklayer patch (poolgap): exec regions of one page whose bases and write aliases are kept, so the tests can look at where the bytes went.
++class RecordingExecRegionFactory {
++ public:
++  static const uint32_t kExecRegionSize;
++  static std::vector<uint8_t*> exec_bases;
++  static std::vector<uint8_t*> write_bases;
++
++  static ExecRegion Create(size_t /*size*/) {
++    auto* exec = std::bit_cast<uint8_t*>(MmapImplOrDie({
++        .size = kExecRegionSize,
++        .prot = PROT_NONE,
++        .flags = MAP_PRIVATE | MAP_ANONYMOUS,
++        .berberis_flags = kMmapBerberis32Bit,
++    }));
++    auto* write = std::bit_cast<uint8_t*>(MmapImplOrDie({
++        .size = kExecRegionSize,
++        .prot = PROT_READ | PROT_WRITE,
++        .flags = MAP_PRIVATE | MAP_ANONYMOUS,
++    }));
++    exec_bases.push_back(exec);
++    write_bases.push_back(write);
++    return ExecRegion{exec, write, kExecRegionSize};
++  }
++};
++const uint32_t RecordingExecRegionFactory::kExecRegionSize = sysconf(_SC_PAGESIZE);
++std::vector<uint8_t*> RecordingExecRegionFactory::exec_bases;
++std::vector<uint8_t*> RecordingExecRegionFactory::write_bases;
++
++HostCodeAddr AddBytes(CodePool<RecordingExecRegionFactory>* pool, size_t size, uint8_t fill) {
++  MachineCode code;
++  const std::string bytes(size, static_cast<char>(fill));
++  code.AddSequence(bytes.data(), bytes.size());
++  return pool->Add(&code);
++}
++
++// What the region of address `a` holds at its offset (read through the write alias of whichever region it is in).
++const uint8_t* WriteSideOf(HostCodeAddr a) {
++  const uintptr_t p = a;
++  for (size_t i = 0; i < RecordingExecRegionFactory::exec_bases.size(); i++) {
++    const uintptr_t b = reinterpret_cast<uintptr_t>(RecordingExecRegionFactory::exec_bases[i]);
++    if (p >= b && p < b + RecordingExecRegionFactory::kExecRegionSize) return RecordingExecRegionFactory::write_bases[i] + (p - b);
++  }
++  return nullptr;
++}
++
++size_t RegionIndexOf(HostCodeAddr a) {
++  for (size_t i = 0; i < RecordingExecRegionFactory::exec_bases.size(); i++) {
++    const uintptr_t b = reinterpret_cast<uintptr_t>(RecordingExecRegionFactory::exec_bases[i]);
++    if (a >= b && a < b + RecordingExecRegionFactory::kExecRegionSize) return i;
++  }
++  return ~size_t{0};
++}
++
++TEST(PoolReuse, Parse) {
++  PoolReuseConfig cfg = ParsePoolReuse(nullptr);
++  EXPECT_TRUE(cfg.lanes && cfg.frag && !cfg.dead);  // the defaults
++  cfg = ParsePoolReuse("off");
++  EXPECT_FALSE(cfg.lanes || cfg.frag || cfg.dead);
++  cfg = ParsePoolReuse("on");
++  EXPECT_TRUE(cfg.lanes && cfg.frag && cfg.dead);
++  cfg = ParsePoolReuse("off,dead");
++  EXPECT_FALSE(cfg.lanes || cfg.frag);
++  EXPECT_TRUE(cfg.dead);
++  cfg = ParsePoolReuse("nolanes nofrag");
++  EXPECT_FALSE(cfg.lanes || cfg.frag);
++  cfg = ParsePoolReuse("on,nodead");
++  EXPECT_TRUE(cfg.lanes && cfg.frag && !cfg.dead);
++  cfg = ParsePoolReuse("bogus");
++  EXPECT_TRUE(cfg.lanes && cfg.frag && !cfg.dead);
++}
++
++TEST(PoolFreeList, TakeSplitsAndKeepsTheRests) {
++  PoolFreeList list;
++  list.Add(0x10000, 40);  // below kMinBlock: ignored
++  EXPECT_EQ(0u, list.count());
++  list.Add(0x10000, 400);
++  list.Add(0x20000, 100);
++  EXPECT_EQ(500u, list.free_bytes());
++  auto any = [](uintptr_t b, uintptr_t) { return b; };
++  // 90 bytes: the 100 byte block (class of 90 is the smallest that holds it) is chosen, 10 bytes left are dropped.
++  EXPECT_EQ(0x20000u, list.Take(90, any));
++  EXPECT_EQ(400u, list.free_bytes());
++  // 300 bytes out of the 400 byte block at an address 32 bytes into it: head (32 < kMinBlock) is dropped, the 68 tail stays.
++  auto skip32 = [](uintptr_t b, uintptr_t) { return b + 32; };
++  EXPECT_EQ(0x10020u, list.Take(300, skip32));
++  EXPECT_EQ(68u, list.free_bytes());
++  EXPECT_EQ(1u, list.count());
++  // A request larger than every block, or one the fit callback refuses, takes nothing and changes nothing.
++  EXPECT_EQ(0u, list.Take(100, any));
++  EXPECT_EQ(0u, list.Take(60, [](uintptr_t, uintptr_t) -> uintptr_t { return 0; }));
++  EXPECT_EQ(68u, list.free_bytes());
++  EXPECT_EQ(0x1014cu, list.Take(64, any));  // the 4 bytes left are dropped
++  EXPECT_EQ(0u, list.free_bytes());
++  list.Add(0x50000, 100);
++  list.Clear();
++  EXPECT_EQ(0u, list.free_bytes());
++  EXPECT_EQ(0u, list.Take(16, any));
++}
++
++TEST(PoolFreeList, BigBlocksServeSmallRequests) {
++  PoolFreeList list;
++  list.Add(0x40000, 3000);  // the open ended class
++  auto any = [](uintptr_t b, uintptr_t) { return b; };
++  EXPECT_EQ(0x40000u, list.Take(200, any));
++  EXPECT_EQ(2800u, list.free_bytes());
++  EXPECT_EQ(0x400c8u, list.Take(100, any));
++  EXPECT_EQ(2700u, list.free_bytes());
++}
++
++// A thread's lane in an exec region that was swapped out keeps filling (installed through the write alias); with `nolanes` the old behaviour (the
++// next region opens in the new exec region) holds.
++TEST(CodePool, LaneSurvivesRegionSwap) {
++  RegionChainingActiveFlag().store(true);  // Detach() keeps the write alias
++  RecordingExecRegionFactory::exec_bases.clear();
++  RecordingExecRegionFactory::write_bases.clear();
++  CodePool<RecordingExecRegionFactory>::LaneSlotCounter().store(0);  // a lane of its own for each thread (see EnableCompact)
++  CodePool<RecordingExecRegionFactory> code_pool;
++  code_pool.EnableCompact();
++  if (!GetPoolReuse().lanes || !GetCodeLayout().lane) {
++    GTEST_SKIP() << "lanes of the pool are off in this environment";
++  }
++  const HostCodeAddr a = AddBytes(&code_pool, 100, 0xa1);
++  ASSERT_NE(a, kNullHostCodeAddr);
++  ASSERT_EQ(1u, RecordingExecRegionFactory::exec_bases.size());
++  code_pool.ResetExecRegion();  // what the pool does when the region is full (or after a fork)
++  ASSERT_EQ(2u, RecordingExecRegionFactory::exec_bases.size());
++  const size_t kept_before = GetPoolReuseStats().lanes_kept.load();
++  const size_t detached_before = GetPoolReuseStats().detached_installs.load();
++  const HostCodeAddr b = AddBytes(&code_pool, 100, 0xb2);
++  ASSERT_NE(b, kNullHostCodeAddr);
++  EXPECT_EQ(0u, RegionIndexOf(b));  // still in the first region, behind `a`
++  EXPECT_EQ(a + 112u, b);           // 100 bytes at a 16 byte aligned start
++  EXPECT_EQ(kept_before + 1, GetPoolReuseStats().lanes_kept.load());
++  EXPECT_EQ(detached_before + 1, GetPoolReuseStats().detached_installs.load());
++  const uint8_t* w = WriteSideOf(b);
++  ASSERT_NE(nullptr, w);
++  for (int i = 0; i < 100; i++) ASSERT_EQ(0xb2, w[i]) << i;
++  // The pool's size does not count the old region twice nor grow: only the first region (detached) and the current offset (0).
++  EXPECT_EQ(size_t{RecordingExecRegionFactory::kExecRegionSize}, code_pool.GetTotalSize());
++  PendingChainSites().clear();
++}
++
++// Without a kept alias (chaining off: Detach() drops the registration) the lane is forgotten: the next region opens in the new exec region.
++TEST(CodePool, LaneDroppedWithoutWriteAlias) {
++  RegionChainingActiveFlag().store(false);
++  RecordingExecRegionFactory::exec_bases.clear();
++  RecordingExecRegionFactory::write_bases.clear();
++  CodePool<RecordingExecRegionFactory>::LaneSlotCounter().store(0);  // a lane of its own for each thread (see EnableCompact)
++  CodePool<RecordingExecRegionFactory> code_pool;
++  code_pool.EnableCompact();
++  ASSERT_NE(kNullHostCodeAddr, AddBytes(&code_pool, 100, 0xa1));
++  code_pool.ResetExecRegion();
++  const HostCodeAddr b = AddBytes(&code_pool, 100, 0xb2);
++  ASSERT_NE(b, kNullHostCodeAddr);
++  EXPECT_EQ(1u, RegionIndexOf(b));
++  RegionChainingActiveFlag().store(true);
++  PendingChainSites().clear();
++}
++
++// The rest of an abandoned lane (a region did not fit it, the lane was not the tail of the pool) is handed to the next thread that has no lane.
++TEST(CodePool, AbandonedLaneRestIsReused) {
++  RegionChainingActiveFlag().store(true);
++  RecordingExecRegionFactory::exec_bases.clear();
++  RecordingExecRegionFactory::write_bases.clear();
++  CodePool<RecordingExecRegionFactory>::LaneSlotCounter().store(0);  // a lane of its own for each thread (see EnableCompact)
++  CodePool<RecordingExecRegionFactory> code_pool;
++  code_pool.EnableCompact();
++  if (!GetPoolReuse().lanes || !GetPoolReuse().frag || !GetCodeLayout().lane || !GetCodeLayout().pack) {
++    GTEST_SKIP() << "lanes, packing or the free list are off in this environment";
++  }
++  HostCodeAddr last = kNullHostCodeAddr;
++  ASSERT_NE(kNullHostCodeAddr, AddBytes(&code_pool, 16, 0x11));
++  for (int i = 0; i < 4; i++) {
++    last = AddBytes(&code_pool, 1000, 0x22);
++    ASSERT_NE(kNullHostCodeAddr, last);
++  }
++  ASSERT_EQ(1u, RecordingExecRegionFactory::exec_bases.size());
++  // Lane = the whole 4 KiB region: 16 + 4 * 1000 (starts 16, 1024, 2032, 3040) end at 4040: 56 bytes left. The lane is the tail of the pool
++  // (it ends where the bump pointer is), so the next misfit gives its rest back instead; swap the region first so it is NOT the tail.
++  code_pool.ResetExecRegion();
++  const HostCodeAddr f = AddBytes(&code_pool, 100, 0x33);  // does not fit the 56 bytes: lane abandoned, rest -> free list; f opens a lane in region 2
++  ASSERT_NE(kNullHostCodeAddr, f);
++  EXPECT_EQ(1u, RegionIndexOf(f));
++  EXPECT_EQ(56u, code_pool.FreeBytesForTesting());
++  // Another thread has no lane: it takes the 56 byte block of region 1 for a 40 byte region.
++  HostCodeAddr g = kNullHostCodeAddr;
++  std::thread t([&] { g = AddBytes(&code_pool, 40, 0x44); });
++  t.join();
++  ASSERT_NE(kNullHostCodeAddr, g);
++  EXPECT_EQ(0u, RegionIndexOf(g));
++  EXPECT_EQ(last + 1000u + 8u, g);  // 4040 rounded up to 16 = 4048: last (3040) + 1008
++  EXPECT_EQ(0u, code_pool.FreeBytesForTesting());  // the 8 left of the block are below kMinBlock
++  const uint8_t* w = WriteSideOf(g);
++  ASSERT_NE(nullptr, w);
++  for (int i = 0; i < 40; i++) ASSERT_EQ(0x44, w[i]) << i;
++  PendingChainSites().clear();
++}
++
++// Dead copies (only with BERBERIS_POOL_REUSE=dead): a range inside the pool's regions becomes a free block, a foreign range does not.
++TEST(CodePool, ReclaimRangeFeedsTheFreeList) {
++  RegionChainingActiveFlag().store(true);
++  RecordingExecRegionFactory::exec_bases.clear();
++  RecordingExecRegionFactory::write_bases.clear();
++  CodePool<RecordingExecRegionFactory>::LaneSlotCounter().store(0);  // a lane of its own for each thread (see EnableCompact)
++  CodePool<RecordingExecRegionFactory> code_pool;
++  code_pool.EnableCompact();
++  const HostCodeAddr a = AddBytes(&code_pool, 300, 0x55);
++  ASSERT_NE(kNullHostCodeAddr, a);
++  uint8_t foreign[512];
++  code_pool.ReclaimRange(reinterpret_cast<uintptr_t>(foreign), sizeof(foreign));
++  EXPECT_EQ(0u, code_pool.FreeBytesForTesting());
++  code_pool.ReclaimRange(a, 300);
++  if (!GetPoolReuse().dead) {
++    EXPECT_EQ(0u, code_pool.FreeBytesForTesting());  // off by default
++    return;
++  }
++  EXPECT_EQ(300u, code_pool.FreeBytesForTesting());
++  // Thread with no lane: the 200 byte region goes into the dead block (a + 0), the rest (100) stays.
++  HostCodeAddr b = kNullHostCodeAddr;
++  std::thread t([&] { b = AddBytes(&code_pool, 200, 0x66); });
++  t.join();
++  EXPECT_EQ(a, b);
++  EXPECT_EQ(100u, code_pool.FreeBytesForTesting());
++  const uint8_t* w = WriteSideOf(b);
++  ASSERT_NE(nullptr, w);
++  for (int i = 0; i < 200; i++) ASSERT_EQ(0x66, w[i]) << i;
++  PendingChainSites().clear();
++}
++
+ TEST(DataPool, Smoke) {
+   DataPool data_pool;
+   static uint32_t kConst1 = 0x1234'5678;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index f4a6986..ef1b72e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -29,6 +29,8 @@
+ #include <cstdint>
+ #include <mutex>
+ #include <type_traits>
++#include <utility>
++#include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/arena_alloc.h"
+@@ -45,6 +47,7 @@
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/pool_reuse.h"  // apklayer patch (poolgap)
+ #include "berberis/runtime_primitives/recovery_code.h"  // apklayer patch (r9 recoverytable): kNoRecoveryPc
+ 
+ #if defined(__BIONIC__)
+@@ -69,6 +72,7 @@ class CodePool {
+         // region digitalis
+         owner_pid_{CheapGetpid()} {
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    NoteRegion();  // apklayer patch (poolgap)
+     PublishTotalSize();  // apklayer patch (captests)
+   }
+         // endregion
+@@ -152,7 +156,9 @@ class CodePool {
+ 
+     // apklayer patch (0174): a compact pool (the default pool) first tries the calling thread's lane (PlaceCompact); only a region it
+     // cannot place (large, or the exec region is nearly full, or a non-default alignment) takes the original path below.
+-    const uint8_t* result = (compact_ && align == 64) ? PlaceCompact(code, size) : nullptr;
++    // apklayer patch (poolgap): a lane or free block may lie in an exec region this pool no longer allocates from (installed through its write alias);
++    // a split install writes the hot chunk through exec_, so it only takes places inside the current region.
++    const uint8_t* result = (compact_ && align == 64) ? PlaceCompact(code, size, /*allow_detached=*/cold_dst == nullptr) : nullptr;
+     if (result == nullptr) {
+       // Align region start on 64-byte cache line to facilite more stable instruction fetch
+       // performance on benchmarks. Region start is always a branch target, so this also ensures
+@@ -211,8 +217,12 @@ class CodePool {
+       GetColdSplitStats().cold_bytes.fetch_add(cold_size, std::memory_order_relaxed);
+       *cold_out = AsHostCodeAddr(cold_dst);
+       cold_lock.unlock();
+-    } else {
++    } else if (InCurrentRegion(result, size)) {
+       code->Install(&exec_, result, &recovery_map_);
++    } else {
++      DetachedWriter writer;  // apklayer patch (poolgap)
++      code->Install(&writer, result, &recovery_map_);
++      GetPoolReuseStats().detached_installs.fetch_add(1, std::memory_order_relaxed);
+     }
+     PublishTotalSize();  // apklayer patch (captests)
+     const PrefaultJob job = PrefaultAhead();  // apklayer patch (0186); itlb: a job only in `unlocked` mode
+@@ -290,9 +300,13 @@ class CodePool {
+  public:
+   // apklayer patch (0174): see PlaceCompact. Called once, right after the pool was created.
+   void EnableCompact() {
+-    static std::atomic<unsigned> next_slot{0};
+     compact_ = true;
+-    lane_slot_ = next_slot.fetch_add(1, std::memory_order_relaxed);
++    lane_slot_ = LaneSlotCounter().fetch_add(1, std::memory_order_relaxed);
++  }
++  // apklayer patch (poolgap): the tests create many compact pools; one that needs two threads with lanes of their own starts the count again.
++  static std::atomic<unsigned>& LaneSlotCounter() {
++    static std::atomic<unsigned> next_slot{0};
++    return next_slot;
+   }
+ 
+   // apklayer patch (r9 recoverytable): with `guest_pc` a direct entry (the shared tail of a lite access, which expects rax = *guest_pc) is found
+@@ -321,6 +335,7 @@ class CodePool {
+     current_address_ = exec_.begin();
+     cold_advised_ = 0;  // apklayer patch (r9 coldsplit)
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    NoteRegion();  // apklayer patch (poolgap)
+     PublishTotalSize();  // apklayer patch (captests)
+   }
+ 
+@@ -353,6 +368,7 @@ class CodePool {
+     current_address_ = exec_.begin();
+     cold_advised_ = 0;  // apklayer patch (r9 coldsplit)
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++    NoteRegion();  // apklayer patch (poolgap)
+     PublishTotalSize();  // apklayer patch (captests)
+     return true;
+   }
+@@ -364,6 +380,28 @@ class CodePool {
+     recovery_map_.EraseRangeAll(begin, size);
+   }
+ 
++  // apklayer patch (poolgap): [begin, begin + size) is host code of this pool that was proven unreachable (CodeEpochReclaimAction). With
++  // BERBERIS_POOL_REUSE=dead it becomes a free block for later regions; a range outside this pool's own regions (the hot pool's) is ignored.
++  void ReclaimRange(uintptr_t begin, size_t size) {
++    if (!compact_ || !GetPoolReuse().dead || size < PoolFreeList::kMinBlock) {
++      return;
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (const auto& r : regions_) {
++      if (begin >= r.first && begin + size <= r.second) {
++        free_.Add(begin, size);
++        GetPoolReuseStats().dead_added_bytes.fetch_add(size, std::memory_order_relaxed);
++        return;
++      }
++    }
++  }
++
++  // apklayer patch (poolgap): bytes on the free list (tests, telemetry); racy read of a plain field is avoided by taking the lock.
++  size_t FreeBytesForTesting() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return free_.free_bytes();
++  }
++
+   // apklayer patch (captests): readable without the lock (the code cap checks run on every install, from every thread). It used to add detached_size_ and
+   // current_address_ - exec_.begin() unlocked: while a region was swapped it could see the old region counted twice (or a wrapped difference) and
+   // the cap would refuse regions for good (a refused first-gear pc stays interpreted). Now a snapshot published under the lock.
+@@ -419,6 +457,7 @@ class CodePool {
+     const uint8_t* cur = nullptr;
+     const uint8_t* end = nullptr;
+     uint64_t epoch = 0;
++    const void* owner = nullptr;  // apklayer patch (poolgap): the pool the lane was carved from (thread local lanes outlive a pool in the tests)
+   };
+   static constexpr unsigned kMaxLaneSlots = 4;
+   static Lane* ThreadLanes() {
+@@ -440,27 +479,94 @@ class CodePool {
+     return line;
+   }
+ 
+-  const uint8_t* PlaceCompact(MachineCode* code, uint32_t size) {
++  // apklayer patch (poolgap): the range lies in the exec region this pool allocates from now (exec_.Write works for it).
++  bool InCurrentRegion(const uint8_t* p, size_t size) const { return p >= exec_.begin() && p + size <= exec_.end(); }
++
++  // apklayer patch (poolgap): Install()'s "exec region" for a range of a region that was swapped out: the write goes through the region's alias
++  // (ExecRegion::WriteDetached). The caller checked ExecRegion::HasWriteAlias for the range under the same lock.
++  struct DetachedWriter {
++    void Write(const uint8_t* dst, const void* src, size_t size) { CHECK(ExecRegion::WriteDetached(dst, src, size)); }
++  };
++
++  // Remembers the bounds of every exec region the pool had (ReclaimRange tells which pool owns a dead copy). Called with mutex_ held.
++  void NoteRegion() {
++    if (exec_.begin() != nullptr) {
++      regions_.emplace_back(reinterpret_cast<uintptr_t>(exec_.begin()), reinterpret_cast<uintptr_t>(exec_.end()));
++    }
++  }
++
++  // The free block (BERBERIS_POOL_REUSE: rests of abandoned lanes, proven dead copies) that takes `code`, or nullptr. Called with mutex_ held.
++  const uint8_t* TakeFree(const MachineCode* code, uint32_t size, bool allow_detached) {
++    const bool pack = GetCodeLayout().pack;
++    const uintptr_t s = free_.Take(size, [&](uintptr_t b, uintptr_t e) -> uintptr_t {
++      const uint8_t* start = ChooseStart(reinterpret_cast<const uint8_t*>(b), code, pack);
++      if (reinterpret_cast<uintptr_t>(start) + size > e) {
++        return 0;
++      }
++      if (InCurrentRegion(start, size)) {
++        return reinterpret_cast<uintptr_t>(start);
++      }
++      return allow_detached && ExecRegion::HasWriteAlias(start, size) ? reinterpret_cast<uintptr_t>(start) : 0;
++    });
++    if (s != 0) {
++      GetPoolReuseStats().taken.fetch_add(1, std::memory_order_relaxed);
++      GetPoolReuseStats().taken_bytes.fetch_add(size, std::memory_order_relaxed);
++    }
++    return reinterpret_cast<const uint8_t*>(s);
++  }
++
++  const uint8_t* PlaceCompact(MachineCode* code, uint32_t size, bool allow_detached) {
+     const CodeLayoutConfig& cfg = GetCodeLayout();
+-    if ((!cfg.lane && !cfg.pack) || size > kLaneMaxRegion) {
++    if (!cfg.lane && !cfg.pack) {
+       return nullptr;
+     }
++    const PoolReuseConfig& reuse = GetPoolReuse();
++    const bool use_free = reuse.frag || reuse.dead;  // blocks come from abandoned lanes (frag) and from proven dead copies (dead)
++    if (size > kLaneMaxRegion) {
++      return reuse.dead ? TakeFree(code, size, allow_detached) : nullptr;  // large regions: the plain bump pointer (or a dead copy's block)
++    }
+     Lane& lane = (cfg.lane && lane_slot_ < kMaxLaneSlots) ? ThreadLanes()[lane_slot_] : shared_lane_;
+     const uint64_t epoch = epoch_.load(std::memory_order_relaxed);
++    if (lane.owner != this) {
++      lane = Lane{nullptr, nullptr, epoch, this};
++    }
+     if (lane.epoch != epoch) {
+-      lane = Lane{nullptr, nullptr, epoch};
++      // The exec region was swapped (or the process forked). The lane's rest in the old region is still free space: keep filling it as long as
++      // the region's write alias is mapped and ours (anonymous RWX regions are their own alias; a memfd region keeps it with chaining on).
++      if (reuse.lanes && lane.cur != nullptr && lane.end > lane.cur && ExecRegion::HasWriteAlias(lane.cur, static_cast<size_t>(lane.end - lane.cur))) {
++        lane.epoch = epoch;
++        GetPoolReuseStats().lanes_kept.fetch_add(1, std::memory_order_relaxed);
++      } else {
++        lane = Lane{nullptr, nullptr, epoch, this};
++      }
+     }
+     for (int attempt = 0; attempt < 2; attempt++) {
+       if (lane.cur != nullptr) {
+         const uint8_t* start = ChooseStart(lane.cur, code, cfg.pack);
+         if (start + size <= lane.end) {
++          if (!allow_detached && !InCurrentRegion(start, size)) {
++            return nullptr;
++          }
+           lane.cur = start + size;
+           return start;
+         }
++        if (use_free) {
++          // The region does not fit the rest of the lane: a free block of another lane may take it, the lane stays for smaller ones.
++          if (const uint8_t* block = TakeFree(code, size, allow_detached)) {
++            return block;
++          }
++        }
+         if (lane.end == current_address_) {
+           current_address_ = lane.cur;  // the lane is the tail of the pool: give its unused part back
++        } else if (reuse.frag && static_cast<size_t>(lane.end - lane.cur) >= PoolFreeList::kMinBlock) {
++          free_.Add(reinterpret_cast<uintptr_t>(lane.cur), static_cast<size_t>(lane.end - lane.cur));
++          GetPoolReuseStats().frag_added_bytes.fetch_add(static_cast<size_t>(lane.end - lane.cur), std::memory_order_relaxed);
++        }
++        lane = Lane{nullptr, nullptr, epoch, this};
++      } else if (use_free) {
++        if (const uint8_t* block = TakeFree(code, size, allow_detached)) {
++          return block;
+         }
+-        lane = Lane{nullptr, nullptr, epoch};
+       }
+       const uint8_t* base = AlignUp(current_address_, 64);
+       const uintptr_t limit = reinterpret_cast<uintptr_t>(exec_.end());
+@@ -468,7 +574,7 @@ class CodePool {
+         return nullptr;  // nearly full: the original path resets the exec region
+       }
+       const uintptr_t chunk_end = std::min<uintptr_t>(reinterpret_cast<uintptr_t>(base) + kLaneChunkSize, limit);
+-      lane = Lane{base, reinterpret_cast<const uint8_t*>(chunk_end), epoch};
++      lane = Lane{base, reinterpret_cast<const uint8_t*>(chunk_end), epoch, this};
+       current_address_ = lane.end;
+     }
+     return nullptr;
+@@ -484,6 +590,8 @@ class CodePool {
+   unsigned lane_slot_ = kMaxLaneSlots;
+   std::atomic<uint64_t> epoch_{1};
+   Lane shared_lane_;
++  PoolFreeList free_;  // apklayer patch (poolgap)
++  std::vector<std::pair<uintptr_t, uintptr_t>> regions_;  // apklayer patch (poolgap): [begin, end) of every exec region of a compact pool
+   ExecRegion exec_;
+   size_t prefaulted_ = 0;  // apklayer patch (0186)
+   size_t cold_advised_ = 0;  // apklayer patch (r9 coldsplit): offset in exec_ up to which AdviseColdBehind has advised
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/pool_reuse.h b/runtime_primitives/include/berberis/runtime_primitives/pool_reuse.h
+new file mode 100644
+index 0000000..5843dac
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/pool_reuse.h
+@@ -0,0 +1,190 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (poolgap): the default code pool lost ~20% of its address space (550 MB pool, 432 MB of installed code on an Endfield run). Where it
++// went (replay of the placement arithmetic with the Endfield region size distribution and 139 translating threads, tools in the round-14 report):
++//   ~60 MB  lanes abandoned at the swap to a new 4 MiB exec region (every thread's unused rest of its 8 KiB lane: the epoch bump forgot the lanes
++//           but the whole old region is counted in the pool size),
++//   ~10 MB  16 byte start alignment of the packed regions (not recoverable without changing the alignment),
++//   ~7 MB   rest of a lane that a larger region did not fit in (the lane was abandoned and the rest never used again),
++//   ~2 MB   64 byte alignment of regions over 1 KiB and of new lanes.
++// BERBERIS_POOL_REUSE (property berberis.pool_reuse), a list separated by ',' or ' ', evaluated left to right:
++//   lanes   a lane survives the swap to a new exec region (it keeps filling in the old one through its write alias)         default ON
++//   frag    the rest of an abandoned lane goes to a size-class free list that later regions of any thread are placed in       default ON
++//   dead    host copies the code epoch proved unreachable (CodeEpoch, BERBERIS_CODE_EPOCH=on) go to the same free list        default OFF
++//   on = lanes,frag,dead; off = nothing; nolanes / nofrag / nodead clear one.
++// lanes and frag only change WHERE a region is placed (a free range inside the pool, never referenced, written through the region's write alias);
++// dead hands out code addresses a second time, which the registries of the runtime (RegionChains, bg gear-up's expected_lite_code token, perf map)
++// were not written for: experimental, only with the code epoch.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_POOL_REUSE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_POOL_REUSE_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++struct PoolReuseConfig {
++  bool lanes = true;
++  bool frag = true;
++  bool dead = false;
++};
++
++inline PoolReuseConfig ParsePoolReuse(const char* value) {
++  PoolReuseConfig cfg;
++  if (value == nullptr) {
++    return cfg;
++  }
++  const char* p = value;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ') {
++      p++;
++    }
++    const char* end = p;
++    while (*end != '\0' && *end != ',' && *end != ' ') {
++      end++;
++    }
++    const size_t n = static_cast<size_t>(end - p);
++    auto is = [&](const char* word) { return strlen(word) == n && strncmp(p, word, n) == 0; };
++    if (is("on") || is("1")) {
++      cfg = PoolReuseConfig{true, true, true};
++    } else if (is("off") || is("0")) {
++      cfg = PoolReuseConfig{false, false, false};
++    } else if (is("lanes")) {
++      cfg.lanes = true;
++    } else if (is("frag")) {
++      cfg.frag = true;
++    } else if (is("dead")) {
++      cfg.dead = true;
++    } else if (is("nolanes")) {
++      cfg.lanes = false;
++    } else if (is("nofrag")) {
++      cfg.frag = false;
++    } else if (is("nodead")) {
++      cfg.dead = false;
++    }
++    p = end;
++  }
++  return cfg;
++}
++
++inline const PoolReuseConfig& GetPoolReuse() {
++  static const PoolReuseConfig cfg = []() {
++    static const ConfigStr config("BERBERIS_POOL_REUSE", "berberis.pool_reuse");
++    return ParsePoolReuse(config.get());
++  }();
++  return cfg;
++}
++
++struct PoolReuseStats {
++  std::atomic<size_t> lanes_kept{0};        // lanes that went on filling their old exec region after a swap
++  std::atomic<size_t> detached_installs{0}; // regions installed through the write alias of a region the pool no longer allocates from
++  std::atomic<size_t> frag_added_bytes{0};  // rests of abandoned lanes put on the free list
++  std::atomic<size_t> dead_added_bytes{0};  // proven unreachable host copies put on the free list
++  std::atomic<size_t> taken{0};             // regions placed in a free block
++  std::atomic<size_t> taken_bytes{0};       // their bytes
++};
++inline PoolReuseStats& GetPoolReuseStats() {
++  static PoolReuseStats stats;
++  return stats;
++}
++
++// Free ranges of a pool by size class (16 byte steps up to 1 KiB, then one class for the rest). Not thread safe: the CodePool calls it with its mutex.
++// A block is a range of address space only; the pool decides which exec region (and write alias) it lies in.
++class PoolFreeList {
++ public:
++  static constexpr uint32_t kGranule = 16;
++  static constexpr uint32_t kMinBlock = 48;     // smaller rests are never put on the list (not worth a node, and below the smallest region)
++  static constexpr uint32_t kClasses = 66;      // class c < 65: sizes [16 c, 16 c + 15]; class 65: 1040 and up
++  static constexpr uint32_t kScanClasses = 12;  // a request looks at its own class and this many larger ones (<= 192 bytes of slack per block)
++  static constexpr uint32_t kPerClassPeek = 3;  // blocks looked at per class (the most recently added first)
++
++  void Add(uintptr_t begin, size_t size) {
++    if (size < kMinBlock) {
++      return;
++    }
++    classes_[ClassOf(size)].push_back({begin, size});
++    free_bytes_ += size;
++    count_++;
++  }
++
++  // Finds a block that holds `need` bytes at the address `fit(block_begin, block_end)` returns (0 = does not fit here), removes it and puts back
++  // what is left before and after the placement (when it reaches kMinBlock). Returns the placement address or 0.
++  template <typename Fit>
++  uintptr_t Take(size_t need, Fit&& fit) {
++    if (count_ == 0 || need == 0) {
++      return 0;
++    }
++    const uint32_t first = ClassOf(need + kGranule - 1);  // every block of this class or a larger one can hold `need`, at least by its size
++    const uint32_t last = first + kScanClasses < kClasses ? first + kScanClasses : kClasses - 1;
++    for (uint32_t c = first; c <= last + 1 && c < kClasses; c++) {
++      // after the scanned range, the open ended last class is looked at too (a big block split into a small region and a rest)
++      if (c == last + 1) {
++        c = kClasses - 1;
++      }
++      std::vector<Block>& v = classes_[c];
++      const size_t n = v.size();
++      for (size_t k = 0; k < kPerClassPeek && k < n; k++) {
++        const size_t i = n - 1 - k;
++        const uintptr_t b = v[i].begin;
++        const uintptr_t e = b + v[i].size;
++        const uintptr_t s = fit(b, e);
++        if (s == 0 || s < b || s + need > e) {
++          continue;
++        }
++        v[i] = v.back();
++        v.pop_back();
++        free_bytes_ -= e - b;
++        count_--;
++        Add(b, s - b);
++        Add(s + need, e - (s + need));
++        return s;
++      }
++    }
++    return 0;
++  }
++
++  size_t free_bytes() const { return free_bytes_; }
++  size_t count() const { return count_; }
++  void Clear() {
++    for (auto& v : classes_) {
++      v.clear();
++    }
++    free_bytes_ = 0;
++    count_ = 0;
++  }
++
++ private:
++  struct Block {
++    uintptr_t begin;
++    size_t size;
++  };
++  static uint32_t ClassOf(size_t size) { return size >= (kClasses - 1) * kGranule ? kClasses - 1 : static_cast<uint32_t>(size / kGranule); }
++
++  std::vector<Block> classes_[kClasses];
++  size_t free_bytes_ = 0;
++  size_t count_ = 0;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_POOL_REUSE_H_
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index b317a0d..766c708 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/base/logging.h"
+ #include "berberis/base/maps_snapshot.h"
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
++#include "berberis/runtime_primitives/pool_reuse.h"  // apklayer patch (poolgap)
+ #include "berberis/runtime_primitives/code_budget.h"  // apklayer patch (capadaptive)
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (deadcopies)
+@@ -230,6 +231,14 @@ void LogLine(const char* tag = "berberis-telemetry") {
+     w->Add(" dead_n=%lu dead_kb=%lu cold_kb=%lu", (unsigned long)dc.copies.load(std::memory_order_relaxed),
+            (unsigned long)(dc.bytes.load(std::memory_order_relaxed) >> 10), (unsigned long)(dc.cold_bytes.load(std::memory_order_relaxed) >> 10));
+   }
++  {
++    // apklayer patch (poolgap): pool_reuse=lanes kept across region swaps/detached installs/free blocks taken/KB placed in free blocks/KB of rests put on the list.
++    const PoolReuseStats& pr = GetPoolReuseStats();
++    w->Add(" pool_reuse=%lu/%lu/%lu/%lu/%lu", (unsigned long)pr.lanes_kept.load(std::memory_order_relaxed),
++           (unsigned long)pr.detached_installs.load(std::memory_order_relaxed), (unsigned long)pr.taken.load(std::memory_order_relaxed),
++           (unsigned long)(pr.taken_bytes.load(std::memory_order_relaxed) >> 10),
++           (unsigned long)((pr.frag_added_bytes.load(std::memory_order_relaxed) + pr.dead_added_bytes.load(std::memory_order_relaxed)) >> 10));
++  }
+   if (const TranslationDenseTable* d = TranslationDenseTable::GetInstanceIfCreated()) {
+     // count_/overflow_ are plain fields written under the cache lock: read racily, they are statistics.
+     w->Add(" dense_lines=%u dense_n=%lu dense_ovf=%lu dense_grow=%lu", d->lines(), (unsigned long)d->count(),

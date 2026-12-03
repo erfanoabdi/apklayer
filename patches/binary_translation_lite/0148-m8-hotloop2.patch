@@ -1,0 +1,125 @@
+From c9e2806a1286fb65db31e947f6b029ba98d6bbf4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: hotloop2
+
+---
+ cpu_emulation/lite_translator/Android.bp      |  1 +
+ .../lite_translate_region_dump_tests.cc       | 96 +++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index eae3637..626e112 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -125,6 +125,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc",  // apklayer patch (r6-mem)
+         "arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc",  // apklayer patch (audit fault)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
++        "arm64_to_x86_64/lite_translate_region_dump_tests.cc",  // apklayer patch (r8 hotloop2)
+     ],
+     header_libs: [
+         "libberberis_base_headers",
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+new file mode 100644
+index 0000000..a5c67dc
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+@@ -0,0 +1,96 @@
++// apklayer patch (r8 hotloop2): translate_and_dump. Not a correctness test: DigitalisDump.FromEnv translates guest code taken from a file
++// with the lite translator and writes the host code, so a hot guest loop of the profile can be compared with what the translator made of it.
++// It does nothing (passes) unless BERBERIS_DUMP_PC is set. Run it as a single test:
++//   BERBERIS_DUMP_PC=<hex guest pc> BERBERIS_DUMP_FILE=<raw guest code bytes, the first byte is at the pc> BERBERIS_DUMP_OUT=<prefix> \
++//   [BERBERIS_DUMP_LOOPS=1 (allow_in_region_loops, as a gear-up region)] [BERBERIS_DUMP_REGIONS=<n, default 1>] [BERBERIS_DUMP_PROFILING=1]
++//   berberis_arm64_host_tests --gtest_filter='DigitalisDump.FromEnv'
++// Output per region k: <prefix>.<k>.bin (host bytes, chain sites unpatched) and one line per region on stdout:
++//   DUMP <k> guest <pc> stop <stop pc> insns <n guest words> host_size <bytes> host_addr <hex> marks <m0,m1,m2,m3,m4>
++// marks = offsets where recov, cold, ic_miss, tail, const begin (body is [0, m0)); see resolve_hotloop2.py.
++// The guest bytes are mapped at the original pc (MAP_FIXED_NOREPLACE) so adrp/adr/bl targets and literal loads are the real ones;
++// loads of other pages fail the translation or are left to run time. tools: fx/hotloop2/dump_region.py drives this and disassembles both sides.
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(DigitalisDump, FromEnv) {
++  const char* pc_str = getenv("BERBERIS_DUMP_PC");
++  const char* file = getenv("BERBERIS_DUMP_FILE");
++  const char* out = getenv("BERBERIS_DUMP_OUT");
++  if (pc_str == nullptr) {
++    GTEST_SKIP() << "BERBERIS_DUMP_PC not set";
++  }
++  ASSERT_NE(file, nullptr);
++  ASSERT_NE(out, nullptr);
++  const uintptr_t pc = strtoull(pc_str, nullptr, 16);
++  ASSERT_EQ(pc & 3, 0u);
++  std::vector<uint8_t> bytes;
++  {
++    FILE* f = fopen(file, "rb");
++    ASSERT_NE(f, nullptr);
++    uint8_t buf[4096];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + n);
++    fclose(f);
++  }
++  ASSERT_GE(bytes.size(), 4u);
++  bytes.resize(bytes.size() & ~size_t{3});
++  const uintptr_t base = pc & ~uintptr_t{4095};
++  const size_t len = ((pc - base) + bytes.size() + 4095) & ~size_t{4095};
++  void* p = mmap(reinterpret_cast<void*>(base), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++  ASSERT_EQ(p, reinterpret_cast<void*>(base)) << "cannot map the guest page at " << std::hex << base << " (choose another pc)";
++  memcpy(reinterpret_cast<void*>(pc), bytes.data(), bytes.size());
++  const uintptr_t end = pc + bytes.size();
++
++  const bool loops = getenv("BERBERIS_DUMP_LOOPS") != nullptr && getenv("BERBERIS_DUMP_LOOPS")[0] == '1';
++  const bool profiling = getenv("BERBERIS_DUMP_PROFILING") != nullptr && getenv("BERBERIS_DUMP_PROFILING")[0] == '1';
++  const int regions = getenv("BERBERIS_DUMP_REGIONS") != nullptr ? atoi(getenv("BERBERIS_DUMP_REGIONS")) : 1;
++
++  GuestAddr cur = pc;
++  for (int k = 0; k < regions && cur < end; k++) {
++    MachineCode machine_code;
++    LiteTranslateParams params;
++    params.end_pc = end;
++    params.allow_in_region_loops = loops;
++    params.enable_self_profiling = profiling;
++    auto [success, stop_pc] = TryLiteTranslateRegion(cur, &machine_code, params);
++    if (!success) {
++      printf("DUMP %d guest %lx FAILED at %lx\n", k, static_cast<unsigned long>(cur), static_cast<unsigned long>(stop_pc));
++      break;
++    }
++    const uint32_t size = machine_code.install_size();
++    const uint32_t* m = machine_code.section_marks();
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    std::string name = std::string(out) + "." + std::to_string(k) + ".bin";
++    FILE* f = fopen(name.c_str(), "wb");
++    ASSERT_NE(f, nullptr);
++    fwrite(host, 1, size, f);
++    fclose(f);
++    printf("DUMP %d guest %lx stop %lx insns %lu host_size %u host_addr %lx marks %u,%u,%u,%u,%u\n", k, static_cast<unsigned long>(cur),
++           static_cast<unsigned long>(stop_pc), static_cast<unsigned long>((stop_pc - cur) / 4), size,
++           static_cast<unsigned long>(reinterpret_cast<uintptr_t>(host)), m[0], m[1], m[2], m[3], m[4]);
++    if (stop_pc <= cur) break;
++    cur = stop_pc;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis

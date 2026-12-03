@@ -1,0 +1,832 @@
+From 81978c31d4a0407f1cbe0a83714f181f258fc145 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0146
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |   2 +
+ .../lite_translate_region_bulk_mem_tests.cc   | 302 +++++++++++++++++
+ .../lite_translator_bulk_mem.inc              | 305 ++++++++++++++++++
+ .../lite_translator_simd_fp_misc.inc          |  46 +--
+ .../lite_translator_simd_struct_ldst.inc      |   6 +
+ .../lite_translator/lite_translate_region.h   |  12 +
+ 6 files changed, 651 insertions(+), 22 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index c175c3b..92fb97a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -181,6 +181,8 @@ PassResult TranslatePass(GuestAddr start_pc,
+       if (insn_size == 0 && pair_xmm) insn_size = translator.TryPairXmm();
+       // apklayer patch (0121): a run of 2-3 LDR/STR off one base is emitted with one masked base (TryMergeMemRun, 0 when not a run).
+       if (insn_size == 0 && merge_mem) insn_size = translator.TryMergeMemRun(params.end_pc);
++      // apklayer patch (0146): runs of Q-register loads/stores and of zero-pair stores (TryBulkMem, 0 when not a run).
++      if (insn_size == 0 && params.lite_bulk_mem) insn_size = translator.TryBulkMem(params.end_pc);
+     }
+     if (insn_size == 0 && translator.success()) {
+       insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+new file mode 100644
+index 0000000..eebffa1
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+@@ -0,0 +1,302 @@
++// apklayer patch (0146): bulk-memory idioms of the lite translator (lite_translator_bulk_mem.inc): fused runs of Q-register LDP/STP/LDR/STR,
++// zero-fill STP XZR,XZR runs, LD1/ST1 multi-register forms and the recovery points of the plain vector loads/stores. Each code sequence runs
++// with LiteTranslateParams::lite_bulk_mem on and off and every guest register and byte of memory must be equal; copies are also checked against
++// the expected bytes (so that two equally wrong results do not pass); faults in the middle of a run must report the faulting member's pc with
++// the earlier members' registers written and the faulting member's registers unchanged.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <sys/mman.h>
++#include <ucontext.h>
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t PairImm(int off, unsigned scale) { return (static_cast<uint32_t>(off >> scale) & 0x7Fu) << 15; }
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3D800000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD400000u | PairImm(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD000000u | PairImm(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpXzr(unsigned rn, int off) { return 0xA9007C1Fu | PairImm(off, 3) | (rn << 5); }
++constexpr uint32_t StpWzr(unsigned rn, int off) { return 0x29007C1Fu | PairImm(off, 2) | (rn << 5); }
++// LD1/ST1 (multiple structures): opcode 7 = 1 register, 10 = 2, 6 = 3, 2 = 4. rm == 31 with post: immediate post-index.
++constexpr uint32_t Ld1St1(bool q, bool load, bool post, unsigned opcode, unsigned rm, unsigned rn, unsigned rt) {
++  return 0x0C000000u | (q ? 0x40000000u : 0u) | (post ? 0x00800000u : 0u) | (load ? 0x00400000u : 0u) | (post ? rm << 16 : 0u) | (opcode << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t kRet = 0xD65F03C0;
++
++static_assert(LdpQ(0, 1, 0, 0) == 0xAD400400u);
++static_assert(StpXzr(0, 0) == 0xA9007C1Fu);  // stp xzr, xzr, [x0]
++static_assert(Ld1St1(true, true, false, 7, 0, 1, 0) == 0x4C407020u);  // ld1 {v0.16b}, [x1]
++
++constexpr uint64_t kFaultingAddr = 0x10;  // never mapped: the first page
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64LiteBulkMemTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override { sigaction(SIGSEGV, &old_sa_, nullptr); }
++
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool bulk, GuestAddr stop_pc) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .enable_xmm_map = false,
++                                                      .lite_bulk_mem = bulk,
++                                                  });
++    ASSERT_TRUE(success);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    g_recovery_rip = 0;
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(state->cpu.insn_addr, stop_pc);
++  }
++
++  static void SeedVectors(ThreadState* state) {
++    for (unsigned v = 0; v < 32; v++) {
++      uint8_t bytes[16];
++      for (unsigned i = 0; i < 16; i++) bytes[i] = static_cast<uint8_t>(0xA0 + v * 3 + i);
++      std::memcpy(&state->cpu.v[v], bytes, 16);
++    }
++  }
++
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++    for (unsigned v = 0; v < 32; v++) {
++      EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
++    }
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
++    EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
++  }
++
++  // Runs `code` with the bulk idioms on and off from the same state; x0 = src, x1 = dst (src/dst point into one buffer so that overlapping
++  // copies can be built), x2 = dst + 0x40, x3 = 0x30 (a register post-index step). Returns the final memory of the "on" run.
++  // base_dst/base_src: offsets in the buffer of the initial x1/x0.
++  void Differential(const char* what, const std::vector<uint32_t>& code, unsigned src_off, unsigned dst_off, uint8_t* final_on = nullptr) {
++    alignas(16) uint8_t buf_on[512], buf_off[512];
++    for (unsigned i = 0; i < sizeof(buf_on); i++) buf_on[i] = buf_off[i] = static_cast<uint8_t>(i * 7 + 11);
++    ThreadState off{}, on{};
++    SeedVectors(&off);
++    off.cpu.x[0] = ToGuestAddr(buf_off) + src_off;
++    off.cpu.x[1] = ToGuestAddr(buf_off) + dst_off;
++    off.cpu.x[2] = ToGuestAddr(buf_off) + dst_off + 0x40;
++    off.cpu.x[3] = 0x30;
++    off.cpu.sp = ToGuestAddr(buf_off) + 0x100;
++    on = off;
++    on.cpu.x[0] = ToGuestAddr(buf_on) + src_off;
++    on.cpu.x[1] = ToGuestAddr(buf_on) + dst_off;
++    on.cpu.x[2] = ToGuestAddr(buf_on) + dst_off + 0x40;
++    on.cpu.sp = ToGuestAddr(buf_on) + 0x100;
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, false, stop);
++    Run(code, &on, true, stop);
++    // Pointers differ between the two buffers: compare them as offsets.
++    for (unsigned r : {0u, 1u, 2u}) {
++      EXPECT_EQ(on.cpu.x[r] - ToGuestAddr(buf_on), off.cpu.x[r] - ToGuestAddr(buf_off)) << what << ": x" << r;
++      on.cpu.x[r] = off.cpu.x[r];
++    }
++    EXPECT_EQ(on.cpu.sp - ToGuestAddr(buf_on), off.cpu.sp - ToGuestAddr(buf_off)) << what;
++    on.cpu.sp = off.cpu.sp;
++    ExpectSameState(on, off, what);
++    EXPECT_EQ(std::memcmp(buf_on, buf_off, sizeof(buf_on)), 0) << what << ": memory";
++    if (final_on != nullptr) std::memcpy(final_on, buf_on, sizeof(buf_on));
++  }
++
++  struct sigaction old_sa_ = {};
++};
++
++// memcpy of 128 bytes: loads of two pairs then stores (bionic's small-copy shape), and the same with single registers.
++TEST_F(Arm64LiteBulkMemTest, CopyRunsCopyTheBytes) {
++  const std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),  LdpQ(2, 3, 0, 32), StpQ(0, 1, 1, 0),  StpQ(2, 3, 1, 32),
++      LdpQ(4, 5, 0, 64), LdpQ(6, 7, 0, 96), StpQ(4, 5, 1, 64), StpQ(6, 7, 1, 96),
++      LdrQ(8, 0, 128),   LdrQ(9, 0, 144),   StrQ(9, 1, 144),   StrQ(8, 1, 128),
++  };
++  uint8_t final_on[512];
++  Differential("copy", code, 0, 256, final_on);
++  uint8_t expect[512];
++  for (unsigned i = 0; i < sizeof(expect); i++) expect[i] = static_cast<uint8_t>(i * 7 + 11);
++  std::memcpy(expect + 256, expect, 160);
++  EXPECT_EQ(std::memcmp(final_on, expect, sizeof(expect)), 0);
++}
++
++// Overlapping copies: forward (dst above src) and backward (dst below src) memmove shapes. Program order of the host accesses must be the
++// guest's: the bytes read after an overlapping store are the stored ones.
++TEST_F(Arm64LiteBulkMemTest, OverlappingCopiesKeepProgramOrder) {
++  const std::vector<uint32_t> fwd = {LdpQ(0, 1, 0, 0), StpQ(0, 1, 1, 0), LdpQ(2, 3, 0, 16), StpQ(2, 3, 1, 16)};
++  Differential("overlap, dst = src + 16", fwd, 0, 16);
++  Differential("overlap, dst = src - 16", fwd, 32, 16);
++  const std::vector<uint32_t> back = {LdpQ(0, 1, 0, 32), StpQ(0, 1, 1, 32), LdpQ(2, 3, 0, 0), StpQ(2, 3, 1, 0)};
++  Differential("backward, dst = src + 8", back, 8, 16);
++  const std::vector<uint32_t> same = {StrQ(0, 1, 0), LdrQ(5, 1, 0), StrQ(5, 1, 16), LdrQ(0, 1, 16)};  // load after store of the same bytes
++  Differential("store then load", same, 0, 64);
++}
++
++// A register loaded in the run and loaded again later: the later value is the one stored; stp q0,q0 and a store of a register that was never
++// loaded (read from ThreadState); a load that overwrites a register stored earlier.
++TEST_F(Arm64LiteBulkMemTest, RegisterForwardingFollowsProgramOrder) {
++  Differential("reload", {LdrQ(0, 0, 0), StrQ(0, 1, 0), LdrQ(0, 0, 16), StrQ(0, 1, 16)}, 0, 128);
++  Differential("stp q0,q0", {LdrQ(0, 0, 0), StpQ(0, 0, 1, 0), StpQ(7, 7, 1, 32)}, 0, 128);
++  Differential("store unloaded", {StpQ(9, 10, 1, 0), LdpQ(9, 10, 0, 0), StpQ(10, 9, 1, 32)}, 0, 128);
++  Differential("sp base", {LdpQ(0, 1, 31, 0), StpQ(1, 0, 31, 32), LdrQ(2, 31, 64), StrQ(2, 31, 80)}, 0, 128);
++  Differential("four pairs", {LdpQ(0, 1, 0, 0), LdpQ(2, 3, 0, 32), LdpQ(4, 5, 0, 64), LdpQ(6, 7, 0, 96), StpQ(0, 1, 1, 0)}, 0, 256);
++  Differential("run ends at another base", {LdrQ(0, 0, 0), LdrQ(1, 0, 16), LdrQ(2, 2, 0), StrQ(2, 1, 0)}, 0, 128);
++}
++
++// STP XZR,XZR / WZR,WZR runs: memory zeroed at the right offsets and nothing else touched; negative offsets; SP base.
++TEST_F(Arm64LiteBulkMemTest, ZeroFill) {
++  uint8_t final_on[512];
++  Differential("zero x", {StpXzr(1, 0), StpXzr(1, 16), StpXzr(1, 32), StpXzr(1, 48), StpXzr(1, 64)}, 0, 128, final_on);
++  for (unsigned i = 0; i < 96; i++) EXPECT_EQ(final_on[128 + i], i < 80 ? 0 : static_cast<uint8_t>((128 + i) * 7 + 11)) << i;
++  Differential("zero w", {StpWzr(1, 0), StpWzr(1, 8), StpWzr(1, -8)}, 0, 128);
++  Differential("zero single", {StpXzr(1, 8)}, 0, 128);
++  Differential("zero sp", {StpXzr(31, -16), StpXzr(31, 0), StpXzr(31, 16)}, 0, 128);
++  Differential("zero then load", {StpXzr(1, 0), LdrQ(3, 1, 0), StpXzr(1, 16)}, 0, 128);
++}
++
++// LD1/ST1 of 1..4 registers, 16B and 8B, plain, immediate post-index (x1 += n*16 or n*8) and register post-index (x1 += x3), SP base.
++TEST_F(Arm64LiteBulkMemTest, Ld1St1) {
++  const unsigned opcodes[] = {7, 10, 6, 2};
++  for (bool q : {true, false}) {
++    for (unsigned n = 1; n <= 4; n++) {
++      for (int mode = 0; mode < 3; mode++) {  // plain, post imm, post register
++        const bool post = mode != 0;
++        const unsigned rm = mode == 1 ? 31 : 3;
++        const std::vector<uint32_t> code = {
++            Ld1St1(q, true, post, opcodes[n - 1], rm, 0, 4),   // ld1 {v4...}, [x0]{, post}
++            Ld1St1(q, false, post, opcodes[n - 1], rm, 1, 4),  // st1 {v4...}, [x1]{, post}
++            Ld1St1(q, true, post, opcodes[n - 1], rm, 0, 30),  // wraps v30, v31, v0, v1
++        };
++        Differential("ld1/st1", code, 0, 256);
++      }
++    }
++  }
++  Differential("ld1/st1 sp", {Ld1St1(true, true, true, 10, 31, 31, 2), Ld1St1(true, false, false, 10, 0, 31, 2)}, 0, 128);
++}
++
++// A fault in the second member of a run: the guest pc is the second member's, the first member's registers are written, the second's are not.
++// The run's base points into the last bytes of a mapped page whose successor is PROT_NONE, so the first member succeeds and the second faults.
++TEST_F(Arm64LiteBulkMemTest, FaultInTheMiddleOfARun) {
++  uint8_t* page = static_cast<uint8_t*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  ASSERT_NE(page, MAP_FAILED);
++  ASSERT_EQ(mprotect(page + 4096, 4096, PROT_NONE), 0);
++  uint8_t* end = page + 4096;
++  for (unsigned i = 0; i < 64; i++) end[static_cast<int>(i) - 64] = static_cast<uint8_t>(i + 1);
++  const uint8_t* data = end - 64;
++  for (bool bulk : {false, true}) {
++    {  // ldp q0,q1,[x0,#-32] ; ldp q2,q3,[x0] (faults) ; ldr q5,[x0,#-16]
++      std::vector<uint32_t> code = {LdpQ(0, 1, 0, -32), LdpQ(2, 3, 0, 0), LdrQ(5, 0, 0)};
++      ThreadState state{};
++      SeedVectors(&state);
++      state.cpu.x[0] = ToGuestAddr(end);
++      const __uint128_t v2 = state.cpu.v[2], v3 = state.cpu.v[3], v5 = state.cpu.v[5];
++      Run(code, &state, bulk, ToGuestAddr(&code[1]));
++      EXPECT_NE(g_recovery_rip, 0u) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[0], data + 32, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[1], data + 48, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[2], &v2, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[3], &v3, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[5], &v5, 16), 0) << bulk;
++    }
++    {  // ldr q4,[x0] ; ldp q2,q3,[x0] with x0 = end - 16: the first access is valid, the second half of the pair faults, neither register is written
++      std::vector<uint32_t> code = {LdrQ(4, 0, 0), LdpQ(2, 3, 0, 0)};
++      ThreadState state{};
++      SeedVectors(&state);
++      state.cpu.x[0] = ToGuestAddr(end) - 16;
++      const __uint128_t v2 = state.cpu.v[2], v3 = state.cpu.v[3];
++      Run(code, &state, bulk, ToGuestAddr(&code[1]));
++      EXPECT_NE(g_recovery_rip, 0u) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[4], data + 48, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[2], &v2, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(&state.cpu.v[3], &v3, 16), 0) << bulk;
++    }
++    {  // stp q0,q1,[x0,#-32] ; stp q0,q1,[x0] (faults): the first store happened, the registers are untouched
++      std::vector<uint32_t> code = {StpQ(0, 1, 0, -32), StpQ(0, 1, 0, 0)};
++      ThreadState state{};
++      SeedVectors(&state);
++      state.cpu.x[0] = ToGuestAddr(end);
++      const __uint128_t v0 = state.cpu.v[0], v1 = state.cpu.v[1];
++      Run(code, &state, bulk, ToGuestAddr(&code[1]));
++      EXPECT_NE(g_recovery_rip, 0u) << bulk;
++      EXPECT_EQ(std::memcmp(end - 32, &v0, 16), 0) << bulk;
++      EXPECT_EQ(std::memcmp(end - 16, &v1, 16), 0) << bulk;
++    }
++    {  // zero fill: the second member faults after the first stored
++      std::vector<uint32_t> code = {StpXzr(0, -16), StpXzr(0, 0)};
++      std::memset(end - 16, 0x5A, 16);
++      ThreadState state{};
++      state.cpu.x[0] = ToGuestAddr(end);
++      Run(code, &state, bulk, ToGuestAddr(&code[1]));
++      EXPECT_NE(g_recovery_rip, 0u) << bulk;
++      for (int i = -16; i < 0; i++) EXPECT_EQ(end[i], 0) << bulk;
++    }
++    if (bulk) {  // LD1 of 2 registers whose second register faults: neither is written, no write-back
++      std::vector<uint32_t> code = {Ld1St1(true, true, true, 10, 31, 0, 6)};
++      ThreadState state{};
++      SeedVectors(&state);
++      state.cpu.x[0] = ToGuestAddr(end) - 16;
++      const __uint128_t v6 = state.cpu.v[6], v7 = state.cpu.v[7];
++      Run(code, &state, bulk, ToGuestAddr(&code[0]));
++      EXPECT_NE(g_recovery_rip, 0u);
++      EXPECT_EQ(std::memcmp(&state.cpu.v[6], &v6, 16), 0);
++      EXPECT_EQ(std::memcmp(&state.cpu.v[7], &v7, 16), 0);
++      EXPECT_EQ(state.cpu.x[0], ToGuestAddr(end) - 16);
++    }
++  }
++  munmap(page, 8192);
++}
++
++// The plain (unmapped, unmerged) vector accesses have recovery points too (the 0128 hole): a single LDR Q / LDP Q / STR Q that faults leaves
++// the region at its own pc with the registers unchanged.
++TEST_F(Arm64LiteBulkMemTest, PlainVectorAccessesHaveRecoveryPoints) {
++  const std::vector<std::vector<uint32_t>> codes = {{LdrQ(5, 4, 0)}, {LdpQ(5, 6, 4, 0)}, {StrQ(5, 4, 0)}, {StpQ(5, 6, 4, 0)}};
++  for (const auto& code : codes) {
++    ThreadState state{};
++    SeedVectors(&state);
++    state.cpu.x[4] = kFaultingAddr;
++    const __uint128_t v5 = state.cpu.v[5], v6 = state.cpu.v[6];
++    Run(code, &state, false, ToGuestAddr(&code[0]));
++    EXPECT_NE(g_recovery_rip, 0u) << std::hex << code[0];
++    EXPECT_EQ(std::memcmp(&state.cpu.v[5], &v5, 16), 0);
++    EXPECT_EQ(std::memcmp(&state.cpu.v[6], &v6, 16), 0);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
+new file mode 100644
+index 0000000..e6e48a9
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
+@@ -0,0 +1,305 @@
++// apklayer patch (0146): bulk-memory idioms in the lite translator (berberis.lite_bulk_mem, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_simd_map.inc.
++//
++// WHAT (the guest sequences bionic / libc++ emit for memcpy, memmove, memset(0), bzero and the structure copies of std::vector).
++//  (a) TryMergeQRun: a run of 2..kBulkRunMax guest LDP/STP Q (signed offset) and LDR/STR Q (unsigned offset) off ONE base register, none of them
++//      naming a register the XMM map (0125) holds, is emitted as a unit: the base is fetched (and, where 0128 does not allow it unmasked, TBI-
++//      masked) once; a store whose source register was loaded or stored earlier in the run reads that XMM temporary instead of reloading it from
++//      ThreadState (ldp q0,q1,[x1]; stp q0,q1,[x0] is 4 vector moves through memory fewer), and a pair stored from one register (stp q0,q0) loads it once.
++//  (b) TryZeroFill: a run of 1..4 `stp xzr,xzr,[xn,#imm]` / `stp wzr,wzr,[xn,#imm]` (signed offset, no writeback) is one PXOR and one 16 (8) byte
++//      store per instruction instead of AddImm + mask + zero register + two 8 (4) byte stores with two recovery stubs.
++//  (c) AdvSimdMultiStruct's LD1/ST1 of 1..4 registers (BulkLd1St1): ApplyTbiUnlessSp (SP and lazy-unmasked bases need no mask; the 0115 cache applies)
++//      instead of ApplyTbi, a recovery point per access, all loads done before any register is written, the post-index update with one LEA, no
++//      PXOR before the 8-byte MOVQ load (it already zeroes bits 127:64).
++//  (d) SimdAccess: every unmapped LDR/STR/LDP/STP of V registers (SimdLoadStoreImm/SimdLoadStorePair, lite_translator_simd_fp_misc.inc) now has a
++//      recovery point (not switchable): see "0128 hole" below.
++//  Not done, and why: DC ZVA is absent from the guest CPU model (absent_features.h, DCZID_EL0.DZP = 1, which makes bionic's memset skip it) so no
++//  lite code ever meets it; PRFM/PRFUM/PLD (immediate, register, literal, unscaled) already decode to Nop() and emit nothing (decoder.h
++//  IsPrfmEncoding, decoder_test PRFM case); REP MOVSB/STOSB has a start-up cost of tens of cycles, cannot take the per-member recovery points
++//  and would have to know the direction/overlap of the copy: a 32..128 byte copy stays unrolled MOVUPS pairs.
++//
++// 0128 hole fixed by (d). ApplyTbiUnlessSp returns the base unmasked while LazyTbiUnmasked() (0128), whose design says the SIMD loads/stores stay
++// masked. They did not: 0112's SimdLoadStoreImm/SimdLoadStorePair call ApplyTbiUnlessSp and had no recovery point, so a tagged pointer (Android's
++// heap tags) in a plain `ldr q0,[x1]` / `ldp q0,q1,[x1]` raised a #GP with no recovery code (IsPendingSignalWithoutRecoveryCodeFatal: crash)
++// instead of the fix-up (LiteTbiInsnUsesTaggedBase accepts every load/store word with bit 27 set and bit 25 clear, V forms included). With the
++// recovery point the fix-up finds the instruction, retranslates it masked, and a REAL fault in these accesses is a guest SIGSEGV at the right pc
++// instead of a host crash. Cost: one out-of-line stub (about 30 bytes, cold) per access.
++//
++// EXACTNESS. Every host access has its own recovery point and pc_ is set to ITS guest address before it is emitted (AddRecoveryExit stores
++// pc_), so a fault in member k reports member k's pc with the registers of members 0..k-1 already written to ThreadState (a load's slot writes
++// are emitted right after its last access, before the next member, as in the unmerged code) and nothing of member k. A pair load reads both
++// halves before writing either register (as SimdLoadStorePair did). Host moves are MOVUPS (any alignment, no #GP for misalignment; whole
++// registers, so NaN payloads and signalling bits are untouched), MOVQ for the 8-byte forms. A 16-byte access that crosses a page and faults
++// in the second page: the guest pc is that of the instruction, registers unchanged, memory possibly partly written, which the architecture
++// allows for STP/LDP (each element is its own access) and which the unmerged code did too. Program order of all host accesses is the guest's, so
++// overlapping stores/loads (memmove forward or backward, a load after a store to the same bytes) read and write exactly the bytes they did; only
++// REGISTER values are forwarded, and a later load of a register replaces the forwarded copy. STR of a register later in the run than a load of it
++// sees the loaded value, as the architecture. The run is straight-line with no branch: no exit, flag or pending-signal point lies inside it
++// (vector loads/stores do not write NZCV; FlushPendingNzcvAtInsn ran for the first word, which is a vector access and so flushed it).
++// Exclusives, atomics, writeback forms (pre/post index), LDUR/STUR, D/S/H/B sizes, SP-relative pair mixes with another base, and any member
++// that names an XMM-mapped register end the run before that member (the XMM map's own TryMappedSimd handles those).
++// TBI: member k uses the base unmasked when it is SP-derived or LazyTbiUnmasked() at ITS pc (a run may have one tagged member and
++// untagged others); otherwise the shared masked copy, computed once by ApplyTbiUnlessSp at the first member that needs it (the base register
++// does not change inside the run: a vector load/store writes no general register).
++// Temporaries: at most 2 per member in the run, 8 for kBulkRunMax = 4, within the 12 the SIMD allocator keeps; one GP temporary (the masked base).
++// Zero fill: one XMM zeroed by PXOR (not in the dirty set: it is a temporary), stored once per member, each with its own recovery point.
++
++  static constexpr unsigned kBulkRunMax = 4;
++
++  // Test hook of SimdLoadLiteral (a constant address below 2^56 never raises the lazy-TBI #GP; its pool load needs no stub).
++  bool simd_literal_access_ = false;
++
++  // Emits exactly one host memory instruction (emit()) with a recovery point that leaves the region at the current guest instruction.
++  template <typename Emit>
++  void SimdAccess(Emit emit) {
++    if (simd_literal_access_) {
++      emit();
++      return;
++    }
++    AssemblerBase::Label* recovery_label = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery_label);
++    emit();
++    AddRecoveryExit(recovery_label);
++  }
++
++  struct BulkQInsn {
++    bool is_load;
++    bool is_pair;
++    uint8_t rt;
++    uint8_t rt2;
++    uint8_t rn;
++    int32_t disp;
++  };
++
++  static bool DecodeBulkQInsn(uint32_t w, BulkQInsn* out) {
++    const uint32_t kind = w & 0xFFC00000u;
++    if (kind == 0x3DC00000u || kind == 0x3D800000u) {  // LDR/STR Q, unsigned offset
++      out->is_load = kind == 0x3DC00000u;
++      out->is_pair = false;
++      out->rt = w & 31;
++      out->rt2 = 0;
++      out->disp = static_cast<int32_t>(((w >> 10) & 0xFFFu) << 4);
++    } else if (kind == 0xAD400000u || kind == 0xAD000000u) {  // LDP/STP Q, signed offset
++      out->is_load = kind == 0xAD400000u;
++      out->is_pair = true;
++      out->rt = w & 31;
++      out->rt2 = (w >> 10) & 31;
++      int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
++      if ((imm7 & 0x40) != 0) imm7 -= 0x80;
++      out->disp = imm7 * 16;
++      if (out->is_load && out->rt == out->rt2) return false;  // LDP with Rt == Rt2: leave it to the decoder path
++    } else {
++      return false;
++    }
++    out->rn = (w >> 5) & 31;
++    return true;
++  }
++
++  // STP Xzr,Xzr / Wzr,Wzr, signed offset (no writeback): returns the access size in bytes (16 or 8), 0 if not that form; *disp is the byte offset.
++  static unsigned DecodeZeroPair(uint32_t w, int32_t* disp, unsigned* rn) {
++    if ((w & 0xFFC07C1Fu) != 0xA9007C1Fu && (w & 0xFFC07C1Fu) != 0x29007C1Fu) return 0;
++    const unsigned size = (w >> 31) != 0 ? 16 : 8;
++    int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
++    if ((imm7 & 0x40) != 0) imm7 -= 0x80;
++    *disp = imm7 * static_cast<int32_t>(size / 2);
++    *rn = (w >> 5) & 31;
++    return size;
++  }
++
++  // The base register of a member of a bulk run: unmasked where SP-derived or lazy-unmasked at pc_ (the member being emitted), else the masked
++  // copy shared by the run (made on first use).
++  Register BulkBase(Register base, Register* shared) {
++    if (IsSpTemp(base) || LazyTbiUnmasked()) return base;
++    if (*shared == no_register) *shared = ApplyTbiUnlessSp(base);
++    return *shared;
++  }
++
++  // The driver's entry point (after TryMergeMemRun): the size of the run in bytes, 0 when the instruction at pc_ starts none (nothing emitted).
++  uint8_t TryBulkMem(GuestAddr end_pc) {
++    if (!success()) return 0;
++    const uint32_t w = *ToHostAddr<const uint32_t>(pc_);
++    int32_t disp;
++    unsigned rn;
++    if (DecodeZeroPair(w, &disp, &rn) != 0) return TryZeroFill(end_pc);
++    return TryMergeQRun(end_pc);
++  }
++
++  uint8_t TryZeroFill(GuestAddr end_pc) {
++    const GuestAddr start = pc_;
++    struct Member {
++      int32_t disp;
++      unsigned size;
++    } run[kBulkRunMax];
++    unsigned n = 0, rn0 = 0;
++    for (; n < kBulkRunMax; n++) {
++      const GuestAddr addr = start + 4 * n;
++      if (addr + 4 > end_pc) break;
++      int32_t disp;
++      unsigned rn;
++      const unsigned size = DecodeZeroPair(*ToHostAddr<const uint32_t>(addr), &disp, &rn);
++      if (size == 0 || (n > 0 && rn != rn0)) break;
++      rn0 = rn;
++      run[n] = {disp, size};
++    }
++    if (n == 0) return 0;
++    NonRaisingSimdScope non_raising(this);
++    Register base = rn0 == 31 ? GetSp() : GetReg(rn0);
++    if (!success()) return 0;
++    SimdRegister zero = AllocTempSimdReg();
++    if (!success()) return 0;
++    as_.Pxor(zero, zero);
++    Register shared = no_register;
++    for (unsigned k = 0; k < n && success(); k++) {
++      pc_ = start + 4 * k;  // recovery exits report this member's pc
++      Register mb = BulkBase(base, &shared);
++      if (!success()) break;
++      const int32_t d = run[k].disp;
++      if (run[k].size == 16) {
++        SimdAccess([&] { as_.Movups({.base = mb, .disp = d}, zero); });
++      } else {
++        SimdAccess([&] { as_.Movq({.base = mb, .disp = d}, zero); });
++      }
++    }
++    pc_ = start;
++    insns_ += n - 1;
++    return success() ? static_cast<uint8_t>(4 * n) : 0;
++  }
++
++  uint8_t TryMergeQRun(GuestAddr end_pc) {
++    const GuestAddr start = pc_;
++    BulkQInsn run[kBulkRunMax];
++    unsigned n = 0;
++    for (; n < kBulkRunMax; n++) {
++      const GuestAddr addr = start + 4 * n;
++      if (addr + 4 > end_pc) break;
++      BulkQInsn m;
++      if (!DecodeBulkQInsn(*ToHostAddr<const uint32_t>(addr), &m)) break;
++      if (n > 0 && m.rn != run[0].rn) break;
++      if (SimdMapActive() && (SimdMapped(m.rt) || (m.is_pair && SimdMapped(m.rt2)))) break;
++      run[n] = m;
++    }
++    if (n < 2) return 0;
++
++    NonRaisingSimdScope non_raising(this);
++    Register base = run[0].rn == 31 ? GetSp() : GetReg(run[0].rn);
++    if (!success()) return 0;
++    Register shared = no_register;
++    struct Held {
++      unsigned v;
++      SimdRegister x;
++    } held[2 * kBulkRunMax];
++    unsigned nheld = 0;
++    auto find = [&](unsigned v) -> Held* {
++      for (unsigned i = 0; i < nheld; i++) {
++        if (held[i].v == v) return &held[i];
++      }
++      return nullptr;
++    };
++    auto hold = [&](unsigned v, SimdRegister x) {
++      if (Held* h = find(v)) {
++        h->x = x;
++      } else {
++        held[nheld++] = {v, x};
++      }
++    };
++    for (unsigned k = 0; k < n && success(); k++) {
++      pc_ = start + 4 * k;  // recovery exits report this member's pc
++      const BulkQInsn& m = run[k];
++      Register mb = BulkBase(base, &shared);
++      if (!success()) break;
++      const unsigned regs[2] = {m.rt, m.rt2};
++      const unsigned count = m.is_pair ? 2 : 1;
++      SimdRegister x[2] = {no_simd_register, no_simd_register};
++      if (m.is_load) {
++        for (unsigned i = 0; i < count; i++) x[i] = AllocTempSimdReg();
++        if (!success()) break;
++        for (unsigned i = 0; i < count; i++) {
++          const int32_t d = m.disp + 16 * static_cast<int32_t>(i);
++          SimdAccess([&] { as_.Movups(x[i], {.base = mb, .disp = d}); });
++        }
++        for (unsigned i = 0; i < count; i++) {  // after the last access: a fault leaves both registers as they were
++          as_.Movups({.base = Assembler::rbp, .disp = VRegOffset(regs[i])}, x[i]);
++          hold(regs[i], x[i]);
++        }
++      } else {
++        for (unsigned i = 0; i < count; i++) {
++          if (Held* h = find(regs[i])) {
++            x[i] = h->x;
++          } else {
++            x[i] = AllocTempSimdReg();
++            if (!success()) break;
++            as_.Movups(x[i], {.base = Assembler::rbp, .disp = VRegOffset(regs[i])});
++            hold(regs[i], x[i]);
++          }
++        }
++        if (!success()) break;
++        for (unsigned i = 0; i < count; i++) {
++          const int32_t d = m.disp + 16 * static_cast<int32_t>(i);
++          SimdAccess([&] { as_.Movups({.base = mb, .disp = d}, x[i]); });
++        }
++      }
++    }
++    pc_ = start;
++    insns_ += n - 1;
++    return success() ? static_cast<uint8_t>(4 * n) : 0;
++  }
++
++  // LD1/ST1 (multiple structures, no de-interleave) of num_regs (1..4) registers; see (c) above. Called by AdvSimdMultiStruct.
++  void BulkLd1St1(uint8_t rt, uint8_t rn, uint8_t num_regs, bool q, bool is_store, bool postindex, uint8_t rm) {
++    const int32_t vec_bytes = q ? 16 : 8;
++    Register base_orig = rn == 31 ? GetSp() : GetReg(rn);
++    if (!success()) return;
++    Register base = ApplyTbiUnlessSp(base_orig);
++    if (!success()) return;
++    SimdRegister x[4] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register};
++    if (is_store) {
++      SimdRegister t = AllocTempSimdReg();
++      if (!success()) return;
++      for (uint8_t r = 0; r < num_regs; r++) {
++        const int32_t slot = VRegOffset((rt + r) & 31);
++        const int32_t d = static_cast<int32_t>(r) * vec_bytes;
++        if (q) {
++          as_.Movups(t, {.base = Assembler::rbp, .disp = slot});
++          SimdAccess([&] { as_.Movups({.base = base, .disp = d}, t); });
++        } else {
++          as_.Movq(t, {.base = Assembler::rbp, .disp = slot});  // low 64 bits
++          SimdAccess([&] { as_.Movq({.base = base, .disp = d}, t); });
++        }
++      }
++    } else {
++      for (uint8_t r = 0; r < num_regs; r++) {
++        x[r] = AllocTempSimdReg();
++        if (!success()) return;
++      }
++      for (uint8_t r = 0; r < num_regs; r++) {
++        const int32_t d = static_cast<int32_t>(r) * vec_bytes;
++        if (q) {
++          SimdAccess([&] { as_.Movups(x[r], {.base = base, .disp = d}); });
++        } else {
++          SimdAccess([&] { as_.Movq(x[r], {.base = base, .disp = d}); });  // zeroes bits 127:64
++        }
++      }
++      for (uint8_t r = 0; r < num_regs; r++) {  // after the last access: a fault leaves every register as it was
++        as_.Movups({.base = Assembler::rbp, .disp = VRegOffset((rt + r) & 31)}, x[r]);
++      }
++    }
++    if (postindex) {
++      Register new_base = AllocTempReg();
++      if (!success()) return;
++      Register reread_base = rn == 31 ? GetSp() : GetReg(rn);
++      if (!success()) return;
++      if (rm == 31) {
++        as_.Leaq(new_base, {.base = reread_base, .disp = static_cast<int32_t>(num_regs) * vec_bytes});
++      } else {
++        Register rm_val = GetReg(rm);
++        if (!success()) return;
++        as_.Movq(new_base, reread_base);
++        as_.Addq(new_base, rm_val);
++      }
++      if (rn == 31) {
++        SetSp(new_base);
++      } else {
++        SetReg(rn, new_base);
++      }
++    }
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index aa0f5e7..6e99ff9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1269,9 +1269,11 @@
+     if (addr == no_register) { Undefined(); return; }
+     as_.Movq(addr, target);
+     if ((target >> 56) == 0) NoteSpTemp(addr);  // apklayer patch (0112): a constant address below 2^56 needs no TBI mask
++    simd_literal_access_ = true;  // apklayer patch (0146): a constant address below 2^56 cannot raise the lazy-TBI #GP, no recovery stub
+     SimdLoadStoreImm(
+         {.rt = args.rt, .rn = 0, .offset = 0, .size = args.size, .is_store = false},
+         addr);
++    simd_literal_access_ = false;
+   }
+ 
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+@@ -1288,10 +1290,10 @@
+         // Load from ThreadState SIMD register, then store to memory.
+         int32_t vreg_offset = VRegOffset(args.rt);
+         as_.Movups(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movups({.base = base, .disp = offset}, xmm);
++        SimdAccess([&] { as_.Movups({.base = base, .disp = offset}, xmm); });
+       } else {
+         // Load from memory, store to ThreadState SIMD register.
+-        as_.Movups(xmm, {.base = base, .disp = offset});
++        SimdAccess([&] { as_.Movups(xmm, {.base = base, .disp = offset}); });
+         int32_t vreg_offset = VRegOffset(args.rt);
+         as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+@@ -1306,10 +1308,10 @@
+       if (args.is_store) {
+         int32_t vreg_offset = VRegOffset(args.rt);
+         as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movq({.base = base, .disp = offset}, xmm);
++        SimdAccess([&] { as_.Movq({.base = base, .disp = offset}, xmm); });
+       } else {
+         // apklayer patch (0112): MOVQ xmm, m64 zeroes bits 127:64 itself, no PXOR needed.
+-        as_.Movq(xmm, {.base = base, .disp = offset});
++        SimdAccess([&] { as_.Movq(xmm, {.base = base, .disp = offset}); });
+         int32_t vreg_offset = VRegOffset(args.rt);
+         as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+@@ -1324,12 +1326,12 @@
+       int32_t vreg_offset = VRegOffset(args.rt);
+       if (args.is_store) {
+         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movl({.base = base, .disp = offset}, tmp);
++        SimdAccess([&] { as_.Movl({.base = base, .disp = offset}, tmp); });
+       } else {
+         // apklayer patch (0112): MOVSS xmm, m32 zeroes bits 127:32; one 16-byte store commits the register (was PXOR, MOVDQU, MOVL, MOVL).
+         SimdRegister xmm = AllocTempSimdReg();
+         if (!success()) { return; }
+-        as_.Movss(xmm, {.base = base, .disp = offset});
++        SimdAccess([&] { as_.Movss(xmm, {.base = base, .disp = offset}); });
+         as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+       return;
+@@ -1343,13 +1345,13 @@
+       int32_t vreg_offset = VRegOffset(args.rt);
+       if (args.is_store) {
+         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movw({.base = base, .disp = offset}, tmp);
++        SimdAccess([&] { as_.Movw({.base = base, .disp = offset}, tmp); });
+       } else {
+         SimdRegister xmm = AllocTempSimdReg();
+         if (!success()) { return; }
+         as_.Pxor(xmm, xmm);
++        SimdAccess([&] { as_.Movzxwl(tmp, {.base = base, .disp = offset}); });  // apklayer patch (0146): the access first, so a fault leaves the register unchanged
+         as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        as_.Movzxwl(tmp, {.base = base, .disp = offset});
+         as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+       }
+       return;
+@@ -1363,13 +1365,13 @@
+       int32_t vreg_offset = VRegOffset(args.rt);
+       if (args.is_store) {
+         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movb({.base = base, .disp = offset}, tmp);
++        SimdAccess([&] { as_.Movb({.base = base, .disp = offset}, tmp); });
+       } else {
+         SimdRegister xmm = AllocTempSimdReg();
+         if (!success()) { return; }
+         as_.Pxor(xmm, xmm);
++        SimdAccess([&] { as_.Movzxbl(tmp, {.base = base, .disp = offset}); });  // apklayer patch (0146): the access first, so a fault leaves the register unchanged
+         as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        as_.Movzxbl(tmp, {.base = base, .disp = offset});
+         as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+       }
+       return;
+@@ -1392,11 +1394,11 @@
+         int32_t vreg2_off = VRegOffset(args.rt2);
+         as_.Movups(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+         as_.Movups(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-        as_.Movups({.base = addr, .disp = 0}, xmm1);
+-        as_.Movups({.base = addr, .disp = 16}, xmm2);
++        SimdAccess([&] { as_.Movups({.base = addr, .disp = 0}, xmm1); });
++        SimdAccess([&] { as_.Movups({.base = addr, .disp = 16}, xmm2); });
+       } else {
+-        as_.Movups(xmm1, {.base = addr, .disp = 0});
+-        as_.Movups(xmm2, {.base = addr, .disp = 16});
++        SimdAccess([&] { as_.Movups(xmm1, {.base = addr, .disp = 0}); });
++        SimdAccess([&] { as_.Movups(xmm2, {.base = addr, .disp = 16}); });
+         int32_t vreg1_off = VRegOffset(args.rt1);
+         int32_t vreg2_off = VRegOffset(args.rt2);
+         as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+@@ -1422,11 +1424,11 @@
+         if (args.is_store) {
+           as_.Movsd(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+           as_.Movsd(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          as_.Movsd({.base = addr, .disp = 0}, xmm1);
+-          as_.Movsd({.base = addr, .disp = element_size}, xmm2);
++          SimdAccess([&] { as_.Movsd({.base = addr, .disp = 0}, xmm1); });
++          SimdAccess([&] { as_.Movsd({.base = addr, .disp = element_size}, xmm2); });
+         } else {
+-          as_.Movsd(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 64
+-          as_.Movsd(xmm2, {.base = addr, .disp = element_size});
++          SimdAccess([&] { as_.Movsd(xmm1, {.base = addr, .disp = 0}); });  // zero-extends upper 64
++          SimdAccess([&] { as_.Movsd(xmm2, {.base = addr, .disp = element_size}); });
+           as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+           as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }
+@@ -1434,11 +1436,11 @@
+         if (args.is_store) {
+           as_.Movss(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+           as_.Movss(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          as_.Movss({.base = addr, .disp = 0}, xmm1);
+-          as_.Movss({.base = addr, .disp = element_size}, xmm2);
++          SimdAccess([&] { as_.Movss({.base = addr, .disp = 0}, xmm1); });
++          SimdAccess([&] { as_.Movss({.base = addr, .disp = element_size}, xmm2); });
+         } else {
+-          as_.Movss(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 96
+-          as_.Movss(xmm2, {.base = addr, .disp = element_size});
++          SimdAccess([&] { as_.Movss(xmm1, {.base = addr, .disp = 0}); });  // zero-extends upper 96
++          SimdAccess([&] { as_.Movss(xmm2, {.base = addr, .disp = element_size}); });
+           as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+           as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+index 91c3f37..81d57ca 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+@@ -40,6 +40,12 @@
+                    // bulk-vector regardless.
+     const int32_t vec_bytes = q ? 16 : 8;
+ 
++    // apklayer patch (0146): LD1/ST1 of 1..4 registers (no de-interleave): see BulkLd1St1 (lite_translator_bulk_mem.inc).
++    if (!is_interleaved && params_.lite_bulk_mem && num_regs >= 1 && num_regs <= 4) {
++      BulkLd1St1(rt, rn, num_regs, q, is_store, postindex, rm);
++      return;
++    }
++
+     // de-interleaving LD2/LD3/LD4 / interleaving ST2/ST3/ST4
+     // (multiple-structure form).  Memory holds num_regs * (vec_bytes/esize)
+     // elements laid out structure-major: element index e in memory belongs to
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 2271a0f..bb8149a 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -154,6 +154,16 @@ inline bool LiteSwitchTableEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0146): bulk-memory idioms (fused runs of Q-register LDP/STP/LDR/STR, zero-fill STP XZR,XZR runs, LD1/ST1 multi-register
++// without the always-on TBI mask) are translated by lite_translator_bulk_mem.inc unless berberis.lite_bulk_mem=off (env BERBERIS_LITE_BULK_MEM=off).
++inline bool LiteBulkMemEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_BULK_MEM", "berberis.lite_bulk_mem");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -188,6 +198,8 @@ struct LiteTranslateParams {
+   bool hot_cold = GetLiteHotCold();
+   // apklayer patch (0129): BL/BLR/RET use a native call/ret pair on the thread's shadow stack (ARM64 guest, needs allow_dispatch).
+   bool lite_native_call = GetLiteNativeCall();
++  // apklayer patch (0146): see LiteBulkMemEnabled (tests set it per translation).
++  bool lite_bulk_mem = LiteBulkMemEnabled();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
+   // callee instead of ending it. The callee must end within lite_inline_max_span bytes of the region start (the reported stop pc, i.e. the
+   // guest range of the region, is raised to cover it); 0 limits inlining to callees inside [start, call pc).

@@ -1,0 +1,55 @@
+From 09a6fd6cfbae0920a6ad5eafdd9bb02e57bce82d Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 19:05:01 +0100
+Subject: [PATCH] m10: cold split test: Regs instead of copying ThreadState
+
+---
+ .../lite_translate_region_cold_split_tests.cc | 23 +++++++++++--------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+index 6f03ded..015f153 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+@@ -282,28 +282,31 @@ TEST_F(Arm64LiteColdSplitChainTest, ChainSiteInTheColdChunkIsPatchedAndUnpatched
+   }
+ 
+   // cbz taken: A (hot) -> cold exit -> chained jump -> B; the run ends at B's exit.
++  struct Regs {
++    uint64_t x[2];  // x1, x2
++  };
+   auto run = [&](uint64_t x4, GuestAddr stop) {
+     ThreadState state{};
+     state.cpu.insn_addr = code_start;
+     state.cpu.x[4] = x4;
+     TestingRunGeneratedCode(&state, AsHostCode(a.hot), stop);
+     EXPECT_EQ(state.cpu.insn_addr, stop);
+-    return state;
++    return Regs{{state.cpu.x[1], state.cpu.x[2]}};  // ThreadState is not copyable
+   };
+-  ThreadState taken = run(0, code_start + 20);
+-  EXPECT_EQ(taken.cpu.x[1], 1u);
+-  EXPECT_EQ(taken.cpu.x[2], 2u);
+-  ThreadState not_taken = run(1, code_start + 12);
+-  EXPECT_EQ(not_taken.cpu.x[1], 1u);
+-  EXPECT_EQ(not_taken.cpu.x[2], 0u);
++  Regs taken = run(0, code_start + 20);
++  EXPECT_EQ(taken.x[0], 1u);
++  EXPECT_EQ(taken.x[1], 2u);
++  Regs not_taken = run(1, code_start + 12);
++  EXPECT_EQ(not_taken.x[0], 1u);
++  EXPECT_EQ(not_taken.x[1], 0u);
+ 
+   // B's range invalidated: the site in the cold chunk goes back to the dispatcher exit, so B does not run; the run stops at B's pc.
+   cache->InvalidateGuestRange(code_start + 16, code_start + 20);
+   EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
+   PublishStop(code_start + 16);
+-  ThreadState unchained = run(0, code_start + 16);
+-  EXPECT_EQ(unchained.cpu.x[1], 1u);
+-  EXPECT_EQ(unchained.cpu.x[2], 0u);
++  Regs unchained = run(0, code_start + 16);
++  EXPECT_EQ(unchained.x[0], 1u);
++  EXPECT_EQ(unchained.x[1], 0u);
+ 
+   // A's range invalidated: its sites (hot and cold chunk) leave with it.
+   cache->InvalidateGuestRange(code_start, code_start + 24);

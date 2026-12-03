@@ -1,0 +1,373 @@
+From 24c271a314a54be9d45dc7f2a00aae008ea1b887 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: branchflags-r12
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_ccmp_live_tests.cc   | 191 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  49 ++++-
+ .../arm64_to_x86_64/lite_translator.h         |  24 +++
+ .../lite_translator_integer_ctrl.inc          |  19 ++
+ 5 files changed, 282 insertions(+), 2 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_ccmp_live_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 8a41a31..61b4f61 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -134,6 +134,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
+         "arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc",  // apklayer patch (jccrelax)
++        "arm64_to_x86_64/lite_ccmp_live_tests.cc",  // apklayer patch (r12 branchflags)
+         "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_ccmp_live_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_ccmp_live_tests.cc
+new file mode 100644
+index 0000000..590b2c9
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_ccmp_live_tests.cc
+@@ -0,0 +1,191 @@
++// apklayer patch (r12 branchflags): berberis.lite_ccmp_live (CCMP / CCMN leave their result in EFLAGS when the next instruction reads it) and
++// berberis.lite_tbz_sign (TBZ / TBNZ of the sign bit is TEST + JS / JNS). Every template runs with the switch off and on (with and without hot/cold
++// exits) over the 16 stored NZCV words and is compared with the interpreter bit for bit (x0..x3, NZCV); the on variants must be smaller.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_translator.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kRet = 0xD65F03C0;
++constexpr uint32_t kMovzX3One = 0xd2800023;  // movz x3, #1
++constexpr uint32_t kMovzX2Two = 0xd2800042;  // movz x2, #2
++constexpr uint32_t kCmpX1X2 = 0xeb02003f;    // cmp x1, x2
++constexpr uint32_t kCmnX1X2 = 0xab02003f;    // cmn x1, x2
++constexpr uint32_t kCmpW1W2 = 0x6b02003f;    // cmp w1, w2
++constexpr uint32_t BCond(int words, unsigned cond) { return 0x54000000u | (static_cast<uint32_t>(words) << 5) | cond; }
++constexpr uint32_t CselX(unsigned cond) { return 0x9a820020u | (cond << 12); }  // csel x0, x1, x2, cond
++constexpr uint32_t CsetX0(unsigned cond) { return 0x9a9f07e0u | ((cond ^ 1) << 12); }  // cset x0, cond
++constexpr uint32_t CcmpX(unsigned cond, unsigned nzcv) { return 0xfa420020u | (cond << 12) | nzcv; }  // ccmp x1, x2, #nzcv, cond
++constexpr uint32_t CcmnX(unsigned cond, unsigned nzcv) { return 0xba420020u | (cond << 12) | nzcv; }  // ccmn x1, x2, #nzcv, cond
++constexpr uint32_t CcmpW(unsigned cond, unsigned nzcv) { return 0x7a420020u | (cond << 12) | nzcv; }  // ccmp w1, w2, #nzcv, cond
++constexpr uint32_t CcmpImmX(unsigned cond, unsigned nzcv) { return 0xfa400820u | (cond << 12) | nzcv; }  // ccmp x1, #0, #nzcv, cond
++constexpr uint32_t Tbz(bool nonzero, unsigned bit, unsigned rt, int words) {
++  return (nonzero ? 0x37000000u : 0x36000000u) | ((bit >> 5) << 31) | ((bit & 31) << 19) | (static_cast<uint32_t>(words) << 5) | rt;
++}
++
++struct Template {
++  std::vector<uint32_t> body;
++  const char* name;
++};
++
++class Arm64LiteCcmpLiveTest : public ::testing::Test {
++ protected:
++  void TearDown() override {
++    LiteTranslator::SetCcmpLiveOverrideForTesting(-1);
++    LiteTranslator::SetTbzSignOverrideForTesting(-1);
++  }
++
++  struct Compiled {
++    GuestAddr start = 0;
++    GuestAddr stop = 0;
++    HostCodeAddr host = 0;
++    uint32_t size = 0;
++  };
++
++  Compiled Compile(const std::vector<uint32_t>& body, int on, bool hot_cold) {
++    std::vector<uint32_t> code = body;
++    code.push_back(kRet);
++    codes_.push_back(code);
++    const uint32_t* p = codes_.back().data();
++    Compiled c;
++    c.start = ToGuestAddr(p);
++    c.stop = c.start + (code.size() - 1) * 4;
++    LiteTranslator::SetCcmpLiveOverrideForTesting(on);
++    LiteTranslator::SetTbzSignOverrideForTesting(on);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        c.start,
++        &machine_code,
++        LiteTranslateParams{.end_pc = c.start + code.size() * 4, .allow_dispatch = false, .hot_cold = hot_cold});
++    LiteTranslator::SetCcmpLiveOverrideForTesting(-1);
++    LiteTranslator::SetTbzSignOverrideForTesting(-1);
++    EXPECT_TRUE(success);
++    if (success) {
++      c.size = machine_code.install_size();
++      c.host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    }
++    return c;
++  }
++
++  static void Prepare(ThreadState* state, uint16_t flags, unsigned value_set) {
++    std::memset(state, 0, sizeof(*state));
++    static const uint64_t kA[4] = {0x1111111182222222ull, 5ull, 0x8000000000000000ull, 0x00000000ffffffffull};
++    static const uint64_t kB[4] = {0xf333333344444444ull, 5ull, 0x7fffffffffffffffull, 0x0000000100000000ull};
++    state->cpu.x[0] = 0x1122334455667788ull;
++    state->cpu.x[1] = kA[value_set];
++    state->cpu.x[2] = kB[value_set];
++    state->cpu.x[3] = 0x5555555566666666ull;
++    state->cpu.flags = flags;
++  }
++
++  // The 16 stored NZCV words x 4 operand sets; off / on, with and without hot/cold exits.
++  void RunTemplate(const Template& t) {
++    Compiled variants[4] = {Compile(t.body, 0, false), Compile(t.body, 1, false), Compile(t.body, 1, true), Compile(t.body, 0, true)};
++    for (const Compiled& v : variants) {
++      if (v.host == 0) return;
++    }
++    static const char* const kName[4] = {"off", "on", "on, hot/cold", "off, hot/cold"};
++    for (unsigned set = 0; set < 4; set++) {
++      for (unsigned k = 0; k < 16; k++) {
++        const uint16_t flags = static_cast<uint16_t>(((k & 1) ? 0x8000 : 0) | ((k & 2) ? 0x4000 : 0) | ((k & 4) ? 0x100 : 0) | ((k & 8) ? 1 : 0));
++        ThreadState s_int;
++        Prepare(&s_int, flags, set);
++        s_int.cpu.insn_addr = variants[0].start;
++        for (int steps = 0; s_int.cpu.insn_addr != variants[0].stop && steps < 64; steps++) InterpretInsn(&s_int);
++        for (unsigned i = 0; i < 4; i++) {
++          ThreadState s;
++          Prepare(&s, flags, set);
++          s.cpu.insn_addr = variants[i].start;
++          TestingRunGeneratedCode(&s, AsHostCode(variants[i].host), variants[i].stop);
++          // A taken forward branch without hot/cold leaves the region at its target; the interpreter finishes the code.
++          for (int steps = 0; s.cpu.insn_addr >= variants[i].start && s.cpu.insn_addr < variants[i].stop && steps < 64; steps++) InterpretInsn(&s);
++          for (unsigned x = 0; x < 4; x++) EXPECT_EQ(s.cpu.x[x], s_int.cpu.x[x]) << t.name << " " << kName[i] << " x" << x << " flags " << flags << " set " << set;
++          EXPECT_EQ(s.cpu.flags, s_int.cpu.flags) << t.name << " " << kName[i] << " flags " << flags << " set " << set;
++        }
++      }
++    }
++  }
++
++  uint32_t SizeOf(const std::vector<uint32_t>& body, int on, bool hot_cold = true) { return Compile(body, on, hot_cold).size; }
++
++  std::deque<std::vector<uint32_t>> codes_;
++};
++
++const char* Name(const char* what, unsigned a, unsigned b, unsigned c) {
++  static std::deque<std::string> names;
++  names.push_back(std::string(what) + " " + std::to_string(a) + "," + std::to_string(b) + "," + std::to_string(c));
++  return names.back().c_str();
++}
++
++}  // namespace
++
++// CMP; CCMP / CCMN (every condition, every immediate NZCV, X / W / immediate forms); B.cond reads the result (all 16 condition codes).
++TEST_F(Arm64LiteCcmpLiveTest, CcmpThenBranch) {
++  for (unsigned c1 = 0; c1 < 14; c1++) {
++    for (unsigned n = 0; n < 16; n++) {
++      const unsigned c2 = (c1 * 5 + n) % 16;
++      RunTemplate({{kCmpX1X2, CcmpX(c1, n), BCond(2, c2), kMovzX3One, kMovzX2Two}, Name("cmp ccmp b.", c1, n, c2)});
++      RunTemplate({{kCmnX1X2, CcmnX(c1, n), BCond(2, c2), kMovzX3One, kMovzX2Two}, Name("cmn ccmn b.", c1, n, c2)});
++      RunTemplate({{kCmpW1W2, CcmpW(c1, n), BCond(2, c2), kMovzX3One, kMovzX2Two}, Name("cmp w ccmp w b.", c1, n, c2)});
++      RunTemplate({{CcmpImmX(c1, n), BCond(2, c2), kMovzX3One, kMovzX2Two}, Name("ccmp #0 b.", c1, n, c2)});  // from the stored word
++    }
++  }
++}
++
++// The result read by CSEL / CSET, by a second CCMP, and not read (stored at once).
++TEST_F(Arm64LiteCcmpLiveTest, CcmpThenSelectAndChain) {
++  for (unsigned c1 = 0; c1 < 14; c1++) {
++    for (unsigned n = 0; n < 16; n += 3) {
++      const unsigned c2 = (c1 * 3 + n) % 14;
++      RunTemplate({{kCmpX1X2, CcmpX(c1, n), CselX(c2)}, Name("cmp ccmp csel", c1, n, c2)});
++      RunTemplate({{kCmpX1X2, CcmnX(c1, n), CsetX0(c2)}, Name("cmp ccmn cset", c1, n, c2)});
++      RunTemplate({{kCmpX1X2, CcmpX(c1, n), CcmpX(c2, (n + 5) & 15), BCond(2, (c2 + n) % 16), kMovzX3One, kMovzX2Two},
++                   Name("cmp ccmp ccmp b.", c1, n, c2)});
++      RunTemplate({{kCmpX1X2, CcmpX(c1, n), kMovzX3One, CselX(c2)}, Name("cmp ccmp movz csel", c1, n, c2)});
++    }
++  }
++}
++
++// TBZ / TBNZ of bit 31 and 63 on x1 and x2, taken and not taken, with a store of the flags word after.
++TEST_F(Arm64LiteCcmpLiveTest, TbzSign) {
++  for (unsigned rt : {1u, 2u}) {
++    for (unsigned bit : {31u, 63u, 30u, 62u, 0u}) {
++      for (bool nz : {false, true}) {
++        RunTemplate({{Tbz(nz, bit, rt, 2), kMovzX3One, kMovzX2Two}, Name(nz ? "tbnz" : "tbz", rt, bit, 0)});
++      }
++    }
++  }
++}
++
++// Fewer bytes: CMP; CCMP; B.cond needs no NZCV store on the true arm, TBZ of the sign bit is two bytes shorter.
++TEST_F(Arm64LiteCcmpLiveTest, SmallerCode) {
++  for (unsigned c : {0u, 1u, 10u, 11u}) {
++    const std::vector<uint32_t> body = {kCmpX1X2, CcmpX(c, 4), BCond(2, 0), kMovzX3One, kMovzX2Two, kCmpX1X2, BCond(2, 1), kMovzX3One, kMovzX2Two};
++    EXPECT_LT(SizeOf(body, 1), SizeOf(body, 0)) << "ccmp " << c;
++  }
++  const std::vector<uint32_t> tbz = {Tbz(false, 63, 1, 2), kMovzX3One, kMovzX2Two};
++  EXPECT_LT(SizeOf(tbz, 1), SizeOf(tbz, 0));
++  const std::vector<uint32_t> tbz31 = {Tbz(true, 31, 1, 2), kMovzX3One, kMovzX2Two};
++  EXPECT_LT(SizeOf(tbz31, 1), SizeOf(tbz31, 0));
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index ab1a016..967091b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1599,6 +1599,8 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+ 
+   Assembler::Label* cond_false = as_.MakeLabel();
+   Assembler::Label* done = as_.MakeLabel();
++  // apklayer patch (r12 branchflags): the result stays in EFLAGS (pending NZCV) when the next instruction reads it (see CcmpLiveEnabled).
++  const bool live_out = CcmpLiveEnabled() && NzcvMinEnabled() && NextInsnKeepsPendingNzcv(!is_neg);
+ 
+   // Evaluate condition — jump to cond_false if NOT met. Tests cpu.flags in
+   // memory directly (shared with BranchCond / CSEL); flags_offset is still
+@@ -1644,12 +1646,20 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+     }
+   }
+   // Store the resulting x86 flags as ARM64 NZCV.
+-  EmitStoreArmNZCV(/*is_sub=*/!is_neg);
++  if (!live_out) EmitStoreArmNZCV(/*is_sub=*/!is_neg);
+   as_.Jmp(*done);
+ 
+   // Condition is false: set NZCV to the immediate value.
+   as_.Bind(cond_false);
+-  {
++  if (live_out) {
++    // apklayer patch (r12 branchflags): the immediate NZCV as x86 flags in the convention of the true arm (CMP: CF = borrow = !C; CMN: CF = C):
++    // eax = N << 15 | Z << 14 | CF << 8 | V, ADD AL, 0x7f makes OF = V (and clobbers SF / ZF / CF), SAHF sets SF / ZF / CF from AH.
++    const bool cf = (!is_neg) ? (nzcv & 0x2) == 0 : (nzcv & 0x2) != 0;
++    const int32_t word = ((nzcv & 0x8) ? 0x8000 : 0) | ((nzcv & 0x4) ? 0x4000 : 0) | (cf ? 0x100 : 0) | (nzcv & 1);
++    as_.Movl(Assembler::rax, word);
++    as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));
++    as_.Sahf();
++  } else {
+     // ARM64 nzcv immediate: bit3=N, bit2=Z, bit1=C, bit0=V
+     // Map to x86_64 flag positions: N=bit15, Z=bit14, C=bit8, V=bit0
+     uint16_t flags_val = 0;
+@@ -1662,6 +1672,7 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+     as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);
+   }
+   as_.Bind(done);
++  if (live_out) DeferStoreArmNZCV(/*is_sub=*/!is_neg);  // apklayer patch (r12 branchflags): the driver stores it, or the reader uses EFLAGS
+ }
+ 
+ // apklayer patch (0119): NZCV liveness helpers.
+@@ -1886,6 +1897,40 @@ bool LiteTranslator::NzcvMinEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r12 branchflags): see lite_translator.h (CcmpLiveEnabled, TbzSignEnabled).
++namespace {
++std::atomic<int> g_lite_ccmp_live_override{-1};
++std::atomic<int> g_lite_tbz_sign_override{-1};
++}  // namespace
++
++void LiteTranslator::SetCcmpLiveOverrideForTesting(int value) {
++  g_lite_ccmp_live_override.store(value, std::memory_order_relaxed);
++}
++
++bool LiteTranslator::CcmpLiveEnabled() {
++  int override_value = g_lite_ccmp_live_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_CCMP_LIVE", "berberis.lite_ccmp_live");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void LiteTranslator::SetTbzSignOverrideForTesting(int value) {
++  g_lite_tbz_sign_override.store(value, std::memory_order_relaxed);
++}
++
++bool LiteTranslator::TbzSignEnabled() {
++  int override_value = g_lite_tbz_sign_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_TBZ_SIGN", "berberis.lite_tbz_sign");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (r8 fpflags): FCMP keeps its UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc). OFF unless
+ // BERBERIS_LITE_FP_FLAGS=on (property berberis.lite_fp_flags=on).
+ namespace {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 0f52e68..a46d7f2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -1156,6 +1156,30 @@ class LiteTranslator {
+   static bool FpFlagsEnabled();
+  private:
+   static bool NzcvMinEnabled();
++ public:
++  // apklayer patch (r12 branchflags): berberis.lite_ccmp_live (env BERBERIS_LITE_CCMP_LIVE=off switches it off; default on; needs lite_nzcv_min): a
++  // CCMP / CCMN followed by a reader of live flags (B.cond, CSEL family, CSET, CCMP / CCMN, ADCS / SBCS) leaves its result in EFLAGS (pending NZCV)
++  // instead of storing it; the "condition false" arm builds the immediate NZCV in EFLAGS with MOV EAX, imm32 / ADD AL, 0x7f / SAHF.
++  static void SetCcmpLiveOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++  static bool CcmpLiveEnabled();
++  // apklayer patch (r12 branchflags): berberis.lite_tbz_sign (env BERBERIS_LITE_TBZ_SIGN=off; default on): TBZ / TBNZ of bit 31 (W) / 63 (X) is
++  // TEST r, r + JNS / JS (macro-fused, 2-3 bytes) instead of BT + JNC / JC (not fused, 4-5 bytes).
++  static void SetTbzSignOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++  static bool TbzSignEnabled();
++ private:
++  // True when the instruction after the current one (inside the region, same page) keeps a pending NZCV of the given kind live (the same test
++  // FlushPendingNzcv applies): B.cond, a fusable select, CCMP / CCMN, ADCS / SBCS.
++  bool NextInsnKeepsPendingNzcv(bool is_sub) {
++    const GuestAddr next = GetInsnAddr() + 4;
++    if (next >= params_.end_pc || (next & 0xfff) == 0) return false;
++    const uint32_t w = *ToHostAddr<const uint32_t>(next);
++    const PendingNzcv saved = pending_nzcv_;
++    pending_nzcv_.valid = true;
++    pending_nzcv_.is_sub = is_sub;
++    const bool keeps = (w & 0xff000010u) == 0x54000000u || IsFusableSelect(w) || IsLiveFlagsConsumer(w);
++    pending_nzcv_ = saved;
++    return keeps;
++  }
+  public:
+   static bool NzcvMinEnabledForScan() { return NzcvMinEnabled(); }  // for the liveness scan in lite_translator.cc's anonymous namespace
+  private:
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 51f8719..2c8c11d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -755,6 +755,25 @@
+   }
+ 
+   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
++    // apklayer patch (r12 branchflags): the sign bit (W31 / X63) is TEST r, r and the sign flag; TEST + Jcc macro-fuse, BT + Jcc do not.
++    if (TbzSignEnabled() && (bit == 63 || bit == 31)) {  // bit 31 of an X register is the sign of its low word as well
++      const Condition taken = is_nonzero ? Condition::kNegative : Condition::kPositiveOrZero;
++      if (bit == 63) {
++        as_.Testq(src, src);
++      } else {
++        as_.Testl(src, src);
++      }
++      if (params_.hot_cold && (offset > 0 || BackBranchContinues(GetInsnAddr() + offset))) {
++        as_.Jcc(taken, *AddColdExit(GetInsnAddr() + offset, 0));
++        return;
++      }
++      Assembler::Label* cont_sign = as_.MakeLabel();
++      as_.Jcc(static_cast<Condition>(static_cast<int8_t>(taken) ^ 1), *cont_sign);
++      if (offset <= 0) is_region_end_reached_ = true;
++      ExitRegionOrLoop(GetInsnAddr() + offset);
++      as_.Bind(cont_sign);
++      return;
++    }
+     // apklayer patch (0123): see CompareAndBranch. BT sets CF to the bit: TBNZ is taken on carry, TBZ on no carry.
+     if (params_.hot_cold && (offset > 0 || BackBranchContinues(GetInsnAddr() + offset))) {  // apklayer patch (r6 regionio): see BackBranchContinues
+       if (bit >= 32) {

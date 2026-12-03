@@ -1,0 +1,1505 @@
+From 1ab3882a7d5dc7293a890ba140076e64f17ff12a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: hotdense-r14
+
+---
+ Android.bp                                    |   1 +
+ runtime/arm64/Android.bp                      |   3 +
+ runtime/arm64/hot_dense.cc                    | 340 ++++++++++++++++
+ runtime/arm64/hot_dense.h                     |  67 +++
+ runtime/arm64/hot_dense_test.cc               |  86 ++++
+ runtime/arm64/translator.cc                   |  14 +-
+ runtime/arm64/translator_x86_64.cc            |  37 ++
+ runtime_primitives/code_pool.cc               |  15 +
+ runtime_primitives/hot_dense_test.cc          | 338 +++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   |   5 +
+ .../berberis/runtime_primitives/hot_dense.h   | 384 ++++++++++++++++++
+ runtime_primitives/recovery_code.cc           |   6 +-
+ 12 files changed, 1293 insertions(+), 3 deletions(-)
+ create mode 100644 runtime/arm64/hot_dense.cc
+ create mode 100644 runtime/arm64/hot_dense.h
+ create mode 100644 runtime/arm64/hot_dense_test.cc
+ create mode 100644 runtime_primitives/hot_dense_test.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/hot_dense.h
+
+diff --git a/Android.bp b/Android.bp
+index fac278f..83180bc 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -774,6 +774,7 @@ cc_test {
+         "kernel_api/arm64/code_window_protection_test.cc",
+         "runtime_primitives/code_placement_test.cc",  // apklayer patch (0124)
+         "runtime_primitives/hot_order_test.cc",  // apklayer patch (0187)
++        "runtime_primitives/hot_dense_test.cc",  // apklayer patch (r14 hotdense)
+         "runtime_primitives/code_epoch_test.cc",  // apklayer patch (quiescence)
+         "runtime_primitives/code_pool_test.cc",
+         "runtime_primitives/counter_slab_test.cc",  // apklayer patch (counterprologue)
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index c144c87..e724d28 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -33,6 +33,7 @@ cc_library_static {
+                 "func_map.cc",  // apklayer patch (0166)
+                 "heavy_gain.cc",  // apklayer patch (predictor2)
+                 "heavy_predict.cc",  // apklayer patch (0199)
++                "hot_dense.cc",  // apklayer patch (r14 hotdense)
+                 "speculative_translate.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+                 "translator_x86_64.cc",
+@@ -81,6 +82,8 @@ cc_test_library {
+                 "heavy_predict.cc",  // apklayer patch (0199)
+                 "heavy_gain_test.cc",  // apklayer patch (predictor2)
+                 "heavy_predict_test.cc",  // apklayer patch (0199)
++                "hot_dense.cc",  // apklayer patch (r14 hotdense)
++                "hot_dense_test.cc",  // apklayer patch (r14 hotdense)
+                 "ic_ivau_invalidation_test.cc",
+                 "speculative_feedback_test.cc",  // apklayer patch (0200)
+                 "speculative_translate_test.cc",  // apklayer patch (0140)
+diff --git a/runtime/arm64/hot_dense.cc b/runtime/arm64/hot_dense.cc
+new file mode 100644
+index 0000000..a7e9b45
+--- /dev/null
++++ b/runtime/arm64/hot_dense.cc
+@@ -0,0 +1,340 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 hotdense): see hot_dense.h.
++
++#include "hot_dense.h"
++
++#include <dirent.h>
++#include <linux/perf_event.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <csignal>
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "berberis/base/bg_gearup_hooks.h"
++#include "berberis/base/telemetry.h"
++#include "berberis/base/tracing.h"
++#include "berberis/runtime_primitives/hot_dense.h"
++#include "berberis/runtime_primitives/region_chain.h"
++
++namespace berberis::hot_dense {
++
++namespace {
++constexpr size_t kPageSize = 4096;
++constexpr size_t kDataPages = 8;  // 32 KB of ring per thread: ~1000 samples (24 bytes), two seconds at 499 Hz; the worker drains every 100 ms
++}  // namespace
++
++struct PerfSampler::Thread {
++  pid_t tid;
++  int fd;
++  void* map;
++  bool seen;
++};
++
++PerfSampler::PerfSampler(uint32_t hz, uint32_t max_threads) : hz_(hz), max_threads_(max_threads) {}
++
++PerfSampler::~PerfSampler() {
++  for (Thread* t : threads_) {
++    munmap(t->map, (1 + kDataPages) * kPageSize);
++    close(t->fd);
++    delete t;
++  }
++}
++
++size_t PerfSampler::Rescan() {
++  for (Thread* t : threads_) t->seen = false;
++  const pid_t self = static_cast<pid_t>(syscall(__NR_gettid));
++  if (DIR* dir = opendir("/proc/self/task")) {
++    while (dirent* e = readdir(dir)) {
++      char* end = nullptr;
++      const long tid = strtol(e->d_name, &end, 10);
++      if (end == e->d_name || *end != '\0' || tid <= 0 || tid == self) continue;
++      Thread* found = nullptr;
++      for (Thread* t : threads_) {
++        if (t->tid == tid) found = t;
++      }
++      if (found != nullptr) {
++        found->seen = true;
++        continue;
++      }
++      if (threads_.size() >= max_threads_) continue;
++      perf_event_attr attr;
++      memset(&attr, 0, sizeof(attr));
++      attr.type = PERF_TYPE_SOFTWARE;
++      attr.size = sizeof(attr);
++      attr.config = PERF_COUNT_SW_CPU_CLOCK;
++      attr.freq = 1;
++      attr.sample_freq = hz_;
++      attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID;
++      attr.exclude_kernel = 1;  // user space only: allowed with perf_event_paranoid 2 for the process's own threads
++      attr.exclude_hv = 1;
++      const int fd = static_cast<int>(syscall(__NR_perf_event_open, &attr, static_cast<pid_t>(tid), -1, -1, 8 /* PERF_FLAG_FD_CLOEXEC */));
++      if (fd < 0) {
++        if (errno != ESRCH) {
++          last_error_ = errno;  // permission / unsupported: no point in trying the other threads this round
++          break;
++        }
++        continue;
++      }
++      void* map = mmap(nullptr, (1 + kDataPages) * kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      if (map == MAP_FAILED) {
++        last_error_ = errno;
++        close(fd);
++        break;
++      }
++      threads_.push_back(new Thread{static_cast<pid_t>(tid), fd, map, true});
++    }
++    closedir(dir);
++  }
++  for (size_t i = 0; i < threads_.size();) {
++    Thread* t = threads_[i];
++    if (!t->seen) {
++      munmap(t->map, (1 + kDataPages) * kPageSize);
++      close(t->fd);
++      delete t;
++      threads_[i] = threads_.back();
++      threads_.pop_back();
++    } else {
++      i++;
++    }
++  }
++  return threads_.size();
++}
++
++size_t PerfSampler::Drain(void (*on_sample)(void* arg, uint64_t ip, uint32_t tid), void* arg) {
++  size_t n = 0;
++  for (Thread* t : threads_) {
++    auto* page = static_cast<perf_event_mmap_page*>(t->map);
++    const uint64_t head = __atomic_load_n(&page->data_head, __ATOMIC_ACQUIRE);
++    const uint64_t tail = __atomic_load_n(&page->data_tail, __ATOMIC_RELAXED);
++    const size_t offset = page->data_offset != 0 ? static_cast<size_t>(page->data_offset) : kPageSize;
++    const size_t size = page->data_size != 0 ? static_cast<size_t>(page->data_size) : kDataPages * kPageSize;
++    const uint64_t new_tail = DrainRing(static_cast<const uint8_t*>(t->map) + offset, size, head, tail, [&](uint64_t ip, uint32_t tid) {
++      on_sample(arg, ip, tid);
++      n++;
++    });
++    __atomic_store_n(&page->data_tail, new_tail, __ATOMIC_RELEASE);
++  }
++  return n;
++}
++
++namespace {
++
++struct Stats {
++  std::atomic<uint64_t> samples{0}, resolved{0}, threads{0}, passes{0}, planned{0}, emitted{0}, failed{0};
++  std::atomic<uint64_t> dense_kb{0}, cover_pm{0}, ws_kb{0}, top50_lines{0}, err{0}, lines{0};
++};
++Stats g_stats;
++
++size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  const std::pair<const char*, const std::atomic<uint64_t>*> rows[] = {
++      {"hd_samples", &g_stats.samples}, {"hd_resolved", &g_stats.resolved}, {"hd_threads", &g_stats.threads},   {"hd_passes", &g_stats.passes},
++      {"hd_planned", &g_stats.planned}, {"hd_emitted", &g_stats.emitted},   {"hd_failed", &g_stats.failed},     {"hd_dense_kb", &g_stats.dense_kb},
++      {"hd_cover_pm", &g_stats.cover_pm}, {"hd_ws_kb", &g_stats.ws_kb},     {"hd_top50_lines", &g_stats.top50_lines}, {"hd_lines", &g_stats.lines},
++      {"hd_err", &g_stats.err},
++  };
++  size_t n = 0;
++  for (const auto& row : rows) {
++    if (n == max) break;
++    out[n++] = {row.first, row.second->load(std::memory_order_relaxed)};
++  }
++  return n;
++}
++
++struct Worker {
++  ReemitFn reemit = nullptr;
++  std::recursive_mutex pass_mutex;  // held while a pass re-emits: fork waits for it
++  std::atomic<bool> dead{false};
++  uint64_t dense_bytes = 0;
++  std::unordered_map<GuestAddr, uint8_t> tries;
++  std::unordered_map<uint64_t, uint32_t> lines;  // 64 byte line of the sampled ips (hot area only) in the window: the footprint estimate
++  void (*prev_fork_hook)(bg_gearup_hooks::ForkPhase) = nullptr;
++};
++Worker* GetWorker() {
++  static Worker* worker = new Worker();
++  return worker;
++}
++
++uint64_t NowMs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
++}
++
++void OnSample(void*, uint64_t ip, uint32_t) {
++  g_stats.samples.fetch_add(1, std::memory_order_relaxed);
++  if (GetRegionIndex().Sample(ip)) {
++    g_stats.resolved.fetch_add(1, std::memory_order_relaxed);
++    Worker* w = GetWorker();
++    if (w->lines.size() < (size_t{1} << 18) || w->lines.count(ip >> 6) != 0) w->lines[ip >> 6]++;
++  }
++}
++
++// Line footprint of the window (Chao1 lower bound) and the number of lines that carry half of the samples; then the window restarts.
++void ReportFootprint(Worker* w) {
++  uint64_t f1 = 0, f2 = 0;
++  std::vector<uint32_t> counts;
++  counts.reserve(w->lines.size());
++  for (const auto& [line, count] : w->lines) {
++    f1 += count == 1;
++    f2 += count == 2;
++    counts.push_back(count);
++  }
++  const uint64_t est = Chao1(w->lines.size(), f1, f2);
++  g_stats.lines.store(w->lines.size(), std::memory_order_relaxed);
++  g_stats.ws_kb.store(est * 64 / 1024, std::memory_order_relaxed);
++  size_t k = 0;
++  uint64_t total = 0, acc = 0;
++  for (uint32_t c : counts) total += c;
++  std::sort(counts.begin(), counts.end(), std::greater<uint32_t>());
++  while (k < counts.size() && acc * 2 < total) acc += counts[k++];
++  g_stats.top50_lines.store(k, std::memory_order_relaxed);
++  w->lines.clear();
++}
++
++void RunPass(Worker* w, const Config& cfg) {
++  RegionIndex& index = GetRegionIndex();
++  index.Refresh();
++  std::vector<Region>& regions = index.regions();
++  for (Region& r : regions) {
++    auto it = w->tries.find(r.pc);
++    if (it != w->tries.end() && it->second >= 2) r.movable = false;  // twice refused or stale: leave it
++  }
++  const uint64_t budget = static_cast<uint64_t>(cfg.budget_kb) * 1024;
++  g_stats.passes.fetch_add(1, std::memory_order_relaxed);
++  ReportFootprint(w);
++  if (w->dense_bytes < budget) {
++    PlanParams params;
++    params.top = cfg.top;
++    params.budget = budget - w->dense_bytes;
++    params.min_samples = cfg.min_samples;
++    params.chain_cap = cfg.chain_cap;
++    PlanStats stats;
++    auto successors = [](GuestAddr pc, std::vector<GuestAddr>* out) {
++      if (RegionChains::IsActive()) RegionChains::GetInstance()->Successors(pc, out);
++    };
++    const std::vector<Placement> plan = PlanDense(regions, params, successors, &stats);
++    g_stats.planned.fetch_add(plan.size(), std::memory_order_relaxed);
++    g_stats.cover_pm.store(stats.total_heat != 0 ? stats.placed_heat * 1000 / stats.total_heat : 0, std::memory_order_relaxed);
++    std::lock_guard<std::recursive_mutex> lock(w->pass_mutex);
++    for (const Placement& p : plan) {
++      if (w->dead.load(std::memory_order_relaxed)) break;
++      if (w->reemit(p.pc)) {
++        w->dense_bytes += AlignUp64(p.size, kRegionAlign);
++        g_stats.emitted.fetch_add(1, std::memory_order_relaxed);
++        g_stats.dense_kb.store(w->dense_bytes / 1024, std::memory_order_relaxed);
++      } else {
++        w->tries[p.pc]++;
++        g_stats.failed.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++  }
++  index.Decay();
++}
++
++void* WorkerMain(void*) {
++  prctl(PR_SET_NAME, "berberis-dense");
++  Worker* w = GetWorker();
++  const Config& cfg = GetConfig();
++  PerfSampler sampler(cfg.hz, cfg.max_threads);
++  const uint64_t start = NowMs();
++  uint64_t next_pass = start + cfg.first_ms;
++  uint32_t tick = 0;
++  while (!w->dead.load(std::memory_order_relaxed)) {
++    timespec ts = {0, 100 * 1000 * 1000};
++    nanosleep(&ts, nullptr);
++    {
++      GetRegionIndex().Refresh();
++      sampler.Drain(OnSample, nullptr);
++      if (tick++ % 10 == 0) {
++        g_stats.threads.store(sampler.Rescan(), std::memory_order_relaxed);
++        const int err = sampler.last_error();
++        if (err != 0) {
++          g_stats.err.store(static_cast<uint64_t>(err), std::memory_order_relaxed);
++          if (g_stats.threads.load(std::memory_order_relaxed) == 0) {
++            TRACE("hot_dense: perf_event_open refused (%d), sampler off", err);
++            break;  // nothing is sampled, so nothing to rank: the thread ends
++          }
++        }
++      }
++    }
++    const uint64_t now = NowMs();
++    if (now >= next_pass) {
++      RunPass(w, cfg);
++      next_pass = NowMs() + cfg.period_ms;
++    }
++  }
++  return nullptr;
++}
++
++// Fork: the parent waits for a running pass (the child would inherit the locks the pass holds); the child has no worker.
++void ForkHook(bg_gearup_hooks::ForkPhase phase) {
++  Worker* w = GetWorker();
++  if (phase == bg_gearup_hooks::ForkPhase::kPrepare) {
++    w->pass_mutex.lock();
++  } else {
++    if (phase == bg_gearup_hooks::ForkPhase::kChild) w->dead.store(true, std::memory_order_relaxed);
++    w->pass_mutex.unlock();
++  }
++  if (w->prev_fork_hook != nullptr) w->prev_fork_hook(phase);
++}
++void AtforkPrepare() { ForkHook(bg_gearup_hooks::ForkPhase::kPrepare); }
++void AtforkParent() { ForkHook(bg_gearup_hooks::ForkPhase::kParent); }
++void AtforkChild() { ForkHook(bg_gearup_hooks::ForkPhase::kChild); }
++
++}  // namespace
++
++void Init(ReemitFn reemit) {
++  if (!Enabled()) return;
++  static std::once_flag once;
++  std::call_once(once, [reemit]() {
++    Worker* w = GetWorker();
++    w->reemit = reemit;
++    telemetry::RegisterExtraSource(TelemetrySource);
++    w->prev_fork_hook = bg_gearup_hooks::g_fork_hook.exchange(ForkHook, std::memory_order_acq_rel);
++    pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);
++    // Every signal but the synchronous faults is blocked on the worker: a guest signal must not run its handler on a thread that is no guest thread.
++    sigset_t block, old;
++    sigfillset(&block);
++    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigdelset(&block, sig);
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 1 << 20);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_sigmask(SIG_SETMASK, &block, &old);
++    pthread_t thread;
++    const int rc = pthread_create(&thread, &attr, WorkerMain, nullptr);
++    pthread_sigmask(SIG_SETMASK, &old, nullptr);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) TRACE("hot_dense: pthread_create failed (%d), off", rc);
++  });
++}
++
++}  // namespace berberis::hot_dense
+diff --git a/runtime/arm64/hot_dense.h b/runtime/arm64/hot_dense.h
+new file mode 100644
+index 0000000..d865fc1
+--- /dev/null
++++ b/runtime/arm64/hot_dense.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_ARM64_HOT_DENSE_H_
++#define BERBERIS_RUNTIME_ARM64_HOT_DENSE_H_
++
++// apklayer patch (r14 hotdense): the sampler thread and the pass driver of BERBERIS_HOT_DENSE=on (the pure parts are
++// runtime_primitives/hot_dense.h). A worker thread samples the instruction pointers of the process's threads with perf_event_open (CPU clock,
++// user space only, a ring per thread, no signal is ever delivered), counts them per indexed region and, every period, re-emits the hottest regions
++// into the dense pool in plan order. Nothing starts unless the knob is on and Init is called; when perf_event_open is refused (perf_event_paranoid
++// > 2, seccomp) the sampler stays off and nothing changes.
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::hot_dense {
++
++// Re-emits the lite region at pc into the dense pool (hot_dense::Installing() is set around the translation by the callee) and publishes it.
++// True: the pc now runs from the dense copy.
++using ReemitFn = bool (*)(GuestAddr pc);
++
++// Registers the callback and, with the knob on, starts the worker. Call once, from the translator's init, after bg_gearup::Init (the fork hook
++// chains to the one installed before).
++void Init(ReemitFn reemit);
++
++// Self-sampling with perf_event_open; public for the test. One event + ring per thread of this process.
++class PerfSampler {
++ public:
++  PerfSampler(uint32_t hz, uint32_t max_threads);
++  ~PerfSampler();
++  PerfSampler(const PerfSampler&) = delete;
++  PerfSampler& operator=(const PerfSampler&) = delete;
++
++  // Opens an event for every thread of the process that has none (never the caller's) and closes those whose thread is gone (after a last
++  // drain by the caller). Returns the number of threads sampled now.
++  size_t Rescan();
++  // Reads every ring and calls on_sample(ip, tid). Returns the number of samples.
++  size_t Drain(void (*on_sample)(void* arg, uint64_t ip, uint32_t tid), void* arg);
++  int last_error() const { return last_error_; }  // errno of the last refused perf_event_open (0 = none)
++
++ private:
++  struct Thread;
++  uint32_t hz_;
++  uint32_t max_threads_;
++  int last_error_ = 0;
++  std::vector<Thread*> threads_;
++};
++
++}  // namespace berberis::hot_dense
++
++#endif  // BERBERIS_RUNTIME_ARM64_HOT_DENSE_H_
+diff --git a/runtime/arm64/hot_dense_test.cc b/runtime/arm64/hot_dense_test.cc
+new file mode 100644
+index 0000000..c5abf94
+--- /dev/null
++++ b/runtime/arm64/hot_dense_test.cc
+@@ -0,0 +1,86 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 hotdense): the perf_event self-sampler against a real busy thread. Skipped where perf_event_open is refused (the sampler is
++// best effort by design: the runtime then runs as without the knob).
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdint>
++#include <thread>
++
++#include "hot_dense.h"
++
++namespace berberis::hot_dense {
++
++namespace {
++
++[[gnu::noinline]] uint64_t Spin(std::atomic<bool>* stop) {
++  uint64_t x = 1;
++  while (!stop->load(std::memory_order_relaxed)) {
++    for (int i = 0; i < 1000; i++) x = x * 6364136223846793005ull + 1442695040888963407ull;
++  }
++  return x;
++}
++
++struct Seen {
++  uint64_t in_spin = 0;
++  uint64_t total = 0;
++  uint64_t spin_begin = 0;
++  uint64_t spin_end = 0;
++  uint32_t tid = 0;
++};
++
++TEST(HotDenseSampler, SamplesABusyThread) {
++  std::atomic<bool> stop{false};
++  std::thread busy([&] { (void)Spin(&stop); });
++  PerfSampler sampler(999, 16);
++  const size_t threads = sampler.Rescan();
++  if (threads == 0) {
++    stop = true;
++    busy.join();
++    fprintf(stderr, "perf_event_open refused (errno %d): skipped\n", sampler.last_error());
++    GTEST_SKIP();
++  }
++  Seen seen;
++  seen.spin_begin = reinterpret_cast<uint64_t>(&Spin);
++  seen.spin_end = seen.spin_begin + 256;  // the loop is a few dozen bytes
++  for (int round = 0; round < 40 && seen.total < 20; round++) {
++    // Run for a while on this thread too, so a slow timer still gives samples.
++    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
++    while (std::chrono::steady_clock::now() < until) {
++    }
++    sampler.Drain(
++        [](void* arg, uint64_t ip, uint32_t tid) {
++          auto* s = static_cast<Seen*>(arg);
++          s->total++;
++          if (ip >= s->spin_begin && ip < s->spin_end) s->in_spin++;
++          s->tid = tid;
++        },
++        &seen);
++  }
++  stop = true;
++  busy.join();
++  EXPECT_GT(seen.total, 0u);
++  EXPECT_GT(seen.in_spin, seen.total / 2);  // almost every sample of the busy thread is in its loop
++}
++
++}  // namespace
++
++}  // namespace berberis::hot_dense
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index d4edaf4..26133a4 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/hot_dense.h"  // apklayer patch (r14 hotdense)
+ #include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (0171)
+ #include "berberis/runtime_primitives/profiler_interface.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -60,8 +61,12 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   // apklayer patch (0124): heavy (gear-up) code goes to the hot pool (the default pool when code_placement has `nohot`). Recovery lookups cover it.
+   // apklayer patch (0171): "lite_hot" is lite code of a region that proved hot (re-emitted at gear-up): hot pool while the hot area has room.
+   const bool heavy = strcmp(prefix, "heavy") == 0;
+-  const bool lite_hot = strcmp(prefix, "lite_hot") == 0 && HotAreaHasRoom();
+-  auto* pool = (heavy || lite_hot) ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
++  const bool lite_hot_prefix = strcmp(prefix, "lite_hot") == 0;  // apklayer patch (r14 hotdense)
++  // apklayer patch (r14 hotdense): the re-emission of a hot region (BERBERIS_HOT_DENSE=on, hot_dense::Installing() set by its worker) goes to the dense pool,
++  // which has a budget of its own (not counted in the hot area's).
++  const bool dense = lite_hot_prefix && hot_dense::Installing();
++  const bool lite_hot = lite_hot_prefix && !dense && HotAreaHasRoom();
++  auto* pool = dense ? GetDenseCodePoolInstance() : (heavy || lite_hot) ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
+   // apklayer patch (0149): over the cap the region is not installed (null address): every caller then runs it interpreted, like a failed mapping.
+   // Code already installed stays valid. Only the translation pools count; wrapper and trampoline pools are never refused.
+   const CapKind cap_kind = CapKindOfPrefix(prefix);  // apklayer patch (capevict)
+@@ -78,6 +83,11 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   if ((heavy || lite_hot) && host_code != kNullHostCodeAddr) {
+     HotAreaBytes().fetch_add(region_size, std::memory_order_relaxed);
+   }
++  // apklayer patch (r14 hotdense): every region of the hot area is indexed for the sampler (a load of a constant when the knob is off). The lite regions of
++  // the default pool that proved hot (HotAreaHasRoom() false: lite_hot_prefix without lite_hot) count too.
++  if (host_code != kNullHostCodeAddr && (heavy || lite_hot_prefix)) {
++    hot_dense::NoteInstall(static_cast<uint64_t>(host_code), region_size, pc, !heavy, dense);
++  }
+   ProfilerLogGeneratedCode(AsHostCode(host_code), region_size, pc, size, prefix);
+   if (cold_code != kNullHostCodeAddr) {
+     ProfilerLogGeneratedCode(AsHostCode(cold_code), machine_code->cold_size(), pc, size, "lite_cold");
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 4751531..55999df 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -17,6 +17,7 @@
+ #include "translator.h"
+ 
+ #include "bg_gearup.h"  // apklayer patch (0173)
++#include "hot_dense.h"  // apklayer patch (r14 hotdense)
+ #include "dump_hook.h"  // apklayer patch (0083)
+ #include "eager_translate.h"  // apklayer patch (load merge)
+ #include "func_map.h"    // apklayer patch (0166)
+@@ -66,6 +67,7 @@
+ #include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/hot_dense.h"  // apklayer patch (r14 hotdense)
+ #include "berberis/runtime_primitives/hot_order.h"  // apklayer patch (0187)
+ #include "berberis/runtime_primitives/hot_relocate.h"  // apklayer patch (0171)
+ #include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0162)
+@@ -171,6 +173,8 @@ static uint32_t TierColdProbe(uintptr_t pc) {
+ // Set on the guest thread by the counter handler when the settle was forced by the heavy byte cap (not a property of the region).
+ static thread_local bool g_tier_memory_no_record = false;
+ 
++static bool DenseReemit(GuestAddr pc);  // apklayer patch (r14 hotdense): defined after GearUpTranslate
++
+ void InitTranslatorArch() {
+   tier_memory::SetColdProbe(&TierColdProbe);  // apklayer patch (0194)
+   HeavyTbiLazyArm();  // apklayer patch (0227): the fault path of the lazy TBI fix-up exists from here on (BERBERIS_HEAVY_TBI_LAZY=off disables)
+@@ -191,6 +195,7 @@ void InitTranslatorArch() {
+   if (SpeculativeTranslateHint != nullptr) hot_list::SetSink(&SpeculativeTranslateHint);  // apklayer patch (0156)
+   if (g_translation_mode == TranslationMode::kTwoGear) {
+     bg_gearup::Init(GearUpTranslate);  // apklayer patch (0173): no thread before the first gear-up
++    hot_dense::Init(DenseReemit);  // apklayer patch (r14 hotdense): a no-op unless BERBERIS_HOT_DENSE=on; after bg_gearup::Init (the fork hook chains to its hook)
+   }
+ }
+ 
+@@ -781,6 +786,38 @@ bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCode
+   return GearUpTranslateEx(pc, false, piece, size, kind);
+ }
+ 
++// apklayer patch (r14 hotdense): the hot_dense worker's re-emission. The lite region at pc (its settled hot copy) is translated again, exactly as the
++// gear-up's settled lite code is (same params, hot copy flag), but installed in the dense pool, and published like a background gear-up: PublishGearUp
++// swaps the slot under the cache lock and RegionChains re-points every chain site that targeted the old copy (the old copy stays valid for threads inside it).
++// False (nothing changed): not a lite region any more (heavy, invalidated), the translation failed or was refused, the entry changed meanwhile.
++// Runs on the worker, so under the fault guard like the background gear-up (the guest code may be unmapped meanwhile).
++static bool DenseReemit(GuestAddr pc) {
++  if (CodeGrowthBlocked()) return false;
++  auto* cache = TranslationCache::GetInstance();
++  TranslationCache::GearUpInfo info;
++  HostCodeAddr lite_code;
++  uint32_t guest_size;
++  // The counter is passed back unchanged (it only gives BeginBackgroundGearUp the lite code address of the slot).
++  if (!cache->GetGearUpInfo(pc, &info) || !cache->BeginBackgroundGearUp(pc, info.counter, &lite_code, &guest_size)) return false;
++  bool ok = false;
++  HostCodePiece piece{};
++  size_t size = 0;
++  GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kInterpreted;
++  const bool finished = bg_gearup_hooks::RunGuarded([&] {
++    hot_dense::Installing() = true;
++    LayoutTranslatingHotCopy() = true;
++    LiteTranslateParams params;
++    params.allow_in_region_loops = true;  // as GearUpTranslateEx's settled lite code
++    std::tie(ok, piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
++    LayoutTranslatingHotCopy() = false;
++    hot_dense::Installing() = false;
++  });
++  hot_dense::Installing() = false;  // also after a guarded abort
++  LayoutTranslatingHotCopy() = false;
++  if (!finished || !ok || size == 0 || size > UINT32_MAX || kind != GuestCodeEntry::Kind::kLiteTranslated || piece.code == kNullHostCodeAddr) return false;
++  return cache->PublishGearUp(pc, lite_code, static_cast<uint32_t>(size), kind, piece);
++}
++
+ // apklayer patch (0196): the first dispatch to a pc whose lite/heavy region was invalidated by an icache flush / munmap / mprotect of code (parked as
+ // "stale" by TranslationCache::InvalidateGuestRange(keep_content)): when its guest bytes hash the same as when it was built, the same host code is
+ // published again (the entry, locked by the caller, is consumed: true). Otherwise the stale region is dropped and the caller translates as before.
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index 64d042f..02852a4 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/runtime_primitives/code_pool.h"
+ 
++#include <atomic>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -48,6 +49,7 @@ void ResetAllExecRegions() {
+   if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) {
+     GetHotCodePoolInstance()->ResetExecRegion();
+   }
++  if (auto* dense = PeekDenseCodePoolInstance()) dense->ResetExecRegion();  // apklayer patch (r14 hotdense)
+   GetFunctionWrapperCodePoolInstance()->ResetExecRegion();
+ }
+ 
+@@ -56,6 +58,7 @@ void CodeEpochReclaimAction(uintptr_t begin, size_t size, bool poison) {
+   GetDefaultCodePoolInstance()->EraseRecovery(begin, size);
+   GetColdCodePoolInstance()->EraseRecovery(begin, size);
+   if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) GetHotCodePoolInstance()->EraseRecovery(begin, size);
++  if (auto* dense = PeekDenseCodePoolInstance()) dense->EraseRecovery(begin, size);  // apklayer patch (r14 hotdense)
+   if (poison) ExecRegion::FillBytes(reinterpret_cast<void*>(begin), 0xCC, size);
+   GetDefaultCodePoolInstance()->ReclaimRange(begin, size);  // apklayer patch (poolgap): BERBERIS_POOL_REUSE=dead hands the space out again
+ }
+@@ -83,6 +86,18 @@ CodePool<ExecRegionAnonymousFactory>* GetHotCodePoolInstance() {
+   return g_hot_code_pool;
+ }
+ 
++// apklayer patch (r14 hotdense): 64 byte aligned plain bump pool (no lanes, no packing): one thread (the hot_dense worker) adds to it, so the regions
++// of a plan are contiguous in plan order. The pointer is published after the pool exists.
++static std::atomic<CodePool<ExecRegionAnonymousFactory>*> g_dense_code_pool{nullptr};
++
++CodePool<ExecRegionAnonymousFactory>* GetDenseCodePoolInstance() {
++  static std::once_flag once;
++  std::call_once(once, []() { g_dense_code_pool.store(NewForever<CodePool<ExecRegionAnonymousFactory>>(), std::memory_order_release); });
++  return g_dense_code_pool.load(std::memory_order_acquire);
++}
++
++CodePool<ExecRegionAnonymousFactory>* PeekDenseCodePoolInstance() { return g_dense_code_pool.load(std::memory_order_acquire); }
++
+ #if defined(__BIONIC__)
+ CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance() {
+   static auto* g_code_pool = NewForever<CodePool<ExecRegionElfBackedFactory>>();
+diff --git a/runtime_primitives/hot_dense_test.cc b/runtime_primitives/hot_dense_test.cc
+new file mode 100644
+index 0000000..676047a
+--- /dev/null
++++ b/runtime_primitives/hot_dense_test.cc
+@@ -0,0 +1,338 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 hotdense)
++
++#include "gtest/gtest.h"
++
++#include <cstring>
++#include <map>
++#include <set>
++#include <vector>
++
++#include "berberis/runtime_primitives/hot_dense.h"
++
++namespace berberis::hot_dense {
++
++namespace {
++
++Region R(uint64_t host, uint32_t size, uint32_t heat, GuestAddr pc, bool movable = true, bool dense = false) {
++  return {host, size, heat, pc, movable, dense};
++}
++
++TEST(HotDense, Parse) {
++  EXPECT_FALSE(ParseConfig(nullptr).on);
++  EXPECT_FALSE(ParseConfig("off").on);
++  EXPECT_FALSE(ParseConfig("0").on);
++  EXPECT_FALSE(ParseConfig("").on);
++  EXPECT_TRUE(ParseConfig("on").on);
++  Config c = ParseConfig("on,top=100,budget_kb=512 hz=99,min=5,chain=4096,threads=8,first_ms=1,period_ms=2");
++  EXPECT_TRUE(c.on);
++  EXPECT_EQ(c.top, 100u);
++  EXPECT_EQ(c.budget_kb, 512u);
++  EXPECT_EQ(c.hz, 99u);
++  EXPECT_EQ(c.min_samples, 5u);
++  EXPECT_EQ(c.chain_cap, 4096u);
++  EXPECT_EQ(c.max_threads, 8u);
++  EXPECT_EQ(c.first_ms, 1u);
++  EXPECT_EQ(c.period_ms, 2u);
++  EXPECT_EQ(ParseConfig("on,top=0").top, 4096u);      // 0 and junk keep the default
++  EXPECT_EQ(ParseConfig("on,hz=999999").hz, 499u);    // out of range
++  EXPECT_EQ(ParseConfig("on,topx=7").top, 4096u);     // unknown key
++}
++
++TEST(HotDense, IndexFindSampleDecay) {
++  RegionIndex index;
++  ASSERT_TRUE(index.Add(0x3000, 100, 0xc, true, false));
++  ASSERT_TRUE(index.Add(0x1000, 256, 0xa, true, false));
++  ASSERT_TRUE(index.Add(0x2000, 64, 0xb, false, false));
++  index.Refresh();
++  ASSERT_EQ(index.regions().size(), 3u);
++  EXPECT_EQ(index.regions()[0].host, 0x1000u);  // sorted by host
++  EXPECT_EQ(index.Find(0x0fff), -1);
++  EXPECT_EQ(index.Find(0x1000), 0);
++  EXPECT_EQ(index.Find(0x10ff), 0);
++  EXPECT_EQ(index.Find(0x1100), -1);  // past the end: a gap between regions
++  EXPECT_EQ(index.Find(0x203f), 1);
++  EXPECT_EQ(index.Find(0x3063), 2);
++  EXPECT_EQ(index.Find(0x3064), -1);
++  EXPECT_FALSE(index.Sample(0x5000));
++  for (int i = 0; i < 6; i++) EXPECT_TRUE(index.Sample(0x1010));
++  EXPECT_EQ(index.regions()[0].heat, 6u);
++  // A later refresh keeps the heat of what was there and merges the new regions.
++  index.Add(0x1800, 32, 0xd, true, false);
++  index.Refresh();
++  ASSERT_EQ(index.regions().size(), 4u);
++  EXPECT_EQ(index.regions()[0].heat, 6u);
++  EXPECT_EQ(index.regions()[1].pc, 0xdu);
++  index.Decay();
++  EXPECT_EQ(index.regions()[0].heat, 3u);
++}
++
++TEST(HotDense, IndexCap) {
++  RegionIndex index;
++  for (size_t i = 0; i < RegionIndex::kMaxRegions; i++) ASSERT_TRUE(index.Add(i * 64, 32, i * 4, true, false));
++  EXPECT_FALSE(index.Add(0xfffffff0, 32, 0x10, true, false));
++  EXPECT_EQ(index.dropped(), 1u);
++}
++
++// Regions pc 0x100.. with the given sizes and heat, scattered through a 34 MB "hot pool" (the layout gear-up order gives).
++std::vector<Region> Scattered(const std::vector<std::pair<uint32_t, uint32_t>>& size_heat) {
++  std::vector<Region> out;
++  for (size_t i = 0; i < size_heat.size(); i++) {
++    out.push_back(R(0x10000000 + i * 4096, size_heat[i].first, size_heat[i].second, 0x100 + i * 4));
++  }
++  return out;
++}
++
++TEST(HotDense, PlanOrderIsHeatOrderWithoutSuccessors) {
++  auto regions = Scattered({{100, 5}, {200, 50}, {300, 20}, {64, 9}});
++  PlanParams params;
++  PlanStats stats;
++  auto plan = PlanDense(regions, params, nullptr, &stats);
++  ASSERT_EQ(plan.size(), 4u);
++  EXPECT_EQ(plan[0].pc, 0x104u);  // heat 50
++  EXPECT_EQ(plan[1].pc, 0x108u);  // 20
++  EXPECT_EQ(plan[2].pc, 0x10cu);  // 9
++  EXPECT_EQ(plan[3].pc, 0x100u);  // 5
++  // 64 byte grid, back to back, no overlap, monotonically increasing.
++  uint64_t end = 0;
++  for (const Placement& p : plan) {
++    EXPECT_EQ(p.offset % kRegionAlign, 0u);
++    EXPECT_GE(p.offset, end);
++    EXPECT_LT(p.offset - end, kRegionAlign);  // only the grid padding between two regions
++    end = p.offset + p.size;
++  }
++  EXPECT_EQ(stats.bytes, end);
++  EXPECT_EQ(stats.candidates, 4u);
++  EXPECT_EQ(stats.placed_heat, 84u);
++  EXPECT_EQ(stats.total_heat, 84u);
++  EXPECT_EQ(stats.huge_pages, 1u);
++}
++
++TEST(HotDense, PlanChainSuccessorFollowsItsPredecessor) {
++  // 0x100 (heat 100) -> {0x104 (heat 5), 0x108 (heat 30)}; 0x108 -> 0x10c (heat 2, below min_samples 3 but selectable? no: not a candidate).
++  // 0x110 (heat 60) is unrelated and hotter than 0x108.
++  auto regions = Scattered({{128, 100}, {128, 5}, {128, 30}, {128, 2}, {128, 60}});
++  std::map<GuestAddr, std::vector<GuestAddr>> graph = {{0x100, {0x104, 0x108}}, {0x108, {0x10c}}, {0x104, {0x100}}};
++  auto succ = [&](GuestAddr pc, std::vector<GuestAddr>* out) {
++    auto it = graph.find(pc);
++    if (it != graph.end()) *out = it->second;
++  };
++  PlanParams params;
++  PlanStats stats;
++  auto plan = PlanDense(regions, params, succ, &stats);
++  ASSERT_EQ(plan.size(), 4u);  // 0x10c has heat 2 < min 3
++  // Chain 0: 0x100, then its hottest candidate successor 0x108 (not 0x104), then 0x108 has no candidate successor, so the chain ends.
++  EXPECT_EQ(plan[0].pc, 0x100u);
++  EXPECT_EQ(plan[1].pc, 0x108u);
++  EXPECT_EQ(plan[0].chain_id, plan[1].chain_id);
++  EXPECT_EQ(plan[1].offset, plan[0].offset + 128);  // adjacent
++  // Chain 1: 0x110 (heat 60) starts the next chain even though 0x104 is a successor of 0x100: the heads go by heat.
++  EXPECT_EQ(plan[2].pc, 0x110u);
++  EXPECT_NE(plan[2].chain_id, plan[1].chain_id);
++  // Chain 2: 0x104 (heat 5): its successor 0x100 is placed already.
++  EXPECT_EQ(plan[3].pc, 0x104u);
++  EXPECT_EQ(stats.chains, 3u);
++}
++
++TEST(HotDense, PlanChainCycleAndSelfLoop) {
++  auto regions = Scattered({{64, 10}, {64, 10}, {64, 10}});
++  std::map<GuestAddr, std::vector<GuestAddr>> graph = {{0x100, {0x100, 0x104}}, {0x104, {0x108}}, {0x108, {0x100, 0x104}}};
++  auto succ = [&](GuestAddr pc, std::vector<GuestAddr>* out) { *out = graph[pc]; };
++  PlanParams params;
++  auto plan = PlanDense(regions, params, succ, nullptr);
++  ASSERT_EQ(plan.size(), 3u);
++  std::set<GuestAddr> pcs;
++  for (auto& p : plan) pcs.insert(p.pc);
++  EXPECT_EQ(pcs.size(), 3u);  // each once
++  EXPECT_EQ(plan[0].chain_id, plan[2].chain_id);  // one chain 0x100, 0x104, 0x108
++}
++
++TEST(HotDense, PlanChainCap) {
++  std::vector<std::pair<uint32_t, uint32_t>> sh(8, {1000, 10});
++  auto regions = Scattered(sh);
++  auto succ = [&](GuestAddr pc, std::vector<GuestAddr>* out) { out->push_back(pc + 4); };
++  PlanParams params;
++  params.chain_cap = 4096;  // 1024 bytes per region on the grid: four per chain
++  PlanStats stats;
++  auto plan = PlanDense(regions, params, succ, &stats);
++  ASSERT_EQ(plan.size(), 8u);
++  EXPECT_EQ(stats.chains, 2u);
++  EXPECT_EQ(plan[3].chain_id, plan[0].chain_id);
++  EXPECT_NE(plan[4].chain_id, plan[0].chain_id);
++}
++
++TEST(HotDense, PlanBudgetTopAndMin) {
++  std::vector<std::pair<uint32_t, uint32_t>> sh;
++  for (uint32_t i = 0; i < 100; i++) sh.push_back({300, 100 - i});  // pc order = heat order
++  auto regions = Scattered(sh);
++  PlanParams params;
++  params.top = 10;
++  EXPECT_EQ(PlanDense(regions, params, nullptr, nullptr).size(), 10u);
++  params.top = 1000;
++  params.budget = 20 * 320;  // 300 -> 320 on the grid
++  PlanStats stats;
++  auto plan = PlanDense(regions, params, nullptr, &stats);
++  EXPECT_EQ(plan.size(), 20u);
++  EXPECT_LE(stats.bytes, params.budget);
++  EXPECT_EQ(plan.front().pc, 0x100u);  // the hottest are the ones kept
++  params.budget = uint64_t{1} << 30;
++  params.min_samples = 91;
++  EXPECT_EQ(PlanDense(regions, params, nullptr, nullptr).size(), 10u);  // heat 100..91
++}
++
++TEST(HotDense, PlanSkipsDenseUnmovableAndMergesCopies) {
++  std::vector<Region> regions = {
++      R(0x1000, 100, 8, 0x100),               // old lite copy of 0x100
++      R(0x2000, 120, 9, 0x100),               // its gear-up copy: one candidate with the sum 17 and the larger size
++      R(0x3000, 100, 50, 0x200, false),       // heavy: stays
++      R(0x4000, 100, 40, 0x300, true, true),  // already re-emitted: stays
++      R(0x5000, 100, 4, 0x400),
++  };
++  PlanParams params;
++  PlanStats stats;
++  auto plan = PlanDense(regions, params, nullptr, &stats);
++  ASSERT_EQ(plan.size(), 2u);
++  EXPECT_EQ(plan[0].pc, 0x100u);
++  EXPECT_EQ(plan[0].heat, 17u);
++  EXPECT_EQ(plan[0].size, 120u);
++  EXPECT_EQ(plan[1].pc, 0x400u);
++  EXPECT_EQ(stats.total_heat, 8u + 9 + 50 + 40 + 4);
++  EXPECT_EQ(plan[1].offset, 128u);  // 120 rounded to the grid
++}
++
++TEST(HotDense, PlanIsDeterministic) {
++  std::vector<std::pair<uint32_t, uint32_t>> sh;
++  for (uint32_t i = 0; i < 200; i++) sh.push_back({64 + (i * 37) % 700, 3 + (i * 11) % 7});  // many equal heats
++  auto regions = Scattered(sh);
++  auto succ = [&](GuestAddr pc, std::vector<GuestAddr>* out) {
++    out->push_back(pc + 8);
++    out->push_back(pc + 40);
++  };
++  PlanParams params;
++  auto a = PlanDense(regions, params, succ, nullptr);
++  std::reverse(regions.begin(), regions.end());
++  auto b = PlanDense(regions, params, succ, nullptr);
++  ASSERT_EQ(a.size(), b.size());
++  for (size_t i = 0; i < a.size(); i++) {
++    EXPECT_EQ(a[i].pc, b[i].pc);
++    EXPECT_EQ(a[i].offset, b[i].offset);
++  }
++}
++
++// Model of the publication contract the real driver relies on (TranslationCache::PublishGearUp + RegionChains): every chain site that targets a pc
++// is re-pointed to the pc's new copy when the copy is published, and a new copy's own sites are linked to the current host of their targets. The
++// re-emission of the whole plan in plan order must leave every site on the newest copy of its target, whatever the order.
++struct ChainModel {
++  std::map<GuestAddr, uint64_t> host;                                 // slot: pc -> current copy
++  std::map<GuestAddr, std::vector<GuestAddr>> targets;                // static successors of each pc
++  std::map<std::pair<GuestAddr, GuestAddr>, uint64_t> site_host;      // (owner pc, target pc) -> host the site jumps to
++  void Publish(GuestAddr pc, uint64_t new_host) {
++    host[pc] = new_host;
++    for (GuestAddr t : targets[pc]) site_host[{pc, t}] = host.count(t) ? host[t] : 0;  // the new copy's sites
++    for (auto& [key, h] : site_host) {
++      if (key.second == pc) h = new_host;  // predecessors' sites, wherever their copies are
++    }
++  }
++};
++
++TEST(HotDense, ChainsStayConsistentThroughTheWholePlan) {
++  std::vector<std::pair<uint32_t, uint32_t>> sh;
++  for (uint32_t i = 0; i < 64; i++) sh.push_back({100 + i, 3 + (i * 7) % 40});
++  auto regions = Scattered(sh);
++  ChainModel model;
++  for (const Region& r : regions) model.host[r.pc] = r.host;
++  for (const Region& r : regions) {
++    model.targets[r.pc] = {r.pc + 4 * 3, r.pc + 4 * 5, r.pc};  // two forward edges and a self loop; some point past the last region
++    for (GuestAddr t : model.targets[r.pc]) model.site_host[{r.pc, t}] = model.host.count(t) ? model.host[t] : 0;
++  }
++  // Sites to pcs that do not exist stay 0; fix the model's initial state after all hosts are known.
++  for (auto& [key, h] : model.site_host) h = model.host.count(key.second) ? model.host[key.second] : 0;
++  auto succ = [&](GuestAddr pc, std::vector<GuestAddr>* out) { *out = model.targets[pc]; };
++  PlanParams params;
++  auto plan = PlanDense(regions, params, succ, nullptr);
++  ASSERT_FALSE(plan.empty());
++  const uint64_t dense_base = 0x40000000;
++  for (const Placement& p : plan) model.Publish(p.pc, dense_base + p.offset);
++  for (auto& [key, h] : model.site_host) {
++    const GuestAddr target = key.second;
++    ASSERT_EQ(h, model.host.count(target) ? model.host[target] : 0u);
++  }
++  // Every re-emitted region now lives in the dense area, inside the plan's span, on the grid.
++  std::set<uint64_t> seen;
++  for (const Placement& p : plan) {
++    EXPECT_EQ(model.host[p.pc] % kRegionAlign, 0u);
++    EXPECT_TRUE(seen.insert(model.host[p.pc]).second);
++  }
++}
++
++TEST(HotDense, Estimators) {
++  EXPECT_EQ(Chao1(100, 40, 10), 100u + 1600 / 20);
++  EXPECT_EQ(Chao1(100, 3, 0), 103u);  // bias corrected: f1 (f1 - 1) / 2
++  EXPECT_EQ(Chao1(100, 0, 0), 100u);
++  std::vector<uint32_t> counts = {50, 25, 15, 5, 3, 1, 1};  // total 100
++  EXPECT_EQ(CoveragePerMille(counts, 1), 500u);
++  EXPECT_EQ(CoveragePerMille(counts, 3), 900u);
++  EXPECT_EQ(CoveragePerMille(counts, 100), 1000u);
++  EXPECT_EQ(CoveragePerMille({}, 3), 0u);
++  // The working set of Endfield's plan: 4096 regions of the mean size 363 bytes (384 on the 64 byte grid) = 1.5 MiB.
++  EXPECT_EQ(WorkingSetBytes(4096, 363), 4096u * 384);
++}
++
++// A perf ring: header {u32 type, u16 misc, u16 size} then ip, pid, tid.
++void Put(std::vector<uint8_t>* ring, uint64_t pos, uint32_t type, uint64_t ip, uint32_t tid, uint16_t size = 32) {
++  const size_t mask = ring->size() - 1;
++  uint8_t rec[32] = {};
++  memcpy(rec, &type, 4);
++  memcpy(rec + 6, &size, 2);
++  memcpy(rec + 8, &ip, 8);
++  uint32_t pid = 1;
++  memcpy(rec + 16, &pid, 4);
++  memcpy(rec + 20, &tid, 4);
++  for (size_t i = 0; i < size && i < 32; i++) (*ring)[(pos + i) & mask] = rec[i];
++}
++
++TEST(HotDense, RingDrain) {
++  std::vector<uint8_t> ring(128);  // four 32 byte records
++  Put(&ring, 0, 9, 0x1111, 7);
++  Put(&ring, 32, 9, 0x2222, 8);
++  Put(&ring, 64, 13 /* not a sample */, 0x3333, 9);
++  std::vector<std::pair<uint64_t, uint32_t>> got;
++  auto cb = [&](uint64_t ip, uint32_t tid) { got.push_back({ip, tid}); };
++  EXPECT_EQ(DrainRing(ring.data(), ring.size(), 96, 0, cb), 96u);
++  ASSERT_EQ(got.size(), 2u);
++  EXPECT_EQ(got[0].first, 0x1111u);
++  EXPECT_EQ(got[1].second, 8u);
++  // A record that wraps the end: tail at 112, the record covers 112..143.
++  got.clear();
++  Put(&ring, 112, 9, 0xabcdef, 5);
++  EXPECT_EQ(DrainRing(ring.data(), ring.size(), 144, 112, cb), 144u);
++  ASSERT_EQ(got.size(), 1u);
++  EXPECT_EQ(got[0].first, 0xabcdefu);
++  EXPECT_EQ(got[0].second, 5u);
++  // An incomplete record at the head is left for the next call; an overrun (head - tail > size) is skipped whole.
++  got.clear();
++  EXPECT_EQ(DrainRing(ring.data(), ring.size(), 100, 96, cb), 96u);
++  EXPECT_TRUE(got.empty());
++  EXPECT_EQ(DrainRing(ring.data(), ring.size(), 1000, 0, cb), 1000u);
++  EXPECT_TRUE(got.empty());
++  EXPECT_EQ(DrainRing(ring.data(), 100, 64, 0, cb), 64u);  // not a power of two
++}
++
++}  // namespace
++
++}  // namespace berberis::hot_dense
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index ef1b72e..a79b680 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -638,6 +638,10 @@ void ResetAllExecRegions();
+ // apklayer patch (0124): pool of heavy (gear-up) code, so it sits in its own contiguous run of regions. With code_placement `nohot`/`off` it is
+ // the default pool itself.
+ [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetHotCodePoolInstance();
++// apklayer patch (r14 hotdense): the dense pool holds the re-emitted hottest regions back to back (hot_dense.h). Created by the first Get (a pool maps
++// its first region when it is made); Peek is nullptr until then, so code that only enumerates the pools does not create it.
++[[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetDenseCodePoolInstance();
++[[nodiscard]] CodePool<ExecRegionAnonymousFactory>* PeekDenseCodePoolInstance();
+ 
+ #if defined(__BIONIC__)
+ [[nodiscard]] CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance();
+@@ -649,6 +653,7 @@ void ResetAllExecRegions();
+ inline size_t TranslationPoolsUsedBytes() {
+   size_t used = GetDefaultCodePoolInstance()->GetTotalSize() + GetColdCodePoolInstance()->GetTotalSize();
+   if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) used += GetHotCodePoolInstance()->GetTotalSize();
++  if (auto* dense = PeekDenseCodePoolInstance()) used += dense->GetTotalSize();  // apklayer patch (r14 hotdense)
+   return used;
+ }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_dense.h b/runtime_primitives/include/berberis/runtime_primitives/hot_dense.h
+new file mode 100644
+index 0000000..14deec5
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_dense.h
+@@ -0,0 +1,384 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 hotdense): hot-set densification. The pure parts (header only, no thread, no syscall): the knob, the index of the regions
++// that live in the hot area, the heat they collect from sampled instruction pointers, the placement plan and the estimators the telemetry reports.
++// The sampler thread and the re-emission driver are runtime/arm64/hot_dense.cc.
++//
++// Why: gear-up order is not execution order. Endfield's hot pool is 34 MB (103k regions, mean 363 bytes) but the instruction lines that carry the
++// cycles are few (perf sample of b32-proxy2: 50% of the samples in 53 KB of lines, 80% in 0.26 MB, a Chao1 lower bound of ~1.3 MB of executed
++// lines in the hot chunks), scattered thinly (3.6 sampled lines per touched 4 KiB page). BERBERIS_HOT_DENSE=on re-emits the few thousand hottest
++// regions, hottest first and each followed by its hottest chain successor, back to back into a pool of their own (2 MiB aligned, 64 byte regions).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOT_DENSE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOT_DENSE_H_
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::hot_dense {
++
++struct Config {
++  bool on = false;             // default OFF: it re-translates regions and runs a sampler (not provably free)
++  uint32_t top = 4096;         // regions re-emitted at most (4096 * 363 B = 1.5 MB)
++  uint32_t budget_kb = 2048;   // bytes of the dense area (a quarter of the L2 + L3 slice a core can count on; fits one 2 MiB page)
++  uint32_t first_ms = 60000;   // first pass: after the load phase has settled the first gear-ups
++  uint32_t period_ms = 30000;  // later passes (each re-ranks with the decayed heat and fills what is left of the budget)
++  uint32_t min_samples = 3;    // a region with fewer (decayed) samples in the window is not hot
++  uint32_t hz = 499;           // perf sampling frequency per thread (CPU clock; ~0.1% of a core per busy thread)
++  uint32_t chain_cap = 16384;  // bytes of one chain (a region and its hottest successors)
++  uint32_t max_threads = 96;   // threads sampled at the same time (68 KB of ring each: 6.5 MB at the cap)
++};
++
++inline bool ParseUint(const char* p, uint32_t* out) {
++  char* end = nullptr;
++  unsigned long v = strtoul(p, &end, 10);
++  if (end == p || v == 0 || v > (1ul << 30)) return false;
++  *out = static_cast<uint32_t>(v);
++  return true;
++}
++
++// berberis.hot_dense / BERBERIS_HOT_DENSE: `off`/`0`/unset = off; a list (separated by , or space): on, top=N, budget_kb=N, first_ms=N, period_ms=N,
++// min=N, hz=N, chain=N (bytes), threads=N.
++inline Config ParseConfig(const char* value) {
++  Config cfg;
++  if (value == nullptr || strcmp(value, "off") == 0 || strcmp(value, "0") == 0 || *value == '\0') return cfg;
++  const char* p = value;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ') p++;
++    const char* end = p;
++    while (*end != '\0' && *end != ',' && *end != ' ') end++;
++    const size_t n = static_cast<size_t>(end - p);
++    auto key = [&](const char* k) { return strlen(k) < n && strncmp(p, k, strlen(k)) == 0 && p[strlen(k)] == '='; };
++    uint32_t v = 0;
++    if (n == 2 && strncmp(p, "on", 2) == 0) {
++      cfg.on = true;
++    } else if (key("top") && ParseUint(p + 4, &v)) {
++      cfg.top = v;
++    } else if (key("budget_kb") && ParseUint(p + 10, &v)) {
++      cfg.budget_kb = v;
++    } else if (key("first_ms") && ParseUint(p + 9, &v)) {
++      cfg.first_ms = v;
++    } else if (key("period_ms") && ParseUint(p + 10, &v)) {
++      cfg.period_ms = v;
++    } else if (key("min") && ParseUint(p + 4, &v)) {
++      cfg.min_samples = v;
++    } else if (key("hz") && ParseUint(p + 3, &v) && v <= 4000) {
++      cfg.hz = v;
++    } else if (key("chain") && ParseUint(p + 6, &v)) {
++      cfg.chain_cap = v;
++    } else if (key("threads") && ParseUint(p + 8, &v) && v <= 512) {
++      cfg.max_threads = v;
++    }
++    p = end;
++  }
++  return cfg;
++}
++
++inline const Config& GetConfig() {
++  static const Config cfg = []() {
++    static const ConfigStr config("BERBERIS_HOT_DENSE", "berberis.hot_dense");
++    return ParseConfig(config.get());
++  }();
++  return cfg;
++}
++inline bool Enabled() { return GetConfig().on; }
++
++// Set (thread_local) by the re-emission around the lite translation: InstallTranslated puts the code into the dense pool.
++inline bool& Installing() {
++  static thread_local bool installing = false;
++  return installing;
++}
++
++// One installed region of the hot area. `movable`: lite code that can be re-emitted (heavy code is only indexed so its samples are not lost).
++struct Region {
++  uint64_t host;
++  uint32_t size;
++  uint32_t heat;  // samples since the last decay; owned by the sampler thread
++  GuestAddr pc;
++  bool movable;
++  bool dense;  // installed by the re-emission itself
++};
++
++// Regions in install order are appended under a leaf mutex by InstallTranslated (about 100 per second at the peak, none after the load phase); the
++// sampler thread merges them into a sorted vector it alone reads and counts heat in. Memory: 32 bytes per region (3.3 MB for Endfield's 103k).
++class RegionIndex {
++ public:
++  static constexpr size_t kMaxRegions = size_t{1} << 18;
++
++  bool Add(uint64_t host, uint32_t size, GuestAddr pc, bool movable, bool dense) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (pending_.size() + sorted_.size() >= kMaxRegions) {
++      dropped_++;
++      return false;
++    }
++    pending_.push_back({host, size, 0, pc, movable, dense});
++    return true;
++  }
++
++  // Sampler thread: merges what was added since the last call.
++  void Refresh() {
++    std::vector<Region> fresh;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      fresh.swap(pending_);
++    }
++    if (fresh.empty()) return;
++    std::sort(fresh.begin(), fresh.end(), [](const Region& a, const Region& b) { return a.host < b.host; });
++    std::vector<Region> merged(sorted_.size() + fresh.size());
++    std::merge(sorted_.begin(), sorted_.end(), fresh.begin(), fresh.end(), merged.begin(),
++               [](const Region& a, const Region& b) { return a.host < b.host; });
++    sorted_.swap(merged);
++  }
++
++  // Index of the region that holds `ip`, or -1.
++  ptrdiff_t Find(uint64_t ip) const {
++    auto it = std::upper_bound(sorted_.begin(), sorted_.end(), ip, [](uint64_t v, const Region& r) { return v < r.host; });
++    if (it == sorted_.begin()) return -1;
++    --it;
++    return ip - it->host < it->size ? it - sorted_.begin() : -1;
++  }
++
++  // Counts one sample; false when ip is in no indexed region.
++  bool Sample(uint64_t ip) {
++    const ptrdiff_t i = Find(ip);
++    if (i < 0) return false;
++    sorted_[static_cast<size_t>(i)].heat++;
++    return true;
++  }
++
++  // Halves all heat: a region that stopped being hot loses its rank within a few passes.
++  void Decay() {
++    for (Region& r : sorted_) r.heat >>= 1;
++  }
++
++  std::vector<Region>& regions() { return sorted_; }
++  const std::vector<Region>& regions() const { return sorted_; }
++  size_t dropped() const { return dropped_; }
++  void ClearForTesting() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    pending_.clear();
++    sorted_.clear();
++    dropped_ = 0;
++  }
++
++ private:
++  std::mutex mutex_;
++  std::vector<Region> pending_;
++  std::vector<Region> sorted_;  // by host
++  size_t dropped_ = 0;
++};
++
++inline RegionIndex& GetRegionIndex() {
++  static RegionIndex* index = new RegionIndex();  // never destroyed: installs may run during exit
++  return *index;
++}
++
++// Called by InstallTranslated for every region that goes to the hot area (cheap when the knob is off: one load).
++inline void NoteInstall(uint64_t host, uint32_t size, GuestAddr pc, bool movable, bool dense) {
++  if (Enabled()) GetRegionIndex().Add(host, size, pc, movable, dense);
++}
++
++// ---- Plan ----
++
++constexpr uint64_t kHugePage = uint64_t{2} << 20;
++constexpr uint32_t kRegionAlign = 64;  // the pool's alignment: the translator's chain sites assume a 64 byte grid from the region start
++
++struct PlanParams {
++  uint32_t top = 4096;
++  uint64_t budget = uint64_t{2} << 20;
++  uint32_t min_samples = 3;
++  uint32_t chain_cap = 16384;
++};
++
++struct Placement {
++  GuestAddr pc;
++  uint32_t size;
++  uint32_t heat;
++  uint64_t offset;    // from the start of the dense area (which starts on a 2 MiB page)
++  uint32_t chain_id;  // placements of one chain are adjacent
++};
++
++struct PlanStats {
++  uint64_t candidates = 0;   // distinct movable pcs with enough heat
++  uint64_t bytes = 0;        // end of the last placement
++  uint64_t chains = 0;
++  uint64_t placed_heat = 0;
++  uint64_t total_heat = 0;   // all heat in the index (hot area samples)
++  uint64_t huge_pages = 0;   // 2 MiB pages the plan spans
++};
++
++using SuccessorFn = std::function<void(GuestAddr pc, std::vector<GuestAddr>* out)>;
++
++inline uint64_t AlignUp64(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
++
++// The order the regions are re-emitted in: the hottest unplaced region starts a chain; the unplaced successor with the most heat follows it, then
++// that one's, until no candidate successor is left or the chain reaches chain_cap. A pc that exists as several indexed copies (a lite copy and
++// its gear-up copy, a re-emitted copy) counts once with the sum of their heat. Pure: same input, same plan.
++inline std::vector<Placement> PlanDense(const std::vector<Region>& regions, const PlanParams& params, const SuccessorFn& successors, PlanStats* stats) {
++  struct Cand {
++    GuestAddr pc;
++    uint32_t size;
++    uint32_t heat;
++    bool skip;
++  };
++  std::unordered_map<GuestAddr, size_t> by_pc;
++  std::vector<Cand> cands;
++  uint64_t total_heat = 0;
++  for (const Region& r : regions) {
++    total_heat += r.heat;
++    auto it = by_pc.find(r.pc);
++    if (it == by_pc.end()) {
++      by_pc.emplace(r.pc, cands.size());
++      cands.push_back({r.pc, r.size, r.heat, !r.movable || r.dense});
++    } else {
++      Cand& c = cands[it->second];
++      c.heat += r.heat;
++      c.size = std::max(c.size, r.size);
++      c.skip = c.skip || !r.movable || r.dense;  // already dense or not movable in any copy: leave it
++    }
++  }
++  std::vector<size_t> order;
++  for (size_t i = 0; i < cands.size(); i++) {
++    if (!cands[i].skip && cands[i].heat >= params.min_samples && cands[i].size != 0) order.push_back(i);
++  }
++  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++    return cands[a].heat != cands[b].heat ? cands[a].heat > cands[b].heat : cands[a].pc < cands[b].pc;
++  });
++  PlanStats local;
++  local.candidates = order.size();
++  local.total_heat = total_heat;
++  // The selected set: the hottest `top` that fit the budget (padded to the 64 byte grid).
++  std::unordered_set<GuestAddr> selected;
++  uint64_t reserved = 0;
++  for (size_t i : order) {
++    const uint64_t need = AlignUp64(cands[i].size, kRegionAlign);
++    if (selected.size() >= params.top || reserved + need > params.budget) break;
++    selected.insert(cands[i].pc);
++    reserved += need;
++  }
++  std::vector<Placement> plan;
++  std::unordered_set<GuestAddr> placed;
++  uint64_t cursor = 0;
++  std::vector<GuestAddr> succ;
++  for (size_t head : order) {
++    if (selected.count(cands[head].pc) == 0 || placed.count(cands[head].pc) != 0) continue;
++    const uint32_t chain_id = static_cast<uint32_t>(local.chains++);
++    uint64_t chain_bytes = 0;
++    size_t cur = head;
++    for (;;) {
++      const Cand& c = cands[cur];
++      cursor = AlignUp64(cursor, kRegionAlign);
++      plan.push_back({c.pc, c.size, c.heat, cursor, chain_id});
++      placed.insert(c.pc);
++      cursor += c.size;
++      chain_bytes += AlignUp64(c.size, kRegionAlign);
++      local.placed_heat += c.heat;
++      succ.clear();
++      if (successors) successors(c.pc, &succ);
++      size_t best = SIZE_MAX;
++      for (GuestAddr s : succ) {
++        if (selected.count(s) == 0 || placed.count(s) != 0) continue;
++        const size_t si = by_pc.at(s);
++        if (chain_bytes + AlignUp64(cands[si].size, kRegionAlign) > params.chain_cap) continue;
++        if (best == SIZE_MAX || cands[si].heat > cands[best].heat || (cands[si].heat == cands[best].heat && cands[si].pc < cands[best].pc)) best = si;
++      }
++      if (best == SIZE_MAX) break;
++      cur = best;
++    }
++  }
++  local.bytes = cursor;
++  local.huge_pages = (cursor + kHugePage - 1) / kHugePage;
++  if (stats != nullptr) *stats = local;
++  return plan;
++}
++
++// ---- Estimators for the telemetry ----
++
++// Chao1 lower bound of the number of distinct items (instruction lines) a window of samples would find with unlimited samples: seen + f1^2 / (2 f2),
++// f1 / f2 = items seen once / twice. With f2 == 0 the bias corrected form seen + f1 (f1 - 1) / 2.
++inline uint64_t Chao1(uint64_t seen, uint64_t f1, uint64_t f2) {
++  if (f2 > 0) return seen + (f1 * f1) / (2 * f2);
++  return seen + (f1 > 0 ? f1 * (f1 - 1) / 2 : 0);
++}
++
++// Fraction of the samples (per mille) that the hottest `k` items carry, from the per-item sample counts (any order).
++inline uint32_t CoveragePerMille(std::vector<uint32_t> counts, size_t k) {
++  uint64_t total = 0;
++  for (uint32_t c : counts) total += c;
++  if (total == 0) return 0;
++  std::sort(counts.begin(), counts.end(), std::greater<uint32_t>());
++  uint64_t top = 0;
++  for (size_t i = 0; i < k && i < counts.size(); i++) top += counts[i];
++  return static_cast<uint32_t>(top * 1000 / total);
++}
++
++// The working set a plan of `regions` regions of `mean_size` bytes needs, in bytes padded to the 64 byte grid: what the budget has to hold.
++inline uint64_t WorkingSetBytes(uint64_t regions, uint64_t mean_size) {
++  return regions * AlignUp64(mean_size, kRegionAlign);
++}
++
++// ---- perf ring ----
++
++// Walks the records of a perf_event mmap data area (a power of two `data_size`) between tail and head (both free running, as in the kernel's
++// perf_event_mmap_page) and calls on_sample(ip, tid) for every PERF_RECORD_SAMPLE with sample_type IP | TID. Returns the new tail (= head).
++// A record that wraps the end of the area is copied out first.
++template <typename F>
++inline uint64_t DrainRing(const uint8_t* data, size_t data_size, uint64_t head, uint64_t tail, F&& on_sample) {
++  constexpr uint32_t kRecordSample = 9;
++  if (data_size == 0 || (data_size & (data_size - 1)) != 0 || head - tail > data_size) return head;  // overrun or bad geometry: skip it all
++  while (tail + 8 <= head) {
++    uint8_t header[8];
++    auto copy = [&](uint64_t from, uint8_t* to, size_t n) {
++      for (size_t i = 0; i < n; i++) to[i] = data[(from + i) & (data_size - 1)];
++    };
++    copy(tail, header, 8);
++    uint32_t type;
++    uint16_t size;
++    memcpy(&type, header, 4);
++    memcpy(&size, header + 6, 2);
++    if (size < 8 || tail + size > head) break;  // incomplete: leave it for the next call
++    if (type == kRecordSample && size >= 8 + 16) {
++      uint8_t body[16];
++      copy(tail + 8, body, 16);
++      uint64_t ip;
++      uint32_t pid, tid;
++      memcpy(&ip, body, 8);
++      memcpy(&pid, body + 8, 4);
++      memcpy(&tid, body + 12, 4);
++      (void)pid;
++      on_sample(ip, tid);
++    }
++    tail += size;
++  }
++  return tail;
++}
++
++}  // namespace berberis::hot_dense
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOT_DENSE_H_
+diff --git a/runtime_primitives/recovery_code.cc b/runtime_primitives/recovery_code.cc
+index a92a34a..17bfae6 100644
+--- a/runtime_primitives/recovery_code.cc
++++ b/runtime_primitives/recovery_code.cc
+@@ -54,7 +54,11 @@ uintptr_t FindRecoveryCodeInPools(uintptr_t fault_addr, uint64_t* guest_pc) {
+   recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
+   if (recovery_addr) return recovery_addr;
+   // apklayer patch (0124): heavy code lives in the hot pool (the default pool again with `nohot`; a second lookup there just misses).
+-  return GetHotCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
++  recovery_addr = GetHotCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
++  if (recovery_addr) return recovery_addr;
++  // apklayer patch (r14 hotdense): the re-emitted hot regions (never created, so never searched, without BERBERIS_HOT_DENSE).
++  CodePool<ExecRegionAnonymousFactory>* dense = PeekDenseCodePoolInstance();
++  return dense != nullptr ? dense->FindRecoveryCode(fault_addr, guest_pc) : 0;
+ }
+ 
+ }  // namespace

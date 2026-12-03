@@ -1,0 +1,54 @@
+From 879bfaf90ce3a340a526012ee6d10d75b935007e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:45 +0100
+Subject: [PATCH] m13: yield_pause and lite_neon_extra default OFF
+
+---
+ base/include/berberis/base/yield_pause.h                      | 4 ++--
+ .../lite_translator/arm64_to_x86_64/lite_neon_extra.h         | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/base/include/berberis/base/yield_pause.h b/base/include/berberis/base/yield_pause.h
+index c826574..9f5ed25 100644
+--- a/base/include/berberis/base/yield_pause.h
++++ b/base/include/berberis/base/yield_pause.h
+@@ -18,7 +18,7 @@
+ // (the decoder calls Yield() for them; SEV, SEVL, WFI and every other hint stay Nop). A guest spin loop that waits with YIELD/WFE then no longer
+ // issues loads at full rate: PAUSE (about 65 cycles on Zen 2/3 per the AMD optimisation guide / uops.info measurements, ~140 on Skylake client,
+ // ~40 on Ice Lake and newer) lets the SMT sibling run and lowers the power of the spinning core. PAUSE has no architectural effect (no register,
+-// no flags, no memory), so the switch is semantics-preserving. Off: BERBERIS_YIELD_PAUSE=off (property berberis.yield_pause=off).
++// no flags, no memory), so the switch is semantics-preserving. Default OFF; on: BERBERIS_YIELD_PAUSE=on (property berberis.yield_pause=on).
+ 
+ #ifndef BERBERIS_BASE_YIELD_PAUSE_H_
+ #define BERBERIS_BASE_YIELD_PAUSE_H_
+@@ -42,7 +42,7 @@ inline bool YieldPauseEnabled() {
+   if (forced >= 0) return forced != 0;
+   static const bool enabled = []() {
+     static const ConfigStr config("BERBERIS_YIELD_PAUSE", "berberis.yield_pause");
+-    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;  // default OFF (r13 spin analysis: the spin loop has no YIELD; unproven)
+   }();
+   return enabled;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
+index f2a6590..29c46fa 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
+@@ -1,7 +1,7 @@
+ /*
+  * apklayer patch (r14 interpgaps): switch of the extra lite NEON lowerings (BERBERIS_LITE_NEON_EXTRA, property berberis.lite_neon_extra).
+  *
+- * ON unless =off. What it gates (each is bit-exact against the interpreter, host tests lite_neon_extra_tests.cc):
++ * OFF unless =on. What it gates (each is bit-exact against the interpreter, host tests lite_neon_extra_tests.cc):
+  *   - LD2 / LD3 / LD4 / ST2 / ST3 / ST4 of .4S and LD2 / ST2 of .2D (Q = 1) as register shuffles with a recovery point per access
+  *     (lite_translator_simd_interleave.inc), instead of one PINSRD / PEXTRD per element;
+  *   - the Armv8.2-FP16 vector FCMEQ / FCMGE / FCMGT / FCMLE / FCMLT against #0 (.4H / .8H), which were handed to the interpreter (FCMEQ #0 was not:
+@@ -28,7 +28,7 @@ inline bool LiteNeonExtra() {
+   if (override_value >= 0) return override_value != 0;
+   static const bool enabled = []() {
+     static const ConfigStr config("BERBERIS_LITE_NEON_EXTRA", "berberis.lite_neon_extra");
+-    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;  // default OFF until a Hetzner run + game A/B passes
+   }();
+   return enabled;
+ }

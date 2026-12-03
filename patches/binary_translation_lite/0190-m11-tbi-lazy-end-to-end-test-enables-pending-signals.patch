@@ -1,0 +1,31 @@
+From b65c9499845c9f2425a3d3906bc30ad77a1320c6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 20:20:37 +0100
+Subject: [PATCH] m11: tbi lazy end-to-end test enables pending signals
+
+---
+ runtime/arm64/tbi_lazy_end_to_end_test.cc | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/runtime/arm64/tbi_lazy_end_to_end_test.cc b/runtime/arm64/tbi_lazy_end_to_end_test.cc
+index 4cbf11a..95a4cfa 100644
+--- a/runtime/arm64/tbi_lazy_end_to_end_test.cc
++++ b/runtime/arm64/tbi_lazy_end_to_end_test.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/base/telemetry.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime/berberis.h"
+@@ -84,6 +85,9 @@ class Arm64TbiLazyEndToEnd : public ::testing::Test {
+   // Runs the code with x0 = `pointer`; returns the number of faults the runtime resolved through a recovery stub.
+   uint64_t Run(uint64_t pointer) {
+     GuestThread* thread = GetCurrentGuestThread();
++    // apklayer patch (r10b faults): generated code runs with pending signals enabled (RunGuestCall does this); a host fault taken with them disabled
++    // trips the CHECK in HandleHostSignal.
++    ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
+     auto& cpu = thread->state()->cpu;
+     cpu.insn_addr = pc_;
+     cpu.x[0] = pointer;

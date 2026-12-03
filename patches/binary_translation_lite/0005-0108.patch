@@ -1,0 +1,83 @@
+From ce59e49d117188f44dd554e7878c2953363de921 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:13 +0100
+Subject: [PATCH] 0108
+
+---
+ .../lite_translate_region_exec_tests.cc       | 44 +++++++++++++++++++
+ .../lite_translator_integer_ctrl.inc          |  6 ++-
+ 2 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 8cabe86..4399d39 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -50978,6 +50978,50 @@ TEST_F(Arm64LiteTranslateRegionTest, Imm0107LogicalImm) {
+   EXPECT_EQ(state_.cpu.x[6], 0x55667789ULL);
+ }
+ 
++// apklayer patch (0108): LDP/STP through the lite JIT (AddImm = LEA): offset form with a non-SP base, 32-bit pairs, pre-index store and
++// post-index load on SP, and an SP-relative offset form; compared with the values the guest must see.
++TEST_F(Arm64LiteTranslateRegionTest, PairAndOffsetAccessJitVsExpected) {
++  alignas(16) uint8_t buf[128];
++  memset(buf, 0xCC, sizeof(buf));
++  const uint64_t v0 = 0x1122334455667788ULL, v3 = 0x80000000FF00A55AULL;
++  state_.cpu.x[0] = v0;
++  state_.cpu.x[3] = v3;
++  state_.cpu.x[1] = ToGuestAddr(buf);
++  state_.cpu.sp = ToGuestAddr(buf + 64);
++  static const uint32_t code[] = {
++      0xA9010C20,  // stp x0, x3, [x1, #16]
++      0xA9411424,  // ldp x4, x5, [x1, #16]
++      0xA9BF0FE0,  // stp x0, x3, [sp, #-16]!
++      0xA8C11FE6,  // ldp x6, x7, [sp], #16
++      0x29010C20,  // stp w0, w3, [x1, #8]
++      0x29412428,  // ldp w8, w9, [x1, #8]
++      0xA9020FE0,  // stp x0, x3, [sp, #32]
++      0xA9422FEA,  // ldp x10, x11, [sp, #32]
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  uint8_t exp[128];
++  memset(exp, 0xCC, sizeof(exp));
++  memcpy(exp + 16, &v0, 8);
++  memcpy(exp + 24, &v3, 8);
++  memcpy(exp + 48, &v0, 8);
++  memcpy(exp + 56, &v3, 8);
++  uint32_t w0 = static_cast<uint32_t>(v0), w3 = static_cast<uint32_t>(v3);
++  memcpy(exp + 8, &w0, 4);
++  memcpy(exp + 12, &w3, 4);
++  memcpy(exp + 96, &v0, 8);
++  memcpy(exp + 104, &v3, 8);
++  EXPECT_EQ(memcmp(buf, exp, sizeof(buf)), 0);
++  EXPECT_EQ(state_.cpu.x[4], v0);
++  EXPECT_EQ(state_.cpu.x[5], v3);
++  EXPECT_EQ(state_.cpu.x[6], v0);
++  EXPECT_EQ(state_.cpu.x[7], v3);
++  EXPECT_EQ(state_.cpu.x[8], static_cast<uint64_t>(w0));
++  EXPECT_EQ(state_.cpu.x[9], static_cast<uint64_t>(w3));
++  EXPECT_EQ(state_.cpu.x[10], v0);
++  EXPECT_EQ(state_.cpu.x[11], v3);
++  EXPECT_EQ(state_.cpu.sp, ToGuestAddr(buf + 64));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index a1f9ed4..f87e4e5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -643,9 +643,11 @@
+ 
+   Register AddImm(Register base, int32_t offset) {
+     Register result = AllocTempReg();
+-    as_.Movq(result, base);
+     if (offset != 0) {
+-      as_.Addq(result, offset);
++      // apklayer patch (0108): one LEA instead of MOV + ADD (and EFLAGS stay untouched).
++      as_.Leaq(result, {.base = base, .disp = offset});
++    } else {
++      as_.Movq(result, base);
+     }
+     if (IsSpTemp(base) && offset > -(1 << 24) && offset < (1 << 24)) {
+       NoteSpTemp(result);  // apklayer patch (0097)

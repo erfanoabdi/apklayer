@@ -1,0 +1,21 @@
+From ebf9fcf535c2d7458e044039ba21e7b111058e91 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 17:54:07 +0100
+Subject: [PATCH] m9: heavy headers for runtime tests
+
+---
+ runtime/arm64/Android.bp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index 0eaf2f6..c144c87 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -91,6 +91,7 @@ cc_test_library {
+             ],
+             header_libs: [
+                 "berberis_test_utils_headers",
++                "libberberis_heavy_optimizer_arm64_headers",  // apklayer patch (r9): translator_x86_64_test.cc
+                 "libberberis_interpreter_arm64_headers",
+                 "libberberis_lite_translator_headers",
+             ],

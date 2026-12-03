@@ -1,0 +1,73 @@
+From 05a05f2712e64e9b9e62af523ecf9bc1cda04ea2 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:50 +0100
+Subject: [PATCH] m7: loadtime
+
+---
+ .../include/berberis/assembler/machine_code.h         | 11 ++++++++++-
+ cpu_emulation/assembler/machine_code.cc               |  7 ++++++-
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 35c47a4..3bc1e6d 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -23,6 +23,7 @@
+ #include <bit>
+ #include <cstdint>
+ #include <string>
++#include <type_traits>  // apklayer patch (loadtime)
+ 
+ #include "berberis/assembler/code_cost.h"
+ #include "berberis/base/arena_alloc.h"
+@@ -111,9 +112,17 @@ class MachineCode {
+     return std::bit_cast<const T*>(AddrOf(offset));
+   }
+ 
++  // apklayer patch (loadtime): every Emit16/32/64 of the assemblers (displacements, immediates, rel32) went through two out-of-line calls (Grow:
++  // vector::resize with zero fill, and AddrOf with its bounds CHECK) and a memcpy, hundreds of times per translated region (MachineCode::Grow
++  // was a named libberberis entry in the Endfield load profile, CHANGELOG 2026-11-27). The bytes are stored one by one with the inline
++  // push_back fast path AddU8 already uses: same bytes, same growth policy, no zero fill, no calls on the common path.
+   template <typename T>
+   void Add(const T& v) {
+-    memcpy(AddrAs<T>(Grow(sizeof(T))), &v, sizeof(T));
++    static_assert(std::is_trivially_copyable_v<T>);
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&v);
++    for (size_t i = 0; i < sizeof(T); i++) {
++      code_.push_back(bytes[i]);
++    }
+   }
+ 
+   template <typename T>
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index 34399b1..fb9c152 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <bit>
+ #include <cstring>  // apklayer patch (0167)
++#include <iterator>  // apklayer patch (loadtime)
+ #include <string>
+ 
+ #include "berberis/base/bit_util.h"
+@@ -71,6 +72,10 @@ void MachineCode::AsString(std::string* result, InstructionSize insn_size) const
+ }
+ 
+ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
++  // apklayer patch (loadtime): the recovery points of a region (one per guest load/store of the lite tier, ~5 per region, ascending: the
++  // relocations are in emission order) are inserted with the position after the previous one as the hint (amortised O(1)) instead of a
++  // full descent of the pool's map (millions of entries) each, under the pool mutex. First hint: end() (right for the common ascending case).
++  RecoveryMap::iterator recovery_hint = recovery_map != nullptr ? recovery_map->end() : RecoveryMap::iterator();  // nullptr: tests without recovery points
+   for (const auto& rel : relocations_) {
+     switch (rel.type) {
+       case RelocationType::RelocAbsToDisp32: {
+@@ -85,7 +90,7 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+         uintptr_t start = std::bit_cast<uintptr_t>(code);
+         uintptr_t fault_addr = start + rel.pc;
+         uintptr_t recovery_addr = start + rel.data;
+-        (*recovery_map)[fault_addr] = recovery_addr;
++        recovery_hint = std::next(recovery_map->insert_or_assign(recovery_hint, fault_addr, recovery_addr));  // apklayer patch (loadtime)
+         break;
+       }
+       case RelocationType::RelocChainSite: {

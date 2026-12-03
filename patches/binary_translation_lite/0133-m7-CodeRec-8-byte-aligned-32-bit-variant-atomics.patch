@@ -1,0 +1,22 @@
+From a087870eb9846d88bc80b60c9712784a805a73ad Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:04:08 +0100
+Subject: [PATCH] m7: CodeRec 8-byte aligned (32-bit variant atomics)
+
+---
+ runtime_primitives/telemetry_perf_map.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/runtime_primitives/telemetry_perf_map.cc b/runtime_primitives/telemetry_perf_map.cc
+index 86d55ba..4758cc7 100644
+--- a/runtime_primitives/telemetry_perf_map.cc
++++ b/runtime_primitives/telemetry_perf_map.cc
+@@ -57,7 +57,7 @@ constexpr const char* kNames[] = {"lite",       "lite_hot",      "lite_range",
+ static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(CodeKind::kNumKinds), "kNames follows CodeKind");
+ 
+ struct CodeRec {
+-  uint64_t host;  // 0 = not (yet) written
++  alignas(8) uint64_t host;  // 0 = not (yet) written; alignas: the 32-bit x86 variant aligns uint64_t to 4, atomics need 8
+   uint64_t guest_pc;
+   uint32_t host_size;
+   uint32_t guest_size;

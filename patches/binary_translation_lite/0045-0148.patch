@@ -1,0 +1,197 @@
+From d2088e3eb81391c97c392a545a435f3d2ec81783 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0148
+
+---
+ .../lite_translate_region_exec_tests.cc       | 86 +++++++++++++++++++
+ .../lite_translator_integer_ctrl.inc          | 72 ++++++++++++++++
+ 2 files changed, 158 insertions(+)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index e9f8adb..a15ef3d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -57,6 +57,7 @@ namespace berberis {
+ 
+ // apklayer patch (0121): defined in lite_translate_region.cc (-1 = follow the setting, 0 = merge off, 1 = merge on).
+ extern std::atomic<int> g_lite_mem_merge_override;
++extern std::atomic<int> g_lite_frame_fuse_override;  // apklayer patch (0148)
+ 
+ // Stub for ARM64 intrinsics init — not needed in JIT tests.
+ namespace intrinsics {
+@@ -52479,6 +52480,91 @@ TEST_F(Arm64LiteTranslateRegionTest, MemRunMergeJitVsInterpreter) {
+   }
+ }
+ 
++// apklayer patch (0148): SP-based LDP/STP (pre/post/offset, 32/64-bit, loads and stores) emitted directly. Each case runs through the JIT with
++// the fusion off and on and through the interpreter; registers, SP and the stack buffer must be identical. Covers the prologue/epilogue pair,
++// callee-saved runs, registers modified earlier in the region, a load that overwrites the stored register, XZR (not fused), rt == rt2.
++constexpr uint32_t PairSp0148(bool is64, bool is_load, int type, int imm7, uint8_t rt2, uint8_t rt) {
++  return (is64 ? 0xA8000000u : 0x28000000u) | (static_cast<uint32_t>(type) << 23) | (is_load ? 1u << 22 : 0u) |
++         ((static_cast<uint32_t>(imm7) & 0x7fu) << 15) | (rt2 << 10) | (31u << 5) | rt;
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, FramePairSpJitVsInterpreter) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++  };
++  struct Result {
++    uint64_t x[31];
++    uint64_t sp;
++    uint64_t mem[24];
++  };
++  const uint32_t kMovX29Sp = 0x910003FDu;  // mov x29, sp
++  const std::vector<Case> cases = {
++      {"prologue/epilogue", {PairSp0148(true, false, 3, -4, 30, 29), kMovX29Sp, PairSp0148(true, true, 1, 4, 30, 29)}},
++      {"callee-saved run", {PairSp0148(true, false, 3, -6, 20, 19), PairSp0148(true, false, 2, 2, 22, 21), PairSp0148(true, false, 2, 4, 24, 23),
++                            PairSp0148(true, true, 2, 4, 24, 23), PairSp0148(true, true, 2, 2, 22, 21), PairSp0148(true, true, 1, 6, 20, 19)}},
++      {"modified before", {0x91000529u /* add x9,x9,#1 */, 0x910007BDu /* add x29,x29,#1 */, PairSp0148(true, false, 2, 0, 30, 29),
++                           PairSp0148(true, true, 2, 0, 9, 29)}},
++      {"load overwrites stored", {PairSp0148(true, false, 3, -2, 2, 1), PairSp0148(true, true, 2, 0, 1, 2), PairSp0148(true, false, 1, 2, 2, 1)}},
++      {"w forms", {PairSp0148(false, false, 3, -4, 2, 1), PairSp0148(false, true, 1, 4, 4, 3)}},
++      {"w store then x load", {PairSp0148(false, false, 2, 0, 2, 1), PairSp0148(true, true, 2, 0, 4, 3)}},
++      {"xzr store (not fused)", {PairSp0148(true, false, 2, 0, 31, 31), PairSp0148(true, false, 2, 2, 1, 31)}},
++      {"xzr load (not fused)", {PairSp0148(true, true, 2, 0, 5, 31), PairSp0148(true, true, 2, 2, 31, 6)}},
++      {"rt == rt2 load (not fused)", {PairSp0148(true, true, 2, 0, 5, 5)}},
++      {"post-index offset 0", {PairSp0148(true, false, 1, 0, 2, 1), PairSp0148(true, true, 3, 0, 4, 3)}},
++      {"pre-index then sp-relative ldr", {PairSp0148(true, false, 3, -2, 2, 1), 0xF9400BE3u /* ldr x3,[sp,#16] */}},
++  };
++  auto exec = [&](const Case& c, int mode) {
++    alignas(16) uint64_t buf[24];
++    const uint64_t base = ToGuestAddr(buf);
++    for (int i = 0; i < 24; i++) buf[i] = base + 8 * ((i * 5 + 1) % 12);
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x1111111111111111ull * (i + 1);
++    state_.cpu.sp = base + 96;
++    const size_t n = c.code.size();
++    const GuestAddr start = ToGuestAddr(c.code.data());
++    if (mode < 0) {
++      state_.cpu.insn_addr = start;
++      for (size_t k = 0; k < n; k++) InterpretInsn(&state_);
++    } else {
++      g_lite_frame_fuse_override = mode;
++      EXPECT_TRUE(RunN(c.code.data(), n, start + 4 * n)) << c.name;
++      g_lite_frame_fuse_override = -1;
++    }
++    auto norm = [&](uint64_t v) { return v - base < sizeof(buf) ? (1ull << 55) | (v - base) : v; };
++    Result r;
++    for (int i = 0; i < 31; i++) r.x[i] = norm(state_.cpu.x[i]);
++    r.sp = norm(state_.cpu.sp);
++    for (int i = 0; i < 24; i++) r.mem[i] = norm(buf[i]);
++    return r;
++  };
++  for (const Case& c : cases) {
++    const Result ref = exec(c, -1);
++    for (int mode : {0, 1}) {
++      const Result got = exec(c, mode);
++      for (int i = 0; i < 31; i++) EXPECT_EQ(got.x[i], ref.x[i]) << c.name << " x" << i << " fuse=" << mode;
++      EXPECT_EQ(got.sp, ref.sp) << c.name << " sp fuse=" << mode;
++      for (int i = 0; i < 24; i++) EXPECT_EQ(got.mem[i], ref.mem[i]) << c.name << " mem[" << i << "] fuse=" << mode;
++    }
++  }
++}
++
++// apklayer patch (0148): the fused prologue/epilogue is shorter than the unfused one (4 -> 3 host instructions for the pre-index STP and
++// 6 -> 3 for the post-index LDP; checked as installed bytes).
++TEST_F(Arm64LiteTranslateRegionTest, FramePairSpIsSmaller) {
++  const std::vector<uint32_t> code = {PairSp0148(true, false, 3, -4, 30, 29), PairSp0148(true, true, 1, 4, 30, 29), 0xD503201Fu};
++  const GuestAddr start = ToGuestAddr(code.data());
++  size_t size[2];
++  for (int mode = 0; mode < 2; mode++) {
++    g_lite_frame_fuse_override = mode;
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = false});
++    g_lite_frame_fuse_override = -1;
++    ASSERT_TRUE(ok);
++    size[mode] = mc.install_size();
++  }
++  EXPECT_LT(size[1], size[0]);
++}
++
+ // apklayer patch (0123): hot/cold layout. Forward B.cond (fused after a flag setter, and unfused with an instruction in between so NZCV is
+ // read from memory) must leave exactly the same CPU state as the old inline layout (params.hot_cold = false, the 0089 code, itself
+ // checked against the interpreter by FlagSetterBranchDifferential): 6 setters x 14 conditions x gap 0/1 x 81 operand pairs x 2 stale
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 13e605f..15429d3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1086,6 +1086,78 @@
+     return success() ? static_cast<uint8_t>(4 * n) : 0;
+   }
+ 
++  // apklayer patch (0148): frame idioms. A GPR LDP/STP (32/64-bit, not LDPSW/STGP/LDNP/STNP) off SP, in any index mode, is emitted by the
++  // translator itself instead of through the semantics player. The player computes sp+offset into a temporary (LEA), stores or loads
++  // through it into temporaries, copies the temporaries into the mapped registers and, for writeback, computes the new SP into another
++  // temporary and copies it into the mapped SP. Here: every access uses [sp + disp] directly (SP needs no TBI mask, 0097; the displacement is
++  // within +-512), loads go straight into the mapped host register of the destination (LoadUntagged's dest; SetReg then emits no move), and
++  // the writeback is one in-place LEA of the SP register AFTER both accesses (a faulting access reports the unmodified SP, as before).
++  //   stp x29,x30,[sp,#-N]!  : was lea t,[sp-N]; mov [t],x29; mov [t+8],x30; mov sp,t     now  mov [sp-N],x29; mov [sp-N+8],x30; lea sp,[sp-N]
++  //   ldp x29,x30,[sp],#N    : was 2 loads into temps, 2 moves, lea t,[sp+N], mov sp,t     now  mov x29,[sp]; mov x30,[sp+8]; lea sp,[sp+N]
++  //   stp/ldp x19,x20,[sp,#16] (callee-saved runs): the LEA of the address is gone.
++  // The saves are NOT elided: signals, unwinders (libunwind, ART), debuggers and the callee-saved restore of a longjmp read the stack. The
++  // x30 loaded by the LDP is already in its mapped host register when the following RET (0129 shadow-stack fast path or plain dispatch)
++  // moves it to RAX; nothing reloads it.
++  // Differences to the unfused path, all within the architecture: (1) when the SECOND element's access faults, the first destination
++  // register already holds its loaded value (the architecture leaves the destinations of a faulting LDP UNKNOWN; the retried instruction
++  // reloads both; the recovery stub stores what ModifiedMappedRegs held before this instruction plus, for a register already modified, that
++  // first value); (2) nothing else. Not fused: base other than SP (the aliasing case of the 'ldp x0,x8,[x0]' fix needs the temporaries),
++  // rt/rt2 = 31 (XZR forms), LDP with rt == rt2 (constrained unpredictable), LDPSW. Returns 4 when emitted, 0 (nothing emitted) otherwise,
++  // or 0 with !success().
++  uint8_t TryFusedFramePair() {
++    if (!success()) return 0;
++    const uint32_t insn = *ToHostAddr<const uint32_t>(pc_);
++    if ((insn & 0x3E000000u) != 0x28000000u) return 0;  // load/store pair, V = 0
++    const uint32_t opc = insn >> 30;
++    const uint32_t type = (insn >> 23) & 3;  // 1 post-index, 2 signed offset, 3 pre-index (0: LDNP/STNP, not handled)
++    if ((opc != 0 && opc != 2) || type == 0 || ((insn >> 5) & 31) != 31) return 0;
++    const bool is_load = (insn >> 22) & 1;
++    const uint8_t rt1 = insn & 31;
++    const uint8_t rt2 = (insn >> 10) & 31;
++    if (rt1 == 31 || rt2 == 31 || (is_load && rt1 == rt2)) return 0;
++    const bool is_64bit = opc == 2;
++    const int32_t esize = is_64bit ? 8 : 4;
++    const int32_t offset = (static_cast<int32_t>(((insn >> 15) & 0x7fu) << 25) >> 25) * esize;
++    const int32_t disp = type == 1 ? 0 : offset;
++    const auto size = is_64bit ? Decoder::LoadStoreSize::k64bit : Decoder::LoadStoreSize::k32bit;
++
++    const Register sp = GetSp();
++    if (!success()) return 0;
++    if (is_load) {
++      Register dest[2] = {no_register, no_register};
++      const uint8_t rts[2] = {rt1, rt2};
++      for (int k = 0; k < 2; k++) {
++        if (!IsRegMappingEnabled()) break;
++        auto [mapped_reg, is_new] = GetMappedRegisterOrMap(rts[k]);
++        UNUSED(is_new);  // SetReg below needs no old value either
++        if (!success()) {
++          success_ = true;  // pool full: SetReg spills this one through ThreadState as before
++          continue;
++        }
++        dest[k] = mapped_reg;
++      }
++      Register v1 = LoadUntagged(size, /*is_signed=*/false, is_64bit, sp, disp, dest[0]);
++      if (!success()) return 0;
++      Register v2 = LoadUntagged(size, /*is_signed=*/false, is_64bit, sp, disp + esize, dest[1]);
++      if (!success()) return 0;
++      SetReg(rt1, v1);
++      SetReg(rt2, v2);
++    } else {
++      Register d1 = GetReg(rt1);
++      Register d2 = GetReg(rt2);
++      if (!success()) return 0;
++      StoreUntagged(size, sp, disp, d1);
++      if (!success()) return 0;
++      StoreUntagged(size, sp, disp + esize, d2);
++      if (!success()) return 0;
++    }
++    if (type != 2 && offset != 0) {
++      as_.Leaq(sp, {.base = sp, .disp = offset});  // in place: the mapped SP register (or the temporary that SetSp writes through)
++      SetSp(sp);
++    }
++    return 4;
++  }
++
+   // Emits the syscall inline and chains to the next instruction's region
+   // instead of bailing to the interpreter. Implemented in the .cc where
+   // code_gen_lib's EmitSyscall is in scope. See BranchCond for the same

@@ -1,0 +1,190 @@
+From e655f6f37f011bb64f9b440e9b29791521609c66 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0136
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  1 +
+ .../lite_translate_region_exec_tests.cc       | 49 +++++++++++++++----
+ .../lite_translator_int_carry_excl.inc        |  2 +-
+ .../lite_translator_integer_ctrl.inc          | 34 +++++++++++--
+ .../lite_translator/lite_translate_region.h   | 17 +++++++
+ 5 files changed, 88 insertions(+), 15 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 4e9ffe9..f34e435 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -144,6 +144,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+     }
+     // apklayer patch (0125): mapped SIMD registers: the translator takes the vector loads/stores it maps itself, and fences the rest.
+     const uint32_t insn_word = *ToHostAddr<const uint32_t>(translator.GetInsnAddr());
++    translator.NoteInsnForFence(insn_word);  // apklayer patch (0136)
+     uint8_t insn_size = 0;
+     if (translator.TryMappedSimd(insn_word)) {
+       insn_size = 4;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 46f1173..ef16532 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -622,18 +622,49 @@ TEST_F(Arm64LiteTranslateRegionTest, StoreLoadBarrierEmitsMfence) {
+   auto has_lock_notl = [](const std::string& s) {
+     return s.find("f0 f7 95") != std::string::npos || s.find("F0 F7 95") != std::string::npos;
+   };
+-  // STLR W/X and DMB ISH: the locked fence on AMD, MFENCE elsewhere.
+-  for (uint32_t insn : {0x889ffc01u, 0xc89ffc01u, 0xd5033bbfu}) {
++  // apklayer patch (0136): STLR W/X, DMB ISH/SY, DSB ISH/SY: the locked fence on every host, never MFENCE.
++  for (uint32_t insn : {0x889ffc01u, 0xc89ffc01u, 0xd5033bbfu, 0xd5033b9fu, 0xd5033fbfu, 0xd5033f9fu}) {
+     const auto bytes = region_bytes(insn);
+-    EXPECT_EQ(has_lock_notl(bytes), host_platform::kIsAuthenticAMD) << std::hex << insn;
+-    EXPECT_EQ(has_mfence(bytes), !host_platform::kIsAuthenticAMD) << std::hex << insn;
++    EXPECT_TRUE(has_lock_notl(bytes)) << std::hex << insn;
++    EXPECT_FALSE(has_mfence(bytes)) << std::hex << insn;
+   }
+-  // DSB ISH, DMB SY, DSB SY: MFENCE on every host.
+-  for (uint32_t insn : {0xd5033b9fu, 0xd5033fbfu, 0xd5033f9fu}) {
+-    const auto bytes = region_bytes(insn);
+-    EXPECT_TRUE(has_mfence(bytes)) << std::hex << insn << ": DSB and non-ISH DMB keep MFENCE";
+-    EXPECT_FALSE(has_lock_notl(bytes)) << std::hex << insn;
++  {
++    // Old behaviour with the switch off: AMD locked fence for STLR and DMB ISH, MFENCE for the rest.
++    LiteTsoFenceTestOverride() = 0;
++    for (uint32_t insn : {0x889ffc01u, 0xd5033bbfu}) {
++      EXPECT_EQ(has_lock_notl(region_bytes(insn)), host_platform::kIsAuthenticAMD) << std::hex << insn;
++    }
++    EXPECT_TRUE(has_mfence(region_bytes(0xd5033b9fu)));
++    LiteTsoFenceTestOverride() = -1;
+   }
++  // Collapse: count locked fences in a run of instructions (each fence is F0 F7 95 + disp32).
++  auto count_fences = [&](std::vector<uint32_t> insns) {
++    static uint32_t code[8];
++    for (size_t i = 0; i < insns.size(); i++) code[i] = insns[i];
++    GuestAddr start = ToGuestAddr(&code[0]);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(
++        start, &mc, LiteTranslateParams{.end_pc = start + 4 * insns.size(), .allow_dispatch = false});
++    EXPECT_TRUE(ok);
++    std::string s;
++    mc.AsString(&s, InstructionSize::OneByte);
++    size_t n = 0;
++    for (size_t pos = 0; (pos = s.find("f0 f7 95", pos)) != std::string::npos; pos += 8) n++;
++    for (size_t pos = 0; (pos = s.find("F0 F7 95", pos)) != std::string::npos; pos += 8) n++;
++    return n;
++  };
++  const uint32_t kDmbIsh = 0xd5033bbf, kDmbIshSt = 0xd5033abf, kStr = 0xf9000001 /* str x1,[x0] */, kLdr = 0xf9400002 /* ldr x2,[x0] */;
++  const uint32_t kAdd = 0x91000421 /* add x1,x1,#1 */, kNop = 0xd503201f, kStlr = 0xc89ffc01;
++  EXPECT_EQ(count_fences({kDmbIsh, kDmbIsh}), 1u) << "back to back";
++  EXPECT_EQ(count_fences({kDmbIsh, kDmbIshSt, kAdd, kNop, kDmbIsh}), 1u) << "no store in between";
++  EXPECT_EQ(count_fences({kStr, kDmbIsh, kDmbIsh}), 1u);
++  EXPECT_EQ(count_fences({kStr, kDmbIsh, kAdd, kStr, kDmbIsh}), 2u) << "a store in between keeps both";
++  EXPECT_EQ(count_fences({kDmbIsh, kLdr, kDmbIsh}), 2u) << "loads are conservatively dirty";
++  EXPECT_EQ(count_fences({kStlr, kDmbIsh}), 1u) << "STLR already fenced";
++  EXPECT_EQ(count_fences({kStlr, kStlr}), 2u) << "STLR always fences its store";
++  LiteTsoFenceTestOverride() = 0;
++  EXPECT_EQ(count_fences({kDmbIsh, kDmbIsh}), host_platform::kIsAuthenticAMD ? 2u : 0u) << "off: no collapsing";
++  LiteTsoFenceTestOverride() = -1;
+   EXPECT_FALSE(has_lock_notl(region_bytes(0xd5033abf))) << "DMB ISHST (store-only) needs no fence";
+   EXPECT_FALSE(has_mfence(region_bytes(0xd5033abf)));
+   EXPECT_FALSE(has_lock_notl(region_bytes(0x88dffc01))) << "LDAR needs no fence (x86 acquire is free)";
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 17ddf93..3dd439e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -438,7 +438,7 @@
+         if (!success()) return;
+         if (args.rt >= 31) as_.Xorl(data, data);
+         StoreUntagged(lss, base, 0, data);
+-        EmitFullFence();  // apklayer patch (0075)
++        EmitFullFence(/* store_just_emitted */ true);  // apklayer patch (0075), (0136)
+         break;
+       }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index edcbfcb..fdc47af 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1827,12 +1827,16 @@
+   }
+ 
+   // DMB/DSB full barrier: x86 TSO lacks StoreLoad ordering, so a full guest
+-  // barrier must lower to MFENCE (the store-only/load-only variants are NOPed
++  // barrier must lower to a full x86 fence (the store-only/load-only variants are NOPed
+   // upstream in the decoder).
+   // apklayer patch (0075): DMB ISH (the scope Unity's queues use) takes the locked fence on AMD; every other full DMB/DSB keeps MFENCE.
++  // apklayer patch (0136): every full DMB/DSB takes the locked fence on every host, and is dropped when no store was translated since the last
++  // fence (see EmitFullFence). berberis.lite_tso_fence=off restores the 0075 behaviour.
+   void DataMemoryBarrier(bool inner_shareable_dmb) {
+-    if (inner_shareable_dmb) {
+-      EmitFullFence();
++    if (tso_fence_) {
++      EmitFullFence(/* store_just_emitted */ false);
++    } else if (inner_shareable_dmb) {
++      EmitFullFence(true);
+     } else {
+       as_.Mfence();
+     }
+@@ -1842,14 +1846,34 @@
+   // locked RMW orders earlier stores before later loads like MFENCE for ordinary memory; NOT leaves EFLAGS alone and needs no
+   // register). MFENCE is dispatch-serializing on AMD Zen (14.5 ns against ~1.8 ns on a Ryzen 5 5600) and was the hottest code of
+   // PGR's render thread (Unity's lock-free queues: DMB ISH and STLR in a loop). Other hosts keep MFENCE.
+-  void EmitFullFence() {
+-    if (host_platform::kIsAuthenticAMD) {
++  // apklayer patch (0136): the locked form on every host (Intel too: ~18 cycles against ~33 for MFENCE on Skylake+, and it does not wait for
++  // the loads of unrelated code), and a fence is skipped when fence_clean_: since the previous fence of this region only instructions that
++  // cannot write memory were translated (NoteInsnForFence), so no store can sit between "before" and "after" and the StoreLoad order is
++  // already given. store_just_emitted (STLR) always fences: its own store is not noted yet as dirty-then-fenced.
++  void EmitFullFence(bool store_just_emitted) {
++    if (tso_fence_ && fence_clean_ && !store_just_emitted) return;
++    if (tso_fence_ || host_platform::kIsAuthenticAMD) {
+       as_.LockNotl({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, barrier_scratch))});
+     } else {
+       as_.Mfence();
+     }
++    fence_clean_ = tso_fence_;
+   }
+ 
++  // apklayer patch (0136): called by the region loop with every guest instruction word before it is translated. Everything that is not
++  // provably free of memory writes makes the state dirty: loads/stores/atomics (LS class, bit 27 set and bit 25 clear), branches, SVC, SYS
++  // (DC ZVA...) and anything unknown. Clean: data-processing immediate (bits 28:26 = 100), data-processing register and scalar/vector FP/SIMD
++  // (bits 26:25 = 11), and the HINT/barrier/CLREX block 0xD5032xxx-0xD5033xxx (so DMB;DMB and DMB;NOP;DMB collapse). Branches are dirty, so
++  // the state never has to be merged at a join; the region start is dirty.
++  void NoteInsnForFence(uint32_t w) {
++    if (!tso_fence_) return;
++    const bool no_store = ((w >> 25) & 3) == 3 || ((w >> 26) & 7) == 4 || (w & 0xFFFFE000u) == 0xD5032000u;
++    if (!no_store) fence_clean_ = false;
++  }
++
++  bool tso_fence_ = LiteTsoFenceEnabled();  // apklayer patch (0136)
++  bool fence_clean_ = false;                // apklayer patch (0136): no memory write translated since the last emitted fence
++
+   // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
+   // address is only known at run time, so end the region here and let the
+   // interpreter perform the invalidation (see Interpreter::IcIvau).
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index a82a6d8..c7346c8 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -77,6 +77,23 @@ inline bool LiteRegionJoinEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0136): full guest barriers (DMB/DSB, STLR's trailing fence) use the cheap locked fence on every host and collapse when no
++// store lies between two of them, unless berberis.lite_tso_fence=off (env BERBERIS_LITE_TSO_FENCE=off). Tests: LiteTsoFenceTestOverride().
++inline int& LiteTsoFenceTestOverride() {
++  static int value = -1;
++  return value;
++}
++
++inline bool LiteTsoFenceEnabled() {
++  const int forced = LiteTsoFenceTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_TSO_FENCE", "berberis.lite_tso_fence");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

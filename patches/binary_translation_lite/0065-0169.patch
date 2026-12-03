@@ -1,0 +1,284 @@
+From 6ffa6c34fbe91fa2701082993aa64270c81a88f1 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0169
+
+---
+ guest_os_primitives/guest_thread_clone.cc     |  4 ++
+ guest_os_primitives/guest_thread_manager.cc   | 33 +++++++++++++
+ guest_os_primitives/guest_thread_map.cc       | 49 +++++++++++++++++++
+ guest_os_primitives/guest_thread_map.h        | 21 ++++++++
+ guest_os_primitives/guest_thread_test.cc      | 11 +++++
+ .../guest_thread_manager.h                    |  8 +++
+ kernel_api/arm64/syscall_emulation.cc         |  1 +
+ 7 files changed, 127 insertions(+)
+
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index b909771..748545e 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -186,6 +186,10 @@ pid_t CloneGuestThread(GuestThread* thread,
+ 
+   GuestThreadCloneInfo info;
+ 
++  // apklayer patch (0169): a process of its own that runs in our memory may die without removing its thread-table entry, and its pid is
++  // not ours: the lock-free thread lookup and the cached getpid stay off from here on (set before the clone, so the child sees it).
++  if (!(flags & CLONE_THREAD)) GuestNoteMemorySharingProcess();
++
+   info.thread = GuestThread::CreateClone(thread, (flags & CLONE_SIGHAND) != 0);
+   if (info.thread == nullptr) {
+     return EAGAIN;
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 64ae30b..052b68c 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -42,6 +42,30 @@ namespace {
+ 
+ GuestThreadExitListenerFn g_guest_thread_exit_listener = nullptr;
+ 
++// apklayer patch (0169): see guest_thread_manager.h. -1 = not read yet. Read once from InitGuestThreadManager (never first inside a signal
++// handler, where reading the property could allocate).
++std::atomic<int> g_sys_cache_state{-1};
++std::atomic<bool> g_memory_sharing_process_seen{false};
++std::atomic<pid_t> g_cached_pid{0};
++
++bool SysCacheEnabled() {
++  int state = g_sys_cache_state.load(std::memory_order_relaxed);
++  if (state < 0) {
++    static ConfigStr var("BERBERIS_SYS_CACHE", "berberis.sys_cache");
++    const char* str = var.get();
++    state = !(str != nullptr && ((str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') || (str[0] == '0' && str[1] == '\0')));
++    g_sys_cache_state.store(state, std::memory_order_relaxed);
++  }
++  return state != 0;
++}
++
++// The tids of our own threads are unique and each thread removes its own entry before it ends, so an entry found under the caller's tid is
++// the caller's. The one exception is a process that runs in our memory and dies without cleaning up (see ReleaseThreadOfGoneProcess): that
++// needs the pid comparison of the slow path, so the fast path is off for good once such a process was started.
++inline bool SysCacheUsable() { return SysCacheEnabled() && !g_memory_sharing_process_seen.load(std::memory_order_relaxed); }
++
++void ResetCachedPidAfterFork() { g_cached_pid.store(0, std::memory_order_relaxed); }
++
+ void GuestThreadDtor(void* /* arg */) {
+   // TLS cache was cleared by pthread_exit.
+   // TODO(b/280671643): Postpone detach to last pthread destructor iteration.
+@@ -222,6 +246,15 @@ void FlushGuestCodeCache() {
+ //
+ // ATTENTION: Can be interrupted!
+ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached, bool from_signal_handler) {
++  // apklayer patch (0169): an attached thread is answered from the lock-free slot cache: one gettid instead of two sigprocmask, gettid,
++  // getpid, two mutex lock/unlocks and two map searches. No lock and no allocation, so this is safe inside a host signal handler too (a
++  // signal that interrupts it just does the same). A miss (not attached, slot evicted, writer inside) takes the original path below.
++  if (SysCacheUsable()) {
++    if (GuestThread* cached = GuestThreadMap::GetInstance()->FindThreadLockFree(GettidSyscall())) {
++      *attached = false;
++      return cached;
++    }
++  }
+   // The following code is not reentrant!
+   ScopedSignalBlocker signal_blocker;
+ 
+diff --git a/guest_os_primitives/guest_thread_map.cc b/guest_os_primitives/guest_thread_map.cc
+index e32802d..6c321c4 100644
+--- a/guest_os_primitives/guest_thread_map.cc
++++ b/guest_os_primitives/guest_thread_map.cc
+@@ -36,12 +36,15 @@ void GuestThreadMap::ResetThreadTable(pid_t tid, GuestThread* thread) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   map_.clear();
+   map_[tid] = thread;
++  CacheClear();  // apklayer patch (0169): also repairs a slot another thread left odd at the fork
++  CachePut(tid, thread);
+ }
+ 
+ void GuestThreadMap::InsertThread(pid_t tid, GuestThread* thread) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   auto result = map_.insert({tid, thread});
+   CHECK(result.second);
++  CachePut(tid, thread);  // apklayer patch (0169)
+ }
+ 
+ GuestThread* GuestThreadMap::RemoveThread(pid_t tid) {
+@@ -50,6 +53,7 @@ GuestThread* GuestThreadMap::RemoveThread(pid_t tid) {
+   CHECK(it != map_.end());
+   GuestThread* thread = it->second;
+   map_.erase(it);
++  CacheDrop(tid);  // apklayer patch (0169)
+   return thread;
+ }
+ 
+@@ -59,7 +63,52 @@ GuestThread* GuestThreadMap::FindThread(pid_t tid) {
+   if (it == map_.end()) {
+     return nullptr;
+   }
++  CachePut(tid, it->second);  // apklayer patch (0169): refill a slot another tid evicted
+   return it->second;
+ }
+ 
++// apklayer patch (0169): seqlock protocol. Writer: seq odd, fence, fields, seq even (release). Reader: seq even, fields, fence, same seq.
++void GuestThreadMap::CachePut(pid_t tid, GuestThread* thread) {
++  CacheSlot& slot = cache_[CacheIndex(tid)];
++  uint32_t seq = slot.seq.load(std::memory_order_relaxed);
++  if (slot.tid.load(std::memory_order_relaxed) == tid && slot.thread.load(std::memory_order_relaxed) == thread && (seq & 1) == 0) {
++    return;
++  }
++  slot.seq.store(seq | 1, std::memory_order_relaxed);
++  std::atomic_thread_fence(std::memory_order_release);
++  slot.tid.store(tid, std::memory_order_relaxed);
++  slot.thread.store(thread, std::memory_order_relaxed);
++  slot.seq.store((seq | 1) + 1, std::memory_order_release);
++}
++
++void GuestThreadMap::CacheDrop(pid_t tid) {
++  CacheSlot& slot = cache_[CacheIndex(tid)];
++  if (slot.tid.load(std::memory_order_relaxed) != tid) return;
++  uint32_t seq = slot.seq.load(std::memory_order_relaxed);
++  slot.seq.store(seq | 1, std::memory_order_relaxed);
++  std::atomic_thread_fence(std::memory_order_release);
++  slot.tid.store(0, std::memory_order_relaxed);  // no thread has tid 0
++  slot.thread.store(nullptr, std::memory_order_relaxed);
++  slot.seq.store((seq | 1) + 1, std::memory_order_release);
++}
++
++void GuestThreadMap::CacheClear() {
++  for (CacheSlot& slot : cache_) {
++    slot.seq.store(0, std::memory_order_relaxed);
++    slot.tid.store(0, std::memory_order_relaxed);
++    slot.thread.store(nullptr, std::memory_order_release);
++  }
++}
++
++GuestThread* GuestThreadMap::FindThreadLockFree(pid_t tid) const {
++  const CacheSlot& slot = cache_[CacheIndex(tid)];
++  uint32_t seq1 = slot.seq.load(std::memory_order_acquire);
++  if (seq1 & 1) return nullptr;
++  pid_t slot_tid = slot.tid.load(std::memory_order_relaxed);
++  GuestThread* thread = slot.thread.load(std::memory_order_relaxed);
++  std::atomic_thread_fence(std::memory_order_acquire);
++  if (slot.seq.load(std::memory_order_relaxed) != seq1) return nullptr;
++  return slot_tid == tid ? thread : nullptr;
++}
++
+ }  // namespace berberis
+diff --git a/guest_os_primitives/guest_thread_map.h b/guest_os_primitives/guest_thread_map.h
+index 2fa732f..63598dc 100644
+--- a/guest_os_primitives/guest_thread_map.h
++++ b/guest_os_primitives/guest_thread_map.h
+@@ -18,6 +18,8 @@
+ #define BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MAP_H_
+ 
+ #include <sys/types.h>  // pid_t
++#include <atomic>
++#include <cstdint>
+ #include <mutex>
+ 
+ #include "berberis/base/forever_map.h"
+@@ -34,6 +36,11 @@ class GuestThreadMap {
+   GuestThread* RemoveThread(pid_t tid);
+   GuestThread* FindThread(pid_t tid);
+ 
++  // apklayer patch (0169): lock-free, async-signal-safe lookup. Returns the GuestThread of tid if it sits in the direct-mapped slot cache
++  // (filled by InsertThread/FindThread, cleared by every removal, all under mutex_), nullptr otherwise: nullptr does NOT mean "not
++  // attached", the caller falls back to FindThread. Takes no lock and makes no syscall.
++  GuestThread* FindThreadLockFree(pid_t tid) const;
++
+   // region digitalis
+   // Removes the entry of tid if pred(thread) is true for its GuestThread, and returns that
+   // GuestThread, otherwise returns nullptr. The check and the removal happen under one lock, so of
+@@ -47,6 +54,7 @@ class GuestThreadMap {
+     }
+     GuestThread* thread = it->second;
+     map_.erase(it);
++    CacheDrop(tid);  // apklayer patch (0169)
+     return thread;
+   }
+   // endregion
+@@ -67,8 +75,21 @@ class GuestThreadMap {
+ 
+   friend GuestThreadMap* NewForever<GuestThreadMap>();
+ 
++  // apklayer patch (0169): one seqlock per slot; the single writer at a time is whoever holds mutex_.
++  struct CacheSlot {
++    std::atomic<uint32_t> seq{0};  // odd while a writer is inside
++    std::atomic<pid_t> tid{0};
++    std::atomic<GuestThread*> thread{nullptr};
++  };
++  static constexpr size_t kCacheSlots = 128;
++  static size_t CacheIndex(pid_t tid) { return static_cast<uint32_t>(tid) % kCacheSlots; }
++  void CachePut(pid_t tid, GuestThread* thread);  // mutex_ held
++  void CacheDrop(pid_t tid);                      // mutex_ held
++  void CacheClear();                              // mutex_ held (or single-threaded after fork)
++
+   ForeverMap<pid_t, GuestThread*> map_;
+   std::mutex mutex_;
++  CacheSlot cache_[kCacheSlots];
+ };
+ 
+ }  // namespace berberis
+diff --git a/guest_os_primitives/guest_thread_test.cc b/guest_os_primitives/guest_thread_test.cc
+index d712d93..eef8201 100644
+--- a/guest_os_primitives/guest_thread_test.cc
++++ b/guest_os_primitives/guest_thread_test.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <pthread.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include <bit>
+ #include <csetjmp>
+@@ -27,6 +28,7 @@
+ #include "berberis/base/bit_util.h"
+ #include "berberis/base/page_size.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"  // apklayer patch (0169)
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime_primitives/host_stack.h"
+ 
+@@ -56,6 +58,15 @@ void* ThreadFunc(void* /* arg */) {
+   return nullptr;
+ }
+ 
++// apklayer patch (0169): the cached pid is the kernel's, or 0 (cache off / a memory-sharing process was started). Passes with
++// BERBERIS_SYS_CACHE=off too. Run last in this binary's order is not required: GuestNoteMemorySharingProcess is sticky, which only
++// makes the answer 0.
++TEST(GuestThreadTest, CachedGetpidMatchesKernelOrIsZero) {
++  pid_t cached = GuestCachedGetpid();
++  EXPECT_TRUE(cached == 0 || cached == getpid());
++  EXPECT_TRUE(GuestCachedGetpid() == cached);
++}
++
+ TEST(GuestThreadTest, PthreadExitRunsLocalDtors) {
+   ASSERT_EQ(0, g_count);
+   pthread_t thread;
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
+index a115d45..596ac1b 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
+@@ -27,6 +27,14 @@ GuestThread* GetCurrentGuestThread();
+ 
+ void ResetCurrentGuestThreadAfterFork(GuestThread* thread);
+ 
++// apklayer patch (0169): cheap system state (BERBERIS_SYS_CACHE=off / berberis.sys_cache=off disables all of it).
++// The process id of this process from a cache, or 0 when it must be asked from the kernel (cache off, or a process that shares our memory
++// has been started: then the cache of the shared memory could be a sibling's). Reset in the child of every fork.
++pid_t GuestCachedGetpid();
++// Called before a clone that creates a process sharing our memory without being a thread (CLONE_VM without CLONE_THREAD, vfork/posix_spawn):
++// from then on neither the pid cache nor the lock-free thread lookup is used in this process.
++void GuestNoteMemorySharingProcess();
++
+ bool GetGuestThreadAttr(pid_t tid,
+                         GuestAddr* stack_base,
+                         size_t* stack_size,
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index 46bb32a..ec80e6a 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -46,6 +46,7 @@
+ #include "berberis/kernel_api/runtime_bridge.h"
+ #include "berberis/kernel_api/syscall_emulation_common.h"
+ 
++#include "berberis/guest_os_primitives/guest_thread_manager.h"  // apklayer patch (0169): GuestCachedGetpid
+ #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include <string>
+ #include <sys/uio.h>  // apklayer patch: process_vm_readv for the guest frame chain (ReportGuestSelfSignal)

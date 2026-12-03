@@ -1,0 +1,234 @@
+From bca8cf4b77c095fe87089980ab264f8ba7255da7 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0139
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  25 +++++
+ .../lite_translate_region_loop_tests.cc       | 100 ++++++++++++++----
+ .../arm64_to_x86_64/lite_translator.cc        |  12 +++
+ .../lite_translator/lite_translate_region.h   |  15 ++-
+ runtime/arm64/translator_x86_64.cc            |   1 +
+ 5 files changed, 130 insertions(+), 23 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index d714559..23c7120 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -97,6 +97,31 @@ void GenIncrementProfileCounter(x86_64::Assembler* as, const LiteTranslateParams
+   as->Jcc(x86_64::Assembler::Condition::kGreater, params.counter_threshold_callback);
+ }
+ 
++// apklayer patch (0139): true if one of the first kLoopScanInsns guest instructions from start_pc (below end_pc) is a direct branch (B,
++// B.cond, CBZ/CBNZ, TBZ/TBNZ; not BL) whose target is start_pc. A false positive only costs the probing passes; a region with its back-edge
++// further away is translated without the loop (as before the patch it would have looped). Reads only the region's own guest code.
++constexpr uint32_t kLoopScanInsns = 1024;
++
++bool RegionBranchesToStart(GuestAddr start_pc, GuestAddr end_pc) {
++  GuestAddr limit = start_pc + 4ull * kLoopScanInsns;
++  if (limit > end_pc || limit < start_pc) limit = end_pc;
++  for (GuestAddr pc = start_pc; pc + 4 <= limit; pc += 4) {
++    const uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    int64_t imm;
++    if ((w & 0xfc000000u) == 0x14000000u) {  // B
++      imm = static_cast<int32_t>(w << 6) >> 6;
++    } else if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) {  // B.cond, CBZ/CBNZ
++      imm = static_cast<int32_t>(w << 8) >> 13;
++    } else if ((w & 0x7e000000u) == 0x36000000u) {  // TBZ/TBNZ
++      imm = static_cast<int32_t>(w << 13) >> 18;
++    } else {
++      continue;
++    }
++    if (pc + static_cast<uint64_t>(imm * 4) == start_pc) return true;
++  }
++  return false;
++}
++
+ struct PassResult {
+   bool success;
+   GuestAddr stop_pc;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index 2cb5801..fce6e8d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -220,30 +220,88 @@ TEST_F(Arm64LiteLoopTest, LoopUnderRegisterPressureSpillsCorrectly) {
+   }
+ }
+ 
+-TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
++// apklayer patch (0139): a self-profiling region loops too; the region-start counter counts the entry and every back-edge counts one more.
++TEST_F(Arm64LiteLoopTest, SelfProfilingRegionLoopsAndCountsIterations) {
++  if (!LiteLoopsEnabled()) GTEST_SKIP() << "berberis.lite_loops=off";
+   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
+   GuestAddr start = ToGuestAddr(code);
+   uint32_t counter = 0;
+-  auto translate = [&](MachineCode* machine_code, bool allow_loops) {
+-    auto [success, stop_pc] = TryLiteTranslateRegion(start,
+-                                                     machine_code,
+-                                                     LiteTranslateParams{
+-                                                         .end_pc = start + sizeof(code),
+-                                                         .allow_dispatch = false,
+-                                                         .enable_self_profiling = true,
+-                                                         .allow_in_region_loops = allow_loops,
+-                                                         .counter_location = &counter,
+-                                                     });
+-    EXPECT_TRUE(success);
+-    EXPECT_EQ(stop_pc, start + sizeof(code));
+-  };
+-  MachineCode plain;
+-  MachineCode with_param;
+-  translate(&plain, false);
+-  translate(&with_param, true);
+-  ASSERT_EQ(plain.install_size(), with_param.install_size());
+-  EXPECT_EQ(memcmp(plain.AddrAs<uint8_t>(0), with_param.AddrAs<uint8_t>(0), plain.install_size()),
+-            0);
++  MachineCode machine_code;
++  auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                   &machine_code,
++                                                   LiteTranslateParams{
++                                                       .end_pc = start + sizeof(code),
++                                                       .allow_dispatch = false,
++                                                       .enable_self_profiling = true,
++                                                       .allow_in_region_loops = true,
++                                                       .counter_location = &counter,
++                                                       .counter_threshold = 1000,
++                                                   });
++  ASSERT_TRUE(success);
++  EXPECT_EQ(stop_pc, start + sizeof(code));
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  state_.cpu.x[0] = 5;
++  state_.cpu.x[1] = 0;
++  state_.cpu.x[2] = 3;
++  RunOnce(host_code, start + sizeof(code));
++  EXPECT_EQ(state_.cpu.x[0], 0u);
++  EXPECT_EQ(state_.cpu.x[1], 15u);
++  EXPECT_EQ(counter, 5u);  // five iterations, one count each
++}
++
++// Above the threshold the back-edge leaves the loop at the region start (mapped registers stored), where the entry counter code runs the
++// gear-up handler; here (dispatch off) the exit returns to the test.
++TEST_F(Arm64LiteLoopTest, SelfProfilingLoopLeavesAtThreshold) {
++  if (!LiteLoopsEnabled()) GTEST_SKIP() << "berberis.lite_loops=off";
++  static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
++  GuestAddr start = ToGuestAddr(code);
++  uint32_t counter = 0;
++  MachineCode machine_code;
++  auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                   &machine_code,
++                                                   LiteTranslateParams{
++                                                       .end_pc = start + sizeof(code),
++                                                       .allow_dispatch = false,
++                                                       .enable_self_profiling = true,
++                                                       .allow_in_region_loops = true,
++                                                       .counter_location = &counter,
++                                                       .counter_threshold = 2,
++                                                   });
++  ASSERT_TRUE(success);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  state_.cpu.x[0] = 5;
++  state_.cpu.x[1] = 0;
++  state_.cpu.x[2] = 3;
++  // Entry count 1, back-edge counts 2 and 3: the second back-edge (after two iterations) sees 3 > 2 and exits to the start.
++  RunOnce(host_code, start);
++  EXPECT_EQ(state_.cpu.x[0], 3u);
++  EXPECT_EQ(state_.cpu.x[1], 6u);
++  EXPECT_EQ(counter, 3u);
++}
++
++// A back-edge to an inner label is not a loop of the region (no head there): it exits to the label, as before.
++TEST_F(Arm64LiteLoopTest, BackEdgeToInnerLabelExitsRegion) {
++  static const uint32_t code[] = {AddImm1(3), kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = 3;
++  state_.cpu.x[1] = 0;
++  state_.cpu.x[2] = 3;
++  state_.cpu.x[3] = 0;
++  RunOnce(host_code, ToGuestAddr(code) + 4);
++  EXPECT_EQ(state_.cpu.x[0], 2u);
++  EXPECT_EQ(state_.cpu.x[1], 3u);
++  EXPECT_EQ(state_.cpu.x[3], 1u);
++}
++
++// A region without a branch to its start is translated once: the same bytes whether loops are allowed or not.
++TEST_F(Arm64LiteLoopTest, NoBackEdgeSameCodeWithAndWithoutLoops) {
++  static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kAddX1X1Imm1};
++  MachineCode with_loops;
++  MachineCode without;
++  TranslateInto(code, &with_loops, true);
++  TranslateInto(code, &without, false);
++  ASSERT_EQ(with_loops.install_size(), without.install_size());
++  EXPECT_EQ(memcmp(with_loops.AddrAs<uint8_t>(0), without.AddrAs<uint8_t>(0), without.install_size()), 0);
+ }
+ 
+ // apklayer patch (0105): with dispatch on, a forward direct exit has no pending-signals test and a backward one has it. Both bodies are
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 7ef29d4..81ff035 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -353,9 +353,21 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+       // Same check as the dispatch's (EmitDirectDispatch): with a signal
+       // pending, fall through to the region exit, which returns to the
+       // dispatcher to handle it.
++      // apklayer patch (0139): a first-tier (self-profiling) region counts every iteration, as the dispatch entry did: the region start's
++      // counter is bumped here (rax is free, not in the register pool) and above the threshold the loop is left through the exit below, so
++      // the next entry (the counter code at the region start) calls the gear-up handler. Mapped registers are stored by that exit.
++      Assembler::Label* leave = nullptr;
++      if (params_.enable_self_profiling && params_.counter_location != nullptr) {
++        leave = as_.MakeLabel();
++        as_.Movq(as_.rax, std::bit_cast<int64_t>(params_.counter_location));
++        as_.Addl({.base = as_.rax}, 1);
++        as_.Cmpl({.base = as_.rax}, params_.counter_threshold);
++        as_.Jcc(Condition::kGreater, *leave);
++      }
+       const int32_t offset = offsetof(ThreadState, pending_signals_status);
+       as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+       as_.Jcc(Condition::kNotEqual, *loop_head_);
++      if (leave != nullptr) as_.Bind(leave);
+     }
+   }
+   // apklayer patch (0105): only a backward (or self) target needs the pending-signals test; a forward exit cannot loop without
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index a377789..0ef9b18 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -130,6 +130,17 @@ inline bool LiteFpsrDeferEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0139): a branch back to the region start loops inside every lite region (also the self-profiling first tier, which counts
++// the iterations itself) unless berberis.lite_loops=off (env BERBERIS_LITE_LOOPS=off). The runtime sets LiteTranslateParams::
++// allow_in_region_loops from it; a region whose guest code has no branch to its start is translated once, without probing passes.
++inline bool LiteLoopsEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_LOOPS", "berberis.lite_loops");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;
+@@ -141,8 +152,8 @@ struct LiteTranslateParams {
+   // Let a branch back to the region's start loop inside the region, with a
+   // pending-signals check per iteration, instead of exiting through dispatch.
+   // Translation takes extra passes, so only regions known to be hot and
+-  // staying in the lite tier set it. Ignored with enable_self_profiling: the
+-  // hotness counter at the region start must count every iteration.
++  // staying in the lite tier set it. apklayer patch (0139): with enable_self_profiling the back-edge bumps the region's counter
++  // (the one at the region start counts the entry), unless LiteLoopsEnabled() is off, which ignores the flag then.
+   bool allow_in_region_loops = false;
+   // apklayer patch (0125): map guest vector registers to XMM registers. xmm_map_force (tests) names the registers (bit v) instead of
+   // PlanXmmMap's choice; xmm_map_mask is the register set the passes use (set by TryLiteTranslateRegion, 0 = no mapping).
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2e6463c..69a30a8 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -405,6 +405,7 @@ void TranslateRegion(GuestAddr pc) {
+     // (berberis_HandleLiteCounterThresholdReached); the default mode leaves it
+     // off, preserving the historical single-gear behaviour exactly.
+     LiteTranslateParams params;
++    params.allow_in_region_loops = LiteLoopsEnabled();  // apklayer patch (0139): loops in first-tier regions too (the back-edge counts)
+     if (g_translation_mode == TranslationMode::kTwoGear) {
+       params.enable_self_profiling = true;
+       params.counter_location = &entry->invocation_counter;

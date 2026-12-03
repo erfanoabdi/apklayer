@@ -1,0 +1,175 @@
+From 60c2cbaad0a277c6744f7a20be62dd6a028e1c3e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:50 +0100
+Subject: [PATCH] m7: heavyopt
+
+---
+ base/include/berberis/base/lite_tbi_lazy.h    | 36 +++++++++++++++++++
+ .../heavy_optimizer/arm64/frontend.cc         |  4 +--
+ .../heavy_optimizer/arm64/frontend.h          | 11 +++++-
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 25 +++++++++++++
+ runtime/arm64/translator_x86_64.cc            |  2 ++
+ 5 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/base/include/berberis/base/lite_tbi_lazy.h b/base/include/berberis/base/lite_tbi_lazy.h
+index 93f5bbc..c07c80a 100644
+--- a/base/include/berberis/base/lite_tbi_lazy.h
++++ b/base/include/berberis/base/lite_tbi_lazy.h
+@@ -82,6 +82,42 @@ inline void LiteTbiLazySetEnabledForTest(int forced) {  // -1 back to the knob
+   lite_tbi_lazy_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
+ }
+ 
++// apklayer patch (0227): lazy TBI for the heavy tier. The heavy frontend emitted copy + shl 8 + shr 8 (three instructions, two writing EFLAGS)
++// before every guest load/store whose base is not SP-derived; the lite tier emits the base unmasked while the pc is not in the table above.
++// With this switch the heavy tier does the same (HeavyOptimizerFrontend::ApplyTbiUnlessSp): every access of it already has a recovery block that
++// exits at the guest instruction, so the #GP of a tagged pointer reaches LiteTbiLazyFixup like a lite one: the pc goes into the table, the
++// region is invalidated and every later translation (lite or heavy) masks that instruction.
++// Active only after the runtime armed it (HeavyTbiLazyArm, from InitTranslatorArch), so host tests that run heavy code on tagged pointers
++// without the fault path keep the masks. Off: BERBERIS_HEAVY_TBI_LAZY=off (property berberis.heavy_tbi_lazy=off), or the lite switch off.
++namespace lite_tbi_lazy_internal {
++inline std::atomic<int>& HeavyOverride() {  // -1: knob (armed only), 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++inline std::atomic<bool>& HeavyArmed() {
++  static std::atomic<bool> value{false};
++  return value;
++}
++}  // namespace lite_tbi_lazy_internal
++
++inline void HeavyTbiLazyArm() { lite_tbi_lazy_internal::HeavyArmed().store(true, std::memory_order_relaxed); }
++
++inline void HeavyTbiLazySetEnabledForTest(int forced) {  // -1 back to the knob
++  lite_tbi_lazy_internal::HeavyOverride().store(forced, std::memory_order_relaxed);
++}
++
++inline bool HeavyTbiLazyEnabled() {
++  if (!LiteTbiLazyEnabled()) return false;
++  int forced = lite_tbi_lazy_internal::HeavyOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  if (!lite_tbi_lazy_internal::HeavyArmed().load(std::memory_order_relaxed)) return false;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_TBI_LAZY", "berberis.heavy_tbi_lazy");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Guest instructions (pcs) known to have met a tagged base. Translation reads it (IsTagged), the fault path writes it (Note). A mutex is fine:
+ // the fault path runs in ProcessPendingSignals (not in the host signal handler) and translation takes locks anyway; the atomic count keeps
+ // the common case (nothing ever tagged) lock-free.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 359e277..ccca09e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -5891,7 +5891,7 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+       UndefinedReturningVoid();
+       return;
+   }
+-  Register masked = ApplyTbi(addr);
++  Register masked = ApplyTbiUnlessSp(addr);
+   const int32_t v1_off = GetVRegOffset(args.rt1);
+   const int32_t v2_off = GetVRegOffset(args.rt2);
+   if (args.is_store) {
+@@ -5964,7 +5964,7 @@ void HeavyOptimizerFrontend::SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArg
+     return;
+   }
+   Register addr = EmitRegOffsetAddr(base, offset, args.extend_type, args.shift_amount);
+-  Register masked = ApplyTbi(addr);
++  Register masked = HeavyTbiLazyUnmasked() ? addr : ApplyTbi(addr);
+   const int32_t vreg_off = GetVRegOffset(args.rt);
+   if (args.size == Decoder::SimdLoadStoreSize::k8bit ||
+       args.size == Decoder::SimdLoadStoreSize::k16bit) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index bc59667..7f39a09 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -30,6 +30,7 @@
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/float.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -769,8 +770,16 @@ class HeavyOptimizerFrontend {
+   // the objects, not SP), and SP plus a small immediate cannot reach the top byte, so a Load/Store whose base is a register GetSp() just
+   // loaded, or AddImm() just derived from one, needs no mask (saves a copy and two shifts that also write the flags on every stack
+   // access). Any other register still goes through ApplyTbi. The result may be `base` itself: the caller must not write to it.
++  // apklayer patch (0227): and so is every other base while HeavyTbiLazyEnabled() and the guest instruction being emitted (GetInsnAddr(), the pc
++  // the recovery block exits with) is not in the lazy-TBI table (base/lite_tbi_lazy.h): the access uses the base itself, a tagged pointer
++  // raises #GP, the fault path puts the pc in the table and invalidates the region, and the retranslation masks it. Every caller emits its
++  // access with a recovery block and only reads the result.
+   [[nodiscard]] Register ApplyTbiUnlessSp(Register base) {
+-    return IsSpDerived(base) ? base : ApplyTbi(base);
++    return IsSpDerived(base) || HeavyTbiLazyUnmasked() ? base : ApplyTbi(base);
++  }
++
++  [[nodiscard]] bool HeavyTbiLazyUnmasked() const {
++    return HeavyTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(GetInsnAddr());
+   }
+ 
+   void NoteSpDerived(Register reg) { sp_regs_[sp_next_++ % kSpRegs] = reg; }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index dc7bde3..5dc6724 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -29,6 +29,7 @@
+ #include "berberis/backend/x86_64/code_gen.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -3767,6 +3768,30 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, LdrX64) {
+   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1122334455667788ULL});
+ }
+ 
++// apklayer patch (0227): with the lazy-TBI switch on, a load off a plain register base is emitted without the mask (copy + shl + shr): the
++// code is smaller than the masked one and loads the same value; the table entry of its pc makes the next translation mask it again.
++TEST_F(Arm64HeavyOptimizerFrontendTest, LdrX64LazyTbiOmitsMask) {
++  static uint64_t buf[2] = {0x1122334455667788ULL, 0};
++  static const uint32_t code[] = {LdrXuoff(0, 1, 0)};
++  auto translate = [&](int lazy, MachineCode* mc) {
++    HeavyTbiLazySetEnabledForTest(lazy);
++    auto result = HeavyOptimizeRegion(ToGuestAddr(code), mc, HeavyOptimizeParams{.max_number_of_instructions = 1});
++    HeavyTbiLazySetEnabledForTest(-1);
++    return std::get<1>(result);
++  };
++  MachineCode masked_code;
++  MachineCode lazy_code;
++  ASSERT_TRUE(translate(0, &masked_code));
++  ASSERT_TRUE(translate(1, &lazy_code));
++  EXPECT_LT(lazy_code.install_size(), masked_code.install_size());
++  state_.cpu.x[1] = ToGuestAddr(&buf[0]);
++  state_.cpu.insn_addr = ToGuestAddr(code);
++  TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + sizeof(code) + 4);
++  ScopedExecRegion exec(&lazy_code);
++  TestingRunGeneratedCode(&state_, exec.get(), ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1122334455667788ULL});
++}
++
+ // STR Xt, [Xn]: 64-bit store.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, StrX64) {
+   static uint64_t buf[1] = {0};
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index e83f181..b2e9745 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -38,6 +38,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/base/hot_list.h"  // apklayer patch (0156)
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/base/tier_memory.h"  // apklayer patch (0194)
+@@ -161,6 +162,7 @@ static thread_local bool g_tier_memory_no_record = false;
+ 
+ void InitTranslatorArch() {
+   tier_memory::SetColdProbe(&TierColdProbe);  // apklayer patch (0194)
++  HeavyTbiLazyArm();  // apklayer patch (0227): the fault path of the lazy TBI fix-up exists from here on (BERBERIS_HEAVY_TBI_LAZY=off disables)
+   g_lite_region_entry_probe.store(&LiteRegionEntryAt, std::memory_order_relaxed);  // apklayer patch (0184)
+   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
+   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,

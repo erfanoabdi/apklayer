@@ -1,0 +1,36 @@
+From 8a79d4a7bebaf653dcbaac15821db43f1e6d0c92 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 18:59:09 +0100
+Subject: [PATCH] m10: coldsplit leftovers
+
+---
+ .../lite_translator/arm64_to_x86_64/lite_translator.cc   | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index ec22820..ab1a016 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -369,6 +369,13 @@ void LiteTranslator::EmitRecoveryExits() {
+   // gated on the FP work done before the faulting access.
+   bool fp_dirty = fp_dirty_;
+   EmitNativeCallStubs();  // apklayer patch (r9 blcont): the callee side of the inline BL/BLR sites: it runs on every call, so it sits next to the hot body
++  // apklayer patch (r9 coldsplit): everything emitted from here on is the cold chunk of the region (MachineCode::SetSplit): recovery stubs, cold exits,
++  // IC miss path, dispatch tail, constant pool. Dropped again below if it turns out to be too small to be worth a second allocation.
++  const uint32_t hot_end = as_.pc();
++  const bool split = ColdSplitApplies();
++  if (split) {
++    as_.SetSplit(hot_end);
++  }
+   as_.SetSectionMark(0, as_.pc());  // apklayer patch (0210b): perf map sections: recovery exits | cold exits | ic miss | dispatch tail | const pool
+   const bool alias = RecoveryAliasEnabled();  // apklayer patch (r8 prologue)
+   // apklayer patch (r9 recoverytable): the direct exits (no stub, see AddRecoveryExit) with the same captured state share one tail; every label of
+@@ -548,7 +555,7 @@ void LiteTranslator::EmitRecoveryExits() {
+ // apklayer patch (r9 coldsplit): true if the cold part of this region may be placed in its own chunk: switch on, nothing relocatable (the code cache
+ // stores and rebases one contiguous buffer), no cost records (they are offsets of one buffer), and there is cold code at all.
+ bool LiteTranslator::ColdSplitApplies() const {
+-  return ColdSplitEnabled() && !as_.relocatable() && !as_.twin() && !as_.CollectsCost() && !NoTrailingCode();
++  return ColdSplitEnabled() && !as_.relocatable() && !as_.twin() && !as_.CollectsCost() && !NoTrailingCode() && !as_.relax_jumps();  // jccrelax moves code: the split offset would be wrong
+ }
+ 
+ // apklayer patch (0100): the exits of ExitRegion jump here with rax = guest target pc and rcx = address of its translation-cache slot.

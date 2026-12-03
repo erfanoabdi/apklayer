@@ -1,0 +1,590 @@
+From c6157c3b5760affcd3502bda274c041af3d9093d Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: demandorder-r14
+
+---
+ base/demand_order.cc                      |  77 ++++++++++++--
+ base/demand_order_test.cc                 |  20 ++++
+ base/hot_list.cc                          |   3 +-
+ base/include/berberis/base/demand_order.h |   1 +
+ runtime/arm64/eager_core.h                |  23 +++--
+ runtime/arm64/eager_core_test.cc          |  20 ++++
+ runtime/arm64/eager_translate.cc          | 116 ++++++++++++++++------
+ 7 files changed, 216 insertions(+), 44 deletions(-)
+
+diff --git a/base/demand_order.cc b/base/demand_order.cc
+index d6067cc..abe3b16 100644
+--- a/base/demand_order.cc
++++ b/base/demand_order.cc
+@@ -38,6 +38,7 @@
+ #include <mutex>
+ #include <queue>
+ 
++#include "berberis/base/cheap_pid.h"  // apklayer patch (r14 demandorder)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/hot_list.h"
+@@ -97,6 +98,7 @@ struct State {
+   std::atomic<uint64_t> dropped{0};
+   std::atomic<uint64_t> journal_bytes{0};
+   std::atomic<uint64_t> lookups{0};
++  std::atomic<uint64_t> lookups_settle{0};  // apklayer patch (r14 demandorder): of those, the settle-lite verdicts (regions translated straight into settled code)
+ 
+   std::mutex wmu;  // the consumer: WriteRound
+   int jfd = -1;    // the journal; -2 = failed, do not retry
+@@ -167,6 +169,42 @@ bool PidAlive(int pid) { return kill(pid, 0) == 0 || errno == EPERM; }
+ 
+ // Loader thread, before the .bin is read: the journal of the best dead process replaces the .bin when it holds >= 70% of its order entries; all
+ // dead journals are removed. A journal of a live process (another process of the game, or this one) is left alone.
++// The keys (sorted, unique) of the order entries of the file at `path`.
++std::vector<uint64_t> OrderKeys(const std::string& path) {
++  std::vector<uint64_t> keys;
++  std::string data;
++  std::vector<ChunkRef> chunks;
++  bool clean;
++  if (!ReadFile(path, &data) || !ParseFile(data.data(), data.size(), &chunks, &clean)) return keys;
++  std::vector<Entry> tmp;
++  for (const ChunkRef& c : chunks) {
++    if (c.type != 1 || !DecodeChunk(c, &tmp)) continue;
++    for (const Entry& e : tmp) {
++      if (keys.empty() || keys.back() != e.key) keys.push_back(e.key);  // consecutive duplicates only; the sort below does the rest
++    }
++  }
++  std::sort(keys.begin(), keys.end());
++  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
++  return keys;
++}
++
++// apklayer patch (r14 demandorder): no file of the .bin's is among the files the journal saw (the app or a library was updated: the keys carry size,
++// mtime and a content sample): the .bin describes nothing that is installed any more.
++bool SharesNoKey(const std::string& a, const std::string& b) {
++  const std::vector<uint64_t> ka = OrderKeys(a), kb = OrderKeys(b);
++  size_t i = 0, j = 0;
++  while (i < ka.size() && j < kb.size()) {
++    if (ka[i] == kb[j]) return false;
++    if (ka[i] < kb[j]) i++; else j++;
++  }
++  return true;
++}
++
++// Loader thread, before the .bin is read: the journal of the best dead process replaces the .bin when it holds >= 70% of its order entries (or, after an
++// update that changed every file the .bin knows, when it is not a stub: >= 5% of it and 2000 entries); all dead journals are removed. A journal of a
++// live process (another process of the game) is left alone. apklayer patch (r14 demandorder): a journal with OUR pid is the journal of an earlier run
++// (the pid repeats in a fresh pid namespace: it was skipped, then truncated by this run's first write and the recording of the earlier run was lost);
++// this process has not written one yet (the loader is the writer), unless a very short run flushed before the loader got here.
+ void Promote(State& s) {
+   const std::string prefix = RecPrefix(s);
+   const size_t slash = prefix.rfind('/');
+@@ -174,12 +212,22 @@ void Promote(State& s) {
+   const std::string name_prefix = prefix.substr(slash == std::string::npos ? 0 : slash + 1);
+   DIR* d = opendir(dir.c_str());
+   if (d == nullptr) return;
++  bool own_open;
++  {
++    std::lock_guard<std::mutex> wlock(s.wmu);
++    own_open = s.jfd != -1;
++  }
+   std::vector<std::string> dead;
+   while (dirent* e = readdir(d)) {
+     if (strncmp(e->d_name, name_prefix.c_str(), name_prefix.size()) != 0) continue;
+     char* end = nullptr;
+     const long pid = strtol(e->d_name + name_prefix.size(), &end, 10);
+-    if (end == e->d_name + name_prefix.size() || *end != '\0' || pid <= 0 || pid == s.pid || PidAlive(static_cast<int>(pid))) continue;
++    if (end == e->d_name + name_prefix.size() || *end != '\0' || pid <= 0) continue;
++    if (pid == s.pid) {
++      if (s.testing || own_open) continue;  // ours (tests: the fake pid stands for the live process)
++    } else if (PidAlive(static_cast<int>(pid))) {
++      continue;
++    }
+     dead.push_back(dir + "/" + e->d_name);
+   }
+   closedir(d);
+@@ -194,9 +242,9 @@ void Promote(State& s) {
+   }
+   if (!best.empty()) {
+     const uint64_t old_count = CountFile(s.path);
+-    if (old_count == 0 || static_cast<double>(best_count) >= kPromoteRatio * static_cast<double>(old_count)) {
+-      rename(best.c_str(), s.path.c_str());  // a renamed journal is gone from the list below
+-    }
++    bool take = old_count == 0 || static_cast<double>(best_count) >= kPromoteRatio * static_cast<double>(old_count);
++    if (!take && best_count >= 2000 && best_count >= old_count / 20 && SharesNoKey(best, s.path)) take = true;
++    if (take) rename(best.c_str(), s.path.c_str());  // a renamed journal is gone from the list below
+   }
+   for (const std::string& f : dead) unlink(f.c_str());
+ }
+@@ -311,14 +359,22 @@ void* ThreadMain(void*) {
+   State& s = St();
+   // Normal priority while loading (the verdicts and the prefetch wait for it), the workers' class afterwards (writing is not urgent).
+   Promote(s);
+-  LoadFile(s);
++  if (GetMode() == Mode::kOn) LoadFile(s);  // apklayer patch (r14 demandorder): a record run does not use the plan (tens of MB for 1.3 M regions)
+   s.ready.store(true, std::memory_order_release);
+   ApplyWorkerSched();
+   std::unique_lock<std::mutex> lock(s.mu);
+-  for (;;) {
++  for (unsigned round = 1;; round++) {
+     s.cv.wait_for(lock, std::chrono::nanoseconds(kWriteIntervalNs));
+     lock.unlock();
+-    if (!s.dead.load(std::memory_order_relaxed)) WriteRound(s);
++    if (!s.dead.load(std::memory_order_relaxed)) {
++      WriteRound(s);
++      // apklayer patch (r14 demandorder): record mode has no eager workers and so no report line of theirs (eager_translate.cc ReportLine): its own, every 10 s.
++      if (round % 5 == 0 && GetMode() == Mode::kRecord) {
++        const Stats st = GetStats();
++        ALOGI("berberis-demand-order record recorded=%lu dropped=%lu journal_kb=%lu", (unsigned long)st.recorded,
++              (unsigned long)st.dropped, (unsigned long)st.journal_kb);
++      }
++    }
+     lock.lock();
+   }
+   return nullptr;
+@@ -341,7 +397,7 @@ bool StartThreadLocked() {
+ }
+ 
+ // A forked child (emulated fork does not run atfork handlers) never touches the state: its mutexes may be held by threads that are gone.
+-bool Mine(const State& s) { return s.testing || getpid() == s.pid; }
++bool Mine(const State& s) { return s.testing || CheapGetpid() == s.pid; }  // apklayer patch (r14 demandorder): was a getpid() system call per recorded region (288 ns)
+ 
+ std::atomic<uint64_t>* MapRing() {
+   void* p = mmap(nullptr, kRingCap * sizeof(uint64_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+@@ -362,7 +418,7 @@ bool Prepare(State& s) {
+         phase = 2;
+       } else {
+         s.path = std::string(dir) + "/berberis_demand_order." + ProcessTag() + ".bin";
+-        s.pid = getpid();
++        s.pid = CheapGetpid();
+         s.ring = MapRing();
+         phase = s.ring != nullptr && StartThreadLocked() ? 1 : 2;
+         if (phase == 1) atexit(FlushAtExit);
+@@ -488,6 +544,7 @@ Verdict LookupVerdict(uintptr_t pc) {
+   Verdict v;
+   if (!s.resolve(pc, &key, &off) || !s.plan.Find(key, off, &seq, &v) || v == kNone) return kNone;  // the plan is read-only after `ready`
+   s.lookups.fetch_add(1, std::memory_order_relaxed);
++  if (v == kSettleLite) s.lookups_settle.fetch_add(1, std::memory_order_relaxed);
+   return v;
+ }
+ 
+@@ -534,6 +591,7 @@ Stats GetStats() {
+   st.dropped = s.dropped.load(std::memory_order_relaxed);
+   st.journal_kb = s.journal_bytes.load(std::memory_order_relaxed) >> 10;
+   st.lookups = s.lookups.load(std::memory_order_relaxed);
++  st.lookups_settle = s.lookups_settle.load(std::memory_order_relaxed);
+   return st;
+ }
+ 
+@@ -560,6 +618,7 @@ void ResetForTesting(const char* path, ResolveFn resolve) {
+   s.dropped.store(0);
+   s.journal_bytes.store(0);
+   s.lookups.store(0);
++  s.lookups_settle.store(0);
+   if (path == nullptr || s.ring == nullptr) {
+     s.testing = false;
+     g_testing_on.store(false);
+diff --git a/base/demand_order_test.cc b/base/demand_order_test.cc
+index 63691bd..b1712ae 100644
+--- a/base/demand_order_test.cc
++++ b/base/demand_order_test.cc
+@@ -296,6 +296,26 @@ TEST_F(DemandOrderTest, AShortRunDoesNotReplaceAGoodFileButALongOneDoes) {
+   EXPECT_EQ(GetStats().loaded, 80u);
+ }
+ 
++// apklayer patch (r14 demandorder): after an update the .bin describes files that are gone; a run that is not 70% of it still replaces it.
++TEST_F(DemandOrderTest, AnUpdateThatChangedEveryFileReplacesTheOldPlanEvenWhenTheRunIsShort) {
++  for (int i = 0; i < 6000; i++) NoteOrder(kBase7 + 4 * i, false);
++  FinishRunAs(kDeadPid);
++  LoadForTesting();
++  EXPECT_EQ(GetStats().loaded, 6000u);
++  // 2000 entries (33%) of a file the old plan does not know (key 9): the old plan is useless, the run replaces it.
++  ResetForTestingKeepFiles();
++  for (int i = 0; i < 2000; i++) NoteOrder(kBase9 + 4 * i, false);
++  FinishRunAs(kDeadPid - 1);
++  LoadForTesting();
++  EXPECT_EQ(GetStats().loaded, 2000u);
++  // A short run (500 entries, below the stub limit) of yet another file: no replacement.
++  ResetForTestingKeepFiles();
++  for (int i = 0; i < 500; i++) NoteOrder(kBase7 + 0x100000 + 4 * i, false);
++  FinishRunAs(kDeadPid - 2);
++  LoadForTesting();
++  EXPECT_EQ(GetStats().loaded, 2000u);
++}
++
+ TEST_F(DemandOrderTest, ADamagedFileIsIgnoredAndATornJournalKeepsItsPrefix) {
+   WriteAllTo(bin_, "garbage that is not a demand order file");
+   LoadForTesting();
+diff --git a/base/hot_list.cc b/base/hot_list.cc
+index e18bcfe..bfc1f02 100644
+--- a/base/hot_list.cc
++++ b/base/hot_list.cc
+@@ -31,6 +31,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include "berberis/base/cheap_pid.h"  // apklayer patch (r14 demandorder)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/tracing.h"
+@@ -166,7 +167,7 @@ bool Prepare(State& s) {
+   }
+   if (phase != 1) return false;
+   // A forked child (emulated fork does not run atfork handlers) never touches the state: its mutex may be held by a thread that is gone.
+-  return s.testing || getpid() == s.pid;
++  return s.testing || CheapGetpid() == s.pid;  // apklayer patch (r14 demandorder): Resolve runs for every demand translation; getpid() is a system call (288 ns)
+ }
+ 
+ // mu held. Removes the mappings that intersect [addr, addr + len) and the pending pcs inside it.
+diff --git a/base/include/berberis/base/demand_order.h b/base/include/berberis/base/demand_order.h
+index 4fea8f6..cec18e0 100644
+--- a/base/include/berberis/base/demand_order.h
++++ b/base/include/berberis/base/demand_order.h
+@@ -94,6 +94,7 @@ struct Stats {
+   uint64_t dropped;    // events refused (ring full) or journal capped
+   uint64_t journal_kb;
+   uint64_t lookups;    // LookupVerdict calls that found a verdict
++  uint64_t lookups_settle;  // of those, settle-lite verdicts (apklayer patch r14 demandorder)
+ };
+ Stats GetStats();
+ 
+diff --git a/runtime/arm64/eager_core.h b/runtime/arm64/eager_core.h
+index 813735c..b325845 100644
+--- a/runtime/arm64/eager_core.h
++++ b/runtime/arm64/eager_core.h
+@@ -197,11 +197,15 @@ class Tracker {
+ 
+   Tracker() { Reset(); }
+ 
+-  void Configure(uint64_t profile_window_ns, uint64_t static_window_ns, uint64_t unproven_cap, uint64_t wasted_cap) {
++  // profile_wasted_cap (apklayer patch r14 demandorder): the profile source's misses count against their own cap (0: they share wasted_cap as before).
++  // A recorded order that the guest follows only to ~90% leaves ~10% of the lite code it needed too early or never; with the static sources' 64 MB
++  // shared cap a 1.3 M region load stopped all prefetch for good after ~140 k misses.
++  void Configure(uint64_t profile_window_ns, uint64_t static_window_ns, uint64_t unproven_cap, uint64_t wasted_cap, uint64_t profile_wasted_cap = 0) {
+     window_ns_[kSrcProfile] = profile_window_ns;
+     for (int s = 1; s < kSrcCount; s++) window_ns_[s] = static_window_ns;
+     unproven_cap_ = unproven_cap;
+     wasted_cap_ = wasted_cap;
++    profile_wasted_cap_ = profile_wasted_cap;
+   }
+   void Reset() {
+     {
+@@ -217,18 +221,22 @@ class Tracker {
+     probe_.store(0, std::memory_order_relaxed);
+     unproven_.store(0, std::memory_order_relaxed);
+     wasted_.store(0, std::memory_order_relaxed);
++    wasted_profile_.store(0, std::memory_order_relaxed);
+     last_tick_.store(0, std::memory_order_relaxed);
+   }
+ 
+   // May a job of this source be translated now? (Caps first, then the rate of a static source.)
+   bool Allow(Source s) {
+-    if (OverCaps()) return false;
++    if (OverCaps(s)) return false;
+     if (s == kSrcProfile || rate_[s].load(std::memory_order_relaxed) >= kStopBelow) return true;
+     return probe_.fetch_add(1, std::memory_order_relaxed) % kProbeEvery == 0;
+   }
+-  bool OverCaps() const {
+-    return unproven_.load(std::memory_order_relaxed) >= unproven_cap_ || wasted_.load(std::memory_order_relaxed) >= wasted_cap_;
++  bool OverCaps(Source s) const {
++    if (unproven_.load(std::memory_order_relaxed) >= unproven_cap_) return true;
++    if (s == kSrcProfile && profile_wasted_cap_ != 0) return wasted_profile_.load(std::memory_order_relaxed) >= profile_wasted_cap_;
++    return wasted_.load(std::memory_order_relaxed) >= wasted_cap_;
+   }
++  bool OverCaps() const { return OverCaps(kSrcCallee) || (profile_wasted_cap_ != 0 && OverCaps(kSrcProfile)); }
+ 
+   void NotePublished(Source s, uint64_t pc, uint64_t now, uint32_t bytes) {
+     published_[s].fetch_add(1, std::memory_order_relaxed);
+@@ -283,7 +291,8 @@ class Tracker {
+   uint64_t Misses(Source s) const { return misses_[s].load(std::memory_order_relaxed); }
+   uint32_t Rate(Source s) const { return rate_[s].load(std::memory_order_relaxed); }
+   uint64_t UnprovenBytes() const { return unproven_.load(std::memory_order_relaxed); }
+-  uint64_t WastedBytes() const { return wasted_.load(std::memory_order_relaxed); }
++  uint64_t WastedBytes() const { return wasted_.load(std::memory_order_relaxed) + wasted_profile_.load(std::memory_order_relaxed); }
++  uint64_t ProfileWastedBytes() const { return wasted_profile_.load(std::memory_order_relaxed); }
+ 
+   static constexpr uint64_t kTickNs = 250'000'000ull;
+   static constexpr size_t kScanMax = 32768;
+@@ -304,7 +313,7 @@ class Tracker {
+       hits_[sm.src].fetch_add(1, std::memory_order_relaxed);
+     } else {
+       misses_[sm.src].fetch_add(1, std::memory_order_relaxed);
+-      wasted_.fetch_add(sm.bytes, std::memory_order_relaxed);
++      (sm.src == kSrcProfile && profile_wasted_cap_ != 0 ? wasted_profile_ : wasted_).fetch_add(sm.bytes, std::memory_order_relaxed);
+     }
+   }
+ 
+@@ -313,6 +322,7 @@ class Tracker {
+   uint64_t window_ns_[kSrcCount] = {60'000'000'000ull, 10'000'000'000ull, 10'000'000'000ull, 10'000'000'000ull};
+   uint64_t unproven_cap_ = 96ull << 20;
+   uint64_t wasted_cap_ = 64ull << 20;
++  uint64_t profile_wasted_cap_ = 0;
+   std::atomic<uint32_t> rate_[kSrcCount];
+   std::atomic<uint64_t> published_[kSrcCount];
+   std::atomic<uint64_t> hits_[kSrcCount];
+@@ -320,6 +330,7 @@ class Tracker {
+   std::atomic<uint32_t> probe_;
+   std::atomic<uint64_t> unproven_;
+   std::atomic<uint64_t> wasted_;
++  std::atomic<uint64_t> wasted_profile_;
+   std::atomic<uint64_t> last_tick_;
+ };
+ 
+diff --git a/runtime/arm64/eager_core_test.cc b/runtime/arm64/eager_core_test.cc
+index d517833..15de31a 100644
+--- a/runtime/arm64/eager_core_test.cc
++++ b/runtime/arm64/eager_core_test.cc
+@@ -114,6 +114,26 @@ TEST(EagerTracker, HitsMissesAndCaps) {
+   EXPECT_FALSE(t.Allow(kSrcProfile));  // wasted cap (300) reached
+ }
+ 
++// apklayer patch (r14 demandorder): the profile's misses count against their own cap (the static sources keep the shared one).
++TEST(EagerTracker, TheProfileHasItsOwnWastedCap) {
++  Tracker t;
++  t.Configure(1000, 1000, 1ull << 30, /*wasted_cap=*/300, /*profile_wasted_cap=*/1000);
++  t.NotePublished(kSrcProfile, 0x100, 10, 400);
++  t.NotePublished(kSrcProfile, 0x200, 10, 400);
++  t.NotePublished(kSrcBranch, 0x300, 10, 400);
++  t.Tick(1'000'000'000ull, [](uint64_t) { return 0; }, [](uint64_t) {});  // all three aged out: misses
++  EXPECT_EQ(t.Misses(kSrcProfile), 2u);
++  EXPECT_EQ(t.ProfileWastedBytes(), 800u);
++  EXPECT_EQ(t.WastedBytes(), 1200u);
++  EXPECT_TRUE(t.Allow(kSrcProfile));    // 800 < 1000: the 300 of the static sources does not stop it
++  EXPECT_FALSE(t.Allow(kSrcCallee));    // static: 400 >= 300
++  EXPECT_TRUE(t.OverCaps());
++  t.NotePublished(kSrcProfile, 0x400, 2'000'000'000ull, 300);
++  t.Tick(3'000'000'000ull, [](uint64_t) { return 0; }, [](uint64_t) {});
++  EXPECT_EQ(t.ProfileWastedBytes(), 1100u);
++  EXPECT_FALSE(t.Allow(kSrcProfile));
++}
++
+ TEST(EagerTracker, WeakStaticSourceIsStoppedButProbed) {
+   Tracker t;
+   t.Configure(1'000'000'000ull, 1000, 1ull << 30, 1ull << 30);
+diff --git a/runtime/arm64/eager_translate.cc b/runtime/arm64/eager_translate.cc
+index 9df509f..edf1651 100644
+--- a/runtime/arm64/eager_translate.cc
++++ b/runtime/arm64/eager_translate.cc
+@@ -37,6 +37,7 @@
+ #include "berberis/base/demand_order.h"  // apklayer patch (load merge)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/logging.h"
+ #include "berberis/base/spec_translate_hooks.h"
+ #include "berberis/base/telemetry.h"
+ #include "berberis/base/tier_memory.h"
+@@ -142,12 +143,6 @@ bool StaticOn() {
+   return on;
+ }
+ 
+-bool OnConfig(const ConfigStr& config, bool def) {
+-  const char* s = config.get();
+-  if (s == nullptr) return def;
+-  return !(strcmp(s, "off") == 0 || strcmp(s, "0") == 0);
+-}
+-
+ // Publish rate limit (all workers together), regions per second: every publication takes the translation cache's global lock (SetTranslatedAndUnlock)
+ // and the dependency lock of the read-only map (CommitDeps), and the guest's own demand translations queue behind them. 0 = unlimited.
+ uint64_t RateGapNs() {
+@@ -159,13 +154,28 @@ uint64_t RateGapNs() {
+   return gap;
+ }
+ 
+-// A worker does not start a job while a guest thread translates on demand (BERBERIS_EAGER_DEMAND_PAUSE=off to measure without).
+-bool DemandPause() {
+-  static const bool on = []() {
++// A worker does not start a job while a guest thread translates on demand: BERBERIS_EAGER_DEMAND_PAUSE=on (default) | off | profile. `profile` (apklayer
++// patch r14 demandorder): the recorded order's jobs go on (the pause holds for the static successors only). During the load burst a guest thread is
++// inside a demand translation a large part of the time; a worker that finds it so sleeps (BERBERIS_EAGER_PAUSE_US, default 1000) before it looks again,
++// which caps the prefetch at a few thousand regions per second while the guest asks for ~4000: the workers never get ahead. eg_dem counts the deferrals.
++enum class PauseMode { kOn, kOff, kProfileExempt };
++PauseMode DemandPauseMode() {
++  static const PauseMode mode = []() {
+     static const ConfigStr config("BERBERIS_EAGER_DEMAND_PAUSE", "berberis.eager_demand_pause");
+-    return OnConfig(config, true);
++    const char* s = config.get();
++    if (s != nullptr && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0)) return PauseMode::kOff;
++    if (s != nullptr && strcmp(s, "profile") == 0) return PauseMode::kProfileExempt;
++    return PauseMode::kOn;
+   }();
+-  return on;
++  return mode;
++}
++
++int PauseUs() {
++  static const int us = []() {
++    static const ConfigStr config("BERBERIS_EAGER_PAUSE_US", "berberis.eager_pause_us");
++    return static_cast<int>(NumberConfig(config, 1000, 50, 50000));
++  }();
++  return us;
+ }
+ 
+ void Pace() {
+@@ -248,11 +258,14 @@ void AtforkPrepare() { ForkHook(spec_hooks::ForkPhase::kPrepare); }
+ void AtforkParent() { ForkHook(spec_hooks::ForkPhase::kParent); }
+ void AtforkChild() { ForkHook(spec_hooks::ForkPhase::kChild); }
+ 
++void ReportLine(const char* why);
++
+ void AtExitHook() {
+   ForkHook(spec_hooks::ForkPhase::kPrepare);  // the workers finish what they translate and stay paused
+   // Eagerly translated, not judged yet: still part of the next run's order. (Registered first, so it runs after the store's own exit flush: it flushes again.)
+   Tr()->ForEachPending([&](uint64_t pc) { demand_order::NoteOrder(pc, false); });
+   demand_order::Flush();
++  ReportLine("exit");
+ }
+ 
+ // Hash of the first (up to) 64 words at pc for the cold verdict of the tier memory; the guest words are read under the fault guard.
+@@ -380,10 +393,10 @@ bool Process(const Job& job) {
+ }
+ 
+ // Picks the next job. st->mu held on entry and exit (released while the order is read). On true the job is counted in st->busy and the caller must
+-// decrement it. index = worker number (workers >= g_allowed idle) when gated. *wait_ms: how long to sleep when nothing was picked.
++// decrement it. index = worker number (workers >= g_allowed idle) when gated. *wait_us: how long to sleep when nothing was picked.
+ // Order: scans, callees, the recorded order, branch targets, continuations.
+-bool TryPick(State* st, std::unique_lock<std::mutex>& lock, bool gated, int index, Job* job, int* wait_ms) {
+-  *wait_ms = 50;
++bool TryPick(State* st, std::unique_lock<std::mutex>& lock, bool gated, int index, Job* job, int* wait_us) {
++  *wait_us = 50000;
+   if (st->paused > 0) return false;
+   if (st->queue.PopScan(job)) {
+     st->busy++;
+@@ -391,12 +404,14 @@ bool TryPick(State* st, std::unique_lock<std::mutex>& lock, bool gated, int inde
+   }
+   eager::Tracker* tracker = Tr();
+   if (gated && (index >= g_allowed.load(std::memory_order_relaxed) || TranslationPoolsAtPercentOfCap(kBackoffPercent))) return false;
+-  if (gated && DemandPause() && SpeculativeDemandCount().load(std::memory_order_relaxed) > 0) {  // apklayer patch (0200 idea): no overlap with a guest translation
++  bool demand_busy = false;
++  if (gated && DemandPauseMode() != PauseMode::kOff && SpeculativeDemandCount().load(std::memory_order_relaxed) > 0) {  // apklayer patch (0200 idea): no overlap with a guest translation
+     g_demand_waits.fetch_add(1, std::memory_order_relaxed);
+-    *wait_ms = 1;
+-    return false;
++    demand_busy = true;
++    *wait_us = PauseUs();
++    if (DemandPauseMode() == PauseMode::kOn) return false;
+   }
+-  while (st->queue.PopLevel(0, job)) {
++  while (!demand_busy && st->queue.PopLevel(0, job)) {
+     if (!tracker->Allow(static_cast<Source>(job->src))) continue;
+     st->busy++;
+     return true;
+@@ -413,9 +428,9 @@ bool TryPick(State* st, std::unique_lock<std::mutex>& lock, bool gated, int inde
+     }
+     if (--st->busy == 0) st->cv.notify_all();
+     if (got) return false;  // paused meanwhile: the pc is dropped (the guest translates it on demand)
+-    if (demand_order::PrefetchPending() != 0) *wait_ms = 5;
++    if (demand_order::PrefetchPending() != 0 && !demand_busy) *wait_us = 5000;
+   }
+-  for (int level = 1; level < eager::JobQueue::kLevels; level++) {
++  for (int level = 1; !demand_busy && level < eager::JobQueue::kLevels; level++) {
+     while (st->queue.PopLevel(level, job)) {
+       if (!tracker->Allow(static_cast<Source>(job->src))) continue;
+       st->busy++;
+@@ -428,13 +443,19 @@ bool TryPick(State* st, std::unique_lock<std::mutex>& lock, bool gated, int inde
+ // Settles the samples (every 250 ms) and lets the profile write itself out; any worker, between two jobs and when idle. Counted as busy so that a
+ // fork never finds a lock of the tracker or the profile held by a worker.
+ void Housekeeping(State* st) {
++  // apklayer patch (r14 demandorder): the tracker ticks every 250 ms; the two st->mu round trips per job (three workers, 30000 jobs/s) are skipped between ticks.
++  static std::atomic<uint64_t> next_ns{0};
++  const uint64_t now = NowNs();
++  if (now < next_ns.load(std::memory_order_relaxed)) return;
++  next_ns.store(now + eager::Tracker::kTickNs / 2, std::memory_order_relaxed);
+   {
+     std::lock_guard<std::mutex> lock(st->mu);
+     if (st->paused > 0) return;
+     st->busy++;
+   }
+   Tr()->Tick(
+-      NowNs(), [](uint64_t pc) { return SpeculativeRegionEntered(pc); }, [](uint64_t pc) { demand_order::NoteOrder(pc, false); });  // a hit joins the order
++      now, [](uint64_t pc) { return SpeculativeRegionEntered(pc); }, [](uint64_t pc) { demand_order::NoteOrder(pc, false); });  // a hit joins the order
++  ReportLine("10s");
+   std::lock_guard<std::mutex> lock(st->mu);
+   if (--st->busy == 0) st->cv.notify_all();
+ }
+@@ -454,11 +475,11 @@ void* WorkerMain(void* arg) {
+     bool picked;
+     {
+       std::unique_lock<std::mutex> lock(st->mu);
+-      int wait_ms = 50;
+-      picked = TryPick(st, lock, true, index, &job, &wait_ms);
++      int wait_us = 50000;
++      picked = TryPick(st, lock, true, index, &job, &wait_us);
+       if (!picked) {
+         st->waiting++;
+-        st->cv.wait_for(lock, std::chrono::milliseconds(wait_ms));
++        st->cv.wait_for(lock, std::chrono::microseconds(wait_us));
+         st->waiting--;
+       }
+     }
+@@ -498,6 +519,7 @@ size_t Counters(telemetry::NamedCounter* out, size_t max) {
+       {"eg_ord", ds.recorded},
+       {"eg_drp", ds.dropped},
+       {"eg_vlk", ds.lookups},
++      {"eg_vset", ds.lookups_settle},
+       {"eg_jkb", ds.journal_kb},
+       {"eg_ldn", ds.loaded},
+       {"eg_dem", g_demand_waits.load(std::memory_order_relaxed)},
+@@ -512,6 +534,38 @@ size_t Counters(telemetry::NamedCounter* out, size_t max) {
+   return n;
+ }
+ 
++// apklayer patch (r14 demandorder): one log line of its own every 10 s (and at exit), so the numbers of a second-launch test do not depend on the room left in
++// the shared 32-counter telemetry line. profile = the recorded order's samples (hit/miss/published), static = all other sources.
++void ReportLine(const char* why) {
++  if (!demand_order::Enabled() || !g_enabled.load(std::memory_order_relaxed)) return;
++  static std::atomic<uint64_t> next_report{0};
++  const uint64_t now = NowNs();
++  if (strcmp(why, "10s") == 0) {
++    uint64_t expected = next_report.load(std::memory_order_relaxed);
++    if (now < expected || !next_report.compare_exchange_strong(expected, now + 10'000'000'000ull, std::memory_order_relaxed)) return;
++  }
++  eager::Tracker* t = Tr();
++  uint64_t shit = 0, smiss = 0, spub = 0;
++  for (int i = 1; i < eager::kSrcCount; i++) {
++    shit += t->Hits(static_cast<Source>(i));
++    smiss += t->Misses(static_cast<Source>(i));
++    spub += t->Published(static_cast<Source>(i));
++  }
++  const demand_order::Stats ds = demand_order::GetStats();
++  ALOGI("berberis-eager %s mode=%d pub=%lu(profile=%lu static=%lu) settled=%lu hit=%lu/%lu miss=%lu/%lu unp_kb=%lu wst_kb=%lu/%lu handed=%lu pend=%lu loaded=%lu verdicts=%lu "
++        "vlk=%lu vset=%lu ord=%lu drop=%lu jkb=%lu dem=%lu pace=%lu coll=%lu qdrop=%lu skip=%lu allowed=%d",
++        why, static_cast<int>(demand_order::GetMode()), (unsigned long)g_published.load(std::memory_order_relaxed),
++        (unsigned long)t->Published(eager::kSrcProfile), (unsigned long)spub, (unsigned long)g_settled.load(std::memory_order_relaxed),
++        (unsigned long)t->Hits(eager::kSrcProfile), (unsigned long)shit, (unsigned long)t->Misses(eager::kSrcProfile), (unsigned long)smiss,
++        (unsigned long)(t->UnprovenBytes() >> 10), (unsigned long)(t->ProfileWastedBytes() >> 10), (unsigned long)(t->WastedBytes() >> 10),
++        (unsigned long)ds.handed, (unsigned long)demand_order::PrefetchPending(), (unsigned long)ds.loaded, (unsigned long)ds.verdicts,
++        (unsigned long)ds.lookups, (unsigned long)ds.lookups_settle, (unsigned long)ds.recorded, (unsigned long)ds.dropped,
++        (unsigned long)ds.journal_kb, (unsigned long)g_demand_waits.load(std::memory_order_relaxed),
++        (unsigned long)g_paced.load(std::memory_order_relaxed), (unsigned long)g_collide.load(std::memory_order_relaxed),
++        (unsigned long)g_qdrop.load(std::memory_order_relaxed), (unsigned long)g_skipped.load(std::memory_order_relaxed),
++        g_allowed.load(std::memory_order_relaxed));
++}
++
+ }  // namespace
+ 
+ void InitEagerTranslate() {
+@@ -520,8 +574,14 @@ void InitEagerTranslate() {
+   std::call_once(once, []() {
+     static const ConfigStr unproven("BERBERIS_EAGER_UNPROVEN_MB", "berberis.eager_unproven_mb");
+     static const ConfigStr wasted("BERBERIS_EAGER_WASTED_MB", "berberis.eager_wasted_mb");
+-    Tr()->Configure(60'000'000'000ull, 10'000'000'000ull, static_cast<uint64_t>(NumberConfig(unproven, 96, 1, 4096)) << 20,
+-                    static_cast<uint64_t>(NumberConfig(wasted, 64, 1, 4096)) << 20);
++    // apklayer patch (r14 demandorder): the profile's window and its own wasted cap. A region is judged a miss when it was not entered within the window; the workers
++    // run ahead of the guest by up to the unproven cap (96 MB = ~200 k regions) which at 1000-4000 regions/s of the load phase is 50-200 s: 60 s judged regions
++    // that the guest simply had not reached yet as wasted. 240 s default, BERBERIS_EAGER_PROFILE_WINDOW_S (10..3600); BERBERIS_EAGER_PROFILE_WASTED_MB (0: shared cap).
++    static const ConfigStr window("BERBERIS_EAGER_PROFILE_WINDOW_S", "berberis.eager_profile_window_s");
++    static const ConfigStr pwasted("BERBERIS_EAGER_PROFILE_WASTED_MB", "berberis.eager_profile_wasted_mb");
++    Tr()->Configure(static_cast<uint64_t>(NumberConfig(window, 240, 10, 3600)) * 1'000'000'000ull, 10'000'000'000ull,
++                    static_cast<uint64_t>(NumberConfig(unproven, 96, 1, 4096)) << 20, static_cast<uint64_t>(NumberConfig(wasted, 64, 1, 4096)) << 20,
++                    static_cast<uint64_t>(NumberConfig(pwasted, 192, 0, 8192)) << 20);
+     spec_hooks::g_fork_hook.store(ForkHook, std::memory_order_release);
+     pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);  // host fork() (zygote); the emulated fork/clone call the hook themselves
+     atexit(AtExitHook);
+@@ -562,8 +622,8 @@ size_t EagerDrainForTesting() {
+   for (;;) {
+     Job job;
+     std::unique_lock<std::mutex> lock(st->mu);
+-    int wait_ms;
+-    if (!TryPick(st, lock, false, 0, &job, &wait_ms)) break;
++    int wait_us;
++    if (!TryPick(st, lock, false, 0, &job, &wait_us)) break;
+     lock.unlock();
+     if (Process(job)) published++;
+     lock.lock();

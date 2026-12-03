@@ -1,0 +1,1010 @@
+From 8c37789ad03166e2b36738909d16db3145526629 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:11 +0100
+Subject: [PATCH] 0194
+
+---
+ base/Android.bp                          |   2 +
+ base/hot_list.cc                         |  15 +
+ base/include/berberis/base/hot_list.h    |   4 +
+ base/include/berberis/base/tier_memory.h |  97 ++++++
+ base/tier_memory.cc                      | 423 +++++++++++++++++++++++
+ base/tier_memory_test.cc                 | 182 ++++++++++
+ runtime/arm64/speculative_translate.cc   |  22 +-
+ runtime/arm64/tiering_policy.cc          |   4 +
+ runtime/arm64/tiering_policy.h           |   1 +
+ runtime/arm64/translator_x86_64.cc       |  56 ++-
+ 10 files changed, 801 insertions(+), 5 deletions(-)
+ create mode 100644 base/include/berberis/base/tier_memory.h
+ create mode 100644 base/tier_memory.cc
+ create mode 100644 base/tier_memory_test.cc
+
+diff --git a/base/Android.bp b/base/Android.bp
+index 61f7714..f38e0c6 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -67,6 +67,7 @@ cc_library_static {
+         "memfd_backed_mmap.cc",
+         "mmap_posix.cc",
+         "prctl_helpers.cc",
++        "tier_memory.cc",  // apklayer patch (0194)
+         "tracing.cc",
+     ],
+     arch: {
+@@ -103,6 +104,7 @@ cc_test_library {
+         "format_buffer_test.cc",
+         "helper_thread_placement_test.cc",  // apklayer patch (0189)
+         "hot_list_test.cc",
++        "tier_memory_test.cc",  // apklayer patch (0194)
+         "int_test.cc",
+         "lock_free_stack_test.cc",
+         "large_mmap_test.cc",
+diff --git a/base/hot_list.cc b/base/hot_list.cc
+index 3ca6510..8427620 100644
+--- a/base/hot_list.cc
++++ b/base/hot_list.cc
+@@ -313,6 +313,21 @@ void NoteHot(uintptr_t pc) {
+   if (write) Write(s);
+ }
+ 
++// apklayer patch (0194)
++bool Resolve(uintptr_t pc, uint64_t* key, uint64_t* off) {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return false;
++  std::lock_guard<std::mutex> lock(s.mu);
++  if (s.maps.empty()) return false;
++  auto it = std::upper_bound(s.maps.begin(), s.maps.end(), pc, [](uintptr_t a, const Mapping& m) { return a < m.addr; });
++  if (it == s.maps.begin()) return false;
++  --it;
++  if (pc >= it->addr + it->len) return false;
++  *key = it->key;
++  *off = it->file_off + (pc - it->addr);
++  return true;
++}
++
+ void SetSink(Sink sink) {
+   State& s = St();
+   std::lock_guard<std::mutex> lock(s.mu);
+diff --git a/base/include/berberis/base/hot_list.h b/base/include/berberis/base/hot_list.h
+index ef826c8..9cb5450 100644
+--- a/base/include/berberis/base/hot_list.h
++++ b/base/include/berberis/base/hot_list.h
+@@ -54,6 +54,10 @@ void NoteUnmap(uintptr_t addr, size_t len);
+ // A region starting at pc became hot (gear-up). Cheap; may write the file (every >= 5 s with >= 32 new entries).
+ void NoteHot(uintptr_t pc);
+ 
++// apklayer patch (0194): the (file key, file offset) of a pc inside a registered executable file mapping (what NoteHot records), for the tier
++// memory. False when the pc is in no such mapping or the list is inert (off, no app dir, forked child).
++bool Resolve(uintptr_t pc, uint64_t* key, uint64_t* off);
++
+ // The consumer of the saved pcs (0140: SpeculativeTranslateHint). Returns true when the pc was taken or is not worth taking, false when the
+ // consumer is full (the pc is kept and offered again at the next Feed). Without a sink the list is recorded and persisted only.
+ using Sink = bool (*)(uintptr_t pc);
+diff --git a/base/include/berberis/base/tier_memory.h b/base/include/berberis/base/tier_memory.h
+new file mode 100644
+index 0000000..07d2bf4
+--- /dev/null
++++ b/base/include/berberis/base/tier_memory.h
+@@ -0,0 +1,97 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_TIER_MEMORY_H_
++#define BERBERIS_BASE_TIER_MEMORY_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace berberis::tier_memory {
++
++// apklayer patch (0194): per-app persistent TIER VERDICTS, the companion of 0156's hot list. A region that gears up records what the second gear
++// made of it: kHeavy (heavy code was installed), kSettleLite (heavy declined/bailed: settled lite code), or kCold (translated speculatively and
++// never entered during >= 15 s). Keyed like 0156 by (file key, FILE offset) (hot_list::Resolve), validated at use by a hash of the guest words at
++// the region start (HashWords), so a verdict for changed code is ignored. File <GetAppPrivateDir()>/berberis_tier_memory.bin, checksummed, atomic
++// rename, <= 4096 entries (96 KB), inert in a forked child. ON unless BERBERIS_TIER_MEMORY=off / berberis.tier_memory=off (also "0").
++// ADDRESS/VERDICT DATA ONLY: a wrong verdict costs a mis-chosen tier or a skipped speculation, never wrong code.
++
++enum Verdict : uint8_t { kNone = 0, kHeavy = 1, kSettleLite = 2, kCold = 3 };
++
++struct Entry {
++  uint64_t key;
++  uint64_t off;
++  uint32_t hash;  // HashWords of the region start, never 0
++  uint8_t verdict;
++  uint8_t runs;  // runs that confirmed the verdict, saturating at 3
++  uint16_t reserved;
++};
++static_assert(sizeof(Entry) == 24);
++
++constexpr size_t kMaxFileEntries = 4096;
++constexpr size_t kMaxParsedEntries = 8192;
++constexpr size_t kMaxSpeculative = 8192;
++constexpr size_t kMaxColdEntries = 2048;
++constexpr uint64_t kColdAgeNs = 15'000'000'000ull;
++
++// Hash of `words` guest words (never 0, 0 means "unreadable").
++inline uint32_t HashWords(const uint32_t* code, size_t words) {
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (size_t i = 0; i < words; i++) h = (h ^ code[i]) * 0x100000001b3ull;
++  const uint32_t r = static_cast<uint32_t>(h ^ (h >> 32));
++  return r == 0 ? 1 : r;
++}
++
++bool Enabled();
++
++// The verdict earlier runs left for the region starting at pc. `hash_at(pc)` is called only when a stored verdict exists and must return the
++// current HashWords of pc (0 = unreadable); a mismatch (stale verdict) gives kNone. Cheap (one atomic load) when no verdict was loaded.
++using HashFn = uint32_t (*)(uintptr_t pc);
++Verdict Lookup(uintptr_t pc, HashFn hash_at);
++
++// This run learned `v` for the region at pc whose guest hash is `guest_hash` (kHeavy, kSettleLite). Cheap; never writes the file.
++void Note(uintptr_t pc, Verdict v, uint32_t guest_hash);
++
++// A region at pc was translated speculatively (0140). After kColdAgeNs the cold probe decides if it was ever entered.
++void NoteSpeculative(uintptr_t pc);
++// Returns the guest hash of the region at pc when it exists and was never entered (counter 0), else 0.
++using ColdProbe = uint32_t (*)(uintptr_t pc);
++void SetColdProbe(ColdProbe probe);
++
++// Writes the file when >= 16 verdicts are new (or aged speculative regions wait) and >= 5 s passed since the last write. Call from a place that
++// holds no translation lock (the gear-up trip handler). Flush writes now when there is something new (atexit).
++void MaybeWrite();
++void Flush();
++
++// Gear-up budget for regions that start straight in the heavy tier (berberis.tier_memory_heavy_max, default 48 per process): true = granted.
++bool TakeEagerHeavy();
++
++// Pure parts (tested).
++void Serialize(const std::vector<Entry>& entries, std::string* out);
++bool Parse(const void* data, size_t size, std::vector<Entry>* out);
++
++// Tests: drops all state, uses `file_path` and `resolver` (instead of hot_list::Resolve), no pid check; nullptr file_path = off.
++using Resolver = bool (*)(uintptr_t pc, uint64_t* key, uint64_t* off);
++void ResetForTesting(const char* file_path, Resolver resolver);
++size_t RecordedCountForTesting();
++size_t SpeculativeCountForTesting();
++void WriteNowForTesting(uint64_t now_offset_ns);  // judges speculative regions as if `now_offset_ns` passed, then writes
++
++}  // namespace berberis::tier_memory
++
++#endif  // BERBERIS_BASE_TIER_MEMORY_H_
+diff --git a/base/tier_memory.cc b/base/tier_memory.cc
+new file mode 100644
+index 0000000..fc6b9ce
+--- /dev/null
++++ b/base/tier_memory.cc
+@@ -0,0 +1,423 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/base/tier_memory.h"
++
++#include <fcntl.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/base/hot_list.h"
++#include "berberis/base/tracing.h"
++
++namespace berberis::tier_memory {
++
++namespace {
++
++constexpr char kMagic[8] = {'B', 'R', 'B', 'T', 'I', 'E', 'R', '1'};
++constexpr uint32_t kVersion = 1;
++constexpr size_t kHeaderSize = 24;
++constexpr size_t kMaxFileSize = kHeaderSize + kMaxParsedEntries * sizeof(Entry);
++constexpr uint64_t kWriteIntervalNs = 5'000'000'000ull;
++constexpr size_t kWriteMinNew = 16;
++constexpr const char* kFileName = "berberis_tier_memory.bin";
++
++uint64_t Mix(uint64_t x) {
++  x += 0x9e3779b97f4a7c15ull;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
++  return x ^ (x >> 31);
++}
++
++uint64_t Checksum(const Entry* entries, size_t count) {
++  uint64_t h = 0xcbf29ce484222325ull;
++  const uint8_t* p = reinterpret_cast<const uint8_t*>(entries);
++  for (size_t i = 0; i < count * sizeof(Entry); i++) h = (h ^ p[i]) * 0x100000001b3ull;
++  return Mix(h ^ (static_cast<uint64_t>(count) << 32) ^ kVersion);
++}
++
++uint64_t RealNowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++uint64_t Id(uint64_t key, uint64_t off) { return Mix(key ^ Mix(off)); }
++
++struct State {
++  std::atomic<int> phase{0};  // 0 not initialised, 1 on, 2 off
++  std::mutex mu;
++  bool testing = false;
++  pid_t pid = 0;
++  std::string path;
++  Resolver resolver = &hot_list::Resolve;
++  ColdProbe probe = nullptr;
++  std::vector<Entry> loaded;
++  std::unordered_map<uint64_t, size_t> loaded_index;  // Id -> index in `loaded`
++  std::atomic<bool> has_loaded{false};
++  std::vector<Entry> recorded;
++  std::unordered_map<uint64_t, size_t> rec_index;
++  std::vector<std::pair<uintptr_t, uint64_t>> spec;  // pc, time of translation (oldest first)
++  size_t dirty = 0;
++  uint64_t last_write_ns = 0;
++  uint64_t test_offset_ns = 0;
++  std::atomic<bool> writing{false};
++};
++
++State& St() {
++  static State* state = NewForever<State>();
++  return *state;
++}
++
++uint64_t NowNs(const State& s) { return RealNowNs() + s.test_offset_ns; }
++
++bool ConfigOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_TIER_MEMORY", "berberis.tier_memory");
++    const char* v = config.get();
++    return !(v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++  }();
++  return on;
++}
++
++// mu held.
++void LoadLocked(State& s) {
++  s.loaded.clear();
++  s.loaded_index.clear();
++  s.has_loaded.store(false, std::memory_order_release);
++  int fd = open(s.path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return;
++  std::string data;
++  off_t size = lseek(fd, 0, SEEK_END);
++  if (size > 0 && static_cast<size_t>(size) <= kMaxFileSize) {
++    data.resize(static_cast<size_t>(size));
++    size_t got = 0;
++    while (got < data.size()) {
++      ssize_t n = pread(fd, &data[got], data.size() - got, static_cast<off_t>(got));
++      if (n <= 0) break;
++      got += static_cast<size_t>(n);
++    }
++    data.resize(got);
++  }
++  close(fd);
++  std::vector<Entry> entries;
++  if (!Parse(data.data(), data.size(), &entries)) {
++    if (!data.empty()) TRACE("tier_memory: ignoring a corrupt or foreign file %s", s.path.c_str());
++    return;
++  }
++  for (const Entry& e : entries) {
++    if (e.hash == 0 || e.verdict == kNone || e.verdict > kCold) continue;
++    s.loaded_index.emplace(Id(e.key, e.off), s.loaded.size());
++    s.loaded.push_back(e);
++  }
++  s.has_loaded.store(!s.loaded.empty(), std::memory_order_release);
++}
++
++void FlushAtExit() { Flush(); }
++
++// True when active for this process; initialises (and loads the file) on first use. A forked child (emulated fork runs no atfork handlers)
++// never touches the state: its mutex may be held by a thread that is gone.
++bool Prepare(State& s) {
++  int phase = s.phase.load(std::memory_order_acquire);
++  if (phase == 0) {
++    std::lock_guard<std::mutex> lock(s.mu);
++    phase = s.phase.load(std::memory_order_relaxed);
++    if (phase == 0) {
++      const char* dir = GetAppPrivateDir();
++      if (!ConfigOn() || !hot_list::Enabled() || dir == nullptr || dir[0] == '\0') {
++        phase = 2;
++      } else {
++        s.path = std::string(dir) + "/" + kFileName;
++        s.pid = getpid();
++        s.last_write_ns = RealNowNs();
++        LoadLocked(s);
++        atexit(FlushAtExit);
++        phase = 1;
++      }
++      s.phase.store(phase, std::memory_order_release);
++    }
++  }
++  if (phase != 1) return false;
++  return s.testing || getpid() == s.pid;
++}
++
++// mu held. `cold`: a speculative judgement, never replaces a hot verdict.
++void NoteLocked(State& s, uint64_t key, uint64_t off, Verdict v, uint32_t hash, bool cold) {
++  const uint64_t id = Id(key, off);
++  auto rec = s.rec_index.find(id);
++  if (cold) {
++    if (rec != s.rec_index.end()) return;
++    auto old = s.loaded_index.find(id);
++    if (old != s.loaded_index.end() && s.loaded[old->second].key == key && s.loaded[old->second].off == off &&
++        s.loaded[old->second].verdict != kCold && s.loaded[old->second].hash == hash) {
++      return;
++    }
++    size_t colds = 0;
++    for (const Entry& e : s.recorded) colds += e.verdict == kCold;
++    if (colds >= kMaxColdEntries) return;
++  }
++  if (rec != s.rec_index.end()) {
++    Entry& e = s.recorded[rec->second];
++    if (e.key == key && e.off == off) {
++      e.verdict = v;
++      e.hash = hash;
++    }
++    return;
++  }
++  if (s.recorded.size() >= kMaxFileEntries) return;
++  uint8_t runs = 1;
++  auto old = s.loaded_index.find(id);
++  if (old != s.loaded_index.end()) {
++    const Entry& o = s.loaded[old->second];
++    if (o.key == key && o.off == off && o.verdict == v && o.hash == hash) runs = static_cast<uint8_t>(std::min<int>(3, o.runs + 1));
++  }
++  s.rec_index.emplace(id, s.recorded.size());
++  s.recorded.push_back(Entry{key, off, hash, v, runs, 0});
++  s.dirty++;
++}
++
++// No lock held: the probe takes the translation cache lock.
++void JudgeSpeculative(State& s, uint64_t now) {
++  std::vector<uintptr_t> aged;
++  ColdProbe probe;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    probe = s.probe;
++    size_t n = 0;
++    while (n < s.spec.size() && s.spec[n].second + kColdAgeNs <= now) aged.push_back(s.spec[n++].first);
++    s.spec.erase(s.spec.begin(), s.spec.begin() + static_cast<ptrdiff_t>(n));
++  }
++  if (probe == nullptr) return;
++  for (uintptr_t pc : aged) {
++    const uint32_t hash = probe(pc);
++    uint64_t key, off;
++    if (hash == 0 || !s.resolver(pc, &key, &off)) continue;
++    std::lock_guard<std::mutex> lock(s.mu);
++    NoteLocked(s, key, off, kCold, hash, true);
++  }
++}
++
++void Write(State& s) {
++  if (s.writing.exchange(true)) return;
++  std::vector<Entry> out;
++  std::string path;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    out = s.recorded;
++    size_t colds = 0;
++    for (const Entry& e : out) colds += e.verdict == kCold;
++    for (const Entry& e : s.loaded) {
++      if (out.size() >= kMaxFileEntries) break;
++      if (s.rec_index.count(Id(e.key, e.off)) != 0) continue;
++      if (e.verdict == kCold && colds >= kMaxColdEntries) continue;
++      colds += e.verdict == kCold;
++      out.push_back(e);
++    }
++    s.dirty = 0;
++    s.last_write_ns = NowNs(s);
++    path = s.path;
++  }
++  std::string blob;
++  Serialize(out, &blob);
++  const std::string tmp = path + ".tmp." + std::to_string(getpid());
++  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++  bool ok = fd >= 0;
++  if (ok) {
++    size_t done = 0;
++    while (done < blob.size()) {
++      ssize_t n = write(fd, blob.data() + done, blob.size() - done);
++      if (n <= 0) {
++        ok = false;
++        break;
++      }
++      done += static_cast<size_t>(n);
++    }
++    if (close(fd) != 0) ok = false;
++  }
++  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
++  s.writing.store(false);
++}
++
++}  // namespace
++
++bool Enabled() { return ConfigOn(); }
++
++void Serialize(const std::vector<Entry>& entries, std::string* out) {
++  const uint32_t version = kVersion;
++  const uint32_t count = static_cast<uint32_t>(entries.size());
++  const uint64_t checksum = Checksum(entries.data(), entries.size());
++  out->clear();
++  out->append(kMagic, sizeof(kMagic));
++  out->append(reinterpret_cast<const char*>(&version), 4);
++  out->append(reinterpret_cast<const char*>(&count), 4);
++  out->append(reinterpret_cast<const char*>(&checksum), 8);
++  if (!entries.empty()) out->append(reinterpret_cast<const char*>(entries.data()), entries.size() * sizeof(Entry));
++}
++
++bool Parse(const void* data, size_t size, std::vector<Entry>* out) {
++  out->clear();
++  if (data == nullptr || size < kHeaderSize) return false;
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  uint32_t version, count;
++  uint64_t checksum;
++  memcpy(&version, p + 8, 4);
++  memcpy(&count, p + 12, 4);
++  memcpy(&checksum, p + 16, 8);
++  if (memcmp(p, kMagic, sizeof(kMagic)) != 0 || version != kVersion || count > kMaxParsedEntries) return false;
++  if (size != kHeaderSize + static_cast<size_t>(count) * sizeof(Entry)) return false;
++  std::vector<Entry> entries(count);
++  if (count != 0) memcpy(entries.data(), p + kHeaderSize, static_cast<size_t>(count) * sizeof(Entry));
++  if (Checksum(entries.data(), count) != checksum) return false;
++  *out = std::move(entries);
++  return true;
++}
++
++Verdict Lookup(uintptr_t pc, HashFn hash_at) {
++  State& s = St();
++  int phase = s.phase.load(std::memory_order_acquire);
++  if (phase == 2) return kNone;
++  if (phase == 0 && !Prepare(s)) return kNone;
++  if (!s.has_loaded.load(std::memory_order_acquire)) return kNone;
++  if (!s.testing && getpid() != s.pid) return kNone;
++  uint64_t key, off;
++  if (!s.resolver(pc, &key, &off)) return kNone;
++  Entry e;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    auto it = s.loaded_index.find(Id(key, off));
++    if (it == s.loaded_index.end()) return kNone;
++    e = s.loaded[it->second];
++  }
++  if (e.key != key || e.off != off) return kNone;
++  const uint32_t h = hash_at(pc);
++  if (h == 0 || h != e.hash) return kNone;  // the guest code changed: stale
++  return static_cast<Verdict>(e.verdict);
++}
++
++void Note(uintptr_t pc, Verdict v, uint32_t guest_hash) {
++  State& s = St();
++  if (guest_hash == 0 || !Prepare(s)) return;
++  uint64_t key, off;
++  if (!s.resolver(pc, &key, &off)) return;
++  std::lock_guard<std::mutex> lock(s.mu);
++  NoteLocked(s, key, off, v, guest_hash, false);
++}
++
++void NoteSpeculative(uintptr_t pc) {
++  State& s = St();
++  if (!Prepare(s)) return;
++  std::lock_guard<std::mutex> lock(s.mu);
++  if (s.spec.size() < kMaxSpeculative) s.spec.emplace_back(pc, NowNs(s));
++}
++
++void SetColdProbe(ColdProbe probe) {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  s.probe = probe;
++}
++
++void MaybeWrite() {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return;
++  const uint64_t now = NowNs(s);
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    if (now - s.last_write_ns < kWriteIntervalNs) return;
++    const bool aged = !s.spec.empty() && s.spec.front().second + kColdAgeNs <= now;
++    if (s.dirty < kWriteMinNew && !aged) return;
++  }
++  JudgeSpeculative(s, now);
++  Write(s);
++}
++
++void Flush() {
++  State& s = St();
++  if (s.phase.load(std::memory_order_acquire) != 1 || !Prepare(s)) return;
++  bool dirty;
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    dirty = s.dirty != 0;
++  }
++  if (dirty) Write(s);
++}
++
++bool TakeEagerHeavy() {
++  static const int limit = []() {
++    static const ConfigStr config("BERBERIS_TIER_MEMORY_HEAVY_MAX", "berberis.tier_memory_heavy_max");
++    return config.get() != nullptr ? atoi(config.get()) : 48;
++  }();
++  static std::atomic<int> taken{0};
++  return taken.fetch_add(1, std::memory_order_relaxed) < limit;
++}
++
++void ResetForTesting(const char* file_path, Resolver resolver) {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  s.loaded.clear();
++  s.loaded_index.clear();
++  s.has_loaded.store(false);
++  s.recorded.clear();
++  s.rec_index.clear();
++  s.spec.clear();
++  s.dirty = 0;
++  s.probe = nullptr;
++  s.test_offset_ns = 0;
++  s.last_write_ns = RealNowNs();
++  if (file_path == nullptr) {
++    s.testing = false;
++    s.phase.store(2, std::memory_order_release);
++    return;
++  }
++  s.testing = true;
++  s.pid = getpid();
++  s.path = file_path;
++  s.resolver = resolver != nullptr ? resolver : &hot_list::Resolve;
++  LoadLocked(s);
++  s.phase.store(1, std::memory_order_release);
++}
++
++size_t RecordedCountForTesting() {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  return s.recorded.size();
++}
++
++size_t SpeculativeCountForTesting() {
++  State& s = St();
++  std::lock_guard<std::mutex> lock(s.mu);
++  return s.spec.size();
++}
++
++void WriteNowForTesting(uint64_t now_offset_ns) {
++  State& s = St();
++  {
++    std::lock_guard<std::mutex> lock(s.mu);
++    s.test_offset_ns = now_offset_ns;
++  }
++  JudgeSpeculative(s, NowNs(s));
++  Write(s);
++}
++
++}  // namespace berberis::tier_memory
+diff --git a/base/tier_memory_test.cc b/base/tier_memory_test.cc
+new file mode 100644
+index 0000000..c1b27f4
+--- /dev/null
++++ b/base/tier_memory_test.cc
+@@ -0,0 +1,182 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#include "berberis/base/tier_memory.h"
++
++namespace berberis::tier_memory {
++
++namespace {
++
++constexpr uintptr_t kBase = 0x7000000000;
++
++// Two fake "files": pcs below kBase + 0x10000 are in file 1 at offset pc - kBase, the rest is in no file.
++bool FakeResolve(uintptr_t pc, uint64_t* key, uint64_t* off) {
++  if (pc < kBase || pc >= kBase + 0x10000) return false;
++  *key = 77;
++  *off = pc - kBase;
++  return true;
++}
++
++uint32_t g_guest_hash = 0x1234;
++uint32_t FakeHash(uintptr_t) { return g_guest_hash; }
++uint32_t g_probe_result = 0;
++uint32_t FakeProbe(uintptr_t pc) { return pc == kBase + 0x600 ? 0 : g_probe_result; }
++
++std::string TempPath() {
++  char path[] = "/tmp/tier_memory_testXXXXXX";
++  int fd = mkstemp(path);
++  EXPECT_GE(fd, 0);
++  close(fd);
++  unlink(path);
++  return path;
++}
++
++class TierMemoryTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    path_ = TempPath();
++    g_guest_hash = 0x1234;
++    ResetForTesting(path_.c_str(), &FakeResolve);
++  }
++  void TearDown() override {
++    ResetForTesting(nullptr, nullptr);
++    unlink(path_.c_str());
++  }
++  void Reload() { ResetForTesting(path_.c_str(), &FakeResolve); }
++  std::string path_;
++};
++
++TEST_F(TierMemoryTest, SerializeParseRoundTripAndRejects) {
++  std::vector<Entry> in = {{1, 2, 3, kHeavy, 1, 0}, {4, 5, 6, kCold, 2, 0}};
++  std::string blob;
++  Serialize(in, &blob);
++  std::vector<Entry> out;
++  ASSERT_TRUE(Parse(blob.data(), blob.size(), &out));
++  ASSERT_EQ(out.size(), 2u);
++  EXPECT_EQ(out[1].key, 4u);
++  EXPECT_EQ(out[1].verdict, kCold);
++  std::string bad = blob;
++  bad[30] ^= 1;  // payload bit: checksum
++  EXPECT_FALSE(Parse(bad.data(), bad.size(), &out));
++  EXPECT_TRUE(out.empty());
++  EXPECT_FALSE(Parse(blob.data(), blob.size() - 1, &out));
++  bad = blob;
++  bad[0] = 'X';
++  EXPECT_FALSE(Parse(bad.data(), bad.size(), &out));
++}
++
++TEST_F(TierMemoryTest, VerdictsSurviveARunAndAreValidatedByHash) {
++  Note(kBase + 0x100, kHeavy, 0x1234);
++  Note(kBase + 0x200, kSettleLite, 0x1234);
++  Note(0x1000, kHeavy, 0x1234);  // in no file: not recorded
++  EXPECT_EQ(RecordedCountForTesting(), 2u);
++  WriteNowForTesting(0);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kHeavy);
++  EXPECT_EQ(Lookup(kBase + 0x200, &FakeHash), kSettleLite);
++  EXPECT_EQ(Lookup(kBase + 0x300, &FakeHash), kNone);
++  EXPECT_EQ(Lookup(0x1000, &FakeHash), kNone);
++  g_guest_hash = 0x9999;  // the code at the pc changed
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
++  g_guest_hash = 0;  // unreadable
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
++}
++
++TEST_F(TierMemoryTest, ConfirmationsSaturateAndLatestVerdictWins) {
++  Note(kBase + 0x100, kSettleLite, 0x1234);
++  Note(kBase + 0x100, kHeavy, 0x1234);  // same run: replaces
++  EXPECT_EQ(RecordedCountForTesting(), 1u);
++  WriteNowForTesting(0);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kHeavy);
++  for (int run = 0; run < 5; run++) {
++    Note(kBase + 0x100, kHeavy, 0x1234);
++    WriteNowForTesting(0);
++    Reload();
++  }
++  std::vector<Entry> out;
++  FILE* f = fopen(path_.c_str(), "rb");
++  ASSERT_NE(f, nullptr);
++  char buf[256];
++  size_t n = fread(buf, 1, sizeof(buf), f);
++  fclose(f);
++  ASSERT_TRUE(Parse(buf, n, &out));
++  ASSERT_EQ(out.size(), 1u);
++  EXPECT_EQ(out[0].runs, 3);
++}
++
++TEST_F(TierMemoryTest, ColdNeedsAgeAndNeverEnteredAndNeverReplacesHot) {
++  SetColdProbe(&FakeProbe);
++  Note(kBase + 0x400, kHeavy, 0x1234);
++  WriteNowForTesting(0);
++  Reload();
++  SetColdProbe(&FakeProbe);
++  NoteSpeculative(kBase + 0x500);  // never entered
++  NoteSpeculative(kBase + 0x600);  // entered (probe says 0)
++  NoteSpeculative(kBase + 0x400);  // verdict hot from the earlier run
++  EXPECT_EQ(SpeculativeCountForTesting(), 3u);
++  g_probe_result = 0x1234;
++  WriteNowForTesting(1'000'000'000ull);  // too young: nothing judged
++  EXPECT_EQ(SpeculativeCountForTesting(), 3u);
++  EXPECT_EQ(RecordedCountForTesting(), 0u);
++  WriteNowForTesting(kColdAgeNs + 1);
++  EXPECT_EQ(SpeculativeCountForTesting(), 0u);
++  EXPECT_EQ(RecordedCountForTesting(), 2u);  // 0x500 and 0x600 (probe returned the same for all), 0x400 kept hot
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x500, &FakeHash), kCold);
++  EXPECT_EQ(Lookup(kBase + 0x400, &FakeHash), kHeavy);
++  g_probe_result = 0;
++}
++
++TEST_F(TierMemoryTest, CorruptFileIsIgnored) {
++  FILE* f = fopen(path_.c_str(), "wb");
++  ASSERT_NE(f, nullptr);
++  fwrite("garbage garbage garbage garbage!", 1, 32, f);
++  fclose(f);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
++  Note(kBase + 0x100, kHeavy, 0x1234);
++  WriteNowForTesting(0);
++  Reload();
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kHeavy);
++}
++
++TEST_F(TierMemoryTest, OffMeansInert) {
++  ResetForTesting(nullptr, nullptr);
++  Note(kBase + 0x100, kHeavy, 0x1234);
++  EXPECT_EQ(RecordedCountForTesting(), 0u);
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
++}
++
++TEST(TierMemoryHash, NeverZeroAndSensitive) {
++  uint32_t a[4] = {1, 2, 3, 4};
++  uint32_t b[4] = {1, 2, 3, 5};
++  EXPECT_NE(HashWords(a, 4), 0u);
++  EXPECT_NE(HashWords(a, 4), HashWords(b, 4));
++}
++
++}  // namespace
++
++}  // namespace berberis::tier_memory
+diff --git a/runtime/arm64/speculative_translate.cc b/runtime/arm64/speculative_translate.cc
+index ecf5325..8d9e511 100644
+--- a/runtime/arm64/speculative_translate.cc
++++ b/runtime/arm64/speculative_translate.cc
+@@ -24,14 +24,17 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstring>
+ #include <mutex>
+ 
++#include "berberis/base/config.h"  // apklayer patch (0194)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/spec_translate_hooks.h"
++#include "berberis/base/tier_memory.h"  // apklayer patch (0194)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -185,6 +188,23 @@ size_t ScanGuarded(GuestAddr pc, size_t size, GuestAddr* out) {
+   return ok ? n : 0;
+ }
+ 
++// apklayer patch (0194): a candidate that earlier runs found cold (translated speculatively, never entered) is not translated again. The guest words
++// are read under the fault guard; no verdict loaded = one atomic load.
++uint32_t TierHashGuarded(uintptr_t pc) {
++  uint32_t hash = 0;
++  spec_hooks::RunGuarded([&] {
++    auto [is_exec, exec_size] = GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
++    if (is_exec && exec_size >= 4 && (pc & 3) == 0) {
++      hash = tier_memory::HashWords(ToHostAddr<const uint32_t>(pc), std::min<size_t>(64, exec_size / 4));
++    }
++  });
++  return hash;
++}
++
++bool KnownCold(GuestAddr pc) {
++  return tier_memory::Enabled() && tier_memory::Lookup(pc, &TierHashGuarded) == tier_memory::kCold;
++}
++
+ // Returns whether a region was published.
+ bool Process(const Job& job) {
+   GuestAddr cand[kMaxCandidates];
+@@ -205,7 +225,7 @@ bool Process(const Job& job) {
+     n = ScanGuarded(job.pc, size, cand);
+   }
+   for (size_t i = 0; i < n; i++) {
+-    if (WorthQueueing(cand[i])) Push({cand[i], 0, child_depth});
++    if (WorthQueueing(cand[i]) && !KnownCold(cand[i])) Push({cand[i], 0, child_depth});  // apklayer patch (0194)
+   }
+   return published;
+ }
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 42ecc4e..cabedb3 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -105,6 +105,10 @@ Params ParamsFromConfig() {
+   return params;
+ }
+ 
++bool HeavyCapReached(const Params& params) {  // apklayer patch (0194)
++  return params.heavy_cap_bytes != 0 && S().heavy_bytes.load(std::memory_order_relaxed) >= params.heavy_cap_bytes;
++}
++
+ bool HasNegative() { return S().negative_count.load(std::memory_order_relaxed) != 0; }
+ 
+ bool IsNegative(GuestAddr pc, uint64_t code_hash) {
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index d12e1c3..9e555c1 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -89,6 +89,7 @@ bool Enabled();
+ Params ParamsFromConfig();
+ 
+ // First gear, before the lite translation of pc: true if the heavy tier failed on this code before (translate settled, no counter).
++bool HeavyCapReached(const Params& params);  // apklayer patch (0194): the process's heavy code reached the byte cap (a settle for that reason is not a verdict)
+ bool HasNegative();  // cheap: any region recorded at all (skip hashing when none)
+ bool IsNegative(GuestAddr pc, uint64_t code_hash);
+ // Threshold to emit for pc (records it when it differs from the base: the handler needs it).
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 11bc618..7f89cdd 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -39,6 +39,7 @@
+ #include "berberis/base/hot_list.h"  // apklayer patch (0156)
+ #include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
++#include "berberis/base/tier_memory.h"  // apklayer patch (0194)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+@@ -137,7 +138,25 @@ static bool LiteRegionEntryAt(GuestAddr pc) {
+   return TranslationCache::GetInstance()->HasRegionEntryAt(pc);
+ }
+ 
++// apklayer patch (0194): tier memory helpers (base/tier_memory.h). The guest hash covers the first (up to) 64 words of the region start.
++static uint32_t TierGuestHash(uintptr_t pc) {
++  auto [is_exec, exec_size] = GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
++  if (!is_exec || exec_size < 4 || (pc & 3) != 0) return 0;
++  return tier_memory::HashWords(ToHostAddr<const uint32_t>(pc), std::min<size_t>(64, exec_size / 4));
++}
++
++// The cold probe: the guest hash when a lite region exists at pc whose entry counter is still 0 (never entered), else 0.
++static uint32_t TierColdProbe(uintptr_t pc) {
++  TranslationCache::GearUpInfo info;
++  if (!TranslationCache::GetInstance()->GetGearUpInfo(pc, &info) || info.counter != 0) return 0;
++  return TierGuestHash(pc);
++}
++
++// Set on the guest thread by the counter handler when the settle was forced by the heavy byte cap (not a property of the region).
++static thread_local bool g_tier_memory_no_record = false;
++
+ void InitTranslatorArch() {
++  tier_memory::SetColdProbe(&TierColdProbe);  // apklayer patch (0194)
+   g_lite_region_entry_probe.store(&LiteRegionEntryAt, std::memory_order_relaxed);  // apklayer patch (0184)
+   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
+   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,
+@@ -528,6 +547,10 @@ static bool GearUpTranslateEx(GuestAddr pc, bool skip_heavy, HostCodePiece* piec
+     std::tie(success, *piece, *size, *kind) = TryLiteTranslateAndInstallRegion(pc, params);
+     g_installing_hot_region = false;
+   }
++  // apklayer patch (0194): what the second gear made of this region is remembered for the next run (heavy code, or settled lite code).
++  if (success && !g_tier_memory_no_record && tier_memory::Enabled()) {
++    tier_memory::Note(pc, *kind == kHeavyOptimized ? tier_memory::kHeavy : tier_memory::kSettleLite, TierGuestHash(pc));
++  }
+   return success;
+ }
+ 
+@@ -595,10 +618,22 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     // off, preserving the historical single-gear behaviour exactly.
+     LiteTranslateParams params;
+     params.allow_in_region_loops = LiteLoopsEnabled();  // apklayer patch (0139): loops in first-tier regions too (the back-edge counts)
+-    if (g_translation_mode == TranslationMode::kTwoGear) {
++    bool tier_hot_settle = false;
++    bool tier_direct_heavy = false;
++    if (g_translation_mode == TranslationMode::kTwoGear && tier_memory::Enabled()) {
++      // apklayer patch (0194): a previous run's verdict for this region (validated by file key, offset and guest hash).
++      const tier_memory::Verdict tv = tier_memory::Lookup(pc, &TierGuestHash);
++      tier_hot_settle = tv == tier_memory::kSettleLite;
++      tier_direct_heavy = tv == tier_memory::kHeavy && tier_memory::TakeEagerHeavy();
++    }
++    if (tier_direct_heavy) {
++      // apklayer patch (0194): the region gears up at once: no lite stage, no counter. GearUpTranslateEx falls back to settled lite code (hot pool)
++      // when the heavy tier declines now.
++      success = GearUpTranslateEx(pc, false, &host_code_piece, &size, &kind);
++    } else if (g_translation_mode == TranslationMode::kTwoGear) {
+       // apklayer patch (0162): known to settle on lite (the heavy tier bailed or was declined before an invalidation): emit the settled code now,
+       // without the hotness counter and without a later gear-up. apklayer patch (0147): same for a region the tiering negative cache knows.
+-      const bool settled =
++      const bool settled = tier_hot_settle ||  // apklayer patch (0194): the previous run settled this region on lite code
+           (NegCacheEnabled() && NegativeCache::GetInstance()->Has(pc, NegativeCache::kSettleLite)) ||
+           (tiering::Enabled() && tiering::HasNegative() && tiering::IsNegative(pc, TieringCodeHash(pc)));
+       if (settled) {
+@@ -614,7 +649,11 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+         }
+       }
+     }
+-    std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
++    if (!tier_direct_heavy) {
++      g_installing_hot_region = tier_hot_settle;  // apklayer patch (0194): settled lite code of a known hot region starts in the hot pool (0171)
++      std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
++      g_installing_hot_region = false;
++    }
+   }
+ 
+   if (!success) {
+@@ -633,7 +672,11 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   // apklayer patch (0187): the region proved hot and is published; the successors that depend on it go right after it (same thread, same pool lane).
+   if constexpr (kGear == TranslationGear::kSecond) {
+     if (success) {
+-      HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) { TranslateRegion<TranslationGear::kSecond>(next); });
++      HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) {
++        // apklayer patch (0194): a successor that earlier runs found cold (translated speculatively, never entered) is not pulled into the hot pool; the chain ends.
++        if (tier_memory::Enabled() && tier_memory::Lookup(next, &TierGuestHash) == tier_memory::kCold) return;
++        TranslateRegion<TranslationGear::kSecond>(next);
++      });
+     }
+   }
+ 
+@@ -748,6 +791,7 @@ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+   }
+   // Under the cache lock: published, or dropped when the range was invalidated meanwhile (kEntryInvalidating).
+   cache->SetTranslatedAndUnlock(pc, entry, size, kLiteTranslated, piece);
++  if (g_translation_mode == TranslationMode::kTwoGear) tier_memory::NoteSpeculative(pc);  // apklayer patch (0194): judged cold when never entered
+   *host_bytes = piece.size;
+   return size;
+ }
+@@ -869,13 +913,17 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+       skip_heavy = trip.action == tiering::Action::kSettle;
+     }
+   }
++  tier_memory::MaybeWrite();  // apklayer patch (0194): no translation lock is held here
+   hot_list::NoteHot(pc);  // apklayer patch (0156): the region is going to gear up, remember its start for the next run
++  // apklayer patch (0194): a settle forced by the heavy byte cap says nothing about the region: the second gear does not record it.
++  g_tier_memory_no_record = skip_heavy && tiering::Enabled() && tiering::HeavyCapReached(tiering::ParamsFromConfig());
+   // apklayer patch (0173): the worker compiles; the guest thread keeps running the lite code (the counter is re-armed by Submit). False when
+   // off, no worker, or not a lite region: compile here as before. Not for kSettle: that is a cheap lite compile, done inline.
+   if (!skip_heavy && bg_gearup::Submit(pc)) {
+     return;
+   }
+   TranslateRegion<TranslationGear::kSecond>(pc, skip_heavy);
++  g_tier_memory_no_record = false;  // apklayer patch (0194)
+ }
+ 
+ // apklayer patch (0071): the weak seam of MakeTrampolineCallable (callee names of the gate trace).

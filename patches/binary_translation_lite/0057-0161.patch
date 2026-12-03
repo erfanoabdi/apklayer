@@ -1,0 +1,212 @@
+From be43ceaa3748ddf22d5e5dd83e3a45aa4ffa8ea4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0161
+
+---
+ .../decoder/arm64_test/decoder_test.cc        | 46 +++++++++++++++++++
+ .../berberis/decoder/arm64/absent_features.h  | 20 +++++++-
+ .../berberis/decoder/arm64/decode_cache.h     | 46 +++++++++++++++++++
+ .../include/berberis/decoder/arm64/decoder.h  | 18 ++++++++
+ 4 files changed, 128 insertions(+), 2 deletions(-)
+ create mode 100644 cpu_emulation/decoder/include/berberis/decoder/arm64/decode_cache.h
+
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index 5804440..117ef8d 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -820,6 +820,52 @@ TEST(Arm64DecoderTest, ReservedUndefined) {
+   }
+ }
+ 
++// apklayer patch (0161): the memo tables must agree with the plain computation.
++}  // namespace
++
++struct DecodeCacheTestAccess {
++  using D = Decoder<Recorder>;
++  static bool Plain(uint32_t n, uint32_t immr, uint32_t imms, bool is64, uint64_t* r) {
++    return D::DecodeBitmaskImmediateScan(n, immr, imms, is64, r);
++  }
++  static bool Cached(uint32_t n, uint32_t immr, uint32_t imms, bool is64, uint64_t* r) {
++    return D::DecodeBitmaskImmediate(n, immr, imms, is64, r);
++  }
++};
++
++namespace {
++
++TEST(Arm64DecoderTest, BitmaskImmediateMemoMatchesScan) {
++  for (int pass = 0; pass < 2; pass++) {  // pass 1 hits the filled memo
++    for (uint32_t n = 0; n < 2; n++) {
++      for (uint32_t immr = 0; immr < 64; immr++) {
++        for (uint32_t imms = 0; imms < 64; imms++) {
++          for (bool is64 : {false, true}) {
++            uint64_t a = 0x1234, b = 0x1234;
++            bool va = DecodeCacheTestAccess::Plain(n, immr, imms, is64, &a);
++            bool vb = DecodeCacheTestAccess::Cached(n, immr, imms, is64, &b);
++            ASSERT_EQ(va, vb) << n << " " << immr << " " << imms;
++            if (va) ASSERT_EQ(a, b) << n << " " << immr << " " << imms << " " << is64;
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST(Arm64DecoderTest, AbsentFeatureMemoMatchesScan) {
++  uint32_t x = 12345;
++  for (int i = 0; i < 200000; i++) {
++    x = x * 1664525u + 1013904223u;
++    uint32_t code = (i & 1) ? x : (0xce000000u | (x & 0x00ffffffu));
++    bool expect = IsAbsentFeatureInsnScan(code), got = !expect;
++    if (AbsentMemoLookup(code, &got)) ASSERT_EQ(expect, got);
++    AbsentMemoStore(code, expect);
++    ASSERT_TRUE(AbsentMemoLookup(code, &got));
++    ASSERT_EQ(expect, got);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
+index 77fd54c..757c810 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
+@@ -13,15 +13,20 @@
+ #include <cstdint>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/decoder/arm64/decode_cache.h"  // apklayer patch (0161)
+ 
+ namespace berberis {
+ 
+-inline bool IsAbsentFeatureInsn(uint32_t code) {
++inline bool IsAbsentFeatureGateEnabled() {
+   static const bool enabled = [] {
+     ConfigStr knob("BERBERIS_ISA_GATE", "berberis.isa_gate");
+     return knob.get() != nullptr && knob.get()[0] == 'a';
+   }();
+-  if (!enabled) return false;
++  return enabled;
++}
++
++// apklayer patch (0161): the table scan (237 mask/value compares) ran for every decoded word when the gate is on.
++inline bool IsAbsentFeatureInsnScan(uint32_t code) {
+   static constexpr struct {
+     uint32_t mask;
+     uint32_t value;
+@@ -278,6 +283,17 @@ inline bool IsAbsentFeatureInsn(uint32_t code) {
+   return false;
+ }
+ 
++// apklayer patch (0161): memoized by instruction word (pure function of the word).
++inline bool IsAbsentFeatureInsn(uint32_t code) {
++  if (!IsAbsentFeatureGateEnabled()) return false;
++  if (!DecodeCacheEnabled()) return IsAbsentFeatureInsnScan(code);
++  bool result;
++  if (AbsentMemoLookup(code, &result)) return result;
++  result = IsAbsentFeatureInsnScan(code);
++  AbsentMemoStore(code, result);
++  return result;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_DECODER_ARM64_ABSENT_FEATURES_H_
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decode_cache.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decode_cache.h
+new file mode 100644
+index 0000000..b80fcb4
+--- /dev/null
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decode_cache.h
+@@ -0,0 +1,46 @@
++/*
++ * apklayer patch (0161): memo tables for the two per-instruction-word pure functions of the arm64 decoder that cost more than a few branches.
++ * Both are keyed by the instruction word (or the fields of it), never by pc, so self-modifying code needs no invalidation: a changed word is a
++ * different key. Switch: berberis.decode_cache=off (env BERBERIS_DECODE_CACHE=off).
++ */
++#ifndef BERBERIS_DECODER_ARM64_DECODE_CACHE_H_
++#define BERBERIS_DECODER_ARM64_DECODE_CACHE_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++inline bool DecodeCacheEnabled() {
++  static const bool enabled = [] {
++    ConfigStr knob("BERBERIS_DECODE_CACHE", "berberis.decode_cache");
++    return knob.get() == nullptr || strcmp(knob.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// word -> IsAbsentFeatureInsn result. Direct mapped; entry = word | result << 32 | valid << 33 (zero = empty). Racing writers store the
++// same value for the same word or a different word for the same slot; a 64-bit relaxed store cannot tear, a lookup verifies the full word.
++inline std::atomic<uint64_t> g_absent_memo[4096];
++
++inline bool AbsentMemoLookup(uint32_t code, bool* result) {
++  uint64_t e = g_absent_memo[(code * 0x9E3779B1u) >> 20].load(std::memory_order_relaxed);
++  if (static_cast<uint32_t>(e) != code || !((e >> 33) & 1)) return false;
++  *result = (e >> 32) & 1;
++  return true;
++}
++
++inline void AbsentMemoStore(uint32_t code, bool result) {
++  g_absent_memo[(code * 0x9E3779B1u) >> 20].store(
++      code | (static_cast<uint64_t>(result) << 32) | (1ull << 33), std::memory_order_relaxed);
++}
++
++// (N, immr, imms) -> 64-bit decoded bitmask immediate. 0 = not computed yet; ~0 = invalid encoding (a valid immediate is never 0 or all ones).
++inline std::atomic<uint64_t> g_bitmask_imm_memo[1 << 13];
++
++}  // namespace berberis
++
++#endif  // BERBERIS_DECODER_ARM64_DECODE_CACHE_H_
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index 5a98ba5..5ac87d5 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -19,6 +19,7 @@
+ 
+ #include <climits>
+ #include "berberis/decoder/arm64/absent_features.h"  // apklayer patch (0061)
++#include "berberis/decoder/arm64/decode_cache.h"     // apklayer patch (0161)
+ #include <cstdint>
+ #include <cstring>
+ #include <type_traits>
+@@ -45,6 +46,7 @@ template <class InsnConsumer>
+ class Decoder {
+  public:
+   explicit Decoder(InsnConsumer* insn_consumer) : insn_consumer_(insn_consumer) {}
++  friend struct DecodeCacheTestAccess;  // apklayer patch (0161): unit test of the bitmask memo
+ 
+   // https://eel.is/c++draft/enum#dcl.enum-8
+   // For an enumeration whose underlying type is fixed, the values of the enumeration are the values
+@@ -1919,8 +1921,24 @@ class Decoder {
+ 
+   // Decode the bitmask immediate encoding used by logical immediate instructions.
+   // Returns the 64-bit immediate value.  The ARM64 encoding uses N, immr, imms fields.
++  // apklayer patch (0161): memoized by (N, immr, imms); the loop below ran per logical-immediate instruction.
+   static bool DecodeBitmaskImmediate(uint32_t n, uint32_t immr, uint32_t imms, bool is_64bit,
+                                      uint64_t* result) {
++    if (!DecodeCacheEnabled()) return DecodeBitmaskImmediateScan(n, immr, imms, is_64bit, result);
++    auto& slot = g_bitmask_imm_memo[((n & 1) << 12) | ((immr & 0x3f) << 6) | (imms & 0x3f)];
++    uint64_t v = slot.load(std::memory_order_relaxed);
++    if (v == 0) {
++      uint64_t full;
++      v = DecodeBitmaskImmediateScan(n, immr, imms, true, &full) ? full : ~uint64_t{0};
++      slot.store(v, std::memory_order_relaxed);
++    }
++    if (v == ~uint64_t{0}) return false;
++    *result = is_64bit ? v : (v & 0xFFFFFFFFULL);
++    return true;
++  }
++
++  static bool DecodeBitmaskImmediateScan(uint32_t n, uint32_t immr, uint32_t imms, bool is_64bit,
++                                         uint64_t* result) {
+     // Determine the element size.
+     unsigned len;
+     if (n == 1) {

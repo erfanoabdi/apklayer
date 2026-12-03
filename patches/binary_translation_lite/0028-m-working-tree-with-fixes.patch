@@ -1,0 +1,281 @@
+From 39e030babd55843deac5dab00fc161c644e0bed6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:00 +0100
+Subject: [PATCH] m working tree with fixes
+
+---
+ .../lite_diff_harness_tests.cc                |  5 ++
+ .../lite_translate_region_exec_tests.cc       | 46 ++++++++++++++++++-
+ .../lite_translate_region_loop_tests.cc       |  1 +
+ .../lite_translate_region_xmm_map_tests.cc    | 23 ++++++----
+ .../lite_translator_integer_ctrl.inc          |  4 +-
+ runtime/arm64/translator_x86_64_test.cc       |  8 +++-
+ .../runtime_primitives/low_slot_table.h       | 13 ++++--
+ .../runtime_primitives/region_chain.h         |  1 -
+ runtime_primitives/translation_cache.cc       |  7 +++
+ 9 files changed, 91 insertions(+), 17 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+index c54eaee..6699568 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <string>
+ 
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128 test fix)
+ #include "lite_diff_harness.h"
+ 
+ namespace berberis {
+@@ -19,6 +20,10 @@ namespace {
+ 
+ class LiteDiffHarnessTest : public ::testing::Test {
+  protected:
++  // apklayer patch (0128 test fix): no signal handler here, so tagged bases must be masked (lazy TBI off).
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
+   static uint64_t EnvU64(const char* name, uint64_t def) {
+     const char* e = getenv(name);
+     return (e != nullptr && e[0] != '\0') ? strtoull(e, nullptr, 0) : def;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f727ab1..4612a8e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -37502,6 +37502,30 @@ class Arm64LiteTranslateRegionDispatchTest : public ::testing::Test {
+       }
+       cur = stop_pc;
+     }
++    // apklayer patch (0113): a region follows a forward `b` and covers the code behind it, so the walk above can leave out a branch target in
++    // the middle of a region (it has no entry, and the dispatch to it would stop the run). Translate a region at every other word as well.
++    for (GuestAddr pc = code_start + 4; pc < code_end; pc += 4) {
++      MachineCode machine_code;
++      auto [success, stop_pc] = TryLiteTranslateRegion(pc,
++                                                       &machine_code,
++                                                       LiteTranslateParams{
++                                                           .end_pc = code_end,
++                                                           .allow_dispatch = true,
++                                                       });
++      if (!success || stop_pc > code_end || stop_pc == pc) {
++        continue;
++      }
++      GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++      if (!entry) {
++        continue;  // a region of the walk starts here
++      }
++      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++      cache->SetTranslatedAndUnlock(pc,
++                                    entry,
++                                    static_cast<uint32_t>(stop_pc - pc),
++                                    GuestCodeEntry::Kind::kLiteTranslated,
++                                    {host_code, machine_code.install_size()});
++    }
+ 
+     TestingRunGeneratedCode(&state_, AsHostCode(first_host_code), expected_stop_addr);
+     EXPECT_EQ(state_.cpu.insn_addr, expected_stop_addr);
+@@ -52120,7 +52144,27 @@ TEST_F(Arm64LiteLowSlotTest, OffSwitchEmitsTheOldFormAndBehavesTheSame) {
+   LowSlotTableTestOverride().store(0);
+   HostCodeAddr host_off = TranslateAndPublish(a, a + 8, &off_size);
+   ASSERT_NE(host_off, 0u);
+-  EXPECT_GT(off_size, on_size);  // 7 bytes per dispatching exit
++  // apklayer patch (0103/0105): the low slot is only used by an exit that checks pending signals (a backward one) and, with chaining on, a
++  // chainable exit comes first; a forward exit has neither. So the size is compared on a backward exit with chaining off: 7 bytes
++  // shorter per checked dispatching exit with the switch on.
++  static const uint32_t back_code[] = {kNop, 0x17ffffff /* b -4 */};
++  auto back_size = [&](int low_slot) {
++    LowSlotTableTestOverride().store(low_slot);
++    MachineCode machine_code;
++    GuestAddr start = ToGuestAddr(back_code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start,
++        &machine_code,
++        LiteTranslateParams{.end_pc = start + 8, .allow_dispatch = true, .allow_chaining = false, .allow_in_region_loops = false});
++    EXPECT_TRUE(success);
++    return machine_code.install_size();
++  };
++  const size_t back_on = back_size(1);
++  const size_t back_off = back_size(0);
++  EXPECT_GT(back_off, back_on);
++  (void)off_size;
++  (void)on_size;
++  LowSlotTableTestOverride().store(0);
+   for (HostCodeAddr host : {host_on, host_off}) {
+     state_.cpu.insn_addr = a;
+     state_.cpu.x[1] = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index 42365b8..2cb5801 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -259,6 +259,7 @@ TEST_F(Arm64LiteLoopTest, ForwardExitHasNoPendingSignalCheck) {
+                                                      LiteTranslateParams{
+                                                          .end_pc = start + bytes,
+                                                          .allow_dispatch = true,
++                                                         .allow_chaining = false,  // apklayer patch (0103): a chainable exit always checks signals
+                                                          .allow_in_region_loops = false,
+                                                      });
+     EXPECT_TRUE(success);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index a32169d..f4fee4b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -121,11 +121,18 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+     }
+   }
+ 
+-  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what) {
++  // dst_reg holds a different buffer address in the two runs (dst_on / dst_off): its offset into the buffer is compared instead.
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what, unsigned dst_reg, const void* dst_on, const void* dst_off) {
+     for (unsigned v = 0; v < 32; v++) {
+       EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
+     }
+-    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++    for (unsigned x = 0; x < 31; x++) {
++      if (x == dst_reg) {
++        EXPECT_EQ(on.cpu.x[x] - ToGuestAddr(dst_on), off.cpu.x[x] - ToGuestAddr(dst_off)) << what << ": x" << x << " (offset into dst)";
++      } else {
++        EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << what << ": x" << x;
++      }
++    }
+     EXPECT_EQ(on.cpu.sp, off.cpu.sp) << what;
+     EXPECT_EQ(on.cpu.flags, off.cpu.flags) << what;
+     EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << what;
+@@ -231,11 +238,11 @@ TEST_F(Arm64LiteXmmMapTest, StraightLineMatchesUnmapped) {
+     SeedVectors(&off);
+     off.cpu.x[0] = ToGuestAddr(src);
+     off.cpu.x[1] = ToGuestAddr(dst_off);
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.x[1] = ToGuestAddr(dst_on);
+     Run(code, &off, 0, false, stop);
+     Run(code, &on, set, false, stop);
+-    ExpectSameState(on, off, "straight-line");
++    ExpectSameState(on, off, "straight-line", 1, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
+   }
+ }
+@@ -257,12 +264,12 @@ TEST_F(Arm64LiteXmmMapTest, InRegionLoopMatchesUnmapped) {
+     off.cpu.x[0] = ToGuestAddr(src);
+     off.cpu.x[2] = ToGuestAddr(dst_off);
+     off.cpu.x[3] = 5;
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.x[2] = ToGuestAddr(dst_on);
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, 0, true, stop);
+     Run(code, &on, set, true, stop);
+-    ExpectSameState(on, off, "loop");
++    ExpectSameState(on, off, "loop", 2, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
+   }
+ }
+@@ -330,12 +337,12 @@ TEST_F(Arm64LiteXmmMapTest, BitPatternsAndUpperLanes) {
+     SeedVectors(&off);
+     off.cpu.x[0] = ToGuestAddr(src);
+     off.cpu.x[1] = ToGuestAddr(dst_off);
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.x[1] = ToGuestAddr(dst_on);
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, 0, false, stop);
+     Run(code, &on, set, false, stop);
+-    ExpectSameState(on, off, "bit patterns");
++    ExpectSameState(on, off, "bit patterns", 1, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0);
+     uint64_t upper;
+     std::memcpy(&upper, reinterpret_cast<uint8_t*>(&on.cpu.v[1]) + 8, 8);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 3933ce1..91b91a8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -467,7 +467,9 @@
+     // apklayer patch (0113): follow a forward B inside the region limit and the instruction cap: no exit, no dispatch; the driver moves on
+     // to the target in AfterInsn. Backward B, B at the cap or to/past end_pc end the region as before.
+     const GuestAddr follow_target = GetInsnAddr() + offset;
+-    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc) {
++    // A BL is never followed (its callee may be a function the region should not swallow, 0129 turns it into a native call): only plain B.
++    if (offset > 0 && insns_ + 1 < params_.lite_region_max_insns && follow_target < params_.end_pc &&
++        (NativeInsnWord() & 0xfc000000u) == 0x14000000u) {
+       follow_target_ = follow_target;
+       return;
+     }
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 7623a34..1ae7cd3 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -135,8 +135,12 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
+   auto [success, host_code_piece, guest_size, kind] =
+       HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+ 
+-  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined.
+-  EXPECT_FALSE(success);
++  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined. With the cost policy (default) the lite candidate the policy
++  // built for the comparison may be installed instead (success, kLiteTranslated); the heavy code is never installed.
++  if (success) {
++    EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
++  }
++  EXPECT_NE(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
+ // A region above the gear-up threshold that the heavy optimizer fully translates
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+index c84d50d..499a476 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+@@ -160,7 +160,12 @@ class LowSlotTable {
+   }
+ 
+   static void Store(uint64_t* slot, HostCodeAddr code) {
++#if defined(__x86_64__)
+     __atomic_store_n(slot, static_cast<uint64_t>(code), __ATOMIC_RELEASE);
++#else
++    // apklayer patch (0118): no low mapping off x86-64 (AllocateSlot returns nullptr), so no slot is ever stored; i386 host builds need this to compile.
++    *slot = static_cast<uint64_t>(code);
++#endif
+   }
+ 
+   static constexpr size_t kChunkBytes = 1 << 20;  // 131072 slots
+@@ -197,10 +202,10 @@ class LowSlotTable {
+   std::mutex mutex_;
+   std::map<GuestAddr, Entry> entries_;
+   uint32_t max_size_ = 0;
+-  uint64_t* chunk_ = nullptr;
+-  size_t chunk_used_ = 0;
+-  size_t chunk_capacity_ = 0;
+-  size_t chunks_ = 0;
++  [[maybe_unused]] uint64_t* chunk_ = nullptr;
++  [[maybe_unused]] size_t chunk_used_ = 0;
++  [[maybe_unused]] size_t chunk_capacity_ = 0;
++  [[maybe_unused]] size_t chunks_ = 0;
+   size_t used_ = 0;
+ };
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 34443ed..28c9141 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -294,7 +294,6 @@ class RegionChains {
+       LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
+     }
+   }
+-+
+   std::mutex mutex_;
+   Stats stats_;
+   std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 41660f5..7eca7fa 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -112,6 +112,13 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+       guest_size,
+       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
+       code.code);
++  // apklayer patch (0103): declared after the lock and after the 0118 scope, so its destructor runs while the lock is still held. Publishes the region in RegionChains
++  // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
++  RegionChainsPublishScope chain_scope(pc,
++                                       guest_size,
++                                       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
++                                       code.code,
++                                       code.size);
+ 
+   auto current = entry->host_code->load();
+ 

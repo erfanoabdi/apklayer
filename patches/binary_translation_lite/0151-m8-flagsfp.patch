@@ -1,0 +1,693 @@
+From df90d9deb83809e51783851a69613f9d3c999be4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: flagsfp
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_fp_flags_tests.cc    | 235 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  34 ++-
+ .../arm64_to_x86_64/lite_translator.h         |  17 +-
+ .../lite_translator_fp_dataproc.inc           |   6 +
+ .../lite_translator_fp_flags.inc              | 188 ++++++++++++++
+ .../lite_translator_fp_scalar.inc             |   4 +
+ .../lite_translator_integer_ctrl.inc          |  26 +-
+ .../arm64_to_x86_64/lite_translator_join.inc  |   4 +
+ 9 files changed, 506 insertions(+), 9 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 626e112..0ce9d18 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -116,6 +116,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc",  // apklayer patch (r8 prologue)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
++        "arm64_to_x86_64/lite_fp_flags_tests.cc",  // apklayer patch (r8 fpflags)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
+new file mode 100644
+index 0000000..46bef19
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_fp_flags_tests.cc
+@@ -0,0 +1,235 @@
++// apklayer patch (r8 fpflags): FCMP keeps the UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc, berberis.lite_fp_flags).
++// Every template below is translated with the switch off (the old code) and on (with and without hot/cold branch exits), run over a grid of
++// operands (+-0, denormals, +-1, max, +-inf, quiet / signalling NaNs of both signs) and the result is compared with the interpreter: x0..x3, v0..v3
++// and the NZCV word, bit for bit. The consumers: B.cond (taken and not taken, NZCV live and dead afterwards), CSET, CSEL / CSINC / CSINV / CSNEG
++// (32 and 64 bit), FCSEL S / D, and instructions that must store the NZCV first (an ADD in between, CCMP, a second FCMP). All 14 conditions
++// (AL / NV only for CSEL, where they take the store path).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_translator.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t kRet = 0xD65F03C0;
++constexpr uint32_t kMovzX3One = 0xd2800023;  // movz x3, #1
++constexpr uint32_t kMovzX2Two = 0xd2800042;  // movz x2, #2
++constexpr uint32_t kAddX0X1X2 = 0x8b020020;  // add x0, x1, x2
++
++const uint32_t kF32[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x40000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u,
++                         0x7fa00000u, 0xffa00000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x7f7fffffu, 0xff7fffffu, 0x4b800000u};
++const uint64_t kF64[] = {0x0000000000000000ull, 0x8000000000000000ull, 0x3ff0000000000000ull, 0xbff0000000000000ull, 0x7ff0000000000000ull,
++                         0xfff0000000000000ull, 0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff4000000000000ull, 0x0000000000000001ull,
++                         0x800fffffffffffffull, 0x7fefffffffffffffull, 0x4330000000000000ull};
++
++constexpr uint32_t FcmpS(unsigned rn, unsigned rm) { return 0x1e202000u | (rm << 16) | (rn << 5); }
++constexpr uint32_t FcmpD(unsigned rn, unsigned rm) { return 0x1e602000u | (rm << 16) | (rn << 5); }
++constexpr uint32_t FcmpSZero(unsigned rn) { return 0x1e202008u | (rn << 5); }
++constexpr uint32_t FcmpDZero(unsigned rn) { return 0x1e602008u | (rn << 5); }
++constexpr uint32_t BCond(int words, unsigned cond) { return 0x54000000u | (static_cast<uint32_t>(words) << 5) | cond; }
++constexpr uint32_t Cset(unsigned cond) { return 0x1a9f07e3u | ((cond ^ 1u) << 12); }  // cset w3, cond
++constexpr uint32_t CselX(unsigned cond) { return 0x9a820020u | (cond << 12); }         // csel x0, x1, x2, cond
++constexpr uint32_t CselW(unsigned cond) { return 0x1a820020u | (cond << 12); }         // csel w0, w1, w2, cond
++constexpr uint32_t CsincX(unsigned cond) { return 0x9a820420u | (cond << 12); }
++constexpr uint32_t CsinvX(unsigned cond) { return 0xda820020u | (cond << 12); }
++constexpr uint32_t CsnegX(unsigned cond) { return 0xda820420u | (cond << 12); }
++constexpr uint32_t FcselS(unsigned cond) { return 0x1e220c20u | (cond << 12); }  // fcsel s0, s1, s2, cond
++constexpr uint32_t FcselD(unsigned cond) { return 0x1e620c20u | (cond << 12); }
++constexpr uint32_t CcmpX(unsigned cond, unsigned nzcv) { return 0xfa420020u | (cond << 12) | nzcv; }  // ccmp x1, x2, #nzcv, cond
++
++struct Template {
++  std::vector<uint32_t> body;  // after the four LDRs, without the RET
++  bool dbl;
++  const char* name;
++};
++
++class Arm64LiteFpFlagsTest : public ::testing::Test {
++ protected:
++  void TearDown() override { LiteTranslator::SetFpFlagsOverrideForTesting(-1); }
++
++  struct Compiled {
++    GuestAddr start = 0;
++    GuestAddr stop = 0;
++    HostCodeAddr host = 0;
++  };
++
++  // LDR q1, q2, q3, q0 from [x10] (+0, +16, +32, +48), the body, RET. The region ends at the RET, which the run stops at.
++  Compiled Compile(const std::vector<uint32_t>& body, int fp_flags, bool hot_cold) {
++    std::vector<uint32_t> code = {LdrQ(1, 10, 0), LdrQ(2, 10, 16), LdrQ(3, 10, 32), LdrQ(0, 10, 48)};
++    code.insert(code.end(), body.begin(), body.end());
++    code.push_back(kRet);
++    codes_.push_back(code);
++    const uint32_t* p = codes_.back().data();
++    Compiled c;
++    c.start = ToGuestAddr(p);
++    c.stop = c.start + (code.size() - 1) * 4;
++    LiteTranslator::SetFpFlagsOverrideForTesting(fp_flags);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(c.start,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = c.start + code.size() * 4,
++                                                         .allow_dispatch = false,
++                                                         .hot_cold = hot_cold,
++                                                     });
++    LiteTranslator::SetFpFlagsOverrideForTesting(-1);
++    EXPECT_TRUE(success);
++    if (success) c.host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    return c;
++  }
++
++  static void Prepare(ThreadState* state, const uint8_t* buf, uint16_t flags) {
++    std::memset(state, 0, sizeof(*state));
++    state->cpu.x[10] = ToGuestAddr(buf);
++    state->cpu.x[0] = 0x1122334455667788ull;
++    state->cpu.x[1] = 0x1111111122222222ull;
++    state->cpu.x[2] = 0x3333333344444444ull;
++    state->cpu.x[3] = 0x5555555566666666ull;
++    state->cpu.flags = flags;
++  }
++
++  static void ExpectSame(const ThreadState& a, const ThreadState& b, const char* what, const char* name, unsigned k) {
++    for (unsigned v = 0; v < 4; v++) {
++      EXPECT_EQ(std::memcmp(&a.cpu.v[v], &b.cpu.v[v], 16), 0) << name << " " << what << " v" << v << " case " << k;
++    }
++    for (unsigned x = 0; x < 4; x++) EXPECT_EQ(a.cpu.x[x], b.cpu.x[x]) << name << " " << what << " x" << x << " case " << k;
++    EXPECT_EQ(a.cpu.flags, b.cpu.flags) << name << " " << what << " flags case " << k;
++  }
++
++  void RunTemplate(const Template& t) {
++    Compiled variants[4] = {Compile(t.body, 0, false), Compile(t.body, 1, false), Compile(t.body, 1, true), Compile(t.body, 0, true)};
++    for (const Compiled& v : variants) {
++      if (v.host == 0) return;
++    }
++    const unsigned n = t.dbl ? sizeof(kF64) / sizeof(kF64[0]) : sizeof(kF32) / sizeof(kF32[0]);
++    alignas(16) uint8_t buf[64];
++    unsigned k = 0;
++    for (unsigned a = 0; a < n; a++) {
++      for (unsigned b = 0; b < n; b++, k++) {
++        if (t.dbl) {
++          uint64_t lane[8] = {kF64[a], 0x1234567890abcdefull, kF64[b], 0xfedcba0987654321ull, kF64[(a + b) % n], 0x0f0f0f0f0f0f0f0full, kF64[(a * 3 + b) % n],
++                              0xa5a5a5a5a5a5a5a5ull};
++          std::memcpy(buf, lane, 64);
++        } else {
++          uint32_t lane[16] = {kF32[a], 0x12345678u, 0x9abcdef0u, 0x0badf00du, kF32[b], 0x11111111u, 0x22222222u, 0x33333333u,
++                               kF32[(a + b) % n], 0x44444444u, 0x55555555u, 0x66666666u, kF32[(a * 3 + b) % n], 0x77777777u, 0x88888888u, 0x99999999u};
++          std::memcpy(buf, lane, 64);
++        }
++        const uint16_t flags = static_cast<uint16_t>(((k & 1) ? 0x8000 : 0) | ((k & 2) ? 0x4000 : 0) | ((k & 4) ? 0x100 : 0) | ((k & 8) ? 1 : 0));
++        ThreadState s_int;
++        Prepare(&s_int, buf, flags);
++        std::memcpy(&s_int.cpu.v[1], buf + 0, 16);
++        std::memcpy(&s_int.cpu.v[2], buf + 16, 16);
++        std::memcpy(&s_int.cpu.v[3], buf + 32, 16);
++        std::memcpy(&s_int.cpu.v[0], buf + 48, 16);
++        s_int.cpu.insn_addr = variants[0].start + 4 * 4;  // after the LDRs
++        for (int steps = 0; s_int.cpu.insn_addr != variants[0].stop && steps < 64; steps++) InterpretInsn(&s_int);
++        static const char* const kName[4] = {"fp_flags off", "fp_flags on", "fp_flags on, hot/cold", "fp_flags off, hot/cold"};
++        for (unsigned i = 0; i < 4; i++) {
++          ThreadState s;
++          Prepare(&s, buf, flags);
++          s.cpu.insn_addr = variants[i].start;
++          TestingRunGeneratedCode(&s, AsHostCode(variants[i].host), variants[i].stop);
++          ExpectSame(s, s_int, kName[i], t.name, k);
++        }
++      }
++    }
++  }
++
++  void RunAll(const std::vector<Template>& templates) {
++    for (const Template& t : templates) RunTemplate(t);
++  }
++
++  std::deque<std::vector<uint32_t>> codes_;
++};
++
++static const char* const kCond[16] = {"eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"};
++
++// Names live as long as the process (the Template keeps pointers).
++const char* Name(const char* what, unsigned cond, const char* extra = "") {
++  static std::deque<std::string> names;
++  names.push_back(std::string(what) + " " + kCond[cond] + extra);
++  return names.back().c_str();
++}
++
++}  // namespace
++
++// B.cond right after FCMP: taken / not taken, NZCV live (RET after) and dead (a second FCMP before any reader), S / D / compare with zero.
++TEST_F(Arm64LiteFpFlagsTest, BranchCondition) {
++  std::vector<Template> ts;
++  for (unsigned c = 0; c < 14; c++) {
++    // fcmp; b.cond +8 (over the movz x3); movz x3; movz x2; ret      NZCV live at both targets
++    ts.push_back({{FcmpS(1, 2), BCond(2, c), kMovzX3One, kMovzX2Two}, false, Name("fcmp s; b.", c)});
++    ts.push_back({{FcmpD(1, 2), BCond(2, c), kMovzX3One, kMovzX2Two}, true, Name("fcmp d; b.", c)});
++    ts.push_back({{FcmpSZero(1), BCond(2, c), kMovzX3One, kMovzX2Two}, false, Name("fcmp s,#0; b.", c)});
++    ts.push_back({{FcmpDZero(1), BCond(2, c), kMovzX3One, kMovzX2Two}, true, Name("fcmp d,#0; b.", c)});
++    // NZCV dead on both paths: the second FCMP overwrites it
++    ts.push_back({{FcmpS(1, 2), BCond(2, c), kMovzX3One, FcmpS(2, 3)}, false, Name("fcmp s; b.", c, " dead")});
++    ts.push_back({{FcmpD(1, 2), BCond(2, c), kMovzX3One, FcmpD(2, 3)}, true, Name("fcmp d; b.", c, " dead")});
++    // a first FCMP dropped by a second one right behind it, then the branch
++    ts.push_back({{FcmpS(1, 2), FcmpS(2, 3), BCond(2, c), kMovzX3One, kMovzX2Two}, false, Name("fcmp; fcmp; b.", c)});
++  }
++  RunAll(ts);
++}
++
++// CSET (x86 flags kept pending: two selects on one compare), CSEL family 32 / 64 bit, CSNEG (stores first), AL / NV (stores first).
++TEST_F(Arm64LiteFpFlagsTest, IntegerSelects) {
++  std::vector<Template> ts;
++  for (unsigned c = 0; c < 16; c++) {
++    if (c < 14) {
++      ts.push_back({{FcmpS(1, 2), Cset(c)}, false, Name("fcmp s; cset", c)});
++      ts.push_back({{FcmpD(1, 2), Cset(c), Cset(c ^ 1)}, true, Name("fcmp d; cset; cset", c)});
++      ts.push_back({{FcmpS(1, 2), CselX(c), Cset(c)}, false, Name("fcmp s; csel x; cset", c)});
++    }
++    ts.push_back({{FcmpS(1, 2), CselX(c)}, false, Name("fcmp s; csel x", c)});
++    ts.push_back({{FcmpD(1, 2), CselW(c)}, true, Name("fcmp d; csel w", c)});
++    ts.push_back({{FcmpS(1, 2), CsincX(c)}, false, Name("fcmp s; csinc x", c)});
++    ts.push_back({{FcmpD(1, 2), CsinvX(c)}, true, Name("fcmp d; csinv x", c)});
++    ts.push_back({{FcmpS(1, 2), CsnegX(c)}, false, Name("fcmp s; csneg x", c)});
++  }
++  RunAll(ts);
++}
++
++// FCSEL S and D (also twice on one compare, and with a branch after it).
++TEST_F(Arm64LiteFpFlagsTest, FloatSelects) {
++  std::vector<Template> ts;
++  for (unsigned c = 0; c < 16; c++) {
++    ts.push_back({{FcmpS(1, 2), FcselS(c)}, false, Name("fcmp s; fcsel s", c)});
++    ts.push_back({{FcmpD(1, 2), FcselD(c)}, true, Name("fcmp d; fcsel d", c)});
++    if (c < 14) {
++      ts.push_back({{FcmpS(1, 2), FcselS(c), CselX(c ^ 1), BCond(2, c), kMovzX3One, kMovzX2Two}, false, Name("fcmp s; fcsel; csel; b.", c)});
++    }
++  }
++  RunAll(ts);
++}
++
++// Instructions that are not consumers: the NZCV is stored before them (an ADD, a CCMP, MOVZ) and read back later.
++TEST_F(Arm64LiteFpFlagsTest, StoreFirst) {
++  std::vector<Template> ts;
++  for (unsigned c = 0; c < 14; c++) {
++    ts.push_back({{FcmpS(1, 2), kAddX0X1X2, Cset(c)}, false, Name("fcmp s; add; cset", c)});
++    ts.push_back({{FcmpD(1, 2), CcmpX(c, 4), BCond(2, c ^ 1), kMovzX3One, kMovzX2Two}, true, Name("fcmp d; ccmp; b.", c)});
++    ts.push_back({{FcmpS(1, 2), kMovzX2Two, BCond(2, c), kMovzX3One, kMovzX2Two}, false, Name("fcmp s; movz; b.", c)});
++  }
++  RunAll(ts);
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 04194c0..3034382 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1430,7 +1430,12 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   bool fused = false;
+   bool fused_is_sub = false;
+   bool finish_fall_through = false;  // apklayer patch (0179): EAX holds the captured flags; store them at `cont` (the not-taken path)
+-  if (pending_nzcv_.valid) {
++  if (pending_fp_.valid) {
++    // apklayer patch (r8 fpflags): right after FCMP: branch on the live UCOMIS flags (the driver kept them only for conditions FpFlagsCond accepts).
++    pending_fp_.valid = false;
++    BranchOnFpFlags(cond, offset, cold, cont);
++    fused = true;
++  } else if (pending_nzcv_.valid) {
+     fused_is_sub = pending_nzcv_.is_sub;
+     pending_nzcv_.valid = false;
+     Condition not_met = Condition::kInvalidCondition;
+@@ -1615,6 +1620,7 @@ bool LiteTranslator::KnownBitsEnabled() {
+ 
+ // CSET on the live flags: setcc + movzx, the pending NZCV stays pending. The region driver skips the decoder when this returns true.
+ bool LiteTranslator::TryFusedCset(uint32_t w) {
++  if (pending_fp_.valid) return TryFusedFpCset(w);  // apklayer patch (r8 fpflags)
+   if (!pending_nzcv_.valid || !NzcvLivenessEnabled() || !IsFusableSelect(w) || (w & 0x7fff0fe0u) != 0x1a9f07e0u) return false;
+   Condition inv_met = Condition::kEqual;  // CSET gives 1 when the encoded condition is NOT met = when its inverse (code ^ 1) is met
+   if (!LiveFlagsMetCondition(((w >> 12) & 15) ^ 1u, pending_nzcv_.is_sub, &inv_met)) return false;
+@@ -1662,7 +1668,11 @@ NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+       switch ((w >> 10) & 3) {
+         case 2: return NzcvUse::kNeutral;                            // 2 source (FADD FMUL FDIV FSUB FMAX FMIN FNMUL ..)
+         case 0:
+-          if (((w >> 10) & 15) == 8) return NzcvUse::kReads;         // FCMP/FCMPE
++          if (((w >> 10) & 15) == 8) {                               // FCMP/FCMPE
++            // apklayer patch (r8 fpflags): FCMP / FCMPE of S / D write all four flags and read none (ftype 11 bails in the translator)
++            if (LiteTranslator::FpFlagsEnabled() && ((w >> 14) & 3) == 0 && (w & 0x00800000u) == 0) return NzcvUse::kOverwrites;
++            return NzcvUse::kReads;
++          }
+           return NzcvUse::kNeutral;                                  // 1 source, conversions, FMOV (register/immediate)
+         default: return NzcvUse::kReads;                             // FCCMP/FCCMPE (1), FCSEL (3)
+       }
+@@ -1804,6 +1814,26 @@ bool LiteTranslator::NzcvMinEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r8 fpflags): FCMP keeps its UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc). OFF unless
++// BERBERIS_LITE_FP_FLAGS=on (property berberis.lite_fp_flags=on).
++namespace {
++std::atomic<int> g_lite_fp_flags_override{-1};
++}  // namespace
++
++void LiteTranslator::SetFpFlagsOverrideForTesting(int value) {
++  g_lite_fp_flags_override.store(value, std::memory_order_relaxed);
++}
++
++bool LiteTranslator::FpFlagsEnabled() {
++  int override_value = g_lite_fp_flags_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_FP_FLAGS", "berberis.lite_fp_flags");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ // B.cond right after a pending flag setter, when NZCV is live on at least one path (BranchCond tries 0131's dead/dead case first, except for
+ // HI/LS after ADDS/ANDS which come here as well). Branches on the live x86 flags and stores NZCV only on the paths where it is live:
+ //   dead/dead:   [cmc] jcc
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 20b94c2..7a30db2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -173,13 +173,13 @@ class LiteTranslator {
+     std::bitset<kNumGuestRegs + 1> modified, const_known, const_lazy;  // kNumSlots (declared further down)
+     uint32_t simd_valid, simd_dirty;
+     unsigned simd_mapped, join_pending;
+-    bool fp_dirty, nzcv_valid, nzcv_sub, path_dead;
++    bool fp_dirty, nzcv_valid, nzcv_sub, fp_flags_valid, path_dead;
+     bool operator==(const RollbackStamp&) const = default;
+   };
+   RollbackStamp CaptureRollbackStamp() {
+     return {as_.pc(), pc_, cold_exits_.size(), recovery_exits_.size(), const_pool_.size(), native_full_stubs_.size(),
+             ModifiedMappedRegs(), const_known_, const_lazy_, simd_valid_, simd_dirty_, simd_mapped_count_, join_pending_,
+-            fp_dirty_, pending_nzcv_.valid, pending_nzcv_.is_sub, path_dead_};
++            fp_dirty_, pending_nzcv_.valid, pending_nzcv_.is_sub, pending_fp_.valid, path_dead_};
+   }
+   // True (and the translator is usable again: success, no temporaries) when the failed instruction left the state of `at_start`. Not in a
+   // looped pass or after a self back-edge (the loop machinery needs the failure), not inside an inlined callee (the exit would be into the
+@@ -563,6 +563,8 @@ class LiteTranslator {
+ #include "lite_translator_known_bits.inc"
+   // apklayer patch (0135): joins of forward branch edges and the if/else diamond (see lite_translator_join.inc).
+ #include "lite_translator_join.inc"
++  // apklayer patch (r8 fpflags): FCMP keeps the UCOMIS flags live for B.cond / CSET / CSEL / FCSEL (see lite_translator_fp_flags.inc).
++#include "lite_translator_fp_flags.inc"
+   // redundant memory access elimination (see lite_translator_memelim.inc; apklayer patch 0144).
+ #include "lite_translator_memelim.inc"
+   // loads folded from read-only file pages (see lite_translator_ro_fold.inc; apklayer patch 0165).
+@@ -1056,6 +1058,10 @@ class LiteTranslator {
+   // that reads the live x86 flags (IsFusableSelect: CSEL/CSINC/CSINV with two real operands, CSET), and it is dropped without a store when
+   // a linear scan from the next instruction finds a flag overwriter before any reader, exit, memory access or branch (NzcvDeadFrom).
+   void FlushPendingNzcv(uint32_t next_insn) {
++    if (pending_fp_.valid) {  // apklayer patch (r8 fpflags): a compare of FCMP kept in the UCOMIS flags (never together with a pending integer NZCV)
++      FlushPendingFp(next_insn);
++      return;
++    }
+     if (!pending_nzcv_.valid) return;
+     if ((next_insn & 0xff000010u) == 0x54000000u) return;  // B.cond
+     if (next_insn != 0 && NzcvLivenessEnabled()) {
+@@ -1109,6 +1115,9 @@ class LiteTranslator {
+   // the pending flags, the subtraction store uses CMC instead of XOR, and the liveness scan looks through SIMD/FP data processing.
+  public:
+   static void SetNzcvMinOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++  // apklayer patch (r8 fpflags): berberis.lite_fp_flags (env BERBERIS_LITE_FP_FLAGS=on; default off): FCMP leaves its result in EFLAGS.
++  static void SetFpFlagsOverrideForTesting(int value);  // -1: environment/property, 0: off, 1: on
++  static bool FpFlagsEnabled();
+  private:
+   static bool NzcvMinEnabled();
+  public:
+@@ -1518,6 +1527,10 @@ class LiteTranslator {
+     bool valid = false;
+     bool is_sub = false;
+   } pending_nzcv_;
++  // apklayer patch (r8 fpflags): FCMP / FCMPE done, its NZCV not stored: EFLAGS hold the UCOMIS result (lite_translator_fp_flags.inc).
++  struct PendingFp {
++    bool valid = false;
++  } pending_fp_;
+ };
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index ff9edc0..5805d58 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -1089,6 +1089,12 @@
+     // FCMP-then-CSET-{ge,gt,lt,le} sequence (only EQ/NE worked because
+     // they only depend on Z, which the integer mapping happened to set
+     // correctly).  See note in EmitStoreArmFpNZCV below.
++    // apklayer patch (r8 fpflags): half precision bails above without F16C and its operands are converted first; all three forms leave the
++    // UCOMIS flags as the last flag writer here. The flags stay live for the next instruction (lite_translator_fp_flags.inc).
++    if (FpFlagsEnabled() && !pending_nzcv_.valid) {
++      pending_fp_.valid = true;
++      return;
++    }
+     EmitStoreArmFpNZCV();
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+new file mode 100644
+index 0000000..6d29939
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+@@ -0,0 +1,188 @@
++// apklayer patch (r8 fpflags): FCMP / FCMPE keep their result in the x86 flags (berberis.lite_fp_flags, env BERBERIS_LITE_FP_FLAGS=on; default OFF).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_fp_scalar.inc.
++//
++// WHAT. FpCompare used to store the four ARM outcomes (kFlagsFp*) to ThreadState::cpu.flags with a CMOV chain and the consumer (B.cond, CSET, CSEL,
++// FCSEL) read them back from memory (bt / movzx + xor ...). Now the UCOMIS flags stay live in EFLAGS (pending_fp_, the FP twin of the integer
++// pending_nzcv_) until the instruction right after the compare: a consumer (IsFpFlagsConsumer: B.cond, CSET, CSEL / CSINC / CSINV with two real
++// operands, FCSEL of S / D) uses them directly; any other instruction makes the driver (FlushPendingNzcv -> FlushPendingFp) store them first
++// (EmitStoreArmFpNZCV, which only MOVs / CMOVs, so EFLAGS stay intact until the consumer) or drop the store when NZCV is overwritten before any
++// reader (NzcvDeadFrom; FCMP counts as an overwriter then, ClassifyNzcvUse). A B.cond stores NZCV unless BranchFlagsDead; the other consumers leave
++// the compare pending (a second CSET / FCSEL on the same compare is free), the next flush decides.
++//
++// THE CONDITIONS. ARM FCMP result, NZCV: greater 0010, less 1000, equal 0110, unordered 0011. UCOMIS: greater ZF=0 PF=0 CF=0, less CF=1 (ZF=PF=0),
++// equal ZF=1 (PF=CF=0), unordered ZF=PF=CF=1. So every ARM condition is one of
++//   single:  met = cc                       GE  jae (greater, equal: CF=0; unordered has CF=1)    LT  jb (less, unordered)
++//                                            GT  ja  (greater only)               LE  jbe (equal, less, unordered)    VS  jp   VC  jnp
++//   AND:     met = cc && !PF                EQ  je   CC / MI  jb   LS  jbe   (the unordered pair would satisfy cc, PF removes it)
++//   OR:      met = cc || PF                 NE  jne  CS / PL  jae  HI  ja    (the unordered pair is met although cc is false)
++// (FpFlagsCond below). AL / NV are not handled (the flush stores). The host test lite_fp_flags_tests.cc runs all 14 conditions x a value grid
++// (NaN, +-0, +-inf, denormals, max) against the interpreter.
++
++  // The x86 condition of an ARM condition code (0 EQ .. 13 LE) after UCOMIS and its form (0 single, 1 AND-not-parity, 2 OR-parity), see above.
++  static bool FpFlagsCond(unsigned arm_cond, Condition* cc, int* kind) {
++    switch (arm_cond) {
++      case 0: *cc = Condition::kEqual; *kind = 1; return true;         // EQ
++      case 1: *cc = Condition::kNotEqual; *kind = 2; return true;      // NE
++      case 2: *cc = Condition::kAboveEqual; *kind = 2; return true;    // CS
++      case 3: *cc = Condition::kBelow; *kind = 1; return true;         // CC
++      case 4: *cc = Condition::kBelow; *kind = 1; return true;         // MI
++      case 5: *cc = Condition::kAboveEqual; *kind = 2; return true;    // PL
++      case 6: *cc = Condition::kParityEven; *kind = 0; return true;    // VS
++      case 7: *cc = Condition::kParityOdd; *kind = 0; return true;     // VC
++      case 8: *cc = Condition::kAbove; *kind = 2; return true;         // HI
++      case 9: *cc = Condition::kBelowEqual; *kind = 1; return true;    // LS
++      case 10: *cc = Condition::kAboveEqual; *kind = 0; return true;   // GE
++      case 11: *cc = Condition::kBelow; *kind = 0; return true;        // LT
++      case 12: *cc = Condition::kAbove; *kind = 0; return true;        // GT
++      case 13: *cc = Condition::kBelowEqual; *kind = 0; return true;   // LE
++      default: return false;                                           // AL, NV
++    }
++  }
++
++  // The instruction after a pending FCMP (word w) reads the live UCOMIS flags itself, so no NZCV store has to precede it. Every one of them must
++  // be handled by the emitter named, which clears or keeps pending_fp_ (see the file comment).
++  bool IsFpFlagsConsumer(uint32_t w) const {
++    Condition cc = Condition::kEqual;
++    int kind = 0;
++    if ((w & 0xff000010u) == 0x54000000u) return FpFlagsCond(w & 15, &cc, &kind);  // B.cond (BranchCond)
++    if ((w & 0x3fe00800u) == 0x1a800000u) {                                          // CSEL / CSINC / CSINV / CSNEG, S = 0 (ConditionalSelect, TryFusedFpCset)
++      const unsigned cond = (w >> 12) & 15;
++      if (!FpFlagsCond(cond, &cc, &kind)) return false;
++      if ((w & 0x7fff0fe0u) == 0x1a9f07e0u) return true;                             // CSET Rd, cond = CSINC Rd, ZR, ZR, !cond (cond ^ 1 is in 0..13 too)
++      if ((w & 0x40000400u) == 0x40000400u) return false;                            // CSNEG: NEG clobbers EFLAGS
++      return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;                        // a zero register operand is materialised by GetImm(0) (may be an XOR)
++    }
++    if ((w & 0xff200c00u) == 0x1e200c00u && (w & 0x00800000u) == 0) {                // FCSEL S / D (FpCondSelectNoBranch)
++      return LiteFpFast() && FpFlagsCond((w >> 12) & 15, &cc, &kind);
++    }
++    return false;
++  }
++
++  // Jumps to `target` exactly when the ARM condition holds (when_met) or does not hold (!when_met) on the live UCOMIS flags. Keeps EFLAGS.
++  void EmitFpFlagsJump(unsigned arm_cond, bool when_met, const Assembler::Label& target) {
++    Condition cc = Condition::kEqual;
++    int kind = 0;
++    if (!FpFlagsCond(arm_cond, &cc, &kind)) {
++      success_ = false;  // not reachable: the flush only keeps conditions that FpFlagsCond accepts
++      return;
++    }
++    const Condition inv = static_cast<Condition>(static_cast<int8_t>(cc) ^ 1);
++    if (kind == 0) {
++      as_.Jcc(when_met ? cc : inv, target);
++      return;
++    }
++    const bool and_kind = kind == 1;
++    if (and_kind == when_met) {  // AND met / OR not met: a parity flag skips the test
++      Assembler::Label* skip = as_.MakeLabel();
++      as_.Jcc(Condition::kParityEven, *skip);
++      as_.Jcc(and_kind ? cc : inv, target);
++      as_.Bind(skip);
++    } else {                     // AND not met / OR met: either of two flags takes the jump
++      as_.Jcc(and_kind ? inv : cc, target);
++      as_.Jcc(Condition::kParityEven, target);
++    }
++  }
++
++  // dst holds the value for "condition false", src the value for "true"; the result (dst) is src when the ARM condition holds. For the AND form
++  // `keep` must hold a copy of the false value (FpFlagsNeedsKeep), the unordered case takes it back. CMOV keeps EFLAGS.
++  static bool FpFlagsNeedsKeep(unsigned arm_cond) {
++    Condition cc = Condition::kEqual;
++    int kind = 0;
++    return FpFlagsCond(arm_cond, &cc, &kind) && kind == 1;
++  }
++  void EmitFpFlagsCmov(unsigned arm_cond, bool wide, Register dst, Register src, Register keep) {
++    Condition cc = Condition::kEqual;
++    int kind = 0;
++    if (!FpFlagsCond(arm_cond, &cc, &kind)) {
++      success_ = false;
++      return;
++    }
++    auto cmov = [&](Condition c, Register d, Register s) {
++      if (wide) {
++        as_.Cmovq(c, d, s);
++      } else {
++        as_.Cmovl(c, d, s);
++      }
++    };
++    cmov(cc, dst, src);
++    if (kind == 2) {
++      cmov(Condition::kParityEven, dst, src);
++    } else if (kind == 1) {
++      cmov(Condition::kParityEven, dst, keep);
++    }
++  }
++
++  // res = 1 when the ARM condition holds, else 0 (MOV of an immediate and CMOV keep EFLAGS; the single forms use SETcc into AL).
++  void EmitFpFlagsValue(unsigned arm_cond, Register res) {
++    Condition cc = Condition::kEqual;
++    int kind = 0;
++    if (!FpFlagsCond(arm_cond, &cc, &kind)) {
++      success_ = false;
++      return;
++    }
++    if (kind == 0) {
++      as_.Setcc(cc, Assembler::rax);
++      as_.Movzxbl(res, Assembler::rax);
++      return;
++    }
++    as_.Movl(Assembler::rax, int32_t{1});
++    as_.Movl(res, int32_t{0});
++    as_.Cmovl(cc, res, Assembler::rax);
++    if (kind == 1) as_.Movl(Assembler::rax, int32_t{0});  // AND: an unordered pair takes the 0 back
++    as_.Cmovl(Condition::kParityEven, res, Assembler::rax);
++  }
++
++  // CSET on the pending UCOMIS flags: the driver calls it through TryFusedCset. false: not a CSET (nothing emitted).
++  bool TryFusedFpCset(uint32_t w) {
++    if ((w & 0x7fff0fe0u) != 0x1a9f07e0u) return false;
++    const unsigned inv = ((w >> 12) & 15) ^ 1u;  // CSET gives 1 when the encoded condition is NOT met = when its inverse holds
++    if (inv > 13) return false;
++    Register res = AllocTempReg();
++    if (res == no_register) return false;
++    EmitFpFlagsValue(inv, res);
++    if ((w & 31) != 31) SetReg(w & 31, res);
++    return true;
++  }
++
++  // The pending compare is not used by the next instruction (or the region ends, next_insn 0): store NZCV, or drop it when it is overwritten
++  // before any reader. EFLAGS are intact here (nothing but MOVs / prefetches ran since the UCOMIS).
++  void FlushPendingFp(uint32_t next_insn) {
++    if (next_insn != 0 && IsFpFlagsConsumer(next_insn)) return;
++    pending_fp_.valid = false;
++    if (next_insn != 0 && NzcvLivenessEnabled() && NzcvDeadFrom(pc_, params_.end_pc)) return;
++    EmitStoreArmFpNZCV();
++  }
++
++  // B.cond right after the compare (the pending state is cleared by the caller): NZCV is stored (flag-preserving) unless dead on both paths,
++  // then the branch is taken on the live UCOMIS flags. Same shape as the integer BranchCond: a cold branch jumps to its exit stub when taken.
++  void BranchOnFpFlags(Decoder::Condition cond, int32_t offset, bool cold, Assembler::Label* cont) {
++    if (!(NzcvFuseEnabled() && BranchFlagsDead(offset))) EmitStoreArmFpNZCV();
++    if (cold) {
++      EmitFpFlagsJump(static_cast<unsigned>(cond), /*when_met=*/true, *AddColdExit(GetInsnAddr() + offset, 0));
++    } else {
++      EmitFpFlagsJump(static_cast<unsigned>(cond), /*when_met=*/false, *cont);
++    }
++  }
++
++  // FCSEL S / D on the pending UCOMIS flags: the same loads, select and store as FpCondSelectNoBranch, the select is CMOV on the live flags.
++  void FpCondSelectOnFpFlags(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, Decoder::Condition cond) {
++    SimdRegister xmm = AllocTempSimdReg();
++    Register r_n = AllocTempReg();
++    Register r_m = AllocTempReg();
++    const unsigned arm_cond = static_cast<unsigned>(cond);
++    Register keep = FpFlagsNeedsKeep(arm_cond) ? AllocTempReg() : no_register;
++    if (!success()) { return; }
++    const Assembler::Operand n_mem = {.base = Assembler::rbp, .disp = VRegOffset(rn)};
++    const Assembler::Operand m_mem = {.base = Assembler::rbp, .disp = VRegOffset(rm)};
++    if (is_double) {
++      as_.Movq(r_n, n_mem);
++      as_.Movq(r_m, m_mem);
++    } else {
++      as_.Movl(r_n, n_mem);
++      as_.Movl(r_m, m_mem);
++    }
++    if (keep != no_register) as_.Movq(keep, r_m);
++    EmitFpFlagsCmov(arm_cond, is_double, r_m, r_n, keep);
++    if (is_double) as_.Movq(xmm, r_m); else as_.Movd(xmm, r_m);
++    as_.Movups({.base = Assembler::rbp, .disp = VRegOffset(rd)}, xmm);
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index 36fe259..18a6c5c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -25,6 +25,10 @@
+ 
+   // apklayer patch (0227): FCSEL of S / D, branch free (see FpCondSelect).
+   void FpCondSelectNoBranch(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, Decoder::Condition cond) {
++    if (pending_fp_.valid) {  // apklayer patch (r8 fpflags): the compare right before is still in EFLAGS (the driver kept it for this FCSEL)
++      FpCondSelectOnFpFlags(rd, rn, rm, is_double, cond);
++      return;
++    }
+     SimdRegister xmm = AllocTempSimdReg();
+     Register flags_reg = AllocTempReg();
+     Register r_n = AllocTempReg();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index a5d400e..efdee6f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1850,10 +1850,13 @@
+                               Register src1, Register src2, Decoder::Condition cond) {
+     // apklayer patch (0119): a pending NZCV (left by the region driver only when IsFusableSelect holds: no zero-register operand, no CSNEG)
+     // is used straight from EFLAGS: mov/lea/not keep them, then cmov on the x86 condition. No NZCV store, no bt on memory.
+-    if (pending_nzcv_.valid) {
++    // apklayer patch (r8 fpflags): the same on the live UCOMIS flags of a pending FCMP (pending_fp_; fp_kind: 0 single, 1 AND-not-parity, 2 OR-parity).
++    if (pending_nzcv_.valid || pending_fp_.valid) {
+       Condition met = Condition::kEqual;
++      int fp_kind = -1;
+       if (opcode != Decoder::ConditionalSelectOpcode::kCsneg &&
+-          LiveFlagsMetCondition(static_cast<unsigned>(cond), pending_nzcv_.is_sub, &met)) {
++          (pending_fp_.valid ? FpFlagsCond(static_cast<unsigned>(cond), &met, &fp_kind)
++                             : LiveFlagsMetCondition(static_cast<unsigned>(cond), pending_nzcv_.is_sub, &met))) {
+         // apklayer patch (0177): the destination register (not src1, which the cmov reads last) takes the false value directly: CSEL is
+         // `mov` (none when the destination is src2) + cmov, CSINC one `lea` + cmov; the 32-bit cmov zero-extends the destination either way.
+         Register fused = TakeDest(src1);
+@@ -1877,7 +1880,15 @@
+             }
+           }
+         }
+-        if (is_64bit) {
++        if (fp_kind >= 0) {  // apklayer patch (r8 fpflags): pending_fp_ stays pending, the next flush decides
++          Register keep = no_register;
++          if (fp_kind == 1) {  // AND form: the unordered pair takes the false value back
++            keep = AllocTempReg();
++            if (!success()) return fused;
++            as_.Movq(keep, fused);
++          }
++          EmitFpFlagsCmov(static_cast<unsigned>(cond), is_64bit, fused, src1, keep);
++        } else if (is_64bit) {
+           as_.Cmovq(met, fused, src1);
+         } else {
+           as_.Cmovl(met, fused, src1);
+@@ -1885,8 +1896,13 @@
+         return fused;
+       }
+       // Not reachable (the driver gates on the same predicate and a zero operand never stays pending); the store is kept as a safety net.
+-      pending_nzcv_.valid = false;
+-      EmitStoreArmNZCV(pending_nzcv_.is_sub);
++      if (pending_fp_.valid) {
++        pending_fp_.valid = false;
++        EmitStoreArmFpNZCV();
++      } else {
++        pending_nzcv_.valid = false;
++        EmitStoreArmNZCV(pending_nzcv_.is_sub);
++      }
+     }
+     // Prepare result = src2 (false case), then apply opcode transformation.
+     Register result = TakeDest(src1);  // apklayer patch (0177): src1 is read after the false value is formed
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+index 4c3293c..19db3cf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -105,6 +105,10 @@
+     const bool live = !path_dead_;
+ 
+     // The live path's NZCV goes to ThreadState (the edges' is there already); a dead path has nothing pending.
++    if (pending_fp_.valid) {  // apklayer patch (r8 fpflags): the same for a compare of FCMP kept in the UCOMIS flags
++      pending_fp_.valid = false;
++      if (live && !(NzcvLivenessEnabled() && NzcvDeadFrom(pc, params_.end_pc))) EmitStoreArmFpNZCV();
++    }
+     if (pending_nzcv_.valid) {
+       pending_nzcv_.valid = false;
+       if (live && !(NzcvLivenessEnabled() && NzcvDeadFrom(pc, params_.end_pc))) EmitStoreArmNZCV(pending_nzcv_.is_sub);

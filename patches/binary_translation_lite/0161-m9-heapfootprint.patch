@@ -1,0 +1,265 @@
+From 8f680e859a2cfa1223022dfb71d6e279f41dea81 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:39 +0100
+Subject: [PATCH] m9: heapfootprint
+
+---
+ .../runtime_primitives/region_chain.h         | 150 ++++++++++++++++--
+ runtime_primitives/telemetry.cc               |  17 ++
+ 2 files changed, 154 insertions(+), 13 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 114678e..073e090 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -50,6 +50,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <deque>
+ #include <map>
+@@ -117,6 +118,25 @@ class RegionChains {
+     return stats_;
+   }
+ 
++  // apklayer patch (r9 heapfootprint): what the registry holds (telemetry "rc_*" fields, tests). Entry counts under mutex_; the slab numbers are lock free.
++  struct Footprint {
++    uint64_t published = 0, sources = 0, target_lists = 0, indirect = 0;  // map / table entries
++    uint64_t sites_live = 0, site_chunk_bytes = 0;                        // Sites alive (all lists), slab bytes
++  };
++  Footprint GetFootprint() {
++    Footprint f;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      f.published = published_.size();
++      f.sources = sources_.size();
++      f.target_lists = by_target_.ListCount();
++      f.indirect = indirect_.size();
++    }
++    f.sites_live = SiteSlab::Live();
++    f.site_chunk_bytes = SiteSlab::ChunkBytes();
++    return f;
++  }
++
+   // The region at `pc` (covering guest_size bytes) is published with host code [code, code + host_size). Called under the cache lock.
+   void OnPublished(GuestAddr pc, uint32_t guest_size, bool chainable, HostCodeAddr code, uint32_t host_size) {
+     // apklayer patch (0211): CollectFresh only reads this thread's own pending list and the new code, so it (and its make_shared allocations)
+@@ -131,6 +151,7 @@ class RegionChains {
+     if (!fresh.empty()) {
+       Source& source = sources_.emplace(pc, Source{})->second;
+       source.guest_size = guest_size;
++      source.sites.reserve(fresh.size());  // apklayer patch (r9 heapfootprint): exact capacity (push_back growth left 4 slots for 3 sites)
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+@@ -458,6 +479,7 @@ class RegionChains {
+     if (!fresh.empty()) {
+       Source& source = sources_.emplace(job.pc, Source{})->second;
+       source.guest_size = guest_size;
++      source.sites.reserve(fresh.size());  // apklayer patch (r9 heapfootprint): exact capacity (push_back growth left 4 slots for 3 sites)
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+@@ -482,24 +504,125 @@ class RegionChains {
+   }
+ 
+  private:
++  // apklayer patch (r9 heapfootprint): a Site is 56 bytes in a slab with an intrusive atomic reference count (was std::make_shared<Site>: 72 bytes plus
++  // the 16 byte control block plus the malloc header = 96 bytes, and 16 bytes per list slot). The sites of a region live in Source.sites and in
++  // one by_target_ / indirect_ list each; the references keep their old meaning (a dead site stays alive until its list drops it). 1.27 M lite
++  // regions at ~3 sites each made the registry the largest malloc'd structure of the translator (see the r9 heapfootprint report).
+   struct Site {
+     uint8_t* disp = nullptr;  // the rel32 field, exec address
+     GuestAddr target = 0;
+     GuestAddr source = 0;  // apklayer patch (0187): pc of the region the site belongs to
+-    uint16_t facts = 0;  // apklayer patch (0163): EntryFacts id at the exit (0 = none)
+-    int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
++    IndirectIcEntry* ic = nullptr;  // apklayer patch (0150): the site is way `way` of this indirect inline cache; target is 0 until bound
+     HostCodeAddr chained_to = 0;
+-    bool chained = false;
+-    bool nopped = false;  // apklayer patch (0203): the jmp is the 5-byte nop (the exit falls through into chained_to); only ever written immediately, never queued in ops_
++    HostCodeAddr region_end = 0;  // apklayer patch (0203): end of the host code of the site's region (host code lives below 4 GB on x86-64; a region ending exactly at 4 GB reads as 0 = never falls through)
++    int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
++    std::atomic<uint32_t> refs{0};
++    uint16_t facts = 0;  // apklayer patch (0163): EntryFacts id at the exit (0 = none)
+     int8_t gap_filled = -1;  // apklayer patch (0203): nop padding bytes written after the region end (-1 = none yet); never rewritten
+-    uintptr_t region_end = 0;  // apklayer patch (0203): end of the host code of the site's region
+-    bool dead = false;  // its region was invalidated
+-    bool retired = false;   // apklayer patch (0201): its region was replaced at the same pc; the site is back on the dispatcher exit and never chained again
+-    bool pending = false;   // apklayer patch (0201): a patch for it sits in ops_
+-    IndirectIcEntry* ic = nullptr;  // apklayer patch (0150): the site is way `way` of this indirect inline cache; target is 0 until bound
+     uint8_t way = 0;
++    uint8_t chained : 1 = 0;
++    uint8_t nopped : 1 = 0;   // apklayer patch (0203): the jmp is the 5-byte nop (the exit falls through into chained_to); only ever written immediately, never queued in ops_
++    uint8_t dead : 1 = 0;     // its region was invalidated
++    uint8_t retired : 1 = 0;  // apklayer patch (0201): its region was replaced at the same pc; the site is back on the dispatcher exit and never chained again
++    uint8_t pending : 1 = 0;  // apklayer patch (0201): a patch for it sits in ops_
++  };
++  static_assert(sizeof(HostCodeAddr) != 4 || sizeof(Site) == 56, "Site is 56 bytes on x86-64 (r9 heapfootprint)");
++  // Slab of Sites with a free list (a Site whose last reference goes is reused). Chunks are never returned; the lock is leaf and only taken here.
++  class SiteSlab {
++   public:
++    static Site* Alloc() {
++      SiteSlab& slab = Instance();
++      std::lock_guard<std::mutex> lock(slab.mutex_);
++      Site* site;
++      if (slab.free_ != nullptr) {
++        site = reinterpret_cast<Site*>(slab.free_);
++        slab.free_ = slab.free_->next;
++      } else {
++        if (slab.left_ == 0) {
++          slab.next_ = static_cast<Site*>(std::malloc(kChunkSites * sizeof(Site)));
++          if (slab.next_ == nullptr) std::abort();
++          slab.left_ = kChunkSites;
++          slab.chunks_++;
++        }
++        site = slab.next_++;
++        slab.left_--;
++      }
++      slab.live_++;
++      return new (site) Site();
++    }
++    static void Free(Site* site) {
++      SiteSlab& slab = Instance();
++      std::lock_guard<std::mutex> lock(slab.mutex_);
++      FreeNode* node = reinterpret_cast<FreeNode*>(site);
++      node->next = slab.free_;
++      slab.free_ = node;
++      slab.live_--;
++    }
++    // Sites alive, and bytes of the chunks (tests, telemetry).
++    static size_t Live() { return Instance().live_.load(std::memory_order_relaxed); }
++    static size_t ChunkBytes() { return Instance().chunks_.load(std::memory_order_relaxed) * kChunkSites * sizeof(Site); }
++
++   private:
++    struct FreeNode {
++      FreeNode* next;
++    };
++    static constexpr size_t kChunkSites = 4096;
++    static SiteSlab& Instance() {
++      static SiteSlab* slab = new SiteSlab();  // never destroyed: guest threads may still run at exit
++      return *slab;
++    }
++    std::mutex mutex_;
++    FreeNode* free_ = nullptr;
++    Site* next_ = nullptr;
++    size_t left_ = 0;
++    std::atomic<size_t> live_{0}, chunks_{0};
++  };
++  // shared_ptr<Site> as before, intrusive. The count is atomic: a thread's `fresh` vector releases its references outside mutex_.
++  class SitePtr {
++   public:
++    SitePtr() = default;
++    SitePtr(std::nullptr_t) {}
++    SitePtr(const SitePtr& other) : site_(other.site_) { Acquire(); }
++    SitePtr(SitePtr&& other) noexcept : site_(other.site_) { other.site_ = nullptr; }
++    SitePtr& operator=(const SitePtr& other) {
++      if (site_ != other.site_) {
++        Site* old = site_;
++        site_ = other.site_;
++        Acquire();
++        Release(old);
++      }
++      return *this;
++    }
++    SitePtr& operator=(SitePtr&& other) noexcept {
++      if (this != &other) {
++        Release(site_);
++        site_ = other.site_;
++        other.site_ = nullptr;
++      }
++      return *this;
++    }
++    ~SitePtr() { Release(site_); }
++    static SitePtr Make() {
++      SitePtr ptr;
++      ptr.site_ = SiteSlab::Alloc();
++      ptr.site_->refs.store(1, std::memory_order_relaxed);
++      return ptr;
++    }
++    Site* get() const { return site_; }
++    Site* operator->() const { return site_; }
++    Site& operator*() const { return *site_; }
++    bool operator==(std::nullptr_t) const { return site_ == nullptr; }
++    bool operator!=(std::nullptr_t) const { return site_ != nullptr; }
++
++   private:
++    void Acquire() {
++      if (site_ != nullptr) site_->refs.fetch_add(1, std::memory_order_relaxed);
++    }
++    static void Release(Site* site) {
++      if (site != nullptr && site->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) SiteSlab::Free(site);
++    }
++    Site* site_ = nullptr;
+   };
+-  using SitePtr = std::shared_ptr<Site>;
+   struct Published {
+     uint32_t guest_size;
+     bool chainable;
+@@ -543,10 +666,10 @@ class RegionChains {
+     for (size_t i = 0; i < pending.size(); i++) {
+       const uintptr_t addr = reinterpret_cast<uintptr_t>(pending[i].disp);
+       if (begin <= addr && addr + 4 <= end) {
+-        auto site = std::make_shared<Site>();
++        SitePtr site = SitePtr::Make();
+         site->disp = pending[i].disp;
+         site->source = pc;  // apklayer patch (0187)
+-        site->region_end = end;  // apklayer patch (0203)
++        site->region_end = static_cast<HostCodeAddr>(end);  // apklayer patch (0203)
+         if (pending[i].target_pc & kIndirectSiteFlag) {
+           // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
+           const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
+@@ -744,7 +867,7 @@ class RegionChains {
+   // nop cannot be written. Needs mutex_.
+   bool TryNop(Site* site, HostCodeAddr code) {
+     const size_t gap = code - site->region_end;
+-    if (site->gap_filled < 0 && ExecRegion::FillNops(reinterpret_cast<void*>(site->region_end), gap)) {
++    if (site->gap_filled < 0 && ExecRegion::FillNops(reinterpret_cast<void*>(static_cast<uintptr_t>(site->region_end)), gap)) {
+       site->gap_filled = static_cast<int8_t>(gap);
+     }
+     if (site->gap_filled == static_cast<int8_t>(gap) &&
+@@ -848,6 +971,7 @@ class RegionChains {
+   // apklayer patch (0201): by_target_ as a flat open-address table (linear probing, power-of-two size, never erases): target pc -> sites.
+   class TargetTable {
+    public:
++    size_t ListCount() const { return lists_.size(); }  // apklayer patch (r9 heapfootprint)
+     std::vector<SitePtr>* Find(GuestAddr pc) {
+       const Slot* slot = Probe(slots_, mask_, pc);
+       if (slot == nullptr && !old_.empty()) slot = Probe(old_, old_mask_, pc);  // not migrated yet
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 4b7fe18..223d1d4 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -14,6 +14,7 @@
+ #include <sys/syscall.h>
+ 
+ #include <algorithm>
++#include <malloc.h>  // apklayer patch (r9 heapfootprint): mallinfo2
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -242,6 +243,22 @@ void LogLine(const char* tag = "berberis-telemetry") {
+     w->Add(" thr=%lu/main:%lu%%:%lu/top:%d:%lu%%:%lu", (unsigned long)ts.threads, Pct(ts.main_n, ts.total_n),
+            (unsigned long)(ts.main_ns / 1000000), ts.top_tid, Pct(ts.top_n, ts.total_n), (unsigned long)(ts.top_ns / 1000000));
+   }
++  {
++    // apklayer patch (r9 heapfootprint): translator heap. heap_kb = malloc in use (arenas) / mmapped chunks; rc_* = RegionChains entries (published
++    // regions, source regions, by-target lists, indirect caches) and its Site slab (live sites / slab kb). The forever-pool structures (cache
++    // entries, recovery map) are mmapped, not counted in heap_kb: they show in the process's anonymous mappings (smaps).
++    const RegionChains::Footprint f = RegionChains::GetInstance()->GetFootprint();
++    unsigned long heap_kb = 0, mmap_kb = 0;
++#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
++#if __GLIBC_PREREQ(2, 33)
++    const struct mallinfo2 mi = mallinfo2();
++    heap_kb = static_cast<unsigned long>(mi.uordblks >> 10);
++    mmap_kb = static_cast<unsigned long>(mi.hblkhd >> 10);
++#endif
++#endif
++    w->Add(" heap_kb=%lu/%lu rc=%lu/%lu/%lu/%lu rc_sites=%lu/%lukb", heap_kb, mmap_kb, (unsigned long)f.published, (unsigned long)f.sources,
++           (unsigned long)f.target_lists, (unsigned long)f.indirect, (unsigned long)f.sites_live, (unsigned long)(f.site_chunk_bytes >> 10));
++  }
+   NamedCounter nc[32];
+   size_t k = 0;
+   if (&BerberisTelemetryExtraCounters != nullptr) k = BerberisTelemetryExtraCounters(nc, 8);

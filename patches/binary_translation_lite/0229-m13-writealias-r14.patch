@@ -1,0 +1,680 @@
+From 3a6fc6c0733343a2b6eda463d51d3ba829a17106 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: writealias-r14
+
+---
+ base/exec_region.cc                         | 209 ++++++++++++++++++--
+ base/exec_region_test.cc                    | 136 ++++++++++++-
+ base/include/berberis/base/exec_region.h    |  27 ++-
+ base/include/berberis/base/prefault.h       |  12 +-
+ base/prefault_test.cc                       |   8 +
+ runtime_primitives/exec_region_anonymous.cc |  28 +++
+ 6 files changed, 394 insertions(+), 26 deletions(-)
+
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index 64cb4a8..64d8163 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -17,8 +17,10 @@
+ #include "berberis/base/exec_region.h"
+ 
+ #include <sys/mman.h>
+-#include <unistd.h>  // getpid (apklayer patch 0103)
++#include <unistd.h>  // getpid (apklayer patch 0103), pwrite
+ 
++#include <cerrno>
++#include <cstdlib>
+ #include <cstring>
+ #if defined(__x86_64__)
+ #include <emmintrin.h>  // apklayer patch (0190)
+@@ -29,6 +31,7 @@
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0103)
+ #include "berberis/base/cheap_pid.h"  // apklayer patch (r12 dispatch)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0190)
++#include "berberis/base/fd.h"  // apklayer patch (r14 writealias)
+ #include "berberis/base/mmap.h"
+ 
+ namespace berberis {
+@@ -81,6 +84,11 @@ struct WriteAlias {
+   uint8_t* write;
+   size_t size;
+   pid_t owner;  // the process that created the region (a forked child shares the memfd but must not chain into it)
++  // apklayer patch (r14 writealias): modes lazy and pwrite. `write` may be null (pwrite: mapped by the first patch) when `fd` >= 0.
++  int fd;
++  bool detached;  // the owner Detach()ed: no more installs through `write`, its page table entries may be dropped
++  bool touched;   // a patch stored through `write` since it was last trimmed
++  bool trim;      // mode != on
+ };
+ 
+ std::mutex* AliasMutex() {
+@@ -93,38 +101,129 @@ std::map<uintptr_t, WriteAlias>* Aliases() {
+   return aliases;
+ }
+ 
+-// Detach() keeps the alias mapped only while chaining is active (RegionChainingActiveFlag). True: it stays (and is in the registry);
+-// false: it was removed from the registry and the caller unmaps it.
+-bool RetainWriteAlias(const uint8_t* exec) {
++// apklayer patch (r14 writealias): lazy / pwrite helpers; AliasMutex held.
++uint32_t WriteAliasTrimEvery() {
++  static const uint32_t value = []() -> uint32_t {
++    static ConfigStr var("BERBERIS_WRITE_ALIAS_TRIM", "berberis.write_alias_trim");
++    const long n = var.get() != nullptr ? strtol(var.get(), nullptr, 10) : 0;
++    return n > 0 ? static_cast<uint32_t>(n) : 4096u;
++  }();
++  return value;
++}
++
++// Drops the page table entries of the alias (the shmem pages and their data stay: a later store refaults the same page).
++void ZapAlias(WriteAlias& a) {
++  if (a.write != nullptr && a.touched) {
++    madvise(a.write, a.size, MADV_DONTNEED);
++  }
++  a.touched = false;
++}
++
++// The alias of an entry, mapped now if it is not (pwrite mode); null if the mapping fails. Marks it as stored through.
++uint8_t* UseAliasLocked(WriteAlias& a) {
++  if (a.write == nullptr) {
++    if (a.fd < 0) {
++      return nullptr;
++    }
++    void* p = MmapImpl({.size = a.size, .prot = PROT_READ | PROT_WRITE, .flags = MAP_SHARED, .fd = a.fd});
++    if (p == MAP_FAILED) {
++      return nullptr;
++    }
++    a.write = static_cast<uint8_t*>(p);
++  }
++  a.touched = true;
++  return a.write;
++}
++
++// After a batch of stores: every WriteAliasTrimEvery() stores the touched aliases of regions that no longer install through them are zapped.
++uint32_t g_patched = 0;
++void MaybeTrimLocked(size_t stores = 1) {
++  g_patched += static_cast<uint32_t>(stores);
++  if (g_patched < WriteAliasTrimEvery()) {
++    return;
++  }
++  g_patched = 0;
++  for (auto& [key, a] : *Aliases()) {
++    if (a.trim && a.touched && (a.detached || a.fd >= 0)) {
++      ZapAlias(a);
++    }
++  }
++}
++
++// Detach() keeps the alias mapped only while chaining is active (RegionChainingActiveFlag). True: it stays (and is in the registry; in the lazy
++// modes its page table entries are dropped now); false: it was removed from the registry and the caller unmaps *unmap (the registry's alias,
++// else `write`) and closes *close_fd (>= 0).
++bool RetainWriteAlias(const uint8_t* exec, uint8_t* write, uint8_t** unmap, int* close_fd) {
+   std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->find(reinterpret_cast<uintptr_t>(exec));
+   if (RegionChainingActiveFlag().load(std::memory_order_relaxed)) {
+-    return Aliases()->count(reinterpret_cast<uintptr_t>(exec)) != 0;
++    if (it == Aliases()->end()) {
++      *unmap = write;
++      return false;
++    }
++    it->second.detached = true;
++    it->second.touched = it->second.touched || it->second.trim;  // lazy: the installs touched it
++    if (it->second.trim) {
++      ZapAlias(it->second);
++    }
++    return true;
++  }
++  *unmap = write;
++  if (it != Aliases()->end()) {
++    if (it->second.write != nullptr) {
++      *unmap = it->second.write;
++    }
++    *close_fd = it->second.fd;
++    Aliases()->erase(it);
+   }
+-  Aliases()->erase(reinterpret_cast<uintptr_t>(exec));
+   return false;
+ }
+ 
+-// Free(): removes the region from the registry and returns the alias to unmap: the attached one (write) or the one a Detach() kept.
+-uint8_t* TakeWriteAlias(const uint8_t* exec, uint8_t* write) {
++// Free(): removes the region from the registry and returns the alias to unmap (the attached one (write) or the one a Detach() kept) and
++// the memfd to close.
++uint8_t* TakeWriteAlias(const uint8_t* exec, uint8_t* write, int* close_fd) {
+   std::lock_guard<std::mutex> lock(*AliasMutex());
+   auto it = Aliases()->find(reinterpret_cast<uintptr_t>(exec));
+   if (it != Aliases()->end()) {
+     if (write == nullptr) {
+       write = it->second.write;
+     }
++    if (it->second.fd >= 0) {
++      *close_fd = it->second.fd;
++    }
+     Aliases()->erase(it);
+   }
+   return write;
+ }
+ 
++// pwrite fallback and Write() of a region without install alias: the alias of `exec`, mapped if needed.
++uint8_t* AliasForInstall(const uint8_t* exec) {
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->find(reinterpret_cast<uintptr_t>(exec));
++  return it == Aliases()->end() ? nullptr : UseAliasLocked(it->second);
++}
++
+ }  // namespace
+ 
+-void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size) {
+-  if (exec == nullptr || write == nullptr) {
++WriteAliasMode GetWriteAliasMode() {
++  static const WriteAliasMode mode = []() -> WriteAliasMode {
++    static ConfigStr var("BERBERIS_WRITE_ALIAS", "berberis.write_alias");
++    const char* str = var.get();
++    if (str != nullptr && strcmp(str, "lazy") == 0) return WriteAliasMode::kLazy;
++    if (str != nullptr && strcmp(str, "pwrite") == 0) return WriteAliasMode::kPwrite;
++    if (str != nullptr && strcmp(str, "rwx") == 0) return WriteAliasMode::kRwx;
++    return WriteAliasMode::kOn;
++  }();
++  return mode;
++}
++
++void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size, int fd) {
++  if (exec == nullptr || (write == nullptr && fd < 0)) {
+     return;
+   }
+   std::lock_guard<std::mutex> lock(*AliasMutex());
+-  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] = WriteAlias{write, size, CheapGetpid()};
++  (*Aliases())[reinterpret_cast<uintptr_t>(exec)] =
++      WriteAlias{write, size, CheapGetpid(), fd, false, false, GetWriteAliasMode() != WriteAliasMode::kOn && write != exec};
+ }
+ 
+ namespace {
+@@ -156,7 +255,11 @@ bool PatchU32Locked(void* exec_addr, uint32_t value, bool unchain, std::map<uint
+   // One 32-bit mov (the address may be unaligned but is inside one cache line, which x86 stores atomically). Not std::atomic: that needs
+   // 4-byte alignment and the compiler would call libatomic for an under-aligned object.
+   using UnalignedU32 = uint32_t __attribute__((aligned(1)));
+-  *reinterpret_cast<volatile UnalignedU32*>(it->second.write + offset) = value;
++  uint8_t* alias = UseAliasLocked(it->second);  // apklayer patch (r14 writealias): maps the alias of a pwrite region
++  if (alias == nullptr) {
++    return false;
++  }
++  *reinterpret_cast<volatile UnalignedU32*>(alias + offset) = value;
+   return true;
+ #else
+   (void)exec_addr;
+@@ -173,6 +276,7 @@ bool ExecRegion::PatchU32(void* exec_addr, uint32_t value, bool unchain) {
+   __atomic_signal_fence(__ATOMIC_SEQ_CST);
+   const bool ok = PatchU32Locked(exec_addr, value, unchain, nullptr);
+   __atomic_thread_fence(__ATOMIC_RELEASE);
++  MaybeTrimLocked();  // apklayer patch (r14 writealias)
+   return ok;
+ }
+ 
+@@ -185,6 +289,7 @@ void ExecRegion::PatchU32Many(const PatchU32Item* items, size_t count, bool* ok)
+     ok[i] = PatchU32Locked(items[i].exec_addr, items[i].value, items[i].unchain, &cached);
+   }
+   __atomic_thread_fence(__ATOMIC_RELEASE);
++  MaybeTrimLocked(count);  // apklayer patch (r14 writealias)
+ }
+ 
+ // apklayer patch (0203): x86 rules this relies on (Intel SDM vol. 3, 8.1.1 and 8.1.3; AMD APM vol. 2, 7.3). (1) A store of 8 bytes aligned to
+@@ -228,10 +333,15 @@ bool ExecRegion::PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unc
+     mask |= uint64_t{0xff} << (8 * (shift + i));
+     bits |= uint64_t{bytes[i]} << (8 * (shift + i));
+   }
+-  uint64_t* target = reinterpret_cast<uint64_t*>(it->second.write + offset);
++  uint8_t* alias = UseAliasLocked(it->second);  // apklayer patch (r14 writealias)
++  if (alias == nullptr) {
++    return false;
++  }
++  uint64_t* target = reinterpret_cast<uint64_t*>(alias + offset);
+   uint64_t old = __atomic_load_n(target, __ATOMIC_RELAXED);
+   while (!__atomic_compare_exchange_n(target, &old, (old & ~mask) | bits, /* weak */ true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+   }
++  MaybeTrimLocked();  // apklayer patch (r14 writealias)
+   return true;
+ #else
+   (void)opcode_addr;
+@@ -254,7 +364,12 @@ bool ExecRegion::FillBytes(void* exec_addr, uint8_t byte, size_t size) {
+   if (offset + size > it->second.size || it->second.owner != CheapGetpid()) {
+     return false;
+   }
+-  memset(it->second.write + offset, byte, size);
++  uint8_t* alias = UseAliasLocked(it->second);  // apklayer patch (r14 writealias)
++  if (alias == nullptr) {
++    return false;
++  }
++  memset(alias + offset, byte, size);
++  MaybeTrimLocked();
+   return true;
+ }
+ 
+@@ -285,7 +400,11 @@ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+       {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+       {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+   };
+-  uint8_t* p = it->second.write + offset;
++  uint8_t* alias = UseAliasLocked(it->second);  // apklayer patch (r14 writealias)
++  if (alias == nullptr) {
++    return false;
++  }
++  uint8_t* p = alias + offset;
+   size_t left = size;
+   while (left > 0) {
+     const size_t n = left > 8 ? 8 : left;
+@@ -294,6 +413,7 @@ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+     left -= n;
+   }
+   __atomic_thread_fence(__ATOMIC_RELEASE);
++  MaybeTrimLocked();
+   return true;
+ #else
+   (void)exec_addr;
+@@ -305,8 +425,37 @@ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
+   CHECK_LE(begin(), dst);
+   CHECK_GE(end(), dst + size);
+-  CHECK_NE(write_, nullptr);
+   size_t offset = dst - begin();
++  // apklayer patch (r14 writealias): kPwrite: the kernel copies into the page cache, no writable mapping is touched. pwrite is complete on
++  // return (shmem: no short writes except ENOSPC/ENOMEM), the data is in the same physical pages the executable alias maps; x86 keeps
++  // instruction fetch coherent with such stores like with the stores of the alias (the code is new, nothing fetched it before; publication
++  // to other threads goes through the release fence below and the dispatch table's own ordering).
++  if (write_ == nullptr && fd_ >= 0) {
++    const uint8_t* s = static_cast<const uint8_t*>(src);
++    size_t left = size;
++    off_t off = static_cast<off_t>(offset);
++    while (left > 0) {
++      const ssize_t n = pwrite(fd_, s, left, off);
++      if (n < 0 && errno == EINTR) {
++        continue;
++      }
++      if (n <= 0) {
++        break;
++      }
++      s += n;
++      left -= static_cast<size_t>(n);
++      off += n;
++    }
++    if (left == 0) {
++      __atomic_thread_fence(__ATOMIC_RELEASE);
++      return;
++    }
++    uint8_t* alias = AliasForInstall(exec_);  // fallback: a mapped alias (never reached on a healthy memfd)
++    CHECK_NE(alias, nullptr);
++    memcpy(alias + off, s, left);
++    return;
++  }
++  CHECK_NE(write_, nullptr);
+   // apklayer patch (0190): installing a translation is a bulk copy of code that is executed much later (or never). Plain stores leave the
+   // lines modified in L1d/L2 (polluting the 512 KB L2 with cold code, and the later fetch must snoop them out of the data caches).
+   // Non-temporal stores go to memory/L3. Only for size >= kInstallNtMinBytes; chain patches (PatchU32) and small writes stay plain.
+@@ -324,16 +473,36 @@ void ExecRegion::Detach() {
+   // memory is the same shmem pages as the executable mapping, only address space and page tables are spent.
+   // apklayer patch (0154): an anonymous RWX region (exec_region_anonymous.cc) has write_ == exec_: nothing to unmap, the mapping is the code.
+   if (write_ != nullptr && write_ == exec_) {
+-    (void)RetainWriteAlias(exec_);
+-  } else if (write_ != nullptr && !RetainWriteAlias(exec_)) {
+-    MunmapOrDie(write_, size_);
++    uint8_t* unmap = nullptr;
++    int close_fd = -1;
++    (void)RetainWriteAlias(exec_, nullptr, &unmap, &close_fd);
++  } else if (write_ != nullptr || fd_ >= 0) {
++    uint8_t* unmap = nullptr;
++    int close_fd = -1;
++    if (!RetainWriteAlias(exec_, write_, &unmap, &close_fd)) {
++      if (unmap != nullptr) {
++        MunmapOrDie(unmap, size_);
++      }
++      if (close_fd < 0) {
++        close_fd = fd_;
++      }
++      if (close_fd >= 0) {
++        CloseHostOwnedFdUnsafe(close_fd);
++      }
++    }
+   }
+   write_ = nullptr;
++  fd_ = -1;  // the registry owns the fd now (or it was closed)
+ }
+ 
+ void ExecRegion::Free() {
+   // apklayer patch (0103): an alias kept by Detach() goes with the region.
+-  uint8_t* alias = TakeWriteAlias(exec_, write_);
++  int close_fd = fd_;
++  uint8_t* alias = TakeWriteAlias(exec_, write_, &close_fd);
++  fd_ = -1;
++  if (close_fd >= 0) {
++    CloseHostOwnedFdUnsafe(close_fd);
++  }
+   if (alias != nullptr && alias != exec_) {  // apklayer patch (0154): alias == exec_ for an anonymous RWX region; unmapped below
+     MunmapOrDie(alias, size_);
+   }
+diff --git a/base/exec_region_test.cc b/base/exec_region_test.cc
+index b2fd104..76dd310 100644
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -19,14 +19,19 @@
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
++#include <atomic>
++#include <cstdio>
+ #include <cstring>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0203)
+ #include "berberis/base/cheap_pid.h"  // apklayer patch (r12 dispatch)
++#include <dirent.h>
++
+ #include "berberis/base/exec_region.h"
+-#include "berberis/base/exec_region_anonymous.h"
++#include "berberis/runtime_primitives/exec_region_anonymous.h"  // apklayer patch (r14 writealias): the header moved here
+ 
+ namespace berberis {
+ 
+@@ -77,6 +82,135 @@ TEST(ExecRegion, PatchU32ManyMatchesPatchU32) {
+   exec.Free();
+ }
+ 
++// apklayer patch (r14 writealias): BERBERIS_WRITE_ALIAS=on|lazy|pwrite. The tests hold in every mode (run them once per mode; also with
++// BERBERIS_WRITE_ALIAS_TRIM=1 so that every patch drops the alias's page table entries); the mode only changes what is resident.
++size_t OpenFdCount() {
++  size_t n = 0;
++  if (DIR* d = opendir("/proc/self/fd")) {
++    while (readdir(d) != nullptr) n++;
++    closedir(d);
++  }
++  return n;
++}
++
++// VmRSS-like counter of the shmem pages mapped by this process (RssShmem, kB): an executable alias plus a touched write alias count twice.
++long RssShmemKb() {
++  FILE* f = fopen("/proc/self/status", "r");
++  long kb = -1;
++  char line[256];
++  while (f != nullptr && fgets(line, sizeof(line), f) != nullptr) {
++    if (sscanf(line, "RssShmem: %ld kB", &kb) == 1) break;
++  }
++  if (f != nullptr) fclose(f);
++  return kb;
++}
++
++TEST(ExecRegion, WriteAliasInstallDetachPatchFree) {
++  RegionChainingActiveFlag().store(true);
++  const size_t fds_before = OpenFdCount();
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(4 << 20);
++  uint8_t* base = const_cast<uint8_t*>(exec.begin());
++  const size_t size = exec.size();
++  std::vector<uint8_t> blob(300);
++  for (size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>(i * 13 + 5);
++  // Installs of every size across the whole region, including a page boundary and the last bytes.
++  for (size_t off : {size_t{0}, size_t{16}, size_t{4090}, size_t{4096 * 7 + 3}, size / 2, size - blob.size()}) {
++    for (size_t n : {size_t{1}, size_t{100}, blob.size()}) {
++      exec.Write(base + off, blob.data(), n);
++      EXPECT_EQ(0, memcmp(base + off, blob.data(), n));
++    }
++  }
++  const long shmem_before_detach = RssShmemKb();
++  exec.Detach();  // the registry keeps the alias (chaining on); in the lazy modes its page table entries are dropped
++  // Patches after Detach, through PatchU32 (single), PatchU32Many and PatchJmp5 / FillNops / FillBytes.
++  ASSERT_TRUE(ExecRegion::PatchU32(base + 16, 0xdeadbeefu, true));
++  uint32_t v;
++  memcpy(&v, base + 16, 4);
++  EXPECT_EQ(0xdeadbeefu, v);
++  ExecRegion::PatchU32Item items[] = {{base + 4096 * 7 + 8, 0x01020304u, true}, {base + size - 8, 0x0a0b0c0du, true}};
++  bool ok[2];
++  ExecRegion::PatchU32Many(items, 2, ok);
++  EXPECT_TRUE(ok[0]);
++  EXPECT_TRUE(ok[1]);
++  memcpy(&v, base + size - 8, 4);
++  EXPECT_EQ(0x0a0b0c0du, v);
++  ASSERT_TRUE(ExecRegion::PatchJmp5(base + 8 + 3, /* nop */ false, 0x11223344, /* unchain */ true));
++  EXPECT_EQ(0xe9, base[11]);
++  ASSERT_TRUE(ExecRegion::FillBytes(base + 4096 * 3, 0xcc, 100));
++  EXPECT_EQ(0xcc, base[4096 * 3 + 99]);
++  ASSERT_TRUE(ExecRegion::FillNops(base + 4096 * 3, 7));
++  EXPECT_EQ(0x0f, base[4096 * 3]);
++  // Earlier installed bytes outside the patches are untouched by the page table trimming.
++  EXPECT_EQ(0, memcmp(base + size - blob.size() + 8 + 4, blob.data() + 8 + 4, blob.size() - 12 - 16));
++  (void)shmem_before_detach;
++  exec.Free();
++  EXPECT_EQ(fds_before, OpenFdCount());  // no memfd is left open in any mode
++}
++
++// Chaining off: Detach() releases everything (alias and, in pwrite mode, the memfd), and the registry no longer patches the region.
++TEST(ExecRegion, WriteAliasDetachWithoutChainingReleases) {
++  const bool saved = RegionChainingActiveFlag().load();
++  RegionChainingActiveFlag().store(false);
++  const size_t fds_before = OpenFdCount();
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1 << 20);
++  const uint8_t* base = exec.begin();
++  uint8_t b = 0x5a;
++  exec.Write(base + 100, &b, 1);
++  exec.Detach();
++  EXPECT_FALSE(ExecRegion::PatchU32(const_cast<uint8_t*>(base) + 16, 1, true));
++  EXPECT_EQ(0x5a, base[100]);
++  exec.Free();
++  EXPECT_EQ(fds_before, OpenFdCount());
++  RegionChainingActiveFlag().store(saved);
++}
++
++// A reader thread fetches a patched location while the main thread flips it: it only ever sees one of the two values (a patch is one store, also
++// when the alias was dropped and is faulted again, and when the first patch maps the alias).
++TEST(ExecRegion, WriteAliasPatchIsNotTornAcrossTrims) {
++  RegionChainingActiveFlag().store(true);
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1 << 20);
++  uint8_t* site = const_cast<uint8_t*>(exec.begin()) + 4096 + 20;  // inside one 64 byte line, unaligned
++  const uint32_t a = 0x11223344u, b = 0xaabbccddu;
++  exec.Write(site, &a, 4);
++  exec.Detach();
++  std::atomic<bool> stop{false};
++  std::atomic<int> bad{0};
++  std::thread reader([&] {
++    while (!stop.load(std::memory_order_relaxed)) {
++      uint32_t v;
++      memcpy(&v, site, 4);
++      if (v != a && v != b) bad++;
++    }
++  });
++  for (int i = 0; i < 20000; ++i) {
++    ASSERT_TRUE(ExecRegion::PatchU32(site, (i & 1) ? b : a, true));
++  }
++  stop = true;
++  reader.join();
++  EXPECT_EQ(0, bad.load());
++  exec.Free();
++}
++
++// Residency: in the lazy modes a detached region is counted once (the executable alias), not twice.
++TEST(ExecRegion, WriteAliasDetachedRegionIsCountedOnce) {
++  RegionChainingActiveFlag().store(true);
++  if (GetWriteAliasMode() == WriteAliasMode::kOn) {
++    return;  // both aliases stay resident by design
++  }
++  const long base_kb = RssShmemKb();
++  ASSERT_GE(base_kb, 0);
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(4 << 20);
++  std::vector<uint8_t> page(4096, 0x90);
++  for (size_t off = 0; off < exec.size(); off += 4096) exec.Write(exec.begin() + off, page.data(), page.size());
++  uint8_t sum = 0;
++  for (size_t off = 0; off < exec.size(); off += 4096) sum += exec.begin()[off];  // the executable alias maps every page
++  EXPECT_EQ(static_cast<uint8_t>(0x90 * 1024), sum);
++  exec.Detach();
++  const long kb = RssShmemKb() - base_kb;
++  EXPECT_LE(kb, 4096 + 512);  // 4 MB through the executable alias; a resident write alias would make it 8 MB
++  exec.Free();
++}
++
+ TEST(ExecRegion, SelfMove) {
+   ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
+   const uint8_t* begin = exec.begin();
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 69e7654..13b6c60 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -24,7 +24,21 @@ namespace berberis {
+ 
+ // apklayer patch (0103): every ExecRegion with a write alias registers it here (by exec address), so a later patch of already installed
+ // code can find the alias although the owner Detach()ed it (see ExecRegion::PatchU32).
+-void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size);
++// apklayer patch (r14 writealias): `fd` is the memfd of a region in kPwrite mode (write may then be null: the alias is mapped on the first
++// patch); the registry owns the fd from Detach() on.
++void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size, int fd = -1);
++
++// apklayer patch (r14 writealias): BERBERIS_WRITE_ALIAS / berberis.write_alias. How the writable side of a memfd region is kept.
++//   on     (default) the alias stays mapped and resident (both aliases are touched: counted RSS and page tables are doubled).
++//   lazy   installs go through the alias as before, but its page table entries are dropped (MADV_DONTNEED, the shmem pages stay) when the
++//          region is Detach()ed and, for chain patches, after every BERBERIS_WRITE_ALIAS_TRIM (default 4096) patched sites. Only address space stays.
++//   rwx    one read/write/execute shared mapping of the memfd, no alias (like the anonymous RWX region of patch 0154); the pair of lazy if the
++//          kernel / SELinux refuses a writable executable mapping.
++//   pwrite installs are pwrite() on the memfd (the fd stays open per region): the alias is mapped only for the first chain patch of a
++//          region, and trimmed like lazy. Needs shmem THP "always"/"within_size" to get huge pages for installs; prefault goes through the
++//          executable alias only.
++enum class WriteAliasMode { kOn, kLazy, kPwrite, kRwx };
++WriteAliasMode GetWriteAliasMode();
+ 
+ // ExecRegion manages a range of writable executable memory.
+ // This implementation works with 2 mappings of memfd file,
+@@ -41,9 +55,9 @@ void RegisterWriteAlias(const uint8_t* exec, uint8_t* write, size_t size);
+ class ExecRegion {
+  public:
+   ExecRegion() = default;
+-  explicit ExecRegion(uint8_t* exec, uint8_t* write, size_t size)
+-      : exec_{exec}, write_{write}, size_{size} {
+-    RegisterWriteAlias(exec, write, size);  // apklayer patch (0103)
++  explicit ExecRegion(uint8_t* exec, uint8_t* write, size_t size, int fd = -1)
++      : exec_{exec}, write_{write}, size_{size}, fd_{fd} {
++    RegisterWriteAlias(exec, write, size, fd);  // apklayer patch (0103)
+   }
+ 
+   ExecRegion(const ExecRegion& other) = delete;
+@@ -53,6 +67,8 @@ class ExecRegion {
+     exec_ = other.exec_;
+     write_ = other.write_;
+     size_ = other.size_;
++    fd_ = other.fd_;
++    other.fd_ = -1;
+     other.exec_ = nullptr;
+     other.write_ = nullptr;
+     other.size_ = 0;
+@@ -65,6 +81,8 @@ class ExecRegion {
+     exec_ = other.exec_;
+     write_ = other.write_;
+     size_ = other.size_;
++    fd_ = other.fd_;
++    other.fd_ = -1;
+     other.exec_ = nullptr;
+     other.write_ = nullptr;
+     other.size_ = 0;
+@@ -115,6 +133,7 @@ class ExecRegion {
+   uint8_t* exec_ = nullptr;
+   uint8_t* write_ = nullptr;
+   size_t size_ = 0;
++  int fd_ = -1;  // apklayer patch (r14 writealias): kPwrite mode only
+ };
+ 
+ }  // namespace berberis
+diff --git a/base/include/berberis/base/prefault.h b/base/include/berberis/base/prefault.h
+index 4df730c..db303da 100644
+--- a/base/include/berberis/base/prefault.h
++++ b/base/include/berberis/base/prefault.h
+@@ -133,7 +133,17 @@ inline bool Populate(void* addr, size_t len, int advice) {
+ inline void PrefaultRange(const uint8_t* exec, uint8_t* write, size_t off, size_t len) {
+   const size_t begin = off & ~(kPageSize - 1);
+   const size_t end = (off + len + kPageSize - 1) & ~(kPageSize - 1);
+-  if (exec == nullptr || write == nullptr || end <= begin) {
++  if (exec == nullptr || end <= begin) {
++    return;
++  }
++  if (write == nullptr) {  // apklayer patch (r14 writealias): pwrite region, no write alias: the read fault of the executable alias allocates the shmem pages
++    if (!g_no_populate.load(std::memory_order_relaxed) &&
++        Populate(const_cast<uint8_t*>(exec) + begin, end - begin, MADV_POPULATE_READ)) {
++      return;
++    }
++    for (size_t o = begin; o < end; o += kPageSize) {
++      (void)*const_cast<volatile const uint8_t*>(exec + o);
++    }
+     return;
+   }
+   if (!g_no_populate.load(std::memory_order_relaxed)) {
+diff --git a/base/prefault_test.cc b/base/prefault_test.cc
+index 51bf36b..984eae8 100644
+--- a/base/prefault_test.cc
++++ b/base/prefault_test.cc
+@@ -77,6 +77,14 @@ TEST(Prefault, KeepsContents) {
+   // Single RWX-style mapping (write == exec) and a null range are accepted.
+   prefault::PrefaultRange(write, write, 0, 4096);
+   prefault::PrefaultRange(nullptr, nullptr, 0, 4096);
++  // apklayer patch (r14 writealias): no write alias (BERBERIS_WRITE_ALIAS=pwrite): the executable alias is populated, the contents stay.
++  prefault::PrefaultRange(exec, nullptr, 0, 4 * 4096);
++  prefault::g_no_populate.store(true);
++  prefault::PrefaultRange(exec, nullptr, 4 * 4096, 4096);
++  prefault::g_no_populate.store(false);
++  for (size_t i = 0; i < 100; i++) {
++    EXPECT_EQ(0xC3, exec[i]);
++  }
+   munmap(exec, size);
+   munmap(write, size);
+ }
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 5799c41..27b5eff 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -131,6 +131,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   TagHostOwnedFdUnsafe(fd);
+   // endregion
+   FtruncateOrDie(fd, static_cast<off64_t>(size));
++  const bool pwrite_mode = GetWriteAliasMode() == WriteAliasMode::kPwrite;  // apklayer patch (r14 writealias)
+ 
+ #if defined(__x86_64__)
+   // region digitalis
+@@ -148,6 +149,22 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+                                .flags = reserved ? MAP_SHARED | MAP_FIXED : MAP_SHARED,
+                                .fd = fd,
+                                .berberis_flags = kBerberisFlags};
++  // apklayer patch (r14 writealias): mode rwx: ONE read/write/execute mapping of the memfd, no write alias at all (counted RSS and page tables of
++  // the code once, installs and chain patches are plain stores). A refusal (SELinux execmem, MemoryDenyWriteExecute) is remembered and the pair
++  // below is used, trimmed like mode lazy.
++  static std::atomic<bool> rwx_refused{false};
++  if (GetWriteAliasMode() == WriteAliasMode::kRwx && !rwx_refused.load(std::memory_order_relaxed)) {
++    MmapImplArgs rwx_args = exec_args;
++    rwx_args.prot = PROT_READ | PROT_WRITE | PROT_EXEC;
++    void* p = MmapImpl(rwx_args);
++    if (p != MAP_FAILED) {
++      CloseHostOwnedFdUnsafe(fd);
++      AdviseHugePages(p, size);
++      PrefaultInitial(static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), size);
++      return ExecRegion{static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), size};
++    }
++    rwx_refused.store(true, std::memory_order_relaxed);
++  }
+   // Non-fatal path: map with MmapImpl and unwind on failure so the caller can
+   // fall back to interpreting the region.
+   if (!fatal) {
+@@ -156,6 +173,11 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+       CloseHostOwnedFdUnsafe(fd);
+       return ExecRegion{};
+     }
++    if (pwrite_mode) {  // apklayer patch (r14 writealias): no alias now, the region keeps the memfd
++      AdviseHugePages(exec, size);
++      PrefaultInitial(static_cast<uint8_t*>(exec), nullptr, size);
++      return ExecRegion{static_cast<uint8_t*>(exec), nullptr, size, fd};
++    }
+     void* write = MmapImpl(
+         {.size = size, .prot = PROT_READ | PROT_WRITE, .flags = MAP_SHARED, .fd = fd});
+     if (write == MAP_FAILED) {
+@@ -171,6 +193,12 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   }
+   // endregion
+ 
++  if (pwrite_mode) {  // apklayer patch (r14 writealias): installs are pwrite() on the memfd, the alias is mapped by the first chain patch
++    uint8_t* exec = static_cast<uint8_t*>(MmapImplOrDie(exec_args));
++    AdviseHugePages(exec, size);
++    PrefaultInitial(exec, nullptr, size);
++    return ExecRegion{exec, nullptr, size, fd};  // the region owns the fd (closed by Detach/Free)
++  }
+   ExecRegion result{
+       // region digitalis
+       static_cast<uint8_t*>(MmapImplOrDie(exec_args)),

@@ -1,0 +1,22 @@
+From fe72b969f9f055a443024513d85bc697c7d05763 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 17:34:43 +0100
+Subject: [PATCH] m9: greg_t cast in recovery_for_test
+
+---
+ test_utils/include/berberis/test_utils/recovery_for_test.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/test_utils/include/berberis/test_utils/recovery_for_test.h b/test_utils/include/berberis/test_utils/recovery_for_test.h
+index b7706ee..8e73496 100644
+--- a/test_utils/include/berberis/test_utils/recovery_for_test.h
++++ b/test_utils/include/berberis/test_utils/recovery_for_test.h
+@@ -19,7 +19,7 @@ inline uintptr_t FindRecoveryCodeForTest(ucontext_t* context, uintptr_t fault_ri
+   uint64_t guest_pc = kNoRecoveryPc;
+   const uintptr_t recovery = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_rip, &guest_pc);
+   if (recovery != 0 && guest_pc != kNoRecoveryPc) {
+-    context->uc_mcontext.gregs[REG_RAX] = static_cast<decltype(context->uc_mcontext.gregs[REG_RAX])>(guest_pc);
++    context->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(guest_pc);
+   }
+   return recovery;
+ }

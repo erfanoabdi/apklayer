@@ -1,0 +1,197 @@
+From 23fcc9e5c83045099792ff8eddc7367e086fde29 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: regpool
+
+---
+ .../lite_translator/arm64_to_x86_64/gp_map.h  | 24 ++++++++
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |  2 +-
+ .../arm64_to_x86_64/lite_translate_region.cc  |  1 +
+ .../lite_translate_region_gp_plan_tests.cc    | 60 ++++++++++++++++++-
+ .../lite_translator/lite_translate_region.h   | 11 ++++
+ 5 files changed, 96 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+index a8a159d..7dd82ae 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+@@ -133,6 +133,30 @@ inline uint32_t PlanGpMap(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
+   return PickGpMap(s, pool);
+ }
+ 
++// apklayer patch (regpool): the same plan, counted along the path the translator walks. The translator follows a forward B (Branch, 0113) and
++// falls through conditional branches, but PlanGpMap stops at the first B or BL, so a region of "block; b L2; ...; L2: block" was planned from
++// its first block only. This scan follows a forward B to its target (not past end_pc, the translator's own condition; no page limit: the
++// translator reads those words too) and ends where the translator does (BL, BR, BLR, RET, SVC, backward branch, kScanLimit words).
++// Offline measurement over 52k regions of Endfield's libunity.so: spilled context accesses per region 5.46 -> 4.94 (current plan vs this).
++inline uint32_t PlanGpMapPath(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
++  constexpr unsigned kScanLimit = 256;
++  if (pool == 0 || pool >= 32) return 0;
++  GpPlanScore s;
++  for (; s.n < kScanLimit && pc < end_pc; s.n++) {
++    const uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    ScoreGpInsn(w, &s);
++    if ((w & 0xFC000000u) == 0x14000000u) {  // plain B
++      const int64_t words = static_cast<int32_t>(w << 6) >> 6;
++      if (words <= 0 || static_cast<uint64_t>(words) > (end_pc - pc) / 4) break;  // backward, or past end_pc: the region ends here
++      pc += static_cast<uint64_t>(words) * 4;
++      continue;
++    }
++    if (EndsRegionScan(w)) break;
++    pc += 4;
++  }
++  return PickGpMap(s, pool);
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_MAP_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index 8ccb831..3d42907 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -289,7 +289,7 @@ uint64_t LiteRelocKey(GuestAddr start, const LiteTranslateParams& p, uint64_t sw
+   // Every field of LiteTranslateParams but the host addresses (counter_location, counter_threshold_callback: symbols) and end_pc (below).
+   h = Mix(h, (p.allow_dispatch ? 1u : 0u) | (p.allow_chaining ? 2u : 0u) | (p.enable_reg_mapping ? 4u : 0u) | (p.enable_self_profiling ? 8u : 0u) |
+                  (p.allow_in_region_loops ? 16u : 0u) | (p.enable_xmm_map ? 32u : 0u) | (p.hot_cold ? 64u : 0u) | (p.lite_native_call ? 128u : 0u) |
+-                 (p.lite_inline_leaf ? 256u : 0u) | (p.counter_location != nullptr ? 512u : 0u));
++                 (p.lite_inline_leaf ? 256u : 0u) | (p.counter_location != nullptr ? 512u : 0u) | (p.gp_plan_path ? 1024u : 0u));
+   h = Mix(h, p.xmm_map_force);
+   h = Mix(h, p.xmm_map_mask);
+   h = Mix(h, p.lite_region_max_insns);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 959c5f7..3869c1d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -727,6 +727,7 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+   if (params.enable_gp_plan && params.enable_reg_mapping && params.gp_plan_mask == 0) {
+     const unsigned pool = Allocator<x86_64::Assembler::Register>().PermanentFree();
+     params.gp_plan_mask = params.gp_plan_force != 0 ? params.gp_plan_force
++                          : params.gp_plan_path ? PlanGpMapPath(start_pc, params.end_pc, pool)  // apklayer patch (regpool)
+                           : params.region_scan != nullptr ? params.region_scan->PlanGpMap(pool)  // apklayer patch (0198)
+                                                           : PlanGpMap(start_pc, params.end_pc, pool);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+index cd1d4f2..a572ab6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+@@ -26,6 +26,8 @@ constexpr uint32_t AddReg(unsigned rd, unsigned rn, unsigned rm) { return 0x8B00
+ constexpr uint32_t LdrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9400000u | ((off / 8) << 10) | (rn << 5) | rt; }
+ constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
+ constexpr uint32_t kRet = 0xD65F03C0;
++constexpr uint32_t BFwd(unsigned words) { return 0x14000000u | words; }  // apklayer patch (regpool): b .+4*words
++static_assert(BFwd(3) == 0x14000003u);
+ 
+ static_assert(AddReg(1, 1, 2) == 0x8B020021u);  // add x1, x1, x2
+ static_assert(LdrX(1, 31, 8) == 0xF94007E1u);   // ldr x1, [sp, #8]
+@@ -49,10 +51,38 @@ TEST(Arm64LiteGpPlan, PicksTheRegistersUsedMost) {
+   EXPECT_EQ(PlanGpMap(start3, start3 + sizeof(after_ret), 1), 0u);  // the scan ends at the RET
+ }
+ 
++// apklayer patch (regpool): PlanGpMapPath follows a forward B; PlanGpMap stops at it.
++TEST(Arm64LiteGpPlan, PathPlanFollowsForwardBranch) {
++  static const uint32_t code[] = {
++      AddReg(1, 1, 2),                               // x1 x1 x2
++      BFwd(3),                                       // over the two words below
++      AddReg(20, 20, 20), AddReg(20, 20, 20),        // never reached: must not be counted
++      AddReg(3, 3, 3), AddReg(3, 3, 3), AddReg(3, 3, 3),
++      kRet,
++  };
++  GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  EXPECT_EQ(PlanGpMap(start, end, 1), 1u << 1);       // the prefix up to the B
++  EXPECT_EQ(PlanGpMapPath(start, end, 1), 1u << 3);   // x3 (9 uses) beyond the B
++  EXPECT_EQ(PlanGpMapPath(start, end, 2), (1u << 3) | (1u << 1));
++  EXPECT_EQ(PlanGpMapPath(start, end, 16), 0u);
++  EXPECT_EQ(PlanGpMapPath(start, end, 0), 0u);
++  // target past end_pc: the translator does not follow, the scan ends at the B
++  EXPECT_EQ(PlanGpMapPath(start, start + 3 * 4, 1), 1u << 1);
++  // backward B ends the scan
++  static const uint32_t back[] = {AddReg(1, 1, 2), AddReg(5, 6, 7), 0x17FFFFFEu /* b .-8 */, AddReg(3, 3, 3), AddReg(3, 3, 3)};
++  GuestAddr start2 = ToGuestAddr(back);
++  EXPECT_EQ(PlanGpMapPath(start2, start2 + sizeof(back), 1), 1u << 1);
++  // without a branch both scans agree
++  static const uint32_t plain[] = {LdrX(1, 31, 0), LdrX(2, 31, 8), AddReg(1, 1, 2), AddReg(5, 6, 7), AddReg(8, 9, 10), kRet};
++  GuestAddr start3 = ToGuestAddr(plain);
++  for (unsigned pool = 1; pool < 8; pool++) EXPECT_EQ(PlanGpMapPath(start3, start3 + sizeof(plain), pool), PlanGpMap(start3, start3 + sizeof(plain), pool));
++}
++
+ class Arm64LiteGpPlanTest : public ::testing::Test {
+  protected:
+   // plan_force 0 with enable false: the old first-come order. Runs code on state until stop_pc.
+-  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool enable, uint32_t plan_force, bool loops, GuestAddr stop_pc) {
++  void Run(const std::vector<uint32_t>& code, ThreadState* state, bool enable, uint32_t plan_force, bool loops, GuestAddr stop_pc, bool path = false) {
+     GuestAddr start = ToGuestAddr(code.data());
+     state->cpu.insn_addr = start;
+     MachineCode machine_code;
+@@ -64,6 +94,7 @@ class Arm64LiteGpPlanTest : public ::testing::Test {
+                                                       .allow_in_region_loops = loops,
+                                                       .enable_gp_plan = enable,
+                                                       .gp_plan_force = plan_force,
++                                                      .gp_plan_path = path,
+                                                   });
+     ASSERT_TRUE(success);
+     HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
+@@ -127,6 +158,33 @@ TEST_F(Arm64LiteGpPlanTest, InRegionLoopMatchesFirstComeFirstServed) {
+   }
+ }
+ 
++// apklayer patch (regpool): the path plan (forward B followed, more registers than the pool) leaves state and memory as without a plan.
++TEST_F(Arm64LiteGpPlanTest, PathPlanMatchesNoPlan) {
++  std::vector<uint32_t> code = {
++      LdrX(1, 31, 0),  LdrX(2, 31, 8),  AddReg(3, 1, 2),  BFwd(3),         AddReg(20, 20, 20), AddReg(21, 21, 21),
++      AddReg(4, 3, 1), AddReg(5, 4, 2), AddReg(6, 5, 3),  AddReg(7, 6, 4), AddReg(8, 7, 5),    AddReg(9, 8, 6),
++      AddReg(10, 9, 7), AddReg(11, 10, 8), StrX(3, 31, 16), StrX(11, 31, 24), AddReg(0, 0, 9), AddReg(1, 1, 1), StrX(1, 31, 32),
++  };
++  for (bool loops : {false, true}) {
++    alignas(16) uint64_t mem_off[16], mem_on[16];
++    for (unsigned i = 0; i < 16; i++) mem_off[i] = mem_on[i] = 0x1111111111111111ull * (i + 1);
++    ThreadState off{}, on{};
++    off.cpu.sp = ToGuestAddr(mem_off);
++    off.cpu.x[0] = 3;
++    off.cpu.x[20] = 0x20;
++    off.cpu.x[21] = 0x21;
++    on.cpu = off.cpu;
++    on.cpu.sp = ToGuestAddr(mem_on);
++    GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++    Run(code, &off, false, 0, loops, stop);
++    Run(code, &on, true, 0, loops, stop, /* path */ true);
++    ExpectSameState(on, off, "path plan", ToGuestAddr(mem_on), ToGuestAddr(mem_off));
++    EXPECT_EQ(on.cpu.x[20], 0x20u);  // skipped by the B
++    on.cpu.sp = ToGuestAddr(mem_off);
++    EXPECT_EQ(std::memcmp(mem_on, mem_off, sizeof(mem_on)), 0);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 51ec8a4..5381aba 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -275,6 +275,16 @@ inline bool LiteRegAssignEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (regpool): PlanGpMapPath counts the registers along the path the translator walks (forward B followed) instead of the linear
++// prefix that stops at the first B/BL. OFF unless BERBERIS_LITE_GP_PLAN_PATH=on (property berberis.lite_gp_plan_path).
++inline bool LiteGpPlanPathEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_GP_PLAN_PATH", "berberis.lite_gp_plan_path");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0182): REX-aware register choice (arm64_to_x86_64/gp_plan.h, allocator.h): the guest registers a region uses most get the
+ // host registers that need no REX prefix. ON unless berberis.lite_rex_aware=off (env BERBERIS_LITE_REX_AWARE=off).
+ inline bool LiteRexAwareEnabled() {
+@@ -325,6 +335,7 @@ struct LiteTranslateParams {
+   bool enable_gp_plan = LiteRegAssignEnabled();
+   uint32_t gp_plan_force = 0;
+   uint32_t gp_plan_mask = 0;
++  bool gp_plan_path = LiteGpPlanPathEnabled();  // apklayer patch (regpool): plan along the followed path (gp_map.h PlanGpMapPath)
+   // apklayer patch (0182): enable_rex_aware lets TryLiteTranslateRegion plan the registers (PlanGpHot); gp_hot_force (tests) names them
+   // (bit g, 31 = SP) instead; gp_hot_mask is the set the passes use (0 = no plan, first-use order).
+   bool enable_rex_aware = LiteRexAwareEnabled();

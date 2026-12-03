@@ -1,0 +1,115 @@
+From a2c9e2b3a87de3697b6bedb17d715c839d8884d2 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:50 +0100
+Subject: [PATCH] m7: espec3
+
+---
+ .../lite_translate_region_entry_spec_tests.cc | 52 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  6 ++-
+ .../runtime_primitives/region_chain.h         |  6 ++-
+ 3 files changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+index 39325ae..b2e7259 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
+ #include "berberis/base/entry_spec.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -143,6 +144,57 @@ TEST_F(Arm64LiteEntrySpecTest, LoopingRegionRefusesFacts) {
+   EXPECT_FALSE(Translate(code, Facts({{5, 1}}), true, &host, &size));
+ }
+ 
++// apklayer patch (0163 fix): the chain site of a BL's continuation (the code that runs when the callee has returned, bp_friendly) must carry no
++// facts: the callee clobbers x0-x18, the facts are the constants known BEFORE the call. The site that enters the callee keeps them.
++// Before the fix `mov x0,#g; bl __cxa_guard_acquire; cbz w0,done` entered a version of `done`'s region specialised for x0 == g.
++TEST_F(Arm64LiteEntrySpecTest, BlContinuationChainSiteHasNoFacts) {
++  static const uint32_t code[] = {
++      0xd28000a0,  // movz x0, #5
++      0xd28000e1,  // movz x1, #7
++      0x94000003,  // bl .+12 (the callee, past the region end)
++      0xd503201f,  // nop  <- the continuation (return address)
++      0xd503201f,  // nop
++      0xd65f03c0,  // ret  (the callee)
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr callee = start + 5 * 4;
++  const GuestAddr continuation = start + 3 * 4;
++  EntrySpecOverride().store(1);
++  MachineCode machine_code;
++  LiteTranslateParams params;
++  params.end_pc = start + 3 * 4;  // the BL is the last instruction of the region
++  params.allow_dispatch = true;
++  params.allow_chaining = true;
++  params.bp_friendly = true;  // the continuation is a chain site only then
++  params.lite_native_call = true;
++  params.lite_outline = false;
++  params.lite_outline_push = false;
++  params.lite_inline_leaf = false;
++  params.enable_self_profiling = false;
++  auto [success, stop_pc] = TryLiteTranslateRegion(start, &machine_code, params);
++  ASSERT_TRUE(success);
++  EXPECT_EQ(stop_pc, start + 3 * 4);
++  PendingChainSites().clear();
++  GetDefaultCodePoolInstance()->Add(&machine_code);  // PerformRelocations fills PendingChainSites()
++  bool saw_callee = false;
++  bool saw_continuation = false;
++  for (const PendingChainSite& site : PendingChainSites()) {
++    if (site.target_pc == callee) {
++      saw_callee = true;
++      EntryFacts facts;
++      ASSERT_TRUE(EntryFactsGet(site.facts, &facts));
++      EXPECT_TRUE(EntryFactsImply(facts, Facts({{0, 5}, {1, 7}})));
++    } else if (site.target_pc == continuation) {
++      saw_continuation = true;
++      EXPECT_EQ(site.facts, 0) << "facts at the continuation describe the state before the call";
++    }
++  }
++  PendingChainSites().clear();
++  EntrySpecOverride().store(-1);
++  EXPECT_TRUE(saw_callee);
++  EXPECT_TRUE(saw_continuation);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 80896ba..7e262c4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1071,7 +1071,11 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   // apklayer patch (0158): the continuation (reached by the callee's host `ret`, so the host return-stack buffer predicts it) leaves through a
+   // chain site, a direct `jmp rel32` to the next region once published, instead of the indirect jump through the slot (two dependent loads
+   // before the branch can resolve). Same pending-signal test as the other chainable exits; rax = return_pc on every path.
+-  if (!(params_.bp_friendly && params_.allow_chaining && EmitChainableExit(return_pc, CurrentExitFacts()))) {
++  // apklayer patch (0163 fix): NO entry facts here. This code runs when the callee has returned: x0-x18 hold what the callee left in them, not the
++  // constants the translator knew at the BL (CurrentExitFacts() describes the state before the call). A fact id here let the region at pc + 4
++  // be entered through a version specialised for the caller's pre-call constants, e.g. `mov x0, #g; bl __cxa_guard_acquire; cbz w0, done`
++  // folded the cbz on the guard address instead of acquire's result (boot hang / `__cxa_guard_acquire failed to acquire mutex` with entry_spec on).
++  if (!(params_.bp_friendly && params_.allow_chaining && EmitChainableExit(return_pc, /* facts */ 0))) {
+     EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
+   }
+   as_.Bind(body);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 8a2b5dc..c002d46 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -441,7 +441,11 @@ class RegionChains {
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+-        by_target_.Get(site->target).push_back(site);
++        if (site->ic != nullptr) {
++          indirect_[site->ic][site->way] = site;  // apklayer patch (0163 fix): as OnPublished (0150): an indirect-cache way is bound by BindIndirect, not by target
++        } else {
++          by_target_.Get(site->target).push_back(site);
++        }
+         stats_.sites++;
+       }
+     }

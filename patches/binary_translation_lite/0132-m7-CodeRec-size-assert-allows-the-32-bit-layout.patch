@@ -1,0 +1,22 @@
+From 794b03fdea05e80e5c79b1aff5347d3d14496255 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:00:33 +0100
+Subject: [PATCH] m7: CodeRec size assert allows the 32-bit layout
+
+---
+ runtime_primitives/telemetry_perf_map.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/runtime_primitives/telemetry_perf_map.cc b/runtime_primitives/telemetry_perf_map.cc
+index fbac569..86d55ba 100644
+--- a/runtime_primitives/telemetry_perf_map.cc
++++ b/runtime_primitives/telemetry_perf_map.cc
+@@ -65,7 +65,7 @@ struct CodeRec {
+   uint8_t kind;
+   uint8_t has_marks;
+ };
+-static_assert(sizeof(CodeRec) == 40, "record size is part of the documented bound");
++static_assert(sizeof(CodeRec) <= 40, "record size is part of the documented bound (36 on 32-bit x86 where uint64_t aligns to 4)");
+ 
+ struct StubRec {
+   uint64_t host, arg;

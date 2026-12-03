@@ -1,0 +1,85 @@
+From a68c0eb68f1d0fcc1b5e35ec5439baaf8a9c8c74 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:50 +0100
+Subject: [PATCH] m7: nativethread
+
+---
+ runtime/arm64/heavy_predict.cc      | 11 +++++++++++
+ runtime/arm64/heavy_predict.h       |  6 ++++++
+ runtime/arm64/heavy_predict_test.cc | 18 ++++++++++++++++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index cd575af..145fb91 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -56,6 +56,16 @@ bool Enabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (nativethread): default ON (FP/SIMD-dominated regions are never skipped); BERBERIS_HEAVY_PREDICT_SIMD=skip / berberis.heavy_predict_simd=skip = old behaviour.
++bool SimdExempt() {
++  static const bool exempt = []() {
++    ConfigStr config("BERBERIS_HEAVY_PREDICT_SIMD", "berberis.heavy_predict_simd");
++    const char* v = config.get();
++    return !(v != nullptr && strcmp(v, "skip") == 0);
++  }();
++  return exempt;
++}
++
+ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries) {
+   if (!Enabled() || guest_size < 4) return false;
+   Table& t = T();
+@@ -63,6 +73,7 @@ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries) {
+   const Features f = Extract(code, guest_size / 4);
+   t.asked.fetch_add(1, std::memory_order_relaxed);
+   if (f.backedge && entries >= kLoopEntriesNeverSkip) return false;
++  if (IsSimdDominated(f) && SimdExempt()) return false;  // apklayer patch (nativethread)
+   const uint32_t b = Bucket(f);
+   if (!BucketSaysSkip(t.tries[b].load(std::memory_order_relaxed), t.paid[b].load(std::memory_order_relaxed))) return false;
+   if (t.skipped_in_bucket[b].fetch_add(1, std::memory_order_relaxed) % kProbeEvery == kProbeEvery - 1) {
+diff --git a/runtime/arm64/heavy_predict.h b/runtime/arm64/heavy_predict.h
+index 32be9c8..10be7ff 100644
+--- a/runtime/arm64/heavy_predict.h
++++ b/runtime/arm64/heavy_predict.h
+@@ -68,6 +68,12 @@ inline uint32_t Bucket(const Features& f) {
+          (f.exits >= 4 ? 64u : 0);
+ }
+ 
++// apklayer patch (nativethread): FP/SIMD-dominated region (same share as Bucket's simd bit). The "paid" feedback is code SIZE, and lite's compact SSE for NEON
++// (0137, 0183, 0192) is already about as small as heavy code, so such buckets read "did not pay" although the heavy tier (32 vregs allocated, no xmm8-31 spills) is
++// the faster one: the audio mixer thread (Wwise "NativeThread", NEON DSP) ran 3.2x more translated samples than with the base library, in lite pages, not in the hot pool.
++// ShouldSkip never skips these (BERBERIS_HEAVY_PREDICT_SIMD=skip restores the old behaviour).
++inline bool IsSimdDominated(const Features& f) { return f.simd * 100 >= std::max<uint32_t>(f.insns, 1) * 25; }
++
+ // Pure decision on a bucket's counters (tries = outcomes, paid = outcomes that paid).
+ inline bool BucketSaysSkip(uint32_t tries, uint32_t paid) { return tries >= kMinOutcomes && paid * 8 <= tries; }
+ 
+diff --git a/runtime/arm64/heavy_predict_test.cc b/runtime/arm64/heavy_predict_test.cc
+index e9cd71a..de16665 100644
+--- a/runtime/arm64/heavy_predict_test.cc
++++ b/runtime/arm64/heavy_predict_test.cc
+@@ -61,5 +61,23 @@ TEST(HeavyPredict, LearnsSkipsAndNeverSkipsHotLoops) {
+   ResetForTesting();
+ }
+ 
++// apklayer patch (nativethread): a bucket with 25%+ FP/SIMD instructions is never skipped, however badly it "paid" (code size feedback).
++TEST(HeavyPredict, SimdDominatedRegionsAreNeverSkipped) {
++  ResetForTesting();
++  std::vector<uint32_t> simd(12, kFadd);
++  for (int i = 0; i < 30; i++) simd.push_back(kNop);
++  simd.push_back(kRet);
++  std::vector<uint32_t> plain(40, kNop);
++  plain.push_back(kRet);
++  EXPECT_TRUE(IsSimdDominated(Extract(simd.data(), simd.size())));
++  EXPECT_FALSE(IsSimdDominated(Extract(plain.data(), plain.size())));
++  const uint32_t bytes_simd = static_cast<uint32_t>(simd.size() * 4), bytes_plain = static_cast<uint32_t>(plain.size() * 4);
++  for (int i = 0; i < 10; i++) NoteOutcome(Extract(simd.data(), simd.size()), true, 1000, 1000);  // never paid
++  for (int i = 0; i < 10; i++) NoteOutcome(Extract(plain.data(), plain.size()), true, 1000, 1000);
++  EXPECT_FALSE(ShouldSkip(simd.data(), bytes_simd, 1000));  // exempt (default)
++  EXPECT_TRUE(ShouldSkip(plain.data(), bytes_plain, 1000));  // others keep the rule
++  ResetForTesting();
++}
++
+ }  // namespace
+ }  // namespace berberis::heavy_predict

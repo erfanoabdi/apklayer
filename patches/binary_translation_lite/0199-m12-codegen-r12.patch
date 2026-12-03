@@ -1,0 +1,531 @@
+From 5f8f39ad7f6ffe7099b6ec744c3c64962a7c68be Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: codegen-r12
+
+---
+ .../berberis/decoder/arm64/semantics_player.h |   3 +-
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../lite_translate_region_alusel_tests.cc     | 243 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   3 +-
+ .../lite_translator_fp_flags.inc              |   3 +-
+ .../lite_translator_int_carry_excl.inc        |  36 +++
+ .../lite_translator_integer_ctrl.inc          |  74 +++++-
+ .../lite_translator/lite_translate_region.h   |  26 ++
+ 8 files changed, 385 insertions(+), 4 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_alusel_tests.cc
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 80da473..f9ab4c7 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -381,7 +381,7 @@ class SemanticsPlayer {
+     BERBERIS_ARM64_TAP(AddSubExtendedReg, args);  // apklayer patch (r9 capinterp)
+     Register src1 = GetRegOrSp(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
+-    if (!args.set_flags && args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0230): rd = 31 is SP without flags (no hint), ZR with them
++    if (args.set_flags || args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0230): rd = 31 is SP without flags (no hint), ZR with them (r12 codegen: the flag-setting forms get the hint / the flags-only CMP too)
+     Register result = listener_->AddSubExtendedReg(args.is_sub, args.set_flags, args.is_64bit,
+                                                    src1, src2, args.extend_type,
+                                                    args.shift_amount);
+@@ -716,6 +716,7 @@ class SemanticsPlayer {
+     Tap(InsnKind::kExtr, Pack8{{rd, rn, rm, lsb, is_64bit, 0, 0, 0}});  // apklayer patch (r9 capinterp)
+     Register src_n = GetRegOrZero(rn);
+     Register src_m = GetRegOrZero(rm);
++    if (rd != 31) PrepareDest(rd);  // apklayer patch (r12 codegen): the lite translator's Extr writes rd's host register
+     Register result = listener_->Extr(src_n, src_m, lsb, is_64bit);
+     SetRegOrIgnore(rd, result);
+   }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 61b4f61..56f8a62 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -137,6 +137,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_ccmp_live_tests.cc",  // apklayer patch (r12 branchflags)
+         "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
++        "arm64_to_x86_64/lite_translate_region_alusel_tests.cc",  // apklayer patch (r12 codegen)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc",  // apklayer patch (r6-mem)
+         "arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc",  // apklayer patch (r9 recoverytable)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_alusel_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_alusel_tests.cc
+new file mode 100644
+index 0000000..9968a04
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_alusel_tests.cc
+@@ -0,0 +1,243 @@
++// apklayer patch (r12 codegen): ROR immediate / EXTR, UBFIZ / UBFX / SBFIZ of byte, halfword and word fields, ADDS/SUBS/CMP extended register
++// (LiteTranslateParams::lite_alu_sel) and CSEL / CSINC / CSINV / CSNEG with a zero-register operand on the live flags (lite_sel_zr).
++//
++// Each class is run against the interpreter on random register states over every aliasing of destination and sources (LiteDiffHarness: registers,
++// SP, flags, memory, exit pc) and with the switch on against the switch off (same final state), and the new code is checked to be smaller.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <functional>
++#include <initializer_list>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_diff_harness.h"
++
++namespace berberis {
++
++namespace {
++
++// EXTR Rd, Rn, Rm, #lsb (ROR Rd, Rn, #lsb when Rn == Rm).
++constexpr uint32_t Extr(unsigned sf, unsigned rm, unsigned lsb, unsigned rn, unsigned rd) {
++  return (sf << 31) | 0x13800000u | (sf << 22) | (rm << 16) | (lsb << 10) | (rn << 5) | rd;
++}
++// UBFM / SBFM: opc 2 = UBFM, 0 = SBFM (N = sf).
++constexpr uint32_t Bfm(unsigned sf, unsigned opc, unsigned immr, unsigned imms, unsigned rn, unsigned rd) {
++  return (sf << 31) | (opc << 29) | 0x13000000u | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++}
++// CMP Xn, Xm = SUBS XZR, Xn, Xm; CMN = ADDS XZR; TST = ANDS XZR.
++constexpr uint32_t CmpReg(unsigned rn, unsigned rm) { return 0xEB00001Fu | (rm << 16) | (rn << 5); }
++constexpr uint32_t CmnReg(unsigned rn, unsigned rm) { return 0xAB00001Fu | (rm << 16) | (rn << 5); }
++constexpr uint32_t TstReg(unsigned rn, unsigned rm) { return 0xEA00001Fu | (rm << 16) | (rn << 5); }
++// CSEL / CSINC (op 0, o2 0 / 1), CSINV / CSNEG (op 1, o2 0 / 1).
++constexpr uint32_t Csel(unsigned sf, unsigned op, unsigned o2, unsigned rm, unsigned cond, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | 0x1A800000u | (rm << 16) | (cond << 12) | (o2 << 10) | (rn << 5) | rd;
++}
++// ADD/SUB (extended register).
++constexpr uint32_t ExtReg(unsigned sf, unsigned op, unsigned s, unsigned rm, unsigned option, unsigned imm3, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | (s << 29) | 0x0B200000u | (rm << 16) | (option << 13) | (imm3 << 10) | (rn << 5) | rd;
++}
++
++static_assert(Extr(1, 1, 5, 1, 0) == 0x93C11420u);              // ror x0, x1, #5 (extr x0, x1, x1, #5)
++static_assert(Extr(0, 1, 7, 1, 0) == 0x13811C20u);              // ror w0, w1, #7
++static_assert(Bfm(1, 2, 62, 31, 1, 0) == 0xD37E7C20u);         // ubfiz x0, x1, #2, #32
++static_assert(Bfm(1, 0, 62, 31, 1, 0) == 0x937E7C20u);         // sbfiz x0, x1, #2, #32
++static_assert(CmpReg(1, 2) == 0xEB02003Fu);
++static_assert(Csel(1, 0, 0, 31, 1, 2, 0) == 0x9A9F1040u);       // csel x0, x2, xzr, ne
++
++constexpr unsigned kRegs[] = {1, 2, 3, 31};
++
++class Arm64LiteAluSelTest : public ::testing::Test {
++ protected:
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
++  void Differential(std::initializer_list<uint32_t> words, int reps) {
++    alignas(4) uint32_t code[40];
++    int n = 0;
++    for (uint32_t w : words) code[n++] = w;
++    code[n] = 0x54000000u;  // b.eq . : what a following block looks like to the flag scans
++    for (int rep = 0; rep < reps; rep++) {
++      LiteDiffHarness::InitState in = h_.RandomInit();
++      std::string desc;
++      LiteDiffHarness::Result r = h_.RunDifferential(code, n, in, &desc);
++      EXPECT_NE(r, LiteDiffHarness::kDiverge) << desc;
++      if (r == LiteDiffHarness::kDeclined) declined_++;
++    }
++  }
++
++  // Runs code from `state` with the switches given; returns the size of the translated code.
++  static uint32_t Run(const std::vector<uint32_t>& code, bool alu_sel, bool sel_zr, ThreadState* state) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    LiteTranslateParams params;
++    params.end_pc = start + code.size() * 4;
++    params.allow_dispatch = false;
++    params.lite_alu_sel = alu_sel;
++    params.lite_sel_zr = sel_zr;
++    auto [success, stop] = TryLiteTranslateRegion(start, &machine_code, params);
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, start + code.size() * 4);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), start + code.size() * 4);
++    EXPECT_EQ(state->cpu.insn_addr, start + code.size() * 4);
++    return size;
++  }
++
++  static void Seed(ThreadState* state, unsigned variant) {
++    static const uint64_t kPatterns[] = {0x0123456789ABCDEFull, 0xFFFFFFFFFFFFFFFFull, 0x80000000FFFFFFFFull, 0ull, 0x00000000FFFFFFF0ull, 0x7FFFFFFF80000001ull};
++    for (unsigned i = 0; i < 31; i++) {
++      state->cpu.x[i] = kPatterns[(i + variant) % 6] ^ (static_cast<uint64_t>(i) * 0x0101010101010101ull * (variant + 1));
++    }
++    state->cpu.sp = 0x1000;
++    state->cpu.flags = 0;
++  }
++
++  // The same code with both switches on and off from several states: equal registers, SP and flags. *delta = on size - off size.
++  void OnOffSame(const std::vector<uint32_t>& code, int* delta = nullptr) {
++    for (unsigned variant = 0; variant < 6; variant++) {
++      ThreadState off{}, on{};
++      Seed(&off, variant);
++      on.cpu = off.cpu;
++      const uint32_t off_size = Run(code, false, false, &off);
++      const uint32_t on_size = Run(code, true, true, &on);
++      for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << "variant " << variant << " x" << x;
++      EXPECT_EQ(on.cpu.sp, off.cpu.sp) << "variant " << variant;
++      EXPECT_EQ(on.cpu.flags, off.cpu.flags) << "variant " << variant;
++      if (delta != nullptr) *delta = static_cast<int>(on_size) - static_cast<int>(off_size);
++    }
++  }
++
++  LiteDiffHarness h_;
++  int declined_ = 0;
++};
++
++// ROR #imm (EXTR with Rn == Rm), the general EXTR, lsb 0, every aliasing of destination and sources, W and X.
++TEST_F(Arm64LiteAluSelTest, ExtrAndRotateMatchInterpreter) {
++  h_.Seed(0xC001);
++  for (unsigned sf = 0; sf < 2; sf++) {
++    for (unsigned lsb : {0u, 1u, 5u, 16u, 31u, 32u, 63u}) {
++      if (sf == 0 && lsb > 31) continue;
++      for (unsigned rd : kRegs) {
++        for (unsigned rn : kRegs) {
++          for (unsigned rm : kRegs) Differential({Extr(sf, rm, lsb, rn, rd)}, 2);
++        }
++      }
++    }
++  }
++  // A rotate whose source was just written (the destination register is also the source), and a rotate feeding the next one.
++  Differential({Extr(1, 1, 9, 1, 1), Extr(0, 1, 3, 1, 1), Extr(1, 2, 7, 1, 2)}, 20);
++  EXPECT_EQ(declined_, 0);
++}
++
++// UBFM and SBFM: every immr / imms pair (the byte / halfword / word field forms and all the others), W and X, destination equal to the source or not.
++TEST_F(Arm64LiteAluSelTest, BitfieldMovesMatchInterpreter) {
++  h_.Seed(0xC002);
++  for (unsigned sf = 0; sf < 2; sf++) {
++    const unsigned size = sf ? 64 : 32;
++    for (unsigned opc : {0u, 2u}) {
++      for (unsigned immr = 0; immr < size; immr++) {
++        for (unsigned imms = 0; imms < size; imms++) {
++          Differential({Bfm(sf, opc, immr, imms, 2, 1)}, 1);
++          Differential({Bfm(sf, opc, immr, imms, 2, 2)}, 1);
++        }
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// CSEL / CSINC / CSINV / CSNEG with every aliasing including the zero register, after a compare, an add compare and a test (so HI / LS after a logical
++// compare and the others that are not on the live flags are in), each condition.
++TEST_F(Arm64LiteAluSelTest, SelectWithZeroRegisterMatchesInterpreter) {
++  h_.Seed(0xC003);
++  const uint32_t setters[] = {CmpReg(1, 2), CmnReg(1, 2), TstReg(1, 2)};
++  for (uint32_t setter : setters) {
++    for (unsigned sf = 0; sf < 2; sf++) {
++      for (unsigned op = 0; op < 2; op++) {
++        for (unsigned o2 = 0; o2 < 2; o2++) {
++          for (unsigned cond = 0; cond < 14; cond++) {
++            for (unsigned rd : {1u, 3u, 31u}) {
++              for (unsigned rn : kRegs) {
++                for (unsigned rm : kRegs) Differential({setter, Csel(sf, op, o2, rm, cond, rn, rd)}, 1);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  // Two selects in a row on the same flags, then a flag reader that needs them stored.
++  Differential({CmpReg(1, 2), Csel(1, 0, 0, 31, 0, 3, 4), Csel(0, 0, 1, 31, 11, 31, 5), 0x9A0D0000u /* adc x0, x0, x13 */}, 20);
++  EXPECT_EQ(declined_, 0);
++}
++
++// ADDS / SUBS / CMP / CMN (extended register) in W and X, each extension and amount, the destination, the sources and the zero register aliased.
++TEST_F(Arm64LiteAluSelTest, ExtendedRegisterFlagFormsMatchInterpreter) {
++  h_.Seed(0xC004);
++  for (unsigned sf = 0; sf < 2; sf++) {
++    for (unsigned op = 0; op < 2; op++) {
++      for (unsigned option = 0; option < 8; option++) {
++        for (unsigned imm3 = 0; imm3 <= 4; imm3++) {
++          for (unsigned rd : {1u, 2u, 31u}) {
++            for (unsigned rn : {1u, 2u, 31u}) {
++              for (unsigned rm : {1u, 2u, 3u}) {
++                Differential({ExtReg(sf, op, 1, rm, option, imm3, rn, rd)}, 1);
++                Differential({ExtReg(sf, op, 1, rm, option, imm3, rn, rd), Csel(sf, 0, 0, 3, 11, 2, 6)}, 1);  // the flags are read
++                Differential({ExtReg(sf, op, 0, rm, option, imm3, rn, rd)}, 1);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// The switches on against off over a sequence of every class.
++TEST_F(Arm64LiteAluSelTest, SwitchesOnAndOffAgree) {
++  OnOffSame({Extr(1, 1, 5, 1, 4), Extr(0, 2, 7, 2, 5), Extr(1, 2, 9, 1, 6), Extr(0, 3, 0, 1, 7), Bfm(1, 2, 62, 31, 1, 8), Bfm(0, 2, 28, 7, 1, 9),
++             Bfm(1, 0, 62, 31, 2, 11), Bfm(0, 0, 24, 15, 2, 12), Bfm(1, 2, 16, 47, 3, 13), ExtReg(1, 1, 1, 2, 6, 2, 1, 14), ExtReg(0, 0, 1, 2, 0, 1, 1, 15),
++             ExtReg(1, 1, 1, 2, 2, 0, 1, 31), CmpReg(1, 2), Csel(1, 0, 0, 31, 0, 3, 16), Csel(0, 0, 1, 2, 11, 31, 17), Csel(1, 1, 0, 31, 12, 31, 18)});
++}
++
++// The point of the patch: each form is smaller than the old sequence.
++TEST_F(Arm64LiteAluSelTest, NewFormsAreSmaller) {
++  const struct {
++    const char* name;
++    std::vector<uint32_t> code;
++  } cases[] = {
++      {"ror x1, x2, #5", {Extr(1, 2, 5, 2, 1)}},
++      {"ror w1, w2, #7", {Extr(0, 2, 7, 2, 1)}},
++      {"ubfiz x1, x2, #2, #32", {Bfm(1, 2, 62, 31, 2, 1)}},
++      {"ubfiz x1, x2, #3, #8", {Bfm(1, 2, 61, 7, 2, 1)}},
++      {"ubfx x1, x2, #16, #32", {Bfm(1, 2, 16, 47, 2, 1)}},
++      {"sbfiz x1, x2, #2, #32", {Bfm(1, 0, 62, 31, 2, 1)}},
++      {"sbfiz w1, w2, #4, #8", {Bfm(0, 0, 28, 7, 2, 1)}},
++      {"cmp x1, w2, sxtw", {ExtReg(1, 1, 1, 2, 6, 0, 1, 31)}},
++      {"subs x3, x1, w2, uxtb", {ExtReg(1, 1, 1, 2, 0, 0, 1, 3)}},
++      {"cmp x1, x2; csel x3, x1, xzr, lt", {CmpReg(1, 2), Csel(1, 0, 0, 31, 11, 1, 3)}},
++  };
++  for (const auto& c : cases) {
++    int delta = 0;
++    OnOffSame(c.code, &delta);
++    EXPECT_LT(delta, 0) << c.name;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index a46d7f2..4483390 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -1135,7 +1135,7 @@ class LiteTranslator {
+     }
+   }
+   // A select the translator emits on the live flags without a NZCV store: CSEL/CSINC/CSINV (and so CINC) with two real operands (a zero
+-  // register operand is materialised by GetImm(0), which may be an EFLAGS-clobbering xor, before ConditionalSelect runs), or CSET
++  // register operand is materialised by GetImm(0), a plain `mov r, 0`, before ConditionalSelect runs; with lite_sel_zr off it is not fused), or CSET
+   // (TryFusedCset). Not CSNEG (NEG clobbers EFLAGS), CSETM, AL/NV, HI/LS after ADDS/ANDS. Call only with a pending NZCV.
+   bool IsFusableSelect(uint32_t w) const {
+     if ((w & 0x3fe00800u) != 0x1a800000u) return false;  // CSEL/CSINC/CSINV/CSNEG, S=0
+@@ -1143,6 +1143,7 @@ class LiteTranslator {
+     if (!LiveFlagsMetCondition((w >> 12) & 15, pending_nzcv_.is_sub, &met)) return false;
+     if ((w & 0x7fff0fe0u) == 0x1a9f07e0u) return true;  // CSET Rd, cond = CSINC Rd, ZR, ZR, !cond
+     if ((w & 0x40000400u) == 0x40000400u) return false;  // CSNEG
++    if (params_.lite_sel_zr) return true;  // apklayer patch (r12 codegen): a zero-register operand is `mov r, 0` (EmitMovImm: no xor), EFLAGS stay live
+     return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;
+   }
+   static bool NzcvLivenessEnabled();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+index 6d29939..6f558c2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+@@ -50,7 +50,8 @@
+       if (!FpFlagsCond(cond, &cc, &kind)) return false;
+       if ((w & 0x7fff0fe0u) == 0x1a9f07e0u) return true;                             // CSET Rd, cond = CSINC Rd, ZR, ZR, !cond (cond ^ 1 is in 0..13 too)
+       if ((w & 0x40000400u) == 0x40000400u) return false;                            // CSNEG: NEG clobbers EFLAGS
+-      return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;                        // a zero register operand is materialised by GetImm(0) (may be an XOR)
++      if (params_.lite_sel_zr) return true;                                          // apklayer patch (r12 codegen): GetImm(0) is `mov r, 0`, EFLAGS stay live
++      return ((w >> 16) & 31) != 31 && ((w >> 5) & 31) != 31;                        // (lite_sel_zr off) a zero register operand is materialised by GetImm(0): kept out as before
+     }
+     if ((w & 0xff200c00u) == 0x1e200c00u && (w & 0x00800000u) == 0) {                // FCSEL S / D (FpCondSelectNoBranch)
+       return LiteFpFast() && FpFlagsCond((w >> 12) & 15, &cc, &kind);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index d2eea0a..a7cbf29 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -264,6 +264,42 @@
+   Register Extr(Register src_n, Register src_m, uint8_t lsb, bool is_64bit) {
+     // EXTR Xd, Xn, Xm, #lsb: extract from pair (Xn:Xm) >> lsb
+     // When Xn == Xm, this is a rotate right (ROR).
++    // apklayer patch (r12 codegen): the result goes to the destination register (the player calls PrepareDest), ROR #imm (Xn == Xm, the hash /
++    // xorshift rotate) is one RORX (BMI2: any destination, no flags) or an in-place ROR, not mov + SHRD (SHRD r,r,imm is 4 uops on Zen 3 against 1)
++    // + the copy into the destination. W forms: RORX/ROR/SHRD of 32 bits zero extend; only lsb == 0 needs the explicit MOVL.
++    if (params_.lite_alu_sel) {
++      const bool rotate = src_n == src_m && lsb != 0;
++      Register res = TakeDest(rotate ? no_register : src_n);  // SHRD reads src_n after res is written
++      if (!success() || res == no_register) return no_register;
++      if (lsb == 0) {
++        if (is_64bit) {
++          if (res != src_m) as_.Movq(res, src_m);
++        } else {
++          as_.Movl(res, src_m);
++        }
++      } else if (rotate && LiteVexBmi2()) {
++        if (is_64bit) {
++          as_.Rorxq(res, src_m, static_cast<int8_t>(lsb));
++        } else {
++          as_.Rorxl(res, src_m, static_cast<int8_t>(lsb));
++        }
++      } else if (rotate) {
++        if (is_64bit) {
++          if (res != src_m) as_.Movq(res, src_m);
++          as_.Rorq(res, static_cast<int8_t>(lsb));
++        } else {
++          if (res != src_m) as_.Movl(res, src_m);
++          as_.Rorl(res, static_cast<int8_t>(lsb));
++        }
++      } else if (is_64bit) {
++        if (res != src_m) as_.Movq(res, src_m);
++        as_.Shrdq(res, src_n, static_cast<int8_t>(lsb));
++      } else {
++        if (res != src_m) as_.Movl(res, src_m);
++        as_.Shrdl(res, src_n, static_cast<int8_t>(lsb));
++      }
++      return res;
++    }
+     Register res = AllocTempReg();
+     if (!success()) return no_register;
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 2c8c11d..090240d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -308,6 +308,37 @@
+         as_.Movzxwl(res, src);
+         return res;
+       }
++      // apklayer patch (r12 codegen, berberis.lite_alu_sel): a byte / halfword / word field taken from bit 0 (UBFIZ, `ubfiz x0, w1, #2, #32`, the
++      // zero extended index; UBFX at #0) is one MOVZX / MOV (which zero extend) and the shift to its position, not mov + AND mask (+ a movabs
++      // for the 32 bit mask) + shift: 4 host instructions (15 bytes) -> 2 for a 32 bit field, 3 -> 2 for 8 / 16 bits. A 32 bit field above bit 0
++      // of an X register (ubfx x0, x1, #16, #32) is mov, shr, movl instead of mov, movabs mask, shr, and.
++      if (params_.lite_alu_sel) {
++        const bool ubfx = imms >= immr;
++        const unsigned width = ubfx ? imms - immr + 1u : imms + 1u;
++        const unsigned src_shift = ubfx ? immr : 0u;
++        const unsigned pos = ubfx ? 0u : reg_size - immr;
++        const bool field_ok = width == 8 || width == 16 || (width == 32 && is_64bit);
++        if (field_ok && (src_shift == 0 || (width == 32 && src_shift != 0))) {
++          Register res = TakeDest();  // src is read by the first instruction only
++          if (src_shift == 0) {
++            if (width == 8) {
++              as_.Movzxbl(res, src);
++            } else if (width == 16) {
++              as_.Movzxwl(res, src);
++            } else {
++              as_.Movl(res, src);
++            }
++            if (pos != 0) {
++              if (is_64bit) as_.Shlq(res, static_cast<int8_t>(pos)); else as_.Shll(res, static_cast<int8_t>(pos));
++            }
++          } else {  // width 32, X form, immr in 1..32
++            if (res != src) as_.Movq(res, src);
++            as_.Shrq(res, static_cast<int8_t>(src_shift));
++            as_.Movl(res, res);
++          }
++          return res;
++        }
++      }
+       // general UBFM (UBFX extract; UBFIZ insert).
+       // imms >= immr  → UBFX: extract bits[imms:immr] of src to low bits of dst.
+       // imms <  immr  → UBFIZ: insert low (imms+1) bits of src at position
+@@ -410,6 +441,25 @@
+         as_.Movsxlq(res, src);
+         return res;
+       }
++      // apklayer patch (r12 codegen, berberis.lite_alu_sel): SBFIZ of a byte / halfword / word field (`sbfiz x0, x1, #2, #32`, the sign extended
++      // index scaled) is MOVSX and the shift to its position: the result is sext(field) << pos (the bits above the field are copies of its top
++      // bit, the bits below are zero), 2 host instructions, not mov, shl, sar. The W forms use the 32 bit MOVSX (it zero extends bits 63:32).
++      if (params_.lite_alu_sel && imms < immr) {
++        const unsigned width = imms + 1u;
++        const unsigned pos = reg_size - immr;  // 1..reg_size-1, and pos + width <= reg_size
++        if (width == 8 || width == 16 || (width == 32 && is_64bit)) {
++          Register res = TakeDest();
++          if (width == 8) {
++            if (is_64bit) as_.Movsxbq(res, src); else as_.Movsxbl(res, src);
++          } else if (width == 16) {
++            if (is_64bit) as_.Movsxwq(res, src); else as_.Movsxwl(res, src);
++          } else {
++            as_.Movsxlq(res, src);
++          }
++          if (is_64bit) as_.Shlq(res, static_cast<int8_t>(pos)); else as_.Shll(res, static_cast<int8_t>(pos));
++          return res;
++        }
++      }
+       // General SBFX/SBFIZ. Shift the field's top bit to the register's top
+       // bit, then arithmetic-shift it down to its destination position:
+       //   A = regsize-1-imms            (field top -> bit regsize-1)
+@@ -1888,6 +1938,28 @@
+       }
+     }
+ 
++    // apklayer patch (r12 codegen, berberis.lite_alu_sel): CMP Xn, Wm, sxtw (SUBS to the zero register) is a flags-only CMP of the extended
++    // operand, and the other forms (ADDS/SUBS/SUB/CMN) compute into the destination's host register (the player calls PrepareDest for the
++    // flag-setting forms too) without the copy of the result; src2 (used in place when the extension is the identity) is never the destination.
++    if (params_.lite_alu_sel) {
++      if (set_flags && is_sub && TakeDestNone()) {
++        if (is_64bit) as_.Cmpq(src1, ext); else as_.Cmpl(src1, ext);
++        DeferStoreArmNZCV(/*is_sub=*/true);
++        return src1;
++      }
++      Register out = TakeDest(ext);
++      if (!success() || out == no_register) return no_register;
++      if (is_64bit) {
++        if (out != src1) as_.Movq(out, src1);
++        if (is_sub) as_.Subq(out, ext); else as_.Addq(out, ext);
++      } else {
++        if (out != src1) as_.Movl(out, src1);  // the 32-bit op below zero extends in any case
++        if (is_sub) as_.Subl(out, ext); else as_.Addl(out, ext);
++      }
++      if (set_flags) DeferStoreArmNZCV(is_sub);
++      return out;
++    }
++
+     // Add or subtract.
+     Register res = AllocTempReg();
+     if (!success()) return no_register;
+@@ -1916,7 +1988,7 @@
+ 
+   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
+                               Register src1, Register src2, Decoder::Condition cond) {
+-    // apklayer patch (0119): a pending NZCV (left by the region driver only when IsFusableSelect holds: no zero-register operand, no CSNEG)
++    // apklayer patch (0119): a pending NZCV (left by the region driver only when IsFusableSelect holds: no CSNEG, and no zero-register operand when lite_sel_zr is off)
+     // is used straight from EFLAGS: mov/lea/not keep them, then cmov on the x86 condition. No NZCV store, no bt on memory.
+     // apklayer patch (r8 fpflags): the same on the live UCOMIS flags of a pending FCMP (pending_fp_; fp_kind: 0 single, 1 AND-not-parity, 2 OR-parity).
+     if (pending_nzcv_.valid || pending_fp_.valid) {
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index d1d930d..ae6da04 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -278,6 +278,29 @@ inline bool LiteArithEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r12 codegen): instruction selection of integer ALU forms that had a longer sequence: ROR immediate (EXTR of one register) as
++// one RORX / ROR into the destination register, UBFX/UBFIZ/SBFIZ of a byte / halfword / word field as MOVZX / MOVSX / MOV + one shift,
++// ADDS/SUBS/CMP extended register with the result in the destination (CMP without a result). Every form computes the same register and flag
++// values (see lite_translate_region_alusel_tests.cc). ON unless berberis.lite_alu_sel=off (env BERBERIS_LITE_ALU_SEL=off).
++inline bool LiteAluSelEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_ALU_SEL", "berberis.lite_alu_sel");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (r12 codegen): CSEL / CSINC / CSINV with a zero-register operand (`csel w0, w1, wzr, ne`, `csel x0, xzr, x1, lt`) read the live
++// x86 flags like the forms with two real operands (the zero register is a `mov r, 0`, which keeps EFLAGS), instead of storing NZCV to ThreadState
++// first and testing it there. ON unless berberis.lite_sel_zr=off (env BERBERIS_LITE_SEL_ZR=off).
++inline bool LiteSelZrEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_SEL_ZR", "berberis.lite_sel_zr");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0178): the guest registers that get host registers are chosen per region by use count (arm64_to_x86_64/gp_map.h) instead of
+ // first come first served, unless berberis.lite_regassign=off (env BERBERIS_LITE_REGASSIGN=off).
+ inline bool LiteRegAssignEnabled() {
+@@ -431,6 +454,9 @@ struct LiteTranslateParams {
+   GuestAddr* partial_fail_pc = nullptr;
+   // apklayer patch (0230): see LiteArithEnabled (tests set it per translation).
+   bool lite_arith = LiteArithEnabled();
++  // apklayer patch (r12 codegen): see LiteAluSelEnabled / LiteSelZrEnabled (tests set them per translation).
++  bool lite_alu_sel = LiteAluSelEnabled();
++  bool lite_sel_zr = LiteSelZrEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

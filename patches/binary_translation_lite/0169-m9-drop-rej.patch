@@ -1,0 +1,99 @@
+From 19ec357e0e611da224e85673a4b33dc71a08a713 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:48:49 +0100
+Subject: [PATCH] m9: drop rej
+
+---
+ .../arm64/heavy_optimize_region.cc.rej        | 10 ----
+ runtime/arm64/Android.bp.rej                  | 11 -----
+ runtime/arm64/translator_x86_64.cc.rej        | 46 -------------------
+ 3 files changed, 67 deletions(-)
+ delete mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc.rej
+ delete mode 100644 runtime/arm64/Android.bp.rej
+ delete mode 100644 runtime/arm64/translator_x86_64.cc.rej
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc.rej b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc.rej
+deleted file mode 100644
+index f526d82..0000000
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc.rej
++++ /dev/null
+@@ -1,10 +0,0 @@
+---- cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+-+++ cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+-@@ -138,6 +138,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+-   Arena arena;
+-   x86_64::MachineIR machine_ir(&arena);
+-   HeavyOptimizerFrontend frontend(&machine_ir, pc);
+-+  frontend.set_region_end_pc(params.end_pc);  // apklayer patch (heavy atomics)
+-   SemanticsPlayer sem_player(&frontend);
+-   Decoder decoder(&sem_player);
+-   size_t number_of_instructions = 0;
+diff --git a/runtime/arm64/Android.bp.rej b/runtime/arm64/Android.bp.rej
+deleted file mode 100644
+index ac77218..0000000
+--- a/runtime/arm64/Android.bp.rej
++++ /dev/null
+@@ -1,11 +0,0 @@
+---- runtime/arm64/Android.bp
+-+++ runtime/arm64/Android.bp
+-@@ -71,6 +72,8 @@ cc_test_library {
+-             srcs: [
+-                 "bg_gearup.cc",  // apklayer patch (0173)
+-                 "bg_gearup_test.cc",  // apklayer patch (0173)
+-+                "eager_core_test.cc",  // apklayer patch (load merge)
+-+                "eager_translate_test.cc",  // apklayer patch (load merge)
+-                 "func_map.cc",  // apklayer patch (0166)
+-                 "func_map_test.cc",  // apklayer patch (0166)
+-                 "heavy_predict.cc",  // apklayer patch (0199)
+diff --git a/runtime/arm64/translator_x86_64.cc.rej b/runtime/arm64/translator_x86_64.cc.rej
+deleted file mode 100644
+index 615613b..0000000
+--- a/runtime/arm64/translator_x86_64.cc.rej
++++ /dev/null
+@@ -1,46 +0,0 @@
+---- runtime/arm64/translator_x86_64.cc
+-+++ runtime/arm64/translator_x86_64.cc
+-@@ -760,38 +820,15 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+-     // mode enable self-profiling so the hotness counter can trigger the gear-up
+-     // (berberis_HandleLiteCounterThresholdReached); the default mode leaves it
+-     // off, preserving the historical single-gear behaviour exactly.
+--    LiteTranslateParams params;
+--    params.allow_in_region_loops = LiteLoopsEnabled();  // apklayer patch (0139): loops in first-tier regions too (the back-edge counts)
+--    bool tier_hot_settle = false;
+--    bool tier_direct_heavy = false;
+--    if (g_translation_mode == TranslationMode::kTwoGear && tier_memory::Enabled()) {
+--      // apklayer patch (0194): a previous run's verdict for this region (validated by file key, offset and guest hash).
+--      const tier_memory::Verdict tv = tier_memory::Lookup(pc, &TierGuestHash);
+--      tier_hot_settle = tv == tier_memory::kSettleLite;
+--      tier_direct_heavy = tv == tier_memory::kHeavy && tier_memory::TakeEagerHeavy();
+--    }
+-+    FirstGearPlan plan = PlanFirstGear(pc, entry, /*consume_heavy_budget=*/true);  // apklayer patch (load merge): shared with EagerTranslateRegion
+-+    LiteTranslateParams& params = plan.params;
+-+    const bool tier_hot_settle = plan.hot_settle;
+-+    first_settled = plan.settled;
+-+    const bool tier_direct_heavy = plan.direct_heavy;
+-     if (tier_direct_heavy) {
+-       // apklayer patch (0194): the region gears up at once: no lite stage, no counter. GearUpTranslateEx falls back to settled lite code (hot pool)
+-       // when the heavy tier declines now.
+-       success = GearUpTranslateEx(pc, false, &host_code_piece, &size, &kind);
+--    } else if (g_translation_mode == TranslationMode::kTwoGear) {
+--      // apklayer patch (0162): known to settle on lite (the heavy tier bailed or was declined before an invalidation): emit the settled code now,
+--      // without the hotness counter and without a later gear-up. apklayer patch (0147): same for a region the tiering negative cache knows.
+--      const bool settled = tier_hot_settle ||  // apklayer patch (0194): the previous run settled this region on lite code
+--          (NegCacheEnabled() && NegativeCache::GetInstance()->Has(pc, NegativeCache::kSettleLite)) ||
+--          (tiering::Enabled() && tiering::HasNegative() && tiering::IsNegative(pc, TieringCodeHash(pc)));
+--      if (settled) {
+--        params.allow_in_region_loops = true;
+--      } else {
+--        params.enable_self_profiling = true;
+--        params.counter_location = &entry->invocation_counter;
+--        if (tiering::Enabled()) {
+--          // apklayer patch (0147): loops count sooner.
+--          const tiering::Params tp = tiering::ParamsFromConfig();
+--          params.counter_threshold = tiering::FirstGear(
+--              tp, pc, ToHostAddr<const uint32_t>(pc), static_cast<uint32_t>(GetExecutableRegionSize(pc) / 4));
+--        }
+--      }
+-     }
+-     if (!tier_direct_heavy) {
+-       g_installing_hot_region = tier_hot_settle;  // apklayer patch (0194): settled lite code of a known hot region starts in the hot pool (0171)

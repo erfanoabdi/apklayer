@@ -1,0 +1,452 @@
+From a4b6469bc574d9d004203c283c4b88b6f06509e1 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: tlshoist-r14
+
+---
+ .../arm64_to_x86_64/lite_scratch.h            | 33 ++++++--
+ .../arm64_to_x86_64/lite_scratch_tests.cc     | 36 ++++++++
+ .../arm64_to_x86_64/lite_tls.h                | 84 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translate_region.cc  | 45 ++++------
+ .../arm64_to_x86_64/lite_translator.cc        | 13 +--
+ .../arm64_to_x86_64/lite_translator.h         |  9 +-
+ .../lite_translator_integer_ctrl.inc          |  2 +-
+ 7 files changed, 177 insertions(+), 45 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_tls.h
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch.h
+index 8c909f8..fe5833f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch.h
+@@ -17,6 +17,7 @@
+ #include <vector>
+ 
+ #include "berberis/base/config_globals.h"
++#include "lite_tls.h"  // apklayer patch (r14 tlshoist)
+ 
+ namespace berberis {
+ 
+@@ -34,8 +35,14 @@ class LiteScratchVec : public std::vector<T> {
+  public:
+   static constexpr size_t kMaxKeepBytes = 32 * 1024;  // per (T, Tag) and thread: about 200 KB over all kinds
+ 
++  // The block is fetched first and unconditionally, so that within one function (the constructors of its LiteScratchVecs, their destructors on
++  // every path) one __tls_get_addr dominates all the others and the compiler reuses its result.
+   LiteScratchVec() {
+-    if (LiteTranslateArenaEnabled()) std::vector<T>::swap(Cache());
++    LiteTlsBlock& tls = LiteTls();
++    if (LiteTranslateArenaEnabled() && kSlot < kLiteScratchSlots) {
++      void* cached = tls.scratch[kSlot];
++      if (cached != nullptr) std::vector<T>::swap(*static_cast<std::vector<T>*>(cached));
++    }
+   }
+   LiteScratchVec(const LiteScratchVec& other) : std::vector<T>(other) {}
+   LiteScratchVec& operator=(const LiteScratchVec& other) {
+@@ -43,16 +50,30 @@ class LiteScratchVec : public std::vector<T> {
+     return *this;
+   }
+   ~LiteScratchVec() {
+-    if (!LiteTranslateArenaEnabled()) return;
++    LiteTlsBlock& tls = LiteTls();
++    if (!LiteTranslateArenaEnabled() || kSlot >= kLiteScratchSlots) return;
+     this->clear();
+     if (this->capacity() * sizeof(T) > kMaxKeepBytes) std::vector<T>().swap(*this);
+-    if (this->capacity() != 0) std::vector<T>::swap(Cache());
++    if (this->capacity() != 0) Store(tls);
+   }
+ 
+  private:
+-  static std::vector<T>& Cache() {
+-    static thread_local std::vector<T> cache;
+-    return cache;
++  // The kind's slot in the thread's LiteTlsBlock (lite_tls.h); a kind past kLiteScratchSlots is not cached.
++  static unsigned AllocSlot() {
++    const unsigned slot = g_lite_scratch_next_slot.fetch_add(1, std::memory_order_relaxed);
++    if (slot < kLiteScratchSlots) g_lite_scratch_destroy[slot] = &LiteScratchDestroy<T>;
++    return slot;
++  }
++  inline static const unsigned kSlot = AllocSlot();
++
++  // Hands this buffer to the thread's slot (the previous content, if any, is an empty buffer of an inner user: swapped in, freed with *this).
++  void Store(LiteTlsBlock& tls) {
++    void*& slot = tls.scratch[kSlot];
++    if (slot == nullptr) {
++      slot = new std::vector<T>();
++      LiteTlsArmReaper();
++    }
++    std::vector<T>::swap(*static_cast<std::vector<T>*>(slot));
+   }
+ };
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch_tests.cc
+index 2921848..ca89a9a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_scratch_tests.cc
+@@ -3,6 +3,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <cstdint>
++#include <thread>  // apklayer patch (r14 tlshoist)
+ 
+ #include "lite_scratch.h"
+ 
+@@ -51,6 +52,41 @@ TEST(LiteScratch, OutlierBufferIsNotKept) {
+   EXPECT_LE(w.capacity() * sizeof(uint64_t), V::kMaxKeepBytes);
+ }
+ 
++// apklayer patch (r14 tlshoist): the buffers live in the thread's LiteTlsBlock: another thread starts empty, its buffers are freed with it (leak
++// check: run under ASan), and the block starts zeroed.
++TEST(LiteScratch, BuffersArePerThreadAndFreedAtThreadExit) {
++  if (!LiteTranslateArenaEnabled()) GTEST_SKIP();
++  using V = LiteScratchVec<uint64_t, 80>;
++  {
++    V v;
++    v.resize(100);
++  }
++  size_t other_capacity = 1, other_second_capacity = 0;
++  std::thread([&] {
++    {
++      V w;
++      other_capacity = w.capacity();
++      w.resize(50);
++    }
++    V x;
++    other_second_capacity = x.capacity();
++  }).join();
++  EXPECT_EQ(other_capacity, 0u);
++  EXPECT_GE(other_second_capacity, 50u);
++  V mine;
++  EXPECT_GE(mine.capacity(), 100u);
++}
++
++TEST(LiteScratch, TlsBlockStartsZeroed) {
++  bool fresh_ok = false;
++  std::thread([&] {
++    const LiteTlsBlock& b = LiteTls();
++    fresh_ok = b.lookahead_hi == 0 && b.nzcv_scan_hi == 0 && !b.far_inlined && !b.reloc_twin && b.end_kind == 0 && b.tail_memo.n == 0 &&
++               b.scratch[0] == nullptr;
++  }).join();
++  EXPECT_TRUE(fresh_ok);
++}
++
+ TEST(LiteScratch, LazyValuesCopyAndCompare) {
+   LazyValues a;
+   EXPECT_TRUE(a.empty());
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_tls.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_tls.h
+new file mode 100644
+index 0000000..540e229
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_tls.h
+@@ -0,0 +1,84 @@
++// apklayer patch (r14 tlshoist): the lite translator's per-thread state in ONE thread_local block.
++// libberberis_arm64.so is loaded by bionic_translation's linker (dl_bio), where every thread_local access is a call of __tls_get_addr (the
++// original library had 21 such call sites, build 32 had 188: TryLiteTranslateRegion alone 73). Their sources were (1) one thread_local per
++// small flag (lookahead_hi, far_inlined, nzcv_scan_hi, end_kind, reloc_twin, tail memo) and (2) the thread_local std::vector cache of every
++// LiteScratchVec<T, Tag>: a non-trivial destructor means a guard variable and a registration check next to each cache, and every constructor and
++// destructor (plus every exception cleanup copy of the destructor) of every kind repeated that. Here the flags and the scratch caches live in
++// one constant-initialised, trivially destructible block: a function that uses several of them calls __tls_get_addr once (the compiler keeps
++// the address across the calls of the function), and there is no TLS guard. The only non-trivial thread_local left is the reaper, which is
++// reached only when a thread first stores a buffer (once per kind and thread) and frees the buffers at thread exit.
++// Pure refactor: no switch (berberis.translate_arena=off still turns the scratch caching off).
++
++#ifndef BERBERIS_LITE_TRANSLATOR_LITE_TLS_H_
++#define BERBERIS_LITE_TRANSLATOR_LITE_TLS_H_
++
++#include <atomic>
++#include <cstdint>
++#include <vector>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++// apklayer patch (0184): the answers of the entry probe for one TryLiteTranslateRegion call. The passes of one call (xmm trial, loop probe,
++// loop check, final) and the clamped re-translation after a partial failure (same start, smaller end_pc) must all stop at the SAME pc or
++// their stop_pc checks fail, while other threads install regions meanwhile: the first answer for a pc is kept. 64 entries, a pc past that
++// answers "no" in every pass.
++struct LiteTailMemo {
++  GuestAddr start = 0;
++  GuestAddr end = 0;
++  uint32_t n = 0;
++  GuestAddr pc[64] = {};
++  bool hit[64] = {};  // (all members initialised: the block is constant-initialised, no TLS guard)
++};
++
++inline constexpr unsigned kLiteScratchSlots = 32;  // kinds of LiteScratchVec (10 in the translator, a few more in the tests)
++
++struct LiteTlsBlock {
++  // apklayer patch (0193): the highest guest address (exclusive) whose bytes justified a look-ahead decision that dropped code in the current
++  // pass (NoteLiteLookahead); reset by the region driver at the start of each pass.
++  GuestAddr lookahead_hi = 0;
++  // apklayer patch (0193): the highest address the current NZCV dead scan read (lite_translator.cc).
++  GuestAddr nzcv_scan_hi = 0;
++  // apklayer patch (r8 inlineleaf): a pass inlined a leaf callee outside the region's guest range.
++  bool far_inlined = false;
++  // apklayer patch (0160): the code cache's second translation (the twin) is not a region of the program.
++  bool reloc_twin = false;
++  // apklayer patch (r6 regionio): LiteEndKind of the last pass that ended normally (0 = kEndLimit).
++  uint8_t end_kind = 0;
++  LiteTailMemo tail_memo;
++  // The buffers of LiteScratchVec (a std::vector<T>* per kind, allocated at the first store; freed by the reaper).
++  void* scratch[kLiteScratchSlots] = {};
++};
++
++inline thread_local LiteTlsBlock g_lite_tls;
++inline LiteTlsBlock& LiteTls() { return g_lite_tls; }
++
++// Slot numbers and the functions that free a kind's buffer (written at load time by the kinds' inline variables, read by the reaper).
++inline std::atomic<unsigned> g_lite_scratch_next_slot{0};
++inline void (*g_lite_scratch_destroy[kLiteScratchSlots])(void*) = {};
++
++template <typename T>
++void LiteScratchDestroy(void* p) {
++  delete static_cast<std::vector<T>*>(p);
++}
++
++// Frees the thread's scratch buffers at thread exit (a thread_local of non-trivial type: constructed by LiteTlsArmReaper only).
++struct LiteTlsReaper {
++  ~LiteTlsReaper() {
++    LiteTlsBlock& b = g_lite_tls;
++    for (unsigned i = 0; i < kLiteScratchSlots; i++) {
++      void* p = b.scratch[i];
++      b.scratch[i] = nullptr;
++      if (p != nullptr && g_lite_scratch_destroy[i] != nullptr) g_lite_scratch_destroy[i](p);
++    }
++  }
++};
++[[gnu::noinline]] inline void LiteTlsArmReaper() {
++  static thread_local LiteTlsReaper reaper;
++  (void)reaper;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_LITE_TLS_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index ac246ba..15f34a5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -172,21 +172,10 @@ bool LiteTailShareEnabled() {
+   return enabled;
+ }
+ 
+-// apklayer patch (0184): the answers of the entry probe for one TryLiteTranslateRegion call. The passes of one call (xmm trial, loop probe,
+-// loop check, final) and the clamped re-translation after a partial failure (same start, smaller end_pc) must all stop at the SAME pc or
+-// their stop_pc checks fail, while other threads install regions meanwhile: the first answer for a pc is kept. 64 entries, a pc past that
+-// answers "no" in every pass.
+-struct TailMemo {
+-  GuestAddr start = 0;
+-  GuestAddr end = 0;
+-  uint32_t n = 0;
+-  GuestAddr pc[64];
+-  bool hit[64];
+-};
+-thread_local TailMemo t_tail_memo;
++// apklayer patch (0184): the answers of the entry probe for one TryLiteTranslateRegion call are memoised per thread (LiteTailMemo, lite_tls.h).
+ 
+ void TailMemoBegin(GuestAddr start, GuestAddr end) {
+-  TailMemo& m = t_tail_memo;
++  LiteTailMemo& m = LiteTls().tail_memo;
+   if (m.start == start && end < m.end) return;  // the clamped re-translation of the same region
+   m.start = start;
+   m.end = end;
+@@ -194,7 +183,7 @@ void TailMemoBegin(GuestAddr start, GuestAddr end) {
+ }
+ 
+ bool LiteTailEntryAt(GuestAddr pc) {
+-  TailMemo& m = t_tail_memo;
++  LiteTailMemo& m = LiteTls().tail_memo;
+   for (uint32_t i = 0; i < m.n; i++) {
+     if (m.pc[i] == pc) return m.hit[i];
+   }
+@@ -309,7 +298,7 @@ bool RegionBranchesToStart(GuestAddr start_pc, GuestAddr end_pc) {
+ enum LiteEndKind : uint8_t {
+   kEndLimit, kEndTail, kEndBFwd, kEndBBack, kEndBl, kEndCondFwd, kEndCondBack, kEndRet, kEndBr, kEndBlr, kEndSvc, kEndOther, kEndCached, kNumEndKinds
+ };
+-thread_local uint8_t t_end_kind = kEndLimit;  // set by the last TranslatePass that ended normally: the kept pass
++// (r14 tlshoist: the end kind of the last TranslatePass that ended normally, the kept pass, is LiteTls().end_kind.)
+ 
+ uint8_t ClassifyRegionEnd(uint32_t w, bool region_end_reached, bool tail_split) {
+   if (tail_split) return kEndTail;
+@@ -365,7 +354,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   // may be the mapping's: the driver retries without it, and that retry must see the whole region), not in a looped pass.
+   const bool rollback = params.partial_fail_pc != nullptr && params.xmm_map_mask == 0 && loop_entry == nullptr && LiteRollbackEnabled();
+   bool rolled_back = false;
+-  g_lite_lookahead_hi = 0;
++  LiteTls().lookahead_hi = 0;
+   // apklayer patch (0184): not for passes that may close an in-region loop (a split in the middle of a hot loop would make every iteration
+   // cross two regions); a loop region whose probe saw no back-edge is translated by the final pass with loops off, which does split.
+   const bool tail_share = !params.allow_in_region_loops && LiteTailShareEnabled();
+@@ -477,7 +466,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   {  // apklayer patch (r6 regionio): the end kind of this pass (read by RecordLiteSizeStats when this pass is the kept one)
+     const bool at_end = translator.is_region_end_reached();
+     const GuestAddr last = translator.GetInsnAddr() - 4;
+-    t_end_kind = ClassifyRegionEnd(at_end && last >= start_pc ? *ToHostAddr<const uint32_t>(last) : 0, at_end && last >= start_pc, tail_split);
++    LiteTls().end_kind = ClassifyRegionEnd(at_end && last >= start_pc ? *ToHostAddr<const uint32_t>(last) : 0, at_end && last >= start_pc, tail_split);
+   }
+   translator.FlushPendingNzcvAtInsn(0);  // apklayer patch (0089): a flag-setting last instruction
+ 
+@@ -625,11 +614,11 @@ void DumpLiteSizeStats(const char* why) {
+           double(g_lite_size_stats.worst_x100.load(std::memory_order_relaxed)) / 100.0);
+ }
+ 
+-thread_local bool t_reloc_twin = false;  // apklayer patch (0160): the code cache's second translation is not a region of the program
++// (r14 tlshoist: LiteTls().reloc_twin: apklayer patch (0160), the code cache's second translation is not a region of the program.)
+ 
+ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* machine_code, bool self_profiling) {
+   int mode = LiteSizeStatsMode();
+-  if (mode == 0 || stop_pc <= start_pc || t_reloc_twin) return;
++  if (mode == 0 || stop_pc <= start_pc || LiteTls().reloc_twin) return;
+   static const bool registered = []() {
+     atexit([]() { DumpLiteSizeStats("exit"); });
+     return true;
+@@ -644,8 +633,8 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+   b.regions.fetch_add(1, std::memory_order_relaxed);
+   b.insns.fetch_add(insns, std::memory_order_relaxed);
+   b.bytes.fetch_add(bytes, std::memory_order_relaxed);
+-  g_lite_size_stats.end_regions[self_profiling ? 1 : 0][t_end_kind].fetch_add(1, std::memory_order_relaxed);  // apklayer patch (r6 regionio)
+-  g_lite_size_stats.end_insns[self_profiling ? 1 : 0][t_end_kind].fetch_add(insns, std::memory_order_relaxed);
++  g_lite_size_stats.end_regions[self_profiling ? 1 : 0][LiteTls().end_kind].fetch_add(1, std::memory_order_relaxed);  // apklayer patch (r6 regionio)
++  g_lite_size_stats.end_insns[self_profiling ? 1 : 0][LiteTls().end_kind].fetch_add(insns, std::memory_order_relaxed);
+   if (insns >= 4) {
+     uint64_t x100 = bytes * 100 / insns;
+     uint64_t cur = g_lite_size_stats.worst_x100.load(std::memory_order_relaxed);
+@@ -853,9 +842,9 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+ 
+ // apklayer patch (0160): the translation of the twin (a copy of the region's bytes at the code cache's scratch window), not counted in the stats.
+ static std::tuple<bool, GuestAddr> TranslateTwin(GuestAddr start_pc, MachineCode* machine_code, LiteTranslateParams params) {
+-  t_reloc_twin = true;
++  LiteTls().reloc_twin = true;
+   auto result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, nullptr);
+-  t_reloc_twin = false;
++  LiteTls().reloc_twin = false;
+   return result;
+ }
+ 
+@@ -874,14 +863,14 @@ static std::tuple<bool, GuestAddr> TranslateWithRoDeps(GuestAddr start_pc,
+   }
+   const uint64_t epoch = GuestRoMap::Get().Epoch();
+   LiteScratchVec<uint64_t, 4> ro_pages;  // apklayer patch (0208)
+-  g_lite_far_inlined = false;  // apklayer patch (r8 inlineleaf)
++  LiteTls().far_inlined = false;  // apklayer patch (r8 inlineleaf)
+   auto result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, &ro_pages);
+-  if (!std::get<0>(result) && g_lite_far_inlined) {
++  if (!std::get<0>(result) && LiteTls().far_inlined) {
+     // apklayer patch (r8 inlineleaf): a failure after (or inside) a far inlined callee: its stop pc may lie below the region start. Translate
+     // again without far inlining; the failure then has the pc the translation without this patch reports.
+     params.lite_inline_far = false;
+     ro_pages.clear();
+-    g_lite_far_inlined = false;
++    LiteTls().far_inlined = false;
+     result = TryLiteTranslateRegionUncached(start_pc, machine_code, params, &ro_pages);
+   }
+   if (std::get<0>(result) && !ro_pages.empty()) {
+@@ -899,7 +888,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+                                                    LiteTranslateParams params) {
+   LiteRelocCache* cache = LiteRelocCache::ForProcess();
+   bool folded = false;
+-  if (cache == nullptr || t_reloc_twin || start_pc >= params.end_pc || (start_pc >> 32) == 0 || machine_code->collect_cost() ||
++  if (cache == nullptr || LiteTls().reloc_twin || start_pc >= params.end_pc || (start_pc >> 32) == 0 || machine_code->collect_cost() ||
+       machine_code->install_size() != 0 || params.entry_facts.count != 0) {
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+@@ -910,7 +899,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   GuestAddr stop_pc;
+   if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
+-    t_end_kind = kEndCached;  // apklayer patch (r6 regionio): the end kind of a served record is not known
++    LiteTls().end_kind = kEndCached;  // apklayer patch (r6 regionio): the end kind of a served record is not known
+     RecordLiteSizeStats(start_pc, stop_pc, machine_code, params.enable_self_profiling);
+     telemetry::Add(telemetry::kRelocHit);  // apklayer patch (0210b)
+     return {true, stop_pc};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 5399396..14d11b7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1877,14 +1877,15 @@ NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+ // TBZ/TBNZ needs both its target and its fall-through dead (the target scan itself follows nothing). `limit`: the scan ends (live) at that
+ // address; budget: instructions left, shared over all paths. The start address must be readable, a page border is not crossed.
+ // apklayer patch (0193): the highest address (exclusive) the current scan read; the callers note it (NoteLiteLookahead) when the answer is "dead".
+-thread_local GuestAddr t_nzcv_scan_hi = 0;
++// (r14 tlshoist: the scan's high mark lives in LiteTls().nzcv_scan_hi.)
+ 
+ bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget, int depth) {
+   const GuestAddr page = addr & ~GuestAddr{0xfff};
++  GuestAddr& scan_hi = LiteTls().nzcv_scan_hi;
+   for (;;) {
+     if (*budget <= 0 || addr >= limit || (addr & ~GuestAddr{0xfff}) != page) return false;
+     (*budget)--;
+-    if (addr + 4 > t_nzcv_scan_hi) t_nzcv_scan_hi = addr + 4;
++    if (addr + 4 > scan_hi) scan_hi = addr + 4;
+     const uint32_t w = *ToHostAddr<const uint32_t>(addr);
+     switch (ClassifyNzcvUse(w, true)) {
+       case NzcvUse::kOverwrites: return true;
+@@ -1921,9 +1922,9 @@ bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget
+ bool LiteTranslator::NzcvDeadFrom(GuestAddr addr, GuestAddr end_pc) {
+   if (NzcvFuseEnabled()) {  // apklayer patch (0131): longer scan, through plain loads/stores and branches
+     int budget = 24;
+-    t_nzcv_scan_hi = 0;
++    LiteTls().nzcv_scan_hi = 0;
+     const bool dead = NzcvDeadScan(addr, end_pc, end_pc, &budget, 1);
+-    if (dead) NoteLiteLookahead(t_nzcv_scan_hi);  // apklayer patch (0193)
++    if (dead) NoteLiteLookahead(LiteTls().nzcv_scan_hi);  // apklayer patch (0193)
+     return dead;
+   }
+   constexpr int kMaxScan = 12;
+@@ -1972,9 +1973,9 @@ bool LiteTranslator::BranchTargetFlagsDead(int32_t offset) {
+   const GuestAddr target = br + offset;
+   if ((target & ~GuestAddr{0xfff}) != (br & ~GuestAddr{0xfff}) && !(target > br && target < params_.end_pc)) return false;
+   int budget = 12;
+-  t_nzcv_scan_hi = 0;
++  LiteTls().nzcv_scan_hi = 0;
+   const bool dead = NzcvDeadScan(target, ~GuestAddr{0}, params_.end_pc, &budget, 1);
+-  if (dead) NoteLiteLookahead(t_nzcv_scan_hi);  // apklayer patch (0193)
++  if (dead) NoteLiteLookahead(LiteTls().nzcv_scan_hi);  // apklayer patch (0193)
+   return dead;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 40dedf9..8f3588b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -73,14 +73,15 @@ namespace berberis {
+ // apklayer patch (0193): the highest guest address (exclusive) whose bytes justified a look-ahead decision that dropped code (a dead NZCV
+ // store, a dead memory store) in the current pass. A pass that fails may only end the region at the failing instruction (rollback) when
+ // every such decision rests on instructions before it. Reset by the region driver at the start of each pass.
+-inline thread_local GuestAddr g_lite_lookahead_hi = 0;
++// (r14 tlshoist: the variable lives in LiteTls().lookahead_hi, lite_tls.h.)
+ inline void NoteLiteLookahead(GuestAddr hi) {
+-  if (hi > g_lite_lookahead_hi) g_lite_lookahead_hi = hi;
++  GuestAddr& cur = LiteTls().lookahead_hi;
++  if (hi > cur) cur = hi;
+ }
+ // apklayer patch (r8 inlineleaf): set when a pass inlined a leaf callee outside the region's guest range (TryInlineFarLeaf). Reset by
+ // TranslateWithRoDeps; a translation that fails with it set is repeated once without far inlining (a failure inside such a callee would report
+ // a stop pc below the region start).
+-inline thread_local bool g_lite_far_inlined = false;
++// (r14 tlshoist: the flag lives in LiteTls().far_inlined.)
+ 
+ // apklayer patch (r6-mem): test switches (-1 = follow BERBERIS_LITE_MEM_FOLD / BERBERIS_LITE_BF_NOZERO, 0 = off, 1 = on); defined in
+ // lite_translate_region.cc.
+@@ -194,7 +195,7 @@ class LiteTranslator {
+   // callee) or a dropped flag/store rests on bytes at or after it.
+   bool TryRollbackFailedInsn(const RollbackStamp& at_start) {
+     if (success_ || loop_head_ != nullptr || saw_self_back_edge_ || inline_ret_pc_ != 0 || pc_ <= start_pc_) return false;
+-    if (inline_cover_end_ > pc_ || g_lite_lookahead_hi > pc_ || follow_target_ != 0) return false;
++    if (inline_cover_end_ > pc_ || LiteTls().lookahead_hi > pc_ || follow_target_ != 0) return false;
+     if (!(CaptureRollbackStamp() == at_start)) return false;
+     success_ = true;
+     FreeTempRegs();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 631a1ca..a21125d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -739,7 +739,7 @@
+     for (uint64_t page = target >> GuestRoMap::kDepPageShift; page <= (target + window - 1) >> GuestRoMap::kDepPageShift; page++) {
+       if (ro_pages_.empty() || ro_pages_.back() != page) ro_pages_.push_back(page);
+     }
+-    g_lite_far_inlined = true;
++    LiteTls().far_inlined = true;
+     inline_ret_pc_ = call_pc + 4;
+     pc_ = target - 4;  // the driver adds the BL's 4 bytes: the next instruction is the callee's first
+     return true;

@@ -1,0 +1,1295 @@
+From eca563b1b7eb64612cf9504f8d4ef7b7c3c7826c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 18:58:34 +0100
+Subject: [PATCH] m10: coldsplit
+
+---
+ base/include/berberis/base/chain_sites.h      |   3 +
+ base/include/berberis/base/cold_split.h       |  88 +++++
+ base/include/berberis/base/telemetry.h        |   1 +
+ cpu_emulation/assembler/assembler_test.cc     |  83 +++++
+ .../include/berberis/assembler/common.h       |  13 +
+ .../include/berberis/assembler/machine_code.h |  49 ++-
+ .../berberis/assembler/x86_32_or_x86_64.h     |  34 ++
+ cpu_emulation/assembler/machine_code.cc       |  41 ++-
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |   2 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |   4 +-
+ .../lite_translate_region_cold_split_tests.cc | 315 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  10 +
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ runtime/arm64/translator.cc                   |  22 +-
+ .../berberis/runtime_primitives/code_pool.h   | 149 ++++++++-
+ .../runtime_primitives/region_chain.h         |  11 +-
+ runtime_primitives/telemetry_perf_map.cc      |   4 +-
+ 18 files changed, 805 insertions(+), 27 deletions(-)
+ create mode 100644 base/include/berberis/base/cold_split.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 71058f2..ef68826 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -92,6 +92,9 @@ struct PendingChainSite {
+   uint8_t* disp;
+   uint64_t target_pc;
+   uint16_t facts = 0;  // apklayer patch (0163): interned EntryFacts id of the exit (entry_spec.h), 0 = none
++  // apklayer patch (r9 coldsplit): 0 = the site lies inside the code range of its region. Else the site is in the COLD chunk of a region placed in two
++  // chunks and this is the start of that region's hot chunk (the range RegionChains publishes by), which is what the site is attached to.
++  uintptr_t owner = 0;
+ };
+ 
+ // The sites of the code this thread installed and has not published yet. Filled by MachineCode::PerformRelocations, consumed (and
+diff --git a/base/include/berberis/base/cold_split.h b/base/include/berberis/base/cold_split.h
+new file mode 100644
+index 0000000..8e87079
+--- /dev/null
++++ b/base/include/berberis/base/cold_split.h
+@@ -0,0 +1,88 @@
++// apklayer patch (r9 coldsplit): configuration and counters of the two-chunk placement of lite regions (hot body in the default/hot code pool, cold
++// parts in the cold code pool; see MachineCode::SetSplit and CodePool::Add). Header only.
++
++#ifndef BERBERIS_BASE_COLD_SPLIT_H_
++#define BERBERIS_BASE_COLD_SPLIT_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++struct ColdSplitConfig {
++  bool on = false;     // OFF unless BERBERIS_COLD_SPLIT=on|madv (property berberis.cold_split)
++  bool madv = false;   // `madv`: whole pages of the cold pool that the bump pointer has left are advised MADV_COLD (a hint, never destructive)
++  uint32_t min_cold = 48;  // a region whose cold part is smaller than this stays one chunk (BERBERIS_COLD_SPLIT_MIN, berberis.cold_split_min)
++};
++
++inline ColdSplitConfig ParseColdSplit(const char* value, const char* min_value) {
++  ColdSplitConfig cfg;
++  if (value != nullptr) {
++    if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0) {
++      cfg.on = true;
++    } else if (strcmp(value, "madv") == 0) {
++      cfg.on = true;
++      cfg.madv = true;
++    }
++  }
++  if (min_value != nullptr) {
++    char* end = nullptr;
++    unsigned long n = strtoul(min_value, &end, 10);
++    if (end != min_value && *end == '\0' && n < 4096) {
++      cfg.min_cold = static_cast<uint32_t>(n);
++    }
++  }
++  return cfg;
++}
++
++inline const ColdSplitConfig& GetColdSplitConfig() {
++  static const ColdSplitConfig cfg = []() {
++    static const ConfigStr on("BERBERIS_COLD_SPLIT", "berberis.cold_split");
++    static const ConfigStr min_cold("BERBERIS_COLD_SPLIT_MIN", "berberis.cold_split_min");
++    return ParseColdSplit(on.get(), min_cold.get());
++  }();
++  return cfg;
++}
++
++// Test switch: -1 = follow the setting, 0 = off, 1 = on.
++inline std::atomic<int>& ColdSplitOverride() {
++  static std::atomic<int> v{-1};
++  return v;
++}
++
++inline bool ColdSplitEnabled() {
++  const int o = ColdSplitOverride().load(std::memory_order_relaxed);
++  return o >= 0 ? o != 0 : GetColdSplitConfig().on;
++}
++
++// Test switch for the minimum cold size: -1 = follow the setting.
++inline std::atomic<int>& ColdSplitMinOverride() {
++  static std::atomic<int> v{-1};
++  return v;
++}
++
++inline uint32_t ColdSplitMinCold() {
++  const int o = ColdSplitMinOverride().load(std::memory_order_relaxed);
++  return o >= 0 ? static_cast<uint32_t>(o) : GetColdSplitConfig().min_cold;
++}
++
++// Counters, for tests and for the telemetry line (a regions placed in two chunks, the bytes of each, the placements that fell back to one chunk).
++struct ColdSplitStats {
++  std::atomic<uint64_t> regions{0};
++  std::atomic<uint64_t> hot_bytes{0};
++  std::atomic<uint64_t> cold_bytes{0};
++  std::atomic<uint64_t> fallback_no_cold{0};  // the cold pool could not place the cold part (or it was out of rel32 reach): installed in one chunk
++};
++
++inline ColdSplitStats& GetColdSplitStats() {
++  static ColdSplitStats stats;
++  return stats;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_COLD_SPLIT_H_
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 60b551c..18bf931 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -86,6 +86,7 @@ enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2, kTierLiteH
+ // generated stubs, one kind per purpose. kNames in telemetry_perf_map.cc must follow this order.
+ enum class CodeKind : uint8_t {
+   kLite, kLiteHot, kLiteRange, kLiteSpec, kHeavy,
++  kLiteCold,          // apklayer patch (r9 coldsplit): the cold chunk of a lite region placed in two chunks (cold_split.h); guest pc = the region's, size = the chunk's
+   kStubDispatchTail,  // shared dispatch tail of ExitRegion (rax = pc, rcx = slot)
+   kStubMirror,        // shared MXCSR -> FPSR mirror
+   kStubSharedTail,    // hash-consed exit tail (0167): register stores + mirror + exit, shared by many regions
+diff --git a/cpu_emulation/assembler/assembler_test.cc b/cpu_emulation/assembler/assembler_test.cc
+index e7985bb..e230ae4 100644
+--- a/cpu_emulation/assembler/assembler_test.cc
++++ b/cpu_emulation/assembler/assembler_test.cc
+@@ -29,6 +29,7 @@
+ #include "berberis/assembler/rv64i.h"
+ #include "berberis/assembler/x86_32.h"
+ #include "berberis/assembler/x86_64.h"
++#include "berberis/base/chain_sites.h"  // apklayer patch (r9 coldsplit)
+ #include "berberis/base/tracing.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ 
+@@ -1348,3 +1349,85 @@ TEST(Assembler, AssemblerTest) {
+   EXPECT_TRUE(berberis::MixedAssembler());
+ #endif
+ }
++
++// apklayer patch (r9 coldsplit): code split in a hot and a cold chunk (MachineCode::SetSplit). The assembler works on one logical buffer; what
++// crosses the split is fixed when the chunks get their real addresses (InstallSplit), and the same code installed in one chunk stays valid.
++#if defined(__x86_64__)
++namespace berberis {
++namespace {
++
++struct FakeExecRegion {
++  void Write(const uint8_t* dst, const void* src, size_t size) { memcpy(const_cast<uint8_t*>(dst), src, size); }
++};
++
++int32_t Rel32(const uint8_t* p) {
++  int32_t v;
++  memcpy(&v, p, sizeof(v));
++  return v;
++}
++
++TEST(AssemblerSplitTest, CrossReferencesAreFixedAtInstall) {
++  using Assembler = x86_64::Assembler;
++  alignas(64) static uint8_t hot_buf[256];
++  alignas(64) static uint8_t cold_buf[256];
++  memset(hot_buf, 0xcc, sizeof(hot_buf));
++  memset(cold_buf, 0xcc, sizeof(cold_buf));
++
++  MachineCode mc;
++  Assembler as(&mc);
++  Assembler::Label cold, hot_back;
++  as.Bind(&hot_back);                                    // 0
++  as.Jcc(Assembler::Condition::kEqual, cold);            // 0..6: hot -> cold, forward (recorded jump)
++  as.Jmp(cold);                                          // 6..11
++  const uint32_t hot_end = as.pc();
++  ASSERT_EQ(hot_end, 11u);
++  as.SetSplit(hot_end);
++  as.Bind(&cold);                                        // 11
++  as.Jmp(hot_back);                                      // 11..16: cold -> hot, backward: -11 would be a short jump, a split makes it rel32
++  as.Jmp32(reinterpret_cast<uintptr_t>(hot_buf) + 128);  // 16..21: absolute target, relocated against the chunk of the instruction
++  as.MarkChainSite(0x1000);                              // the rel32 of that jmp (offset 17) is a chain site of the cold chunk
++  as.Finalize();
++  ASSERT_TRUE(mc.has_split());
++  EXPECT_EQ(mc.hot_size(), 11u);
++  EXPECT_EQ(mc.cold_size(), 10u);
++
++  // Contiguous install (the fallback): logical displacements, no fixups.
++  {
++    alignas(64) uint8_t one[64];
++    memset(one, 0xcc, sizeof(one));
++    mc.InstallUnsafe(one, nullptr);
++    EXPECT_EQ(one[11], 0xe9);  // jmp rel32, not the 2-byte form
++    EXPECT_EQ(one + 6 + Rel32(one + 2), one + 11);
++    EXPECT_EQ(one + 11 + Rel32(one + 7), one + 11);
++    EXPECT_EQ(one + 16 + Rel32(one + 12), one + 0);
++    PendingChainSites().clear();
++  }
++
++  FakeExecRegion exec;
++  PendingChainSites().clear();
++  mc.InstallSplit(&exec, hot_buf, &exec, cold_buf, nullptr);
++  // hot chunk: jcc at 0 (field at 2), jmp at 6 (field at 7), both to the first byte of the cold chunk
++  EXPECT_EQ(hot_buf[0], 0x0f);
++  EXPECT_EQ(hot_buf + 6 + Rel32(hot_buf + 2), cold_buf);
++  EXPECT_EQ(hot_buf[6], 0xe9);
++  EXPECT_EQ(hot_buf + 11 + Rel32(hot_buf + 7), cold_buf);
++  // cold chunk: jmp back to the hot chunk's first byte, then the absolute jump
++  EXPECT_EQ(cold_buf[0], 0xe9);
++  EXPECT_EQ(cold_buf + 5 + Rel32(cold_buf + 1), hot_buf);
++  EXPECT_EQ(cold_buf[5], 0xe9);
++  EXPECT_EQ(cold_buf + 10 + Rel32(cold_buf + 6), hot_buf + 128);
++  // nothing was written past the chunks
++  EXPECT_EQ(hot_buf[11], 0xcc);
++  EXPECT_EQ(cold_buf[10], 0xcc);
++  // the chain site is the cold chunk's rel32, owned by the hot chunk
++  auto& pending = PendingChainSites();
++  ASSERT_EQ(pending.size(), 1u);
++  EXPECT_EQ(pending[0].disp, cold_buf + 6);
++  EXPECT_EQ(pending[0].owner, reinterpret_cast<uintptr_t>(hot_buf));
++  EXPECT_EQ(pending[0].target_pc, 0x1000u);
++  pending.clear();
++}
++
++}  // namespace
++}  // namespace berberis
++#endif
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 4fac35f..f4eca84 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -111,6 +111,19 @@ class AssemblerBase {
+   // apklayer patch (0210b): see MachineCode::SetSectionMark (the perf map's section marks).
+   void SetSectionMark(unsigned i, uint32_t offset) { code_->SetSectionMark(i, offset); }
+ 
++  // apklayer patch (r9 coldsplit): two-chunk placement, see MachineCode::SetSplit. SetSplit(pc()) at the start of the cold part; from then on a
++  // branch to an already bound label of the hot part is emitted in its rel32 form (BackRefCrossesSplit) and noted (NoteSplitXref), and
++  // ResolveJumps notes every other reference that crosses the split. No effect while the split is not set.
++  void SetSplit(uint32_t at) { code_->SetSplit(at); }
++  void ClearSplit() { code_->ClearSplit(); }
++  [[nodiscard]] uint32_t split_at() const { return code_->split_at(); }
++  [[nodiscard]] bool BackRefCrossesSplit(const Label& label) const { return code_->BackRefCrossesSplit(label.position()); }
++  void NoteSplitXref(uint32_t field, uint32_t target) { code_->NoteXref(field, target); }
++  [[nodiscard]] bool CrossesSplit(uint32_t a, uint32_t b) const {
++    const uint32_t at = code_->split_at();
++    return at != 0 && ((a < at) != (b < at));
++  }
++
+   class ScopedInsnCost {
+    public:
+     constexpr ScopedInsnCost(MachineCode* code, uint16_t weight, CodeCostFlow flow)
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index f67b496..abdd675 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -66,6 +66,10 @@ enum class RelocationType {
+   // target is a cell of the counter slab (counter_slab.h) that a rip-relative memory operand names, not a jump target. The relocatable code
+   // cache stores it symbolically (HostSymbol::kCounterCell) and never as a kEntry trampoline.
+   RelocCounterDisp32,
++  // apklayer patch (r9 coldsplit): the rel32 at `dst` (a jump, call or rip-relative operand, already holding the displacement as if the code were one
++  // contiguous chunk) refers to the code offset `data` in the OTHER chunk of a region placed in two chunks (SetSplit). InstallSplit adds the distance
++  // the chunks' real addresses differ from the contiguous layout; a contiguous install ignores it. Recorded only for references that cross the split.
++  RelocSplitRel32,
+ };
+ 
+ // apklayer patch (r8 codesize): RecoveryMap is the chunked 8-byte-entry map of recovery_map.h (was ForeverMap<uintptr_t, uintptr_t>, 48 bytes per entry).
+@@ -110,6 +114,8 @@ class MachineCode {
+     relocations_.clear();
+     cost_insns_.clear();
+     for (uint32_t& m : section_marks_) m = 0;  // apklayer patch (0210b)
++    split_at_ = 0;  // apklayer patch (r9 coldsplit)
++    split_install_ = false;
+   }
+   // apklayer patch (0210b): offsets where the translator's cold sections begin (lite: recovery exits, cold exits, indirect IC miss path,
+   // dispatch tail, constant pool). Only the perf map (telemetry detail) reads them; 0 = not set. Not part of the code, not copied.
+@@ -162,10 +168,39 @@ class MachineCode {
+ 
+   void AsString(std::string* result, InstructionSize insn_size) const;
+ 
++  // apklayer patch (r9 coldsplit): two-chunk placement. The code [0, split_at) is the hot chunk, [split_at, install_size) the cold chunk (the lite
++  // translator's recovery stubs, cold exits, IC miss path, dispatch tail, constant pool). Every label position, relocation offset and section mark
++  // stays an offset of the one logical buffer, so the assembler's displacements are those of a contiguous layout; InstallSplit corrects what crosses
++  // the split (RelocSplitRel32, absolute-address relocations, recovery points, chain sites) once the two real addresses are known. A contiguous
++  // Install of such code is still valid (nothing is padded or dropped), which is the fallback when the cold pool cannot place the cold chunk.
++  // The cold chunk must be placed at an address congruent to split_at modulo 64: the translator padded the chain sites of the buffer for a 64 byte
++  // line grid (ExecRegion::PatchU32's rule), so the same grid must hold in the cold chunk (CodePool does that).
++  // 0 = not split. A branch from the cold part back to the hot part is always emitted in its 32-bit form once the split is set (AssemblerBase).
++  void SetSplit(uint32_t at) { split_at_ = at; }
++  void ClearSplit() { split_at_ = 0; split_install_ = false; }
++  [[nodiscard]] uint32_t split_at() const { return split_at_; }
++  [[nodiscard]] bool has_split() const { return split_at_ != 0 && split_at_ < code_.size(); }
++  [[nodiscard]] uint32_t hot_size() const { return has_split() ? split_at_ : install_size(); }
++  [[nodiscard]] uint32_t cold_size() const { return has_split() ? install_size() - split_at_ : 0; }
++  // The chain sites a thread will see in the hot chunk only (the cold chunk is placed on the 64 byte grid by construction). Set by CodePool before
++  // it places the hot chunk, so ChainSitesFitAt ignores the sites of the cold part.
++  void SetSplitInstall(bool on) { split_install_ = on; }
++  // Records a reference from code offset `field` (the first byte of a rel32) to the code offset `target` that crosses the split.
++  void NoteXref(uint32_t field, uint32_t target) {
++    if (split_at_ != 0 && ((field < split_at_) != (target < split_at_))) {
++      AddRelocation(field, RelocationType::RelocSplitRel32, field + 4, target);
++    }
++  }
++  // True if a branch emitted now, to the bound label at `target`, would go from the cold part back to the hot part (it must use a rel32).
++  [[nodiscard]] bool BackRefCrossesSplit(uint32_t target) const { return split_at_ != 0 && code_.size() >= split_at_ && target < split_at_; }
++
+   // apklayer patch (0174): true if every chain site (RelocChainSite rel32) would lie inside one 64-byte line (ExecRegion::PatchU32's rule) when
+   // the code is installed at `addr`. The translator pads its sites for an address that is a multiple of 64.
+   [[nodiscard]] bool ChainSitesFitAt(uintptr_t addr) const {
+     for (const auto& rel : relocations_) {
++      if (split_install_ && split_at_ != 0 && rel.dst >= split_at_) {
++        continue;  // apklayer patch (r9 coldsplit): the cold chunk has its own placement
++      }
+       if (rel.type == RelocationType::RelocChainSite && ((addr + rel.dst) & 63) > 60) {
+         return false;
+       }
+@@ -195,6 +230,15 @@ class MachineCode {
+ #endif
+   }
+ 
++  // apklayer patch (r9 coldsplit): install a split region (has_split()): the hot chunk at `hot` in `hot_exec`, the cold chunk at `cold` in
++  // `cold_exec` (an address within rel32 reach of `hot` and congruent to split_at modulo 64). Both ranges must be allocated by the caller.
++  template <typename ExecRegionType>
++  void InstallSplit(ExecRegionType* hot_exec, const uint8_t* hot, ExecRegionType* cold_exec, const uint8_t* cold, RecoveryMap* recovery_map) {
++    PerformRelocations(hot, recovery_map, cold);
++    hot_exec->Write(hot, AddrAs<uint8_t>(0), split_at_);
++    cold_exec->Write(cold, AddrAs<uint8_t>(split_at_), code_.size() - split_at_);
++  }
++
+   // Install to writable memory.
+   void InstallUnsafe(uint8_t* code, RecoveryMap* recovery_map) {
+     PerformRelocations(code, recovery_map);
+@@ -249,7 +293,8 @@ class MachineCode {
+   uint32_t Grow(uint32_t count);
+ 
+   // Relocate the code, in assumption it is to be installed at address 'code'.
+-  void PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map);
++  // apklayer patch (r9 coldsplit): `cold` != nullptr = the code is installed in two chunks (see InstallSplit), the hot one at `code`.
++  void PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map, const uint8_t* cold = nullptr);
+ 
+   Arena arena_;
+   ArenaVector<uint8_t> code_;
+@@ -262,6 +307,8 @@ class MachineCode {
+   bool twin_ = false;          // apklayer patch (0160)
+   uint32_t abs_unnamed_ = 0;   // apklayer patch (0160)
+   uint32_t section_marks_[kNumSectionMarks] = {};  // apklayer patch (0210b)
++  uint32_t split_at_ = 0;       // apklayer patch (r9 coldsplit)
++  bool split_install_ = false;  // apklayer patch (r9 coldsplit)
+ 
+   DISALLOW_COPY_AND_ASSIGN(MachineCode);
+ };
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 745c988..3b644a1 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -898,6 +898,12 @@ template <typename DerivedAssemblerType>
+ constexpr inline void Assembler<DerivedAssemblerType>::Call(const Label& label) {
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    if (BackRefCrossesSplit(label)) {  // apklayer patch (r9 coldsplit): from the cold part to the hot part: always rel32, noted
++      Emit8(0xe8);
++      Emit32(offset - 5);
++      NoteSplitXref(pc() - 4, label.position());
++      return;
++    }
+     const uint32_t start = pc();
+     CallRel(offset);
+     if (relax_) NoteBoundBranch(start, jump_relax::kCall, 0, label.position());  // apklayer patch (jccrelax)
+@@ -922,6 +928,13 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jcc(Condition cc, const L
+   // Then jcc by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    if (BackRefCrossesSplit(label)) {  // apklayer patch (r9 coldsplit)
++      Emit8(0x0f);
++      Emit8(0x80 | static_cast<uint8_t>(cc));
++      Emit32(offset - 6);
++      NoteSplitXref(pc() - 4, label.position());
++      return;
++    }
+     const uint32_t start = pc();
+     JccRel(cc, offset);
+     if (relax_) NoteBoundBranch(start, jump_relax::kJcc, static_cast<uint8_t>(cc), label.position());  // apklayer patch (jccrelax)
+@@ -946,6 +959,13 @@ constexpr inline void Assembler<DerivedAssemblerType>::JccShort(Condition cc, co
+   // Then jcc by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    if (BackRefCrossesSplit(label)) {  // apklayer patch (r9 coldsplit)
++      Emit8(0x0f);
++      Emit8(0x80 | static_cast<uint8_t>(cc));
++      Emit32(offset - 6);
++      NoteSplitXref(pc() - 4, label.position());
++      return;
++    }
+     const uint32_t start = pc();
+     JccRel(cc, offset);
+     if (relax_) NoteBoundBranch(start, jump_relax::kJcc, static_cast<uint8_t>(cc), label.position());  // apklayer patch (jccrelax)
+@@ -963,6 +983,12 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jmp(const Label& label) {
+   // Then jmp by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    if (BackRefCrossesSplit(label)) {  // apklayer patch (r9 coldsplit)
++      Emit8(0xe9);
++      Emit32(offset - 5);
++      NoteSplitXref(pc() - 4, label.position());
++      return;
++    }
+     const uint32_t start = pc();
+     JmpRel(offset);
+     if (relax_) NoteBoundBranch(start, jump_relax::kJmp, 0, label.position());  // apklayer patch (jccrelax)
+@@ -980,6 +1006,12 @@ constexpr inline void Assembler<DerivedAssemblerType>::JmpShort(const Label& lab
+   // Then jmp by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    if (BackRefCrossesSplit(label)) {  // apklayer patch (r9 coldsplit)
++      Emit8(0xe9);
++      Emit32(offset - 5);
++      NoteSplitXref(pc() - 4, label.position());
++      return;
++    }
+     const uint32_t start = pc();
+     JmpRel(offset);
+     if (relax_) NoteBoundBranch(start, jump_relax::kJmp, 0, label.position());  // apklayer patch (jccrelax)
+@@ -1012,6 +1044,7 @@ constexpr inline void Assembler<DerivedAssemblerType>::ResolveJumps() {
+         AddRelocation(0, RelocationType::RelocRecoveryPoint, pc, label_position);
+         break;
+       case kShortJump: {
++        CHECK(!CrossesSplit(pc, label_position));  // apklayer patch (r9 coldsplit): an 8-bit displacement cannot span two chunks
+         int32_t offset = label_position - pc;
+         int8_t adjusted_offset = *AddrAs<int8_t>(pc) + offset;
+         CHECK_EQ(*AddrAs<int8_t>(pc) + offset, adjusted_offset);
+@@ -1021,6 +1054,7 @@ constexpr inline void Assembler<DerivedAssemblerType>::ResolveJumps() {
+       default: {
+         int32_t offset = label_position - pc;
+         *AddrAs<int32_t>(pc) += offset;
++        NoteSplitXref(pc, label->position());  // apklayer patch (r9 coldsplit): a reference across the split is fixed at install (no-op unless split)
+         break;
+       }
+     }
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index f8a79f9..49806e2 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -72,34 +72,41 @@ void MachineCode::AsString(std::string* result, InstructionSize insn_size) const
+   }
+ }
+ 
+-void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
++void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map, const uint8_t* cold) {
+   // apklayer patch (loadtime): the recovery points of a region (one per guest load/store of the lite tier, ~5 per region, ascending: the
+   // relocations are in emission order) are inserted in a map of millions of entries under the pool mutex. apklayer patch (r8 codesize): the map
+   // (recovery_map.h) remembers the chunk of the previous insert, so an ascending run is a push_back; nullptr: tests without recovery points.
++  // apklayer patch (r9 coldsplit): with a cold chunk the real address of code offset `x` is bias(x) + x: the hot chunk is at `code`, the cold chunk
++  // (offsets from split_at_ on) at `cold`. Without it (cold == nullptr, or an unsplit region) both biases are `code`, as before.
++  const bool two_chunks = cold != nullptr && split_at_ != 0 && split_at_ < code_.size();
++  const intptr_t hot_bias = std::bit_cast<intptr_t>(code);
++  const intptr_t cold_bias = two_chunks ? std::bit_cast<intptr_t>(cold) - static_cast<intptr_t>(split_at_) : hot_bias;
++  auto bias = [&](uint32_t offset) -> intptr_t { return (two_chunks && offset >= split_at_) ? cold_bias : hot_bias; };
+   for (const auto& rel : relocations_) {
+     switch (rel.type) {
+       case RelocationType::RelocAbsToDisp32:
+       case RelocationType::RelocCounterDisp32: {  // apklayer patch (counterprologue)
+-        intptr_t start = std::bit_cast<intptr_t>(code);
+-        intptr_t pc = start + rel.pc;
++        // apklayer patch (r9 coldsplit): the chunk of the instruction (dst); rel.pc may be the split offset itself (end of the hot chunk)
++        intptr_t pc = bias(rel.dst) + static_cast<intptr_t>(rel.pc);
+         intptr_t disp = rel.data - pc;
+         CHECK(IsInRange<int32_t>(disp));
+         *AddrAs<int32_t>(rel.dst) = disp;
+         break;
+       }
+       case RelocationType::RelocRecoveryPoint: {
+-        uintptr_t start = std::bit_cast<uintptr_t>(code);
+-        uintptr_t fault_addr = start + rel.pc;
+-        uintptr_t recovery_addr = start + rel.data;
++        uintptr_t fault_addr = static_cast<uintptr_t>(bias(rel.pc) + static_cast<intptr_t>(rel.pc));  // apklayer patch (r9 coldsplit)
++        uintptr_t recovery_addr = static_cast<uintptr_t>(bias(static_cast<uint32_t>(rel.data)) + rel.data);
+         recovery_map->insert_or_assign(fault_addr, recovery_addr);  // apklayer patch (loadtime, r8 codesize)
+         break;
+       }
+       case RelocationType::RelocRecoveryPointPc: {
+         // apklayer patch (r9 recoverytable): no stub, the entry names the shared tail and the guest pc (see direct_recovery_table.h).
+         if (recovery_map != nullptr) {
+-          uintptr_t start = std::bit_cast<uintptr_t>(code);
+           const uint64_t guest_pc = ((static_cast<uint64_t>(rel.data) >> 32) << 32) | rel.dst;
+-          recovery_map->direct.Insert(start + rel.pc, start + (static_cast<uint64_t>(rel.data) & 0xffff'ffffu), guest_pc);
++          const uint32_t tail = static_cast<uint32_t>(static_cast<uint64_t>(rel.data) & 0xffff'ffffu);
++          // apklayer patch (r9 coldsplit): the access and the shared tail may be in different chunks
++          recovery_map->direct.Insert(static_cast<uintptr_t>(bias(rel.pc) + static_cast<intptr_t>(rel.pc)),
++                                      static_cast<uintptr_t>(bias(tail) + static_cast<intptr_t>(tail)), guest_pc);
+         }
+         break;
+       }
+@@ -108,14 +115,28 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+         // apklayer patch (0163): bits 48..63 of the data are the exit's EntryFacts id.
+         // apklayer patch (0163 fix): bit 63 is 0150's kIndirectSiteFlag (an indirect-cache way: entry address | way), not part of the facts id
+         // (MarkChainSite keeps ids below 0x8000), so it stays in the target.
++        // apklayer patch (r9 coldsplit): a site of the cold chunk names the hot chunk's start as its owner (RegionChains attaches it to the region
++        // whose hot range contains the owner); the rel32 itself is at the cold chunk.
++        const bool in_cold = two_chunks && rel.dst >= split_at_;
+         PendingChainSites().push_back(
+-            PendingChainSite{const_cast<uint8_t*>(code) + rel.dst,
++            PendingChainSite{reinterpret_cast<uint8_t*>(bias(rel.dst) + static_cast<intptr_t>(rel.dst)),
+                              (static_cast<uint64_t>(rel.data) & 0x0000'ffff'ffff'ffffULL) | (static_cast<uint64_t>(rel.data) & kIndirectSiteFlag),
+-                             static_cast<uint16_t>((static_cast<uint64_t>(rel.data) >> 48) & 0x7fff)});
++                             static_cast<uint16_t>((static_cast<uint64_t>(rel.data) >> 48) & 0x7fff),
++                             in_cold ? reinterpret_cast<uintptr_t>(code) : uintptr_t{0}});
+         break;
+       }
+       case RelocationType::RelocHostSymbol:
+         break;  // apklayer patch (0160): bookkeeping for the code cache only
++      case RelocationType::RelocSplitRel32: {
++        // apklayer patch (r9 coldsplit): the field holds the contiguous-layout displacement; the chunks are `bias` apart instead.
++        if (two_chunks) {
++          const intptr_t adjust = bias(static_cast<uint32_t>(rel.data)) - bias(rel.dst);
++          const intptr_t value = static_cast<intptr_t>(*AddrAs<int32_t>(rel.dst)) + adjust;
++          CHECK(IsInRange<int32_t>(value));
++          *AddrAs<int32_t>(rel.dst) = static_cast<int32_t>(value);
++        }
++        break;
++      }
+     }
+   }
+ }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index e49df32..8a41a31 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -121,6 +121,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc",  // apklayer patch (0178)
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+         "arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc",  // apklayer patch (0195)
++        "arm64_to_x86_64/lite_translate_region_cold_split_tests.cc",  // apklayer patch (r9 coldsplit)
+         "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
+         "arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc",  // apklayer patch (r9 blcont)
+         "arm64_to_x86_64/lite_translate_region_codesize_tests.cc",  // apklayer patch (r8 codesize)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index 8bae787..11745a7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -369,6 +369,8 @@ bool LiteRelocBuildRecord(GuestAddr start, const MachineCode& a, const MachineCo
+           out.relocs.push_back({x.dst, x.pc, static_cast<int64_t>(xd - start), static_cast<uint32_t>(LiteRelocKind::kChain), 0});
+         }
+         break;
++      case RelocationType::RelocSplitRel32:
++        return false;  // apklayer patch (r9 coldsplit): a region placed in two chunks is never cached (the translator does not split relocatable code)
+       case RelocationType::RelocHostSymbol: {
+         const HostSymbol kind = UnpackHostSymbolKind(x.data);
+         if (kind == HostSymbol::kNone || kind >= HostSymbol::kCount || kind != UnpackHostSymbolKind(y.data)) return false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index d65c015..0affb8d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -235,7 +235,9 @@ bool LitePairXmmEnabled() {
+ }
+ 
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+-  translator->SetFallExit(ChainFallthroughEnabled() && translator->NoTrailingCode());  // apklayer patch (0203)
++  // apklayer patch (r9 coldsplit): with a cold chunk the body ends with this exit whatever follows it in the buffer, and the hot chunk's end is the
++  // region end the chain registry sees (a contiguous install of the same code simply never falls through: its region end is later).
++  translator->SetFallExit(ChainFallthroughEnabled() && (translator->NoTrailingCode() || translator->ColdSplitApplies()));  // apklayer patch (0203)
+   translator->ExitRegion(pc, /* check_pending_signals */ false);  // apklayer patch (0105): forward fall-through exit
+   translator->SetFallExit(false);
+   translator->EmitRecoveryExits();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+new file mode 100644
+index 0000000..6f03ded
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+@@ -0,0 +1,315 @@
++// apklayer patch (r9 coldsplit): a lite region placed in two chunks, the hot body in the default pool and the cold part (recovery stubs, cold exits,
++// IC miss path, dispatch tail, constant pool) in the cold pool (BERBERIS_COLD_SPLIT=on, cold_split.h). The programs must behave exactly as the
++// same code in one chunk: taken cold exits, fault recovery, chain patching of an exit that sits in the cold chunk.
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <ucontext.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/cold_split.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/region_chain.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kAddX5X5Imm1 = 0x910004a5;  // add x5, x5, #1
++constexpr uint32_t kAddX7X7Imm2 = 0x910008e7;  // add x7, x7, #2
++constexpr uint32_t kLdrX2X0 = 0xf9400002;      // ldr x2, [x0]
++constexpr uint32_t kLdrX6X0 = 0xf9400006;      // ldr x6, [x0]
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t CbzX4(uint32_t insns) { return 0xb4000004u | (insns << 5); }  // cbz x4, .+(insns * 4)
++constexpr uint64_t kFaultingAddr = 0x10;                                           // never mapped
++
++class Arm64LiteColdSplitTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    ColdSplitOverride().store(1);
++    ColdSplitMinOverride().store(0);  // any cold part is worth a chunk: the programs below are small
++    RegionChains::SetActiveForTesting(true);
++  }
++  void TearDown() override {
++    ColdSplitOverride().store(-1);
++    ColdSplitMinOverride().store(-1);
++  }
++
++  struct Placed {
++    HostCodeAddr hot = 0;
++    HostCodeAddr cold = 0;  // 0 = one chunk
++    uint32_t hot_size = 0;
++    uint32_t cold_size = 0;
++    uint32_t split_at = 0;
++  };
++
++  // Translates [start, end) (exits do not dispatch: a run ends where the region leaves) and installs it as the runtime does.
++  template <size_t N>
++  Placed Install(const uint32_t (&code)[N], MachineCode* mc, bool dispatch = false) {
++    GuestAddr start = ToGuestAddr(code);
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, mc, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = dispatch, .hot_cold = true});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + N * 4);
++    return InstallMc(mc);
++  }
++
++  static Placed InstallMc(MachineCode* mc) {
++    Placed p;
++    p.split_at = mc->split_at();
++    p.hot_size = mc->hot_size();
++    p.cold_size = mc->cold_size();
++    p.hot = GetDefaultCodePoolInstance()->AddSplit(mc, GetColdCodePoolInstance(), &p.cold);
++    return p;
++  }
++};
++
++// body: add, ldr (recovery stub), cbz (cold exit), add, ldr (recovery stub), add; the cbz target is past the end
++const uint32_t kProgram[] = {kAddX1X1Imm1, kLdrX2X0, CbzX4(5), kAddX5X5Imm1, kLdrX6X0, kAddX7X7Imm2};
++
++TEST_F(Arm64LiteColdSplitTest, ColdPartGoesToTheColdPool) {
++  MachineCode mc;
++  auto& stats = GetColdSplitStats();
++  const uint64_t regions = stats.regions.load();
++  const uint64_t hot_bytes = stats.hot_bytes.load();
++  const uint64_t cold_bytes = stats.cold_bytes.load();
++  Placed p = Install(kProgram, &mc);
++  ASSERT_TRUE(mc.has_split());
++  ASSERT_NE(p.cold, kNullHostCodeAddr);
++  EXPECT_EQ(mc.section_marks()[0], p.split_at);  // the body is exactly the hot chunk
++  EXPECT_EQ(p.hot_size + p.cold_size, mc.install_size());
++  EXPECT_GT(p.cold_size, 0u);
++  EXPECT_LT(p.hot_size, mc.install_size());
++  EXPECT_EQ(p.cold & 63, p.split_at & 63);  // the 64 byte grid of the chain sites
++  EXPECT_TRUE(p.cold + p.cold_size <= p.hot || p.hot + p.hot_size <= p.cold);
++  EXPECT_EQ(stats.regions.load(), regions + 1);
++  EXPECT_EQ(stats.hot_bytes.load(), hot_bytes + p.hot_size);
++  EXPECT_EQ(stats.cold_bytes.load(), cold_bytes + p.cold_size);
++}
++
++TEST_F(Arm64LiteColdSplitTest, SwitchOffAndSmallColdPartStayOneChunk) {
++  MachineCode mc;
++  ColdSplitOverride().store(0);
++  Placed off = Install(kProgram, &mc);
++  EXPECT_FALSE(mc.has_split());
++  EXPECT_EQ(off.cold, kNullHostCodeAddr);
++  ColdSplitOverride().store(1);
++  ColdSplitMinOverride().store(1 << 20);
++  MachineCode small;
++  Placed s = Install(kProgram, &small);
++  EXPECT_FALSE(small.has_split());  // the cold part is below the minimum: dropped again
++  EXPECT_EQ(s.cold, kNullHostCodeAddr);
++}
++
++TEST_F(Arm64LiteColdSplitTest, PoolWithoutColdPoolFallsBackToOneChunk) {
++  MachineCode mc;
++  GuestAddr start = ToGuestAddr(kProgram);
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      start, &mc, LiteTranslateParams{.end_pc = start + sizeof(kProgram), .allow_dispatch = false, .hot_cold = true});
++  ASSERT_TRUE(success);
++  ASSERT_TRUE(mc.has_split());
++  HostCodeAddr cold = 1;
++  HostCodeAddr hot = GetDefaultCodePoolInstance()->AddSplit(&mc, GetDefaultCodePoolInstance(), &cold);  // same pool: refused
++  ASSERT_NE(hot, kNullHostCodeAddr);
++  EXPECT_EQ(cold, kNullHostCodeAddr);
++  ThreadState state{};
++  alignas(8) uint64_t cell = 5;
++  state.cpu.x[0] = ToGuestAddr(&cell);
++  state.cpu.x[4] = 1;
++  TestingRunGeneratedCode(&state, AsHostCode(hot), start + 6 * 4);
++  EXPECT_EQ(state.cpu.insn_addr, start + 6 * 4);
++  EXPECT_EQ(state.cpu.x[2], 5u);
++  EXPECT_EQ(state.cpu.x[7], 2u);
++}
++
++// Same inputs, one chunk and two chunks: same registers, same exit pc (taken cold exit, fall-through exit).
++TEST_F(Arm64LiteColdSplitTest, TakenAndFallThroughExitsMatchOneChunk) {
++  GuestAddr start = ToGuestAddr(kProgram);
++  for (uint64_t x4 : {uint64_t{0}, uint64_t{9}}) {
++    uint64_t results[2][6];
++    GuestAddr exit_pc[2];
++    for (int split = 0; split < 2; split++) {
++      ColdSplitOverride().store(split);
++      MachineCode mc;
++      Placed p = Install(kProgram, &mc);
++      EXPECT_EQ(p.cold != kNullHostCodeAddr, split == 1);
++      alignas(8) uint64_t cell = 0x1234'5678'9abc'def0ULL;
++      ThreadState state{};
++      state.cpu.x[0] = ToGuestAddr(&cell);
++      state.cpu.x[1] = 10;
++      state.cpu.x[4] = x4;
++      state.cpu.x[5] = 20;
++      state.cpu.x[7] = 30;
++      const GuestAddr stop = x4 == 0 ? start + 7 * 4 : start + 6 * 4;  // cbz taken -> .+20 (past the end), else the end
++      TestingRunGeneratedCode(&state, AsHostCode(p.hot), stop);
++      exit_pc[split] = state.cpu.insn_addr;
++      EXPECT_EQ(state.cpu.insn_addr, stop);
++      const uint64_t r[6] = {state.cpu.x[1], state.cpu.x[2], state.cpu.x[4], state.cpu.x[5], state.cpu.x[6], state.cpu.x[7]};
++      memcpy(results[split], r, sizeof(r));
++    }
++    EXPECT_EQ(exit_pc[0], exit_pc[1]);
++    EXPECT_EQ(0, memcmp(results[0], results[1], sizeof(results[0]))) << "x4=" << x4;
++  }
++  ColdSplitOverride().store(1);
++}
++
++uintptr_t g_fault_rip;
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++// The fault is in the hot chunk, its recovery stub in the cold chunk: the pool's recovery map must point across.
++TEST_F(Arm64LiteColdSplitTest, FaultInHotChunkRecoversInColdChunk) {
++  struct sigaction sa = {}, old_sa = {};
++  sa.sa_sigaction = RecoverySegvHandler;
++  sa.sa_flags = SA_SIGINFO;
++  sigemptyset(&sa.sa_mask);
++  ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa), 0);
++  LiteTbiLazySetEnabledForTest(0);
++
++  MachineCode mc;
++  Placed p = Install(kProgram, &mc);
++  ASSERT_NE(p.cold, kNullHostCodeAddr);
++  GuestAddr start = ToGuestAddr(kProgram);
++  ThreadState state{};
++  state.cpu.x[0] = kFaultingAddr;
++  state.cpu.x[1] = 41;
++  state.cpu.x[2] = 2;
++  state.cpu.x[5] = 5;
++  g_fault_rip = g_recovery_rip = 0;
++  TestingRunGeneratedCode(&state, AsHostCode(p.hot), start + 4);  // the first ldr (insn 1) faults
++  EXPECT_EQ(state.cpu.insn_addr, start + 4);
++  EXPECT_EQ(state.cpu.x[1], 42u);  // flushed by the recovery stub
++  EXPECT_EQ(state.cpu.x[2], 2u);
++  EXPECT_GE(g_fault_rip, uintptr_t{p.hot});
++  EXPECT_LT(g_fault_rip, uintptr_t{p.hot} + p.hot_size);
++  EXPECT_GE(g_recovery_rip, uintptr_t{p.cold});
++  EXPECT_LT(g_recovery_rip, uintptr_t{p.cold} + p.cold_size);
++
++  LiteTbiLazySetEnabledForTest(-1);
++  sigaction(SIGSEGV, &old_sa, nullptr);
++}
++
++// Region A: `mov x1,#1 ; cbz x4,B ; nop ; nop`, B: `mov x2,#2 ; nop`. The taken exit to B is a cold exit: its chain site is in the cold chunk.
++const uint32_t kChainCode[] = {
++    0xd2800021,  // [0]  mov x1, #1
++    CbzX4(3),    // [4]  cbz x4, +12 -> [16]
++    kNop,        // [8]
++    kNop,        // [12] A's fall-through exit goes to this stop stub
++    0xd2800042,  // [16] mov x2, #2 (region B)
++    kNop,        // [20] B's fall-through exit goes to this stop stub
++};
++
++class Arm64LiteColdSplitChainTest : public Arm64LiteColdSplitTest {
++ protected:
++  HostCodeAddr Publish(GuestAddr pc, GuestAddr end_pc, Placed* placed) {
++    MachineCode mc;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        pc, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .allow_chaining = true, .hot_cold = true});
++    EXPECT_TRUE(success);
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++    EXPECT_NE(entry, nullptr);
++    if (!success || entry == nullptr) {
++      return 0;
++    }
++    *placed = InstallMc(&mc);
++    // The cache entry is the hot chunk (what the runtime does: InstallTranslated returns the hot size).
++    cache->SetTranslatedAndUnlock(pc,
++                                  entry,
++                                  static_cast<uint32_t>(stop_pc - pc),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {placed->hot, placed->cold != kNullHostCodeAddr ? placed->hot_size : mc.install_size()});
++    return placed->hot;
++  }
++
++  static void PublishStop(GuestAddr pc) {
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* stub = cache->AddAndLockForTranslation(pc, 0);
++    ASSERT_NE(stub, nullptr);
++    cache->SetTranslatedAndUnlock(pc, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
++  }
++};
++
++TEST_F(Arm64LiteColdSplitChainTest, ChainSiteInTheColdChunkIsPatchedAndUnpatched) {
++  const GuestAddr code_start = ToGuestAddr(kChainCode);
++  auto* cache = TranslationCache::GetInstance();
++  PublishStop(code_start + 12);
++  PublishStop(code_start + 20);
++  Placed b, a;
++  ASSERT_NE(Publish(code_start + 16, code_start + 20, &b), 0u);
++  auto before = RegionChains::GetInstance()->GetStats();
++  ASSERT_NE(Publish(code_start, code_start + 12, &a), 0u);
++  ASSERT_NE(a.cold, kNullHostCodeAddr) << "region A was not split";
++  auto after = RegionChains::GetInstance()->GetStats();
++  EXPECT_EQ(after.sites, before.sites + 1);  // only the taken exit to B is chainable; it is in the cold chunk and was collected for A
++  if (after.refused != before.refused) {
++    cache->InvalidateGuestRange(code_start, code_start + 24);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_EQ(after.chains, before.chains + 1);
++  EXPECT_EQ(after.live, before.live + 1);
++  // The patched `jmp rel32` to B's hot chunk is in A's COLD chunk.
++  {
++    const uint8_t* cold = reinterpret_cast<const uint8_t*>(uintptr_t{a.cold});
++    bool found = false;
++    for (uint32_t i = 0; i + 5 <= a.cold_size; i++) {
++      int32_t rel;
++      memcpy(&rel, cold + i + 1, sizeof(rel));
++      if (cold[i] == 0xe9 && static_cast<int64_t>(a.cold) + i + 5 + rel == static_cast<int64_t>(b.hot)) found = true;
++    }
++    EXPECT_TRUE(found) << "no chained jmp to region B in the cold chunk of A";
++  }
++
++  // cbz taken: A (hot) -> cold exit -> chained jump -> B; the run ends at B's exit.
++  auto run = [&](uint64_t x4, GuestAddr stop) {
++    ThreadState state{};
++    state.cpu.insn_addr = code_start;
++    state.cpu.x[4] = x4;
++    TestingRunGeneratedCode(&state, AsHostCode(a.hot), stop);
++    EXPECT_EQ(state.cpu.insn_addr, stop);
++    return state;
++  };
++  ThreadState taken = run(0, code_start + 20);
++  EXPECT_EQ(taken.cpu.x[1], 1u);
++  EXPECT_EQ(taken.cpu.x[2], 2u);
++  ThreadState not_taken = run(1, code_start + 12);
++  EXPECT_EQ(not_taken.cpu.x[1], 1u);
++  EXPECT_EQ(not_taken.cpu.x[2], 0u);
++
++  // B's range invalidated: the site in the cold chunk goes back to the dispatcher exit, so B does not run; the run stops at B's pc.
++  cache->InvalidateGuestRange(code_start + 16, code_start + 20);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++  PublishStop(code_start + 16);
++  ThreadState unchained = run(0, code_start + 16);
++  EXPECT_EQ(unchained.cpu.x[1], 1u);
++  EXPECT_EQ(unchained.cpu.x[2], 0u);
++
++  // A's range invalidated: its sites (hot and cold chunk) leave with it.
++  cache->InvalidateGuestRange(code_start, code_start + 24);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index c83e31b..ec22820 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/assembler/machine_code.h"  // apklayer patch (0129)
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0150)
+ #include "berberis/base/checks.h"
++#include "berberis/base/cold_split.h"  // apklayer patch (r9 coldsplit)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0103)
+ #include "berberis/base/macros.h"
+ #include "berberis/base/telemetry.h"  // apklayer patch (hotpage)
+@@ -539,6 +540,15 @@ void LiteTranslator::EmitRecoveryExits() {
+   EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
+   as_.SetSectionMark(4, as_.pc());  // apklayer patch (0210b)
+   EmitConstPool();  // apklayer patch (0181): the data after the last code
++  if (split && as_.pc() - hot_end < ColdSplitMinCold()) {
++    as_.ClearSplit();  // apklayer patch (r9 coldsplit): too little cold code for a second chunk (relocations noted for it are no-ops in a contiguous install)
++  }
++}
++
++// apklayer patch (r9 coldsplit): true if the cold part of this region may be placed in its own chunk: switch on, nothing relocatable (the code cache
++// stores and rebases one contiguous buffer), no cost records (they are offsets of one buffer), and there is cold code at all.
++bool LiteTranslator::ColdSplitApplies() const {
++  return ColdSplitEnabled() && !as_.relocatable() && !as_.twin() && !as_.CollectsCost() && !NoTrailingCode();
+ }
+ 
+ // apklayer patch (0100): the exits of ExitRegion jump here with rax = guest target pc and rcx = address of its translation-cache slot.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index f04b081..0f52e68 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -349,6 +349,8 @@ class LiteTranslator {
+     return recovery_exits_.empty() && cold_exits_.empty() && native_full_stubs_.empty() && native_calls_.empty() && const_pool_.empty() && dispatch_tail_ == nullptr &&
+            ic_miss_ == nullptr;
+   }
++  // apklayer patch (r9 coldsplit): see LiteTranslator::ColdSplitApplies (lite_translator.cc).
++  [[nodiscard]] bool ColdSplitApplies() const;
+   static bool FwdChainUncheckedEnabled();  // apklayer patch (0195)  // apklayer patch (0163): facts = EntryFacts id at the exit
+   // apklayer patch (r8 codesize): the chain exit of a FORWARD cold exit (taken forward conditional branch) has no pending-signals test either (0195's
+   // argument: a forward exit cannot loop without passing a checked backward, indirect or call exit later; 13 bytes less per such stub).
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 8a52406..d4edaf4 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -23,6 +23,7 @@
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/cold_split.h"  // apklayer patch (r9 coldsplit)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0149)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+@@ -67,12 +68,20 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   if (TranslationPoolsOverCap(machine_code->install_size(), cap_kind)) {  // apklayer patch (0149, tier fix): shared with the stub installs (LiteStubInstall)
+     return {kNullHostCodeAddr, 0};
+   }
+-  HostCodeAddr host_code = pool->Add(machine_code);
++  // apklayer patch (r9 coldsplit): code the translator marked as split (hot body | cold part) goes into two chunks, the cold one in the cold pool; the
++  // region (HostCodePiece, the cache entry, the chain registry, the hot area budget) is the hot chunk. `cold_code` stays null when it was not split.
++  HostCodeAddr cold_code = kNullHostCodeAddr;
++  HostCodeAddr host_code = (machine_code->has_split() && ColdSplitEnabled()) ? pool->AddSplit(machine_code, GetColdCodePoolInstance(), &cold_code)
++                                                                              : pool->Add(machine_code);
++  const uint32_t region_size = cold_code != kNullHostCodeAddr ? machine_code->hot_size() : machine_code->install_size();
+   if (host_code != kNullHostCodeAddr) CapNoteInstall(cap_kind, machine_code->install_size());  // apklayer patch (capevict)
+   if ((heavy || lite_hot) && host_code != kNullHostCodeAddr) {
+-    HotAreaBytes().fetch_add(machine_code->install_size(), std::memory_order_relaxed);
++    HotAreaBytes().fetch_add(region_size, std::memory_order_relaxed);
++  }
++  ProfilerLogGeneratedCode(AsHostCode(host_code), region_size, pc, size, prefix);
++  if (cold_code != kNullHostCodeAddr) {
++    ProfilerLogGeneratedCode(AsHostCode(cold_code), machine_code->cold_size(), pc, size, "lite_cold");
+   }
+-  ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   // apklayer patch (0176): remember the region for the perf map (a null install is not recorded).
+   if (host_code != kNullHostCodeAddr && telemetry::Detail()) {
+     // apklayer patch (0210b): the kind (lite / lite_hot / lite_range / lite_spec / heavy) and the lite region's section marks.
+@@ -87,9 +96,12 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+     } else if (strcmp(prefix, "lite_spec") == 0) {
+       kind = CodeKind::kLiteSpec;
+     }
+-    telemetry::RecordCode(AsHostCode(host_code), machine_code->install_size(), pc, size, kind, machine_code->section_marks());
++    telemetry::RecordCode(AsHostCode(host_code), region_size, pc, size, kind, machine_code->section_marks());
++    if (cold_code != kNullHostCodeAddr) {
++      telemetry::RecordCode(AsHostCode(cold_code), machine_code->cold_size(), pc, size, CodeKind::kLiteCold);  // apklayer patch (r9 coldsplit)
++    }
+   }
+-  return {host_code, machine_code->install_size()};
++  return {host_code, region_size};
+ }
+ 
+ // Check whether the given guest program counter is executable.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 4c4ec58..d524461 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -17,6 +17,8 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
+ 
++#include <sys/mman.h>  // apklayer patch (r9 coldsplit)
++
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
+@@ -31,6 +33,7 @@
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/cold_split.h"  // apklayer patch (r9 coldsplit)
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/prefault.h"  // apklayer patch (0186)
+@@ -47,6 +50,10 @@
+ #include "berberis/runtime_primitives/exec_region_elf_backed.h"
+ #endif
+ 
++#ifndef MADV_COLD
++#define MADV_COLD 20
++#endif
++
+ namespace berberis {
+ 
+ // Code pool is an arena used to store fragments of generated code.
+@@ -73,6 +80,22 @@ class CodePool {
+ 
+   // apklayer patch (0167): `align` (a power of two, default 64) is the alignment of the new code; shared stubs use 16.
+   [[nodiscard]] HostCodeAddr Add(MachineCode* code, uint32_t align = 64) {
++    return AddImpl(code, align, nullptr, nullptr);
++  }
++
++  // apklayer patch (r9 coldsplit): Add for code that may be placed in two chunks (MachineCode::has_split): the hot chunk [0, split_at) goes into
++  // this pool as Add does, the cold chunk into `cold_pool` (a different pool: the cold pool). *cold_out receives the cold chunk's address, or
++  // kNullHostCodeAddr when the code was placed in ONE chunk (not split, the cold pool refused, or the two chunks would not reach each other with a
++  // rel32): then the result is exactly what Add returns. The return value is the address of the hot chunk (the region's entry). Both chunks are
++  // allocated before anything is written or published, so a failure of either leaves nothing half installed (an unused cold allocation at the end
++  // of the cold pool is given back).
++  [[nodiscard]] HostCodeAddr AddSplit(MachineCode* code, CodePool* cold_pool, HostCodeAddr* cold_out) {
++    *cold_out = kNullHostCodeAddr;
++    return AddImpl(code, 64, cold_pool, cold_out);
++  }
++
++ private:
++  [[nodiscard]] HostCodeAddr AddImpl(MachineCode* code, uint32_t align, CodePool* cold_pool, HostCodeAddr* cold_out) {
+     stall::Scope stall_scope("codepool", "Add", code->install_size());  // apklayer patch (stall trace): declared before the lock = reports after it is released
+     std::unique_lock<std::mutex> lock(mutex_);  // apklayer patch (itlb): unique_lock, the ahead populate may run after unlock
+     stall_scope.Acquired();
+@@ -101,6 +124,31 @@ class CodePool {
+ 
+     uint32_t size = code->install_size();
+ 
++    // apklayer patch (r9 coldsplit): the cold chunk first (under the cold pool's lock, taken after this pool's: nobody takes them the other way
++    // round), then the hot chunk below sized for the hot part only. The cold chunk starts at an address congruent to split_at modulo 64, so the
++    // translator's 64 byte grid for chain sites holds there too (see MachineCode::SetSplit).
++    std::unique_lock<std::mutex> cold_lock;
++    const uint8_t* cold_dst = nullptr;
++    if (cold_pool != nullptr && cold_pool != this && code->has_split() && align == 64) {
++      cold_lock = std::unique_lock<std::mutex>(cold_pool->mutex_);
++      cold_dst = cold_pool->PlaceColdLocked(code->cold_size(), code->split_at() & 63);
++      // The rel32s between the chunks (and from the cold chunk to the stubs and kEntryExitGeneratedCode) must reach: both pools are in the 2 GiB
++      // code window on x86-64, but an exec region of another origin (tests, a window that failed to reserve) might not be near.
++      if (cold_dst != nullptr && !RegionReaches(cold_dst)) {
++        cold_pool->UnplaceColdLocked(cold_dst, code->cold_size());
++        cold_dst = nullptr;
++      }
++      if (cold_dst == nullptr) {
++        cold_lock.unlock();
++        GetColdSplitStats().fallback_no_cold.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++    code->SetSplitInstall(cold_dst != nullptr);
++    const uint32_t cold_size = cold_dst != nullptr ? code->cold_size() : 0;
++    if (cold_dst != nullptr) {
++      size = code->split_at();  // the hot chunk
++    }
++
+     // apklayer patch (0174): a compact pool (the default pool) first tries the calling thread's lane (PlaceCompact); only a region it
+     // cannot place (large, or the exec region is nearly full, or a non-default alignment) takes the original path below.
+     const uint8_t* result = (compact_ && align == 64) ? PlaceCompact(code, size) : nullptr;
+@@ -122,17 +170,49 @@ class CodePool {
+         // attached (current_address_ still points into it) so previously
+         // installed code stays valid and a later Add can retry.
+         if (!TryResetExecRegion(size)) {
++          if (cold_dst != nullptr) {
++            cold_pool->UnplaceColdLocked(cold_dst, cold_size);  // apklayer patch (r9 coldsplit)
++            cold_pool->PublishTotalSize();
++            code->SetSplitInstall(false);
++          }
+           PublishTotalSize();  // apklayer patch (captests): PlaceCompact may have given a lane back
+           return kNullHostCodeAddr;
+         }
+         // endregion
++        if (cold_dst != nullptr && !RegionReaches(cold_dst)) {
++          // apklayer patch (r9 coldsplit): the fresh exec region is out of rel32 reach of the cold chunk (cannot happen in the code window): one
++          // chunk after all. The region was sized for the hot part only.
++          cold_pool->UnplaceColdLocked(cold_dst, cold_size);
++          cold_pool->PublishTotalSize();
++          cold_dst = nullptr;
++          code->SetSplitInstall(false);
++          size = code->install_size();
++          GetColdSplitStats().fallback_no_cold.fetch_add(1, std::memory_order_relaxed);
++          if (exec_.end() < current_address_ + size && !TryResetExecRegion(size)) {
++            PublishTotalSize();
++            return kNullHostCodeAddr;
++          }
++        }
+       }
+ 
+       result = current_address_;
+       current_address_ += size;
+     }
+ 
+-    code->Install(&exec_, result, &recovery_map_);
++    PrefaultJob cold_job;  // apklayer patch (r9 coldsplit)
++    if (cold_dst != nullptr) {
++      code->InstallSplit(&exec_, result, &cold_pool->exec_, cold_dst, &recovery_map_);
++      cold_pool->PublishTotalSize();
++      cold_job = cold_pool->PrefaultAhead();
++      cold_pool->AdviseColdBehind();
++      GetColdSplitStats().regions.fetch_add(1, std::memory_order_relaxed);
++      GetColdSplitStats().hot_bytes.fetch_add(size, std::memory_order_relaxed);
++      GetColdSplitStats().cold_bytes.fetch_add(cold_size, std::memory_order_relaxed);
++      *cold_out = AsHostCodeAddr(cold_dst);
++      cold_lock.unlock();
++    } else {
++      code->Install(&exec_, result, &recovery_map_);
++    }
+     PublishTotalSize();  // apklayer patch (captests)
+     const PrefaultJob job = PrefaultAhead();  // apklayer patch (0186); itlb: a job only in `unlocked` mode
+ 
+@@ -140,15 +220,73 @@ class CodePool {
+       TRACE("Code pool %p: new size %zu", this, GetTotalSize());
+     }
+ 
+-    if (job.len != 0) {  // apklayer patch (itlb): the huge page allocation/compaction/zeroing does not hold up the other translating threads
++    if (job.len != 0 || cold_job.len != 0) {  // apklayer patch (itlb): the huge page allocation/compaction/zeroing does not hold up the other translating threads
+       lock.unlock();
+-      stall::Scope stall_scope2("prefault", "PrefaultUnlocked", job.len);
+-      prefault::PrefaultRange(job.exec, job.write, job.off, job.len);
++      stall::Scope stall_scope2("prefault", "PrefaultUnlocked", job.len + cold_job.len);
++      if (job.len != 0) prefault::PrefaultRange(job.exec, job.write, job.off, job.len);
++      if (cold_job.len != 0) prefault::PrefaultRange(cold_job.exec, cold_job.write, cold_job.off, cold_job.len);  // apklayer patch (r9 coldsplit)
+     }
+ 
+     return AsHostCodeAddr(result);
+   }
+ 
++  // apklayer patch (r9 coldsplit): the next three are the cold pool's side of AddSplit; each is called with mutex_ held.
++  // Bump allocation of a cold chunk: it starts on the 64 byte line grid plus `skew` (< 64), so that it is congruent to the code offset it has in the
++  // MachineCode (the chain sites were padded for that grid). The pool is not compact: no lane, no packing. nullptr = no space (and no new exec region).
++  const uint8_t* PlaceColdLocked(uint32_t size, uint32_t skew) {
++    const pid_t cur_pid = getpid();
++    if (cur_pid != owner_pid_) {  // fork safety, as in AddImpl
++      ResetExecRegion();
++      owner_pid_ = cur_pid;
++    }
++    for (int attempt = 0; attempt < 2; attempt++) {
++      const uint8_t* start = AlignUp(current_address_, 64) + skew;
++      if (exec_.end() >= start + size) {
++        current_address_ = start + size;
++        return start;
++      }
++      if (!TryResetExecRegion(size + 128)) {
++        return nullptr;
++      }
++    }
++    return nullptr;
++  }
++
++  // Gives back the chunk PlaceColdLocked just returned when nothing was placed after it (else the space is simply left unused).
++  void UnplaceColdLocked(const uint8_t* start, uint32_t size) {
++    if (current_address_ == start + size) {
++      current_address_ = start;
++    }
++  }
++
++  // `madv` setting: whole pages the bump pointer has left behind are advised cold (once per MiB of new pages; a pure hint, never destructive: a
++  // later touch, e.g. a chain-site patch, just brings the page back). RSS only goes down under memory pressure.
++  void AdviseColdBehind() {
++    if (!GetColdSplitConfig().madv || exec_.begin() == nullptr) {
++      return;
++    }
++    constexpr size_t kPage = 4096;
++    constexpr size_t kBatch = size_t{1} << 20;
++    const size_t off = static_cast<size_t>(current_address_ - exec_.begin());
++    const size_t upto = off & ~(kPage - 1);  // the page the bump pointer is in is still written
++    if (upto < cold_advised_ + kBatch) {
++      return;
++    }
++    stall::Scope stall_scope("madv-cold", "ColdPoolAdvise", upto - cold_advised_);
++    madvise(const_cast<uint8_t*>(exec_.begin()) + cold_advised_, upto - cold_advised_, MADV_COLD);  // best effort, errors ignored
++    cold_advised_ = upto;
++  }
++
++  // The whole exec region of this pool is within rel32 reach (with a margin) of `p`.
++  bool RegionReaches(const uint8_t* p) const {
++    constexpr int64_t kReach = (int64_t{1} << 31) - (int64_t{1} << 24);
++    const int64_t a = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
++    const int64_t lo = static_cast<int64_t>(reinterpret_cast<uintptr_t>(exec_.begin()));
++    const int64_t hi = static_cast<int64_t>(reinterpret_cast<uintptr_t>(exec_.end()));
++    return a - lo < kReach && lo - a < kReach && a - hi < kReach && hi - a < kReach;
++  }
++
++ public:
+   // apklayer patch (0174): see PlaceCompact. Called once, right after the pool was created.
+   void EnableCompact() {
+     static std::atomic<unsigned> next_slot{0};
+@@ -180,6 +318,7 @@ class CodePool {
+     exec_.Detach();
+     exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+     current_address_ = exec_.begin();
++    cold_advised_ = 0;  // apklayer patch (r9 coldsplit)
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
+     PublishTotalSize();  // apklayer patch (captests)
+   }
+@@ -211,6 +350,7 @@ class CodePool {
+     exec_.Detach();
+     exec_ = std::move(fresh);
+     current_address_ = exec_.begin();
++    cold_advised_ = 0;  // apklayer patch (r9 coldsplit)
+     prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
+     PublishTotalSize();  // apklayer patch (captests)
+     return true;
+@@ -345,6 +485,7 @@ class CodePool {
+   Lane shared_lane_;
+   ExecRegion exec_;
+   size_t prefaulted_ = 0;  // apklayer patch (0186)
++  size_t cold_advised_ = 0;  // apklayer patch (r9 coldsplit): offset in exec_ up to which AdviseColdBehind has advised
+   const uint8_t* current_address_;
+   // TODO(b/232598137): have recovery map for each region instead!
+   RecoveryMap recovery_map_;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index c9777a2..9782be5 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -331,7 +331,8 @@ class RegionChains {
+     const uintptr_t end = begin + host_size;
+     size_t kept = 0;
+     for (size_t i = 0; i < pending.size(); i++) {
+-      const uintptr_t addr = reinterpret_cast<uintptr_t>(pending[i].disp);
++      // apklayer patch (r9 coldsplit): a site of a cold chunk belongs to the region whose hot chunk contains its owner address
++      const uintptr_t addr = pending[i].owner != 0 ? pending[i].owner : reinterpret_cast<uintptr_t>(pending[i].disp);
+       if (!(begin <= addr && addr + 4 <= end)) {
+         pending[kept++] = pending[i];
+       }
+@@ -755,12 +756,14 @@ class RegionChains {
+     const uintptr_t end = begin + host_size;
+     size_t kept = 0;
+     for (size_t i = 0; i < pending.size(); i++) {
+-      const uintptr_t addr = reinterpret_cast<uintptr_t>(pending[i].disp);
++      // apklayer patch (r9 coldsplit): see OnDiscarded. `site_addr` is where the rel32 really is.
++      const uintptr_t site_addr = reinterpret_cast<uintptr_t>(pending[i].disp);
++      const uintptr_t addr = pending[i].owner != 0 ? pending[i].owner : site_addr;
+       if (begin <= addr && addr + 4 <= end) {
+         SitePtr site = SitePtr::Make();
+         site->disp = pending[i].disp;
+         site->source = pc;  // apklayer patch (0187)
+-        site->region_end = static_cast<HostCodeAddr>(end);  // apklayer patch (0203)
++        site->region_end = pending[i].owner != 0 ? 0 : static_cast<HostCodeAddr>(end);  // apklayer patch (0203); (r9 coldsplit) a cold-chunk site is never the last instruction of its region
+         if (pending[i].target_pc & kIndirectSiteFlag) {
+           // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
+           const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
+@@ -774,7 +777,7 @@ class RegionChains {
+         std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
+         // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
+         // memory that was reused, must never be patched).
+-        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(addr) + 4);
++        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(site_addr) + 4);
+         if (site->disp[-1] == 0xe9 && site->orig_disp == exit_disp) {
+           fresh->push_back(site);
+         }
+diff --git a/runtime_primitives/telemetry_perf_map.cc b/runtime_primitives/telemetry_perf_map.cc
+index d0331cd..8f1df29 100644
+--- a/runtime_primitives/telemetry_perf_map.cc
++++ b/runtime_primitives/telemetry_perf_map.cc
+@@ -19,7 +19,7 @@
+  *   #berberis-perfmap 2 pid=<pid>
+  *   #mod <start> <end> <pgoff> <path>                  every executable file mapping of the process (guest and host libraries)
+  *   <host> <size> <kind> <guest pc> <guest size> <marks> [<name>]
+- *       kind  = lite lite_hot lite_range lite_spec heavy | stub_* (see kNames)
++ *       kind  = lite lite_hot lite_range lite_spec heavy lite_cold | stub_* (see kNames)
+  *       marks = "-" or m0,m1,m2,m3,m4: offsets from <host> where the lite region's sections begin:
+  *               body [0,m0) | recovery exits [m0,m1) | cold exits [m1,m2) | indirect IC miss path [m2,m3) | dispatch tail [m3,m4) | const pool [m4,size)
+  *       a stub has guest pc = the guest pc it belongs to (0 = none), guest size 0, marks "-" and an optional name
+@@ -51,7 +51,7 @@ constexpr size_t kMaxChunks = 512;  // 2 M regions
+ constexpr size_t kMaxStubs = 65536;
+ 
+ // The order of CodeKind.
+-constexpr const char* kNames[] = {"lite",       "lite_hot",      "lite_range",      "lite_spec",       "heavy",
++constexpr const char* kNames[] = {"lite",       "lite_hot",      "lite_range",      "lite_spec",       "heavy",   "lite_cold",
+                                   "stub_dispatch_tail", "stub_mirror", "stub_shared_tail", "stub_resync",   "stub_bl_push",
+                                   "stub_ret",   "stub_dense_miss", "stub_entry",     "stub_host_call",  "stub_guest_call"};
+ static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(CodeKind::kNumKinds), "kNames follows CodeKind");

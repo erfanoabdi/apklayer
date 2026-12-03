@@ -1,0 +1,33 @@
+From 253b9631ca139ed58db52cb9753911081102a13c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:34:36 +0100
+Subject: [PATCH] m7: heavysegv
+
+---
+ .../arm64/heavy_memory_differential_fuzz_tests.cc           | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+index 26b0c86..2d2cf52 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+@@ -61,6 +61,7 @@
+ #include <string>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -96,6 +97,11 @@ alignas(16) uint8_t g_jit_mem_heavy[kScratchBytes];
+ 
+ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+  protected:
++  // apklayer patch (0227): the harness has no fault recovery for a tagged base (no LiteTbiLazyFixup, no retranslation), so the heavy tier must keep
++  // the top-byte masks here (the lite twin does the same with LiteTbiLazySetEnabledForTest(0)).
++  void SetUp() override { HeavyTbiLazySetEnabledForTest(0); }
++  void TearDown() override { HeavyTbiLazySetEnabledForTest(-1); }
++
+   ThreadState state_{};
+   uint64_t seed_ = 0;
+ 

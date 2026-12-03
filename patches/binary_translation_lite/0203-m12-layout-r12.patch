@@ -1,0 +1,187 @@
+From 42f7ed3da8aa33b9461bfc32c97120f154686a15 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: layout-r12
+
+---
+ .../arm64_to_x86_64/lite_translate_region.cc  |  2 +-
+ runtime/arm64/translator_x86_64.cc            | 22 ++++++++++---------
+ runtime_primitives/code_pool_test.cc          |  9 ++++++++
+ .../berberis/runtime_primitives/code_layout.h | 19 +++++++++++++++-
+ .../runtime_primitives/hot_relocate.h         |  6 +++++
+ 5 files changed, 46 insertions(+), 12 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 0affb8d..6ef475a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -369,7 +369,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   // bytes, a constant displacement, no relocation) asks for the line four ahead into L2 (instruction fetch only streams the next line itself,
+   // the rest of a long straight-line run is an L2 miss served from L3, tens of cycles). It never faults, past the region end it warms the
+   // region that follows in the pool, usually the translated successor.
+-  const bool code_prefetch = GetCodeLayout().prefetch;
++  const bool code_prefetch = GetCodeLayout().prefetch && (GetCodeLayout().hotprefetch || !LayoutTranslatingHotCopy());  // apklayer patch (r12 layout)
+   uint32_t next_prefetch = kCodePrefetchFirst;
+ 
+   // ORDER OF THE STEPS PER GUEST INSTRUCTION (the first step that takes the instruction ends the walk; the later ones never see it):
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 5afb76a..6dbbf0d 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -61,6 +61,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_budget.h"  // apklayer patch (capadaptive)
++#include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (r12 layout)
+ #include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (tier fix): TranslationPoolsAtPercentOfCap
+ #include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -224,7 +225,8 @@ static bool CodeGrowthBlocked() {
+ static thread_local bool g_budget_deferred = false;
+ 
+ // apklayer patch (0171): set while a region gears up (it proved hot): the lite code it settles on is installed with the "lite_hot" prefix.
+-static thread_local bool g_installing_hot_region = false;
++// apklayer patch (r12 layout): the flag "a region that proved hot is gearing up" (0171, was a file-local g_installing_hot_region) is LayoutTranslatingHotCopy()
++// in code_layout.h now, so the lite passes can read it too (`nohotprefetch`).
+ 
+ // Exported for testing only.
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAndInstallRegion(
+@@ -291,7 +293,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     // (memory pressure). Report failure so the caller installs an interpreted
+     // entry -- never kill the app over a JIT allocation.
+     HostCodePiece piece =
+-        InstallTranslated(&machine_code, pc, size, g_installing_hot_region ? "lite_hot" : (rolled_back ? "lite_range" : "lite"));  // apklayer patch (0171, 0193)
++        InstallTranslated(&machine_code, pc, size, LayoutTranslatingHotCopy() ? "lite_hot" : (rolled_back ? "lite_range" : "lite"));  // apklayer patch (0171, 0193)
+     if (piece.code == kNullHostCodeAddr) {
+       return {false, {}, 0, {}};
+     }
+@@ -324,7 +326,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   size = stop_pc - pc;
+ 
+   // region digitalis
+-  HostCodePiece range_piece = InstallTranslated(&another_machine_code, pc, size, g_installing_hot_region ? "lite_hot" : "lite_range");  // apklayer patch (0171)
++  HostCodePiece range_piece = InstallTranslated(&another_machine_code, pc, size, LayoutTranslatingHotCopy() ? "lite_hot" : "lite_range");  // apklayer patch (0171)
+   if (range_piece.code == kNullHostCodeAddr) {
+     return {false, {}, 0, {}};
+   }
+@@ -744,11 +746,11 @@ static bool GearUpTranslateEx(GuestAddr pc, bool skip_heavy, HostCodePiece* piec
+     }
+   }
+   if (!success) {
+-    g_installing_hot_region = true;  // apklayer patch (0171): reset right after the call below
++    LayoutTranslatingHotCopy() = true;  // apklayer patch (0171): reset right after the call below
+     LiteTranslateParams params;
+     params.allow_in_region_loops = true;
+     std::tie(success, *piece, *size, *kind) = TryLiteTranslateAndInstallRegion(pc, params);
+-    g_installing_hot_region = false;
++    LayoutTranslatingHotCopy() = false;
+   }
+   // apklayer patch (0194): what the second gear made of this region is remembered for the next run (heavy code, or settled lite code).
+   if (success && !g_tier_memory_no_record && tier_memory::Enabled()) {
+@@ -960,9 +962,9 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+       success = GearUpTranslateEx(pc, false, &host_code_piece, &size, &kind);
+     }
+     if (!tier_direct_heavy) {
+-      g_installing_hot_region = tier_hot_settle;  // apklayer patch (0194): settled lite code of a known hot region starts in the hot pool (0171)
++      LayoutTranslatingHotCopy() = tier_hot_settle;  // apklayer patch (0194): settled lite code of a known hot region starts in the hot pool (0171)
+       std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
+-      g_installing_hot_region = false;
++      LayoutTranslatingHotCopy() = false;
+     }
+   }
+ 
+@@ -1214,11 +1216,11 @@ size_t EagerTranslateRegion(GuestAddr pc, uint64_t* host_bytes, bool* settled, i
+       direct_heavy = true;
+       return;
+     }
+-    g_installing_hot_region = plan.hot_settle;
++    LayoutTranslatingHotCopy() = plan.hot_settle;
+     std::tie(success, piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, plan.params);
+-    g_installing_hot_region = false;
++    LayoutTranslatingHotCopy() = false;
+   });
+-  g_installing_hot_region = false;  // also after a guarded abort
++  LayoutTranslatingHotCopy() = false;  // also after a guarded abort
+   if (!finished || direct_heavy) {
+     cache->AbandonTranslationAndUnlock(pc, entry);  // faulted or gave up (guest code unmapped / rewritten meanwhile), or left to the demand path
+     return 0;
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index 95f5db5..2e9000e 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -232,6 +232,15 @@ TEST(CodePool, ForkResetsExecRegion) {
+ // endregion
+ 
+ // apklayer patch (0174)
++TEST(CodeLayout, ParseHotPrefetch) {  // apklayer patch (r12 layout)
++  EXPECT_TRUE(ParseCodeLayout(nullptr).hotprefetch);  // default: unchanged behaviour
++  EXPECT_FALSE(ParseCodeLayout("nohotprefetch").hotprefetch);
++  EXPECT_TRUE(ParseCodeLayout("nohotprefetch").prefetch);
++  EXPECT_TRUE(ParseCodeLayout("nohotprefetch,hotprefetch").hotprefetch);
++  EXPECT_TRUE(ParseCodeLayout("off").hotprefetch || !ParseCodeLayout("off").prefetch);  // moot without prefetch
++  EXPECT_FALSE(LayoutTranslatingHotCopy());
++}
++
+ TEST(CodeLayout, Parse) {
+   EXPECT_TRUE(ParseCodeLayout(nullptr).lane && ParseCodeLayout(nullptr).prefetch && ParseCodeLayout(nullptr).pack);
+   EXPECT_FALSE(ParseCodeLayout("off").lane || ParseCodeLayout("off").prefetch || ParseCodeLayout("off").pack);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_layout.h b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+index b2ee6f7..b4b5058 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_layout.h
+@@ -28,13 +28,26 @@
+ namespace berberis {
+ 
+ // berberis.code_layout / BERBERIS_CODE_LAYOUT: ON unless `off`. A list (separated by ',' or ' '), evaluated left to right:
+-// on / off set all three; lane, prefetch, pack set one; nolane, noprefetch, nopack clear one. `off,pack` = only packing.
++// on / off set all; lane, prefetch, pack, hotprefetch set one; nolane, noprefetch, nopack, nohotprefetch clear one. `off,pack` = only packing.
+ struct CodeLayoutConfig {
+   bool lane = true;      // every thread bump-allocates its translations from its own 8 KiB chunk of the default pool (CodePool::Add)
+   bool prefetch = true;  // lite regions longer than ~100 bytes carry a `prefetcht1 [rip+256]` every ~200 bytes
+   bool pack = true;      // regions of the default pool start on a 16 byte boundary (a 64 byte line only if a chain site would straddle)
++  // apklayer patch (r12 layout): `nohotprefetch` leaves the code prefetch out of the lite_hot copies (the settled lite code of a region that proved
++  // hot, installed in the dense hot pool in gear-up order, NOT in execution order: the line 256 bytes ahead is the next gear-up, not the successor,
++  // so there the prefetch costs ~7 bytes per ~200 and ~1 instruction per ~50 executed without a reason to help). The first-gear lite code keeps it
++  // (a thread's lane is in translation = first execution order: the next lines ARE the successors). Default true = as before (A/B switch, no
++  // measurement behind it yet). Only matters with `prefetch`.
++  bool hotprefetch = true;
+ };
+ 
++// apklayer patch (r12 layout): set (by the translator driver) while the lite code of a region that proved hot is translated; read by the lite
++// translator for `hotprefetch`. Same thread as the translation (a plain thread_local: the passes run synchronously).
++inline bool& LayoutTranslatingHotCopy() {
++  static thread_local bool hot = false;
++  return hot;
++}
++
+ inline CodeLayoutConfig ParseCodeLayout(const char* value) {
+   CodeLayoutConfig cfg;
+   if (value == nullptr) {
+@@ -67,6 +80,10 @@ inline CodeLayoutConfig ParseCodeLayout(const char* value) {
+       cfg.prefetch = false;
+     } else if (is("nopack")) {
+       cfg.pack = false;
++    } else if (is("hotprefetch")) {
++      cfg.hotprefetch = true;
++    } else if (is("nohotprefetch")) {
++      cfg.hotprefetch = false;
+     }
+     p = end;
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index 6626048..2a3da7b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -176,6 +176,12 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+   bool pages;
+   GetDeadCopyStats().copies.fetch_add(1, std::memory_order_relaxed);
+   GetDeadCopyStats().bytes.fetch_add(size, std::memory_order_relaxed);
++  // apklayer patch (r12 layout): with huge pages and no `coldany` the advised range is the 2 MiB aligned interior of the few pages around ONE copy (see
++  // ColdAdviseRange), which is empty for any copy below 1 MiB: the map below would only grow (up to one node per gear-up: ~83k = 4 MB on Endfield, each
++  // insert under the translation cache's global lock) without ever producing a range. Result identical (counters above are kept, cold_bytes stays 0).
++  if (GetCodePlacement().hugepage && !cfg.cold_any && size < (size_t{1} << 20)) {
++    return;
++  }
+   {
+     std::lock_guard<std::mutex> lock(mutex);
+     pages = map->Add(code, size, &pb, &pe);

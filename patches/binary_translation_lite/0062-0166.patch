@@ -1,0 +1,957 @@
+From c899f71344aa959e333aaa33e2b2087e5434e5a7 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0166
+
+---
+ .../lite_translate_region_exec_tests.cc       |  14 +-
+ .../lite_translator_integer_ctrl.inc          |   4 +-
+ runtime/arm64/func_map.cc                     | 526 ++++++++++++++++++
+ runtime/arm64/func_map.h                      |  73 +++
+ runtime/arm64/func_map_test.cc                | 239 ++++++++
+ runtime/arm64/translator_x86_64.cc            |   5 +-
+ 6 files changed, 856 insertions(+), 5 deletions(-)
+ create mode 100644 runtime/arm64/func_map.cc
+ create mode 100644 runtime/arm64/func_map.h
+ create mode 100644 runtime/arm64/func_map_test.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index a0aa70b..31303af 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -5138,7 +5138,8 @@ class Arm64LiteInlineLeafTest : public Arm64LiteTranslateRegionTest {
+                    uint32_t end_words,
+                    uint32_t expect_stop_words,
+                    uint32_t expect_pc_words,
+-                   const std::string& name) {
++                   const std::string& name,
++                   uint32_t inline_end_words = 0) {  // apklayer patch (0166): inline_end_pc in words, 0 = unset
+     const GuestAddr start = ToGuestAddr(code.data());
+     MachineCode mc;
+     auto [ok, stop] = TryLiteTranslateRegion(start,
+@@ -5147,7 +5148,8 @@ class Arm64LiteInlineLeafTest : public Arm64LiteTranslateRegionTest {
+                                                                  .allow_dispatch = false,
+                                                                  .lite_inline_leaf = inline_on,
+                                                                  .lite_inline_max_insns = max_insns,
+-                                                                 .lite_inline_max_span = max_span});
++                                                                 .lite_inline_max_span = max_span,
++                                                                 .inline_end_pc = inline_end_words ? start + 4 * inline_end_words : 0});
+     ASSERT_TRUE(ok) << name;
+     EXPECT_EQ(stop, start + 4 * expect_stop_words) << name;
+     HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
+@@ -5190,6 +5192,14 @@ class Arm64LiteInlineLeafTest : public Arm64LiteTranslateRegionTest {
+   uint64_t buf_[2];
+ };
+ 
++// apklayer patch (0166): end_pc clamped to a function entry before the callee (words 0-3 = the caller): the callee is inlined only when
++// inline_end_pc covers it.
++TEST_F(Arm64LiteInlineLeafTest, CalleePastClampedEnd) {
++  const std::vector<uint32_t> code = Around({0x91002800u /* add x0,x0,#10 */, kRetX30});
++  CheckRegion(code, true, 24, 16384, 4, 6, 6, "clamped, inline_end_pc set", 6);
++  CheckRegion(code, true, 24, 16384, 4, 2, 4, "clamped, no inline_end_pc");
++}
++
+ TEST_F(Arm64LiteInlineLeafTest, AcceptanceTable) {
+   struct Callee {
+     const char* name;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 15429d3..3b35eda 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -572,7 +572,9 @@
+     const uint32_t* code = ToHostAddr<const uint32_t>(target);
+     uint32_t n = 0;  // instructions of the callee, RET included
+     for (;;) {
+-      if (n >= params_.lite_inline_max_insns || target + 4ull * (n + 1) > params_.end_pc) return false;
++      // apklayer patch (0166): the callee body may extend past a function-entry clamped end_pc, up to inline_end_pc.
++      const GuestAddr callee_limit = params_.inline_end_pc > params_.end_pc ? params_.inline_end_pc : params_.end_pc;
++      if (n >= params_.lite_inline_max_insns || target + 4ull * (n + 1) > callee_limit) return false;
+       const uint32_t w = code[n++];
+       if (w == kRetX30) break;
+       if (!IsInlinableLeafInsn(w)) return false;
+diff --git a/runtime/arm64/func_map.cc b/runtime/arm64/func_map.cc
+new file mode 100644
+index 0000000..5ccfc81
+--- /dev/null
++++ b/runtime/arm64/func_map.cc
+@@ -0,0 +1,526 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0166): see func_map.h.
++#include "func_map.h"
++
++#include <elf.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/maps_snapshot.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kMaxEntries = 4u << 20;  // per library (16 MB of table)
++constexpr uint32_t kMaxLibs = 128;
++constexpr uint32_t kMaxNeg = 64;
++constexpr uint64_t kMaxTableBytesTotal = 96u << 20;
++constexpr uint32_t kMaxCallScanInsns = 4096;
++constexpr uint32_t kCacheMagic = 0x314d4642;  // "BFM1"
++
++struct Lib {
++  uintptr_t lo, hi, bias;
++  const uint32_t* v;
++  uint32_t n;
++};
++struct Neg {
++  uintptr_t lo, hi;
++};
++
++std::mutex g_mu;
++Lib g_libs[kMaxLibs];
++uint32_t g_nlibs = 0;
++Neg g_neg[kMaxNeg];
++uint32_t g_neg_next = 0;
++uint64_t g_build_ns = 0;
++uint64_t g_last_update_ns = 0;
++uint64_t g_table_bytes = 0;
++std::atomic<int> g_override{-1};
++
++uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
++}
++
++bool Enabled() {
++  int o = g_override.load(std::memory_order_relaxed);
++  if (o >= 0) return o != 0;
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_FUNC_MAP", "berberis.func_map");
++    const char* s = config.get();
++    return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++  }();
++  return on;
++}
++
++uint64_t BudgetNs() {
++  static const uint64_t v = []() -> uint64_t {
++    static const ConfigStr config("BERBERIS_FUNC_MAP_BUDGET_MS", "berberis.func_map_budget_ms");
++    const char* s = config.get();
++    char* end = nullptr;
++    unsigned long ms = (s != nullptr && *s != '\0') ? strtoul(s, &end, 10) : 400;
++    return (s != nullptr && *s != '\0' && *end != '\0') ? 400000000ull : uint64_t(ms) * 1000000ull;
++  }();
++  return v;
++}
++
++// Reads from our own address space; EFAULT instead of a signal when the range is not mapped/readable.
++bool SafeRead(uintptr_t addr, void* dst, size_t n) {
++  size_t done = 0;
++  while (done < n) {
++    iovec local{static_cast<char*>(dst) + done, n - done};
++    iovec remote{reinterpret_cast<void*>(addr + done), n - done};
++    ssize_t k = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
++    if (k <= 0) return false;
++    done += static_cast<size_t>(k);
++  }
++  return true;
++}
++
++uint64_t Mix(uint64_t h, uint64_t w) {
++  h ^= w;
++  h *= 0x9e3779b97f4a7c15ull;
++  return (h << 29) | (h >> 35);
++}
++
++uint64_t HashBytes(uint64_t h, const void* data, size_t n) {
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  for (; n >= 8; n -= 8, p += 8) {
++    uint64_t w;
++    memcpy(&w, p, 8);
++    h = Mix(h, w);
++  }
++  uint64_t w = n;
++  memcpy(&w, p, n);  // n < 8: low bytes (the length is mixed in the first call below)
++  return Mix(Mix(h, n), w);
++}
++
++uint64_t HashStr(const char* s) { return HashBytes(0x1234567ull, s, strlen(s)); }
++
++// Size in bytes of a DW_EH_PE value encoding (0 = unsupported).
++uint32_t EncSize(uint8_t enc) {
++  switch (enc & 0x0f) {
++    case 0x02: case 0x0a: return 2;
++    case 0x03: case 0x0b: return 4;
++    case 0x04: case 0x0c: return 8;
++    default: return 0;
++  }
++}
++
++struct ExecSeg {
++  uint64_t lo, hi;  // vaddr
++};
++
++// Parses the image at base: fills bias, runtime range, and the table (sorted, unique, vaddr offsets of the entries inside executable
++// segments). *cached_map != nullptr when the table is a read-only file mapping (do not free).
++struct Built {
++  uintptr_t lo = 0, hi = 0, bias = 0;
++  const uint32_t* v = nullptr;
++  uint32_t n = 0;
++};
++
++bool KeepEntry(const std::vector<ExecSeg>& xs, uint64_t va) {
++  if ((va & 3) != 0) return false;
++  for (const ExecSeg& s : xs) {
++    if (va >= s.lo && va < s.hi) return true;
++  }
++  return false;
++}
++
++// DT_* value to a vaddr: bionic leaves d_ptr unrelocated, glibc/musl may relocate them; an absolute pointer is at least the load base.
++uint64_t DynToVaddr(uint64_t v, uintptr_t base, uintptr_t bias) { return v >= base ? v - bias : v; }
++
++// Function symbols of the dynamic symbol table (fallback when there is no eh_frame_hdr table).
++void ReadDynsym(uintptr_t base, uintptr_t bias, const Elf64_Phdr& dyn, const std::vector<ExecSeg>& xs, std::vector<uint32_t>* out) {
++  if (dyn.p_filesz < sizeof(Elf64_Dyn) || dyn.p_filesz > (1u << 16)) return;
++  std::vector<Elf64_Dyn> d(dyn.p_filesz / sizeof(Elf64_Dyn));
++  if (!SafeRead(bias + dyn.p_vaddr, d.data(), d.size() * sizeof(Elf64_Dyn))) return;
++  uint64_t symtab = 0, hash = 0, gnu_hash = 0;
++  for (const Elf64_Dyn& e : d) {
++    if (e.d_tag == DT_NULL) break;
++    if (e.d_tag == DT_SYMTAB) symtab = e.d_un.d_ptr;
++    if (e.d_tag == DT_HASH) hash = e.d_un.d_ptr;
++    if (e.d_tag == DT_GNU_HASH) gnu_hash = e.d_un.d_ptr;
++    if (e.d_tag == DT_SYMENT && e.d_un.d_val != sizeof(Elf64_Sym)) return;
++  }
++  if (symtab == 0) return;
++  uint64_t nsyms = 0;
++  if (hash != 0) {
++    uint32_t h[2];
++    if (!SafeRead(bias + DynToVaddr(hash, base, bias), h, sizeof(h))) return;
++    nsyms = h[1];  // nchain
++  } else if (gnu_hash != 0) {
++    const uintptr_t g = bias + DynToVaddr(gnu_hash, base, bias);
++    uint32_t h[4];  // nbuckets, symoffset, bloom_size, bloom_shift
++    if (!SafeRead(g, h, sizeof(h)) || h[0] == 0 || h[0] > (1u << 20) || h[2] > (1u << 20)) return;
++    std::vector<uint32_t> buckets(h[0]);
++    if (!SafeRead(g + 16 + 8ull * h[2], buckets.data(), 4ull * h[0])) return;
++    uint32_t last = 0;
++    for (uint32_t b : buckets) last = std::max(last, b);
++    if (last < h[1]) {
++      nsyms = h[1];
++    } else {
++      const uintptr_t chains = g + 16 + 8ull * h[2] + 4ull * h[0];
++      for (;;) {  // the chain of the highest bucket ends at the entry with bit 0 set
++        uint32_t c;
++        if (last - h[1] > kMaxEntries || !SafeRead(chains + 4ull * (last - h[1]), &c, 4)) return;
++        last++;
++        if (c & 1) break;
++      }
++      nsyms = last;
++    }
++  } else {
++    return;
++  }
++  if (nsyms == 0 || nsyms > kMaxEntries) return;
++  const uintptr_t sym_addr = bias + DynToVaddr(symtab, base, bias);
++  std::vector<Elf64_Sym> syms(std::min<uint64_t>(nsyms, 4096));
++  for (uint64_t i = 0; i < nsyms; i += syms.size()) {
++    size_t k = static_cast<size_t>(std::min<uint64_t>(syms.size(), nsyms - i));
++    if (!SafeRead(sym_addr + i * sizeof(Elf64_Sym), syms.data(), k * sizeof(Elf64_Sym))) return;
++    for (size_t j = 0; j < k; j++) {
++      const Elf64_Sym& s = syms[j];
++      if (ELF64_ST_TYPE(s.st_info) == STT_FUNC && s.st_shndx != SHN_UNDEF && s.st_value != 0 && s.st_value <= 0xffffffffu &&
++          KeepEntry(xs, s.st_value)) {
++        out->push_back(static_cast<uint32_t>(s.st_value));
++      }
++    }
++  }
++}
++
++struct CacheHeader {
++  uint32_t magic;
++  uint32_t n;
++  uint64_t key;
++};
++
++void CachePath(const char* dir, const char* path, uint64_t key, char* out, size_t cap) {
++  snprintf(out, cap, "%s/%016llx-%016llx.fm", dir, static_cast<unsigned long long>(HashStr(path)), static_cast<unsigned long long>(key));
++}
++
++const uint32_t* CacheLoad(const char* dir, const char* path, uint64_t key, uint32_t* n_out) {
++  char name[512];
++  CachePath(dir, path, key, name, sizeof(name));
++  int fd = open(name, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return nullptr;
++  struct stat st;
++  CacheHeader h;
++  const uint32_t* result = nullptr;
++  if (fstat(fd, &st) == 0 && st.st_size > static_cast<off_t>(sizeof(h)) && pread(fd, &h, sizeof(h), 0) == sizeof(h) &&
++      h.magic == kCacheMagic && h.key == key && h.n > 0 && h.n <= kMaxEntries &&
++      static_cast<uint64_t>(st.st_size) == sizeof(h) + 4ull * h.n) {
++    void* m = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    if (m != MAP_FAILED) {
++      const uint32_t* v = reinterpret_cast<const uint32_t*>(static_cast<const char*>(m) + sizeof(h));
++      bool sorted = true;
++      for (uint32_t i = 1; i < h.n && sorted; i++) sorted = v[i - 1] < v[i];
++      if (sorted) {
++        result = v;
++        *n_out = h.n;
++      } else {
++        munmap(m, st.st_size);
++      }
++    }
++  }
++  close(fd);
++  return result;
++}
++
++void CacheStore(const char* dir, const char* path, uint64_t key, const uint32_t* v, uint32_t n) {
++  mkdir(dir, 0700);
++  char name[512], tmp[544];
++  CachePath(dir, path, key, name, sizeof(name));
++  snprintf(tmp, sizeof(tmp), "%s.%d", name, static_cast<int>(getpid()));
++  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++  if (fd < 0) return;
++  CacheHeader h{kCacheMagic, n, key};
++  bool ok = write(fd, &h, sizeof(h)) == static_cast<ssize_t>(sizeof(h)) && write(fd, v, 4ull * n) == static_cast<ssize_t>(4ull * n);
++  close(fd);
++  if (!ok || rename(tmp, name) != 0) unlink(tmp);
++}
++
++const char* CacheDir(const char* override_dir, char* buf, size_t cap) {
++  if (override_dir != nullptr) return override_dir;
++  static const ConfigStr config("BERBERIS_FUNC_MAP_DIR", "berberis.func_map_dir");
++  const char* d = config.get();
++  if (d != nullptr && *d != '\0') return d;
++  const char* priv = GetAppPrivateDir();
++  if (priv == nullptr || *priv == '\0') return nullptr;
++  snprintf(buf, cap, "%s/berberis_func_map", priv);
++  return buf;
++}
++
++bool BuildImage(uintptr_t base, const char* path, const char* cache_dir_override, Built* out) {
++  Elf64_Ehdr eh;
++  if (!SafeRead(base, &eh, sizeof(eh)) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
++      eh.e_machine != EM_AARCH64 || eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 || eh.e_phnum > 64 ||
++      eh.e_phoff > 4096) {
++    return false;
++  }
++  std::vector<Elf64_Phdr> ph(eh.e_phnum);
++  if (!SafeRead(base + eh.e_phoff, ph.data(), ph.size() * sizeof(Elf64_Phdr))) return false;
++  uint64_t min_va = ~0ull, max_va = 0;
++  std::vector<ExecSeg> xs;
++  const Elf64_Phdr *hdr_ph = nullptr, *dyn_ph = nullptr;
++  for (const Elf64_Phdr& p : ph) {
++    if (p.p_type == PT_LOAD) {
++      min_va = std::min<uint64_t>(min_va, p.p_vaddr & ~0xfffull);
++      max_va = std::max<uint64_t>(max_va, p.p_vaddr + p.p_memsz);
++      if ((p.p_flags & PF_X) != 0 && xs.size() < 16) xs.push_back({p.p_vaddr, p.p_vaddr + p.p_memsz});
++    } else if (p.p_type == PT_GNU_EH_FRAME) {
++      hdr_ph = &p;
++    } else if (p.p_type == PT_DYNAMIC) {
++      dyn_ph = &p;
++    }
++  }
++  if (min_va == ~0ull || xs.empty() || max_va > 0xffffffffull || max_va <= min_va) return false;
++  const uintptr_t bias = base - static_cast<uintptr_t>(min_va);
++  uint64_t key = Mix(HashBytes(0x5eedull, ph.data(), ph.size() * sizeof(Elf64_Phdr)), max_va);
++
++  std::vector<uint32_t> v;
++  uint32_t fde_count = 0;
++  if (hdr_ph != nullptr && hdr_ph->p_filesz >= 12 && hdr_ph->p_vaddr <= 0xffffffffull) {
++    uint8_t h[16];
++    const uintptr_t hdr = bias + hdr_ph->p_vaddr;
++    if (SafeRead(hdr, h, sizeof(h)) && h[0] == 1 && h[3] == 0x3b /* datarel | sdata4 */ && EncSize(h[1]) != 0 && EncSize(h[2]) != 0) {
++      const uint32_t cnt_off = 4 + EncSize(h[1]);
++      uint64_t count = 0;
++      uint8_t cb[8] = {};
++      if (cnt_off + EncSize(h[2]) <= hdr_ph->p_filesz && SafeRead(hdr + cnt_off, cb, EncSize(h[2]))) {
++        memcpy(&count, cb, EncSize(h[2]));
++        const uint64_t tab_off = cnt_off + EncSize(h[2]);
++        if (count <= kMaxEntries && tab_off + 8 * count <= hdr_ph->p_filesz) {
++          fde_count = static_cast<uint32_t>(count);
++          key = Mix(Mix(key, count), hdr_ph->p_vaddr);
++          std::vector<int32_t> chunk(8192);  // (initial location, fde address) pairs
++          v.reserve(fde_count);
++          for (uint64_t i = 0; i < count && fde_count != 0xffffffffu; i += 4096) {
++            const size_t k = static_cast<size_t>(std::min<uint64_t>(4096, count - i));
++            if (!SafeRead(hdr + tab_off + 8 * i, chunk.data(), 8 * k)) {
++              fde_count = 0xffffffffu;  // unreadable: no table
++              break;
++            }
++            key = HashBytes(key, chunk.data(), 8 * k);
++            for (size_t j = 0; j < k; j++) {
++              const int64_t va = static_cast<int64_t>(hdr_ph->p_vaddr) + chunk[2 * j];
++              if (va > 0 && KeepEntry(xs, static_cast<uint64_t>(va))) v.push_back(static_cast<uint32_t>(va));
++            }
++          }
++          if (fde_count == 0xffffffffu) v.clear();
++        }
++      }
++    }
++  }
++  const bool from_dynsym = v.empty() && dyn_ph != nullptr;
++  uint32_t n = 0;
++  const uint32_t* table = nullptr;
++  char dirbuf[400];
++  const char* dir = CacheDir(cache_dir_override, dirbuf, sizeof(dirbuf));
++  if (from_dynsym) {
++    // The key of a symbol table build must also change when the symbols do: hash the table itself (below).
++    ReadDynsym(base, bias, *dyn_ph, xs, &v);
++  }
++  if (v.empty()) return false;
++  if (!std::is_sorted(v.begin(), v.end())) std::sort(v.begin(), v.end());
++  v.erase(std::unique(v.begin(), v.end()), v.end());
++  key = Mix(HashBytes(key, v.data(), 4ull * v.size()), from_dynsym);
++  // Cache: the key covers the program headers and every entry read, so a hit has the same content as the table just built; mapping it
++  // costs nothing (the pages are shared and file backed) and the heap copy is dropped.
++  if (dir != nullptr && path != nullptr) {
++    table = CacheLoad(dir, path, key, &n);
++    if (table != nullptr && n != v.size()) table = nullptr;
++  }
++  if (table == nullptr) {
++    uint32_t* copy = new uint32_t[v.size()];  // lives as long as the process
++    memcpy(copy, v.data(), 4 * v.size());
++    table = copy;
++    n = static_cast<uint32_t>(v.size());
++    if (dir != nullptr && path != nullptr && n >= 256) CacheStore(dir, path, key, table, n);
++  }
++  out->lo = base;
++  out->hi = bias + static_cast<uintptr_t>(max_va);
++  out->bias = bias;
++  out->v = table;
++  out->n = n;
++  return true;
++}
++
++// Called with g_mu held.
++bool AddLib(const Built& b) {
++  if (g_nlibs >= kMaxLibs || g_table_bytes + 4ull * b.n > kMaxTableBytesTotal) return false;
++  g_libs[g_nlibs++] = {b.lo, b.hi, b.bias, b.v, b.n};
++  g_table_bytes += 4ull * b.n;
++  return true;
++}
++
++void AddNeg(uintptr_t lo, uintptr_t hi) {
++  g_neg[g_neg_next++ % kMaxNeg] = {lo, hi};
++}
++
++const Lib* FindLib(uintptr_t pc) {
++  for (uint32_t i = 0; i < g_nlibs; i++) {
++    if (pc >= g_libs[i].lo && pc < g_libs[i].hi) return &g_libs[i];
++  }
++  return nullptr;
++}
++
++bool InNeg(uintptr_t pc) {
++  for (const Neg& n : g_neg) {
++    if (pc >= n.lo && pc < n.hi) return true;
++  }
++  return false;
++}
++
++// Called with g_mu held. Finds (or builds) the table of the library containing pc.
++const Lib* Resolve(uintptr_t pc) {
++  if (const Lib* l = FindLib(pc)) return l;
++  if (InNeg(pc)) return nullptr;
++  if (g_build_ns >= BudgetNs() || g_nlibs >= kMaxLibs) return nullptr;
++  const uint64_t t0 = NowNs();
++  MapsSnapshot* snap = MapsSnapshot::GetInstance();
++  if (!snap->GetMappedObjectRecord(pc).has_value() && t0 - g_last_update_ns > 20000000ull) {
++    g_last_update_ns = t0;  // at most one /proc/self/maps read per 20 ms (JIT code misses every time)
++    snap->Update();
++  }
++  const auto rec = snap->GetMappedObjectRecord(pc);
++  if (!rec.has_value()) {
++    AddNeg(pc & ~uintptr_t{0xfff}, (pc & ~uintptr_t{0xfff}) + 0x1000);
++    return nullptr;
++  }
++  char path[256];
++  snprintf(path, sizeof(path), "%s", rec->pathname.c_str());
++  const uintptr_t rec_lo = rec->start, rec_hi = rec->end;
++  if (path[0] != '/') {
++    AddNeg(rec_lo, rec_hi);  // anonymous, [stack], [anon:...]: JIT and runtime code
++    return nullptr;
++  }
++  uintptr_t lo = rec_lo;
++  for (int i = 0; i < 16 && lo > 0; i++) {  // the ELF header is in the lowest mapping of the file
++    auto prev = snap->GetMappedObjectRecord(lo - 1);
++    if (!prev.has_value() || strcmp(prev->pathname.c_str(), path) != 0) break;
++    lo = prev->start;
++  }
++  Built b;
++  const Lib* result = nullptr;
++  if (BuildImage(lo, path, nullptr, &b) && pc >= b.lo && pc < b.hi && AddLib(b)) {
++    result = &g_libs[g_nlibs - 1];
++  } else {
++    AddNeg(rec_lo, rec_hi);
++  }
++  g_build_ns += NowNs() - t0;
++  return result;
++}
++
++bool LookupInTable(const Lib& l, uintptr_t pc, FuncRange* out) {
++  if (pc < l.bias || pc - l.bias > 0xffffffffull) return false;
++  const uint32_t off = static_cast<uint32_t>(pc - l.bias);
++  const uint32_t* it = std::upper_bound(l.v, l.v + l.n, off);
++  out->start = it == l.v ? 0 : l.bias + it[-1];
++  out->next = it == l.v + l.n ? 0 : l.bias + *it;
++  return true;
++}
++
++}  // namespace
++
++bool FuncMapLookup(GuestAddr pc, FuncRange* out) {
++  if (!Enabled()) return false;
++  std::unique_lock<std::mutex> lock(g_mu, std::try_to_lock);
++  if (!lock.owns_lock()) return false;
++  const Lib* l = Resolve(pc);
++  return l != nullptr && LookupInTable(*l, pc, out);
++}
++
++GuestAddr FuncMapClampEnd(GuestAddr pc, GuestAddr end_pc) {
++  FuncRange r;
++  if (!FuncMapLookup(pc, &r) || r.next == 0 || r.next <= pc) return end_pc;
++  return r.next < end_pc ? r.next : end_pc;
++}
++
++FuncKind FuncMapKind(GuestAddr pc) {
++  FuncRange r;
++  if (!FuncMapLookup(pc, &r)) return FuncKind::kUnknown;
++  return r.start == pc ? FuncKind::kEntry : FuncKind::kInterior;
++}
++
++uint32_t FuncMapCallTargets(GuestAddr entry, GuestAddr* out, uint32_t max) {
++  FuncRange r;
++  if (max == 0 || !FuncMapLookup(entry, &r) || r.start != entry) return 0;
++  GuestAddr end = r.next != 0 ? r.next : entry + 4ull * kMaxCallScanInsns;
++  end = std::min<GuestAddr>(end, entry + 4ull * kMaxCallScanInsns);
++  std::vector<uint32_t> code((end - entry) / 4);
++  if (code.empty() || !SafeRead(entry, code.data(), 4 * code.size())) return 0;
++  GuestAddr cand[64];
++  uint32_t nc = 0;
++  for (size_t i = 0; i < code.size() && nc < 64; i++) {
++    const uint32_t w = code[i];
++    const bool bl = (w & 0xfc000000u) == 0x94000000u, b = (w & 0xfc000000u) == 0x14000000u;
++    if (!bl && !b) continue;
++    int64_t imm = static_cast<int64_t>(w & 0x03ffffffu);
++    if (imm & 0x02000000) imm -= 0x04000000;
++    const GuestAddr target = entry + 4 * i + static_cast<GuestAddr>(imm * 4);
++    if (b && target >= entry && target < end) continue;  // a jump inside the function
++    if (std::find(cand, cand + nc, target) == cand + nc) cand[nc++] = target;
++  }
++  uint32_t written = 0;
++  for (uint32_t i = 0; i < nc && written < max; i++) {
++    if (FuncMapKind(cand[i]) == FuncKind::kEntry) out[written++] = cand[i];
++  }
++  return written;
++}
++
++void FuncMapRegisterForTesting(GuestAddr lo, GuestAddr hi, GuestAddr bias, const uint32_t* offsets, uint32_t n) {
++  std::lock_guard<std::mutex> lock(g_mu);
++  uint32_t* copy = new uint32_t[n ? n : 1];
++  memcpy(copy, offsets, 4ull * n);
++  AddLib({lo, hi, bias, copy, n});
++}
++
++void FuncMapResetForTesting() {
++  std::lock_guard<std::mutex> lock(g_mu);
++  g_nlibs = 0;  // tables leak on purpose (tests only)
++  g_neg_next = 0;
++  memset(g_neg, 0, sizeof(g_neg));
++  g_build_ns = 0;
++  g_last_update_ns = 0;
++  g_table_bytes = 0;
++}
++
++bool FuncMapLoadImageForTesting(GuestAddr base, const char* path, const char* cache_dir) {
++  std::lock_guard<std::mutex> lock(g_mu);
++  Built b;
++  return BuildImage(base, path, cache_dir, &b) && AddLib(b);
++}
++
++void FuncMapOverrideForTesting(int on) { g_override.store(on, std::memory_order_relaxed); }
++
++}  // namespace berberis
+diff --git a/runtime/arm64/func_map.h b/runtime/arm64/func_map.h
+new file mode 100644
+index 0000000..1dc970b
+--- /dev/null
++++ b/runtime/arm64/func_map.h
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_ARM64_FUNC_MAP_H_
++#define BERBERIS_RUNTIME_ARM64_FUNC_MAP_H_
++
++// apklayer patch (0166): function-entry map. For every mapped executable ELF library (arm64 guest code) a sorted table of function start
++// addresses is built lazily, the first time a translation asks about an address inside it: the FDE initial locations of .eh_frame_hdr
++// (already sorted by the linker; Unity/IL2CPP libraries have 100k+), or, when the library has none, its dynsym STT_FUNC symbols. Entries
++// outside executable PT_LOAD segments are dropped (obfuscated/garbage tables). The table is persisted in a per-app file keyed by path and
++// content hash (berberis_func_map/<path hash>-<content hash>.fm under the app private dir or BERBERIS_FUNC_MAP_DIR) and mmapped from there
++// by later runs.
++//
++// EVERY answer is a heuristic: callers must stay correct when the map says "unknown", is stale (library unmapped and replaced) or wrong.
++// "Unknown" (0 / kUnknown) is the answer for JIT/anonymous code, libraries without a usable table, APK-embedded libraries, a busy map lock
++// (try_lock only: never blocks, so a forked child that inherited the lock held simply runs without the map), an exhausted budget
++// (BERBERIS_FUNC_MAP_BUDGET_MS, default 400 ms of table building per process), and berberis.func_map=off (env BERBERIS_FUNC_MAP=off, also 0).
++//
++// Users: translator_x86_64.cc bounds lite and heavy regions at the next entry (FuncMapClampEnd). Speculative translation (0140) can drop
++// fall-through candidates that are interior (FuncMapKind) and add the call graph neighbours of a function (FuncMapCallTargets); the tiering
++// policy (0147) can size a region against its function (FuncMapLookup).
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++struct FuncRange {
++  GuestAddr start;  // greatest entry <= pc, 0 if pc is below the first entry
++  GuestAddr next;   // smallest entry > pc, 0 if there is none in the library
++};
++
++// True (and *out set) when pc lies in a library with a table.
++bool FuncMapLookup(GuestAddr pc, FuncRange* out);
++
++// min(end_pc, next entry after pc). end_pc itself when unknown or off. Never returns a value <= pc.
++GuestAddr FuncMapClampEnd(GuestAddr pc, GuestAddr end_pc);
++
++enum class FuncKind { kUnknown = 0, kEntry = 1, kInterior = 2 };
++FuncKind FuncMapKind(GuestAddr pc);
++
++// Direct call/tail-call neighbours of the function starting at `entry` (it must be an entry): targets of BL, and of B leaving the function,
++// that are themselves entries; decoded from at most the first 4096 instructions of [entry, next entry), deduplicated, in code order. Returns
++// the number written (<= max). 0 when unknown.
++uint32_t FuncMapCallTargets(GuestAddr entry, GuestAddr* out, uint32_t max);
++
++// ---- testing seams ----
++// Registers a library range with an explicit table of vaddr offsets (relative to bias; sorted, unique); the table is copied.
++void FuncMapRegisterForTesting(GuestAddr lo, GuestAddr hi, GuestAddr bias, const uint32_t* offsets, uint32_t n);
++// Forgets everything registered or learned.
++void FuncMapResetForTesting();
++// Builds the table of the ELF image at base (as discovery does) and registers it. cache_dir may be null (no file).
++bool FuncMapLoadImageForTesting(GuestAddr base, const char* path, const char* cache_dir);
++// 1 = on, 0 = off, -1 = follow the setting.
++void FuncMapOverrideForTesting(int on);
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_ARM64_FUNC_MAP_H_
+diff --git a/runtime/arm64/func_map_test.cc b/runtime/arm64/func_map_test.cc
+new file mode 100644
+index 0000000..3f29e31
+--- /dev/null
++++ b/runtime/arm64/func_map_test.cc
+@@ -0,0 +1,239 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0166): tests of the function-entry map.
++#include "func_map.h"
++
++#include <dirent.h>
++#include <elf.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "gtest/gtest.h"
++
++namespace berberis {
++
++namespace {
++
++class FuncMapTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    FuncMapResetForTesting();
++    FuncMapOverrideForTesting(1);
++  }
++  void TearDown() override {
++    FuncMapResetForTesting();
++    FuncMapOverrideForTesting(-1);
++  }
++
++  // A minimal AArch64 ELF image: one executable PT_LOAD [0, size), PT_GNU_EH_FRAME at vaddr hdr_va with the given FDE initial locations.
++  static std::vector<uint8_t> MakeImage(size_t size, uint32_t hdr_va, const std::vector<int64_t>& locs) {
++    std::vector<uint8_t> img(size + 4096);
++    uint8_t* p = img.data();
++    Elf64_Ehdr eh = {};
++    memcpy(eh.e_ident, ELFMAG, SELFMAG);
++    eh.e_ident[EI_CLASS] = ELFCLASS64;
++    eh.e_machine = EM_AARCH64;
++    eh.e_phoff = sizeof(Elf64_Ehdr);
++    eh.e_phentsize = sizeof(Elf64_Phdr);
++    eh.e_phnum = 2;
++    memcpy(p, &eh, sizeof(eh));
++    Elf64_Phdr load = {};
++    load.p_type = PT_LOAD;
++    load.p_flags = PF_R | PF_X;
++    load.p_memsz = load.p_filesz = size;
++    Elf64_Phdr hdr = {};
++    hdr.p_type = PT_GNU_EH_FRAME;
++    hdr.p_vaddr = hdr.p_offset = hdr_va;
++    hdr.p_filesz = hdr.p_memsz = 12 + 8 * locs.size();
++    memcpy(p + sizeof(eh), &load, sizeof(load));
++    memcpy(p + sizeof(eh) + sizeof(load), &hdr, sizeof(hdr));
++    uint8_t* h = p + hdr_va;
++    h[0] = 1;
++    h[1] = 0x1b;  // eh_frame_ptr: pcrel sdata4
++    h[2] = 0x03;  // fde_count: udata4
++    h[3] = 0x3b;  // table: datarel sdata4
++    uint32_t count = static_cast<uint32_t>(locs.size());
++    memcpy(h + 8, &count, 4);
++    for (size_t i = 0; i < locs.size(); i++) {
++      int32_t loc = static_cast<int32_t>(locs[i] - hdr_va);
++      memcpy(h + 12 + 8 * i, &loc, 4);
++    }
++    return img;
++  }
++};
++
++TEST_F(FuncMapTest, ImageTableLookupAndClamp) {
++  // 0x1002 is misaligned and 0x3000 lies outside the executable segment: both dropped.
++  std::vector<uint8_t> img = MakeImage(0x2000, 0x1000, {0x100, 0x140, 0x1002, 0x1c0, 0x3000});
++  const GuestAddr base = reinterpret_cast<GuestAddr>(img.data());
++  ASSERT_TRUE(FuncMapLoadImageForTesting(base, "/test/libfoo.so", nullptr));
++
++  FuncRange r;
++  ASSERT_TRUE(FuncMapLookup(base + 0x150, &r));
++  EXPECT_EQ(r.start, base + 0x140);
++  EXPECT_EQ(r.next, base + 0x1c0);
++  ASSERT_TRUE(FuncMapLookup(base + 0x20, &r));
++  EXPECT_EQ(r.start, 0u);
++  EXPECT_EQ(r.next, base + 0x100);
++  ASSERT_TRUE(FuncMapLookup(base + 0x1d0, &r));
++  EXPECT_EQ(r.start, base + 0x1c0);
++  EXPECT_EQ(r.next, 0u);
++
++  EXPECT_EQ(FuncMapClampEnd(base + 0x100, base + 0x1000), base + 0x140);
++  EXPECT_EQ(FuncMapClampEnd(base + 0x100, base + 0x120), base + 0x120);  // end_pc already closer
++  EXPECT_EQ(FuncMapClampEnd(base + 0x1c0, base + 0x1800), base + 0x1800);  // last entry: no bound
++  EXPECT_EQ(FuncMapKind(base + 0x140), FuncKind::kEntry);
++  EXPECT_EQ(FuncMapKind(base + 0x144), FuncKind::kInterior);
++  EXPECT_EQ(FuncMapKind(base + 0x1c0 + 0x2000), FuncKind::kUnknown);  // outside the library
++}
++
++TEST_F(FuncMapTest, OffAndUnknownKeepOldBehaviour) {
++  std::vector<uint8_t> img = MakeImage(0x2000, 0x1000, {0x100, 0x140});
++  const GuestAddr base = reinterpret_cast<GuestAddr>(img.data());
++  ASSERT_TRUE(FuncMapLoadImageForTesting(base, "/test/libfoo.so", nullptr));
++  FuncMapOverrideForTesting(0);
++  EXPECT_EQ(FuncMapClampEnd(base + 0x100, base + 0x1000), base + 0x1000);
++  EXPECT_EQ(FuncMapKind(base + 0x100), FuncKind::kUnknown);
++  FuncMapOverrideForTesting(1);
++  // Anonymous memory (a stack buffer is not in any file): no entry, no clamp.
++  uint32_t code[8] = {};
++  const GuestAddr pc = reinterpret_cast<GuestAddr>(&code[0]);
++  EXPECT_EQ(FuncMapClampEnd(pc, pc + 32), pc + 32);
++}
++
++TEST_F(FuncMapTest, RejectsBrokenImages) {
++  std::vector<uint8_t> img = MakeImage(0x2000, 0x1000, {0x100});
++  const GuestAddr base = reinterpret_cast<GuestAddr>(img.data());
++  img[0] = 0;  // no ELF magic
++  EXPECT_FALSE(FuncMapLoadImageForTesting(base, "/test/libbad.so", nullptr));
++  img[0] = 0x7f;
++  uint32_t huge = 0xffffffffu;  // FDE count beyond the file size: no table
++  memcpy(img.data() + 0x1000 + 8, &huge, 4);
++  EXPECT_FALSE(FuncMapLoadImageForTesting(base, "/test/libbad.so", nullptr));
++}
++
++TEST_F(FuncMapTest, FileCacheRoundTrip) {
++  std::vector<int64_t> locs;
++  for (int i = 0; i < 300; i++) locs.push_back(0x100 + 4 * i);
++  std::vector<uint8_t> img = MakeImage(0x4000, 0x2000, locs);
++  const GuestAddr base = reinterpret_cast<GuestAddr>(img.data());
++  char dir[] = "/tmp/funcmap_testXXXXXX";
++  ASSERT_NE(mkdtemp(dir), nullptr);
++  const std::string cache = std::string(dir) + "/c";
++  ASSERT_TRUE(FuncMapLoadImageForTesting(base, "/test/libbig.so", cache.c_str()));
++  int files = 0;
++  if (DIR* d = opendir(cache.c_str())) {
++    while (dirent* e = readdir(d)) {
++      if (e->d_name[0] != '.') files++;
++    }
++    closedir(d);
++  }
++  EXPECT_EQ(files, 1);
++  FuncRange r;
++  ASSERT_TRUE(FuncMapLookup(base + 0x105, &r));
++  EXPECT_EQ(r.start, base + 0x104);
++  EXPECT_EQ(r.next, base + 0x108);
++
++  // Second load of the same content (served from the file) answers the same.
++  FuncMapResetForTesting();
++  ASSERT_TRUE(FuncMapLoadImageForTesting(base, "/test/libbig.so", cache.c_str()));
++  ASSERT_TRUE(FuncMapLookup(base + 0x105, &r));
++  EXPECT_EQ(r.start, base + 0x104);
++  EXPECT_EQ(r.next, base + 0x108);
++
++  std::string cmd = "rm -rf '" + std::string(dir) + "'";
++  EXPECT_EQ(system(cmd.c_str()), 0);
++}
++
++TEST_F(FuncMapTest, DynsymFallbackWithoutEhFrameHdr) {
++  std::vector<uint8_t> img(0x4000);
++  uint8_t* p = img.data();
++  Elf64_Ehdr eh = {};
++  memcpy(eh.e_ident, ELFMAG, SELFMAG);
++  eh.e_ident[EI_CLASS] = ELFCLASS64;
++  eh.e_machine = EM_AARCH64;
++  eh.e_phoff = sizeof(Elf64_Ehdr);
++  eh.e_phentsize = sizeof(Elf64_Phdr);
++  eh.e_phnum = 2;
++  memcpy(p, &eh, sizeof(eh));
++  Elf64_Phdr load = {};
++  load.p_type = PT_LOAD;
++  load.p_flags = PF_R | PF_X;
++  load.p_memsz = load.p_filesz = 0x2000;
++  Elf64_Phdr dyn = {};
++  dyn.p_type = PT_DYNAMIC;
++  dyn.p_vaddr = 0x1000;
++  dyn.p_filesz = dyn.p_memsz = 4 * sizeof(Elf64_Dyn);
++  memcpy(p + sizeof(eh), &load, sizeof(load));
++  memcpy(p + sizeof(eh) + sizeof(load), &dyn, sizeof(dyn));
++  Elf64_Dyn d[4] = {};
++  d[0].d_tag = DT_HASH;
++  d[0].d_un.d_ptr = 0x1100;
++  d[1].d_tag = DT_SYMTAB;
++  d[1].d_un.d_ptr = 0x1200;
++  d[2].d_tag = DT_SYMENT;
++  d[2].d_un.d_val = sizeof(Elf64_Sym);
++  memcpy(p + 0x1000, d, sizeof(d));
++  const uint32_t hash[2] = {1, 4};  // nbucket, nchain = number of symbols
++  memcpy(p + 0x1100, hash, sizeof(hash));
++  Elf64_Sym sy[4] = {};
++  sy[1].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
++  sy[1].st_shndx = 1;
++  sy[1].st_value = 0x180;
++  sy[2].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
++  sy[2].st_shndx = 1;
++  sy[2].st_value = 0x300;
++  sy[3].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
++  sy[3].st_shndx = 1;
++  sy[3].st_value = 0x100;
++  memcpy(p + 0x1200, sy, sizeof(sy));
++  const GuestAddr base = reinterpret_cast<GuestAddr>(p);
++  ASSERT_TRUE(FuncMapLoadImageForTesting(base, "/test/libsym.so", nullptr));
++  FuncRange r;
++  ASSERT_TRUE(FuncMapLookup(base + 0x110, &r));
++  EXPECT_EQ(r.start, base + 0x100);
++  EXPECT_EQ(r.next, base + 0x180);  // the STT_OBJECT at 0x300 is not an entry
++  EXPECT_EQ(FuncMapKind(base + 0x300), FuncKind::kInterior);
++}
++
++TEST_F(FuncMapTest, CallTargets) {
++  // Function A = words 0-3, function B = words 4-7.
++  uint32_t code[8] = {
++      0x94000004u,  // 0: bl word 4 (entry)
++      0x94000004u,  // 1: bl word 5 (interior of B: not a target)
++      0x14000002u,  // 2: b word 4 (tail call, duplicate)
++      0xd65f03c0u,  // 3: ret
++      0xd65f03c0u, 0xd65f03c0u, 0xd65f03c0u, 0xd65f03c0u,
++  };
++  const GuestAddr base = reinterpret_cast<GuestAddr>(code);
++  const uint32_t offsets[] = {0, 16};
++  FuncMapRegisterForTesting(base, base + sizeof(code), base, offsets, 2);
++  GuestAddr out[4];
++  EXPECT_EQ(FuncMapCallTargets(base, out, 4), 1u);
++  EXPECT_EQ(out[0], base + 16);
++  EXPECT_EQ(FuncMapCallTargets(base + 4, out, 4), 0u);  // not an entry
++  EXPECT_EQ(FuncMapCallTargets(base + 16, out, 4), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2f0dc14..ad1040a 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -195,6 +195,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   // Partial success: re-translate up to the point of failure with end_pc clamped.
+   MachineCode another_machine_code;
+   params.end_pc = stop_pc;
++  params.inline_end_pc = 0;  // apklayer patch (0166): the retry must not inline past its own end (the stop would exceed end_pc)
+   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &another_machine_code, params);
+   CHECK(success);
+   CHECK_EQ(stop_pc, params.end_pc);
+@@ -287,7 +288,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   };
+   bool has_in_region_backedge = false;
+   auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+-      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
++      pc, &machine_code, {.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc))}, &has_in_region_backedge);  // apklayer patch (0166)
+   size_t size = stop_pc - pc;
+   // When the heavy frontend bails partway through, the prefix it did translate is
+   // still a valid region ending in an exit to the bailing PC. Install that prefix
+@@ -320,7 +321,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     if (heavy_cost.valid) {
+       MachineCode lite_code(true);
+       LiteTranslateParams params;
+-      params.end_pc = pc + GetExecutableRegionSize(pc);
++      params.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc));  // apklayer patch (0166): same bound as the heavy candidate
+       params.allow_in_region_loops = true;
+       auto [lite_success, lite_stop] = TryLiteTranslateRegion(pc, &lite_code, params);
+       auto lite_cost = AnalyzeCodeCost(lite_code);

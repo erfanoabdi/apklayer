@@ -1,0 +1,848 @@
+From 846c192963b37ce1d2935be1c469e7460171c3cc Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:51 +0100
+Subject: [PATCH] m7: peephole
+
+---
+ .../berberis/decoder/arm64/semantics_player.h |  27 ++
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/allocator.h               |  10 +
+ .../lite_translate_region_arith_tests.cc      | 402 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../arm64_to_x86_64/lite_translator_arith.inc | 217 ++++++++++
+ .../lite_translator_integer_ctrl.inc          |  15 +-
+ .../lite_translator/lite_translate_region.h   |  14 +
+ 8 files changed, 685 insertions(+), 3 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 1aae635..69e596c 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -179,6 +179,7 @@ class SemanticsPlayer {
+       Register data = GetRegOrZero(args.rt);
+       listener_->Store(args.size, new_base, 0, data);
+     } else {
++      if (args.rt != args.rn) PrepareDest(args.rt);  // apklayer patch (0230): the load goes to rt's host register (rt == rn: unpredictable, as before)
+       Register result = listener_->Load(args.size, args.is_signed, args.is_64bit_target,
+                                         new_base, 0);
+       SetRegOrIgnore(args.rt, result);
+@@ -193,6 +194,7 @@ class SemanticsPlayer {
+       Register data = GetRegOrZero(args.rt);
+       listener_->Store(args.size, base, 0, data);
+     } else {
++      if (args.rt != args.rn) PrepareDest(args.rt);  // apklayer patch (0230): see the pre-index form
+       Register result = listener_->Load(args.size, args.is_signed, args.is_64bit_target,
+                                         base, 0);
+       SetRegOrIgnore(args.rt, result);
+@@ -320,6 +322,7 @@ class SemanticsPlayer {
+   void AddSubExtendedReg(const typename Decoder::AddSubExtendedRegArgs& args) {
+     Register src1 = GetRegOrSp(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    if (!args.set_flags && args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0230): rd = 31 is SP without flags (no hint), ZR with them
+     Register result = listener_->AddSubExtendedReg(args.is_sub, args.set_flags, args.is_64bit,
+                                                    src1, src2, args.extend_type,
+                                                    args.shift_amount);
+@@ -342,6 +345,7 @@ class SemanticsPlayer {
+   void DataProc2Src(const typename Decoder::DataProc2SrcArgs& args) {
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    if (args.dst != 31) PrepareDest(args.dst);  // apklayer patch (0230)
+     Register result = listener_->DataProc2Src(args.opcode, args.is_64bit, src1, src2);
+     SetRegOrIgnore(args.dst, result);
+   }
+@@ -349,7 +353,17 @@ class SemanticsPlayer {
+   void DataProc3Src(const typename Decoder::DataProc3SrcArgs& args) {
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    // apklayer patch (0230): without an addend (Ra = XZR: MUL, MNEG, SMULL, UMULL, ...; SMULH/UMULH have none) the zero register is not
++    // materialised for a listener that has DataProc3SrcNoAddend (the lite translator); the others get GetImm(0) as before.
++    using Op = typename Decoder::DataProc3SrcOpcode;
++    if (args.src3 == 31 || args.opcode == Op::kSmulh || args.opcode == Op::kUmulh) {
++      if (args.dst != 31) PrepareDest(args.dst);
++      Register result = DataProc3SrcNoAddendImpl(listener_, args.opcode, args.is_64bit, src1, src2, 0);
++      SetRegOrIgnore(args.dst, result);
++      return;
++    }
+     Register src3 = GetRegOrZero(args.src3);
++    if (args.dst != 31) PrepareDest(args.dst);
+     Register result = listener_->DataProc3Src(args.opcode, args.is_64bit, src1, src2, src3);
+     SetRegOrIgnore(args.dst, result);
+   }
+@@ -684,6 +698,19 @@ class SemanticsPlayer {
+   static void PrepareDestImpl(L*, uint8_t, long) {}
+   void PrepareDest(uint8_t reg) { PrepareDestImpl(listener_, reg, 0); }
+ 
++  // apklayer patch (0230): a listener with DataProc3SrcNoAddend(opcode, is_64bit, src1, src2) gets the three-source instructions that have no
++  // addend without the zero register; any other listener gets DataProc3Src with GetImm(0), as before.
++  template <class L>
++  static auto DataProc3SrcNoAddendImpl(L* listener, typename Decoder::DataProc3SrcOpcode opcode, bool is_64bit, Register src1, Register src2,
++                                       int) -> decltype(listener->DataProc3SrcNoAddend(opcode, is_64bit, src1, src2)) {
++    return listener->DataProc3SrcNoAddend(opcode, is_64bit, src1, src2);
++  }
++  template <class L>
++  static Register DataProc3SrcNoAddendImpl(L* listener, typename Decoder::DataProc3SrcOpcode opcode, bool is_64bit, Register src1,
++                                           Register src2, long) {
++    return listener->DataProc3Src(opcode, is_64bit, src1, src2, listener->GetImm(0));
++  }
++
+   Register GetRegOrZero(uint8_t reg) {
+     return reg == 31 ? listener_->GetImm(0) : listener_->GetReg(reg);
+   }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 3ef934d..cc4d92f 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -117,6 +117,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
+         "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
++        "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index 62ba1ce..1a2775d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -226,6 +226,16 @@ class Allocator {
+     return regs_allocated_ + reserve >= num_registers_ ? 0 : num_registers_ - reserve - regs_allocated_;
+   }
+ 
++  // apklayer patch (0230): true when `reg` is taken right now by a permanent mapping or a live temporary (a register that is not in the pool, or
++  // a pool entry nothing holds, is free to clobber: rdx for the widening multiplies).
++  bool IsInUse(RegType reg) const {
++    const uint32_t taken = mapped_mask_ | temp_mask_;
++    for (uint32_t i = 0; i < num_registers_; i++) {
++      if (((taken >> i) & 1u) != 0 && Reg(i) == reg) return true;
++    }
++    return false;
++  }
++
+   // apklayer patch (0115): true when kLiteTbiReg is not handed out (the lite translator then keeps the TBI mask in it).
+   bool tbi_reg_reserved() const { return reserved_index_ != kNoIndex; }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+new file mode 100644
+index 0000000..fba3597
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+@@ -0,0 +1,402 @@
++// apklayer patch (0230): instruction selection of the integer multiply family, ADD/SUB extended register (LEA), LDP into the mapped destination
++// registers, load pre/post-index, BMI2 variable shifts (LiteTranslateParams::lite_arith).
++//
++// Three kinds of check, each over every aliasing of destination and sources (rd/rn/rm/ra drawn from {x1, x2, x3, xzr}, also SP for the extended form):
++//  * the JIT against the interpreter on random register states (LiteDiffHarness::RunDifferential): registers, SP, flags, memory, exit pc;
++//  * the JIT with the switch on against the JIT with it off (the code that earlier fuzzing covers);
++//  * the new code is smaller (the point of the patch);
++// plus a fault in the second load of an LDP (the instruction restarts from its base and gives the memory's values).
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <initializer_list>
++#include <string>
++#include <ucontext.h>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_diff_harness.h"
++
++namespace berberis {
++
++namespace {
++
++// Data processing (3 source): op31 = 0 MADD/MSUB, 1 SMADDL/SMSUBL, 2 SMULH, 5 UMADDL/UMSUBL, 6 UMULH; o0 = 1 for the subtracting forms.
++constexpr uint32_t Dp3(unsigned sf, unsigned op31, unsigned o0, unsigned rm, unsigned ra, unsigned rn, unsigned rd) {
++  return (sf << 31) | 0x1B000000u | (op31 << 21) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd;
++}
++// ADD/SUB (extended register): op 0 add, 1 sub; option 0..7 = UXTB UXTH UXTW UXTX SXTB SXTH SXTW SXTX.
++constexpr uint32_t ExtReg(unsigned sf, unsigned op, unsigned s, unsigned rm, unsigned option, unsigned imm3, unsigned rn, unsigned rd) {
++  return (sf << 31) | (op << 30) | (s << 29) | 0x0B200000u | (rm << 16) | (option << 13) | (imm3 << 10) | (rn << 5) | rd;
++}
++// LDP/LDPSW: opc 0 W, 1 LDPSW, 2 X; kind 0 signed offset, 1 pre-index, 2 post-index; imm7 is the scaled signed offset (7 bits).
++constexpr uint32_t Ldp(unsigned kind, unsigned opc, int imm7, unsigned rt2, unsigned rn, unsigned rt) {
++  const uint32_t kinds[] = {0x29400000u, 0x29C00000u, 0x28C00000u};
++  return (opc << 30) | kinds[kind] | ((static_cast<uint32_t>(imm7) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++// LDR/LDRB/LDRH/LDRSW... with an immediate: size 0..3, opc 1 zero extend, 2 sign extend to X, 3 sign extend to W; kind 1 pre-index, 2 post-index.
++constexpr uint32_t LdrIdx(unsigned size, unsigned opc, unsigned kind, int imm9, unsigned rn, unsigned rt) {
++  return (size << 30) | 0x38000000u | (opc << 22) | ((static_cast<uint32_t>(imm9) & 0x1ff) << 12) | (kind == 1 ? 0xC00u : 0x400u) | (rn << 5) | rt;
++}
++// LSLV 0x2000, LSRV 0x2400, ASRV 0x2800, RORV 0x2C00.
++constexpr uint32_t ShiftV(unsigned sf, unsigned op, unsigned rm, unsigned rn, unsigned rd) {
++  return (sf << 31) | 0x1AC00000u | op | (rm << 16) | (rn << 5) | rd;
++}
++constexpr uint32_t Mov32(unsigned rm, unsigned rd) { return 0x2A0003E0u | (rm << 16) | rd; }       // mov wd, wm
++constexpr uint32_t Sxtw(unsigned rn, unsigned rd) { return 0x93407C00u | (rn << 5) | rd; }          // sxtw xd, wn
++
++static_assert(Dp3(1, 0, 0, 2, 31, 1, 0) == 0x9B027C20u);  // mul x0, x1, x2
++static_assert(Dp3(1, 6, 0, 2, 31, 1, 0) == 0x9BC27C20u);  // umulh x0, x1, x2
++static_assert(Dp3(1, 1, 0, 2, 31, 1, 0) == 0x9B227C20u);  // smull x0, w1, w2
++static_assert(Dp3(0, 0, 1, 2, 3, 1, 0) == 0x1B028C20u);   // msub w0, w1, w2, w3
++static_assert(ExtReg(1, 0, 0, 2, 6, 2, 1, 0) == 0x8B22C820u);  // add x0, x1, w2, sxtw #2
++static_assert(Ldp(0, 2, 2, 2, 0, 1) == 0xA9410801u);   // ldp x1, x2, [x0, #16]
++static_assert(LdrIdx(3, 1, 2, 8, 0, 1) == 0xF8408401u);  // ldr x1, [x0], #8
++static_assert(ShiftV(1, 0x2000, 2, 1, 0) == 0x9AC22020u);  // lslv x0, x1, x2
++static_assert(Mov32(5, 5) == 0x2A0503E5u);
++static_assert(Sxtw(5, 5) == 0x93407CA5u);
++
++constexpr unsigned kRegs[] = {1, 2, 3, 31};
++
++class Arm64LiteArithTest : public ::testing::Test {
++ protected:
++  void SetUp() override { LiteTbiLazySetEnabledForTest(0); }  // no signal handler here: tagged bases must be masked
++  void TearDown() override { LiteTbiLazySetEnabledForTest(-1); }
++
++  // `words` followed by the sentinel the harness' flag scan wants, run from `reps` random states against the interpreter.
++  void Differential(std::initializer_list<uint32_t> words, int reps) { Differential(std::vector<uint32_t>(words), reps); }
++
++  void Differential(const std::vector<uint32_t>& words, int reps) {
++    alignas(4) uint32_t code[40];
++    ASSERT_LT(words.size(), 39u);
++    int n = 0;
++    for (uint32_t w : words) code[n++] = w;
++    code[n] = 0x54000000u;  // b.eq . : what a following block looks like to the flag scans
++    for (int rep = 0; rep < reps; rep++) {
++      LiteDiffHarness::InitState in = h_.RandomInit();
++      std::string desc;
++      LiteDiffHarness::Result r = h_.RunDifferential(code, n, in, &desc);
++      EXPECT_NE(r, LiteDiffHarness::kDiverge) << desc;
++      if (r == LiteDiffHarness::kDeclined) declined_++;
++    }
++  }
++
++  // Runs code to its end with lite_arith on or off from `state`; returns the size of the translated code.
++  static uint32_t Run(const std::vector<uint32_t>& code, bool arith, ThreadState* state) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    LiteTranslateParams params;
++    params.end_pc = start + code.size() * 4;
++    params.allow_dispatch = false;
++    params.lite_arith = arith;
++    auto [success, stop] = TryLiteTranslateRegion(start, &machine_code, params);
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, start + code.size() * 4);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), start + code.size() * 4);
++    EXPECT_EQ(state->cpu.insn_addr, start + code.size() * 4);
++    return size;
++  }
++
++  static void Seed(ThreadState* state, uint64_t buffer, unsigned variant) {
++    static const uint64_t kPatterns[] = {0x0123456789ABCDEFull, 0xFFFFFFFFFFFFFFFFull, 0x80000000FFFFFFFFull, 0ull, 0x00000000FFFFFFF0ull, 0x7FFFFFFF80000001ull};
++    for (unsigned i = 0; i < 31; i++) {
++      state->cpu.x[i] = kPatterns[(i + variant) % 6] ^ (static_cast<uint64_t>(i) * 0x0101010101010101ull * (variant + 1));
++    }
++    state->cpu.x[10] = buffer + 128;
++    state->cpu.sp = buffer + 128;
++    state->cpu.flags = 0;
++  }
++
++  // The same code with the switch on and off from several states: equal registers, SP and flags. Returns on size minus off size.
++  void OnOffSame(const std::vector<uint32_t>& code, int* size_delta = nullptr) {
++    alignas(16) uint8_t buffer[512];
++    for (size_t i = 0; i < sizeof(buffer); i++) buffer[i] = static_cast<uint8_t>(i * 29 + 5);
++    for (unsigned variant = 0; variant < 6; variant++) {
++      ThreadState off{}, on{};
++      Seed(&off, ToGuestAddr(buffer), variant);
++      on.cpu = off.cpu;
++      uint8_t buffer_on[512];
++      memcpy(buffer_on, buffer, sizeof(buffer));
++      const uint32_t off_size = Run(code, false, &off);
++      // The on run reads/writes its own copy of the buffer: shift the pointers by the copy's offset.
++      const int64_t delta = static_cast<int64_t>(ToGuestAddr(buffer_on)) - static_cast<int64_t>(ToGuestAddr(buffer));
++      on.cpu.x[10] += delta;
++      on.cpu.sp += delta;
++      const uint32_t on_size = Run(code, true, &on);
++      on.cpu.x[10] -= delta;
++      on.cpu.sp -= delta;
++      for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << "variant " << variant << " x" << x;
++      EXPECT_EQ(on.cpu.sp, off.cpu.sp) << "variant " << variant;
++      EXPECT_EQ(on.cpu.flags, off.cpu.flags) << "variant " << variant;
++      EXPECT_EQ(memcmp(buffer, buffer_on, sizeof(buffer)), 0);
++      if (size_delta != nullptr) *size_delta = static_cast<int>(on_size) - static_cast<int>(off_size);
++    }
++  }
++
++  LiteDiffHarness h_;
++  int declined_ = 0;
++};
++
++// MADD/MSUB (W and X), SMADDL/SMSUBL/UMADDL/UMSUBL: destination and the three sources drawn from x1, x2, x3 and the zero register: every aliasing,
++// the zero addend (MUL, MNEG, SMULL, UMULL and their negated forms) and the zero destination.
++TEST_F(Arm64LiteArithTest, MultiplyAddFamilyMatchesInterpreter) {
++  h_.Seed(0xB001);
++  for (unsigned rd : kRegs) {
++    for (unsigned rn : kRegs) {
++      for (unsigned rm : kRegs) {
++        for (unsigned ra : kRegs) {
++          for (unsigned o0 = 0; o0 < 2; o0++) {
++            Differential({Dp3(1, 0, o0, rm, ra, rn, rd)}, 2);
++            Differential({Dp3(0, 0, o0, rm, ra, rn, rd)}, 2);
++            Differential({Dp3(1, 1, o0, rm, ra, rn, rd)}, 2);  // SMADDL / SMSUBL
++            Differential({Dp3(1, 5, o0, rm, ra, rn, rd)}, 2);  // UMADDL / UMSUBL
++          }
++        }
++        Differential({Dp3(1, 2, 0, rm, 31, rn, rd)}, 3);  // SMULH
++        Differential({Dp3(1, 6, 0, rm, 31, rn, rd)}, 3);  // UMULH
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// The widening forms with operands whose known width makes the extension the identity (0134 facts): the first/second operand, both, neither.
++TEST_F(Arm64LiteArithTest, WideningMultiplyWithKnownOperandWidths) {
++  h_.Seed(0xB002);
++  const std::vector<std::vector<uint32_t>> prefixes = {{}, {Mov32(5, 5)}, {Mov32(6, 6)}, {Mov32(5, 5), Mov32(6, 6)}, {Sxtw(5, 5)}, {Sxtw(6, 6)}, {Sxtw(5, 5), Sxtw(6, 6)}};
++  for (const auto& prefix : prefixes) {
++    for (unsigned rd : {5u, 6u, 7u, 1u}) {
++      for (unsigned ra : {7u, 5u, 1u, 31u}) {
++        for (unsigned op31 : {1u, 5u}) {
++          for (unsigned o0 = 0; o0 < 2; o0++) {
++            std::vector<uint32_t> seq = prefix;
++            seq.push_back(Dp3(1, op31, o0, 6, ra, 5, rd));
++            Differential(seq, 3);
++          }
++        }
++      }
++    }
++  }
++}
++
++// Register pressure (more live guest registers than host registers: rdx is held, spill temporaries) around the high multiplies and the others.
++TEST_F(Arm64LiteArithTest, MultiplyUnderRegisterPressure) {
++  h_.Seed(0xB003);
++  std::vector<uint32_t> code;
++  for (unsigned r = 1; r <= 9; r++) code.push_back(0x91000400u | (r << 5) | r);  // add xr, xr, #1
++  code.push_back(Dp3(1, 6, 0, 8, 31, 7, 9));   // umulh x9, x7, x8
++  code.push_back(Dp3(1, 2, 0, 3, 31, 9, 4));   // smulh x4, x9, x3
++  code.push_back(Dp3(1, 0, 1, 5, 6, 4, 4));    // msub x4, x4, x5, x6
++  code.push_back(Dp3(1, 5, 0, 2, 1, 1, 12));   // umaddl x12, w1, w2, x1
++  code.push_back(Dp3(1, 1, 1, 13, 14, 12, 13)); // smsubl x13, w12, w13, x14
++  code.push_back(Dp3(0, 0, 0, 14, 15, 13, 14)); // madd w14, w13, w14, w15
++  code.push_back(Dp3(1, 6, 0, 12, 31, 13, 14)); // umulh x14, x13, x12
++  for (unsigned r = 10 + 5; r <= 20; r++) code.push_back(0x91000400u | (r << 5) | r);
++  code.push_back(Dp3(1, 2, 0, 20, 31, 19, 18));  // smulh x18, x19, x20
++  Differential(code, 200);
++  OnOffSame(code);
++}
++
++// ADD/SUB (extended register), every option and amount (0..4), W and X, with and without flags, SP as base or destination.
++TEST_F(Arm64LiteArithTest, ExtendedRegisterMatchesInterpreter) {
++  h_.Seed(0xB004);
++  for (unsigned sf = 0; sf < 2; sf++) {
++    for (unsigned op = 0; op < 2; op++) {
++      for (unsigned s = 0; s < 2; s++) {
++        for (unsigned option = 0; option < 8; option++) {
++          for (unsigned imm3 = 0; imm3 <= 4; imm3++) {
++            for (unsigned rd : {1u, 2u, 31u}) {
++              for (unsigned rn : {1u, 2u, 31u}) {
++                for (unsigned rm : {1u, 2u, 3u}) {
++                  Differential({ExtReg(sf, op, s, rm, option, imm3, rn, rd)}, 1);
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// LDP / LDPSW in the three addressing forms, W and X: the destinations and the base drawn from x1, x2, x10 (the base) and the zero register.
++// rt1 == rt2 and a destination equal to the base of a writeback form are architecturally unpredictable: not generated.
++TEST_F(Arm64LiteArithTest, LoadPairMatchesInterpreter) {
++  h_.Seed(0xB005);
++  const unsigned regs[] = {1, 2, 3, 10, 31};
++  for (unsigned kind = 0; kind < 3; kind++) {
++    for (unsigned opc : {0u, 1u, 2u}) {
++      for (unsigned rt1 : regs) {
++        for (unsigned rt2 : regs) {
++          if (rt1 == rt2) continue;
++          if (kind != 0 && (rt1 == 10 || rt2 == 10)) continue;
++          for (int imm7 : {-2, 0, 1, 3}) {
++            Differential({Ldp(kind, opc, imm7, rt2, 10, rt1)}, 2);
++          }
++        }
++      }
++    }
++  }
++  // A load after the pair that reads a destination, and a pair after a write to a destination (the host register state is the guest's).
++  Differential({0x91000442u /* add x2, x2, #1 */, Ldp(0, 2, 1, 3, 10, 2), 0x8B020061u /* add x1, x3, x2 */}, 20);
++  Differential({Ldp(0, 2, 0, 2, 10, 1), Ldp(0, 2, 2, 1, 10, 2)}, 20);
++  EXPECT_EQ(declined_, 0);
++}
++
++// LDR with pre-/post-index (the loaded register is written straight into its host register), all sizes and extensions.
++TEST_F(Arm64LiteArithTest, LoadPrePostIndexMatchesInterpreter) {
++  h_.Seed(0xB006);
++  for (unsigned kind : {1u, 2u}) {
++    for (unsigned size = 0; size < 4; size++) {
++      for (unsigned opc = 1; opc < 4; opc++) {
++        if (size == 3 && opc != 1) continue;   // no signed 64-bit load
++        if (size == 2 && opc == 3) continue;   // no LDRSW to W
++        for (unsigned rt : {1u, 2u, 31u}) {
++          for (int imm9 : {-16, 0, 8, 24}) {
++            Differential({LdrIdx(size, opc, kind, imm9, 10, rt)}, 2);
++          }
++        }
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// Variable shifts (BMI2 SHLX/SHRX/SARX when the host has them, the CL form otherwise; RORV always CL): every aliasing, W and X.
++TEST_F(Arm64LiteArithTest, VariableShiftsMatchInterpreter) {
++  h_.Seed(0xB007);
++  for (unsigned sf = 0; sf < 2; sf++) {
++    for (unsigned op : {0x2000u, 0x2400u, 0x2800u, 0x2C00u}) {
++      for (unsigned rd : {1u, 2u, 3u, 31u}) {
++        for (unsigned rn : {1u, 2u, 3u, 31u}) {
++          for (unsigned rm : {1u, 2u, 3u, 31u}) Differential({ShiftV(sf, op, rm, rn, rd)}, 2);
++        }
++      }
++    }
++  }
++  EXPECT_EQ(declined_, 0);
++}
++
++// The switch on against the switch off, from several register states, on the same sequence of every class above.
++TEST_F(Arm64LiteArithTest, SwitchOnAndOffAgree) {
++  OnOffSame({Dp3(1, 0, 0, 3, 31, 2, 1), Dp3(0, 0, 0, 3, 4, 2, 5), Dp3(1, 0, 1, 3, 4, 2, 1), Dp3(0, 0, 1, 1, 1, 2, 1),
++             Dp3(1, 1, 0, 3, 31, 2, 6), Dp3(1, 5, 0, 3, 31, 2, 7), Dp3(1, 1, 1, 3, 4, 2, 8), Dp3(1, 5, 1, 3, 4, 2, 9),
++             Dp3(1, 6, 0, 3, 31, 2, 11), Dp3(1, 2, 0, 3, 31, 2, 12),
++             ExtReg(1, 0, 0, 2, 6, 2, 1, 13), ExtReg(0, 0, 0, 2, 0, 1, 1, 14), ExtReg(1, 1, 0, 2, 2, 3, 1, 15), ExtReg(1, 0, 1, 2, 6, 2, 1, 16),
++             Ldp(0, 2, 1, 18, 10, 17), Ldp(1, 2, 1, 20, 10, 19), Ldp(2, 0, 1, 22, 10, 21), LdrIdx(3, 1, 2, 8, 10, 23), LdrIdx(3, 1, 1, -8, 10, 24),
++             ShiftV(1, 0x2000, 2, 1, 25), ShiftV(0, 0x2400, 2, 1, 26), ShiftV(1, 0x2800, 2, 1, 27), ShiftV(1, 0x2C00, 2, 1, 28)});
++}
++
++// The point of the patch: every class gives smaller code than the old forms (no zero temporary, no copy of the result, no stack round trip,
++// one LEA, two loads without two moves).
++TEST_F(Arm64LiteArithTest, NewFormsAreSmaller) {
++  const struct {
++    const char* name;
++    uint32_t word;
++  } cases[] = {
++      {"mul x1,x2,x3", Dp3(1, 0, 0, 3, 31, 2, 1)},
++      {"mul w1,w2,w3", Dp3(0, 0, 0, 3, 31, 2, 1)},
++      {"mneg x1,x2,x3", Dp3(1, 0, 1, 3, 31, 2, 1)},
++      {"madd x1,x2,x3,x4", Dp3(1, 0, 0, 3, 4, 2, 1)},
++      {"msub w1,w2,w3,w1", Dp3(0, 0, 1, 3, 1, 2, 1)},
++      {"smull x1,w2,w3", Dp3(1, 1, 0, 3, 31, 2, 1)},
++      {"umull x1,w2,w3", Dp3(1, 5, 0, 3, 31, 2, 1)},
++      {"smaddl x1,w2,w3,x4", Dp3(1, 1, 0, 3, 4, 2, 1)},
++      {"umsubl x1,w2,w3,x4", Dp3(1, 5, 1, 3, 4, 2, 1)},
++      {"umulh x1,x2,x3", Dp3(1, 6, 0, 3, 31, 2, 1)},
++      {"smulh x1,x2,x3", Dp3(1, 2, 0, 3, 31, 2, 1)},
++      {"add x1,x2,w3,sxtw #2", ExtReg(1, 0, 0, 3, 6, 2, 2, 1)},
++      {"add w1,w2,w3,uxtb #1", ExtReg(0, 0, 0, 3, 0, 1, 2, 1)},
++      {"ldp x1,x2,[x10,#16]", Ldp(0, 2, 2, 2, 10, 1)},
++      {"ldp w1,w2,[x10],#8", Ldp(2, 0, 2, 2, 10, 1)},
++      {"ldr x1,[x10],#8", LdrIdx(3, 1, 2, 8, 10, 1)},
++      {"ldr x1,[x10,#8]!", LdrIdx(3, 1, 1, 8, 10, 1)},
++  };
++  for (const auto& c : cases) {
++    const std::vector<uint32_t> code = {c.word};
++    int delta = 0;
++    OnOffSame(code, &delta);
++    EXPECT_LT(delta, 0) << c.name << ": the new code is " << delta << " bytes larger";
++  }
++}
++
++// A fault in the second load of an LDP whose first register was written before: the instruction is restarted from its start (the exit pc is the
++// LDP's), the base register is untouched, and after the page is mapped the restart gives the memory's two values whatever the first load left.
++uintptr_t g_recovery_rip;
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++TEST_F(Arm64LiteArithTest, LoadPairSecondLoadFaultRestarts) {
++  struct sigaction sa = {}, old_sa = {};
++  sa.sa_sigaction = RecoverySegvHandler;
++  sa.sa_flags = SA_SIGINFO;
++  sigemptyset(&sa.sa_mask);
++  ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa), 0);
++  const size_t page = 4096;
++  uint8_t* map = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  ASSERT_NE(map, MAP_FAILED);
++  const uint64_t first = 0x1111'2222'3333'4444ULL, second = 0x5555'6666'7777'8888ULL;
++  memcpy(map + page - 8, &first, 8);
++  memcpy(map + page, &second, 8);
++  ASSERT_EQ(mprotect(map + page, page, PROT_NONE), 0);
++
++  static const uint32_t code[] = {0x91000442u /* add x2, x2, #1 */, Ldp(0, 2, 0, 3, 0, 2) /* ldp x2, x3, [x0] */};
++  auto translate = [](GuestAddr start, size_t n) {
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + n * 4, .allow_dispatch = false});
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(stop, start + n * 4);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  };
++  HostCode both = translate(ToGuestAddr(&code[0]), 2);
++  HostCode ldp_only = translate(ToGuestAddr(&code[1]), 1);
++
++  ThreadState state{};
++  state.cpu.x[0] = ToGuestAddr(map + page - 8);
++  state.cpu.x[2] = 0xAAAA;
++  state.cpu.x[3] = 0xBBBB;
++  g_recovery_rip = 0;
++  state.cpu.insn_addr = ToGuestAddr(&code[0]);
++  TestingRunGeneratedCode(&state, both, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);                        // the second load faulted
++  EXPECT_EQ(state.cpu.insn_addr, ToGuestAddr(&code[1]));  // exits at the LDP
++  EXPECT_EQ(state.cpu.x[0], ToGuestAddr(map + page - 8));  // the base is never a destination
++  EXPECT_EQ(state.cpu.x[3], 0xBBBBu);                      // the second register was not loaded
++
++  ASSERT_EQ(mprotect(map + page, page, PROT_READ | PROT_WRITE), 0);
++  state.cpu.insn_addr = ToGuestAddr(&code[1]);
++  TestingRunGeneratedCode(&state, ldp_only, ToGuestAddr(&code[1]) + 4);
++  EXPECT_EQ(state.cpu.x[2], first);
++  EXPECT_EQ(state.cpu.x[3], second);
++  sigaction(SIGSEGV, &old_sa, nullptr);
++  munmap(map, 2 * page);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index cf17def..5b5f99c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -520,6 +520,8 @@ class LiteTranslator {
+ 
+   // integer data-processing, branches, scalar load/store, system handlers (see lite_translator_integer_ctrl.inc).
+ #include "lite_translator_integer_ctrl.inc"
++  // apklayer patch (0230): multiply family, extended-register LEA, direct LDP (see lite_translator_arith.inc).
++#include "lite_translator_arith.inc"
+   // apklayer patch (0164): BL to wrapped libc leaf functions as direct host calls (see lite_translator_host_call.inc).
+ #include "lite_translator_host_call.inc"
+   // constant propagation, address folding and constant branches (see lite_translator_constprop.inc; apklayer patch 0130).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
+new file mode 100644
+index 0000000..f745145
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
+@@ -0,0 +1,217 @@
++// Textual fragment of class LiteTranslator; included by lite_translator.h inside the class body, after lite_translator_integer_ctrl.inc. Not a
++// standalone header.
++//
++// apklayer patch (0230): instruction selection of the integer multiply family and of LDP (LiteTranslateParams::lite_arith, BERBERIS_LITE_ARITH=off).
++//
++// The old DataProc3Src (kept as DataProc3SrcLegacy in lite_translator_integer_ctrl.inc, used with the switch off) took a fresh temporary for the
++// result (SetReg then copied it into the mapped register), fetched the zero register as `mov t, 0` for MUL/MNEG/SMULL/UMULL and added it, and
++// wrapped SMULH/UMULH in `sub rsp,8; mov [rsp],rdx; ...; mov rdx,[rsp]; add rsp,8` although rdx is the first temporary of nearly every
++// instruction (the allocator hands temporaries out from the back of the pool) and so is free. The forms below
++//   * write the result into the destination's host register (TakeDest; the semantics player calls PrepareDest first),
++//   * skip the addend when the semantics player says there is none (DataProc3SrcNoAddend: Ra = XZR, and SMULH/UMULH, which have none),
++//   * keep rdx without the stack round trip unless the allocator says something holds it (Allocator::IsInUse).
++// Counts per guest instruction (host instructions, including the `mov` SetReg used to add): MUL x,x,x 5 -> 2; SMULL/UMULL 7 -> 3;
++// MADD 5 -> 3; MSUB 6 -> 3..4 (`msub w0,w8,w9,w0`, the remainder idiom, 3); UMULH/SMULH 7-8 -> 3.
++// Operand rules: a destination that equals an operand read after the first write is refused through TakeDest's avoid arguments (a fresh
++// temporary is used then, as before); a source read only by the first instruction may be the destination.
++
++  // MUL/MNEG/SMULL/UMULL/SMNEGL/UMNEGL/SMULH/UMULH: the semantics player passes no addend (it did not materialise the zero register).
++  Register DataProc3SrcNoAddend(Decoder::DataProc3SrcOpcode opcode, bool is_64bit, Register src1, Register src2) {
++    if (!params_.lite_arith) return DataProc3SrcLegacy(opcode, is_64bit, src1, src2, GetImm(0));
++    Register res = DataProc3SrcFast(opcode, is_64bit, src1, src2, no_register);
++    if (success() && res != no_register && (opcode == Decoder::DataProc3SrcOpcode::kMadd || opcode == Decoder::DataProc3SrcOpcode::kMsub)) {
++      KbNoteW(res, is_64bit);  // a 32-bit result is zero extended (apklayer patch 0134)
++    }
++    return res;
++  }
++
++  Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit, Register src1, Register src2, Register src3) {
++    if (!params_.lite_arith) return DataProc3SrcLegacy(opcode, is_64bit, src1, src2, src3);
++    Register res = DataProc3SrcFast(opcode, is_64bit, src1, src2, src3);
++    if (success() && res != no_register && (opcode == Decoder::DataProc3SrcOpcode::kMadd || opcode == Decoder::DataProc3SrcOpcode::kMsub)) {
++      KbNoteW(res, is_64bit);
++    }
++    return res;
++  }
++
++  // src3 == no_register: no addend (Ra is the zero register).
++  Register DataProc3SrcFast(Decoder::DataProc3SrcOpcode opcode, bool is_64bit, Register src1, Register src2, Register src3) {
++    const bool has_add = src3 != no_register;
++    switch (opcode) {
++      case Decoder::DataProc3SrcOpcode::kMadd: {
++        // Rd = Ra + Rn * Rm: res = src1; res *= src2; res += src3. The destination must not be src2 or src3 (read after the first write).
++        Register res = TakeDest(src2, src3);
++        if (res == no_register) return res;
++        if (is_64bit) {
++          if (res != src1) as_.Movq(res, src1);
++          as_.Imulq(res, src2);
++          if (has_add) as_.Addq(res, src3);
++        } else {
++          if (res != src1) as_.Movl(res, src1);
++          as_.Imull(res, src2);  // the 32-bit imul zero extends, so a W result needs no mov-to-clear
++          if (has_add) as_.Addl(res, src3);
++        }
++        return res;
++      }
++      case Decoder::DataProc3SrcOpcode::kMsub: {
++        if (!has_add) {
++          // MNEG: Rd = -(Rn * Rm).
++          Register res = TakeDest(src2);
++          if (res == no_register) return res;
++          if (is_64bit) {
++            if (res != src1) as_.Movq(res, src1);
++            as_.Imulq(res, src2);
++            as_.Negq(res);
++          } else {
++            if (res != src1) as_.Movl(res, src1);
++            as_.Imull(res, src2);
++            as_.Negl(res);
++          }
++          return res;
++        }
++        // Rd = Ra - Rn * Rm: tmp = src1 * src2; res = src3; res -= tmp. All sources are read before res is written (only src3 is read by
++        // the copy into res, and res == src3 skips it), so the destination may be any operand except the product temporary.
++        Register tmp = AllocTempReg();
++        if (tmp == no_register) return tmp;
++        if (is_64bit) {
++          as_.Movq(tmp, src1);
++          as_.Imulq(tmp, src2);
++        } else {
++          as_.Movl(tmp, src1);
++          as_.Imull(tmp, src2);
++        }
++        Register res = TakeDest();
++        if (res == no_register) return res;
++        if (is_64bit) {
++          if (res != src3) as_.Movq(res, src3);
++          as_.Subq(res, tmp);
++        } else {
++          if (res != src3) as_.Movl(res, src3);
++          as_.Subl(res, tmp);
++        }
++        return res;
++      }
++      case Decoder::DataProc3SrcOpcode::kSmaddl:
++      case Decoder::DataProc3SrcOpcode::kSmsubl:
++      case Decoder::DataProc3SrcOpcode::kUmaddl:
++      case Decoder::DataProc3SrcOpcode::kUmsubl: {
++        // Xd = Xa +- ext(Wn) * ext(Wm), ext = sign or zero extension to 64 bits. An operand whose known width already makes the extension the
++        // identity is used as it is (apklayer patch 0134); the known one goes second because the first is copied into the accumulator.
++        const bool is_signed = opcode == Decoder::DataProc3SrcOpcode::kSmaddl || opcode == Decoder::DataProc3SrcOpcode::kSmsubl;
++        const bool is_sub = opcode == Decoder::DataProc3SrcOpcode::kSmsubl || opcode == Decoder::DataProc3SrcOpcode::kUmsubl;
++        bool known1 = is_signed ? KbOf(src1).Sx32() : KbOf(src1).zx <= 32;
++        bool known2 = is_signed ? KbOf(src2).Sx32() : KbOf(src2).zx <= 32;
++        if (known1 && !known2) {
++          std::swap(src1, src2);
++          std::swap(known1, known2);
++        }
++        // The second operand's extension goes first (into a temporary), so the accumulator may be the register of src1 or of src2 then.
++        Register ext2 = src2;
++        if (!known2) {
++          ext2 = AllocTempReg();
++          if (ext2 == no_register) return ext2;
++          if (is_signed) as_.Movsxlq(ext2, src2); else as_.Movl(ext2, src2);
++        }
++        // add: acc = src1 * src2 + src3 is the result (the destination must not be src3, nor src2 when src2 is used in place).
++        // sub with an addend: acc is a temporary, the result is src3 - acc. No addend: acc is the result (negated for the sub forms).
++        const bool acc_is_temp = has_add && is_sub;
++        Register acc = acc_is_temp ? AllocTempReg() : TakeDest(known2 ? src2 : no_register, has_add ? src3 : no_register);
++        if (acc == no_register) return acc;
++        if (known1) {
++          if (acc != src1) as_.Movq(acc, src1);
++        } else if (is_signed) {
++          as_.Movsxlq(acc, src1);
++        } else {
++          as_.Movl(acc, src1);  // the 32-bit mov zero extends
++        }
++        as_.Imulq(acc, ext2);
++        if (!has_add) {
++          if (is_sub) as_.Negq(acc);
++          return acc;
++        }
++        if (!is_sub) {
++          as_.Addq(acc, src3);
++          return acc;
++        }
++        Register res = TakeDest();
++        if (res == no_register) return res;
++        if (res != src3) as_.Movq(res, src3);
++        as_.Subq(res, acc);
++        return res;
++      }
++      case Decoder::DataProc3SrcOpcode::kSmulh:
++      case Decoder::DataProc3SrcOpcode::kUmulh: {
++        // Xd = high 64 bits of the 128-bit product; one-operand IMUL/MUL: RDX:RAX = RAX * r/m64. rax is never in the pool (free to clobber).
++        // rdx is saved only when something holds it other than the result itself: the result in rdx (the usual case, rdx is the first
++        // temporary) needs no save, and an rdx that nothing holds needs none either. (When the result is rdx and a source is the very
++        // register rdx, the source is read by the mov/mul before the result overwrites it.)
++        Register res = TakeDest();
++        if (res == no_register) return res;
++        const bool is_signed = opcode == Decoder::DataProc3SrcOpcode::kSmulh;
++        const bool save_rdx = res != Assembler::rdx && gp_allocator_.IsInUse(Assembler::rdx);
++        if (save_rdx) as_.Subq(Assembler::rsp, 8);
++        if (save_rdx) as_.Movq({.base = Assembler::rsp}, Assembler::rdx);  // rdx is clobbered by the widening multiply
++        as_.Movq(Assembler::rax, src1);
++        if (is_signed) as_.Imulq(src2); else as_.Mulq(src2);  // src2 may be rdx: it is read before RDX:RAX is written
++        if (res != Assembler::rdx) as_.Movq(res, Assembler::rdx);
++        if (save_rdx) {
++          as_.Movq(Assembler::rdx, {.base = Assembler::rsp});
++          as_.Addq(Assembler::rsp, 8);
++        }
++        return res;
++      }
++      default:
++        Undefined();
++        return no_register;
++    }
++  }
++
++  // apklayer patch (0230): ADD Xd, Xn, Xm, <extend> #0..3 without flags (array indexing with a 32-bit index: `add x0, x1, w2, sxtw #2`) is one
++  // extension of the index and one LEA [n + ext * scale], not extend; shl; mov; add. `ext` holds the extended index (a temporary). The
++  // destination register is the result's; the LEA does not touch EFLAGS and the 32-bit form zero extends like every W write.
++  Register AddExtendedLea(bool is_64bit, Register src1, Register ext, uint8_t shift_amount) {
++    Register res = TakeDest();
++    if (res == no_register) return res;
++    const auto scale = shift_amount == 0   ? Assembler::kTimesOne
++                       : shift_amount == 1 ? Assembler::kTimesTwo
++                       : shift_amount == 2 ? Assembler::kTimesFour
++                                           : Assembler::kTimesEight;
++    if (is_64bit) {
++      as_.Leaq(res, {.base = src1, .index = ext, .scale = scale});
++    } else {
++      as_.Leal(res, {.base = src1, .index = ext, .scale = scale});
++    }
++    return res;
++  }
++
++  // apklayer patch (0230): the destination host registers of an LDP's two registers, or no_register where no direct load is safe. The first load
++  // may not write a register the second access (or the base) still needs: the base register, the masked copy the accesses use, and rt2's own
++  // register (rt1 != rt2 is required by the caller). A destination equal to the base or the masked copy is refused for both.
++  Register PairDestHint(uint8_t rt, Register base, Register masked) {
++    PrepareDest(rt);
++    Register hint = PeekDest();
++    dest_hint_ = no_register;
++    dest_none_ = false;
++    if (hint == base || hint == masked) return no_register;
++    return hint;
++  }
++
++  // LDP into the mapped host registers of rt1 / rt2 (no temporaries plus two moves). A load that faults leaves a destination register changed
++  // that the guest register file keeps unchanged unless the recovery stub stores it: the architecture leaves the destinations of a faulting
++  // LDP unknown, the instruction is restarted from its base (never a destination) and recomputes both loads. rt1 == rt2 and the zero register
++  // keep the old path. Returns false (nothing emitted) when not applicable.
++  bool LoadPairDirect(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target, Register base, Register masked, int32_t offset,
++                      uint8_t rt1, uint8_t rt2, uint8_t scale) {
++    if (!params_.lite_arith || !params_.lite_coalesce || !IsRegMappingEnabled() || rt1 == 31 || rt2 == 31 || rt1 == rt2) return false;
++    Register d1 = PairDestHint(rt1, base, masked);
++    if (!success()) return true;
++    Register d2 = PairDestHint(rt2, base, masked);
++    if (!success()) return true;
++    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset, d1);
++    if (!success()) return true;
++    Register val2 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale), d2);
++    if (!success()) return true;
++    SetReg(rt1, val1);
++    SetReg(rt2, val2);
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 4045a22..e88b5e5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1016,6 +1016,7 @@
+       offset = 0;
+     }
+     Register masked = ApplyTbiUnlessSp(base);
++    if (LoadPairDirect(size, is_signed, is_64bit_target, base, masked, offset, rt1, rt2, scale)) return;  // apklayer patch (0230)
+     Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset);
+     if (!success()) return;
+     Register val2 =
+@@ -1707,6 +1708,9 @@
+         return no_register;
+     }
+ 
++    // apklayer patch (0230): without flags and without a subtract the shift and the add are one LEA [src1 + ext * scale].
++    if (params_.lite_arith && !set_flags && !is_sub && shift_amount <= 3) return AddExtendedLea(is_64bit, src1, ext, shift_amount);
++
+     // Apply shift.
+     if (shift_amount > 0) {
+       if (is_64bit) {
+@@ -1839,7 +1843,11 @@
+ 
+   Register DataProc2Src(Decoder::DataProc2SrcOpcode opcode, bool is_64bit,
+                          Register src1, Register src2) {
+-    Register res = AllocTempReg();
++    // apklayer patch (0230): the BMI2 shifts below read both sources before they write, so the result may go straight to the destination.
++    const bool bmi2_shift = params_.lite_arith && LiteVexBmi2() && (opcode == Decoder::DataProc2SrcOpcode::kLslv ||
++                                                                      opcode == Decoder::DataProc2SrcOpcode::kLsrv ||
++                                                                      opcode == Decoder::DataProc2SrcOpcode::kAsrv);
++    Register res = bmi2_shift ? TakeDest() : AllocTempReg();
+     switch (opcode) {
+       case Decoder::DataProc2SrcOpcode::kLslv:
+       case Decoder::DataProc2SrcOpcode::kLsrv:
+@@ -2012,8 +2020,9 @@
+     return res;
+   }
+ 
+-  Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
+-                         Register src1, Register src2, Register src3) {
++  // apklayer patch (0230): the original forms, used with LiteTranslateParams::lite_arith off (the new ones are in lite_translator_arith.inc).
++  Register DataProc3SrcLegacy(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
++                              Register src1, Register src2, Register src3) {
+     Register res = AllocTempReg();
+     switch (opcode) {
+       case Decoder::DataProc3SrcOpcode::kMadd:
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index ba51f0f..e36e9ba 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -239,6 +239,18 @@ inline bool LiteCoalesceEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0230): instruction selection of the integer multiply family (MUL/MADD/MSUB/SMULL/UMULL/SMULH/UMULH without the zero
++// temporary, the result in the destination register, no stack traffic for the high multiplies), ADD/SUB extended register as one LEA,
++// LDP into the mapped destination registers, load pre/post-index into the destination register, BMI2 variable shifts into the destination.
++// ON unless berberis.lite_arith=off (env BERBERIS_LITE_ARITH=off).
++inline bool LiteArithEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_ARITH", "berberis.lite_arith");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0178): the guest registers that get host registers are chosen per region by use count (arm64_to_x86_64/gp_map.h) instead of
+ // first come first served, unless berberis.lite_regassign=off (env BERBERIS_LITE_REGASSIGN=off).
+ inline bool LiteRegAssignEnabled() {
+@@ -371,6 +383,8 @@ struct LiteTranslateParams {
+   // returns {true, stop_pc} with stop_pc == *partial_fail_pc == the pc of that instruction. Otherwise
+   // the result is as before ({false, failing pc} for a failure) and *partial_fail_pc is 0. A call with a cache hit leaves it 0.
+   GuestAddr* partial_fail_pc = nullptr;
++  // apklayer patch (0230): see LiteArithEnabled (tests set it per translation).
++  bool lite_arith = LiteArithEnabled();
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

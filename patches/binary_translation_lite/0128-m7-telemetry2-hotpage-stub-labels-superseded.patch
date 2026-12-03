@@ -1,0 +1,1550 @@
+From 9f38e1092733eebbd91576012d1a08216a113157 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:42:26 +0100
+Subject: [PATCH] m7: telemetry2 (hotpage stub labels superseded)
+
+---
+ base/include/berberis/base/telemetry.h        | 105 +++++-
+ .../include/berberis/assembler/common.h       |   2 +
+ .../include/berberis/assembler/machine_code.h |   9 +
+ .../all_to_x86_64/code_gen_lib.cc             |   7 +-
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |   3 +
+ .../arm64_to_x86_64/lite_stub_dedup.h         |   9 +-
+ .../arm64_to_x86_64/lite_translate_region.cc  |   3 +
+ .../arm64_to_x86_64/lite_translator.cc        |  20 +-
+ .../arm64_to_x86_64/lite_translator.h         |   1 +
+ .../lite_translator_host_call.inc             |   2 +
+ .../lite_translator_int_carry_excl.inc        |   7 +-
+ runtime/arm64/heavy_predict.cc                |  12 +
+ runtime/arm64/tiering_policy.cc               |  25 +-
+ runtime/arm64/translator.cc                   |  19 +-
+ runtime_primitives/Android.bp                 |   1 +
+ .../guest_function_wrapper_impl.cc            |   2 +
+ runtime_primitives/host_entries.cc            |  24 +-
+ .../host_function_wrapper_impl.cc             |   6 +-
+ .../runtime_primitives/region_chain.h         |  13 +
+ runtime_primitives/telemetry.cc               | 244 +++++++-------
+ runtime_primitives/telemetry_perf_map.cc      | 307 ++++++++++++++++++
+ runtime_primitives/telemetry_test.cc          |  31 ++
+ runtime_primitives/translation_cache.cc       |  35 +-
+ 23 files changed, 730 insertions(+), 157 deletions(-)
+ create mode 100644 runtime_primitives/telemetry_perf_map.cc
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index de25ccc..dce9307 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -30,6 +30,24 @@ enum Counter : unsigned {
+   kInvalidations,   // InvalidateGuestRange calls
+   kInvalidatedEntries,
+   kRecoveryFaults,  // faults resolved through a recovery stub
++  // apklayer patch (0210b): counters for the next game run. All are cold-path events (translation, publication, invalidation, lock
++  // contention); nothing here is incremented per dispatch or by generated code.
++  kInvalFast,        // InvalidateGuestRange calls answered by the lock free fast path (nothing translated there)
++  kHostCallEmit,     // BLs emitted as a direct host call (0164)
++  kHostCallMiss,     // BLs for which the host call cache had no entry (ordinary BL path)
++  kRelocHit,         // relocatable cache (0160): translations served from the cache
++  kRelocMiss,        // translations the cache could not serve
++  kRelocTwin,        // twin translations made to store a record (the extra translation work of a miss)
++  kRelocStored,      // records queued
++  kExclFused,        // LDXR loops emitted as one locked instruction (0126/0153)
++  kExclPlain,        // LDXR emitted as the generic reservation sequence
++  kIcFill,           // indirect inline cache (0150) misses that reached BindIndirect (a miss of the generated cache)
++  kIcBound,          // of those, ways bound
++  kTcGlobalWaits,    // TranslationCache::mutex_ acquisitions that found it held
++  kTcShardWaits,     // shard lock acquisitions that found it held
++  kTcGlobalHoldNs,   // total ns mutex_ was held by publication/invalidation (PcLock global, AllLock)
++  kTcGlobalHoldMaxNs,// longest single hold
++  kTcGlobalHolds,    // number of such holds
+   kNumCounters,
+ };
+ 
+@@ -46,29 +64,78 @@ inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
+ inline void Add(Counter c, uint64_t v = 1) {
+   if (Enabled()) g_counters[c].fetch_add(v, std::memory_order_relaxed);
+ }
++// Raises a "max" counter (cold paths only).
++inline void NoteMax(Counter c, uint64_t v) {
++  if (!Enabled()) return;
++  uint64_t cur = g_counters[c].load(std::memory_order_relaxed);
++  while (v > cur && !g_counters[c].compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
++  }
++}
+ inline uint64_t NowNs() {
+   timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+ }
+ 
+-// apklayer patch (hotpage): kTierStub is only used by RecordRegion for the shared stubs (perf map lines "stub:<name>+0x0_stub_g<id>+0"); it is
+-// never passed to NoteTranslation. Stub ids (the guest pc field): 1 ret_outline, 2 push_outline, 3 resync, 4 shared_stub (mirror, dispatch tail,
+-// deduplicated exit tails of 0167).
+-enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2, kTierStub = 3 };
+-enum StubId : uint64_t { kStubRetOutline = 1, kStubPushOutline = 2, kStubResync = 3, kStubShared = 4 };
++enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2 };
++
++// apklayer patch (0210b): what a perf map entry is. Regions first (the tiers and the lite sub-kinds InstallTranslated is given), then the
++// generated stubs, one kind per purpose. kNames in telemetry_perf_map.cc must follow this order.
++enum class CodeKind : uint8_t {
++  kLite, kLiteHot, kLiteRange, kLiteSpec, kHeavy,
++  kStubDispatchTail,  // shared dispatch tail of ExitRegion (rax = pc, rcx = slot)
++  kStubMirror,        // shared MXCSR -> FPSR mirror
++  kStubSharedTail,    // hash-consed exit tail (0167): register stores + mirror + exit, shared by many regions
++  kStubResync,        // RET that missed the top shadow frame: scan the next frames
++  kStubBlPush,        // outlined BL/BLR shadow frame push (0170)
++  kStubRet,           // outlined RET (0170)
++  kStubDenseMiss,     // dense table probe, lines 2..4 and the sparse walk (0185)
++  kStubEntry,         // trampoline to a berberis_entry_* C++ entry (not translated, translating, interpret, ...)
++  kStubHostCall,      // trampoline adaptor of a wrapped host function (guest call -> host function); name = the function
++  kStubGuestCall,     // wrapper that calls a guest function from the host (name = signature)
++  kNumKinds,
++};
++// Offsets of a lite region's cold sections (MachineCode::section_marks), in this order; see MachineCode::SetSectionMark.
++inline constexpr unsigned kNumSectionMarks = 5;
++
++// apklayer patch (0210b): perf map recording. Header only on the caller's side (a hook the perf map file installs when the library loads), so
++// any target can record without linking telemetry. Both calls cost one relaxed load when nothing is recorded; the hook itself returns
++// unless berberis.telemetry=detail (DetailRequested), so neither is on a per-dispatch path (installs only).
++using RecordFn = void (*)(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, CodeKind kind, const uint32_t* marks,
++                          const char* name);
++inline std::atomic<RecordFn> g_record_fn{nullptr};
++// A generated region (guest_pc/guest_size = what it translates; marks = kNumSectionMarks offsets or nullptr).
++inline void RecordCode(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, CodeKind kind,
++                       const uint32_t* marks = nullptr, const char* name = nullptr) {
++  RecordFn f = g_record_fn.load(std::memory_order_relaxed);
++  if (f != nullptr && Enabled()) f(host, host_size, guest_pc, guest_size, kind, marks, name);
++}
++// A generated stub (arg = guest pc it belongs to, 0 if none; name = host function / signature / nullptr).
++inline void RecordStub(const void* host, uint32_t size, CodeKind kind, uint64_t arg = 0, const char* name = nullptr) {
++  RecordCode(host, size, arg, 0, kind, nullptr, name);
++}
++// berberis.telemetry=detail or berberis.lean_bookkeeping=off; usable before Init() (config only).
++bool DetailRequested();
+ 
+ struct ThreadCounters {
+   std::atomic<uint64_t> dispatch{0};  // single writer (the owner thread): load+store, no RMW
++  // apklayer patch (0210b): translations made by this thread (same single writer rule; ns only with berberis.telemetry=detail).
++  std::atomic<uint64_t> trans_n{0}, trans_ns{0};
++  int32_t tid = 0;
++  bool is_main = false;  // tid == pid
+   ThreadCounters* next = nullptr;
+ };
+ ThreadCounters* NewThreadCounters();  // registers a leaked node; not async-signal-safe
+ inline thread_local ThreadCounters* t_counters = nullptr;
++inline ThreadCounters* ThisThreadCounters() {
++  ThreadCounters* t = t_counters;
++  if (t == nullptr) t = t_counters = NewThreadCounters();
++  return t;
++}
+ // Dispatch slow path (berberis_GetDispatchAddress): ~2 ns.
+ inline void NoteDispatch() {
+   if (!Enabled()) return;
+-  ThreadCounters* t = t_counters;
+-  if (t == nullptr) t = t_counters = NewThreadCounters();
++  ThreadCounters* t = ThisThreadCounters();
+   t->dispatch.store(t->dispatch.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+ }
+ 
+@@ -76,8 +143,13 @@ inline void NoteDispatch() {
+ void Init();
+ // One translation finished (tier, host/guest bytes, wall ns). Starts the reporter thread on first use.
+ void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint64_t ns, bool gear_up);
+-// Remembers a generated region for the perf map (host range, guest pc/size).
++// Remembers a generated region for the perf map (host range, guest pc/size). Old entry point: RecordCode with kLite / kHeavy.
+ void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier);
++// Perf map (telemetry_perf_map.cc): writes /tmp/perf-<pid>.map (format v2, see that file) and returns the number of lines; regions recorded
++// so far and the ones lost to the cap. Detail only.
++size_t WritePerfMap();
++size_t PerfMapRegions();
++uint64_t PerfMapOverflow();
+ // Frame boundary (one swap/present). Hooked on the wrapped host eglSwapBuffers*/vkQueuePresentKHR.
+ void FrameMark();
+ // Writes the report to logcat and the perf map file now (on the calling thread; not async-signal-safe).
+@@ -88,6 +160,23 @@ struct NamedCounter {
+   uint64_t value;
+ };
+ size_t BerberisTelemetryExtraCounters(NamedCounter* out, size_t max) __attribute__((weak));
++// apklayer patch (0210b): further sources (tiering policy, heavy predictor): a patch registers a function once (at its first use); the reporter
++// calls every source for the 10 s line. A source fills at most `max` entries and returns how many. At most 8 sources.
++using ExtraSource = size_t (*)(NamedCounter* out, size_t max);
++inline constexpr size_t kMaxExtraSources = 8;
++inline std::atomic<ExtraSource> g_extra_sources[kMaxExtraSources];
++inline void RegisterExtraSource(ExtraSource source) {  // header only: callable from targets that do not link telemetry.cc
++  for (auto& slot : g_extra_sources) {
++    ExtraSource expected = nullptr;
++    if (slot.compare_exchange_strong(expected, source, std::memory_order_acq_rel) || expected == source) return;
++  }
++}
++// Holds of the translation cache's global lock (PcLock global / AllLock), measured by the lock scopes themselves.
++inline void NoteGlobalLockHold(uint64_t ns) {
++  Add(kTcGlobalHolds);
++  Add(kTcGlobalHoldNs, ns);
++  NoteMax(kTcGlobalHoldMaxNs, ns);
++}
+ 
+ }  // namespace berberis::telemetry
+ 
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 2b6c864..cefa4cf 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -104,6 +104,8 @@ class AssemblerBase {
+   [[nodiscard]] bool CollectsCost() const { return code_->collect_cost(); }
+   void TruncateStub(uint32_t offset) { code_->TruncateStub(offset); }
+   void CopyStubTo(uint32_t begin, MachineCode* dst) const { code_->CopyStubTo(begin, dst); }
++  // apklayer patch (0210b): see MachineCode::SetSectionMark (the perf map's section marks).
++  void SetSectionMark(unsigned i, uint32_t offset) { code_->SetSectionMark(i, offset); }
+ 
+   class ScopedInsnCost {
+    public:
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 3bc1e6d..e378b63 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -100,7 +100,15 @@ class MachineCode {
+     code_.clear();
+     relocations_.clear();
+     cost_insns_.clear();
++    for (uint32_t& m : section_marks_) m = 0;  // apklayer patch (0210b)
+   }
++  // apklayer patch (0210b): offsets where the translator's cold sections begin (lite: recovery exits, cold exits, indirect IC miss path,
++  // dispatch tail, constant pool). Only the perf map (telemetry detail) reads them; 0 = not set. Not part of the code, not copied.
++  static constexpr unsigned kNumSectionMarks = 5;
++  void SetSectionMark(unsigned i, uint32_t offset) {
++    if (i < kNumSectionMarks) section_marks_[i] = offset;
++  }
++  [[nodiscard]] const uint32_t* section_marks() const { return section_marks_; }
+ 
+   template <typename T>
+   [[nodiscard]] T* AddrAs(uint32_t offset) {
+@@ -239,6 +247,7 @@ class MachineCode {
+   bool relocatable_ = false;   // apklayer patch (0160)
+   bool twin_ = false;          // apklayer patch (0160)
+   uint32_t abs_unnamed_ = 0;   // apklayer patch (0160)
++  uint32_t section_marks_[kNumSectionMarks] = {};  // apklayer patch (0210b)
+ 
+   DISALLOW_COPY_AND_ASSIGN(MachineCode);
+ };
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 0e7c1de..f9f1728 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -25,6 +25,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/calling_conventions/calling_conventions_x86_64.h"
+ #include "berberis/code_gen_lib/code_gen_lib_arch.h"
+ #include "berberis/code_gen_lib/gen_adaptor.h"
+@@ -90,7 +91,11 @@ HostCodeAddr GetDenseMissStub() {
+     as.Movl(as.rcx, {.base = as.rcx, .index = as.rdx, .scale = A::kTimesFour});
+     as.Jmp(as.rcx);
+     as.Finalize();
+-    return GetDefaultCodePoolInstance()->Add(&mc);
++    const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc);
++    if (addr != kNullHostCodeAddr) {
++      telemetry::RecordStub(AsHostCode(addr), mc.install_size(), telemetry::CodeKind::kStubDenseMiss);  // apklayer patch (0210b)
++    }
++    return addr;
+   }();
+   return stub;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index d9bfedb..8ccb831 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -40,6 +40,7 @@
+ 
+ #include "berberis/assembler/host_symbol.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/kernel_api/run_guest_syscall.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+@@ -611,6 +612,7 @@ void LiteRelocCache::Store(uint64_t key,
+   if (twin_params.counter_location != nullptr) twin_params.counter_location = &twin_counter;
+   MachineCode twin;
+   twin.SetTwin(true);
++  telemetry::Add(telemetry::kRelocTwin);  // apklayer patch (0210b): the extra translation a miss pays to be cached
+   auto [ok, twin_stop] = translate(twin_start, &twin, twin_params);
+   if (!ok || twin_stop != stop + static_cast<uint64_t>(delta)) return;
+   LiteRelocRecord rec;
+@@ -638,6 +640,7 @@ void LiteRelocCache::Add(uint64_t key, uint64_t guest_hash, uint32_t span, const
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+     if (disabled_) return;
++    telemetry::Add(telemetry::kRelocStored);  // apklayer patch (0210b)
+     pending_ += bytes;
+     flush = pending_.size() >= kFlushBytes;
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index dde24ba..72ef16b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -36,10 +36,10 @@
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/forever_alloc.h"
+-#include "berberis/base/telemetry.h"  // apklayer patch (hotpage)
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+ #include "berberis/runtime_primitives/code_pool.h"
+-#include "berberis/runtime_primitives/host_code.h"  // apklayer patch (hotpage): AsHostCode
++#include "berberis/runtime_primitives/host_code.h"  // apklayer patch (0210b): AsHostCode
+ 
+ namespace berberis {
+ 
+@@ -99,7 +99,7 @@ inline bool LiteStubReachable(uintptr_t addr) {
+ 
+ // Installs `stub` (finalized or not: it has no labels) in the default code pool, 16 byte aligned. 0: the pool refused or the address is out
+ // of rel32 reach (nothing is shared then).
+-inline uintptr_t LiteStubInstall(MachineCode* stub) {
++inline uintptr_t LiteStubInstall(MachineCode* stub, telemetry::CodeKind kind = telemetry::CodeKind::kStubSharedTail) {
+   // apklayer patch (0149, tier fix): over the code cap nothing is installed (the stubs bypassed the cap: every translation attempt of an
+   // interpreted pc grew the pool); the stub stays inline.
+   if (TranslationPoolsOverCap(stub->install_size())) {
+@@ -110,8 +110,7 @@ inline uintptr_t LiteStubInstall(MachineCode* stub) {
+   if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
+     return 0;
+   }
+-  // apklayer patch (hotpage): name the stub in the perf map (detail telemetry only; a no-op otherwise).
+-  telemetry::RecordRegion(AsHostCode(addr), size, telemetry::kStubShared, 0, telemetry::kTierStub);
++  telemetry::RecordStub(AsHostCode(addr), stub->install_size(), kind);  // apklayer patch (0210b)
+   return addr;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a97b34..959c5f7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -41,6 +41,7 @@
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ 
+ #include "arm64_to_x86_64/lite_reloc_cache.h"  // apklayer patch (0160)
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "arm64_to_x86_64/lite_translator.h"
+ 
+ namespace berberis {
+@@ -857,8 +858,10 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
+     t_end_kind = kEndCached;  // apklayer patch (r6 regionio): the end kind of a served record is not known
+     RecordLiteSizeStats(start_pc, stop_pc, machine_code, params.enable_self_profiling);
++    telemetry::Add(telemetry::kRelocHit);  // apklayer patch (0210b)
+     return {true, stop_pc};
+   }
++  telemetry::Add(telemetry::kRelocMiss);  // apklayer patch (0210b)
+   machine_code->SetRelocatable(true);
+   const LiteTranslateParams original_params = params;
+   auto result = TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 210b329..d1e6da7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -90,7 +90,7 @@ uintptr_t LiteTranslator::SharedMirrorStub() {
+   EmitMirrorBody(&as);
+   as.Ret();
+   as.Finalize();
+-  addr = LiteStubInstall(&mc);
++  addr = LiteStubInstall(&mc, telemetry::CodeKind::kStubMirror);
+   if (addr == 0) {
+     failed.store(true, std::memory_order_relaxed);
+     return 0;
+@@ -119,7 +119,7 @@ uintptr_t LiteTranslator::SharedDispatchTailStub() {
+   as.Movl(as.rcx, {.base = as.rcx});
+   as.Jmp(as.rcx);
+   as.Finalize();
+-  addr = LiteStubInstall(&mc);
++  addr = LiteStubInstall(&mc, telemetry::CodeKind::kStubDispatchTail);
+   if (addr == 0) {
+     failed.store(true, std::memory_order_relaxed);
+     return 0;
+@@ -338,6 +338,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   // the mappings it stores never change once made, and the MXCSR mirror is
+   // gated on the FP work done before the faulting access.
+   bool fp_dirty = fp_dirty_;
++  as_.SetSectionMark(0, as_.pc());  // apklayer patch (0210b): perf map sections: recovery exits | cold exits | ic miss | dispatch tail | const pool
+   for (const auto& exit : recovery_exits_) {
+     as_.Bind(exit.label);
+     if (params_.stub_dedup) {
+@@ -368,6 +369,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   // in their join snapshot share one stub (all their labels are bound to it).
+   LiteScratchVec<uint8_t, 3> emitted;  // apklayer patch (0208)
+   emitted.assign(cold_exits_.size(), 0);
++  as_.SetSectionMark(1, as_.pc());  // apklayer patch (0210b)
+   in_cold_exits_ = true;  // apklayer patch (0181): cold stubs only use pool entries that hot exits made
+   for (size_t k = 0; k < cold_exits_.size(); k++) {
+     const ColdExit& exit = cold_exits_[k];
+@@ -436,8 +438,11 @@ void LiteTranslator::EmitRecoveryExits() {
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
+   cold_exits_.clear();
++  as_.SetSectionMark(2, as_.pc());  // apklayer patch (0210b)
+   EmitIndirectIcMiss();  // apklayer patch (0150)
++  as_.SetSectionMark(3, as_.pc());  // apklayer patch (0210b)
+   EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
++  as_.SetSectionMark(4, as_.pc());  // apklayer patch (0210b)
+   EmitConstPool();  // apklayer patch (0181): the data after the last code
+ }
+ 
+@@ -1024,10 +1029,9 @@ static HostCodeAddr GetNativeRetResyncStub() {
+     as.Movq(as.rsp, as.rdx);
+     as.Ret();
+     as.Finalize();
+-    const uint32_t size = mc.install_size();
+     const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc);
+-    if (addr != kNullHostCodeAddr) {  // apklayer patch (hotpage): perf map label
+-      telemetry::RecordRegion(AsHostCode(addr), size, telemetry::kStubResync, 0, telemetry::kTierStub);
++    if (addr != kNullHostCodeAddr) {
++      telemetry::RecordStub(AsHostCode(addr), mc.install_size(), telemetry::CodeKind::kStubResync);  // apklayer patch (0210b)
+       g_ret_drain_target = static_cast<uint64_t>(addr) + pad_offset;  // apklayer patch (perf round 6)
+       if (GetLiteRetDrain()) g_lite_ret_drain_flag.store(1);
+     }
+@@ -1119,9 +1123,9 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     if (base != kNullHostCodeAddr) {
+       result.push = base;
+       result.ret = base + ret_offset;
+-      // apklayer patch (hotpage): perf map labels for the two stubs.
+-      telemetry::RecordRegion(AsHostCode(base), ret_offset, telemetry::kStubPushOutline, 0, telemetry::kTierStub);
+-      telemetry::RecordRegion(AsHostCode(base + ret_offset), total_size - ret_offset, telemetry::kStubRetOutline, 0, telemetry::kTierStub);
++      // apklayer patch (0210b): perf map: the push helper is [0, ret_offset) (padding included), the RET helper the rest.
++      telemetry::RecordStub(AsHostCode(base), ret_offset, telemetry::CodeKind::kStubBlPush);
++      telemetry::RecordStub(AsHostCode(base + ret_offset), mc.install_size() - ret_offset, telemetry::CodeKind::kStubRet);
+     }
+     return result;
+   }();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index bdd7e60..954eeab 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -34,6 +34,7 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0021): ConfigStr
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/lite_mem_hints.h"  // apklayer patch (0175)
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+index 5c36000..3a90b03 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+@@ -85,9 +85,11 @@
+       uint64_t slot_value = 0;
+       if (got == 0 || (got & 7) != 0 || !HostCallSafeRead(got, &slot_value, sizeof(slot_value)) ||
+           !cache->Lookup(static_cast<GuestAddr>(slot_value), &desc, &epoch)) {
++        telemetry::Add(telemetry::kHostCallMiss);  // apklayer patch (0210b): translate-time count of BLs without a host call entry
+         return false;
+       }
+     }
++    telemetry::Add(telemetry::kHostCallEmit);  // apklayer patch (0210b)
+     const GuestAddr return_pc = GetInsnAddr() + 4;
+     is_region_end_reached_ = true;
+     StoreMappedRegs();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 9f9007a..9b3216e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -763,8 +763,11 @@
+ 
+       case Decoder::AtomicOp::kLdxr: {
+         // Load-exclusive: load value and set reservation in ThreadState.
+-        if (TryEmitFusedLlsc(args, base)) break;  // apklayer patch (0126): ldxr; alu; stxr; cbnz -> one locked instruction
+-        if (TryEmitFusedCas(args, base)) break;   // apklayer patch (0153): ldxr; cmp; b.ne; stxr; cbnz -> one LOCK CMPXCHG
++        if (TryEmitFusedLlsc(args, base) || TryEmitFusedCas(args, base)) {  // apklayer patch (0126/0153): ldxr loops -> one locked instruction
++          telemetry::Add(telemetry::kExclFused);  // apklayer patch (0210b): translate-time count
++          break;
++        }
++        telemetry::Add(telemetry::kExclPlain);  // apklayer patch (0210b)
+         // apklayer patch (0084): the address's epoch counter is read BEFORE the value and kept in the upper half of reservation_value.
+         uint32_t* excl_table = ExclEpochTable();
+         if (excl_table) {
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index 145fb91..c3b7158 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ 
+ namespace berberis::heavy_predict {
+ 
+@@ -29,8 +30,19 @@ bool StatsOn() {
+   return v != nullptr && *v != '\0' && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+ }
+ 
++// apklayer patch (0210b): the predictor's counters in the 0176 line.
++size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  if (max < 3) return 0;
++  const Table& t = T();
++  out[0] = {"pred_ask", t.asked.load(std::memory_order_relaxed)};
++  out[1] = {"pred_skip", t.skipped.load(std::memory_order_relaxed)};
++  out[2] = {"pred_probe", t.probes.load(std::memory_order_relaxed)};
++  return 3;
++}
++
+ void RegisterExitStats() {
+   static const bool registered = []() {
++    telemetry::RegisterExtraSource(TelemetrySource);
+     if (StatsOn()) {
+       atexit([]() {
+         Table& t = T();
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 57a0912..1d1b41d 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -11,6 +11,7 @@
+ #include <unordered_map>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ 
+ namespace berberis::tiering {
+ 
+@@ -31,11 +32,33 @@ struct State {
+   std::atomic<uint64_t> backoff_inflight{0}, backoff_time{0}, loops{0}, failed{0};
+ };
+ 
++size_t TelemetrySource(telemetry::NamedCounter* out, size_t max);
++
+ State& S() {
+-  static State* state = new State;  // never destroyed: the exit-time stats line and late threads use it
++  static State* state = []() {
++    telemetry::RegisterExtraSource(TelemetrySource);  // apklayer patch (0210b)
++    return new State;  // never destroyed: the exit-time stats line and late threads use it
++  }();
+   return *state;
+ }
+ 
++// apklayer patch (0210b): what BERBERIS_TIERING_STATS prints, in the 0176 line (tr_lite = regions settled lite for good, any reason).
++size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  if (max < 9) return 0;
++  const State& s = S();
++  auto ld = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
++  out[0] = {"tr_trips", ld(s.trips)};
++  out[1] = {"tr_gear", ld(s.geared)};
++  out[2] = {"tr_defer", ld(s.deferred)};
++  out[3] = {"tr_lite", ld(s.settle_small) + ld(s.settle_neg) + ld(s.settle_cap)};
++  out[4] = {"tr_small", ld(s.settle_small)};
++  out[5] = {"tr_neg", ld(s.settle_neg)};  // negative cache hits (a heavy compile failed there before)
++  out[6] = {"tr_cap", ld(s.settle_cap)};
++  out[7] = {"tr_hfail", ld(s.failed)};
++  out[8] = {"tr_negn", s.negative_count.load(std::memory_order_relaxed)};
++  return 9;
++}
++
+ bool EnvOff(const char* env, const char* prop) {
+   ConfigStr config(env, prop);
+   const char* v = config.get();
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index cb063e0..88058ab 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -36,6 +36,8 @@
+ 
+ namespace berberis {
+ 
++static_assert(MachineCode::kNumSectionMarks == telemetry::kNumSectionMarks, "perf map section marks");  // apklayer patch (0210b)
++
+ namespace {
+ 
+ // Use aligned address of this variable as the default stop address for guest execution.
+@@ -70,9 +72,20 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   }
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   // apklayer patch (0176): remember the region for the perf map (a null install is not recorded).
+-  if (host_code != kNullHostCodeAddr) {
+-    telemetry::RecordRegion(AsHostCode(host_code), machine_code->install_size(), pc, size,
+-                            strcmp(prefix, "heavy") == 0 ? telemetry::kTierHeavy : telemetry::kTierLite);
++  if (host_code != kNullHostCodeAddr && telemetry::Detail()) {
++    // apklayer patch (0210b): the kind (lite / lite_hot / lite_range / lite_spec / heavy) and the lite region's section marks.
++    using telemetry::CodeKind;
++    CodeKind kind = CodeKind::kLite;
++    if (heavy) {
++      kind = CodeKind::kHeavy;
++    } else if (strcmp(prefix, "lite_hot") == 0) {
++      kind = CodeKind::kLiteHot;
++    } else if (strcmp(prefix, "lite_range") == 0) {
++      kind = CodeKind::kLiteRange;
++    } else if (strcmp(prefix, "lite_spec") == 0) {
++      kind = CodeKind::kLiteSpec;
++    }
++    telemetry::RecordCode(AsHostCode(host_code), machine_code->install_size(), pc, size, kind, machine_code->section_marks());
+   }
+   return {host_code, machine_code->install_size()};
+ }
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index f0d444a..b42eb46 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -58,6 +58,7 @@ cc_library_static {
+         "recovery_code.cc",
+         "signal_queue.cc",
+         "telemetry.cc",  // apklayer patch (0176)
++        "telemetry_perf_map.cc",  // apklayer patch (0210b)
+         "translation_cache.cc",
+         "virtual_guest_call_frame.cc",
+     ],
+diff --git a/runtime_primitives/guest_function_wrapper_impl.cc b/runtime_primitives/guest_function_wrapper_impl.cc
+index ca95405..99913d3 100644
+--- a/runtime_primitives/guest_function_wrapper_impl.cc
++++ b/runtime_primitives/guest_function_wrapper_impl.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/forever_map.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/code_gen_lib/gen_wrapper.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -80,6 +81,7 @@ class WrapperCache {
+         std::make_pair(std::make_tuple(pc, std::string(signature), guest_runner), nullptr));
+     if (res.second) {
+       res.first->second = AsHostCode(GetFunctionWrapperCodePoolInstance()->Add(mc));
++      telemetry::RecordStub(res.first->second, mc->install_size(), telemetry::CodeKind::kStubGuestCall, pc, signature);  // apklayer patch (0210b)
+     }
+     return res.first->second;
+   }
+diff --git a/runtime_primitives/host_entries.cc b/runtime_primitives/host_entries.cc
+index b4695b5..699abc1 100644
+--- a/runtime_primitives/host_entries.cc
++++ b/runtime_primitives/host_entries.cc
+@@ -19,7 +19,9 @@
+ #if defined(__x86_64__)
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/assembler/x86_64.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
+ #endif
+ 
+ namespace berberis {
+@@ -37,14 +39,16 @@ namespace {
+ // This function installs a trampoline in the CodePool address space.
+ // This needed to ensure that all entries in the translation cache
+ // are always pointing to the memory allocated via CodePool.
+-HostCodeAddr InstallEntryTrampoline(HostCode target_function_ptr) {
++HostCodeAddr InstallEntryTrampoline(HostCode target_function_ptr, [[maybe_unused]] const char* name) {
+ #if defined(__x86_64__)
+   MachineCode mc;
+   x86_64::Assembler as(&mc);
+   as.Jmp(target_function_ptr);
+   as.Finalize();
+   // TODO(b/232598137): maybe use ColdPool?
+-  return GetDefaultCodePoolInstance()->Add(&mc);
++  const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(&mc);
++  telemetry::RecordStub(AsHostCode(addr), mc.install_size(), telemetry::CodeKind::kStubEntry, 0, name);  // apklayer patch (0210b)
++  return addr;
+ #else
+   return AsHostCodeAddr(target_function_ptr);
+ #endif
+@@ -52,14 +56,14 @@ HostCodeAddr InstallEntryTrampoline(HostCode target_function_ptr) {
+ }  // namespace
+ 
+ void InitHostEntries() {
+-  kEntryInterpret = InstallEntryTrampoline(AsHostCode(berberis_entry_Interpret));
+-  kEntryExitGeneratedCode = InstallEntryTrampoline(AsHostCode(berberis_entry_ExitGeneratedCode));
+-  kEntryStop = InstallEntryTrampoline(AsHostCode(berberis_entry_Stop));
+-  kEntryNoExec = InstallEntryTrampoline(AsHostCode(berberis_entry_NoExec));
+-  kEntryNotTranslated = InstallEntryTrampoline(AsHostCode(berberis_entry_NotTranslated));
+-  kEntryTranslating = InstallEntryTrampoline(AsHostCode(berberis_entry_Translating));
+-  kEntryInvalidating = InstallEntryTrampoline(AsHostCode(berberis_entry_Invalidating));
+-  kEntryWrapping = InstallEntryTrampoline(AsHostCode(berberis_entry_Wrapping));
++  kEntryInterpret = InstallEntryTrampoline(AsHostCode(berberis_entry_Interpret), "interpret");
++  kEntryExitGeneratedCode = InstallEntryTrampoline(AsHostCode(berberis_entry_ExitGeneratedCode), "exit_generated_code");
++  kEntryStop = InstallEntryTrampoline(AsHostCode(berberis_entry_Stop), "stop");
++  kEntryNoExec = InstallEntryTrampoline(AsHostCode(berberis_entry_NoExec), "no_exec");
++  kEntryNotTranslated = InstallEntryTrampoline(AsHostCode(berberis_entry_NotTranslated), "not_translated");
++  kEntryTranslating = InstallEntryTrampoline(AsHostCode(berberis_entry_Translating), "translating");
++  kEntryInvalidating = InstallEntryTrampoline(AsHostCode(berberis_entry_Invalidating), "invalidating");
++  kEntryWrapping = InstallEntryTrampoline(AsHostCode(berberis_entry_Wrapping), "wrapping");
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
+index 6f9a858..b37331d 100644
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -92,11 +92,15 @@ void MakeTrampolineCallable(GuestAddr pc,
+     }
+     MachineCode mc;
+     GenTrampolineAdaptor(&mc, pc, AsHostCode(func), arg, name);
++    const HostCodeAddr wrapper = GetDefaultCodePoolInstance()->Add(&mc);
++    if (wrapper != kNullHostCodeAddr) {  // apklayer patch (0210b): perf map: the adaptor of a wrapped host function, named
++      telemetry::RecordStub(AsHostCode(wrapper), mc.install_size(), telemetry::CodeKind::kStubHostCall, pc, name);
++    }
+     cache->SetWrappedAndUnlock(pc,
+                                entry,
+                                is_host_func,
+                                // TODO(b/232598137): Maybe use ColdCodePool?
+-                               {GetDefaultCodePoolInstance()->Add(&mc), mc.install_size()});
++                               {wrapper, mc.install_size()});
+     // apklayer patch (0164): a leaf libc function (memcpy, strlen, ...) may be called directly from lite regions.
+     HostCallCache::GetInstance()->MaybeRegister(pc, host_arg, name);
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 9009e0a..d07d5be 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -62,6 +62,7 @@
+ 
+ #include "berberis/base/chain_sites.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+@@ -87,6 +88,8 @@ class RegionChains {
+     uint64_t live = 0;      // sites chained now
+     uint64_t spec_versions = 0;  // apklayer patch (0163): specialised versions published
+     uint64_t spec_chains = 0;    // apklayer patch (0163): chains made to a specialised version
++    // apklayer patch (0210b): Flush (batched site patches): calls with work, sites written, wall ns total and longest single flush (mutex_ held throughout)
++    uint64_t flushes = 0, flush_sites = 0, flush_ns = 0, flush_max_ns = 0;
+   };
+ 
+   static RegionChains* GetInstance() {
+@@ -303,6 +306,7 @@ class RegionChains {
+   bool BindIndirect(IndirectIcEntry* e, GuestAddr pc) {
+     static constexpr uint32_t kMaxAttempts = 8;
+     stall::Scope stall_scope("chains", "BindIndirect");  // apklayer patch (stall trace): runs on the guest thread that missed an indirect cache
++    telemetry::Add(telemetry::kIcFill);  // apklayer patch (0210b): a miss of the generated cache (cold: the site then binds or gives up)
+     std::lock_guard<std::mutex> lock(mutex_);
+     stall_scope.Acquired();
+     auto ways = indirect_.find(e);
+@@ -341,6 +345,7 @@ class RegionChains {
+       }
+       by_target_.Get(pc).push_back(site);
+       __atomic_store_n(&e->pc[w], pc, __ATOMIC_RELEASE);
++      telemetry::Add(telemetry::kIcBound);  // apklayer patch (0210b)
+       bool more = false;  // apklayer patch (0230): a later way of this site that exists (ways are bound in order)
+       for (uint32_t k = w + 1; k < kMaxIcWays; k++) {
+         more = more || ways->second[k] != nullptr;
+@@ -769,6 +774,9 @@ class RegionChains {
+     if (ops_.empty()) {
+       return;
+     }
++    const uint64_t flush_t0 = telemetry::Detail() ? telemetry::NowNs() : 0;  // apklayer patch (0210b): wall time only with berberis.telemetry=detail
++    stats_.flushes++;
++    stats_.flush_sites += ops_.size();
+     std::sort(ops_.begin(), ops_.end(), [](const Op& a, const Op& b) { return a.site->disp < b.site->disp; });
+     items_.clear();
+     for (const Op& op : ops_) {
+@@ -793,6 +801,11 @@ class RegionChains {
+         Unchain(op.site);
+       }
+     }
++    if (flush_t0 != 0) {  // apklayer patch (0210b)
++      const uint64_t ns = telemetry::NowNs() - flush_t0;
++      stats_.flush_ns += ns;
++      if (ns > stats_.flush_max_ns) stats_.flush_max_ns = ns;
++    }
+   }
+ 
+   // Puts a chained site back on the dispatcher exit. Needs mutex_.
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 66e70fc..9eb2b30 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -11,8 +11,12 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include <sys/syscall.h>
++
+ #include <algorithm>
++#include <cstdarg>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -27,25 +31,19 @@
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/region_chain.h"
++#include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0210b)
+ 
+ namespace berberis::telemetry {
+ 
+ namespace {
+ 
+ constexpr size_t kFrames = 256;  // last N frames kept
+-constexpr size_t kChunk = 4096;
+-constexpr size_t kMaxChunks = 64;  // 262144 regions (8 MB) at most, then new ones are only counted
+ constexpr uint64_t kL2Bytes = 4u << 20;   // mp100
+ constexpr uint64_t kL3Bytes = 16u << 20;  // mp100
+ 
+ struct Frame {
+   uint64_t t_ns, dur_ns, trans_ns, trans_bytes, trans_n, interp_ns, worst_ns;
+ };
+-struct RegionRec {
+-  uint64_t host, guest_pc;
+-  uint32_t host_size, guest_size;
+-  uint8_t tier;
+-};
+ 
+ std::atomic<ThreadCounters*> g_thread_head{nullptr};
+ 
+@@ -56,11 +54,6 @@ std::atomic<uint64_t> g_frame_count{0};
+ uint64_t g_prev_t = 0, g_prev_trans_ns = 0, g_prev_bytes = 0, g_prev_n = 0, g_prev_interp_ns = 0;
+ std::atomic<uint64_t> g_last_explicit_ns{0};
+ 
+-std::mutex g_region_mutex;
+-RegionRec* g_chunks[kMaxChunks];
+-size_t g_region_count = 0;
+-std::atomic<uint64_t> g_region_overflow{0};
+-
+ std::atomic<int> g_thread_pid{0};
+ std::atomic<bool> g_dump_requested{false};
+ uint64_t g_start_ns = 0;
+@@ -147,94 +140,111 @@ uint64_t DispatchTotal() {
+ 
+ uint64_t C(Counter c) { return g_counters[c].load(std::memory_order_relaxed); }
+ 
+-void LogLine() {
++// apklayer patch (0210b): extra sources and the one-line writer.
++
++struct LineWriter {
++  char buf[1536];
++  size_t off = 0;
++  __attribute__((format(printf, 2, 3))) void Add(const char* fmt, ...) {
++    if (off >= sizeof(buf) - 1) return;
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(buf + off, sizeof(buf) - off, fmt, ap);
++    va_end(ap);
++    if (n > 0) off = std::min(off + static_cast<size_t>(n), sizeof(buf) - 1);
++  }
++};
++
++struct ThreadSummary {
++  uint64_t threads = 0, total_n = 0, total_ns = 0, main_n = 0, main_ns = 0, top_n = 0, top_ns = 0;
++  int32_t top_tid = 0;
++};
++ThreadSummary SummarizeThreads() {
++  ThreadSummary r;
++  for (ThreadCounters* t = g_thread_head.load(std::memory_order_acquire); t; t = t->next) {
++    uint64_t n = t->trans_n.load(std::memory_order_relaxed), ns = t->trans_ns.load(std::memory_order_relaxed);
++    r.threads++;
++    r.total_n += n;
++    r.total_ns += ns;
++    if (t->is_main) {
++      r.main_n += n;
++      r.main_ns += ns;
++    }
++    if (n > r.top_n) {
++      r.top_n = n;
++      r.top_ns = ns;
++      r.top_tid = t->tid;
++    }
++  }
++  return r;
++}
++unsigned long Pct(uint64_t a, uint64_t b) { return b == 0 ? 0ul : static_cast<unsigned long>(a * 100 / b); }
++
++void LogLine(const char* tag = "berberis-telemetry") {
+   FrameStats* fs = new FrameStats;
+   CollectFrames(fs);
+   PoolSizes p = GetPoolSizes();
+   auto cs = RegionChains::GetInstance()->GetStats();
+   uint64_t hot = C(kHeavyBytes);
+   uint64_t code = C(kHostBytes);
+-  char extra[256];
+-  extra[0] = '\0';
+-  if (&BerberisTelemetryExtraCounters != nullptr) {
+-    NamedCounter nc[8];
+-    size_t k = BerberisTelemetryExtraCounters(nc, 8);
+-    size_t off = 0;
+-    for (size_t i = 0; i < k && off + 48 < sizeof(extra); i++) {
+-      off += snprintf(extra + off, sizeof(extra) - off, " %s=%lu", nc[i].name, (unsigned long)nc[i].value);
+-    }
+-  }
++  LineWriter* w = new LineWriter;  // 1.5 KB: not on the reporter's small stack
+   // grep key: "berberis-telemetry"
+-  ALOGI("berberis-telemetry up_s=%lu lite=%lu heavy=%lu interp=%lu host_kb=%lu guest_kb=%lu pool_kb=def:%lu/cold:%lu/hot:%lu/wrap:%lu "
+-        "heavy_kb=%lu heavy_vs_l2=%lu%% code_vs_l3=%lu%% trans_ms=%lu worst_us=%lu gearup=%lu/%lums not_trans=%lu dispatch=%lu "
+-        "chains=%lu unchains=%lu live=%lu refused=%lu inval=%lu/%lu recov=%lu interp_n=%lu/%lums frames=%zu p50_ms=%lu p99_ms=%lu max_ms=%lu "
+-        "spikes=%zu spikes_trans=%zu%s",
+-        (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), (unsigned long)C(kLite), (unsigned long)C(kHeavy),
+-        (unsigned long)C(kInterp), (unsigned long)(code >> 10), (unsigned long)(C(kGuestBytes) >> 10),
+-        (unsigned long)(p.def >> 10), (unsigned long)(p.cold >> 10), (unsigned long)(p.hot >> 10), (unsigned long)(p.wrap >> 10),
+-        (unsigned long)(hot >> 10), (unsigned long)(hot * 100 / kL2Bytes), (unsigned long)(code * 100 / kL3Bytes),
+-        (unsigned long)(C(kTransNs) / 1000000), (unsigned long)(g_worst_trans_ns.load(std::memory_order_relaxed) / 1000),
+-        (unsigned long)C(kGearUp), (unsigned long)(C(kGearUpNs) / 1000000), (unsigned long)C(kNotTranslated),
+-        (unsigned long)DispatchTotal(), (unsigned long)cs.chains, (unsigned long)cs.unchains, (unsigned long)cs.live,
+-        (unsigned long)cs.refused, (unsigned long)C(kInvalidations), (unsigned long)C(kInvalidatedEntries),
+-        (unsigned long)C(kRecoveryFaults), (unsigned long)C(kInterpEntries), (unsigned long)(C(kInterpNs) / 1000000), fs->n,
+-        (unsigned long)(fs->p50 / 1000000), (unsigned long)(fs->p99 / 1000000), (unsigned long)(fs->max / 1000000), fs->spikes,
+-        fs->spikes_trans, extra);
++  w->Add("%s up_s=%lu lite=%lu heavy=%lu interp=%lu host_kb=%lu guest_kb=%lu pool_kb=def:%lu/cold:%lu/hot:%lu/wrap:%lu "
++         "heavy_kb=%lu heavy_vs_l2=%lu%% code_vs_l3=%lu%% trans_ms=%lu worst_us=%lu gearup=%lu/%lums not_trans=%lu dispatch=%lu "
++         "chains=%lu unchains=%lu live=%lu refused=%lu inval=%lu/%lu recov=%lu interp_n=%lu/%lums frames=%zu p50_ms=%lu p99_ms=%lu max_ms=%lu "
++         "spikes=%zu spikes_trans=%zu",
++         tag, (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), (unsigned long)C(kLite), (unsigned long)C(kHeavy),
++         (unsigned long)C(kInterp), (unsigned long)(code >> 10), (unsigned long)(C(kGuestBytes) >> 10),
++         (unsigned long)(p.def >> 10), (unsigned long)(p.cold >> 10), (unsigned long)(p.hot >> 10), (unsigned long)(p.wrap >> 10),
++         (unsigned long)(hot >> 10), (unsigned long)(hot * 100 / kL2Bytes), (unsigned long)(code * 100 / kL3Bytes),
++         (unsigned long)(C(kTransNs) / 1000000), (unsigned long)(g_worst_trans_ns.load(std::memory_order_relaxed) / 1000),
++         (unsigned long)C(kGearUp), (unsigned long)(C(kGearUpNs) / 1000000), (unsigned long)C(kNotTranslated),
++         (unsigned long)DispatchTotal(), (unsigned long)cs.chains, (unsigned long)cs.unchains, (unsigned long)cs.live,
++         (unsigned long)cs.refused, (unsigned long)C(kInvalidations), (unsigned long)C(kInvalidatedEntries),
++         (unsigned long)C(kRecoveryFaults), (unsigned long)C(kInterpEntries), (unsigned long)(C(kInterpNs) / 1000000), fs->n,
++         (unsigned long)(fs->p50 / 1000000), (unsigned long)(fs->p99 / 1000000), (unsigned long)(fs->max / 1000000), fs->spikes,
++         fs->spikes_trans);
+   delete fs;
+-}
+-
+-int OpenPerfMap() {
+-  char path[200];
+-  int pid = getpid();
+-  const char* dir = GetAppPrivateDir();
+-  // /tmp first (what perf reads), then the app private dir, then /data/local/tmp.
+-  snprintf(path, sizeof(path), "/tmp/perf-%d.map", pid);
+-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+-  if (fd < 0 && dir) {
+-    snprintf(path, sizeof(path), "%s/berberis-perf-%d.map", dir, pid);
+-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  // apklayer patch (0210b): the counters that explain a game run. Field names are stable (tools grep them).
++  //   inval_fast   InvalidateGuestRange calls that took the lock free fast path (of inval=)
++  //   dense_*      dense table (0185): lines, live entries, pcs that found 12 places full (served by the sparse walk), growths
++  //   flush=n/sites/max_us/ms  RegionChains::Flush calls, sites patched, longest single flush, total flush time
++  //   ic_fill/ic_bound  indirect inline cache (0150) misses that reached BindIndirect / ways bound (hits run in generated code: not counted)
++  //   hc_emit/hc_miss   BLs emitted as direct host calls (0164) / BLs with no host call entry (translate time, not executions)
++  //   reloc_hit/miss/twin/stored  relocatable cache (0160)
++  //   excl_fused/plain  LDXR loops emitted fused (0126/0153) / generic (translate time)
++  //   tc_wait=global/shard  lock acquisitions that found the lock held;  tc_hold=n/total_ms/max_us  holds of TranslationCache::mutex_
++  //   tr_*, pred_*  tiering policy (0147) and heavy predictor (0199), see tiering_policy.cc
++  //   thr=<threads that translated>/main:<pct of regions>%:<ms>/top:<tid>:<pct of regions>%:<ms>  (ms only with berberis.telemetry=detail)
++  w->Add(" inval_fast=%lu", (unsigned long)C(kInvalFast));
++  if (const TranslationDenseTable* d = TranslationDenseTable::GetInstanceIfCreated()) {
++    // count_/overflow_ are plain fields written under the cache lock: read racily, they are statistics.
++    w->Add(" dense_lines=%u dense_n=%lu dense_ovf=%lu dense_grow=%lu", d->lines(), (unsigned long)d->count(),
++           (unsigned long)d->overflow(), (unsigned long)d->growths());
+   }
+-  if (fd < 0) {
+-    snprintf(path, sizeof(path), "/data/local/tmp/berberis-perf-%d.map", pid);
+-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  w->Add(" flush=%lu/%lu/%lu/%lu ic_fill=%lu ic_bound=%lu hc_emit=%lu hc_miss=%lu reloc_hit=%lu reloc_miss=%lu reloc_twin=%lu reloc_stored=%lu "
++         "excl_fused=%lu excl_plain=%lu tc_wait=%lu/%lu tc_hold=%lu/%lu/%lu",
++         (unsigned long)cs.flushes, (unsigned long)cs.flush_sites, (unsigned long)(cs.flush_max_ns / 1000),
++         (unsigned long)(cs.flush_ns / 1000000), (unsigned long)C(kIcFill), (unsigned long)C(kIcBound), (unsigned long)C(kHostCallEmit),
++         (unsigned long)C(kHostCallMiss), (unsigned long)C(kRelocHit), (unsigned long)C(kRelocMiss), (unsigned long)C(kRelocTwin),
++         (unsigned long)C(kRelocStored), (unsigned long)C(kExclFused), (unsigned long)C(kExclPlain), (unsigned long)C(kTcGlobalWaits),
++         (unsigned long)C(kTcShardWaits), (unsigned long)C(kTcGlobalHolds), (unsigned long)(C(kTcGlobalHoldNs) / 1000000),
++         (unsigned long)(C(kTcGlobalHoldMaxNs) / 1000));
++  {
++    ThreadSummary ts = SummarizeThreads();
++    w->Add(" thr=%lu/main:%lu%%:%lu/top:%d:%lu%%:%lu", (unsigned long)ts.threads, Pct(ts.main_n, ts.total_n),
++           (unsigned long)(ts.main_ns / 1000000), ts.top_tid, Pct(ts.top_n, ts.total_n), (unsigned long)(ts.top_ns / 1000000));
+   }
+-  if (fd >= 0) ALOGI("berberis-telemetry perf map: %s", path);
+-  return fd;
+-}
+-
+-// Line: <host start hex> <size hex> <module tail>+0x<guest pc - mapping start>_<tier>_g<guest pc>+<guest size>
+-size_t WritePerfMap() {
+-  int fd = OpenPerfMap();
+-  if (fd < 0) return 0;
+-  static const char* const kTierNames[] = {"lite", "heavy", "interp", "stub"};
+-  static const char* const kStubNames[] = {"?", "ret_outline", "push_outline", "resync", "shared_stub"};  // apklayer patch (hotpage)
+-  std::lock_guard<std::mutex> lock(g_region_mutex);
+-  char buf[16384];
+-  size_t used = 0, lines = 0;
+-  for (size_t i = 0; i < g_region_count; i++) {
+-    const RegionRec& r = g_chunks[i / kChunk][i % kChunk];
+-    char mod[24] = "?";
+-    uintptr_t off = r.guest_pc;
+-    if (r.tier == kTierStub) {  // apklayer patch (hotpage): a shared stub, not guest code; guest_pc is the stub id
+-      snprintf(mod, sizeof(mod), "stub:%s", kStubNames[r.guest_pc < 5 ? r.guest_pc : 0]);
+-      off = 0;
+-    } else if (auto rec = MapsSnapshot::GetInstance()->GetMappedObjectRecordOrUpdateAndRetry(r.guest_pc)) {
+-      const char* name = rec->pathname.c_str();
+-      size_t len = strlen(name);
+-      snprintf(mod, sizeof(mod), "%s", len > 16 ? name + len - 16 : name);
+-      off = r.guest_pc - rec->start;
+-    }
+-    if (used + 200 > sizeof(buf)) {
+-      if (write(fd, buf, used) < 0) break;
+-      used = 0;
+-    }
+-    used += snprintf(buf + used, sizeof(buf) - used, "%lx %x %s+0x%lx_%s_g%lx+%u\n", (unsigned long)r.host, r.host_size, mod,
+-                     (unsigned long)off, kTierNames[r.tier], (unsigned long)r.guest_pc, r.guest_size);
+-    lines++;
++  NamedCounter nc[32];
++  size_t k = 0;
++  if (&BerberisTelemetryExtraCounters != nullptr) k = BerberisTelemetryExtraCounters(nc, 8);
++  for (size_t i = 0; i < kMaxExtraSources && k < 32; i++) {
++    ExtraSource src = g_extra_sources[i].load(std::memory_order_acquire);
++    if (src != nullptr) k += src(nc + k, 32 - k);
+   }
+-  if (used) (void)!write(fd, buf, used);
+-  close(fd);
+-  return lines;
++  for (size_t i = 0; i < k; i++) w->Add(" %s=%lu", nc[i].name, (unsigned long)nc[i].value);
++  ALOGI("%s", w->buf);
++  delete w;
+ }
+ 
+ void DumpImpl() {
+@@ -243,10 +253,10 @@ void DumpImpl() {
+   CollectFrames(fs);
+   PoolSizes p = GetPoolSizes();
+   ALOGI("berberis-telemetry-dump pools default=%lu cold=%lu hot=%lu wrapper=%lu bytes, hot-set proxy (heavy code) %lu of L2 %lu bytes, "
+-        "all code %lu of L3 %lu bytes, regions recorded %zu overflow %lu",
++        "all code %lu of L3 %lu bytes, regions recorded %zu overflow %lu (map: stubs and cold sections included, see telemetry_perf_map.cc)",
+         (unsigned long)p.def, (unsigned long)p.cold, (unsigned long)p.hot, (unsigned long)p.wrap, (unsigned long)C(kHeavyBytes),
+-        (unsigned long)kL2Bytes, (unsigned long)C(kHostBytes), (unsigned long)kL3Bytes, g_region_count,
+-        (unsigned long)g_region_overflow.load());
++        (unsigned long)kL2Bytes, (unsigned long)C(kHostBytes), (unsigned long)kL3Bytes, PerfMapRegions(),
++        (unsigned long)PerfMapOverflow());
+   size_t shown = 0;
+   for (size_t i = fs->n; i-- > 0 && shown < 20;) {  // newest first
+     const Frame& f = fs->copy[i];
+@@ -259,8 +269,11 @@ void DumpImpl() {
+     }
+   }
+   delete fs;
+-  size_t lines = WritePerfMap();
+-  ALOGI("berberis-telemetry-dump perf map lines=%zu", lines);
++  if (Detail()) {
++    const uint64_t t0 = NowNs();
++    size_t lines = WritePerfMap();
++    ALOGI("berberis-telemetry-dump perf map lines=%zu ms=%lu", lines, (unsigned long)((NowNs() - t0) / 1000000));
++  }
+ }
+ 
+ void SignalHandler(int) { g_dump_requested.store(true, std::memory_order_relaxed); }
+@@ -289,6 +302,13 @@ void* ReporterMain(void*) {
+         if (val[0] != '\0' && strcmp(val, "0") != 0) g_dump_requested.store(true);
+       }
+ #endif
++      // apklayer patch (0210b): `touch /tmp/berberis-dump-<pid>` requests a dump (the map file) without a signal or a property.
++      char trigger[64];
++      snprintf(trigger, sizeof(trigger), "/tmp/berberis-dump-%d", static_cast<int>(getpid()));
++      if (access(trigger, F_OK) == 0) {
++        unlink(trigger);
++        g_dump_requested.store(true);
++      }
+     }
+     if (g_dump_requested.exchange(false)) DumpImpl();
+     if (now - last_log >= 10000000000ull) {
+@@ -301,10 +321,19 @@ void* ReporterMain(void*) {
+   return nullptr;
+ }
+ 
++// apklayer patch (0210b): one summary line at normal exit (same fields as the 10 s line, tag berberis-telemetry-exit). Not run on _exit or a crash.
++void ExitSummary() {
++  static std::atomic<bool> done{false};
++  if (!Enabled() || done.exchange(true)) return;
++  LogLine("berberis-telemetry-exit");
++}
++
+ void EnsureReporter() {
+   int pid = getpid();
+   int cur = g_thread_pid.load(std::memory_order_relaxed);
+   if (cur == pid || !g_thread_pid.compare_exchange_strong(cur, pid)) return;  // a fork child starts its own
++  static std::once_flag exit_once;
++  std::call_once(exit_once, []() { atexit(ExitSummary); });
+   pthread_t th;
+   if (pthread_create(&th, nullptr, ReporterMain, nullptr) == 0) {
+     pthread_detach(th);
+@@ -327,6 +356,8 @@ void LogStall(const stall::Event& e) {
+ 
+ ThreadCounters* NewThreadCounters() {
+   auto* t = new ThreadCounters;
++  t->tid = static_cast<int32_t>(syscall(SYS_gettid));  // once per thread
++  t->is_main = t->tid == getpid();
+   t->next = g_thread_head.load(std::memory_order_relaxed);
+   while (!g_thread_head.compare_exchange_weak(t->next, t, std::memory_order_release, std::memory_order_relaxed)) {
+   }
+@@ -338,12 +369,7 @@ void Init() {
+   static ConfigStr sig("BERBERIS_TELEMETRY_SIGNAL", "berberis.telemetry.signal");
+   const char* m = mode.get();
+   if (m && strcmp(m, "off") == 0) g_enabled.store(false);
+-  {  // apklayer patch (0197): detail (wall clock per translation, perf map records) only when asked for or with lean_bookkeeping=off
+-    static ConfigStr lean("BERBERIS_LEAN_BOOKKEEPING", "berberis.lean_bookkeeping");
+-    const char* l = lean.get();
+-    const bool lean_off = l != nullptr && (strcmp(l, "off") == 0 || strcmp(l, "0") == 0);
+-    g_detail.store(lean_off || (m != nullptr && strcmp(m, "detail") == 0));
+-  }
++  g_detail.store(DetailRequested());  // apklayer patch (0197, 0210b): detail = wall clock per translation, perf map records
+   const char* s = sig.get();
+   g_signal_on = s && strcmp(s, "on") == 0;  // SIGUSR2 dump is opt-in: the guest may use SIGUSR2 itself
+   g_start_ns = NowNs();
+@@ -358,6 +384,11 @@ void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint6
+   if (tier == kTierHeavy) Add(kHeavyBytes, host_bytes);
+   Add(kGuestBytes, guest_bytes);
+   Add(kTransNs, ns);
++  {  // apklayer patch (0210b): per-thread share (single writer: load+store, no RMW)
++    ThreadCounters* t = ThisThreadCounters();
++    t->trans_n.store(t->trans_n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++    if (ns != 0) t->trans_ns.store(t->trans_ns.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
++  }
+   if (gear_up) {
+     Add(kGearUp);
+     Add(kGearUpNs, ns);
+@@ -369,19 +400,6 @@ void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint6
+   }
+ }
+ 
+-void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier) {
+-  if (!Enabled() || !Detail()) return;  // apklayer patch (0197)
+-  std::lock_guard<std::mutex> lock(g_region_mutex);
+-  if (g_region_count >= kChunk * kMaxChunks) {
+-    g_region_overflow.fetch_add(1, std::memory_order_relaxed);
+-    return;
+-  }
+-  RegionRec*& chunk = g_chunks[g_region_count / kChunk];
+-  if (chunk == nullptr) chunk = new RegionRec[kChunk];
+-  chunk[g_region_count % kChunk] = {reinterpret_cast<uint64_t>(host), guest_pc, host_size, guest_size, tier};
+-  g_region_count++;
+-}
+-
+ void FrameMark() {
+   if (!Enabled()) return;
+   uint64_t now = NowNs();
+diff --git a/runtime_primitives/telemetry_perf_map.cc b/runtime_primitives/telemetry_perf_map.cc
+new file mode 100644
+index 0000000..fbac569
+--- /dev/null
++++ b/runtime_primitives/telemetry_perf_map.cc
+@@ -0,0 +1,307 @@
++/*
++ * apklayer patch (0210b): the perf map of the telemetry (BERBERIS_TELEMETRY=detail), split out of telemetry.cc.
++ *
++ * What it records (see CodeKind in base/telemetry.h): every installed region (lite, lite_hot, lite_range, lite_spec, heavy) with the guest pc it
++ * translates and, for lite regions, the offsets of its cold sections; every generated stub (shared exit tails, mirror, dispatch tail, resync,
++ * BL push / RET, dense table miss, entry trampolines, host function and guest function wrappers) with its kind and, where there is one, a name.
++ *
++ * Cost and bounds (all only with detail; nothing here runs per dispatch):
++ *   - a region: one relaxed fetch_add on a global index, a 40 byte record written without a lock into a lazily calloc'ed chunk of 4096 records
++ *     (the host address is stored last with release, a reader skips records still being written). At most kMaxChunks * kChunk = 2 M regions
++ *     (80 MB at most; the 1.3 M lite regions of an Endfield load are 52 MB), then the rest is counted in `overflow`.
++ *   - a stub: one mutex (installs are rare), 56 bytes, at most 64 K stubs.
++ *   - the file is only written on request (Dump(): SIGUSR2 with BERBERIS_TELEMETRY_SIGNAL=on, property berberis.telemetry.dump, or the file
++ *     /tmp/berberis-dump-<pid>), by the reporter thread, to <path>.tmp and renamed, so a reader never sees a half written map. It needs no lock
++ *     against the translators and reads /proc/self/maps once (the old writer asked MapsSnapshot per region: a copy of the pathname in an arena
++ *     that is never freed, and a re-read of the maps for every pc that was not mapped any more).
++ *
++ * File format "v2" (text, whitespace separated, hex without 0x):
++ *   #berberis-perfmap 2 pid=<pid>
++ *   #mod <start> <end> <pgoff> <path>                  every executable file mapping of the process (guest and host libraries)
++ *   <host> <size> <kind> <guest pc> <guest size> <marks> [<name>]
++ *       kind  = lite lite_hot lite_range lite_spec heavy | stub_* (see kNames)
++ *       marks = "-" or m0,m1,m2,m3,m4: offsets from <host> where the lite region's sections begin:
++ *               body [0,m0) | recovery exits [m0,m1) | cold exits [m1,m2) | indirect IC miss path [m2,m3) | dispatch tail [m3,m4) | const pool [m4,size)
++ *       a stub has guest pc = the guest pc it belongs to (0 = none), guest size 0, marks "-" and an optional name
++ *   #end regions=<n> stubs=<n> overflow=<n> stub_overflow=<n>
++ */
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdarg>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/logging.h"
++#include "berberis/base/telemetry.h"
++
++namespace berberis::telemetry {
++
++namespace {
++
++constexpr size_t kChunk = 4096;
++constexpr size_t kMaxChunks = 512;  // 2 M regions
++constexpr size_t kMaxStubs = 65536;
++
++// The order of CodeKind.
++constexpr const char* kNames[] = {"lite",       "lite_hot",      "lite_range",      "lite_spec",       "heavy",
++                                  "stub_dispatch_tail", "stub_mirror", "stub_shared_tail", "stub_resync",   "stub_bl_push",
++                                  "stub_ret",   "stub_dense_miss", "stub_entry",     "stub_host_call",  "stub_guest_call"};
++static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(CodeKind::kNumKinds), "kNames follows CodeKind");
++
++struct CodeRec {
++  uint64_t host;  // 0 = not (yet) written
++  uint64_t guest_pc;
++  uint32_t host_size;
++  uint32_t guest_size;
++  uint16_t marks[kNumSectionMarks];  // 0 = absent
++  uint8_t kind;
++  uint8_t has_marks;
++};
++static_assert(sizeof(CodeRec) == 40, "record size is part of the documented bound");
++
++struct StubRec {
++  uint64_t host, arg;
++  uint32_t size;
++  uint8_t kind;
++  char name[35];
++};
++
++std::atomic<CodeRec*> g_chunks[kMaxChunks];
++std::atomic<uint64_t> g_next{0};
++std::atomic<uint64_t> g_overflow{0};
++
++std::mutex g_stub_mutex;
++std::vector<StubRec>* g_stubs = nullptr;  // leaked, created at the first stub
++std::atomic<uint64_t> g_stub_overflow{0};
++
++std::mutex g_write_mutex;
++
++void RecordStubImpl(const void* host, uint32_t size, CodeKind kind, uint64_t arg, const char* name) {
++  StubRec rec = {};
++  rec.host = reinterpret_cast<uint64_t>(host);
++  rec.arg = arg;
++  rec.size = size;
++  rec.kind = static_cast<uint8_t>(kind);
++  if (name != nullptr) {
++    size_t i = 0;
++    for (; i < sizeof(rec.name) - 1 && name[i] != '\0'; i++) {
++      const unsigned char c = static_cast<unsigned char>(name[i]);
++      rec.name[i] = (c <= 32 || c > 126) ? '_' : static_cast<char>(c);
++    }
++    rec.name[i] = '\0';
++  }
++  std::lock_guard<std::mutex> lock(g_stub_mutex);
++  if (g_stubs == nullptr) g_stubs = new std::vector<StubRec>;
++  if (g_stubs->size() >= kMaxStubs) {
++    g_stub_overflow.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  g_stubs->push_back(rec);
++}
++
++void RecordImpl(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, CodeKind kind, const uint32_t* marks,
++                const char* name) {
++  if (host == nullptr || !(Detail() || DetailRequested())) return;
++  if (kind >= CodeKind::kStubDispatchTail) {
++    RecordStubImpl(host, host_size, kind, guest_pc, name);
++    return;
++  }
++  const uint64_t idx = g_next.fetch_add(1, std::memory_order_relaxed);
++  if (idx >= kChunk * kMaxChunks) {
++    g_overflow.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  std::atomic<CodeRec*>& slot = g_chunks[idx / kChunk];
++  CodeRec* chunk = slot.load(std::memory_order_acquire);
++  if (chunk == nullptr) {
++    auto* fresh = static_cast<CodeRec*>(calloc(kChunk, sizeof(CodeRec)));
++    if (fresh == nullptr) {
++      g_overflow.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++    CodeRec* expected = nullptr;
++    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
++      chunk = fresh;
++    } else {
++      free(fresh);
++      chunk = expected;
++    }
++  }
++  CodeRec& r = chunk[idx % kChunk];
++  r.guest_pc = guest_pc;
++  r.host_size = host_size;
++  r.guest_size = guest_size;
++  r.kind = static_cast<uint8_t>(kind);
++  r.has_marks = 0;
++  if (marks != nullptr) {
++    for (unsigned i = 0; i < kNumSectionMarks; i++) {
++      const uint32_t m = marks[i];
++      r.marks[i] = (m != 0 && m < host_size && m <= 0xFFFF) ? static_cast<uint16_t>(m) : 0;  // a larger offset is "unknown"
++      r.has_marks |= r.marks[i] != 0;
++    }
++  }
++  __atomic_store_n(&r.host, reinterpret_cast<uint64_t>(host), __ATOMIC_RELEASE);
++}
++
++// The static initializer installs the hook when the library loads, before InitHostEntries creates the first stubs.
++[[maybe_unused]] const bool g_hook_installed = []() {
++  g_record_fn.store(&RecordImpl, std::memory_order_release);
++  return true;
++}();
++
++int OpenPerfMap(char* path, size_t path_size) {
++  const int pid = getpid();
++  const char* dir = GetAppPrivateDir();
++  // /tmp first (what perf looks at), then the app private dir, then /data/local/tmp.
++  snprintf(path, path_size, "/tmp/perf-%d.map.tmp", pid);
++  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  if (fd < 0 && dir != nullptr) {
++    snprintf(path, path_size, "%s/berberis-perf-%d.map.tmp", dir, pid);
++    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  }
++  if (fd < 0) {
++    snprintf(path, path_size, "/data/local/tmp/berberis-perf-%d.map.tmp", pid);
++    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  }
++  return fd;
++}
++
++class Out {
++ public:
++  explicit Out(int fd) : fd_(fd), buf_(static_cast<char*>(malloc(kBuf))) { ok_ = buf_ != nullptr; }
++  ~Out() {
++    Flush();
++    free(buf_);
++  }
++  __attribute__((format(printf, 2, 3))) void Printf(const char* fmt, ...) {
++    if (!ok_) return;
++    if (used_ + 512 > kBuf) Flush();
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(buf_ + used_, kBuf - used_, fmt, ap);
++    va_end(ap);
++    if (n > 0) used_ = std::min(used_ + static_cast<size_t>(n), kBuf);
++  }
++  void Flush() {
++    size_t off = 0;
++    while (ok_ && off < used_) {
++      ssize_t w = write(fd_, buf_ + off, used_ - off);
++      if (w <= 0) {
++        ok_ = false;
++        break;
++      }
++      off += static_cast<size_t>(w);
++    }
++    used_ = 0;
++  }
++  bool ok() const { return ok_; }
++
++ private:
++  static constexpr size_t kBuf = 65536;
++  int fd_;
++  char* buf_;
++  bool ok_ = true;
++  size_t used_ = 0;
++};
++
++// Executable file mappings of this process, as they are now. Reading /proc/self/maps does not allocate through the arena allocator and
++// is done once per dump.
++void WriteModules(Out* out) {
++  FILE* f = fopen("/proc/self/maps", "re");
++  if (f == nullptr) return;
++  char line[1024];
++  while (fgets(line, sizeof(line), f) != nullptr) {
++    unsigned long start, end, pgoff;
++    char perms[8];
++    int consumed = 0;
++    if (sscanf(line, "%lx-%lx %7s %lx %*s %*s %n", &start, &end, perms, &pgoff, &consumed) < 4 || consumed == 0) continue;
++    if (perms[2] != 'x') continue;
++    char* path = line + consumed;
++    path[strcspn(path, "\n")] = '\0';
++    if (*path != '/') continue;  // anonymous or [vdso]: no file to resolve symbols in
++    out->Printf("#mod %lx %lx %lx %s\n", start, end, pgoff, path);
++  }
++  fclose(f);
++}
++
++}  // namespace
++
++bool DetailRequested() {
++  static const bool value = []() {
++    static ConfigStr mode("BERBERIS_TELEMETRY", "berberis.telemetry");
++    static ConfigStr lean("BERBERIS_LEAN_BOOKKEEPING", "berberis.lean_bookkeeping");
++    const char* m = mode.get();
++    const char* l = lean.get();
++    const bool lean_off = l != nullptr && (strcmp(l, "off") == 0 || strcmp(l, "0") == 0);
++    return lean_off || (m != nullptr && strcmp(m, "detail") == 0);
++  }();
++  return value;
++}
++
++void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier) {
++  RecordCode(host, host_size, guest_pc, guest_size, tier == kTierHeavy ? CodeKind::kHeavy : CodeKind::kLite);
++}
++
++size_t PerfMapRegions() { return static_cast<size_t>(std::min<uint64_t>(g_next.load(std::memory_order_relaxed), kChunk * kMaxChunks)); }
++uint64_t PerfMapOverflow() { return g_overflow.load(std::memory_order_relaxed); }
++
++size_t WritePerfMap() {
++  std::lock_guard<std::mutex> write_lock(g_write_mutex);
++  char tmp[220], final_path[220];
++  int fd = OpenPerfMap(tmp, sizeof(tmp));
++  if (fd < 0) return 0;
++  snprintf(final_path, sizeof(final_path), "%s", tmp);
++  final_path[strlen(final_path) - 4] = '\0';  // drop ".tmp"
++  size_t lines = 0, stubs = 0;
++  bool ok;
++  {
++    Out out(fd);
++    out.Printf("#berberis-perfmap 2 pid=%d\n", static_cast<int>(getpid()));
++    WriteModules(&out);
++    const size_t n = PerfMapRegions();
++    for (size_t i = 0; i < n; i++) {
++      const CodeRec* chunk = g_chunks[i / kChunk].load(std::memory_order_acquire);
++      if (chunk == nullptr) break;
++      const CodeRec& r = chunk[i % kChunk];
++      const uint64_t host = __atomic_load_n(&r.host, __ATOMIC_ACQUIRE);
++      if (host == 0) continue;  // claimed, not written yet
++      if (r.has_marks) {
++        out.Printf("%lx %x %s %lx %x %x,%x,%x,%x,%x\n", (unsigned long)host, r.host_size, kNames[r.kind], (unsigned long)r.guest_pc,
++                   r.guest_size, r.marks[0], r.marks[1], r.marks[2], r.marks[3], r.marks[4]);
++      } else {
++        out.Printf("%lx %x %s %lx %x -\n", (unsigned long)host, r.host_size, kNames[r.kind], (unsigned long)r.guest_pc, r.guest_size);
++      }
++      lines++;
++    }
++    std::vector<StubRec> copy;
++    {
++      std::lock_guard<std::mutex> lock(g_stub_mutex);
++      if (g_stubs != nullptr) copy = *g_stubs;
++    }
++    for (const StubRec& s : copy) {
++      out.Printf("%lx %x %s %lx 0 - %s\n", (unsigned long)s.host, s.size, kNames[s.kind], (unsigned long)s.arg, s.name);
++      stubs++;
++    }
++    out.Printf("#end regions=%zu stubs=%zu overflow=%lu stub_overflow=%lu\n", lines, stubs, (unsigned long)PerfMapOverflow(),
++               (unsigned long)g_stub_overflow.load(std::memory_order_relaxed));
++    out.Flush();
++    ok = out.ok();
++  }
++  close(fd);
++  if (!ok || rename(tmp, final_path) != 0) {
++    unlink(tmp);
++    return 0;
++  }
++  ALOGI("berberis-telemetry perf map: %s regions=%zu stubs=%zu", final_path, lines, stubs);
++  return lines + stubs;
++}
++
++}  // namespace berberis::telemetry
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 2e04e6f..4fcf758 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -1,6 +1,11 @@
+ // apklayer patch (0176)
+ #include "gtest/gtest.h"
+ 
++#include <stdio.h>
++#include <unistd.h>
++
++#include <string>
++
+ #include "berberis/base/telemetry.h"
+ 
+ namespace berberis {
+@@ -48,6 +53,32 @@ TEST(Telemetry, LeanSkipsRegionRecordsKeepsCounters) {
+   g_detail.store(false);
+ }
+ 
++// apklayer patch (0210b): regions with section marks and named stubs end up in the v2 perf map; a failed or lean run records nothing.
++TEST(Telemetry, PerfMapHasRegionsMarksAndStubs) {
++  g_detail.store(true);
++  static char code[64];
++  const uint32_t marks[kNumSectionMarks] = {10, 20, 30, 40, 50};
++  RecordCode(code, 64, 0x7a1c9b8560, 436, CodeKind::kLiteHot, marks);
++  RecordStub(code + 8, 16, CodeKind::kStubHostCall, 0x1234, "mem cpy");  // a blank in a name becomes _
++  RecordStub(code + 24, 8, CodeKind::kStubRet);
++  EXPECT_GT(WritePerfMap(), 0u);
++  g_detail.store(false);
++  char path[64];
++  snprintf(path, sizeof(path), "/tmp/perf-%d.map", static_cast<int>(getpid()));
++  FILE* f = fopen(path, "r");
++  if (f == nullptr) return;  // the sandbox may not allow /tmp: the writer then falls back to other directories
++  std::string all;
++  char line[256];
++  while (fgets(line, sizeof(line), f) != nullptr) all += line;
++  fclose(f);
++  unlink(path);
++  EXPECT_NE(all.find("#berberis-perfmap 2"), std::string::npos);
++  EXPECT_NE(all.find(" lite_hot 7a1c9b8560 1b4 a,14,1e,28,32\n"), std::string::npos) << all;
++  EXPECT_NE(all.find(" stub_host_call 1234 0 - mem_cpy\n"), std::string::npos) << all;
++  EXPECT_NE(all.find(" stub_ret 0 0 -"), std::string::npos) << all;
++  EXPECT_NE(all.find("#end regions="), std::string::npos);
++}
++
+ TEST(Telemetry, DisabledCountsNothing) {
+   g_enabled.store(false);
+   uint64_t before = g_counters[kInvalidations].load();
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 3191658..6e984b8 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -73,24 +73,46 @@ class TranslationCache::PcLock {
+         global_(cache->mutex_, std::defer_lock),
+         shard_(cache->ShardOf(pc).mutex, std::defer_lock) {
+     if (global || !TcShardEnabled()) {
+-      global_.lock();
++      // apklayer patch (0210b): contention and hold time of mutex_ (cold: publications and invalidations; try_lock first costs one CAS more)
++      if (!global_.try_lock()) {
++        telemetry::Add(telemetry::kTcGlobalWaits);
++        global_.lock();
++      }
++      if (telemetry::Detail()) hold_t0_ = telemetry::NowNs();  // detail only: two clock reads per hold
++    }
++    if (!shard_.try_lock()) {
++      telemetry::Add(telemetry::kTcShardWaits);
++      shard_.lock();
+     }
+-    shard_.lock();
+     stall_.Acquired();
+   }
++  ~PcLock() {
++    if (hold_t0_ != 0) telemetry::NoteGlobalLockHold(telemetry::NowNs() - hold_t0_);
++  }
++  PcLock(const PcLock&) = delete;
++  PcLock& operator=(const PcLock&) = delete;
+ 
+  private:
+   stall::Scope stall_;
+   std::unique_lock<std::mutex> global_;
+   std::unique_lock<std::mutex> shard_;
++  uint64_t hold_t0_ = 0;
+ };
+ 
+ class TranslationCache::AllLock {
+  public:
+   explicit AllLock(const TranslationCache* cache, const char* fn = __builtin_FUNCTION())
+-      : stall_("tc-all", fn), global_(cache->mutex_) {
++      : stall_("tc-all", fn), global_(cache->mutex_, std::defer_lock) {
++    if (!global_.try_lock()) {  // apklayer patch (0210b)
++      telemetry::Add(telemetry::kTcGlobalWaits);
++      global_.lock();
++    }
++    if (telemetry::Detail()) hold_t0_ = telemetry::NowNs();  // detail only: two clock reads per hold
+     for (size_t i = 0; i < kShardCount; ++i) {
+-      cache->shards_[i].mutex.lock();
++      if (!cache->shards_[i].mutex.try_lock()) {
++        telemetry::Add(telemetry::kTcShardWaits);
++        cache->shards_[i].mutex.lock();
++      }
+     }
+     cache_ = cache;
+     stall_.Acquired();  // apklayer patch (stall trace)
+@@ -99,14 +121,16 @@ class TranslationCache::AllLock {
+     for (size_t i = kShardCount; i-- > 0;) {
+       cache_->shards_[i].mutex.unlock();
+     }
++    if (hold_t0_ != 0) telemetry::NoteGlobalLockHold(telemetry::NowNs() - hold_t0_);
+   }
+   AllLock(const AllLock&) = delete;
+   AllLock& operator=(const AllLock&) = delete;
+ 
+  private:
+   stall::Scope stall_;  // apklayer patch (stall trace): first member = destroyed last, after every lock is released
+-  std::lock_guard<std::mutex> global_;  // destroyed after the shards are released
++  std::unique_lock<std::mutex> global_;  // destroyed after the shards are released
+   const TranslationCache* cache_;
++  uint64_t hold_t0_ = 0;
+ };
+ 
+ TranslationCache* TranslationCache::GetInstance() {
+@@ -614,6 +638,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+       NegativeCache::GetInstance()->OnInvalidated(start, end);
+       HostCallCache::GetInstance()->OnInvalidated(start, end);
+       telemetry::Add(telemetry::kInvalidations);
++      telemetry::Add(telemetry::kInvalFast);  // apklayer patch (0210b)
+       return false;
+     }
+   }

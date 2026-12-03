@@ -1,0 +1,290 @@
+From fbc13aa44034a20d5321132d231651beb9ffde49 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: capevict
+
+---
+ .../arm64_to_x86_64/lite_stub_dedup.h         |  3 +-
+ runtime/arm64/translator.cc                   |  4 +-
+ runtime/arm64/translator_x86_64.cc            |  2 +-
+ runtime_primitives/code_pool_test.cc          | 36 ++++++++
+ .../berberis/runtime_primitives/code_cap.h    | 88 +++++++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   | 26 +++++-
+ .../runtime_primitives/hot_relocate.h         |  2 +
+ runtime_primitives/telemetry.cc               |  8 ++
+ 8 files changed, 163 insertions(+), 6 deletions(-)
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/code_cap.h
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index e45ea41..ba34aa8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -102,13 +102,14 @@ inline bool LiteStubReachable(uintptr_t addr) {
+ inline uintptr_t LiteStubInstall(MachineCode* stub, telemetry::CodeKind kind = telemetry::CodeKind::kStubSharedTail) {
+   // apklayer patch (0149, tier fix): over the code cap nothing is installed (the stubs bypassed the cap: every translation attempt of an
+   // interpreted pc grew the pool); the stub stays inline.
+-  if (TranslationPoolsOverCap(stub->install_size())) {
++  if (TranslationPoolsOverCap(stub->install_size(), CapKind::kStub)) {
+     return 0;
+   }
+   const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(stub, 16);
+   if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
+     return 0;
+   }
++  CapNoteInstall(CapKind::kStub, stub->install_size());  // apklayer patch (capevict)
+   telemetry::RecordStub(AsHostCode(addr), stub->install_size(), kind);  // apklayer patch (0210b)
+   return addr;
+ }
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 88058ab..8a52406 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -63,10 +63,12 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   auto* pool = (heavy || lite_hot) ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
+   // apklayer patch (0149): over the cap the region is not installed (null address): every caller then runs it interpreted, like a failed mapping.
+   // Code already installed stays valid. Only the translation pools count; wrapper and trampoline pools are never refused.
+-  if (TranslationPoolsOverCap(machine_code->install_size())) {  // apklayer patch (0149, tier fix): shared with the stub installs (LiteStubInstall)
++  const CapKind cap_kind = CapKindOfPrefix(prefix);  // apklayer patch (capevict)
++  if (TranslationPoolsOverCap(machine_code->install_size(), cap_kind)) {  // apklayer patch (0149, tier fix): shared with the stub installs (LiteStubInstall)
+     return {kNullHostCodeAddr, 0};
+   }
+   HostCodeAddr host_code = pool->Add(machine_code);
++  if (host_code != kNullHostCodeAddr) CapNoteInstall(cap_kind, machine_code->install_size());  // apklayer patch (capevict)
+   if ((heavy || lite_hot) && host_code != kNullHostCodeAddr) {
+     HotAreaBytes().fetch_add(machine_code->install_size(), std::memory_order_relaxed);
+   }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 64e1389..b876901 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -669,7 +669,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   // apklayer patch (0149 follow-up): the pools are full (InstallTranslated would refuse the result anyway): do not decode and emit the region just to
+   // throw it away. Before this, every new pc the interpreter reached after the cap cost a whole wasted translation (not_trans kept growing).
+   if constexpr (kGear == TranslationGear::kFirst) {
+-    if (TranslationPoolsAtPercentOfCap(100)) {
++    if (TranslationPoolsLiteFull()) {  // apklayer patch (capevict): 100% of the cap, or of cap + soft zone when BERBERIS_CODE_CAP_LITE_PCT is set
+       cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
+       return;
+     }
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index 5cea41c..cbf9b97 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -289,3 +289,39 @@ TEST(DataPool, Smoke) {
+ }  // namespace
+ 
+ }  // namespace berberis
++
++// apklayer patch (capevict): the cap policy (pure functions; the pool singletons read the cap once, so the policy is tested directly).
++TEST(CodeCap, PolicyWithoutSoftZoneIsTheOldCap) {
++  const size_t cap = size_t{100} << 20;
++  EXPECT_FALSE(CapRefuses(cap - 10, 10, cap, 0, CapKind::kLite));
++  EXPECT_TRUE(CapRefuses(cap - 10, 11, cap, 0, CapKind::kLite));
++  EXPECT_TRUE(CapRefuses(cap, 1, cap, 0, CapKind::kHeavy));
++  EXPECT_FALSE(CapRefuses(cap * 5, 1, 0, 0, CapKind::kLite));  // no cap
++  EXPECT_FALSE(CapLiteFull(cap - 1, cap, 0));
++  EXPECT_TRUE(CapLiteFull(cap, cap, 0));
++  EXPECT_FALSE(CapLiteFull(cap * 5, 0, 0));
++}
++
++TEST(CodeCap, SoftZoneAdmitsOnlyPlainLite) {
++  const size_t cap = size_t{100} << 20;
++  const size_t soft = cap + (cap / 100) * 25;
++  EXPECT_FALSE(CapRefuses(cap + 1, 4096, cap, 25, CapKind::kLite));
++  EXPECT_TRUE(CapRefuses(cap + 1, 4096, cap, 25, CapKind::kHeavy));
++  EXPECT_TRUE(CapRefuses(cap + 1, 4096, cap, 25, CapKind::kLiteHot));
++  EXPECT_TRUE(CapRefuses(cap + 1, 4096, cap, 25, CapKind::kStub));
++  EXPECT_FALSE(CapRefuses(soft - 4096, 4096, cap, 25, CapKind::kLite));
++  EXPECT_TRUE(CapRefuses(soft - 4095, 4096, cap, 25, CapKind::kLite));
++  EXPECT_FALSE(CapLiteFull(soft - 1, cap, 25));
++  EXPECT_TRUE(CapLiteFull(soft, cap, 25));
++}
++
++TEST(CodeCap, ParseAndKinds) {
++  EXPECT_EQ(0u, ParseCapLitePct(nullptr));
++  EXPECT_EQ(25u, ParseCapLitePct("25"));
++  EXPECT_EQ(0u, ParseCapLitePct("101"));
++  EXPECT_EQ(0u, ParseCapLitePct("x"));
++  EXPECT_TRUE(CapKindOfPrefix("lite") == CapKind::kLite);
++  EXPECT_TRUE(CapKindOfPrefix("lite_range") == CapKind::kLite);
++  EXPECT_TRUE(CapKindOfPrefix("lite_hot") == CapKind::kLiteHot);
++  EXPECT_TRUE(CapKindOfPrefix("heavy") == CapKind::kHeavy);
++}
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_cap.h b/runtime_primitives/include/berberis/runtime_primitives/code_cap.h
+new file mode 100644
+index 0000000..1ae9fad
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_cap.h
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (capevict): policy and telemetry of the translated-code cap (0149), pure functions and counters (no pool access).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_CAP_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_CODE_CAP_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace berberis {
++
++// Kinds of installs counted by the pool telemetry.
++enum class CapKind : unsigned { kLite = 0, kLiteHot, kHeavy, kStub, kOther, kCount };
++
++// Installed bytes per kind (what the pools received; the pools never free) and the bytes of lite copies left dead by gear-ups.
++inline std::atomic<size_t>* CapKindBytes() {
++  static std::atomic<size_t> bytes[static_cast<unsigned>(CapKind::kCount)];
++  return bytes;
++}
++inline std::atomic<size_t>& CapDeadLiteBytes() {
++  static std::atomic<size_t> bytes{0};
++  return bytes;
++}
++// Installs refused by the cap, per class: [0] = new lite regions (these then run interpreted), [1] = gear-up/hot/stub installs (the old code stays).
++inline std::atomic<size_t>* CapRefusals() {
++  static std::atomic<size_t> n[2];
++  return n;
++}
++
++inline void CapNoteInstall(CapKind kind, size_t bytes) {
++  CapKindBytes()[static_cast<unsigned>(kind)].fetch_add(bytes, std::memory_order_relaxed);
++}
++
++inline CapKind CapKindOfPrefix(const char* prefix) {
++  if (strcmp(prefix, "heavy") == 0) return CapKind::kHeavy;
++  if (strcmp(prefix, "lite_hot") == 0) return CapKind::kLiteHot;
++  if (strcmp(prefix, "lite") == 0 || strcmp(prefix, "lite_range") == 0 || strcmp(prefix, "lite_spec") == 0) return CapKind::kLite;
++  return CapKind::kOther;
++}
++
++// Lite code of a region that is not yet translated at all: the only kind the soft zone above the cap still admits.
++inline bool CapKindIsPlainLite(CapKind kind) { return kind == CapKind::kLite; }
++
++// Parses BERBERIS_CODE_CAP_LITE_PCT: percent of the cap added as a soft zone for plain lite regions. Unset or invalid = 0 (the pre-capevict
++// behaviour: at the cap every new pc is interpreted).
++inline unsigned ParseCapLitePct(const char* value) {
++  if (value == nullptr) return 0;
++  char* end = nullptr;
++  unsigned long v = strtoul(value, &end, 10);
++  if (end == value || *end != '\0' || v > 100) return 0;
++  return static_cast<unsigned>(v);
++}
++
++// The cap decision. `used` bytes are in the pools, `extra` more are asked for, `cap` is the limit (0 = none), `lite_pct` the soft zone.
++// Plain lite regions may go up to cap + cap * lite_pct / 100; everything else (heavy, hot copies, stubs) stops at `cap`.
++inline bool CapRefuses(size_t used, size_t extra, size_t cap, unsigned lite_pct, CapKind kind) {
++  if (cap == 0) return false;
++  size_t limit = cap;
++  if (CapKindIsPlainLite(kind)) limit += cap / 100 * lite_pct;
++  return used + extra > limit;
++}
++
++// True when the first-gear translation of a new pc should stop (the same limit as plain lite installs, before any decode work).
++inline bool CapLiteFull(size_t used, size_t cap, unsigned lite_pct) {
++  return cap != 0 && used >= cap + cap / 100 * lite_pct;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_CAP_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 4b59e88..2fbd409 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -36,6 +36,7 @@
+ #include "berberis/base/prefault.h"  // apklayer patch (0186)
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/base/tracing.h"
++#include "berberis/runtime_primitives/code_cap.h"  // apklayer patch (capevict)
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -354,10 +355,29 @@ inline size_t TranslationPoolsUsedBytes() {
+   return used;
+ }
+ 
+-// True when `extra` more bytes would pass the code cap (berberis.code_cap_mb, 0 = no cap).
+-inline bool TranslationPoolsOverCap(size_t extra) {
++// apklayer patch (capevict): BERBERIS_CODE_CAP_LITE_PCT / berberis.code_cap_lite_pct, default 0 (off): percent of the cap added as a soft zone in
++// which plain lite regions are still translated (no heavy, hot copies or stubs), instead of every new pc running interpreted at the cap.
++inline unsigned CodeCapLitePct() {
++  static const unsigned pct = []() {
++    static const ConfigStr var("BERBERIS_CODE_CAP_LITE_PCT", "berberis.code_cap_lite_pct");
++    return ParseCapLitePct(var.get());
++  }();
++  return pct;
++}
++
++// True when `extra` more bytes of `kind` would pass the code cap (berberis.code_cap_mb, 0 = no cap). Counts the refusal for the telemetry.
++inline bool TranslationPoolsOverCap(size_t extra, CapKind kind = CapKind::kOther) {
++  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  if (cap == 0) return false;
++  const bool over = CapRefuses(TranslationPoolsUsedBytes(), extra, cap, CodeCapLitePct(), kind);
++  if (over) CapRefusals()[CapKindIsPlainLite(kind) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
++  return over;
++}
++
++// True when first-gear translation of a new pc is pointless (the pools are at the limit plain lite code may reach).
++inline bool TranslationPoolsLiteFull() {
+   static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
+-  return cap != 0 && TranslationPoolsUsedBytes() + extra > cap;
++  return CapLiteFull(TranslationPoolsUsedBytes(), cap, CodeCapLitePct());
+ }
+ 
+ // True when the pools hold at least `percent` percent of the cap (never with no cap): background and duplicating work backs off here, so the
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index f46cca2..31b66b3 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -33,6 +33,7 @@
+ 
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
++#include "berberis/runtime_primitives/code_cap.h"  // apklayer patch (capevict)
+ 
+ #ifndef MADV_COLD
+ #define MADV_COLD 20
+@@ -138,6 +139,7 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+   if (!cfg.on || code == 0 || size == 0) {
+     return;
+   }
++  CapDeadLiteBytes().fetch_add(size, std::memory_order_relaxed);  // apklayer patch (capevict): telemetry of the space gear-ups leave behind
+   static std::mutex mutex;
+   static DeadRangeMap* map = new DeadRangeMap();
+   uintptr_t pb, pe;
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 9eb2b30..86cdd02 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -257,6 +257,14 @@ void DumpImpl() {
+         (unsigned long)p.def, (unsigned long)p.cold, (unsigned long)p.hot, (unsigned long)p.wrap, (unsigned long)C(kHeavyBytes),
+         (unsigned long)kL2Bytes, (unsigned long)C(kHostBytes), (unsigned long)kL3Bytes, PerfMapRegions(),
+         (unsigned long)PerfMapOverflow());
++  {  // apklayer patch (capevict): what the pools hold per kind and what the cap refused
++    const std::atomic<size_t>* kb = CapKindBytes();
++    auto kbytes = [kb](CapKind k) { return static_cast<unsigned long>(kb[static_cast<unsigned>(k)].load(std::memory_order_relaxed)); };
++    ALOGI("berberis-telemetry-dump cap mb=%lu lite_pct=%u lite=%lu lite_hot=%lu heavy=%lu stub=%lu other=%lu dead_lite=%lu bytes refused_lite=%lu refused_other=%lu",
++          (unsigned long)GetCodeCapMb(), CodeCapLitePct(), kbytes(CapKind::kLite), kbytes(CapKind::kLiteHot), kbytes(CapKind::kHeavy),
++          kbytes(CapKind::kStub), kbytes(CapKind::kOther), (unsigned long)CapDeadLiteBytes().load(std::memory_order_relaxed),
++          (unsigned long)CapRefusals()[0].load(std::memory_order_relaxed), (unsigned long)CapRefusals()[1].load(std::memory_order_relaxed));
++  }
+   size_t shown = 0;
+   for (size_t i = fs->n; i-- > 0 && shown < 20;) {  // newest first
+     const Frame& f = fs->copy[i];

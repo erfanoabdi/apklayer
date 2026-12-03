@@ -1,0 +1,580 @@
+From 32cef6f700a3261bde485de74f7c5e5252051f6b Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:12 +0100
+Subject: [PATCH] 0114
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_diff_harness.h       | 341 ++++++++++++++++++
+ .../lite_diff_harness_tests.cc                |  67 ++++
+ .../arm64_to_x86_64/lite_translate_region.cc  |  97 +++++
+ 4 files changed, 506 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 9c71b3a..328cd1e 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -82,6 +82,7 @@ cc_test_library {
+         "arm64_to_x86_64/differential_fuzz_tests.cc",
+         "arm64_to_x86_64/memory_differential_fuzz_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_bench.cc",
++        "arm64_to_x86_64/lite_diff_harness_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_exec_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_recovery_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
+new file mode 100644
+index 0000000..ce1569e
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness.h
+@@ -0,0 +1,341 @@
++/*
++ * apklayer patch (0114): reusable JIT-vs-interpreter harness for short random guest sequences (tests only).
++ *
++ * LiteDiffHarness generates a straight-line sequence of 1..kMaxInsns ARM64 words from selected categories (ALU, flag setters + CSEL,
++ * single loads/stores on untagged / tagged / SP bases with unsigned, unscaled, pre- and post-index forms, LDP/STP in every
++ * addressing form, SP arithmetic, forward CBZ/CBNZ/TBZ/TBNZ/B.cond over 0-2 instructions), translates it with the lite translator,
++ * runs it from a random state, then interprets the same words from the same state up to the pc the JIT exited at and compares x0-x30,
++ * SP, NZCV, the exit pc and the whole scratch buffer. Every access stays inside the buffer (bases x10 = untagged, x11 = the same
++ * address with top byte 0xB5, SP = x10; writeback drift is bounded). Use from another patch's test:
++ *
++ *   LiteDiffHarness h;                       // a member of a TEST_F fixture (the object is large)
++ *   h.Seed(0x1234);
++ *   LiteDiffHarness::Stats st = h.Fuzz(2000, LiteDiffHarness::kMem | LiteDiffHarness::kSp);
++ *   EXPECT_EQ(st.diverged, 0) << st.first_failure;
++ *
++ * or h.Generate(code, cats) + h.RunDifferential(code, n, h.RandomInit(), &desc) for hand-written words (code must stay alive and
++ * 4-byte aligned; the guest address is the host address). Call Rnd()/Seed() for reproducibility; a failure message holds the words
++ * and the first differing register or byte. Env: BERBERIS_LITE_DIFF_SEED / BERBERIS_LITE_DIFF_ITERS (the test's), the global
++ * BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE multiplies the iteration count by 25.
++ */
++
++#ifndef BERBERIS_LITE_DIFF_HARNESS_H_
++#define BERBERIS_LITE_DIFF_HARNESS_H_
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++// intrinsics::InitState() comes from lite_translate_region_exec_tests.cc (same test library); not defined here.
++
++class LiteDiffHarness {
++ public:
++  enum Category : uint32_t {
++    kAlu = 1,      // add/sub/and/orr/eor (shifted register, 32 and 64 bit), add/sub imm, movz/movk, lslv/lsrv, mul
++    kFlags = 2,    // adds/subs/ands/cmp/cmn/tst (imm and register), csel/csinc
++    kMem = 4,      // ldr/str x,w,b,h unsigned and unscaled offset, pre/post index; bases x10, x11 (tagged), SP
++    kPair = 8,     // ldp/stp x,w: signed offset, pre, post index; same bases
++    kBranch = 16,  // cbz/cbnz/tbz/tbnz/b.cond, forward over 0-2 instructions
++    kSp = 32,      // add/sub sp, sp, #imm and mov x, sp
++    kAll = 63,
++  };
++  static constexpr int kMaxInsns = 20;  // drift of a base by writeback / sp arithmetic is <= 64 per instruction: 1280 + 568 offset < kBase
++  static constexpr size_t kScratchBytes = 4096;
++  static constexpr size_t kBase = 2048;
++
++  struct InitState {
++    uint64_t x[31];
++    uint64_t sp;
++    uint16_t flags;
++  };
++  struct Stats {
++    int ran = 0, declined = 0, diverged = 0;
++    uint64_t insns = 0, loads = 0, stores = 0, pairs = 0, branches = 0, taken = 0;
++    std::string first_failure;
++  };
++
++  void Seed(uint64_t s) { seed_ = s; }
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++
++  static int Scale() {
++    const char* e = getenv("BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE");
++    return (e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0')) ? 25 : 1;
++  }
++
++  uint64_t ScratchBase() { return static_cast<uint64_t>(ToGuestAddr(scratch_)) + kBase; }
++
++  // Random registers, except the bases: x10 untagged, x11 tagged (top byte 0xB5), SP = x10.
++  InitState RandomInit() {
++    InitState in;
++    for (int i = 0; i < 31; i++) in.x[i] = Rnd() % 4 == 0 ? (Rnd() % 3) * 0x7fffffffULL : Rnd64();
++    in.x[10] = ScratchBase();
++    in.x[11] = ScratchBase() | (0xB5ULL << 56);
++    in.sp = ScratchBase();
++    in.flags = static_cast<uint16_t>(Rnd() & kFlagsNZCVMask);
++    return in;
++  }
++
++  // Fills code[0..n) from the categories (n is returned, 1..kMaxInsns).
++  int Generate(uint32_t* code, uint32_t cats, Stats* st = nullptr) {
++    int len = 1 + static_cast<int>(Rnd() % kMaxInsns);
++    for (int i = 0; i < len; i++) code[i] = GenOne(i, len, cats, st);
++    return len;
++  }
++
++  // Runs code[0..n) through the lite JIT and the interpreter; kMatch/kDiverge, or kDeclined when the lite tier refuses the region.
++  enum Result { kDeclined, kMatch, kDiverge };
++  Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc, bool* taken = nullptr) {
++    GuestAddr start = ToGuestAddr(code);
++    GuestAddr end = start + static_cast<GuestAddr>(n) * 4;
++    ResetMemory();
++    Apply(in, start);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++    if (!ok || stop == start || stop > end) return kDeclined;
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    TestingRunGeneratedCode(&state_, AsHostCode(hc), stop);
++    Snap jit = Capture();
++    memcpy(jit_mem_, scratch_, kScratchBytes);
++    if (taken != nullptr) *taken = jit.pc != stop;
++
++    ResetMemory();
++    Apply(in, start);
++    int guard = 0;
++    while (state_.cpu.insn_addr != jit.pc && state_.cpu.insn_addr >= start && state_.cpu.insn_addr < end && guard++ < 256) {
++      InterpretInsn(&state_);
++    }
++    Snap itp = Capture();
++    return Compare(jit, itp, code, n, desc) ? kMatch : kDiverge;
++  }
++
++  // iters random sequences of the categories; the first failure's description lands in Stats::first_failure.
++  Stats Fuzz(int iters, uint32_t cats) {
++    Stats st;
++    uint32_t code[kMaxInsns];
++    for (int it = 0; it < iters; it++) {
++      SeedMemory();
++      int n = Generate(code, cats, &st);
++      InitState in = RandomInit();
++      std::string desc;
++      bool taken = false;
++      Result r = RunDifferential(code, n, in, &desc, &taken);
++      if (r == kDeclined) {
++        st.declined++;
++      } else {
++        st.ran++;
++        st.insns += n;
++        st.taken += taken;
++        if (r == kDiverge) {
++          if (st.diverged++ == 0) st.first_failure = desc;
++        }
++      }
++    }
++    return st;
++  }
++
++  static std::string Words(const uint32_t* code, int n) {
++    std::string d;
++    for (int j = 0; j < n; j++) {
++      char b[16];
++      snprintf(b, sizeof(b), " %08x", code[j]);
++      d += b;
++    }
++    return d;
++  }
++
++ private:
++  struct Snap {
++    uint64_t x[31];
++    uint64_t sp;
++    uint16_t flags;
++    GuestAddr pc;
++  };
++
++  void SeedMemory() {
++    for (size_t i = 0; i < kScratchBytes; i += 8) {
++      uint64_t v = Rnd64();
++      memcpy(seed_mem_ + i, &v, 8);
++    }
++  }
++  void ResetMemory() { memcpy(scratch_, seed_mem_, kScratchBytes); }
++  void Apply(const InitState& in, GuestAddr start) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = in.x[i];
++    state_.cpu.sp = in.sp;
++    state_.cpu.flags = in.flags;
++    state_.cpu.emulated_fpsr = 0;
++    state_.cpu.insn_addr = start;
++  }
++  Snap Capture() {
++    Snap s;
++    for (int i = 0; i < 31; i++) s.x[i] = state_.cpu.x[i];
++    s.sp = state_.cpu.sp;
++    s.flags = state_.cpu.flags & kFlagsNZCVMask;
++    s.pc = state_.cpu.insn_addr;
++    return s;
++  }
++  bool Compare(const Snap& a, const Snap& b, const uint32_t* code, int n, std::string* desc) {
++    char buf[200];
++    buf[0] = '\0';
++    if (a.pc != b.pc) {
++      snprintf(buf, sizeof(buf), "exit pc JIT=+%lld INTERP=+%lld region:", (long long)(a.pc - ToGuestAddr(code)),
++               (long long)(b.pc - ToGuestAddr(code)));
++    }
++    for (int i = 0; i < 31 && !buf[0]; i++) {
++      if (a.x[i] != b.x[i]) {
++        snprintf(buf, sizeof(buf), "x%d JIT=0x%016llx INTERP=0x%016llx region:", i, (unsigned long long)a.x[i], (unsigned long long)b.x[i]);
++      }
++    }
++    if (!buf[0] && a.sp != b.sp) {
++      snprintf(buf, sizeof(buf), "sp JIT=0x%llx INTERP=0x%llx region:", (unsigned long long)a.sp, (unsigned long long)b.sp);
++    }
++    if (!buf[0] && a.flags != b.flags) {
++      snprintf(buf, sizeof(buf), "nzcv JIT=0x%04x INTERP=0x%04x region:", a.flags, b.flags);
++    }
++    if (!buf[0]) {
++      for (size_t i = 0; i < kScratchBytes; i++) {
++        if (jit_mem_[i] != scratch_[i]) {
++          snprintf(buf, sizeof(buf), "mem[%+d] JIT=0x%02x INTERP=0x%02x region:", static_cast<int>(i) - static_cast<int>(kBase), jit_mem_[i],
++                   scratch_[i]);
++          break;
++        }
++      }
++    }
++    if (!buf[0]) return true;
++    if (desc != nullptr) *desc = std::string(buf) + Words(code, n);
++    return false;
++  }
++
++  // Data registers (never a base): x0-x7, x12-x15.
++  uint32_t DReg() {
++    uint32_t r = static_cast<uint32_t>(Rnd() % 12);
++    return r < 8 ? r : r + 4;
++  }
++  // Base register field: x10, x11 (tagged) or 31 (SP), weighted towards the tagged base.
++  uint32_t BaseReg() {
++    switch (Rnd() % 4) {
++      case 0: return 10;
++      case 1: return 31;
++      default: return 11;
++    }
++  }
++  uint32_t Cond() { return static_cast<uint32_t>(Rnd() % 15); }
++
++  uint32_t GenOne(int i, int len, uint32_t cats, Stats* st) {
++    uint32_t avail[6];
++    int na = 0;
++    for (uint32_t c = 1; c <= kSp; c <<= 1) {
++      if (cats & c) avail[na++] = c;
++    }
++    uint32_t cat = na ? avail[Rnd() % na] : kAlu;
++    uint32_t rd = DReg(), rn = DReg(), rm = DReg();
++    switch (cat) {
++      case kAlu:
++        switch (Rnd() % 8) {
++          case 0: {  // add/sub/and/orr/eor, shifted register, 64 or 32 bit
++            static const uint32_t kOp64[] = {0x8B000000u, 0xCB000000u, 0x8A000000u, 0xAA000000u, 0xCA000000u};
++            uint32_t op = kOp64[Rnd() % 5];
++            if (Rnd() & 1) op &= ~0x80000000u;
++            uint32_t sh = static_cast<uint32_t>(Rnd() % 3);  // lsl, lsr, asr (logical ops also take ror, not needed)
++            uint32_t amt = static_cast<uint32_t>(Rnd() % (op & 0x80000000u ? 64 : 32));
++            return op | (sh << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
++          }
++          case 1: return ((Rnd() & 1) ? 0x91000000u : 0xD1000000u) | (static_cast<uint32_t>(Rnd() % 4096) << 10) | (rn << 5) | rd;
++          case 2: return 0xD2800000u | (static_cast<uint32_t>(Rnd() % 4) << 21) | (static_cast<uint32_t>(Rnd() & 0xffff) << 5) | rd;  // movz
++          case 3: return 0xF2800000u | (static_cast<uint32_t>(Rnd() % 4) << 21) | (static_cast<uint32_t>(Rnd() & 0xffff) << 5) | rd;  // movk
++          case 4: return ((Rnd() & 1) ? 0x9AC02000u : 0x9AC02400u) | (rm << 16) | (rn << 5) | rd;                                       // lslv / lsrv
++          case 5: return 0x9B007C00u | (rm << 16) | (rn << 5) | rd;                                                                       // mul
++          case 6: return 0x1B007C00u | (rm << 16) | (rn << 5) | rd;                                                                       // mul w
++          default: return 0xAA0003E0u | (rm << 16) | rd;                                                                                   // mov x, x
++        }
++      case kFlags:
++        switch (Rnd() % 6) {
++          case 0: {  // adds/subs/ands register (rd = xzr makes cmn/cmp/tst)
++            static const uint32_t kOp[] = {0xAB000000u, 0xEB000000u, 0xEA000000u};
++            uint32_t op = kOp[Rnd() % 3];
++            if (Rnd() & 1) op &= ~0x80000000u;
++            return op | (rm << 16) | (static_cast<uint32_t>(Rnd() % 8) << 10) | (rn << 5) | ((Rnd() % 3 == 0) ? 31u : rd);
++          }
++          case 1: return ((Rnd() & 1) ? 0xB1000000u : 0xF1000000u) | (static_cast<uint32_t>(Rnd() % 4096) << 10) | (rn << 5) | ((Rnd() % 3 == 0) ? 31u : rd);
++          case 2: return 0x9A800000u | (rm << 16) | (Cond() << 12) | (rn << 5) | rd;  // csel
++          case 3: return 0x9A800400u | (rm << 16) | (Cond() << 12) | (rn << 5) | rd;  // csinc
++          case 4: return 0x1A800000u | (rm << 16) | (Cond() << 12) | (rn << 5) | rd;  // csel w
++          default: return 0xF240001Fu | (static_cast<uint32_t>(Rnd() % 63) << 16) | (rn << 5);  // tst x, #bit-run
++        }
++      case kMem: {
++        uint32_t base = BaseReg();
++        bool load = Rnd() & 1;
++        if (st) (load ? st->loads : st->stores)++;
++        // size: 0 byte, 1 half, 2 word, 3 dword
++        uint32_t size = static_cast<uint32_t>(Rnd() % 4);
++        uint32_t form = static_cast<uint32_t>(Rnd() % 4);  // unsigned offset, unscaled, pre-index, post-index
++        uint32_t opc = load ? 0x00400000u : 0u;
++        uint32_t sz = size << 30;
++        if (form == 0) {
++          uint32_t imm = static_cast<uint32_t>(Rnd() % 64);
++          return 0x39000000u | sz | opc | (imm << 10) | (base << 5) | rd;
++        }
++        uint32_t imm9 = static_cast<uint32_t>(static_cast<int32_t>(Rnd() % 64) - 32) & 0x1ff;
++        uint32_t idx = form == 1 ? 0x0u : (form == 2 ? 0xC00u : 0x400u);
++        return 0x38000000u | sz | opc | (imm9 << 12) | idx | (base << 5) | rd;
++      }
++      case kPair: {
++        uint32_t base = BaseReg();
++        bool load = Rnd() & 1;
++        if (st) st->pairs++;
++        uint32_t rt2 = DReg();
++        while (rt2 == rd) rt2 = DReg();
++        uint32_t x64 = Rnd() & 1;
++        uint32_t imm7 = static_cast<uint32_t>(static_cast<int32_t>(Rnd() % 16) - 8) & 0x7f;
++        uint32_t form = static_cast<uint32_t>(Rnd() % 3);  // signed offset, pre, post
++        uint32_t fbits = form == 0 ? 0x29000000u : (form == 1 ? 0x29800000u : 0x28800000u);
++        return fbits | (x64 ? 0x80000000u : 0) | (load ? 0x00400000u : 0) | (imm7 << 15) | (rt2 << 10) | (base << 5) | rd;
++      }
++      case kBranch: {
++        int left = len - i - 1;
++        int skip = static_cast<int>(Rnd() % 3);
++        if (skip > left) skip = left;
++        uint32_t imm = static_cast<uint32_t>(skip + 1);
++        if (st) st->branches++;
++        switch (Rnd() % 4) {
++          case 0: return ((Rnd() & 1) ? 0xB4000000u : 0xB5000000u) | (imm << 5) | rd;
++          case 1: return ((Rnd() & 1) ? 0x36000000u : 0x37000000u) | (static_cast<uint32_t>(Rnd() % 32) << 19) | (imm << 5) | rd;
++          case 2: return ((Rnd() & 1) ? 0x34000000u : 0x35000000u) | (imm << 5) | rd;  // cbz / cbnz w
++          default: return 0x54000000u | (imm << 5) | Cond();
++        }
++      }
++      default:  // kSp
++        switch (Rnd() % 3) {
++          case 0: return 0x910003FFu | (static_cast<uint32_t>(Rnd() % 32) << 10);  // add sp, sp, #imm
++          case 1: return 0xD10003FFu | (static_cast<uint32_t>(Rnd() % 32) << 10);  // sub sp, sp, #imm
++          default: return 0x910003E0u | rd;                                           // mov x, sp
++        }
++    }
++  }
++
++  ThreadState state_{};
++  uint64_t seed_ = 1;
++  alignas(16) uint8_t scratch_[kScratchBytes] = {};
++  alignas(16) uint8_t seed_mem_[kScratchBytes] = {};
++  alignas(16) uint8_t jit_mem_[kScratchBytes] = {};
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_DIFF_HARNESS_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+new file mode 100644
+index 0000000..c54eaee
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_diff_harness_tests.cc
+@@ -0,0 +1,67 @@
++/*
++ * apklayer patch (0114): tests built on lite_diff_harness.h (lite JIT vs interpreter on random short guest sequences).
++ * Seed and iteration count: BERBERIS_LITE_DIFF_SEED, BERBERIS_LITE_DIFF_ITERS (default 3000 per test); the global
++ * BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE multiplies it by 25.
++ */
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#include "lite_diff_harness.h"
++
++namespace berberis {
++
++namespace {
++
++class LiteDiffHarnessTest : public ::testing::Test {
++ protected:
++  static uint64_t EnvU64(const char* name, uint64_t def) {
++    const char* e = getenv(name);
++    return (e != nullptr && e[0] != '\0') ? strtoull(e, nullptr, 0) : def;
++  }
++
++  void RunCategories(uint32_t cats, uint64_t seed) {
++    h_.Seed(EnvU64("BERBERIS_LITE_DIFF_SEED", seed));
++    int iters = static_cast<int>(EnvU64("BERBERIS_LITE_DIFF_ITERS", 3000)) * LiteDiffHarness::Scale();
++    LiteDiffHarness::Stats st = h_.Fuzz(iters, cats);
++    printf("LITE_DIFF cats=0x%x ran=%d declined=%d diverged=%d insns=%llu loads=%llu stores=%llu pairs=%llu branches=%llu early_exit=%llu\n",
++           cats, st.ran, st.declined, st.diverged, (unsigned long long)st.insns, (unsigned long long)st.loads,
++           (unsigned long long)st.stores, (unsigned long long)st.pairs, (unsigned long long)st.branches, (unsigned long long)st.taken);
++    EXPECT_EQ(st.diverged, 0) << st.first_failure;
++    EXPECT_GT(st.ran, iters / 2) << "too many regions declined by the lite tier";
++  }
++
++  LiteDiffHarness h_;  // large (ThreadState and three 4 KiB buffers): a fixture member, not a local
++};
++
++TEST_F(LiteDiffHarnessTest, Alu) { RunCategories(LiteDiffHarness::kAlu | LiteDiffHarness::kSp, 0xA101); }
++TEST_F(LiteDiffHarnessTest, FlagsAndConditionalSelect) {
++  RunCategories(LiteDiffHarness::kAlu | LiteDiffHarness::kFlags, 0xA102);
++}
++TEST_F(LiteDiffHarnessTest, LoadStoreTaggedAndSpBases) {
++  RunCategories(LiteDiffHarness::kAlu | LiteDiffHarness::kMem | LiteDiffHarness::kSp, 0xA103);
++}
++TEST_F(LiteDiffHarnessTest, Pairs) {
++  RunCategories(LiteDiffHarness::kAlu | LiteDiffHarness::kPair | LiteDiffHarness::kMem, 0xA104);
++}
++TEST_F(LiteDiffHarnessTest, CompareBranchesAndFlagBranches) {
++  RunCategories(LiteDiffHarness::kAlu | LiteDiffHarness::kFlags | LiteDiffHarness::kBranch, 0xA105);
++}
++TEST_F(LiteDiffHarnessTest, Everything) { RunCategories(LiteDiffHarness::kAll, 0xA106); }
++
++// The harness itself: a hand-written sequence through RunDifferential (add x0, x0, x1; str x0, [sp, #8]; ldr x2, [x11, #8]) matches.
++TEST_F(LiteDiffHarnessTest, HandWrittenSequence) {
++  alignas(4) uint32_t code[3] = {0x8B010000u, 0xF90007E0u, 0xF9400562u};
++  h_.Seed(7);
++  LiteDiffHarness::InitState in = h_.RandomInit();
++  std::string desc;
++  EXPECT_NE(h_.RunDifferential(code, 3, in, &desc), LiteDiffHarness::kDiverge) << desc;
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index b9fd725..d430415 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -15,12 +15,17 @@
+  */
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
++#include <atomic>  // apklayer patch (0114)
+ #include <bit>
+ #include <cstdint>
++#include <cstdio>   // apklayer patch (0114)
++#include <cstdlib>  // apklayer patch (0114)
++#include <cstring>  // apklayer patch (0114)
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (0114): ConfigStr (also reachable through lite_translate_region.h)
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -115,6 +120,96 @@ PassResult TranslatePass(GuestAddr start_pc,
+ 
+ }  // namespace
+ 
++// apklayer patch (0114): code-size statistics of the lite translator (diagnostic, no behaviour change). With
++// BERBERIS_LITE_SIZE_STATS=1 / berberis.lite_size_stats=1 every region TryLiteTranslateRegion returns is counted (guest instructions =
++// the guest span / 4, host bytes = MachineCode::install_size()) in power-of-two buckets of the guest instruction count, split into
++// regions translated with self profiling (the first tier a guest function runs in) and without (settled lite code and the lite
++// candidates the gear-up cost model builds, installed or not). The table goes to stderr at exit and after every 4096th region (the
++// guest may leave through _exit); "2" / "verbose" also prints one line per region. Off by default: one cached flag check per region.
++namespace {
++
++constexpr int kLiteSizeBuckets = 8;  // guest instructions: 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128+
++
++struct LiteSizeBucket {
++  std::atomic<uint64_t> regions{0};
++  std::atomic<uint64_t> insns{0};
++  std::atomic<uint64_t> bytes{0};
++};
++
++struct LiteSizeStats {
++  LiteSizeBucket bucket[2][kLiteSizeBuckets];  // [0] without, [1] with self profiling
++  std::atomic<uint64_t> total_regions{0};
++  std::atomic<uint64_t> worst_x100{0};  // largest bytes per guest instruction * 100 among regions of 4+ instructions
++};
++
++LiteSizeStats g_lite_size_stats;
++
++int LiteSizeStatsMode() {
++  static const int mode = []() -> int {
++    static ConfigStr var("BERBERIS_LITE_SIZE_STATS", "berberis.lite_size_stats");
++    const char* str = var.get();
++    if (str == nullptr || *str == '\0' || strcmp(str, "0") == 0 || strcmp(str, "off") == 0) return 0;
++    return (strcmp(str, "2") == 0 || strcmp(str, "verbose") == 0) ? 2 : 1;
++  }();
++  return mode;
++}
++
++void DumpLiteSizeStats(const char* why) {
++  static const char* const kNames[2] = {"settled/candidate", "first tier"};
++  for (int p = 1; p >= 0; p--) {
++    uint64_t regions = 0, insns = 0, bytes = 0;
++    for (int i = 0; i < kLiteSizeBuckets; i++) {
++      regions += g_lite_size_stats.bucket[p][i].regions.load(std::memory_order_relaxed);
++      insns += g_lite_size_stats.bucket[p][i].insns.load(std::memory_order_relaxed);
++      bytes += g_lite_size_stats.bucket[p][i].bytes.load(std::memory_order_relaxed);
++    }
++    fprintf(stderr, "LITE_SIZE (%s) %s: regions %llu, guest insns %llu, host bytes %llu, bytes/insn %.2f, host bytes/guest bytes %.2f\n",
++            why, kNames[p], (unsigned long long)regions, (unsigned long long)insns, (unsigned long long)bytes,
++            insns ? double(bytes) / double(insns) : 0.0, insns ? double(bytes) / double(insns * 4) : 0.0);
++    for (int i = 0; i < kLiteSizeBuckets; i++) {
++      uint64_t r = g_lite_size_stats.bucket[p][i].regions.load(std::memory_order_relaxed);
++      uint64_t n = g_lite_size_stats.bucket[p][i].insns.load(std::memory_order_relaxed);
++      uint64_t b = g_lite_size_stats.bucket[p][i].bytes.load(std::memory_order_relaxed);
++      if (r == 0) continue;
++      fprintf(stderr, "LITE_SIZE   %s insns >=%d: regions %llu, insns %llu, bytes %llu, bytes/insn %.2f\n", kNames[p], 1 << i,
++              (unsigned long long)r, (unsigned long long)n, (unsigned long long)b, double(b) / double(n));
++    }
++  }
++  fprintf(stderr, "LITE_SIZE (%s) worst region of 4+ insns: %.2f bytes/insn\n", why,
++          double(g_lite_size_stats.worst_x100.load(std::memory_order_relaxed)) / 100.0);
++}
++
++void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* machine_code, bool self_profiling) {
++  int mode = LiteSizeStatsMode();
++  if (mode == 0 || stop_pc <= start_pc) return;
++  static const bool registered = []() {
++    atexit([]() { DumpLiteSizeStats("exit"); });
++    return true;
++  }();
++  (void)registered;
++  uint64_t insns = (stop_pc - start_pc) / 4;
++  uint64_t bytes = machine_code->install_size();
++  int idx = 0;
++  while (idx + 1 < kLiteSizeBuckets && (insns >> (idx + 1)) != 0) idx++;
++  LiteSizeBucket& b = g_lite_size_stats.bucket[self_profiling ? 1 : 0][idx];
++  b.regions.fetch_add(1, std::memory_order_relaxed);
++  b.insns.fetch_add(insns, std::memory_order_relaxed);
++  b.bytes.fetch_add(bytes, std::memory_order_relaxed);
++  if (insns >= 4) {
++    uint64_t x100 = bytes * 100 / insns;
++    uint64_t cur = g_lite_size_stats.worst_x100.load(std::memory_order_relaxed);
++    while (x100 > cur && !g_lite_size_stats.worst_x100.compare_exchange_weak(cur, x100, std::memory_order_relaxed)) {
++    }
++  }
++  if (mode == 2) {
++    fprintf(stderr, "LITE_SIZE region pc=0x%llx insns=%llu bytes=%llu bytes/insn=%.2f profiled=%d\n", (unsigned long long)start_pc,
++            (unsigned long long)insns, (unsigned long long)bytes, double(bytes) / double(insns), self_profiling ? 1 : 0);
++  }
++  if (g_lite_size_stats.total_regions.fetch_add(1, std::memory_order_relaxed) % 4096 == 4095) DumpLiteSizeStats("periodic");
++}
++
++}  // namespace
++
+ // Returns the success status and
+ // - in case of success, the pc of the next instruction past the translated region
+ // - in case of failure, the pc of the failed instruction
+@@ -139,12 +234,14 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+         auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
+         CHECK(looped.success);
+         CHECK_EQ(looped.stop_pc, probe.stop_pc);
++        RecordLiteSizeStats(start_pc, looped.stop_pc, machine_code, params.enable_self_profiling);  // apklayer patch (0114)
+         return {true, looped.stop_pc};
+       }
+     }
+   }
+   params.allow_in_region_loops = false;
+   auto result = TranslatePass(start_pc, machine_code, params, nullptr);
++  if (result.success) RecordLiteSizeStats(start_pc, result.stop_pc, machine_code, params.enable_self_profiling);  // apklayer patch (0114)
+   return {result.success, result.stop_pc};
+ }
+ 

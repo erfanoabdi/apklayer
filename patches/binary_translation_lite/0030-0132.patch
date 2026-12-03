@@ -1,0 +1,492 @@
+From 7cd3287c32a6dd5a66eb7a117cbfea7c716081f4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:07 +0100
+Subject: [PATCH] 0132
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |  17 ++
+ .../lite_translate_region_pair_xmm_tests.cc   | 229 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_pair_xmm.inc              | 162 +++++++++++++
+ 5 files changed, 411 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 08ac1a2..a21d35c 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 5a73c8c..445e753 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -42,6 +42,9 @@ std::atomic<int> g_lite_constprop_override{-1};
+ // apklayer patch (0121): test switch for the merging of adjacent loads/stores off one base: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_mem_merge_override{-1};
+ 
++// apklayer patch (0132): test switch for LDP/STP of X pairs as one 16-byte access: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_pair_xmm_override{-1};
++
+ namespace {
+ 
+ // apklayer patch (0130): ON unless BERBERIS_LITE_CONSTPROP=off (property berberis.lite_constprop=off).
+@@ -66,6 +69,17 @@ bool LiteMemMergeEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0132): ON unless BERBERIS_LITE_PAIR_XMM=off (property berberis.lite_pair_xmm=off).
++bool LitePairXmmEnabled() {
++  int override_value = g_lite_pair_xmm_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_PAIR_XMM", "berberis.lite_pair_xmm");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+   translator->ExitRegion(pc, /* check_pending_signals */ false);  // apklayer patch (0105): forward fall-through exit
+   translator->EmitRecoveryExits();
+@@ -110,6 +124,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+ 
+   const bool merge_mem = LiteMemMergeEnabled();  // apklayer patch (0121)
+   const bool const_prop = LiteConstPropEnabled();  // apklayer patch (0130)
++  const bool pair_xmm = LitePairXmmEnabled();  // apklayer patch (0132)
+   while (translator.GetInsnAddr() < params.end_pc && !translator.is_region_end_reached()) {
+     // No early termination on register pressure: the allocator reserves a
+     // fixed block of temp registers (Allocator::kReservedTempRegs) that
+@@ -135,6 +150,8 @@ PassResult TranslatePass(GuestAddr start_pc,
+       translator.SimdFence(insn_word);
+       // apklayer patch (0130): constant instructions, constant-address accesses and constant branches (TryConstProp, 0: not one).
+       if (const_prop) insn_size = translator.TryConstProp();
++      // apklayer patch (0132): STP/LDP of callee-saved X pairs not held in host registers: one 16-byte access (TryPairXmm, 0: not one).
++      if (insn_size == 0 && pair_xmm) insn_size = translator.TryPairXmm();
+       // apklayer patch (0121): a run of 2-3 LDR/STR off one base is emitted with one masked base (TryMergeMemRun, 0 when not a run).
+       if (insn_size == 0 && merge_mem) insn_size = translator.TryMergeMemRun(params.end_pc);
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
+new file mode 100644
+index 0000000..8871efa
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
+@@ -0,0 +1,229 @@
++// apklayer patch (0132): LDP/STP of callee-saved X pairs as one 16-byte access (lite_translator_pair_xmm.inc). Each case runs through the JIT with
++// the merge off (the old two 8-byte accesses) and on; registers, SP and memory must be identical and equal to the hand-computed result.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_pair_xmm_override;
++
++namespace {
++
++// mode: 1 post-index, 2 signed offset, 3 pre-index. 64-bit pair.
++constexpr uint32_t Pair(bool load, unsigned mode, unsigned rt, unsigned rt2, unsigned rn, int off) {
++  return 0xA8000000u | (mode << 23) | (load ? (1u << 22) : 0u) | ((static_cast<uint32_t>(off / 8) & 0x7Fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++constexpr uint32_t Stp(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(false, 2, rt, rt2, rn, off); }
++constexpr uint32_t StpPre(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(false, 3, rt, rt2, rn, off); }
++constexpr uint32_t StpPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(false, 1, rt, rt2, rn, off); }
++constexpr uint32_t Ldp(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(true, 2, rt, rt2, rn, off); }
++constexpr uint32_t LdpPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return Pair(true, 1, rt, rt2, rn, off); }
++static_assert(StpPre(29, 30, 31, -16) == 0xA9BF7BFDu);  // stp x29, x30, [sp, #-16]!
++static_assert(Ldp(0, 1, 2, 0) == 0xA9400440u);          // ldp x0, x1, [x2]
++constexpr uint32_t kAddX19X19Imm1 = 0x91000673;
++constexpr uint32_t kAddX21X21Imm1 = 0x910006B5;
++constexpr uint32_t kAddX23X23Imm2 = 0x91000AF7;
++constexpr uint32_t kAddX5X5Imm1 = 0x910004a5;
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++struct Snapshot {
++  uint64_t x[31];
++  uint64_t sp;
++  uint64_t mem[24];
++};
++
++class Arm64LitePairXmmTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    g_lite_pair_xmm_override = -1;
++    LiteTbiLazySetEnabledForTest(-1);
++  }
++
++  HostCode Translate(const std::vector<uint32_t>& code) {
++    GuestAddr start = ToGuestAddr(code.data());
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + code.size() * 4, .allow_dispatch = false});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + code.size() * 4);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  // Runs `code` (static storage: the translator reads it by address) on state_/buf with the switch at `mode` (0 off, 1 on).
++  Snapshot Run(const std::vector<uint32_t>& code, int mode, uint64_t* buf) {
++    g_lite_pair_xmm_override = mode;
++    HostCode host_code = Translate(code);
++    g_lite_pair_xmm_override = -1;
++    const GuestAddr stop_pc = ToGuestAddr(code.data()) + code.size() * 4;
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
++    Snapshot s;
++    memcpy(s.x, state_.cpu.x, sizeof(s.x));
++    s.sp = state_.cpu.sp;
++    memcpy(s.mem, buf, sizeof(s.mem));
++    return s;
++  }
++
++  static void ExpectSame(const Snapshot& a, const Snapshot& b, const char* what) {
++    for (int i = 0; i < 31; i++) EXPECT_EQ(a.x[i], b.x[i]) << what << " x" << i;
++    EXPECT_EQ(a.sp, b.sp) << what << " sp";
++    for (int i = 0; i < 24; i++) EXPECT_EQ(a.mem[i], b.mem[i]) << what << " mem[" << i << "]";
++  }
++
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64LitePairXmmTest, PrologueThenEpilogue) {
++  static const std::vector<uint32_t> prologue = {StpPre(28, 27, 31, -64), Stp(26, 25, 31, 16), Stp(24, 23, 31, 32), Stp(19, 20, 31, 48)};
++  static const std::vector<uint32_t> epilogue = {Ldp(19, 20, 31, 48), Ldp(26, 25, 31, 16), Ldp(24, 23, 31, 32), LdpPost(28, 27, 31, 64)};
++  Snapshot run[2][2];
++  alignas(16) static uint64_t buf[24];
++  for (int mode : {0, 1}) {
++    memset(buf, 0xEE, sizeof(buf));
++    const uint64_t sp0 = ToGuestAddr(&buf[16]);
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x1111111111111111ull * (i % 15 + 1);
++    state_.cpu.sp = sp0;
++    run[mode][0] = Run(prologue, mode, buf);
++    EXPECT_EQ(run[mode][0].sp, sp0 - 64);
++    EXPECT_EQ(buf[8], state_.cpu.x[28]);
++    EXPECT_EQ(buf[9], state_.cpu.x[27]);
++    EXPECT_EQ(buf[10], state_.cpu.x[26]);
++    EXPECT_EQ(buf[11], state_.cpu.x[25]);
++    EXPECT_EQ(buf[12], state_.cpu.x[24]);
++    EXPECT_EQ(buf[13], state_.cpu.x[23]);
++    EXPECT_EQ(buf[14], state_.cpu.x[19]);
++    EXPECT_EQ(buf[15], state_.cpu.x[20]);
++    uint64_t saved[31];
++    memcpy(saved, state_.cpu.x, sizeof(saved));
++    for (int r = 19; r <= 28; r++) state_.cpu.x[r] = 0xDEAD;
++    run[mode][1] = Run(epilogue, mode, buf);
++    EXPECT_EQ(run[mode][1].sp, sp0);
++    for (int r = 19; r <= 28; r++) {
++      if (r != 21 && r != 22) EXPECT_EQ(state_.cpu.x[r], saved[r]) << "x" << r << " mode " << mode;
++    }
++    EXPECT_EQ(state_.cpu.x[21], 0xDEADu);  // x21, x22 were not restored
++    EXPECT_EQ(state_.cpu.x[22], 0xDEADu);
++  }
++  for (int k = 0; k < 2; k++) ExpectSame(run[0][k], run[1][k], k == 0 ? "prologue" : "epilogue");
++}
++
++TEST_F(Arm64LitePairXmmTest, MappedRegistersAndUsesAfterwardsMatchTheOldPath) {
++  // x19 is mapped before its pair is stored (old path); x21 is used after its pair (mapped from the slot by the first use); the LDP target
++  // x23 is incremented after the load.
++  static const std::vector<uint32_t> code = {kAddX19X19Imm1, Stp(19, 20, 31, 0), Stp(21, 22, 31, 16), kAddX21X21Imm1,
++                                             Ldp(23, 24, 31, 16), kAddX23X23Imm2, Ldp(26, 25, 31, 0)};
++  Snapshot snap[2];
++  alignas(16) static uint64_t buf[24];
++  for (int mode : {0, 1}) {
++    memset(buf, 0, sizeof(buf));
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x100 + i;
++    state_.cpu.sp = ToGuestAddr(&buf[4]);
++    snap[mode] = Run(code, mode, buf);
++    EXPECT_EQ(buf[4], 0x100u + 19 + 1);
++    EXPECT_EQ(buf[5], 0x100u + 20);
++    EXPECT_EQ(buf[6], 0x100u + 21);
++    EXPECT_EQ(buf[7], 0x100u + 22);
++    EXPECT_EQ(state_.cpu.x[21], 0x100u + 21 + 1);
++    EXPECT_EQ(state_.cpu.x[23], 0x100u + 21 + 2);  // ldp x23, x24, [sp, #16] reads what the second STP stored
++    EXPECT_EQ(state_.cpu.x[24], 0x100u + 22);
++    EXPECT_EQ(state_.cpu.x[26], 0x100u + 19 + 1);  // ldp x26, x25, [sp]: x26 = first element, x25 = second
++    EXPECT_EQ(state_.cpu.x[25], 0x100u + 20);
++  }
++  ExpectSame(snap[0], snap[1], "mapped and uses");
++}
++
++TEST_F(Arm64LitePairXmmTest, TaggedBaseXzrPairAndWriteBack) {
++  LiteTbiLazySetEnabledForTest(0);  // tagged pointers are masked everywhere
++  static const std::vector<uint32_t> code = {Stp(25, 26, 0, 8), Stp(31, 31, 0, 32), StpPre(28, 27, 0, 48), StpPost(21, 22, 0, 16)};
++  Snapshot snap[2];
++  alignas(16) static uint64_t buf[24];
++  for (int mode : {0, 1}) {
++    memset(buf, 0xAB, sizeof(buf));
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x200 + i;
++    const uint64_t tag = 0x5aull << 56;
++    state_.cpu.x[0] = ToGuestAddr(&buf[0]) | tag;
++    snap[mode] = Run(code, mode, buf);
++    EXPECT_EQ(buf[1], 0x200u + 25);
++    EXPECT_EQ(buf[2], 0x200u + 26);
++    EXPECT_EQ(buf[4], 0u);
++    EXPECT_EQ(buf[5], 0u);
++    EXPECT_EQ(buf[6], 0x200u + 21);  // the post-index store at the pre-indexed address overwrote x28, x27
++    EXPECT_EQ(buf[7], 0x200u + 22);
++    EXPECT_EQ(state_.cpu.x[0], (ToGuestAddr(&buf[8]) | tag));
++  }
++  ExpectSame(snap[0], snap[1], "tagged");
++}
++
++// A pair that straddles into an unmapped page faults with the exit at its own pc, the registers modified before it flushed, and (LDP) nothing
++// of the destination registers written.
++TEST_F(Arm64LitePairXmmTest, FaultingPairsReportTheirOwnInstruction) {
++  const size_t page = 4096;
++  uint8_t* map = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  ASSERT_NE(map, MAP_FAILED);
++  ASSERT_EQ(mprotect(map + page, page, PROT_NONE), 0);
++  static const std::vector<uint32_t> ldp_code = {kAddX5X5Imm1, Ldp(19, 20, 31, 0), kAddX5X5Imm1};
++  static const std::vector<uint32_t> stp_code = {kAddX5X5Imm1, Stp(27, 28, 0, 0), kAddX5X5Imm1};
++  for (int mode : {0, 1}) {
++    for (bool is_load : {true, false}) {
++      const std::vector<uint32_t>& code = is_load ? ldp_code : stp_code;
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0x300 + i;
++      state_.cpu.sp = ToGuestAddr(map + page - 8);  // the first element is the last 8 bytes of the mapped page
++      state_.cpu.x[0] = ToGuestAddr(map + page - 8);
++      g_lite_pair_xmm_override = mode;
++      HostCode host_code = Translate(code);
++      g_lite_pair_xmm_override = -1;
++      g_recovery_rip = 0;
++      const GuestAddr fault_pc = ToGuestAddr(&code[1]);
++      TestingRunGeneratedCode(&state_, host_code, fault_pc);
++      EXPECT_NE(g_recovery_rip, 0u) << "mode " << mode << " load " << is_load;
++      EXPECT_EQ(state_.cpu.insn_addr, fault_pc);
++      EXPECT_EQ(state_.cpu.x[5], 0x305u + 1);  // the instruction before it completed and was flushed; the one after did not run
++      if (is_load) {
++        EXPECT_EQ(state_.cpu.x[19], 0x313u);
++        EXPECT_EQ(state_.cpu.x[20], 0x314u);
++      }
++    }
++  }
++  munmap(map, 2 * page);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index e7b45ff..5eda488 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -330,6 +330,8 @@ class LiteTranslator {
+ #include "lite_translator_simd_indexed.inc"
+   // apklayer patch (0125): guest SIMD/FP registers mapped to XMM registers (see lite_translator_simd_map.inc).
+ #include "lite_translator_simd_map.inc"
++  // apklayer patch (0132): LDP/STP of callee-saved X pairs as one 16-byte access (see lite_translator_pair_xmm.inc).
++#include "lite_translator_pair_xmm.inc"
+   //
+   // Accessor helpers.
+   //
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
+new file mode 100644
+index 0000000..d74a441
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
+@@ -0,0 +1,162 @@
++// apklayer patch (0132): LDP/STP of callee-saved X register pairs as ONE 16-byte host access (berberis.lite_pair_xmm, default on).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_simd_map.inc.
++//
++// WHAT. A function prologue/epilogue saves and restores the callee-saved registers with STP/LDP of X pairs off SP:
++//   stp x28,x27,[sp,#-96]!; stp x26,x25,[sp,#16]; ...; ldp x20,x19,[sp,#64]; ...
++// The guest registers x19..x28 are almost never touched by such a function body, so the old path (a) mapped every one of them to a
++// permanent host register (a load from ThreadState on the first use, a pool slot kept for the whole region, a write-back store at every
++// exit for the LDPs), then (b) did two 8-byte host accesses. Their values live in ThreadState anyway, in adjacent 8-byte slots, so the pair is
++// a memory-to-memory copy that needs no general register at all:
++//   STP:  movups xmm, [rbp + slot(lo)]   (pshufd xmm,xmm,0x4E when rt1 > rt2)   movups [addr], xmm
++//   LDP:  movups xmm, [addr]             (pshufd when rt1 > rt2)                  movups [rbp + slot(lo)], xmm
++// plus STP xzr,xzr: xorps xmm,xmm; movups [addr], xmm (the old path built a zero register).
++//
++// WHEN (all must hold, else TryPairXmm returns 0 with nothing emitted and the decoder translates the instruction as before):
++//   - 64-bit GPR pair (LDP/STP X, signed offset, pre- or post-index; not LDNP/STNP, not LDPSW, not W, not SIMD&FP);
++//   - rt1, rt2 are adjacent guest registers in x19..x28 (either order), neither is the base, and NEITHER IS MAPPED to a host register at
++//     this point (a mapped register's value is in the host register, ThreadState is stale; a later first use maps it from the slot, which
++//     this code keeps current). x29/x30 are left out on purpose: x30 was just written by a BL's exit as an 8-byte store and a 16-byte load
++//     over it would not store-forward (about 12 cycles) while the old 8-byte load does. The same reason keeps x0-x18 out (arguments and
++//     temporaries are the registers a caller wrote last), and they are used right after an LDP, where the old path's register is needed;
++//   - LDP only with SP as the base (the epilogue restore; an LDP off another base fills registers the body is going to use), STP any base;
++//   - or STP xzr, xzr (no registers involved, any base).
++//
++// EXACTNESS (the adversary's list).
++//   Faults: the only access that can fault is the 16-byte guest load/store, and it has its own recovery point and recovery exit (the same
++//   pc_, so the stub reports THIS guest instruction). LDP: nothing has been written when it faults (the ThreadState store comes after, the
++//   base write-back after that), exactly as the old path (it also committed both registers only after both loads). STP: the old path stored
++//   element 1 and then faulted on element 2; the new store is either whole or (a 16-byte access that straddles a page boundary into an
++//   unmapped page) not done at all on current x86 cores. ARMv8 allows a faulting STP to have written either element (the architecture says the
++//   memory state of a faulting store pair is UNKNOWN), and the instruction is restarted from its pc by the guest handler, rewriting the same
++//   values, so no outcome of the old path is lost. si_addr: a page-straddling x86 access reports the first byte of the faulting page, or the
++//   access address when the first page faults: for a pair at 8-aligned addresses that is the address of the element on the faulting page,
++//   the same as the two 8-byte accesses reported (an unaligned pair straddling a page boundary inside an element reports the page start in both).
++//   Pre/post-index: the base register is written after the access, as before; a fault leaves it untouched.
++//   Atomicity: ARM guarantees single-copy atomicity per element for 8-byte-aligned pairs (and, with FEAT_LSE2, 16 bytes when 16-aligned). A
++//   16-byte SSE access at an 8-aligned address is split by hardware only at 8-byte-multiple boundaries (cache line, page), so each half is
++//   still one 8-byte access at an 8-aligned address, which x86 performs atomically; the two halves together are even stronger than ARM needs
++//   (and an aligned movups is one access on every x86-64 CPU with AVX). An access that is not 8-aligned has no atomicity on ARM either.
++//   Ordering: x86 stores are ordered (TSO); one store instead of two cannot reorder anything an observer could see differently from ARM's
++//   weaker model. No exclusive/acquire/release semantic is involved (LDXP/STXP/LDAXP are other encodings and are not touched).
++//   Registers: the slots are written only for unmapped registers; KillConst, TbiInvalidate and DropSpillLoad (what SetReg does for an
++//   unmapped register) run for both, so a stale constant, a masked-base copy of the register or a temporary loaded earlier in this
++//   instruction cannot survive. Mapped registers are never touched (we return 0 first). Region exits and recovery stubs store only mapped registers:
++//   an unmapped register's state is ThreadState, which is what this code wrote. A first use later in the region maps it by loading the slot.
++//   Flags: movups/pshufd/xorps leave EFLAGS alone. The base mask (ApplyTbiUnlessSp) is what the old path emitted, in the same cases.
++//   FP state: only data moves; NonRaisingSimdScope keeps fp_dirty_ (the MXCSR mirror) unchanged. The scratch is a temporary XMM from the
++//   back of the pool (xmm4+), never a mapped guest vector register (0125), and FreeTempRegs releases it after the instruction.
++//   TBI: same masked/unmasked decision as the old path (ApplyTbiUnlessSp; under 0128 an unmasked access of a tagged base is the #GP the fault path
++//   fixes up by retranslating the instruction at this pc, which re-enters here and now masks).
++//   Self-modifying code: stores to a write-protected code page fault like any other store.
++//   Store forwarding: 16-byte store then 8-byte loads of its halves forwards; the reverse (two 8-byte stores, then a 16-byte load over both)
++//   does not, which is why only the registers above are taken (an epilogue LDP reads what the prologue's STP wrote, usually the same width).
++//   Longer merges (consecutive STPs into one 32-byte access) are not done: AVX is not guaranteed and two 16-byte accesses are already the minimum.
++//
++// WHY NOT for mapped registers or GPR-sourced pairs: movq xmm,r; pinsrq xmm,r,1; movups [m],xmm is 3 instructions (15 bytes) against 2 stores
++// (8 bytes), and movups+movq+pextrq the same for loads; nothing is saved when the values must pass through general registers.
++
++  struct PairXmmInsn {
++    bool is_load;
++    uint8_t rt1;
++    uint8_t rt2;
++    uint8_t rn;
++    unsigned mode;  // 1 post-index, 2 signed offset, 3 pre-index
++    int32_t offset;
++  };
++
++  static bool DecodePairXmmInsn(uint32_t insn, PairXmmInsn* out) {
++    if ((insn & 0xFE000000u) != 0xA8000000u) return false;  // opc = 10 (64-bit), 101, V = 0
++    const unsigned mode = (insn >> 23) & 3u;
++    if (mode == 0) return false;  // LDNP/STNP
++    int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
++    if ((imm7 & 0x40) != 0) imm7 -= 0x80;
++    out->is_load = ((insn >> 22) & 1u) != 0;
++    out->rt1 = insn & 31u;
++    out->rt2 = (insn >> 10) & 31u;
++    out->rn = (insn >> 5) & 31u;
++    out->mode = mode;
++    out->offset = imm7 * 8;
++    return true;
++  }
++
++  bool PairXmmUnmapped(unsigned slot) { return !IsRegMappingEnabled() || !gp_maintainer_.IsMapped(slot); }
++
++  // Returns the byte size of the instruction (4) when it was translated here, 0 (nothing emitted, or failure: check success()) otherwise.
++  uint8_t TryPairXmm() {
++    if (!success()) return 0;
++    PairXmmInsn p;
++    if (!DecodePairXmmInsn(*ToHostAddr<const uint32_t>(pc_), &p)) return 0;
++    const bool zero_pair = !p.is_load && p.rt1 == 31 && p.rt2 == 31;
++    auto callee_saved = [](unsigned r) { return r >= 19 && r <= 28; };
++    if (!zero_pair) {
++      if (!callee_saved(p.rt1) || !callee_saved(p.rt2) || (p.rt1 != p.rt2 + 1 && p.rt2 != p.rt1 + 1)) return 0;
++      if (p.rn == p.rt1 || p.rn == p.rt2) return 0;
++      if (p.is_load && p.rn != 31) return 0;
++      if (!PairXmmUnmapped(p.rt1) || !PairXmmUnmapped(p.rt2)) return 0;
++    }
++    const unsigned lo = p.rt1 < p.rt2 ? p.rt1 : p.rt2;
++    const bool swapped = !zero_pair && p.rt1 > p.rt2;  // ThreadState holds x[lo], x[lo+1]; the pair holds rt1 first
++
++    // Address, as the old path computes it (SemanticsPlayer::LoadStorePair + LoadPair/StorePair).
++    Register base = p.rn == 31 ? GetSp() : GetReg(p.rn);
++    if (!success()) return 0;
++    Register masked = no_register;
++    int32_t disp = 0;
++    Register write_back = no_register;
++    if (p.mode == 3) {  // pre-index: access at base + offset, base := base + offset afterwards
++      write_back = AddImm(base, p.offset);
++      masked = ApplyTbiUnlessSp(write_back);
++    } else if (p.mode == 1) {  // post-index: access at base, base := base + offset afterwards
++      masked = ApplyTbiUnlessSp(base);
++      write_back = no_register;  // computed after the access (below)
++    } else if (IsSpTemp(base) || LazyTbiUnmasked()) {  // signed offset, no mask needed: no lea
++      masked = base;
++      disp = p.offset;
++    } else {
++      masked = ApplyTbiUnlessSp(p.offset != 0 ? AddImm(base, p.offset) : base);
++    }
++    if (!success()) return 0;
++
++    SimdRegister x;
++    {
++      NonRaisingSimdScope no_fp(this);
++      x = AllocTempSimdReg();
++    }
++    if (!success()) return 0;
++
++    const Assembler::Operand slot{.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + lo * 8)};
++    const Assembler::Operand guest{.base = masked, .disp = disp};
++    AssemblerBase::Label* recovery_label = as_.MakeLabel();
++    if (p.is_load) {
++      as_.SetRecoveryPoint(recovery_label);
++      as_.Movups(x, guest);
++      AddRecoveryExit(recovery_label);
++      if (swapped) as_.Pshufd(x, x, static_cast<int8_t>(0x4E));
++      as_.Movups(slot, x);
++      for (unsigned r : {p.rt1, p.rt2}) {  // what SetReg does for an unmapped register
++        KillConst(r);
++        TbiInvalidate(r);
++        DropSpillLoad(r);
++      }
++    } else {
++      if (zero_pair) {
++        as_.Xorps(x, x);
++      } else {
++        as_.Movups(x, slot);
++        if (swapped) as_.Pshufd(x, x, static_cast<int8_t>(0x4E));
++      }
++      as_.SetRecoveryPoint(recovery_label);
++      as_.Movups(guest, x);
++      AddRecoveryExit(recovery_label);
++    }
++
++    if (p.mode == 1) write_back = AddImm(base, p.offset);
++    if (p.mode != 2 && success()) {
++      if (p.rn == 31) {
++        SetSp(write_back);
++      } else {
++        SetReg(p.rn, write_back);
++      }
++    }
++    return success() ? 4 : 0;
++  }

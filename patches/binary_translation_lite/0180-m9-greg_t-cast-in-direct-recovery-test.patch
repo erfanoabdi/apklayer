@@ -1,0 +1,22 @@
+From 998e8f98c6934dec1578f4335c1adcec6e1e2d66 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 18:38:46 +0100
+Subject: [PATCH] m9: greg_t cast in direct recovery test
+
+---
+ .../lite_translate_region_direct_recovery_tests.cc              | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
+index a2c1fe2..fe8ff82 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
+@@ -52,7 +52,7 @@ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+     return;
+   }
+   if (g_recovery_pc != kNoRecoveryPc) {
+-    context->uc_mcontext.gregs[REG_RAX] = static_cast<decltype(context->uc_mcontext.gregs[REG_RAX])>(g_recovery_pc);
++    context->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(g_recovery_pc);
+   }
+   context->uc_mcontext.gregs[REG_RIP] = g_recovery;
+ }

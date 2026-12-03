@@ -1,0 +1,953 @@
+From a8f5b47c648737647aef74d4b3e47819ca853f04 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0140
+
+---
+ .../berberis/base/spec_translate_hooks.h      |  80 +++++
+ guest_os_primitives/guest_signal_handling.cc  |   3 +
+ guest_os_primitives/guest_thread_clone.cc     |   3 +
+ guest_os_primitives/guest_thread_manager.cc   |   2 +
+ kernel_api/arm/syscall_emulation.cc           |   3 +
+ .../berberis/proxy_loader/proxy_loader.h      |   3 +
+ proxy_loader/proxy_loader.cc                  |   6 +
+ runtime/arm64/Android.bp                      |   2 +
+ runtime/arm64/speculative_translate.cc        | 313 ++++++++++++++++++
+ runtime/arm64/speculative_translate.h         |  57 ++++
+ runtime/arm64/speculative_translate_test.cc   | 133 ++++++++
+ runtime/arm64/translator_x86_64.cc            |  96 ++++++
+ .../runtime_primitives/translation_cache.h    |   4 +
+ runtime_primitives/translation_cache.cc       |  16 +
+ 14 files changed, 721 insertions(+)
+ create mode 100644 base/include/berberis/base/spec_translate_hooks.h
+ create mode 100644 runtime/arm64/speculative_translate.cc
+ create mode 100644 runtime/arm64/speculative_translate.h
+ create mode 100644 runtime/arm64/speculative_translate_test.cc
+
+diff --git a/base/include/berberis/base/spec_translate_hooks.h b/base/include/berberis/base/spec_translate_hooks.h
+new file mode 100644
+index 0000000..18a2b1d
+--- /dev/null
++++ b/base/include/berberis/base/spec_translate_hooks.h
+@@ -0,0 +1,80 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BASE_SPEC_TRANSLATE_HOOKS_H_
++#define BERBERIS_BASE_SPEC_TRANSLATE_HOOKS_H_
++
++// apklayer patch (0140): the seams between the speculative translation worker (runtime/arm64/speculative_translate.cc) and the lower layers
++// (signal handling, fork emulation). Header only: inline variables, no library dependency.
++//
++//  - Fault guard. The worker reads guest code that another thread may unmap between the executable-shadow check and the read. A host SIGSEGV/SIGBUS
++//    on the worker must not become a guest signal (the worker is no guest thread): the two fault handlers call OnFaultSignal first; when the faulting
++//    thread is the one inside RunGuarded, it siglongjmps back and RunGuarded returns false. The frames between (translator locals) are skipped: a
++//    little arena/heap memory leaks per fault; no lock is ever held there (translation takes none; install runs outside the guard).
++//  - Fork. Emulated fork/clone-without-CLONE_VM run ForkPrepare in the parent first (waits until the worker is idle, so it holds no cache / code pool /
++//    malloc lock that the child would inherit locked), then ForkParent in the parent or ForkChild in the child (the worker does not exist there:
++//    speculation is off for good).
++
++#include <csetjmp>
++#include <csignal>
++#include <atomic>
++#include <unistd.h>
++#include <sys/syscall.h>
++
++namespace berberis::spec_hooks {
++
++inline std::atomic<pid_t> g_guard_tid{0};  // thread inside RunGuarded, 0 = none
++inline sigjmp_buf g_guard_jmp;
++
++// Called first thing by the host SIGSEGV/SIGBUS handlers. Does not return when the signal is a fault of the guarded thread.
++inline void OnFaultSignal(int sig) {
++  if ((sig == SIGSEGV || sig == SIGBUS) && g_guard_tid.load(std::memory_order_relaxed) != 0 &&
++      g_guard_tid.load(std::memory_order_relaxed) == static_cast<pid_t>(syscall(__NR_gettid))) {
++    g_guard_tid.store(0, std::memory_order_relaxed);
++    siglongjmp(g_guard_jmp, 1);
++  }
++}
++
++// Runs f() with faults of this thread turned into a false return. One guarded thread at a time (the speculative worker, or a test with the
++// worker stopped).
++template <typename F>
++[[gnu::noinline]] bool RunGuarded(F&& f) {
++  if (sigsetjmp(g_guard_jmp, 1) == 0) {
++    g_guard_tid.store(static_cast<pid_t>(syscall(__NR_gettid)), std::memory_order_relaxed);
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    f();
++    g_guard_tid.store(0, std::memory_order_relaxed);
++    return true;
++  }
++  return false;
++}
++
++enum class ForkPhase { kPrepare, kParent, kChild };
++inline std::atomic<void (*)(ForkPhase)> g_fork_hook{nullptr};
++
++inline void ForkPrepare() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kPrepare);
++}
++inline void ForkParent() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kParent);
++}
++inline void ForkChild() {
++  if (auto* hook = g_fork_hook.load(std::memory_order_acquire)) hook(ForkPhase::kChild);
++}
++
++}  // namespace berberis::spec_hooks
++
++#endif  // BERBERIS_BASE_SPEC_TRANSLATE_HOOKS_H_
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index eacb3b7..fbb0101 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -53,6 +53,7 @@
+ #include "berberis/runtime_primitives/recovery_code.h"
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+ #include "berberis/base/lite_tbi_lazy.h"                // apklayer patch (0128)
++#include "berberis/base/spec_translate_hooks.h"        // apklayer patch (0140)
+ #include "berberis/runtime_library/runtime_library.h"  // apklayer patch (0128): InvalidateGuestRange
+ #endif
+ 
+@@ -171,6 +172,7 @@ void SetHostRegIP(ucontext* ucontext, uintptr_t addr) {
+ 
+ // Can be interrupted by another HandleHostSignal!
+ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
++  spec_hooks::OnFaultSignal(sig);  // apklayer patch (0140): a fault of the speculative translation worker never becomes a guest signal
+   ucontext_t* ucontext = std::bit_cast<ucontext_t*>(context);
+ 
+   bool attached;
+@@ -844,6 +846,7 @@ namespace {
+ // If the guest has a handler, it runs. If not, ProcessPendingSignalsImpl
+ // applies the kernel default action (terminate for SIGSEGV/SIGBUS).
+ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
++  spec_hooks::OnFaultSignal(sig);  // apklayer patch (0140): see HandleHostSignal
+   ucontext_t* ucontext = std::bit_cast<ucontext_t*>(context);
+   uintptr_t fault_pc = GetHostRegIP(ucontext);
+ 
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 22858d8..b909771 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
+ #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -161,7 +162,9 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // The child gets a copy of guest thread object.
+     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
+     // TODO(b/280551726): Consider forcing new host tls to 0.
++    spec_hooks::ForkPrepare();  // apklayer patch (0140): the speculative translation worker is idle and stays so until ForkParent
+     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
++    if (pid != 0) spec_hooks::ForkParent();  // apklayer patch (0140)
+     if (pid == 0) {
+       // Child, reset thread table.
+       ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index ec62571..64ae30b 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -19,6 +19,7 @@
+ #include <cstddef>      // size_t
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/config_globals.h"  // apklayer patch
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+@@ -91,6 +92,7 @@ GuestThread* GetCurrentGuestThread() {
+ }
+ 
+ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
++  spec_hooks::ForkChild();  // apklayer patch (0140): the speculative translation worker does not exist in the child
+   // region digitalis
+   thread->SetProcessId(GetpidSyscall());
+   // endregion
+diff --git a/kernel_api/arm/syscall_emulation.cc b/kernel_api/arm/syscall_emulation.cc
+index 777d176..ea572d6 100644
+--- a/kernel_api/arm/syscall_emulation.cc
++++ b/kernel_api/arm/syscall_emulation.cc
+@@ -26,6 +26,7 @@
+ 
+ #include "berberis/base/logging.h"
+ #include "berberis/base/scoped_errno.h"
++#include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // GetCurrentGuestThread
+@@ -123,7 +124,9 @@ long RunGuestSyscall___NR_fcntl64(long arg_1, long arg_2, long arg_3) {
+ 
+ long RunGuestSyscall___NR_fork() {
+   GuestThread* thread = GetCurrentGuestThread();
++  spec_hooks::ForkPrepare();  // apklayer patch (0140): the speculative translation worker is idle and stays so until ForkParent
+   long pid = syscall(__NR_fork);
++  if (pid != 0) spec_hooks::ForkParent();  // apklayer patch (0140)
+   if (pid == 0) {
+     // Child, reset thread table.
+     ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/proxy_loader/include/berberis/proxy_loader/proxy_loader.h b/proxy_loader/include/berberis/proxy_loader/proxy_loader.h
+index 7b88bd1..093bb46 100644
+--- a/proxy_loader/include/berberis/proxy_loader/proxy_loader.h
++++ b/proxy_loader/include/berberis/proxy_loader/proxy_loader.h
+@@ -30,6 +30,9 @@ void InterceptGuestSymbol(GuestAddr addr,
+ // IC IVAU or a protection change over its page) is wrapped again when the guest reaches it, if the code there is still the stub. Returns true if it did.
+ bool RestoreInterceptedGuestSymbol(GuestAddr pc);
+ 
++// apklayer patch (0140): true if pc is the address of an intercepted stub function (read only). The speculative translator never translates one.
++bool IsInterceptedGuestSymbol(GuestAddr pc);
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_PROXY_LOADER_H_
+diff --git a/proxy_loader/proxy_loader.cc b/proxy_loader/proxy_loader.cc
+index a849791..4a09865 100644
+--- a/proxy_loader/proxy_loader.cc
++++ b/proxy_loader/proxy_loader.cc
+@@ -106,6 +106,12 @@ void InterceptGuestSymbol(GuestAddr addr,
+   }
+ }
+ 
++bool IsInterceptedGuestSymbol(GuestAddr pc) {
++  std::lock_guard<std::mutex> guard(*ProxyMutex());
++  auto* symbols = GetInterceptedSymbols();
++  return symbols->find(pc) != symbols->end();
++}
++
+ bool RestoreInterceptedGuestSymbol(GuestAddr pc) {
+   std::lock_guard<std::mutex> guard(*ProxyMutex());
+ 
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index fc2b833..fbdb4b9 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -28,6 +28,7 @@ cc_library_static {
+     arch: {
+         x86_64: {
+             srcs: [
++                "speculative_translate.cc",  // apklayer patch (0140)
+                 "translator_x86_64.cc",
+             ],
+             header_libs: [
+@@ -64,6 +65,7 @@ cc_test_library {
+         x86_64: {
+             srcs: [
+                 "ic_ivau_invalidation_test.cc",
++                "speculative_translate_test.cc",  // apklayer patch (0140)
+                 "translator_x86_64_test.cc",
+             ],
+             header_libs: [
+diff --git a/runtime/arm64/speculative_translate.cc b/runtime/arm64/speculative_translate.cc
+new file mode 100644
+index 0000000..ecf5325
+--- /dev/null
++++ b/runtime/arm64/speculative_translate.cc
+@@ -0,0 +1,313 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "speculative_translate.h"
++
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <sys/prctl.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/base/spec_translate_hooks.h"
++#include "berberis/base/tracing.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntryNotTranslated
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++// Bounds. The queue holds scan jobs and targets; a full queue drops new entries (speculation is best effort). The byte budget caps the host code
++// the worker may install in total (the code pool is never freed; regions the guest never runs are pure cost).
++constexpr size_t kQueueCap = 128;
++constexpr size_t kMaxCandidates = 8;
++constexpr uint64_t kBudgetBytes = 32ull << 20;
++
++struct Job {
++  GuestAddr pc;
++  uint32_t size;  // != 0: scan the already translated region [pc, pc + size) for successors; 0: translate pc
++  uint8_t depth;  // of a translate job: 1 = successor of a demanded region
++};
++
++struct State {
++  std::mutex mu;
++  std::condition_variable cv;  // worker waits for work; ForkPrepare waits for !busy
++  Job queue[kQueueCap];
++  size_t head = 0;
++  size_t count = 0;
++  bool started = false;
++  int paused = 0;  // ForkPrepare calls not yet matched by ForkParent
++  bool busy = false;
++};
++
++State* GetState() {
++  static State* state = NewForever<State>();
++  return state;
++}
++
++std::atomic<bool> g_enabled{false};
++std::atomic<bool> g_dead{false};      // fork child, thread start failure: off for good
++std::atomic<bool> g_no_thread{false};  // tests: jobs are only queued, SpeculativeDrainForTesting runs them
++std::atomic<uint64_t> g_bytes{0};
++
++// ON unless BERBERIS_SPEC_TRANSLATE=off (property berberis.spec_translate=off, also "0").
++bool ConfigOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_SPEC_TRANSLATE", "berberis.spec_translate");
++    const char* s = config.get();
++    return !(s != nullptr && (strcmp(s, "off") == 0 || strcmp(s, "0") == 0));
++  }();
++  return on;
++}
++
++// Depth of the successor chain: successors of a demanded region are depth 1, theirs depth 2 ... BERBERIS_SPEC_TRANSLATE_DEPTH (1..4, default 2).
++uint8_t MaxDepth() {
++  static const uint8_t depth = []() -> uint8_t {
++    static const ConfigStr config("BERBERIS_SPEC_TRANSLATE_DEPTH", "berberis.spec_translate_depth");
++    const char* s = config.get();
++    if (s != nullptr && s[0] >= '1' && s[0] <= '4' && s[1] == '\0') return static_cast<uint8_t>(s[0] - '0');
++    return 2;
++  }();
++  return depth;
++}
++
++bool Usable() { return g_enabled.load(std::memory_order_relaxed) && !g_dead.load(std::memory_order_relaxed); }
++
++// Fork: the parent's worker is idle and stays paused (jobs are dropped) until the fork returned; the child has no worker and no use of the
++// state (its mutex may be held by a thread that does not exist there).
++void ForkHook(spec_hooks::ForkPhase phase) {
++  if (!g_enabled.load(std::memory_order_relaxed)) return;
++  if (phase == spec_hooks::ForkPhase::kChild) {
++    g_dead.store(true, std::memory_order_relaxed);
++    return;
++  }
++  if (g_dead.load(std::memory_order_relaxed)) return;
++  State* st = GetState();
++  std::unique_lock<std::mutex> lock(st->mu);
++  if (phase == spec_hooks::ForkPhase::kPrepare) {
++    ++st->paused;
++    st->cv.wait(lock, [st] { return !st->busy; });
++  } else if (st->paused > 0 && --st->paused == 0) {
++    st->cv.notify_all();
++  }
++}
++
++void AtforkPrepare() { ForkHook(spec_hooks::ForkPhase::kPrepare); }
++void AtforkParent() { ForkHook(spec_hooks::ForkPhase::kParent); }
++void AtforkChild() { ForkHook(spec_hooks::ForkPhase::kChild); }
++
++bool WorthQueueing(GuestAddr pc) {
++  if ((pc & 3) != 0 || !GuestMapShadow::GetInstance()->IsExecutable(pc, 4)) return false;
++  return TranslationCache::GetInstance()->GetHostCodePtr(pc)->load() == kEntryNotTranslated;
++}
++
++void* WorkerMain(void*);
++
++// Called with st->mu held. The worker blocks every signal but the synchronous faults (guarded by spec_hooks::RunGuarded): a process-directed guest
++// signal must not run its handler on a thread that is no guest thread. The mask is set around pthread_create, so the thread starts with it.
++bool StartWorkerLocked() {
++  sigset_t block, old;
++  sigfillset(&block);
++  for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigdelset(&block, sig);
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, 1 << 20);
++  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++  pthread_sigmask(SIG_SETMASK, &block, &old);
++  pthread_t thread;
++  int rc = pthread_create(&thread, &attr, WorkerMain, nullptr);
++  pthread_sigmask(SIG_SETMASK, &old, nullptr);
++  pthread_attr_destroy(&attr);
++  if (rc != 0) {
++    TRACE("speculative translation: pthread_create failed (%d), off", rc);
++    return false;
++  }
++  return true;
++}
++
++void Push(Job job) {
++  if (!Usable()) return;
++  State* st = GetState();
++  std::lock_guard<std::mutex> lock(st->mu);
++  if (st->paused > 0 || st->count == kQueueCap) return;
++  if (!st->started && !g_no_thread.load(std::memory_order_relaxed)) {
++    if (!StartWorkerLocked()) {
++      g_dead.store(true, std::memory_order_relaxed);
++      return;
++    }
++    st->started = true;
++  }
++  st->queue[(st->head + st->count) % kQueueCap] = job;
++  ++st->count;
++  st->cv.notify_all();
++}
++
++bool Pop(State* st, Job* job) {  // st->mu held
++  if (st->count == 0) return false;
++  *job = st->queue[st->head];
++  st->head = (st->head + 1) % kQueueCap;
++  --st->count;
++  return true;
++}
++
++// Reads guest code: under the fault guard, and only below a range the shadow says is executable.
++size_t ScanGuarded(GuestAddr pc, size_t size, GuestAddr* out) {
++  if (!GuestMapShadow::GetInstance()->IsExecutable(pc, size)) return 0;
++  size_t n = 0;
++  bool ok = spec_hooks::RunGuarded(
++      [&] { n = SpeculativeCollectSuccessors(ToHostAddr<const uint32_t>(pc), pc, size, out, kMaxCandidates); });
++  return ok ? n : 0;
++}
++
++// Returns whether a region was published.
++bool Process(const Job& job) {
++  GuestAddr cand[kMaxCandidates];
++  size_t n = 0;
++  uint8_t child_depth = 1;
++  bool published = false;
++  if (job.size != 0) {
++    n = ScanGuarded(job.pc, job.size, cand);
++  } else {
++    if (g_bytes.load(std::memory_order_relaxed) >= kBudgetBytes) return false;
++    uint64_t bytes = 0;
++    size_t size = SpeculativeTranslateRegion(job.pc, &bytes);
++    if (size == 0) return false;
++    published = true;
++    g_bytes.fetch_add(bytes, std::memory_order_relaxed);
++    if (job.depth >= MaxDepth()) return true;
++    child_depth = job.depth + 1;
++    n = ScanGuarded(job.pc, size, cand);
++  }
++  for (size_t i = 0; i < n; i++) {
++    if (WorthQueueing(cand[i])) Push({cand[i], 0, child_depth});
++  }
++  return published;
++}
++
++void* WorkerMain(void*) {
++  prctl(PR_SET_NAME, "berberis-spec");
++  // Lowest priority: idle scheduling class (it only runs on otherwise idle CPU time), nice 19 as the fallback where SCHED_IDLE is refused.
++  sched_param param = {};
++  sched_setscheduler(0, SCHED_IDLE, &param);
++  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(__NR_gettid)), 19);
++  State* st = GetState();
++  std::unique_lock<std::mutex> lock(st->mu);
++  for (;;) {
++    Job job;
++    st->cv.wait(lock, [st] { return st->count > 0 && st->paused == 0; });
++    if (!Pop(st, &job)) continue;
++    st->busy = true;
++    lock.unlock();
++    Process(job);
++    lock.lock();
++    st->busy = false;
++    st->cv.notify_all();
++  }
++  return nullptr;
++}
++
++}  // namespace
++
++void InitSpeculativeTranslate() {
++  if (!ConfigOn()) return;
++  static std::once_flag once;
++  std::call_once(once, []() {
++    spec_hooks::g_fork_hook.store(ForkHook, std::memory_order_release);
++    pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);  // host fork() (zygote); the emulated fork/clone call the hook themselves
++    g_enabled.store(true, std::memory_order_relaxed);
++  });
++}
++
++void SpeculativeTranslateNoteRegion(GuestAddr pc, size_t size) {
++  if (!Usable() || size == 0 || size > UINT32_MAX) return;
++  Push({pc, static_cast<uint32_t>(size), 0});
++}
++
++size_t SpeculativeCollectSuccessors(const uint32_t* code, GuestAddr pc, size_t size, GuestAddr* out, size_t cap) {
++  size_t n = 0;
++  auto add = [&](int64_t target) {
++    if (target <= 0 || target >= (int64_t{1} << 48) || (target & 3) != 0 || static_cast<GuestAddr>(target) == pc) return;
++    for (size_t i = 0; i < n; i++) {
++      if (out[i] == static_cast<GuestAddr>(target)) return;
++    }
++    if (n < cap) out[n++] = static_cast<GuestAddr>(target);
++  };
++  auto sext = [](uint32_t value, int bits) -> int64_t {
++    return static_cast<int64_t>(static_cast<int32_t>(value << (32 - bits)) >> (32 - bits));
++  };
++  const size_t total = size / 4;
++  if (total == 0 || cap == 0) return 0;
++  const size_t words = total < kSpecScanMaxInsns ? total : kSpecScanMaxInsns;
++  // The flow continues past the region unless its last instruction is B, BR or RET (BLR and BL return to the next word).
++  const uint32_t last = code[total - 1];
++  const bool ends = (last & 0xfc000000u) == 0x14000000u || (last & 0xfffffc1fu) == 0xd61f0000u || (last & 0xfffffc1fu) == 0xd65f0000u;
++  if (!ends) add(static_cast<int64_t>(pc + size));
++  for (size_t i = 0; i < words; i++) {
++    const uint32_t insn = code[i];
++    const int64_t at = static_cast<int64_t>(pc + 4 * i);
++    if ((insn & 0x7c000000u) == 0x14000000u) {  // B (0x14...) and BL (0x94...): imm26
++      add(at + sext(insn & 0x03ffffffu, 26) * 4);
++      if ((insn & 0x80000000u) != 0) add(at + 4);  // BL: the return address is a region entry too
++    } else if ((insn & 0xff000010u) == 0x54000000u) {  // B.cond: imm19
++      add(at + sext((insn >> 5) & 0x7ffffu, 19) * 4);
++    } else if ((insn & 0x7e000000u) == 0x34000000u) {  // CBZ/CBNZ: imm19
++      add(at + sext((insn >> 5) & 0x7ffffu, 19) * 4);
++    } else if ((insn & 0x7e000000u) == 0x36000000u) {  // TBZ/TBNZ: imm14
++      add(at + sext((insn >> 5) & 0x3fffu, 14) * 4);
++    }
++  }
++  return n;
++}
++
++size_t SpeculativeDrainForTesting() {
++  size_t published = 0;
++  State* st = GetState();
++  for (;;) {
++    Job job;
++    {
++      std::lock_guard<std::mutex> lock(st->mu);
++      if (!Pop(st, &job)) break;
++    }
++    if (Process(job)) published++;
++  }
++  return published;
++}
++
++void SpeculativeTranslateSetEnabledForTesting(bool enabled) {
++  State* st = GetState();
++  {
++    std::lock_guard<std::mutex> lock(st->mu);
++    st->count = 0;
++  }
++  g_no_thread.store(enabled, std::memory_order_relaxed);
++  g_enabled.store(enabled, std::memory_order_relaxed);
++  g_bytes.store(0, std::memory_order_relaxed);
++}
++
++}  // namespace berberis
+diff --git a/runtime/arm64/speculative_translate.h b/runtime/arm64/speculative_translate.h
+new file mode 100644
+index 0000000..5423656
+--- /dev/null
++++ b/runtime/arm64/speculative_translate.h
+@@ -0,0 +1,57 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_ARM64_SPECULATIVE_TRANSLATE_H_
++#define BERBERIS_RUNTIME_ARM64_SPECULATIVE_TRANSLATE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++// apklayer patch (0140): speculative (ahead-of-time) lite translation. After a region is translated on demand, its static successors (the
++// fall-through pc, BL return addresses, direct B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ targets) are translated by ONE background worker thread (lowest
++// priority, bounded queue, depth limit, byte budget) and published through the same TranslationCache path, so the first execution finds the
++// code ready and region chaining (0103) has its targets. ON unless BERBERIS_SPEC_TRANSLATE=off / berberis.spec_translate=off. Details: PATCHES.md 0140.
++
++// Called once by InitTranslatorArch (registers the fork hook; before it nothing is queued, which keeps the unit tests deterministic).
++void InitSpeculativeTranslate();
++
++// Called by the thread that just installed the lite region [pc, pc + size): queues a scan of its successors. Cheap (one flag when off or full).
++void SpeculativeTranslateNoteRegion(GuestAddr pc, size_t size);
++
++// Pure decoder: the static successors of the guest code [pc, pc + size) read from `code` (size / 4 words; `code` need not be guest memory, pc is
++// only the address the words are at). Writes up to cap distinct targets != pc (word aligned, below 2^48) to out, in this order: the fall-through
++// pc + size unless the last instruction ends the flow (B, BR, RET), then BL return addresses and branch targets in address order. At most
++// kSpecScanMaxInsns words are looked at. Returns the number written.
++constexpr size_t kSpecScanMaxInsns = 1024;
++size_t SpeculativeCollectSuccessors(const uint32_t* code, GuestAddr pc, size_t size, GuestAddr* out, size_t cap);
++
++// Test hooks: runs the queued jobs on the calling thread until the queue is empty (the worker, if started, is paused meanwhile by the caller
++// not enqueuing); returns the number of regions published. SpeculativeTranslateSetEnabledForTesting(false) clears the queue and stops queuing.
++size_t SpeculativeDrainForTesting();
++void SpeculativeTranslateSetEnabledForTesting(bool enabled);
++
++// Provided by translator_x86_64.cc: translates and publishes the region at pc through the cache (entry locked by AddAndLockForTranslation,
++// published by SetTranslatedAndUnlock). Returns the guest size of the published region, 0 if nothing was published (already translated or being
++// translated, not executable, hook pc, failed, faulted). *host_bytes receives the installed code size.
++size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes);
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_ARM64_SPECULATIVE_TRANSLATE_H_
+diff --git a/runtime/arm64/speculative_translate_test.cc b/runtime/arm64/speculative_translate_test.cc
+new file mode 100644
+index 0000000..c6c0735
+--- /dev/null
++++ b/runtime/arm64/speculative_translate_test.cc
+@@ -0,0 +1,133 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "berberis/base/spec_translate_hooks.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntryNotTranslated
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_guest_exec_region.h"
++#include "berberis/test_utils/translation_test.h"
++
++#include "speculative_translate.h"
++
++namespace berberis {
++
++namespace {
++
++// apklayer patch (0140)
++TEST(SpeculativeCollectSuccessors, DirectTargetsAndFallThrough) {
++  const uint32_t code[] = {
++      0x8b020023,  // 0x1000: add x3, x1, x2
++      0xb4000063,  // 0x1004: cbz x3, .+12 -> 0x1010
++      0x94000010,  // 0x1008: bl .+64 -> 0x1048, return address 0x100c
++      0x36000063,  // 0x100c: tbz w3, #0, .+12 -> 0x1018
++      0x54000040,  // 0x1010: b.eq .+8 -> 0x1018 (duplicate)
++      0xd503201f,  // 0x1014: nop
++  };
++  GuestAddr out[8];
++  size_t n = SpeculativeCollectSuccessors(code, 0x1000, sizeof(code), out, 8);
++  // Fall-through first (the last word is a nop), then in address order.
++  ASSERT_EQ(n, 4u);  // 0x1018 (twice more as a branch target) is listed once
++  EXPECT_EQ(out[0], 0x1018u);
++  EXPECT_EQ(out[1], 0x1010u);
++  EXPECT_EQ(out[2], 0x1048u);
++  EXPECT_EQ(out[3], 0x100cu);
++}
++
++TEST(SpeculativeCollectSuccessors, EndingBranchHasNoFallThroughAndCapHolds) {
++  const uint32_t code[] = {
++      0xd65f03c0,  // ret
++  };
++  GuestAddr out[4];
++  EXPECT_EQ(SpeculativeCollectSuccessors(code, 0x2000, sizeof(code), out, 4), 0u);
++  const uint32_t code2[] = {
++      0x14000004,  // b .+16
++  };
++  ASSERT_EQ(SpeculativeCollectSuccessors(code2, 0x2000, sizeof(code2), out, 4), 1u);
++  EXPECT_EQ(out[0], 0x2010u);
++  // The cap bounds the output and a branch to the region's own start is not a successor.
++  const uint32_t code3[] = {
++      0x17ffffff,  // b .-4 -> 0x2ffc
++      0x17fffffe,  // b .-8 -> 0x2ff8 ... below the start
++  };
++  EXPECT_EQ(SpeculativeCollectSuccessors(code3, 0x3000, sizeof(code3), out, 1), 1u);
++  const uint32_t self[] = {0x14000000};  // b . (target == pc)
++  EXPECT_EQ(SpeculativeCollectSuccessors(self, 0x4000, sizeof(self), out, 4), 0u);
++}
++
++TEST(SpeculativeGuard, FaultOnGuardedThreadReturnsFalse) {
++  void* page = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(page, MAP_FAILED);
++  // The test binary has no berberis fault handler: install the guard's own hook for SIGSEGV.
++  struct sigaction sa = {}, old = {};
++  sa.sa_sigaction = [](int sig, siginfo_t*, void*) { spec_hooks::OnFaultSignal(sig); _exit(1); };
++  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
++  sigemptyset(&sa.sa_mask);
++  ASSERT_EQ(0, sigaction(SIGSEGV, &sa, &old));
++  volatile uint32_t sink = 0;
++  bool ok = spec_hooks::RunGuarded([&] { sink = *static_cast<volatile uint32_t*>(page); });
++  sigaction(SIGSEGV, &old, nullptr);
++  munmap(page, 4096);
++  EXPECT_FALSE(ok);
++  EXPECT_TRUE(spec_hooks::RunGuarded([&] { sink = 1; }));
++  (void)sink;
++}
++
++class SpeculativeTranslate : public TranslationTest {};
++
++// A scan job of a demanded region translates its branch target (the cbz target) ahead of time and publishes it in the cache.
++TEST_F(SpeculativeTranslate, TranslatesDirectBranchTarget) {
++  static const uint32_t code[] = {
++      0x8b020023,  // add x3, x1, x2
++      0xb4000063,  // cbz x3, .+12 -> code[4]
++      0xd65f03c0,  // ret
++      0xd503201f,  // nop
++      0xd2800020,  // movz x0, #1   <- target
++      0xd65f03c0,  // ret
++  };
++  ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++  GuestAddr target = ToGuestAddr(code + 4);
++  ASSERT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(target)->load(), kEntryNotTranslated);
++
++  SpeculativeTranslateSetEnabledForTesting(true);
++  SpeculativeTranslateNoteRegion(ToGuestAddr(code), 12);
++  size_t published = SpeculativeDrainForTesting();
++  SpeculativeTranslateSetEnabledForTesting(false);
++
++  EXPECT_GE(published, 1u);
++  EXPECT_NE(TranslationCache::GetInstance()->GetHostCodePtr(target)->load(), kEntryNotTranslated);
++}
++
++// With the switch off nothing is queued.
++TEST_F(SpeculativeTranslate, OffQueuesNothing) {
++  static const uint32_t code[] = {0xd503201f, 0xd65f03c0};
++  ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++  SpeculativeTranslateSetEnabledForTesting(false);
++  SpeculativeTranslateNoteRegion(ToGuestAddr(code), sizeof(code));
++  EXPECT_EQ(SpeculativeDrainForTesting(), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 69a30a8..62034c1 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -18,6 +18,7 @@
+ 
+ #include "dump_hook.h"  // apklayer patch (0083)
+ #include "gate_trace.h"  // apklayer patch (0071)
++#include "speculative_translate.h"  // apklayer patch (0140)
+ 
+ #include <atomic>
+ #include <cstdint>
+@@ -29,6 +30,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+@@ -117,6 +119,9 @@ void InitTranslatorArch() {
+   // claimed for arm64 guest processes.
+   ClaimHostFaultSignals();
+   UpdateTranslationMode();
++  if (g_translation_mode != TranslationMode::kInterpretOnly) {
++    InitSpeculativeTranslate();  // apklayer patch (0140)
++  }
+ }
+ 
+ // Exported for testing only.
+@@ -424,6 +429,11 @@ void TranslateRegion(GuestAddr pc) {
+   if (success) {
+     g_translation_stats.jit_successes++;
+     g_translation_stats.total_jit_insns += size / 4;
++    // apklayer patch (0140): the first-tier region is published: let the worker translate its static successors. Not for the gear-up
++    // (their successors were queued when the lite region was made) and not for interpreted regions.
++    if (kGear == TranslationGear::kFirst && kind == kLiteTranslated) {
++      SpeculativeTranslateNoteRegion(pc, size);
++    }
+   } else {
+     g_translation_stats.jit_failures++;
+   }
+@@ -443,6 +453,92 @@ void TranslateRegion(GuestAddr pc) {
+   }
+ }
+ 
++// apklayer patch (0140): speculative translation of the region at pc on the background worker thread (see speculative_translate.h). The same steps
++// as TranslateRegion's first gear, with two differences: the guest code is read under the fault guard, and no
++// CHECK may depend on the code staying unchanged (it can be rewritten while we read it; invalidation is handled by the cache entry state).
++// A failure to translate the first instruction is recorded as an interpreted entry (as TranslateRegion does); a fault abandons the entry.
++bool IsInterceptedGuestSymbol(GuestAddr pc) __attribute__((weak));
++
++size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
++  if (g_translation_mode == TranslationMode::kInterpretOnly) {
++    return 0;
++  }
++  GuestMapShadow* shadow = GuestMapShadow::GetInstance();
++  if (!std::get<0>(IsPcExecutable(pc, shadow))) {
++    return 0;
++  }
++  if (gate_trace::IsHookPc(pc) || dump_hook::IsHookPc(pc)) {
++    return 0;
++  }
++  // A proxy stub whose wrapper was invalidated is wrapped again by berberis_HandleNotTranslated (0085): never translate the raw stub.
++  if (IsInterceptedGuestSymbol != nullptr && IsInterceptedGuestSymbol(pc)) {
++    return 0;
++  }
++  TranslationCache* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++  if (!entry) {
++    return 0;  // translated, being translated or wrapped by someone else
++  }
++  // Re-check under the lock: ClearExecutable clears the shadow and then invalidates, taking the cache lock; either we see the cleared shadow
++  // here or its invalidation finds this entry in translating_ and the install below drops it.
++  auto [is_exec, exec_size] = shadow->GetExecutableRegionSize(pc, config::kGuestPageSize);
++  if (!is_exec || exec_size < 4) {
++    cache->AbandonTranslationAndUnlock(pc, entry);
++    return 0;
++  }
++
++  LiteTranslateParams params;
++  params.end_pc = pc + exec_size;
++  params.allow_dispatch = true;
++  if (IsConfigFlagSet(kDisableRegMap)) {
++    params.enable_reg_mapping = false;
++  }
++  if (g_translation_mode == TranslationMode::kTwoGear) {
++    params.enable_self_profiling = true;
++    params.counter_location = &entry->invocation_counter;
++  }
++  MachineCode machine_code;
++  MachineCode range_code;
++  MachineCode* chosen = nullptr;
++  size_t size = 0;
++  bool ok = spec_hooks::RunGuarded([&] {
++    auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
++    if (success) {
++      chosen = &machine_code;
++      size = stop_pc - pc;
++      return;
++    }
++    if (stop_pc <= pc) {
++      return;  // not even the first instruction
++    }
++    // Partial success: again up to the failing instruction, as TryLiteTranslateAndInstallRegion does (but without CHECK: the code may have changed).
++    params.end_pc = stop_pc;
++    auto [success2, stop_pc2] = TryLiteTranslateRegion(pc, &range_code, params);
++    if (success2 && stop_pc2 == stop_pc) {
++      chosen = &range_code;
++      size = stop_pc - pc;
++    }
++  });
++  if (!ok) {
++    cache->AbandonTranslationAndUnlock(pc, entry);  // faulted (unmapped meanwhile): leave no trace
++    return 0;
++  }
++  if (chosen == nullptr || size == 0) {
++    // The lite tier cannot take the first instruction: what the first execution would record, so the queue does not retry it.
++    cache->SetTranslatedAndUnlock(pc, entry, 4, kInterpreted, {kEntryInterpret, 0});
++    return 0;
++  }
++  HostCodePiece piece = InstallTranslated(chosen, pc, size, "lite");
++  if (piece.code == kNullHostCodeAddr) {
++    cache->AbandonTranslationAndUnlock(pc, entry);
++    return 0;
++  }
++  // Under the cache lock: published, or dropped when the range was invalidated meanwhile (kEntryInvalidating).
++  cache->SetTranslatedAndUnlock(pc, entry, size, kLiteTranslated, piece);
++  *host_bytes = piece.size;
++  return size;
++}
++
+ // ATTENTION: This symbol gets called directly, without PLT. To keep text
+ // sharable we should prevent preemption of this symbol, so do not export it!
+ // apklayer patch (0085): defined in the proxy loader (linked into the same library); weak so a build without it still links.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e..cb297e4 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -141,6 +141,10 @@ class TranslationCache {
+                               GuestCodeEntry::Kind kind,
+                               HostCodePiece code);
+ 
++  // apklayer patch (0140): gives up a translation locked by AddAndLockForTranslation without publishing anything (speculative translation that
++  // failed or faulted): the entry is erased, the slot goes back to NotTranslated, so the first real execution translates (or interprets) normally.
++  void AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry* entry);
++
+   // ATTENTION: interpreter doesn't handle code that is being wrapped!
+   [[nodiscard]] GuestCodeEntry* AddAndLockForWrapping(GuestAddr pc);
+ 
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 7eca7fa..f49770a 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -151,6 +151,22 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   }
+ }
+ 
++// apklayer patch (0140): nothing was published, so no chain/low-slot scope is needed.
++void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry* entry) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto current = entry->host_code->load();
++  if (current == kEntryTranslating) {
++    size_t num_erased = translating_.erase(entry);
++    CHECK_EQ(num_erased, 1);
++  } else {
++    // Invalidated while translating: InvalidateEntriesBeingTranslatedUnsafe already took it out of translating_.
++    CHECK_EQ(current, kEntryInvalidating);
++  }
++  // ATTENTION: all transitions from kEntryTranslating / kEntryInvalidating are protected by mutex!
++  entry->host_code->store(kEntryNotTranslated);
++  guest_entries_.erase(pc);
++}
++
+ GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
+   // This should be relatively rare, don't need a fast pass.
+   std::lock_guard<std::mutex> lock(mutex_);

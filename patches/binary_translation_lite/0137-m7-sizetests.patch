@@ -1,0 +1,153 @@
+From 522619c76b0898ccec50142be7141e28749a025c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:34:36 +0100
+Subject: [PATCH] m7: sizetests
+
+---
+ .../lite_translate_region_arith_tests.cc      | 31 ++++++++++++++---
+ .../lite_translate_region_exec_tests.cc       | 12 +++++--
+ .../arm64_to_x86_64/lite_translator_arith.inc | 34 +------------------
+ 3 files changed, 37 insertions(+), 40 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+index fba3597..e15fbf7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+@@ -33,6 +33,9 @@
+ 
+ namespace berberis {
+ 
++// The switch (BERBERIS_LITE_MEM_FOLD) that now controls LDP and the pre/post-index forms (memaccess), see lite_translate_region.cc.
++extern std::atomic<int> g_lite_mem_fold_override;
++
+ namespace {
+ 
+ // Data processing (3 source): op31 = 0 MADD/MSUB, 1 SMADDL/SMSUBL, 2 SMULH, 5 UMADDL/UMSUBL, 6 UMULH; o0 = 1 for the subtracting forms.
+@@ -325,10 +328,6 @@ TEST_F(Arm64LiteArithTest, NewFormsAreSmaller) {
+       {"smulh x1,x2,x3", Dp3(1, 2, 0, 3, 31, 2, 1)},
+       {"add x1,x2,w3,sxtw #2", ExtReg(1, 0, 0, 3, 6, 2, 2, 1)},
+       {"add w1,w2,w3,uxtb #1", ExtReg(0, 0, 0, 3, 0, 1, 2, 1)},
+-      {"ldp x1,x2,[x10,#16]", Ldp(0, 2, 2, 2, 10, 1)},
+-      {"ldp w1,w2,[x10],#8", Ldp(2, 0, 2, 2, 10, 1)},
+-      {"ldr x1,[x10],#8", LdrIdx(3, 1, 2, 8, 10, 1)},
+-      {"ldr x1,[x10,#8]!", LdrIdx(3, 1, 1, 8, 10, 1)},
+   };
+   for (const auto& c : cases) {
+     const std::vector<uint32_t> code = {c.word};
+@@ -336,6 +335,30 @@ TEST_F(Arm64LiteArithTest, NewFormsAreSmaller) {
+     OnOffSame(code, &delta);
+     EXPECT_LT(delta, 0) << c.name << ": the new code is " << delta << " bytes larger";
+   }
++  // LDP and the load pre/post-index forms: since the merge of memaccess these are selected by BERBERIS_LITE_MEM_FOLD (g_lite_mem_fold_override),
++  // not by lite_arith (the LDP selection of the arith patch was dropped in favour of memaccess's), so lite_arith on/off gives equal sizes.
++  const struct {
++    const char* name;
++    uint32_t word;
++  } fold_cases[] = {
++      {"ldp x1,x2,[x10,#16]", Ldp(0, 2, 2, 2, 10, 1)},
++      {"ldp w1,w2,[x10],#8", Ldp(2, 0, 2, 2, 10, 1)},
++      {"ldr x1,[x10],#8", LdrIdx(3, 1, 2, 8, 10, 1)},
++      {"ldr x1,[x10,#8]!", LdrIdx(3, 1, 1, 8, 10, 1)},
++  };
++  for (const auto& c : fold_cases) {
++    const std::vector<uint32_t> code = {c.word};
++    ThreadState state{};
++    alignas(16) uint8_t buffer[512] = {};
++    Seed(&state, ToGuestAddr(buffer), 0);
++    g_lite_mem_fold_override = 0;
++    const uint32_t off_size = Run(code, true, &state);
++    Seed(&state, ToGuestAddr(buffer), 0);
++    g_lite_mem_fold_override = 1;
++    const uint32_t on_size = Run(code, true, &state);
++    g_lite_mem_fold_override = -1;
++    EXPECT_LT(on_size, off_size) << c.name << ": mem fold on " << on_size << " bytes, off " << off_size;
++  }
+ }
+ 
+ // A fault in the second load of an LDP whose first register was written before: the instruction is restarted from its start (the exit pc is the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 6725680..f1b03e5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52898,7 +52898,8 @@ TEST_F(Arm64LiteTranslateRegionTest, FramePairSpJitVsInterpreter) {
+ }
+ 
+ // apklayer patch (0148): the fused prologue/epilogue is shorter than the unfused one (4 -> 3 host instructions for the pre-index STP and
+-// 6 -> 3 for the post-index LDP; checked as installed bytes).
++// 6 -> 3 for the post-index LDP; checked as installed bytes). Since the memaccess merge the unfused form also writes the pair registers directly
++// and updates the base in place (BERBERIS_LITE_MEM_FOLD), which makes it as small as the fused one (164 bytes both): fusing is never larger.
+ TEST_F(Arm64LiteTranslateRegionTest, FramePairSpIsSmaller) {
+   const std::vector<uint32_t> code = {PairSp0148(true, false, 3, -4, 30, 29), PairSp0148(true, true, 1, 4, 30, 29), 0xD503201Fu};
+   const GuestAddr start = ToGuestAddr(code.data());
+@@ -52911,7 +52912,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FramePairSpIsSmaller) {
+     ASSERT_TRUE(ok);
+     size[mode] = mc.install_size();
+   }
+-  EXPECT_LT(size[1], size[0]);
++  EXPECT_LE(size[1], size[0]);
+ }
+ 
+ // apklayer patch (0123): hot/cold layout. Forward B.cond (fused after a flag setter, and unfused with an instruction in between so NZCV is
+@@ -53201,7 +53202,12 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallOutlineSwitch) {
+       EXPECT_EQ(state_.lite_sdepth, 0u);
+       TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+     }
+-    EXPECT_LT(sizes[0] + 40, sizes[1]);
++    // sizes[0] = outlined (BL push through the shared stub), sizes[1] = inline. The outlined BL region used to be 40+ bytes smaller. Since perf
++    // round 6 the inline continuation is lean (no second pending-signals test, no pc load: 176 bytes) while the outlined one keeps its direct
++    // dispatch after the call (184 bytes), so the outlined form is no longer smaller (the outlined push is opt-in, lite_outline_push, default
++    // off). The switch must still change the code, and the outlined form must not grow far beyond the inline one.
++    EXPECT_NE(sizes[0], sizes[1]);
++    EXPECT_LT(sizes[0], sizes[1] + 32);
+   }
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
+index f745145..418619a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_arith.inc
+@@ -1,7 +1,7 @@
+ // Textual fragment of class LiteTranslator; included by lite_translator.h inside the class body, after lite_translator_integer_ctrl.inc. Not a
+ // standalone header.
+ //
+-// apklayer patch (0230): instruction selection of the integer multiply family and of LDP (LiteTranslateParams::lite_arith, BERBERIS_LITE_ARITH=off).
++// apklayer patch (0230): instruction selection of the integer multiply family, extended-register adds and BMI2 variable shifts (LiteTranslateParams::lite_arith, BERBERIS_LITE_ARITH=off). LDP and the pre/post-index loads are memaccess's (BERBERIS_LITE_MEM_FOLD).
+ //
+ // The old DataProc3Src (kept as DataProc3SrcLegacy in lite_translator_integer_ctrl.inc, used with the switch off) took a fresh temporary for the
+ // result (SetReg then copied it into the mapped register), fetched the zero register as `mov t, 0` for MUL/MNEG/SMULL/UMULL and added it, and
+@@ -183,35 +183,3 @@
+     }
+     return res;
+   }
+-
+-  // apklayer patch (0230): the destination host registers of an LDP's two registers, or no_register where no direct load is safe. The first load
+-  // may not write a register the second access (or the base) still needs: the base register, the masked copy the accesses use, and rt2's own
+-  // register (rt1 != rt2 is required by the caller). A destination equal to the base or the masked copy is refused for both.
+-  Register PairDestHint(uint8_t rt, Register base, Register masked) {
+-    PrepareDest(rt);
+-    Register hint = PeekDest();
+-    dest_hint_ = no_register;
+-    dest_none_ = false;
+-    if (hint == base || hint == masked) return no_register;
+-    return hint;
+-  }
+-
+-  // LDP into the mapped host registers of rt1 / rt2 (no temporaries plus two moves). A load that faults leaves a destination register changed
+-  // that the guest register file keeps unchanged unless the recovery stub stores it: the architecture leaves the destinations of a faulting
+-  // LDP unknown, the instruction is restarted from its base (never a destination) and recomputes both loads. rt1 == rt2 and the zero register
+-  // keep the old path. Returns false (nothing emitted) when not applicable.
+-  bool LoadPairDirect(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target, Register base, Register masked, int32_t offset,
+-                      uint8_t rt1, uint8_t rt2, uint8_t scale) {
+-    if (!params_.lite_arith || !params_.lite_coalesce || !IsRegMappingEnabled() || rt1 == 31 || rt2 == 31 || rt1 == rt2) return false;
+-    Register d1 = PairDestHint(rt1, base, masked);
+-    if (!success()) return true;
+-    Register d2 = PairDestHint(rt2, base, masked);
+-    if (!success()) return true;
+-    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset, d1);
+-    if (!success()) return true;
+-    Register val2 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale), d2);
+-    if (!success()) return true;
+-    SetReg(rt1, val1);
+-    SetReg(rt2, val2);
+-    return true;
+-  }

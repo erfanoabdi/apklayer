@@ -1,0 +1,363 @@
+From 28d81635096e84412625405461d5409b585dd8a6 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:38:59 +0100
+Subject: [PATCH] 0112
+
+---
+ .../assembler/instructions/insn_def_x86.json  |  4 +-
+ .../lite_translate_region_exec_tests.cc       | 69 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |  7 +-
+ .../lite_translator_fp_dataproc.inc           | 37 ++++++----
+ .../lite_translator_simd_fp_misc.inc          | 66 +++++++++---------
+ 5 files changed, 132 insertions(+), 51 deletions(-)
+
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 25c7035..515acf9 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1830,7 +1830,8 @@
+         "Movapd": { "opcodes": [ "66", "0F", "28" ] },
+         "Movaps": { "opcodes": [ "0F", "28" ] },
+         "Movdqa": { "opcodes": [ "66", "0F", "6F" ] },
+-        "Movdqu": { "opcodes": [ "F3", "0F", "6F" ] }
++        "Movdqu": { "opcodes": [ "F3", "0F", "6F" ] },
++        "Movups": { "opcodes": [ "0F", "10" ] }
+       },
+       "args": [
+         { "class": "XmmReg", "usage": "def" },
+@@ -1841,6 +1842,7 @@
+       "encodings": {
+         "Movapd": { "opcodes": [ "66", "0F", "29" ], "type": "reg_to_rm" },
+         "Movaps": { "opcodes": [ "0F", "29" ], "type": "reg_to_rm" },
++        "Movups": { "opcodes": [ "0F", "11" ], "type": "reg_to_rm" },
+         "Vmovapd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "29" ], "type": "reg_to_rm" },
+         "Vmovaps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "29" ], "type": "reg_to_rm" }
+       },
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index b3082ad..5a9fd59 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51033,6 +51033,75 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2S) {
+   EXPECT_EQ(LaneF(state_.cpu, 0, 3), 0.0f);
+ }
+ 
++// apklayer patch (0112): scalar SIMD/FP moves and loads/stores whose emitted code was shortened (LDR/STR Q/D/S with an unaligned and with an
++// SP base, FADD/FMUL, FMOV, FNEG, FABS). Every result register is pre-filled with 0xA5 bytes, so a lowering that fails to zero the upper
++// lanes, or that stores the wrong width, is caught; the expected values are written out, not computed by the interpreter.
++TEST_F(Arm64LiteTranslateRegionTest, ScalarSimdLoadStoreAndArithmeticKeepUpperLanesZero) {
++  alignas(16) uint8_t src[48];
++  alignas(16) uint8_t dst[64];
++  alignas(16) uint8_t stack[64];
++  std::memset(src, 0x11, sizeof(src));
++  std::memset(dst, 0xEE, sizeof(dst));
++  for (unsigned i = 0; i < sizeof(stack); i++) stack[i] = static_cast<uint8_t>(i);
++  const double d_val = -1.25;
++  const float s_val = 1.5f;
++  std::memcpy(src + 1, &d_val, 8);   // an unaligned base: X1 = src + 1
++  std::memcpy(src + 17, &s_val, 4);
++  for (unsigned i = 0; i < 32; i++) std::memset(&state_.cpu.v[i], 0xA5, 16);
++  const double two = 2.0;
++  const float f_two_and_a_quarter = 2.25f;
++  std::memcpy(&state_.cpu.v[7], &two, 8);
++  std::memcpy(&state_.cpu.v[14], &f_two_and_a_quarter, 4);
++  state_.cpu.x[1] = ToGuestAddr(src + 1);
++  state_.cpu.x[2] = ToGuestAddr(dst + 1);
++  state_.cpu.sp = ToGuestAddr(stack);
++
++  static const uint32_t code[] = {
++      0x3DC00022,  // LDR Q2, [X1]
++      0xFD400023,  // LDR D3, [X1]
++      0xBD401024,  // LDR S4, [X1, #16]
++      0x3D800442,  // STR Q2, [X2, #16]
++      0xFD000443,  // STR D3, [X2, #8]
++      0xBD000444,  // STR S4, [X2, #4]
++      0x3DC007E5,  // LDR Q5, [SP, #16]
++      0x3D800BE5,  // STR Q5, [SP, #32]
++      0x1E2E2886,  // FADD S6, S4, S14
++      0x1E670868,  // FMUL D8, D3, D7
++      0x1E204089,  // FMOV S9, S4
++      0x1E60406A,  // FMOV D10, D3
++      0x1E21408B,  // FNEG S11, S4
++      0x1E60C06C,  // FABS D12, D3
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++
++  auto expect_v = [&](unsigned idx, const void* low, size_t low_size) {
++    uint8_t want[16];
++    std::memset(want, 0, sizeof(want));
++    std::memcpy(want, low, low_size);
++    EXPECT_EQ(std::memcmp(&state_.cpu.v[idx], want, 16), 0) << "v" << idx;
++  };
++  expect_v(2, src + 1, 16);
++  expect_v(3, src + 1, 8);
++  expect_v(4, src + 17, 4);
++  expect_v(5, stack + 16, 16);
++  const float sum = 1.5f + 2.25f;
++  expect_v(6, &sum, 4);
++  const double prod = -1.25 * 2.0;
++  expect_v(8, &prod, 8);
++  expect_v(9, &s_val, 4);
++  expect_v(10, &d_val, 8);
++  const float neg = -1.5f;
++  expect_v(11, &neg, 4);
++  const double abs_d = 1.25;
++  expect_v(12, &abs_d, 8);
++
++  EXPECT_EQ(std::memcmp(dst + 17, src + 1, 16), 0);  // STR Q
++  EXPECT_EQ(std::memcmp(dst + 9, src + 1, 8), 0);    // STR D
++  EXPECT_EQ(std::memcmp(dst + 5, src + 17, 4), 0);   // STR S
++  for (unsigned i : {0u, 1u, 2u, 3u, 4u, 33u, 34u, 63u}) EXPECT_EQ(dst[i], 0xEE) << "dst[" << i << "]";
++  EXPECT_EQ(std::memcmp(stack + 32, stack + 16, 16), 0);  // STR Q [SP, #32]
++}
++
+ // FADDP .2D — the FP64 form.
+ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
+   const double n[2] = {1.0, 2.0};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index a55b2a2..788b1b4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -401,12 +401,13 @@ class LiteTranslator {
+   static constexpr int32_t VRegOffset(unsigned v) {
+     return static_cast<int32_t>(offsetof(ThreadState, cpu.v[0]) + v * sizeof(__uint128_t));
+   }
+-  // Load/store a full 128-bit guest vector register.
++  // Load/store a full 128-bit guest vector register. apklayer patch (0112): MOVUPS (0F 10/11) is one byte shorter than MOVDQU (F3 0F 6F/7F)
++  // and moves the same 16 bytes.
+   void LoadVReg(SimdRegister xmm, unsigned v) {
+-    as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = VRegOffset(v)});
++    as_.Movups(xmm, {.base = Assembler::rbp, .disp = VRegOffset(v)});
+   }
+   void StoreVReg(unsigned v, SimdRegister xmm) {
+-    as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(v)}, xmm);
++    as_.Movups({.base = Assembler::rbp, .disp = VRegOffset(v)}, xmm);
+   }
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index a9b2bde..162851a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -197,33 +197,35 @@
+         args.opcode == 0b000010) {
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
++      // apklayer patch (0112): FMOV Sd/Dd, Sn/Dn is MOVSS/MOVSD from the source (they zero the upper lanes of the register) and one 16-byte
++      // store; it was a GP copy into a zeroed destination (PXOR, MOVDQU, MOVL/MOVQ, MOVL/MOVQ). A bit copy, nothing can raise.
++      if (args.opcode == 0b000000) {
++        if (is_double) {
++          as_.Movsd(xmm, {.base = Assembler::rbp, .disp = src_offset});
++        } else {
++          as_.Movss(xmm, {.base = Assembler::rbp, .disp = src_offset});
++        }
++        as_.Movups({.base = Assembler::rbp, .disp = dst_offset}, xmm);
++        return;
++      }
+       Register tmp_lo = AllocTempReg();
+ 
+       if (!is_double) {
+-        // FP32: one 4-byte word.
++        // FP32: one 4-byte word (FABS / FNEG here; FMOV returned above). MOVD zero-extends the word to the whole register.
+         as_.Movl(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
+         if (args.opcode == 0b000001) {
+           as_.Andl(tmp_lo, int32_t{0x7FFFFFFF});  // FABS
+-        } else if (args.opcode == 0b000010) {
++        } else {
+           as_.Xorl(tmp_lo, static_cast<int32_t>(0x80000000));  // FNEG
+         }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+-        as_.Movl({.base = Assembler::rbp, .disp = dst_offset}, tmp_lo);
++        as_.Movd(xmm, tmp_lo);
++        as_.Movups({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+         return;
+       }
+ 
+       // FP64: load low 4 bytes verbatim, load high 4 bytes and patch sign
+       // bit there.  Splitting into two MOVL avoids needing a 64-bit
+       // immediate (MOVABSQ) for the FABS/FNEG masks.
+-      if (args.opcode == 0b000000) {
+-        // FMOV Dd, Dn: copy all 8 bytes.
+-        as_.Movq(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+-        as_.Movq({.base = Assembler::rbp, .disp = dst_offset}, tmp_lo);
+-        return;
+-      }
+       Register tmp_hi = AllocTempReg();
+       as_.Movl(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
+       as_.Movl(tmp_hi, {.base = Assembler::rbp, .disp = src_offset + 4});
+@@ -915,6 +917,15 @@
+       return;
+     }
+ 
++    // apklayer patch (0112): FADD/FSUB/FMUL/FDIV/FNMUL leave the upper lanes of xmm_n as the operand load made them: MOVSS/MOVSD from
++    // memory zero bits 127:32 / 127:64 and the scalar arithmetic ops (and the XORPS/XORPD with a MOVD/MOVQ-built sign constant) do not
++    // touch them, so xmm_n already is the guest register's 128-bit value; one store replaces PXOR, MOVDQU, MOVSS/MOVSD. The min/max
++    // sequences work on packed lanes and keep the old path.
++    if (args.opcode <= 0b0011 || args.opcode == 0b1000) {
++      as_.Movups({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
++      return;
++    }
++
+     // Zero dest register, then store result.
+     SimdRegister zero = AllocTempSimdReg();
+     if (zero == no_simd_register) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index 28c05ab..aa0f5e7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1268,6 +1268,7 @@
+     Register addr = AllocTempReg();
+     if (addr == no_register) { Undefined(); return; }
+     as_.Movq(addr, target);
++    if ((target >> 56) == 0) NoteSpTemp(addr);  // apklayer patch (0112): a constant address below 2^56 needs no TBI mask
+     SimdLoadStoreImm(
+         {.rt = args.rt, .rn = 0, .offset = 0, .size = args.size, .is_store = false},
+         addr);
+@@ -1275,8 +1276,8 @@
+ 
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+     NonRaisingSimdScope non_raising(this);
+-    // apply TBI mask before using base as memory operand.
+-    base = ApplyTbi(base);
++    // apply TBI mask before using base as memory operand (apklayer patch (0112): not for SP-based bases, see ApplyTbiUnlessSp).
++    base = ApplyTbiUnlessSp(base);
+     // Handle 128-bit SIMD load/store with immediate offset (STR/LDR Q-register).
+     if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
+       SimdRegister xmm = AllocTempSimdReg();
+@@ -1286,13 +1287,13 @@
+       if (args.is_store) {
+         // Load from ThreadState SIMD register, then store to memory.
+         int32_t vreg_offset = VRegOffset(args.rt);
+-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movdqu({.base = base, .disp = offset}, xmm);
++        as_.Movups(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
++        as_.Movups({.base = base, .disp = offset}, xmm);
+       } else {
+         // Load from memory, store to ThreadState SIMD register.
+-        as_.Movdqu(xmm, {.base = base, .disp = offset});
++        as_.Movups(xmm, {.base = base, .disp = offset});
+         int32_t vreg_offset = VRegOffset(args.rt);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++        as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+       return;
+     }
+@@ -1307,10 +1308,10 @@
+         as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+         as_.Movq({.base = base, .disp = offset}, xmm);
+       } else {
+-        as_.Pxor(xmm, xmm);  // Zero upper 64 bits.
++        // apklayer patch (0112): MOVQ xmm, m64 zeroes bits 127:64 itself, no PXOR needed.
+         as_.Movq(xmm, {.base = base, .disp = offset});
+         int32_t vreg_offset = VRegOffset(args.rt);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++        as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+       return;
+     }
+@@ -1325,13 +1326,11 @@
+         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+         as_.Movl({.base = base, .disp = offset}, tmp);
+       } else {
+-        // Zero the full 128-bit register, then load 32 bits.
++        // apklayer patch (0112): MOVSS xmm, m32 zeroes bits 127:32; one 16-byte store commits the register (was PXOR, MOVDQU, MOVL, MOVL).
+         SimdRegister xmm = AllocTempSimdReg();
+         if (!success()) { return; }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        as_.Movl(tmp, {.base = base, .disp = offset});
+-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
++        as_.Movss(xmm, {.base = base, .disp = offset});
++        as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+       return;
+     }
+@@ -1380,8 +1379,8 @@
+ 
+   void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
+     NonRaisingSimdScope non_raising(this);
+-    // apply TBI mask before using addr as memory operand.
+-    addr = ApplyTbi(addr);
++    // apply TBI mask before using addr as memory operand (apklayer patch (0112): not for SP-based bases).
++    addr = ApplyTbiUnlessSp(addr);
+     // Handle 128-bit pair store/load (STP/LDP q-register).
+     if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
+       SimdRegister xmm1 = AllocTempSimdReg();
+@@ -1391,17 +1390,17 @@
+       if (args.is_store) {
+         int32_t vreg1_off = VRegOffset(args.rt1);
+         int32_t vreg2_off = VRegOffset(args.rt2);
+-        as_.Movdqu(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+-        as_.Movdqu(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-        as_.Movdqu({.base = addr, .disp = 0}, xmm1);
+-        as_.Movdqu({.base = addr, .disp = 16}, xmm2);
++        as_.Movups(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
++        as_.Movups(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
++        as_.Movups({.base = addr, .disp = 0}, xmm1);
++        as_.Movups({.base = addr, .disp = 16}, xmm2);
+       } else {
+-        as_.Movdqu(xmm1, {.base = addr, .disp = 0});
+-        as_.Movdqu(xmm2, {.base = addr, .disp = 16});
++        as_.Movups(xmm1, {.base = addr, .disp = 0});
++        as_.Movups(xmm2, {.base = addr, .disp = 16});
+         int32_t vreg1_off = VRegOffset(args.rt1);
+         int32_t vreg2_off = VRegOffset(args.rt2);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
++        as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
++        as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+       }
+       return;
+     }
+@@ -1428,8 +1427,8 @@
+         } else {
+           as_.Movsd(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 64
+           as_.Movsd(xmm2, {.base = addr, .disp = element_size});
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
++          as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
++          as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }
+       } else {  // k32bit
+         if (args.is_store) {
+@@ -1440,8 +1439,8 @@
+         } else {
+           as_.Movss(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 96
+           as_.Movss(xmm2, {.base = addr, .disp = element_size});
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
++          as_.Movups({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
++          as_.Movups({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+         }
+       }
+       return;
+@@ -1474,11 +1473,11 @@
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
+       if (args.is_store) {
+-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movdqu({.base = addr, .disp = 0}, xmm);
++        as_.Movups(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
++        as_.Movups({.base = addr, .disp = 0}, xmm);
+       } else {
+-        as_.Movdqu(xmm, {.base = addr, .disp = 0});
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++        as_.Movups(xmm, {.base = addr, .disp = 0});
++        as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+     } else if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
+       SimdRegister xmm = AllocTempSimdReg();
+@@ -1487,9 +1486,8 @@
+         as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+         as_.Movq({.base = addr, .disp = 0}, xmm);
+       } else {
+-        as_.Pxor(xmm, xmm);
+-        as_.Movq(xmm, {.base = addr, .disp = 0});
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++        as_.Movq(xmm, {.base = addr, .disp = 0});  // apklayer patch (0112): zeroes bits 127:64, no PXOR
++        as_.Movups({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+       }
+     } else {
+       // 8-bit, 16-bit, 32-bit: use GP register for transfer

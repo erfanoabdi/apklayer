@@ -1,0 +1,106 @@
+From c2c3bee2b0eba06fb8093fe38cf6559a302b8b57 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0191
+
+---
+ base/config_globals.cc                        | 10 ++++
+ .../lite_translate_region_exec_tests.cc       | 48 +++++++++++++++++++
+ .../lite_translator/lite_translate_region.h   |  4 ++
+ 3 files changed, 62 insertions(+)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 63290e4..14ad476 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -358,6 +358,16 @@ bool GetInstallNt() {
+   return value;
+ }
+ 
++// apklayer patch (0191): compact shadow stack (frame cap, fewer memory operations); on unless berberis.shadow_compact=off.
++bool GetLiteShadowCompact() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_SHADOW_COMPACT", "berberis.shadow_compact");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0');
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 7e37541..1d7b7b5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -53067,6 +53067,54 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallFullShadowStackFlushes) {
+   TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
+ }
+ 
++// apklayer patch (0191): compact shadow stack on/off. Same architectural result (pairs, longjmp-like resync, pending signal on BL then RET), the
++// compact BL region is smaller, and with compact the frame cap is 512: depth 8192 counts as full (flush, plain exit, empty at the end), with
++// the switch off the same depth is an ordinary stack and keeps growing by one frame (the full-stack test above covers the 64 KB cap).
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallShadowCompactSwitch) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  for (bool longjmp_like : {false, true}) {
++    NativeCallHosts on = NativeCallSetup(w, true, longjmp_like, /*compact=*/true);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++    NativeCallHosts off = NativeCallSetup(w, true, longjmp_like, /*compact=*/false);
++    EXPECT_LT(on.r0_size, off.r0_size);
++    NativeCallReset(&state_, s);
++    TestingRunGeneratedCode(&state_, AsHostCode(off.r0), s + 8);
++    const uint64_t off_x5 = state_.cpu.x[5], off_x6 = state_.cpu.x[6], off_x7 = state_.cpu.x[7];
++    EXPECT_EQ(state_.lite_sdepth, 0u);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++    on = NativeCallSetup(w, true, longjmp_like, true);
++    NativeCallReset(&state_, s);
++    TestingRunGeneratedCode(&state_, AsHostCode(on.r0), s + 8);
++    EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++    EXPECT_EQ(state_.cpu.x[5], off_x5);
++    EXPECT_EQ(state_.cpu.x[6], off_x6);
++    EXPECT_EQ(state_.cpu.x[7], off_x7);
++    EXPECT_EQ(state_.lite_sdepth, 0u);
++    TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionDispatchTest, NativeCallShadowCompactCapFlushes) {
++  alignas(16) static uint32_t w[16];
++  const GuestAddr s = ToGuestAddr(w);
++  NativeCallHosts h = NativeCallSetup(w, true, false, true);
++  NativeCallReset(&state_, s);
++  memset(state_.lite_shadow, 0, sizeof(state_.lite_shadow));
++  state_.lite_sdepth = kLiteShadowCompactBytes;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.insn_addr, s + 8);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, 0u);
++  // two frames of room (the chain nests two BLs): both push and pop, the depth comes back unchanged
++  NativeCallReset(&state_, s);
++  state_.lite_sdepth = kLiteShadowCompactBytes - 32;
++  TestingRunGeneratedCode(&state_, AsHostCode(h.r0), s + 8);
++  EXPECT_EQ(state_.cpu.x[7], 3u);
++  EXPECT_EQ(state_.lite_sdepth, kLiteShadowCompactBytes - 32);
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 64);
++}
++
+ // apklayer patch (0130): constant propagation. Every case runs through the JIT with the switch off and on, and through the interpreter; the
+ // registers x0-x30, SP, NZCV, the stop address and the memory the code touches must be identical in all three.
+ }  // namespace
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 470f991..133f4b8 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -33,6 +33,10 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0191): live-frame cap of the call/ret shadow stack in compact mode: 512 frames of 16 bytes (Unity call stacks are tens of
++// frames deep; a deeper one just forgets its outer frames and dispatches those returns normally). Must not exceed ThreadState::kLiteShadowMaxBytes.
++inline constexpr uint32_t kLiteShadowCompactBytes = 512 * 16;
++
+ // apklayer patch (0122): inlining of short leaf functions called by BL (see LiteTranslator::TryInlineLeafCall). ON unless
+ // BERBERIS_LITE_INLINE_LEAF=off (property berberis.lite_inline_leaf=off). The callee limit, RET included, is BERBERIS_LITE_INLINE_MAX_INSNS /
+ // berberis.lite_inline_max_insns (decimal, default 24).

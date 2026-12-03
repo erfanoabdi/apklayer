@@ -1,0 +1,344 @@
+From d4ec49162c008303a4696de21ec9e48542af43d6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:27 +0100
+Subject: [PATCH] m8: itlb
+
+---
+ base/Android.bp                               |   1 +
+ base/include/berberis/base/thp_policy.h       | 121 ++++++++++++++++++
+ base/thp_policy_test.cc                       |  81 ++++++++++++
+ kernel_api/sys_prctl_emulation.cc             |   5 +
+ runtime_primitives/exec_region_anonymous.cc   |   4 +
+ .../exec_region_anonymous_test.cc             |  39 ++++++
+ 6 files changed, 251 insertions(+)
+ create mode 100644 base/include/berberis/base/thp_policy.h
+ create mode 100644 base/thp_policy_test.cc
+
+diff --git a/base/Android.bp b/base/Android.bp
+index 500c6f8..fef8a84 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -116,6 +116,7 @@ cc_test_library {
+         "prefault_test.cc",  // apklayer patch (0186)
+         "stall_trace_test.cc",  // apklayer patch (stall trace)
+         "string_literal_test.cc",
++        "thp_policy_test.cc",  // apklayer patch (itlb)
+         "tuple_processing_test.cc",
+     ],
+     header_libs: ["libberberis_base_headers"],
+diff --git a/base/include/berberis/base/thp_policy.h b/base/include/berberis/base/thp_policy.h
+new file mode 100644
+index 0000000..f583a4d
+--- /dev/null
++++ b/base/include/berberis/base/thp_policy.h
+@@ -0,0 +1,121 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (itlb): the guest (Endfield on mp100: THP_enabled: 0 in /proc/PID/status, only that process) calls
++// prctl(PR_SET_THP_DISABLE, 1). The host and the guest are ONE process, so the flag (MMF_DISABLE_THP of the mm) also switches off shmem and
++// anonymous huge pages for the translator's own code pool: every `/memfd:exec` region (VmFlags hg, MADV_HUGEPAGE advised by 0124/0154/layout)
++// was populated with 4 KB pages (432 MB Rss, 14 MB ShmemPmdMapped) and the hot code ran with 52 M iTLB misses per 10 s. MADV_HUGEPAGE does
++// not override the flag. This header lets the host (a) swallow the guest's request and (b) clear the flag when the pool is created.
++// berberis.thp_guest / BERBERIS_THP_GUEST: auto (default: ignore the request unless /sys/kernel/mm/transparent_hugepage/enabled is `always`,
++// where the guest's own memory would get huge pages it asked not to have), ignore (always ignore), pass (the old behaviour). Header only.
++
++#ifndef BERBERIS_BASE_THP_POLICY_H_
++#define BERBERIS_BASE_THP_POLICY_H_
++
++#include <fcntl.h>
++#include <sys/prctl.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++#ifndef PR_SET_THP_DISABLE
++#define PR_SET_THP_DISABLE 41
++#endif
++#ifndef PR_GET_THP_DISABLE
++#define PR_GET_THP_DISABLE 42
++#endif
++
++namespace berberis::thp {
++
++enum class GuestMode { kAuto, kIgnore, kPass };
++
++inline GuestMode ParseGuestMode(const char* value) {
++  if (value == nullptr) {
++    return GuestMode::kAuto;
++  }
++  if (strcmp(value, "ignore") == 0 || strcmp(value, "on") == 0) {
++    return GuestMode::kIgnore;
++  }
++  if (strcmp(value, "pass") == 0 || strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++    return GuestMode::kPass;
++  }
++  return GuestMode::kAuto;
++}
++
++// The selected word of a /sys/kernel/mm/transparent_hugepage/enabled style text ("always [madvise] never") is `word`.
++inline bool SelectedIs(const char* text, const char* word) {
++  const char* l = strchr(text, '[');
++  const char* r = l != nullptr ? strchr(l, ']') : nullptr;
++  return r != nullptr && static_cast<size_t>(r - l - 1) == strlen(word) && strncmp(l + 1, word, strlen(word)) == 0;
++}
++
++inline bool SystemThpAlways() {
++  const int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) {
++    return false;
++  }
++  char buf[128];
++  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
++  close(fd);
++  if (n <= 0) {
++    return false;
++  }
++  buf[n] = '\0';
++  return SelectedIs(buf, "always");
++}
++
++// Pure decision (testable): ignore the guest's THP disable request?
++inline bool IgnoreGuestDisable(GuestMode mode, bool system_always) {
++  return mode == GuestMode::kIgnore || (mode == GuestMode::kAuto && !system_always);
++}
++
++inline bool IgnoreGuestDisable() {
++  static const bool v = []() {
++    static const ConfigStr config("BERBERIS_THP_GUEST", "berberis.thp_guest");
++    const GuestMode mode = ParseGuestMode(config.get());
++    return IgnoreGuestDisable(mode, mode == GuestMode::kAuto && SystemThpAlways());
++  }();
++  return v;
++}
++
++// A guest prctl that must not reach the host: PR_SET_THP_DISABLE with a nonzero value (PR_GET_THP_DISABLE then reads 0, as the guest
++// never got it set). Clearing (arg2 == 0) is always passed.
++inline bool SwallowGuestPrctl(bool ignore, int option, unsigned long arg2) {
++  return ignore && option == PR_SET_THP_DISABLE && arg2 != 0;
++}
++inline bool SwallowGuestPrctl(int option, unsigned long arg2) {
++  return SwallowGuestPrctl(IgnoreGuestDisable(), option, arg2);
++}
++
++// Called before the first code region is created: a flag inherited from the parent or set before the guest ran is cleared once (only when
++// the policy ignores the guest's request). Returns true if the flag was set and is cleared now.
++inline bool ClearHostDisableOnce() {
++  static std::atomic<bool> done{false};
++  if (done.exchange(true, std::memory_order_relaxed) || !IgnoreGuestDisable()) {
++    return false;
++  }
++  if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
++    return false;
++  }
++  return prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) == 0;
++}
++
++}  // namespace berberis::thp
++
++#endif  // BERBERIS_BASE_THP_POLICY_H_
+diff --git a/base/thp_policy_test.cc b/base/thp_policy_test.cc
+new file mode 100644
+index 0000000..980a7bb
+--- /dev/null
++++ b/base/thp_policy_test.cc
+@@ -0,0 +1,81 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (itlb)
++
++#include "gtest/gtest.h"
++
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "berberis/base/thp_policy.h"
++
++namespace berberis {
++namespace {
++
++TEST(ThpPolicy, ParseMode) {
++  using thp::GuestMode;
++  EXPECT_EQ(GuestMode::kAuto, thp::ParseGuestMode(nullptr));
++  EXPECT_EQ(GuestMode::kAuto, thp::ParseGuestMode("auto"));
++  EXPECT_EQ(GuestMode::kIgnore, thp::ParseGuestMode("ignore"));
++  EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("pass"));
++  EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("off"));
++}
++
++TEST(ThpPolicy, SelectedWord) {
++  EXPECT_TRUE(thp::SelectedIs("always [madvise] never\n", "madvise"));
++  EXPECT_FALSE(thp::SelectedIs("always [madvise] never\n", "always"));
++  EXPECT_TRUE(thp::SelectedIs("[always] madvise never", "always"));
++  EXPECT_FALSE(thp::SelectedIs("garbage", "always"));
++}
++
++TEST(ThpPolicy, Decision) {
++  using thp::GuestMode;
++  EXPECT_TRUE(thp::IgnoreGuestDisable(GuestMode::kAuto, false));
++  EXPECT_FALSE(thp::IgnoreGuestDisable(GuestMode::kAuto, true));
++  EXPECT_TRUE(thp::IgnoreGuestDisable(GuestMode::kIgnore, true));
++  EXPECT_FALSE(thp::IgnoreGuestDisable(GuestMode::kPass, false));
++}
++
++TEST(ThpPolicy, SwallowOnlyTheDisableRequest) {
++  EXPECT_TRUE(thp::SwallowGuestPrctl(true, PR_SET_THP_DISABLE, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_SET_THP_DISABLE, 0));  // clearing is passed
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_GET_THP_DISABLE, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_SET_NAME, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(false, PR_SET_THP_DISABLE, 1));
++}
++
++// A forked child: set the flag, the host clears it (policy permitting), PR_GET_THP_DISABLE reads 0 afterwards.
++TEST(ThpPolicy, ClearHostDisableOnce) {
++  if (!thp::IgnoreGuestDisable()) {
++    GTEST_SKIP() << "policy passes the guest's request";
++  }
++  const pid_t pid = fork();
++  ASSERT_GE(pid, 0);
++  if (pid == 0) {
++    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(2);
++    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) _exit(3);
++    if (!thp::ClearHostDisableOnce()) _exit(4);
++    _exit(prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 0 ? 0 : 5);
++  }
++  int status = 0;
++  ASSERT_EQ(pid, waitpid(pid, &status, 0));
++  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/kernel_api/sys_prctl_emulation.cc b/kernel_api/sys_prctl_emulation.cc
+index 84e6001..3a01f61 100644
+--- a/kernel_api/sys_prctl_emulation.cc
++++ b/kernel_api/sys_prctl_emulation.cc
+@@ -25,6 +25,7 @@
+ 
+ #include <bit>
+ 
++#include "berberis/base/thp_policy.h"  // apklayer patch (itlb)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/syscall_numbers.h"
+ 
+@@ -35,6 +36,10 @@ int PrctlForGuest(int option,
+                   unsigned long arg3,
+                   unsigned long arg4,
+                   unsigned long arg5) {
++  // apklayer patch (itlb): the guest's PR_SET_THP_DISABLE would also disable huge pages for the translator's code pool (same process).
++  if (thp::SwallowGuestPrctl(option, arg2)) {
++    return 0;
++  }
+   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
+     auto prog = std::bit_cast<struct sock_fprog*>(arg3);
+     for (int i = 0; i < prog->len; i++) {
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index e8ea5f1..4b976b9 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/base/fd.h"
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/prefault.h"  // apklayer patch (0186)
++#include "berberis/base/thp_policy.h"  // apklayer patch (itlb)
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ 
+ namespace berberis {
+@@ -75,6 +76,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   // the one aligned 2 MiB inside a 4 MiB region could be a huge page). Reserve size + 2 MiB, keep the aligned part, give the rest back
+   // (MunmapOrDie keeps code-window ranges reserved as PROT_NONE).
+   const bool align = WantHugeAlignedRegion(size);
++  if (GetCodePlacement().hugepage) {
++    thp::ClearHostDisableOnce();  // apklayer patch (itlb): an inherited PR_SET_THP_DISABLE would make the whole pool 4 KB pages
++  }
+ #if defined(__x86_64__)
+   const bool code_window = GetExecutableMmapFlags() == kMmapBerberisCode32Bit;
+   const int span_flags = code_window ? kMmapBerberisCode32Bit : kMmapBerberis32Bit;
+diff --git a/runtime_primitives/exec_region_anonymous_test.cc b/runtime_primitives/exec_region_anonymous_test.cc
+index e71b920..c5319b2 100644
+--- a/runtime_primitives/exec_region_anonymous_test.cc
++++ b/runtime_primitives/exec_region_anonymous_test.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <cstdio>
++#include <cstring>
+ #include <utility>
+ 
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0154)
+@@ -73,6 +75,43 @@ TEST(ExecRegionAnonymous, HugeAlignedRegion) {
+   exec.Free();
+ }
+ 
++// apklayer patch (itlb): the kernel's own view of the executable mapping. When it calls the mapping THP eligible (THPeligible: 1: THP not
++// disabled for the process, shmem_enabled / enabled allow it, VM_HUGEPAGE set, aligned) the 4 MiB region must be PMD mapped after creation
++// (the first window was populated by PrefaultInitial). THPeligible: 0 (a THP-disabled process, no THP in the kernel) skips the check.
++TEST(ExecRegionAnonymous, ExecMappingIsPmdMappedWhenEligible) {
++  if (!GetCodePlacement().hugepage) {
++    GTEST_SKIP() << "huge pages off";
++  }
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(ExecRegionAnonymousFactory::kExecRegionSize);
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec.begin());
++  ASSERT_NE(0u, addr);
++  FILE* f = fopen("/proc/self/smaps", "r");
++  ASSERT_NE(nullptr, f);
++  char line[512];
++  bool in = false, found = false;
++  long eligible = -1, pmd = 0, anon = 0;
++  while (fgets(line, sizeof(line), f) != nullptr) {
++    unsigned long lo, hi;
++    if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2 && strchr(line, '-') != nullptr && line[0] != 'S') {
++      in = lo <= addr && addr < hi;
++      found |= in;
++    } else if (in) {
++      long v;
++      if (sscanf(line, "THPeligible: %ld", &v) == 1) eligible = v;
++      if (sscanf(line, "ShmemPmdMapped: %ld kB", &v) == 1) pmd = v;
++      if (sscanf(line, "AnonHugePages: %ld kB", &v) == 1) anon = v;
++    }
++  }
++  fclose(f);
++  ASSERT_TRUE(found);
++  if (eligible != 1) {
++    exec.Free();
++    GTEST_SKIP() << "kernel says THPeligible: " << eligible << " (THP disabled for the process or the kernel)";
++  }
++  EXPECT_GT(pmd + anon, 0) << "THPeligible but 4 KB pages only";
++  exec.Free();
++}
++
+ TEST(ExecRegionAnonymous, ParseAnonSwitch) {
+   EXPECT_TRUE(ParseCodePlacement(nullptr).anon);
+   EXPECT_FALSE(ParseCodePlacement("noanon").anon);

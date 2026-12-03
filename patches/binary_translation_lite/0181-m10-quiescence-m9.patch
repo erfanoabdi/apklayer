@@ -1,0 +1,1509 @@
+From 1e1d1d68389519e24b518d84cea438ff8a1f5518 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 18:58:10 +0100
+Subject: [PATCH] m10: quiescence-m9
+
+---
+ Android.bp                                    |   1 +
+ base/exec_region.cc                           |  16 +
+ base/include/berberis/base/exec_region.h      |   4 +
+ .../assembler/direct_recovery_table.h         |  22 +
+ .../include/berberis/assembler/recovery_map.h |  27 +
+ guest_os_primitives/guest_thread.cc           |   2 +
+ guest_os_primitives/guest_thread_manager.cc   |   2 +
+ guest_state/guest_state.cc                    |  14 +
+ .../berberis/guest_state/guest_state_opaque.h |   3 +
+ kernel_api/arm64/syscall_emulation.cc         |   4 +
+ runtime/execute_guest.cc                      |  12 +
+ runtime_primitives/Android.bp                 |   2 +
+ runtime_primitives/code_epoch.cc              | 115 ++++
+ runtime_primitives/code_epoch_test.cc         | 456 ++++++++++++++++
+ runtime_primitives/code_pool.cc               |   9 +
+ .../berberis/runtime_primitives/code_epoch.h  | 509 ++++++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   |   6 +
+ runtime_primitives/translation_cache.cc       |   9 +
+ 18 files changed, 1213 insertions(+)
+ create mode 100644 runtime_primitives/code_epoch.cc
+ create mode 100644 runtime_primitives/code_epoch_test.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+
+diff --git a/Android.bp b/Android.bp
+index 088209a..e4f61e7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -769,6 +769,7 @@ cc_test {
+         "kernel_api/arm64/code_window_protection_test.cc",
+         "runtime_primitives/code_placement_test.cc",  // apklayer patch (0124)
+         "runtime_primitives/hot_order_test.cc",  // apklayer patch (0187)
++        "runtime_primitives/code_epoch_test.cc",  // apklayer patch (quiescence)
+         "runtime_primitives/code_pool_test.cc",
+         "runtime_primitives/counter_slab_test.cc",  // apklayer patch (counterprologue)
+         "runtime_primitives/exec_region_anonymous_test.cc",
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index 422b5ed..f2a8d4c 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -241,6 +241,22 @@ bool ExecRegion::PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unc
+ #endif
+ }
+ 
++bool ExecRegion::FillBytes(void* exec_addr, uint8_t byte, size_t size) {
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  const uintptr_t offset = addr - it->first;
++  if (offset + size > it->second.size || it->second.owner != getpid()) {
++    return false;
++  }
++  memset(it->second.write + offset, byte, size);
++  return true;
++}
++
+ bool ExecRegion::FillNops(void* exec_addr, size_t size) {
+ #if defined(__x86_64__)
+   if (size > 15) {
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 237052c..69e7654 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -104,6 +104,10 @@ class ExecRegion {
+   // site falls into. The bytes must be unreachable until a PatchJmp5(nop) makes them reachable. Same refusals as PatchU32 (no cache line rule).
+   static bool FillNops(void* exec_addr, size_t size);
+ 
++  // apklayer patch (quiescence): fills [exec_addr, exec_addr + size) of any registered region with `byte` through its write alias (poisoning of
++  // reclaimed code: int3). False (nothing written) if the range is in no region with a live alias or the alias belongs to another process.
++  static bool FillBytes(void* exec_addr, uint8_t byte, size_t size);
++
+   void Detach();
+   void Free();
+ 
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+index 4f6edd9..f052068 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+@@ -49,6 +49,28 @@ class DirectRecoveryTable {
+ 
+   size_t size() const { return count_ + far_.size(); }
+ 
++  // apklayer patch (quiescence): drops the entries whose fault address is in [begin, begin + size) (a range proven unreachable; cold, linear).
++  void EraseRange(uintptr_t begin, size_t size) {
++    const uintptr_t end = begin + size;
++    size_t out = 0;
++    for (size_t i = 0; i < chunks_.size(); i++) {
++      Chunk& c = chunks_[i];
++      const uint64_t base = static_cast<uint64_t>(c.hi) << 32;
++      const size_t before = c.entries.size();
++      c.entries.erase(std::remove_if(c.entries.begin(), c.entries.end(),
++                                     [&](const Entry& e) { const uint64_t a = base | e.fault; return a >= begin && a < end; }),
++                      c.entries.end());
++      count_ -= before - c.entries.size();
++      if (c.entries.empty()) continue;  // an empty chunk would break the (hi, first) order
++      c.first = c.entries.front().fault;
++      if (out != i) chunks_[out] = std::move(c);
++      out++;
++    }
++    chunks_.resize(out);
++    hint_ = 0;
++    for (auto it = far_.lower_bound(begin); it != far_.end() && it->first < end;) it = far_.erase(it);
++  }
++
+   // true and *tail, *guest_pc set when `fault` has an entry.
+   bool Find(uintptr_t fault, uintptr_t* tail, uint64_t* guest_pc) const {
+     if (!far_.empty()) {  // first: a far entry shadows a chunk entry of the same address (Insert erases the other kind, see there)
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+index 30d2720..03f5150 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+@@ -89,6 +89,33 @@ class RecoveryMap {
+ 
+   size_t size() const { return count_ + far_.size(); }
+ 
++  // apklayer patch (quiescence): drops the entries whose fault address is in [begin, begin + size) (a range proven unreachable; cold, linear).
++  void EraseRange(uintptr_t begin, size_t size) {
++    const uintptr_t end = begin + size;
++    size_t out = 0;
++    for (size_t i = 0; i < chunks_.size(); i++) {
++      Chunk& c = chunks_[i];
++      const uint64_t base = static_cast<uint64_t>(c.hi) << 32;
++      const size_t before = c.entries.size();
++      c.entries.erase(std::remove_if(c.entries.begin(), c.entries.end(),
++                                     [&](const Entry& e) { const uint64_t a = base | e.fault; return a >= begin && a < end; }),
++                      c.entries.end());
++      count_ -= before - c.entries.size();
++      if (c.entries.empty()) continue;  // an empty chunk would break the (hi, first) order
++      c.first = c.entries.front().fault;
++      if (out != i) chunks_[out] = std::move(c);
++      out++;
++    }
++    chunks_.resize(out);
++    hint_ = 0;
++    for (auto it = far_.lower_bound(begin); it != far_.end() && it->first < end;) it = far_.erase(it);
++  }
++
++  void EraseRangeAll(uintptr_t begin, size_t size) {  // apklayer patch (quiescence): stub entries and direct entries
++    EraseRange(begin, size);
++    direct.EraseRange(begin, size);
++  }
++
+   void insert_or_assign(uintptr_t fault, uintptr_t recovery) {
+     const uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(fault) >> 32);
+     const uint32_t lo = static_cast<uint32_t>(fault);
+diff --git a/guest_os_primitives/guest_thread.cc b/guest_os_primitives/guest_thread.cc
+index 4f9e80a..b927d63 100644
+--- a/guest_os_primitives/guest_thread.cc
++++ b/guest_os_primitives/guest_thread.cc
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ 
+ #include <sys/mman.h>  // mprotect
+@@ -341,6 +342,7 @@ void GuestThread::Destroy(GuestThread* thread) {
+   }
+ #endif  // defined(__BIONIC__)
+   if (thread->state_) {
++    CodeEpochUnregisterState(thread->state_);  // apklayer patch (quiescence): before the shadow stack it scans goes away
+     DestroyThreadState(thread->state_);
+   }
+   FreeGuestThreadPage(thread);
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index ba7e560..7607441 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -20,6 +20,7 @@
+ 
+ #include <atomic>
+ 
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ #include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/gettid.h"  // apklayer patch (0169)
+@@ -161,6 +162,7 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
+   CHECK_NE(gettid(), -1);
+ #endif
+   ResetAllExecRegions();
++  CodeEpochAfterFork(thread->state());  // apklayer patch (quiescence)
+ }
+ 
+ bool GetGuestThreadAttr(pid_t tid,
+diff --git a/guest_state/guest_state.cc b/guest_state/guest_state.cc
+index cbe607f..14d6cf3 100644
+--- a/guest_state/guest_state.cc
++++ b/guest_state/guest_state.cc
+@@ -169,6 +169,20 @@ void SetPendingSignalsStatusAtomic(ThreadState& state, PendingSignalsStatus stat
+   state.pending_signals_status = status;
+ }
+ 
++bool GetLiteShadowView(ThreadState& state, uint64_t** sdepth, uint8_t** frames_end) {
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  static_assert(ThreadState::kLiteShadowMaxBytes == 4096 * 16);  // CodeEpoch::kMaxShadowBytes
++  *sdepth = &state.lite_sdepth;
++  *frames_end = state.lite_shadow + sizeof(state.lite_shadow);
++  return true;
++#else
++  (void)state;
++  (void)sdepth;
++  (void)frames_end;
++  return false;
++#endif
++}
++
+ bool ArePendingSignalsPresent(const ThreadState& state) {
+   return state.pending_signals_status.load(std::memory_order_relaxed) == kPendingSignalsPresent;
+ }
+diff --git a/guest_state/include/berberis/guest_state/guest_state_opaque.h b/guest_state/include/berberis/guest_state/guest_state_opaque.h
+index d8d7d45..b4f751c 100644
+--- a/guest_state/include/berberis/guest_state/guest_state_opaque.h
++++ b/guest_state/include/berberis/guest_state/guest_state_opaque.h
+@@ -61,6 +61,9 @@ enum PendingSignalsStatus : uint_least8_t {
+ std::atomic<uint_least8_t>& GetPendingSignalsStatusAtomic(ThreadState& state);
+ void SetPendingSignalsStatusAtomic(ThreadState& state, PendingSignalsStatus status);
+ 
++// apklayer patch (quiescence): the lite shadow stack of the state (live depth in bytes, end of the frame area), false if the guest has none.
++bool GetLiteShadowView(ThreadState& state, uint64_t** sdepth, uint8_t** frames_end);
++
+ const CPUState& GetCPUState(const ThreadState& state);
+ CPUState& GetCPUState(ThreadState& state);
+ void SetCPUState(ThreadState& state, const CPUState& cpu);
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index 34fea9c..b853711 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -53,6 +53,7 @@
+ #include <sys/uio.h>  // apklayer patch: process_vm_readv for the guest frame chain (ReportGuestSelfSignal)
+ #include <unistd.h>
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ 
+ #include "epoll_emulation.h"
+ #include "guest_types.h"
+@@ -503,6 +504,9 @@ void RunGuestSyscall(ThreadState* state) {
+   }
+   if (TrySvcFast(state)) return;  // apklayer patch (0142)
+ 
++  // apklayer patch (quiescence): from here the syscall may block or run a guest signal handler; the calling region is pinned (code_epoch.h).
++  CodeEpochSyscallScope epoch_scope(state, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
++
+   // ATTENTION: run guest signal handlers instantly!
+   // If signal arrives while in a syscall, syscall should immediately return with EINTR.
+   // In this case pending signals are OK, as guest handlers will run on return from syscall.
+diff --git a/runtime/execute_guest.cc b/runtime/execute_guest.cc
+index 7cb6562..6543c66 100644
+--- a/runtime/execute_guest.cc
++++ b/runtime/execute_guest.cc
+@@ -23,6 +23,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ #include "berberis/runtime_primitives/hot_order.h"  // apklayer patch (0187)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+@@ -36,6 +37,13 @@ void ExecuteGuest(ThreadState* state) {
+ 
+   TranslationCache* cache = TranslationCache::GetInstance();
+ 
++  // apklayer patch (quiescence): off unless BERBERIS_CODE_EPOCH is set. Running from here to the end; the previous state (idle, or blocked in a
++  // host call that nested us) is restored on the way out. A siglongjmp across this frame skips the restore: the thread then just stays "running"
++  // (never wrongly parked), which only delays reclaim.
++  CodeEpoch* const epoch = CodeEpochActive() ? GetCodeEpoch() : nullptr;
++  CodeEpoch::Node* const epoch_node = epoch != nullptr ? CodeEpochNodeFor(state) : nullptr;
++  const bool epoch_was_parked = epoch_node != nullptr && CodeEpoch::Unpark(epoch_node);
++
+   for (;;) {
+     auto pc = GetInsnAddr(GetCPUState(*state));
+ 
+@@ -50,6 +58,9 @@ void ExecuteGuest(ThreadState* state) {
+       }
+     }
+ 
++    if (epoch_node != nullptr) {
++      epoch->Safepoint(epoch_node, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));  // apklayer patch (quiescence): before the cache is read
++    }
+     HotOrderSampleDispatch(pc);  // apklayer patch (0187)
+     auto code = cache->GetHostCodePtr(pc)->load();
+     if (code == 0) {
+@@ -66,6 +77,7 @@ void ExecuteGuest(ThreadState* state) {
+     // ATTENTION: this should be the only place to run translated code!
+     berberis_RunGeneratedCode(state, AsHostCode(code));
+   }
++  if (epoch_was_parked) CodeEpoch::Park(epoch_node);  // apklayer patch (quiescence)
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index 793dc87..ab5dd60 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -46,6 +46,7 @@ cc_library_static {
+     host_supported: true,
+     srcs: [
+         "code_pool.cc",
++        "code_epoch.cc",  // apklayer patch (quiescence)
+         "counter_slab.cc",  // apklayer patch (counterprologue)
+         "crash_reporter.cc",
+         "exec_region_anonymous.cc",
+@@ -166,6 +167,7 @@ cc_test_library {
+     host_supported: true,
+     srcs: [
+         "code_budget_test.cc",  // apklayer patch (capadaptive)
++        "code_epoch_test.cc",  // apklayer patch (quiescence)
+         "code_pool_test.cc",
+         "exec_region_anonymous_test.cc",
+         "exec_region_anonymous_try_test.cc",
+diff --git a/runtime_primitives/code_epoch.cc b/runtime_primitives/code_epoch.cc
+new file mode 100644
+index 0000000..901e4f1
+--- /dev/null
++++ b/runtime_primitives/code_epoch.cc
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (quiescence): glue of code_epoch.h to the runtime.
++
++#include "berberis/runtime_primitives/code_epoch.h"
++
++#include <chrono>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_state_opaque.h"
++#include "berberis/runtime_primitives/code_pool.h"
++
++namespace berberis {
++
++static_assert(CodeEpoch::kPendingEnabled == kPendingSignalsEnabled && CodeEpoch::kPendingPresent == kPendingSignalsPresent);
++
++CodeEpochMode GetCodeEpochMode() {
++  static const CodeEpochMode mode = []() {
++    static const ConfigStr config("BERBERIS_CODE_EPOCH", "berberis.code_epoch");
++    const char* s = config.get();
++    if (s == nullptr || strcmp(s, "off") == 0 || strcmp(s, "0") == 0 || s[0] == '\0') return CodeEpochMode::kOff;
++    return strcmp(s, "poison") == 0 ? CodeEpochMode::kPoison : CodeEpochMode::kOn;
++  }();
++  return mode;
++}
++
++CodeEpoch* GetCodeEpoch() {
++  static CodeEpoch* instance = new CodeEpoch();  // never destroyed: threads may still run at exit
++  return instance;
++}
++
++namespace {
++struct NodeCache {
++  CodeEpoch::Node* node = nullptr;
++  const void* key = nullptr;
++  uint64_t generation = 0;
++};
++NodeCache& Cache() {
++  static thread_local NodeCache cache;  // plain pointers: no TLS destructor
++  return cache;
++}
++}  // namespace
++
++CodeEpoch::Node* CodeEpochNodeFor(ThreadState* state) {
++  NodeCache& c = Cache();
++  if (c.node != nullptr && c.key == state && c.node->key == state && c.node->generation == c.generation &&
++      c.node->in_use.load(std::memory_order_acquire)) {
++    return c.node;
++  }
++  uint64_t* sdepth = nullptr;
++  uint8_t* frames_end = nullptr;
++  GetLiteShadowView(*state, &sdepth, &frames_end);
++  CodeEpoch::Node* n = GetCodeEpoch()->Register(state, sdepth, frames_end, &GetPendingSignalsStatusAtomic(*state));
++  c = {n, state, n->generation};
++  return n;
++}
++
++void CodeEpochUnregisterState(ThreadState* state) {
++  if (!CodeEpochActive()) return;
++  GetCodeEpoch()->UnregisterByKey(state);
++}
++
++void CodeEpochAfterFork(ThreadState* state) {
++  if (!CodeEpochActive()) return;
++  Cache() = NodeCache{};
++  GetCodeEpoch()->AfterFork(CodeEpochNodeFor(state));
++}
++
++namespace {
++std::vector<CodeEpoch::Range>& Deferred() {
++  static thread_local std::vector<CodeEpoch::Range>* v = nullptr;
++  if (v == nullptr) v = new std::vector<CodeEpoch::Range>();
++  return *v;
++}
++}  // namespace
++
++void CodeEpochRetireDeferred(uintptr_t code, size_t size) {
++  if (!CodeEpochActive() || code == 0 || size == 0) return;
++  Deferred().push_back({code, size});
++}
++
++void CodeEpochFlushDeferred() {
++  auto& d = Deferred();
++  CodeEpoch* e = GetCodeEpoch();
++  if (!d.empty()) {
++    e->Retire(d.data(), d.size());
++    d.clear();
++  }
++  // At most one attempt per 50 ms process wide (an attempt walks every thread).
++  static std::atomic<int64_t> last_ns{0};
++  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  int64_t last = last_ns.load(std::memory_order_relaxed);
++  if (e->PendingCount() == 0 || now - last < 50'000'000 || !last_ns.compare_exchange_strong(last, now)) return;
++  e->RequestSafepoints();
++  std::vector<CodeEpoch::Range> out;
++  e->TryReclaim(&out);
++  for (const auto& r : out) CodeEpochReclaimAction(r.begin, r.size, GetCodeEpochMode() == CodeEpochMode::kPoison);
++}
++
++}  // namespace berberis
+diff --git a/runtime_primitives/code_epoch_test.cc b/runtime_primitives/code_epoch_test.cc
+new file mode 100644
+index 0000000..3324fea
+--- /dev/null
++++ b/runtime_primitives/code_epoch_test.cc
+@@ -0,0 +1,456 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (quiescence): tests of the code-epoch protocol (code_epoch.h) with real threads. The "generated code" of the stress test is an
++// array of small blocks; a thread "runs in" a block for a while between safepoints and checks the block's generation tag at every step, so a
++// reclaim (generation bump + reuse) of a block that a thread is still in is detected. A negative control reclaims without the protocol and must
++// be caught, so a pass of the real test is not vacuous.
++
++#include "berberis/runtime_primitives/code_epoch.h"
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <thread>
++#include <vector>
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kShadowBytes = 4096 * 16;
++
++// Stand-in for ThreadState: the shadow stack, its depth and the pending-signals flag.
++struct FakeState {
++  uint64_t sdepth = 0;
++  alignas(64) uint8_t shadow[kShadowBytes];
++  std::atomic<uint8_t> pending{CodeEpoch::kPendingEnabled};
++  uint8_t* end() { return shadow + kShadowBytes; }
++  void Push(uint64_t cont, uint64_t guest_pc) {
++    sdepth += 16;
++    uint64_t* f = reinterpret_cast<uint64_t*>(end() - sdepth);
++    f[0] = cont;
++    f[1] = guest_pc;
++  }
++  uint64_t Pop() {
++    uint64_t cont = *reinterpret_cast<uint64_t*>(end() - sdepth);
++    sdepth -= 16;
++    return cont;
++  }
++  CodeEpoch::Node* Register(CodeEpoch* e) { return e->Register(this, &sdepth, end(), &pending); }
++};
++
++uintptr_t Here() { return reinterpret_cast<uintptr_t>(__builtin_frame_address(0)); }
++
++constexpr uintptr_t kR = 0x100000;  // fake host addresses
++constexpr size_t kRSize = 0x400;
++
++TEST(CodeEpoch, NoThreadsReclaimsAtOnce) {
++  CodeEpoch e;
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++  ASSERT_EQ(out.size(), 1u);
++  EXPECT_EQ(out[0].begin, kR);
++  EXPECT_EQ(out[0].size, kRSize);
++  EXPECT_EQ(e.PendingCount(), 0u);
++}
++
++TEST(CodeEpoch, DuplicateRetireIsIgnored) {
++  CodeEpoch e;
++  e.Retire(kR, kRSize);
++  e.Retire(kR, kRSize);
++  EXPECT_EQ(e.GetStats().duplicate_retires, 1u);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, RunningThreadHoldsUntilItsSafepoint) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);  // running guest code
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 0u);
++  EXPECT_EQ(e.GetStats().held_unacked, 1u);
++  e.Safepoint(n, Here());
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, RangeRetiredAfterTheSafepointIsHeldAgain) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  e.Safepoint(n, Here());
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 0u);
++  e.Safepoint(n, Here());
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, ParkedThreadWithCleanShadowDoesNotHold) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);  // starts parked
++  st.Push(kR + kRSize, 0x4000);  // just past the range
++  st.Push(kR - 4, 0x4004);       // just before
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++  (void)n;
++}
++
++TEST(CodeEpoch, ParkedThreadWithAFrameInTheRangeHolds) {
++  CodeEpoch e;
++  FakeState st;
++  st.Register(&e);
++  st.Push(kR + 0x10, 0x4000);  // a BL continuation inside R, deep in the stack
++  st.Push(0x5000, 0x4004);
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 0u);
++  EXPECT_EQ(e.GetStats().held_by_frame, 1u);
++  st.sdepth = 0;  // the frames are gone (the thread flushed them, or returned)
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, OnlyTheRangesThatAreHeldAreHeld) {
++  CodeEpoch e;
++  FakeState st;
++  st.Register(&e);
++  st.Push(kR + 0x10, 0x4000);
++  e.Retire(kR, kRSize);
++  e.Retire(kR + 0x1000, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  ASSERT_EQ(e.TryReclaim(&out), 1u);
++  EXPECT_EQ(out[0].begin, kR + 0x1000);
++  EXPECT_EQ(e.PendingCount(), 1u);
++}
++
++TEST(CodeEpoch, ShadowFramesOfAnAckedThreadAreFlushedAtItsSafepoint) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  st.Push(0x9000, 0x4000);
++  st.Push(kR + 0x20, 0x4004);
++  st.Push(0x9100, 0x4008);
++  e.Retire(kR, kRSize);
++  e.Safepoint(n, Here());
++  EXPECT_EQ(st.sdepth, 0u);  // all frames forgotten: every later RET dispatches normally
++  EXPECT_EQ(e.GetStats().flushes, 1u);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, ShadowFramesOutsideTheRangeSurviveTheSafepoint) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  st.Push(0x9000, 0x4000);
++  st.Push(0x9100, 0x4004);
++  e.Retire(kR, kRSize);
++  e.Safepoint(n, Here());
++  EXPECT_EQ(st.sdepth, 32u);
++  EXPECT_EQ(e.GetStats().flushes, 0u);
++}
++
++__attribute__((noinline)) void BlockedCall(CodeEpoch* e, CodeEpoch::Node* n, uintptr_t ret, std::atomic<int>* stage) {
++  CodeEpoch::BlockedScope scope(e, n, ret, Here());
++  stage->store(1);  // parked inside the call
++  while (stage->load() != 2) std::this_thread::yield();
++}
++
++TEST(CodeEpoch, ABlockedCallPinsTheRegionItReturnsTo) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  std::atomic<int> stage{0};
++  std::thread t([&] { BlockedCall(&e, n, kR + 0x44, &stage); });
++  while (stage.load() != 1) std::this_thread::yield();
++  e.Retire(kR, kRSize);
++  e.Retire(kR + 0x1000, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  // The thread is parked, its shadow is clean, but the pin is in kR: held. The other range is free.
++  ASSERT_EQ(e.TryReclaim(&out), 1u);
++  EXPECT_EQ(out[0].begin, kR + 0x1000);
++  EXPECT_EQ(e.GetStats().held_by_pin, 1u);
++  stage.store(2);
++  t.join();
++  // The call returned but the thread has not passed a safepoint: it may be executing the calling region. Still held (pin and unacked).
++  out.clear();
++  EXPECT_EQ(e.TryReclaim(&out), 0u);
++  e.Safepoint(n, Here());  // frame of the call is dead: pin dropped, thread acked
++  EXPECT_EQ(CodeEpoch::LivePinsForTesting(n), 0u);
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, NestedBlockedCallsAndPinOverflow) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  // 40 nested scopes at distinct (decreasing) frame addresses: the 33rd overflows and holds everything until it ends.
++  struct Rec {
++    static void Go(CodeEpoch* e, CodeEpoch::Node* n, int depth, bool* held_inside, bool* free_after) {
++      if (depth == 0) {
++        e->Retire(kR, kRSize);
++        std::vector<CodeEpoch::Range> out;
++        *held_inside = e->TryReclaim(&out) == 0;
++        return;
++      }
++      CodeEpoch::BlockedScope scope(e, n, 0x7000 + depth, Here());
++      Go(e, n, depth - 1, held_inside, free_after);
++    }
++  };
++  bool held = false, free_after = false;
++  Rec::Go(&e, n, 40, &held, &free_after);
++  EXPECT_TRUE(held);
++  EXPECT_EQ(n->pin_overflow.load(), 0u);  // every scope ended
++  e.Safepoint(n, Here());
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++}
++
++TEST(CodeEpoch, UnregisteredThreadNoLongerHolds) {
++  CodeEpoch e;
++  FakeState st;
++  auto* n = st.Register(&e);
++  CodeEpoch::Unpark(n);
++  e.Retire(kR, kRSize);
++  std::vector<CodeEpoch::Range> out;
++  EXPECT_EQ(e.TryReclaim(&out), 0u);
++  e.Unregister(n);
++  EXPECT_EQ(e.TryReclaim(&out), 1u);
++  // The node is recycled and starts clean.
++  FakeState st2;
++  auto* n2 = st2.Register(&e);
++  EXPECT_EQ(n2, n);
++  EXPECT_TRUE(n2->park_seq.load() & 1);
++}
++
++TEST(CodeEpoch, RequestSafepointsPokesRunningThreadsOnly) {
++  CodeEpoch e;
++  FakeState running, idle, disabled;
++  auto* a = running.Register(&e);
++  idle.Register(&e);
++  auto* c = disabled.Register(&e);
++  CodeEpoch::Unpark(a);
++  CodeEpoch::Unpark(c);
++  disabled.pending.store(0);  // pending signals disabled: inside the runtime, not in generated code
++  EXPECT_EQ(e.RequestSafepoints(), 1u);
++  EXPECT_EQ(running.pending.load(), CodeEpoch::kPendingPresent);
++  EXPECT_EQ(idle.pending.load(), CodeEpoch::kPendingEnabled);
++  EXPECT_EQ(disabled.pending.load(), 0);
++}
++
++TEST(CodeEpoch, AfterForkOnlyTheCallerSurvives) {
++  CodeEpoch e;
++  FakeState a, b;
++  auto* na = a.Register(&e);
++  auto* nb = b.Register(&e);
++  CodeEpoch::Unpark(nb);
++  e.Retire(kR, kRSize);
++  e.AfterFork(na);
++  EXPECT_EQ(e.PendingCount(), 0u);
++  EXPECT_FALSE(nb->in_use.load());
++  EXPECT_TRUE(na->in_use.load());
++}
++
++// ---- real threads ----
++
++// "Generated code": kBlocks blocks; a block is entered through a slot that carries (index, generation). The reclaimer retires a block's address
++// range, and a reclaim bumps the generation and puts the block back on the free list. A thread in a block compares the generation at every step.
++constexpr uint32_t kBlocks = 4096;
++constexpr uint32_t kSlots = 16;
++constexpr uintptr_t kBase = 0x20000000;
++constexpr size_t kBlockSize = 64;
++
++struct World {
++  CodeEpoch epoch;
++  std::atomic<uint64_t> gen[kBlocks];
++  std::atomic<uint64_t> slot[kSlots];  // (generation << 32) | index
++  std::atomic<bool> stop{false};
++  std::atomic<uint64_t> violations{0}, entries{0}, rets{0}, blocked_calls{0}, flush_seen{0};
++  World() {
++    for (auto& g : gen) g.store(1);
++    for (auto& s : slot) s.store(0);
++  }
++  static uintptr_t Addr(uint32_t idx) { return kBase + uintptr_t{idx} * kBlockSize; }
++  static uint32_t IndexOf(uintptr_t addr) { return static_cast<uint32_t>((addr - kBase) / kBlockSize); }
++};
++
++uint32_t Rnd(uint32_t* s) {
++  *s = *s * 1664525u + 1013904223u;
++  return *s >> 8;
++}
++
++// Runs in block idx (entered with generation `gen`) for a while without a safepoint, like generated code does between two checked exits.
++void Dwell(World* w, FakeState* st, CodeEpoch::Node* n, uint32_t idx, uint64_t gen, uint32_t* rs) {
++  for (int step = 0; step < 40; step++) {
++    if (w->gen[idx].load(std::memory_order_acquire) != gen) {
++      w->violations.fetch_add(1);
++      return;
++    }
++    for (int i = 0; i < 60; i++) __builtin_ia32_pause();
++    if (st->pending.load(std::memory_order_acquire) == CodeEpoch::kPendingPresent) {
++      st->pending.store(CodeEpoch::kPendingEnabled);  // a checked exit: back to the dispatch loop
++      return;
++    }
++    const uint32_t r = Rnd(rs) % 32;
++    if (r == 0 && st->sdepth < 16 * 64) {
++      st->Push(World::Addr(idx) + 8, gen);  // a BL here: its continuation is in this block
++    } else if (r == 1) {
++      {
++        CodeEpoch::BlockedScope scope(&w->epoch, n, World::Addr(idx) + 16, Here());  // a syscall made from this block
++        std::this_thread::sleep_for(std::chrono::microseconds(20 + Rnd(rs) % 300));
++      }
++      w->blocked_calls.fetch_add(1);
++      if (w->gen[idx].load(std::memory_order_acquire) != gen) {  // the call returns into the block
++        w->violations.fetch_add(1);
++        return;
++      }
++    }
++  }
++}
++
++void GuestLoop(World* w, FakeState* st, uint32_t seed) {
++  CodeEpoch::Node* n = st->Register(&w->epoch);
++  CodeEpoch::Unpark(n);
++  uint32_t rs = seed;
++  while (!w->stop.load(std::memory_order_relaxed)) {
++    if (Rnd(&rs) % 64 == 0) {  // idle (outside the outermost ExecuteGuest), shadow stack left as it is
++      CodeEpoch::Park(n);
++      std::this_thread::sleep_for(std::chrono::microseconds(100));
++      CodeEpoch::Unpark(n);
++    }
++    if (st->pending.load(std::memory_order_acquire) == CodeEpoch::kPendingPresent) st->pending.store(CodeEpoch::kPendingEnabled);
++    w->epoch.Safepoint(n, Here());  // top of the dispatch loop, before the tables are read
++    if (st->sdepth != 0 && Rnd(&rs) % 3 == 0) {  // a RET through the shadow stack
++      const uint64_t gen = *reinterpret_cast<uint64_t*>(st->end() - st->sdepth + 8);
++      const uint64_t cont = st->Pop();
++      const uint32_t idx = World::IndexOf(cont);
++      w->rets.fetch_add(1);
++      Dwell(w, st, n, idx, gen, &rs);
++      continue;
++    }
++    const uint64_t v = w->slot[Rnd(&rs) % kSlots].load(std::memory_order_acquire);
++    if (v == 0) continue;
++    w->entries.fetch_add(1);
++    Dwell(w, st, n, static_cast<uint32_t>(v & 0xffffffffu), v >> 32, &rs);
++  }
++  CodeEpoch::Park(n);
++  w->epoch.Unregister(n);
++}
++
++// The retirer. protocol == false is the negative control: the block is reused at once.
++void Reclaimer(World* w, bool protocol, uint32_t seed) {
++  std::vector<uint32_t> free_list;
++  uint32_t next_fresh = 1;
++  uint32_t rs = seed;
++  auto alloc = [&]() -> uint32_t {
++    if (!free_list.empty()) {
++      const uint32_t i = free_list.back();
++      free_list.pop_back();
++      return i;
++    }
++    return next_fresh < kBlocks ? next_fresh++ : 0;
++  };
++  for (auto& s : w->slot) {
++    const uint32_t i = alloc();
++    s.store((w->gen[i].load() << 32) | i);
++  }
++  std::vector<CodeEpoch::Range> out;
++  uint64_t round = 0;
++  while (!w->stop.load(std::memory_order_relaxed)) {
++    const uint32_t i = alloc();
++    if (i != 0) {
++      const uint64_t old = w->slot[Rnd(&rs) % kSlots].exchange(0);  // unpublish ...
++      // (the slot is refilled below; threads that load 0 just loop)
++      const uint32_t j = static_cast<uint32_t>(old & 0xffffffffu);
++      w->slot[Rnd(&rs) % kSlots].store((w->gen[i].load() << 32) | i);  // ... publish a new block
++      if (old != 0) {
++        if (protocol) {
++          w->epoch.Retire(World::Addr(j), kBlockSize);
++        } else {
++          w->gen[j].fetch_add(1);
++          free_list.push_back(j);
++        }
++      }
++    }
++    if (protocol && (++round % 4) == 0) {
++      w->epoch.RequestSafepoints();
++      out.clear();
++      w->epoch.TryReclaim(&out);
++      for (auto& r : out) {
++        const uint32_t j = World::IndexOf(r.begin);
++        w->gen[j].fetch_add(1);  // the block may be reused now
++        free_list.push_back(j);
++      }
++    }
++    std::this_thread::sleep_for(std::chrono::microseconds(30));
++  }
++}
++
++struct StressResult {
++  uint64_t violations, entries, rets, blocked, reclaimed, flushes, pokes;
++  size_t pending_after;
++};
++
++StressResult RunStress(bool protocol, int threads, int millis) {
++  auto w = std::make_unique<World>();
++  std::vector<std::unique_ptr<FakeState>> states;
++  for (int i = 0; i < threads; i++) states.push_back(std::make_unique<FakeState>());
++  std::vector<std::thread> ts;
++  for (int i = 0; i < threads; i++) ts.emplace_back(GuestLoop, w.get(), states[i].get(), 12345u + 7919u * i);
++  std::thread r(Reclaimer, w.get(), protocol, 777u);
++  std::this_thread::sleep_for(std::chrono::milliseconds(millis));
++  w->stop.store(true);
++  r.join();
++  for (auto& t : ts) t.join();
++  std::vector<CodeEpoch::Range> out;
++  w->epoch.TryReclaim(&out);  // every thread is gone: whatever is left is quiescent
++  auto st = w->epoch.GetStats();
++  return {w->violations.load(), w->entries.load(), w->rets.load(), w->blocked_calls.load(), st.reclaimed, st.flushes, st.pokes, w->epoch.PendingCount()};
++}
++
++TEST(CodeEpoch, StressNeverReclaimsABlockSomeoneIsStillIn) {
++  const StressResult r = RunStress(/* protocol */ true, 6, 600);
++  EXPECT_EQ(r.violations, 0u);
++  EXPECT_GT(r.entries, 1000u);
++  EXPECT_GT(r.rets, 100u);
++  EXPECT_GT(r.blocked, 10u);
++  EXPECT_GT(r.reclaimed, 50u);  // liveness: blocks do get reclaimed while threads run, block and idle
++  EXPECT_EQ(r.pending_after, 0u);
++}
++
++TEST(CodeEpoch, StressNegativeControlIsCaught) {
++  const StressResult r = RunStress(/* protocol */ false, 6, 400);
++  EXPECT_GT(r.violations, 0u) << "the stress would not notice an unsafe reclaim";
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index ae63435..de72289 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -20,6 +20,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ 
+@@ -50,6 +51,14 @@ void ResetAllExecRegions() {
+   GetFunctionWrapperCodePoolInstance()->ResetExecRegion();
+ }
+ 
++// apklayer patch (quiescence): see code_epoch.h. No memory is handed out again here (the allocator is a separate step); poison fills with int3.
++void CodeEpochReclaimAction(uintptr_t begin, size_t size, bool poison) {
++  GetDefaultCodePoolInstance()->EraseRecovery(begin, size);
++  GetColdCodePoolInstance()->EraseRecovery(begin, size);
++  if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) GetHotCodePoolInstance()->EraseRecovery(begin, size);
++  if (poison) ExecRegion::FillBytes(reinterpret_cast<void*>(begin), 0xCC, size);
++}
++
+ CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance() {
+   static auto* g_code_pool = []() {
+     auto* pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+new file mode 100644
+index 0000000..a21f952
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_epoch.h
+@@ -0,0 +1,509 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (quiescence): code epochs. A mechanism that proves "no guest thread is executing in, or can return into, the host code range R"
++// so that R can be reclaimed. Opt-in (BERBERIS_CODE_EPOCH, default off). See docs/PATCHES.md "quiescence" for the integration points.
++//
++// THE PROBLEM. Translated code is never freed: a thread may be inside a region (running, or blocked in a syscall/host call made from it, or
++// with its address in the lite shadow stack as the continuation of a BL) while the region is invalidated or replaced (a gear-up leaves the first
++// copy dead). Freeing needs a proof that nobody is, or will be, there.
++//
++// THE PROTOCOL (an epoch scheme in the style of RCU/EBR, with the lite shadow stack as the one extra root).
++//  Retirer (the thread that unpublished R, i.e. after the slot, the dense and low tables, the chain sites and the sources of R were reset
++//  and the registries' locks were released):  Retire(R) = { pending[R] = E := ++global_epoch }.
++//  Guest thread T, at each SAFEPOINT (the top of the ExecuteGuest loop: T is outside generated code, its resume state is entirely guest
++//  state, and the next thing it does is read the translation cache):
++//      g := global_epoch (acquire);  if the retire list changed since T's last safepoint: scan T's OWN shadow stack, and if any frame's host
++//      continuation lies in a range retired at epoch <= g, forget all frames (lite_sdepth := 0: a RET then takes the normal dispatch, as after
++//      the "stack full" flush the generated code does itself);  seen_T := g (release).
++//  PARKED threads (outside the outermost ExecuteGuest, or inside a blocking host call: park_seq odd) do not move, so the reclaimer may read
++//  their shadow stack itself (seqlock check on park_seq).
++//  PINS: a host call made from generated code (RunGuestSyscall: it can block for ever, and runs guest signal handlers = nested ExecuteGuest)
++//  holds its return address, which lies in the calling region. The call pins that address (BlockedScope); a pin is live while its host frame
++//  is.
++//  Reclaimer: range R (retired at E) is RECLAIMABLE iff for every registered thread T all hold:
++//      (1) no live pin of T lies in R,                                            (T cannot return into R from a host call)
++//      (2) seen_T >= E                                                            (T passed a safepoint after R was unpublished)
++//          or T is parked and no frame of its shadow stack has its continuation in R   (T cannot reach R through a RET either),
++//      (3) pin overflow count of T is 0 (more nested host calls than kMaxPins: hold everything).
++//  When unsure the answer is "not yet": a failed attempt costs nothing, the range stays pending.
++//
++// WHY IT IS SAFE (the formal argument; "T enters R" = T executes an instruction of R, or has R's address in a register or on a host stack
++// slot it will return to).
++//  Ways into R after R was unpublished (everything before Retire's epoch bump, under the registries' locks and with release semantics):
++//   (a) translation-cache slots, dense table, low slot table: cleared/replaced before the bump; T reads them only at or after a safepoint
++//       (ExecuteGuest top, or the dispatch tables which the generated code reads: see (e)); a reader that read global_epoch >= E has the
++//       clearing happens-before it (acquire/release on global_epoch), so it sees the new slot.
++//   (b) chain sites and inline-cache ways of other regions that jumped to R: RegionChains unchains them in the same critical section as the
++//       unpublish (before the bump); a thread already past such a jump is "inside R", i.e. it has not passed a safepoint: seen_T < E.
++//   (c) the shadow stack: a frame {host continuation in R, guest pc} lets a RET jump into R. Handled by the scan+flush at T's safepoint and,
++//       for parked threads, by the reclaimer's scan.
++//   (d) host return addresses of calls made from R (pins) and signal contexts: a host signal handler of this runtime never runs guest code on
++//       the signal frame (it only queues the signal; the guest handler runs later from ProcessPendingSignals at a safepoint), so a ucontext
++//       with an ip in R only exists while T is running in R, i.e. unacked. Pins cover the host-call frames.
++//   (e) a thread that read a slot BEFORE the unpublish and is still on its way into R (between the table load and the jump): its last
++//       safepoint precedes the table load, hence precedes the bump: seen_T < E (the safepoint stores seen_T before the load that returned
++//       the stale pointer, the bump is ordered after the unpublish; if T's safepoint saw epoch >= E the unpublish happens-before its load).
++//  So a thread with seen_T >= E can only enter R through a path that exists after E: none (a)-(e). A thread with seen_T < E is either held
++//  (running, may be in R) or parked-and-clean (not executing; its only possible re-entries are (c),(d) which were checked). The first
++//  safepoint of a thread after un-parking raises seen_T; a thread that un-parks and enters the cache loads the tables after the unpark RMW
++//  (seq_cst), so a reclaimer that saw it parked-and-clean cannot be racing with a stale table read of it: the reader re-reads the tables.
++//  Liveness: a running thread reaches a safepoint when it leaves generated code; RequestSafepoints() sets the thread's pending-signals flag
++//  (Enabled -> Present, the same CAS FlushGuestCodeCache uses) so every checked exit (all backward, indirect, call and return exits test it)
++//  returns to the loop. A thread blocked in a host call is parked (it is not executing); a thread stuck in a loop of unchecked exits does not
++//  exist (every cycle has a checked exit, 0195).
++//
++// WHAT IS NOT HERE (see the report): the allocator that reuses the memory, the sync gear-up path, a guard for the background gear-up worker
++// (its expected_lite_code token is ABA-prone once addresses are reused), perf-map retirement.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_EPOCH_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_CODE_EPOCH_H_
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <new>
++#include <optional>
++#include <vector>
++
++namespace berberis {
++
++class CodeEpoch {
++ public:
++  static constexpr uint32_t kMaxPins = 32;
++  static constexpr uint64_t kShadowFrameBytes = 16;  // {host continuation, guest return pc}; the continuation is the LOW word
++  // Values of PendingSignalsStatus (guest_state_opaque.h; the glue asserts them).
++  static constexpr uint8_t kPendingEnabled = 1;
++  static constexpr uint8_t kPendingPresent = 2;
++
++  struct Range {
++    uintptr_t begin;
++    size_t size;
++  };
++
++  struct Stats {
++    uint64_t retired = 0, retired_bytes = 0, duplicate_retires = 0;
++    uint64_t reclaimed = 0, reclaimed_bytes = 0;
++    uint64_t attempts = 0, held_by_pin = 0, held_unacked = 0, held_by_frame = 0, held_overflow = 0;
++    uint64_t flushes = 0, pokes = 0, pending = 0, pending_bytes = 0;
++  };
++
++  // One per guest thread; never freed (the reclaimer may hold a pointer while the thread exits), recycled. All fields written by the owner
++  // thread except in_use/key/generation (under mu_) and the fields noted.
++  struct alignas(64) Node {
++    std::atomic<uint64_t> seen{0};        // global epoch at the owner's last safepoint
++    std::atomic<uint32_t> park_seq{1};    // odd: parked (owner is not running guest or shadow-touching code); even: running
++    std::atomic<uint32_t> pin_count{0};
++    std::atomic<uint32_t> pin_overflow{0};
++    std::atomic<bool> in_use{false};
++    uint64_t generation = 0;
++    const void* key = nullptr;            // identity of the registering thread state (the glue's cache validates with it)
++    uint64_t* sdepth = nullptr;           // bytes of live shadow frames; written by the owner (and by generated code)
++    uint8_t* frames_end = nullptr;        // the shadow stack grows down from here: top frame at frames_end - *sdepth
++    std::atomic<uint8_t>* pending = nullptr;
++    std::atomic<uintptr_t> pin_addr[kMaxPins];
++    std::atomic<uintptr_t> pin_frame[kMaxPins];
++    Node* next = nullptr;                 // registry list, under mu_
++  };
++
++  CodeEpoch() = default;
++  CodeEpoch(const CodeEpoch&) = delete;
++  CodeEpoch& operator=(const CodeEpoch&) = delete;
++
++  // ---- registry (any thread) ----
++
++  // Registers a thread. The node starts parked (idle) with seen = the current epoch. sdepth/frames_end may be null (a thread without a shadow stack,
++  // e.g. a worker); pending may be null.
++  Node* Register(const void* key, uint64_t* sdepth, uint8_t* frames_end, std::atomic<uint8_t>* pending) {
++    std::lock_guard<std::mutex> lock(mu_);
++    FreeNode* n = free_;
++    if (n != nullptr) {
++      free_ = n->next_free;
++    } else {
++      n = new FreeNode();
++      n->next = all_;
++      all_ = n;
++    }
++    n->key = key;
++    n->generation = ++generation_;
++    n->sdepth = sdepth;
++    n->frames_end = frames_end;
++    n->pending = pending;
++    n->pin_count.store(0, std::memory_order_relaxed);
++    n->pin_overflow.store(0, std::memory_order_relaxed);
++    n->park_seq.store(1, std::memory_order_relaxed);
++    n->seen.store(global_.load(std::memory_order_acquire), std::memory_order_relaxed);
++    n->in_use.store(true, std::memory_order_release);
++    return n;
++  }
++
++  // Removes a thread (it exited, or its state is being destroyed). May be called by another thread. The node is recycled.
++  void Unregister(Node* n) {
++    if (n == nullptr) return;
++    std::lock_guard<std::mutex> lock(mu_);
++    if (!n->in_use.load(std::memory_order_relaxed)) return;
++    n->in_use.store(false, std::memory_order_release);
++    n->sdepth = nullptr;
++    n->frames_end = nullptr;
++    n->pending = nullptr;
++    n->pin_count.store(0, std::memory_order_relaxed);
++    FreeNode* f = static_cast<FreeNode*>(n);
++    f->next_free = free_;
++    free_ = f;
++  }
++
++  // Unregister(Node) for the thread state `key` (GuestThread::Destroy runs on any thread).
++  void UnregisterByKey(const void* key) {
++    Node* found = nullptr;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      for (Node* n = all_; n != nullptr && found == nullptr; n = n->next) {
++        if (n->in_use.load(std::memory_order_relaxed) && n->key == key) found = n;
++      }
++    }
++    Unregister(found);
++  }
++
++  // The child of a fork: only the calling thread survives. Every other node goes back to the free list, pending ranges are dropped (the child
++  // gets fresh exec regions; the old ones are never reclaimed by it), the lock is re-created (another thread may have held it).
++  void AfterFork(Node* self) {
++    new (&mu_) std::mutex();
++    free_ = nullptr;
++    for (Node* n = all_; n != nullptr; n = n->next) {
++      if (n == self) continue;
++      n->in_use.store(false, std::memory_order_relaxed);
++      FreeNode* f = static_cast<FreeNode*>(n);
++      f->next_free = free_;
++      free_ = f;
++    }
++    pending_.clear();
++  }
++
++  // ---- owner thread ----
++
++  // Marks the owner as running guest/runtime code. Returns true if it was parked (the caller restores with Park(node) on the way out).
++  static bool Unpark(Node* n) {
++    if ((n->park_seq.load(std::memory_order_relaxed) & 1) == 0) return false;
++    n->park_seq.fetch_add(1, std::memory_order_seq_cst);  // StoreLoad: before the first table read, see the reclaimer's seqlock check
++    return true;
++  }
++  // Marks the owner as not running (idle or blocked in a host call). Returns true if it was running.
++  static bool Park(Node* n) {
++    if ((n->park_seq.load(std::memory_order_relaxed) & 1) != 0) return false;
++    n->park_seq.fetch_add(1, std::memory_order_seq_cst);  // publishes the shadow stack / pins as they are
++    return true;
++  }
++
++  // The safepoint. Call it at the top of the dispatch loop, before the translation cache is read. One acquire load when nothing was retired.
++  // `frame` = __builtin_frame_address(0) of the dispatch loop's function: pins of host frames deeper than it have returned and are dropped.
++  void Safepoint(Node* n, uintptr_t frame) {
++    const uint64_t g = global_.load(std::memory_order_acquire);
++    if (g == n->seen.load(std::memory_order_relaxed)) return;
++    SafepointSlow(n, g, frame);
++  }
++
++  // RAII for a host call made from generated code that may block or run guest code (RunGuestSyscall). `ret_addr` = the call's return address
++  // (__builtin_return_address(0) of the callee), `frame` = this host frame (__builtin_frame_address(0)). The pin stays after the destructor
++  // until a later safepoint finds its frame dead: after the function returns, the thread is executing the calling region without a
++  // safepoint, and the pin is what says so (the acked rule would also cover it; the pin makes a single failed prune harmless).
++  class BlockedScope {
++   public:
++    BlockedScope(CodeEpoch* epoch, Node* n, uintptr_t ret_addr, uintptr_t frame) : node_(n) {
++      if (n == nullptr) return;
++      overflowed_ = !epoch->PushPin(n, ret_addr, frame);
++      was_running_ = Park(n);
++    }
++    ~BlockedScope() {
++      if (node_ == nullptr) return;
++      if (was_running_) Unpark(node_);
++      if (overflowed_) node_->pin_overflow.fetch_sub(1, std::memory_order_acq_rel);
++    }
++    BlockedScope(const BlockedScope&) = delete;
++    BlockedScope& operator=(const BlockedScope&) = delete;
++
++   private:
++    Node* node_;
++    bool was_running_ = false;
++    bool overflowed_ = false;
++  };
++
++  // ---- retirer ----
++
++  // The ranges were unpublished (see the header comment). Returns the epoch they were retired at.
++  uint64_t Retire(const Range* ranges, size_t count) {
++    std::lock_guard<std::mutex> lock(mu_);
++    uint64_t epoch = 0;
++    bool any = false;
++    for (size_t i = 0; i < count; i++) {
++      if (ranges[i].size == 0) continue;
++      auto ins = pending_.emplace(ranges[i].begin, Pending{ranges[i].size, 0, false});
++      if (!ins.second) {
++        stats_.duplicate_retires++;  // retiring the same start twice would free it twice: keep the first
++        continue;
++      }
++      stats_.retired++;
++      stats_.retired_bytes += ranges[i].size;
++      any = true;
++    }
++    if (!any) return global_.load(std::memory_order_relaxed);
++    epoch = global_.fetch_add(1, std::memory_order_seq_cst) + 1;
++    for (size_t i = 0; i < count; i++) {
++      auto it = pending_.find(ranges[i].begin);
++      if (it != pending_.end() && it->second.epoch == 0) it->second.epoch = epoch;
++    }
++    return epoch;
++  }
++  uint64_t Retire(uintptr_t begin, size_t size) {
++    const Range r{begin, size};
++    return Retire(&r, 1);
++  }
++
++  // Sets the pending-signals flag of every running thread (Enabled -> Present) so each reaches a safepoint at its next checked exit. Returns
++  // the number of threads poked. Harmless: the flag is cleared by the ordinary pending-signals processing, with nothing queued.
++  size_t RequestSafepoints() {
++    std::lock_guard<std::mutex> lock(mu_);
++    size_t n = 0;
++    for (Node* node = all_; node != nullptr; node = node->next) {
++      if (!node->in_use.load(std::memory_order_relaxed) || node->pending == nullptr) continue;
++      if ((node->park_seq.load(std::memory_order_relaxed) & 1) != 0) continue;
++      uint8_t expected = kPendingEnabled;
++      if (node->pending->compare_exchange_strong(expected, kPendingPresent, std::memory_order_acq_rel)) n++;
++    }
++    stats_.pokes += n;
++    return n;
++  }
++
++  // Moves every range that is proven unreachable out of the pending list into *out and returns how many. Never blocks on a thread.
++  size_t TryReclaim(std::vector<Range>* out) {
++    std::lock_guard<std::mutex> lock(mu_);
++    stats_.attempts++;
++    if (pending_.empty()) return 0;
++    for (auto& p : pending_) p.second.held = false;
++    std::vector<uint64_t> frames;
++    for (Node* n = all_; n != nullptr; n = n->next) {
++      if (!n->in_use.load(std::memory_order_acquire)) continue;
++      if (n->pin_overflow.load(std::memory_order_acquire) != 0) {
++        stats_.held_overflow++;
++        for (auto& p : pending_) p.second.held = true;
++        break;  // everything is held
++      }
++      // (1) pins. A pin racing with this read belongs to code the owner reached after its safepoint: not a pending range (see the header).
++      const uint32_t pins = std::min<uint32_t>(n->pin_count.load(std::memory_order_acquire), kMaxPins);
++      for (uint32_t i = 0; i < pins; i++) {
++        if (Pending* p = Find(n->pin_addr[i].load(std::memory_order_relaxed))) {
++          if (!p->held) stats_.held_by_pin++;
++          p->held = true;
++        }
++      }
++      // (2) the ranges the thread has not acked.
++      const uint64_t seen = n->seen.load(std::memory_order_acquire);
++      bool any_unacked = false;
++      for (auto& p : pending_) any_unacked |= (p.second.epoch > seen && !p.second.held);
++      if (!any_unacked) continue;
++      const uint32_t s1 = n->park_seq.load(std::memory_order_acquire);
++      bool scanned = false;
++      if ((s1 & 1) != 0) {
++        frames.clear();
++        if (n->sdepth != nullptr && n->frames_end != nullptr) {
++          uint64_t depth = __atomic_load_n(n->sdepth, __ATOMIC_RELAXED);
++          depth = std::min<uint64_t>(depth, uint64_t{kMaxShadowBytes});
++          const uint8_t* top = n->frames_end - depth;
++          for (uint64_t off = 0; off + kShadowFrameBytes <= depth; off += kShadowFrameBytes) {
++            frames.push_back(__atomic_load_n(reinterpret_cast<const uint64_t*>(top + off), __ATOMIC_RELAXED));
++          }
++        }
++        std::atomic_thread_fence(std::memory_order_acquire);
++        scanned = n->park_seq.load(std::memory_order_relaxed) == s1;  // still parked since s1: nothing moved
++      }
++      if (!scanned) {
++        for (auto& p : pending_) {
++          if (p.second.epoch > seen) {
++            if (!p.second.held) stats_.held_unacked++;
++            p.second.held = true;
++          }
++        }
++        continue;
++      }
++      for (uint64_t cont : frames) {
++        if (Pending* p = Find(cont)) {
++          if (p->epoch > seen) {
++            if (!p->held) stats_.held_by_frame++;
++            p->held = true;
++          }
++        }
++      }
++    }
++    size_t count = 0;
++    for (auto it = pending_.begin(); it != pending_.end();) {
++      if (!it->second.held) {
++        out->push_back({it->first, it->second.size});
++        stats_.reclaimed++;
++        stats_.reclaimed_bytes += it->second.size;
++        count++;
++        it = pending_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    return count;
++  }
++
++  Stats GetStats() {
++    std::lock_guard<std::mutex> lock(mu_);
++    Stats s = stats_;
++    s.pending = pending_.size();
++    for (auto& p : pending_) s.pending_bytes += p.second.size;
++    return s;
++  }
++  uint64_t GlobalEpoch() const { return global_.load(std::memory_order_acquire); }
++  size_t PendingCount() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return pending_.size();
++  }
++
++  // Test hook: the pins of a node that are live now (owner thread).
++  static uint32_t LivePinsForTesting(Node* n) { return n->pin_count.load(std::memory_order_relaxed); }
++
++ private:
++  static constexpr uint64_t kMaxShadowBytes = 4096 * 16;  // ThreadState::kLiteShadowMaxBytes (the glue asserts it)
++
++  struct Pending {
++    size_t size;
++    uint64_t epoch;  // retire epoch
++    bool held;       // scratch of TryReclaim
++  };
++  struct FreeNode : Node {
++    FreeNode* next_free = nullptr;
++  };
++
++  // The pending range that contains addr, or null. mu_ held.
++  Pending* Find(uintptr_t addr) {
++    auto it = pending_.upper_bound(addr);
++    if (it == pending_.begin()) return nullptr;
++    --it;
++    return addr - it->first < it->second.size ? &it->second : nullptr;
++  }
++
++  // Drops the pins of frames that returned: `frame` (a frame of the owner's current activation chain) is at or above them. A live pin belongs
++  // to a caller of the current activation, so its frame address is strictly above.
++  static void PrunePins(Node* n, uintptr_t frame) {
++    uint32_t c = n->pin_count.load(std::memory_order_relaxed);
++    while (c > 0 && n->pin_frame[c - 1].load(std::memory_order_relaxed) <= frame) c--;
++    if (c != n->pin_count.load(std::memory_order_relaxed)) n->pin_count.store(c, std::memory_order_release);
++  }
++
++  // False if the pin did not fit: the overflow count then holds every range until the scope ends (a scope skipped by a longjmp never
++  // ends: everything stays held, which is safe).
++  bool PushPin(Node* n, uintptr_t ret_addr, uintptr_t frame) {
++    PrunePins(n, frame);
++    const uint32_t c = n->pin_count.load(std::memory_order_relaxed);
++    if (c >= kMaxPins) {
++      n->pin_overflow.fetch_add(1, std::memory_order_acq_rel);
++      return false;
++    }
++    n->pin_addr[c].store(ret_addr, std::memory_order_relaxed);
++    n->pin_frame[c].store(frame, std::memory_order_relaxed);
++    n->pin_count.store(c + 1, std::memory_order_release);
++    return true;
++  }
++
++  // Slow path of the safepoint: the global epoch moved. Only the owner thread runs this for its node.
++  void SafepointSlow(Node* n, uint64_t g, uintptr_t frame) {
++    PrunePins(n, frame);
++    if (n->sdepth != nullptr && n->frames_end != nullptr) {
++      const uint64_t depth = std::min<uint64_t>(__atomic_load_n(n->sdepth, __ATOMIC_RELAXED), kMaxShadowBytes);
++      bool hit = false;
++      if (depth != 0) {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (!pending_.empty()) {
++          const uint8_t* top = n->frames_end - depth;
++          for (uint64_t off = 0; off + kShadowFrameBytes <= depth && !hit; off += kShadowFrameBytes) {
++            const uint64_t cont = *reinterpret_cast<const uint64_t*>(top + off);
++            Pending* p = Find(cont);
++            hit = p != nullptr && p->epoch <= g;
++          }
++        }
++      }
++      if (hit) {
++        __atomic_store_n(n->sdepth, uint64_t{0}, __ATOMIC_RELAXED);  // every later RET dispatches normally
++        std::lock_guard<std::mutex> lock(mu_);
++        stats_.flushes++;
++      }
++    }
++    n->seen.store(g, std::memory_order_release);
++  }
++
++  std::mutex mu_;
++  std::atomic<uint64_t> global_{1};
++  uint64_t generation_ = 0;
++  Node* all_ = nullptr;        // every node ever made
++  FreeNode* free_ = nullptr;   // recycled nodes
++  std::map<uintptr_t, Pending> pending_;
++  Stats stats_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_EPOCH_H_
++
++// ---- glue (code_epoch.cc): the process-wide instance and the hooks of the runtime ----
++// BERBERIS_CODE_EPOCH / berberis.code_epoch: off (default) | on (track, prove, count; nothing is freed or changed) | poison (as on, and a
++// reclaimed range gets its recovery-map entries erased and is filled with int3, so a use after reclaim traps at once: the test mode that
++// validates the proof in the real game before an allocator reuses the memory).
++namespace berberis {
++
++struct ThreadState;
++
++enum class CodeEpochMode { kOff, kOn, kPoison };
++CodeEpochMode GetCodeEpochMode();
++inline bool CodeEpochActive() {
++  static const bool active = GetCodeEpochMode() != CodeEpochMode::kOff;
++  return active;
++}
++CodeEpoch* GetCodeEpoch();
++
++// The calling thread's node for `state` (registered on first use; null when not active).
++CodeEpoch::Node* CodeEpochNodeFor(ThreadState* state);
++void CodeEpochUnregisterState(ThreadState* state);  // GuestThread::Destroy, before the state is released
++void CodeEpochAfterFork(ThreadState* state);        // the child of a fork
++
++// Retire without taking any translation-cache lock: queued per thread, flushed by CodeEpochDeferredScope's destructor, which must be
++// declared BEFORE the locks of the function (so it runs after they and every unpublish scope are released). The flush also rate-limits
++// and runs TryReclaim.
++void CodeEpochRetireDeferred(uintptr_t code, size_t size);
++void CodeEpochFlushDeferred();
++struct CodeEpochDeferredScope {
++  ~CodeEpochDeferredScope() {
++    if (CodeEpochActive()) CodeEpochFlushDeferred();
++  }
++};
++
++// The reclaim action of a range proven unreachable (code_pool.cc): erases its recovery-map entries in every pool and, if poison, fills it.
++void CodeEpochReclaimAction(uintptr_t begin, size_t size, bool poison);
++
++// RunGuestSyscall: pins the calling region while the syscall runs.
++struct CodeEpochSyscallScope {
++  CodeEpochSyscallScope(ThreadState* state, uintptr_t ret_addr, uintptr_t frame) {
++    if (!CodeEpochActive()) return;
++    if (CodeEpoch::Node* n = CodeEpochNodeFor(state)) scope_.emplace(GetCodeEpoch(), n, ret_addr, frame);
++  }
++  std::optional<CodeEpoch::BlockedScope> scope_;
++};
++
++}  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 3121a61..4c4ec58 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -217,6 +217,12 @@ class CodePool {
+   }
+   // endregion
+ 
++  // apklayer patch (quiescence): the recovery entries of [begin, begin + size) go away (the range was proven unreachable).
++  void EraseRecovery(uintptr_t begin, size_t size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    recovery_map_.EraseRangeAll(begin, size);
++  }
++
+   // apklayer patch (captests): readable without the lock (the code cap checks run on every install, from every thread). It used to add detached_size_ and
+   // current_address_ - exec_.begin() unlocked: while a region was swapped it could see the old region counted twice (or a wrapped difference) and
+   // the cap would refuse regions for good (a refused first-gear pc stays interpreted). Now a snapshot published under the lock.
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 6eb9123..3476fa3 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ 
+ #include <atomic>
+ #include <bit>
+@@ -241,6 +242,7 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+                                      GuestCodeEntry::Kind kind,
+                                      HostCodePiece code) {
+   CHECK(kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized);
++  CodeEpochDeferredScope epoch_scope;  // apklayer patch (quiescence): declared first = runs after the lock and the unpublish scopes
+   RegionChainsDrainScope chain_drain_scope;  // apklayer patch (publish lock): first = destroyed last, after the cache lock is released
+   DenseGrowKickScope dense_grow_kick_scope{this};  // apklayer patch (publish lock)
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+@@ -249,6 +251,8 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+       entry->host_code->load() != expected_lite_code) {
+     return false;
+   }
++  // apklayer patch (quiescence): the lite copy this publication replaces is dead once the scopes below have re-pointed the tables and chains.
++  CodeEpochRetireDeferred(expected_lite_code, entry->host_size);
+   // Same scopes, same order as SetTranslatedAndUnlock (0118 low slot, 0103 chains; destroyed before `lock`).
+   LowSlotPublishScope low_slot_scope(pc, guest_size, true, code.code);
+   // apklayer patch (0185): the dense table mirrors the replaced slot too (merge: 0185 did not know PublishGearUp).
+@@ -703,6 +707,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+     }
+   }
+   // apklayer patch (0207): mutex_ and all shards from the start, so no claim or publication interleaves with the invalidation (as with the single lock).
++  CodeEpochDeferredScope epoch_scope;  // apklayer patch (quiescence): runs after the lock and the chain scope
+   AllLock lock(this);
+   // apklayer patch (0103): runs after the invalidation below, still under the lock: unchains the exits that went to [start, end) and
+   // drops the sites of the regions overlapping it.
+@@ -788,6 +793,10 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+         node.mapped().parked_code = current;
+         guest_entries.insert(std::move(node));
+       } else {
++        // apklayer patch (quiescence): a dropped lite/heavy region is dead (no parked copy: nobody can revalidate it).
++        if (entry->kind == GuestCodeEntry::Kind::kLiteTranslated || entry->kind == GuestCodeEntry::Kind::kHeavyOptimized) {
++          CodeEpochRetireDeferred(current, entry->host_size);
++        }
+         guest_entries.erase(curr);
+       }
+       telemetry::Add(telemetry::kInvalidatedEntries);  // apklayer patch (0176)

@@ -1,0 +1,482 @@
+From d7c3ea57b618c2e317cb242c8251267045e85555 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:08 +0100
+Subject: [PATCH] 0145
+
+---
+ .../arm64_to_x86_64/lite_switch_table.h       | 225 ++++++++++++++++++
+ .../lite_translate_region_switch_tests.cc     | 195 +++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   1 +
+ .../lite_translator/lite_translate_region.h   |  13 +
+ 4 files changed, 434 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_switch_table.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_switch_table.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_switch_table.h
+new file mode 100644
+index 0000000..c3eb7cd
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_switch_table.h
+@@ -0,0 +1,225 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SWITCH_TABLE_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SWITCH_TABLE_H_
++
++// apklayer patch (0145): switch (jump table) recognition for the lite tier.
++//
++// The compiler idiom, e.g.   cmp w0,#N ; b.hi default ; adrp x1,tbl ; add x1,x1,:lo12:tbl ; ldrb w2,[x1,x0] ; adr x3,base ;
++//                            add x3,x3,w2,sxtw #2 ; br x3
++// ends in a BR whose target is a pure function of one guest register (the index) for index 0..N. RecognizeSwitch finds the idiom in the
++// instruction window in front of a BR, evaluates it for every index (reading the table from guest memory) and returns the target pc of
++// each case. The translator uses the result only as a PREDICTION: the generated code still runs the guest instructions that compute the BR
++// target, and takes the table jump only if the computed target equals the predicted pc of the index (otherwise the ordinary dispatch runs).
++// A wrong or stale recognition (table rewritten, other path into the window, wrong register) therefore costs a miss, never a wrong jump.
++//
++// Pure functions of the guest bytes (read through a callback), so they are unit-testable without translating anything.
++
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace berberis::lite_switch {
++
++constexpr uint32_t kMaxCases = 256;   // index 0..255
++constexpr uint32_t kWindowInsns = 12;  // instructions looked at in front of the BR
++
++using ReadFn = bool (*)(uint64_t addr, void* dst, size_t n);
++
++// Reads guest memory without faulting (a bad table address makes the read fail instead of crashing the translator).
++inline bool SafeRead(uint64_t addr, void* dst, size_t n) {
++  if (addr == 0 || addr >= (uint64_t{1} << 48) || n > (uint64_t{1} << 20) || addr + n > (uint64_t{1} << 48)) return false;
++  iovec local{dst, n};
++  iovec remote{reinterpret_cast<void*>(addr), n};
++  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
++}
++
++struct Result {
++  uint32_t idx_reg = 0;               // guest register (x0..x30) holding the index; its low 32 bits are the table index
++  std::vector<uint64_t> targets;      // target pc for index 0..targets.size()-1
++};
++
++namespace detail {
++
++inline int64_t Sext(uint64_t v, unsigned bits) {
++  const uint64_t m = uint64_t{1} << (bits - 1);
++  return static_cast<int64_t>((v ^ m) - m);
++}
++
++inline bool IsAdrp(uint32_t w) { return (w & 0x9f000000u) == 0x90000000u; }
++inline bool IsAdr(uint32_t w) { return (w & 0x9f000000u) == 0x10000000u; }
++inline bool IsAddImm64(uint32_t w) { return (w & 0xff800000u) == 0x91000000u; }
++inline bool IsCmpImm(uint32_t w) { return (w & 0x7f80001fu) == 0x7100001fu; }  // subs wzr/xzr, Rn, #imm (shift 0 checked by the caller)
++inline bool IsBCond(uint32_t w) { return (w & 0xff000010u) == 0x54000000u; }
++inline bool IsLdrReg(uint32_t w) { return (w & 0x3b200c00u) == 0x38200800u && ((w >> 26) & 1) == 0; }
++inline bool IsAddShifted64(uint32_t w) { return (w & 0xff200000u) == 0x8b000000u; }
++inline bool IsAddExt64(uint32_t w) { return (w & 0xffe00000u) == 0x8b200000u; }
++
++inline bool Supported(uint32_t w) {
++  return IsAdrp(w) || IsAdr(w) || IsAddImm64(w) || (IsCmpImm(w) && ((w >> 22) & 1) == 0) || IsBCond(w) || IsLdrReg(w) ||
++         IsAddShifted64(w) || IsAddExt64(w);
++}
++
++inline uint64_t Extend(uint64_t v, unsigned option) {
++  switch (option & 7) {
++    case 0: return v & 0xff;
++    case 1: return v & 0xffff;
++    case 2: return v & 0xffffffffu;
++    case 3: return v;
++    case 4: return static_cast<uint64_t>(Sext(v & 0xff, 8));
++    case 5: return static_cast<uint64_t>(Sext(v & 0xffff, 16));
++    case 6: return static_cast<uint64_t>(Sext(v & 0xffffffffu, 32));
++    default: return v;
++  }
++}
++
++// The table bytes. Pass 1 (record) only collects the address span of the loads, the span is read once, pass 2 (read) serves from it.
++struct Mem {
++  ReadFn read;
++  bool recording = true;
++  uint64_t lo = ~uint64_t{0};
++  uint64_t hi = 0;
++  uint64_t base = 0;
++  std::vector<uint8_t> bytes;
++};
++
++struct Regs {
++  uint64_t v[32];
++  uint32_t known = 0;  // bit r: v[r] is a known value
++  bool Known(unsigned r) const { return r < 31 && ((known >> r) & 1); }
++  void Set(unsigned r, uint64_t x) { v[r] = x; known |= 1u << r; }
++  void Forget(unsigned r) { known &= ~(1u << r); }
++};
++
++// Runs window[first..n) (window[k] is at pc win_pc + 4k) with the index register = `index` from the compare at `cmp_pos` on. Returns false
++// when the BR register is not a known value at the end or an instruction cannot be evaluated; *target is the BR target.
++inline bool EvalToBr(const uint32_t* window, unsigned first, unsigned n, uint64_t win_pc, unsigned cmp_pos, unsigned idx_reg,
++                     uint64_t index, unsigned br_reg, Mem* mem, uint64_t* target) {
++  Regs r;
++  for (unsigned k = first; k < n; k++) {
++    const uint32_t w = window[k];
++    const uint64_t pc = win_pc + 4ull * k;
++    const unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
++    if (k == cmp_pos) {
++      r.Set(idx_reg, index);
++      continue;
++    }
++    if (IsBCond(w) || IsCmpImm(w)) continue;  // no register effect
++    if (rd == 31) return false;
++    if (k > cmp_pos && rd == idx_reg) return false;  // the index would not be in the register at the BR
++    if (IsAdrp(w)) {
++      const int64_t off = Sext((((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3), 21) * 4096;
++      r.Set(rd, (pc & ~uint64_t{0xfff}) + static_cast<uint64_t>(off));
++    } else if (IsAdr(w)) {
++      r.Set(rd, pc + static_cast<uint64_t>(Sext((((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3), 21)));
++    } else if (IsAddImm64(w)) {
++      if (rn == 31 || !r.Known(rn)) return false;
++      r.Set(rd, r.v[rn] + (static_cast<uint64_t>((w >> 10) & 0xfff) << (((w >> 22) & 1) ? 12 : 0)));
++    } else if (IsAddShifted64(w)) {
++      if (((w >> 22) & 3) != 0 || rn == 31 || rm == 31 || !r.Known(rn) || !r.Known(rm)) return false;  // lsl only
++      r.Set(rd, r.v[rn] + (r.v[rm] << ((w >> 10) & 63)));
++    } else if (IsAddExt64(w)) {
++      const unsigned imm3 = (w >> 10) & 7;
++      if (imm3 > 4 || rn == 31 || rm == 31 || !r.Known(rn) || !r.Known(rm)) return false;
++      r.Set(rd, r.v[rn] + (Extend(r.v[rm], (w >> 13) & 7) << imm3));
++    } else if (IsLdrReg(w)) {
++      const unsigned size = w >> 30, opc = (w >> 22) & 3, option = (w >> 13) & 7;
++      if (rn == 31 || rm == 31 || !r.Known(rn) || !r.Known(rm)) return false;
++      if (option != 2 && option != 3 && option != 6 && option != 7) return false;
++      if (opc == 0 || (size == 3 && opc != 1) || (size == 2 && opc == 3)) return false;  // stores / prefetch / ldrsw w
++      const unsigned amount = ((w >> 12) & 1) ? size : 0;
++      const uint64_t addr = r.v[rn] + (Extend(r.v[rm], option) << amount);
++      const unsigned bytes = 1u << size;
++      uint64_t raw = 0;
++      if (mem->recording) {
++        if (addr < mem->lo) mem->lo = addr;
++        if (addr + bytes > mem->hi) mem->hi = addr + bytes;
++      } else {
++        if (addr < mem->base || addr + bytes > mem->base + mem->bytes.size()) return false;
++        std::memcpy(&raw, mem->bytes.data() + (addr - mem->base), bytes);
++      }
++      uint64_t val = raw;
++      if (opc >= 2) {  // sign-extending load: opc 2 = to 64 bits, opc 3 = to 32 bits
++        val = static_cast<uint64_t>(Sext(raw, bytes * 8));
++        if (opc == 3) val &= 0xffffffffu;
++      }
++      r.Set(rd, val);
++    } else {
++      return false;
++    }
++  }
++  if (!r.Known(br_reg)) return false;
++  *target = r.v[br_reg];
++  return true;
++}
++
++}  // namespace detail
++
++// Looks at the instructions in front of the BR at br_pc and, if they form the switch idiom, fills *out. The window never crosses the page of
++// the BR (so it is mapped, being on the page that is executing).
++inline bool RecognizeSwitch(uint64_t br_pc, ReadFn read, Result* out) {
++  using namespace detail;
++  uint32_t br_word = 0;
++  if ((br_pc & 3) != 0 || !read(br_pc, &br_word, 4) || (br_word & 0xfffffc1fu) != 0xd61f0000u) return false;
++  const unsigned br_reg = (br_word >> 5) & 31;
++  if (br_reg == 31) return false;
++  unsigned n = static_cast<unsigned>((br_pc & 0xfff) / 4);
++  if (n > kWindowInsns) n = kWindowInsns;
++  if (n < 3) return false;
++  uint32_t window[kWindowInsns];
++  const uint64_t win_pc = br_pc - 4ull * n;
++  if (!read(win_pc, window, 4ull * n)) return false;
++  unsigned first = n;
++  while (first > 0 && Supported(window[first - 1])) first--;
++  for (unsigned c = n; c-- > first;) {  // latest compare first
++    if (!IsCmpImm(window[c]) || ((window[c] >> 22) & 1) != 0) continue;
++    const unsigned idx_reg = (window[c] >> 5) & 31;
++    const uint32_t count = ((window[c] >> 10) & 0xfff) + 1;
++    if (idx_reg == 31 || count < 3 || count > kMaxCases) continue;
++    Mem mem{read};
++    uint64_t target = 0;
++    bool ok = true;
++    // Pass 1: the addresses the loads touch. A load is done on `recording`, its value is 0.
++    for (uint32_t i = 0; i < count && ok; i++) ok = EvalToBr(window, first, n, win_pc, c, idx_reg, i, br_reg, &mem, &target);
++    if (!ok) continue;
++    if (mem.hi > mem.lo) {
++      if (mem.hi - mem.lo > 4096) continue;
++      mem.base = mem.lo;
++      mem.bytes.resize(mem.hi - mem.lo);
++      if (!read(mem.lo, mem.bytes.data(), mem.bytes.size())) continue;
++    }
++    mem.recording = false;
++    std::vector<uint64_t> targets(count);
++    for (uint32_t i = 0; i < count && ok; i++) {
++      ok = EvalToBr(window, first, n, win_pc, c, idx_reg, i, br_reg, &mem, &targets[i]);
++    }
++    if (!ok) continue;
++    out->idx_reg = idx_reg;
++    out->targets = std::move(targets);
++    return true;
++  }
++  return false;
++}
++
++}  // namespace berberis::lite_switch
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_SWITCH_TABLE_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+new file mode 100644
+index 0000000..dcfa65d
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+@@ -0,0 +1,195 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0145): switch (jump table) recognition and the per-site slot table dispatch of the lite tier. RecognizeSwitch is checked on
++// synthetic guest memory; the translator is checked by running a 6-way switch through the real dispatch path (regions published in the
++// TranslationCache) with the feature on and off, then with the table rewritten under the cached site (the guest-computed target must win).
++
++#include <gtest/gtest.h>
++
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_switch_table.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kCmpW0(unsigned n) { return 0x7100001fu | (n << 10); }  // cmp w0, #n
++constexpr uint32_t kBhi(int insns) { return 0x54000008u | ((static_cast<uint32_t>(insns) & 0x7ffffu) << 5); }
++constexpr uint32_t kLdrbW2X1X0 = 0x38606822u;   // ldrb w2, [x1, x0]
++constexpr uint32_t kAddX3X3W2Sxtw2 = 0x8b22c863u;  // add x3, x3, w2, sxtw #2
++constexpr uint32_t kBrX3 = 0xd61f0060u;
++constexpr uint32_t kMovzX5(unsigned k) { return 0xd2800005u | (k << 5); }
++constexpr uint32_t kB(int insns) { return 0x14000000u | (static_cast<uint32_t>(insns) & 0x3ffffffu); }
++constexpr uint32_t kAdrp(uint64_t pc, uint64_t target, unsigned rd) {
++  const uint64_t pages = (target >> 12) - (pc >> 12);
++  return 0x90000000u | (static_cast<uint32_t>(pages & 3) << 29) | (static_cast<uint32_t>((pages >> 2) & 0x7ffff) << 5) | rd;
++}
++constexpr uint32_t kAddLo12(uint64_t target, unsigned rn, unsigned rd) { return 0x91000000u | ((target & 0xfff) << 10) | (rn << 5) | rd; }
++constexpr uint32_t kAdr(uint64_t pc, uint64_t target, unsigned rd) {
++  const int64_t off = static_cast<int64_t>(target - pc);
++  return 0x10000000u | (static_cast<uint32_t>(off & 3) << 29) | (static_cast<uint32_t>((off >> 2) & 0x7ffff) << 5) | rd;
++}
++
++static_assert(kLdrbW2X1X0 == (0x38606800u | (1u << 5) | 2u));
++static_assert(kAddX3X3W2Sxtw2 == (0x8b200000u | (2u << 16) | (6u << 13) | (2u << 10) | (3u << 5) | 3u));
++
++// Guest layout: insn 0..7 the idiom (cmp, b.hi, adrp, add, ldrb, adr, add, br), 8+2k: case k (movz x5,#k+1 ; b end), 8+2*6: default
++// (movz x5,#99 ; b end), end = insn 22. Table: ldrb index of case k = 2k (the adr base is case 0).
++constexpr unsigned kCases = 6;
++constexpr unsigned kEndInsn = 8 + 2 * (kCases + 1);
++
++struct SwitchImage {
++  alignas(4096) uint32_t code[kEndInsn + 1];
++  alignas(16) uint8_t table[16];
++
++  void Build() {
++    const uint64_t pc = ToGuestAddr(code);
++    const uint64_t tbl = ToGuestAddr(table);
++    code[0] = kCmpW0(kCases - 1);
++    code[1] = kBhi(8 + 2 * kCases - 1);
++    code[2] = kAdrp(pc + 8, tbl, 1);
++    code[3] = kAddLo12(tbl, 1, 1);
++    code[4] = kLdrbW2X1X0;
++    code[5] = kAdr(pc + 20, pc + 4 * 8, 3);
++    code[6] = kAddX3X3W2Sxtw2;
++    code[7] = kBrX3;
++    for (unsigned k = 0; k <= kCases; k++) {
++      const unsigned at = 8 + 2 * k;
++      code[at] = kMovzX5(k == kCases ? 99 : k + 1);
++      code[at + 1] = kB(static_cast<int>(kEndInsn) - static_cast<int>(at + 1));
++    }
++    code[kEndInsn] = 0xd503201fu;  // nop (never run: the test stops at its address)
++    for (unsigned k = 0; k < kCases; k++) table[k] = static_cast<uint8_t>(2 * k);
++  }
++};
++
++bool ReadFromMemory(uint64_t addr, void* dst, size_t n) { return lite_switch::SafeRead(addr, dst, n); }
++
++TEST(Arm64LiteSwitchTableTest, RecognizesClangStyleByteTable) {
++  static SwitchImage image;
++  image.Build();
++  lite_switch::Result result;
++  ASSERT_TRUE(lite_switch::RecognizeSwitch(ToGuestAddr(&image.code[7]), ReadFromMemory, &result));
++  EXPECT_EQ(result.idx_reg, 0u);
++  ASSERT_EQ(result.targets.size(), size_t{kCases});
++  for (unsigned k = 0; k < kCases; k++) {
++    EXPECT_EQ(result.targets[k], ToGuestAddr(&image.code[8 + 2 * k])) << k;
++  }
++}
++
++TEST(Arm64LiteSwitchTableTest, RejectsWhenIndexRegisterIsOverwritten) {
++  static SwitchImage image;
++  image.Build();
++  image.code[4] = 0x38606800u | (1u << 5) | 0u;  // ldrb w0, [x1, x0]: the index register is the destination
++  lite_switch::Result result;
++  EXPECT_FALSE(lite_switch::RecognizeSwitch(ToGuestAddr(&image.code[7]), ReadFromMemory, &result));
++}
++
++TEST(Arm64LiteSwitchTableTest, RejectsNonSwitchBr) {
++  static SwitchImage image;
++  image.Build();
++  image.code[2] = 0xd503201fu;  // nop instead of adrp: the table address is unknown
++  lite_switch::Result result;
++  EXPECT_FALSE(lite_switch::RecognizeSwitch(ToGuestAddr(&image.code[7]), ReadFromMemory, &result));
++}
++
++class Arm64LiteSwitchTableRunTest : public ::testing::Test {
++ protected:
++  // Translates every region of the image (sequentially, so each case is a region of its own) and publishes them.
++  bool Translate(SwitchImage* image) {
++    code_start_ = ToGuestAddr(image->code);
++    stop_ = ToGuestAddr(&image->code[kEndInsn]);
++    auto* cache = TranslationCache::GetInstance();
++    for (GuestAddr cur = code_start_; cur < stop_;) {
++      MachineCode machine_code;
++      auto [success, stop_pc] =
++          TryLiteTranslateRegion(cur, &machine_code, LiteTranslateParams{.end_pc = stop_, .allow_dispatch = true});
++      if (!success || stop_pc <= cur || stop_pc > stop_) return false;
++      GuestCodeEntry* entry = cache->AddAndLockForTranslation(cur, 0);
++      if (entry == nullptr) return false;
++      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++      cache->SetTranslatedAndUnlock(cur, entry, static_cast<uint32_t>(stop_pc - cur), GuestCodeEntry::Kind::kLiteTranslated,
++                                    {host_code, machine_code.install_size()});
++      if (cur == code_start_) first_ = host_code;
++      cur = stop_pc;
++    }
++    return true;
++  }
++
++  uint64_t Run(uint64_t index) {
++    state_ = {};
++    state_.cpu.x[0] = index;
++    state_.cpu.insn_addr = code_start_;
++    TestingRunGeneratedCode(&state_, AsHostCode(first_), stop_);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_);
++    return state_.cpu.x[5];
++  }
++
++  void Drop() { TranslationCache::GetInstance()->InvalidateGuestRange(code_start_, stop_); }
++
++  ThreadState state_{};
++  GuestAddr code_start_ = 0;
++  GuestAddr stop_ = 0;
++  HostCodeAddr first_ = 0;
++};
++
++TEST_F(Arm64LiteSwitchTableRunTest, EveryCaseAndDefaultWithFeatureOnAndOff) {
++  for (int mode : {1, 0}) {
++    g_lite_switch_table_override = mode;
++    static SwitchImage image;
++    image.Build();
++    ASSERT_TRUE(Translate(&image));
++    for (int round = 0; round < 2; round++) {  // the second round runs with every case slot published and the site table warm
++      for (uint64_t index : {0, 1, 2, 3, 4, 5, 6, 7, 255}) {
++        EXPECT_EQ(Run(index), index < kCases ? index + 1 : 99) << "index " << index << " mode " << mode;
++      }
++    }
++    Drop();
++  }
++  g_lite_switch_table_override = -1;
++}
++
++TEST_F(Arm64LiteSwitchTableRunTest, RewrittenTableTakesTheGuestComputedTarget) {
++  g_lite_switch_table_override = 1;
++  static SwitchImage image;
++  image.Build();
++  ASSERT_TRUE(Translate(&image));  // the site's table is built from the original guest table
++  EXPECT_EQ(Run(1), 2u);
++  image.table[1] = 2 * 3;  // case 1 now jumps to case 3, the translated site still predicts case 1: the prediction must miss
++  EXPECT_EQ(Run(1), 4u);
++  image.table[1] = 2 * 1;
++  EXPECT_EQ(Run(1), 2u);
++  Drop();
++  g_lite_switch_table_override = -1;
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index cb3c386..ad2117b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -261,6 +261,7 @@ class LiteTranslator {
+   void ExitRegion(GuestAddr target, bool check_pending_signals = true);
+   void EmitExitDispatch(GuestAddr target, bool check_pending_signals);  // apklayer patch (0123)
+   void ExitRegionIndirect(Register target);
++  bool EmitSwitchDispatch();  // apklayer patch (0145)
+ 
+   // apklayer patch (0129): native call/ret. NativeInsnWord reads the guest instruction being translated. EmitNativeCallPrefix emits everything
+   // of a BL/BLR up to (not including) the normal exit to the callee, which the caller emits next (it is the shared "plain" path as well).
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 0ef9b18..2271a0f 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -141,6 +141,19 @@ inline bool LiteLoopsEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0145): jump-table switches (BR through a table the translator recognized) dispatch through a per-site table of translation-cache
++// slots unless berberis.lite_switch_table=off (env BERBERIS_LITE_SWITCH_TABLE=off). g_lite_switch_table_override: tests (-1 follow, 0 off, 1 on).
++inline std::atomic<int> g_lite_switch_table_override{-1};
++inline bool LiteSwitchTableEnabled() {
++  const int override_value = g_lite_switch_table_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_SWITCH_TABLE", "berberis.lite_switch_table");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

@@ -1,0 +1,429 @@
+From 2f71bd89d2e9a57a33e3c3e9aa40016dd20150fd Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0162
+
+---
+ Android.bp                                    |   1 +
+ runtime/arm64/translator_x86_64.cc            |  25 +++
+ .../runtime_primitives/negative_cache.h       | 178 ++++++++++++++++++
+ runtime_primitives/negative_cache_test.cc     |  99 ++++++++++
+ runtime_primitives/translation_cache.cc       |   2 +
+ 5 files changed, 305 insertions(+)
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/negative_cache.h
+ create mode 100644 runtime_primitives/negative_cache_test.cc
+
+diff --git a/Android.bp b/Android.bp
+index ad19f1f..6a7dacd 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -772,6 +772,7 @@ cc_test {
+         "runtime_primitives/exec_region_anonymous_test.cc",
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+         "runtime_primitives/exec_region_elf_backed_test.cc",
++        "runtime_primitives/negative_cache_test.cc",  // apklayer patch (0162)
+         "runtime_primitives/translation_cache_test.cc",
+         "test_utils/code_window_tests_main.cc",
+     ],
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index d9b103a..958a1d6 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -41,6 +41,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0162)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -134,7 +135,18 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     LiteTranslateParams params = LiteTranslateParams()) {
+   MachineCode machine_code;
+ 
++  // apklayer patch (0162): the generation is read before any guest code is; a verdict derived from this translation is dropped if an
++  // invalidation happens meanwhile (negative_cache.h).
++  NegativeCache* neg = NegCacheEnabled() ? NegativeCache::GetInstance() : nullptr;
++  const uint64_t neg_generation = neg ? neg->Generation() : 0;
+   params.end_pc = pc + GetExecutableRegionSize(pc);
++  if (neg) {
++    // An instruction the lite tier is known to reject ends the region right there: no failing pass and a clamped second pass.
++    GuestAddr known_fail = neg->NextLiteFail(pc, params.end_pc);
++    if (known_fail != 0) {
++      params.end_pc = known_fail;
++    }
++  }
+   // enable direct dispatch
+   // JIT is stable (16 breaks total, all register pressure). Enable direct
+   // dispatch so regions chain directly through the translation cache instead
+@@ -154,6 +166,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+ 
+ 
+   if (success) {
++    if (neg) neg->Clear(pc, NegativeCache::kLiteFail);  // apklayer patch (0162): a region starts here, so the instruction translates
+     // region digitalis
+     // A null install means the code pool could not get an executable region
+     // (memory pressure). Report failure so the caller installs an interpreted
+@@ -166,6 +179,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     // endregion
+   }
+ 
++  if (neg) neg->Record(stop_pc, NegativeCache::kLiteFail, NegativeCache::kLiteFailSpan, neg_generation);  // apklayer patch (0162)
+   if (size == 0) {
+     // Cannot translate even single instruction - the attempt failed.
+     return {false, {}, 0, {}};
+@@ -253,6 +267,13 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     GuestAddr pc,
+     bool use_cost_model) {
+   MachineCode machine_code(use_cost_model);
++  // apklayer patch (0162): see negative_cache.h. SettleLite(span) records "this start is not worth the heavy tier" (only for verdicts that
++  // come from the code, never for a failed install: that is memory pressure and may pass).
++  NegativeCache* neg = NegCacheEnabled() ? NegativeCache::GetInstance() : nullptr;
++  const uint64_t neg_generation = neg ? neg->Generation() : 0;
++  auto settle_lite = [&](size_t guest_bytes) {
++    if (neg) neg->Record(pc, NegativeCache::kSettleLite, static_cast<uint32_t>(guest_bytes + NegativeCache::kLiteFailSpan), neg_generation);
++  };
+   bool has_in_region_backedge = false;
+   auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+       pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
+@@ -276,6 +297,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+       return {true, heavy_piece, size, kHeavyOptimized};
+       // endregion
+     }
++    settle_lite(size);  // apklayer patch (0162)
+     return {false, {}, 0, {}};
+   }
+   // Select heavy directly for captured loops. Lite commonly ends at the back-edge
+@@ -323,6 +345,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+         if (piece.code == kNullHostCodeAddr) {
+           return {false, {}, 0, {}};
+         }
++        if (!prefer_heavy) settle_lite(size);  // apklayer patch (0162)
+         return {true, piece, size, prefer_heavy ? kHeavyOptimized : kLiteTranslated};
+       }
+       // The legacy decision would settle on lite. Reuse a complete candidate
+@@ -333,6 +356,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+         if (piece.code == kNullHostCodeAddr) {
+           return {false, {}, 0, {}};
+         }
++        settle_lite(size);  // apklayer patch (0162)
+         return {true, piece, lite_size, kLiteTranslated};
+       }
+     }
+@@ -342,6 +366,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   // The caller re-lite-translates declined regions without self-profiling, so
+   // they settle on the lite tier instead of retrying gear-up at each threshold.
+   if (number_of_instructions < GetGearUpMinInsns() && !has_in_region_backedge) {
++    settle_lite(size);  // apklayer patch (0162)
+     return {false, {}, 0, {}};
+   }
+   // region digitalis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/negative_cache.h b/runtime_primitives/include/berberis/runtime_primitives/negative_cache.h
+new file mode 100644
+index 0000000..7895606
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/negative_cache.h
+@@ -0,0 +1,178 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0162): negative and partial-result caches of the translator.
++//
++// WHY. The translator repeats work whose outcome it already knows: (1) a lite region that ends in an instruction the lite tier cannot
++// translate is translated twice (the failing pass, then again with end_pc clamped to the failing pc), and every other region that runs
++// into the same instruction pays the same double pass; (2) a hot region the heavy tier bails on or declines is gear-up translated by
++// the heavy frontend, thrown away, and translated again as settled lite code, and all of that again whenever the region is
++// invalidated and runs again (IC IVAU / mprotect over a whole library, JIT-ed code pages).
++//
++// WHAT. One side table (never part of the TranslationCache slot state, so the lock-free dispatch path is untouched) from a guest pc to
++// verdict flags plus the span of guest bytes the verdict was derived from:
++//   kLiteFail   the lite tier cannot translate the instruction AT this pc. A region translated from an earlier pc ends there directly
++//               (end_pc clamp) instead of being translated up to it, discarded and translated again.
++//   kSettleLite a region STARTING at this pc is not worth the heavy tier (it bailed, was declined, or the cost model chose lite): the
++//               first gear emits settled lite code at once (no hotness counter, no later gear-up attempt).
++//   kCold       a region starting here is cold, do not speculate (for 0140/0147; set by them, read by them).
++//
++// VALIDITY. Every verdict is dropped when its span [pc, pc + span) overlaps an invalidated guest range (OnInvalidated, called by
++// TranslationCache::InvalidateGuestRange under its lock): self-modifying code, remapped or unmapped code and a reloaded library lose it.
++// A verdict is derived from code read while translating, so Record takes the generation read BEFORE the translation started: any
++// invalidation in between (of any range) bumps the generation and the stale verdict is not stored. Every verdict is only a hint about
++// WHERE to cut or WHICH tier to use, never about what the code means: a stale or wrong one costs speed (a region cut early, lite code
++// instead of heavy), never correctness. kLiteFail also heals: a region that starts at the pc and translates clears it.
++//
++// Off with BERBERIS_NEG_CACHE=off (property berberis.neg_cache=off).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_NEGATIVE_CACHE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_NEGATIVE_CACHE_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/forever_map.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++inline std::atomic<int>& NegCacheTestOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool NegCacheEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_NEG_CACHE", "berberis.neg_cache");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = NegCacheTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++class NegativeCache {
++ public:
++  enum Flags : uint8_t {
++    kLiteFail = 1,
++    kSettleLite = 2,
++    kCold = 4,
++  };
++
++  // Bytes of guest code a kLiteFail verdict depends on: the instruction and what the translator peeks at after it.
++  static constexpr uint32_t kLiteFailSpan = 16;
++  static constexpr size_t kMaxEntries = 1 << 16;
++
++  static NegativeCache* GetInstance() {
++    static NegativeCache* instance = new NegativeCache();  // never destroyed: used until exit
++    return instance;
++  }
++
++  // Read before the code a verdict is derived from is read. Pass it to Record.
++  uint64_t Generation() const { return generation_.load(std::memory_order_acquire); }
++
++  // Stores `flags` for `pc` with a span of at least `span` bytes. False (nothing stored) if an invalidation happened since `generation`
++  // was read, or the table is full.
++  bool Record(GuestAddr pc, uint8_t flags, uint32_t span, uint64_t generation) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (generation != generation_.load(std::memory_order_relaxed)) {
++      return false;
++    }
++    auto it = map_.find(pc);
++    if (it == map_.end()) {
++      if (map_.size() >= kMaxEntries) {
++        return false;
++      }
++      it = map_.emplace(pc, Verdict{0, 0}).first;
++    }
++    it->second.flags |= flags;
++    if (span > it->second.span) it->second.span = span;
++    if (span > max_span_) max_span_ = span;
++    live_.store(map_.size(), std::memory_order_relaxed);
++    return true;
++  }
++
++  bool Has(GuestAddr pc, uint8_t flags) const {
++    if (live_.load(std::memory_order_relaxed) == 0) return false;
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = map_.find(pc);
++    return it != map_.end() && (it->second.flags & flags) != 0;
++  }
++
++  // The lowest pc in (pc, end_pc) with kLiteFail, or 0.
++  GuestAddr NextLiteFail(GuestAddr pc, GuestAddr end_pc) const {
++    if (live_.load(std::memory_order_relaxed) == 0) return 0;
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (auto it = map_.upper_bound(pc); it != map_.end() && it->first < end_pc; ++it) {
++      if (it->second.flags & kLiteFail) return it->first;
++    }
++    return 0;
++  }
++
++  void Clear(GuestAddr pc, uint8_t flags) {
++    if (live_.load(std::memory_order_relaxed) == 0) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = map_.find(pc);
++    if (it == map_.end()) return;
++    it->second.flags &= static_cast<uint8_t>(~flags);
++    if (it->second.flags == 0) {
++      map_.erase(it);
++      live_.store(map_.size(), std::memory_order_relaxed);
++    }
++  }
++
++  // TranslationCache::InvalidateGuestRange (cache mutex held; this lock is a leaf, nothing is called under it that locks again).
++  void OnInvalidated(GuestAddr start, GuestAddr end) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    generation_.fetch_add(1, std::memory_order_release);
++    if (map_.empty()) return;
++    GuestAddr from = start > max_span_ ? start - max_span_ : 0;
++    for (auto it = map_.lower_bound(from); it != map_.end() && it->first < end;) {
++      if (it->first + it->second.span > start) {
++        it = map_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    live_.store(map_.size(), std::memory_order_relaxed);
++  }
++
++  size_t SizeForTesting() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return map_.size();
++  }
++
++ private:
++  struct Verdict {
++    uint32_t span;
++    uint8_t flags;
++  };
++
++  NegativeCache() = default;
++
++  mutable std::mutex mutex_;
++  std::atomic<uint64_t> generation_{0};
++  std::atomic<size_t> live_{0};  // map_.size(), readable without the lock (fast negative answer)
++  uint32_t max_span_ = 0;
++  ForeverMap<GuestAddr, Verdict> map_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_NEGATIVE_CACHE_H_
+diff --git a/runtime_primitives/negative_cache_test.cc b/runtime_primitives/negative_cache_test.cc
+new file mode 100644
+index 0000000..6c909ec
+--- /dev/null
++++ b/runtime_primitives/negative_cache_test.cc
+@@ -0,0 +1,99 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0162)
++#include "gtest/gtest.h"
++
++#include "berberis/runtime_primitives/negative_cache.h"
++
++namespace berberis {
++
++namespace {
++
++using F = NegativeCache;
++constexpr GuestAddr kBase = 0x7000'0000;
++
++// The cache is a process singleton: each test owns a distinct address window and invalidates it first.
++class NegativeCacheTest : public ::testing::Test {
++ protected:
++  void SetUp() override { cache_ = NegativeCache::GetInstance(); }
++  NegativeCache* cache_;
++};
++
++TEST_F(NegativeCacheTest, RecordAndQuery) {
++  GuestAddr base = kBase;
++  cache_->OnInvalidated(base, base + 0x1000);
++  EXPECT_FALSE(cache_->Has(base + 8, F::kLiteFail));
++  EXPECT_TRUE(cache_->Record(base + 8, F::kLiteFail, F::kLiteFailSpan, cache_->Generation()));
++  EXPECT_TRUE(cache_->Has(base + 8, F::kLiteFail));
++  EXPECT_FALSE(cache_->Has(base + 8, F::kSettleLite));
++  EXPECT_EQ(cache_->NextLiteFail(base, base + 0x100), base + 8);
++  EXPECT_EQ(cache_->NextLiteFail(base + 8, base + 0x100), 0u);  // strictly after pc
++  EXPECT_EQ(cache_->NextLiteFail(base, base + 8), 0u);          // strictly before end_pc
++  cache_->OnInvalidated(base, base + 0x1000);
++}
++
++TEST_F(NegativeCacheTest, InvalidationDropsOverlappingSpansOnly) {
++  GuestAddr base = kBase + 0x10000;
++  cache_->OnInvalidated(base, base + 0x1000);
++  uint64_t gen = cache_->Generation();
++  ASSERT_TRUE(cache_->Record(base + 0x100, F::kSettleLite, 0x40, gen));
++  ASSERT_TRUE(cache_->Record(base + 0x200, F::kSettleLite, 0x40, gen));
++  // Ends right before the span: kept. One byte inside the span: dropped.
++  cache_->OnInvalidated(base + 0x140, base + 0x180);
++  EXPECT_TRUE(cache_->Has(base + 0x100, F::kSettleLite));
++  cache_->OnInvalidated(base + 0x13f, base + 0x140);
++  EXPECT_FALSE(cache_->Has(base + 0x100, F::kSettleLite));
++  // A range below the start does not touch it; one that starts before and covers the start does.
++  cache_->OnInvalidated(base + 0x1f0, base + 0x200);
++  EXPECT_TRUE(cache_->Has(base + 0x200, F::kSettleLite));
++  cache_->OnInvalidated(base + 0x1f0, base + 0x201);
++  EXPECT_FALSE(cache_->Has(base + 0x200, F::kSettleLite));
++}
++
++TEST_F(NegativeCacheTest, StaleGenerationIsNotRecorded) {
++  GuestAddr base = kBase + 0x20000;
++  uint64_t gen = cache_->Generation();
++  cache_->OnInvalidated(base + 0x5000, base + 0x5004);  // unrelated range, still bumps the generation
++  EXPECT_FALSE(cache_->Record(base, F::kLiteFail, F::kLiteFailSpan, gen));
++  EXPECT_FALSE(cache_->Has(base, F::kLiteFail));
++  EXPECT_TRUE(cache_->Record(base, F::kLiteFail, F::kLiteFailSpan, cache_->Generation()));
++  cache_->OnInvalidated(base, base + 4);
++}
++
++TEST_F(NegativeCacheTest, ClearHealsOneFlagAndKeepsTheOthers) {
++  GuestAddr base = kBase + 0x30000;
++  cache_->OnInvalidated(base, base + 0x100);
++  uint64_t gen = cache_->Generation();
++  ASSERT_TRUE(cache_->Record(base, F::kLiteFail | F::kCold, F::kLiteFailSpan, gen));
++  cache_->Clear(base, F::kLiteFail);
++  EXPECT_FALSE(cache_->Has(base, F::kLiteFail));
++  EXPECT_TRUE(cache_->Has(base, F::kCold));
++  cache_->Clear(base, F::kCold);
++  EXPECT_FALSE(cache_->Has(base, F::kCold));
++}
++
++TEST_F(NegativeCacheTest, SwitchOverride) {
++  NegCacheTestOverride().store(0);
++  EXPECT_FALSE(NegCacheEnabled());
++  NegCacheTestOverride().store(1);
++  EXPECT_TRUE(NegCacheEnabled());
++  NegCacheTestOverride().store(-1);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 495bd1a..2f516a1 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (0103)
+ #include "berberis/runtime_primitives/low_slot_table.h"  // apklayer patch (0118)
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0162)
+ 
+ namespace berberis {
+ 
+@@ -305,6 +306,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   RegionChainsInvalidateScope chain_scope(start, end);
+   // apklayer patch (0118): the low slots of the regions overlapping [start, end) go back to the generic exit, atomically with the real slots.
+   LowSlotTable::GetInstance()->OnInvalidated(start, end);
++  NegativeCache::GetInstance()->OnInvalidated(start, end);  // apklayer patch (0162): verdicts over [start, end) and in-flight ones are stale
+ 
+   // Also invalidate all entries being translated, since they may possibly overlap with the
+   // start/end invalidation range. Technically, in the current implementation where we only

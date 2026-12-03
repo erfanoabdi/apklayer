@@ -1,0 +1,239 @@
+From 756b7ffea25ea3236da0f46e4ffef30d9f9daa43 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: recovery-r12
+
+---
+ .../assembler/direct_recovery_table_test.cc   |  36 +++++
+ .../assembler/direct_recovery_table.h         | 124 +++++++++++++++++-
+ 2 files changed, 153 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/assembler/direct_recovery_table_test.cc b/cpu_emulation/assembler/direct_recovery_table_test.cc
+index e481c38..1475b41 100644
+--- a/cpu_emulation/assembler/direct_recovery_table_test.cc
++++ b/cpu_emulation/assembler/direct_recovery_table_test.cc
+@@ -123,6 +123,42 @@ TEST(DirectRecoveryTable, FullGuestPcUpTo48BitsRoundTrips) {
+   }
+ }
+ 
++// apklayer patch (r12 recovery): threads installing into their own 8 KB lanes (interleaved ascending runs, as CodePool::PlaceCompact makes them) fill the
++// chunks (the pending buffer is merged sorted) and a lane that stayed far behind is still found.
++TEST(DirectRecoveryTable, InterleavedLanesPackTheChunksAndALateLaneIsFound) {
++  constexpr int kLanes = 16;
++  constexpr int kRegions = 60000;
++  DirectRecoveryTable table;
++  std::map<uintptr_t, Ref> ref;
++  uint64_t lane_cur[kLanes] = {};
++  uint64_t lane_end[kLanes] = {};
++  uint64_t tail_of_pool = 0x7f00'0000'0000ull;
++  uint64_t seed = 12345;
++  auto next = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
++  for (int i = 0; i < kRegions; i++) {
++    // lane 15 stays idle between regions 100 and kRegions - 100: its entries come far behind the frontier
++    const int lane = (i > 100 && i < kRegions - 100) ? static_cast<int>(next() % (kLanes - 1)) : static_cast<int>(next() % kLanes);
++    const uint32_t size = static_cast<uint32_t>(320 + (next() % 400)) & ~15u;
++    if (lane_cur[lane] + size > lane_end[lane]) {
++      lane_cur[lane] = tail_of_pool;
++      lane_end[lane] = tail_of_pool + 8192;
++      tail_of_pool += 8192;
++    }
++    const uint64_t start = lane_cur[lane];
++    lane_cur[lane] += size;
++    for (int k = 0; k < 5; k++) {
++      const uintptr_t fault = start + 8 + static_cast<uintptr_t>(k) * (size / 6);
++      const uintptr_t tail = start + size - 4;
++      const uint64_t pc = 0x1000'0000ull + static_cast<uint64_t>(i) * 4 + static_cast<uint64_t>(k);
++      table.Insert(fault, tail, pc);
++      ref[fault] = Ref{tail, pc};
++    }
++  }
++  ExpectSame(table, ref);
++  // 12 bytes per entry in 512-entry chunks: with the sorted merge the capacity stays within 10% of the entries (halving splits gave +50%).
++  EXPECT_LT(table.BytesAllocated(), ref.size() * 12 * 11 / 10 + 64 * 1024);
++}
++
+ // A MachineCode with one direct recovery point installs one direct entry (no stub entry); a plain recovery point installs a stub entry.
+ TEST(DirectRecoveryTable, InstallFillsTheDirectTableFromTheRelocation) {
+   uint8_t buffer[64]{};
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+index f052068..507f592 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+@@ -25,7 +25,13 @@
+ // Layout: sorted chunks, one chunk per run of fault addresses with the same high 32 bits; an entry is {low 32 bits of the fault address,
+ // low 32 bits of the guest pc, tail - fault (16 bits, the tails follow the region body), high 16 bits of the guest pc (a guest pc is below 2^48)}
+ // = 12 bytes. An access whose tail is not 1..65535 bytes after it (a region of more than 64 KB, or a tail in another region) goes to a small
+-// ForeverMap. NOT thread safe: the code pool's mutex covers it (as it covers the std::map of stub entries); the signal handler reads it only
++// ForeverMap.
++//
++// apklayer patch (r12 recovery): Insert() only appends to a small unsorted buffer (kPendingMax entries); the buffer is sorted and merged into the
++// last kMergeChunks chunks (repacked full) by Flush(), which every reader and EraseRange run first. Several threads install regions into their own
++// 8 KB lanes, so the sorted inserts of the old code landed in front of the entries of lanes carved later and every chunk split left two
++// half-empty 6 KB chunks (simulated, 16 interleaved lanes, 6.4 M entries: 118 MB of capacity for 77 MB of entries, 51 ns per insert under the
++// pool mutex; now 77 MB and the push_back). Lookups are as before (a fault is rare, and CodePool/recovery_code.cc cache hits). NOT thread safe: the code pool's mutex covers it (as it covers the std::map of stub entries); the signal handler reads it only
+ // through CodePool::FindRecoveryCode behind the lock-free cache of recovery_code.cc.
+ 
+ #ifndef BERBERIS_ASSEMBLER_DIRECT_RECOVERY_TABLE_H_
+@@ -47,10 +53,19 @@ class DirectRecoveryTable {
+   DirectRecoveryTable(const DirectRecoveryTable&) = delete;
+   DirectRecoveryTable& operator=(const DirectRecoveryTable&) = delete;
+ 
+-  size_t size() const { return count_ + far_.size(); }
++  size_t size() const {
++    Flush();
++    return count_ + far_.size();
++  }
++  size_t BytesAllocated() const {  // apklayer patch (r12 recovery): capacity of the buffers (tests, telemetry)
++    size_t bytes = chunks_.capacity() * sizeof(Chunk) + pending_.capacity() * sizeof(Pending);
++    for (const Chunk& c : chunks_) bytes += c.entries.capacity() * sizeof(Entry);
++    return bytes;
++  }
+ 
+   // apklayer patch (quiescence): drops the entries whose fault address is in [begin, begin + size) (a range proven unreachable; cold, linear).
+   void EraseRange(uintptr_t begin, size_t size) {
++    Flush();  // apklayer patch (r12 recovery)
+     const uintptr_t end = begin + size;
+     size_t out = 0;
+     for (size_t i = 0; i < chunks_.size(); i++) {
+@@ -81,6 +96,15 @@ class DirectRecoveryTable {
+         return true;
+       }
+     }
++    // apklayer patch (r12 recovery): the not yet merged entries, newest first (no allocation and no change: this runs in the fault handler)
++    for (size_t i = pending_.size(); i-- > 0;) {
++      const Pending& p = pending_[i];
++      if (p.fault == fault) {
++        *tail = fault + p.tail_delta;
++        *guest_pc = (static_cast<uint64_t>(p.pc_hi) << 32) | p.pc_lo;
++        return true;
++      }
++    }
+     if (!chunks_.empty()) {
+       const uint32_t hi = HighHalf(fault);
+       const uint32_t lo = static_cast<uint32_t>(fault);
+@@ -108,9 +132,27 @@ class DirectRecoveryTable {
+       return;
+     }
+     if (!far_.empty()) far_.erase(fault);
++    pending_.push_back(Pending{static_cast<uint64_t>(fault), static_cast<uint32_t>(guest_pc), static_cast<uint16_t>(delta), static_cast<uint16_t>(guest_pc >> 32)});
++    if (pending_.size() >= kPendingMax) Flush();
++  }
++
++ private:
++  struct Pending {
++    uint64_t fault;
++    uint32_t pc_lo;
++    uint16_t tail_delta;
++    uint16_t pc_hi;
++  };
++  static_assert(sizeof(Pending) == 16);
++  static constexpr size_t kPendingMax = 4096;  // 64 KB
++  static constexpr size_t kMergeChunks = 8;    // the chunks a flush may rewrite (the frontier of the lanes): 4096 entries, ~50 us
++
++  // The old sorted insert of one entry (a fault far from the merge window, see Flush).
++  void InsertSorted(const Pending& p) const {
++    const uintptr_t fault = static_cast<uintptr_t>(p.fault);
+     const uint32_t hi = HighHalf(fault);
+     const uint32_t lo = static_cast<uint32_t>(fault);
+-    const Entry entry{lo, static_cast<uint32_t>(guest_pc), static_cast<uint16_t>(delta), static_cast<uint16_t>(guest_pc >> 32)};
++    const Entry entry{lo, p.pc_lo, p.tail_delta, p.pc_hi};
+     size_t index = chunks_.empty() ? kNone : ChunkFor(hi, lo);
+     if (index == kNone || chunks_[index].hi != hi) {
+       // No chunk of this high half holds or precedes `lo`: a new chunk after `index` (at the front for kNone), except that the first chunk of the
+@@ -161,7 +203,74 @@ class DirectRecoveryTable {
+     hint_ = index;
+   }
+ 
+- private:
++
++  uint64_t WindowStart() const {  // the smallest key a flush merges: the first entry of the last kMergeChunks chunks (0 = all)
++    if (chunks_.size() <= kMergeChunks) return 0;
++    const Chunk& c = chunks_[chunks_.size() - kMergeChunks];
++    return (static_cast<uint64_t>(c.hi) << 32) | c.first;
++  }
++
++  // Sorts the pending entries, inserts those below the merge window one by one (rare: a lane that stayed behind) and merges the rest with the
++  // entries of the window into freshly packed chunks. const: the buffers are mutable (a reader flushes under the pool's mutex like every writer).
++  void Flush() const {
++    if (pending_.empty()) return;
++    std::stable_sort(pending_.begin(), pending_.end(), [](const Pending& a, const Pending& b) { return a.fault < b.fault; });
++    size_t n = 0;  // equal faults: the last inserted wins
++    for (size_t i = 0; i < pending_.size(); i++) {
++      if (i + 1 < pending_.size() && pending_[i + 1].fault == pending_[i].fault) continue;
++      pending_[n++] = pending_[i];
++    }
++    pending_.resize(n);
++    size_t done = 0;
++    while (done < n && pending_[done].fault < WindowStart()) InsertSorted(pending_[done++]);
++    if (done < n) {
++      const uint64_t window = WindowStart();
++      std::vector<Merged> old;
++      size_t first_chunk = chunks_.size();
++      if (window == 0) {
++        first_chunk = 0;
++      } else {
++        while (first_chunk > 0 && ((static_cast<uint64_t>(chunks_[first_chunk - 1].hi) << 32) | chunks_[first_chunk - 1].first) >= window) first_chunk--;
++      }
++      for (size_t i = first_chunk; i < chunks_.size(); i++) {
++        const uint64_t base = static_cast<uint64_t>(chunks_[i].hi) << 32;
++        for (const Entry& e : chunks_[i].entries) old.push_back(Merged{base | e.fault, e.pc_lo, e.tail_delta, e.pc_hi});
++      }
++      count_ -= old.size();
++      chunks_.resize(first_chunk);
++      size_t i = 0, j = done;
++      while (i < old.size() || j < n) {
++        Merged m;
++        if (j >= n || (i < old.size() && old[i].fault < pending_[j].fault)) {
++          m = old[i++];
++        } else {
++          if (i < old.size() && old[i].fault == pending_[j].fault) i++;  // replaced
++          m = Merged{pending_[j].fault, pending_[j].pc_lo, pending_[j].tail_delta, pending_[j].pc_hi};
++          j++;
++        }
++        const uint32_t hi = static_cast<uint32_t>(m.fault >> 32);
++        if (chunks_.empty() || chunks_.back().hi != hi || chunks_.back().entries.size() >= kChunkEntries) {
++          Chunk c;
++          c.hi = hi;
++          c.first = static_cast<uint32_t>(m.fault);
++          c.entries.reserve(kChunkEntries);
++          chunks_.push_back(std::move(c));
++        }
++        chunks_.back().entries.push_back(Entry{static_cast<uint32_t>(m.fault), m.pc_lo, m.tail_delta, m.pc_hi});
++        count_++;
++      }
++      hint_ = 0;
++    }
++    pending_.clear();
++  }
++
++  struct Merged {
++    uint64_t fault;
++    uint32_t pc_lo;
++    uint16_t tail_delta;
++    uint16_t pc_hi;
++  };
++
+   struct Entry {
+     uint32_t fault;
+     uint32_t pc_lo;
+@@ -204,7 +313,7 @@ class DirectRecoveryTable {
+     return low == 0 ? kNone : low - 1;
+   }
+ 
+-  size_t InsertChunk(size_t at, uint32_t hi) {
++  size_t InsertChunk(size_t at, uint32_t hi) const {
+     Chunk chunk;
+     chunk.hi = hi;
+     chunk.entries.reserve(kChunkEntries);
+@@ -212,8 +321,9 @@ class DirectRecoveryTable {
+     return at;
+   }
+ 
+-  std::vector<Chunk> chunks_;
+-  size_t count_ = 0;
++  mutable std::vector<Chunk> chunks_;
++  mutable std::vector<Pending> pending_;
++  mutable size_t count_ = 0;
+   mutable size_t hint_ = 0;  // only an optimization; ChunkFor revalidates it
+   ForeverMap<uintptr_t, Far> far_;
+ };

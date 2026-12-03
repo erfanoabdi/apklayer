@@ -1,0 +1,1408 @@
+From 1833bb65e59aad96dcaf092e5a7cfe664a2a931a Mon Sep 17 00:00:00 2001
+From: lead <a@b>
+Date: Tue, 1 Dec 2026 20:57:39 +0100
+Subject: [PATCH] m6: round-5 merge (rv1-rv8, fences, stalls, shadow,
+ tierparity) on m5
+
+---
+ base/config_globals.cc                        |  14 +-
+ base/include/berberis/base/config_globals.h   |   4 +-
+ base/tier_memory.cc                           |   9 +-
+ cpu_emulation/assembler/machine_code.cc       |  12 +-
+ .../arm64_to_x86_64/allocator.h               |  12 +-
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |  34 +++-
+ .../arm64_to_x86_64/lite_reloc_cache.h        |   5 +-
+ .../arm64_to_x86_64/lite_stub_dedup.h         |   5 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |   2 +-
+ .../lite_translate_region_bp_tests.cc         |   7 +-
+ .../lite_translate_region_exec_tests.cc       |   2 +-
+ .../lite_translate_region_loop_tests.cc       |   9 +-
+ .../arm64_to_x86_64/lite_translator.cc        |   7 +-
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_host_call.inc             |  64 +++++-
+ .../lite_translator_integer_ctrl.inc          |   3 +-
+ .../arm64_to_x86_64/lite_translator_join.inc  |   3 +
+ .../lite_translator/lite_translate_region.h   |   4 +
+ runtime/arm64/speculative_translate.cc        |   5 +-
+ runtime/arm64/tiering_policy.cc               |   9 +-
+ runtime/arm64/tiering_policy.h                |   2 +
+ runtime/arm64/translator.cc                   |   9 +-
+ runtime/arm64/translator_x86_64.cc            |  48 ++++-
+ runtime_primitives/exec_region_anonymous.cc   |   2 +
+ .../runtime_primitives/code_placement.h       |  11 +
+ .../berberis/runtime_primitives/code_pool.h   |  20 ++
+ .../runtime_primitives/host_call_cache.h      |  10 +-
+ .../berberis/runtime_primitives/hot_order.h   |  37 +++-
+ .../runtime_primitives/hot_relocate.h         |  11 +-
+ .../runtime_primitives/region_chain.h         | 191 +++++++++++++-----
+ .../translation_dense_table.h                 |   7 +-
+ runtime_primitives/translation_cache.cc       |  10 +
+ 32 files changed, 472 insertions(+), 98 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 98de41a..e7ac1e7 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -267,7 +267,7 @@ uint32_t GetGearSwitchThreshold() {
+   return value;
+ }
+ 
+-// apklayer patch (0149): megabytes of translated code the translation pools may hold, BERBERIS_CODE_CAP_MB / berberis.code_cap_mb; default 512, 0 = no cap.
++// apklayer patch (0149): megabytes of translated code the translation pools may hold, BERBERIS_CODE_CAP_MB / berberis.code_cap_mb; default 1024, 0 = no cap.
+ uint32_t GetCodeCapMb() {
+   static const uint32_t value = []() -> uint32_t {
+     static ConfigStr var("BERBERIS_CODE_CAP_MB", "berberis.code_cap_mb");
+@@ -277,7 +277,7 @@ uint32_t GetCodeCapMb() {
+       unsigned long parsed = strtoul(str, &end, 10);
+       if (end != str && *end == '\0' && parsed < 0xffffUL) return static_cast<uint32_t>(parsed);
+     }
+-    return 512;
++    return 1024;  // apklayer patch (0149 follow-up): 1.1 M regions of the Endfield load already take 612 MB; at the cap every new pc runs interpreted
+   }();
+   return value;
+ }
+@@ -349,6 +349,16 @@ bool GetLiteNativeCall() {
+ }
+ 
+ // apklayer patch (0170): shared out-of-line helpers for the BL/BLR shadow-frame push and the RET fast path; on unless berberis.lite_outline=off.
++// apklayer patch (perf round 5): the BL/BLR frame push stays inline unless berberis.lite_outline_push=on (the RET stub is outlined either way).
++bool GetLiteOutlinePush() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_OUTLINE_PUSH", "berberis.lite_outline_push");
++    const char* str = var.get();
++    return str != nullptr && str[0] == 'o' && str[1] == 'n' && str[2] == '\0';
++  }();
++  return value;
++}
++
+ bool GetLiteOutline() {
+   static const bool value = []() -> bool {
+     static ConfigStr var("BERBERIS_LITE_OUTLINE", "berberis.lite_outline");
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 3a46d5d..79be749 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -48,7 +48,7 @@ const char* GetTranslationModeConfig();
+ const char* GetProfilingConfig();
+ // apklayer patch (0088): executions of a lite region before it gears up (BERBERIS_GEAR_THRESHOLD / berberis.gear_threshold), default config::kGearSwitchThreshold
+ uint32_t GetGearSwitchThreshold();
+-// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 512, 0 = none
++// apklayer patch (0149): cap in MB on translated code in the translation pools (BERBERIS_CODE_CAP_MB / berberis.code_cap_mb), default 1024, 0 = none
+ uint32_t GetCodeCapMb();
+ // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
+ uint32_t GetLiteRegionMaxInsns();
+@@ -60,6 +60,8 @@ bool GetThreadLight();
+ bool GetLiteNativeCall();
+ // apklayer patch (0170): BERBERIS_LITE_OUTLINE / berberis.lite_outline, on unless "off".
+ bool GetLiteOutline();
++// apklayer patch (perf round 5): BERBERIS_LITE_OUTLINE_PUSH / berberis.lite_outline_push, OFF unless "on": outlined BL/BLR push stub (0170).
++bool GetLiteOutlinePush();
+ // apklayer patch (0183): VEX/BMI2/LZCNT forms in the lite tier (BERBERIS_LITE_VEX / berberis.lite_vex), on unless "off" or "0"
+ bool GetLiteVex();
+ // apklayer patch (0190): ExecRegion::Write of >= 256 bytes uses non-temporal stores (BERBERIS_INSTALL_NT / berberis.install_nt), on unless off/0
+diff --git a/base/tier_memory.cc b/base/tier_memory.cc
+index fc6b9ce..a4f807c 100644
+--- a/base/tier_memory.cc
++++ b/base/tier_memory.cc
+@@ -78,6 +78,7 @@ struct State {
+   std::unordered_map<uint64_t, size_t> loaded_index;  // Id -> index in `loaded`
+   std::atomic<bool> has_loaded{false};
+   std::vector<Entry> recorded;
++  size_t recorded_colds = 0;  // number of kCold entries in `recorded` (was a linear count per cold note: O(n^2) in JudgeSpeculative)
+   std::unordered_map<uint64_t, size_t> rec_index;
+   std::vector<std::pair<uintptr_t, uint64_t>> spec;  // pc, time of translation (oldest first)
+   size_t dirty = 0;
+@@ -174,13 +175,13 @@ void NoteLocked(State& s, uint64_t key, uint64_t off, Verdict v, uint32_t hash,
+         s.loaded[old->second].verdict != kCold && s.loaded[old->second].hash == hash) {
+       return;
+     }
+-    size_t colds = 0;
+-    for (const Entry& e : s.recorded) colds += e.verdict == kCold;
+-    if (colds >= kMaxColdEntries) return;
++    if (s.recorded_colds >= kMaxColdEntries) return;
+   }
+   if (rec != s.rec_index.end()) {
+     Entry& e = s.recorded[rec->second];
+     if (e.key == key && e.off == off) {
++      s.recorded_colds -= e.verdict == kCold;
++      s.recorded_colds += v == kCold;
+       e.verdict = v;
+       e.hash = hash;
+     }
+@@ -195,6 +196,7 @@ void NoteLocked(State& s, uint64_t key, uint64_t off, Verdict v, uint32_t hash,
+   }
+   s.rec_index.emplace(id, s.recorded.size());
+   s.recorded.push_back(Entry{key, off, hash, v, runs, 0});
++  s.recorded_colds += v == kCold;
+   s.dirty++;
+ }
+ 
+@@ -379,6 +381,7 @@ void ResetForTesting(const char* file_path, Resolver resolver) {
+   s.loaded_index.clear();
+   s.has_loaded.store(false);
+   s.recorded.clear();
++  s.recorded_colds = 0;
+   s.rec_index.clear();
+   s.spec.clear();
+   s.dirty = 0;
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index a10366f..34399b1 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -117,7 +117,17 @@ bool MachineCode::StubFingerprint(uint32_t begin, std::string* out) const {
+   const size_t bytes_at = out->size();
+   out->append(reinterpret_cast<const char*>(code_.data()) + begin, length);
+   std::string records;
+-  for (const auto& rel : relocations_) {
++  // apklayer patch (0167, perf): relocations are recorded in emission order for bytes already emitted (see TruncateTo), so those of the code
++  // before `begin` are a prefix of the list. Walk back from the newest to the first one lying entirely before `begin` and examine only the rest
++  // (the full scan made every stub of a region cost O(relocations of the region): quadratic per region).
++  size_t first = relocations_.size();
++  while (first > 0) {
++    const auto& prev = relocations_[first - 1];
++    if (prev.dst + 4 <= begin && prev.pc < begin) break;
++    first--;
++  }
++  for (size_t index = first; index < relocations_.size(); index++) {
++    const auto& rel = relocations_[index];
+     if (rel.type == RelocationType::RelocAbsToDisp32) {
+       if (rel.dst + 4 <= begin) {
+         continue;  // before the range
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index 2448473..62ba1ce 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -25,6 +25,7 @@
+ 
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0115): ConfigStr
++#include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128): LiteTbiLazyEnabled
+ #include "berberis/base/dependent_false.h"
+ 
+ #include "lite_simd_compact.h"  // apklayer patch (0192)
+@@ -87,8 +88,9 @@ static_assert(
+ // allocatable pool above (the array itself is unchanged): r15, index 11, callee-saved, hard-coded nowhere else in the lite translator.
+ // Cost: the pool has 12 registers, so with the 6 reserved temporaries at most 6 guest registers are mapped (was 7); the temp order is
+ // kept (rdx first, then r14..r10), which the CASP code (rdx = ApplyTbi's temp, five more temps that are none of rbx/rcx/rdx) relies on.
+-// LiteTbiRegMode(): 0 = off (the 13-register pool, shifts); 1 = on, no mask cache; 2 = on with the per-region mask cache (default).
+-// BERBERIS_LITE_TBI_REG / berberis.lite_tbi_reg: "off" = 0, "nocache" = 1, anything else or unset = 2.
++// LiteTbiRegMode(): 0 = off (the 13-register pool, shifts); 1 = on, no mask cache; 2 = on with the per-region mask cache.
++// BERBERIS_LITE_TBI_REG / berberis.lite_tbi_reg: "off" = 0, "nocache" = 1, any other value = 2. Unset (perf round 4): 0 while 0128's lazy TBI
++// is on (the default), 2 when it is off (BERBERIS_LITE_TBI_LAZY=off). Tests that compare code sizes or exercise the mask register set 2.
+ inline constexpr x86_64::Assembler::Register kLiteTbiReg = x86_64::Assembler::r15;
+ inline constexpr unsigned kLiteTbiPoolIndex = 11;
+ static_assert(kAllocatableRegisters<x86_64::Assembler::Register>[kLiteTbiPoolIndex] == kLiteTbiReg,
+@@ -101,14 +103,18 @@ inline void SetLiteTbiRegModeForTesting(int mode) { g_lite_tbi_reg_test_mode.sto
+ inline int LiteTbiRegMode() {
+   int test_mode = g_lite_tbi_reg_test_mode.load(std::memory_order_relaxed);
+   if (test_mode >= 0) return test_mode;
++  // apklayer patch (perf round 4): -1 = knob unset. With 0128's lazy TBI on (the default) a base is only masked after a tagged pointer
++  // faulted at that pc (Endfield: recov=0, never), so r15 would hold a mask nothing reads while costing one mapped register (6 instead of 7)
++  // and a 10-byte movabs at every region entry. Unset knob: no reserved register while lazy TBI is on; explicit values are honoured.
+   static const int mode = []() -> int {
+     static const ConfigStr config("BERBERIS_LITE_TBI_REG", "berberis.lite_tbi_reg");
+     const char* str = config.get();
+-    if (str == nullptr) return 2;
++    if (str == nullptr) return -1;
+     if (strcmp(str, "off") == 0 || strcmp(str, "0") == 0) return 0;
+     if (strcmp(str, "nocache") == 0 || strcmp(str, "1") == 0) return 1;
+     return 2;
+   }();
++  if (mode < 0) return LiteTbiLazyEnabled() ? 0 : 2;
+   return mode;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index ba446c9..d9bfedb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -345,8 +345,15 @@ bool LiteRelocBuildRecord(GuestAddr start, const MachineCode& a, const MachineCo
+         out.relocs.push_back({0, x.pc, x.data, static_cast<uint32_t>(LiteRelocKind::kRecovery), 0});
+         break;
+       case RelocationType::RelocChainSite:
+-        if (static_cast<uint64_t>(y.data) - static_cast<uint64_t>(x.data) != d64 || x.pc > n || !own(x.dst, 4, kSkip)) return false;
+-        out.relocs.push_back({x.dst, x.pc, static_cast<int64_t>(static_cast<uint64_t>(x.data) - start), static_cast<uint32_t>(LiteRelocKind::kChain), 0});
++        // apklayer patch (0163): the EntryFacts id (bits 48..62) is a process-local interned number and the facts hold absolute guest values:
++        // neither may enter the persistent record. A cached region has no facts.
++        {
++          constexpr uint64_t kFactsMask = uint64_t{0x7fff} << 48;
++          const uint64_t xd = static_cast<uint64_t>(x.data) & ~kFactsMask;
++          const uint64_t yd = static_cast<uint64_t>(y.data) & ~kFactsMask;
++          if (yd - xd != d64 || x.pc > n || !own(x.dst, 4, kSkip)) return false;
++          out.relocs.push_back({x.dst, x.pc, static_cast<int64_t>(xd - start), static_cast<uint32_t>(LiteRelocKind::kChain), 0});
++        }
+         break;
+       case RelocationType::RelocHostSymbol: {
+         const HostSymbol kind = UnpackHostSymbolKind(x.data);
+@@ -510,6 +517,7 @@ void LiteRelocCache::Load() {
+   map_ = static_cast<const uint8_t*>(m);
+   map_size_ = static_cast<size_t>(st.st_size);
+   const uint64_t committed = header->committed;
++  file_bytes_ = committed;  // apklayer patch (0211)
+   uint64_t off = sizeof(FileHeader);
+   while (off + sizeof(RecordHeader) <= committed) {
+     const auto* r = reinterpret_cast<const RecordHeader*>(map_ + off);
+@@ -527,7 +535,9 @@ LiteRelocCache* LiteRelocCache::ForProcess() {
+   if (cache != nullptr) return cache;
+   static const bool switched_off = []() {
+     static const ConfigStr config("BERBERIS_CODE_RELOC_CACHE", "berberis.code_reloc_cache");
+-    return config.get() != nullptr && strcmp(config.get(), "off") == 0;
++    // apklayer patch (0160): default OFF (the twin translation doubles the translation work of every miss and pays only with a warm cache);
++    // BERBERIS_CODE_RELOC_CACHE=on / berberis.code_reloc_cache=on enables it.
++    return config.get() == nullptr || strcmp(config.get(), "on") != 0;
+   }();
+   if (switched_off) return nullptr;
+   const char* dir = GetAppPrivateDir();
+@@ -577,7 +587,13 @@ void LiteRelocCache::Store(uint64_t key,
+   if ((start >> 32) == 0 || stop <= start || stop - start > kMaxSpan || ((stop - start) & 3) != 0 || params.end_pc < stop) return;
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (disabled_ || pending_.size() >= cap_bytes_) return;
++    if (disabled_ || file_bytes_ + pending_.size() >= cap_bytes_) return;  // apklayer patch (0211): a full file must not cost a twin translation per region
++  }
++  // apklayer patch (0160, throughput): a region with an indirect inline cache way (bit 63 of a chain site) has the cache entry's address in its
++  // code bytes (a leaked per-translation arena slot): the twin never matches byte for byte, so LiteRelocBuildRecord always fails. Skip the
++  // twin translation for it.
++  for (const auto& rl : orig.relocations()) {
++    if (rl.type == RelocationType::RelocChainSite && (static_cast<uint64_t>(rl.data) >> 63) != 0) return;
+   }
+   static std::mutex twin_mutex;
+   std::lock_guard<std::mutex> twin_lock(twin_mutex);
+@@ -651,6 +667,11 @@ void LiteRelocCache::Flush() {
+       // Visible only now: records past `committed` (a torn write) are never read.
+       const uint64_t committed = header.committed + batch.size();
+       WriteAll(fd, &committed, sizeof(committed), static_cast<off_t>(offsetof(FileHeader, committed)));
++      std::lock_guard<std::mutex> lock(mutex_);
++      file_bytes_ = committed;
++    } else {
++      std::lock_guard<std::mutex> lock(mutex_);
++      file_bytes_ = cap_bytes_;  // apklayer patch (0211): full (or unwritable): no more stores
+     }
+   } else if (sizeof(header) + batch.size() <= cap_bytes_) {
+     // New file (first run, another build, damage): a temporary file renamed over the old one, so no reader ever sees half of it.
+@@ -661,7 +682,12 @@ void LiteRelocCache::Flush() {
+       bool ok = WriteAll(tfd, &fresh, sizeof(fresh), 0) && WriteAll(tfd, batch.data(), batch.size(), sizeof(fresh));
+       close(tfd);
+       if (!ok || rename(tmp.c_str(), path_.c_str()) != 0) unlink(tmp.c_str());
++      std::lock_guard<std::mutex> lock(mutex_);
++      file_bytes_ = ok ? sizeof(fresh) + batch.size() : cap_bytes_;  // apklayer patch (0211)
+     }
++  } else {
++    std::lock_guard<std::mutex> lock(mutex_);
++    file_bytes_ = cap_bytes_;  // apklayer patch (0211): the batch does not fit a new file
+   }
+   flock(fd, LOCK_UN);
+   close(fd);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.h
+index f66e4dd..b53fbab 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.h
+@@ -14,7 +14,7 @@
+  * limitations under the License.
+  */
+ 
+-// apklayer patch (0160): persistent code cache with real relocations (berberis.code_reloc_cache, default on).
++// apklayer patch (0160): persistent code cache with real relocations (berberis.code_reloc_cache=on, default OFF).
+ //
+ // A lite region translated in an earlier run is installed again from <GetAppPrivateDir()>/berberis_reloc_cache.bin instead of being
+ // translated, also when the guest library is mapped at another base (ASLR) and the host libraries moved. The file keeps, per region, the
+@@ -104,7 +104,7 @@ class LiteRelocCache {
+   LiteRelocCache(std::string path, uint64_t cap_bytes);
+   ~LiteRelocCache();
+ 
+-  // The process's cache: null when berberis.code_reloc_cache=off, without GetAppPrivateDir(), or in a forked child.
++  // The process's cache: null unless berberis.code_reloc_cache=on, without GetAppPrivateDir(), or in a forked child.
+   static LiteRelocCache* ForProcess();
+ 
+   // Installs the cached translation of [start, ...) into the empty `mc`; *stop is the region's end. false: not cached or not usable.
+@@ -130,6 +130,7 @@ class LiteRelocCache {
+   uint64_t cap_bytes_;
+   std::mutex mutex_;
+   bool disabled_ = false;
++  uint64_t file_bytes_ = 0;  // apklayer patch (0211): committed bytes of the file as last seen; Store stops once file + pending reach the cap
+   const uint8_t* map_ = nullptr;
+   size_t map_size_ = 0;
+   std::unordered_multimap<uint64_t, uint32_t> index_;  // key -> record offset in the mapping
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index b5dfe7c..5e488c4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -98,6 +98,11 @@ inline bool LiteStubReachable(uintptr_t addr) {
+ // Installs `stub` (finalized or not: it has no labels) in the default code pool, 16 byte aligned. 0: the pool refused or the address is out
+ // of rel32 reach (nothing is shared then).
+ inline uintptr_t LiteStubInstall(MachineCode* stub) {
++  // apklayer patch (0149, tier fix): over the code cap nothing is installed (the stubs bypassed the cap: every translation attempt of an
++  // interpreted pc grew the pool); the stub stays inline.
++  if (TranslationPoolsOverCap(stub->install_size())) {
++    return 0;
++  }
+   const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(stub, 16);
+   if (addr == kNullHostCodeAddr || !LiteStubReachable(addr)) {
+     return 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 780eadd..3c26ca6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -798,7 +798,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   LiteRelocCache* cache = LiteRelocCache::ForProcess();
+   bool folded = false;
+   if (cache == nullptr || t_reloc_twin || start_pc >= params.end_pc || (start_pc >> 32) == 0 || machine_code->collect_cost() ||
+-      machine_code->install_size() != 0) {
++      machine_code->install_size() != 0 || params.entry_facts.count != 0) {
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+   const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u) |
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
+index 6674564..637fe75 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <cstdint>
+ 
++#include "arm64_to_x86_64/allocator.h"  // SetLiteTbiRegModeForTesting
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -49,7 +50,7 @@ size_t BpRun(ThreadState* st, bool bp, bool chaining, bool hot, bool shadow_full
+   const GuestAddr s = ToGuestAddr(w);
+   LiteTranslateParams p;
+   p.bp_friendly = bp;
+-  if (outline >= 0) p.lite_outline = outline != 0;  // apklayer patch (0170 test fix): the outlined call prefix does not depend on bp_friendly (only the chain-site continuation does)
++  if (outline >= 0) p.lite_outline = p.lite_outline_push = outline != 0;  // apklayer patch (0170 test fix): the outlined call prefix does not depend on bp_friendly (only the chain-site continuation does)
+   p.allow_chaining = chaining;
+   p.enable_self_profiling = !hot;
+   p.counter_location = nullptr;
+@@ -90,6 +91,9 @@ TEST(Arm64LiteBpFriendly, CallReturnSameResultAllCombinations) {
+ // The out-of-line full case and the chain-site continuation are the whole size difference of a BL region: bp on is not smaller or larger than a
+ // few nops' worth (the chain site may add up to 3 pad bytes), and the switch really changes the code.
+ TEST(Arm64LiteBpFriendly, CallRegionSizeDiffersWithSwitch) {
++  // apklayer patch (perf round 4 test fix): the sizes are compared at the allocator's granularity; the default without the reserved TBI register
++  // (10 bytes less per region) makes both pairs coincide (216 216 / 224 224). The test keeps its original setup: mask register on.
++  SetLiteTbiRegModeForTesting(2);
+   ThreadState* st = new ThreadState{};
+   // Outline off (0170): the inline call prefix is the one 0158 reshapes. With it on, the helper call is the same for both and the sizes can be equal.
+   size_t on = BpRun(st, true, true, true, false, 0);
+@@ -98,6 +102,7 @@ TEST(Arm64LiteBpFriendly, CallRegionSizeDiffersWithSwitch) {
+   // same size by coincidence (224 vs 224), so the no-chaining pair is compared as well (there only the out-of-line stub differs).
+   size_t on_nc = BpRun(st, true, false, true, false, 0);
+   size_t off_nc = BpRun(st, false, false, true, false, 0);
++  SetLiteTbiRegModeForTesting(-1);
+   EXPECT_TRUE(on != off || on_nc != off_nc) << on << " " << off << " " << on_nc << " " << off_nc;
+   delete st;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 3dce77f..ae97cbb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52920,7 +52920,7 @@ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, s
+                             bool compact = true) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(
+-      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact, .lite_outline = outline});
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact, .lite_outline = outline, .lite_outline_push = outline});
+                           
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index a05ed4f..b8f0d1c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -14,6 +14,7 @@
+ #include <string>
+ #include <cstring>
+ 
++#include "arm64_to_x86_64/allocator.h"  // SetLiteTbiRegModeForTesting
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/bit_util.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -311,6 +312,9 @@ TEST_F(Arm64LiteLoopTest, NoBackEdgeSameCodeWithAndWithoutLoops) {
+ // apklayer patch (0105): with dispatch on, a forward direct exit has no pending-signals test and a backward one has it. Both bodies are
+ // add + b and end with the same Finalize fall-through exit, so only the b exit differs and the backward region must be larger.
+ TEST_F(Arm64LiteLoopTest, ForwardExitHasNoPendingSignalCheck) {
++  // apklayer patch (perf round 4 test fix): sizes are compared at the allocator's granularity; without the reserved TBI register (the new
++  // default) both regions are 80 bytes. The test keeps its original setup: mask register on.
++  SetLiteTbiRegModeForTesting(2);
+   static const uint32_t forward[] = {kAddX1X1Imm1, 0x14000002};   // add x1, x1, #1; b .+8
+   static const uint32_t backward[] = {kAddX1X1Imm1, 0x17ffffff};  // add x1, x1, #1; b .-4
+   auto size_of = [](const uint32_t* code, size_t bytes) {
+@@ -328,7 +332,10 @@ TEST_F(Arm64LiteLoopTest, ForwardExitHasNoPendingSignalCheck) {
+     EXPECT_EQ(stop_pc, start + bytes);
+     return machine_code.install_size();
+   };
+-  EXPECT_LT(size_of(forward, sizeof(forward)), size_of(backward, sizeof(backward)));
++  const size_t forward_size = size_of(forward, sizeof(forward));
++  const size_t backward_size = size_of(backward, sizeof(backward));
++  SetLiteTbiRegModeForTesting(-1);
++  EXPECT_LT(forward_size, backward_size);
+ }
+ 
+ // The in-region back-edge still sees a pending signal while the forward side exit (cbz, now without the check) is not taken.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 971bb43..80896ba 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -889,7 +889,10 @@ static int32_t NativeHspOff() { return static_cast<int32_t>(offsetof(ThreadState
+ static int32_t NativeShadowEnd() {
+   return static_cast<int32_t>(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow));
+ }
+-static constexpr uint32_t kNativeResyncMaxFrames = 128;
++// apklayer patch (perf round 4): 16, was 128. Frames of callees that never RET through a lite RET (heavy-tier callees, callers translated before the
++// call) stay on the shadow stack until it is full, so a RET whose frame was never pushed scanned up to 128 stale frames (~6 insns each, ~770 insns
++// per RET) before the normal dispatch it ends in anyway. A real longjmp / unwinding skip is a few frames; a deeper one dispatches normally (correct).
++static constexpr uint32_t kNativeResyncMaxFrames = 16;
+ 
+ // The shared resync stub, generated once (thread-safe static) into the default code pool; its address stays valid for the life of the process (a
+ // code pool never frees or reuses a detached exec region). Returns kNullHostCodeAddr if the pool is full: the RET then keeps the plain dispatch.
+@@ -1022,7 +1025,7 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   // apklayer patch (0170): outlined form, about 70 bytes smaller. The call below pushes the continuation on the host stack exactly as before
+   // (the host return-stack predictor gets the entry the callee's RET will pop), the shared helper moves it to the shadow stack and drops it
+   // from the host stack (ret 8), then the caller's plain exit follows. The helper's own call/ret pair is balanced.
+-  if (params_.lite_outline && GetLiteOutlineStubs().push != kNullHostCodeAddr) {
++  if (params_.lite_outline && params_.lite_outline_push && GetLiteOutlineStubs().push != kNullHostCodeAddr) {  // perf round 5: opt-in
+     Assembler::Label* body = as_.MakeLabel();
+     as_.Call(*body);
+     as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = NativeHspOff()});
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 0983983..739dd61 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -44,6 +44,8 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/guest_state/guest_state_opaque.h"  // apklayer patch (0164): kOutsideGeneratedCode
+ #include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0164, perf): generation of the PLT probe memo
++#include "berberis/runtime_library/runtime_library.h"  // apklayer patch (0211): InvalidateGuestCodeRange
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0084)
+ #include "lite_atomics.h"  // apklayer patch (0126)
+ #include "lite_stub_dedup.h"  // apklayer patch (0167)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+index 28f106f..e9d915a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+@@ -54,7 +54,27 @@
+     uint32_t epoch = 0;
+     GuestAddr got = 0;
+     if (!cache->Lookup(target, &desc, &epoch)) {
+-      got = HostCallPltGotSlot(target);
++      // apklayer patch (0164, perf): HostCallPltGotSlot costs getpid + process_vm_readv for every BL of every translated region. What it returns
++      // depends only on the bytes of the stub, so it is remembered per thread (0 = not a PLT stub, most targets) until any guest code range is
++      // invalidated (NegativeCache generation, read before the bytes are). The GOT slot itself is NOT remembered: lazy binding rewrites it without
++      // any invalidation, so a slot read still happens for every BL to a PLT stub. Version() moves on every registration and ClearForTesting.
++      struct PltMemo {
++        GuestAddr pc;
++        GuestAddr got;
++        uint64_t generation;
++        uint64_t version;
++      };
++      static thread_local PltMemo plt_memo[64];
++      PltMemo& memo = plt_memo[(target >> 2) & 63];
++      const uint64_t generation = NegativeCache::GetInstance()->Generation();
++      const uint64_t version = cache->Version();
++      if (memo.pc == target && memo.generation == generation && memo.version == version) {
++        got = memo.got;
++      } else {
++        got = HostCallPltGotSlot(target);
++        memo = {target, got, generation, version};
++      }
++      if (got == 0) return false;
+       uint64_t slot_value = 0;
+       if (got == 0 || (got & 7) != 0 || !HostCallSafeRead(got, &slot_value, sizeof(slot_value)) ||
+           !cache->Lookup(static_cast<GuestAddr>(slot_value), &desc, &epoch)) {
+@@ -98,3 +118,45 @@
+     EmitExitDispatch(target, /* check_pending_signals */ target <= GetInsnAddr());
+     return true;
+   }
++
++  // apklayer patch (0211, berberis.lite_ic_ivau, default on): IC IVAU, Xt as a direct host call. A startup anti-tamper loop of the game runs
++  // about 5.8 M of them (one per 64-byte line, telemetry inval == dispatch == interp_n); each one ended the region before the instruction and went
++  // through the dispatcher and the interpreter. Now the region ends AFTER the instruction (like a BL host call): the registers are stored, the
++  // line address is computed from x[rt], InvalidateGuestCodeRange(line, line + 64) is called (what Interpreter::IcIvau does) and the exit
++  // dispatches to pc + 4 (a lookup, so a region invalidated by the call is never entered again).
++  static bool LiteIcIvauEnabled() {
++    static const bool enabled = []() {
++      static const ConfigStr config("BERBERIS_LITE_IC_IVAU", "berberis.lite_ic_ivau");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
++  bool TryEmitIcIvau(uint8_t rt) {
++    if (!LiteIcIvauEnabled() || !params_.allow_dispatch || !success_ || inline_ret_pc_ != 0 || IsConfigFlagSet(kOptimizedInterRegionABI)) {
++      return false;
++    }
++    is_region_end_reached_ = true;
++    StoreMappedRegs();
++    EmitMxcsrToFpsrMirror();
++    as_.Movq(as_.rdx, static_cast<uint64_t>(GetInsnAddr()));
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))}, as_.rdx);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kOutsideGeneratedCode);
++    as_.Movq(as_.rdi, {.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + rt * 8)});
++    as_.Andq(as_.rdi, static_cast<int32_t>(-64));
++    as_.Leaq(as_.rsi, {.base = Assembler::rdi, .disp = 64});
++    // The host stack is not 16 byte aligned here when the region runs below a native call (0129 pushes the return address): align it as
++    // EmitIndirectIcMiss does before its C++ call (old rsp kept at [rsp]; rdi/rsi are already set, rdx is free).
++    as_.Movq(as_.rdx, as_.rsp);
++    as_.Andq(as_.rsp, int32_t{-16});
++    as_.Subq(as_.rsp, int32_t{16});
++    as_.Movq({.base = Assembler::rsp}, as_.rdx);
++    as_.Movq(as_.rax, reinterpret_cast<uint64_t>(&InvalidateGuestCodeRange));
++    as_.Call(as_.rax);
++    as_.Movq(as_.rsp, {.base = Assembler::rsp});
++    // The function address is an unnamed process-specific immediate: the relocatable code cache (0160) must never store this region.
++    as_.MarkNonPortable();
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kInsideGeneratedCode);
++    EmitExitDispatch(GetInsnAddr() + 4, /* check_pending_signals */ true);
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 8aed657..4045a22 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -2227,7 +2227,8 @@
+   // address is only known at run time, so end the region here and let the
+   // interpreter perform the invalidation (see Interpreter::IcIvau).
+   void IcIvau(uint8_t rt) {
+-    UNUSED(rt);
++    // apklayer patch (0211): in the runtime the instruction is a direct host call (TryEmitIcIvau), not a bail to the interpreter.
++    if (rt != 31 && TryEmitIcIvau(rt)) return;
+     success_ = false;
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+index 7280639..4c3293c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -96,6 +96,9 @@
+       if (e.joinable && !e.realized && e.target == pc) edges.push_back(i);
+     }
+     if (edges.empty()) return;
++    // apklayer patch (0136 x 0135 fix): the edges arrive without the fence state of the path in between (a store before the branch, a DMB
++    // between the branch and the join that the edge skipped): a DMB at the join must not be elided as redundant.
++    fence_clean_ = false;
+     // apklayer patch (0144 x 0135 fix): the edges reach this instruction without the redundant-access facts of the path in between (the
+     // table is applied at every instruction boundary, so nothing is queued here): the join starts with an empty table.
+     for (MemFact& f : mem_facts_) f = MemFact();
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 0698f26..ba51f0f 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -327,6 +327,10 @@ struct LiteTranslateParams {
+   // apklayer patch (0170): the BL/BLR frame push and the RET fast path of lite_native_call live in shared helpers (one copy per process, reached by
+   // an absolute call/jump) instead of being repeated at every site. Only meaningful with lite_native_call.
+   bool lite_outline = GetLiteOutline();
++  // apklayer patch (perf round 5): the BL/BLR push goes through the shared push stub (0170) only when this is set (default off, needs lite_outline).
++  // The stub costs ~19 host instructions and 13 memory accesses per call (two extra call/ret pairs, push/pop of rcx/rdx, a copy of the continuation);
++  // the inline form (0191) is ~11 instructions, 6 memory accesses, +70 bytes per site. Measured on mp100 (Zen3): 0.8-1.2 ns (~4 cycles) per call+ret pair.
++  bool lite_outline_push = GetLiteOutlinePush();
+   // apklayer patch (0146): see LiteBulkMemEnabled (tests set it per translation).
+   bool lite_bulk_mem = LiteBulkMemEnabled();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
+diff --git a/runtime/arm64/speculative_translate.cc b/runtime/arm64/speculative_translate.cc
+index 2106c18..ed85d19 100644
+--- a/runtime/arm64/speculative_translate.cc
++++ b/runtime/arm64/speculative_translate.cc
+@@ -234,8 +234,11 @@ void Push(Job job) {
+     st->started = true;
+   }
+   st->queue[(st->head + st->count) % kQueueCap] = job;
++  // apklayer patch (perf): wake the worker only for the empty -> non-empty edge. With jobs already queued it is running one or sleeping in its
++  // timed throttle wait (which re-checks the head by itself); a futex wake per published lite region (thousands per second) cost the guest thread.
++  const bool was_empty = st->count == 0;
+   ++st->count;
+-  st->cv.notify_all();
++  if (was_empty) st->cv.notify_all();
+ }
+ 
+ bool Pop(State* st, Job* job) {  // st->mu held
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index cabedb3..57a0912 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -89,6 +89,8 @@ uint64_t NowNs() {
+   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+ }
+ 
++bool StatsEnabled() { return StatsOn(); }
++
+ bool Enabled() {
+   static const bool enabled = !EnvOff("BERBERIS_TIERING", "berberis.tiering");
+   return enabled;
+@@ -100,6 +102,9 @@ Params ParamsFromConfig() {
+     p.base = GetGearSwitchThreshold();
+     p.heavy_cap_bytes = EnvU64("BERBERIS_TIERING_HEAVY_MB", "berberis.tiering_heavy_mb", 96) << 20;
+     p.budget_pct = static_cast<uint32_t>(EnvU64("BERBERIS_TIERING_BUDGET_PCT", "berberis.tiering_budget_pct", 25));
++    // apklayer patch (tierparity): BERBERIS_TIERING_STRAIGHT=policy restores 0147's size/expansion formula for straight-line regions (default: the base rule).
++    ConfigStr straight("BERBERIS_TIERING_STRAIGHT", "berberis.tiering_straight");
++    p.straight_base = !(straight.get() != nullptr && strcmp(straight.get(), "policy") == 0);
+     return p;
+   }();
+   return params;
+@@ -209,7 +214,9 @@ Trip OnThreshold(const Params& params, GuestAddr pc, const uint32_t* code, uint6
+       s.backoff_time.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
+-  uint32_t need = RequiredExecutions(params.base, info.guest_size / 4, info.host_size, info.guest_size, scan.backedge, pressure16);
++  uint32_t need = params.straight_base && !scan.backedge
++                      ? params.base  // apklayer patch (tierparity): the base library's rule; a counter that tripped is never deferred
++                      : RequiredExecutions(params.base, info.guest_size / 4, info.host_size, info.guest_size, scan.backedge, pressure16);
+   if (need == kNever) return settle(s.settle_small);
+ 
+   uint64_t executed = static_cast<uint64_t>(rec.executed) + std::min<uint32_t>(info.counter, rec.t0 + 1);
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 9e555c1..3609c49 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -31,6 +31,7 @@ struct Params {
+   uint32_t base = 1000;           // berberis.gear_threshold
+   uint64_t heavy_cap_bytes = 0;   // 0 = no cap
+   uint32_t budget_pct = 0;        // heavy compile time share of the process time before back-off, 0 = off
++  bool straight_base = false;     // apklayer patch (tierparity): a straight-line region gears up at the plain base threshold and is never settled by size (the base library's rule; the heavy tier's own 0162 cost model / GearUpMinInsns decides)
+ };
+ 
+ struct Scan {
+@@ -86,6 +87,7 @@ inline uint32_t RequiredExecutions(uint32_t base, uint32_t insns, uint64_t host_
+ }
+ 
+ bool Enabled();
++bool StatsEnabled();  // BERBERIS_TIERING_STATS
+ Params ParamsFromConfig();
+ 
+ // First gear, before the lite translation of pc: true if the heavy tier failed on this code before (translate settled, no counter).
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 1b7bf37..cb063e0 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -61,13 +61,8 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   auto* pool = (heavy || lite_hot) ? GetHotCodePoolInstance() : GetDefaultCodePoolInstance();
+   // apklayer patch (0149): over the cap the region is not installed (null address): every caller then runs it interpreted, like a failed mapping.
+   // Code already installed stays valid. Only the translation pools count; wrapper and trampoline pools are never refused.
+-  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
+-  if (cap != 0) {
+-    size_t used = GetDefaultCodePoolInstance()->GetTotalSize() + GetColdCodePoolInstance()->GetTotalSize();
+-    if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) used += GetHotCodePoolInstance()->GetTotalSize();
+-    if (used + machine_code->install_size() > cap) {
+-      return {kNullHostCodeAddr, 0};
+-    }
++  if (TranslationPoolsOverCap(machine_code->install_size())) {  // apklayer patch (0149, tier fix): shared with the stub installs (LiteStubInstall)
++    return {kNullHostCodeAddr, 0};
+   }
+   HostCodeAddr host_code = pool->Add(machine_code);
+   if ((heavy || lite_hot) && host_code != kNullHostCodeAddr) {
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 1e5c698..e83f181 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdint>
++#include <cstdio>  // apklayer patch (tierparity): fprintf
+ #include <cstdlib>
+ #include <cstring>
+ #include <tuple>
+@@ -49,6 +50,7 @@
+ #include "heavy_predict.h"  // apklayer patch (0199)
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (tier fix): TranslationPoolsAtPercentOfCap
+ #include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
+@@ -178,6 +180,9 @@ void InitTranslatorArch() {
+   }
+ }
+ 
++// apklayer patch (tier fix): gear-ups (and the successors they pull) stop when the translation pools hold this percent of the code cap (0149).
++static constexpr unsigned kGearUpBackoffPercent = 85;
++
+ // apklayer patch (0171): set while a region gears up (it proved hot): the lite code it settles on is installed with the "lite_hot" prefix.
+ static thread_local bool g_installing_hot_region = false;
+ 
+@@ -543,6 +548,19 @@ static void EntrySpecDrain() {
+ // self-profiling, so a loop back to its start runs in-region). Installs, does not publish. Shared by TranslateRegion and the background
+ // gear-up worker (bg_gearup), hence free of guest-thread-only state.
+ static bool GearUpTranslateEx(GuestAddr pc, bool skip_heavy, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  // apklayer patch (tierparity): with BERBERIS_TIERING_STATS=1 the cost-model counters (heavy vs lite verdicts of the gear-up compiles) are printed at exit.
++  static const bool cost_stats_registered = []() {
++    if (tiering::StatsEnabled()) {
++      atexit([]() {
++        auto ld = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
++        fprintf(stderr, "GEARUP_COST: attempts=%llu comparable=%llu selected_heavy=%llu selected_lite=%llu promoted_short=%llu declined_long=%llu\n",
++                ld(g_gearup_cost_stats.attempts), ld(g_gearup_cost_stats.comparable), ld(g_gearup_cost_stats.selected_heavy),
++                ld(g_gearup_cost_stats.selected_lite), ld(g_gearup_cost_stats.promoted_short), ld(g_gearup_cost_stats.declined_long));
++      });
++    }
++    return true;
++  }();
++  (void)cost_stats_registered;
+   bool success = false;
+   // apklayer patch (0162): a start the heavy tier is known to bail on or decline goes straight to settled lite.
+   if (!skip_heavy && !(NegCacheEnabled() && NegativeCache::GetInstance()->Has(pc, NegativeCache::kSettleLite))) {
+@@ -645,6 +663,14 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+       return;
+     }
+   }
++  // apklayer patch (0149 follow-up): the pools are full (InstallTranslated would refuse the result anyway): do not decode and emit the region just to
++  // throw it away. Before this, every new pc the interpreter reached after the cap cost a whole wasted translation (not_trans kept growing).
++  if constexpr (kGear == TranslationGear::kFirst) {
++    if (TranslationPoolsAtPercentOfCap(100)) {
++      cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
++      return;
++    }
++  }
+   GuestContentSnapshot content_snapshot;  // apklayer patch (0196)
+   content_snapshot.Take(pc, std::get<1>(guest_map_shadow->GetExecutableRegionSize(pc, config::kGuestPageSize)));
+   // apklayer patch (0197): the two clock reads and the worst-time CAS only in detail mode; the counters are always updated (ns = 0).
+@@ -734,6 +760,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+       HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) {
+         // apklayer patch (0194): a successor that earlier runs found cold (translated speculatively, never entered) is not pulled into the hot pool; the chain ends.
+         if (tier_memory::Enabled() && tier_memory::Lookup(next, &TierGuestHash) == tier_memory::kCold) return;
++        if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) return;  // apklayer patch (tier fix): no pulled gear-ups near the code cap
+         TranslateRegion<TranslationGear::kSecond>(next);
+       });
+     }
+@@ -801,6 +828,11 @@ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+   if (IsInterceptedGuestSymbol != nullptr && IsInterceptedGuestSymbol(pc)) {
+     return 0;
+   }
++  // apklayer patch (0149 follow-up): speculation stops near the code cap (same threshold as the gear-ups): the rest is headroom for demand
++  // translation (a full cap sends every new pc to the interpreter). Its own byte budget (speculative_translate.cc) is only 32 MB.
++  if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++    return 0;
++  }
+   TranslationCache* cache = TranslationCache::GetInstance();
+   GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
+   if (!entry) {
+@@ -976,6 +1008,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+   GuestAddr pc = state->cpu.insn_addr;
+   bool skip_heavy = false;
++  bool predictor_skip = false;  // apklayer patch (0199)+(0194): a guess, never recorded as a settle verdict
+   if (tiering::Enabled()) {
+     // apklayer patch (0147): adaptive gear-up (tiering_policy.h): defer (re-arm the counter), settle on lite, or go on to the heavy tier.
+     TranslationCache* cache = TranslationCache::GetInstance();
+@@ -999,12 +1032,25 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+     if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &pinfo) &&
+         heavy_predict::ShouldSkip(ToHostAddr<const uint32_t>(pc), pinfo.guest_size, pinfo.counter)) {
+       skip_heavy = true;
++      predictor_skip = true;
+     }
+   }
+   tier_memory::MaybeWrite();  // apklayer patch (0194): no translation lock is held here
+   hot_list::NoteHot(pc);  // apklayer patch (0156): the region is going to gear up, remember its start for the next run
+   // apklayer patch (0194): a settle forced by the heavy byte cap says nothing about the region: the second gear does not record it.
+-  g_tier_memory_no_record = skip_heavy && tiering::Enabled() && tiering::HeavyCapReached(tiering::ParamsFromConfig());
++  g_tier_memory_no_record = predictor_skip || (skip_heavy && tiering::Enabled() && tiering::HeavyCapReached(tiering::ParamsFromConfig()));
++  // apklayer patch (tier fix): the code pools are at kGearUpBackoffPercent of the cap: a gear-up only adds a second copy of the region and the headroom is for
++  // demand translation, so the lite code stays (counter to "never": the handler is not called again for 2^31 entries). Only near the cap; below it
++  // nothing changes (hot regions still settle on a counter-free lite copy as before).
++  if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++    if (TranslationCache::GetInstance()->RearmGearUp(pc, bg_gearup::kCounterNever)) {
++      if (skip_heavy && !g_tier_memory_no_record && tier_memory::Enabled()) {
++        tier_memory::Note(pc, tier_memory::kSettleLite, TierGuestHash(pc));
++      }
++      g_tier_memory_no_record = false;
++      return;
++    }
++  }
+   // apklayer patch (0173): the worker compiles; the guest thread keeps running the lite code (the counter is re-armed by Submit). False when
+   // off, no worker, or not a lite region: compile here as before. Not for kSettle: that is a cheap lite compile, done inline.
+   if (!skip_heavy && bg_gearup::Submit(pc)) {
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 820c457..e8ea5f1 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -161,6 +161,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+     }
+     CloseHostOwnedFdUnsafe(fd);
+     AdviseHugePages(exec, size);  // apklayer patch (0124): best effort, the write alias shares the memfd pages
++    AdviseHugePagesWriteAlias(write, size);  // apklayer patch (layout)
+     PrefaultInitial(static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size);  // apklayer patch (0186)
+     return ExecRegion{static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size};
+   }
+@@ -175,6 +176,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+       size};
+   // apklayer patch (0124): ask for transparent huge pages on the executable mapping. Best effort.
+   AdviseHugePages(result.begin(), size);
++  AdviseHugePagesWriteAlias(result.write_begin(), size);  // apklayer patch (layout)
+   PrefaultInitial(const_cast<uint8_t*>(result.begin()), result.write_begin(), size);  // apklayer patch (0186)
+ 
+   // region digitalis - close with the tag so the fdsan slot is left clean.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_placement.h b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+index 04c2ea5..59d2191 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_placement.h
+@@ -138,6 +138,17 @@ inline bool AdviseHugePages(const void* addr, size_t size) {
+   return madvise(reinterpret_cast<void*>(b), e - b, MADV_HUGEPAGE) == 0;
+ }
+ 
++// apklayer patch (layout): the W alias of a memfd region. shmem THP in `advise` mode decides per FAULTING vma (VM_HUGEPAGE), and the first
++// touch of every page is Install()/prefault through the write alias, so without the flag here the page cache got 4 KB pages and the
++// executable alias (advised) could never be PMD-mapped. Whole mapping (the write alias is not 2 MiB aligned; the page cache index is).
++// Follows `hugepage`.
++inline bool AdviseHugePagesWriteAlias(const void* write, size_t size) {
++  if (!GetCodePlacement().hugepage || size < kPlacementHugePageSize) {
++    return false;
++  }
++  return madvise(const_cast<void*>(write), size, MADV_HUGEPAGE) == 0;
++}
++
+ // apklayer patch (0154): the selected word ("[madvise]") of a /sys/kernel/mm/transparent_hugepage file is one of `modes`. False if unreadable.
+ inline bool ThpModeIn(const char* path, std::initializer_list<const char*> modes) {
+   const int fd = open(path, O_RDONLY | O_CLOEXEC);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 5c763a7..c5db8a4 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -343,6 +343,26 @@ void ResetAllExecRegions();
+ [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetFunctionWrapperCodePoolInstance();
+ #endif
+ 
++// apklayer patch (0149, tier fix): bytes the translation pools (default + cold + hot) hold; the same sum InstallTranslated checks against the code cap.
++inline size_t TranslationPoolsUsedBytes() {
++  size_t used = GetDefaultCodePoolInstance()->GetTotalSize() + GetColdCodePoolInstance()->GetTotalSize();
++  if (GetHotCodePoolInstance() != GetDefaultCodePoolInstance()) used += GetHotCodePoolInstance()->GetTotalSize();
++  return used;
++}
++
++// True when `extra` more bytes would pass the code cap (berberis.code_cap_mb, 0 = no cap).
++inline bool TranslationPoolsOverCap(size_t extra) {
++  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  return cap != 0 && TranslationPoolsUsedBytes() + extra > cap;
++}
++
++// True when the pools hold at least `percent` percent of the cap (never with no cap): background and duplicating work backs off here, so the
++// headroom left is for demand translation.
++inline bool TranslationPoolsAtPercentOfCap(unsigned percent) {
++  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
++  return cap != 0 && TranslationPoolsUsedBytes() >= cap / 100 * percent;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h b/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h
+index 0bbbd10..4b643f5 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_call_cache.h
+@@ -105,6 +105,9 @@ class HostCallCache {
+     return false;
+   }
+ 
++  // apklayer patch (0164, perf): moves on whenever an entry is added, replaced or dropped (memo key of the translator's PLT probe).
++  uint64_t Version() const { return (static_cast<uint64_t>(adds_.load(std::memory_order_acquire)) << 32) | epoch_.load(std::memory_order_acquire); }
++
+   // Under the TranslationCache mutex: drops the entries whose pc is in [start, end) and bumps the epoch if there were any.
+   void OnInvalidated(GuestAddr start, GuestAddr end) {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -119,7 +122,10 @@ class HostCallCache {
+     }
+   }
+ 
+-  void ClearForTesting() { OnInvalidated(0, ~GuestAddr{0}); }
++  void ClearForTesting() {
++    OnInvalidated(0, ~GuestAddr{0});
++    adds_.fetch_add(1, std::memory_order_release);  // apklayer patch (0164, perf): thread-local PLT probe memos of earlier tests are stale
++  }
+ 
+   void BumpEpochForTesting() { epoch_.fetch_add(1, std::memory_order_release); }
+ 
+@@ -139,6 +145,7 @@ class HostCallCache {
+ 
+   void Add(const HostCallDesc& desc) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    adds_.fetch_add(1, std::memory_order_release);
+     for (size_t i = 0; i < count_; i++) {
+       if (entries_[i].pc == desc.pc) {  // re-wrapped at the same address: the new function replaces the old one
+         entries_[i] = desc;
+@@ -153,6 +160,7 @@ class HostCallCache {
+   HostCallDesc entries_[kMaxEntries];
+   size_t count_ = 0;
+   std::atomic<uint32_t> epoch_{1};
++  std::atomic<uint32_t> adds_{0};
+ };
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_order.h b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+index df19c28..74bd5af 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+@@ -217,6 +217,8 @@ inline void HotOrderSampleDispatch(GuestAddr pc) {
+ 
+ // The successor of `cur` to promote next, or kNullGuestAddr. `chain_bytes` = host bytes of the chain so far (a candidate that would push
+ // it past `cap` is skipped).
++constexpr size_t kMaxCandidatePredecessors = 1024;
++
+ inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t cap) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+   HotOrderGraph* graph = HotOrderGraph::GetInstance();
+@@ -236,12 +238,25 @@ inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t
+ 
+   const uint64_t cur_count = cache->GetInvocationCounter(cur);
+   std::vector<HotOrderCandidate> candidates;
+-  std::unordered_set<GuestAddr> seen;  // apklayer patch (0210): was a vector with std::find (O(n^2))
+-  seen.reserve(targets.size());
++  const uint64_t threshold = GetGearSwitchThreshold();
++  const uint64_t min_weight = threshold / 8 > 8 ? threshold / 8 : 8;
++  // apklayer patch (0210): was a vector with std::find (O(n^2)). Up to 32 targets are deduplicated on the stack (no malloc
++  // per gear-up), more with a hash set.
++  GuestAddr seen_small[32];
++  size_t seen_small_n = 0;
++  std::unordered_set<GuestAddr> seen_big;
++  const bool use_big = targets.size() > 32;
++  if (use_big) seen_big.reserve(targets.size());
+   for (GuestAddr t : targets) {
+-    if (t == cur || t == kNullGuestAddr || !seen.insert(t).second) {
++    if (t == cur || t == kNullGuestAddr) {
+       continue;
+     }
++    if (use_big) {
++      if (!seen_big.insert(t).second) continue;
++    } else {
++      if (std::find(seen_small, seen_small + seen_small_n, t) != seen_small + seen_small_n) continue;
++      seen_small[seen_small_n++] = t;
++    }
+     uint32_t count = 0;
+     uint32_t host_size = 0;
+     if (graph->IsPromoted(t) || !cache->GetGearUpCandidate(t, &count, &host_size)) {
+@@ -250,10 +265,22 @@ inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t
+     if (chain_bytes + host_size > cap) {
+       continue;
+     }
++    // apklayer patch (0210): weight <= count + the sampled part (sum >= cur_count), so a target below min_weight can never be picked: skip its
++    // Predecessors scan (a shared callee has thousands of sites) and the per-predecessor cache locks.
++    uint64_t sampled_part = 0;
++    for (auto& s : sampled) {
++      if (s.first == t) sampled_part += uint64_t{s.second} * HotOrderGraph::kSamplePeriod;
++    }
++    if (uint64_t{count} + sampled_part < min_weight) {
++      continue;
++    }
+     // Entries of t come from its static predecessors in proportion to their own counters; this edge gets cur's share.
+     std::vector<GuestAddr> preds;
+     if (RegionChains::IsActive()) {
+-      RegionChains::GetInstance()->Predecessors(t, &preds);
++      RegionChains::GetInstance()->Predecessors(t, &preds, kMaxCandidatePredecessors);
++    }
++    if (preds.size() > kMaxCandidatePredecessors) {
++      continue;  // stall fix (round 5): a shared helper with thousands of callers is not pulled behind one of them (each pred costs a shard lock + map lookup below)
+     }
+     uint64_t sum = 0;
+     bool cur_is_pred = false;
+@@ -274,8 +301,6 @@ inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t
+     }
+     candidates.push_back({t, weight, in_total});
+   }
+-  const uint64_t threshold = GetGearSwitchThreshold();
+-  const uint64_t min_weight = threshold / 8 > 8 ? threshold / 8 : 8;
+   int pick = HotOrderPickDominant(candidates, min_weight);
+   return pick < 0 ? kNullGuestAddr : candidates[pick].pc;
+ }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index 69390bd..f15076a 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -146,7 +146,16 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+     pages = map->Add(code, size, &pb, &pe);
+   }
+   if (pages && cfg.cold) {
+-    madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
++    // apklayer patch (0210): the merged range can span megabytes of already advised pages; a page that became whole-dead just
++    // now contains a byte of the new copy or of the (< kMergeGap) padding next to it, so advise only the pages around [code, code + size).
++    // Every gear-up used to re-advise the whole merged range (a syscall walking all of it, under the cache's global lock).
++    const uintptr_t lo = (code - (code < DeadRangeMap::kMergeGap ? code : DeadRangeMap::kMergeGap)) & ~(DeadRangeMap::kPage - 1);
++    const uintptr_t hi = (code + size + DeadRangeMap::kMergeGap + DeadRangeMap::kPage - 1) & ~(DeadRangeMap::kPage - 1);
++    pb = std::max(pb, lo);
++    pe = std::min(pe, hi);
++    if (pe > pb) {
++      madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
++    }
+   }
+ }
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 54739d9..8a2b5dc 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -51,6 +51,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
++#include <deque>
+ #include <map>
+ #include <iterator>
+ #include <memory>
+@@ -112,11 +113,13 @@ class RegionChains {
+ 
+   // The region at `pc` (covering guest_size bytes) is published with host code [code, code + host_size). Called under the cache lock.
+   void OnPublished(GuestAddr pc, uint32_t guest_size, bool chainable, HostCodeAddr code, uint32_t host_size) {
+-    std::lock_guard<std::mutex> lock(mutex_);
++    // apklayer patch (0211): CollectFresh only reads this thread's own pending list and the new code, so it (and its make_shared allocations)
++    // runs before the global mutex is taken.
+     std::vector<SitePtr> fresh;
++    CollectFresh(pc, code, host_size, &fresh);
++    std::lock_guard<std::mutex> lock(mutex_);
+     RetireSources(pc);  // apklayer patch (0201)
+     // 1. The sites this thread installed since its last publication, inside this region's code, become its sites.
+-    CollectFresh(pc, code, host_size, &fresh);
+     if (!fresh.empty()) {
+       Source& source = sources_.emplace(pc, Source{})->second;
+       source.guest_size = guest_size;
+@@ -164,18 +167,38 @@ class RegionChains {
+   }
+ 
+   // apklayer patch (0187): the guest pcs of the regions that have a site going to `target`.
+-  void Predecessors(GuestAddr target, std::vector<GuestAddr>* out) {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    auto* list = by_target_.Find(target);
+-    if (list == nullptr) {
+-      return;
+-    }
++  // max_out: stop (leaving out->size() > max_out) once more predecessors than that were found, so a target with ten thousand callers does not
++  // cost a full list copy under mutex_ nor a long hash pass (stall fix, round 5; the caller skips such a candidate).
++  void Predecessors(GuestAddr target, std::vector<GuestAddr>* out, size_t max_out = SIZE_MAX) {
+     // apklayer patch (0210): duplicates removed with a hash set, not std::find over `out` (O(n^2) per call for a target with thousands of
+     // sites, under the global lock, on every gear-up promotion: 24% of the Endfield main thread in the profile). First occurrence order kept.
++    // apklayer patch (0211): the lock covers only a copy of the live sources (consecutive repeats dropped: the sites of one region are
++    // adjacent in the list); the hash set and its allocations run after the global mutex is released.
++    std::vector<GuestAddr> raw;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      auto* list = by_target_.Find(target);
++      if (list == nullptr) {
++        return;
++      }
++      raw.reserve(list->size());
++      for (auto& site : *list) {
++        if (!site->dead && (raw.empty() || raw.back() != site->source)) {
++          raw.push_back(site->source);
++          if (raw.size() > max_out) {
++            break;
++          }
++        }
++      }
++    }
+     std::unordered_set<GuestAddr> seen(out->begin(), out->end());
+-    for (auto& site : *list) {
+-      if (!site->dead && seen.insert(site->source).second) {
+-        out->push_back(site->source);
++    seen.reserve(seen.size() + raw.size());
++    for (GuestAddr source : raw) {
++      if (seen.insert(source).second) {
++        out->push_back(source);
++        if (out->size() > max_out) {
++          return;
++        }
+       }
+     }
+   }
+@@ -320,6 +343,7 @@ class RegionChains {
+   }
+ 
+   // ---- apklayer patch (0163): region entry-state cache ----
++  static constexpr unsigned kMaxSpecBuildsPerPc = 6;           // apklayer patch (0163): over the whole run
+   static constexpr unsigned kMaxSpecVersions = 2;               // per guest pc, besides the generic code
+   static constexpr uint64_t kSpecBudgetBytes = 16ull << 20;    // host code of all specialised versions together (cumulative)
+ 
+@@ -375,6 +399,13 @@ class RegionChains {
+       if (key_id == 0 || HasVersion(request.pc, key_id)) {
+         continue;
+       }
++      // apklayer patch (0163): lifetime cap of builds per guest pc (republications forget the versions and the requests; a pc that keeps being
++      // invalidated and republished must not be specialised forever).
++      uint8_t& built = spec_built_[request.pc];
++      if (built >= kMaxSpecBuildsPerPc) {
++        continue;
++      }
++      built++;
+       job->pc = request.pc;
+       job->key = key;
+       job->key_id = key_id;
+@@ -390,9 +421,9 @@ class RegionChains {
+   // changed meanwhile, limit reached); the code is then never entered. Called WITHOUT the cache lock (the translating thread), so the checks
+   // are repeated here under the registry mutex: OnPublished/OnInvalidated of the generic code take the same mutex.
+   bool OnSpecPublished(const SpecJob& job, uint32_t guest_size, HostCodeAddr code, uint32_t host_size) {
+-    std::lock_guard<std::mutex> lock(mutex_);
+     std::vector<SitePtr> fresh;
+-    CollectFresh(job.pc, code, host_size, &fresh);  // the sites of the new code are its own either way; dead ones are never patched
++    CollectFresh(job.pc, code, host_size, &fresh);  // the sites of the new code are its own either way; dead ones are never patched (apklayer patch 0211: before the mutex)
++    std::lock_guard<std::mutex> lock(mutex_);
+     auto pub = published_.find(job.pc);
+     auto& versions = specs_[job.pc];
+     const bool ok = pub != published_.end() && pub->second.chainable && pub->second.code == job.generic_code &&
+@@ -593,11 +624,22 @@ class RegionChains {
+   void Apply(std::vector<SitePtr>* sites, bool flush = true) {
+     const bool defer = ChainBatchEnabled();
+     size_t kept = 0;
++    // apklayer patch (0211): the sites of one list share their target: one published_ lookup per list, not one (and one in CommitChain) per site
++    // (a std::map of ~1M regions: ~20 cache missing nodes each, for thousands of sites per hot target on every gear-up, under the global mutex).
++    GuestAddr cached_target = 0;
++    bool have_cache = false;
++    const Published* pub = nullptr;
+     for (auto& site : *sites) {
+       if (site->dead || site->retired) {
+         continue;
+       }
+-      Apply(site.get(), defer);
++      if (!have_cache || site->target != cached_target) {
++        auto it = published_.find(site->target);
++        pub = it != published_.end() ? &it->second : nullptr;
++        cached_target = site->target;
++        have_cache = true;
++      }
++      ApplyWith(site.get(), defer, pub);
+       (*sites)[kept++] = site;
+     }
+     sites->resize(kept);
+@@ -612,8 +654,17 @@ class RegionChains {
+       return;
+     }
+     auto it = published_.find(site->target);
+-    if (it != published_.end() && it->second.chainable) {
+-      const HostCodeAddr code = ChooseTarget(site, it->second.code);  // apklayer patch (0163): a version specialised for the site's facts
++    ApplyWith(site, defer, it != published_.end() ? &it->second : nullptr);
++  }
++
++  // apklayer patch (0211): Apply with the published_ entry of site->target already looked up (nullptr = none).
++  void ApplyWith(Site* site, bool defer, const Published* pub) {
++    if (site->pending) {
++      return;
++    }
++    if (pub != nullptr && pub->chainable) {
++      const HostCodeAddr code = ChooseTarget(site, pub->code);  // apklayer patch (0163): a version specialised for the site's facts
++      const bool spec = code != pub->code;
+       const bool want_nop = FallsThrough(site, code);  // apklayer patch (0203)
+       if (site->chained && site->chained_to == code && site->nopped == want_nop) {
+         return;
+@@ -622,22 +673,22 @@ class RegionChains {
+       // apklayer patch (0203): the nop form (and leaving it) is patched immediately even in a batch (PatchJmp5 is its own atomic 8-byte store, not a
+       // PatchU32Many item): a site is therefore never `pending` while nopped, and Flush only ever sees plain rel32 sites.
+       if (want_nop && TryNop(site, code)) {
+-        CommitChain(site, code);
++        CommitChain(site, code, spec);
+         return;
+       }
+       if (disp == static_cast<int32_t>(disp)) {
+         if (site->nopped) {
+           if (ExecRegion::PatchJmp5(site->disp - 1, /* nop */ false, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+             site->nopped = false;
+-            CommitChain(site, code);
++            CommitChain(site, code, spec);
+             return;
+           }
+         } else if (defer) {
+-          Queue(site, static_cast<uint32_t>(static_cast<int32_t>(disp)), code, /* unchain */ false);
++          Queue(site, static_cast<uint32_t>(static_cast<int32_t>(disp)), code, spec, /* unchain */ false);
+           return;
+         }
+         else if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+-          CommitChain(site, code);
++          CommitChain(site, code, spec);
+           return;
+         }
+       }
+@@ -680,18 +731,18 @@ class RegionChains {
+     return false;
+   }
+ 
+-  void CommitChain(Site* site, HostCodeAddr code) {
+-    auto it = published_.find(site->target);
++  // apklayer patch (0211): `spec` (the code is a specialised version, not the published generic one) is decided by the caller, no map lookup here.
++  void CommitChain(Site* site, HostCodeAddr code, bool spec) {
+     if (!site->chained) stats_.live++;
+     site->chained = true;
+     site->chained_to = code;
+     stats_.chains++;
+-    if (it != published_.end() && code != it->second.code) stats_.spec_chains++;
++    if (spec) stats_.spec_chains++;
+   }
+ 
+-  void Queue(Site* site, uint32_t value, HostCodeAddr code, bool unchain) {
++  void Queue(Site* site, uint32_t value, HostCodeAddr code, bool spec, bool unchain) {
+     site->pending = true;
+-    ops_.push_back(Op{site, value, code, unchain});
++    ops_.push_back(Op{site, value, code, unchain, spec});
+   }
+ 
+   // Writes the queued patches: one pass sorted by address (same cache line / page together), one alias lock. A chain that cannot be made
+@@ -718,7 +769,7 @@ class RegionChains {
+         }
+         CommitUnchain(op.site);
+       } else if (ok[i]) {
+-        CommitChain(op.site, op.code);
++        CommitChain(op.site, op.code, op.spec);
+       } else {
+         stats_.refused++;
+         Unchain(op.site);
+@@ -741,7 +792,7 @@ class RegionChains {
+       return;
+     }
+     if (defer) {
+-      Queue(site, static_cast<uint32_t>(site->orig_disp), 0, /* unchain */ true);
++      Queue(site, static_cast<uint32_t>(site->orig_disp), 0, false, /* unchain */ true);
+       return;
+     }
+     if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
+@@ -766,50 +817,78 @@ class RegionChains {
+   class TargetTable {
+    public:
+     std::vector<SitePtr>* Find(GuestAddr pc) {
+-      if (slots_.empty()) return nullptr;
+-      for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
+-        if (slots_[i].used && slots_[i].pc == pc) return &slots_[i].sites;
+-        if (!slots_[i].used) return nullptr;
+-      }
++      const Slot* slot = Probe(slots_, mask_, pc);
++      if (slot == nullptr && !old_.empty()) slot = Probe(old_, old_mask_, pc);  // not migrated yet
++      return slot != nullptr ? &lists_[slot->index] : nullptr;
+     }
+-    // Creates the entry if needed (may move every list: no pointer from Find/Get may be held across a Get).
++    // Creates the entry if needed. The lists live in a deque, so a pointer from Find/Get stays valid across later Gets (also across a growth).
+     std::vector<SitePtr>& Get(GuestAddr pc) {
+-      if (count_ * 2 >= slots_.size()) Grow();
+-      for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
+-        if (slots_[i].used && slots_[i].pc == pc) return slots_[i].sites;
+-        if (!slots_[i].used) {
+-          slots_[i].used = true;
+-          slots_[i].pc = pc;
+-          count_++;
+-          return slots_[i].sites;
++      // apklayer patch (0201, stall fix): the growth is incremental. The old doubling rehash of 1M+ slots (each a 40-byte slot with a vector, 80-160 MB
++      // zero-filled and moved) ran in one go under mutex_ and the cache lock: 0.2-2 s stalls of every thread that translates or fills an
++      // indirect cache, at each doubling (up_s=40, 150-200 in the Endfield telemetry). Now a slot is 16 bytes (pc, index into lists_) and
++      // kMigrateStep old slots move on every Get; lookups probe the new table, then the old one.
++      if (!old_.empty()) Migrate(kMigrateStep);
++      if (const Slot* slot = Probe(slots_, mask_, pc)) return lists_[slot->index];
++      if (!old_.empty()) {
++        if (const Slot* slot = Probe(old_, old_mask_, pc)) {
++          const uint32_t index = slot->index;
++          Insert(pc, index);
++          return lists_[index];
+         }
+       }
++      if (count_ * 2 >= slots_.size()) StartGrow();
++      lists_.emplace_back();
++      Insert(pc, static_cast<uint32_t>(lists_.size() - 1));
++      count_++;
++      return lists_.back();
+     }
+ 
+    private:
+     struct Slot {
+       GuestAddr pc = 0;
++      uint32_t index = 0;
+       bool used = false;
+-      std::vector<SitePtr> sites;
+     };
++    static constexpr size_t kMigrateStep = 8;
+     static size_t Hash(GuestAddr pc) { return static_cast<size_t>(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 20); }
+-    void Grow() {
+-      std::vector<Slot> old;
+-      old.swap(slots_);
+-      slots_.resize(old.empty() ? 1024 : old.size() * 2);
+-      mask_ = slots_.size() - 1;
+-      for (Slot& slot : old) {
+-        if (!slot.used) continue;
+-        for (size_t i = Hash(slot.pc) & mask_;; i = (i + 1) & mask_) {
+-          if (!slots_[i].used) {
+-            slots_[i] = std::move(slot);
+-            break;
+-          }
++    static const Slot* Probe(const std::vector<Slot>& table, size_t mask, GuestAddr pc) {
++      if (table.empty()) return nullptr;
++      for (size_t i = Hash(pc) & mask;; i = (i + 1) & mask) {
++        if (table[i].used && table[i].pc == pc) return &table[i];
++        if (!table[i].used) return nullptr;
++      }
++    }
++    void Insert(GuestAddr pc, uint32_t index) {
++      for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
++        if (!slots_[i].used) {
++          slots_[i] = Slot{pc, index, true};
++          return;
+         }
+       }
+     }
++    // Moves up to `n` slots of the old table (finishing the growth when it is empty). A pc already inserted by Get is skipped.
++    void Migrate(size_t n) {
++      while (n-- > 0 && migrated_ < old_.size()) {
++        const Slot& slot = old_[migrated_++];
++        if (slot.used && Probe(slots_, mask_, slot.pc) == nullptr) Insert(slot.pc, slot.index);
++      }
++      if (migrated_ >= old_.size()) {
++        std::vector<Slot>().swap(old_);
++        migrated_ = 0;
++      }
++    }
++    void StartGrow() {
++      if (!old_.empty()) Migrate(old_.size());  // cannot happen with kMigrateStep (see Get), but never nest two growths
++      old_.swap(slots_);
++      old_mask_ = mask_;
++      migrated_ = 0;
++      slots_.assign(old_.empty() ? 1024 : old_.size() * 2, Slot{});
++      mask_ = slots_.size() - 1;
++    }
+     std::vector<Slot> slots_;
+-    size_t mask_ = 0;
++    std::vector<Slot> old_;  // the table being migrated (empty when no growth is in progress)
++    std::deque<std::vector<SitePtr>> lists_;
++    size_t mask_ = 0, old_mask_ = 0, migrated_ = 0;
+     size_t count_ = 0;
+   };
+ 
+@@ -818,6 +897,7 @@ class RegionChains {
+     uint32_t value;
+     HostCodeAddr code;
+     bool unchain;
++    bool spec = false;  // apklayer patch (0211)
+   };
+ 
+   std::mutex mutex_;
+@@ -836,6 +916,7 @@ class RegionChains {
+   std::atomic<bool> has_requests_{false};            // apklayer patch (0197)
+   std::vector<SpecRequest> requests_;                // versions asked for by Apply, taken by TakeSpecJob
+   std::set<uint64_t> asked_;                         // (pc << 16 | facts id) already requested
++  std::map<GuestAddr, uint8_t> spec_built_;           // apklayer patch (0163): pc -> versions built so far (lifetime cap)
+   uint64_t spec_bytes_ = 0;                          // host bytes of all versions installed so far
+ };
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index 1e5557a..308eaf3 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -100,7 +100,12 @@ class TranslationDenseTable {
+   static constexpr uint32_t kEntriesPerLine = 4;
+   static constexpr uint32_t kProbeLines = 3;  // an entry lives in its home line or one of the next kProbeLines - 1 (generated stub probes all)
+   static constexpr uint32_t kInitialLines = 256;  // 16 KB, up to 512 entries before the first growth
+-  static constexpr uint32_t kMaxLines = 1u << 18;  // 16 MB, up to 524288 entries; beyond that the slow path serves the rest
++  // apklayer patch (perf round 4): 1 << 19 lines (32 MB, growth stops there, entries keep filling it up to 2M). Endfield publishes ~1.28 M
++  // distinct lite regions; with the old 16 MB cap (524288 entries) over half of the pcs overflowed and every indirect dispatch to one of them paid the
++  // miss stub (11 probes + the sparse walk) on top of the inline probe. The last growth (16 -> 32 MB) copies ~524k entries in two sequential streams
++  // (the new home line is the old one or old + lines) and zero/empty-fills 32 MB: ~10-30 ms under the cache lock, once, while the game loads. RSS: 32 MB
++  // table + ~32 MB of emptied retired tables. Not presized: every process (zygote children, small apps) would pay 32 MB.
++  static constexpr uint32_t kMaxLines = 1u << 19;
+   static constexpr size_t kMaxRetired = 16;
+   // Hash: (pc * kHashMul) >> 32 selects the line. The generated code multiplies with the sign-extended imm32 kHashMulImm.
+   static constexpr int32_t kHashMulImm = static_cast<int32_t>(0x9E3779B1u);
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 4518ce9..d90bf82 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -632,6 +632,16 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+   // apklayer patch (0185): the dense table is cleared for exactly the entries visited below, before their real slot changes.
+   TranslationDenseTable* dense = this == GetInstance() ? TranslationDenseTable::GetInstanceForHooks() : nullptr;
+ 
++  // apklayer patch (0207 perf): the slow path is taken whenever any thread translates (translating_count_ != 0), at the rate of the guest's cache flushes
++  // (20k/s in Unity), and walks 16 maps instead of one. Every entry whose slot ever showed code or a wrapper (live, wrapping, parked, mirrored in the dense
++  // table), and every placeholder AddUnsafe inserted, marked its pages (sticky bitmap, 0196) before the slot changed: AddUnsafe, SetTranslatedAndUnlock,
++  // PublishGearUp (0171 hot relocation and the 0185 mirror go through it), RevalidateAndUnlock, the wrap path (AddUnsafe), and no other site stores code
++  // into a slot. An entry overlapping [start, end) shares a marked page with it, so no marked page = nothing to visit. Evaluated with every lock held (no
++  // mark can appear meanwhile). Entries being translated were already switched to kEntryInvalidating above (all that the walk would do to them).
++  if (RevalidateEnabled() && !AnyCodePage(start, end)) {
++    return false;
++  }
++
+   for (auto& shard : shards_) {
+   auto& guest_entries = shard.guest_entries;
+   auto first = start <= max_guest_size_ ? guest_entries.begin() : guest_entries.upper_bound(start - max_guest_size_);

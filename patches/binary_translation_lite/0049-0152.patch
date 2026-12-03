@@ -1,0 +1,299 @@
+From 6ea8b04f7ad05e5d0e5a3833591dcbadefc2ed02 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0152
+
+---
+ .../assembler/instructions/insn_def_x86.json  |   5 +
+ .../differential_fuzz_tests.cc                |  58 ++++++----
+ .../arm64_to_x86_64/lite_translator.h         |   2 +
+ .../lite_translator_crypto.inc                |   2 +
+ .../lite_translator_crypto_shani.inc          | 107 ++++++++++++++++++
+ .../lite_translator/lite_translate_region.h   |  17 +++
+ 6 files changed, 170 insertions(+), 21 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto_shani.inc
+
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 515acf9..d8cd2d6 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -433,6 +433,9 @@
+         "Punpcklqdq": { "opcodes": [ "66", "0F", "6C" ] },
+         "Punpcklwd": { "opcodes": [ "66", "0F", "61" ] },
+         "Pxor": { "dependency_breaking": "true", "opcodes": [ "66", "0F", "EF" ] },
++        "Sha256msg1": { "opcodes": [ "0F", "38", "CC" ] },
++        "Sha256msg2": { "opcodes": [ "0F", "38", "CD" ] },
++        "Sha256rnds2": { "opcodes": [ "0F", "38", "CB" ] },
+         "Subpd": { "opcodes": [ "66", "0F", "5C" ] },
+         "Subps": { "opcodes": [ "0F", "5C" ] },
+         "Unpckhpd": { "opcodes": [ "66", "0F", "15" ] },
+@@ -2183,7 +2186,9 @@
+     },
+     {
+       "encodings": {
++        "Palignr": { "feature": "SSSE3", "opcodes": [ "66", "0F", "3A", "0F" ] },
+         "Pclmulqdq": { "feature": "CLMUL", "opcodes": [ "66", "0F", "3A", "44" ] },
++        "Sha1rnds4": { "opcodes": [ "0F", "3A", "CC" ] },
+         "Shufpd": { "opcodes": [ "66", "0F", "C6" ] },
+         "Shufps": { "opcodes": [ "0F", "C6" ] }
+       },
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index d082215..a73920e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -67,6 +67,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/platform.h"  // apklayer patch (0152): host_platform::kHasSHA
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -1216,37 +1217,52 @@ TEST_F(Arm64DifferentialFuzz, MrsFpcr) {
+ // point; inputs are fully random V-registers. The lite lowering stages the
+ // working state in ThreadState scratch, so this also exercises that the scratch
+ // round-trip reconstructs the exact result.
++// apklayer patch (0152): SHA-1 and SHA-256 lite-vs-interpreter with the host SHA-NI lowering (override 1; skipped when the host has no SHA
++// extension) and with the scalar lowering (override 0). Inputs are fully random V-registers, so every form is bit-exact against the
++// interpreter's from-scratch FIPS 180 reference.
+ TEST_F(Arm64DifferentialFuzz, Sha256) {
+-  Seed(0x54A25611ULL);
+-  const int kIters = 3000 * FuzzScale();
+   struct Form { uint32_t base; bool three; };
+   static const Form kForms[] = {
+       {0x5E004000u, true},   // sha256h   (opcode 100)
+       {0x5E005000u, true},   // sha256h2  (opcode 101)
+       {0x5E006000u, true},   // sha256su1 (opcode 110)
+       {0x5E282800u, false},  // sha256su0 (opcode 10)
++      {0x5E000000u, true},   // sha1c     (opcode 000)
++      {0x5E001000u, true},   // sha1p     (opcode 001)
++      {0x5E002000u, true},   // sha1m     (opcode 010)
++      {0x5E003000u, true},   // sha1su0   (opcode 011)
++      {0x5E280800u, false},  // sha1h     (opcode 00)
++      {0x5E281800u, false},  // sha1su1   (opcode 01)
+   };
+-  int compared = 0;
+-  for (int iter = 0; iter < kIters; iter++) {
+-    const Form& f = kForms[Rnd() % 4];
+-    const int rd = static_cast<int>(Rnd() % 32);
+-    const int rn = static_cast<int>(Rnd() % 32);
+-    const int rm = static_cast<int>(Rnd() % 32);
+-    uint32_t enc = f.base | static_cast<uint32_t>(rd) | (static_cast<uint32_t>(rn) << 5);
+-    if (f.three) enc |= (static_cast<uint32_t>(rm) << 16);
+-    uint32_t code[1] = {enc};
+-    InitState in = RandomInit();
+-    std::string desc;
+-    Result r = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
+-    if (r == kDeclined) continue;
+-    compared++;
+-    if (r == kDiverge) {
+-      ADD_FAILURE() << "iter " << iter << " enc=0x" << std::hex << enc << " " << desc;
+-      return;
++  for (int mode = 1; mode >= 0; mode--) {
++    if (mode == 1 && !host_platform::kHasSHA) continue;
++    LiteShaNiOverride() = mode;
++    Seed(0x54A25611ULL);
++    const int kIters = 3000 * FuzzScale();
++    int compared = 0;
++    for (int iter = 0; iter < kIters; iter++) {
++      const Form& f = kForms[Rnd() % 10];
++      const int rd = static_cast<int>(Rnd() % 32);
++      const int rn = static_cast<int>(Rnd() % 32);
++      const int rm = static_cast<int>(Rnd() % 32);
++      uint32_t enc = f.base | static_cast<uint32_t>(rd) | (static_cast<uint32_t>(rn) << 5);
++      if (f.three) enc |= (static_cast<uint32_t>(rm) << 16);
++      uint32_t code[1] = {enc};
++      InitState in = RandomInit();
++      std::string desc;
++      Result r = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
++      if (r == kDeclined) continue;
++      compared++;
++      if (r == kDiverge) {
++        LiteShaNiOverride() = -1;
++        ADD_FAILURE() << "sha_ni=" << mode << " iter " << iter << " enc=0x" << std::hex << enc << " " << desc;
++        return;
++      }
+     }
++    fprintf(stderr, "lite Sha (sha_ni=%d): compared=%d/%d\n", mode, compared, kIters);
++    EXPECT_GT(compared, 300) << "lite accepted too few SHA encodings";
+   }
+-  fprintf(stderr, "lite Sha256: compared=%d/%d\n", compared, kIters);
+-  EXPECT_GT(compared, 300) << "lite accepted too few SHA-256 encodings";
++  LiteShaNiOverride() = -1;
+ }
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 2a96272..6ea55fd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -384,6 +384,8 @@ class LiteTranslator {
+ #include "lite_translator_simd_three_diff_perm.inc"
+   // cryptographic extension (SHA/SM3/SM4/AES) handlers (see lite_translator_crypto.inc).
+ #include "lite_translator_crypto.inc"
++  // apklayer patch (0152): SHA-1 / SHA-256 via the host SHA-NI instructions.
++#include "lite_translator_crypto_shani.inc"
+   // SIMD multi/single structure load/store (LD1/ST1 ...) handlers (see lite_translator_simd_struct_ldst.inc).
+ #include "lite_translator_simd_struct_ldst.inc"
+   // integer carry, one-source, extract, cond-compare, exclusive/atomic handlers (see lite_translator_int_carry_excl.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+index e8fba79..e9bcf5b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+@@ -158,6 +158,7 @@
+ 
+   void CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
+     if (opcode > 0b110) { Undefined(); return; }
++    if (TryCryptoSha3RegNi(rd, rn, rm, opcode)) return;  // apklayer patch (0152)
+     const int32_t vd_off = VRegOffset(rd);
+     const int32_t vn_off = VRegOffset(rn);
+     const int32_t vm_off = VRegOffset(rm);
+@@ -333,6 +334,7 @@
+ 
+   void CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcode) {
+     if (opcode > 0b10) { Undefined(); return; }
++    if (TryCryptoSha2RegNi(rd, rn, opcode)) return;  // apklayer patch (0152)
+     const int32_t vd_off = VRegOffset(rd);
+     const int32_t vn_off = VRegOffset(rn);
+     SimdRegister xtmp = AllocTempSimdReg();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto_shani.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto_shani.inc
+new file mode 100644
+index 0000000..53fce87
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto_shani.inc
+@@ -0,0 +1,107 @@
++/*
++ * apklayer patch (0152): SHA-1 / SHA-256 instructions on the host SHA-NI instructions (and SHA1SU0 on plain SSE).
++ *
++ * Included inside class LiteTranslator after lite_translator_crypto.inc. The scalar lowerings there stay as the fallback: each Try... returns
++ * false (nothing emitted) when the switch is off (LiteShaNiEnabled) or the host has no SHA extension, and the caller continues with them.
++ * Like the scalar code these read and write ThreadState (the XMM map flushes/invalidates around the instruction through ClassifySimdInsn),
++ * and read every input before the first write of Vd, so rd == rn / rd == rm are fine.
++ *
++ * Lane order: ARM keeps a, b, c, d in lanes 0..3; the x86 instructions keep A in the top dword (ABCD / ABEF / CDGH are named high to low).
++ *   SHA256H  / H2 : four rounds with wk = Vm. SHA256RNDS2 does two rounds from CDGH (dest) and ABEF (src) with WK in the low two dwords of
++ *                   the implicit xmm0 and leaves the new ABEF in dest, so the pair (dest=CDGH, src=ABEF; xmm0 >> 64; dest=ABEF', src=CDGH')
++ *                   ends with ABEF = the state after four rounds and CDGH' = the state after two, i.e. CDGH of four (new CDGH is the old ABEF).
++ *                   ABEF = {Y1, Y0, X1, X0} (SHUFPS 0x11 of Y, X), CDGH = {Y3, Y2, X3, X2} (0xBB); the results go back with the same two
++ *                   shuffles (abcd = {A, B, C, D} = SHUFPS(ABEF, CDGH, 0xBB), efgh = SHUFPS(ABEF, CDGH, 0x11)). H: X = Vd, Y = Vn, result abcd;
++ *                   H2: X = Vn, Y = Vd, result efgh.
++ *   SHA256SU0     : SHA256MSG1(Vd, Vn) (W0..W3 + sigma0(W1..W4), W4 = Vn lane 0).
++ *   SHA256SU1     : SHA256MSG2 on {d0+n1, d1+n2, d2+n3, d3+m0} (PALIGNR of m:n by 4 bytes, plus Vd) with Vm (W14, W15 = m2, m3).
++ *   SHA1C/P/M     : SHA1RNDS4 (imm = 0 choose, 1 parity, 2 majority) on the reversed Vd, with the reversed Vm and e = Vn lane 0 added into its
++ *                   top dword (the x86 instruction folds e into the first round only). Results reversed back.
++ *   SHA1SU0       : {d2, d3, n0, n1} ^ Vd ^ Vm.
++ * SHA256RNDS2 names xmm0 as an implicit operand, which may hold a mapped guest register: it is saved to and restored from the scratch area
++ * (intrinsics_scratch_area, also used by the scalar lowerings, never live across guest instructions). The temporaries come from the back of
++ * the XMM pool, never xmm0 for the three taken here.
++ */
++
++  bool TryCryptoSha3RegNi(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
++    if (!LiteShaNiEnabled()) return false;
++    if (opcode != 0b011 && !host_platform::kHasSHA) return false;
++    if (opcode == 0b110 && !host_platform::kHasSSSE3) return false;  // PALIGNR (every SHA host has it)
++    const int32_t vd_off = VRegOffset(rd);
++    const int32_t vn_off = VRegOffset(rn);
++    const int32_t vm_off = VRegOffset(rm);
++    auto m = [](int32_t off) { return Assembler::Operand{.base = Assembler::rbp, .disp = off}; };
++    SimdRegister x0 = AllocTempSimdReg();
++    SimdRegister x1 = AllocTempSimdReg();
++    SimdRegister x2 = AllocTempSimdReg();
++    if (!success()) return true;
++    CHECK(x0 != Assembler::xmm0 && x1 != Assembler::xmm0 && x2 != Assembler::xmm0);
++
++    if (opcode == 0b011) {  // SHA1SU0
++      as_.Movdqu(x0, m(vd_off));
++      as_.Movdqu(x1, m(vn_off));
++      as_.Movdqa(x2, x0);
++      as_.Shufpd(x2, x1, static_cast<int8_t>(0x01));  // {d2, d3, n0, n1}
++      as_.Pxor(x2, x0);
++      as_.Movdqu(x1, m(vm_off));
++      as_.Pxor(x2, x1);
++      as_.Movdqu(m(vd_off), x2);
++      return true;
++    }
++    if (opcode <= 0b010) {  // SHA1C / SHA1P / SHA1M
++      as_.Movdqu(x0, m(vd_off));
++      as_.Pshufd(x0, x0, static_cast<int8_t>(0x1B));  // {d, c, b, a}
++      as_.Movdqu(x1, m(vm_off));
++      as_.Pshufd(x1, x1, static_cast<int8_t>(0x1B));  // {w3, w2, w1, w0}
++      as_.Movdqu(x2, m(vn_off));
++      as_.Pslldq(x2, int8_t{12});                      // {e, 0, 0, 0}
++      as_.Paddd(x1, x2);                               // w0 + e in the top dword
++      as_.Sha1rnds4(x0, x1, static_cast<int8_t>(opcode));
++      as_.Pshufd(x0, x0, static_cast<int8_t>(0x1B));
++      as_.Movdqu(m(vd_off), x0);
++      return true;
++    }
++    if (opcode == 0b110) {  // SHA256SU1
++      as_.Movdqu(x0, m(vn_off));
++      as_.Movdqu(x1, m(vm_off));
++      as_.Movdqa(x2, x1);
++      as_.Palignr(x2, x0, static_cast<int8_t>(4));  // {n1, n2, n3, m0}
++      as_.Movdqu(x0, m(vd_off));
++      as_.Paddd(x2, x0);                            // {d0+n1, d1+n2, d2+n3, d3+m0}
++      as_.Sha256msg2(x2, x1);
++      as_.Movdqu(m(vd_off), x2);
++      return true;
++    }
++    // SHA256H (100): X = Vd, Y = Vn, result abcd; SHA256H2 (101): X = Vn, Y = Vd, result efgh.
++    const int32_t vx = (opcode == 0b100) ? vd_off : vn_off;
++    const int32_t vy = (opcode == 0b100) ? vn_off : vd_off;
++    as_.Movdqu(x0, m(vx));
++    as_.Movdqu(x1, m(vy));
++    as_.Movdqa(x2, x1);
++    as_.Shufps(x1, x0, static_cast<int8_t>(0x11));  // x1 = ABEF
++    as_.Shufps(x2, x0, static_cast<int8_t>(0xBB));  // x2 = CDGH
++    constexpr int32_t kSave = offsetof(ThreadState, intrinsics_scratch_area);
++    as_.Movdqu(m(kSave), Assembler::xmm0);
++    as_.Movdqu(Assembler::xmm0, m(vm_off));
++    as_.Sha256rnds2(x2, x1);                        // rounds 0, 1 (WK lanes 0, 1): x2 = ABEF after two
++    as_.Pshufd(Assembler::xmm0, Assembler::xmm0, static_cast<int8_t>(0x0E));
++    as_.Sha256rnds2(x1, x2);                        // rounds 2, 3: x1 = ABEF after four, x2 = CDGH after four
++    as_.Movdqu(Assembler::xmm0, m(kSave));
++    as_.Shufps(x1, x2, static_cast<int8_t>(opcode == 0b100 ? 0xBB : 0x11));
++    as_.Movdqu(m(vd_off), x1);
++    return true;
++  }
++
++  bool TryCryptoSha2RegNi(uint8_t rd, uint8_t rn, uint8_t opcode) {
++    if (opcode != 0b10 || !LiteShaNiEnabled() || !host_platform::kHasSHA) return false;  // SHA256SU0 only
++    const int32_t vd_off = VRegOffset(rd);
++    const int32_t vn_off = VRegOffset(rn);
++    SimdRegister x0 = AllocTempSimdReg();
++    SimdRegister x1 = AllocTempSimdReg();
++    if (!success()) return true;
++    as_.Movdqu(x0, {.base = Assembler::rbp, .disp = vd_off});
++    as_.Movdqu(x1, {.base = Assembler::rbp, .disp = vn_off});
++    as_.Sha256msg1(x0, x1);
++    as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, x0);
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 2e81dd0..8c09159 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -175,6 +175,23 @@ inline int LiteDeadRegsMode() {
+   return mode;
+ }
+ 
++// apklayer patch (0152): SHA-1 / SHA-256 instructions (SHA1C/P/M, SHA1SU0, SHA256H/H2/SU0/SU1) are lowered to the host SHA-NI instructions
++// (arm64_to_x86_64/lite_translator_crypto_shani.inc) unless berberis.lite_sha_ni=off (env BERBERIS_LITE_SHA_NI=off); the scalar lowering is the
++// fallback, also used when the host has no SHA extension. LiteShaNiOverride: test switch, -1 = follow the setting, 0 = off, 1 = on.
++inline std::atomic<int>& LiteShaNiOverride() {
++  static std::atomic<int> override_value{-1};
++  return override_value;
++}
++inline bool LiteShaNiEnabled() {
++  int override_value = LiteShaNiOverride().load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_SHA_NI", "berberis.lite_sha_ni");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

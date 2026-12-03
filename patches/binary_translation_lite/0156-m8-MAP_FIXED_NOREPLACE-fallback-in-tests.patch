@@ -1,0 +1,40 @@
+From 4dc7bc1a0ab50c9a8b196dfd658f1757aaf9c1e8 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 14:56:23 +0100
+Subject: [PATCH] m8: MAP_FIXED_NOREPLACE fallback in tests
+
+---
+ .../arm64_to_x86_64/lite_translate_region_codesize_tests.cc   | 4 ++++
+ .../arm64_to_x86_64/lite_translate_region_dump_tests.cc       | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index 042ff8d..3da0165 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -23,6 +23,10 @@
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000  // Linux 4.17: older bionic headers lack it
++#endif
++
+ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_cold_fwd_unchecked_override;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+index a5c67dc..64c9cef 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+@@ -26,6 +26,10 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ 
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000  // Linux 4.17: older bionic headers lack it
++#endif
++
+ namespace berberis {
+ 
+ namespace {

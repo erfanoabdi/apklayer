@@ -1,0 +1,1265 @@
+From 98ac501aaa064b84a71a786bd6d2f87afa8c346e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:47:19 +0100
+Subject: [PATCH] m9: counterprologue
+
+---
+ Android.bp                                    |   1 +
+ .../include/berberis/assembler/host_symbol.h  |   2 +
+ .../include/berberis/assembler/machine_code.h |   4 +
+ .../include/berberis/assembler/x86_64.h       |  11 +
+ cpu_emulation/assembler/machine_code.cc       |   3 +-
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_reloc_cache.cc       |  37 ++-
+ .../arm64_to_x86_64/lite_reloc_cache_tests.cc |  59 ++++-
+ .../arm64_to_x86_64/lite_translate_region.cc  |  17 ++
+ ...ite_translate_region_counter_slab_tests.cc | 225 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  18 +-
+ runtime/arm64/translator_x86_64.cc            |   5 +-
+ .../runtime_library/runtime_library.h         |   1 +
+ runtime_primitives/Android.bp                 |   1 +
+ runtime_primitives/counter_slab.cc            | 114 +++++++++
+ runtime_primitives/counter_slab_test.cc       | 200 ++++++++++++++++
+ runtime_primitives/host_entries.cc            |   6 +
+ .../runtime_primitives/counter_slab.h         |  85 +++++++
+ .../runtime_primitives/translation_cache.h    |  47 ++++
+ runtime_primitives/translation_cache.cc       |  26 +-
+ 20 files changed, 841 insertions(+), 22 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
+ create mode 100644 runtime_primitives/counter_slab.cc
+ create mode 100644 runtime_primitives/counter_slab_test.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
+
+diff --git a/Android.bp b/Android.bp
+index 09fd323..088209a 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -770,6 +770,7 @@ cc_test {
+         "runtime_primitives/code_placement_test.cc",  // apklayer patch (0124)
+         "runtime_primitives/hot_order_test.cc",  // apklayer patch (0187)
+         "runtime_primitives/code_pool_test.cc",
++        "runtime_primitives/counter_slab_test.cc",  // apklayer patch (counterprologue)
+         "runtime_primitives/exec_region_anonymous_test.cc",
+         "runtime_primitives/exec_region_anonymous_try_test.cc",
+         "runtime_primitives/exec_region_elf_backed_test.cc",
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/host_symbol.h b/cpu_emulation/assembler/include/berberis/assembler/host_symbol.h
+index b48fdf9..69fecc4 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/host_symbol.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/host_symbol.h
+@@ -35,6 +35,8 @@ enum class HostSymbol : uint8_t {
+   kResyncStub,        // the shared native-RET resync stub, 8 bytes
+   kCounterLocation,   // LiteTranslateParams::counter_location, 8 bytes
+   kCounterCallback,   // LiteTranslateParams::counter_threshold_callback, 8 bytes
++  kCounterCell,       // apklayer patch (counterprologue): LiteTranslateParams::counter_location as a rip-relative disp32 (RelocCounterDisp32), 4 bytes;
++                      // arg = the number of instruction bytes after the disp32 field
+   kCount
+ };
+ 
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index f71cb57..8f9952c 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -62,6 +62,10 @@ enum class RelocationType {
+   // apklayer patch (r9 recoverytable): a direct recovery point (direct_recovery_table.h): the access at `pc` recovers at the shared tail at offset
+   // (data & 0xffffffff) with rax = guest pc, whose low 32 bits are `dst` and high bits are data >> 32 (below 2^16). No stub is emitted for it.
+   RelocRecoveryPointPc,
++  // apklayer patch (counterprologue): like RelocAbsToDisp32 (the 4 bytes at `dst` become `data - (code + pc)`, must fit in 32 bits) but the
++  // target is a cell of the counter slab (counter_slab.h) that a rip-relative memory operand names, not a jump target. The relocatable code
++  // cache stores it symbolically (HostSymbol::kCounterCell) and never as a kEntry trampoline.
++  RelocCounterDisp32,
+ };
+ 
+ // apklayer patch (r8 codesize): RecoveryMap is the chunked 8-byte-entry map of recovery_map.h (was ForeverMap<uintptr_t, uintptr_t>, 48 bytes per entry).
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
+index f391269..7cc495e 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_64.h
+@@ -246,6 +246,17 @@ class Assembler : public x86_32_or_x86_64::Assembler<Assembler> {
+     MarkHostSymbol(sym, arg, 8);
+   }
+ 
++  // apklayer patch (counterprologue): `sub dword [rip+disp32], 1` (83 /5 ib, 7 bytes; sets SF/ZF from the new value) on a cell of the counter slab
++  // (counter_slab.h). The disp32 is resolved at install (RelocCounterDisp32): the cell must lie within +-2 GiB of the installed code.
++  void SubCounterCell(const uint32_t* cell) {
++    auto cost_scope = TrackInsnCost(2, CodeCostFlow::kNext);
++    Emit8(0x83);
++    Emit8(0x2d);
++    Emit32(0xcccc'cccc);
++    Emit8(1);
++    AddRelocation(pc() - 5, RelocationType::RelocCounterDisp32, pc(), std::bit_cast<intptr_t>(cell));
++  }
++
+   // Unhide Jcc(Label), hidden by special version below.
+   using BaseAssembler::Jcc;
+ 
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index ded6737..47c8bce 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -77,7 +77,8 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+   // (recovery_map.h) remembers the chunk of the previous insert, so an ascending run is a push_back; nullptr: tests without recovery points.
+   for (const auto& rel : relocations_) {
+     switch (rel.type) {
+-      case RelocationType::RelocAbsToDisp32: {
++      case RelocationType::RelocAbsToDisp32:
++      case RelocationType::RelocCounterDisp32: {  // apklayer patch (counterprologue)
+         intptr_t start = std::bit_cast<intptr_t>(code);
+         intptr_t pc = start + rel.pc;
+         intptr_t disp = rel.data - pc;
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 2483372..a5931ef 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -89,6 +89,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_fpsr_defer_tests.cc",  // apklayer patch (0138)
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
++        "arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc",  // apklayer patch (counterprologue)
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
+         "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
+         "arm64_to_x86_64/lite_translate_region_provenance_tests.cc",  // apklayer patch (0133)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+index 8b24a9c..759eb82 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache.cc
+@@ -43,6 +43,7 @@
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/kernel_api/run_guest_syscall.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/counter_slab.h"  // apklayer patch (counterprologue)
+ #include "berberis/runtime_primitives/region_chain.h"
+ 
+ #include "arm64_to_x86_64/lite_translator.h"
+@@ -54,14 +55,14 @@ namespace berberis {
+ namespace {
+ 
+ constexpr uint64_t kMagic = 0x31'4352'5242ull;  // "BRRC1"
+-constexpr uint64_t kFormat = 1;
++constexpr uint64_t kFormat = 2;  // apklayer patch (counterprologue): 2 = kEntryCounterTrip (kEntry index 8), kCounterCell symbols
+ constexpr uint32_t kMaxCodeBytes = 1u << 20;
+ constexpr uint32_t kMaxRelocs = 1u << 16;
+ constexpr uint64_t kMaxSpan = 64 * 1024;       // guest bytes of a cached region
+ constexpr uint64_t kTwinSlack = 16 * 1024;     // guest bytes copied past the region's end
+ constexpr size_t kTwinBytes = 192 * 1024;      // the scratch window of the twin translation
+ constexpr size_t kFlushBytes = 256 * 1024;     // queued bytes that trigger a write
+-constexpr uint32_t kEntryCount = 8;
++constexpr uint32_t kEntryCount = 9;  // apklayer patch (counterprologue): +kEntryCounterTrip
+ constexpr uint64_t kDefaultCapBytes = 32ull << 20;
+ 
+ struct FileHeader {
+@@ -119,6 +120,7 @@ HostCodeAddr EntryAddr(uint32_t index) {
+     case 5: return kEntryTranslating;
+     case 6: return kEntryInvalidating;
+     case 7: return kEntryWrapping;
++    case 8: return kEntryCounterTrip;  // apklayer patch (counterprologue)
+   }
+   return 0;
+ }
+@@ -290,7 +292,8 @@ uint64_t LiteRelocKey(GuestAddr start, const LiteTranslateParams& p, uint64_t sw
+   h = Mix(h, (p.allow_dispatch ? 1u : 0u) | (p.allow_chaining ? 2u : 0u) | (p.enable_reg_mapping ? 4u : 0u) | (p.enable_self_profiling ? 8u : 0u) |
+                  (p.allow_in_region_loops ? 16u : 0u) | (p.enable_xmm_map ? 32u : 0u) | (p.hot_cold ? 64u : 0u) | (p.lite_native_call ? 128u : 0u) |
+                  (p.lite_inline_leaf ? 256u : 0u) | (p.counter_location != nullptr ? 512u : 0u) | (p.gp_plan_path ? 1024u : 0u) |
+-                 (p.lite_inline_far ? 2048u : 0u));  // apklayer patch (r8 inlineleaf)
++                 (p.lite_inline_far ? 2048u : 0u) |  // apklayer patch (r8 inlineleaf)
++                 (counter_slab::IsCell(p.counter_location) ? 4096u : 0u));  // apklayer patch (counterprologue): a different prologue
+   h = Mix(h, p.xmm_map_force);
+   h = Mix(h, p.xmm_map_mask);
+   h = Mix(h, p.lite_region_max_insns);
+@@ -342,6 +345,14 @@ bool LiteRelocBuildRecord(GuestAddr start, const MachineCode& a, const MachineCo
+         out.relocs.push_back({x.dst, x.pc, index, static_cast<uint32_t>(LiteRelocKind::kEntry), 0});
+         break;
+       }
++      case RelocationType::RelocCounterDisp32: {
++        // apklayer patch (counterprologue): the rip-relative cell of the region's counter. The orig names the entry's cell, the twin the scratch
++        // cell: both are slab cells (the data differs by design); the record is symbolic. arg = the instruction bytes after the disp32 field.
++        if (x.pc < x.dst + 4 || x.pc - (x.dst + 4) > 8 || x.pc > n || !own(x.dst, 4, kSkip)) return false;
++        out.relocs.push_back({x.dst, 4, static_cast<int64_t>(x.pc - (x.dst + 4)), static_cast<uint32_t>(LiteRelocKind::kSymbol),
++                              static_cast<uint32_t>(HostSymbol::kCounterCell)});
++        break;
++      }
+       case RelocationType::RelocRecoveryPoint:
+         if (x.data != y.data || x.pc > n || x.data < 0 || static_cast<uint64_t>(x.data) > n) return false;
+         out.relocs.push_back({0, x.pc, x.data, static_cast<uint32_t>(LiteRelocKind::kRecovery), 0});
+@@ -464,6 +475,15 @@ bool LiteRelocInstantiate(const LiteRelocView& rec, GuestAddr new_start, const L
+       case LiteRelocKind::kSymbol: {
+         if ((e.pc != 4 && e.pc != 8) || e.dst > len || len - e.dst < e.pc || e.sym == 0 || e.sym >= static_cast<uint32_t>(HostSymbol::kCount)) return false;
+         const HostSymbol sym = static_cast<HostSymbol>(e.sym);
++        if (sym == HostSymbol::kCounterCell) {  // apklayer patch (counterprologue): a rip-relative relocation of this translation's cell, not a patch
++          uint64_t cell;
++          if (e.pc != 4 || e.data < 0 || e.data > 8 || e.dst + 4 + static_cast<uint64_t>(e.data) > len ||
++              !LiteTranslator::ResolveHostSymbol(sym, 0, params, &cell)) {
++            return false;
++          }
++          added.push_back({e.dst, RelocationType::RelocCounterDisp32, e.dst + 4 + static_cast<uint32_t>(e.data), static_cast<intptr_t>(cell)});
++          break;
++        }
+         const uint64_t arg = HostSymbolArgIsGuestAddr(sym) ? new_start + static_cast<uint64_t>(e.data) : static_cast<uint64_t>(e.data);
+         uint64_t value;
+         if (!LiteTranslator::ResolveHostSymbol(sym, arg, params, &value)) return false;
+@@ -572,7 +592,9 @@ bool LiteRelocCache::Find(uint64_t key, GuestAddr start, const LiteTranslatePara
+     if (LiteRelocGuestHash(start, ValidationEnd(start, h->span, params.end_pc)) != h->guest_hash) continue;
+     LiteRelocView view{h->old_start, payload, h->code_len, reinterpret_cast<const LiteRelocEntry*>(payload + Align8(h->code_len)), h->reloc_count};
+     if (!LiteRelocInstantiate(view, start, params, mc)) continue;
+-    if (params.counter_location != nullptr) *params.counter_location = 0;  // the translation does the same
++    if (params.counter_location != nullptr) {  // the translation does the same
++      *params.counter_location = counter_slab::IsCell(params.counter_location) ? static_cast<uint32_t>(counter_slab::InitialValue(params.counter_threshold)) : 0;
++    }
+     *stop = start + h->span;
+     return true;
+   }
+@@ -610,7 +632,12 @@ void LiteRelocCache::Store(uint64_t key,
+   LiteTranslateParams twin_params = params;
+   twin_params.end_pc = twin_start + copy_len;
+   static uint32_t twin_counter;  // the twin's profiling counter (written 0 by the translation, symbolic in the code)
+-  if (twin_params.counter_location != nullptr) twin_params.counter_location = &twin_counter;
++  if (twin_params.counter_location != nullptr) {
++    // apklayer patch (counterprologue): a slab cell is named by a rip-relative disp32 (the twin must use that form too): the scratch cell.
++    uint32_t* scratch = counter_slab::IsCell(twin_params.counter_location) ? counter_slab::ScratchCell() : &twin_counter;
++    if (scratch == nullptr) return;
++    twin_params.counter_location = scratch;
++  }
+   MachineCode twin;
+   twin.SetTwin(true);
+   telemetry::Add(telemetry::kRelocTwin);  // apklayer patch (0210b): the extra translation a miss pays to be cached
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
+index af18d6e..60ed47f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
+@@ -26,9 +26,11 @@
+ #include <cstring>
+ #include <string>
+ 
++#include "berberis/assembler/host_symbol.h"
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/counter_slab.h"  // apklayer patch (counterprologue)
+ 
+ #include "lite_reloc_cache.h"
+ 
+@@ -58,18 +60,22 @@ class LiteRelocCacheTest : public ::testing::Test {
+     }
+   }
+ 
+-  static LiteTranslateParams Params(GuestAddr start) {
+-    return LiteTranslateParams{.end_pc = start + kRegionInsns * 4, .allow_dispatch = false};
++  // apklayer patch (counterprologue): a cell of the counter slab makes the region a first-tier one that counts in it.
++  static LiteTranslateParams Params(GuestAddr start, uint32_t* cell = nullptr) {
++    return LiteTranslateParams{.end_pc = start + kRegionInsns * 4,
++                               .allow_dispatch = false,
++                               .enable_self_profiling = cell != nullptr,
++                               .counter_location = cell};
+   }
+ 
+   // Translates like the code cache does: relocatable (twin: the second translation).
+-  static bool Translate(GuestAddr start, MachineCode* mc, bool twin) {
++  static bool Translate(GuestAddr start, MachineCode* mc, bool twin, uint32_t* cell = nullptr) {
+     if (twin) {
+       mc->SetTwin(true);
+     } else {
+       mc->SetRelocatable(true);
+     }
+-    auto [ok, stop] = TryLiteTranslateRegion(start, mc, Params(start));
++    auto [ok, stop] = TryLiteTranslateRegion(start, mc, Params(start, cell));
+     return ok && stop == start + kRegionInsns * 4;
+   }
+ 
+@@ -111,6 +117,51 @@ TEST_F(LiteRelocCacheTest, RebasedRecordEqualsDirectTranslation) {
+   EXPECT_TRUE(SameCode(rebased, direct));
+ }
+ 
++// apklayer patch (counterprologue): the rip-relative counter cell of a first-tier region is symbolic in the record (orig: the entry's cell, twin: the
++// scratch cell) and is rebuilt for the cell of the loading call.
++TEST_F(LiteRelocCacheTest, SlabCounterPrologueIsSymbolicAndRebuilt) {
++  uint32_t* cell_a = counter_slab::Alloc();
++  uint32_t* cell_c = counter_slab::Alloc();
++  uint32_t* scratch = counter_slab::ScratchCell();
++  if (cell_a == nullptr || cell_c == nullptr || scratch == nullptr) GTEST_SKIP() << "no counter slab on this host";
++  MachineCode orig, twin;
++  ASSERT_TRUE(Translate(A(), &orig, false, cell_a));
++  ASSERT_TRUE(Translate(B(), &twin, true, scratch));
++  LiteRelocRecord rec;
++  ASSERT_TRUE(LiteRelocBuildRecord(A(), orig, twin, static_cast<int64_t>(B() - A()), &rec));
++  size_t cells = 0;
++  for (const auto& e : rec.relocs) {
++    if (e.kind == static_cast<uint32_t>(LiteRelocKind::kSymbol) && e.sym == static_cast<uint32_t>(HostSymbol::kCounterCell)) {
++      cells++;
++      EXPECT_EQ(e.pc, 4u);
++      EXPECT_EQ(e.data, 1);  // one instruction byte (the imm8) after the disp32
++    }
++  }
++  EXPECT_EQ(cells, 1u);
++
++  MachineCode rebased;
++  ASSERT_TRUE(LiteRelocInstantiate(View(rec), C(), Params(C(), cell_c), &rebased));
++  MachineCode direct;
++  ASSERT_TRUE(Translate(C(), &direct, false, cell_c));
++  EXPECT_TRUE(SameCode(rebased, direct));
++  for (const MachineCode* mc : {&rebased, &direct}) {
++    size_t n = 0;
++    for (const auto& rel : mc->relocations()) {
++      if (rel.type != RelocationType::RelocCounterDisp32) continue;
++      n++;
++      EXPECT_EQ(rel.data, reinterpret_cast<intptr_t>(cell_c));
++      EXPECT_EQ(rel.pc, rel.dst + 5);
++    }
++    EXPECT_EQ(n, 1u);
++  }
++  // A loading call without a cell (the switch changed, a different region kind) cannot use the record.
++  MachineCode refused;
++  EXPECT_FALSE(LiteRelocInstantiate(View(rec), C(), Params(C()), &refused));
++  EXPECT_EQ(refused.install_size(), 0u);
++  // The key tells the two forms apart.
++  EXPECT_NE(LiteRelocKey(A(), Params(A(), cell_a), 0), LiteRelocKey(A(), Params(A()), 0));
++}
++
+ TEST_F(LiteRelocCacheTest, RebasingToTheOriginalIsTheIdentity) {
+   LiteRelocRecord rec;
+   ASSERT_TRUE(Build(&rec));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 6429f40..dd14b75 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -39,6 +39,8 @@
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
++#include "berberis/runtime_primitives/counter_slab.h"  // apklayer patch (counterprologue)
++#include "berberis/runtime_library/runtime_library.h"  // apklayer patch (counterprologue): kEntryCounterTrip
+ 
+ #include "arm64_to_x86_64/lite_reloc_cache.h"  // apklayer patch (0160)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+@@ -227,6 +229,21 @@ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+ 
+ void GenIncrementProfileCounter(x86_64::Assembler* as, const LiteTranslateParams& params) {
+   CHECK(params.counter_location);
++  // apklayer patch (counterprologue): a cell of the counter slab (counter_slab.h) is counted in with `sub [rip+disp32],1; js trip` (13 bytes, no
++  // register): the cell holds threshold - count, so it goes negative on entry threshold+1, as `add; cmp > threshold` did. rax (the guest pc)
++  // is untouched, as the handler needs it. A callback other than the runtime's (tests) is reached with the absolute form.
++  if (counter_slab::IsCell(params.counter_location)) {
++    CHECK_LE(params.counter_threshold, counter_slab::kMaxThreshold);
++    if (!params.preserve_counter) *params.counter_location = static_cast<uint32_t>(counter_slab::InitialValue(params.counter_threshold));
++    as->SubCounterCell(params.counter_location);
++    if (params.counter_threshold_callback == AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached) && kEntryCounterTrip != 0) {
++      as->Jcc32(x86_64::Assembler::Condition::kNegative, kEntryCounterTrip);
++    } else {
++      as->Jcc(x86_64::Assembler::Condition::kNegative, params.counter_threshold_callback);
++      as->MarkHostJumpSymbol(HostSymbol::kCounterCallback, 0);
++    }
++    return;
++  }
+   if (!params.preserve_counter) *params.counter_location = 0;  // apklayer patch (0163)
+ 
+   // apklayer patch (0160): both host addresses are named symbols for the relocatable code cache (resolved against the loading call's params)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
+new file mode 100644
+index 0000000..503b337
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
+@@ -0,0 +1,225 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (counterprologue): a first-tier region that counts in a cell of the counter slab (`sub [rip+disp32],1; js trip`,
++// counter_slab.h) trips on exactly the same entry as the add/cmp/jg form, counts loop back-edges the same way, and is smaller.
++
++#include "gtest/gtest.h"
++
++#include <setjmp.h>
++
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/counter_slab.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kAddX0X0Imm1 = 0x91000400;   // add x0, x0, #1
++constexpr uint32_t kAddX1X1X2 = 0x8b020021;     // add x1, x1, x2
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kBack2Cond = 0x54ffffc1;     // b.ne .-8
++
++jmp_buf g_jmp_buf;
++
++extern "C" __attribute__((used, __visibility__("hidden"))) void CounterSlabTest_HandleThresholdReached() {
++  longjmp(g_jmp_buf, 1);  // we are in generated code: the way out without runtime internals
++}
++
++// The generated code jumps here (no call). The stack is aligned for calls.
++__attribute__((naked)) void CounterThresholdReached() {
++  asm(R"(call CounterSlabTest_HandleThresholdReached)");
++}
++
++class Arm64LiteCounterSlabTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    cell_ = counter_slab::Alloc();
++    if (cell_ == nullptr) GTEST_SKIP() << "no counter slab on this host";
++  }
++
++  template <size_t N>
++  MachineCode* Translate(const uint32_t (&code)[N], uint32_t* counter, uint32_t threshold, bool loops, const void* callback, MachineCode* mc) {
++    GuestAddr start = ToGuestAddr(code);
++    LiteTranslateParams params{.end_pc = start + N * 4,
++                               .allow_dispatch = false,
++                               .enable_self_profiling = true,
++                               .allow_in_region_loops = loops,
++                               .counter_location = counter,
++                               .counter_threshold = threshold};
++    if (callback != nullptr) params.counter_threshold_callback = callback;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start, mc, params);
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + N * 4);
++    return mc;
++  }
++
++  uint32_t* cell_ = nullptr;
++  ThreadState state_{};
++};
++
++// With the runtime's own trip handler the region reaches it through the kEntryCounterTrip trampoline by a rel32 (13 bytes of prologue); the
++// old form is a movabs + add + cmp + absolute conditional jump (35).
++TEST_F(Arm64LiteCounterSlabTest, PrologueIsSmallAndRelative) {
++  static const uint32_t code[] = {kAddX0X0Imm1};
++  uint32_t legacy_counter = 0;
++  MachineCode legacy;
++  Translate(code, &legacy_counter, 1000, false, nullptr, &legacy);
++  MachineCode slab;
++  Translate(code, cell_, 1000, false, nullptr, &slab);
++  EXPECT_EQ(static_cast<int32_t>(*cell_), 1000);  // the translation stored threshold - 0
++  EXPECT_EQ(legacy_counter, 0u);
++  EXPECT_GE(legacy.install_size(), slab.install_size() + 20);
++  const uint8_t* bytes = slab.AddrAs<uint8_t>(0);
++  EXPECT_EQ(bytes[0], 0x83);  // sub dword [rip+disp32], 1
++  EXPECT_EQ(bytes[1], 0x2d);
++  EXPECT_EQ(bytes[6], 0x01);
++  size_t counter_relocs = 0;
++  for (const auto& rel : slab.relocations()) {
++    if (rel.type == RelocationType::RelocCounterDisp32) {
++      counter_relocs++;
++      EXPECT_EQ(rel.dst, 2u);
++      EXPECT_EQ(rel.pc, 7u);
++      EXPECT_EQ(rel.data, reinterpret_cast<intptr_t>(cell_));
++    }
++  }
++  EXPECT_EQ(counter_relocs, 1u);
++  if (kEntryCounterTrip != 0) {
++    EXPECT_EQ(bytes[7], 0x0f);  // js rel32
++    EXPECT_EQ(bytes[8], 0x88);
++    bool to_trampoline = false;
++    for (const auto& rel : slab.relocations()) {
++      to_trampoline |= rel.type == RelocationType::RelocAbsToDisp32 && rel.dst == 9 && rel.data == static_cast<intptr_t>(kEntryCounterTrip);
++    }
++    EXPECT_TRUE(to_trampoline);
++  }
++}
++
++// The handler is entered on entry number threshold + 1, with the guest registers of the earlier entries done: 42 entries complete.
++TEST_F(Arm64LiteCounterSlabTest, TripsAtExactlyTheThreshold) {
++  static const uint32_t code[] = {kAddX0X0Imm1};
++  constexpr uint32_t kThreshold = 42;
++  MachineCode mc;
++  Translate(code, cell_, kThreshold, false, reinterpret_cast<const void*>(CounterThresholdReached), &mc);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  GuestAddr start = ToGuestAddr(code);
++  GuestAddr end = start + sizeof(code);
++  volatile ThreadState* state = &state_;
++  state_.cpu.x[0] = 0;
++  if (setjmp(g_jmp_buf) != 0) {
++    EXPECT_EQ(state->cpu.x[0], kThreshold);
++    EXPECT_EQ(static_cast<int32_t>(*cell_), -1);  // the trip's own decrement is in the cell
++    // Not re-armed: the next entry trips again (as the old form did: the count stays above the threshold).
++    return;
++  }
++  for (uint64_t i = 0; i <= kThreshold; i++) {
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, host_code, end);
++    EXPECT_EQ(state_.cpu.insn_addr, end);
++    EXPECT_EQ(state_.cpu.x[0], i + 1);
++  }
++  FAIL();
++}
++
++TEST_F(Arm64LiteCounterSlabTest, ReArmedCellCountsAgain) {
++  static const uint32_t code[] = {kAddX0X0Imm1};
++  MachineCode mc;
++  Translate(code, cell_, 3, false, reinterpret_cast<const void*>(CounterThresholdReached), &mc);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  GuestAddr start = ToGuestAddr(code);
++  GuestAddr end = start + sizeof(code);
++  volatile ThreadState* state = &state_;
++  state_.cpu.x[0] = 0;
++  *cell_ = 100;  // re-armed by the handler (SetCounter(count 3 - 100 ...)): 100 more entries do not trip
++  if (setjmp(g_jmp_buf) != 0) {
++    EXPECT_EQ(state->cpu.x[0], 100u);
++    return;
++  }
++  for (uint64_t i = 0; i <= 100; i++) {
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, host_code, end);
++    EXPECT_EQ(state_.cpu.x[0], i + 1);
++  }
++  FAIL();
++}
++
++// The loop forms of the existing tests (lite_translate_region_loop_tests.cc), counting in a cell: the entry and every back-edge count one.
++TEST_F(Arm64LiteCounterSlabTest, LoopBackEdgesCountInTheCell) {
++  if (!LiteLoopsEnabled()) GTEST_SKIP() << "berberis.lite_loops=off";
++  static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
++  MachineCode mc;
++  Translate(code, cell_, 1000, true, nullptr, &mc);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  GuestAddr start = ToGuestAddr(code);
++  state_.cpu.x[0] = 5;
++  state_.cpu.x[1] = 0;
++  state_.cpu.x[2] = 3;
++  state_.cpu.insn_addr = start;
++  TestingRunGeneratedCode(&state_, host_code, start + sizeof(code));
++  EXPECT_EQ(state_.cpu.x[0], 0u);
++  EXPECT_EQ(state_.cpu.x[1], 15u);
++  EXPECT_EQ(counter_slab::CountFromValue(static_cast<int32_t>(*cell_), 1000), 5u);  // five iterations, one count each: the old form's 5
++}
++
++TEST_F(Arm64LiteCounterSlabTest, LoopLeavesAtThreshold) {
++  if (!LiteLoopsEnabled()) GTEST_SKIP() << "berberis.lite_loops=off";
++  static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
++  MachineCode mc;
++  Translate(code, cell_, 2, true, nullptr, &mc);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  GuestAddr start = ToGuestAddr(code);
++  state_.cpu.x[0] = 5;
++  state_.cpu.x[1] = 0;
++  state_.cpu.x[2] = 3;
++  state_.cpu.insn_addr = start;
++  // Entry count 1, back-edge counts 2 and 3: the second back-edge (after two iterations) sees 3 > 2 and exits to the start.
++  TestingRunGeneratedCode(&state_, host_code, start);
++  EXPECT_EQ(state_.cpu.insn_addr, start);
++  EXPECT_EQ(state_.cpu.x[0], 3u);
++  EXPECT_EQ(state_.cpu.x[1], 6u);
++  EXPECT_EQ(counter_slab::CountFromValue(static_cast<int32_t>(*cell_), 2), 3u);
++}
++
++// A preserved counter (the entry-state version of a region shares the generic region's live cell) is not reset by translating.
++TEST_F(Arm64LiteCounterSlabTest, PreservedCounterIsNotReset) {
++  static const uint32_t code[] = {kAddX0X0Imm1};
++  *cell_ = 777;
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                   &mc,
++                                                   LiteTranslateParams{.end_pc = start + sizeof(code),
++                                                                       .allow_dispatch = false,
++                                                                       .enable_self_profiling = true,
++                                                                       .counter_location = cell_,
++                                                                       .counter_threshold = 1000,
++                                                                       .preserve_counter = true});
++  ASSERT_TRUE(success);
++  EXPECT_EQ(*cell_, 777u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 91988ac..b8b17b5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -810,10 +810,16 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+       Assembler::Label* leave = nullptr;
+       if (params_.enable_self_profiling && params_.counter_location != nullptr) {
+         leave = as_.MakeLabel();
+-        as_.Movq(as_.rax, std::bit_cast<int64_t>(params_.counter_location));
+-        as_.Addl({.base = as_.rax}, 1);
+-        as_.Cmpl({.base = as_.rax}, params_.counter_threshold);
+-        as_.Jcc(Condition::kGreater, *leave);
++        if (counter_slab::IsCell(params_.counter_location)) {
++          // apklayer patch (counterprologue): the biased cell of the region's counter (the region start's own): negative = above the threshold.
++          as_.SubCounterCell(params_.counter_location);
++          as_.Jcc(Condition::kNegative, *leave);
++        } else {
++          as_.Movq(as_.rax, std::bit_cast<int64_t>(params_.counter_location));
++          as_.Addl({.base = as_.rax}, 1);
++          as_.Cmpl({.base = as_.rax}, params_.counter_threshold);
++          as_.Jcc(Condition::kGreater, *leave);
++        }
+       }
+       const int32_t offset = offsetof(ThreadState, pending_signals_status);
+       as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+@@ -1947,6 +1953,10 @@ bool LiteTranslator::ResolveHostSymbol(HostSymbol sym, uint64_t arg, const LiteT
+     case HostSymbol::kCounterCallback:
+       *value = std::bit_cast<uint64_t>(params.counter_threshold_callback);
+       return true;
++    case HostSymbol::kCounterCell:  // apklayer patch (counterprologue): the cell's address (LiteRelocInstantiate makes the rip-relative relocation of it)
++      if (params.counter_location == nullptr || !counter_slab::IsCell(params.counter_location)) return false;
++      *value = std::bit_cast<uint64_t>(params.counter_location);
++      return true;
+     default:
+       return false;
+   }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 76f5ddd..09cde14 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -830,13 +830,14 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+         params.allow_in_region_loops = true;
+       } else {
+         params.enable_self_profiling = true;
+-        params.counter_location = &entry->invocation_counter;
+         if (tiering::Enabled()) {
+           // apklayer patch (0147): loops count sooner.
+           const tiering::Params tp = tiering::ParamsFromConfig();
+           params.counter_threshold = tiering::FirstGear(
+               tp, pc, ToHostAddr<const uint32_t>(pc), static_cast<uint32_t>(GetExecutableRegionSize(pc) / 4));
+         }
++        // apklayer patch (counterprologue): the entry's cell of the counter slab (or its field with the slab off), for the final threshold.
++        params.counter_location = cache->CounterCellFor(pc, entry, params.counter_threshold);
+       }
+     }
+     if (!tier_direct_heavy) {
+@@ -981,7 +982,7 @@ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+   }
+   if (g_translation_mode == TranslationMode::kTwoGear) {
+     params.enable_self_profiling = true;
+-    params.counter_location = &entry->invocation_counter;
++    params.counter_location = cache->CounterCellFor(pc, entry, params.counter_threshold);  // apklayer patch (counterprologue)
+   }
+   MachineCode machine_code;
+   MachineCode range_code;
+diff --git a/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h b/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h
+index 21bb355..e216754 100644
+--- a/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h
++++ b/runtime/runtime_library/include/berberis/runtime_library/runtime_library.h
+@@ -54,6 +54,7 @@ extern HostCodeAddr kEntryNotTranslated;
+ extern HostCodeAddr kEntryTranslating;
+ extern HostCodeAddr kEntryInvalidating;
+ extern HostCodeAddr kEntryWrapping;
++extern HostCodeAddr kEntryCounterTrip;  // apklayer patch (counterprologue): trampoline to berberis_entry_HandleLiteCounterThresholdReached
+ 
+ void InitHostEntries();
+ 
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index b42eb46..db33e01 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -46,6 +46,7 @@ cc_library_static {
+     host_supported: true,
+     srcs: [
+         "code_pool.cc",
++        "counter_slab.cc",  // apklayer patch (counterprologue)
+         "crash_reporter.cc",
+         "exec_region_anonymous.cc",
+         "guest_code_region.cc",
+diff --git a/runtime_primitives/counter_slab.cc b/runtime_primitives/counter_slab.cc
+new file mode 100644
+index 0000000..63b027a
+--- /dev/null
++++ b/runtime_primitives/counter_slab.cc
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (counterprologue): see counter_slab.h.
++
++#include "berberis/runtime_primitives/counter_slab.h"
++
++#include <sys/mman.h>
++
++#include <cstring>
++#include <mutex>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/mmap.h"
++
++namespace berberis::counter_slab {
++
++std::atomic<uintptr_t> g_begin{0};
++std::atomic<uintptr_t> g_end{0};
++
++namespace {
++
++constexpr size_t kSlabBytes = size_t{32} << 20;  // 8 M cells: more than the code cap (1 GiB) holds regions of 128 bytes
++constexpr uint32_t kLineCells = 16;              // 64 bytes
++std::atomic<int> g_override{-1};
++std::atomic<uint32_t> g_next{kLineCells};  // cell 0 is the scratch cell; the rest of line 0 is unused
++
++struct Lane {
++  uint32_t next = 0;
++  uint32_t end = 0;
++};
++thread_local Lane t_lane;
++
++}  // namespace
++
++bool SwitchOn() {
++  const int override_value = g_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_COUNTER_SLAB", "berberis.counter_slab");
++    return config.get() != nullptr && (strcmp(config.get(), "on") == 0 || strcmp(config.get(), "1") == 0);
++  }();
++  return on;
++}
++
++namespace {
++
++// Maps the slab once. The mapping comes from the executable address window (GetExecutableMmapFlags), the window the code pools come from, so
++// every code address is within +-2 GiB of every cell. Without the window (a host that did not call EnableCodeWindow) the code pools use the
++// MAP_32BIT range and so does the slab.
++bool EnsureSlab() {
++#if defined(__x86_64__)
++  static std::once_flag once;
++  std::call_once(once, []() {
++    void* p = MmapImpl({.size = kSlabBytes,
++                        .prot = PROT_READ | PROT_WRITE,
++                        .flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
++                        .berberis_flags = GetExecutableMmapFlags()});
++    if (p == MAP_FAILED || reinterpret_cast<uintptr_t>(p) + kSlabBytes > (uintptr_t{1} << 32)) {
++      if (p != MAP_FAILED) MunmapOrDie(p, kSlabBytes);
++      return;  // slab stays [0, 0): IsCell is false, Alloc returns nullptr
++    }
++    g_end.store(reinterpret_cast<uintptr_t>(p) + kSlabBytes, std::memory_order_relaxed);
++    g_begin.store(reinterpret_cast<uintptr_t>(p), std::memory_order_release);
++  });
++  return g_begin.load(std::memory_order_acquire) != 0;
++#else
++  return false;
++#endif
++}
++
++}  // namespace
++
++bool Enabled() {
++  return SwitchOn() && EnsureSlab();
++}
++
++void SetEnabledForTesting(int value) {
++  g_override.store(value, std::memory_order_relaxed);
++}
++
++uint32_t* Alloc() {
++  if (!EnsureSlab()) return nullptr;
++  Lane& lane = t_lane;
++  if (lane.next == lane.end) {
++    if (g_next.load(std::memory_order_relaxed) >= kSlabBytes / sizeof(uint32_t)) return nullptr;  // full: no more increments of the counter
++    const uint32_t first = g_next.fetch_add(kLineCells, std::memory_order_relaxed);
++    if (static_cast<uint64_t>(first) + kLineCells > kSlabBytes / sizeof(uint32_t)) {
++      lane = Lane{};
++      return nullptr;
++    }
++    lane = Lane{first, first + kLineCells};
++  }
++  return CellAt(lane.next++);
++}
++
++uint32_t* ScratchCell() {
++  return EnsureSlab() ? CellAt(0) : nullptr;
++}
++
++}  // namespace berberis::counter_slab
+diff --git a/runtime_primitives/counter_slab_test.cc b/runtime_primitives/counter_slab_test.cc
+new file mode 100644
+index 0000000..7d3ad95
+--- /dev/null
++++ b/runtime_primitives/counter_slab_test.cc
+@@ -0,0 +1,200 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (counterprologue): the counter slab and the entry accessors that hide its biased cells (counter_slab.h).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <set>
++#include <thread>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntry*
++#include "berberis/runtime_primitives/counter_slab.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr GuestAddr kGuestPC = 0x1234'5678;
++constexpr HostCodeAddr kHostCodeStub = 0x8765'4000u;
++
++class CounterSlabTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    counter_slab::SetEnabledForTesting(1);
++    if (!counter_slab::Enabled()) GTEST_SKIP() << "no counter slab on this host";
++  }
++  void TearDown() override { counter_slab::SetEnabledForTesting(-1); }
++};
++
++TEST(CounterSlabConversion, RoundTripAndNever) {
++  for (uint32_t thr : {1u, 250u, 1000u, counter_slab::kMaxThreshold}) {
++    for (uint32_t count : {0u, 1u, thr - 1, thr, thr + 1, thr + 1000u}) {
++      EXPECT_EQ(counter_slab::CountFromValue(counter_slab::ValueFromCount(count, thr), thr), count) << thr << " " << count;
++    }
++    EXPECT_EQ(counter_slab::ValueFromCount(0, thr), static_cast<int32_t>(thr));
++    EXPECT_EQ(counter_slab::ValueFromCount(counter_slab::kNeverCount, thr), counter_slab::kNeverValue);
++    EXPECT_EQ(counter_slab::CountFromValue(counter_slab::kNeverValue, thr), counter_slab::kNeverCount);
++    EXPECT_EQ(counter_slab::CountFromValue(counter_slab::kNeverValue - 12345, thr), counter_slab::kNeverCount);  // still counting down from never
++  }
++}
++
++// What the generated code does: sub [cell],1; js trip. It trips on entry number threshold+1 and on every later one, as `add; cmp > thr; jg` did.
++TEST(CounterSlabConversion, TripsExactlyAfterThresholdEntries) {
++  for (uint32_t thr : {1u, 2u, 250u, 1000u}) {
++    int32_t value = counter_slab::InitialValue(thr);
++    uint32_t trips = 0;
++    uint32_t first_trip = 0;
++    for (uint32_t entry = 1; entry <= thr + 5; entry++) {
++      value -= 1;
++      if (value < 0) {
++        if (trips++ == 0) first_trip = entry;
++      }
++    }
++    EXPECT_EQ(first_trip, thr + 1);
++    EXPECT_EQ(trips, 5u);
++    // The old form for the same entries.
++    uint32_t count = 0;
++    uint32_t old_first = 0;
++    for (uint32_t entry = 1; entry <= thr + 5; entry++) {
++      if (++count > thr && old_first == 0) old_first = entry;
++    }
++    EXPECT_EQ(old_first, first_trip);
++    EXPECT_EQ(counter_slab::CountFromValue(value, thr), thr + 5);  // what telemetry reads
++  }
++}
++
++TEST_F(CounterSlabTest, CellsAreDistinctAlignedAndInTheSlab) {
++  std::set<uint32_t*> seen;
++  uint32_t* previous = nullptr;
++  for (int i = 0; i < 100; i++) {
++    uint32_t* cell = counter_slab::Alloc();
++    ASSERT_NE(cell, nullptr);
++    EXPECT_TRUE(counter_slab::IsCell(cell));
++    EXPECT_TRUE(seen.insert(cell).second);
++    EXPECT_NE(cell, counter_slab::ScratchCell());
++    if (previous != nullptr && (reinterpret_cast<uintptr_t>(cell) >> 6) != (reinterpret_cast<uintptr_t>(previous) >> 6)) {
++      // A thread's run is one 64 byte line: a new line only after the previous one was used up.
++      EXPECT_EQ(counter_slab::IndexOf(previous) % 16, 15u) << i;
++    }
++    previous = cell;
++  }
++  EXPECT_FALSE(counter_slab::IsCell(nullptr));
++  uint32_t on_stack = 0;
++  EXPECT_FALSE(counter_slab::IsCell(&on_stack));
++}
++
++TEST_F(CounterSlabTest, ThreadsDoNotShareALine) {
++  uint32_t* a = nullptr;
++  uint32_t* b = nullptr;
++  std::thread t1([&] { a = counter_slab::Alloc(); });
++  t1.join();
++  std::thread t2([&] { b = counter_slab::Alloc(); });
++  t2.join();
++  ASSERT_NE(a, nullptr);
++  ASSERT_NE(b, nullptr);
++  EXPECT_NE(reinterpret_cast<uintptr_t>(a) >> 6, reinterpret_cast<uintptr_t>(b) >> 6);
++}
++
++#if defined(__x86_64__)
++// Every cell is reachable by a rip-relative disp32 from the code pools: both lie in the 4 GiB below... the same 2 GiB window.
++TEST_F(CounterSlabTest, SlabIsBelow4GiBInOneWindow) {
++  uint32_t* cell = counter_slab::Alloc();
++  ASSERT_NE(cell, nullptr);
++  EXPECT_LT(reinterpret_cast<uintptr_t>(cell), uintptr_t{1} << 32);
++  EXPECT_LT(counter_slab::g_end.load() - counter_slab::g_begin.load(), uintptr_t{1} << 31);
++}
++#endif
++
++TEST_F(CounterSlabTest, EntryAccessorsSpeakInCounts) {
++  std::atomic<HostCodeAddr> host_code{kEntryNotTranslated};
++  GuestCodeEntry entry{&host_code, 0, 1, GuestCodeEntry::Kind::kLiteTranslated, 0};
++  uint32_t* cell = entry.CounterCellFor(1000);
++  ASSERT_TRUE(counter_slab::IsCell(cell));
++  *cell = static_cast<uint32_t>(counter_slab::InitialValue(1000));  // what the translation does
++  EXPECT_EQ(entry.Counter(), 0u);
++  *cell -= 3;  // three entries of lite code
++  EXPECT_EQ(entry.Counter(), 3u);
++  entry.SetCounter(10);
++  EXPECT_EQ(static_cast<int32_t>(*cell), 990);
++  EXPECT_EQ(entry.Counter(), 10u);
++  entry.SetCounter(0x80000000u);  // bg_gearup::kCounterNever
++  EXPECT_EQ(entry.Counter(), 0x80000000u);
++  EXPECT_GT(static_cast<int32_t>(*cell), 0);
++  *cell -= 1;
++  EXPECT_EQ(entry.Counter(), 0x80000000u);  // does not trip for ~2^31 entries
++  // The same entry again (a second translation): the same cell.
++  EXPECT_EQ(entry.CounterCellFor(250), cell);
++  EXPECT_EQ(entry.counter_thr, 250u);
++}
++
++TEST_F(CounterSlabTest, EntryFallsBackToTheFieldWhenOffOrTooBig) {
++  std::atomic<HostCodeAddr> host_code{kEntryNotTranslated};
++  GuestCodeEntry entry{&host_code, 0, 1, GuestCodeEntry::Kind::kLiteTranslated, 0};
++  EXPECT_EQ(entry.CounterCellFor(counter_slab::kMaxThreshold + 1), &entry.invocation_counter);
++  entry.SetCounter(5);
++  EXPECT_EQ(entry.invocation_counter, 5u);
++  counter_slab::SetEnabledForTesting(0);
++  EXPECT_EQ(entry.CounterCellFor(1000), &entry.invocation_counter);
++  EXPECT_EQ(entry.Counter(), 5u);
++}
++
++// The cache's own users of the counter see counts, whichever form the entry has.
++TEST_F(CounterSlabTest, TranslationCacheCounterUsers) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  uint32_t* cell = tc.CounterCellFor(kGuestPC, entry, 1000);
++  ASSERT_TRUE(counter_slab::IsCell(cell));
++  *cell = static_cast<uint32_t>(counter_slab::InitialValue(1000));
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 256, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 64});
++  *cell -= 7;
++  EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 7u);
++  TranslationCache::GearUpInfo info;
++  ASSERT_TRUE(tc.GetGearUpInfo(kGuestPC, &info));
++  EXPECT_EQ(info.counter, 7u);
++  uint32_t counter = 0;
++  uint32_t host_size = 0;
++  ASSERT_TRUE(tc.GetGearUpCandidate(kGuestPC, &counter, &host_size));
++  EXPECT_EQ(counter, 7u);
++  // Re-arm: the next 100 entries do not trip.
++  ASSERT_TRUE(tc.RearmGearUp(kGuestPC, 900));
++  EXPECT_EQ(static_cast<int32_t>(*cell), 100);
++  // Never.
++  ASSERT_TRUE(tc.RearmGearUp(kGuestPC, 0x80000000u));
++  EXPECT_GT(static_cast<int32_t>(*cell), 0);
++  EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 0x80000000u);
++  // TriggerGearShift sets the count to the gear threshold: the next entry trips.
++  tc.TriggerGearShift(kGuestPC, 16);
++  EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), GetGearSwitchThreshold());
++  if (GetGearSwitchThreshold() >= 1000) EXPECT_LT(static_cast<int32_t>(*cell) - 1, 0);
++  // BeginBackgroundGearUp.
++  HostCodeAddr lite = 0;
++  uint32_t guest_size = 0;
++  ASSERT_TRUE(tc.BeginBackgroundGearUp(kGuestPC, 5, &lite, &guest_size));
++  EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 5u);
++  // The field was never used.
++  EXPECT_EQ(tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->invocation_counter, 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/host_entries.cc b/runtime_primitives/host_entries.cc
+index 699abc1..ff67dfe 100644
+--- a/runtime_primitives/host_entries.cc
++++ b/runtime_primitives/host_entries.cc
+@@ -34,6 +34,7 @@ HostCodeAddr kEntryNotTranslated;
+ HostCodeAddr kEntryTranslating;
+ HostCodeAddr kEntryInvalidating;
+ HostCodeAddr kEntryWrapping;
++HostCodeAddr kEntryCounterTrip;  // apklayer patch (counterprologue)
+ 
+ namespace {
+ // This function installs a trampoline in the CodePool address space.
+@@ -64,6 +65,11 @@ void InitHostEntries() {
+   kEntryTranslating = InstallEntryTrampoline(AsHostCode(berberis_entry_Translating), "translating");
+   kEntryInvalidating = InstallEntryTrampoline(AsHostCode(berberis_entry_Invalidating), "invalidating");
+   kEntryWrapping = InstallEntryTrampoline(AsHostCode(berberis_entry_Wrapping), "wrapping");
++  // apklayer patch (counterprologue): a first-tier lite region trips its counter with a `js rel32` to this trampoline (13 bytes at the region
++  // start instead of 35). It sits in the default pool like the others, so every lite region reaches it with a rel32.
++#if defined(__x86_64__)  // the only host with a lite translator that uses it (the other runtime libraries do not define the entry)
++  kEntryCounterTrip = InstallEntryTrampoline(AsHostCode(berberis_entry_HandleLiteCounterThresholdReached), "counter_trip");
++#endif
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h b/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
+new file mode 100644
+index 0000000..3487b82
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/counter_slab.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (counterprologue): the first-tier hotness counters in a dedicated data slab next to the code pool.
++//
++// Before: every first-tier lite region started with `mov rcx,imm64; add [rcx],1; cmp [rcx],thr; jg stub` (35 bytes, 6 fused uops, two
++// dependent accesses to the counter) and the counter lived in the GuestCodeEntry, a node of a heap map (88 bytes per node, 1.27 M of them
++// at the Endfield spot: the first execution of each region touched a new cache line).
++// Now (BERBERIS_COUNTER_SLAB=on): `sub dword [rip+disp32],1; js kEntryCounterTrip` (13 bytes, 3 fused uops). The cell is 4 bytes of this slab,
++// 16 cells per 64 byte line, handed out in per-thread runs of one line, so the regions one thread translates one after the other (which run
++// one after the other) share a line and two threads rarely do. The slab is one private RW mapping taken from the same address window as the
++// code pools (the code window [2 GiB, 4 GiB), or MAP_32BIT without it), so a rip-relative disp32 reaches it from every code pool; it never
++// shares a page with code (no self-modifying-code machine clears, no executable data).
++//
++// Representation of a cell: value = threshold - count (int32). The code decrements it and trips when the result is negative, i.e. on the
++// (threshold+1)-th entry exactly as `add; cmp > threshold` did, and, as before, on every later entry until somebody re-arms the counter.
++// "never" (count >= 0x80000000: bg_gearup::kCounterNever) is INT32_MAX. GuestCodeEntry::Counter()/SetCounter() convert, so everything
++// outside the translator keeps speaking in counts.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_COUNTER_SLAB_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_COUNTER_SLAB_H_
++
++#include <atomic>
++#include <cstdint>
++
++namespace berberis::counter_slab {
++
++// Largest region threshold the biased cell can hold (the cell must stay far from INT32_MIN/INT32_MAX).
++constexpr uint32_t kMaxThreshold = 0x3fffffffu;
++constexpr uint32_t kNeverCount = 0x80000000u;
++constexpr int32_t kNeverValue = INT32_MAX;
++
++extern std::atomic<uintptr_t> g_begin;  // the slab's address range, [0, 0) until it exists
++extern std::atomic<uintptr_t> g_end;
++
++// BERBERIS_COUNTER_SLAB / berberis.counter_slab: `on` (or 1) enables, anything else/unset = off. The tests override it.
++bool SwitchOn();
++// SwitchOn() and the slab could be mapped (x86-64 host only). Creates the slab on first call.
++bool Enabled();
++void SetEnabledForTesting(int value);  // -1 = the configuration, 0 = off, 1 = on
++
++// True if `p` is a cell of the slab (a cell is then in "biased" form).
++inline bool IsCell(const uint32_t* p) {
++  const uintptr_t a = reinterpret_cast<uintptr_t>(p);
++  return a >= g_begin.load(std::memory_order_relaxed) && a < g_end.load(std::memory_order_relaxed);
++}
++
++// A new cell (not zeroed beyond the mapping's zero fill; the translator writes the initial value) for the calling thread; nullptr if the slab
++// is full or does not exist. Ignores the switch (Enabled() is the caller's test). Cells are never freed.
++uint32_t* Alloc();
++// A cell for translations nobody runs (the relocatable code cache's twin translation). nullptr if the slab does not exist.
++uint32_t* ScratchCell();
++
++inline uint32_t* CellAt(uint32_t index) { return reinterpret_cast<uint32_t*>(g_begin.load(std::memory_order_relaxed)) + index; }
++inline uint32_t IndexOf(const uint32_t* cell) { return static_cast<uint32_t>(cell - reinterpret_cast<const uint32_t*>(g_begin.load(std::memory_order_relaxed))); }
++
++// count <-> cell value for a region whose code was generated with `threshold`.
++inline int32_t ValueFromCount(uint32_t count, uint32_t threshold) {
++  if (count >= kNeverCount) return kNeverValue;
++  return static_cast<int32_t>(static_cast<int64_t>(threshold) - static_cast<int64_t>(count));
++}
++inline uint32_t CountFromValue(int32_t value, uint32_t threshold) {
++  if (static_cast<int64_t>(value) > static_cast<int64_t>(threshold)) return kNeverCount;
++  return static_cast<uint32_t>(static_cast<int64_t>(threshold) - static_cast<int64_t>(value));
++}
++
++// The value a translation stores into a fresh cell (count 0).
++inline int32_t InitialValue(uint32_t threshold) { return static_cast<int32_t>(threshold); }
++
++}  // namespace berberis::counter_slab
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_COUNTER_SLAB_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 8d5e06c..86cf6dd 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -24,6 +24,7 @@
+ #include "berberis/base/forever_map.h"
+ #include "berberis/base/forever_set.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/counter_slab.h"  // apklayer patch (counterprologue)
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/table_of_tables.h"
+@@ -65,6 +66,49 @@ struct GuestCodeEntry {
+   uint64_t content_hash = 0;
+   // apklayer patch (0196): only on a parked (stale) entry: the host code it published.
+   HostCodeAddr parked_code = 0;
++
++  // apklayer patch (counterprologue): with BERBERIS_COUNTER_SLAB=on the first-tier lite code counts in a cell of the counter slab
++  // (counter_slab.h) instead of in invocation_counter. counter_cell != 0: the live count is in that cell (index into the slab), in the
++  // biased form `counter_thr - count`; invocation_counter is then stale. Use Counter()/SetCounter(), never the field, outside the
++  // translator. Both are called under the shard lock like the field was; the cell itself is written by running lite code without it.
++  uint32_t counter_cell = 0;
++  uint32_t counter_thr = 0;
++
++  [[nodiscard]] uint32_t Counter() const {
++    if (counter_cell == 0) return invocation_counter;
++    const auto* cell = reinterpret_cast<const std::atomic<int32_t>*>(counter_slab::CellAt(counter_cell));
++    return counter_slab::CountFromValue(cell->load(std::memory_order_relaxed), counter_thr);
++  }
++  void SetCounter(uint32_t count) {
++    if (counter_cell == 0) {
++      invocation_counter = count;
++      return;
++    }
++    auto* cell = reinterpret_cast<std::atomic<int32_t>*>(counter_slab::CellAt(counter_cell));
++    cell->store(counter_slab::ValueFromCount(count, counter_thr), std::memory_order_relaxed);
++  }
++  // The cell the lite translator of a first-tier region with threshold `thr` must count in (LiteTranslateParams::counter_location): the
++  // entry's slab cell (allocated on first use; the translation writes its initial value) or, with the slab off, full or `thr` too large, the
++  // field. Call before translating, under no lock needed beyond the caller's right to translate this entry.
++  [[nodiscard]] uint32_t* CounterCellFor(uint32_t thr) {
++    if (counter_slab::Enabled() && thr <= counter_slab::kMaxThreshold) {
++      if (counter_cell == 0) {
++        if (uint32_t* cell = counter_slab::Alloc()) {
++          // A fresh cell starts at the count the field has (the interpreter's count before the first translation; a translation resets it to 0).
++          counter_thr = thr;
++          counter_cell = counter_slab::IndexOf(cell);
++          SetCounter(invocation_counter);
++        }
++      } else if (counter_thr != thr) {
++        const uint32_t count = Counter();  // the count survives a change of the threshold
++        counter_thr = thr;
++        SetCounter(count);
++      }
++      if (counter_cell != 0) return counter_slab::CellAt(counter_cell);
++    }
++    counter_cell = 0;  // the field is the counter again
++    return &invocation_counter;
++  }
+ };
+ 
+ // Cache of translated code regions:
+@@ -197,6 +241,9 @@ class TranslationCache {
+ 
+   [[nodiscard]] uint32_t GetInvocationCounter(GuestAddr pc) const;
+ 
++  // apklayer patch (counterprologue): GuestCodeEntry::CounterCellFor under the shard lock of pc. For the thread that holds `entry` for translation.
++  [[nodiscard]] uint32_t* CounterCellFor(GuestAddr pc, GuestCodeEntry* entry, uint32_t thr);
++
+   // apklayer patch (0187): true if `pc` holds a published lite region (what a gear-up would re-translate); gives its entry counter and host code size.
+   [[nodiscard]] bool GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint32_t* host_size) const;
+ 
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index e72b8d8..496398c 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -161,8 +161,8 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+   }
+ 
+   // Check the threshold.
+-  if (entry->invocation_counter < counter_threshold) {
+-    ++entry->invocation_counter;
++  if (entry->Counter() < counter_threshold) {  // apklayer patch (counterprologue)
++    entry->SetCounter(entry->Counter() + 1);
+     return nullptr;
+   }
+ 
+@@ -206,7 +206,7 @@ bool TranslationCache::BeginBackgroundGearUp(GuestAddr pc,
+   }
+   *lite_code = entry->host_code->load();
+   *guest_size = entry->guest_size;
+-  entry->invocation_counter = new_counter;
++  entry->SetCounter(new_counter);  // apklayer patch (counterprologue)
+   return true;
+ }
+ 
+@@ -451,7 +451,13 @@ uint32_t TranslationCache::GetInvocationCounter(GuestAddr pc) const {
+   if (entry == nullptr) {
+     return 0;
+   }
+-  return entry->invocation_counter;
++  return entry->Counter();  // apklayer patch (counterprologue)
++}
++
++// apklayer patch (counterprologue)
++uint32_t* TranslationCache::CounterCellFor(GuestAddr pc, GuestCodeEntry* entry, uint32_t thr) {
++  PcLock lock(this, pc, /* global */ false);
++  return entry->CounterCellFor(thr);
+ }
+ 
+ // apklayer patch (0187)
+@@ -461,7 +467,7 @@ bool TranslationCache::GetGearUpCandidate(GuestAddr pc, uint32_t* counter, uint3
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+   }
+-  *counter = entry->invocation_counter;
++  *counter = entry->Counter();  // apklayer patch (counterprologue)
+   *host_size = static_cast<uint32_t>(entry->host_size);
+   return true;
+ }
+@@ -788,6 +794,10 @@ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+     if (entry.kind == GuestCodeEntry::Kind::kLiteTranslated) {
+       // Lite translator may update the counter non-atomically for efficiency, but here
+       // we can be more strict.
++      if (entry.counter_cell != 0) {  // apklayer patch (counterprologue): the biased cell of the counter slab
++        entry.SetCounter(GetGearSwitchThreshold());
++        continue;
++      }
+       auto* counter = std::bit_cast<std::atomic<uint32_t>*>(&entry.invocation_counter);
+       *counter = GetGearSwitchThreshold();
+     }
+@@ -802,7 +812,7 @@ bool TranslationCache::GetGearUpInfo(GuestAddr pc, GearUpInfo* info) {
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+   }
+-  *info = {entry->guest_size, entry->host_size, entry->invocation_counter};
++  *info = {entry->guest_size, entry->host_size, entry->Counter()};  // apklayer patch (counterprologue)
+   return true;
+ }
+ 
+@@ -813,6 +823,10 @@ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+   if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return false;
+   }
++  if (entry->counter_cell != 0) {  // apklayer patch (counterprologue)
++    entry->SetCounter(counter);
++    return true;
++  }
+   *std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter) = counter;
+   return true;
+ }

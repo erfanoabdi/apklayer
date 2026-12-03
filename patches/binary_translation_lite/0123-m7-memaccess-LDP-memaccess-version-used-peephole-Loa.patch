@@ -1,0 +1,715 @@
+From fae43799411533aaaf6ce89b140422d619639f94 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:41:08 +0100
+Subject: [PATCH] m7: memaccess (LDP: memaccess version used, peephole
+ LoadPairDirect left unused)
+
+---
+ .../berberis/decoder/arm64/semantics_player.h | 125 +++++++-
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |   5 +
+ .../lite_translate_region_mem_fold_tests.cc   | 278 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   6 +
+ .../lite_translator_integer_ctrl.inc          | 113 ++++++-
+ .../lite_translator_provenance.inc            |   4 +-
+ 7 files changed, 518 insertions(+), 14 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 69e596c..4fb5c6d 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -31,6 +31,22 @@ template <class Listener>
+ struct ListenerFoldsPairOffset<Listener, std::void_t<decltype(Listener::kFoldPairOffset)>>
+     : std::bool_constant<Listener::kFoldPairOffset> {};
+ 
++// apklayer patch (r6-mem): a listener with `static bool MemFoldEnabled()` (the lite translator) gets, while it returns true: StoreZero/StoreRegZero/
++// StorePairZero for stores of XZR/WZR (the listener stores an immediate instead of materialising a zero register); AddImmInPlace for the
++// pre/post-index writeback (the access uses [base + offset], the base register is then updated in place and written back with SetReg/SetSp,
++// instead of lea temp + mov); and the load of a pre/post-index form gets PrepareDest. Every other listener keeps the old calls.
++template <class Listener, class = void>
++struct ListenerMemFold : std::false_type {};
++template <class Listener>
++struct ListenerMemFold<Listener, std::void_t<decltype(&Listener::MemFoldEnabled)>> : std::true_type {};
++
++// apklayer patch (r6-mem): a listener with `static bool BitfieldNoDstEnabled()` and `NoRegister()` gets no_register as dst_val of SBFM/UBFM (only
++// BFM reads it; the listener used to get a dead `mov temp, 0` per shift/extend/bitfield extract).
++template <class Listener, class = void>
++struct ListenerBitfieldNoDst : std::false_type {};
++template <class Listener>
++struct ListenerBitfieldNoDst<Listener, std::void_t<decltype(&Listener::BitfieldNoDstEnabled)>> : std::true_type {};
++
+ // This class expresses the semantics of ARM64 instructions by calling a sequence of
+ // SemanticsListener callbacks.
+ template <class SemanticsListener>
+@@ -110,7 +126,7 @@ class SemanticsPlayer {
+     Register src = GetRegOrZero(args.src);
+     Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm)
+                            ? GetRegOrZero(args.dst)
+-                           : listener_->GetImm(0);
++                           : BitfieldNoDst();  // apklayer patch (r6-mem): was listener_->GetImm(0), a dead mov per SBFM/UBFM
+     PrepareDest(args.dst);  // apklayer patch (0177)
+     Register result = listener_->Bitfield(args.opcode, args.is_64bit, dst_val, src,
+                                           args.immr, args.imms);
+@@ -162,6 +178,7 @@ class SemanticsPlayer {
+     // Rn=31 means SP for load/store.
+     Register base = GetRegOrSp(args.rn);
+     if (args.is_store) {
++      if (StoreZeroImm(args.size, base, args.offset, args.rt)) return;  // apklayer patch (r6-mem)
+       Register data = GetRegOrZero(args.rt);
+       listener_->Store(args.size, base, args.offset, data);
+     } else {
+@@ -174,6 +191,10 @@ class SemanticsPlayer {
+ 
+   void LoadStoreImmPreIndex(const typename Decoder::LoadStoreImmArgs& args) {
+     Register base = GetRegOrSp(args.rn);
++    if (WritebackInPlace(args.rn, args.rt, 31)) {  // apklayer patch (r6-mem): [base + offset], then lea base, [base + offset] in place
++      LoadStoreImmInPlace(args, base, args.offset);
++      return;
++    }
+     Register new_base = listener_->AddImm(base, args.offset);
+     if (args.is_store) {
+       Register data = GetRegOrZero(args.rt);
+@@ -190,6 +211,10 @@ class SemanticsPlayer {
+ 
+   void LoadStoreImmPostIndex(const typename Decoder::LoadStoreImmArgs& args) {
+     Register base = GetRegOrSp(args.rn);
++    if (WritebackInPlace(args.rn, args.rt, 31)) {  // apklayer patch (r6-mem)
++      LoadStoreImmInPlace(args, base, 0);
++      return;
++    }
+     if (args.is_store) {
+       Register data = GetRegOrZero(args.rt);
+       listener_->Store(args.size, base, 0, data);
+@@ -206,6 +231,18 @@ class SemanticsPlayer {
+ 
+   void LoadStorePair(const typename Decoder::LoadStorePairArgs& args) {
+     Register base = GetRegOrSp(args.rn);
++    if ((args.is_preindex || args.is_postindex) && WritebackInPlace(args.rn, args.rt1, args.rt2)) {  // apklayer patch (r6-mem)
++      const int32_t access_offset = args.is_preindex ? args.offset : 0;  // folded into each access, as kFoldPairOffset does
++      const uint8_t pair_scale = (args.size == Decoder::LoadStoreSize::k64bit) ? 8 : 4;
++      if (args.is_store) {
++        StorePairOf(args, base, access_offset, pair_scale);
++      } else {
++        listener_->LoadPair(args.size, base, access_offset, args.rt1, args.rt2, pair_scale, args.is_signed);
++      }
++      listener_->AddImmInPlace(base, args.offset);
++      SetRegOrSp(args.rn, base);
++      return;
++    }
+ 
+     // For pre-index and signed-offset, compute address with offset.
+     // // For pre-index, compute address first and write back.
+@@ -229,9 +266,7 @@ class SemanticsPlayer {
+     uint8_t scale = (args.size == Decoder::LoadStoreSize::k64bit) ? 8 : 4;
+ 
+     if (args.is_store) {
+-      Register data1 = GetRegOrZero(args.rt1);
+-      Register data2 = GetRegOrZero(args.rt2);
+-      listener_->StorePair(args.size, addr, folded_offset, data1, data2, scale);
++      StorePairOf(args, addr, folded_offset, scale);  // apklayer patch (r6-mem): was GetRegOrZero x2 + StorePair
+     } else {
+       listener_->LoadPair(args.size, addr, folded_offset, args.rt1, args.rt2, scale, args.is_signed);
+     }
+@@ -255,6 +290,7 @@ class SemanticsPlayer {
+     // address whenever the offset W register had nonzero upper half or
+     // SXTW was actually requested.
+     if (args.is_store) {
++      if (StoreRegZeroOf(args, base, offset_reg)) return;  // apklayer patch (r6-mem)
+       Register data = GetRegOrZero(args.rt);
+       listener_->StoreReg(args.size, base, offset_reg, args.extend_type,
+                           args.shift_amount, data);
+@@ -711,6 +747,87 @@ class SemanticsPlayer {
+     return listener->DataProc3Src(opcode, is_64bit, src1, src2, listener->GetImm(0));
+   }
+ 
++  // apklayer patch (r6-mem): helpers; each is the old behaviour for a listener without the trait or with its switch off.
++  bool MemFold() const {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      return SemanticsListener::MemFoldEnabled();
++    } else {
++      return false;
++    }
++  }
++
++  // The store of XZR/WZR as an immediate; true when emitted.
++  bool StoreZeroImm([[maybe_unused]] typename Decoder::LoadStoreSize size, [[maybe_unused]] Register base, [[maybe_unused]] int32_t offset,
++                    [[maybe_unused]] uint8_t rt) {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      if (rt == 31 && MemFold()) {
++        listener_->StoreZero(size, base, offset);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  bool StoreRegZeroOf([[maybe_unused]] const typename Decoder::LoadStoreRegArgs& args, [[maybe_unused]] Register base,
++                      [[maybe_unused]] Register offset_reg) {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      if (args.rt == 31 && MemFold()) {
++        listener_->StoreRegZero(args.size, base, offset_reg, args.extend_type, args.shift_amount);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void StorePairOf(const typename Decoder::LoadStorePairArgs& args, Register addr, int32_t offset, uint8_t scale) {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      if (args.rt1 == 31 && args.rt2 == 31 && MemFold()) {
++        listener_->StorePairZero(args.size, addr, offset, scale);
++        return;
++      }
++    }
++    Register data1 = GetRegOrZero(args.rt1);
++    Register data2 = GetRegOrZero(args.rt2);
++    listener_->StorePair(args.size, addr, offset, data1, data2, scale);
++  }
++
++  // True when the writeback of a pre/post-index access may update the base register in place: the transferred registers are not the base
++  // (transfer register == base with writeback is unpredictable; the old sequence stays for it). For SP (rn == 31) no register can alias.
++  bool WritebackInPlace([[maybe_unused]] uint8_t rn, [[maybe_unused]] uint8_t rt1, [[maybe_unused]] uint8_t rt2) {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      return MemFold() && (rn == 31 || (rt1 != rn && rt2 != rn));
++    } else {
++      return false;
++    }
++  }
++
++  // Pre/post-index LDR/STR with the base updated in place: the access goes first (a fault reports the unmodified base), then
++  // `lea base, [base + writeback]` and SetReg/SetSp(base) (which emits no move: the value is the mapped register itself).
++  void LoadStoreImmInPlace([[maybe_unused]] const typename Decoder::LoadStoreImmArgs& args, [[maybe_unused]] Register base,
++                           [[maybe_unused]] int32_t access_offset) {
++    if constexpr (ListenerMemFold<SemanticsListener>::value) {
++      if (args.is_store) {
++        if (!StoreZeroImm(args.size, base, access_offset, args.rt)) {
++          Register data = GetRegOrZero(args.rt);
++          listener_->Store(args.size, base, access_offset, data);
++        }
++      } else {
++        PrepareDest(args.rt);
++        Register result = listener_->Load(args.size, args.is_signed, args.is_64bit_target, base, access_offset);
++        SetRegOrIgnore(args.rt, result);
++      }
++      listener_->AddImmInPlace(base, args.offset);
++      SetRegOrSp(args.rn, base);
++    }
++  }
++
++  Register BitfieldNoDst() {
++    if constexpr (ListenerBitfieldNoDst<SemanticsListener>::value) {
++      if (SemanticsListener::BitfieldNoDstEnabled()) return listener_->NoRegister();
++    }
++    return listener_->GetImm(0);
++  }
++
+   Register GetRegOrZero(uint8_t reg) {
+     return reg == 31 ? listener_->GetImm(0) : listener_->GetReg(reg);
+   }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index cc4d92f..659ae46 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -119,6 +119,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
++        "arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc",  // apklayer patch (r6-mem)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 3c26ca6..71d7306 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -57,6 +57,11 @@ std::atomic<int> g_lite_pair_xmm_override{-1};
+ // apklayer patch (0144): test switch for redundant memory access elimination: -1 = follow the setting, 0 = off, 1 = on, 2 = on without dead stores.
+ std::atomic<int> g_lite_mem_elim_override{-1};
+ 
++// apklayer patch (r6-mem): test switches for the memory access folding (zero stores, in-place writeback, LDP destinations) and for the
++// SBFM/UBFM dst_val: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_mem_fold_override{-1};
++std::atomic<int> g_lite_bf_nodst_override{-1};
++
+ // apklayer patch (0148): test switch for the fused SP-based LDP/STP (frame idioms): -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_frame_fuse_override{-1};
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
+new file mode 100644
+index 0000000..cd00214
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
+@@ -0,0 +1,278 @@
++// apklayer patch (r6-mem): memory access folding in the lite translator (BERBERIS_LITE_MEM_FOLD, BERBERIS_LITE_BF_NOZERO). Every case runs the
++// same guest code with the folding off and on (g_lite_mem_fold_override, g_lite_bf_nodst_override) and compares all guest registers (pointers
++// rebased on their buffer), the memory it works on and the pc where a fault is reported; the cases that must save host code also check that the
++// generated code is smaller, the others that it is not larger.
++//   zero stores     : STR/STRB/STRH/STUR/STR (register offset)/STP of XZR/WZR store an immediate 0 (no `mov temp, 0`).
++//   writeback forms : pre/post-index LDR/STR/LDP/STP update the base register in place after the access (also SP).
++//   LDP             : the destinations are loaded into their mapped registers (aliasing with the base in both positions).
++//   register offset : UXTW/SXTW of an index that 0134 knows to be extended needs no copy.
++//   SBFM/UBFM       : no dead `mov temp, 0` for dst_val.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <ucontext.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_mem_fold_override;
++extern std::atomic<int> g_lite_bf_nodst_override;
++
++namespace {
++
++constexpr uint32_t Imm9(int off) { return (static_cast<uint32_t>(off) & 0x1FFu) << 12; }
++constexpr uint32_t StrUx(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrUw(unsigned rt, unsigned rn, unsigned off) { return 0xB9000000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrUh(unsigned rt, unsigned rn, unsigned off) { return 0x79000000u | ((off / 2) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrUb(unsigned rt, unsigned rn, unsigned off) { return 0x39000000u | (off << 10) | (rn << 5) | rt; }
++constexpr uint32_t SturX(unsigned rt, unsigned rn, int off) { return 0xF8000000u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t LdrUx(unsigned rt, unsigned rn, unsigned off) { return 0xF9400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrPostX(unsigned rt, unsigned rn, int off) { return 0xF8400400u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t LdrPreX(unsigned rt, unsigned rn, int off) { return 0xF8400C00u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t StrPostX(unsigned rt, unsigned rn, int off) { return 0xF8000400u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t StrPreX(unsigned rt, unsigned rn, int off) { return 0xF8000C00u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t LdrPostW(unsigned rt, unsigned rn, int off) { return 0xB8400400u | Imm9(off) | (rn << 5) | rt; }
++constexpr uint32_t StrRegX(unsigned rt, unsigned rn, unsigned rm, unsigned option, unsigned s) {
++  return 0xF8200800u | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t LdrRegX(unsigned rt, unsigned rn, unsigned rm, unsigned option, unsigned s) {
++  return 0xF8600800u | (rm << 16) | (option << 13) | (s << 12) | (rn << 5) | rt;
++}
++constexpr uint32_t Imm7(int off, int scale) { return (static_cast<uint32_t>(off / scale) & 0x7Fu) << 15; }
++constexpr uint32_t StpX(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9000000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpXPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA8800000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpXPre(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9800000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpX(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9400000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpXPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA8C00000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpXPre(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xA9C00000u | Imm7(off, 8) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpW(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x29400000u | Imm7(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdpswPost(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0x68C00000u | Imm7(off, 4) | (rt2 << 10) | (rn << 5) | rt; }
++// opc: 0 SBFM, 1 BFM, 2 UBFM.
++constexpr uint32_t Bfm(unsigned sf, unsigned opc, unsigned immr, unsigned imms, unsigned rn, unsigned rd) {
++  return (sf << 31) | (opc << 29) | 0x13000000u | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++}
++constexpr uint32_t AndImmW(unsigned imms, unsigned rn, unsigned rd) { return 0x12000000u | (imms << 10) | (rn << 5) | rd; }  // and wd, wn, #(2^(imms+1)-1)
++constexpr uint32_t AddImmW(unsigned imm, unsigned rn, unsigned rd) { return 0x11000000u | (imm << 10) | (rn << 5) | rd; }
++
++static_assert(StrUx(31, 0, 8) == 0xF900041Fu);  // str xzr, [x0, #8]
++static_assert(StrPreX(30, 31, -16) == 0xF81F0FFEu);  // str x30, [sp, #-16]!
++static_assert(LdrPostX(0, 1, 8) == 0xF8408420u);  // ldr x0, [x1], #8
++static_assert(LdrPreX(0, 1, 8) == 0xF8408C20u);  // ldr x0, [x1, #8]!
++static_assert(StrRegX(1, 0, 7, 3, 1) == 0xF8277801u);  // str x1, [x0, x7, lsl #3]
++static_assert(StpXPost(1, 2, 0, 16) == 0xA8810801u);  // stp x1, x2, [x0], #16
++static_assert(Bfm(1, 2, 8, 11, 2, 1) == 0xD3482C41u);  // ubfx x1, x2, #8, #4
++
++uintptr_t g_fold_recovery_rip;
++
++void FoldSegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fold_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  if (g_fold_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_fold_recovery_rip;
++}
++
++struct Outcome {
++  ThreadState state;
++  uint8_t mem[256];
++  uint8_t sp_mem[256];
++  size_t code_size;
++};
++
++class Arm64LiteMemFoldTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = FoldSegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    g_lite_mem_fold_override = -1;
++    g_lite_bf_nodst_override = -1;
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++  }
++
++  // x0 = mem + 8 (patterned), x4 = mem + 16, x20 = mem + 128, sp in the middle of sp_mem, x5 = mem + 40 (fault_x5: an unmapped address),
++  // x7 = a small index. The other registers hold patterns (not addresses).
++  void Run(const std::vector<uint32_t>& code, int on, bool fault_x5, GuestAddr stop_pc, Outcome* out) {
++    g_lite_mem_fold_override = on;
++    g_lite_bf_nodst_override = on;
++    for (unsigned i = 0; i < sizeof(out->mem); i++) out->mem[i] = static_cast<uint8_t>(i * 5 + 3);
++    for (unsigned i = 0; i < sizeof(out->sp_mem); i++) out->sp_mem[i] = static_cast<uint8_t>(i * 11 + 7);
++    out->state.cpu = {};
++    for (unsigned i = 1; i < 31; i++) out->state.cpu.x[i] = 0x0101010101010101ull * i + i;
++    out->state.cpu.x[0] = ToGuestAddr(out->mem) + 8;
++    out->state.cpu.x[4] = ToGuestAddr(out->mem) + 16;
++    out->state.cpu.x[20] = ToGuestAddr(out->mem) + 128;
++    out->state.cpu.x[5] = fault_x5 ? 0x10 : ToGuestAddr(out->mem) + 40;
++    out->state.cpu.x[7] = 0x0F0F0F0F0F0F0F05ull;  // low nibble 5; the code narrows it where it is used as an index
++    out->state.cpu.sp = ToGuestAddr(out->sp_mem) + 128;
++    GuestAddr start = ToGuestAddr(code.data());
++    out->state.cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .allow_in_region_loops = false,
++                                                  });
++    ASSERT_TRUE(success);
++    out->code_size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    g_fold_recovery_rip = 0;
++    TestingRunGeneratedCode(&out->state, AsHostCode(host_code), stop_pc);
++    EXPECT_EQ(out->state.cpu.insn_addr, stop_pc);
++    g_lite_mem_fold_override = -1;
++    g_lite_bf_nodst_override = -1;
++  }
++
++  static void ExpectSame(const Outcome& a, const Outcome& b, const char* what) {
++    for (unsigned x = 0; x < 31; x++) {
++      uint64_t va = a.state.cpu.x[x], vb = b.state.cpu.x[x];
++      if (va - ToGuestAddr(a.mem) < 256) va = va - ToGuestAddr(a.mem) + 0xB0000000ull;
++      if (vb - ToGuestAddr(b.mem) < 256) vb = vb - ToGuestAddr(b.mem) + 0xB0000000ull;
++      EXPECT_EQ(va, vb) << what << ": x" << x;
++    }
++    EXPECT_EQ(a.state.cpu.sp - ToGuestAddr(a.sp_mem), b.state.cpu.sp - ToGuestAddr(b.sp_mem)) << what << ": sp";
++    EXPECT_EQ(std::memcmp(a.mem, b.mem, sizeof(a.mem)), 0) << what << ": memory";
++    EXPECT_EQ(std::memcmp(a.sp_mem, b.sp_mem, sizeof(a.sp_mem)), 0) << what << ": stack memory";
++  }
++
++  // Runs off and on; returns the two code sizes. stop_pc: where the run ends (default: after the last instruction).
++  void Compare(const std::vector<uint32_t>& code, const char* what, size_t* size_off, size_t* size_on, bool fault_x5 = false,
++               GuestAddr stop_pc = 0) {
++    if (stop_pc == 0) stop_pc = ToGuestAddr(code.data()) + code.size() * 4;
++    Outcome off, on;
++    Run(code, 0, fault_x5, stop_pc, &off);
++    Run(code, 1, fault_x5, stop_pc, &on);
++    ExpectSame(on, off, what);
++    *size_off = off.code_size;
++    *size_on = on.code_size;
++  }
++
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64LiteMemFoldTest, ZeroStoresAreImmediates) {
++  std::vector<uint32_t> code = {
++      StrUb(31, 0, 1), StrUh(31, 0, 2), StrUw(31, 0, 4), StrUx(31, 0, 8),  // strb wzr / strh wzr / str wzr / str xzr
++      SturX(31, 0, 17),                                                      // stur xzr, [x0, #17]
++      StpX(31, 31, 0, 32),                                                   // stp xzr, xzr, [x0, #32]
++      StpX(31, 1, 0, 48),                                                    // stp xzr, x1, [x0, #48]
++      Bfm(1, 2, 0, 3, 7, 7),                                                 // ubfx x7, x7, #0, #4 (a small index)
++      StrRegX(31, 0, 7, 3, 1),                                               // str xzr, [x0, x7, lsl #3]
++  };
++  size_t off, on;
++  Compare(code, "zero stores", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemFoldTest, ZeroStoreFaultReportsTheInstruction) {
++  size_t off, on;
++  const std::vector<uint32_t> a = {StrUx(31, 5, 0)};
++  Compare(a, "str xzr fault", &off, &on, /*fault_x5=*/true, ToGuestAddr(a.data()));
++  const std::vector<uint32_t> b = {StrUw(1, 0, 0), StpX(31, 31, 5, 0)};
++  Compare(b, "stp xzr fault", &off, &on, true, ToGuestAddr(b.data()) + 4);
++}
++
++TEST_F(Arm64LiteMemFoldTest, WritebackInPlace) {
++  std::vector<uint32_t> code = {
++      LdrPostX(2, 0, 8),      // ldr x2, [x0], #8
++      LdrPreX(3, 0, 8),       // ldr x3, [x0, #8]!
++      StrPostX(1, 0, 16),     // str x1, [x0], #16
++      StrPreX(31, 0, -8),     // str xzr, [x0, #-8]!
++      LdrPostW(6, 4, 4),      // ldr w6, [x4], #4
++      StrPreX(1, 31, -16),    // str x1, [sp, #-16]!
++      LdrPostX(8, 31, 16),    // ldr x8, [sp], #16
++      LdrUx(9, 0, 0),         // reads through the updated base
++  };
++  size_t off, on;
++  Compare(code, "writeback", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++TEST_F(Arm64LiteMemFoldTest, WritebackFaultKeepsTheBase) {
++  size_t off, on;
++  const std::vector<uint32_t> a = {LdrPostX(2, 5, 8)};
++  Compare(a, "ldr post fault", &off, &on, true, ToGuestAddr(a.data()));
++  const std::vector<uint32_t> b = {StrPreX(1, 5, 8)};
++  Compare(b, "str pre fault", &off, &on, true, ToGuestAddr(b.data()));
++  const std::vector<uint32_t> c = {LdpXPost(2, 3, 5, 16)};
++  Compare(c, "ldp post fault", &off, &on, true, ToGuestAddr(c.data()));
++}
++
++TEST_F(Arm64LiteMemFoldTest, PairsWithAndWithoutWriteback) {
++  std::vector<uint32_t> code = {
++      LdpX(2, 3, 0, 16),         // ldp x2, x3, [x0, #16]
++      LdpW(6, 8, 4, 8),          // ldp w6, w8, [x4, #8]
++      StpXPost(1, 2, 0, 16),     // stp x1, x2, [x0], #16
++      LdpXPost(9, 10, 0, 16),    // ldp x9, x10, [x0], #16
++      StpXPre(31, 31, 0, 8),     // stp xzr, xzr, [x0, #8]!
++      LdpXPre(11, 12, 0, -8),    // ldp x11, x12, [x0, #-8]!
++      LdpswPost(13, 14, 4, 8),   // ldpsw x13, x14, [x4], #8
++      StpXPre(1, 2, 31, -32),    // stp x1, x2, [sp, #-32]!
++      LdpXPost(15, 16, 31, 32),  // ldp x15, x16, [sp], #32
++  };
++  size_t off, on;
++  Compare(code, "pairs", &off, &on);
++  EXPECT_LE(on, off);
++}
++
++TEST_F(Arm64LiteMemFoldTest, LdpDestinationAliasesTheBase) {
++  size_t off, on;
++  Compare({LdpX(0, 1, 0, 0), LdrUx(2, 20, 0)}, "ldp x0, x1, [x0]", &off, &on);  // first destination is the base
++  Compare({LdpX(1, 0, 0, 0)}, "ldp x1, x0, [x0]", &off, &on);                   // second destination is the base
++  Compare({LdpX(4, 5, 4, 8), LdpX(6, 4, 20, 0)}, "ldp x4, x5, [x4, #8]", &off, &on);
++  Compare({LdpX(2, 2, 0, 0)}, "ldp x2, x2, [x0] (unpredictable, must not crash)", &off, &on);
++}
++
++TEST_F(Arm64LiteMemFoldTest, RegisterOffsetNeedsNoExtensionCopyWhenKnown) {
++  std::vector<uint32_t> code = {
++      AndImmW(2, 7, 7),             // and w7, w7, #7: known below 2^3
++      LdrRegX(2, 0, 7, 2, 1),       // ldr x2, [x0, w7, uxtw #3]
++      LdrRegX(3, 0, 7, 6, 1),       // ldr x3, [x0, w7, sxtw #3]
++      StrRegX(1, 0, 7, 6, 1),       // str x1, [x0, w7, sxtw #3]
++      AddImmW(1, 7, 6),             // add w6, w7, #1: a W result, upper half zero
++      LdrRegX(9, 0, 6, 2, 0),       // ldr x9, [x0, w6, uxtw]
++  };
++  size_t off, on;
++  Compare(code, "reg offset", &off, &on);
++  EXPECT_LE(on, off);
++}
++
++TEST_F(Arm64LiteMemFoldTest, BitfieldsKeepTheirValues) {
++  std::vector<uint32_t> code = {
++      Bfm(1, 2, 8, 11, 2, 1),    // ubfx x1, x2, #8, #4
++      Bfm(1, 2, 61, 60, 2, 3),   // lsl x3, x2, #3
++      Bfm(1, 2, 5, 63, 2, 6),    // lsr x6, x2, #5
++      Bfm(1, 0, 0, 31, 2, 7),    // sxtw x7, w2
++      Bfm(0, 2, 0, 7, 2, 8),     // uxtb w8, w2
++      Bfm(1, 0, 4, 15, 2, 9),    // sbfx x9, x2, #4, #12
++      Bfm(1, 1, 56, 3, 2, 10),   // bfi x10, x2, #8, #4
++      Bfm(0, 0, 0, 7, 3, 11),    // sxtb w11, w3
++  };
++  size_t off, on;
++  Compare(code, "bitfields", &off, &on);
++  EXPECT_LT(on, off);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5b5f99c..12735d0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -21,6 +21,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>  // apklayer patch (0133)
++#include <atomic>  // apklayer patch (r6-mem)
+ #include <bitset>
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (0021): strcmp
+@@ -75,6 +76,11 @@ inline void NoteLiteLookahead(GuestAddr hi) {
+   if (hi > g_lite_lookahead_hi) g_lite_lookahead_hi = hi;
+ }
+ 
++// apklayer patch (r6-mem): test switches (-1 = follow BERBERIS_LITE_MEM_FOLD / BERBERIS_LITE_BF_NOZERO, 0 = off, 1 = on); defined in
++// lite_translate_region.cc.
++extern std::atomic<int> g_lite_mem_fold_override;
++extern std::atomic<int> g_lite_bf_nodst_override;
++
+ class LiteTranslator {
+  public:
+   // Use x86_64::Assembler directly since there is no ARM64-specific MacroAssembler yet.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index e88b5e5..d560f2a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -983,6 +983,75 @@
+     AddRecoveryExit(recovery_label);
+   }
+ 
++  // apklayer patch (r6-mem): the store of XZR/WZR as `mov [mem], imm 0` (no zero register: the old path emitted `mov temp, 0` per store). The
++  // SemanticsPlayer calls StoreZero/StoreRegZero/StorePairZero, AddImmInPlace (pre/post-index writeback in place: access first, then
++  // `lea base, [base + off]`, SetReg/SetSp(base) emits no move) and PrepareDest for the loads of the writeback forms while MemFoldEnabled().
++  // Off: BERBERIS_LITE_MEM_FOLD=off (property berberis.lite_mem_fold=off) restores the old calls.
++  static bool MemFoldEnabled() {
++    const int override_value = g_lite_mem_fold_override.load(std::memory_order_relaxed);  // tests: -1 follow the setting, 0 off, 1 on
++    if (override_value >= 0) return override_value != 0;
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_MEM_FOLD", "berberis.lite_mem_fold");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++
++  void StoreMemZero(Decoder::LoadStoreSize size, Assembler::Operand mem) {
++    AssemblerBase::Label* recovery_label = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery_label);
++    switch (size) {
++      case Decoder::LoadStoreSize::k64bit:
++        as_.Movq(mem, static_cast<int32_t>(0));  // sign-extended imm32
++        break;
++      case Decoder::LoadStoreSize::k32bit:
++        as_.Movl(mem, static_cast<int32_t>(0));
++        break;
++      case Decoder::LoadStoreSize::k16bit:
++        as_.Movw(mem, static_cast<int16_t>(0));
++        break;
++      case Decoder::LoadStoreSize::k8bit:
++        as_.Movb(mem, static_cast<int8_t>(0));
++        break;
++    }
++    AddRecoveryExit(recovery_label);
++  }
++
++  void StoreZero(Decoder::LoadStoreSize size, Register base, int32_t offset) {
++    Register masked = ApplyTbiUnlessSp(base);
++    StoreMemZero(size, Assembler::Operand{.base = masked, .disp = offset});
++  }
++
++  void StorePairZero(Decoder::LoadStoreSize size, Register base, int32_t offset, uint8_t scale) {
++    if (offset != 0 && !prov_enabled_) {  // as StorePair
++      base = AddImm(base, offset);
++      offset = 0;
++    }
++    Register masked = ApplyTbiUnlessSp(base);
++    StoreMemZero(size, Assembler::Operand{.base = masked, .disp = offset});
++    if (!success()) return;
++    StoreMemZero(size, Assembler::Operand{.base = masked, .disp = offset + static_cast<int32_t>(scale)});
++  }
++
++  // `reg` (the mapped register of the guest base, the SP register, or a private temporary) += offset, flags untouched.
++  void AddImmInPlace(Register reg, int32_t offset) {
++    if (offset == 0 || !success()) return;
++    as_.Leaq(reg, {.base = reg, .disp = offset});
++  }
++
++  // apklayer patch (r6-mem): SBFM/UBFM need no dst_val (only BFM reads it): the player passes no_register instead of a dead `mov temp, 0`.
++  // Off: BERBERIS_LITE_BF_NOZERO=off (property berberis.lite_bf_nozero=off).
++  static bool BitfieldNoDstEnabled() {
++    const int override_value = g_lite_bf_nodst_override.load(std::memory_order_relaxed);
++    if (override_value >= 0) return override_value != 0;
++    static const bool enabled = [] {
++      ConfigStr config("BERBERIS_LITE_BF_NOZERO", "berberis.lite_bf_nozero");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return enabled;
++  }
++  Register NoRegister() const { return no_register; }
++
+   Register AddImm(Register base, int32_t offset) {
+     Register result = AllocTempReg();
+     if (offset != 0) {
+@@ -1015,12 +1084,28 @@
+       base = AddImm(base, offset);
+       offset = 0;
+     }
++    // apklayer patch (r6-mem): the loads go straight into the mapped host registers of the destinations (as TryFusedFramePair does for SP),
++    // SetReg below then emits no move. The first load must not overwrite the base the second one reads (a destination equal to the base or
++    // to the masked copy takes a temporary); the second destination may be the base (nothing reads it after that load). Not for rt1 == rt2.
++    Register dest[2] = {no_register, no_register};
++    if (MemFoldEnabled() && IsRegMappingEnabled() && success() && rt1 != rt2) {
++      const uint8_t rts[2] = {rt1, rt2};
++      for (int k = 0; k < 2; k++) {
++        if (rts[k] == 31) continue;
++        auto [mapped_reg, is_new] = GetMappedRegisterOrMap(rts[k]);
++        UNUSED(is_new);  // SetReg below needs no old value either
++        if (!success()) {
++          success_ = true;  // pool full: SetReg spills this one through ThreadState as before
++          continue;
++        }
++        dest[k] = mapped_reg;
++      }
++    }
+     Register masked = ApplyTbiUnlessSp(base);
+-    if (LoadPairDirect(size, is_signed, is_64bit_target, base, masked, offset, rt1, rt2, scale)) return;  // apklayer patch (0230)
+-    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset);
++    if (dest[0] == base || dest[0] == masked) dest[0] = no_register;
++    Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset, dest[0]);
+     if (!success()) return;
+-    Register val2 =
+-        LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale));
++    Register val2 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale), dest[1]);
+     if (!success()) return;
+     if (rt1 != 31) SetReg(rt1, val1);
+     if (rt2 != 31) SetReg(rt2, val2);
+@@ -1083,13 +1168,21 @@
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
++  void StoreRegZero(Decoder::LoadStoreSize size, Register base, Register offset_reg, uint8_t extend_type, uint8_t shift_amount) {
++    StoreReg(size, base, offset_reg, extend_type, shift_amount, no_register, /*zero=*/true);  // apklayer patch (r6-mem)
++  }
++
+   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
+-                uint8_t extend_type, uint8_t shift_amount, Register data) {
+-    // apklayer patch (0133): see LoadReg.
++                uint8_t extend_type, uint8_t shift_amount, Register data, bool zero = false) {
++    // apklayer patch (0133): see LoadReg. (r6-mem): zero = store an immediate 0 (data unused).
+     Assembler::Operand mem;
+     if (prov_enabled_ && success() && RegOffsetNeedsNoMask(base, offset_reg, extend_type) &&
+         RegOffsetOperand(base, offset_reg, extend_type, shift_amount, &mem)) {
+-      StoreMem(size, mem, data);
++      if (zero) {
++        StoreMemZero(size, mem);
++      } else {
++        StoreMem(size, mem, data);
++      }
+       return;
+     }
+     // Compute address: base + extend(offset_reg) << shift_amount
+@@ -1100,7 +1193,11 @@
+       as_.Shlq(addr, static_cast<int8_t>(shift_amount));
+     }
+     as_.Addq(addr, base);
+-    Store(size, addr, 0, data);
++    if (zero) {
++      StoreZero(size, addr, 0);
++    } else {
++      Store(size, addr, 0, data);
++    }
+   }
+ 
+   // apklayer patch (0121): a run of 2..kMemMergeMaxRun guest LDR/STR (64/32-bit, GPR, unsigned-offset or LDUR/STUR form, no writeback) off
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
+index 4bc8bc1..2e750dd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_provenance.inc
+@@ -58,12 +58,12 @@
+     if (shift_amount > 3 || !success()) return false;
+     Register index = offset_reg;
+     if (extend_type == 0b010) {  // UXTW
+-      if (ProvFactOfRegister(offset_reg) != kProvSmall) {
++      if (ProvFactOfRegister(offset_reg) != kProvSmall && KbOf(offset_reg).zx > 32) {  // apklayer patch (r6-mem): also when 0134 knows the upper half is zero
+         index = AllocTempReg();
+         if (!success()) return false;
+         as_.Movl(index, offset_reg);
+       }
+-    } else if (extend_type == 0b110) {  // SXTW
++    } else if (extend_type == 0b110 && !KbOf(offset_reg).Sx32()) {  // SXTW; apklayer patch (r6-mem): a value that is its own sign extension needs none
+       index = AllocTempReg();
+       if (!success()) return false;
+       as_.Movsxlq(index, offset_reg);

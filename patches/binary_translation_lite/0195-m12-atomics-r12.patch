@@ -1,0 +1,172 @@
+From 04c8ca429eb5c5ad580d211586321fa16666c842 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: atomics-r12
+
+---
+ .../arm64_to_x86_64/lite_atomics.h            | 46 ++++++++++++++++++-
+ .../lite_translate_region_exec_tests.cc       | 28 +++++++++++
+ .../lite_translator_int_carry_excl.inc        |  7 ++-
+ 3 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 36092f5..35d77ea 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -119,6 +119,18 @@ inline bool LiteAtomicsSpinEnabled() {
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_SPIN", "berberis.lite_atomics_spin", &ready, &value);
+ }
+ 
++// apklayer patch (r12 atomics): berberis.lite_atomics_logimm (env BERBERIS_LITE_ATOMICS_LOGIMM), ON unless "off" (also off with berberis.lite_atomics=off):
++// the lite tier also fuses `ldxr; and|orr|eor Wn, Wd, #bitmask; stxr; cbnz` (fetch_and/fetch_or/fetch_xor with a CONSTANT: flag bits, refcount
++// flags; clang emits the logical-immediate form, which MatchLlscIdiom did not know, so these loops ran the ~30-instruction LDXR/STXR emulation with
++// two locked instructions per iteration and a retry loop). Same fusion as the register form with the constant in a temporary. The heavy tier does
++// not ask for it. Tests only: -1 = use the property, 0 = off, 1 = on.
++inline int& LiteAtomicsLogImmTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsLogImmEnabled() {
++  if (LiteAtomicsLogImmTestOverride() >= 0) return LiteAtomicsLogImmTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_LOGIMM", "berberis.lite_atomics_logimm", &ready, &value);
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+@@ -130,6 +142,8 @@ struct LlscIdiom {
+   uint8_t operand_reg;  // register operand (kSwap: the stored register, 31 = zero); unused with has_imm
+   bool has_imm;
+   uint32_t imm;         // 12-bit unsigned immediate of add/sub
++  bool has_logimm;      // apklayer patch (r12 atomics): and/orr/eor with the bitmask immediate `logimm` (only when MatchLlscIdiom is asked for it)
++  uint64_t logimm;      // the decoded bitmask (32-bit forms: zero-extended)
+   uint8_t words;        // instructions the idiom spans, the load included: 4 (alu) or 3 (swap)
+   bool ordered;         // apklayer patch (0215): the load is LDAXR or the store STLXR (acquire/release)
+ };
+@@ -154,13 +168,34 @@ inline bool IsCbnzTo(uint32_t insn, uint64_t cbnz_pc, uint64_t target, unsigned
+   return cbnz_pc + static_cast<uint64_t>(imm19 * 4) == target;
+ }
+ 
++// The wmask of a logical-immediate encoding (ARM DecodeBitMasks); false for the reserved encodings. Same as LiteProvDecodeLogicalImm.
++inline bool DecodeLogicalImm(bool is64, unsigned n, unsigned imms, unsigned immr, uint64_t* out) {
++  if (!is64 && n != 0) return false;
++  const unsigned x = (n << 6) | (~imms & 0x3Fu);
++  if (x == 0) return false;
++  const unsigned len = 31 - static_cast<unsigned>(__builtin_clz(x));
++  if (len < 1) return false;
++  const unsigned esize = 1u << len;
++  const unsigned levels = esize - 1;
++  const unsigned s = imms & levels;
++  const unsigned r = immr & levels;
++  if (s == levels) return false;
++  const uint64_t esize_mask = esize == 64 ? ~0ull : ((1ull << esize) - 1);
++  const uint64_t welem = (1ull << (s + 1)) - 1;
++  const uint64_t elem = r == 0 ? welem : (((welem >> r) | (welem << (esize - r))) & esize_mask);
++  uint64_t value = 0;
++  for (unsigned i = 0; i < 64; i += esize) value |= elem << i;
++  *out = is64 ? value : (value & 0xFFFFFFFFull);
++  return true;
++}
++
+ }  // namespace llsc_idiom_internal
+ 
+ // `w` points at the guest code of the exclusive load at `pc`; `avail` is how many words may be read from it (the caller keeps them inside the
+ // region and the page). Returns true and fills *out for an idiom whose registers make the fusion exact: the status register differs from every
+ // other register of the sequence, the loaded register is never XZR/the base, and the operand is not the loaded register (its value would be the
+ // pre-load content in the fused code, the loaded value in the loop).
+-inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscIdiom* out) {
++inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscIdiom* out, bool allow_logimm = false) {
+   using namespace llsc_idiom_internal;
+   if (avail < 3) return false;
+   const uint32_t ldx = w[0];
+@@ -224,6 +259,15 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+     m.imm = (a >> 10) & 0xFFFu;
+     m.operand_reg = 31;
+     m.op = immform == 0x11000000u ? LlscIdiom::kAdd : LlscIdiom::kSub;
++  } else if (allow_logimm && ((a & 0x7F800000u) == 0x12000000u || (a & 0x7F800000u) == 0x32000000u || (a & 0x7F800000u) == 0x52000000u)) {
++    // and/orr/eor Rd, Rn, #bitmask (Rd = 31 would be SP: rejected above); the second source is the constant
++    uint64_t value;
++    if (rn != old_reg || !DecodeLogicalImm(is64, (a >> 22) & 1u, (a >> 10) & 63u, (a >> 16) & 63u, &value)) return false;
++    m.has_imm = false;
++    m.has_logimm = true;
++    m.logimm = value;
++    m.operand_reg = 31;
++    m.op = (a & 0x7F800000u) == 0x12000000u ? LlscIdiom::kAnd : (a & 0x7F800000u) == 0x32000000u ? LlscIdiom::kOrr : LlscIdiom::kEor;
+   } else {
+     return false;  // flag-setting forms (ADDS/SUBS/ANDS), shifted operands, bic/orn/eon, other opcodes
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1e6bf31..9cac330 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -716,6 +716,11 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscMatchesTheLoop) {
+       {"add x #1", {0xc85ffc08, 0x91000509, 0xc80afc09, kCbnz12}, '+', true, true, 1},
+       {"sub w #3", {0x885ffc08, 0x51000d09, 0x880afc09, kCbnz12}, '-', false, true, 3},
+       {"sub x #7", {0xc85ffc08, 0xd1001d09, 0xc80afc09, kCbnz12}, '-', true, true, 7},
++      // apklayer patch (r12 atomics): and/orr/eor with a bitmask immediate (berberis.lite_atomics_logimm)
++      {"orr w #3", {0x885ffc08, 0x32000509, 0x880afc09, kCbnz12}, '|', false, true, 3},
++      {"and w #~1", {0x885ffc08, 0x121f7909, 0x880afc09, kCbnz12}, '&', false, true, 0xFFFFFFFEu},
++      {"eor x #0xff", {0xc85ffc08, 0xd2401d09, 0xc80afc09, kCbnz12}, '^', true, true, 0xFF},
++      {"orr x #0x100000001 plain", {0xc85f7c08, 0xb2000109, 0xc80a7c09, kCbnz12}, '|', true, true, 0x100000001ULL},
+       {"xchg w", {0x885ffc08, 0x880afc01, kCbnz8}, 'x', false, false, 0},  // ldaxr w8; stlxr w10,w1,[x0]
+       {"xchg x", {0xc85ffc08, 0xc80afc01, kCbnz8}, 'x', true, false, 0},
+   };
+@@ -1102,6 +1107,29 @@ TEST(LiteAtomicsRecognizer, ShapesAndRegisterConstraints) {
+   EXPECT_EQ(m.op, LlscIdiom::kSwap);
+   EXPECT_EQ(m.words, 3);
+ 
++  // apklayer patch (r12 atomics): the logical-immediate forms only when asked for (the heavy tier does not ask)
++  {
++    LlscIdiom li;
++    const std::vector<uint32_t> orr_imm = {ldaxr_w8, 0x32000509 /* orr w9,w8,#3 */, stlxr_w, cbnz12};
++    EXPECT_FALSE(MatchLlscIdiom(orr_imm.data(), 4, 0x1000, &li));
++    EXPECT_TRUE(MatchLlscIdiom(orr_imm.data(), 4, 0x1000, &li, true));
++    EXPECT_EQ(li.op, LlscIdiom::kOrr);
++    EXPECT_TRUE(li.has_logimm);
++    EXPECT_EQ(li.logimm, 3u);
++    const std::vector<uint32_t> and_imm = {ldaxr_w8, 0x121f7909 /* and w9,w8,#0xfffffffe */, stlxr_w, cbnz12};
++    EXPECT_TRUE(MatchLlscIdiom(and_imm.data(), 4, 0x1000, &li, true));
++    EXPECT_EQ(li.op, LlscIdiom::kAnd);
++    EXPECT_EQ(li.logimm, 0xFFFFFFFEu);
++    const std::vector<uint32_t> ands_imm = {ldaxr_w8, 0x72000109 /* ands w9,w8,#1 */, stlxr_w, cbnz12};
++    EXPECT_FALSE(MatchLlscIdiom(ands_imm.data(), 4, 0x1000, &li, true)) << "flag-setting";
++    const std::vector<uint32_t> other_src = {ldaxr_w8, 0x32000529 /* orr w9,w9,#3: not the loaded register */, stlxr_w, cbnz12};
++    EXPECT_FALSE(MatchLlscIdiom(other_src.data(), 4, 0x1000, &li, true));
++    const std::vector<uint32_t> to_sp = {ldaxr_w8, 0x3200051f /* orr wsp,w8,#3 */, stlxr_w, cbnz12};
++    EXPECT_FALSE(MatchLlscIdiom(to_sp.data(), 4, 0x1000, &li, true));
++    const std::vector<uint32_t> n_set_w = {ldaxr_w8, 0x32400109 /* orr w9,w8,#.. with N=1: reserved for 32-bit */, stlxr_w, cbnz12};
++    EXPECT_FALSE(MatchLlscIdiom(n_set_w.data(), 4, 0x1000, &li, true));
++  }
++
+   EXPECT_FALSE(match({ldaxr_w8, add_w, stlxr_w})) << "needs the cbnz";
+   EXPECT_FALSE(match({ldaxr_w8, 0x2b010109 /* adds */, stlxr_w, cbnz12}));
+   EXPECT_FALSE(match({ldaxr_w8, 0x0b010509 /* add w9,w8,w1,lsl #1 */, stlxr_w, cbnz12}));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index b34eb92..d2eea0a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -336,7 +336,7 @@
+     if (avail > page_words) avail = page_words;
+     if (avail > 4) avail = 4;
+     LlscIdiom m;
+-    if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m)) return false;
++    if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m, LiteAtomicsLogImmEnabled())) return false;
+     if (m.is64 != (args.size == 3) || m.old_reg != args.rt || m.base_reg != args.rn) return false;
+ 
+     const bool w64 = m.is64;
+@@ -349,13 +349,16 @@
+     Register t_new = AllocTempReg();
+     Register idx = excl_table ? AllocTempReg() : no_register;
+     Register opr = no_register;
+-    if (success() && ((m.op != LlscIdiom::kSwap && !m.has_imm) || (m.op == LlscIdiom::kSwap && m.operand_reg < 31))) {
++    if (success() && m.has_logimm) {
++      opr = AllocTempReg();  // apklayer patch (r12 atomics): the bitmask constant of and/orr/eor #imm, in a temporary
++    } else if (success() && ((m.op != LlscIdiom::kSwap && !m.has_imm) || (m.op == LlscIdiom::kSwap && m.operand_reg < 31))) {
+       opr = GetReg(m.operand_reg);
+     }
+     if (!success()) {
+       success_ = true;
+       return false;
+     }
++    if (m.has_logimm) as_.Movq(opr, static_cast<int64_t>(m.logimm));
+ 
+     auto unlock = [&]() {
+       if (excl_table) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));

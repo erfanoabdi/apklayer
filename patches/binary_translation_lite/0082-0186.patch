@@ -1,0 +1,398 @@
+From c88cf647ee1e876fcc92bb4ab99a5c946144d5bf Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0186
+
+---
+ base/Android.bp                               |   1 +
+ base/include/berberis/base/exec_region.h      |   2 +
+ base/include/berberis/base/prefault.h         | 173 ++++++++++++++++++
+ base/prefault_test.cc                         |  89 +++++++++
+ runtime_primitives/exec_region_anonymous.cc   |  12 ++
+ .../berberis/runtime_primitives/code_pool.h   |   7 +-
+ 6 files changed, 283 insertions(+), 1 deletion(-)
+ create mode 100644 base/include/berberis/base/prefault.h
+ create mode 100644 base/prefault_test.cc
+
+diff --git a/base/Android.bp b/base/Android.bp
+index 5e4d076..a1d2f87 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -108,6 +108,7 @@ cc_test_library {
+         "mmap_pool_test.cc",
+         "mmap_test.cc",
+         "pointer_and_counter_test.cc",
++        "prefault_test.cc",  // apklayer patch (0186)
+         "string_literal_test.cc",
+         "tuple_processing_test.cc",
+     ],
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 070cb78..7c67dcf 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -74,6 +74,8 @@ class ExecRegion {
+   [[nodiscard]] const uint8_t* begin() const { return exec_; }
+   [[nodiscard]] const uint8_t* end() const { return exec_ + size_; }
+   [[nodiscard]] size_t size() const { return size_; }
++  // apklayer patch (0186): the writable alias (== begin() for an anonymous RWX region), for berberis::prefault::PrefaultRange.
++  [[nodiscard]] uint8_t* write_begin() const { return write_; }
+ 
+   void Write(const uint8_t* dst, const void* src, size_t size);
+ 
+diff --git a/base/include/berberis/base/prefault.h b/base/include/berberis/base/prefault.h
+new file mode 100644
+index 0000000..b1076cb
+--- /dev/null
++++ b/base/include/berberis/base/prefault.h
+@@ -0,0 +1,173 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0186): populate pages of the code pool (and hint the guest text) BEFORE the translating thread touches them, so the
++// minor faults and the second (executable alias) fault do not happen inside a translation. Header only.
++
++#ifndef BERBERIS_BASE_PREFAULT_H_
++#define BERBERIS_BASE_PREFAULT_H_
++
++#include <sys/mman.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ 22  // Linux 5.14
++#endif
++#ifndef MADV_POPULATE_WRITE
++#define MADV_POPULATE_WRITE 23  // Linux 5.14
++#endif
++
++namespace berberis::prefault {
++
++// berberis.prefault / BERBERIS_PREFAULT: ON unless `off`. List separated by ',' or ' ', left to right: on / off set all; initial, ahead, guest
++// set one; noinitial, noahead, noguest clear one.
++struct Config {
++  bool initial = true;  // the first kInitialBytes of every new anonymous code region are populated when it is created
++  bool ahead = true;    // CodePool::Add populates the next window(s) before the bump pointer gets there
++  bool guest = true;    // madvise(WILLNEED) on file-backed executable guest mappings (and on hot ranges, see AdviseGuestExec)
++};
++
++inline Config ParseConfig(const char* value) {
++  Config cfg;
++  if (value == nullptr) {
++    return cfg;
++  }
++  const char* p = value;
++  while (*p != '\0') {
++    while (*p == ',' || *p == ' ') {
++      p++;
++    }
++    const char* end = p;
++    while (*end != '\0' && *end != ',' && *end != ' ') {
++      end++;
++    }
++    const size_t n = static_cast<size_t>(end - p);
++    auto is = [&](const char* word) { return strlen(word) == n && strncmp(p, word, n) == 0; };
++    if (is("on")) {
++      cfg = Config{};
++    } else if (is("off") || is("0")) {
++      cfg = Config{false, false, false};
++    } else if (is("initial")) {
++      cfg.initial = true;
++    } else if (is("ahead")) {
++      cfg.ahead = true;
++    } else if (is("guest")) {
++      cfg.guest = true;
++    } else if (is("noinitial")) {
++      cfg.initial = false;
++    } else if (is("noahead")) {
++      cfg.ahead = false;
++    } else if (is("noguest")) {
++      cfg.guest = false;
++    }
++    p = end;
++  }
++  return cfg;
++}
++
++inline const Config& GetConfig() {
++  static const Config cfg = []() {
++    static const ConfigStr config("BERBERIS_PREFAULT", "berberis.prefault");
++    return ParseConfig(config.get());
++  }();
++  return cfg;
++}
++
++constexpr size_t kPageSize = 4096;  // only used to round ranges; a larger host page just means the range is rounded by the kernel too
++constexpr size_t kInitialBytes = size_t{256} << 10;
++constexpr size_t kWindow = size_t{64} << 10;
++constexpr size_t kMaxWindowsAhead = 2;  // bound: at most the current and the next window are populated beyond the bump pointer
++constexpr size_t kGuestMaxBytes = size_t{16} << 20;
++
++// Bytes of a new region of `region_size` the factory populates (0 when off).
++inline size_t InitialBytes(size_t region_size) {
++  return GetConfig().initial ? std::min(kInitialBytes, region_size) : 0;
++}
++
++// Set once the kernel answered EINVAL to MADV_POPULATE_* (before Linux 5.14): the touch fallback is used from then on.
++inline std::atomic<bool> g_no_populate{false};
++
++inline bool Populate(void* addr, size_t len, int advice) {
++  if (madvise(addr, len, advice) == 0) {
++    return true;
++  }
++  if (errno == EINVAL) {
++    g_no_populate.store(true, std::memory_order_relaxed);
++  }
++  return false;  // ENOMEM / EFAULT / EINTR / EHWPOISON: best effort, the page is simply faulted later as before
++}
++
++// Page-in [off, off + len) (rounded out to pages) of a code region: the write alias gets its pages allocated and zeroed (MADV_POPULATE_WRITE) and
++// the executable alias gets its PTEs (MADV_POPULATE_READ; the PTE of a VM_EXEC vma is executable, so the first instruction fetch does not fault
++// again). write == exec is the anonymous RWX region of 0154 (one mapping). The range must lie ahead of or on the page of the bump pointer: the
++// fallback touches one byte per page with a no-op atomic OR on the write alias, which never changes the contents, but must not race a writer.
++inline void PrefaultRange(const uint8_t* exec, uint8_t* write, size_t off, size_t len) {
++  const size_t begin = off & ~(kPageSize - 1);
++  const size_t end = (off + len + kPageSize - 1) & ~(kPageSize - 1);
++  if (exec == nullptr || write == nullptr || end <= begin) {
++    return;
++  }
++  if (!g_no_populate.load(std::memory_order_relaxed)) {
++    if (Populate(write + begin, end - begin, MADV_POPULATE_WRITE) && write != exec) {
++      Populate(const_cast<uint8_t*>(exec) + begin, end - begin, MADV_POPULATE_READ);
++    }
++    if (!g_no_populate.load(std::memory_order_relaxed)) {
++      return;
++    }
++  }
++  for (size_t o = begin; o < end; o += kPageSize) {
++    __atomic_fetch_or(write + o, uint8_t{0}, __ATOMIC_RELAXED);
++    if (write != exec) {
++      (void)*const_cast<volatile const uint8_t*>(exec + o);
++    }
++  }
++}
++
++// Optional background executor (0173's worker may install one at init): returns true if it took the job and will call PrefaultRange itself.
++// A job may run after the region was Detach()ed with its write alias unmapped: PrefaultRange then fails with ENOMEM/EFAULT, or populates
++// whatever the kernel mapped there since (allocation only, contents and protection untouched).
++using AsyncFn = bool (*)(const uint8_t* exec, uint8_t* write, size_t off, size_t len);
++inline std::atomic<AsyncFn> g_async{nullptr};
++
++inline void PrefaultRangeMaybeAsync(const uint8_t* exec, uint8_t* write, size_t off, size_t len) {
++  if (AsyncFn fn = g_async.load(std::memory_order_acquire); fn != nullptr && fn(exec, write, off, len)) {
++    return;
++  }
++  PrefaultRange(exec, write, off, len);
++}
++
++// Guest side: ask the kernel to read ahead the file pages of an executable guest mapping (MmapForGuest, first kGuestMaxBytes) or of a hot
++// range (0156's hot list sink may call it with the pcs it turns into addresses). Page cache only, no PTEs, no write; cheap for resident pages.
++inline void AdviseGuestExec(void* addr, size_t len) {
++  if (!GetConfig().guest || addr == nullptr || len == 0) {
++    return;
++  }
++  const uintptr_t a = reinterpret_cast<uintptr_t>(addr) & ~(kPageSize - 1);
++  const size_t l = std::min(len + (reinterpret_cast<uintptr_t>(addr) - a), kGuestMaxBytes);
++  madvise(reinterpret_cast<void*>(a), l, MADV_WILLNEED);
++}
++
++}  // namespace berberis::prefault
++
++#endif  // BERBERIS_BASE_PREFAULT_H_
+diff --git a/base/prefault_test.cc b/base/prefault_test.cc
+new file mode 100644
+index 0000000..6d714f7
+--- /dev/null
++++ b/base/prefault_test.cc
+@@ -0,0 +1,89 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0186)
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/prefault.h"
++
++namespace berberis {
++namespace {
++
++TEST(Prefault, ParseConfig) {
++  using prefault::ParseConfig;
++  EXPECT_TRUE(ParseConfig(nullptr).initial);
++  EXPECT_TRUE(ParseConfig("on").ahead);
++  EXPECT_FALSE(ParseConfig("off").initial);
++  EXPECT_FALSE(ParseConfig("off").ahead);
++  EXPECT_FALSE(ParseConfig("off").guest);
++  EXPECT_FALSE(ParseConfig("0").ahead);
++  EXPECT_TRUE(ParseConfig("off,ahead").ahead);
++  EXPECT_FALSE(ParseConfig("off,ahead").initial);
++  EXPECT_FALSE(ParseConfig("noahead noguest").ahead);
++  EXPECT_TRUE(ParseConfig("noahead noguest").initial);
++}
++
++// Populating must keep the contents (zero ahead of the bump pointer, written bytes below it) and work for both alias layouts.
++TEST(Prefault, KeepsContents) {
++  const size_t size = 256 << 10;
++  int fd = memfd_create("prefault_test", 0);
++  ASSERT_GE(fd, 0);
++  ASSERT_EQ(0, ftruncate(fd, size));
++  uint8_t* exec = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
++  uint8_t* write = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++  close(fd);
++  ASSERT_NE(MAP_FAILED, static_cast<void*>(exec));
++  ASSERT_NE(MAP_FAILED, static_cast<void*>(write));
++  memset(write, 0xC3, 100);
++  prefault::PrefaultRange(exec, write, 50, 3 * 4096);
++  for (size_t i = 0; i < 100; i++) {
++    EXPECT_EQ(0xC3, exec[i]);
++  }
++  for (size_t i = 100; i < 4 * 4096; i++) {
++    EXPECT_EQ(0, write[i]);
++  }
++  // The touch fallback (kernel without MADV_POPULATE_*) has the same effect.
++  prefault::g_no_populate.store(true);
++  prefault::PrefaultRange(exec, write, 8 * 4096, 4096);
++  prefault::g_no_populate.store(false);
++  EXPECT_EQ(0, write[8 * 4096]);
++  for (size_t i = 0; i < 100; i++) {
++    EXPECT_EQ(0xC3, write[i]);
++  }
++  // Single RWX-style mapping (write == exec) and a null range are accepted.
++  prefault::PrefaultRange(write, write, 0, 4096);
++  prefault::PrefaultRange(nullptr, nullptr, 0, 4096);
++  munmap(exec, size);
++  munmap(write, size);
++}
++
++TEST(Prefault, AdviseGuestExecIsHarmless) {
++  void* p = mmap(nullptr, 8192, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(MAP_FAILED, p);
++  prefault::AdviseGuestExec(p, 8192);
++  prefault::AdviseGuestExec(nullptr, 0);
++  munmap(p, 8192);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 78ba0c3..0f6211d 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -27,6 +27,7 @@
+ 
+ #include "berberis/base/fd.h"
+ #include "berberis/base/mmap.h"
++#include "berberis/base/prefault.h"  // apklayer patch (0186)
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ 
+ namespace berberis {
+@@ -39,6 +40,15 @@ namespace {
+ ExecRegion CreateImpl(size_t size, bool fatal);
+ // endregion
+ 
++// apklayer patch (0186): populate the first 256 KB of both aliases now (MAP_POPULATE equivalent: the region is created by the thread that is
++// about to translate into it, 64 pages in one call each instead of 64 faults inside the first translations). CodePool::Add continues
++// from there (code_pool.h). Not for the first region of an unused pool beyond these 256 KB: RSS cost <= 512 KB per pool, 4 pools.
++void PrefaultInitial(uint8_t* exec, uint8_t* write, size_t size) {
++  if (const size_t n = prefault::InitialBytes(size); n != 0) {
++    prefault::PrefaultRange(exec, write, 0, n);
++  }
++}
++
+ }  // namespace
+ 
+ ExecRegion ExecRegionAnonymousFactory::Create(size_t size) {
+@@ -150,6 +160,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+     }
+     CloseHostOwnedFdUnsafe(fd);
+     AdviseHugePages(exec, size);  // apklayer patch (0124): best effort, the write alias shares the memfd pages
++    PrefaultInitial(static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size);  // apklayer patch (0186)
+     return ExecRegion{static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size};
+   }
+   // endregion
+@@ -163,6 +174,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+       size};
+   // apklayer patch (0124): ask for transparent huge pages on the executable mapping. Best effort.
+   AdviseHugePages(result.begin(), size);
++  PrefaultInitial(const_cast<uint8_t*>(result.begin()), result.write_begin(), size);  // apklayer patch (0186)
+ 
+   // region digitalis - close with the tag so the fdsan slot is left clean.
+   // CloseUnsafe(fd);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 984d24c..2a2fa87 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -54,7 +54,9 @@ class CodePool {
+         current_address_{exec_.begin()},
+         detached_size_{0},
+         // region digitalis
+-        owner_pid_{getpid()} {};
++        owner_pid_{getpid()} {
++    prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
++  }
+         // endregion
+ 
+   // Not copyable or movable
+@@ -117,6 +119,7 @@ class CodePool {
+     current_address_ += size;
+ 
+     code->Install(&exec_, result, &recovery_map_);
++    PrefaultAhead();  // apklayer patch (0186)
+ 
+     if (IsConfigFlagSet(kPrintCodePoolSize)) {
+       TRACE("Code pool %p: new size %zu", this, GetTotalSize());
+@@ -147,6 +150,7 @@ class CodePool {
+     exec_.Detach();
+     exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+     current_address_ = exec_.begin();
++    prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
+   }
+ 
+   // region digitalis
+@@ -176,6 +180,7 @@ class CodePool {
+     exec_.Detach();
+     exec_ = std::move(fresh);
+     current_address_ = exec_.begin();
++    prefaulted_ = InitialPrefaulted();  // apklayer patch (0186)
+     return true;
+   }
+   // endregion

@@ -1,0 +1,435 @@
+From 4d32e8f9f343161d76beb6bcb877e931e7a0f9ad Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:39:59 +0100
+Subject: [PATCH] 0123
+
+---
+ base/config_globals.cc                        |  14 ++
+ base/include/berberis/base/config_globals.h   |   2 +
+ .../lite_translate_region_exec_tests.cc       | 166 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  48 ++++-
+ .../arm64_to_x86_64/lite_translator.h         |  26 +++
+ .../lite_translator_integer_ctrl.inc          |  20 +++
+ .../lite_translator/lite_translate_region.h   |   3 +
+ 7 files changed, 273 insertions(+), 6 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 97d2c93..a7f56c9 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -281,6 +281,20 @@ uint32_t GetLiteRegionMaxInsns() {
+   return value;
+ }
+ 
++// apklayer patch (0123): hot/cold layout of lite regions; default ON, BERBERIS_LITE_HOT_COLD=off / berberis.lite_hot_cold=off (or 0) turns it off.
++bool GetLiteHotCold() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_HOT_COLD", "berberis.lite_hot_cold");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
+ const char* GetProfilingConfig() {
+   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
+   return var.get();
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 79d3d51..f27ca0e 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -50,6 +50,8 @@ const char* GetProfilingConfig();
+ uint32_t GetGearSwitchThreshold();
+ // apklayer patch (0113): instruction cap of a lite region that follows forward B (BERBERIS_LITE_REGION_MAX_INSNS / berberis.lite_region_max_insns), default 256, 0 = do not follow
+ uint32_t GetLiteRegionMaxInsns();
++// apklayer patch (0123): lite regions keep rarely-taken exits out of line (BERBERIS_LITE_HOT_COLD / berberis.lite_hot_cold), default true, off/0 = old layout
++bool GetLiteHotCold();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index bfdfc2d..cc82fa6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52106,6 +52106,172 @@ TEST_F(Arm64LiteTranslateRegionTest, MemRunMergeJitVsInterpreter) {
+   }
+ }
+ 
++// apklayer patch (0123): hot/cold layout. Forward B.cond (fused after a flag setter, and unfused with an instruction in between so NZCV is
++// read from memory) must leave exactly the same CPU state as the old inline layout (params.hot_cold = false, the 0089 code, itself
++// checked against the interpreter by FlagSetterBranchDifferential): 6 setters x 14 conditions x gap 0/1 x 81 operand pairs x 2 stale
++// flag values. x7 (modified before the setter) and x8 (modified between setter and branch) must be flushed on both paths, x6 (modified
++// after the branch) only on the fall-through path.
++TEST_F(Arm64LiteTranslateRegionTest, HotColdForwardBCondDifferential) {
++  const uint32_t setters[] = {0xEB010002u /* subs x2,x0,x1 */, 0xEB01001Fu /* cmp x0,x1 */, 0x2B01001Fu /* cmn w0,w1 */,
++                              0xAB010002u /* adds x2,x0,x1 */, 0xEA010002u /* ands x2,x0,x1 */, 0x6A01001Fu /* tst w0,w1 */};
++  const uint64_t vals[] = {0, 1, 5, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
++  const uint16_t stale_flags[] = {0x0000, 0xC101};
++  uint64_t n_taken = 0, n_fall = 0;
++  for (uint32_t setter : setters) {
++    for (uint32_t cond = 0; cond < 14; cond++) {
++      for (int gap = 0; gap < 2; gap++) {
++        std::vector<uint32_t> code = {0x910004E7u /* add x7,x7,#1 */, setter};
++        if (gap) {
++          code.push_back(0x91000508u);  // add x8,x8,#1 (a non-B.cond instruction: the NZCV store is emitted, B.cond reads memory)
++        }
++        const size_t b = code.size();
++        code.push_back(0x54000000u | (4u << 5) | cond);  // b.<cond> +16 -> code[b + 4]
++        code.push_back(0x910004A5u);                     // add x5,x5,#1
++        code.push_back(0x910004C6u);                     // add x6,x6,#1
++        code.push_back(0xd503201fu);                     // nop (end_pc: the fall-through exit)
++        code.push_back(0xd503201fu);                     // nop (branch target)
++        GuestAddr start = ToGuestAddr(code.data());
++        GuestAddr fall_pc = start + (b + 3) * 4;
++        GuestAddr taken_pc = start + (b + 4) * 4;
++        HostCodeAddr hc[2];
++        for (int cold = 0; cold < 2; cold++) {
++          MachineCode mc;
++          auto [ok, stop] = TryLiteTranslateRegion(
++              start, &mc, LiteTranslateParams{.end_pc = fall_pc, .allow_dispatch = false, .hot_cold = cold != 0});
++          ASSERT_TRUE(ok) << "setter=" << std::hex << setter << " cond=" << cond << " gap=" << gap;
++          ASSERT_EQ(stop, fall_pc);
++          hc[cold] = GetDefaultCodePoolInstance()->Add(&mc);
++        }
++        for (uint16_t stale : stale_flags) {
++          for (uint64_t v0 : vals) {
++            for (uint64_t v1 : vals) {
++              auto run = [&](HostCodeAddr host_code, CPUState* out) {
++                memset(&state_.cpu, 0, sizeof(CPUState));
++                state_.cpu.x[0] = v0;
++                state_.cpu.x[1] = v1;
++                state_.cpu.x[5] = 0x2222;
++                state_.cpu.flags = stale;
++                state_.cpu.insn_addr = start;
++                TestingRunGeneratedCode(&state_, AsHostCode(host_code), start);
++                memcpy(out, &state_.cpu, sizeof(CPUState));
++              };
++              CPUState old_layout, new_layout;
++              run(hc[0], &old_layout);
++              run(hc[1], &new_layout);
++              ASSERT_EQ(memcmp(&old_layout, &new_layout, sizeof(CPUState)), 0)
++                  << "setter=" << std::hex << setter << " cond=" << cond << " gap=" << gap << " v0=" << v0 << " v1=" << v1;
++              EXPECT_EQ(new_layout.x[7], 1u);
++              EXPECT_EQ(new_layout.x[8], gap ? 1u : 0u);
++              EXPECT_TRUE(new_layout.insn_addr == fall_pc || new_layout.insn_addr == taken_pc);
++              EXPECT_EQ(new_layout.x[6], new_layout.insn_addr == fall_pc ? 1u : 0u);
++              (new_layout.insn_addr == taken_pc ? n_taken : n_fall)++;
++            }
++          }
++        }
++      }
++    }
++  }
++  EXPECT_GT(n_taken, 0u);
++  EXPECT_GT(n_fall, 0u);
++}
++
++// apklayer patch (0123): forward CBZ/CBNZ/TBZ/TBNZ with FP work and a modified register before them (the cold stub must mirror MXCSR into
++// FPSR and store x5 on the taken path): hot_cold on and off give the same CPU state, FPSR included. x1 = DBL_MAX, so FADD overflows
++// (OFC, IXC). Two branches to one target share one stub. UNVERIFIED: the FMOV/FADD words are hand-encoded.
++TEST_F(Arm64LiteTranslateRegionTest, HotColdCbzTbzFpAndSharedStub) {
++  const uint32_t branches[] = {0xB4000080u /* cbz x0,+16 */, 0xB5000080u /* cbnz x0,+16 */, 0x34000080u /* cbz w0,+16 */,
++                               0x35000080u /* cbnz w0,+16 */, 0x36000080u /* tbz w0,#0,+16 */, 0x37000080u /* tbnz w0,#0,+16 */,
++                               0xB6F80080u /* tbz x0,#63,+16 */, 0xB7F80080u /* tbnz x0,#63,+16 */};
++  const uint64_t vals[] = {0, 1, 2, 0x80000000ULL, 0xffffffffULL, 0x100000000ULL, 0x8000000000000000ULL, ~0ULL};
++  uint64_t n_taken = 0, n_fall = 0;
++  for (uint32_t br : branches) {
++    for (uint32_t br2 : {0xB4000060u /* cbz x0,+12 -> same target as br */, 0xB5000060u /* cbnz x0,+12 */}) {
++      for (int fp = 0; fp < 2; fp++) {
++        // [0] fmov d1,x1  [1] fmov d2,x1  [2] fadd d0,d1,d2 (or nop)  [3] add x5,x5,#1  [4] br -> [8]  [5] br2 -> [8]  [6] add x6,x6,#1
++        // [7] nop (end_pc)  [8] nop (target)
++        std::vector<uint32_t> code = {0x9E670021u, 0x9E670022u, fp ? 0x1E622820u : 0xd503201fu, 0x910004A5u, br, br2, 0x910004C6u,
++                                      0xd503201fu, 0xd503201fu};
++        GuestAddr start = ToGuestAddr(code.data());
++        HostCodeAddr hc[2];
++        size_t size[2];
++        for (int cold = 0; cold < 2; cold++) {
++          MachineCode mc;
++          auto [ok, stop] = TryLiteTranslateRegion(
++              start, &mc, LiteTranslateParams{.end_pc = start + 28, .allow_dispatch = false, .hot_cold = cold != 0});
++          ASSERT_TRUE(ok);
++          size[cold] = mc.install_size();
++          hc[cold] = GetDefaultCodePoolInstance()->Add(&mc);
++        }
++        for (uint64_t v0 : vals) {
++          auto run = [&](HostCodeAddr host_code, CPUState* out) {
++            memset(&state_.cpu, 0, sizeof(CPUState));
++            state_.cpu.x[0] = v0;
++            state_.cpu.x[1] = 0x7fefffffffffffffULL;
++            state_.cpu.insn_addr = start;
++            TestingRunGeneratedCode(&state_, AsHostCode(host_code), start);
++            memcpy(out, &state_.cpu, sizeof(CPUState));
++          };
++          CPUState old_layout, new_layout;
++          run(hc[0], &old_layout);
++          run(hc[1], &new_layout);
++          ASSERT_EQ(memcmp(&old_layout, &new_layout, sizeof(CPUState)), 0) << std::hex << br << " " << br2 << " fp=" << fp << " v0=" << v0;
++          EXPECT_EQ(new_layout.x[5], 1u);
++          EXPECT_TRUE(new_layout.insn_addr == start + 28 || new_layout.insn_addr == start + 32);
++          (new_layout.insn_addr == start + 32 ? n_taken : n_fall)++;
++        }
++        EXPECT_LE(size[1], size[0] + 8);  // never much larger; the shared stub usually makes it smaller
++      }
++    }
++  }
++  EXPECT_GT(n_taken, 0u);
++  EXPECT_GT(n_fall, 0u);
++}
++
++// apklayer patch (0123): the cold stub of a dispatching region (allow_dispatch = true) reaches the same stop stubs as the old layout, for
++// both outcomes of a fused b.eq (cmp x0,#0; b.eq +16), with and without hot_cold.
++TEST_F(Arm64LiteTranslateRegionDispatchTest, HotColdDispatchExits) {
++  static const uint32_t code[] = {
++      0xf100001f,  // [0]  cmp x0, #0
++      0x54000080,  // [4]  b.eq +16 -> [20]
++      0xd2800021,  // [8]  mov x1, #1
++      0xd2800042,  // [12] mov x2, #2
++      0xd503201f,  // [16] nop (region ends here; fall-through exit to [16])
++  };
++  GuestAddr code_start = ToGuestAddr(code);
++  GuestAddr fall_pc = code_start + 16;
++  GuestAddr taken_pc = code_start + 20;
++  for (bool hot_cold : {false, true}) {
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        code_start, &machine_code, LiteTranslateParams{.end_pc = fall_pc, .allow_dispatch = true, .hot_cold = hot_cold});
++    ASSERT_TRUE(success);
++    ASSERT_EQ(stop_pc, fall_pc);
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(code_start, 0);
++    ASSERT_NE(entry, nullptr);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    cache->SetTranslatedAndUnlock(code_start, entry, static_cast<uint32_t>(stop_pc - code_start),
++                                  GuestCodeEntry::Kind::kLiteTranslated, {host_code, machine_code.install_size()});
++    for (GuestAddr stop : {fall_pc, taken_pc}) {
++      GuestCodeEntry* stub = cache->AddAndLockForTranslation(stop, 0);
++      ASSERT_NE(stub, nullptr);
++      cache->SetTranslatedAndUnlock(stop, stub, 4, GuestCodeEntry::Kind::kSpecialHandler, {kEntryExitGeneratedCode, 0});
++    }
++    for (uint64_t x0 : {uint64_t{0}, uint64_t{5}}) {
++      state_.cpu.insn_addr = code_start;
++      state_.cpu.x[0] = x0;
++      state_.cpu.x[1] = 0;
++      state_.cpu.x[2] = 0;
++      GuestAddr expected_pc = x0 == 0 ? taken_pc : fall_pc;
++      TestingRunGeneratedCode(&state_, AsHostCode(host_code), expected_pc);
++      EXPECT_EQ(state_.cpu.insn_addr, expected_pc) << "hot_cold=" << hot_cold << " x0=" << x0;
++      EXPECT_EQ(state_.cpu.x[1], x0 == 0 ? 0u : 1u) << "hot_cold=" << hot_cold << " x0=" << x0;
++      EXPECT_EQ(state_.cpu.x[2], x0 == 0 ? 0u : 2u) << "hot_cold=" << hot_cold << " x0=" << x0;
++    }
++    cache->InvalidateGuestRange(code_start, taken_pc + 4);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index ee944ea..55f5783 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -142,8 +142,22 @@ void LiteTranslator::EmitRecoveryExits() {
+     as_.Movq(as_.rax, exit.pc);
+     EmitExitGeneratedCode(&as_, as_.rax);
+   }
++  // apklayer patch (0123): the cold area. It follows the region's last exit and the recovery stubs, so the hot body is one dense run. Same
++  // code as ExitRegion(target) had at the branch, but only the registers modified AT the branch are stored (later mappings are not loaded
++  // on this path).
++  for (const auto& exit : cold_exits_) {
++    as_.Bind(exit.label);
++    if (exit.finish_nzcv != 0) {
++      EmitFinishNZCV(exit.finish_nzcv == 2);
++    }
++    StoreMappedRegs(exit.modified);
++    fp_dirty_ = exit.fp_dirty;
++    EmitMxcsrToFpsrMirror();
++    EmitExitDispatch(exit.target, /* check_pending_signals */ true);
++  }
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
++  cold_exits_.clear();
+   EmitDispatchTail();  // apklayer patch (0100): after the recovery stubs, so it is the last code of the region
+ }
+ 
+@@ -194,6 +208,11 @@ bool LiteTranslator::EmitLowSlotDispatch(GuestAddr target) {
+ void LiteTranslator::ExitRegion(GuestAddr target, bool check_pending_signals) {
+   StoreMappedRegs();
+   EmitMxcsrToFpsrMirror();
++  EmitExitDispatch(target, check_pending_signals);
++}
++
++// apklayer patch (0123): the dispatch part of ExitRegion (registers already stored), shared with the cold exit stubs.
++void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signals) {
+   if (params_.allow_dispatch && params_.allow_chaining && EmitChainableExit(target)) {
+     // apklayer patch (0103): chainable exit (a patched jmp32 once the target is published), nothing more to emit
+   } else if (params_.allow_dispatch && check_pending_signals && EmitLowSlotDispatch(target)) {
+@@ -339,9 +358,6 @@ bool LiteTranslator::CalleeTranslates(GuestAddr target, uint32_t body_insns) con
+   return true;
+ }
+ 
+-//
+-// BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+-
+ //
+ // BranchCond: evaluate ARM64 condition code from stored NZCV flags.
+ //
+@@ -359,6 +375,13 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
+   // apklayer patch (0089, 0101): right after a flag-setting instruction the x86 flags are live: capture them, store NZCV once, rebuild the
+   // x86 flags from eax (OF from al, SF/ZF/CF from ah; CF is the ARM C bit after the store's inversion) and branch on them.
++  // apklayer patch (0123): a forward branch jumps to a cold exit when TAKEN (the inverse of the old "jump over the exit when not met") and
++  // the not-taken path, where the region goes on, falls through. Backward branches keep the old shape (loop head / region end).
++  bool cold = params_.hot_cold && offset > 0;
++  // x86 condition codes and ARM condition codes both come in pairs that differ in the lowest bit (AL/NV have no inverse).
++  auto invert_x86 = [](Condition c) { return static_cast<Condition>(static_cast<int8_t>(c) ^ 1); };
++  const bool inverse_cond_ok = cond != Decoder::Condition::kAl && cond != Decoder::Condition::kNv;
++  const Decoder::Condition inverse_cond = static_cast<Decoder::Condition>(static_cast<uint8_t>(cond) ^ 1);
+   bool fused = false;
+   bool fused_is_sub = false;
+   if (pending_nzcv_.valid) {
+@@ -389,14 +412,25 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+       as_.Addb(Assembler::rax, static_cast<int8_t>(0x7f));  // OF = (al == 1); clobbers SF/ZF/CF
+       as_.Sahf();                                          // SF/ZF/CF from ah; OF stays
+       if (need_cmc) as_.Cmc();
+-      as_.Jcc(not_met, *cont);
++      if (cold) {
++        // 0123: NZCV is already stored (0101), so the cold stub needs no finish; branch to it when the condition is met.
++        as_.Jcc(invert_x86(not_met), *AddColdExit(GetInsnAddr() + offset, 0));
++      } else {
++        as_.Jcc(not_met, *cont);
++      }
+       fused = true;
+     } else {
+       EmitStoreArmNZCV(fused_is_sub);
+     }
+   }
+   if (!fused) {
+-    EmitJumpIfCondNotMet(cond, *cont);
++    if (cold && inverse_cond_ok) {
++      // 0123: NZCV is in memory on both paths; EmitJumpIfCondNotMet(inverse) jumps exactly when `cond` is met.
++      EmitJumpIfCondNotMet(inverse_cond, *AddColdExit(GetInsnAddr() + offset, 0));
++    } else {
++      cold = false;
++      EmitJumpIfCondNotMet(cond, *cont);
++    }
+   }
+ 
+   // forward branch extension with back-edge detection
+@@ -406,7 +440,9 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+     is_region_end_reached_ = true;
+   }
+   // Taken path: exit to the branch target, or loop to the region start.
+-  ExitRegionOrLoop(target);
++  if (!cold) {  // apklayer patch (0123): a cold branch's exit is the stub AddColdExit made
++    ExitRegionOrLoop(target);
++  }
+   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
+   as_.Bind(cont);
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 504d87b..b7db87f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -225,6 +225,7 @@ class LiteTranslator {
+   // apklayer patch (0105): check_pending_signals false for forward exits (a cycle always has a checked backward or indirect exit).
+   // Default true: any other caller keeps the check.
+   void ExitRegion(GuestAddr target, bool check_pending_signals = true);
++  void EmitExitDispatch(GuestAddr target, bool check_pending_signals);  // apklayer patch (0123)
+   void ExitRegionIndirect(Register target);
+ 
+   // Binds recovery_label (the fault handler of the memory access just emitted)
+@@ -238,6 +239,22 @@ class LiteTranslator {
+     recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
+   }
+ 
++  // apklayer patch (0123): label of an out-of-line (cold) exit to the guest address `target`, for a forward conditional branch to jump to
++  // when it is taken. EmitRecoveryExits emits the stub after the region body: [EmitFinishNZCV if finish_nzcv != 0 (1 = add-like, 2 =
++  // sub-like: EAX still holds the flags LAHF/SETO captured at the branch)], StoreMappedRegs of the registers modified at the branch, the
++  // MXCSR mirror if FP work happened, then the same exit as ExitRegion(target). Exits with the same target and state share one stub.
++  Assembler::Label* AddColdExit(GuestAddr target, int finish_nzcv) {
++    std::bitset<kNumSlots> modified = ModifiedMappedRegs();
++    for (const ColdExit& exit : cold_exits_) {
++      if (exit.target == target && exit.finish_nzcv == finish_nzcv && exit.fp_dirty == fp_dirty_ && exit.modified == modified) {
++        return exit.label;
++      }
++    }
++    Assembler::Label* label = as_.MakeLabel();
++    cold_exits_.push_back({label, target, modified, fp_dirty_, finish_nzcv});
++    return label;
++  }
++
+   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
+   // final exit, before finalizing the assembler.
+   void EmitRecoveryExits();
+@@ -933,6 +950,15 @@ class LiteTranslator {
+     bool fp_dirty;
+   };
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0123): cold exits deferred by AddColdExit.
++  struct ColdExit {
++    Assembler::Label* label;
++    GuestAddr target;
++    std::bitset<kNumSlots> modified;
++    bool fp_dirty;
++    int finish_nzcv;
++  };
++  std::vector<ColdExit> cold_exits_;
+   // apklayer patch (0122): leaf-call inlining state. inline_ret_pc_ != 0 while the instructions of an inlined callee are translated (the pc to
+   // continue at after its RET); inline_cover_end_ is the end of the highest callee read.
+   GuestAddr inline_ret_pc_ = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 2e759b6..ba538c5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -539,6 +539,16 @@
+   }
+ 
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
++    // apklayer patch (0123): a forward branch jumps to a shared cold exit when taken and falls through otherwise (the region goes on).
++    if (params_.hot_cold && offset > 0) {
++      if (is_64bit) {
++        as_.Testq(src, src);
++      } else {
++        as_.Testl(src, src);
++      }
++      as_.Jcc(is_nonzero ? Condition::kNotEqual : Condition::kEqual, *AddColdExit(GetInsnAddr() + offset, 0));
++      return;
++    }
+     Assembler::Label* cont = as_.MakeLabel();
+     // Test the register for zero/nonzero.
+     if (is_64bit) {
+@@ -565,6 +575,16 @@
+   }
+ 
+   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
++    // apklayer patch (0123): see CompareAndBranch. BT sets CF to the bit: TBNZ is taken on carry, TBZ on no carry.
++    if (params_.hot_cold && offset > 0) {
++      if (bit >= 32) {
++        as_.Btq(src, static_cast<int8_t>(bit));
++      } else {
++        as_.Btl(src, static_cast<int8_t>(bit));
++      }
++      as_.Jcc(is_nonzero ? Condition::kCarry : Condition::kNotCarry, *AddColdExit(GetInsnAddr() + offset, 0));
++      return;
++    }
+     Assembler::Label* cont = as_.MakeLabel();
+     // BT sets CF if the specified bit is set.
+     if (bit >= 32) {
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index b7dfab0..11499e7 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -77,6 +77,9 @@ struct LiteTranslateParams {
+   uint32_t counter_threshold = GetGearSwitchThreshold();
+   HostCode counter_threshold_callback =
+       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
++  // apklayer patch (0123): the exits of forward conditional branches are emitted after the region body (cold area), the branch jumps to
++  // them when taken and the likely path falls through. false = the old inline layout.
++  bool hot_cold = GetLiteHotCold();
+   // apklayer patch (0122): a BL to a short leaf function (at most lite_inline_max_insns instructions, RET included) continues the region in the
+   // callee instead of ending it. The callee must end within lite_inline_max_span bytes of the region start (the reported stop pc, i.e. the
+   // guest range of the region, is raised to cover it); 0 limits inlining to callees inside [start, call pc).

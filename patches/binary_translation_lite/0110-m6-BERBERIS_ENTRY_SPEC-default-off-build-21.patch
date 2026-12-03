@@ -1,0 +1,22 @@
+From eba2ea013e33cf70303d2acd1823e40d92446482 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:22:08 +0100
+Subject: [PATCH] m6: BERBERIS_ENTRY_SPEC default off (build 21)
+
+---
+ base/include/berberis/base/entry_spec.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/base/include/berberis/base/entry_spec.h b/base/include/berberis/base/entry_spec.h
+index 12ee1ed..865764a 100644
+--- a/base/include/berberis/base/entry_spec.h
++++ b/base/include/berberis/base/entry_spec.h
+@@ -53,7 +53,7 @@ inline bool EntrySpecEnabled() {
+   static const bool enabled = []() {
+     static const ConfigStr config("BERBERIS_ENTRY_SPEC", "berberis.entry_spec");
+     const char* s = config.get();
+-    return s == nullptr || strcmp(s, "off") != 0;
++    return s != nullptr && strcmp(s, "on") == 0;  // default OFF: on hangs the Endfield boot (2026-12-02)
+   }();
+   return enabled;
+ }

@@ -1,0 +1,57 @@
+From 7bb408fd6592077468e5867227d767d15c722ca8 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 21:25:15 +0100
+Subject: [PATCH] m11: more NO-RECOVERY diagnostics (bootcrash-c)
+
+---
+ guest_os_primitives/guest_signal_handling.cc | 37 ++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 879f587..8c1af6f 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -370,6 +370,43 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+                 static_cast<void*>(thread->state()),
+                 static_cast<void*>(GetGuestThread(*thread->state())),
+                 static_cast<void*>(thread));
++#if defined(__x86_64__)
++            // apklayer patch (bootcrash-c): WHO called the faulting runtime function (a Disabler in HandleNoExec / RunGuestSyscall, or the
++            // destructor of an Enabler in RunGuestCall...) and the 64-byte hot group of the state (pending, residence, barrier, sdepth, hsp,
++            // thread, tls). Frames are read with process_vm_readv: no fault inside the fatal path.
++            auto read_word = [](uintptr_t at, uintptr_t* out) {
++              struct iovec local = {out, sizeof *out}, remote = {reinterpret_cast<void*>(at), sizeof *out};
++              return at != 0 && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof *out);
++            };
++            uintptr_t fp = static_cast<uintptr_t>(ucontext->uc_mcontext.gregs[REG_RBP]);
++            uintptr_t sp_host = static_cast<uintptr_t>(ucontext->uc_mcontext.gregs[REG_RSP]);
++            for (int fr = 0; fr < 6 && fp != 0; fr++) {
++              uintptr_t ret = 0, next = 0;
++              if (!read_word(fp + 8, &ret) || !read_word(fp, &next)) break;
++              Dl_info rdi = {};
++              const bool rin = dladdr(reinterpret_cast<void*>(ret), &rdi) != 0 && rdi.dli_fname != nullptr;
++              __android_log_print(ANDROID_LOG_ERROR, "berberis", "  host frame %d: ret=0x%lx in %s+0x%lx (%s) fp=0x%lx sp=0x%lx", fr,
++                  static_cast<unsigned long>(ret), rin ? rdi.dli_fname : "?",
++                  rin ? static_cast<unsigned long>(ret - reinterpret_cast<uintptr_t>(rdi.dli_fbase)) : 0ul,
++                  (rin && rdi.dli_sname != nullptr) ? rdi.dli_sname : "?", static_cast<unsigned long>(fp), static_cast<unsigned long>(sp_host));
++              if (next <= fp) break;
++              fp = next;
++            }
++            {
++              const uintptr_t hot = reinterpret_cast<uintptr_t>(thread->state()) + offsetof(ThreadState, pending_signals_status);
++              uintptr_t w[8] = {};
++              for (int k = 0; k < 8; k++) read_word(hot + 8 * k, &w[k]);
++              __android_log_print(ANDROID_LOG_ERROR, "berberis",
++                  "  state hot group @0x%lx: %016lx %016lx %016lx %016lx %016lx %016lx %016lx %016lx (offsets: residence +%zu barrier +%zu sdepth +%zu hsp +%zu thread +%zu tls +%zu)",
++                  static_cast<unsigned long>(hot), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
++                  offsetof(ThreadState, residence) - offsetof(ThreadState, pending_signals_status),
++                  offsetof(ThreadState, barrier_scratch) - offsetof(ThreadState, pending_signals_status),
++                  offsetof(ThreadState, lite_sdepth) - offsetof(ThreadState, pending_signals_status),
++                  offsetof(ThreadState, lite_hsp) - offsetof(ThreadState, pending_signals_status),
++                  offsetof(ThreadState, thread) - offsetof(ThreadState, pending_signals_status),
++                  offsetof(ThreadState, tls) - offsetof(ThreadState, pending_signals_status));
++            }
++#endif
+           }
+           __android_log_print(ANDROID_LOG_ERROR, "berberis",
+               "  x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x4=0x%lx x5=0x%lx "

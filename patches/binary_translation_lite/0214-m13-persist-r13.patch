@@ -1,0 +1,133 @@
+From 6bea586466888e4f4218fbea4a09635d1dd782f2 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: persist-r13
+
+---
+ base/include/berberis/base/tier_memory.h |  8 ++++++++
+ base/tier_memory.cc                      | 26 +++++++++++++++++++++++-
+ base/tier_memory_test.cc                 | 20 ++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/base/include/berberis/base/tier_memory.h b/base/include/berberis/base/tier_memory.h
+index aa3125f..51e1a9f 100644
+--- a/base/include/berberis/base/tier_memory.h
++++ b/base/include/berberis/base/tier_memory.h
+@@ -60,6 +60,14 @@ inline uint32_t HashWords(const uint32_t* code, size_t words) {
+ 
+ bool Enabled();
+ 
++// apklayer patch (persist r13): lookups of this run that found a stored verdict (by kind), found one whose guest hash no longer matched, and the entries
++// loaded from the file. Reported as tm_ld / tm_set / tm_hvy / tm_cld / tm_stl in the 10 s telemetry line (a second launch with tm_set = 0 means the
++// verdicts do not apply).
++struct Stats {
++  uint64_t loaded, hit_settle, hit_heavy, hit_cold, stale;
++};
++Stats GetStats();
++
+ // apklayer patch (deadcopies): capacity of the verdict file in entries. A region with a kSettleLite/kHeavy verdict skips the first-gear copy (it is
+ // emitted settled in the hot pool, or goes straight to the heavy tier), so no dead lite copy is left in the default pool. The 4096 default covers
+ // ~4% of the ~96k gear-ups of an Endfield run; berberis.tier_memory_max / BERBERIS_TIER_MEMORY_MAX raises it (clamped to [4096, kMaxConfigEntries]).
+diff --git a/base/tier_memory.cc b/base/tier_memory.cc
+index e6a51ad..2188c07 100644
+--- a/base/tier_memory.cc
++++ b/base/tier_memory.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/hot_list.h"
++#include "berberis/base/telemetry.h"
+ #include "berberis/base/tracing.h"
+ 
+ namespace berberis::tier_memory {
+@@ -48,6 +49,18 @@ constexpr uint64_t kWriteIntervalBigNs = 30'000'000'000ull;
+ constexpr size_t kWriteMinNewBig = 256;
+ std::atomic<size_t> g_max_entries_override{0};
+ constexpr const char* kFileName = "berberis_tier_memory.bin";
++// apklayer patch (persist r13): what the persisted verdicts did in this run (10 s report line: tm_*). Relaxed counters on the found/stale paths only.
++std::atomic<uint64_t> g_hit_settle{0}, g_hit_heavy{0}, g_hit_cold{0}, g_stale{0}, g_loaded_n{0};
++size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  const Stats st = GetStats();
++  const telemetry::NamedCounter all[] = {{"tm_ld", st.loaded}, {"tm_set", st.hit_settle}, {"tm_hvy", st.hit_heavy}, {"tm_cld", st.hit_cold}, {"tm_stl", st.stale}};
++  size_t n = 0;
++  for (const auto& c : all) {
++    if (n >= max) break;
++    out[n++] = c;
++  }
++  return n;
++}
+ 
+ uint64_t Mix(uint64_t x) {
+   x += 0x9e3779b97f4a7c15ull;
+@@ -138,6 +151,7 @@ void LoadLocked(State& s) {
+     s.loaded_index.emplace(Id(e.key, e.off), s.loaded.size());
+     s.loaded.push_back(e);
+   }
++  g_loaded_n.store(s.loaded.size(), std::memory_order_relaxed);
+   s.has_loaded.store(!s.loaded.empty(), std::memory_order_release);
+ }
+ 
+@@ -160,6 +174,7 @@ bool Prepare(State& s) {
+         s.last_write_ns = RealNowNs();
+         LoadLocked(s);
+         atexit(FlushAtExit);
++        telemetry::RegisterExtraSource(&TelemetrySource);  // apklayer patch (persist r13)
+         phase = 1;
+       }
+       s.phase.store(phase, std::memory_order_release);
+@@ -271,6 +286,11 @@ void Write(State& s) {
+ 
+ bool Enabled() { return ConfigOn(); }
+ 
++Stats GetStats() {
++  return Stats{g_loaded_n.load(std::memory_order_relaxed), g_hit_settle.load(std::memory_order_relaxed), g_hit_heavy.load(std::memory_order_relaxed),
++               g_hit_cold.load(std::memory_order_relaxed), g_stale.load(std::memory_order_relaxed)};
++}
++
+ size_t ParseMaxEntries(const char* value) {
+   if (value == nullptr) return kMaxFileEntries;
+   char* end = nullptr;
+@@ -339,7 +359,11 @@ Verdict Lookup(uintptr_t pc, HashFn hash_at) {
+   }
+   if (e.key != key || e.off != off) return kNone;
+   const uint32_t h = hash_at(pc);
+-  if (h == 0 || h != e.hash) return kNone;  // the guest code changed: stale
++  if (h == 0 || h != e.hash) {  // the guest code changed: stale
++    g_stale.fetch_add(1, std::memory_order_relaxed);
++    return kNone;
++  }
++  (e.verdict == kHeavy ? g_hit_heavy : e.verdict == kSettleLite ? g_hit_settle : g_hit_cold).fetch_add(1, std::memory_order_relaxed);
+   return static_cast<Verdict>(e.verdict);
+ }
+ 
+diff --git a/base/tier_memory_test.cc b/base/tier_memory_test.cc
+index 4b12b5b..f6ff9d0 100644
+--- a/base/tier_memory_test.cc
++++ b/base/tier_memory_test.cc
+@@ -104,6 +104,26 @@ TEST_F(TierMemoryTest, VerdictsSurviveARunAndAreValidatedByHash) {
+   EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
+ }
+ 
++// apklayer patch (persist r13): the counters behind the tm_* telemetry fields.
++TEST_F(TierMemoryTest, StatsCountLoadedHitsAndStaleLookups) {
++  Note(kBase + 0x100, kHeavy, 0x1234);
++  Note(kBase + 0x200, kSettleLite, 0x1234);
++  WriteNowForTesting(0);
++  Reload();
++  const Stats before = GetStats();
++  EXPECT_EQ(before.loaded, 2u);
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kHeavy);
++  EXPECT_EQ(Lookup(kBase + 0x200, &FakeHash), kSettleLite);
++  EXPECT_EQ(Lookup(kBase + 0x200, &FakeHash), kSettleLite);
++  EXPECT_EQ(Lookup(kBase + 0x300, &FakeHash), kNone);  // no verdict: neither a hit nor stale
++  g_guest_hash = 0x9999;
++  EXPECT_EQ(Lookup(kBase + 0x100, &FakeHash), kNone);
++  const Stats after = GetStats();
++  EXPECT_EQ(after.hit_heavy - before.hit_heavy, 1u);
++  EXPECT_EQ(after.hit_settle - before.hit_settle, 2u);
++  EXPECT_EQ(after.stale - before.stale, 1u);
++}
++
+ TEST_F(TierMemoryTest, ConfirmationsSaturateAndLatestVerdictWins) {
+   Note(kBase + 0x100, kSettleLite, 0x1234);
+   Note(kBase + 0x100, kHeavy, 0x1234);  // same run: replaces

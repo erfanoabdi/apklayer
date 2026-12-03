@@ -1,0 +1,1036 @@
+From 4dc3b2b1790bd016232484c164689b2fef2fa543 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:47:53 +0100
+Subject: [PATCH] m9: capadaptive
+
+---
+ .../interpreter/arm64/interpreter-main.cc     |   7 +-
+ .../berberis/interpreter/arm64/interpreter.h  |   4 +-
+ runtime/arm64/translator_x86_64.cc            |  68 ++-
+ runtime_primitives/Android.bp                 |   1 +
+ runtime_primitives/code_budget_test.cc        | 239 ++++++++++
+ .../berberis/runtime_primitives/code_budget.h | 414 ++++++++++++++++++
+ .../berberis/runtime_primitives/code_pool.h   |   4 +-
+ .../runtime_primitives/translation_cache.h    |  16 +-
+ runtime_primitives/translation_cache.cc       |  30 +-
+ runtime_primitives/translation_cache_test.cc  |  63 +++
+ 10 files changed, 837 insertions(+), 9 deletions(-)
+ create mode 100644 runtime_primitives/code_budget_test.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/code_budget.h
+
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index f39e8a9..4eb8288 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -359,7 +359,7 @@ void InterpretInsn(ThreadState* state) {
+   interpreter.FinalizeInsn(insn_len);
+ }
+ 
+-void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
++void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache, bool through_not_translated) {
+   // Create interpreter/decoder ONCE and reuse across instructions.
+   // This eliminates per-instruction construction overhead (~60% of cost).
+   Interpreter interpreter(state);
+@@ -410,6 +410,11 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
+     if (code != kEntryInterpret && code != kEntryTranslating) {
+       // apklayer patch (0202): a never-translated pc after a chain of interpreted single-instruction entries: no dispatcher trip and no
+       // translation attempt per instruction, interpret straight on (translated pcs, taken branches, block ends and page ends still stop).
++      // apklayer patch (capadaptive): the throttle's block mode: the same rule without waiting for the third chained batch.
++      if (through_not_translated && code == kEntryNotTranslated &&
++          new_pc == pc + 4 && (new_pc >> 12) == (pc >> 12) && !InterpBatchEndsBlock(*ToHostAddr<const uint32_t>(pc))) {
++        continue;
++      }
+       if (batch_on && code == kEntryNotTranslated) {
+         if (run.ContinueOverNotTranslated(pc, new_pc, *ToHostAddr<const uint32_t>(pc))) {
+           continue;
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+index 9e52789..8344d29 100644
+--- a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+@@ -27,7 +27,9 @@ void InitInterpreter();
+ void InterpretInsn(ThreadState* state);
+ // Batch interpreter — reuses Interpreter/Decoder objects across instructions
+ // to eliminate per-instruction construction overhead (~3x faster).
+-void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache);
++// apklayer patch (capadaptive): through_not_translated = go on over never-translated pcs, one straight-line block (to the first branch or page end, at most
++// max_insns); the translation throttle (code_budget.h) interprets a pc it does not translate yet this way, so the entry costs one trip, not one per instruction.
++void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache, bool through_not_translated = false);
+ 
+ }  // namespace berberis
+ 
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 09cde14..17ff150 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -55,6 +55,7 @@
+ #include "heavy_predict.h"  // apklayer patch (0199)
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_budget.h"  // apklayer patch (capadaptive)
+ #include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (tier fix): TranslationPoolsAtPercentOfCap
+ #include "berberis/runtime_primitives/guest_content_hash.h"  // apklayer patch (0196)
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -199,6 +200,16 @@ static bool GearUpKeepLiteEnabled() {
+ // apklayer patch (tier fix): gear-ups (and the successors they pull) stop when the translation pools hold this percent of the code cap (0149).
+ static constexpr unsigned kGearUpBackoffPercent = 85;
+ 
++// apklayer patch (capadaptive): optional growth (speculation, pulled gear-ups) stops near the cap (as before) and, with BERBERIS_CODE_BUDGET=on, at high memory pressure.
++static bool CodeGrowthBlocked() {
++  return TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent) ||
++         (code_budget::Active() && code_budget::OptionalWorkBlockedNow(TranslationPoolsUsedBytes()));
++}
++
++// apklayer patch (capadaptive): set by TranslateRegion when the translation throttle sent this pc to the interpreter for one more entry; the caller
++// (berberis_HandleNotTranslated) then interprets the block, because TranslateRegion has no thread state.
++static thread_local bool g_budget_deferred = false;
++
+ // apklayer patch (0171): set while a region gears up (it proved hot): the lite code it settles on is installed with the "lite_hot" prefix.
+ static thread_local bool g_installing_hot_region = false;
+ 
+@@ -729,6 +740,23 @@ static bool TryRevalidateRegion(TranslationCache* cache, GuestAddr pc, GuestCode
+   return cache->RevalidateAndUnlock(pc, entry, stale);
+ }
+ 
++// apklayer patch (capadaptive): true when pc may be sent to the interpreter instead of being translated now (see TranslateRegion).
++static bool BudgetMayDefer(TranslationCache* cache, GuestAddr pc) {
++  if (g_translation_mode == TranslationMode::kInterpretOnly) {
++    return false;
++  }
++  if (!std::get<0>(IsPcExecutable(pc, GuestMapShadow::GetInstance())) || gate_trace::IsHookPc(pc) || dump_hook::IsHookPc(pc)) {
++    return false;
++  }
++  if (RevalidateEnabled()) {
++    TranslationCache::StaleRegion stale;
++    if (cache->PeekStale(pc, &stale)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ // TranslateRegion flow (order matters; each step is one apklayer patch):
+ //  first gear (kFirst): AddAndLockForTranslation; non-executable / hook pcs end as special/interpreted entries; lite params: loops (0139),
+ //    func_map end clamp + known-lite-fail clamp inside TryLiteTranslateAndInstallRegion (0166, 0162); two-gear: a start known to settle on lite
+@@ -746,7 +774,23 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   GuestCodeEntry* entry;
+   HostCodeAddr old_lite_code = kNullHostCodeAddr;  // apklayer patch (captests): the lite copy a gear-up replaces
+   if constexpr (kGear == TranslationGear::kFirst) {
+-    entry = cache->AddAndLockForTranslation(pc, 0);
++    // apklayer patch (capadaptive): translation throttle (code_budget.h). K = entries a never-translated pc gets before it is translated; K = 1 (mode off,
++    // or little code installed) is the plain claim below. Only plain executable code is ever deferred: hooks, non-executable pcs and a parked stale region
++    // (0196) take the normal path at once, because their handling (NoExec handler, hook, revalidation) must not wait for the K-th entry.
++    uint32_t defer_below = code_budget::Active() ? code_budget::EntriesBeforeTranslateNow(TranslationPoolsUsedBytes()) - 1 : 0;
++    if (defer_below != 0 && !BudgetMayDefer(cache, pc)) defer_below = 0;
++    bool deferred = false;
++    entry = cache->AddAndLockForTranslation(pc, defer_below, &deferred);
++    if (entry == nullptr && deferred) {
++      g_budget_deferred = true;
++      code_budget::St().deferred.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++    if (entry != nullptr && defer_below != 0 && entry->invocation_counter != 0) {
++      // The pc was deferred before: its counter held the entries so far, the translation starts the hotness count from zero (as the lite code does itself).
++      code_budget::St().translated_after.fetch_add(1, std::memory_order_relaxed);
++      entry->invocation_counter = 0;
++    }
+   } else {
+     CHECK(g_translation_mode == TranslationMode::kTwoGear);
+     entry = cache->LockForGearUpTranslation(pc, &old_lite_code);
+@@ -883,7 +927,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+       HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) {
+         // apklayer patch (0194): a successor that earlier runs found cold (translated speculatively, never entered) is not pulled into the hot pool; the chain ends.
+         if (tier_memory::Enabled() && tier_memory::Lookup(next, &TierGuestHash) == tier_memory::kCold) return;
+-        if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) return;  // apklayer patch (tier fix): no pulled gear-ups near the code cap
++        if (CodeGrowthBlocked()) return;  // apklayer patch (tier fix): no pulled gear-ups near the code cap (capadaptive: nor at high memory pressure)
+         TranslateRegion<TranslationGear::kSecond>(next);
+       });
+     }
+@@ -953,7 +997,7 @@ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+   }
+   // apklayer patch (0149 follow-up): speculation stops near the code cap (same threshold as the gear-ups): the rest is headroom for demand
+   // translation (a full cap sends every new pc to the interpreter). Its own byte budget (speculative_translate.cc) is only 32 MB.
+-  if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++  if (CodeGrowthBlocked()) {  // apklayer patch (capadaptive): also at high memory pressure
+     return 0;
+   }
+   TranslationCache* cache = TranslationCache::GetInstance();
+@@ -1045,6 +1089,16 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   }
+   telemetry::Add(telemetry::kNotTranslated);  // apklayer patch (0176)
+   TranslateRegion(state->cpu.insn_addr);
++  if (g_budget_deferred) {
++    // apklayer patch (capadaptive): the throttle did not translate this pc yet: run its straight-line block here (to the first branch, 64 instructions at most).
++    g_budget_deferred = false;
++    const uint64_t t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;
++    InterpretBatch(state, 64, TranslationCache::GetInstance(), /* through_not_translated */ true);
++    if (t0 != 0) {
++      telemetry::Add(telemetry::kInterpEntries);
++      telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - t0);
++    }
++  }
+ }
+ 
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
+@@ -1169,6 +1223,14 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // apklayer patch (tier fix): the code pools are at kGearUpBackoffPercent of the cap: a gear-up only adds a second copy of the region and the headroom is for
+   // demand translation, so the lite code stays (counter to "never": the handler is not called again for 2^31 entries). Only near the cap; below it
+   // nothing changes (hot regions still settle on a counter-free lite copy as before).
++  // apklayer patch (capadaptive): at high memory pressure (not a property of the cap) the gear-up waits instead of being given up for good: the counter restarts.
++  if (code_budget::Active() && code_budget::OptionalWorkBlockedNow(TranslationPoolsUsedBytes()) &&
++      !TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++    if (TranslationCache::GetInstance()->RearmGearUp(pc, 0)) {
++      g_tier_memory_no_record = false;
++      return;
++    }
++  }
+   if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
+     if (TranslationCache::GetInstance()->RearmGearUp(pc, bg_gearup::kCounterNever)) {
+       if (skip_heavy && !g_tier_memory_no_record && tier_memory::Enabled()) {
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index db33e01..793dc87 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -165,6 +165,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults"],
+     host_supported: true,
+     srcs: [
++        "code_budget_test.cc",  // apklayer patch (capadaptive)
+         "code_pool_test.cc",
+         "exec_region_anonymous_test.cc",
+         "exec_region_anonymous_try_test.cc",
+diff --git a/runtime_primitives/code_budget_test.cc b/runtime_primitives/code_budget_test.cc
+new file mode 100644
+index 0000000..2d1be19
+--- /dev/null
++++ b/runtime_primitives/code_budget_test.cc
+@@ -0,0 +1,239 @@
++// apklayer patch (capadaptive): host tests of the code budget policy (code_budget.h). The machine is injected through ReadFileFn, the cap and the
++// mode through the test overrides; nothing here touches the real /proc, the pools or a thread (EnsureSampler is only reached with a mode override).
++
++#include <gtest/gtest.h>
++
++#include <cstring>
++#include <string>
++
++#include "berberis/runtime_primitives/code_budget.h"
++
++namespace berberis::code_budget {
++namespace {
++
++constexpr uint64_t kMb = uint64_t{1} << 20;
++
++// A fake machine: the contents of the files the sampler reads.
++struct FakeFiles {
++  std::string meminfo, psi, cg_max, cg_cur;
++};
++FakeFiles g_fake;
++
++bool FakeRead(const char* path, char* buf, size_t cap) {
++  const std::string* src = nullptr;
++  if (strcmp(path, "/proc/meminfo") == 0) src = &g_fake.meminfo;
++  else if (strcmp(path, "/proc/pressure/memory") == 0) src = &g_fake.psi;
++  else if (strcmp(path, "/sys/fs/cgroup/memory.max") == 0) src = &g_fake.cg_max;
++  else if (strcmp(path, "/sys/fs/cgroup/memory.current") == 0) src = &g_fake.cg_cur;
++  if (src == nullptr || src->empty() || src->size() + 1 > cap) return false;
++  memcpy(buf, src->c_str(), src->size() + 1);
++  return true;
++}
++
++std::string Meminfo(uint64_t total_mb, uint64_t avail_mb) {
++  return "MemTotal:       " + std::to_string(total_mb * 1024) + " kB\nMemFree:  1 kB\nMemAvailable:   " + std::to_string(avail_mb * 1024) + " kB\n";
++}
++std::string Psi(const char* some, const char* full) {
++  return std::string("some avg10=") + some + " avg60=0.00 avg300=0.00 total=1\nfull avg10=" + full + " avg60=0.00 avg300=0.00 total=1\n";
++}
++
++MemSample Machine(uint64_t total_mb, uint64_t avail_mb, const char* some = "0.00", const char* full = "0.00") {
++  g_fake = {Meminfo(total_mb, avail_mb), Psi(some, full), "", ""};
++  return SampleMachine(FakeRead);
++}
++
++TEST(CodeBudget, ParsersReadMeminfoPsiAndCgroup) {
++  uint64_t v = 0;
++  EXPECT_TRUE(ParseMeminfoKb("MemTotal:  100 kB\nMemAvailable:   42 kB\n", "MemAvailable", &v));
++  EXPECT_EQ(42u, v);
++  EXPECT_FALSE(ParseMeminfoKb("MemTotal:  100 kB\n", "MemAvailable", &v));
++  EXPECT_FALSE(ParseMeminfoKb("MemAvailableX: 5 kB\n", "MemAvailable", &v));  // the key is followed by ':'
++  EXPECT_EQ(123, ParsePsiAvg10("some avg10=1.23 avg60=0\nfull avg10=0.05 avg60=0\n", "some"));
++  EXPECT_EQ(5, ParsePsiAvg10("some avg10=1.23 avg60=0\nfull avg10=0.05 avg60=0\n", "full"));
++  EXPECT_EQ(-1, ParsePsiAvg10("some avg10=1.23\n", "full"));
++  EXPECT_EQ(-1, ParsePsiAvg10("some avg60=1.23\n", "some"));
++  EXPECT_EQ(2000, ParsePsiAvg10("some avg10=20 avg60=0\n", "some"));
++  EXPECT_EQ(0u, ParseBytesAsKb("max\n"));
++  EXPECT_EQ(2048u, ParseBytesAsKb("2097152\n"));
++}
++
++TEST(CodeBudget, SampleMachineUsesTheTightestMemory) {
++  MemSample s = Machine(16384, 9000, "0.50", "0.10");
++  EXPECT_TRUE(s.have_mem);
++  EXPECT_EQ(16384u * 1024, s.total_kb);
++  EXPECT_EQ(50, s.some10);
++  EXPECT_EQ(10, s.full10);
++  EXPECT_EQ(9000u * 1024, EffectiveAvailKb(s));
++  g_fake.cg_max = "4294967296\n";   // 4 GB limit
++  g_fake.cg_cur = "3221225472\n";   // 3 GB used: 1 GB left
++  s = SampleMachine(FakeRead);
++  EXPECT_EQ(4096u * 1024, EffectiveTotalKb(s));
++  EXPECT_EQ(1024u * 1024, EffectiveAvailKb(s));
++  g_fake.cg_max = "max\n";
++  s = SampleMachine(FakeRead);
++  EXPECT_EQ(0u, s.cg_limit_kb);
++  EXPECT_EQ(9000u * 1024, EffectiveAvailKb(s));
++  g_fake = {};  // nothing readable: no pressure, never an error
++  s = SampleMachine(FakeRead);
++  EXPECT_FALSE(s.have_mem);
++  EXPECT_EQ(Level::kNone, Classify(s, Level::kNone));
++}
++
++TEST(CodeBudget, ClassifyByAvailablePsiAndHysteresis) {
++  EXPECT_EQ(Level::kNone, Classify(Machine(20480, 10000), Level::kNone));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 2000), Level::kNone));    // < 12 % of 20 GB (2457 MB)
++  EXPECT_EQ(Level::kHigh, Classify(Machine(20480, 900), Level::kNone));         // < 5 % (1024 MB)
++  EXPECT_EQ(Level::kHigh, Classify(Machine(4096, 400), Level::kNone));          // < 512 MB floor
++  EXPECT_EQ(Level::kNone, Classify(Machine(20480, 10000, "2.99", "0.29"), Level::kNone));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 10000, "3.00"), Level::kNone));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 10000, "0.00", "0.30"), Level::kNone));
++  EXPECT_EQ(Level::kHigh, Classify(Machine(20480, 10000, "0.00", "1.00"), Level::kNone));
++  EXPECT_EQ(Level::kHigh, Classify(Machine(20480, 10000, "15.00"), Level::kNone));
++  // Leaving a level needs clearly better numbers: 1024 MB is the high limit, 1280 MB the relaxed one; above 2457 MB moderate is left too.
++  EXPECT_EQ(Level::kHigh, Classify(Machine(20480, 1100), Level::kHigh));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 1400), Level::kHigh));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 2600), Level::kModerate));  // 2457 * 1.25 = 3071
++  EXPECT_EQ(Level::kNone, Classify(Machine(20480, 3200), Level::kModerate));
++  EXPECT_EQ(Level::kModerate, Classify(Machine(20480, 10000, "2.00"), Level::kModerate));  // 2.00 >= half of 3.00
++  EXPECT_EQ(Level::kNone, Classify(Machine(20480, 10000, "1.40"), Level::kModerate));
++  // Getting worse is immediate.
++  EXPECT_EQ(Level::kHigh, Classify(Machine(20480, 500), Level::kNone));
++}
++
++TEST(CodeBudget, DerivedCapFollowsMemTotal) {
++  EXPECT_EQ(1024u, DerivedCapMb(20480ull * 1024, 1024));  // the owner's PC: unchanged
++  EXPECT_EQ(1024u, DerivedCapMb(16384ull * 1024, 1024));
++  EXPECT_EQ(682u, DerivedCapMb(8192ull * 1024, 1024));
++  EXPECT_EQ(341u, DerivedCapMb(4096ull * 1024, 1024));
++  EXPECT_EQ(192u, DerivedCapMb(1024ull * 1024, 1024));    // floor
++  EXPECT_EQ(1024u, DerivedCapMb(0, 1024));                // unknown machine: the configured cap
++  EXPECT_EQ(500u, DerivedCapMb(65536ull * 1024, 500));    // never above the configured cap
++}
++
++TEST(CodeBudget, ResolveCapOnlyActsInModeOnWithoutExplicitCap) {
++  const uint64_t total = 8192ull * 1024;
++  EXPECT_EQ(1024u, ResolveCapMb(1024, false, Mode::kOff, total));
++  EXPECT_EQ(1024u, ResolveCapMb(1024, false, Mode::kDry, total));
++  EXPECT_EQ(682u, ResolveCapMb(1024, false, Mode::kOn, total));
++  EXPECT_EQ(1024u, ResolveCapMb(1024, true, Mode::kOn, total));   // BERBERIS_CODE_CAP_MB set: the user wins
++  EXPECT_EQ(0u, ResolveCapMb(0, false, Mode::kOn, total));        // no cap stays no cap
++  EXPECT_EQ(300u, ResolveCapMb(300, false, Mode::kOn, total));    // the lower of the two
++}
++
++TEST(CodeBudget, SoftCapNeverBelowInstalled) {
++  const uint64_t cap = 1024 * kMb;
++  EXPECT_EQ(cap, SoftCapBytes(cap, 100 * kMb, Level::kNone));
++  EXPECT_EQ(cap * 70 / 100, SoftCapBytes(cap, 100 * kMb, Level::kModerate));
++  EXPECT_EQ(800 * kMb, SoftCapBytes(cap, 800 * kMb, Level::kModerate));                   // installed is above 70 %: stays at installed
++  EXPECT_EQ(300 * kMb, SoftCapBytes(cap, 300 * kMb, Level::kHigh));
++  EXPECT_EQ(0u, SoftCapBytes(0, 300 * kMb, Level::kHigh));
++}
++
++TEST(CodeBudget, ThrottleIsAGradientNotACliff) {
++  const uint64_t cap = 1000 * kMb;
++  auto k = [&](uint64_t used_mb, Level l) { return EntriesBeforeTranslate(used_mb * kMb, cap, l); };
++  EXPECT_EQ(1u, k(0, Level::kNone));
++  EXPECT_EQ(1u, k(585, Level::kNone));   // the Endfield spot on the 20 GB machine: 58.5 % of the cap, below the 60 % start: unchanged
++  EXPECT_EQ(2u, k(600, Level::kNone));
++  EXPECT_EQ(2u, k(699, Level::kNone));
++  EXPECT_EQ(4u, k(700, Level::kNone));
++  EXPECT_EQ(8u, k(800, Level::kNone));
++  EXPECT_EQ(16u, k(900, Level::kNone));
++  EXPECT_EQ(16u, k(999, Level::kNone));
++  EXPECT_EQ(1u, k(1000, Level::kNone));  // at the cap: the pools refuse, the old rule (0149) takes over
++  EXPECT_EQ(1u, k(2000, Level::kNone));
++  // Pressure moves the soft cap down: the same installed code is throttled harder, and up again when the pressure ends.
++  EXPECT_EQ(2u, k(450, Level::kModerate));    // 450 / 700 = 64 %
++  EXPECT_EQ(16u, k(650, Level::kModerate));   // 650 / 700 = 92 %
++  EXPECT_EQ(32u, k(300, Level::kHigh));       // soft cap = installed: 100 %, capped by k_max
++  EXPECT_EQ(1u, k(300, Level::kNone));
++  // Below the floor (start-up, small apps) nothing is throttled, whatever the pressure.
++  EXPECT_EQ(1u, EntriesBeforeTranslate(10 * kMb, cap, Level::kHigh));
++  // No cap, no throttle.
++  EXPECT_EQ(1u, EntriesBeforeTranslate(500 * kMb, 0, Level::kHigh));
++  // K is monotonic in the installed bytes and in the level.
++  uint32_t last = 1;
++  for (uint64_t used = 0; used < 1000; used += 5) {  // (at the cap itself K drops back to 1: the pools take over)
++    const uint32_t cur = k(used, Level::kNone);
++    EXPECT_GE(cur, last) << used;
++    last = cur;
++  }
++  for (uint64_t used = 70; used < 1000; used += 10) {
++    EXPECT_LE(k(used, Level::kNone), k(used, Level::kModerate)) << used;
++    EXPECT_LE(k(used, Level::kModerate), k(used, Level::kHigh)) << used;
++  }
++}
++
++TEST(CodeBudget, ThrottleParamsAreHonoured) {
++  ThrottleParams p;
++  p.k_max = 4;
++  EXPECT_EQ(4u, EntriesBeforeTranslate(990 * kMb, 1000 * kMb, Level::kNone, p));
++  p.k_max = 1;
++  EXPECT_EQ(1u, EntriesBeforeTranslate(990 * kMb, 1000 * kMb, Level::kNone, p));
++  p = ThrottleParams();
++  p.start_pct = 90;
++  EXPECT_EQ(1u, EntriesBeforeTranslate(800 * kMb, 1000 * kMb, Level::kNone, p));
++  EXPECT_EQ(2u, EntriesBeforeTranslate(900 * kMb, 1000 * kMb, Level::kNone, p));
++}
++
++TEST(CodeBudget, OptionalWorkStopsOnlyAtHighPressure) {
++  EXPECT_FALSE(OptionalWorkBlocked(500 * kMb, Level::kNone));
++  EXPECT_FALSE(OptionalWorkBlocked(500 * kMb, Level::kModerate));
++  EXPECT_TRUE(OptionalWorkBlocked(500 * kMb, Level::kHigh));
++  EXPECT_FALSE(OptionalWorkBlocked(10 * kMb, Level::kHigh));
++}
++
++TEST(CodeBudget, SampleOnceUpdatesTheStateAndKeepsHysteresis) {
++  State& st = St();
++  st.level.store(0);
++  g_fake = {Meminfo(20480, 900), Psi("0.00", "0.00"), "", ""};
++  SampleOnce(FakeRead);
++  EXPECT_EQ(static_cast<int>(Level::kHigh), st.level.load());
++  EXPECT_EQ(900u * 1024, st.avail_kb.load());
++  g_fake.meminfo = Meminfo(20480, 1100);  // better, but not clearly: stays high
++  SampleOnce(FakeRead);
++  EXPECT_EQ(static_cast<int>(Level::kHigh), st.level.load());
++  g_fake.meminfo = Meminfo(20480, 12000);
++  SampleOnce(FakeRead);
++  EXPECT_EQ(static_cast<int>(Level::kNone), st.level.load());
++  EXPECT_GE(st.samples.load(), 3u);
++}
++
++TEST(CodeBudget, ModeOffAndDryNeverDefer) {
++  SamplerStarted().store(true);  // no real sampler thread: the tests set the level themselves
++  CapTestOverrideBytes().store(static_cast<int64_t>(1000 * kMb));
++  St().level.store(static_cast<int>(Level::kHigh));
++  ModeTestOverride().store(static_cast<int>(Mode::kOff));
++  EXPECT_EQ(1u, EntriesBeforeTranslateNow(500 * kMb));
++  EXPECT_FALSE(OptionalWorkBlockedNow(500 * kMb));
++  ModeTestOverride().store(static_cast<int>(Mode::kDry));
++  const uint64_t before = St().would_defer.load();
++  const uint32_t answer = EntriesBeforeTranslateNow(500 * kMb);
++  EXPECT_EQ(1u, answer);                                         // answers 1 ...
++  EXPECT_EQ(before + 1, St().would_defer.load());                // ... and counts what mode on would have done
++  EXPECT_EQ(32u, St().last_k.load());
++  EXPECT_FALSE(OptionalWorkBlockedNow(500 * kMb));
++  ModeTestOverride().store(-1);
++  CapTestOverrideBytes().store(-1);
++}
++
++TEST(CodeBudget, ModeOnAnswersWithTheInjectedCap) {
++  SamplerStarted().store(true);
++  CapTestOverrideBytes().store(static_cast<int64_t>(1000 * kMb));
++  ModeTestOverride().store(static_cast<int>(Mode::kOn));
++  St().level.store(static_cast<int>(Level::kNone));
++  EXPECT_EQ(1u, EntriesBeforeTranslateNow(500 * kMb));
++  EXPECT_EQ(4u, EntriesBeforeTranslateNow(700 * kMb));
++  EXPECT_EQ(1000u * kMb, CodeCapBytes());
++  St().level.store(static_cast<int>(Level::kHigh));
++  EXPECT_EQ(32u, EntriesBeforeTranslateNow(500 * kMb));
++  EXPECT_TRUE(OptionalWorkBlockedNow(500 * kMb));
++  St().level.store(static_cast<int>(Level::kNone));  // relief: the throttle lifts again, nothing sticks
++  EXPECT_EQ(1u, EntriesBeforeTranslateNow(500 * kMb));
++  EXPECT_FALSE(OptionalWorkBlockedNow(500 * kMb));
++  ModeTestOverride().store(-1);
++  CapTestOverrideBytes().store(-1);
++}
++
++}  // namespace
++}  // namespace berberis::code_budget
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_budget.h b/runtime_primitives/include/berberis/runtime_primitives/code_budget.h
+new file mode 100644
+index 0000000..c431ebb
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_budget.h
+@@ -0,0 +1,414 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (capadaptive): a RAM-aware policy for the translated-code cap (0149) instead of one constant, and a growth throttle in place of
++// the cliff at the cap.
++//
++// The old rule: code cap = 1024 MB for every machine; at the cap every new pc is interpreted for good. The new rule (BERBERIS_CODE_BUDGET=on):
++//  1. cap  = min(configured cap, MemTotal / 12) unless BERBERIS_CODE_CAP_MB is set explicitly (ResolveCapMb), floor 192 MB.
++//  2. level = memory pressure of the machine (MemAvailable, the cgroup limit and PSI "memory" avg10), sampled every 3 s by a small thread
++//     (Classify, with hysteresis: a level is left only when the numbers are clearly better).
++//  3. soft cap = cap * {100 %, 70 %, 0 %} for level {none, moderate, high}, never below what is installed (nothing is ever freed).
++//  4. growth throttle (EntriesBeforeTranslate): a never-translated pc is translated on its K-th entry; the entries before that run in the
++//     interpreter (one straight-line block per entry). K = 1 (translate at once, the old behaviour) while used < 60 % of the soft cap, then
++//     2, 4, 8, 16, 32 for every further 10 % of it. A hot loop reaches K within K iterations (the loop head is entered once per iteration), so
++//     the cost of the throttle is bounded by (K - 1) interpreted blocks per pc; the saving is the translation and the ~460 bytes of code of
++//     every pc that is entered fewer than K times.
++//  5. at high pressure no optional work (speculation, pulled gear-ups, gear-ups) is done.
++// At the cap itself nothing changes: the pools refuse installs and new pcs are interpreted as in 0149.
++//
++// Everything here is pure (the machine is read through ReadFileFn, so tests inject /proc contents) except the state block and the thread.
++// Off by default (mode off = the old behaviour, only telemetry); BERBERIS_CODE_BUDGET=dry computes everything and counts what it would
++// defer without doing it; =on acts.
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_BUDGET_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_CODE_BUDGET_H_
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"
++
++namespace berberis::code_budget {
++
++enum class Mode : int { kOff = 0, kDry = 1, kOn = 2 };
++enum class Level : int { kNone = 0, kModerate = 1, kHigh = 2 };
++
++// What one look at the machine returns. Percentages are x100 fixed point (PSI avg10 1.23 -> 123); -1 = not available.
++struct MemSample {
++  bool have_mem = false;  // MemTotal and MemAvailable were read
++  uint64_t total_kb = 0;
++  uint64_t avail_kb = 0;
++  int some10 = -1;
++  int full10 = -1;
++  uint64_t cg_limit_kb = 0;    // 0 = no cgroup limit (or unreadable)
++  uint64_t cg_current_kb = 0;
++};
++
++// Reads a small file into buf (NUL terminated). Injected by tests; ReadProcFile is the real one.
++using ReadFileFn = bool (*)(const char* path, char* buf, size_t cap);
++
++inline bool ReadProcFile(const char* path, char* buf, size_t cap) {
++  if (cap == 0) return false;
++  const int fd = open(path, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return false;
++  size_t n = 0;
++  while (n + 1 < cap) {
++    const ssize_t r = read(fd, buf + n, cap - 1 - n);
++    if (r <= 0) break;
++    n += static_cast<size_t>(r);
++  }
++  close(fd);
++  buf[n] = '\0';
++  return n != 0;
++}
++
++// "Key:   123 kB" at the start of a line.
++inline bool ParseMeminfoKb(const char* text, const char* key, uint64_t* out) {
++  const size_t klen = strlen(key);
++  for (const char* p = text; p != nullptr && *p != '\0';) {
++    if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
++      char* end = nullptr;
++      const unsigned long long v = strtoull(p + klen + 1, &end, 10);
++      if (end == p + klen + 1) return false;
++      *out = v;
++      return true;
++    }
++    p = strchr(p, '\n');
++    if (p != nullptr) p++;
++  }
++  return false;
++}
++
++// "some avg10=1.23 avg60=..." -> 123; the line is chosen by `kind` ("some" or "full"). -1 when absent or malformed.
++inline int ParsePsiAvg10(const char* text, const char* kind) {
++  const size_t klen = strlen(kind);
++  for (const char* p = text; p != nullptr && *p != '\0';) {
++    if (strncmp(p, kind, klen) == 0 && p[klen] == ' ') {
++      const char* a = strstr(p, "avg10=");
++      const char* eol = strchr(p, '\n');
++      if (a == nullptr || (eol != nullptr && a > eol)) return -1;
++      a += 6;
++      char* end = nullptr;
++      const unsigned long whole = strtoul(a, &end, 10);
++      if (end == a) return -1;
++      unsigned long frac = 0;
++      if (*end == '.') {  // two digits
++        const char* f = end + 1;
++        if (f[0] >= '0' && f[0] <= '9') {
++          frac = static_cast<unsigned long>(f[0] - '0') * 10;
++          if (f[1] >= '0' && f[1] <= '9') frac += static_cast<unsigned long>(f[1] - '0');
++        }
++      }
++      return static_cast<int>(std::min<unsigned long>(whole, 100) * 100 + frac);
++    }
++    p = strchr(p, '\n');
++    if (p != nullptr) p++;
++  }
++  return -1;
++}
++
++// A cgroup value in bytes ("max" = no limit = 0) as kB.
++inline uint64_t ParseBytesAsKb(const char* text) {
++  if (text == nullptr || *text < '0' || *text > '9') return 0;
++  return strtoull(text, nullptr, 10) / 1024;
++}
++
++inline MemSample SampleMachine(ReadFileFn read) {
++  MemSample s;
++  char buf[4096];
++  if (read("/proc/meminfo", buf, sizeof(buf)) && ParseMeminfoKb(buf, "MemTotal", &s.total_kb) &&
++      ParseMeminfoKb(buf, "MemAvailable", &s.avail_kb)) {
++    s.have_mem = true;
++  }
++  if (read("/proc/pressure/memory", buf, sizeof(buf))) {
++    s.some10 = ParsePsiAvg10(buf, "some");
++    s.full10 = ParsePsiAvg10(buf, "full");
++  }
++  char lim[64], cur[64];
++  if (read("/sys/fs/cgroup/memory.max", lim, sizeof(lim)) && read("/sys/fs/cgroup/memory.current", cur, sizeof(cur))) {
++    s.cg_limit_kb = ParseBytesAsKb(lim);
++    s.cg_current_kb = ParseBytesAsKb(cur);
++  } else if (read("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim, sizeof(lim)) &&
++             read("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur, sizeof(cur))) {
++    s.cg_limit_kb = ParseBytesAsKb(lim);
++    s.cg_current_kb = ParseBytesAsKb(cur);
++  }
++  if (s.have_mem && s.cg_limit_kb >= s.total_kb) s.cg_limit_kb = 0;  // v1 "unlimited" is a huge number: not a limit
++  return s;
++}
++
++// Memory the process may still use as the thresholds see it: MemAvailable, lowered by the room left under a cgroup limit.
++inline uint64_t EffectiveAvailKb(const MemSample& s) {
++  uint64_t avail = s.avail_kb;
++  if (s.cg_limit_kb != 0) avail = std::min<uint64_t>(avail, s.cg_limit_kb > s.cg_current_kb ? s.cg_limit_kb - s.cg_current_kb : 0);
++  return avail;
++}
++inline uint64_t EffectiveTotalKb(const MemSample& s) {
++  return s.cg_limit_kb != 0 ? std::min(s.total_kb, s.cg_limit_kb) : s.total_kb;
++}
++
++// Thresholds (guesses, not measured on a loaded game: see the report). A level is entered at the strict numbers and left at relaxed ones.
++//   high:     avail < max(512 MB, 5 % of total)  or  PSI full >= 1.00 %  or  PSI some >= 15.00 %
++//   moderate: avail < max(1536 MB, 12 % of total) or PSI full >= 0.30 %  or  PSI some >= 3.00 %
++// relaxed (to leave a level): avail must exceed 1.25 x the limit and PSI be under half of it.
++inline Level ClassifyAt(const MemSample& s, bool relaxed) {
++  const uint64_t total = EffectiveTotalKb(s);
++  const uint64_t avail = EffectiveAvailKb(s);
++  auto avail_hit = [&](uint64_t floor_kb, unsigned pct) {
++    uint64_t limit = std::max<uint64_t>(floor_kb, total / 100 * pct);
++    if (relaxed) limit += limit / 4;
++    return s.have_mem && avail < limit;
++  };
++  auto psi_hit = [&](int value, int limit) {
++    if (value < 0) return false;
++    return relaxed ? value >= limit / 2 : value >= limit;
++  };
++  if (avail_hit(512 * 1024, 5) || psi_hit(s.full10, 100) || psi_hit(s.some10, 1500)) return Level::kHigh;
++  if (avail_hit(1536 * 1024, 12) || psi_hit(s.full10, 30) || psi_hit(s.some10, 300)) return Level::kModerate;
++  return Level::kNone;
++}
++
++inline Level Classify(const MemSample& s, Level prev) {
++  const Level strict = ClassifyAt(s, false);
++  if (static_cast<int>(strict) >= static_cast<int>(prev)) return strict;
++  const Level relaxed = ClassifyAt(s, true);  // relaxed >= strict
++  return static_cast<int>(relaxed) < static_cast<int>(prev) ? relaxed : prev;
++}
++
++// ---- the cap -------------------------------------------------------------------------------------------------------------------------------
++
++inline constexpr uint32_t kMinCapMb = 192;
++
++// MemTotal / 12 in MB, within [kMinCapMb, max_mb]. 20 GB -> 1024 (the old constant), 8 GB -> 682, 4 GB -> 341, 2 GB -> 192.
++inline uint32_t DerivedCapMb(uint64_t total_kb, uint32_t max_mb) {
++  if (total_kb == 0 || max_mb == 0) return max_mb;
++  const uint64_t mb = total_kb / 1024 / 12;
++  return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(mb, kMinCapMb), max_mb));
++}
++
++// The cap in MB the pools use. `configured_mb` is GetCodeCapMb() (0 = no cap: always kept), `explicit_set` = BERBERIS_CODE_CAP_MB was given.
++inline uint32_t ResolveCapMb(uint32_t configured_mb, bool explicit_set, Mode mode, uint64_t total_kb) {
++  if (mode != Mode::kOn || explicit_set || configured_mb == 0) return configured_mb;
++  return std::min(configured_mb, DerivedCapMb(total_kb, configured_mb));
++}
++
++// Soft cap: what the throttle measures `used` against. Never below `used` (what is installed stays installed).
++inline uint64_t SoftCapBytes(uint64_t cap, uint64_t used, Level level) {
++  if (cap == 0) return 0;
++  const unsigned pct = level == Level::kNone ? 100 : level == Level::kModerate ? 70 : 0;
++  return std::max<uint64_t>(cap * pct / 100, used);
++}
++
++struct ThrottleParams {
++  uint32_t start_pct = 60;    // below this share of the soft cap: translate at once
++  uint32_t step_pct = 10;     // K doubles per further step
++  uint32_t k_max = 32;        // most entries a pc is interpreted before it is translated
++  uint64_t floor_bytes = uint64_t{64} << 20;  // below this much installed code nothing is throttled (start-up, small apps)
++};
++
++// How many entries a never-translated pc gets before it is translated (1 = on the first entry, the old behaviour).
++inline uint32_t EntriesBeforeTranslate(uint64_t used, uint64_t cap, Level level, const ThrottleParams& p = ThrottleParams()) {
++  if (cap == 0 || used < p.floor_bytes || p.k_max <= 1) return 1;
++  if (used >= cap) return 1;  // at the cap nothing changes: the pools refuse, new pcs are interpreted for good (0149)
++  const uint64_t soft = SoftCapBytes(cap, used, level);
++  const uint64_t r = std::min<uint64_t>(soft == 0 ? 100 : used * 100 / soft, 1000);
++  if (r < p.start_pct) return 1;
++  const uint64_t steps = (r - p.start_pct) / std::max<uint32_t>(p.step_pct, 1) + 1;
++  const uint32_t k = steps >= 31 ? p.k_max : std::min<uint32_t>(uint32_t{1} << steps, p.k_max);
++  return k;
++}
++
++// Optional growth (speculation, pulled gear-ups, gear-ups): stopped at high pressure once the code is past the floor.
++inline bool OptionalWorkBlocked(uint64_t used, Level level, const ThrottleParams& p = ThrottleParams()) {
++  return level == Level::kHigh && used >= p.floor_bytes;
++}
++
++// ---- state, switch, thread (the only impure part) ----------------------------------------------------------------------------------------
++
++struct State {
++  std::atomic<int> level{0};
++  std::atomic<uint64_t> total_kb{0}, avail_kb{0};
++  std::atomic<int> some10{-1}, full10{-1};
++  std::atomic<uint64_t> samples{0};
++  std::atomic<uint32_t> last_k{1};
++  std::atomic<uint64_t> deferred{0};        // entries that ran interpreted instead of translating (mode on)
++  std::atomic<uint64_t> would_defer{0};     // translations that mode on would have deferred (mode dry)
++  std::atomic<uint64_t> translated_after{0};  // pcs translated after at least one deferral
++  std::atomic<uint64_t> blocked_optional{0};  // optional-work requests refused at high pressure
++};
++inline State& St() {
++  static State s;
++  return s;
++}
++
++inline std::atomic<int>& ModeTestOverride() {
++  static std::atomic<int> v{-1};
++  return v;
++}
++inline Mode GetMode() {
++  static const Mode configured = []() {
++    static const ConfigStr var("BERBERIS_CODE_BUDGET", "berberis.code_budget");
++    const char* v = var.get();
++    if (v != nullptr && strcmp(v, "on") == 0) return Mode::kOn;
++    if (v != nullptr && strcmp(v, "dry") == 0) return Mode::kDry;
++    return Mode::kOff;
++  }();
++  const int o = ModeTestOverride().load(std::memory_order_relaxed);
++  return o < 0 ? configured : static_cast<Mode>(o);
++}
++
++// One look at the machine; the thread (or the telemetry line in mode off) calls this.
++inline void SampleOnce(ReadFileFn read) {
++  State& st = St();
++  const MemSample s = SampleMachine(read);
++  const Level next = Classify(s, static_cast<Level>(st.level.load(std::memory_order_relaxed)));
++  st.total_kb.store(s.total_kb, std::memory_order_relaxed);
++  st.avail_kb.store(EffectiveAvailKb(s), std::memory_order_relaxed);
++  st.some10.store(s.some10, std::memory_order_relaxed);
++  st.full10.store(s.full10, std::memory_order_relaxed);
++  st.level.store(static_cast<int>(next), std::memory_order_relaxed);
++  st.samples.fetch_add(1, std::memory_order_relaxed);
++}
++
++inline constexpr unsigned kSampleIntervalMs = 3000;
++
++inline void* SamplerMain(void*) {
++  for (;;) {
++    SampleOnce(ReadProcFile);
++    timespec ts = {kSampleIntervalMs / 1000, (kSampleIntervalMs % 1000) * 1000000L};
++    nanosleep(&ts, nullptr);
++  }
++  return nullptr;
++}
++
++inline std::atomic<bool>& SamplerStarted() {
++  static std::atomic<bool> v{false};
++  return v;
++}
++
++// Starts the sampler thread once per process (a fork child starts its own: the atfork handler clears the flag; threads do not survive a fork).
++inline void EnsureSampler() {
++  std::atomic<bool>& started = SamplerStarted();
++  if (started.load(std::memory_order_acquire)) return;
++  static std::atomic<bool> atfork_done{false};
++  if (!atfork_done.exchange(true)) {
++    pthread_atfork(nullptr, nullptr, []() { SamplerStarted().store(false, std::memory_order_release); });
++  }
++  if (started.exchange(true)) return;
++  SampleOnce(ReadProcFile);  // the first answer is ready before the first decision
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, 128 * 1024);
++  pthread_t th;
++  if (pthread_create(&th, &attr, SamplerMain, nullptr) == 0) {
++    pthread_detach(th);
++  } else {
++    started.store(false, std::memory_order_release);  // retried at the next call; the first sample stays valid
++  }
++  pthread_attr_destroy(&attr);
++}
++
++// The cap in bytes the pools use (a static in the old code: here a test can replace it; -1 = use the configured one).
++inline std::atomic<int64_t>& CapTestOverrideBytes() {
++  static std::atomic<int64_t> v{-1};
++  return v;
++}
++inline uint64_t CodeCapBytes() {
++  const int64_t o = CapTestOverrideBytes().load(std::memory_order_relaxed);
++  if (o >= 0) return static_cast<uint64_t>(o);
++  static const uint64_t cap = []() -> uint64_t {
++    static const ConfigStr explicit_var("BERBERIS_CODE_CAP_MB", "berberis.code_cap_mb");
++    uint64_t total_kb = 0;
++    if (GetMode() == Mode::kOn) {
++      char buf[4096];
++      if (ReadProcFile("/proc/meminfo", buf, sizeof(buf))) ParseMeminfoKb(buf, "MemTotal", &total_kb);
++    }
++    return static_cast<uint64_t>(ResolveCapMb(GetCodeCapMb(), explicit_var.get() != nullptr, GetMode(), total_kb)) << 20;
++  }();
++  return cap;
++}
++
++// The policy as the translator asks it, for a first-gear translation of a pc nobody translated yet: how many entries before it is translated.
++// 1 = now. Mode off always answers 1; dry counts what it would answer and answers 1.
++inline void RegisterTelemetry();
++
++// False in mode off (after registering the telemetry source once): callers skip the policy, and the work of preparing its arguments, entirely.
++inline bool Active() {
++  RegisterTelemetry();  // the 10 s line carries the policy state in every mode (pure telemetry when off)
++  return GetMode() != Mode::kOff;
++}
++
++inline uint32_t EntriesBeforeTranslateNow(uint64_t used) {
++  const Mode mode = GetMode();
++  if (mode == Mode::kOff) return 1;
++  EnsureSampler();
++  State& st = St();
++  const uint32_t k = EntriesBeforeTranslate(used, CodeCapBytes(), static_cast<Level>(st.level.load(std::memory_order_relaxed)));
++  if (k != st.last_k.load(std::memory_order_relaxed)) st.last_k.store(k, std::memory_order_relaxed);
++  if (k > 1 && mode == Mode::kDry) {
++    st.would_defer.fetch_add(1, std::memory_order_relaxed);
++    return 1;
++  }
++  return k;
++}
++
++inline bool OptionalWorkBlockedNow(uint64_t used) {
++  if (GetMode() != Mode::kOn) return false;
++  EnsureSampler();
++  State& st = St();
++  const bool blocked = OptionalWorkBlocked(used, static_cast<Level>(st.level.load(std::memory_order_relaxed)));
++  if (blocked) st.blocked_optional.fetch_add(1, std::memory_order_relaxed);
++  return blocked;
++}
++
++// Telemetry source for the 10 s line (short names: the line is long). In mode off nothing samples, so the reporter thread looks itself.
++inline size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  if (max < 6) return 0;
++  State& st = St();
++  const Mode mode = GetMode();
++  if (mode == Mode::kOff) SampleOnce(ReadProcFile);
++  const uint64_t cap = CodeCapBytes();
++  out[0] = {"cb_lvl", static_cast<uint64_t>(mode) * 10 + static_cast<uint64_t>(st.level.load(std::memory_order_relaxed))};  // mode*10 + level
++  out[1] = {"cb_cap", cap >> 20};
++  out[2] = {"cb_av", st.avail_kb.load(std::memory_order_relaxed) >> 10};
++  out[3] = {"cb_psi", static_cast<uint64_t>(std::max(st.some10.load(std::memory_order_relaxed), 0))};  // PSI some avg10 x100, 0 = unavailable
++  out[4] = {"cb_k", st.last_k.load(std::memory_order_relaxed)};
++  out[5] = {"cb_def", st.deferred.load(std::memory_order_relaxed) + st.would_defer.load(std::memory_order_relaxed)};
++  return 6;
++}
++
++inline void RegisterTelemetry() {
++  static const bool once = []() {
++    telemetry::RegisterExtraSource(TelemetrySource);
++    return true;
++  }();
++  (void)once;
++}
++
++}  // namespace berberis::code_budget
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_CODE_BUDGET_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index f6957b6..3121a61 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -37,6 +37,7 @@
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/base/tracing.h"
+ #include "berberis/runtime_primitives/code_cap.h"  // apklayer patch (capevict)
++#include "berberis/runtime_primitives/code_budget.h"  // apklayer patch (capadaptive)
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -415,8 +416,7 @@ inline void SetCodeCapForTesting(int64_t cap_bytes, size_t used_base = 0) {
+ inline size_t CodeCapBytes() {
+   const int64_t override_bytes = CodeCapOverrideBytes().load(std::memory_order_relaxed);
+   if (override_bytes >= 0) return static_cast<size_t>(override_bytes);
+-  static const size_t cap = static_cast<size_t>(GetCodeCapMb()) << 20;
+-  return cap;
++  return static_cast<size_t>(code_budget::CodeCapBytes());  // apklayer patch (capadaptive): the configured cap, RAM-aware with BERBERIS_CODE_BUDGET=on
+ }
+ // Installs refused because they would pass the cap, for tests (CapRefusals() holds the telemetry counts).
+ inline std::atomic<size_t>& CodeCapRefusalCount() {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index a5588e4..0e6e437 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -184,7 +184,21 @@ class TranslationCache {
+   // interpreted at least counter_threshold times, in which case the entry's interpretation counter
+   // will be incremented. Also returns nullptr if the state was not Translating, or if somehow there
+   // is no entry for the given PC.
+-  [[nodiscard]] GuestCodeEntry* AddAndLockForTranslation(GuestAddr pc, uint32_t counter_threshold);
++  // apklayer patch (capadaptive): `deferred` (optional) is set true only when nullptr is returned because the entry has not been interpreted
++  // counter_threshold times yet (the caller then interprets the pc once more and asks again), false for every other reason.
++  [[nodiscard]] GuestCodeEntry* AddAndLockForTranslation(GuestAddr pc, uint32_t counter_threshold, bool* deferred = nullptr);
++
++  // apklayer patch (capadaptive): how often the lite regions were entered (their hotness counter) and how many host bytes they hold, by counter
++  // bucket. Walks every shard one at a time (each under its own lock, never mutex_): a few ms per million entries, on demand only (telemetry dump).
++  // Bucket i holds counters in [kEntryHistLo[i], kEntryHistLo[i+1]). Settled regions (no counter) and speculative regions never entered read 0.
++  static constexpr size_t kEntryHistBuckets = 11;
++  struct EntryHistogram {
++    uint64_t regions[kEntryHistBuckets] = {};
++    uint64_t host_bytes[kEntryHistBuckets] = {};
++    uint64_t deferred_pcs = 0;  // entries still in the not-translated state with a counter > 0 (waiting for their K-th entry)
++  };
++  void EntryCounterHistogram(EntryHistogram* out);
++  static size_t EntryHistBucket(uint32_t counter);
+ 
+   // Locks entry for the given PC for translation if it's currently in LiteTranslated state.
+   // If successful returns the locked entry, otherwise returns nullptr.
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index c0476b8..f83d66a 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -161,7 +161,9 @@ TranslationCache* TranslationCache::GetInstance() {
+ }
+ 
+ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+-                                                           uint32_t counter_threshold) {
++                                                           uint32_t counter_threshold,
++                                                           bool* deferred) {
++  if (deferred != nullptr) *deferred = false;  // apklayer patch (capadaptive)
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+   // apklayer patch (0207): shard lock only (state transitions of this pc); a second thread that finds the entry Translating gets nullptr and interprets.
+@@ -843,6 +845,32 @@ bool TranslationCache::GetGearUpInfo(GuestAddr pc, GearUpInfo* info) {
+ }
+ 
+ // apklayer patch (0147): the lite code increments the counter without a lock; a concurrent increment may be lost, which only delays the next trip.
++// apklayer patch (capadaptive): see the header. Bucket lower bounds: 0 1 2 3 4 5 8 16 64 256 1000.
++size_t TranslationCache::EntryHistBucket(uint32_t counter) {
++  static constexpr uint32_t kLo[kEntryHistBuckets] = {0, 1, 2, 3, 4, 5, 8, 16, 64, 256, 1000};
++  size_t b = 0;
++  while (b + 1 < kEntryHistBuckets && counter >= kLo[b + 1]) b++;
++  return b;
++}
++
++void TranslationCache::EntryCounterHistogram(EntryHistogram* out) {
++  for (size_t i = 0; i < kShardCount; i++) {
++    Shard& shard = shards_[i];
++    std::lock_guard<std::mutex> lock(shard.mutex);  // this shard only; nothing here takes another lock
++    for (const auto& [key, entry] : shard.guest_entries) {
++      if ((key & kStaleTag) != 0) continue;  // parked stale nodes are not live regions
++      const uint32_t counter = std::bit_cast<std::atomic<uint32_t>*>(&entry.invocation_counter)->load(std::memory_order_relaxed);
++      if (entry.kind == GuestCodeEntry::Kind::kLiteTranslated) {
++        const size_t b = EntryHistBucket(counter);
++        out->regions[b]++;
++        out->host_bytes[b] += entry.host_size;
++      } else if (entry.kind == GuestCodeEntry::Kind::kInterpreted && counter > 0 && entry.host_code->load(std::memory_order_relaxed) == kEntryNotTranslated) {
++        out->deferred_pcs++;
++      }
++    }
++  }
++}
++
+ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+   PcLock lock(this, pc, /* global */ false);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index e685d11..e06a616 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -295,6 +295,69 @@ bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr h
+   return true;
+ }
+ 
++// apklayer patch (capadaptive): the deferral of AddAndLockForTranslation says why it returned nullptr, and the entry histogram counts the entered regions.
++TEST(TranslationCacheTest, DeferredClaimReportsWhy) {
++  TranslationCache tc;
++  bool deferred = true;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0, &deferred);
++  ASSERT_NE(entry, nullptr);
++  EXPECT_FALSE(deferred);
++  bool other = true;
++  EXPECT_EQ(nullptr, tc.AddAndLockForTranslation(kGuestPC, 3, &other));  // being translated: not a deferral
++  EXPECT_FALSE(other);
++  tc.AbandonTranslationAndUnlock(kGuestPC, entry);
++
++  // Threshold 2: the first two claims defer (counter 0 -> 1 -> 2), the third translates.
++  const GuestAddr pc = kGuestPC + 64;
++  for (int i = 0; i < 2; i++) {
++    deferred = false;
++    EXPECT_EQ(nullptr, tc.AddAndLockForTranslation(pc, 2, &deferred));
++    EXPECT_TRUE(deferred) << i;
++    EXPECT_EQ(tc.GetHostCodePtr(pc)->load(), kEntryNotTranslated);
++  }
++  TranslationCache::EntryHistogram h;
++  tc.EntryCounterHistogram(&h);
++  EXPECT_EQ(1u, h.deferred_pcs);
++  entry = tc.AddAndLockForTranslation(pc, 2, &deferred);
++  ASSERT_NE(entry, nullptr);
++  EXPECT_FALSE(deferred);
++  EXPECT_EQ(2u, entry->invocation_counter);  // the caller resets it (TranslateRegion), the cache does not
++  tc.AbandonTranslationAndUnlock(pc, entry);
++}
++
++TEST(TranslationCacheTest, EntryHistogramBuckets) {
++  EXPECT_EQ(0u, TranslationCache::EntryHistBucket(0));
++  EXPECT_EQ(1u, TranslationCache::EntryHistBucket(1));
++  EXPECT_EQ(4u, TranslationCache::EntryHistBucket(4));
++  EXPECT_EQ(5u, TranslationCache::EntryHistBucket(5));
++  EXPECT_EQ(5u, TranslationCache::EntryHistBucket(7));
++  EXPECT_EQ(6u, TranslationCache::EntryHistBucket(8));
++  EXPECT_EQ(9u, TranslationCache::EntryHistBucket(999));
++  EXPECT_EQ(10u, TranslationCache::EntryHistBucket(1000));
++  EXPECT_EQ(10u, TranslationCache::EntryHistBucket(0xffffffffu));
++
++  TranslationCache tc;
++  const uint32_t counters[] = {0, 1, 1, 3, 9, 5000};
++  GuestAddr pc = kGuestPC;
++  for (uint32_t c : counters) {
++    GuestCodeEntry* entry = tc.AddAndLockForTranslation(pc, 0);
++    ASSERT_NE(entry, nullptr);
++    tc.SetTranslatedAndUnlock(pc, entry, 4, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 4});
++    tc.LookupGuestCodeEntryUnsafeForTesting(pc)->kind = GuestCodeEntry::Kind::kLiteTranslated;
++    tc.LookupGuestCodeEntryUnsafeForTesting(pc)->invocation_counter = c;
++    pc += 64;
++  }
++  TranslationCache::EntryHistogram h;
++  tc.EntryCounterHistogram(&h);
++  EXPECT_EQ(1u, h.regions[0]);
++  EXPECT_EQ(2u, h.regions[1]);
++  EXPECT_EQ(1u, h.regions[3]);
++  EXPECT_EQ(1u, h.regions[6]);
++  EXPECT_EQ(1u, h.regions[10]);
++  EXPECT_EQ(8u, h.host_bytes[1]);
++  EXPECT_EQ(0u, h.deferred_pcs);
++}
++
+ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+   TranslationCache tc;
+ 

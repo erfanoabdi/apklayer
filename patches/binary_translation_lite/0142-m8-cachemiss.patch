@@ -1,0 +1,320 @@
+From d13817e573996b2908ef6504b7e6f48dccf9d4de Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:27 +0100
+Subject: [PATCH] m8: cachemiss
+
+---
+ base/include/berberis/base/chain_sites.h      | 54 ++++++++++++++-----
+ .../lite_translate_region_exec_tests.cc       | 30 +++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  4 +-
+ .../lite_translator_int_carry_excl.inc        |  8 +--
+ .../berberis/guest_state/guest_state_arch.h   | 13 ++++-
+ .../runtime_primitives/exclusive_epoch.h      | 33 ++++++++++--
+ .../runtime_primitives/region_chain.h         |  7 +--
+ 7 files changed, 122 insertions(+), 27 deletions(-)
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 51e6c3c..0538a96 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -109,35 +109,63 @@ inline uint32_t LitePatchIcWays() {
+ // `done` != 0 tells the miss path not to call the fill function any more. Entries are never freed (code may outlive any bookkeeping).
+ inline constexpr uint64_t kIcEmpty = 1;  // not 4-aligned: never a guest pc the cache binds
+ inline constexpr uint64_t kIndirectSiteFlag = 1ull << 63;  // in PendingChainSite::target_pc: entry address | way, not a guest pc
++// apklayer patch (r8 cachemiss): berberis.ic_pack=off (BERBERIS_IC_PACK=off) allocates every entry as 64 bytes again (one line each). On (default) a site
++// with at most two ways takes 32 bytes, two entries per cache line (see IndirectIcEntry).
++inline bool IcPackEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_IC_PACK", "berberis.ic_pack");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (r8 cachemiss): the header {done, attempts, ways} comes first and the way slots follow at kIcPcOffset, so an entry of a site with
++// at most two ways is 16 + 2 * 8 = 32 bytes (was 64: pc[4] first, `done` at offset 32, 40 bytes used of 64 for every site, one cache line per site
++// although only 24 bytes of it were ever read by a two-way site). The generated code reads `done` at offset 0 and way w at kIcPcOffset + 8 w.
++// `ways` is the number of slots this entry owns (the loops in RegionChains::BindIndirect stop there: the bytes behind a packed entry belong to the next one).
+ struct alignas(32) IndirectIcEntry {
+-  uint64_t pc[kMaxIcWays];  // apklayer patch (0230): 4 slots, was 2 (a site uses the first `ways` of them; the entry is 64 bytes, was 32)
+   uint32_t done;      // written with a store, read by the generated miss path
+   uint32_t attempts;  // fills that found the target not published (under the registry mutex)
++  uint32_t ways;      // slots in use (<= kMaxIcWays)
++  uint32_t reserved;
++  uint64_t pc[kMaxIcWays];  // apklayer patch (0230): 4 slots (a site uses the first `ways` of them; only these exist in a packed entry)
+ };
+-inline constexpr int32_t kIndirectIcDoneOffset = 8 * kMaxIcWays;
++inline constexpr int32_t kIndirectIcDoneOffset = 0;
++inline constexpr int32_t kIcPcOffset = 16;
+ static_assert(offsetof(IndirectIcEntry, done) == kIndirectIcDoneOffset);
++static_assert(offsetof(IndirectIcEntry, pc) == kIcPcOffset);
++static_assert(sizeof(IndirectIcEntry) == 64 && alignof(IndirectIcEntry) == 32);
+ 
+-inline IndirectIcEntry* AllocIndirectIcEntry() {
++// An entry for a site with `ways` ways (1..kMaxIcWays). Packed (ways <= 2): 32 bytes, 32-byte aligned (the registry tags the way into the low 5
++// bits of the address), never freed.
++inline IndirectIcEntry* AllocIndirectIcEntry(uint32_t ways = kMaxIcWays) {
+   static std::mutex* mutex = new std::mutex();
+-  static IndirectIcEntry* next = nullptr;
++  static uint8_t* next = nullptr;
+   static size_t left = 0;
++  if (ways == 0 || ways > kMaxIcWays) {
++    ways = kMaxIcWays;
++  }
++  const size_t stride = (ways <= 2 && IcPackEnabled()) ? 32 : sizeof(IndirectIcEntry);
+   std::lock_guard<std::mutex> lock(*mutex);
+-  if (left == 0) {
+-    constexpr size_t kChunk = 4096;
+-    void* mem = aligned_alloc(64, kChunk * sizeof(IndirectIcEntry));
++  if (left < stride) {
++    constexpr size_t kChunk = 4096 * sizeof(IndirectIcEntry);
++    void* mem = aligned_alloc(64, kChunk);
+     if (mem == nullptr) {
+       return nullptr;
+     }
+-    next = static_cast<IndirectIcEntry*>(mem);
++    next = static_cast<uint8_t*>(mem);
+     left = kChunk;
+   }
+-  IndirectIcEntry* e = next++;
+-  left--;
+-  for (uint32_t w = 0; w < kMaxIcWays; w++) {
+-    e->pc[w] = kIcEmpty;  // apklayer patch (0230)
+-  }
++  IndirectIcEntry* e = reinterpret_cast<IndirectIcEntry*>(next);
++  next += stride;
++  left -= stride;
+   e->done = 0;
+   e->attempts = 0;
++  e->ways = ways;
++  e->reserved = 0;
++  for (uint32_t w = 0; w < ways; w++) {
++    e->pc[w] = kIcEmpty;  // apklayer patch (0230)
++  }
+   return e;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index b5cb0f2..95524b3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -54040,6 +54040,36 @@ TEST(IcStatsTest, CountsMissesAndSamples) {
+   }
+ }
+ 
++// apklayer patch (r8 cachemiss): packed inline-cache entries (a two-way site takes 32 bytes, two per line; four ways keep a line) and the one-line-per-entry
++// exclusive epoch table.
++TEST(CacheMissLayoutTest, IcEntriesArePackedAndEpochEntriesSpread) {
++  IndirectIcEntry* a = AllocIndirectIcEntry(2);
++  IndirectIcEntry* b = AllocIndirectIcEntry(2);
++  IndirectIcEntry* c = AllocIndirectIcEntry(4);
++  ASSERT_NE(a, nullptr);
++  ASSERT_NE(b, nullptr);
++  ASSERT_NE(c, nullptr);
++  EXPECT_EQ(reinterpret_cast<uintptr_t>(a) % 32, 0u);
++  EXPECT_EQ(reinterpret_cast<uintptr_t>(b) % 32, 0u);
++  EXPECT_EQ(reinterpret_cast<uintptr_t>(c) % 32, 0u);
++  if (IcPackEnabled()) {
++    EXPECT_EQ(reinterpret_cast<uintptr_t>(b) - reinterpret_cast<uintptr_t>(a), 32u);
++  }
++  EXPECT_EQ(a->ways, 2u);
++  EXPECT_EQ(c->ways, 4u);
++  EXPECT_LE(offsetof(IndirectIcEntry, pc) + 2 * sizeof(uint64_t), 32u);  // a two-way entry fits its 32 bytes
++  EXPECT_EQ(a->pc[0], kIcEmpty);
++  EXPECT_EQ(a->pc[1], kIcEmpty);
++  for (uint32_t w = 0; w < 4; w++) EXPECT_EQ(c->pc[w], kIcEmpty);
++  if (ExclEpochTable()) {
++    const intptr_t step = reinterpret_cast<uint8_t*>(ExclEpochSlot(0x10)) - reinterpret_cast<uint8_t*>(ExclEpochSlot(0));
++    EXPECT_EQ(step, static_cast<intptr_t>(16u << ExclEpochShift()));
++    EXPECT_GE(reinterpret_cast<uint8_t*>(ExclEpochSlot(0x3ff0)) - reinterpret_cast<uint8_t*>(ExclEpochSlot(0)), 0x3ff0 << ExclEpochShift());
++  }
++  EXPECT_EQ(offsetof(ThreadState, residence) % 8, 0u);
++  EXPECT_GE(offsetof(ThreadState, lite_sdepth), offsetof(ThreadState, residence) + 8);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 6aa20cb..3f161d1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -839,7 +839,7 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+   IndirectIcEntry* entry = nullptr;
+   if (ways != 0 && params_.allow_dispatch && params_.allow_chaining && !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) &&
+       RegionChains::IsActive()) {
+-    entry = AllocIndirectIcEntry();
++    entry = AllocIndirectIcEntry(ways);  // apklayer patch (r8 cachemiss): 32 bytes for <= 2 ways
+   }
+   if (entry == nullptr) {
+     EmitIndirectDispatch(&as_, as_.rax);
+@@ -852,7 +852,7 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+   const bool stats = IcStatsEnabled();  // apklayer patch (0230)
+   for (uint32_t w = 0; w < ways && w < kMaxIcWays; w++) {
+     Assembler::Label* next = (w + 1 < ways) ? as_.MakeLabel() : ic_miss_;
+-    as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(8 * w)});
++    as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(kIcPcOffset + 8 * w)});  // apklayer patch (r8 cachemiss)
+     as_.Jcc(Condition::kNotEqual, *next);
+     if (stats) {  // apklayer patch (0230): count the hit of way w (BERBERIS_IC_STATS=on only); rdx is scratch at an exit
+       as_.Movq(as_.rdx, reinterpret_cast<uint64_t>(&ic_stats::g_hits[w]));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 87c0dd4..b34eb92 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -405,7 +405,7 @@
+     // Entry lock: the spin of STXR (exclusive_epoch.h: [0] counter, [1] lock).
+     if (excl_table) {
+       as_.Movq(idx, base);
+-      as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
++      EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
+       EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+     }
+ 
+@@ -552,7 +552,7 @@
+ 
+     if (excl_table) {  // the entry lock of STXR (exclusive_epoch.h: [0] counter, [1] lock)
+       as_.Movq(idx, base);
+-      as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
++      EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
+       EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+     }
+     auto unlock = [&]() {
+@@ -773,7 +773,7 @@
+         if (excl_table) {
+           as_.MarkNonPortable();  // apklayer patch (0160): the table address is embedded as a disp32, not named: never cached
+           as_.Movq(Assembler::rax, base);
+-          as_.Andq(Assembler::rax, static_cast<int32_t>(kExclEpochMask));
++          EmitExclEpochOffset(as_, Assembler::rax);  // apklayer patch (r8 cachemiss)
+           as_.Movl(Assembler::rax, {.base = Assembler::rax, .disp = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table))});
+           as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value)) + 8}, Assembler::rax);
+         }
+@@ -832,7 +832,7 @@
+           idx = AllocTempReg();
+           if (!success()) return;
+           as_.Movq(idx, base);
+-          as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
++          EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
+           EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+           as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
+           as_.Cmpq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_val_off + 8});
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 9cee0f5..0635982 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -50,10 +50,15 @@ struct alignas(64) ThreadState {
+   // Is Optimized ABI currently enabled.
+   bool is_optimized_inter_region_abi_enabled = false;
+ 
+-  GuestThreadResidence residence;
++  // apklayer patch (r8 cachemiss): alignas(8). The generated code sets this byte with `mov qword [rbp+residence], imm32` (EmitSyscall, GenTrampolineAdaptor,
++  // the 0164 host call: Movq), i.e. an 8-byte store that also writes the 7 bytes behind it. At offset 2 (after the two flag bytes) the store covered offsets
++  // 2..9 of the group, so it zeroed the low 16 bits of lite_sdepth (offset 8) on EVERY transition out of / into generated code: the shadow stack
++  // looked empty after each host call or syscall, every RET up the chain missed the fast path (empty stack -> normal dispatch, a mispredicted
++  // `ret` pairing with the host return-stack buffer). Now the byte owns an 8-byte slot; the static_asserts below keep it so.
++  alignas(8) GuestThreadResidence residence;
+ 
+   // Private host word for the locked instruction used as a full memory fence.
+-  uint32_t barrier_scratch = 0;
++  alignas(8) uint32_t barrier_scratch = 0;
+ 
+   // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
+   // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
+@@ -101,6 +106,10 @@ static_assert(offsetof(ThreadState, cpu) == 0, "heavy/lite code addresses cpu rb
+ static_assert(offsetof(ThreadState, pending_signals_status) % 64 == 0, "hot group starts a cache line");
+ static_assert(offsetof(ThreadState, tls) + sizeof(GuestAddr) - offsetof(ThreadState, pending_signals_status) <= 64,
+               "hot group fits one cache line");
++static_assert(offsetof(ThreadState, residence) % 8 == 0 &&
++                  offsetof(ThreadState, barrier_scratch) >= offsetof(ThreadState, residence) + 8 &&
++                  offsetof(ThreadState, lite_sdepth) >= offsetof(ThreadState, barrier_scratch) + 8,
++              "the 8-byte stores to residence (Movq) stay inside the slot of residence: they must not reach lite_sdepth/lite_hsp");
+ static_assert(offsetof(ThreadState, lite_shadow) % 64 == 0 && sizeof(ThreadState::lite_shadow) % 64 == 0,
+               "shadow-stack frames never straddle a cache line");
+ static_assert(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow) + 63 >= sizeof(ThreadState) &&
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h b/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
+index 02bda6f..6623104 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
+@@ -9,16 +9,43 @@
+ #include <sys/mman.h>
+ 
+ #include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis {
+ 
+ constexpr uintptr_t kExclEpochMask = 0x3ff0;  // byte offset of the entry (addr & mask), entries 16 bytes apart (a 4-byte counter each)
+ 
++// apklayer patch (r8 cachemiss): the entries were 16 bytes apart, FOUR per 64-byte line. Every successful STXR (and every fused LDXR loop) takes the
++// entry's lock with a locked XCHG and writes the counter and the lock word, so atomics of different threads on unrelated guest addresses whose bits 4-5
++// differ only (the same address bits 6..13) fought for one cache line (false sharing: a dirty line moves core to core, a coherence miss each time,
++// counted as cache-misses; the spin loop of the waiter reads the same line). Now (default) each entry has a line of its own: the entry offset is
++// (addr & kExclEpochMask) << 2, 1024 lines = 64 KB (only the touched lines are resident). berberis.excl_spread=off (BERBERIS_EXCL_SPREAD=off)
++// restores the 16-byte layout. The shift is read once at emission / first use; the interpreter and the generated code always agree (both ask
++// ExclEpochShift()).
++inline unsigned ExclEpochShift() {
++  static const unsigned shift = []() -> unsigned {
++    static const ConfigStr config("BERBERIS_EXCL_SPREAD", "berberis.excl_spread");
++    return (config.get() != nullptr && strcmp(config.get(), "off") == 0) ? 0u : 2u;
++  }();
++  return shift;
++}
++// Emits idx = byte offset of the entry of the address in `idx` (the caller adds the table address as a disp32). `Asm` is the x86_64 assembler.
++template <typename Asm, typename Reg>
++inline void EmitExclEpochOffset(Asm& as, Reg idx) {
++  as.Andq(idx, static_cast<int32_t>(kExclEpochMask));
++  if (ExclEpochShift() != 0) {
++    as.Shlq(idx, static_cast<int8_t>(ExclEpochShift()));
++  }
++}
++
+ inline uint32_t* ExclEpochTable() {
+   static uint32_t* table = []() -> uint32_t* {
+ #ifdef MAP_32BIT
+-    void* p = mmap(nullptr, kExclEpochMask + 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+-    if (p == MAP_FAILED || reinterpret_cast<uintptr_t>(p) + kExclEpochMask + 16 > 0x7fffffffULL) return nullptr;
++    const size_t bytes = (kExclEpochMask << ExclEpochShift()) + 64;  // the last entry is a full line when spread
++    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++    if (p == MAP_FAILED || reinterpret_cast<uintptr_t>(p) + bytes > 0x7fffffffULL) return nullptr;
+     return static_cast<uint32_t*>(p);
+ #else
+     return nullptr;
+@@ -28,7 +55,7 @@ inline uint32_t* ExclEpochTable() {
+ }
+ inline uint32_t* ExclEpochSlot(uint64_t addr) {
+   uint32_t* t = ExclEpochTable();
+-  return t ? reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(t) + (addr & kExclEpochMask)) : nullptr;
++  return t ? reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(t) + ((addr & kExclEpochMask) << ExclEpochShift())) : nullptr;
+ }
+ // Entry layout (16 bytes): [0] 32-bit counter, [8] 64-bit lock word. A STXR checks the counter, does its compare-and-swap and bumps the counter under the lock, so no
+ // other STXR to the entry is in between; LDXR reads without it (counter first, then the value).
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index d07d5be..114678e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -325,12 +325,13 @@ class RegionChains {
+       return false;
+     }
+     bool free_way = false;
+-    for (uint32_t w = 0; w < kMaxIcWays; w++) {  // apklayer patch (0230): was 2 ways
++    const uint32_t ic_ways = e->ways;  // apklayer patch (r8 cachemiss): a packed entry owns only its ways (the bytes behind it are the next entry's)
++    for (uint32_t w = 0; w < ic_ways; w++) {  // apklayer patch (0230): was 2 ways
+       if (__atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) == pc) {
+         return true;
+       }
+     }
+-    for (uint32_t w = 0; w < kMaxIcWays; w++) {
++    for (uint32_t w = 0; w < ic_ways; w++) {
+       SitePtr site = ways->second[w];
+       if (site == nullptr || site->dead || site->retired || __atomic_load_n(&e->pc[w], __ATOMIC_RELAXED) != kIcEmpty) {
+         continue;
+@@ -347,7 +348,7 @@ class RegionChains {
+       __atomic_store_n(&e->pc[w], pc, __ATOMIC_RELEASE);
+       telemetry::Add(telemetry::kIcBound);  // apklayer patch (0210b)
+       bool more = false;  // apklayer patch (0230): a later way of this site that exists (ways are bound in order)
+-      for (uint32_t k = w + 1; k < kMaxIcWays; k++) {
++      for (uint32_t k = w + 1; k < ic_ways; k++) {
+         more = more || ways->second[k] != nullptr;
+       }
+       if (!more) {

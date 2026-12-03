@@ -1,0 +1,569 @@
+From 29c2030604fcdce89c5ee4ac9f1ac986c1e4b0ca Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: interpgaps-r14
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_neon_extra.h         |  38 ++++
+ .../arm64_to_x86_64/lite_neon_extra_tests.cc  | 205 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   3 +
+ .../lite_translator_simd_interleave.inc       | 155 +++++++++++++
+ .../lite_translator_simd_struct_ldst.inc      |   2 +
+ .../lite_translator_simd_two_reg_misc.inc     |  64 +++++-
+ 7 files changed, 467 insertions(+), 1 deletion(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_interleave.inc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 64af0e8..4865364 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -133,6 +133,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_fp_flags_tests.cc",  // apklayer patch (r8 fpflags)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
++        "arm64_to_x86_64/lite_neon_extra_tests.cc",  // apklayer patch (r14 interpgaps)
+         "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
+         "arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc",  // apklayer patch (jccrelax)
+         "arm64_to_x86_64/lite_ccmp_live_tests.cc",  // apklayer patch (r12 branchflags)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
+new file mode 100644
+index 0000000..f2a6590
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra.h
+@@ -0,0 +1,38 @@
++/*
++ * apklayer patch (r14 interpgaps): switch of the extra lite NEON lowerings (BERBERIS_LITE_NEON_EXTRA, property berberis.lite_neon_extra).
++ *
++ * ON unless =off. What it gates (each is bit-exact against the interpreter, host tests lite_neon_extra_tests.cc):
++ *   - LD2 / LD3 / LD4 / ST2 / ST3 / ST4 of .4S and LD2 / ST2 of .2D (Q = 1) as register shuffles with a recovery point per access
++ *     (lite_translator_simd_interleave.inc), instead of one PINSRD / PEXTRD per element;
++ *   - the Armv8.2-FP16 vector FCMEQ / FCMGE / FCMGT / FCMLE / FCMLT against #0 (.4H / .8H), which were handed to the interpreter (FCMEQ #0 was not:
++ *     see lite_translator_simd_two_reg_misc.inc, kCmeqZero).
++ * Test override: -1 follow the setting, 0 off, 1 on.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_NEON_EXTRA_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_NEON_EXTRA_H_
++
++#include <atomic>
++
++#include <cstring>
++
++#include "berberis/base/config.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++inline std::atomic<int> g_lite_neon_extra_override{-1};
++
++inline bool LiteNeonExtra() {
++  int override_value = g_lite_neon_extra_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_NEON_EXTRA", "berberis.lite_neon_extra");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_NEON_EXTRA_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra_tests.cc
+new file mode 100644
+index 0000000..532110c
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_neon_extra_tests.cc
+@@ -0,0 +1,205 @@
++// apklayer patch (r14 interpgaps): the extra lite NEON lowerings (lite_neon_extra.h, switch BERBERIS_LITE_NEON_EXTRA), each compared bit for bit with the
++// interpreter (the oracle of the translator tests), once with the vector registers in memory and once with v0..v7 mapped to host XMM registers:
++//   * LD2 / LD3 / LD4 / ST2 / ST3 / ST4 .4S and LD2 / ST2 .2D (Q = 1), no writeback / immediate post-index / register post-index, first register 0 / 5 / 30
++//     (30 wraps v31 -> v0): every vector register, x0..x30 (the base writeback) and the memory (with guard words around it) equal the interpreter's;
++//     the same instructions with the switch off (the element-wise path) are run too, so the old and the new lowering are both pinned to the interpreter;
++//   * FP16 FCMEQ / FCMGE / FCMGT / FCMLE / FCMLT #0 (.4H / .8H) over a grid of half-precision specials (+-0, denormals, +-1, max, +-inf, quiet and
++//     signalling NaNs): equal the interpreter; with the switch off the instruction is not translated (FCMEQ #0 used to be translated wrongly: the integer
++//     CMEQ lowering ran on it).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <array>
++#include <deque>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_neon_extra.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kRet = 0xD65F03C0;
++
++class Arm64LiteNeonExtraTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_neon_extra_override.store(-1); }
++
++  struct Compiled {
++    GuestAddr start = 0;
++    GuestAddr stop = 0;
++    HostCodeAddr host = 0;
++  };
++
++  Compiled Compile(uint32_t insn, int extra_switch, uint32_t xmm_force, bool expect_success) {
++    codes_.push_back({insn, kRet, 0, 0});
++    const uint32_t* code = codes_.back().data();
++    Compiled c;
++    c.start = ToGuestAddr(code);
++    c.stop = c.start + 4;
++    g_lite_neon_extra_override.store(extra_switch);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(c.start,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = c.start + 8,
++                                                         .allow_dispatch = false,
++                                                         .enable_xmm_map = xmm_force != 0,
++                                                         .xmm_map_force = xmm_force,
++                                                     });
++    g_lite_neon_extra_override.store(-1);
++    EXPECT_EQ(success, expect_success) << std::hex << insn;
++    if (success) c.host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    return c;
++  }
++
++  static uint64_t Next(uint64_t* s) {  // xorshift64*
++    *s ^= *s >> 12;
++    *s ^= *s << 25;
++    *s ^= *s >> 27;
++    return *s * 0x2545F4914F6CDD1Dull;
++  }
++
++  static void Prepare(ThreadState* state, uint8_t* buf, uint64_t seed) {
++    std::memset(state, 0, sizeof(*state));
++    uint64_t s = seed;
++    for (unsigned i = 0; i < 32; i++) {
++      const uint64_t lo = Next(&s);
++      const uint64_t hi = Next(&s);
++      std::memcpy(&state->cpu.v[i], &lo, 8);
++      std::memcpy(reinterpret_cast<uint8_t*>(&state->cpu.v[i]) + 8, &hi, 8);
++    }
++    state->cpu.x[10] = ToGuestAddr(buf);
++    state->cpu.x[11] = 48;  // register post-index: Rm = x11
++    state->cpu.x[0] = 0x1122334455667788ull;
++  }
++
++  static void Run(const Compiled& c, ThreadState* state) {
++    state->cpu.insn_addr = c.start;
++    TestingRunGeneratedCode(state, AsHostCode(c.host), c.stop);
++  }
++
++  // Encodings of the multiple-structure forms with x10 as the base and Rm = x11 for the register post-index.
++  static uint32_t StructInsn(bool store, unsigned num_regs, unsigned size, unsigned post, unsigned rt) {
++    const unsigned opcode = num_regs == 2 ? 0b1000u : num_regs == 3 ? 0b0100u : 0b0000u;
++    const uint32_t base = post != 0 ? (store ? 0x0c800000u : 0x0cc00000u) : (store ? 0x0c000000u : 0x0c400000u);
++    const unsigned rm = post == 1 ? 31u : 11u;
++    return base | (1u << 30) | (post != 0 ? rm << 16 : 0u) | (opcode << 12) | (size << 10) | (10u << 5) | rt;
++  }
++
++  void RunStruct(bool store, unsigned num_regs, unsigned size, unsigned post, unsigned rt, uint32_t xmm_force) {
++    const uint32_t insn = StructInsn(store, num_regs, size, post, rt);
++    const Compiled on = Compile(insn, 1, xmm_force, true);
++    const Compiled off = Compile(insn, 0, xmm_force, true);
++    if (on.host == 0 || off.host == 0) return;
++    constexpr unsigned kGuard = 16;
++    constexpr unsigned kSize = 64 + 2 * kGuard;
++    for (uint64_t seed = 1; seed <= 6; seed++) {
++      alignas(16) uint8_t mem_init[kSize];
++      uint64_t s = seed * 0x9E3779B97F4A7C15ull;
++      for (unsigned i = 0; i < kSize; i++) mem_init[i] = static_cast<uint8_t>(Next(&s) >> 40);
++      alignas(16) uint8_t mem_on[kSize], mem_off[kSize], mem_int[kSize];
++      std::memcpy(mem_on, mem_init, kSize);
++      std::memcpy(mem_off, mem_init, kSize);
++      std::memcpy(mem_int, mem_init, kSize);
++      ThreadState s_on, s_off, s_int;
++      Prepare(&s_on, mem_on + kGuard, seed);
++      Prepare(&s_off, mem_off + kGuard, seed);
++      Prepare(&s_int, mem_int + kGuard, seed);
++      Run(on, &s_on);
++      Run(off, &s_off);
++      static uint32_t word;
++      word = insn;
++      s_int.cpu.insn_addr = ToGuestAddr(&word);
++      InterpretInsn(&s_int);
++      for (int which = 0; which < 2; which++) {
++        ThreadState& got = which == 0 ? s_on : s_off;
++        const uint8_t* got_mem = which == 0 ? mem_on : mem_off;
++        const char* name = which == 0 ? "switch on" : "switch off";
++        EXPECT_EQ(std::memcmp(got.cpu.v, s_int.cpu.v, sizeof(got.cpu.v)), 0)
++            << name << " vector registers, insn " << std::hex << insn << " seed " << std::dec << seed << " xmm_force " << xmm_force;
++        EXPECT_EQ(std::memcmp(got_mem, mem_int, kSize), 0) << name << " memory, insn " << std::hex << insn << " seed " << std::dec << seed;
++        for (unsigned r = 0; r < 31; r++) {
++          const uint64_t want = s_int.cpu.x[r] - (r == 10 ? ToGuestAddr(mem_int + kGuard) : 0) ;
++          const uint64_t have = got.cpu.x[r] - (r == 10 ? ToGuestAddr(const_cast<uint8_t*>(got_mem) + kGuard) : 0);
++          EXPECT_EQ(have, want) << name << " x" << r << ", insn " << std::hex << insn;
++        }
++      }
++    }
++  }
++
++  std::deque<std::array<uint32_t, 4>> codes_;
++};
++
++TEST_F(Arm64LiteNeonExtraTest, InterleavedStructures) {
++  const struct {
++    unsigned num_regs;
++    unsigned size;
++  } shapes[] = {{2, 2}, {3, 2}, {4, 2}, {2, 3}};  // .4S LD2 / LD3 / LD4 and ST*, .2D LD2 / ST2
++  for (const auto& shape : shapes) {
++    for (unsigned store = 0; store < 2; store++) {
++      for (unsigned post = 0; post < 3; post++) {
++        for (unsigned rt : {0u, 5u, 30u}) {
++          RunStruct(store != 0, shape.num_regs, shape.size, post, rt, 0);
++          RunStruct(store != 0, shape.num_regs, shape.size, post, rt, 0xff);  // v0..v7 in XMM registers
++        }
++      }
++    }
++  }
++}
++
++// The half-precision grid: +-0, +-1, denormals, max, +-inf, quiet and signalling NaNs of both signs.
++const uint16_t kHalf[] = {0x0000, 0x8000, 0x3c00, 0xbc00, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x8400,
++                          0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00, 0xfd00, 0x7c01, 0x4000};
++
++TEST_F(Arm64LiteNeonExtraTest, Fp16CompareZero) {
++  const struct {
++    const char* name;
++    uint32_t base;  // .4H (Q = 0), Rd = v0, Rn = v1 = 0x20 added below
++  } ops[] = {{"fcmgt", 0x0ef8c800u}, {"fcmeq", 0x0ef8d800u}, {"fcmlt", 0x0ef8e800u}, {"fcmge", 0x2ef8c800u}, {"fcmle", 0x2ef8d800u}};
++  const unsigned n = sizeof(kHalf) / sizeof(kHalf[0]);
++  for (const auto& op : ops) {
++    for (unsigned q = 0; q < 2; q++) {
++      for (uint32_t xmm_force : {0u, 0xffu}) {
++        const uint32_t insn = op.base | (q << 30) | (1u << 5);  // v0 = op(v1)
++        // Off: the instruction is not translated (the integer CM*Zero code must not run on it).
++        if (xmm_force == 0) Compile(insn, 0, 0, false);
++        const Compiled c = Compile(insn, 1, xmm_force, true);
++        if (c.host == 0) continue;
++        alignas(16) uint8_t dummy[16] = {};
++        for (unsigned a = 0; a < n; a++) {
++          for (unsigned b = 0; b < n; b++) {
++            ThreadState s_jit, s_int;
++            Prepare(&s_jit, dummy, 7);
++            Prepare(&s_int, dummy, 7);
++            uint16_t lane[8];
++            for (unsigned i = 0; i < 8; i++) lane[i] = kHalf[((i < 4 ? a : b) + i * 3) % n];
++            std::memcpy(&s_jit.cpu.v[1], lane, 16);
++            std::memcpy(&s_int.cpu.v[1], lane, 16);
++            Run(c, &s_jit);
++            static uint32_t word;
++            word = insn;
++            s_int.cpu.insn_addr = ToGuestAddr(&word);
++            InterpretInsn(&s_int);
++            EXPECT_EQ(std::memcmp(&s_jit.cpu.v[0], &s_int.cpu.v[0], 16), 0) << op.name << (q ? " .8h" : " .4h") << " case " << a << "," << b;
++          }
++        }
++      }
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 50af56c..40dedf9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -65,6 +65,7 @@
+ #include "region_scan.h"  // apklayer patch (0198)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
++#include "lite_neon_extra.h"  // apklayer patch (r14 interpgaps)
+ #include "lite_vex.h"  // apklayer patch (0183)
+ 
+ namespace berberis {
+@@ -606,6 +607,8 @@ class LiteTranslator {
+ #include "lite_translator_crypto_shani.inc"
+   // SIMD multi/single structure load/store (LD1/ST1 ...) handlers (see lite_translator_simd_struct_ldst.inc).
+ #include "lite_translator_simd_struct_ldst.inc"
++  // apklayer patch (r14 interpgaps): LD2..LD4 / ST2..ST4 as shuffles (see lite_translator_simd_interleave.inc).
++#include "lite_translator_simd_interleave.inc"
+   // integer carry, one-source, extract, cond-compare, exclusive/atomic handlers (see lite_translator_int_carry_excl.inc).
+ #include "lite_translator_int_carry_excl.inc"
+   // scalar FP data-processing / compare / estimate tables handlers (see lite_translator_fp_dataproc.inc).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_interleave.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_interleave.inc
+new file mode 100644
+index 0000000..e9377e4
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_interleave.inc
+@@ -0,0 +1,155 @@
++// apklayer patch (r14 interpgaps): LD2 / LD3 / LD4 / ST2 / ST3 / ST4 (multiple structures) of 32-bit elements (.4S) and LD2 / ST2 of 64-bit
++// elements (.2D), Q = 1, as shuffles instead of one PINSRD / PEXTRD per element (switch BERBERIS_LITE_NEON_EXTRA, lite_neon_extra.h).
++// Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_simd_struct_ldst.inc, which calls TryInterleavedShuffle.
++//
++// WHY. AdvSimdMultiStruct lowered every de-interleaving load / interleaving store element by element: LD4 .4S is 16 PINSRD from memory plus 4
++// stores (about 36 uops, four serial PINSRD chains), LD3 .4S 12, and each access without a recovery point (a real fault in it is a host crash, not
++// a guest SIGSEGV; the 0128 hole of lite_translator_bulk_mem.inc, for these instructions). float4 / float3 arrays of Unity (Burst) and of every
++// auto-vectorised AoS loop are exactly this shape. Here the structures are loaded or stored with whole-register MOVUPS (a recovery point each, via
++// SimdAccess) and permuted in registers:
++//   .4S LD2: r0 = SHUFPS(A, B, 0x88), r1 = SHUFPS(A, B, 0xDD)            ST2: UNPCKLPS(R0, R1), UNPCKHPS(R0, R1)
++//   .4S LD4 / ST4: the 4 x 4 transpose (UNPCKLPS / UNPCKHPS pairs, then MOVLHPS / UNPCKHPD)
++//   .4S LD3 / ST3: two SHUFPS (and PSHUFD) per register, the immediates below
++//   .2D LD2 / ST2: PUNPCKLQDQ / PUNPCKHQDQ
++// Pure data movement (no FP arithmetic, no MXCSR flag): NaN payloads and every other bit pass through. The networks were checked against the
++// element definition with SSE intrinsics (all lanes distinct) for LD2 .. LD4, ST2 .. ST4 and .2D.
++//
++// EXACTNESS. Loads: all accesses first, the registers written after the last one (a fault leaves every register as it was; the old code wrote
++// register by register). Stores: the 16-byte stores in address order (a fault in the second page leaves the first part written, as the architecture
++// allows for a multi-element store). Post-index as BulkLd1St1 (LEA). Registers Vt .. Vt+n-1 wrap modulo 32 as the old code. Q = 0 (.2S), byte
++// and halfword elements and .2D LD3 / LD4 keep the element-wise path. Nothing is emitted unless the switch is on.
++
++  // Emits the whole instruction and returns true, or emits nothing and returns false (shape not handled). On a failed allocation success_ is
++  // false and the result is true: the caller must return at once, the region is abandoned as for any other handler.
++  bool TryInterleavedShuffle(uint8_t rt, uint8_t rn, uint8_t num_regs, uint8_t size, bool q, bool is_store, bool postindex, uint8_t rm) {
++    if (!q || !LiteNeonExtra()) return false;
++    const bool s4 = (size == 2 && num_regs >= 2 && num_regs <= 4);  // .4S
++    const bool d2 = (size == 3 && num_regs == 2);                      // .2D
++    if (!s4 && !d2) return false;
++
++    Register base_orig = rn == 31 ? GetSp() : GetReg(rn);
++    if (!success()) return true;
++    Register base = ApplyTbiUnlessSp(base_orig);
++    if (!success()) return true;
++    SimdRegister x[8] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register,
++                         no_simd_register, no_simd_register, no_simd_register, no_simd_register};  // x[0 .. num_regs - 1]: the structures (loads) or the registers (stores); the rest: scratch
++    const unsigned count = (s4 && num_regs == 3) ? 7u : 6u;
++    for (unsigned i = 0; i < count; i++) {
++      x[i] = AllocTempSimdReg();
++      if (!success()) return true;
++    }
++    auto mem = [&](unsigned i) { return Assembler::Operand{.base = base, .disp = static_cast<int32_t>(i * 16)}; };
++    SimdRegister out[4] = {x[0], x[0], x[0], x[0]};  // the registers (loads) or the memory images (stores), in order
++
++    if (is_store) {
++      for (unsigned i = 0; i < num_regs; i++) LoadVReg(x[i], (rt + i) & 31);
++    } else {
++      for (unsigned i = 0; i < num_regs; i++) {
++        SimdAccess([&] { as_.Movups(x[i], mem(i)); });
++      }
++    }
++
++    if (d2) {
++      // .2D: the same network both ways (transpose of two 64-bit lanes).
++      as_.Movaps(x[2], x[0]);
++      as_.Punpcklqdq(x[2], x[1]);
++      as_.Punpckhqdq(x[0], x[1]);
++      out[0] = x[2];
++      out[1] = x[0];
++    } else if (num_regs == 2) {
++      if (!is_store) {
++        as_.Movaps(x[2], x[0]);
++        as_.Shufps(x[2], x[1], static_cast<int8_t>(0x88));  // {A0, A2, B0, B2}
++        as_.Shufps(x[0], x[1], static_cast<int8_t>(0xDD));  // {A1, A3, B1, B3}
++      } else {
++        as_.Movaps(x[2], x[0]);
++        as_.Unpcklps(x[2], x[1]);  // {R0[0], R1[0], R0[1], R1[1]}
++        as_.Unpckhps(x[0], x[1]);  // {R0[2], R1[2], R0[3], R1[3]}
++      }
++      out[0] = x[2];
++      out[1] = x[0];
++    } else if (num_regs == 4) {
++      // 4 x 4 transpose; the same network for LD4 (memory blocks -> registers) and ST4 (registers -> memory blocks).
++      as_.Movaps(x[4], x[0]);
++      as_.Unpcklps(x[4], x[1]);  // {A0, B0, A1, B1}
++      as_.Unpckhps(x[0], x[1]);  // {A2, B2, A3, B3}
++      as_.Movaps(x[5], x[2]);
++      as_.Unpcklps(x[5], x[3]);  // {C0, D0, C1, D1}
++      as_.Unpckhps(x[2], x[3]);  // {C2, D2, C3, D3}
++      as_.Movaps(x[1], x[4]);
++      as_.Movlhps(x[1], x[5]);   // {A0, B0, C0, D0}
++      as_.Unpckhpd(x[4], x[5]);  // {A1, B1, C1, D1}
++      as_.Movaps(x[3], x[0]);
++      as_.Movlhps(x[3], x[2]);   // {A2, B2, C2, D2}
++      as_.Unpckhpd(x[0], x[2]);  // {A3, B3, C3, D3}
++      out[0] = x[1];
++      out[1] = x[4];
++      out[2] = x[3];
++      out[3] = x[0];
++    } else if (!is_store) {
++      // LD3 .4S: A = x0, B = x1, C = x2 (memory words m0..m11); r0 = {m0, m3, m6, m9}, r1 = {m1, m4, m7, m10}, r2 = {m2, m5, m8, m11}.
++      as_.Movaps(x[3], x[1]);
++      as_.Shufps(x[3], x[2], static_cast<int8_t>(0x5A));  // {B2, B2, C1, C1}
++      as_.Movaps(x[4], x[0]);
++      as_.Shufps(x[4], x[3], static_cast<int8_t>(0x8C));  // r0 = {A0, A3, B2, C1}
++      as_.Movaps(x[3], x[0]);
++      as_.Shufps(x[3], x[1], static_cast<int8_t>(0x05));  // {A1, A1, B0, B0}
++      as_.Pshufd(x[3], x[3], static_cast<int8_t>(0x08));  // {A1, B0, A1, A1}
++      as_.Movaps(x[5], x[1]);
++      as_.Shufps(x[5], x[2], static_cast<int8_t>(0xAF));  // {B3, B3, C2, C2}
++      as_.Shufps(x[3], x[5], static_cast<int8_t>(0x84));  // r1 = {A1, B0, B3, C2}
++      as_.Shufps(x[0], x[1], static_cast<int8_t>(0x5A));  // {A2, A2, B1, B1}
++      as_.Pshufd(x[0], x[0], static_cast<int8_t>(0x08));  // {A2, B1, A2, A2}
++      as_.Shufps(x[0], x[2], static_cast<int8_t>(0xC4));  // r2 = {A2, B1, C0, C3}
++      out[0] = x[4];
++      out[1] = x[3];
++      out[2] = x[0];
++    } else {
++      // ST3 .4S: R0 = x0 (x), R1 = x1 (y), R2 = x2 (z); memory images {x0 y0 z0 x1}, {y1 z1 x2 y2}, {z2 x3 y3 z3}.
++      as_.Movaps(x[3], x[0]);
++      as_.Unpcklps(x[3], x[1]);                           // {x0, y0, x1, y1}
++      as_.Movaps(x[4], x[2]);
++      as_.Shufps(x[4], x[0], static_cast<int8_t>(0x50));  // {z0, z0, x1, x1}
++      as_.Shufps(x[3], x[4], static_cast<int8_t>(0x84));  // image 0 = {x0, y0, z0, x1}
++      as_.Movaps(x[5], x[1]);
++      as_.Unpcklps(x[5], x[2]);                           // {y0, z0, y1, z1}
++      as_.Movaps(x[4], x[0]);
++      as_.Unpckhps(x[4], x[1]);                           // {x2, y2, x3, y3}
++      as_.Shufps(x[5], x[4], static_cast<int8_t>(0x4E));  // image 1 = {y1, z1, x2, y2}
++      as_.Movaps(x[4], x[1]);
++      as_.Unpckhps(x[4], x[2]);                           // {y2, z2, y3, z3}
++      as_.Shufps(x[2], x[0], static_cast<int8_t>(0xFA));  // {z2, z2, x3, x3}
++      as_.Shufps(x[2], x[4], static_cast<int8_t>(0xE8));  // image 2 = {z2, x3, y3, z3}
++      out[0] = x[3];
++      out[1] = x[5];
++      out[2] = x[2];
++    }
++    if (is_store) {
++      for (unsigned i = 0; i < num_regs; i++) {
++        SimdAccess([&] { as_.Movups(mem(i), out[i]); });
++      }
++    } else {
++      for (unsigned i = 0; i < num_regs; i++) StoreVReg((rt + i) & 31, out[i]);
++    }
++
++    if (postindex) {
++      Register new_base = AllocTempReg();
++      if (!success()) return true;
++      Register reread_base = rn == 31 ? GetSp() : GetReg(rn);
++      if (!success()) return true;
++      if (rm == 31) {
++        as_.Leaq(new_base, {.base = reread_base, .disp = static_cast<int32_t>(num_regs) * 16});
++      } else {
++        Register rm_val = GetReg(rm);
++        if (!success()) return true;
++        as_.Movq(new_base, reread_base);
++        as_.Addq(new_base, rm_val);
++      }
++      if (rn == 31) {
++        SetSp(new_base);
++      } else {
++        SetReg(rn, new_base);
++      }
++    }
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+index 81d57ca..164e862 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+@@ -58,6 +58,8 @@
+     // the hot sizes, but the element-wise form keeps the whole class on the JIT.
+     if (is_interleaved) {
+       if (num_regs < 2 || num_regs > 4) { Undefined(); return; }
++      // apklayer patch (r14 interpgaps): .4S LD2..LD4 / ST2..ST4 and .2D LD2 / ST2 as shuffles (BERBERIS_LITE_NEON_EXTRA).
++      if (TryInterleavedShuffle(rt, rn, num_regs, size, q, is_store, postindex, rm)) return;
+       if (size > 3) { Undefined(); return; }
+       const int esize = 1 << size;
+       const int num_lanes = vec_bytes / esize;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index 6a0719b..58f3bfc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -217,6 +217,60 @@
+     as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, x1);
+   }
+ 
++  // apklayer patch (r14 interpgaps): the Armv8.2-FP16 vector FCMEQ / FCMGE / FCMGT / FCMLE / FCMLT Vd.<4H|8H>, Vn.<4H|8H>, #0.0. The decoder gives them
++  // the opcodes of the integer CM*Zero forms with args.is_fp16 set (DecodeAdvSimdFp16TwoRegMisc); the integer lowering below must never see them:
++  // before this patch FCMEQ #0 did (kCmeqZero ignored is_fp16 and compared bytes: wrong for half 0x8000 and any half with one zero byte).
++  // Like the FP16 three-same compares: widen with VCVTPH2PS (exact), ordered FP32 compare with +0 (false on NaN, the interpreter's float compare),
++  // PACKSSDW narrows the all-ones / zero masks to 0xFFFF / 0. Returns false (the caller hands the instruction to the interpreter) when the
++  // switch is off or the host has no F16C.
++  bool EmitFp16CmpZero(const Decoder::AdvSimdTwoRegMiscArgs& args, int32_t vn_off, int32_t vd_off) {
++    using Op = Decoder::AdvSimdTwoRegMiscOpcode;
++    if (!LiteNeonExtra() || !host_platform::kHasF16C) return false;
++    SimdRegister lo = AllocTempSimdReg();
++    SimdRegister hi = AllocTempSimdReg();
++    SimdRegister z = AllocTempSimdReg();
++    SimdRegister t = AllocTempSimdReg();
++    if (!success()) return true;
++    as_.Pxor(z, z);
++    if (args.q) {
++      as_.Movdqu(hi, {.base = Assembler::rbp, .disp = vn_off});
++      as_.Movdqa(lo, hi);
++      as_.Vcvtph2ps(lo, lo);
++      as_.Psrldq(hi, int8_t{8});
++      as_.Vcvtph2ps(hi, hi);
++    } else {
++      as_.Movq(lo, {.base = Assembler::rbp, .disp = vn_off});  // low 4 halves, upper 64 bits zero
++      as_.Vcvtph2ps(lo, lo);
++    }
++    auto compare = [&](SimdRegister x) {  // x = the FP32 lanes -> x = the mask
++      switch (args.opcode) {
++        case Op::kCmeqZero: as_.Cmpeqps(x, z); break;
++        case Op::kCmltZero: as_.Cmpltps(x, z); break;
++        case Op::kCmleZero: as_.Cmpleps(x, z); break;
++        case Op::kCmgtZero:  // Vn > 0  <=>  0 < Vn
++          as_.Movaps(t, z);
++          as_.Cmpltps(t, x);
++          as_.Movaps(x, t);
++          break;
++        default:  // kCmgeZero: Vn >= 0  <=>  0 <= Vn
++          as_.Movaps(t, z);
++          as_.Cmpleps(t, x);
++          as_.Movaps(x, t);
++          break;
++      }
++    };
++    compare(lo);
++    if (args.q) {
++      compare(hi);
++      as_.Packssdw(lo, hi);  // low 4 masks in bits 63:0, high 4 in bits 127:64
++    } else {
++      as_.Packssdw(lo, lo);
++      MaskLow64(lo);
++    }
++    as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, lo);
++    return true;
++  }
++
+   void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+     // JIT for CMEQZ (cmeq Vd, Vn, #0) used by the
+     // dynamic linker's calculate_gnu_hash_neon. Other opcodes fall
+@@ -226,6 +280,11 @@
+ 
+     switch (args.opcode) {
+       case Decoder::AdvSimdTwoRegMiscOpcode::kCmeqZero: {
++        // apklayer patch (r14 interpgaps): FP16 FCMEQ #0 shares this opcode (args.is_fp16); the integer compare below is wrong for it.
++        if (args.is_fp16) {
++          if (!EmitFp16CmpZero(args, vn_off, vd_off)) success_ = false;
++          return;
++        }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xz = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -603,7 +662,10 @@
+       case Decoder::AdvSimdTwoRegMiscOpcode::kCmgeZero:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kCmleZero:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kCmltZero: {
+-        if (args.is_fp16) { success_ = false; return; }
++        if (args.is_fp16) {  // apklayer patch (r14 interpgaps): FP16 FCMGT / FCMGE / FCMLE / FCMLT #0 (BERBERIS_LITE_NEON_EXTRA), else the interpreter
++          if (!EmitFp16CmpZero(args, vn_off, vd_off)) success_ = false;
++          return;
++        }
+         if (args.size == 0b11 && !host_platform::kHasSSE4_2) { success_ = false; return; }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xz = AllocTempSimdReg();

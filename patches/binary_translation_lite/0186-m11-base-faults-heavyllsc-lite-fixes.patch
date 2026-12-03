@@ -1,0 +1,230 @@
+From 6e736223569d0802ddfced0203f28398140892b6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 19:10:23 +0100
+Subject: [PATCH] m11 base: faults, heavyllsc, lite fixes
+
+---
+ .../include/berberis/assembler/x86_32_or_x86_64.h         | 4 ++--
+ cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc      | 4 ++++
+ .../lite_translate_region_codesize_tests.cc               | 3 ++-
+ .../lite_translate_region_cold_split_tests.cc             | 3 ++-
+ .../lite_translate_region_faultaudit_tests.cc             | 3 ++-
+ .../lite_translate_region_inline_cont_tests.cc            | 3 +++
+ .../lite_translate_region_inline_far_tests.cc             | 3 ++-
+ .../lite_translate_region_mem_elim_tests.cc               | 6 ++++++
+ .../lite_translate_region_recovery_alias_tests.cc         | 8 +++++++-
+ 9 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 3b644a1..c766342 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -941,7 +941,7 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jcc(Condition cc, const L
+   } else {
+     auto cost_scope = TrackInsnCost(2, CodeCostFlow::kBranch);
+     Emit16(0x800f | (static_cast<uint8_t>(cc) << 8));
+-    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, relax_});  // apklayer patch (jccrelax)
++    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, 0, false, relax_});  // apklayer patch (jccrelax): relaxable is the 6th member
+     Emit32(0xffff'fffc);
+   }
+ }
+@@ -995,7 +995,7 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jmp(const Label& label) {
+   } else {
+     auto cost_scope = TrackInsnCost(2, CodeCostFlow::kJump);
+     Emit8(0xe9);
+-    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, relax_});  // apklayer patch (jccrelax)
++    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, 0, false, relax_});  // apklayer patch (jccrelax): relaxable is the 6th member
+     Emit32(0xffff'fffc);
+   }
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+index 7460f74..12adc2d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+@@ -184,6 +184,10 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+       } else {
+         addend = Copy(opr);
+       }
++      // LOCK XADD reads the flags register (use_def). The flags vreg must be defined in THIS block: the spin loop's TEST defines it in the
++      // predecessor, which makes the flags live across the edge, and the register-lifetime counter has no lifetime for a flags vreg
++      // (reg_lifetime.cc:133 abort). A TEST of the addend defines it here, in front of the XADD (it is only a def; dead on its own).
++      Gen<x86_64::TestqRegReg>(addend, addend);
+       if (w64) {
+         old = std::get<0>(Gen<x86_64::LockXaddqOpReg>({.base = base}, addend, GetFlagsRegister()));
+       } else {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index d5bc7b2..41f06e0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -20,6 +20,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -154,7 +155,7 @@ TEST_F(Arm64LiteCodeSizeTest, RecoveryStubKeepsTheFullPcAboveFourGb) {
+   struct sigaction sa = {}, old_sa = {};
+   sa.sa_sigaction = [](int, siginfo_t*, void* raw) {
+     auto* context = static_cast<ucontext_t*>(raw);
+-    g_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++    g_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r10 faults): direct recovery points
+     if (g_rip == 0) {
+       signal(SIGSEGV, SIG_DFL);
+       return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+index 015f153..ec4cc9d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cold_split_tests.cc
+@@ -16,6 +16,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -170,7 +171,7 @@ uintptr_t g_recovery_rip;
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+   g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  g_recovery_rip = FindRecoveryCodeForTest(context, g_fault_rip);  // apklayer patch (r10 faults): direct recovery points
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
+index b13eb79..dd22634 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -59,7 +60,7 @@ uintptr_t g_recovery_rip;
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+   g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  g_recovery_rip = FindRecoveryCodeForTest(context, g_fault_rip);  // apklayer patch (r10 faults): direct recovery points
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+index cbf22c9..111aa0b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc
+@@ -83,6 +83,9 @@ class Arm64LiteInlineContTest : public ::testing::Test {
+     Fill(w, longjmp_like);
+     const GuestAddr s = ToGuestAddr(w);
+     Install(s + 56, s + 64, 0, false);
++    // Without the switch the continuations are regions of their own (the dispatcher of the test only runs installed ones): w10..w12 and w1..w6.
++    Install(s + 40, s + 52, inline_cont, outline_push);
++    Install(s + 4, s + 28, inline_cont, outline_push);
+     Install(s + 36, s + 52, inline_cont, outline_push);  // w9..w12: the callee's own call to the leaf
+     Install(s + 32, s + 36, inline_cont, outline_push);
+     Result r{};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
+index 75c7ab7..a1cebbb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_inline_far_tests.cc
+@@ -19,6 +19,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -42,7 +43,7 @@ uintptr_t g_recovery_rip;
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+   g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  g_recovery_rip = FindRecoveryCodeForTest(context, g_fault_rip);  // apklayer patch (r10 faults): direct recovery points
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+index 5d3e458..3854acc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+@@ -25,6 +25,7 @@
+ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_mem_elim_override;
++extern std::atomic<int> g_lite_direct_recovery_override;  // apklayer patch (r9 recoverytable)
+ 
+ namespace {
+ 
+@@ -81,6 +82,7 @@ class Arm64LiteMemElimTest : public ::testing::Test {
+   }
+   void TearDown() override {
+     g_lite_mem_elim_override = -1;
++    g_lite_direct_recovery_override = -1;  // apklayer patch (r9 recoverytable)
+     sigaction(SIGSEGV, &old_sa_, nullptr);
+   }
+ 
+@@ -234,7 +236,11 @@ TEST_F(Arm64LiteMemElimTest, LoadPairReuse) {
+   Compare(code, "ldp", &off, &on);
+   EXPECT_LT(on, off);
+   std::vector<uint32_t> swap = {StpX(1, 2, 0, 16), LdpX(2, 1, 0, 16)};  // x2 = old x1... the pair is swapped
++  // apklayer patch (r9 recoverytable): the two copies of the swap cost more than the loads that disappear once the loads have no recovery stub of their
++  // own (direct recovery points); the saving of this case is the stubs, so it is measured with one stub per access.
++  g_lite_direct_recovery_override = 0;
+   Compare(swap, "ldp swap", &off, &on);
++  g_lite_direct_recovery_override = -1;
+   EXPECT_LT(on, off);
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
+index 82dbb76..4ef6399 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_alias_tests.cc
+@@ -17,12 +17,14 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_recovery_alias_override;
++extern std::atomic<int> g_lite_direct_recovery_override;  // apklayer patch (r9 recoverytable)
+ 
+ namespace {
+ 
+@@ -39,7 +41,7 @@ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r10 faults): direct recovery points
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+@@ -72,6 +74,7 @@ class Arm64LiteRecoveryAliasTest : public ::testing::Test {
+     sigaction(SIGSEGV, &old_sa_, nullptr);
+     munmap(map_, 2 * page_);
+     g_lite_recovery_alias_override = -1;
++    g_lite_direct_recovery_override = -1;
+   }
+ 
+   // Translates `code` (static storage) with the switch at `mode` and runs it up to `stop_pc`; x0 and sp point `from_end` bytes before the
+@@ -121,6 +124,9 @@ TEST_F(Arm64LiteRecoveryAliasTest, SmallerAndSameResult) {
+   static const std::vector<uint32_t> code = {kAddX19X19Imm1, Stp(19, 30, 31, -64), Stp(23, 24, 31, -48), Stp(1, 2, 31, -96), Stp(0, 3, 0, -32),
+                                              Stp(31, 31, 0, -16), Ldp(19, 30, 31, -64), Ldp(5, 6, 0, -32)};
+   const GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
++  // apklayer patch (r9 recoverytable): with direct recovery points there are no stubs to share (the accesses with one state share a tail already, the
++  // alias switch changes nothing: both sizes are equal), so the sharing is measured in the stub-per-access mode it exists for.
++  g_lite_direct_recovery_override = 0;
+   Outcome off = Run(code, 0, stop, 128);
+   uint8_t mem_off[256];
+   memcpy(mem_off, map_ + page_ - 256, 256);

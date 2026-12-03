@@ -1,0 +1,107 @@
+From 8ca0d4095f81996bb9e9c60a8d9153d7762fa8dd Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:27 +0100
+Subject: [PATCH] m8: auditconc
+
+---
+ runtime_primitives/telemetry_perf_map.cc      |  5 +-
+ .../translation_dense_table_test.cc           | 62 +++++++++++++++++++
+ 2 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/runtime_primitives/telemetry_perf_map.cc b/runtime_primitives/telemetry_perf_map.cc
+index 4758cc7..d0331cd 100644
+--- a/runtime_primitives/telemetry_perf_map.cc
++++ b/runtime_primitives/telemetry_perf_map.cc
+@@ -269,7 +269,10 @@ size_t WritePerfMap() {
+     const size_t n = PerfMapRegions();
+     for (size_t i = 0; i < n; i++) {
+       const CodeRec* chunk = g_chunks[i / kChunk].load(std::memory_order_acquire);
+-      if (chunk == nullptr) break;
++      if (chunk == nullptr) {  // apklayer patch (audit concurrency): claimed, chunk not allocated yet (or calloc failed): skip this chunk, later chunks may be complete
++        i |= kChunk - 1;
++        continue;
++      }
+       const CodeRec& r = chunk[i % kChunk];
+       const uint64_t host = __atomic_load_n(&r.host, __ATOMIC_ACQUIRE);
+       if (host == 0) continue;  // claimed, not written yet
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+index c08c470..7270a3d 100644
+--- a/runtime_primitives/translation_dense_table_test.cc
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -18,7 +18,9 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <atomic>
+ #include <cstdint>
++#include <thread>
+ #include <vector>
+ 
+ #include "berberis/runtime_primitives/translation_dense_table.h"
+@@ -185,6 +187,66 @@ TEST(TranslationDenseTable, HotPublishOfANewPcAndOfASpilledOneStaysInProbeRange)
+   EXPECT_EQ(table.count(), 12u);
+ }
+ 
++// apklayer patch (audit concurrency): lock free readers (the C++ model of the generated probe: pc, host, pc) against a writer that promotes hot pcs into entry 0
++// (Promote), clears and republishes them. The pcs in `stable` are published once and never touched, but share their lines with the hot ones, so Promote moves
++// them around (displaced into the promoted pc's old place, always LATER in the readers' scan order): a reader must find every one of them at every instant (a miss
++// would only cost the slow path, but the comment on Promote promises none). The hot pcs may be missing for a moment; a host that is not one of the pc's own can only
++// be an ABA of a reader preempted between its loads (the protocol has no version), so it is counted and bounded, not forbidden.
++TEST(TranslationDenseTable, PromoteNeverHidesADisplacedEntryFromConcurrentReaders) {
++  auto host_of = [](uint64_t pc, uint64_t v) { return static_cast<HostCodeAddr>(0x10000 + ((pc >> 2) * 2654435761u + (v & 1) * 0x1000000) % 0x70000000); };
++  TranslationDenseTable table(kExit, 64);  // 128 entries before the first growth: none happens (48 pcs)
++  const auto* t = table.Current();
++  std::vector<uint64_t> stable, hot;
++  for (uint64_t pc = 0x400000; stable.size() < 24 || hot.size() < 24; pc += 4) {
++    if (TranslationDenseTable::HomeLine(t, pc) >= 20) {
++      continue;  // 20 home lines for 48 pcs: every window is shared
++    }
++    std::vector<uint64_t>& dst = stable.size() < 24 ? stable : hot;
++    table.Publish(pc, host_of(pc, 0));
++    if (table.Lookup(pc) != 0) {
++      dst.push_back(pc);
++    }
++  }
++  std::atomic<bool> stop{false};
++  std::atomic<uint64_t> reads{0}, stable_missed{0}, foreign_host{0};
++  std::vector<std::thread> readers;
++  for (int r = 0; r < 4; ++r) {
++    readers.emplace_back([&, r] {
++      uint64_t x = 0x9E3779B97F4A7C15ull * (r + 1);
++      while (!stop.load(std::memory_order_relaxed)) {
++        for (int k = 0; k < 1000; ++k) {
++          x ^= x << 13; x ^= x >> 7; x ^= x << 17;
++          const bool is_stable = (x & 1) != 0;
++          const std::vector<uint64_t>& v = is_stable ? stable : hot;
++          const uint64_t pc = v[(x >> 8) % v.size()];
++          const HostCodeAddr h = table.Lookup(pc);
++          if (h == 0) {
++            if (is_stable) stable_missed.fetch_add(1, std::memory_order_relaxed);
++          } else if (h != host_of(pc, 0) && h != host_of(pc, 1)) {
++            foreign_host.fetch_add(1, std::memory_order_relaxed);
++          }
++          reads.fetch_add(1, std::memory_order_relaxed);
++        }
++      }
++    });
++  }
++  uint64_t x = 99;
++  for (int i = 0; i < 300000; ++i) {
++    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
++    const uint64_t pc = hot[x % hot.size()];
++    if ((x >> 40) % 8 == 0) {
++      table.Clear(pc);
++    } else {
++      table.Publish(pc, host_of(pc, i), /* hot */ true);
++    }
++  }
++  stop.store(true);
++  for (std::thread& th : readers) th.join();
++  EXPECT_EQ(stable_missed.load(), 0u);
++  EXPECT_LE(foreign_host.load() * 1000, reads.load());  // ABA only: far below 0.1% even at this absurd entry reuse rate
++  for (uint64_t pc : stable) EXPECT_EQ(table.Lookup(pc), host_of(pc, 0));
++}
++
+ #endif  // defined(__x86_64__)
+ 
+ }  // namespace

@@ -1,0 +1,30 @@
+From bec8ea0e7d0e2136b5737b11a0bb0b6c95689873 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:21 +0100
+Subject: [PATCH] m13: method-telemetry-r13
+
+---
+ runtime_primitives/telemetry.cc | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 417ab5d..b317a0d 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -193,11 +193,14 @@ void LogLine(const char* tag = "berberis-telemetry") {
+   uint64_t code = C(kHostBytes);
+   LineWriter* w = new LineWriter;  // 1.5 KB: not on the reporter's small stack
+   // grep key: "berberis-telemetry"
+-  w->Add("%s up_s=%lu lite=%lu heavy=%lu interp=%lu host_kb=%lu guest_kb=%lu pool_kb=def:%lu/cold:%lu/hot:%lu/wrap:%lu "
++  // up_ms/ftot (method-r13): ms since start and the cumulative frame ticks, so a tool gets the exact frame count of any window from two lines.
++  // They sit at the front on purpose: logcat cuts the line at ~1000 characters, the tail is lost.
++  w->Add("%s up_s=%lu up_ms=%lu ftot=%lu lite=%lu heavy=%lu interp=%lu host_kb=%lu guest_kb=%lu pool_kb=def:%lu/cold:%lu/hot:%lu/wrap:%lu "
+          "heavy_kb=%lu heavy_vs_l2=%lu%% code_vs_l3=%lu%% trans_ms=%lu worst_us=%lu gearup=%lu/%lums not_trans=%lu dispatch=%lu "
+          "chains=%lu unchains=%lu live=%lu refused=%lu inval=%lu/%lu recov=%lu interp_n=%lu/%lums frames=%zu p50_ms=%lu p99_ms=%lu max_ms=%lu "
+          "spikes=%zu spikes_trans=%zu",
+-         tag, (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), (unsigned long)C(kLite), (unsigned long)C(kHeavy),
++         tag, (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), (unsigned long)((NowNs() - g_start_ns) / 1000000ull),
++         (unsigned long)g_frame_count.load(std::memory_order_relaxed), (unsigned long)C(kLite), (unsigned long)C(kHeavy),
+          (unsigned long)C(kInterp), (unsigned long)(code >> 10), (unsigned long)(C(kGuestBytes) >> 10),
+          (unsigned long)(p.def >> 10), (unsigned long)(p.cold >> 10), (unsigned long)(p.hot >> 10), (unsigned long)(p.wrap >> 10),
+          (unsigned long)(hot >> 10), (unsigned long)(hot * 100 / kL2Bytes), (unsigned long)(code * 100 / kL3Bytes),

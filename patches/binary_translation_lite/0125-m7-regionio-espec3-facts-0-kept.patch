@@ -1,0 +1,431 @@
+From fd13de477deef108e016ccb4c05a00884a4b1ac4 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:41:21 +0100
+Subject: [PATCH] m7: regionio (+espec3 facts 0 kept)
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |  44 ++++
+ .../lite_translate_region_backcond_tests.cc   | 197 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  37 +++-
+ .../arm64_to_x86_64/lite_translator.h         |   9 +
+ .../lite_translator_integer_ctrl.inc          |   4 +-
+ 6 files changed, 287 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 659ae46..fa61bd3 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -110,6 +110,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc",  // apklayer patch (0178)
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+         "arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc",  // apklayer patch (0195)
++        "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
+         "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 71d7306..5a97b34 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -262,6 +262,28 @@ bool RegionBranchesToStart(GuestAddr start_pc, GuestAddr end_pc) {
+   return false;
+ }
+ 
++// apklayer patch (r6 regionio): why a region ended, for the size statistics (BERBERIS_LITE_SIZE_STATS=1, line LITE_END). Classified from the
++// guest word of the instruction that ended the walk (the last one translated) when the translator reached a region end, else "tail" (ended at
++// another region's entry, 0184) or "limit" (end_pc, or a rolled-back instruction). Backward = the branch offset is <= 0.
++enum LiteEndKind : uint8_t {
++  kEndLimit, kEndTail, kEndBFwd, kEndBBack, kEndBl, kEndCondFwd, kEndCondBack, kEndRet, kEndBr, kEndBlr, kEndSvc, kEndOther, kEndCached, kNumEndKinds
++};
++thread_local uint8_t t_end_kind = kEndLimit;  // set by the last TranslatePass that ended normally: the kept pass
++
++uint8_t ClassifyRegionEnd(uint32_t w, bool region_end_reached, bool tail_split) {
++  if (tail_split) return kEndTail;
++  if (!region_end_reached) return kEndLimit;
++  if ((w & 0xfc000000u) == 0x14000000u) return (w & 0x02000000u) != 0 ? kEndBBack : kEndBFwd;
++  if ((w & 0xfc000000u) == 0x94000000u) return kEndBl;
++  if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) return (w & 0x00800000u) != 0 ? kEndCondBack : kEndCondFwd;  // B.cond, CBZ/CBNZ
++  if ((w & 0x7e000000u) == 0x36000000u) return (w & 0x00040000u) != 0 ? kEndCondBack : kEndCondFwd;  // TBZ/TBNZ
++  if ((w & 0xfffffc1fu) == 0xd65f0000u) return kEndRet;
++  if ((w & 0xfffffc1fu) == 0xd61f0000u) return kEndBr;
++  if ((w & 0xfffffc1fu) == 0xd63f0000u) return kEndBlr;
++  if ((w & 0xff000000u) == 0xd4000000u) return kEndSvc;
++  return kEndOther;
++}
++
+ struct PassResult {
+   bool success;
+   GuestAddr stop_pc;
+@@ -410,6 +432,11 @@ PassResult TranslatePass(GuestAddr start_pc,
+     translator.AfterInsn();  // apklayer patch (0113)
+   }
+ 
++  {  // apklayer patch (r6 regionio): the end kind of this pass (read by RecordLiteSizeStats when this pass is the kept one)
++    const bool at_end = translator.is_region_end_reached();
++    const GuestAddr last = translator.GetInsnAddr() - 4;
++    t_end_kind = ClassifyRegionEnd(at_end && last >= start_pc ? *ToHostAddr<const uint32_t>(last) : 0, at_end && last >= start_pc, tail_split);
++  }
+   translator.FlushPendingNzcvAtInsn(0);  // apklayer patch (0089): a flag-setting last instruction
+ 
+   // A back-edge to the start always ends the region, so this is the state
+@@ -449,6 +476,8 @@ struct LiteSizeBucket {
+ 
+ struct LiteSizeStats {
+   LiteSizeBucket bucket[2][kLiteSizeBuckets];  // [0] without, [1] with self profiling
++  std::atomic<uint64_t> end_regions[2][kNumEndKinds];  // apklayer patch (r6 regionio): regions / guest insns by end kind ([0] settled, [1] first tier)
++  std::atomic<uint64_t> end_insns[2][kNumEndKinds];
+   std::atomic<uint64_t> total_regions{0};
+   std::atomic<uint64_t> worst_x100{0};  // largest bytes per guest instruction * 100 among regions of 4+ instructions
+ };
+@@ -537,6 +566,18 @@ void DumpLiteSizeStats(const char* why) {
+               (unsigned long long)d.inside_regions[p]);
+     }
+   }
++  // apklayer patch (r6 regionio): how the regions end (static: counted when translated, not weighted by execution). avg = guest insns per region
++  // of that kind. A high share of "bl"/"ret"/"cond-back" regions says calls and loop exits are the region boundaries the code pays for.
++  static const char* const kEndNames[kNumEndKinds] = {"limit", "tail", "b-fwd", "b-back", "bl", "cond-fwd", "cond-back", "ret", "br", "blr", "svc", "other", "cached"};
++  for (int p = 1; p >= 0; p--) {
++    for (int k = 0; k < kNumEndKinds; k++) {
++      const uint64_t r = g_lite_size_stats.end_regions[p][k].load(std::memory_order_relaxed);
++      const uint64_t n = g_lite_size_stats.end_insns[p][k].load(std::memory_order_relaxed);
++      if (r == 0) continue;
++      fprintf(stderr, "LITE_END (%s) %s end=%s: regions %llu, insns %llu, avg %.2f\n", why, kNames[p], kEndNames[k], (unsigned long long)r,
++              (unsigned long long)n, double(n) / double(r));
++    }
++  }
+   fprintf(stderr, "LITE_DUP (%s) tail splits %llu\n", why, (unsigned long long)g_lite_tail_splits.load(std::memory_order_relaxed));
+   fprintf(stderr, "LITE_SIZE (%s) worst region of 4+ insns: %.2f bytes/insn\n", why,
+           double(g_lite_size_stats.worst_x100.load(std::memory_order_relaxed)) / 100.0);
+@@ -561,6 +602,8 @@ void RecordLiteSizeStats(GuestAddr start_pc, GuestAddr stop_pc, MachineCode* mac
+   b.regions.fetch_add(1, std::memory_order_relaxed);
+   b.insns.fetch_add(insns, std::memory_order_relaxed);
+   b.bytes.fetch_add(bytes, std::memory_order_relaxed);
++  g_lite_size_stats.end_regions[self_profiling ? 1 : 0][t_end_kind].fetch_add(1, std::memory_order_relaxed);  // apklayer patch (r6 regionio)
++  g_lite_size_stats.end_insns[self_profiling ? 1 : 0][t_end_kind].fetch_add(insns, std::memory_order_relaxed);
+   if (insns >= 4) {
+     uint64_t x100 = bytes * 100 / insns;
+     uint64_t cur = g_lite_size_stats.worst_x100.load(std::memory_order_relaxed);
+@@ -812,6 +855,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   GuestAddr stop_pc;
+   if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
++    t_end_kind = kEndCached;  // apklayer patch (r6 regionio): the end kind of a served record is not known
+     RecordLiteSizeStats(start_pc, stop_pc, machine_code, params.enable_self_profiling);
+     return {true, stop_pc};
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
+new file mode 100644
+index 0000000..62061a8
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_backcond_tests.cc
+@@ -0,0 +1,197 @@
++// apklayer patch (r6 regionio): (1) a conditional branch BACKWARD to a pc other than the region start does not end the region
++// (berberis.lite_backcond=on): the taken side leaves through a cold exit, the fall-through (the loop exit) is translated in the same region.
++// (2) the chain exit of a BL's continuation carries no pending-signals test (berberis.lite_ret_cont_unchecked=off restores it).
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_translator.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_backcond_override;
++extern std::atomic<int> g_lite_ret_cont_unchecked_override;
++
++namespace {
++
++constexpr uint32_t AddImm(uint32_t n, uint32_t imm) { return 0x91000000u | (imm << 10) | (n << 5) | n; }  // add xN, xN, #imm
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kSubX4X4Imm1 = 0xd1000484;   // sub x4, x4, #1
++constexpr uint32_t kCsetW7Eq = 0x1a9f17e7;      // cset w7, eq
++constexpr uint32_t kBneBack2 = 0x54ffffc1;      // b.ne .-8
++constexpr uint32_t kCbnzX4Back2 = 0xb5ffffc4;   // cbnz x4, .-8
++constexpr uint32_t kCbnzX4Back3 = 0xb5ffffa4;   // cbnz x4, .-12
++constexpr uint32_t kTbnzX4Bit0Back2 = 0x3707ffc4;  // tbnz x4, #0, .-8
++
++class Arm64LiteBackCondTest : public ::testing::Test {
++ protected:
++  void TearDown() override {
++    g_lite_backcond_override = -1;
++    LiteTranslator::SetNzcvMinOverrideForTesting(-1);
++  }
++
++  // Translates code[start_insn, N) as one region (dispatch off: every exit returns to the test) with the back-branch continuation on or off and
++  // runs it once; the run must stop at instruction `exit_insn`. Returns the reported stop (in instructions from the code start) in *stop_insn.
++  template <size_t N>
++  decltype(ThreadState::cpu) Run(const uint32_t (&code)[N], size_t start_insn, const ThreadState& start, bool backcond, size_t exit_insn,
++                                 size_t* stop_insn) {
++    g_lite_backcond_override = backcond ? 1 : 0;
++    const GuestAddr base = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(base + start_insn * 4,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = base + N * 4,
++                                                         .allow_dispatch = false,
++                                                         .hot_cold = true,
++                                                     });
++    EXPECT_TRUE(success);
++    *stop_insn = (stop_pc - base) / 4;
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    ThreadState state{};
++    state.cpu = start.cpu;
++    TestingRunGeneratedCode(&state, host_code, base + exit_insn * 4);
++    EXPECT_EQ(state.cpu.insn_addr, base + exit_insn * 4);
++    return state.cpu;
++  }
++};
++
++// add x1; L: add x2; subs x0; b.ne L; cset w7, eq; add x6, 7
++// On: the region covers the code after the branch; the loop exit runs inline (the flags the branch left are live for the cset). Off: it ends at the branch.
++TEST_F(Arm64LiteBackCondTest, BranchBackThenFallThroughStaysInRegion) {
++  static const uint32_t code[] = {AddImm(1, 1), AddImm(2, 1), kSubsX0X0Imm1, kBneBack2, kCsetW7Eq, AddImm(6, 7)};
++  for (int nzcv_min = 0; nzcv_min < 2; nzcv_min++) {
++    LiteTranslator::SetNzcvMinOverrideForTesting(nzcv_min);
++    ThreadState start{};
++    size_t stop = 0;
++    start.cpu.x[0] = 1;  // subs gives 0: not taken
++    auto on_fall = Run(code, 0, start, true, 6, &stop);
++    EXPECT_EQ(stop, 6u);
++    EXPECT_EQ(on_fall.x[1], 1u);
++    EXPECT_EQ(on_fall.x[2], 1u);
++    EXPECT_EQ(on_fall.x[7], 1u) << "nzcv_min=" << nzcv_min;  // Z set by the subs, read by the cset after the branch
++    EXPECT_EQ(on_fall.x[6], 7u);
++    auto off_fall = Run(code, 0, start, false, 4, &stop);
++    EXPECT_EQ(stop, 4u);
++    EXPECT_EQ(off_fall.x[1], 1u);
++    EXPECT_EQ(off_fall.x[6], 0u);
++    start.cpu.x[0] = 3;  // taken: leaves at L with x0 = 2, in both modes
++    auto on_taken = Run(code, 0, start, true, 1, &stop);
++    EXPECT_EQ(stop, 6u);
++    EXPECT_EQ(on_taken.x[0], 2u);
++    EXPECT_EQ(on_taken.x[1], 1u);
++    EXPECT_EQ(on_taken.x[2], 1u);
++    EXPECT_EQ(on_taken.x[6], 0u);
++    auto off_taken = Run(code, 0, start, false, 1, &stop);
++    EXPECT_EQ(off_taken.x[0], 2u);
++    EXPECT_EQ(off_taken.x[2], 1u);
++  }
++}
++
++// add x1; L: add x2; sub x4, x4, 1; cbnz x4, L; add x6, 7
++TEST_F(Arm64LiteBackCondTest, CbnzBack) {
++  static const uint32_t code[] = {AddImm(1, 1), AddImm(2, 1), kSubX4X4Imm1, kCbnzX4Back2, AddImm(6, 7)};
++  ThreadState start{};
++  size_t stop = 0;
++  start.cpu.x[4] = 1;
++  auto fall = Run(code, 0, start, true, 5, &stop);
++  EXPECT_EQ(stop, 5u);
++  EXPECT_EQ(fall.x[4], 0u);
++  EXPECT_EQ(fall.x[6], 7u);
++  start.cpu.x[4] = 3;
++  auto taken = Run(code, 0, start, true, 1, &stop);
++  EXPECT_EQ(taken.x[4], 2u);
++  EXPECT_EQ(taken.x[1], 1u);
++  EXPECT_EQ(taken.x[6], 0u);
++}
++
++// add x1; L: add x2; sub x4, x4, 1; tbnz x4, #0, L; add x6, 7
++TEST_F(Arm64LiteBackCondTest, TbnzBack) {
++  static const uint32_t code[] = {AddImm(1, 1), AddImm(2, 1), kSubX4X4Imm1, kTbnzX4Bit0Back2, AddImm(6, 7)};
++  ThreadState start{};
++  size_t stop = 0;
++  start.cpu.x[4] = 1;  // 0 after the sub: bit 0 clear, falls through
++  auto fall = Run(code, 0, start, true, 5, &stop);
++  EXPECT_EQ(stop, 5u);
++  EXPECT_EQ(fall.x[6], 7u);
++  start.cpu.x[4] = 2;  // 1: taken
++  auto taken = Run(code, 0, start, true, 1, &stop);
++  EXPECT_EQ(taken.x[4], 1u);
++  EXPECT_EQ(taken.x[6], 0u);
++}
++
++// The branch goes before the region start (the region is [2, 5)): a backward exit out of the region.
++TEST_F(Arm64LiteBackCondTest, BranchBeforeRegionStart) {
++  static const uint32_t code[] = {AddImm(1, 1), AddImm(2, 1), kSubX4X4Imm1, kCbnzX4Back3, AddImm(6, 7)};
++  ThreadState start{};
++  size_t stop = 0;
++  start.cpu.x[4] = 1;
++  auto fall = Run(code, 2, start, true, 5, &stop);
++  EXPECT_EQ(stop, 5u);
++  EXPECT_EQ(fall.x[6], 7u);
++  start.cpu.x[4] = 2;
++  auto taken = Run(code, 2, start, true, 0, &stop);
++  EXPECT_EQ(taken.x[4], 1u);
++  EXPECT_EQ(taken.x[6], 0u);
++}
++
++// A branch to the region start is still the end of the region (the in-region loop machinery depends on it).
++TEST_F(Arm64LiteBackCondTest, BranchToRegionStartStillEndsTheRegion) {
++  static const uint32_t code[] = {kSubX4X4Imm1, 0xb5ffffe4 /* cbnz x4, .-4 */, AddImm(6, 7)};
++  ThreadState start{};
++  size_t stop = 0;
++  start.cpu.x[4] = 1;
++  auto fall = Run(code, 0, start, true, 2, &stop);
++  EXPECT_EQ(stop, 2u);
++  EXPECT_EQ(fall.x[6], 0u);
++}
++
++// bl .+8 as the only instruction of the region: the callee exit and the continuation are chain exits; the continuation's pending-signals test
++// goes away with the default, the callee exit keeps its own.
++class Arm64LiteRetContTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_ret_cont_unchecked_override = -1; }
++
++  static int CountPendingCmp(const uint8_t* b, uint32_t size) {
++    int n = 0;
++    for (uint32_t i = 0; i + 7 <= size; ++i) {
++      if (b[i] == 0x80 && b[i + 1] == 0xbd && b[i + 6] == static_cast<uint8_t>(kPendingSignalsPresent)) ++n;
++    }
++    return n;
++  }
++
++  int Cmps(int mode) {
++    alignas(64) static const uint32_t code[] = {0x94000002 /* bl .+8 */, 0xd503201f, 0xd503201f, 0xd503201f};
++    g_lite_ret_cont_unchecked_override = mode;
++    GuestAddr a = ToGuestAddr(code);
++    MachineCode machine_code;
++    LiteTranslateParams params{.end_pc = a + 4, .allow_dispatch = true, .allow_chaining = true};
++    params.lite_native_call = true;
++    params.bp_friendly = true;
++    auto [success, stop_pc] = TryLiteTranslateRegion(a, &machine_code, params);
++    EXPECT_TRUE(success);
++    return CountPendingCmp(machine_code.AddrAs<uint8_t>(0), machine_code.install_size());
++  }
++};
++
++TEST_F(Arm64LiteRetContTest, ContinuationHasNoPendingTestAndOffSwitchKeepsIt) {
++  const int on = Cmps(1);
++  const int off = Cmps(0);
++  EXPECT_LE(on, off);
++  if (off >= 2) {  // both exits are chainable (the chain table accepts the targets): exactly the continuation's test is gone
++    EXPECT_EQ(on, off - 1);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index b7da75b..864d59b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -576,6 +576,32 @@ bool LiteTranslator::FwdChainUncheckedEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r6 regionio): see lite_translator.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_backcond_override{-1};
++
++bool LiteTranslator::BackCondEnabled() {
++  int override_value = g_lite_backcond_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_BACKCOND", "berberis.lite_backcond");
++    return config.get() != nullptr && (strcmp(config.get(), "on") == 0 || strcmp(config.get(), "1") == 0);
++  }();
++  return enabled;
++}
++
++// apklayer patch (r6 regionio): see lite_translator.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_ret_cont_unchecked_override{-1};
++
++bool LiteTranslator::RetContUncheckedEnabled() {
++  int override_value = g_lite_ret_cont_unchecked_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_RET_CONT_UNCHECKED", "berberis.lite_ret_cont_unchecked");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals) {
+   if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
+       RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) {
+@@ -1085,7 +1111,11 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   // constants the translator knew at the BL (CurrentExitFacts() describes the state before the call). A fact id here let the region at pc + 4
+   // be entered through a version specialised for the caller's pre-call constants, e.g. `mov x0, #g; bl __cxa_guard_acquire; cbz w0, done`
+   // folded the cbz on the guard address instead of acquire's result (boot hang / `__cxa_guard_acquire failed to acquire mutex` with entry_spec on).
+-  if (!(params_.bp_friendly && params_.allow_chaining && EmitChainableExit(return_pc, /* facts */ 0))) {
++  // apklayer patch (r6 regionio): no pending-signals test here: the continuation is reached only by the lite RET fast path (EmitNativeRet / the
++  // shared ret stub), which tested the flag just before; a signal that arrives in between is taken at the next checked exit (a backward or indirect
++  // exit, a call, a RET: every cycle of guest code has one), exactly as for a forward exit (0195).
++  if (!(params_.bp_friendly && params_.allow_chaining &&
++        EmitChainableExit(return_pc, /* facts */ 0, !RetContUncheckedEnabled()))) {
+     EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
+   }
+   as_.Bind(body);
+@@ -1167,7 +1197,8 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   // x86 flags from eax (OF from al, SF/ZF/CF from ah; CF is the ARM C bit after the store's inversion) and branch on them.
+   // apklayer patch (0123): a forward branch jumps to a cold exit when TAKEN (the inverse of the old "jump over the exit when not met") and
+   // the not-taken path, where the region goes on, falls through. Backward branches keep the old shape (loop head / region end).
+-  bool cold = params_.hot_cold && offset > 0;
++  // apklayer patch (r6 regionio): a backward branch to a pc other than the region start is emitted like a forward one (BackBranchContinues).
++  bool cold = params_.hot_cold && (offset > 0 || BackBranchContinues(GetInsnAddr() + offset));
+   // x86 condition codes and ARM condition codes both come in pairs that differ in the lowest bit (AL/NV have no inverse).
+   auto invert_x86 = [](Condition c) { return static_cast<Condition>(static_cast<int8_t>(c) ^ 1); };
+   const bool inverse_cond_ok = cond != Decoder::Condition::kAl && cond != Decoder::Condition::kNv;
+@@ -1240,7 +1271,7 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+ 
+   // forward branch extension with back-edge detection
+   GuestAddr target = GetInsnAddr() + offset;
+-  if (offset <= 0) {
++  if (offset <= 0 && !cold) {  // apklayer patch (r6 regionio): a cold backward branch (BackBranchContinues) does not end the region
+     // Backward branch (or self-loop): end region to prevent infinite loops.
+     is_region_end_reached_ = true;
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 12735d0..97e078d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -345,6 +345,15 @@ class LiteTranslator {
+            ic_miss_ == nullptr;
+   }
+   static bool FwdChainUncheckedEnabled();  // apklayer patch (0195)  // apklayer patch (0163): facts = EntryFacts id at the exit
++  // apklayer patch (r6 regionio): a conditional branch BACKWARD to a pc other than the region start does not end the region: it is emitted like a
++  // forward one (cold exit when taken, the fall-through, usually the loop exit, goes on in the same region). OFF unless
++  // BERBERIS_LITE_BACKCOND=on (property berberis.lite_backcond=on); needs hot_cold. A branch to the region start keeps ending the region (the
++  // in-region loop machinery needs the state of that back-edge at the region's end).
++  static bool BackCondEnabled();
++  bool BackBranchContinues(GuestAddr target) const { return params_.hot_cold && target != start_pc_ && BackCondEnabled(); }
++  // apklayer patch (r6 regionio): the chain exit of a BL's continuation (the code the callee's RET lands on) has no pending-signals test (the
++  // RET fast path tested it just before, 0195's argument for forward exits). ON unless BERBERIS_LITE_RET_CONT_UNCHECKED=off.
++  static bool RetContUncheckedEnabled();
+   // apklayer patch (0118): the dispatch of ExitRegion through the low slot table (false: not applicable, nothing emitted).
+   bool EmitLowSlotDispatch(GuestAddr target);
+   // apklayer patch (0150): the end of an indirect exit (rax = target pc, registers stored): the patched inline cache in front of the generic
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index fd5ff84..b128516 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -669,7 +669,7 @@
+ 
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
+     // apklayer patch (0123): a forward branch jumps to a shared cold exit when taken and falls through otherwise (the region goes on).
+-    if (params_.hot_cold && offset > 0) {
++    if (params_.hot_cold && (offset > 0 || BackBranchContinues(GetInsnAddr() + offset))) {  // apklayer patch (r6 regionio): see BackBranchContinues
+       if (is_64bit) {
+         as_.Testq(src, src);
+       } else {
+@@ -705,7 +705,7 @@
+ 
+   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
+     // apklayer patch (0123): see CompareAndBranch. BT sets CF to the bit: TBNZ is taken on carry, TBZ on no carry.
+-    if (params_.hot_cold && offset > 0) {
++    if (params_.hot_cold && (offset > 0 || BackBranchContinues(GetInsnAddr() + offset))) {  // apklayer patch (r6 regionio): see BackBranchContinues
+       if (bit >= 32) {
+         as_.Btq(src, static_cast<int8_t>(bit));
+       } else {

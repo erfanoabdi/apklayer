@@ -1,0 +1,1206 @@
+From 80f4baec9de83baf4a587a41859288d8699fa647 Mon Sep 17 00:00:00 2001
+From: lead <a@b>
+Date: Tue, 1 Dec 2026 18:33:52 +0100
+Subject: [PATCH] m3: full merge 0100-0208 as built in build 15 (EXIT=0)
+
+---
+ base/include/berberis/base/exec_region.h      |   9 +
+ base/include/berberis/base/forever_alloc.h    |   6 +
+ cpu_emulation/lite_translator/Android.bp      |   2 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |   8 +-
+ .../lite_translate_region_bulk_mem_tests.cc   |   2 +-
+ .../lite_translate_region_coalesce_tests.cc   |   4 +-
+ .../lite_translate_region_entry_spec_tests.cc |   2 +-
+ .../lite_translate_region_exec_tests.cc       |   4 +-
+ .../lite_translate_region_gp_plan_tests.cc    |   4 +-
+ .../lite_translate_region_join_tests.cc       |  45 +++--
+ .../lite_translate_region_mem_elim_tests.cc   |   2 +-
+ .../lite_translate_region_ro_fold_tests.cc    |   2 +-
+ .../lite_translate_region_switch_tests.cc     |   2 +-
+ .../lite_translate_region_xmm_map_tests.cc    |  14 +-
+ .../arm64_to_x86_64/lite_translator.cc        |   9 +-
+ .../arm64_to_x86_64/lite_translator.h         |  13 +-
+ .../lite_translator_bulk_mem.inc              |   2 +-
+ .../lite_translator_integer_ctrl.inc          |   2 +-
+ .../lite_translator_pair_xmm.inc              |   2 +-
+ kernel_api/arm64/svc_fast_test.cc             |  30 +--
+ runtime/arm64/Android.bp                      |   1 +
+ runtime/arm64/speculative_translate.cc        |  22 +-
+ runtime/arm64/translator_x86_64.cc            |  23 +++
+ .../runtime_primitives/region_chain.h         |  67 +++++-
+ .../runtime_primitives/translation_cache.h    |  15 ++
+ runtime_primitives/telemetry.cc               |   2 +-
+ runtime_primitives/translation_cache.cc       | 191 +++++++++++++++++-
+ 27 files changed, 415 insertions(+), 70 deletions(-)
+
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 6d8999a..237052c 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -95,6 +95,15 @@ class ExecRegion {
+   };
+   static void PatchU32Many(const PatchU32Item* items, size_t count, bool* ok);
+ 
++  // apklayer patch (0203): rewrites the 5 bytes at `opcode_addr` (a chain site's `jmp rel32`, opcode byte first) as either `jmp rel32` (nop
++  // false) or the 5-byte nop 0f 1f 44 00 00 (nop true), with ONE atomic 8-byte compare-exchange of the aligned word that holds them (the other
++  // bytes of the word are kept). Refused (false, nothing written) if the 5 bytes are not inside one aligned 8-byte word of a registered
++  // region, or for the same alias/fork reasons as PatchU32 (`unchain` has the same meaning).
++  static bool PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unchain);
++  // apklayer patch (0203): writes `size` (<= 15) bytes of multi-byte nops at exec_addr, for the padding in front of a region that a chain
++  // site falls into. The bytes must be unreachable until a PatchJmp5(nop) makes them reachable. Same refusals as PatchU32 (no cache line rule).
++  static bool FillNops(void* exec_addr, size_t size);
++
+   void Detach();
+   void Free();
+ 
+diff --git a/base/include/berberis/base/forever_alloc.h b/base/include/berberis/base/forever_alloc.h
+index d215b57..385d759 100644
+--- a/base/include/berberis/base/forever_alloc.h
++++ b/base/include/berberis/base/forever_alloc.h
+@@ -95,6 +95,12 @@ class ForeverAllocator {
+ // Allocate from common ForeverAllocator.
+ // Thread-safe, signal-safe, reentrant.
+ inline void* AllocateForever(size_t size, size_t align) {
++  // apklayer patch (0209): objects of a page or more (tables added by the 0131-0208 patches) get their own anonymous mapping, never freed (zero filled,
++  // page aligned) instead of aborting the process in ForeverAllocator::Allocate.
++  if (size >= static_cast<size_t>(kPageSize)) {
++    CHECK_LE(align, static_cast<size_t>(kPageSize));
++    return MmapOrDie(AlignUpPageSize(size));
++  }
+   static ForeverAllocator g_forever_allocator;
+   return g_forever_allocator.Allocate(size, align);
+ }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 9fafc41..c90876a 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -114,6 +114,8 @@ cc_test_library {
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
++        "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
++        "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 9a0cfe6..3a76f25 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -122,7 +122,7 @@ bool LiteFastEmitEnabled() {
+ }
+ 
+ // apklayer patch (0193): ON unless BERBERIS_LITE_ROLLBACK=off (property berberis.lite_rollback=off).
+-bool LiteRollbackEnabled() {
++bool LiteRollbackEnabledImpl() {  // apklayer patch (0193): public LiteRollbackEnabled() (declared in the header) wraps this, defined after the anonymous namespace
+   int override_value = g_lite_rollback_override.load(std::memory_order_relaxed);
+   if (override_value >= 0) return override_value != 0;
+   static const bool enabled = []() {
+@@ -422,6 +422,8 @@ PassResult TranslatePass(GuestAddr start_pc,
+ 
+ }  // namespace
+ 
++bool LiteRollbackEnabled() { return LiteRollbackEnabledImpl(); }  // apklayer patch (0193)
++
+ // apklayer patch (0114): code-size statistics of the lite translator (diagnostic, no behaviour change). With
+ // BERBERIS_LITE_SIZE_STATS=1 / berberis.lite_size_stats=1 every region TryLiteTranslateRegion returns is counted (guest instructions =
+ // the guest span / 4, host bytes = MachineCode::install_size()) in power-of-two buckets of the guest instruction count, split into
+@@ -797,9 +799,11 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+       machine_code->install_size() != 0) {
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+-  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u);
++  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u) |
++                            (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 8u : 0u);  // apklayer patch (0193): bit 8 (0203 took 4)
+   const uint64_t key = LiteRelocKey(start_pc, params, switches);
+   GuestAddr stop_pc;
++  if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
+     RecordLiteSizeStats(start_pc, stop_pc, machine_code, params.enable_self_profiling);
+     return {true, stop_pc};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+index eebffa1..dab178b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+@@ -117,7 +117,7 @@ class Arm64LiteBulkMemTest : public ::testing::Test {
+     off.cpu.x[2] = ToGuestAddr(buf_off) + dst_off + 0x40;
+     off.cpu.x[3] = 0x30;
+     off.cpu.sp = ToGuestAddr(buf_off) + 0x100;
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.x[0] = ToGuestAddr(buf_on) + src_off;
+     on.cpu.x[1] = ToGuestAddr(buf_on) + dst_off;
+     on.cpu.x[2] = ToGuestAddr(buf_on) + dst_off + 0x40;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc
+index 3e3aaba..3017ac0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_coalesce_tests.cc
+@@ -136,7 +136,7 @@ TEST_F(Arm64LiteCoalesceTest, MatchesUncoalescedAndIsSmaller) {
+   for (unsigned variant = 0; variant < 5; variant++) {
+     ThreadState off{}, on{};
+     Seed(&off, ToGuestAddr(buffer), variant);
+-    on = off;
++    on.cpu = off.cpu;
+     off_size = Run(code, false, &off);
+     on_size = Run(code, true, &on);
+     for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on.cpu.x[x], off.cpu.x[x]) << "variant " << variant << " x" << x;
+@@ -157,7 +157,7 @@ TEST_F(Arm64LiteCoalesceTest, SingleInstructionsMatch) {
+     std::vector<uint32_t> code = {kSetFlags, all[i]};
+     ThreadState off{}, on{};
+     Seed(&off, ToGuestAddr(buffer), 0);
+-    on = off;
++    on.cpu = off.cpu;
+     Run(code, false, &off);
+     Run(code, true, &on);
+     for (unsigned x = 0; x < 31; x++) ASSERT_EQ(on.cpu.x[x], off.cpu.x[x]) << "insn #" << i << " (0x" << std::hex << all[i] << ") x" << std::dec << x;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+index 1ad789f..d260ade 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+@@ -87,7 +87,7 @@ class Arm64LiteEntrySpecTest : public ::testing::Test {
+ 
+   template <size_t N>
+   uint64_t Run(const uint32_t (&code)[N], HostCode host, uint64_t x0, uint64_t x1) {
+-    state_ = {};
++    state_.cpu = {};
+     state_.cpu.x[0] = x0;
+     state_.cpu.x[1] = x1;
+     TestingRunGeneratedCode(&state_, host, ToGuestAddr(code) + N * 4);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1854e87..ec5ae9d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52896,8 +52896,8 @@ HostCodeAddr NativeCallInstall(GuestAddr start, GuestAddr end_pc, bool native, s
+                             bool compact = true) {
+   MachineCode mc;
+   auto [ok, stop] = TryLiteTranslateRegion(
+-      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_outline = outline,
+-                          .lite_shadow_compact = compact});
++      start, &mc, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .lite_native_call = native, .lite_shadow_compact = compact, .lite_outline = outline});
++                          
+   EXPECT_TRUE(ok);
+   if (size != nullptr) *size = mc.install_size();
+   auto* cache = TranslationCache::GetInstance();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+index f117d56..b4975d0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc
+@@ -93,7 +93,7 @@ TEST_F(Arm64LiteGpPlanTest, StraightLineMatchesFirstComeFirstServed) {
+     ThreadState off{}, on{};
+     off.cpu.sp = ToGuestAddr(mem_off);
+     off.cpu.x[0] = 3;
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.sp = ToGuestAddr(mem_on);
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, false, 0, false, stop);
+@@ -115,7 +115,7 @@ TEST_F(Arm64LiteGpPlanTest, InRegionLoopMatchesFirstComeFirstServed) {
+     ThreadState off{}, on{};
+     off.cpu.sp = ToGuestAddr(mem_off);
+     off.cpu.x[8] = 6;
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.sp = ToGuestAddr(mem_on);
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, false, 0, true, stop);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc
+index 0bef95a..11ccb2a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_join_tests.cc
+@@ -41,11 +41,15 @@ constexpr uint32_t kCsetW7Eq = 0x1a9f17e7;      // cset w7, eq
+ 
+ class Arm64LiteJoinTest : public ::testing::Test {
+  protected:
++  struct Result {
++    decltype(ThreadState::cpu) cpu;
++  };
++
+   // Translates `code` as one region and runs it once from `start`; any region exit returns here (allow_dispatch is off). With the joins
+   // on, a branch whose target the region reaches no longer exits: the run ends at the end of the code (exit_insn = N) unless the test says
+   // where an edge that was not joined leaves (exit_insn = the target's index).
+   template <size_t N>
+-  ThreadState Run(const uint32_t (&code)[N], const ThreadState& start, bool join = true, size_t exit_insn = N) {
++  Result Run(const uint32_t (&code)[N], const ThreadState& start, bool join = true, size_t exit_insn = N) {
+     GuestAddr start_pc = ToGuestAddr(code);
+     MachineCode machine_code;
+     auto [success, stop_pc] = TryLiteTranslateRegion(start_pc,
+@@ -58,10 +62,11 @@ class Arm64LiteJoinTest : public ::testing::Test {
+     EXPECT_TRUE(success);
+     EXPECT_EQ(stop_pc, start_pc + N * 4);
+     HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
+-    ThreadState state = start;
++    ThreadState state{};
++    state.cpu = start.cpu;
+     TestingRunGeneratedCode(&state, host_code, start_pc + exit_insn * 4);
+     EXPECT_EQ(state.cpu.insn_addr, start_pc + exit_insn * 4);
+-    return state;
++    return Result{state.cpu};
+   }
+ };
+ 
+@@ -73,12 +78,12 @@ TEST_F(Arm64LiteJoinTest, IfThenJoin) {
+   start.cpu.x[5] = 20;
+   start.cpu.x[6] = 30;
+   start.cpu.x[4] = 0;  // taken: skips the then block
+-  ThreadState taken = Run(code, start);
++  auto taken = Run(code, start);
+   EXPECT_EQ(taken.cpu.x[1], 10u);
+   EXPECT_EQ(taken.cpu.x[5], 20u);
+   EXPECT_EQ(taken.cpu.x[6], 37u);
+   start.cpu.x[4] = 1;
+-  ThreadState not_taken = Run(code, start);
++  auto not_taken = Run(code, start);
+   EXPECT_EQ(not_taken.cpu.x[1], 11u);
+   EXPECT_EQ(not_taken.cpu.x[5], 21u);
+   EXPECT_EQ(not_taken.cpu.x[6], 37u);
+@@ -90,11 +95,11 @@ TEST_F(Arm64LiteJoinTest, LazyConstantsMeet) {
+   static const uint32_t code[] = {MovzX(8, 5), CbzX4(2), MovzX(8, 9), 0x91000500u | (8 << 5) | 10};
+   ThreadState start{};
+   start.cpu.x[4] = 0;
+-  ThreadState taken = Run(code, start);
++  auto taken = Run(code, start);
+   EXPECT_EQ(taken.cpu.x[8], 5u);
+   EXPECT_EQ(taken.cpu.x[10], 6u);
+   start.cpu.x[4] = 1;
+-  ThreadState not_taken = Run(code, start);
++  auto not_taken = Run(code, start);
+   EXPECT_EQ(not_taken.cpu.x[8], 9u);
+   EXPECT_EQ(not_taken.cpu.x[10], 10u);
+ }
+@@ -104,11 +109,11 @@ TEST_F(Arm64LiteJoinTest, SameConstantOnBothPaths) {
+   static const uint32_t code[] = {MovzX(8, 5), CbzX4(2), AddImm(1, 1), 0x91000500u | (8 << 5) | 10};
+   ThreadState start{};
+   start.cpu.x[4] = 0;
+-  ThreadState taken = Run(code, start);
++  auto taken = Run(code, start);
+   EXPECT_EQ(taken.cpu.x[8], 5u);
+   EXPECT_EQ(taken.cpu.x[10], 6u);
+   start.cpu.x[4] = 3;
+-  ThreadState not_taken = Run(code, start);
++  auto not_taken = Run(code, start);
+   EXPECT_EQ(not_taken.cpu.x[1], 1u);
+   EXPECT_EQ(not_taken.cpu.x[8], 5u);
+   EXPECT_EQ(not_taken.cpu.x[10], 6u);
+@@ -120,15 +125,15 @@ TEST_F(Arm64LiteJoinTest, PendingFlagsAtJoin) {
+   ThreadState start{};
+   start.cpu.x[0] = 1;  // subs gives 0: Z set, branch taken
+   start.cpu.x[2] = 5;
+-  ThreadState taken = Run(code, start);
++  auto taken = Run(code, start);
+   EXPECT_EQ(taken.cpu.x[7], 1u);
+   EXPECT_EQ(taken.cpu.x[1], 0u);
+   start.cpu.x[0] = 3;
+-  ThreadState not_taken = Run(code, start);  // adds 5 + 1: Z clear
++  auto not_taken = Run(code, start);  // adds 5 + 1: Z clear
+   EXPECT_EQ(not_taken.cpu.x[7], 0u);
+   EXPECT_EQ(not_taken.cpu.x[1], 1u);
+   start.cpu.x[2] = ~uint64_t{0};  // adds -1 + 1 = 0: Z set
+-  ThreadState not_taken_zero = Run(code, start);
++  auto not_taken_zero = Run(code, start);
+   EXPECT_EQ(not_taken_zero.cpu.x[7], 1u);
+ }
+ 
+@@ -137,14 +142,14 @@ TEST_F(Arm64LiteJoinTest, IfElseDiamond) {
+   static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), BFwd(3), AddImm(2, 2), AddImm(3, 3), AddImm(6, 7), AddImm(7, 1)};
+   ThreadState start{};
+   start.cpu.x[4] = 0;  // else
+-  ThreadState els = Run(code, start);
++  auto els = Run(code, start);
+   EXPECT_EQ(els.cpu.x[1], 0u);
+   EXPECT_EQ(els.cpu.x[2], 2u);
+   EXPECT_EQ(els.cpu.x[3], 3u);
+   EXPECT_EQ(els.cpu.x[6], 7u);
+   EXPECT_EQ(els.cpu.x[7], 1u);
+   start.cpu.x[4] = 1;  // then
+-  ThreadState then = Run(code, start);
++  auto then = Run(code, start);
+   EXPECT_EQ(then.cpu.x[1], 1u);
+   EXPECT_EQ(then.cpu.x[2], 0u);
+   EXPECT_EQ(then.cpu.x[3], 0u);
+@@ -160,12 +165,12 @@ TEST_F(Arm64LiteJoinTest, DiamondWithRegistersMappedOnOnePath) {
+   start.cpu.x[12] = 50;
+   start.cpu.x[13] = 60;
+   start.cpu.x[4] = 0;
+-  ThreadState els = Run(code, start);
++  auto els = Run(code, start);
+   EXPECT_EQ(els.cpu.x[9], 140u);
+   EXPECT_EQ(els.cpu.x[12], 1052u);
+   EXPECT_EQ(els.cpu.x[13], 63u);
+   start.cpu.x[4] = 7;
+-  ThreadState then = Run(code, start);
++  auto then = Run(code, start);
+   EXPECT_EQ(then.cpu.x[9], 141u);
+   EXPECT_EQ(then.cpu.x[12], 1050u);
+   EXPECT_EQ(then.cpu.x[13], 60u);
+@@ -177,10 +182,10 @@ TEST_F(Arm64LiteJoinTest, ElseBlockWithBranchIsNotJoined) {
+   static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), BFwd(3), AddImm(2, 2), 0x14000001u /* b .+4 */, AddImm(6, 7), AddImm(7, 1)};
+   ThreadState start{};
+   start.cpu.x[4] = 0;
+-  ThreadState els = Run(code, start, /*join=*/true, /*exit_insn=*/3);  // leaves at the else block
++  auto els = Run(code, start, /*join=*/true, /*exit_insn=*/3);  // leaves at the else block
+   EXPECT_EQ(els.cpu.x[2], 0u);
+   start.cpu.x[4] = 1;
+-  ThreadState then = Run(code, start);
++  auto then = Run(code, start);
+   EXPECT_EQ(then.cpu.x[1], 1u);
+   EXPECT_EQ(then.cpu.x[7], 1u);
+ }
+@@ -190,10 +195,10 @@ TEST_F(Arm64LiteJoinTest, JoinOffKeepsColdExit) {
+   static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), AddImm(5, 1), AddImm(6, 7)};
+   ThreadState start{};
+   start.cpu.x[4] = 0;
+-  ThreadState taken = Run(code, start, /*join=*/false, /*exit_insn=*/3);
++  auto taken = Run(code, start, /*join=*/false, /*exit_insn=*/3);
+   EXPECT_EQ(taken.cpu.x[6], 0u);
+   start.cpu.x[4] = 1;
+-  ThreadState not_taken = Run(code, start, /*join=*/false);
++  auto not_taken = Run(code, start, /*join=*/false);
+   EXPECT_EQ(not_taken.cpu.x[1], 1u);
+   EXPECT_EQ(not_taken.cpu.x[6], 7u);
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+index cb2fa2f..5eb82b0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+@@ -89,7 +89,7 @@ class Arm64LiteMemElimTest : public ::testing::Test {
+     g_lite_mem_elim_override = mode;
+     for (unsigned i = 0; i < sizeof(out->mem); i++) out->mem[i] = static_cast<uint8_t>(i * 5 + 3);
+     for (unsigned i = 0; i < sizeof(out->sp_mem); i++) out->sp_mem[i] = static_cast<uint8_t>(i * 11 + 7);
+-    out->state = ThreadState{};
++    out->state.cpu = {};
+     for (unsigned i = 1; i < 31; i++) out->state.cpu.x[i] = 0x0101010101010101ull * i + i;
+     out->state.cpu.x[0] = ToGuestAddr(out->mem);
+     out->state.cpu.x[4] = ToGuestAddr(out->mem) + 16;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc
+index 425abc9..20b3ad4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_ro_fold_tests.cc
+@@ -39,7 +39,7 @@ constexpr uint32_t LdurX(unsigned rt, unsigned rn, int off) { return 0xF8400000u
+ constexpr uint32_t LdrLitX(unsigned rt, int byte_offset) { return 0x58000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
+ constexpr uint32_t LdrLitW(unsigned rt, int byte_offset) { return 0x18000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
+ constexpr uint32_t LdrswLit(unsigned rt, int byte_offset) { return 0x98000000u | ((static_cast<uint32_t>(byte_offset / 4) & 0x7FFFFu) << 5) | rt; }
+-constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++[[maybe_unused]] constexpr uint32_t StrX(unsigned rt, unsigned rn, unsigned off) { return 0xF9000000u | ((off / 8) << 10) | (rn << 5) | rt; }
+ constexpr uint32_t CmpImm(unsigned rn, uint32_t imm) { return 0xF1000000u | (imm << 10) | (rn << 5) | 31; }  // subs xzr, xn, #imm
+ constexpr uint32_t AddX(unsigned rd, unsigned rn, unsigned rm) { return 0x8B000000u | (rm << 16) | (rn << 5) | rd; }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+index dcfa65d..90822c4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+@@ -144,7 +144,7 @@ class Arm64LiteSwitchTableRunTest : public ::testing::Test {
+   }
+ 
+   uint64_t Run(uint64_t index) {
+-    state_ = {};
++    state_.cpu = {};
+     state_.cpu.x[0] = index;
+     state_.cpu.insn_addr = code_start_;
+     TestingRunGeneratedCode(&state_, AsHostCode(first_), stop_);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index bb9aeaa..2b18ca0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -57,7 +57,7 @@ constexpr uint32_t OrrV8B(unsigned rd, unsigned rn, unsigned rm) { return ThreeS
+ constexpr uint32_t BslV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6E601C00u, rd, rn, rm); }
+ constexpr uint32_t BitV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6EA01C00u, rd, rn, rm); }
+ constexpr uint32_t BifV16B(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6EE01C00u, rd, rn, rm); }
+-constexpr uint32_t FaddV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E60D400u, rd, rn, rm); }
++[[maybe_unused]] constexpr uint32_t FaddV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4E60D400u, rd, rn, rm); }
+ constexpr uint32_t FsubV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x4EE0D400u, rd, rn, rm); }
+ constexpr uint32_t FsubV2S(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x0EA0D400u, rd, rn, rm); }
+ constexpr uint32_t FmulV2D(unsigned rd, unsigned rn, unsigned rm) { return ThreeSame(0x6E60DC00u, rd, rn, rm); }
+@@ -159,7 +159,7 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+   }
+ 
+   // dst_reg holds a different buffer address in the two runs (dst_on / dst_off): its offset into the buffer is compared instead.
+-  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what, unsigned dst_reg, const void* dst_on, const void* dst_off) {
++  static void ExpectSameState(const ThreadState& on, const ThreadState& off, const char* what, unsigned dst_reg = 99, const void* dst_on = nullptr, const void* dst_off = nullptr) {
+     for (unsigned v = 0; v < 32; v++) {
+       EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v;
+     }
+@@ -477,12 +477,12 @@ TEST_F(Arm64LiteXmmMapTest, AluFormsMatchUnmapped) {
+       off.cpu.x[0] = ToGuestAddr(src);
+       off.cpu.x[1] = 0x1122334455667788ull;
+       off.cpu.x[2] = ToGuestAddr(dst_off);
+-      on = off;
++      on.cpu = off.cpu;
+       on.cpu.x[2] = ToGuestAddr(dst_on);
+       GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+       Run(code, &off, 0, false, stop);
+       Run(code, &on, set, false, stop, variant != 1);
+-      ExpectSameState(on, off, "alu forms");
++      ExpectSameState(on, off, "alu forms", 2, dst_on, dst_off);
+       EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set << " variant " << variant;
+     }
+   }
+@@ -505,12 +505,12 @@ TEST_F(Arm64LiteXmmMapTest, AluLoopMatchesUnmapped) {
+     off.cpu.x[0] = ToGuestAddr(src);
+     off.cpu.x[2] = ToGuestAddr(dst_off);
+     off.cpu.x[3] = 5;
+-    on = off;
++    on.cpu = off.cpu;
+     on.cpu.x[2] = ToGuestAddr(dst_on);
+     GuestAddr stop = ToGuestAddr(code.data()) + code.size() * 4;
+     Run(code, &off, 0, true, stop);
+     Run(code, &on, set, true, stop);
+-    ExpectSameState(on, off, "alu loop");
++    ExpectSameState(on, off, "alu loop", 2, dst_on, dst_off);
+     EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << "memory, set 0x" << std::hex << set;
+   }
+ }
+@@ -524,7 +524,7 @@ TEST_F(Arm64LiteXmmMapTest, AluResultsSurviveAFault) {
+   SeedVectors(&off);
+   off.cpu.x[0] = ToGuestAddr(src);
+   off.cpu.x[3] = kFaultingAddr;
+-  on = off;
++  on.cpu = off.cpu;
+   Run(code, &off, 0, false, ToGuestAddr(&code[4]));
+   Run(code, &on, 0xFu, false, ToGuestAddr(&code[4]));
+   EXPECT_NE(g_recovery_rip, 0u);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index b8ae4ef..971bb43 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -581,12 +581,19 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool ch
+     return false;
+   }
+   CHECK_EQ(target & 0xffff'0000'0000'0000, 0);
+-  EmitMovImm64(as_.rax, target, !in_cold_exits_);  // apklayer patch (0181)
++  // apklayer patch (0203): the exit that ends the region with nothing after it may be turned into a fall-through into the next region of
++  // the pool (RegionChains, region_chain.h): no pool entry (data after the code), jmp opcode at offset % 8 <= 3.
++  const bool fall = fall_exit_;
++  fall_exit_ = false;
++  EmitMovImm64(as_.rax, target, !in_cold_exits_ && !fall);  // apklayer patch (0181)
+   if (check_pending_signals) {  // apklayer patch (0195): a forward exit (0105) leaves it out: movabs rax,target ; jmp32 (chain site)
+     const int32_t offset = offsetof(ThreadState, pending_signals_status);
+     as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+     as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+   }
++  if (fall && (as_.pc() & 7) > 3) {  // apklayer patch (0203)
++    as_.Nop(8 - (as_.pc() & 7));  // runs only on the fall-through path
++  }
+   const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode
+   if ((rel32_offset & 63) > 60) {
+     as_.Nop(64 - (rel32_offset & 63));  // runs only on the fall-through path
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 5228047..0983983 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -55,6 +55,7 @@
+ #include "lite_peephole_assembler.h"  // apklayer patch (0155)
+ #include "lite_provenance.h"  // apklayer patch (0133)
+ #include "lite_simd_assembler.h"  // apklayer patch (0192)
++#include "lite_scratch.h"  // apklayer patch (0208)
+ #include "lite_simd_compact.h"  // apklayer patch (0192)
+ #include "reg_liveness.h"  // apklayer patch (0151)
+ #include "region_scan.h"  // apklayer patch (0198)
+@@ -232,6 +233,7 @@ class LiteTranslator {
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return;
+     const uint8_t prov_fact = ProvDerive(reg);  // apklayer patch (0133): from the facts before this write
++    const KbFact kb_new = KbTakeResult(value);  // apklayer patch (0134): taken before KillConst; stored once the write is done
+     KillConst(reg);  // apklayer patch (0130): the guest register no longer holds a known constant (also drops its 0133 fact, 0115 cache)
+     dest_hint_ = no_register;  // apklayer patch (0177)
+     TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
+@@ -327,6 +329,13 @@ class LiteTranslator {
+ 
+   // apklayer patch (0103): the chainable form of ExitRegion's dispatch (false: not applicable, emit nothing).
+   bool EmitChainableExit(GuestAddr target, uint16_t facts, bool check_pending_signals = true);  // apklayer patch (0195)
++  // apklayer patch (0203): Finalize's fall-through exit. SetFallExit(true) makes the next chainable exit the last code of the region (jmp opcode
++  // placed so its 5 bytes lie in one aligned 8-byte word, no constant pool entry made for it) when nothing is emitted after it (NoTrailingCode).
++  void SetFallExit(bool on) { fall_exit_ = on; }
++  [[nodiscard]] bool NoTrailingCode() const {
++    return recovery_exits_.empty() && cold_exits_.empty() && native_full_stubs_.empty() && const_pool_.empty() && dispatch_tail_ == nullptr &&
++           ic_miss_ == nullptr;
++  }
+   static bool FwdChainUncheckedEnabled();  // apklayer patch (0195)  // apklayer patch (0163): facts = EntryFacts id at the exit
+   // apklayer patch (0118): the dispatch of ExitRegion through the low slot table (false: not applicable, nothing emitted).
+   bool EmitLowSlotDispatch(GuestAddr target);
+@@ -1326,14 +1335,14 @@ class LiteTranslator {
+     Assembler::Label* full;
+     Assembler::Label* plain;
+   };
+-  std::vector<NativeFullStub> native_full_stubs_;
++  LiteScratchVec<NativeFullStub> native_full_stubs_;  // apklayer patch (0208)
+   // apklayer patch (0181): the region's pool of 64-bit constants (value, label of its 8 bytes after the code) and whether the cold exit stubs
+   // are being emitted.
+   struct PoolConst {
+     uint64_t value;
+     Assembler::Label* label;
+   };
+-  std::vector<PoolConst> const_pool_;
++  LiteScratchVec<PoolConst> const_pool_;  // apklayer patch (0208)
+   bool in_cold_exits_ = false;
+   bool fall_exit_ = false;  // apklayer patch (0203)
+   void NoteSpillLoad(int slot, Register reg) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
+index e6e48a9..334bb72 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_bulk_mem.inc
+@@ -186,7 +186,7 @@
+     Register shared = no_register;
+     struct Held {
+       unsigned v;
+-      SimdRegister x;
++      SimdRegister x = no_simd_register;  // no public constructor: default member initializer so Held is default-constructible
+     } held[2 * kBulkRunMax];
+     unsigned nheld = 0;
+     auto find = [&](unsigned v) -> Held* {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 1cd708e..d019055 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1396,7 +1396,7 @@
+       }
+       if (sysreg == Decoder::SystemReg::kCntfrqEl0) {
+         // The interpreter's TimerKnobs().frq: 19.2 MHz unless berberis.cntfrq / BERBERIS_CNTFRQ sets another (read once, like MIDR).
+-        static const uint64_t frq = [] {
++        static const uint64_t frq = []() -> uint64_t {
+           ConfigStr cfg("BERBERIS_CNTFRQ", "berberis.cntfrq");
+           if (cfg.get() != nullptr && strtoull(cfg.get(), nullptr, 10) > 0) return strtoull(cfg.get(), nullptr, 10);
+           return uint64_t{19200000};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
+index d74a441..44181e9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_pair_xmm.inc
+@@ -117,7 +117,7 @@
+     }
+     if (!success()) return 0;
+ 
+-    SimdRegister x;
++    SimdRegister x = no_simd_register;  // SIMDRegister has no public default constructor: assigned below
+     {
+       NonRaisingSimdScope no_fp(this);
+       x = AllocTempSimdReg();
+diff --git a/kernel_api/arm64/svc_fast_test.cc b/kernel_api/arm64/svc_fast_test.cc
+index 3ffbdf8..127a2a8 100644
+--- a/kernel_api/arm64/svc_fast_test.cc
++++ b/kernel_api/arm64/svc_fast_test.cc
+@@ -37,7 +37,7 @@ namespace {
+ 
+ // No GuestThread: the fast syscalls need none (the generic ones for these numbers use it only for the pending-signals pair, which the
+ // tests do not exercise).
+-uint64_t Run(ThreadState& st, long nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0) {
++uint64_t RunSvc(ThreadState& st, long nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0) {
+   st.cpu.x[0] = a0;
+   st.cpu.x[1] = a1;
+   st.cpu.x[2] = a2;
+@@ -49,10 +49,10 @@ uint64_t Run(ThreadState& st, long nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_
+ 
+ TEST(SvcFast, IdsAndYield) {
+   ThreadState st{};
+-  EXPECT_EQ(Run(st, 172), static_cast<uint64_t>(getpid()));
+-  EXPECT_EQ(Run(st, 178), static_cast<uint64_t>(syscall(SYS_gettid)));
+-  EXPECT_EQ(Run(st, 174), static_cast<uint64_t>(getuid()));
+-  EXPECT_EQ(Run(st, 124), 0u);
++  EXPECT_EQ(RunSvc(st, 172), static_cast<uint64_t>(getpid()));
++  EXPECT_EQ(RunSvc(st, 178), static_cast<uint64_t>(syscall(SYS_gettid)));
++  EXPECT_EQ(RunSvc(st, 174), static_cast<uint64_t>(getuid()));
++  EXPECT_EQ(RunSvc(st, 124), 0u);
+ }
+ 
+ TEST(SvcFast, MadviseErrorsAreNegativeErrno) {
+@@ -60,10 +60,10 @@ TEST(SvcFast, MadviseErrorsAreNegativeErrno) {
+   void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   ASSERT_NE(page, MAP_FAILED);
+   errno = 1234;
+-  EXPECT_EQ(Run(st, 233, reinterpret_cast<uint64_t>(page), 4096, MADV_NORMAL), 0u);
++  EXPECT_EQ(RunSvc(st, 233, reinterpret_cast<uint64_t>(page), 4096, MADV_NORMAL), 0u);
+   EXPECT_EQ(errno, 1234);  // the host errno is untouched
+   // Unaligned address: EINVAL, encoded as -EINVAL in x0.
+-  EXPECT_EQ(Run(st, 233, reinterpret_cast<uint64_t>(page) + 1, 4096, MADV_NORMAL), static_cast<uint64_t>(-EINVAL));
++  EXPECT_EQ(RunSvc(st, 233, reinterpret_cast<uint64_t>(page) + 1, 4096, MADV_NORMAL), static_cast<uint64_t>(-EINVAL));
+   munmap(page, 4096);
+ }
+ 
+@@ -71,9 +71,9 @@ TEST(SvcFast, FutexWakeCountsWaiters) {
+   ThreadState st{};
+   uint32_t word = 0;
+   // Nobody waits: zero woken.
+-  EXPECT_EQ(Run(st, 98, reinterpret_cast<uint64_t>(&word), FUTEX_WAKE_PRIVATE, 1), 0u);
++  EXPECT_EQ(RunSvc(st, 98, reinterpret_cast<uint64_t>(&word), FUTEX_WAKE_PRIVATE, 1), 0u);
+   // Bad address: EFAULT from the kernel, not a crash in the helper.
+-  EXPECT_EQ(Run(st, 98, 8, FUTEX_WAKE_PRIVATE, 1), static_cast<uint64_t>(-EFAULT));
++  EXPECT_EQ(RunSvc(st, 98, 8, FUTEX_WAKE_PRIVATE, 1), static_cast<uint64_t>(-EFAULT));
+ }
+ 
+ // apklayer patch (0205): table 1 (no GuestThread needed). Passes with BERBERIS_SYSCALL_FAST2=off too.
+@@ -85,16 +85,16 @@ TEST(SvcFast2, FileOffsetsAndErrors) {
+   unlink(path);
+   const char msg[] = "hello";
+   errno = 4321;
+-  EXPECT_EQ(Run(st, 68, fd, reinterpret_cast<uint64_t>(msg), 5), 5u);
++  EXPECT_EQ(RunSvc(st, 68, fd, reinterpret_cast<uint64_t>(msg), 5), 5u);
+   char buf[8] = {};
+   st.cpu.x[3] = 0;
+-  EXPECT_EQ(Run(st, 67, fd, reinterpret_cast<uint64_t>(buf), 5), 5u);
++  EXPECT_EQ(RunSvc(st, 67, fd, reinterpret_cast<uint64_t>(buf), 5), 5u);
+   EXPECT_STREQ(buf, "hello");
+-  EXPECT_EQ(Run(st, 62, fd, 0, SEEK_END), 5u);
++  EXPECT_EQ(RunSvc(st, 62, fd, 0, SEEK_END), 5u);
+   EXPECT_EQ(errno, 4321);
+-  EXPECT_EQ(Run(st, 67, fd, 8, 5), static_cast<uint64_t>(-EFAULT));
+-  EXPECT_EQ(Run(st, 62, 9999, 0, 0), static_cast<uint64_t>(-EBADF));
+-  EXPECT_EQ(Run(st, 173), static_cast<uint64_t>(getppid()));
++  EXPECT_EQ(RunSvc(st, 67, fd, 8, 5), static_cast<uint64_t>(-EFAULT));
++  EXPECT_EQ(RunSvc(st, 62, 9999, 0, 0), static_cast<uint64_t>(-EBADF));
++  EXPECT_EQ(RunSvc(st, 173), static_cast<uint64_t>(getppid()));
+   close(fd);
+ }
+ 
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index a90f8ab..fb29ead 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -75,6 +75,7 @@ cc_test_library {
+                 "heavy_predict.cc",  // apklayer patch (0199)
+                 "heavy_predict_test.cc",  // apklayer patch (0199)
+                 "ic_ivau_invalidation_test.cc",
++                "speculative_feedback_test.cc",  // apklayer patch (0200)
+                 "speculative_translate_test.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
+                 "tiering_policy_test.cc",  // apklayer patch (0147)
+diff --git a/runtime/arm64/speculative_translate.cc b/runtime/arm64/speculative_translate.cc
+index 1a71f84..2106c18 100644
+--- a/runtime/arm64/speculative_translate.cc
++++ b/runtime/arm64/speculative_translate.cc
+@@ -28,7 +28,9 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -36,12 +38,14 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/spec_translate_hooks.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0200)
+ #include "berberis/base/tier_memory.h"  // apklayer patch (0194)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryNotTranslated
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0200)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -274,21 +278,35 @@ bool Process(const Job& job) {
+   size_t n = 0;
+   uint8_t child_depth = 1;
+   bool published = false;
++  GuestAddr scan_pc = job.pc;
++  const bool fb = FeedbackOn();
++  const auto src = static_cast<spec_feedback::Source>(job.src);
+   if (job.size != 0) {
+     n = ScanGuarded(job.pc, job.size, cand);
+   } else {
+     if (g_bytes.load(std::memory_order_relaxed) >= kBudgetBytes) return false;
++    if (fb) {
++      // apklayer patch (0200): settle the samples (<= every 50 ms); speculative code nobody entered stays under 2 MB.
++      Ctl()->Resolve(NowNs(), Ctl()->OverUnprovenCap(), [](GuestAddr pc) { return SpeculativeRegionEntered(pc); });
++      if (Ctl()->OverUnprovenCap() || Ctl()->WastedBytes() >= spec_feedback::kWastedCapBytes) return false;
++    }
++    if (!WorthQueueing(job.pc)) return false;  // translated on demand / learned as untranslatable while it waited
+     uint64_t bytes = 0;
+     size_t size = SpeculativeTranslateRegion(job.pc, &bytes);
++    g_last_translate_ns = NowNs();
+     if (size == 0) return false;
+     published = true;
+     g_bytes.fetch_add(bytes, std::memory_order_relaxed);
+-    if (job.depth >= MaxDepth()) return true;
++    if (fb && SpeculativeRegionsCounted()) Ctl()->NotePublished(src, job.pc, g_last_translate_ns, static_cast<uint32_t>(bytes));
++    if (job.depth >= (fb ? Ctl()->MaxDepth(src, MaxDepth()) : MaxDepth())) return true;
+     child_depth = job.depth + 1;
+     n = ScanGuarded(job.pc, size, cand);
++    scan_pc = job.pc + size;  // the fall-through candidate
+   }
+   for (size_t i = 0; i < n; i++) {
+-    if (WorthQueueing(cand[i]) && !KnownCold(cand[i])) Push({cand[i], 0, child_depth});  // apklayer patch (0194)
++    if (!WorthQueueing(cand[i]) || KnownCold(cand[i])) continue;  // KnownCold: apklayer patch (0194)
++    const bool fall = job.size != 0 ? cand[i] == job.pc + job.size : cand[i] == scan_pc;
++    Push({cand[i], 0, child_depth, static_cast<uint8_t>(fall ? spec_feedback::kFallthrough : spec_feedback::kBranch)});
+   }
+   return published;
+ }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index aa32e53..1e5c698 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -640,6 +640,13 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
+     return;
+   }
++  if constexpr (kGear == TranslationGear::kFirst) {
++    if (TryRevalidateRegion(cache, pc, entry)) {  // apklayer patch (0196)
++      return;
++    }
++  }
++  GuestContentSnapshot content_snapshot;  // apklayer patch (0196)
++  content_snapshot.Take(pc, std::get<1>(guest_map_shadow->GetExecutableRegionSize(pc, config::kGuestPageSize)));
+   // apklayer patch (0197): the two clock reads and the worst-time CAS only in detail mode; the counters are always updated (ns = 0).
+   const bool telemetry_on = telemetry::Enabled();
+   const uint64_t telemetry_t0 = telemetry_on && telemetry::Detail() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
+@@ -709,7 +716,11 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     size = first_insn_size;
+     kind = kInterpreted;
+   }
++  const uint64_t content_hash = success && kind != kInterpreted ? content_snapshot.Finish(pc, size) : 0;  // apklayer patch (0196): before the publish
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
++  if (content_hash != 0) {
++    cache->NoteContentHash(pc, host_code_piece.code, content_hash);  // apklayer patch (0196)
++  }
+   if (telemetry_on) {  // apklayer patch (0176): tier, bytes and wall time of this translation (lock wait included)
+     telemetry::NoteTranslation(!success ? telemetry::kTierInterp
+                                : kind == kHeavyOptimized ? telemetry::kTierHeavy : telemetry::kTierLite,
+@@ -855,7 +866,11 @@ size_t SpeculativeTranslateRegion(GuestAddr pc, uint64_t* host_bytes) {
+     return 0;
+   }
+   // Under the cache lock: published, or dropped when the range was invalidated meanwhile (kEntryInvalidating).
++  const uint64_t content_hash = content_snapshot.Finish(pc, size);  // apklayer patch (0196): before the publish
+   cache->SetTranslatedAndUnlock(pc, entry, size, kLiteTranslated, piece);
++  if (content_hash != 0) {
++    cache->NoteContentHash(pc, piece.code, content_hash);  // apklayer patch (0196)
++  }
+   if (g_translation_mode == TranslationMode::kTwoGear) tier_memory::NoteSpeculative(pc);  // apklayer patch (0194): judged cold when never entered
+   *host_bytes = piece.size;
+   return size;
+@@ -978,6 +993,14 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+       skip_heavy = trip.action == tiering::Action::kSettle;
+     }
+   }
++  // apklayer patch (0199): static benefit predictor (heavy_predict.h): a bucket of regions the heavy tier almost never paid for settles on lite.
++  if (!skip_heavy && heavy_predict::Enabled()) {
++    TranslationCache::GearUpInfo pinfo;
++    if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &pinfo) &&
++        heavy_predict::ShouldSkip(ToHostAddr<const uint32_t>(pc), pinfo.guest_size, pinfo.counter)) {
++      skip_heavy = true;
++    }
++  }
+   tier_memory::MaybeWrite();  // apklayer patch (0194): no translation lock is held here
+   hot_list::NoteHot(pc);  // apklayer patch (0156): the region is going to gear up, remember its start for the next run
+   // apklayer patch (0194): a settle forced by the heavy byte cap says nothing about the region: the second gear does not record it.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 2542f8f..08acc18 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -273,7 +273,7 @@ class RegionChains {
+       e->done = 1;  // the region of this site was invalidated or never published
+       return false;
+     }
+-    if ((pc & 3) != 0 || (pc >> 48) != 0 || pc == 0) {
++    if ((pc & 3) != 0 || (static_cast<uint64_t>(pc) >> 48) != 0 || pc == 0) {
+       return false;  // never cached (a fault or a TBI/odd value): the generic dispatch handles it
+     }
+     auto pub = published_.find(pc);
+@@ -431,6 +431,9 @@ class RegionChains {
+     int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
+     HostCodeAddr chained_to = 0;
+     bool chained = false;
++    bool nopped = false;  // apklayer patch (0203): the jmp is the 5-byte nop (the exit falls through into chained_to); only ever written immediately, never queued in ops_
++    int8_t gap_filled = -1;  // apklayer patch (0203): nop padding bytes written after the region end (-1 = none yet); never rewritten
++    uintptr_t region_end = 0;  // apklayer patch (0203): end of the host code of the site's region
+     bool dead = false;  // its region was invalidated
+     bool retired = false;   // apklayer patch (0201): its region was replaced at the same pc; the site is back on the dispatcher exit and never chained again
+     bool pending = false;   // apklayer patch (0201): a patch for it sits in ops_
+@@ -607,16 +610,29 @@ class RegionChains {
+     auto it = published_.find(site->target);
+     if (it != published_.end() && it->second.chainable) {
+       const HostCodeAddr code = ChooseTarget(site, it->second.code);  // apklayer patch (0163): a version specialised for the site's facts
+-      if (site->chained && site->chained_to == code) {
++      const bool want_nop = FallsThrough(site, code);  // apklayer patch (0203)
++      if (site->chained && site->chained_to == code && site->nopped == want_nop) {
+         return;
+       }
+       const int64_t disp = static_cast<int64_t>(code) - (reinterpret_cast<int64_t>(site->disp) + 4);
++      // apklayer patch (0203): the nop form (and leaving it) is patched immediately even in a batch (PatchJmp5 is its own atomic 8-byte store, not a
++      // PatchU32Many item): a site is therefore never `pending` while nopped, and Flush only ever sees plain rel32 sites.
++      if (want_nop && TryNop(site, code)) {
++        CommitChain(site, code);
++        return;
++      }
+       if (disp == static_cast<int32_t>(disp)) {
+-        if (defer) {
++        if (site->nopped) {
++          if (ExecRegion::PatchJmp5(site->disp - 1, /* nop */ false, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
++            site->nopped = false;
++            CommitChain(site, code);
++            return;
++          }
++        } else if (defer) {
+           Queue(site, static_cast<uint32_t>(static_cast<int32_t>(disp)), code, /* unchain */ false);
+           return;
+         }
+-        if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
++        else if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+           CommitChain(site, code);
+           return;
+         }
+@@ -626,6 +642,40 @@ class RegionChains {
+     Unchain(site, defer);
+   }
+ 
++  // apklayer patch (0203): true if a site chained to `code` may become a nop: a direct site (not an indirect-cache way) whose jmp is the very
++  // last instruction of its region, with the target code starting 0..15 bytes after the region end on a 16-byte boundary. Region starts
++  // are 16-aligned (code pool: 64, or 16 in a lane), so in a gap of less than 16 bytes there is no other region: only the placement
++  // padding, which FillNops makes nops. The opcode byte and rel32 must lie in one aligned 8-byte word (PatchJmp5). A site that was nopped
++  // for one gap size stays a jmp for a different gap (the pad bytes are executed by threads and never rewritten).
++  bool FallsThrough(const Site* site, HostCodeAddr code) const {
++    if (!ChainFallthroughEnabled() || site->ic != nullptr || site->region_end == 0) {
++      return false;
++    }
++    const uintptr_t after_jmp = reinterpret_cast<uintptr_t>(site->disp) + 4;
++    if (after_jmp != site->region_end || code < site->region_end || code - site->region_end > 15 || (code & 15) != 0) {
++      return false;
++    }
++    if (((reinterpret_cast<uintptr_t>(site->disp) - 1) & 7) > 3) {
++      return false;
++    }
++    return site->gap_filled < 0 || site->gap_filled == static_cast<int8_t>(code - site->region_end);
++  }
++
++  // apklayer patch (0203): pads (once) and turns the jmp into the nop; false (nothing changed, the caller patches a jmp as usual) when the pad or the
++  // nop cannot be written. Needs mutex_.
++  bool TryNop(Site* site, HostCodeAddr code) {
++    const size_t gap = code - site->region_end;
++    if (site->gap_filled < 0 && ExecRegion::FillNops(reinterpret_cast<void*>(site->region_end), gap)) {
++      site->gap_filled = static_cast<int8_t>(gap);
++    }
++    if (site->gap_filled == static_cast<int8_t>(gap) &&
++        ExecRegion::PatchJmp5(site->disp - 1, /* nop */ true, 0, /* unchain */ false)) {
++      site->nopped = true;
++      return true;
++    }
++    return false;
++  }
++
+   void CommitChain(Site* site, HostCodeAddr code) {
+     auto it = published_.find(site->target);
+     if (!site->chained) stats_.live++;
+@@ -677,6 +727,15 @@ class RegionChains {
+     if (!site->chained || site->pending) {
+       return;
+     }
++    if (site->nopped) {
++      // apklayer patch (0203): immediate even when `defer` (the nop form is never queued; Flush handles plain rel32 sites only).
++      if (!ExecRegion::PatchJmp5(site->disp - 1, /* nop */ false, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
++        LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
++      }
++      site->nopped = false;
++      CommitUnchain(site);
++      return;
++    }
+     if (defer) {
+       Queue(site, static_cast<uint32_t>(site->orig_disp), 0, /* unchain */ true);
+       return;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 3ab94bf..ae352cf 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -275,6 +275,21 @@ class TranslationCache {
+ 
+   void InvalidateEntriesBeingTranslatedUnsafe();
+ 
++  // apklayer patch (0196): marks the (sticky, hashed) pages of [pc, pc + size) as ever covered by an entry; InvalidateGuestRange skips
++  // everything (mutex, map walk) when no page of its range is marked and nothing is being translated. Lock free.
++  void MarkCodePages(GuestAddr pc, size_t size);
++  [[nodiscard]] bool AnyCodePage(GuestAddr start, GuestAddr end) const;
++  static constexpr size_t kCodePageBits = 1u << 20;
++  // The bitmap (kCodePageBits / 8 = 128 KB of zero pages) is mmapped on the first mark: TranslationCache lives in the forever allocator (< 1 page).
++  std::atomic<std::atomic<uint64_t>*> code_pages_{nullptr};
++  [[nodiscard]] std::atomic<uint64_t>* CodePagesForMark();
++  std::atomic<uint32_t> translating_count_{0};  // total size of the shards' translating sets, readable without any lock
++
++  // apklayer patch (0196): the parked entries of invalidated regions stay in their shard's guest_entries under the key pc | kStaleTag (the map node is
++  // re-keyed, never copied: the old code keeps incrementing its profiling counter inside that very node). No guest address has its top bit set;
++  // ShardIndex ignores the bit (48-bit mask), so a parked entry lives in the shard of its pc.
++  static constexpr GuestAddr kStaleTag = GuestAddr{1} << (sizeof(GuestAddr) * 8 - 1);
++
+   // apklayer patch (0207): the entry state is sharded by pc (see translation_cache.cc "LOCK ORDER"). A GuestCodeEntry and its translating_ record are protected by
+   // the lock of the shard of its pc; mutex_ keeps serializing publication, invalidation and the 0103/0118/0185 mirrors (and, with berberis.tc_shard=off, the
+   // claim path too).
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index bd09154..121bf90 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -260,7 +260,7 @@ void SignalHandler(int) { g_dump_requested.store(true, std::memory_order_relaxed
+ 
+ void* ReporterMain(void*) {
+   uint64_t last_log = NowNs(), last_poll = 0, last_active = 0, last_n = 0;
+-  char last_prop[96] = "";
++  [[maybe_unused]] char last_prop[96] = "";
+   for (;;) {
+     uint64_t now = NowNs();
+     uint64_t n = TotalRegions();
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 65197e6..4518ce9 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -25,6 +25,7 @@
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/mmap.h"
+ #include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+@@ -213,6 +214,9 @@ void TranslationCache::LockForTranslationUnsafe(GuestAddr entry_pc, GuestCodeEnt
+ 
+   bool inserted = ShardOf(entry_pc).translating.insert(entry).second;
+   CHECK(inserted);
++  // apklayer patch (0196): seq_cst RMW before the translating thread reads any guest byte (pairs with the fence in InvalidateGuestRange).
++  // Held: the shard of entry_pc (claim path) or mutex_ + shard; the counter itself is lock free.
++  translating_count_.fetch_add(1, std::memory_order_seq_cst);
+ }
+ 
+ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+@@ -262,16 +266,19 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+ 
+   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
++  MarkCodePages(pc, guest_size);  // apklayer patch (0196): before the slot shows the code (then uncount below: mark first, count second)
+   entry->host_code->store(code.code);
+ 
+   CHECK_GT(guest_size, 0);
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
++  entry->content_hash = 0;  // apklayer patch (0196): set by NoteContentHash for the new code
+   chain_scope.MarkPublished();  // apklayer patch (0103)
+ 
+   size_t num_erased = ShardOf(pc).translating.erase(entry);
+   CHECK_EQ(num_erased, 1);
++  translating_count_.fetch_sub(1, std::memory_order_seq_cst);  // apklayer patch (0196)
+ 
+   if (max_guest_size_ < guest_size) {
+     max_guest_size_ = guest_size;
+@@ -285,6 +292,7 @@ void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry*
+   if (current == kEntryTranslating) {
+     size_t num_erased = ShardOf(pc).translating.erase(entry);
+     CHECK_EQ(num_erased, 1);
++    translating_count_.fetch_sub(1, std::memory_order_seq_cst);  // apklayer patch (0196)
+   } else {
+     // Invalidated while translating: InvalidateEntriesBeingTranslatedUnsafe already took it out of translating_.
+     CHECK_EQ(current, kEntryInvalidating);
+@@ -361,6 +369,7 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+       std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
+ 
+   if (inserted) {
++    MarkCodePages(pc, guest_size);  // apklayer patch (0196)
+     host_code_ptr->store(host_code_piece.code);
+   }
+ 
+@@ -414,6 +423,9 @@ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+ 
+   for (auto& shard : shards_) {
+     for (auto& it : shard.guest_entries) {
++      if ((it.first & kStaleTag) != 0) {
++        continue;  // apklayer patch (0196): parked entry, its slot is shared with the live one
++      }
+       auto* entry = &it.second;
+       auto host_code = entry->host_code->load();
+       // region digitalis
+@@ -441,9 +453,156 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+     }
+     shard.translating.clear();
+   }
++  translating_count_.store(0, std::memory_order_seq_cst);  // apklayer patch (0196): their output is discarded at the install (all locks held: no claim races)
++}
++
++// apklayer patch (0196). LOCKS: lock free (atomics only), callable under any lock state. The bitmap is sticky (bits are never cleared) and every
++// writer does a seq_cst fetch_or BEFORE the slot of the region shows code (publish scopes hold mutex_ + the shard of pc; AddUnsafe holds the shard).
++std::atomic<uint64_t>* TranslationCache::CodePagesForMark() {
++  std::atomic<uint64_t>* p = code_pages_.load(std::memory_order_acquire);
++  if (p != nullptr) {
++    return p;
++  }
++  void* mem = MmapOrDie(kCodePageBits / 8);  // anonymous: zero filled
++  auto* fresh = static_cast<std::atomic<uint64_t>*>(mem);
++  std::atomic<uint64_t>* expected = nullptr;
++  if (code_pages_.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
++    return fresh;
++  }
++  MunmapOrDie(mem, kCodePageBits / 8);
++  return expected;
++}
++
++void TranslationCache::MarkCodePages(GuestAddr pc, size_t size) {
++  if (!RevalidateEnabled()) {
++    return;
++  }
++  std::atomic<uint64_t>* const code_pages = CodePagesForMark();
++  const uint64_t first = pc >> 12;
++  const uint64_t last = (pc + (size == 0 ? 1 : size) - 1) >> 12;
++  for (uint64_t page = first; page <= last && page - first < kCodePageBits; page++) {
++    const uint64_t bit = page & (kCodePageBits - 1);
++    std::atomic<uint64_t>& word = code_pages[bit / 64];
++    const uint64_t mask = uint64_t{1} << (bit % 64);
++    if ((word.load(std::memory_order_relaxed) & mask) == 0) {
++      word.fetch_or(mask, std::memory_order_seq_cst);
++    }
++  }
++}
++
++bool TranslationCache::AnyCodePage(GuestAddr start, GuestAddr end) const {
++  if (end <= start) {
++    return false;
++  }
++  const uint64_t first = start >> 12;
++  const uint64_t last = (end - 1) >> 12;
++  if (last - first >= kCodePageBits) {
++    return true;
++  }
++  const std::atomic<uint64_t>* const code_pages = code_pages_.load(std::memory_order_acquire);
++  if (code_pages == nullptr) {
++    return false;  // nothing was ever marked
++  }
++  for (uint64_t page = first; page <= last; page++) {
++    const uint64_t bit = page & (kCodePageBits - 1);
++    if ((code_pages[bit / 64].load(std::memory_order_seq_cst) & (uint64_t{1} << (bit % 64))) != 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// apklayer patch (0196). LOCKS: the shard of pc only. The parked entry (key pc | kStaleTag) lives in the same shard as pc (ShardIndex uses 48 bits),
++// and content_hash / parked_code are only touched under that shard lock (publication holds mutex_ + the shard, invalidation all of them).
++void TranslationCache::NoteContentHash(GuestAddr pc, HostCodeAddr code, uint64_t hash) {
++  PcLock lock(this, pc, /* global */ false);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->host_code->load() != code ||
++      (entry->kind != GuestCodeEntry::Kind::kLiteTranslated && entry->kind != GuestCodeEntry::Kind::kHeavyOptimized)) {
++    return;
++  }
++  entry->content_hash = hash;
+ }
+ 
+-bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
++bool TranslationCache::PeekStale(GuestAddr pc, StaleRegion* out) {
++  PcLock lock(this, pc, /* global */ false);  // shard only: reads the parked node of this shard
++  auto& entries = ShardOf(pc).guest_entries;
++  auto it = entries.find(pc | kStaleTag);
++  if (it == entries.end()) {
++    return false;
++  }
++  const GuestCodeEntry& e = it->second;
++  *out = {e.parked_code, e.host_size, e.guest_size, e.content_hash};
++  return true;
++}
++
++void TranslationCache::DropStale(GuestAddr pc, HostCodeAddr code) {
++  PcLock lock(this, pc, /* global */ false);  // shard only: erases a node that nothing else references (it is not in translating, its slot is the live one's)
++  auto& entries = ShardOf(pc).guest_entries;
++  auto it = entries.find(pc | kStaleTag);
++  if (it != entries.end() && it->second.parked_code == code) {
++    entries.erase(it);
++  }
++}
++
++// Same scopes, same order, same final state as SetTranslatedAndUnlock(pc, entry, guest_size, kind, {code, host_size}); the entry node that
++// goes live is the parked one (the old code increments the profiling counter inside it), the fresh `entry` node is released.
++// LOCKS: PcLock global = mutex_ then the shard of pc (as every publication; the mirrors 0103/0118/0185 are single writer under mutex_). The re-key
++// moves nodes only inside the shard of pc, so no other shard lock is needed; a claim on pc is impossible meanwhile (the slot is kEntryTranslating and
++// the shard is held), and fast-path readers never look at the map.
++bool TranslationCache::RevalidateAndUnlock(GuestAddr pc, GuestCodeEntry* entry, const StaleRegion& stale) {
++  PcLock lock(this, pc, /* global */ true);
++  auto& entries = ShardOf(pc).guest_entries;
++  auto sit = entries.find(pc | kStaleTag);
++  if (sit == entries.end() || sit->second.parked_code != stale.host_code || entry->host_code->load() != kEntryTranslating) {
++    return false;  // gone, or the entry was invalidated meanwhile: the caller translates (and SetTranslatedAndUnlock discards)
++  }
++  LowSlotPublishScope low_slot_scope(pc, stale.guest_size, true, stale.host_code);
++  TranslationDensePublishScope dense_scope(this == GetInstance(), pc, true, stale.host_code, entry->host_code);
++  RegionChainsPublishScope chain_scope(pc, stale.guest_size, true, stale.host_code, stale.host_size);
++
++  CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++  std::atomic<HostCodeAddr>* slot = entry->host_code;
++  MarkCodePages(pc, stale.guest_size);  // mark first, uncount second (see InvalidateGuestRange)
++  size_t num_erased = ShardOf(pc).translating.erase(entry);
++  CHECK_EQ(num_erased, 1);
++  translating_count_.fetch_sub(1, std::memory_order_seq_cst);
++  entries.erase(pc);  // `entry` is dead from here
++
++  auto node = entries.extract(sit);
++  node.key() = pc;
++  GuestCodeEntry& live = node.mapped();
++  CHECK(live.host_code == slot);
++  live.parked_code = 0;
++  const uint32_t guest_size = live.guest_size;
++  auto inserted = entries.insert(std::move(node));
++  CHECK(inserted.inserted);
++  slot->store(stale.host_code);
++  chain_scope.MarkPublished();
++  if (max_guest_size_ < guest_size) {
++    max_guest_size_ = guest_size;
++  }
++  return true;
++}
++
++bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool keep_content) {
++  if (RevalidateEnabled()) {
++    // apklayer patch (0196): lock free fast path (no mutex_, no shard). StoreLoad against the guest's own code store before this call; pairs with the
++    // seq_cst RMWs that mark pages and count translating entries before a translation reads a byte. Count first, then the pages (a publication marks,
++    // then uncounts). Sharding (0207) does not change it: claims bump the counter under their shard lock before reading bytes, publications mark under
++    // mutex_ + shard before the slot shows code.
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (translating_count_.load(std::memory_order_seq_cst) == 0 && !AnyCodePage(start, end)) {
++      // Nothing ever translated, wrapped or looked up here, nothing in flight: no entry, slot or mirror can overlap. The leaf registries that
++      // are not tied to entries still see the call (they take their own locks only).
++      RegionChainsInvalidateScope chain_scope(start, end);
++      LowSlotTable::GetInstance()->OnInvalidated(start, end);
++      NegativeCache::GetInstance()->OnInvalidated(start, end);
++      HostCallCache::GetInstance()->OnInvalidated(start, end);
++      telemetry::Add(telemetry::kInvalidations);
++      return false;
++    }
++  }
+   // apklayer patch (0207): mutex_ and all shards from the start, so no claim or publication interleaves with the invalidation (as with the single lock).
+   AllLock lock(this);
+   // apklayer patch (0103): runs after the invalidation below, still under the lock: unchains the exits that went to [start, end) and
+@@ -504,11 +663,39 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+-      guest_entries.erase(curr);
++      // apklayer patch (0196): a lite/heavy region with a content hash is parked, not dropped (see RevalidateAndUnlock). The node is re-keyed inside
++      // this shard (pc | kStaleTag has the same ShardIndex); all shards are locked here.
++      if (keep_content && entry->content_hash != 0 &&
++          (entry->kind == GuestCodeEntry::Kind::kLiteTranslated || entry->kind == GuestCodeEntry::Kind::kHeavyOptimized)) {
++        auto old = guest_entries.find(guest_pc | kStaleTag);
++        if (old != guest_entries.end()) {
++          if (old == first) {
++            ++first;  // the loop's next entry may be that very parked node
++          }
++          guest_entries.erase(old);
++        }
++        auto node = guest_entries.extract(curr);
++        node.key() = guest_pc | kStaleTag;
++        node.mapped().parked_code = current;
++        guest_entries.insert(std::move(node));
++      } else {
++        guest_entries.erase(curr);
++      }
+       telemetry::Add(telemetry::kInvalidatedEntries);  // apklayer patch (0176)
+       invalidated_executable = true;
+     }
+   }
++  if (!keep_content) {
++    // apklayer patch (0196): a hard invalidation (the translation depended on more than these bytes) also kills the parked regions.
++    for (auto it = guest_entries.lower_bound(kStaleTag | (start <= max_guest_size_ ? 0 : start - max_guest_size_));
++         it != guest_entries.end() && it->first < (kStaleTag | end);) {
++      if ((it->first & ~kStaleTag) + it->second.guest_size > start) {
++        it = guest_entries.erase(it);
++      } else {
++        ++it;
++      }
++    }
++  }
+   }
+   return invalidated_executable;
+ }

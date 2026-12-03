@@ -1,0 +1,525 @@
+From 7eeff28368fd9756d7f546046b9db873fb8ab391 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0183
+
+---
+ base/config_globals.cc                        |  14 ++
+ .../arm64_to_x86_64/lite_translator.h         |   5 +
+ .../lite_translator_int_carry_excl.inc        |   9 ++
+ .../lite_translator_integer_ctrl.inc          |  20 +++
+ .../lite_translator_simd_three_diff_perm.inc  |  13 ++
+ .../lite_translator_simd_three_same.inc       |  48 ++++++
+ .../arm64_to_x86_64/lite_translator_vex.inc   |  64 ++++++++
+ .../arm64_to_x86_64/lite_vex.h                |  47 ++++++
+ .../arm64_to_x86_64/lite_vex_tests.cc         | 145 ++++++++++++++++++
+ 9 files changed, 365 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_vex.inc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex_tests.cc
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 69761cf..4eb7ece 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -310,6 +310,20 @@ bool GetLiteHotCold() {
+   return value;
+ }
+ 
++// apklayer patch (0183): VEX three-operand SIMD, BMI2 shifts and LZCNT in the lite tier; on unless berberis.lite_vex=off (or 0).
++bool GetLiteVex() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_LITE_VEX", "berberis.lite_vex");
++    const char* str = var.get();
++    if (str != nullptr) {
++      if (str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') return false;
++      if (str[0] == '0' && str[1] == '\0') return false;
++    }
++    return true;
++  }();
++  return value;
++}
++
+ // apklayer patch (0129): the lite tier's native call/ret on a shadow stack; on unless berberis.lite_native_call=off.
+ bool GetLiteNativeCall() {
+   static const bool value = []() -> bool {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index d87c6a5..d257d23 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -49,6 +49,7 @@
+ #include "lite_provenance.h"  // apklayer patch (0133)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
++#include "lite_vex.h"  // apklayer patch (0183)
+ 
+ namespace berberis {
+ 
+@@ -688,6 +689,10 @@ class LiteTranslator {
+   }
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) {
++    if (LiteVexAvx()) {  // apklayer patch (0183): MOVQ xmm,xmm copies the low 64 bits and zeroes the upper (one instruction, not two)
++      as_.Movq(xmm, xmm);
++      return;
++    }
+     as_.Pslldq(xmm, int8_t{8});
+     as_.Psrldq(xmm, int8_t{8});
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index cd50cdd..731c9f2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -158,6 +158,15 @@
+       case 0b000100: {  // CLZ (count leading zeros) — maps to x86 LZCNT or BSR
+         // Use BSR (bit scan reverse) to find highest set bit.
+         // CLZ = (regsize - 1) - BSR, or regsize if input is 0.
++        // apklayer patch (0183): LZCNT counts 64 (32) for a zero input, which is CLZ's result: one instruction, no branch.
++        if (LiteVexLzcnt()) {
++          if (is_64bit) {
++            as_.Lzcntq(res, src);
++          } else {
++            as_.Lzcntl(res, src);
++          }
++          return res;
++        }
+         Assembler::Label* nonzero = as_.MakeLabel();
+         Assembler::Label* done_label = as_.MakeLabel();
+         if (is_64bit) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index fa77bb5..b16b1c8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1803,6 +1803,26 @@
+       case Decoder::DataProc2SrcOpcode::kLsrv:
+       case Decoder::DataProc2SrcOpcode::kAsrv:
+       case Decoder::DataProc2SrcOpcode::kRorv: {
++        // apklayer patch (0183): BMI2 SHLX/SHRX/SARX take the count in any register, write no flags and mask it to 6 (X) / 5 (W) bits as
++        // LSLV/LSRV/ASRV do: no rcx save/restore, no moves. The W forms zero bits 63:32 of the result like the ARM W write. (No variable
++        // rotate in BMI2: RORV keeps the CL path.)
++        if (opcode != Decoder::DataProc2SrcOpcode::kRorv && LiteVexBmi2()) {
++          if (res == no_register) return res;
++          if (is_64bit) {
++            switch (opcode) {
++              case Decoder::DataProc2SrcOpcode::kLslv: as_.Shlxq(res, src1, src2); break;
++              case Decoder::DataProc2SrcOpcode::kLsrv: as_.Shrxq(res, src1, src2); break;
++              default: as_.Sarxq(res, src1, src2); break;
++            }
++          } else {
++            switch (opcode) {
++              case Decoder::DataProc2SrcOpcode::kLslv: as_.Shlxl(res, src1, src2); break;
++              case Decoder::DataProc2SrcOpcode::kLsrv: as_.Shrxl(res, src1, src2); break;
++              default: as_.Sarxl(res, src1, src2); break;
++            }
++          }
++          break;
++        }
+         // save/restore rcx (now in allocator pool)
+         // All variable-shift instructions use CL for the shift amount.
+         as_.Subq(Assembler::rsp, 8);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+index 2439226..359e7cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+@@ -739,6 +739,19 @@
+       return;
+     }
+ 
++    // apklayer patch (0183): ZIP1/ZIP2 on all 128 bits (Q=1) as one VPUNPCK{L,H}xx xd, xn, [xm].
++    if (is_zip && q &&
++        TryVexBinary(rd, rn, rm, /*q=*/true, [&](auto d, auto a, auto b) {
++          const bool hi = (opcode == 0b111);
++          switch (size) {
++            case 0b00: if (hi) as_.Vpunpckhbw(d, a, b); else as_.Vpunpcklbw(d, a, b); break;
++            case 0b01: if (hi) as_.Vpunpckhwd(d, a, b); else as_.Vpunpcklwd(d, a, b); break;
++            case 0b10: if (hi) as_.Vpunpckhdq(d, a, b); else as_.Vpunpckldq(d, a, b); break;
++            default: if (hi) as_.Vpunpckhqdq(d, a, b); else as_.Vpunpcklqdq(d, a, b); break;
++          }
++        })) {
++      return;
++    }
+     SimdRegister xn = AllocTempSimdReg();
+     SimdRegister xm = AllocTempSimdReg();
+     if (!success()) { return; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index d8927fa..453733c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -285,6 +285,17 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kAdd: {
++        // apklayer patch (0183): VPADD{B,W,D,Q} xd, xn, [xm].
++        if (LiteVexAvx() && TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) {
++              switch (args.size) {
++                case 0b00: as_.Vpaddb(d, a, b); break;
++                case 0b01: as_.Vpaddw(d, a, b); break;
++                case 0b10: as_.Vpaddd(d, a, b); break;
++                default: as_.Vpaddq(d, a, b); break;
++              }
++            })) {
++          return;
++        }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -302,6 +313,17 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kSub: {
++        // apklayer patch (0183): VPSUB{B,W,D,Q} xd, xn, [xm].
++        if (LiteVexAvx() && TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) {
++              switch (args.size) {
++                case 0b00: as_.Vpsubb(d, a, b); break;
++                case 0b01: as_.Vpsubw(d, a, b); break;
++                case 0b10: as_.Vpsubd(d, a, b); break;
++                default: as_.Vpsubq(d, a, b); break;
++              }
++            })) {
++          return;
++        }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -568,6 +590,8 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kAnd: {
++        // apklayer patch (0183): VPAND xd, xn, [xm].
++        if (TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) { as_.Vpand(d, a, b); })) return;
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -579,6 +603,8 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kOrr: {
++        // apklayer patch (0183): VPOR xd, xn, [xm].
++        if (TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) { as_.Vpor(d, a, b); })) return;
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -590,6 +616,8 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kEor: {
++        // apklayer patch (0183): VPXOR xd, xn, [xm].
++        if (TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) { as_.Vpxor(d, a, b); })) return;
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -947,6 +975,8 @@
+       case Decoder::AdvSimdThreeSameOpcode::kBic: {
+         // BIC Vd, Vn, Vm: Vd = Vn AND NOT Vm.  x86 PANDN dst, src computes
+         // dst = NOT(dst) AND src, so PANDN(xm, xn) lands ~Vm & Vn in xm.
++        // apklayer patch (0183): VPANDN xd, xm, [xn] (= ~Vm & Vn): the first source is Vm.
++        if (TryVexBinary(args.rd, args.rm, args.rn, args.q, [&](auto d, auto a, auto b) { as_.Vpandn(d, a, b); })) return;
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -1456,6 +1486,17 @@
+         // lanes; the decoder already rejects sz=1 with Q=0).
+         if (!args.is_fp16) {
+           const bool is_double = (args.size & 1);
++          // apklayer patch (0183): VADDPS xd, xn, [xm] etc. (first source Vn, as the legacy form's destination: same NaN selection).
++          if (TryVexBinary(args.rd, args.rn, args.rm, args.q, [&](auto d, auto a, auto b) {
++                switch (args.opcode) {
++                  case Decoder::AdvSimdThreeSameOpcode::kFaddV: if (is_double) as_.Vaddpd(d, a, b); else as_.Vaddps(d, a, b); break;
++                  case Decoder::AdvSimdThreeSameOpcode::kFsubV: if (is_double) as_.Vsubpd(d, a, b); else as_.Vsubps(d, a, b); break;
++                  case Decoder::AdvSimdThreeSameOpcode::kFmulV: if (is_double) as_.Vmulpd(d, a, b); else as_.Vmulps(d, a, b); break;
++                  default: if (is_double) as_.Vdivpd(d, a, b); else as_.Vdivps(d, a, b); break;
++                }
++              })) {
++            return;
++          }
+           SimdRegister xn = AllocTempSimdReg();
+           SimdRegister xm = AllocTempSimdReg();
+           if (!success()) { return; }
+@@ -2333,6 +2374,13 @@
+         const bool is_double = (args.size & 1);
+         if (is_double && !args.q) { success_ = false; return; }
+ 
++        // apklayer patch (0183): FMLA with the memory/mapped operand folded into the FMA (FMLS keeps the NaN-exact EmitArmFpFmls path).
++        if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlaV &&
++            TryVexFma(args.rd, args.rn, args.rm, args.q, [&](auto d, auto n, auto m) {
++              if (is_double) as_.Vfmadd231pd(d, n, m); else as_.Vfmadd231ps(d, n, m);
++            })) {
++          return;
++        }
+         SimdRegister xmm_n = AllocTempSimdReg();
+         SimdRegister xmm_m = AllocTempSimdReg();
+         SimdRegister xmm_d = AllocTempSimdReg();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_vex.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_vex.inc
+new file mode 100644
+index 0000000..3def673
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_vex.inc
+@@ -0,0 +1,64 @@
++// Textual fragment of class LiteTranslator; included by lite_translator.h inside the class body. Not a standalone header.
++//
++// apklayer patch (0183): VEX three-operand forms for the commonest NEON three-same operations (lite_vex.h gates them).
++//
++// The legacy sequence for `op Vd, Vn, Vm` is  movups xn,[Vn]; movups xm,[Vm]; opps xn,xm; movups [Vd],xn  (or movaps from a mapped copy).
++// With VEX the second source is an operand of the instruction (memory without alignment, or a mapped register), the first source is the
++// instruction's own first source: movups xd,[Vn]; vopps xd,xd,[Vm]; movups [Vd],xd, one temporary instead of two and one instruction less
++// (none for a mapped Vn: vopps xd,xmapped,[Vm]). The operand order is that of the legacy form (first source = Vn), so the NaN that x86
++// returns when both inputs are NaN is the same as before; MXCSR use is identical. Handlers fall back to the old code when it returns false.
++
++  // Emits Vd = op(first, second) on the full 128 bits (Q=0: upper half zeroed) with the VEX form `op(dst, src1, src2)` (a generic lambda
++  // taking (SimdRegister, SimdRegister, SimdRegister-or-Assembler::Operand)). Returns false, emitting nothing, when VEX is off; true when
++  // the instruction is done (success() tells whether it worked).
++  template <typename Op>
++  bool TryVexBinary(unsigned rd, unsigned first, unsigned second, bool q, Op op) {
++    if (!LiteVexAvx()) return false;
++    SimdRegister xd = AllocTempSimdReg();
++    if (!success()) return true;
++    SimdRegister src1 = xd;
++    if (SimdValid(first)) {
++      src1 = SimdMappedReg(first);
++    } else {
++      as_.Movups(xd, {.base = Assembler::rbp, .disp = VRegOffset(first)});
++    }
++    if (SimdValid(second)) {
++      op(xd, src1, SimdMappedReg(second));
++    } else {
++      Assembler::Operand mem{.base = Assembler::rbp, .disp = VRegOffset(second)};
++      op(xd, src1, mem);
++    }
++    if (!q) MaskLow64(xd);
++    StoreVReg(rd, xd);
++    return true;
++  }
++
++  // FMLA (non-FP16, the host has FMA): Vd = fma(Vn, Vm, Vd) with the accumulator in the destination temporary: vfmadd231 xd, xn, [Vm].
++  // Fused, so bit-identical to the old movups x3 + vfmadd231 sequence. op is (xd, xn, xm-or-Operand).
++  template <typename Op>
++  bool TryVexFma(unsigned rd, unsigned rn, unsigned rm, bool q, Op op) {
++    if (!LiteVexAvx() || !host_platform::kHasFMA) return false;
++    SimdRegister xd = AllocTempSimdReg();
++    SimdRegister xn_tmp = SimdValid(rn) ? no_simd_register : AllocTempSimdReg();
++    if (!success()) return true;
++    if (SimdValid(rd)) {
++      as_.Movdqa(xd, SimdMappedReg(rd));
++    } else {
++      as_.Movups(xd, {.base = Assembler::rbp, .disp = VRegOffset(rd)});
++    }
++    SimdRegister xn = xn_tmp;
++    if (SimdValid(rn)) {
++      xn = SimdMappedReg(rn);
++    } else {
++      as_.Movups(xn, {.base = Assembler::rbp, .disp = VRegOffset(rn)});
++    }
++    if (SimdValid(rm)) {
++      op(xd, xn, SimdMappedReg(rm));
++    } else {
++      Assembler::Operand mem{.base = Assembler::rbp, .disp = VRegOffset(rm)};
++      op(xd, xn, mem);
++    }
++    if (!q) MaskLow64(xd);
++    StoreVReg(rd, xd);
++    return true;
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+new file mode 100644
+index 0000000..d1b799c
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+@@ -0,0 +1,47 @@
++/*
++ * apklayer patch (0183): host feature gate of the lite translator's VEX / BMI2 / LZCNT forms.
++ *
++ * ON unless BERBERIS_LITE_VEX=off / property berberis.lite_vex=off (GetLiteVex). Each form also needs its CPUID bit and, for AVX, the OS
++ * support for YMM state (__builtin_cpu_supports checks XGETBV); without it the translator emits the old SSE / shift-by-CL code.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_VEX_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_VEX_H_
++
++#include <atomic>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/runtime_primitives/platform.h"
++
++namespace berberis {
++
++// Test switch: -1 = follow the setting, 0 = off, 1 = on (the host features are still required).
++inline std::atomic<int> g_lite_vex_override{-1};
++
++inline bool LiteVexSwitch() {
++  int override_value = g_lite_vex_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = GetLiteVex();
++  return enabled;
++}
++
++// 128-bit VEX forms of the SSE ops (three operands, memory operands without alignment). Only 128-bit VEX is emitted, which zeroes bits
++// 255:128 and so never leaves the YMM upper halves dirty (no SSE/AVX transition penalty on any CPU).
++inline bool LiteVexAvx() {
++  static const bool has = host_platform::kHasAVX && __builtin_cpu_supports("avx");
++  return has && LiteVexSwitch();
++}
++
++inline bool LiteVexBmi2() {
++  static const bool has = host_platform::kHasBMI2 && __builtin_cpu_supports("bmi2");
++  return has && LiteVexSwitch();
++}
++
++inline bool LiteVexLzcnt() {
++  static const bool has = host_platform::kHasLZCNT;
++  return has && LiteVexSwitch();
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_LITE_VEX_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex_tests.cc
+new file mode 100644
+index 0000000..0a901f6
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex_tests.cc
+@@ -0,0 +1,145 @@
++// apklayer patch (0183): VEX three-operand SIMD, BMI2 shifts and LZCNT in the lite translator (lite_vex.h, lite_translator_vex.inc).
++// The same guest code runs with the VEX forms forced off and on (g_lite_vex_override) and every guest register and flag must match bit for bit;
++// the code with the XMM mapping on (loads of v1/v2 into mapped registers first) takes the mapped-register operand paths.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_vex.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t Vec3(uint32_t base, unsigned rd, unsigned rn, unsigned rm) { return base | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t Rn2(uint32_t base, unsigned rd, unsigned rn) { return base | (rn << 5) | rd; }
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t kRet = 0xD65F03C0;
++
++class Arm64LiteVexTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_vex_override.store(-1); }
++
++  static void Seed(ThreadState* state) {
++    static const uint32_t kSpecial[] = {0x7FA00001u, 0x7FC00123u, 0xFFA5A5A5u, 0x00000001u, 0x80000000u, 0x7F800000u, 0x3F800000u, 0xC0490FDBu};
++    for (unsigned v = 0; v < 32; v++) {
++      uint8_t bytes[16];
++      for (unsigned i = 0; i < 16; i++) bytes[i] = static_cast<uint8_t>(0x11 + v * 29 + i * 7);
++      if (v % 3 == 0) std::memcpy(bytes, &kSpecial[v % 8], 4);
++      std::memcpy(&state->cpu.v[v], bytes, 16);
++    }
++    for (unsigned x = 0; x < 31; x++) state->cpu.x[x] = 0x9E3779B97F4A7C15ull * (x + 1);
++    state->cpu.x[1] = 0;            // CLZ of zero
++    state->cpu.x[2] = 70;           // shift count above the width
++    state->cpu.x[3] = 0x8000000000000000ull;
++    state->cpu.x[4] = 0x80000000ull;
++  }
++
++  static void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force) {
++    GuestAddr start = ToGuestAddr(code.data());
++    state->cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop] = TryLiteTranslateRegion(start,
++                                                  &machine_code,
++                                                  LiteTranslateParams{
++                                                      .end_pc = start + code.size() * 4,
++                                                      .allow_dispatch = false,
++                                                      .enable_xmm_map = xmm_force != 0,
++                                                      .xmm_map_force = xmm_force,
++                                                  });
++    ASSERT_TRUE(success);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    GuestAddr stop_pc = start + (code.size() - 1) * 4;  // before the RET
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop_pc);
++  }
++
++  static void ExpectVexSameAsLegacy(std::vector<uint32_t> code, uint32_t xmm_force) {
++    code.push_back(kRet);
++    ThreadState off_state, on_state;
++    std::memset(&off_state, 0, sizeof(off_state));
++    std::memset(&on_state, 0, sizeof(on_state));
++    Seed(&off_state);
++    Seed(&on_state);
++    alignas(16) static uint8_t buf[256];
++    for (unsigned i = 0; i < sizeof(buf); i++) buf[i] = static_cast<uint8_t>(i * 13 + 5);
++    off_state.cpu.x[10] = on_state.cpu.x[10] = ToGuestAddr(buf);
++    g_lite_vex_override.store(0);
++    Run(code, &off_state, xmm_force);
++    g_lite_vex_override.store(1);
++    Run(code, &on_state, xmm_force);
++    for (unsigned v = 0; v < 32; v++) {
++      EXPECT_EQ(std::memcmp(&on_state.cpu.v[v], &off_state.cpu.v[v], 16), 0) << "v" << v;
++    }
++    for (unsigned x = 0; x < 31; x++) EXPECT_EQ(on_state.cpu.x[x], off_state.cpu.x[x]) << "x" << x;
++    EXPECT_EQ(on_state.cpu.flags, off_state.cpu.flags);
++    EXPECT_EQ(on_state.cpu.emulated_fpsr, off_state.cpu.emulated_fpsr);
++  }
++};
++
++std::vector<uint32_t> SimdCode() {
++  return {
++      Vec3(0x4EA08400, 0, 1, 2),   // add v0.4s, v1.4s, v2.4s
++      Vec3(0x6EE08400, 3, 0, 2),   // sub v3.2d, v0.2d, v2.2d
++      Vec3(0x4E201C00, 4, 3, 1),   // and v4.16b, v3.16b, v1.16b
++      Vec3(0x4EA01C00, 5, 4, 2),   // orr v5.16b, v4.16b, v2.16b
++      Vec3(0x6E201C00, 6, 5, 3),   // eor v6.16b, v5.16b, v3.16b
++      Vec3(0x4E601C00, 7, 6, 1),   // bic v7.16b, v6.16b, v1.16b
++      Vec3(0x4E20D400, 8, 1, 2),   // fadd v8.4s, v1.4s, v2.4s
++      Vec3(0x4EA0D400, 9, 3, 6),   // fsub v9.4s, v3.4s, v6.4s
++      Vec3(0x6E20DC00, 10, 8, 9),  // fmul v10.4s, v8.4s, v9.4s
++      Vec3(0x6E20FC00, 11, 10, 1), // fdiv v11.4s, v10.4s, v1.4s
++      Vec3(0x4E60D400, 12, 1, 2),  // fadd v12.2d, v1.2d, v2.2d
++      Vec3(0x0E20D400, 13, 3, 6),  // fadd v13.2s, v3.2s, v6.2s (upper half zeroed)
++      Vec3(0x4E20CC00, 14, 1, 2),  // fmla v14.4s, v1.4s, v2.4s
++      Vec3(0x4E60CC00, 15, 3, 6),  // fmla v15.2d, v3.2d, v6.2d
++      Vec3(0x4E803800, 16, 1, 2),  // zip1 v16.4s, v1.4s, v2.4s
++      Vec3(0x4E807800, 17, 1, 2),  // zip2 v17.4s, v1.4s, v2.4s
++      Vec3(0x4E003800, 18, 3, 6),  // zip1 v18.16b, v3.16b, v6.16b
++      Vec3(0x4EC07800, 19, 3, 6),  // zip2 v19.2d, v3.2d, v6.2d
++      Vec3(0x4EA08400, 1, 1, 1),   // add v1.4s, v1.4s, v1.4s (rd == rn == rm)
++      Vec3(0x4E20D400, 2, 2, 2),   // fadd v2.4s, v2.4s, v2.4s
++  };
++}
++
++TEST_F(Arm64LiteVexTest, SimdThreeSameMatchesLegacy) { ExpectVexSameAsLegacy(SimdCode(), 0); }
++
++TEST_F(Arm64LiteVexTest, SimdThreeSameWithMappedOperands) {
++  std::vector<uint32_t> code = {LdrQ(1, 10, 0), LdrQ(2, 10, 16), LdrQ(3, 10, 32)};
++  for (uint32_t w : SimdCode()) code.push_back(w);
++  ExpectVexSameAsLegacy(code, (1u << 1) | (1u << 2) | (1u << 3));
++}
++
++TEST_F(Arm64LiteVexTest, ShiftsAndClzMatchLegacy) {
++  ExpectVexSameAsLegacy(
++      {
++          Vec3(0x9AC02000, 5, 3, 2),  // lslv x5, x3, x2 (count 70 -> 6)
++          Vec3(0x9AC02400, 6, 3, 2),  // lsrv x6, x3, x2
++          Vec3(0x9AC02800, 7, 3, 2),  // asrv x7, x3, x2
++          Vec3(0x1AC02000, 8, 4, 2),  // lslv w8, w4, w2 (count 70 -> 6)
++          Vec3(0x1AC02400, 9, 4, 2),  // lsrv w9, w4, w2
++          Vec3(0x1AC02800, 11, 4, 2), // asrv w11, w4, w2
++          Vec3(0x9AC02000, 12, 12, 12),  // lslv x12, x12, x12
++          Vec3(0x9AC02C00, 13, 3, 2),    // rorv x13, x3, x2 (unchanged path)
++          Rn2(0xDAC01000, 14, 1),  // clz x14, x1 (zero -> 64)
++          Rn2(0x5AC01000, 15, 1),  // clz w15, w1 (zero -> 32)
++          Rn2(0xDAC01000, 16, 3),  // clz x16, x3
++          Rn2(0x5AC01000, 17, 4),  // clz w17, w4
++          Rn2(0xDAC01000, 18, 5),  // clz x18, x5
++      },
++      0);
++}
++
++}  // namespace
++
++}  // namespace berberis

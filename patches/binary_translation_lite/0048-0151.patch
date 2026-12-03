@@ -1,0 +1,306 @@
+From fe4d6fdbd1fc6811a3a9e2993a44bc0c85985445 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0151
+
+---
+ .../lite_translate_region_dead_regs_tests.cc  | 123 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |   6 +-
+ .../arm64_to_x86_64/reg_liveness.h            | 118 +++++++++++++++++
+ .../lite_translator/lite_translate_region.h   |  11 ++
+ 4 files changed, 257 insertions(+), 1 deletion(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_regs_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/reg_liveness.h
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_regs_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_regs_tests.cc
+new file mode 100644
+index 0000000..19c2517
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_regs_tests.cc
+@@ -0,0 +1,123 @@
++// apklayer patch (0151): guest registers dead at a region exit's target are not stored. DeadGuestRegsAt is checked on small code
++// sequences; the translator is checked by running a region whose side exit leads to code that overwrites a register, with the elision on
++// (LiteTranslateParams::lite_dead_regs = 2, allow_dispatch off as in the other exec tests) and off.
++
++#include "gtest/gtest.h"
++
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "reg_liveness.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kMovzX9_5 = 0xd28000a9;     // movz x9, #5
++constexpr uint32_t kMovzX9_9 = 0xd2800129;     // movz x9, #9
++constexpr uint32_t kMovzX10_2 = 0xd280004a;    // movz x10, #2
++constexpr uint32_t kMovzX1_7 = 0xd28000e1;     // movz x1, #7
++constexpr uint32_t kMovzX3_1 = 0xd2800023;     // movz x3, #1
++constexpr uint32_t kMovzX3_2 = 0xd2800043;     // movz x3, #2
++constexpr uint32_t kMovzX4_1 = 0xd2800024;     // movz x4, #1
++constexpr uint32_t kMovkX9_1 = 0xf2800029;     // movk x9, #1
++constexpr uint32_t kAddX0X9X10 = 0x8b0a0120;   // add x0, x9, x10
++constexpr uint32_t kStpPre = 0xa9bf7bfd;       // stp x29, x30, [sp, #-16]!
++constexpr uint32_t kLdrX11X0 = 0xf9400000 | 11;  // ldr x11, [x0]
++constexpr uint32_t kSvc = 0xd4000001;          // svc #0
++constexpr uint32_t kCbnzX2Fwd3 = 0xb5000062;   // cbnz x2, .+12
++
++constexpr uint32_t Bit(unsigned n) { return 1u << n; }
++
++alignas(4096) const uint32_t g_seq_defs[] = {kMovzX9_5, kMovzX10_2, kSvc, kMovzX3_1};
++alignas(4096) const uint32_t g_seq_use_first[] = {kAddX0X9X10, kMovzX9_5, kMovzX3_1};
++alignas(4096) const uint32_t g_seq_movk[] = {kMovkX9_1, kMovzX10_2};
++alignas(4096) const uint32_t g_seq_stp[] = {kStpPre, kMovzX9_5, kLdrX11X0, kMovzX3_1};
++
++uint32_t Dead(const uint32_t* code, size_t n) {
++  GuestAddr end = 0;
++  return DeadGuestRegsAt(ToGuestAddr(code), ToGuestAddr(code) + n * 4, &end);
++}
++
++TEST(LiteDeadRegs, FullWritesAreDeadUntilTheFirstUnknownInsn) {
++  // svc ends the scan: x3 after it is not reported.
++  EXPECT_EQ(Dead(g_seq_defs, 4), Bit(9) | Bit(10));
++}
++
++TEST(LiteDeadRegs, ReadBeforeWriteIsLive) {
++  // x9 and x10 are read by the add before x9 is written; only the add's destination x0 and x3 are dead.
++  EXPECT_EQ(Dead(g_seq_use_first, 3), Bit(0) | Bit(3));
++}
++
++TEST(LiteDeadRegs, MovkReadsItsDestination) {
++  EXPECT_EQ(Dead(g_seq_movk, 2), Bit(10));
++}
++
++TEST(LiteDeadRegs, PairStoreReadsAndLoadDefines) {
++  // stp reads x29 and x30; the writeback and the load's x11 are defs; x0 is read by the load as base.
++  EXPECT_EQ(Dead(g_seq_stp, 4), Bit(9) | Bit(11) | Bit(3));
++}
++
++TEST(LiteDeadRegs, ScanStopsAtEndPc) {
++  GuestAddr end = 0;
++  EXPECT_EQ(DeadGuestRegsAt(ToGuestAddr(g_seq_defs), ToGuestAddr(g_seq_defs) + 4, &end), Bit(9));
++  EXPECT_EQ(end, ToGuestAddr(g_seq_defs) + 4);
++}
++
++class LiteDeadRegsExecTest : public ::testing::Test {
++ protected:
++  // x9 is written by the region (movz x9, #5), then cbnz x2 jumps to a block that overwrites x9 (movz x9, #9) before anything reads it.
++  static constexpr uint32_t kCode[] = {kMovzX9_5, kMovzX1_7, kCbnzX2Fwd3, kMovzX3_1, kMovzX3_2, kMovzX9_9, kMovzX4_1};
++
++  void Run(int dead_regs_mode, uint64_t x2, GuestAddr expected_exit) {
++    GuestAddr start = ToGuestAddr(kCode);
++    LiteTranslateParams params;
++    params.end_pc = start + sizeof(kCode);
++    params.allow_dispatch = false;
++    params.lite_dead_regs = dead_regs_mode;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start, &machine_code, params);
++    ASSERT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + sizeof(kCode));
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    state_.cpu.x[9] = 0x1234;
++    state_.cpu.x[2] = x2;
++    TestingRunGeneratedCode(&state_, host_code, expected_exit);
++    EXPECT_EQ(state_.cpu.insn_addr, expected_exit);
++  }
++
++  ThreadState state_{};
++};
++
++TEST_F(LiteDeadRegsExecTest, SideExitSkipsTheStoreOfADeadRegister) {
++  GuestAddr target = ToGuestAddr(kCode) + 5 * 4;
++  Run(2, 1, target);
++  EXPECT_EQ(state_.cpu.x[1], 7u);       // live at the target (not written first there): stored
++  EXPECT_EQ(state_.cpu.x[9], 0x1234u);  // dead at the target: the exit did not store the 5
++}
++
++TEST_F(LiteDeadRegsExecTest, SwitchOffKeepsTheStore) {
++  GuestAddr target = ToGuestAddr(kCode) + 5 * 4;
++  Run(0, 1, target);
++  EXPECT_EQ(state_.cpu.x[1], 7u);
++  EXPECT_EQ(state_.cpu.x[9], 5u);
++}
++
++TEST_F(LiteDeadRegsExecTest, FallThroughPathIsExact) {
++  Run(2, 0, ToGuestAddr(kCode) + sizeof(kCode));
++  EXPECT_EQ(state_.cpu.x[9], 9u);
++  EXPECT_EQ(state_.cpu.x[3], 2u);
++  EXPECT_EQ(state_.cpu.x[4], 1u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index b62a30a..9e491ae 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -250,7 +250,11 @@ bool LiteTranslator::EmitLowSlotDispatch(GuestAddr target) {
+ }
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target, bool check_pending_signals) {
+-  StoreMappedRegs();
++  // apklayer patch (0151): the registers the guest code at the target overwrites before reading are not stored.
++  std::bitset<kNumSlots> modified = ModifiedMappedRegs();
++  ElideDeadStores(&modified, target);
++  StoreMappedRegs(modified);
++  EmitStoreSimdDirty(simd_dirty_);
+   EmitMxcsrToFpsrMirror();
+   EmitExitDispatch(target, check_pending_signals);
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/reg_liveness.h b/cpu_emulation/lite_translator/arm64_to_x86_64/reg_liveness.h
+new file mode 100644
+index 0000000..ed761ef
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/reg_liveness.h
+@@ -0,0 +1,118 @@
++/*
++ * apklayer patch (0151): which guest general registers are dead at a guest address, from a forward scan of the guest code there.
++ *
++ * "Dead at pc": the straight-line code starting at pc fully writes the register before anything reads it, so the value the register holds on
++ * entry to pc is never observed by guest code. A region exit to pc need not store such a register to ThreadState (LiteTranslator::
++ * ElideDeadStores). The scan is conservative by construction: it only classifies a closed list of integer instruction classes exactly (reads
++ * and full writes of X0-X30); the first instruction outside the list (any branch, system, atomic, SIMD/FP, unallocated encoding) ends it, and a
++ * register not proven written first stays live. The zero register / SP (field 31) is never tracked.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REG_LIVENESS_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REG_LIVENESS_H_
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++struct IntInsnEffect {
++  bool known = false;  // false: not one of the classified encodings (the scan stops)
++  uint32_t use = 0;    // bit n: X<n> is read (n < 31)
++  uint32_t def = 0;    // bit n: X<n> is fully written (a W destination zero-extends, so it counts)
++};
++
++inline uint32_t LivenessBit(unsigned n) { return n < 31 ? 1u << n : 0u; }
++
++// Reads and full writes of the general registers of one instruction word. An under-approximated use or an over-approximated def would be a
++// bug; "unknown" is always allowed.
++inline IntInsnEffect ClassifyIntInsn(uint32_t w) {
++  IntInsnEffect e;
++  const uint32_t rd = LivenessBit(w & 31);
++  const uint32_t rn = LivenessBit((w >> 5) & 31);
++  const uint32_t rm = LivenessBit((w >> 16) & 31);
++  const uint32_t ra = LivenessBit((w >> 10) & 31);  // Rt2 of a pair, Ra of a 3-source op
++  auto set = [&](uint32_t use, uint32_t def) {
++    e.known = true;
++    e.use = use;
++    e.def = def;
++    return e;
++  };
++  if (w == 0xd503201fu) return set(0, 0);  // NOP
++  // Data processing, immediate.
++  if ((w & 0x1f800000u) == 0x12800000u) {  // move wide: MOVN / MOVZ write Rd, MOVK keeps the other bits
++    const uint32_t opc = (w >> 29) & 3;
++    if (opc == 1) return e;
++    return set(opc == 3 ? rd : 0, rd);
++  }
++  if ((w & 0x1f000000u) == 0x10000000u) return set(0, rd);       // ADR, ADRP
++  if ((w & 0x1f000000u) == 0x11000000u) return set(rn, rd);      // ADD/SUB immediate
++  if ((w & 0x1f800000u) == 0x12000000u) return set(rn, rd);      // logical immediate
++  if ((w & 0x1f800000u) == 0x13000000u) {                        // bitfield: BFM keeps the bits it does not insert
++    const uint32_t opc = (w >> 29) & 3;
++    if (opc == 3) return e;
++    return set(rn | (opc == 1 ? rd : 0), rd);
++  }
++  if ((w & 0x7fa00000u) == 0x13800000u) return set(rn | rm, rd);  // EXTR
++  // Data processing, register.
++  if ((w & 0x1f000000u) == 0x0a000000u) return set(rn | rm, rd);   // logical shifted register
++  if ((w & 0x1f000000u) == 0x0b000000u) return set(rn | rm, rd);   // ADD/SUB shifted and extended register
++  if ((w & 0x1fe00000u) == 0x1a000000u) return set(rn | rm, rd);   // ADC/SBC
++  if ((w & 0x1fe00000u) == 0x1a800000u) return set(rn | rm, rd);   // CSEL, CSINC, CSINV, CSNEG
++  if ((w & 0x7fe00000u) == 0x1ac00000u) return set(rn | rm, rd);   // two-source (shifts, division, CRC32, PACGA)
++  if ((w & 0x1f000000u) == 0x1b000000u) return set(rn | rm | ra, rd);  // three-source (MADD, SMADDL, UMULH ...)
++  // Loads and stores of general registers (V = 0).
++  if ((w & 0x3f000000u) == 0x18000000u) {                          // LDR (literal)
++    return (w >> 30) == 3 ? e : set(0, rd);                        // PRFM (literal) stays unknown
++  }
++  const uint32_t size = w >> 30, opc = (w >> 22) & 3;
++  const bool single = (w & 0x3f000000u) == 0x39000000u || (w & 0x3f000000u) == 0x38000000u;
++  if (single) {
++    uint32_t extra_use = 0, extra_def = 0;
++    if ((w & 0x3f000000u) == 0x38000000u) {
++      if ((w & 0x00200000u) == 0) {                                // unscaled, post-, pre-index, unprivileged (imm9)
++        if ((w & 0x400u) != 0) extra_def = rn;                     // post/pre-index write the base back
++      } else if (((w >> 10) & 3) == 2) {                           // register offset
++        extra_use = rm;
++      } else {
++        return e;                                                  // atomics, pointer-authenticated loads
++      }
++    }
++    const bool is_store = opc == 0;
++    const bool is_load = opc == 1 || (opc >= 2 && size <= 1) || (size == 2 && opc == 2);
++    if (!is_store && !is_load) return e;                           // PRFM and unallocated
++    return set(rn | extra_use | (is_store ? rd : 0), (is_load ? rd : 0) | extra_def);
++  }
++  if ((w & 0x3e000000u) == 0x28000000u) {                          // LDP/STP/LDNP/STNP, LDPSW (general registers)
++    if (size == 3) return e;
++    const bool is_load = (w & 0x00400000u) != 0;
++    const uint32_t wb_def = (((w >> 23) & 3) == 1 || ((w >> 23) & 3) == 3) ? rn : 0;  // post-index, pre-index
++    return is_load ? set(rn, rd | ra | wb_def) : set(rn | rd | ra, wb_def);
++  }
++  return e;
++}
++
++// X0-X30 dead at pc (bit n = X<n>), from at most kScanLimit words, all in pc's page and below end_pc. *scan_end is the address after the last
++// word read (the guest range the answer depends on). Straight-line only: stops at the first unknown instruction (branches included).
++inline uint32_t DeadGuestRegsAt(GuestAddr pc, GuestAddr end_pc, GuestAddr* scan_end) {
++  constexpr unsigned kScanLimit = 16;
++  uint32_t undecided = 0x7fffffffu, dead = 0;
++  const GuestAddr page = pc >> 12;
++  *scan_end = pc;
++  for (unsigned n = 0; n < kScanLimit && pc < end_pc && (pc >> 12) == page && undecided != 0; n++, pc += 4) {
++    const uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    *scan_end = pc + 4;
++    const IntInsnEffect e = ClassifyIntInsn(w);
++    if (!e.known) break;
++    undecided &= ~e.use;  // read first: live
++    const uint32_t d = e.def & undecided;
++    dead |= d;
++    undecided &= ~d;
++  }
++  return dead;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REG_LIVENESS_H_
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index cae4f7e..2e81dd0 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -164,6 +164,17 @@ inline bool LiteBulkMemEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0151): region exits skip the stores of guest registers that are dead at the exit target (see arm64_to_x86_64/reg_liveness.h).
++// 1 = on unless BERBERIS_LITE_DEAD_REGS=off (property berberis.lite_dead_regs=off); LiteTranslateParams::lite_dead_regs 2 = also without
++// allow_dispatch (tests), 0 = off.
++inline int LiteDeadRegsMode() {
++  static const int mode = []() {
++    static const ConfigStr config("BERBERIS_LITE_DEAD_REGS", "berberis.lite_dead_regs");
++    return (config.get() != nullptr && strcmp(config.get(), "off") == 0) ? 0 : 1;
++  }();
++  return mode;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

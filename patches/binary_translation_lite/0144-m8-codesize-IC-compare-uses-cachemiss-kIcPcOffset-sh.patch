@@ -1,0 +1,859 @@
+From b46ea0fb8e2abcbdc758f4a8b473053dbfccc8d8 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:45 +0100
+Subject: [PATCH] m8: codesize (IC compare uses cachemiss kIcPcOffset, shared
+ miss jump kept)
+
+---
+ cpu_emulation/assembler/Android.bp            |   1 +
+ .../include/berberis/assembler/machine_code.h |   3 +-
+ .../include/berberis/assembler/recovery_map.h | 200 ++++++++++++++++++
+ cpu_emulation/assembler/machine_code.cc       |   7 +-
+ cpu_emulation/assembler/recovery_map_test.cc  |  92 ++++++++
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../lite_translate_region_codesize_tests.cc   | 196 +++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 125 ++++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |  20 +-
+ 9 files changed, 627 insertions(+), 18 deletions(-)
+ create mode 100644 cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+ create mode 100644 cpu_emulation/assembler/recovery_map_test.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+
+diff --git a/cpu_emulation/assembler/Android.bp b/cpu_emulation/assembler/Android.bp
+index a86c625..1789e63 100644
+--- a/cpu_emulation/assembler/Android.bp
++++ b/cpu_emulation/assembler/Android.bp
+@@ -249,6 +249,7 @@ cc_test_library {
+         "assembler_test.cc",
+         "immediates_test.cc",
+         "machine_code_test.cc",
++        "recovery_map_test.cc",  // apklayer patch (r8 codesize)
+     ],
+     generated_sources: ["libberberis_assembler_test_gen_sources"],
+     static_libs: [
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index e378b63..f70345f 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -26,6 +26,7 @@
+ #include <type_traits>  // apklayer patch (loadtime)
+ 
+ #include "berberis/assembler/code_cost.h"
++#include "berberis/assembler/recovery_map.h"  // apklayer patch (r8 codesize)
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/forever_map.h"
+@@ -59,7 +60,7 @@ enum class RelocationType {
+   RelocHostSymbol,
+ };
+ 
+-using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
++// apklayer patch (r8 codesize): RecoveryMap is the chunked 8-byte-entry map of recovery_map.h (was ForeverMap<uintptr_t, uintptr_t>, 48 bytes per entry).
+ 
+ // Generated machine code for host architecture. Used by trampolines
+ // and JIT translator.
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+new file mode 100644
+index 0000000..210d93c
+--- /dev/null
++++ b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+@@ -0,0 +1,200 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r8 codesize): the pool's fault-address -> recovery-address map as sorted chunks of 8-byte entries.
++//
++// It was ForeverMap<uintptr_t, uintptr_t> = std::map: one 48-byte node (32 byte tree header + 16 byte pair) per guest load/store of the lite tier
++// (~5 per region, see MachineCode::PerformRelocations), i.e. ~240 bytes of heap per region, about half of the 460 bytes of code the region
++// itself takes. Here an entry is {low 32 bits of the fault address, low 32 bits of the recovery address} (8 bytes) in sorted vectors of up to
++// kChunkEntries entries, one chunk per run of addresses that share the high 32 bits. A pair whose two addresses differ in the high 32 bits (never
++// the case for a stub of the same region; kept for completeness) goes to a small ForeverMap. Lookups (a fault, rare) are two binary searches;
++// inserts at the end of the newest chunk (the usual case: regions are installed in ascending order within a lane) are a push_back.
++//
++// The interface is the subset of std::map the users need: find/end/it->second, operator[] (value or 0), insert_or_assign, size. NOT thread safe
++// (the code pool's mutex covers it, as it covered the std::map).
++
++#ifndef BERBERIS_ASSEMBLER_RECOVERY_MAP_H_
++#define BERBERIS_ASSEMBLER_RECOVERY_MAP_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "berberis/base/forever_map.h"
++
++namespace berberis {
++
++class RecoveryMap {
++ public:
++  // The result of find(): valid == false is end(). Behaves like a std::map const_iterator for `it != end()`, `it->first` and `it->second`.
++  struct Found {
++    uintptr_t first = 0;
++    uintptr_t second = 0;
++    bool valid = false;
++    const Found* operator->() const { return this; }
++    bool operator==(const Found& other) const { return valid == other.valid; }
++    bool operator!=(const Found& other) const { return valid != other.valid; }
++  };
++
++  RecoveryMap() = default;
++  RecoveryMap(const RecoveryMap&) = delete;
++  RecoveryMap& operator=(const RecoveryMap&) = delete;
++
++  Found end() const { return Found{}; }
++
++  Found find(uintptr_t fault) const {
++    if (!chunks_.empty()) {
++      const uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(fault) >> 32);
++      const uint32_t lo = static_cast<uint32_t>(fault);
++      const size_t index = ChunkFor(hi, lo);
++      if (index != kNone && chunks_[index].hi == hi) {
++        const std::vector<Entry>& v = chunks_[index].entries;
++        auto it = std::lower_bound(v.begin(), v.end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++        if (it != v.end() && it->fault == lo) {
++          return Found{fault, (static_cast<uintptr_t>(hi) << 32) | it->recovery, true};
++        }
++      }
++    }
++    auto it = far_.find(fault);
++    if (it != far_.end()) {
++      return Found{fault, it->second, true};
++    }
++    return Found{};
++  }
++
++  // The recovery address of `fault`, 0 if there is none (std::map::operator[] would insert).
++  uintptr_t operator[](uintptr_t fault) const {
++    const Found found = find(fault);
++    return found.valid ? found.second : 0;
++  }
++
++  size_t size() const { return count_ + far_.size(); }
++
++  void insert_or_assign(uintptr_t fault, uintptr_t recovery) {
++    const uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(fault) >> 32);
++    const uint32_t lo = static_cast<uint32_t>(fault);
++    if (hi != static_cast<uint32_t>(static_cast<uint64_t>(recovery) >> 32)) {
++      far_[fault] = recovery;
++      return;
++    }
++    const uint32_t rec_lo = static_cast<uint32_t>(recovery);
++    size_t index = chunks_.empty() ? kNone : ChunkFor(hi, lo);
++    if (index == kNone || chunks_[index].hi != hi) {
++      // No chunk of this high half holds or precedes `lo`: a new chunk after `index` (at the front for kNone), except that the first chunk of the
++      // same high half (whose first address is above `lo`) takes it.
++      const size_t next = index == kNone ? 0 : index + 1;
++      if (next < chunks_.size() && chunks_[next].hi == hi) {
++        index = next;  // lo is below the first entry of this chunk
++      } else {
++        index = InsertChunk(next, hi);
++      }
++    }
++    Chunk& chunk = chunks_[index];
++    std::vector<Entry>& v = chunk.entries;
++    auto it = std::lower_bound(v.begin(), v.end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++    if (it != v.end() && it->fault == lo) {
++      it->recovery = rec_lo;  // assign
++      return;
++    }
++    if (v.size() >= kChunkEntries) {
++      if (it == v.end()) {
++        // Appending to a full chunk (the ascending case): a fresh chunk for the new entry, no split (the full one stays 100% used).
++        index = InsertChunk(index + 1, hi);
++        chunks_[index].entries.push_back(Entry{lo, rec_lo});
++        chunks_[index].first = lo;
++        count_++;
++        hint_ = index;
++        return;
++      }
++      // Inserting inside a full chunk: split it in two halves, then insert into the half that covers `lo`.
++      const size_t mid = v.size() / 2;
++      const size_t new_index = InsertChunk(index + 1, hi);  // may reallocate chunks_: re-take the references
++      Chunk& low = chunks_[index];
++      Chunk& high = chunks_[new_index];
++      high.entries.assign(low.entries.begin() + mid, low.entries.end());
++      low.entries.resize(mid);
++      high.first = high.entries.front().fault;
++      if (lo >= high.first) {
++        index = new_index;
++      }
++      Chunk& target = chunks_[index];
++      auto pos = std::lower_bound(target.entries.begin(), target.entries.end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++      pos = target.entries.insert(pos, Entry{lo, rec_lo});
++      if (pos == target.entries.begin()) target.first = lo;
++      count_++;
++      hint_ = index;
++      return;
++    }
++    it = v.insert(it, Entry{lo, rec_lo});
++    if (it == v.begin()) chunk.first = lo;
++    count_++;
++    hint_ = index;
++  }
++
++ private:
++  struct Entry {
++    uint32_t fault;
++    uint32_t recovery;
++  };
++  static constexpr size_t kChunkEntries = 512;  // 4 KB of entries
++  static constexpr size_t kNone = ~size_t{0};
++
++  struct Chunk {
++    uint32_t hi = 0;
++    uint32_t first = 0;  // entries.front().fault (0 while empty)
++    std::vector<Entry> entries;
++  };
++
++  // The index of the last chunk whose (hi, first) is <= (hi, lo), kNone if there is none. chunks_ is sorted by (hi, first) and not empty.
++  size_t ChunkFor(uint32_t hi, uint32_t lo) const {
++    auto before_or_equal = [](const Chunk& c, uint32_t chi, uint32_t clo) { return c.hi < chi || (c.hi == chi && c.first <= clo); };
++    // The chunk of the previous insert or lookup first (ascending runs): it must cover (hi, lo), i.e. it is <= and the next one is above.
++    if (hint_ < chunks_.size() && before_or_equal(chunks_[hint_], hi, lo) &&
++        (hint_ + 1 == chunks_.size() || !before_or_equal(chunks_[hint_ + 1], hi, lo))) {
++      return hint_;
++    }
++    size_t low = 0;
++    size_t high = chunks_.size();  // the answer is in [low - 1, high - 1]; first index whose chunk is above (hi, lo)
++    while (low < high) {
++      const size_t mid = low + (high - low) / 2;
++      if (before_or_equal(chunks_[mid], hi, lo)) {
++        low = mid + 1;
++      } else {
++        high = mid;
++      }
++    }
++    return low == 0 ? kNone : low - 1;
++  }
++
++  size_t InsertChunk(size_t at, uint32_t hi) {
++    Chunk chunk;
++    chunk.hi = hi;
++    chunk.entries.reserve(kChunkEntries);
++    chunks_.insert(chunks_.begin() + static_cast<std::ptrdiff_t>(at), std::move(chunk));
++    return at;
++  }
++
++  std::vector<Chunk> chunks_;
++  size_t count_ = 0;
++  mutable size_t hint_ = 0;  // only an optimization; ChunkFor revalidates it
++  ForeverMap<uintptr_t, uintptr_t> far_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_ASSEMBLER_RECOVERY_MAP_H_
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index fb9c152..d0ed39e 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -73,9 +73,8 @@ void MachineCode::AsString(std::string* result, InstructionSize insn_size) const
+ 
+ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
+   // apklayer patch (loadtime): the recovery points of a region (one per guest load/store of the lite tier, ~5 per region, ascending: the
+-  // relocations are in emission order) are inserted with the position after the previous one as the hint (amortised O(1)) instead of a
+-  // full descent of the pool's map (millions of entries) each, under the pool mutex. First hint: end() (right for the common ascending case).
+-  RecoveryMap::iterator recovery_hint = recovery_map != nullptr ? recovery_map->end() : RecoveryMap::iterator();  // nullptr: tests without recovery points
++  // relocations are in emission order) are inserted in a map of millions of entries under the pool mutex. apklayer patch (r8 codesize): the map
++  // (recovery_map.h) remembers the chunk of the previous insert, so an ascending run is a push_back; nullptr: tests without recovery points.
+   for (const auto& rel : relocations_) {
+     switch (rel.type) {
+       case RelocationType::RelocAbsToDisp32: {
+@@ -90,7 +89,7 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+         uintptr_t start = std::bit_cast<uintptr_t>(code);
+         uintptr_t fault_addr = start + rel.pc;
+         uintptr_t recovery_addr = start + rel.data;
+-        recovery_hint = std::next(recovery_map->insert_or_assign(recovery_hint, fault_addr, recovery_addr));  // apklayer patch (loadtime)
++        recovery_map->insert_or_assign(fault_addr, recovery_addr);  // apklayer patch (loadtime, r8 codesize)
+         break;
+       }
+       case RelocationType::RelocChainSite: {
+diff --git a/cpu_emulation/assembler/recovery_map_test.cc b/cpu_emulation/assembler/recovery_map_test.cc
+new file mode 100644
+index 0000000..6e96684
+--- /dev/null
++++ b/cpu_emulation/assembler/recovery_map_test.cc
+@@ -0,0 +1,92 @@
++// apklayer patch (r8 codesize): RecoveryMap (recovery_map.h) against a std::map reference, for ascending, descending and interleaved inserts,
++// overwrites, several high halves and pairs that differ in the high half.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <map>
++
++#include "berberis/assembler/recovery_map.h"
++
++namespace berberis {
++
++namespace {
++
++void ExpectSame(const RecoveryMap& map, const std::map<uintptr_t, uintptr_t>& ref, uintptr_t probe_step) {
++  EXPECT_EQ(map.size(), ref.size());
++  for (const auto& [fault, recovery] : ref) {
++    auto it = map.find(fault);
++    ASSERT_TRUE(it != map.end()) << std::hex << fault;
++    EXPECT_EQ(it->second, recovery);
++    EXPECT_EQ(map[fault], recovery);
++    // the neighbours that are not in the map are not found
++    if (ref.count(fault + 1) == 0) EXPECT_TRUE(map.find(fault + 1) == map.end());
++    if (fault >= probe_step && ref.count(fault - probe_step) == 0) EXPECT_TRUE(map.find(fault - probe_step) == map.end());
++  }
++  EXPECT_TRUE(map.find(0) == map.end());
++  EXPECT_EQ(map[0x12345], 0u);
++}
++
++TEST(RecoveryMap, EmptyFindsNothing) {
++  RecoveryMap map;
++  EXPECT_TRUE(map.find(0x80001000) == map.end());
++  EXPECT_EQ(map.size(), 0u);
++}
++
++TEST(RecoveryMap, AscendingFillsChunksAndFindsEverything) {
++  RecoveryMap map;
++  std::map<uintptr_t, uintptr_t> ref;
++  for (uintptr_t i = 0; i < 5000; i++) {
++    const uintptr_t fault = 0x80000000u + i * 16 + 4;
++    map.insert_or_assign(fault, fault + 0x1000);
++    ref[fault] = fault + 0x1000;
++  }
++  ExpectSame(map, ref, 16);
++}
++
++TEST(RecoveryMap, DescendingAndInterleavedInsertsKeepOrder) {
++  RecoveryMap map;
++  std::map<uintptr_t, uintptr_t> ref;
++  for (uintptr_t i = 3000; i > 0; i--) {  // descending
++    const uintptr_t fault = 0x90000000u + i * 8;
++    map.insert_or_assign(fault, fault + 0x40);
++    ref[fault] = fault + 0x40;
++  }
++  for (uintptr_t i = 0; i < 3000; i++) {  // four lanes advancing in turn, each ascending
++    for (uintptr_t lane = 0; lane < 4; lane++) {
++      const uintptr_t fault = 0xA0000000u + lane * 0x100000 + i * 12 + 1;
++      map.insert_or_assign(fault, fault + 0x20);
++      ref[fault] = fault + 0x20;
++    }
++  }
++  ExpectSame(map, ref, 8);
++}
++
++TEST(RecoveryMap, OverwriteKeepsOneEntry) {
++  RecoveryMap map;
++  map.insert_or_assign(0x80000010, 0x80000100);
++  map.insert_or_assign(0x80000010, 0x80000200);
++  EXPECT_EQ(map.size(), 1u);
++  EXPECT_EQ(map[0x80000010], 0x80000200u);
++}
++
++TEST(RecoveryMap, SeveralHighHalvesAndFarPairs) {
++  RecoveryMap map;
++  std::map<uintptr_t, uintptr_t> ref;
++  const uintptr_t bases[] = {0x7f0000000000u, 0x7f0100000000u, 0x00000000F0000000u, 0x7e0000000000u};
++  for (uintptr_t base : bases) {
++    for (uintptr_t i = 0; i < 700; i++) {
++      const uintptr_t fault = base + 0x1000 + i * 24;
++      map.insert_or_assign(fault, fault + 0x500);
++      ref[fault] = fault + 0x500;
++    }
++  }
++  const uintptr_t far_fault = 0x10000000u;  // recovery in another high half: kept in the side map
++  map.insert_or_assign(far_fault, 0x7f0000000000u + 0x20);
++  ref[far_fault] = 0x7f0000000000u + 0x20;
++  ExpectSame(map, ref, 24);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 47df07c..7b03abf 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -111,6 +111,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+         "arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc",  // apklayer patch (0195)
+         "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
++        "arm64_to_x86_64/lite_translate_region_codesize_tests.cc",  // apklayer patch (r8 codesize)
+         "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_fp_fast_tests.cc",  // apklayer patch (0227)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+new file mode 100644
+index 0000000..042ff8d
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -0,0 +1,196 @@
++// apklayer patch (r8 codesize): size and behaviour of the three code-size switches.
++//   berberis.lite_cold_fwd_unchecked  forward cold exits (taken forward conditional branches) carry no pending-signals test (13 bytes each)
++//   berberis.lite_ic_miss_share       the miss path of the indirect inline caches is one installed stub (~130 bytes per region with a BR/BLR exit)
++//   berberis.lite_recovery_pc_split   a memory access' recovery stub for a pc above 4 GB: mov eax,lo32 + jmp (10 bytes) instead of movabs + jmp (15)
++// Every test compares the switch on against the switch off on the same guest code: same behaviour, fewer bytes.
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <ucontext.h>
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_cold_fwd_unchecked_override;
++extern std::atomic<int> g_lite_ic_miss_share_override;
++extern std::atomic<int> g_lite_recovery_pc_split_override;
++
++namespace {
++
++constexpr uint32_t kCbzX1Plus16 = 0xb4000081;  // cbz x1, +16
++constexpr uint32_t kAddX2 = 0x91000442;        // add x2, x2, #1
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kBrX1 = 0xd61f0020;         // br x1
++constexpr uint32_t kAddX1 = 0x91000421;
++constexpr uint32_t kAddX5 = 0x910004a5;
++constexpr uint32_t kAddX6 = 0x910004c6;
++constexpr uint32_t kAddX7 = 0x910004e7;
++constexpr uint32_t kLdrX2X0 = 0xf9400002;  // ldr x2, [x0]
++
++// `cmp byte [rbp+disp32], imm8` (80 bd disp32 imm8).
++int CountPendingCmp(const uint8_t* b, uint32_t size) {
++  int n = 0;
++  for (uint32_t i = 0; i + 7 <= size; ++i) {
++    if (b[i] == 0x80 && b[i + 1] == 0xbd && b[i + 6] == static_cast<uint8_t>(kPendingSignalsPresent)) ++n;
++  }
++  return n;
++}
++
++class Arm64LiteCodeSizeTest : public ::testing::Test {
++ protected:
++  void TearDown() override {
++    g_lite_cold_fwd_unchecked_override = -1;
++    g_lite_ic_miss_share_override = -1;
++    g_lite_recovery_pc_split_override = -1;
++  }
++
++  // Guest code in a fresh mapping (its address is above 4 GB, as every real guest pc).
++  uint32_t* MapCode(const uint32_t* words, size_t n, uintptr_t hint = 0) {
++    void* p = mmap(reinterpret_cast<void*>(hint), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (hint != 0 ? MAP_FIXED_NOREPLACE : 0), -1, 0);
++    if (p == MAP_FAILED) return nullptr;
++    memcpy(p, words, n * 4);
++    maps_.push_back(p);
++    return static_cast<uint32_t*>(p);
++  }
++  ~Arm64LiteCodeSizeTest() override {
++    for (void* p : maps_) munmap(p, 4096);
++  }
++  std::vector<void*> maps_;
++};
++
++TEST_F(Arm64LiteCodeSizeTest, ForwardColdExitHasNoPendingTest) {
++  const uint32_t words[] = {kCbzX1Plus16, kAddX2, kNop};
++  uint32_t* code = MapCode(words, 3);
++  ASSERT_NE(code, nullptr);
++  const GuestAddr a = ToGuestAddr(code);
++  uint32_t size[2];
++  int cmps[2];
++  for (int on = 0; on < 2; on++) {
++    g_lite_cold_fwd_unchecked_override = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 12, .allow_dispatch = true, .allow_chaining = true, .hot_cold = true});
++    ASSERT_TRUE(success);
++    size[on] = machine_code.install_size();
++    cmps[on] = CountPendingCmp(machine_code.AddrAs<uint8_t>(0), machine_code.install_size());
++  }
++  EXPECT_LE(cmps[1], cmps[0]);
++  if (cmps[1] != cmps[0]) {
++    EXPECT_EQ(cmps[0] - cmps[1], 1);  // the one cold exit
++    EXPECT_LT(size[1], size[0]);
++  }
++  // Same behaviour, both ways of the branch (no chaining: the exits leave through the slot dispatch to the test's stop).
++  for (int on = 0; on < 2; on++) {
++    g_lite_cold_fwd_unchecked_override = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 12, .allow_dispatch = true, .allow_chaining = false, .hot_cold = true});
++    ASSERT_TRUE(success);
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    ThreadState state{};
++    state.cpu.x[1] = 0;  // taken: leaves at a + 16
++    TestingRunGeneratedCode(&state, host, a + 16);
++    EXPECT_EQ(state.cpu.insn_addr, a + 16);
++    EXPECT_EQ(state.cpu.x[2], 0u);
++    ThreadState state2{};
++    state2.cpu.x[1] = 1;  // not taken: add, falls out at a + 12
++    TestingRunGeneratedCode(&state2, host, a + 12);
++    EXPECT_EQ(state2.cpu.insn_addr, a + 12);
++    EXPECT_EQ(state2.cpu.x[2], 1u);
++  }
++}
++
++TEST_F(Arm64LiteCodeSizeTest, IndirectIcMissPathIsOneSharedStub) {
++  const uint32_t words[] = {kBrX1};
++  uint32_t* code = MapCode(words, 1);
++  ASSERT_NE(code, nullptr);
++  const GuestAddr a = ToGuestAddr(code);
++  uint32_t size[2];
++  for (int on = 0; on < 2; on++) {
++    g_lite_ic_miss_share_override = on;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 4, .allow_dispatch = true, .allow_chaining = true});
++    ASSERT_TRUE(success);
++    size[on] = machine_code.install_size();
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    for (int run = 0; run < 40; run++) {  // past the 16th miss: the fill call runs in the shared stub too
++      ThreadState state{};
++      state.cpu.x[1] = a + 4;
++      TestingRunGeneratedCode(&state, host, a + 4);
++      EXPECT_EQ(state.cpu.insn_addr, a + 4);
++    }
++  }
++  if (size[0] != size[1]) {  // the region has an inline cache (RegionChains active): the miss body is gone from it
++    EXPECT_LT(size[1] + 100, size[0]);
++  }
++}
++
++// The recovery stubs of loads in a region at a pc above 4 GB, with the register stores of 4 modified registers in front of the second load.
++// Three copies (first sight stays inline, the second installs the shared tail, the third jumps to it) at pcs with different high halves and with
++// bit 31 of the low half set and clear; every fault must exit at the faulting load's own 64-bit pc with the registers stored.
++TEST_F(Arm64LiteCodeSizeTest, RecoveryStubKeepsTheFullPcAboveFourGb) {
++  static uintptr_t g_rip;
++  struct sigaction sa = {}, old_sa = {};
++  sa.sa_sigaction = [](int, siginfo_t*, void* raw) {
++    auto* context = static_cast<ucontext_t*>(raw);
++    g_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++    if (g_rip == 0) {
++      signal(SIGSEGV, SIG_DFL);
++      return;
++    }
++    context->uc_mcontext.gregs[REG_RIP] = g_rip;
++  };
++  sa.sa_flags = SA_SIGINFO;
++  sigemptyset(&sa.sa_mask);
++  ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa), 0);
++
++  const uint32_t words[] = {kAddX1, kAddX5, kAddX6, kAddX7, kLdrX2X0};
++  const uintptr_t hints[] = {0, 0x0000'5a5a'8000'0000ull, 0x0000'6b6b'1234'0000ull, 0};
++  uint32_t sizes_on[4] = {}, size_off = 0;
++  for (int on = 1; on >= 0; on--) {
++    g_lite_recovery_pc_split_override = on;
++    for (int i = 0; i < 4; i++) {
++      uint32_t* code = MapCode(words, 5, hints[i]);
++      if (code == nullptr) continue;
++      const GuestAddr a = ToGuestAddr(code);
++      MachineCode machine_code;
++      auto [success, stop_pc] = TryLiteTranslateRegion(a, &machine_code, LiteTranslateParams{.end_pc = a + 20, .allow_dispatch = false, .stub_dedup = true});
++      ASSERT_TRUE(success);
++      if (on) sizes_on[i] = machine_code.install_size(); else size_off = machine_code.install_size();
++      HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++      ThreadState state{};
++      state.cpu.x[0] = 0x10;  // never mapped
++      state.cpu.x[1] = 41;
++      state.cpu.x[5] = 5;
++      g_rip = 0;
++      TestingRunGeneratedCode(&state, host, a + 16);
++      ASSERT_NE(g_rip, 0u);
++      EXPECT_EQ(state.cpu.insn_addr, a + 16) << "copy " << i << " on=" << on;  // the full 64-bit pc of the ldr
++      EXPECT_EQ(state.cpu.x[1], 42u);
++      EXPECT_EQ(state.cpu.x[5], 6u);
++    }
++  }
++  sigaction(SIGSEGV, &old_sa, nullptr);
++  if (sizes_on[3] != 0 && size_off != 0) {
++    EXPECT_LT(sizes_on[3] + 4, size_off);  // the shared copy: mov eax + jmp (10 bytes) against movabs + jmp32 (15) before the 4 stores
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 3f161d1..de36c1d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -22,6 +22,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <string>  // apklayer patch (r8 codesize)
+ 
+ #include "berberis/assembler/machine_code.h"  // apklayer patch (0129)
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0150)
+@@ -345,6 +346,31 @@ void LiteTranslator::EmitRecoveryExits() {
+       // apklayer patch (0167): the pc is set first (the tail below preserves rax) so the rest, the register stores, the mirror and the
+       // exit, is the same bytes for every site with the same state and is shared (ShareTail, jump form).
+       fp_dirty_ = exit.fp_dirty;
++      if (RecoveryPcSplitEnabled() && exit.pc > 0xFFFFFFFFull && (exit.pc >> 32) <= 0x7FFFFFFFull) {
++        // apklayer patch (r8 codesize): a guest pc above 4 GB cost a 10 byte movabs per site; the site now loads only its low half (`mov eax, imm32`,
++        // 5 bytes, zero extended) and the shared tail starts with the rebuild of the high half: ror rax,32 ; add rax,hi ; ror rax,32 (14 bytes, run
++        // only after a fault; rax = hi:lo since the low half is 0 after the first ror and `add imm32` takes hi < 2^31 sign extended). The key of the
++        // shared tail then includes hi, which is the same for nearly every pc of a library. Site: 5 + 5 (jmp) = 10 bytes instead of 15.
++        // A tail that stays inline (first sight, or one with a fixup) is cut and emitted in the old form below: inline the old form is 9 bytes smaller.
++        const uint32_t begin = as_.pc();
++        as_.Movl(as_.rax, static_cast<uint32_t>(exit.pc));
++        const uint32_t split_tail = as_.pc();
++        as_.Rorq(as_.rax, int8_t{32});
++        as_.Addq(as_.rax, static_cast<int32_t>(exit.pc >> 32));
++        as_.Rorq(as_.rax, int8_t{32});
++        StoreMappedRegs(exit.modified, exit.lazy);
++        EmitStoreSimdDirty(exit.simd_dirty);
++        EmitMxcsrToFpsrMirror();
++        EmitExitGeneratedCode(&as_, as_.rax);
++        if (ShareTail(split_tail, /* call_form */ false)) {
++          continue;
++        }
++        std::string key;
++        if (!as_.StubFingerprint(begin, &key)) {
++          continue;  // has a fixup (a pool load) or cost records: cannot be cut, the split form stays inline
++        }
++        as_.TruncateStub(begin);  // falls through to the old form
++      }
+       as_.Movq(as_.rax, exit.pc);
+       const uint32_t tail = as_.pc();
+       StoreMappedRegs(exit.modified, exit.lazy);
+@@ -391,7 +417,7 @@ void LiteTranslator::EmitRecoveryExits() {
+     as_.Bind(exit.label);
+     for (size_t j = k + 1; j < cold_exits_.size(); j++) {
+       const ColdExit& other = cold_exits_[j];
+-      if (!other.realized && !emitted[j] && other.target == exit.target && other.finish_nzcv == exit.finish_nzcv &&
++      if (!other.realized && !emitted[j] && other.target == exit.target && other.backward == exit.backward && other.finish_nzcv == exit.finish_nzcv &&
+           other.facts == exit.facts && other.fp_dirty == exit.fp_dirty && other.modified == exit.modified && other.simd_dirty == exit.simd_dirty &&
+           other.lazy.bits == exit.lazy.bits && other.lazy.values == exit.lazy.values) {
+         as_.Bind(other.label);
+@@ -414,7 +440,7 @@ void LiteTranslator::EmitRecoveryExits() {
+       if (!ShareTail(prefix, /* call_form */ true)) {
+         as_.TruncateStub(as_.pc() - 1);  // the ret
+       }
+-      EmitExitDispatch(exit.target, /* check_pending_signals */ true, exit.facts);  // apklayer patch (0163)
++      EmitExitDispatch(exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize)
+       continue;
+     }
+     if (exit.finish_nzcv != 0) {
+@@ -424,7 +450,7 @@ void LiteTranslator::EmitRecoveryExits() {
+     EmitStoreSimdDirty(exit.simd_dirty);  // apklayer patch (0125)
+     fp_dirty_ = exit.fp_dirty;
+     EmitMxcsrToFpsrMirror();
+-    EmitExitDispatch(exit.target, /* check_pending_signals */ true, exit.facts);  // apklayer patch (0163)
++    EmitExitDispatch(exit.target, /* check_pending_signals */ exit.backward || !ColdFwdUncheckedEnabled(), exit.facts);  // apklayer patch (0163, r8 codesize)
+   }
+   in_cold_exits_ = false;
+   // apklayer patch (0158): the BL prefixes' "shadow stack full" case (forget all frames, plain exit), out of line so the push path falls through.
+@@ -583,6 +609,33 @@ bool LiteTranslator::FwdChainUncheckedEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r8 codesize): see EmitRecoveryExits. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_recovery_pc_split_override{-1};
++
++bool LiteTranslator::RecoveryPcSplitEnabled() {
++  int override_value = g_lite_recovery_pc_split_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_RECOVERY_PC_SPLIT", "berberis.lite_recovery_pc_split");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (r8 codesize): see lite_translator.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_cold_fwd_unchecked_override{-1};
++
++bool LiteTranslator::ColdFwdUncheckedEnabled() {
++  if (!FwdChainUncheckedEnabled()) return false;  // 0195 off (switch or test override): the old form everywhere
++  int override_value = g_lite_cold_fwd_unchecked_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_COLD_FWD_UNCHECKED", "berberis.lite_cold_fwd_unchecked");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (r6 regionio): see lite_translator.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_backcond_override{-1};
+ 
+@@ -845,7 +898,9 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+     EmitIndirectDispatch(&as_, as_.rax);
+     return;
+   }
+-  if (ic_miss_ == nullptr) {
++  // apklayer patch (r8 codesize): the shared miss stub (installed once) when this region may use it; else the region's own copy (ic_miss_).
++  const uintptr_t shared_miss = (params_.stub_dedup && !as_.relocatable() && !as_.twin()) ? SharedIcMissStub() : 0;
++  if (shared_miss == 0 && ic_miss_ == nullptr) {
+     ic_miss_ = as_.MakeLabel();
+   }
+   as_.Movq(as_.rcx, std::bit_cast<uint64_t>(entry));
+@@ -853,7 +908,11 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+   for (uint32_t w = 0; w < ways && w < kMaxIcWays; w++) {
+     Assembler::Label* next = (w + 1 < ways) ? as_.MakeLabel() : ic_miss_;
+     as_.Cmpq(as_.rax, {.base = as_.rcx, .disp = static_cast<int32_t>(kIcPcOffset + 8 * w)});  // apklayer patch (r8 cachemiss)
+-    as_.Jcc(Condition::kNotEqual, *next);
++    if (w + 1 == ways && shared_miss != 0) {
++      as_.Jcc32(Condition::kNotEqual, shared_miss);  // apklayer patch (r8 codesize): 6 bytes instead of 2, the 130 byte body is not repeated
++    } else {
++      as_.Jcc(Condition::kNotEqual, *next);
++    }
+     if (stats) {  // apklayer patch (0230): count the hit of way w (BERBERIS_IC_STATS=on only); rdx is scratch at an exit
+       as_.Movq(as_.rdx, reinterpret_cast<uint64_t>(&ic_stats::g_hits[w]));
+       as_.Addq({.base = as_.rdx}, int32_t{1});
+@@ -878,13 +937,11 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+ // function clobbers the scratch registers and every xmm, none of which is live at an exit; rax is kept across the call). The residence stays
+ // "inside generated code": a host signal arriving during the call is only queued, as in any other generated code, and the dispatch below
+ // tests the pending flag. The function takes only the RegionChains mutex, never the translation-cache lock.
+-void LiteTranslator::EmitIndirectIcMiss() {
+-  if (ic_miss_ == nullptr) {
+-    return;
+-  }
++// apklayer patch (r8 codesize): the body of the miss path (entry: rax = pc, rcx = entry; ends in the generic dispatch), shared by the region's own copy
++// (EmitIndirectIcMiss) and the installed stub (SharedIcMissStub). Position independent: only absolute addresses and its own labels.
++void LiteTranslator::EmitIcMissBody(x86_64::Assembler& as_, bool stats) {
+   Assembler::Label* generic = as_.MakeLabel();
+-  as_.Bind(ic_miss_);
+-  if (IcStatsEnabled()) {
++  if (stats) {
+     // apklayer patch (0230): count the miss (BERBERIS_IC_STATS=on only). Same call sequence as the fill below; rax and rcx are kept.
+     as_.Movq(as_.rdi, as_.rax);
+     as_.Movq(as_.rsi, as_.rcx);
+@@ -919,9 +976,55 @@ void LiteTranslator::EmitIndirectIcMiss() {
+   as_.Movq(as_.rsp, {.base = as_.rsp});
+   as_.Bind(generic);
+   EmitIndirectDispatch(&as_, as_.rax);
++}
++
++void LiteTranslator::EmitIndirectIcMiss() {
++  if (ic_miss_ == nullptr) {
++    return;
++  }
++  as_.Bind(ic_miss_);
++  EmitIcMissBody(as_, IcStatsEnabled());
+   ic_miss_ = nullptr;
+ }
+ 
++// apklayer patch (r8 codesize): test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_ic_miss_share_override{-1};
++
++bool LiteTranslator::IcMissShareEnabled() {
++  int override_value = g_lite_ic_miss_share_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_IC_MISS_SHARE", "berberis.lite_ic_miss_share");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// apklayer patch (r8 codesize): same pattern as SharedDispatchTailStub (installed once, 16 byte aligned, never freed).
++uintptr_t LiteTranslator::SharedIcMissStub() {
++  if (!IcMissShareEnabled() || IcStatsEnabled()) {
++    return 0;  // the statistics variant keeps the per-region copy (it names per-process counters, and is a diagnostic mode)
++  }
++  static std::atomic<uintptr_t> installed{0};
++  static std::atomic<bool> failed{false};
++  uintptr_t addr = installed.load(std::memory_order_acquire);
++  if (addr != 0 || failed.load(std::memory_order_relaxed)) {
++    return addr;
++  }
++  MachineCode mc;
++  x86_64::Assembler as(&mc);
++  EmitIcMissBody(as, /* stats */ false);
++  as.Finalize();
++  addr = LiteStubInstall(&mc, telemetry::CodeKind::kStubSharedTail);
++  if (addr == 0) {
++    failed.store(true, std::memory_order_relaxed);
++    return 0;
++  }
++  LiteStubTable::GetInstance()->stats()->installed++;
++  installed.store(addr, std::memory_order_release);  // a racing second installer only leaves one unused copy in the pool
++  return addr;
++}
++
+ // apklayer patch (0122): trial translation of an inlining candidate. The callee's first `body_insns` instructions (all but its RET) go through
+ // a fresh translator whose machine code is thrown away (as the failure path of TranslatePass does, nothing is finalized): an instruction the
+ // lite translator cannot handle, or one that ends the region, makes the call stay a normal BL instead of cutting the caller's region at the callee.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index ea2cd84..20b94c2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -346,6 +346,13 @@ class LiteTranslator {
+            ic_miss_ == nullptr;
+   }
+   static bool FwdChainUncheckedEnabled();  // apklayer patch (0195)  // apklayer patch (0163): facts = EntryFacts id at the exit
++  // apklayer patch (r8 codesize): the chain exit of a FORWARD cold exit (taken forward conditional branch) has no pending-signals test either (0195's
++  // argument: a forward exit cannot loop without passing a checked backward, indirect or call exit later; 13 bytes less per such stub).
++  // ON unless BERBERIS_LITE_COLD_FWD_UNCHECKED=off (property berberis.lite_cold_fwd_unchecked=off); also off when 0195's switch is off.
++  static bool ColdFwdUncheckedEnabled();
++  // apklayer patch (r8 codesize): a memory access' recovery stub for a guest pc above 4 GB loads the low half only and the shared tail rebuilds the high
++  // half (EmitRecoveryExits). ON unless BERBERIS_LITE_RECOVERY_PC_SPLIT=off (property berberis.lite_recovery_pc_split=off).
++  static bool RecoveryPcSplitEnabled();
+   // apklayer patch (r6 regionio): a conditional branch BACKWARD to a pc other than the region start does not end the region: it is emitted like a
+   // forward one (cold exit when taken, the fall-through, usually the loop exit, goes on in the same region). OFF unless
+   // BERBERIS_LITE_BACKCOND=on (property berberis.lite_backcond=on); needs hot_cold. A branch to the region start keeps ending the region (the
+@@ -489,15 +496,16 @@ class LiteTranslator {
+     if (joinable) snap = CaptureJoinSnap();
+     else ElideDeadStores(&modified, target);  // apklayer patch (0151): not for a join edge (the code at the target is reached with the full state)
+     const uint16_t facts = CurrentExitFacts();  // apklayer patch (0163): exits that differ in the facts they prove do not share a stub
++    const bool backward = target <= GetInsnAddr();  // apklayer patch (r8 codesize)
+     for (const ColdExit& exit : cold_exits_) {
+-      if (!exit.realized && exit.target == target && exit.facts == facts && exit.finish_nzcv == finish_nzcv && exit.fp_dirty == fp_dirty_ && exit.modified == modified &&
++      if (!exit.realized && exit.target == target && exit.backward == backward && exit.facts == facts && exit.finish_nzcv == finish_nzcv && exit.fp_dirty == fp_dirty_ && exit.modified == modified &&
+           exit.simd_dirty == simd_dirty_ && exit.lazy.bits == lazy.bits && exit.lazy.values == lazy.values &&
+           (!joinable || (exit.joinable && exit.snap == snap))) {
+         return exit.label;
+       }
+     }
+     Assembler::Label* label = as_.MakeLabel();
+-    cold_exits_.push_back({label, target, modified, fp_dirty_, finish_nzcv, simd_dirty_, lazy, facts});
++    cold_exits_.push_back({label, target, modified, fp_dirty_, finish_nzcv, simd_dirty_, lazy, facts, backward});
+     if (joinable) {
+       cold_exits_.back().joinable = true;
+       cold_exits_.back().snap = snap;
+@@ -517,6 +525,13 @@ class LiteTranslator {
+   bool ShareTail(uint32_t begin, bool call_form);
+   static uintptr_t SharedMirrorStub();
+   static uintptr_t SharedDispatchTailStub();
++  // apklayer patch (r8 codesize): the miss path of the indirect inline caches (EmitIndirectIcMiss: done test, budget countdown, every 16th miss the fill
++  // call, then the generic dispatch; ~130 bytes) installed ONCE per process and reached by `jne rel32` from the last way of every IC site, instead of
++  // one copy per region with a BR/BLR exit. Entered with rax = target pc, rcx = the site's entry, exactly as the inline copy. 0: not available (switch
++  // off, IC statistics on, pool refused): the region emits its own copy. BERBERIS_LITE_IC_MISS_SHARE=off (property berberis.lite_ic_miss_share=off).
++  static uintptr_t SharedIcMissStub();
++  static bool IcMissShareEnabled();
++  static void EmitIcMissBody(x86_64::Assembler& as_, bool stats);
+ 
+   // apklayer patch (0100): emits the region's shared dispatch tail (called at the end of EmitRecoveryExits; nothing if no exit used it).
+   void EmitDispatchTail();
+@@ -1452,6 +1467,7 @@ class LiteTranslator {
+     uint32_t simd_dirty;  // apklayer patch (0125)
+     LazySnapshot lazy;  // apklayer patch (0130)
+     uint16_t facts = 0;  // apklayer patch (0163): EntryFacts id at the branch
++    bool backward = false;  // apklayer patch (r8 codesize): target <= the branch's own address (BackBranchContinues): keeps the pending-signals test
+     // apklayer patch (0135): join edge state (see JoinSnap, JoinAtInsn). realized: the translation reached the target and bound the edge
+     // there; with join_label set the edge first runs a conversion stub (loads of the registers mapped since, lazy constants written out,
+     // dirty SIMD registers stored) and jumps to join_label.

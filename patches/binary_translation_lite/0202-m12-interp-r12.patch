@@ -1,0 +1,283 @@
+From 39a5580cf3ec8367628f6ee39f2a484a9b4754fe Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: interp-r12
+
+---
+ .../interpreter/arm64/interpreter-main.cc     | 23 +++++---
+ .../berberis/proxy_loader/intercept_filter.h  | 53 +++++++++++++++++++
+ proxy_loader/proxy_loader.cc                  | 16 ++++++
+ runtime_primitives/Android.bp                 |  2 +
+ runtime_primitives/intercept_filter_test.cc   | 44 +++++++++++++++
+ 5 files changed, 130 insertions(+), 8 deletions(-)
+ create mode 100644 proxy_loader/include/berberis/proxy_loader/intercept_filter.h
+ create mode 100644 runtime_primitives/intercept_filter_test.cc
+
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index 879ffb7..ceb1f36 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -100,7 +100,14 @@ struct BbThread {
+   __uint128_t aes[512][2];
+   uint8_t buf[32768];
+ };
+-thread_local BbThread t_bb;
++// apklayer patch (r12 interp): the trace buffers (48 KB: 32 KB of bytes and the 16 KB AES ring) are allocated on the thread's first trace record. As a plain
++// `thread_local BbThread` they were part of libberberis_arm64's TLS block, which glibc allocates and zeroes (memset of .tbss: 48 KB of RSS) for EVERY guest
++// thread that runs any code of the library, with tracing off as well. Now the block holds one pointer (8 bytes); trace output is unchanged.
++BbThread& ThisBb() {
++  static thread_local BbThread* p = nullptr;  // constant-initialised: no TLS guard, no destructor (the buffer lives to the end of the thread, as the fd did)
++  if (__builtin_expect(p == nullptr, 0)) p = new BbThread();
++  return *p;
++}
+ 
+ void FindRange() {
+   FILE* f = fopen("/proc/self/maps", "r");
+@@ -179,7 +186,7 @@ inline bool In(uint64_t a) {
+ }
+ // Called after each interpreted insn: pc before, state after.
+ void BbAfter(ThreadState* state, uint64_t pc, uint8_t insn_len) {
+-  BbThread& t = t_bb;
++  BbThread& t = ThisBb();
+   if (t.fd == -2) return;
+   if (t.after_svc) {  // the svc's result: a type-3 record with x8 = 0xffff and x0 = the return value
+     t.after_svc = false;
+@@ -245,7 +252,7 @@ void DumpMem(BbThread& t, uint64_t ptr, uint64_t len) {
+ // A memory region around a sent packet, read with process_vm_readv (unmapped pages skipped): type 3, x8 = 0xfffc: base, len, bytes.
+ // The report's plaintext (and the heap/stack around its buffer) is searched offline for what the report says about the device.
+ void DumpRegion(BbThread& t, uint64_t base, uint64_t len) {
+-  static thread_local uint8_t tmp[4096];
++  uint8_t tmp[4096];  // apklayer patch (r12 interp): on the stack (trace only), not 4 KB of every thread's TLS block
+   if (t.len > sizeof t.buf - 64) Flush(t);
+   Put(t, (0xfffcULL << 2) | 3);
+   Put(t, base);
+@@ -261,7 +268,7 @@ void DumpRegion(BbThread& t, uint64_t base, uint64_t len) {
+ }
+ // Before an insn at pc: an svc in a traced thread is recorded (type 3: x8, x0) and flushed, so the last syscalls survive a death.
+ void BbSvc(ThreadState* state, uint64_t pc) {
+-  BbThread& t = t_bb;
++  BbThread& t = ThisBb();
+   if (t.fd < 0) return;
+   uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+   if ((insn & 0xffffe000u) == 0x4e284000u && ((insn >> 12) & 1) <= 1 && ((insn >> 10) & 3) == 2) {  // AESE / AESD
+@@ -297,7 +304,7 @@ void BbSvc(ThreadState* state, uint64_t pc) {
+ // fast enough to reach a late event (PGR's download stall). Offsets as BERBERIS_TRACE_DUMP.
+ void BbDumpOnly(ThreadState* state, uint64_t pc) {
+   const BbCfg& c = Cfg();
+-  BbThread& t = t_bb;
++  BbThread& t = ThisBb();
+   if (!g_hi) {
+     if ((++t.any & 0xffff) == 1) FindRange();
+     return;
+@@ -323,7 +330,7 @@ void BbDump(ThreadState* state, uint64_t pc) {
+ }
+ void BbDumpRegs(ThreadState* state, uint64_t pc) {
+   {
+-    BbThread& t = t_bb;
++    BbThread& t = ThisBb();
+     EnsureOpen(t);
+     if (t.fd < 0) return;
+     if (t.len > sizeof t.buf - 400) Flush(t);
+@@ -340,11 +347,11 @@ void BbDumpRegs(ThreadState* state, uint64_t pc) {
+ // A signal pending at the top of the loop (a host fault queued by HandleHostSignal): registers, at most 50 per process.
+ void BbPending(ThreadState* state, uint64_t pc) {
+   static int n = 0;
+-  if (t_bb.fd >= 0 && n++ < 50) BbDumpRegs(state, pc);
++  if (ThisBb().fd >= 0 && n++ < 50) BbDumpRegs(state, pc);
+ }
+ // A memory fault in a traced thread: registers of the faulting insn (type 2, pc = the insn).
+ void BbFault(ThreadState* state, uint64_t pc) {
+-  if (t_bb.fd >= 0) BbDumpRegs(state, pc);
++  if (ThisBb().fd >= 0) BbDumpRegs(state, pc);
+ }
+ }  // namespace
+ 
+diff --git a/proxy_loader/include/berberis/proxy_loader/intercept_filter.h b/proxy_loader/include/berberis/proxy_loader/intercept_filter.h
+new file mode 100644
+index 0000000..20193e0
+--- /dev/null
++++ b/proxy_loader/include/berberis/proxy_loader/intercept_filter.h
+@@ -0,0 +1,53 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r12 interp): lock-free pre-filter of the intercepted-symbol map (proxy_loader.cc).
++//
++// berberis_HandleNotTranslated asks RestoreInterceptedGuestSymbol(pc), and TranslateRegion / EagerTranslateRegion ask IsInterceptedGuestSymbol(pc), for EVERY
++// region start; each took the process-wide proxy mutex and searched a std::map (a cache-missing walk of ~10 nodes), ~1.1 million times while Endfield loads
++// (on all translating threads, so the mutex was shared too). Nearly every pc is no intercepted symbol. A bit table (65536 bits = 8 KB, a Bloom filter with
++// one hash) says "certainly not" with one relaxed load: set before a symbol is wrapped, never cleared (the map never loses an entry), so a clear bit
++// proves the pc is not in the map. Off with BERBERIS_INTERCEPT_FILTER=off (property berberis.intercept_filter): every query takes the lock as before.
++
++#ifndef BERBERIS_PROXY_LOADER_INTERCEPT_FILTER_H_
++#define BERBERIS_PROXY_LOADER_INTERCEPT_FILTER_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++namespace berberis {
++
++class InterceptFilter {
++ public:
++  static constexpr size_t kBits = 1u << 16;
++
++  void Add(uint64_t pc) {
++    words_[Index(pc) >> 6].fetch_or(uint64_t{1} << (Index(pc) & 63), std::memory_order_release);
++  }
++  // False: pc was never added. True: maybe.
++  [[nodiscard]] bool MayContain(uint64_t pc) const {
++    return (words_[Index(pc) >> 6].load(std::memory_order_acquire) >> (Index(pc) & 63)) & 1;
++  }
++
++ private:
++  static size_t Index(uint64_t pc) { return static_cast<size_t>(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 48); }
++  std::atomic<uint64_t> words_[kBits / 64] = {};
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_PROXY_LOADER_INTERCEPT_FILTER_H_
+diff --git a/proxy_loader/proxy_loader.cc b/proxy_loader/proxy_loader.cc
+index 4a09865..5e0237d 100644
+--- a/proxy_loader/proxy_loader.cc
++++ b/proxy_loader/proxy_loader.cc
+@@ -20,13 +20,16 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstring>
+ #include <map>
+ #include <mutex>
+ #include <string>
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/proxy_loader/intercept_filter.h"
+ #include "berberis/proxy_loader/proxy_library_builder.h"
+ 
+ namespace berberis {
+@@ -87,12 +90,23 @@ std::map<GuestAddr, InterceptedSymbol>* GetInterceptedSymbols() {
+   return g_symbols;
+ }
+ 
++// apklayer patch (r12 interp): see intercept_filter.h.
++InterceptFilter g_intercept_filter;
++bool InterceptFilterEnabled() {
++  static const bool enabled = [] {
++    static const ConfigStr config("BERBERIS_INTERCEPT_FILTER", "berberis.intercept_filter");
++    return config.get() == nullptr || (strcmp(config.get(), "off") != 0 && strcmp(config.get(), "0") != 0);
++  }();
++  return enabled;
++}
++
+ }  // namespace
+ 
+ void InterceptGuestSymbol(GuestAddr addr,
+                           const char* library_name,
+                           const char* name,
+                           const char* proxy_prefix) {
++  g_intercept_filter.Add(addr);  // before the wrapper exists (apklayer patch (r12 interp))
+   std::lock_guard<std::mutex> guard(*ProxyMutex());
+ 
+   auto res = GetProxyLibraries()->insert({library_name, {}});
+@@ -107,12 +121,14 @@ void InterceptGuestSymbol(GuestAddr addr,
+ }
+ 
+ bool IsInterceptedGuestSymbol(GuestAddr pc) {
++  if (InterceptFilterEnabled() && !g_intercept_filter.MayContain(pc)) return false;  // apklayer patch (r12 interp)
+   std::lock_guard<std::mutex> guard(*ProxyMutex());
+   auto* symbols = GetInterceptedSymbols();
+   return symbols->find(pc) != symbols->end();
+ }
+ 
+ bool RestoreInterceptedGuestSymbol(GuestAddr pc) {
++  if (InterceptFilterEnabled() && !g_intercept_filter.MayContain(pc)) return false;  // apklayer patch (r12 interp)
+   std::lock_guard<std::mutex> guard(*ProxyMutex());
+ 
+   auto* symbols = GetInterceptedSymbols();
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index ab5dd60..b34b78c 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -172,6 +172,7 @@ cc_test_library {
+         "exec_region_anonymous_test.cc",
+         "exec_region_anonymous_try_test.cc",
+         "guest_code_region_test.cc",
++        "intercept_filter_test.cc",  // apklayer patch (r12 interp)
+         "slow_path_cache_test.cc",
+         "signal_queue_test.cc",
+         "table_of_tables_test.cc",
+@@ -179,6 +180,7 @@ cc_test_library {
+         "wrapper_fast_test.cc",  // apklayer patch (0206)
+     ],
+     header_libs: [
++        "libberberis_proxy_loader_headers",  // apklayer patch (r12 interp): intercept_filter_test.cc
+         "berberis_test_utils_headers",
+         "libberberis_guest_state_riscv64_headers",
+         "libberberis_runtime_primitives_headers",
+diff --git a/runtime_primitives/intercept_filter_test.cc b/runtime_primitives/intercept_filter_test.cc
+new file mode 100644
+index 0000000..78615a6
+--- /dev/null
++++ b/runtime_primitives/intercept_filter_test.cc
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/proxy_loader/intercept_filter.h"
++
++namespace berberis {
++namespace {
++
++// apklayer patch (r12 interp): a clear bit proves "never added" (no false negative); few false positives for a realistic number of symbols.
++TEST(InterceptFilter, NoFalseNegativesAndFewFalsePositives) {
++  static InterceptFilter filter;
++  EXPECT_FALSE(filter.MayContain(0x7000001000));
++  uint64_t pc = 0x7a00000000;
++  int added = 0;
++  for (uint64_t x = 0x12345; added < 2000; x = x * 6364136223846793005ull + 1442695040888963407ull) {
++    pc = 0x7a00000000 + ((x >> 20) & 0x3fffffc);
++    filter.Add(pc);
++    EXPECT_TRUE(filter.MayContain(pc));
++    added++;
++  }
++  int fp = 0;
++  for (uint64_t i = 0; i < 100000; i++) fp += filter.MayContain(0x7b00000000 + i * 4);
++  EXPECT_LT(fp, 100000 / 10);  // 2000 of 65536 bits set: ~3%
++}
++
++}  // namespace
++}  // namespace berberis

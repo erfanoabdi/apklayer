@@ -68,6 +68,9 @@ and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBo
 before 1.8 ignores a subproject's default_options cpp_args), not a patch.
 Build flags: upstream builds it with Meson's default buildtype (debug, -O0); meson.build builds it `debugoptimized` (-O2 -g), not a patch.
 
+## binary_translation rounds 7-13 (`patches/binary_translation_lite/`)
+234 patches, one per commit of the working copies (m7..m13), onto base `e3ca829` (build-22 tree); `git am` in `frameworks/libs/binary_translation`. Not in `patches/aosp/...` on purpose (that series misses patches 0209-0230 and rounds 1-6, which are only in `docs/wip/binary_translation-*.diff`). Default-ON switches added in rounds 12-14 (each `BERBERIS_<NAME>=off` restores the old code): LITE_SEL_ZR, LITE_ALU_SEL, LITE_CCMP_LIVE, LITE_TBZ_SIGN, ADAPTOR_RET, ADAPTOR_NOMIRROR, LITE_ATOMICS_LOGIMM, LITE_STORE_IMM, PENDING_FAST, CHEAP_PID, ABI_CHECK, INTERCEPT_FILTER, RET_SCAN=fast, TIER_GAPS, LITE_WIDE_CONST_STORE, POOL_REUSE (lanes,frag), TELEMETRY_TRANS_TIME; default OFF: YIELD_PAUSE, LITE_NEON_EXTRA, LITE_CYCLE_MERGE, LITE_EXIT_COMPACT, LITE_INLINE_CONT (+_MAX/_DEDUP), COUNTER_SLAB, HOT_DENSE, WRITE_ALIAS=rwx|lazy|pwrite, DEMAND_ORDER, SETTLE_INPLACE, LITE_RET_NOCHECK, LITE_ATOMICS_NOLOCK, TELEMETRY_HEAP/INTERP_TIME, GEARUP_BACKOFF_PCT. Test helpers: `tests/binary_translation/` (gametest.sh A/B script with spin watchdog, run-hosttests.sh).
+
 ## Robolectric (`patches/robolectric/`, external/robolectric)
 | Patch | Purpose |
 |---|---|

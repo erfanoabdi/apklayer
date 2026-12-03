@@ -1,0 +1,139 @@
+From acbaed1244a6a6ad3c2f18cc4f8341b233b1b08b Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:11 +0100
+Subject: [PATCH] 0181
+
+---
+ ...ite_translate_region_compact_exit_tests.cc | 88 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |  6 +-
+ .../lite_translator_constprop.inc             |  2 +-
+ 3 files changed, 94 insertions(+), 2 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+new file mode 100644
+index 0000000..3c69f67
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc
+@@ -0,0 +1,88 @@
++// apklayer patch (0181): compact exits. A guest pc above 4 GB is loaded at a region exit from the region's constant pool
++// (`mov rax, [rip + disp32]`, 7 bytes) instead of a 10-byte movabs; berberis.lite_compact_exit=off emits the movabs.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_compact_exit_override;
++
++namespace {
++
++alignas(64) const uint32_t kCode[] = {
++    0xd2800021,  // [0]  mov x1, #1
++    0x14000002,  // [4]  b +8 -> [12]
++    0xd503201f,  // [8]  nop
++    0xd503201f,  // [12] nop (stop)
++};
++
++// Offsets of `needle` (8 bytes) in the code.
++int CountValue(const uint8_t* bytes, uint32_t size, uint64_t needle, bool* preceded_by_movabs) {
++  int count = 0;
++  *preceded_by_movabs = false;
++  for (uint32_t i = 2; i + 8 <= size; ++i) {
++    if (memcmp(bytes + i, &needle, 8) == 0) {
++      ++count;
++      if (bytes[i - 2] == 0x48 && bytes[i - 1] == 0xb8) *preceded_by_movabs = true;
++    }
++  }
++  return count;
++}
++
++class Arm64LiteCompactExitTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_compact_exit_override = -1; }
++
++  // Translates, checks the pool, runs; returns the install size.
++  uint32_t Run(int mode, bool* movabs, int* count) {
++    g_lite_compact_exit_override = mode;
++    GuestAddr a = ToGuestAddr(kCode);
++    GuestAddr stop = a + 12;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        a, &machine_code, LiteTranslateParams{.end_pc = a + 8, .allow_dispatch = true, .allow_chaining = false});
++    EXPECT_TRUE(success);
++    *count = CountValue(machine_code.AddrAs<uint8_t>(0), machine_code.install_size(), stop, movabs);
++    const uint32_t size = machine_code.install_size();
++    HostCodeAddr host = GetDefaultCodePoolInstance()->Add(&machine_code);
++    ThreadState state;
++    state.cpu.insn_addr = a;
++    state.cpu.x[1] = 0;
++    TestingRunGeneratedCode(&state, AsHostCode(host), stop);
++    EXPECT_EQ(state.cpu.insn_addr, stop);
++    EXPECT_EQ(state.cpu.x[1], 1u);
++    return size;
++  }
++};
++
++TEST_F(Arm64LiteCompactExitTest, HighPcComesFromThePoolAndOffSwitchKeepsMovabs) {
++  if (ToGuestAddr(kCode) <= 0xFFFFFFFFULL) {
++    GTEST_SKIP() << "test code is below 4 GB: the 32-bit forms apply";
++  }
++  bool on_movabs = false;
++  bool off_movabs = false;
++  int on_count = 0;
++  int off_count = 0;
++  Run(1, &on_movabs, &on_count);
++  Run(0, &off_movabs, &off_count);
++  EXPECT_EQ(on_count, 1);  // exactly the pool entry (the exit target is used once or shared)
++  EXPECT_FALSE(on_movabs);
++  EXPECT_GE(off_count, 1);
++  EXPECT_TRUE(off_movabs);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 4e40f2b..d87c6a5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -251,10 +251,14 @@ class LiteTranslator {
+     if (imm <= 0xFFFFFFFFULL) {
+       as_.Movl(reg, static_cast<int32_t>(static_cast<uint32_t>(imm)));
+     } else {
+-      as_.Movq(reg, imm);
++      EmitMovImm64(reg, imm, /* allow_new */ false);  // apklayer patch (0181): a pooled value loads from the pool
+     }
+   }
+ 
++  // apklayer patch (0181): the 64-bit constant forms (see EmitMovImm64 in lite_translator.cc).
++  static bool CompactExitEnabled();
++  void EmitMovImm64(Register reg, uint64_t value, bool allow_new);
++  void EmitConstPool();
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+     Register imm_reg = AllocTempReg();
+     EmitMovImm(imm_reg, imm);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+index 051f732..940f9f6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_constprop.inc
+@@ -34,7 +34,7 @@
+ 
+   // Shortest flags-preserving constant load: Assembler::Movq(Register, int64_t) picks movl imm32 (zero-extends), movq sign-extended imm32 or movabs.
+   // No xor for zero (EFLAGS may be live).
+-  void ConstMovImm(Register dst, uint64_t v) { as_.Movq(dst, static_cast<int64_t>(v)); }
++  void ConstMovImm(Register dst, uint64_t v) { EmitMovImm64(dst, v, /* allow_new */ false); }  // apklayer patch (0181): pooled if the region has it
+ 
+   // `mov [rbp + offset], value` without a register and without touching EFLAGS: one 64-bit store of a sign-extended imm32, else two 32-bit stores.
+   void StoreConstSlot(int32_t offset, uint64_t value) {

@@ -1,0 +1,532 @@
+From 71485292cb90a947fac0d82c0fb2684aba9ed79a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0198
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../lite_translator/arm64_to_x86_64/gp_map.h  |  38 ++--
+ .../lite_translator/arm64_to_x86_64/gp_plan.h |  41 ++--
+ .../arm64_to_x86_64/lite_translate_region.cc  |  17 +-
+ .../lite_translate_region_scan_tests.cc       |  85 +++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   7 +-
+ .../arm64_to_x86_64/region_scan.h             | 179 ++++++++++++++++++
+ .../lite_translator/lite_translate_region.h   |   3 +
+ 8 files changed, 339 insertions(+), 32 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index d3190da..9fafc41 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -114,6 +114,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_vex_tests.cc",  // apklayer patch (0183)
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
++        "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+     ],
+     header_libs: [
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+index e5a0dd8..a8a159d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_map.h
+@@ -34,6 +34,7 @@ struct GpPlanScore {
+   unsigned first[32] = {};  // instruction index of the first use (tie break: earlier wins, the old order)
+   unsigned sp_accesses = 0;
+   unsigned n = 0;           // current instruction index
++  void SpAccess() { sp_accesses++; }
+ 
+   // reg 0-30: x register; 31: SP when sp_ok, else ZR (ignored).
+   void Use(unsigned reg, bool sp_ok = false) {
+@@ -46,7 +47,9 @@ struct GpPlanScore {
+ };
+ 
+ // Counts the general registers an instruction word names. Fields only, no semantics.
+-inline void ScoreGpInsn(uint32_t w, GpPlanScore* s) {
++// apklayer patch (0198): a template over the sink (Use(reg, sp_ok), SpAccess()), shared by the direct scan and RegionScan's record.
++template <class Sink>
++inline void ScoreGpInsnT(uint32_t w, Sink* s) {
+   const unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
+   if ((w & 0x0A000000u) == 0x08000000u) {  // loads and stores (bits 27 set, 25 clear)
+     const bool vec = (w & 0x04000000u) != 0;
+@@ -55,7 +58,7 @@ inline void ScoreGpInsn(uint32_t w, GpPlanScore* s) {
+       return;
+     }
+     s->Use(rn, true);
+-    if (rn == 31) s->sp_accesses++;
++    if (rn == 31) s->SpAccess();
+     if (!vec) {
+       s->Use(rd);
+       if ((w & 0x3A000000u) == 0x28000000u) s->Use((w >> 10) & 31);        // pair: Rt2
+@@ -89,18 +92,10 @@ inline void ScoreGpInsn(uint32_t w, GpPlanScore* s) {
+   if ((w & 0xFC000000u) == 0x94000000u) { s->Use(30); return; }            // BL writes x30
+ }
+ 
+-// Returns the plan (bit r = x register r, bit 31 = SP) for a region starting at pc when it uses more guest registers than `pool` (the host
+-// registers a permanent mapping can take); 0 = no plan (everything fits: first come first served is already optimal, or pool is 0).
+-inline uint32_t PlanGpMap(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
+-  constexpr unsigned kScanLimit = 256;
+-  if (pool == 0 || pool >= 32) return 0;
+-  GpPlanScore s;
+-  const GuestAddr first_page = pc >> 12;
+-  for (; s.n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; s.n++, pc += 4) {
+-    uint32_t w = *ToHostAddr<const uint32_t>(pc);
+-    ScoreGpInsn(w, &s);
+-    if (EndsRegionScan(w)) break;
+-  }
++inline void ScoreGpInsn(uint32_t w, GpPlanScore* s) { ScoreGpInsnT(w, s); }
++
++// apklayer patch (0198): the pick of PlanGpMap from the counts (the part after the scan).
++inline uint32_t PickGpMap(const GpPlanScore& s, unsigned pool) {
+   unsigned used = 0;
+   for (unsigned r = 0; r < 32; r++) used += s.count[r] != 0;
+   if (used <= pool) return 0;
+@@ -123,6 +118,21 @@ inline uint32_t PlanGpMap(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
+   return plan;
+ }
+ 
++// Returns the plan (bit r = x register r, bit 31 = SP) for a region starting at pc when it uses more guest registers than `pool` (the host
++// registers a permanent mapping can take); 0 = no plan (everything fits: first come first served is already optimal, or pool is 0).
++inline uint32_t PlanGpMap(GuestAddr pc, GuestAddr end_pc, unsigned pool) {
++  constexpr unsigned kScanLimit = 256;
++  if (pool == 0 || pool >= 32) return 0;
++  GpPlanScore s;
++  const GuestAddr first_page = pc >> 12;
++  for (; s.n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; s.n++, pc += 4) {
++    uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    ScoreGpInsn(w, &s);
++    if (EndsRegionScan(w)) break;
++  }
++  return PickGpMap(s, pool);
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_MAP_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h
+index c78e43f..8ff5ed3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/gp_plan.h
+@@ -19,11 +19,13 @@ namespace berberis {
+ 
+ // Adds the general registers (index 0-30; 31 = the SP slot) the instruction word names to score[32]. xzr operands are not counted; the base
+ // register of a load/store and the source of ADD/SUB (immediate) are SP when 31.
+-inline void ScoreGpOperands(uint32_t w, unsigned score[32]) {
++// apklayer patch (0198): the field decode is a template over the sink (add(r) per operand), shared by the direct scan and RegionScan's record.
++template <class Add>
++inline void ScoreGpOperandsT(uint32_t w, Add&& add) {
+   auto gp = [&](unsigned r) {
+-    if (r < 31) score[r]++;
++    if (r < 31) add(r);
+   };
+-  auto gp_or_sp = [&](unsigned r) { score[r]++; };  // 31 is the SP slot
++  auto gp_or_sp = [&](unsigned r) { add(r); };  // 31 is the SP slot
+   const unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
+   switch ((w >> 25) & 15) {
+     case 8:
+@@ -83,19 +85,13 @@ inline void ScoreGpOperands(uint32_t w, unsigned score[32]) {
+   }
+ }
+ 
+-// Bit g (31 = SP) of the result: guest register g is one of the max_regs most used in the scan, with at least kMinScore operand uses; ties go
+-// to the lower number. The scan covers up to kScanLimit words of the first page, it stops after a RET or BR (a B or BL is scanned on: the
+-// translator follows forward branches and inlines leaf calls). 0 = no hot register (the allocator then keeps first-use order).
+-inline uint32_t PlanGpHot(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
+-  constexpr unsigned kScanLimit = 256;
++inline void ScoreGpOperands(uint32_t w, unsigned score[32]) {
++  ScoreGpOperandsT(w, [&](unsigned r) { score[r]++; });
++}
++
++// apklayer patch (0198): the pick of PlanGpHot from the operand counts.
++inline uint32_t PickGpHot(const unsigned score[32], unsigned max_regs) {
+   constexpr unsigned kMinScore = 3;
+-  unsigned score[32] = {};
+-  const GuestAddr first_page = pc >> 12;
+-  for (unsigned n = 0; n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; n++, pc += 4) {
+-    uint32_t w = *ToHostAddr<const uint32_t>(pc);
+-    ScoreGpOperands(w, score);
+-    if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u) break;  // RET, BR
+-  }
+   uint32_t mask = 0;
+   for (unsigned pick = 0; pick < max_regs; pick++) {
+     unsigned best = 32, best_score = kMinScore - 1;
+@@ -111,6 +107,21 @@ inline uint32_t PlanGpHot(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
+   return mask;
+ }
+ 
++// Bit g (31 = SP) of the result: guest register g is one of the max_regs most used in the scan, with at least kMinScore operand uses; ties go
++// to the lower number. The scan covers up to kScanLimit words of the first page, it stops after a RET or BR (a B or BL is scanned on: the
++// translator follows forward branches and inlines leaf calls). 0 = no hot register (the allocator then keeps first-use order).
++inline uint32_t PlanGpHot(GuestAddr pc, GuestAddr end_pc, unsigned max_regs) {
++  constexpr unsigned kScanLimit = 256;
++  unsigned score[32] = {};
++  const GuestAddr first_page = pc >> 12;
++  for (unsigned n = 0; n < kScanLimit && pc < end_pc && (pc >> 12) == first_page; n++, pc += 4) {
++    uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    ScoreGpOperands(w, score);
++    if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u) break;  // RET, BR
++  }
++  return PickGpHot(score, max_regs);
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_GP_PLAN_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 72eda29..9a12d1a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -22,6 +22,7 @@
+ #include <cstdio>   // apklayer patch (0114)
+ #include <cstdlib>  // apklayer patch (0114)
+ #include <cstring>  // apklayer patch (0114)
++#include <memory>   // apklayer patch (0198)
+ #include <mutex>    // apklayer patch (0184)
+ #include <tuple>
+ #include <unordered_map>  // apklayer patch (0184)
+@@ -634,14 +635,26 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+         ? params.xmm_map_force
+         : PlanXmmMap(start_pc, params.end_pc, params.enable_xmm_alu ? params.xmm_map_regs : 4, params.enable_xmm_alu);  // apklayer patch (0137)
+   }
++  // apklayer patch (0198): ONE decode of the region's first words for the plans below and the dead-register scans of the passes (the old
++  // scans each decoded them again). Off with berberis.region_scan=off. Heap, not stack: 256 records of 28 bytes.
++  std::unique_ptr<RegionScan> region_scan;
++  params.region_scan = nullptr;  // never a scan of another call
++  if (LiteRegionScanEnabled()) {
++    region_scan = std::make_unique<RegionScan>(start_pc, params.end_pc);
++    if (region_scan->valid()) params.region_scan = region_scan.get();
++  }
+   // apklayer patch (0178): the guest registers that get the (few) permanent host registers: by use count in the region (0: none planned).
+   if (params.enable_gp_plan && params.enable_reg_mapping && params.gp_plan_mask == 0) {
++    const unsigned pool = Allocator<x86_64::Assembler::Register>().PermanentFree();
+     params.gp_plan_mask = params.gp_plan_force != 0 ? params.gp_plan_force
+-                                                    : PlanGpMap(start_pc, params.end_pc, Allocator<x86_64::Assembler::Register>().PermanentFree());
++                          : params.region_scan != nullptr ? params.region_scan->PlanGpMap(pool)  // apklayer patch (0198)
++                                                          : PlanGpMap(start_pc, params.end_pc, pool);
+   }
+   // apklayer patch (0182): the guest registers that get the host registers without a REX prefix (0: no plan, first-use order).
+   if (params.enable_rex_aware && params.gp_hot_mask == 0) {
+-    params.gp_hot_mask = params.gp_hot_force != 0 ? params.gp_hot_force : PlanGpHot(start_pc, params.end_pc, 4);
++    params.gp_hot_mask = params.gp_hot_force != 0 ? params.gp_hot_force
++                         : params.region_scan != nullptr ? params.region_scan->PlanGpHot(4)  // apklayer patch (0198)
++                                                         : PlanGpHot(start_pc, params.end_pc, 4);
+   }
+   // apklayer patch (0139): loops stay in the region unless berberis.lite_loops=off (then only the old, non-profiled case). A region whose
+   // guest code has no branch to its own start (RegionBranchesToStart, a cheap scan of the encodings) skips the probing passes: it is
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
+new file mode 100644
+index 0000000..476df61
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_scan_tests.cc
+@@ -0,0 +1,85 @@
++// apklayer patch (0198): RegionScan (region_scan.h) must give exactly the answers of the direct scans PlanGpMap, PlanGpHot and
++// DeadGuestRegsAt. The corpus is the encodings of the sibling tests plus pseudo-random words (a fixed LCG), over several start addresses,
++// end_pc values, pools and register counts.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <initializer_list>
++
++#include "berberis/guest_state/guest_addr.h"
++
++#include "region_scan.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kCorpus[] = {
++    0xd503201f, 0xd28000a9, 0xf2800029, 0x8b0a0120, 0xa9bf7bfd, 0xf9400000 | 11, 0xd4000001, 0xb5000062, 0x8b020021, 0xf94007e1,
++    0xf9000be3, 0x91000421, 0xf9000401, 0xa9bf7bfd, 0x58000001, 0x14000010, 0x3dc00022, 0xd65f03c0, 0xd61f0000, 0xd63f0000,
++    0x54000040, 0x54800040, 0x34000041, 0x36000041, 0x94000010, 0x1b037c41, 0x9ac20c20, 0x1a820020, 0xb8607841, 0x38200841,
++};
++
++alignas(4096) uint32_t g_code[2048];
++
++uint32_t Next(uint32_t* state) {
++  *state = *state * 1664525u + 1013904223u;
++  return *state;
++}
++
++void FillCode(uint32_t seed, unsigned ret_at) {
++  uint32_t st = seed;
++  for (unsigned i = 0; i < 2048; i++) {
++    uint32_t r = Next(&st);
++    g_code[i] = (r & 0x40000000u) ? kCorpus[(r >> 8) % (sizeof(kCorpus) / sizeof(kCorpus[0]))] : Next(&st);
++  }
++  if (ret_at < 2048) g_code[ret_at] = 0xd65f03c0;
++}
++
++void Compare(unsigned first, unsigned count_words) {
++  const GuestAddr start = ToGuestAddr(&g_code[first]);
++  const GuestAddr end = start + 4ull * count_words;
++  RegionScan scan(start, end);
++  ASSERT_TRUE(scan.valid());
++  for (unsigned pool : {0u, 1u, 3u, 6u, 7u, 31u}) EXPECT_EQ(scan.PlanGpMap(pool), PlanGpMap(start, end, pool)) << first << " " << count_words << " " << pool;
++  for (unsigned regs : {1u, 4u}) EXPECT_EQ(scan.PlanGpHot(regs), PlanGpHot(start, end, regs)) << first << " " << count_words;
++  // Dead registers at every word of the window and at some outside it (those must be refused, not answered wrongly).
++  for (unsigned i = 0; i < count_words + 4 && first + i < 2048; i++) {
++    const GuestAddr pc = start + 4ull * i;
++    GuestAddr old_end = 0, new_end = 0;
++    const uint32_t old_dead = DeadGuestRegsAt(pc, end, &old_end);
++    uint32_t new_dead = 0;
++    if (scan.DeadGuestRegs(pc, end, &new_end, &new_dead)) {
++      EXPECT_EQ(new_dead, old_dead) << first << " " << count_words << " " << i;
++      EXPECT_EQ(new_end, old_end) << first << " " << count_words << " " << i;
++    }
++  }
++}
++
++TEST(LiteRegionScan, MatchesTheDirectScans) {
++  for (uint32_t seed = 1; seed <= 12; seed++) {
++    FillCode(seed, seed % 3 == 0 ? 200 + seed : 4096);
++    for (unsigned first : {0u, 1u, 7u, 100u, 700u, 1000u}) {
++      for (unsigned count : {1u, 5u, 40u, 255u, 256u, 300u, 600u}) {
++        if (first + count <= 2048) Compare(first, count);
++      }
++    }
++  }
++}
++
++TEST(LiteRegionScan, AnswersLongLivenessScansOnlyInsideAFullWindow) {
++  FillCode(99, 4096);
++  for (unsigned i = 0; i < 2048; i++) g_code[i] = 0xd2800000u | (i % 31);  // movz xN, #0: known, defs only
++  const GuestAddr start = ToGuestAddr(&g_code[0]);
++  RegionScan scan(start, start + 4 * 2048);
++  GuestAddr e = 0;
++  uint32_t d = 0;
++  EXPECT_TRUE(scan.DeadGuestRegs(start, start + 4 * 2048, &e, &d));
++  EXPECT_FALSE(scan.DeadGuestRegs(start + 4 * 250, start + 4 * 2048, &e, &d));  // 16 words run past the 256-word window
++  EXPECT_FALSE(scan.DeadGuestRegs(start, start + 4 * 1024, &e, &d));            // another end_pc
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 85bffe3..633cf3b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -57,6 +57,7 @@
+ #include "lite_simd_assembler.h"  // apklayer patch (0192)
+ #include "lite_simd_compact.h"  // apklayer patch (0192)
+ #include "reg_liveness.h"  // apklayer patch (0151)
++#include "region_scan.h"  // apklayer patch (0198)
+ #include "register_maintainer.h"
+ #include "simd_map.h"  // apklayer patch (0125)
+ #include "lite_vex.h"  // apklayer patch (0183)
+@@ -393,7 +394,11 @@ class LiteTranslator {
+     if (params_.lite_dead_regs == 0 || (params_.lite_dead_regs == 1 && !params_.allow_dispatch) || modified->none()) return;
+     if ((target & 3) != 0 || target < start_pc_ || target >= params_.end_pc || target >= GetInsnAddr() + 512) return;
+     GuestAddr scan_end = target;
+-    const uint32_t dead = DeadGuestRegsAt(target, params_.end_pc, &scan_end);
++    uint32_t dead = 0;
++    // apklayer patch (0198): from the region's decoded records when they cover the target, else the direct scan.
++    if (params_.region_scan == nullptr || !params_.region_scan->DeadGuestRegs(target, params_.end_pc, &scan_end, &dead)) {
++      dead = DeadGuestRegsAt(target, params_.end_pc, &scan_end);
++    }
+     std::bitset<kNumSlots> dead_slots;
+     for (unsigned i = 0; i < kNumGuestRegs && i < 31; i++) dead_slots[i] = ((dead >> i) & 1) != 0;
+     if ((*modified & dead_slots).none()) return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
+new file mode 100644
+index 0000000..a3e7c42
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/region_scan.h
+@@ -0,0 +1,179 @@
++/*
++ * apklayer patch (0198): RegionScan, one decode of the guest words at the start of a region, shared by the cheap scans.
++ *
++ * TryLiteTranslateRegion used to read and decode the same words once per scan: PlanGpMap (256 words), PlanGpHot (256 words) and, per region
++ * exit, DeadGuestRegsAt (16 words each, 0151). RegionScan decodes each word of the window ONCE into a compact record (the use/def masks of
++ * ClassifyIntInsn, the operand lists of the two planners, the two stop flags) and the scans become loops over the records. The decoders are
++ * not copied: the records are filled by the same templates the direct scans run (ScoreGpInsnT, ScoreGpOperandsT, ClassifyIntInsn), so the
++ * results are equal by construction (the tests compare record scans with the direct ones on a corpus). The window is the guest code from
++ * start_pc, in start_pc's page, below end_pc, up to kMaxInsns words, and it ends after the first RET/BR/BLR (where PlanGpHot stops).
++ * A scan that needs words beyond the window (the 16-word liveness scan running past a truncated window) returns "no answer" and the caller
++ * runs the old scan. berberis.region_scan=off (env BERBERIS_REGION_SCAN=off) never builds a RegionScan: the old scans run unchanged.
++ */
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGION_SCAN_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGION_SCAN_H_
++
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++#include "gp_map.h"
++#include "gp_plan.h"
++#include "reg_liveness.h"
++#include "simd_map.h"
++
++namespace berberis {
++
++inline bool LiteRegionScanEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_REGION_SCAN", "berberis.region_scan");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++struct RegionInsn {
++  uint32_t word;
++  uint32_t use;       // ClassifyIntInsn: X<n> read
++  uint32_t def;       // ClassifyIntInsn: X<n> fully written
++  uint8_t map_use[5];   // PlanGpMap operands (0-30, 31 = SP), map_n valid
++  uint8_t hot_use[5];   // PlanGpHot operands (0-31), hot_n valid
++  uint8_t map_n;
++  uint8_t hot_n;
++  uint8_t flags;
++  static constexpr uint8_t kKnown = 1;       // ClassifyIntInsn knows the word
++  static constexpr uint8_t kEndsMap = 2;     // EndsRegionScan(word)
++  static constexpr uint8_t kEndsHot = 4;     // RET or BR
++  static constexpr uint8_t kSpAccess = 8;    // a load/store based on SP (PlanGpMap)
++};
++
++class RegionScan {
++ public:
++  static constexpr unsigned kMaxInsns = 256;
++
++  // Decodes the window. Reads guest code like the old scans (ToHostAddr). valid() is false when a record could not hold an operand list.
++  RegionScan(GuestAddr start_pc, GuestAddr end_pc) : base_(start_pc), end_pc_(end_pc) {
++    GuestAddr pc = start_pc;
++    const GuestAddr first_page = pc >> 12;
++    bool stopped = false;
++    for (; n_ < kMaxInsns && pc < end_pc && (pc >> 12) == first_page; n_++, pc += 4) {
++      const uint32_t w = *ToHostAddr<const uint32_t>(pc);
++      RegionInsn& r = insn_[n_];
++      r.word = w;
++      const IntInsnEffect e = ClassifyIntInsn(w);
++      r.use = e.use;
++      r.def = e.def;
++      r.flags = e.known ? RegionInsn::kKnown : 0;
++      if (EndsRegionScan(w)) r.flags |= RegionInsn::kEndsMap;
++      const bool hot_end = (w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u;
++      if (hot_end) r.flags |= RegionInsn::kEndsHot;
++      MapSink map_sink{&r};
++      ScoreGpInsnT(w, &map_sink);
++      r.map_n = map_sink.n;
++      HotSink hot_sink{&r};
++      ScoreGpOperandsT(w, hot_sink);
++      r.hot_n = hot_sink.n;
++      if (map_sink.overflow || hot_sink.overflow) valid_ = false;
++      if (hot_end) {
++        n_++;
++        stopped = true;
++        break;
++      }
++    }
++    truncated_ = !stopped && n_ == kMaxInsns;
++  }
++
++  bool valid() const { return valid_; }
++  unsigned size() const { return n_; }
++  GuestAddr start() const { return base_; }
++  GuestAddr end_pc() const { return end_pc_; }
++  const RegionInsn& at(unsigned i) const { return insn_[i]; }
++
++  // The same result as PlanGpMap(start, end_pc, pool).
++  uint32_t PlanGpMap(unsigned pool) const {
++    if (pool == 0 || pool >= 32) return 0;
++    GpPlanScore s;
++    for (; s.n < n_; s.n++) {
++      const RegionInsn& r = insn_[s.n];
++      for (unsigned k = 0; k < r.map_n; k++) s.Use(r.map_use[k], true);
++      if ((r.flags & RegionInsn::kSpAccess) != 0) s.SpAccess();
++      if ((r.flags & RegionInsn::kEndsMap) != 0) break;
++    }
++    return PickGpMap(s, pool);
++  }
++
++  // The same result as PlanGpHot(start, end_pc, max_regs).
++  uint32_t PlanGpHot(unsigned max_regs) const {
++    unsigned score[32] = {};
++    for (unsigned i = 0; i < n_; i++) {
++      const RegionInsn& r = insn_[i];
++      for (unsigned k = 0; k < r.hot_n; k++) score[r.hot_use[k]]++;
++      if ((r.flags & RegionInsn::kEndsHot) != 0) break;
++    }
++    return PickGpHot(score, max_regs);
++  }
++
++  // The same result as DeadGuestRegsAt(pc, end_pc, scan_end). Returns false (nothing set) when the records cannot answer: pc outside the
++  // window, another end_pc, or the 16-word scan would run past a truncated window; the caller then runs DeadGuestRegsAt.
++  bool DeadGuestRegs(GuestAddr pc, GuestAddr end_pc, GuestAddr* scan_end, uint32_t* dead_out) const {
++    constexpr unsigned kLiveScanLimit = 16;  // = DeadGuestRegsAt's kScanLimit
++    if (end_pc != end_pc_ || pc < base_ || (pc & 3) != 0) return false;
++    const uint64_t first = (pc - base_) / 4;
++    if (first >= n_) return false;
++    unsigned idx = static_cast<unsigned>(first);
++    uint32_t undecided = 0x7fffffffu, dead = 0;
++    GuestAddr end = pc;
++    for (unsigned n = 0; n < kLiveScanLimit && pc < end_pc && undecided != 0; n++, pc += 4, idx++) {
++      if (idx >= n_) {
++        if (truncated_) return false;
++        break;  // the window ended at the page or end_pc, where the old scan stops too (RET/BR end it with a record, unknown)
++      }
++      const RegionInsn& r = insn_[idx];
++      end = pc + 4;
++      if ((r.flags & RegionInsn::kKnown) == 0) break;
++      undecided &= ~r.use;
++      const uint32_t d = r.def & undecided;
++      dead |= d;
++      undecided &= ~d;
++    }
++    *scan_end = end;
++    *dead_out = dead;
++    return true;
++  }
++
++ private:
++  struct MapSink {
++    RegionInsn* r;
++    uint8_t n = 0;
++    bool overflow = false;
++    void Use(unsigned reg, bool sp_ok = false) {
++      if (reg == 31 && !sp_ok) return;
++      if (n >= 5) { overflow = true; return; }
++      r->map_use[n++] = static_cast<uint8_t>(reg);
++    }
++    void SpAccess() { r->flags |= RegionInsn::kSpAccess; }
++  };
++  struct HotSink {
++    RegionInsn* r;
++    uint8_t n = 0;
++    bool overflow = false;
++    void operator()(unsigned reg) {
++      if (n >= 5) { overflow = true; return; }
++      r->hot_use[n++] = static_cast<uint8_t>(reg);
++    }
++  };
++
++  GuestAddr base_;
++  GuestAddr end_pc_;
++  unsigned n_ = 0;
++  bool truncated_ = false;
++  bool valid_ = true;
++  RegionInsn insn_[kMaxInsns];
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGION_SCAN_H_
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index c2cc969..c084b56 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -299,6 +299,9 @@ struct LiteTranslateParams {
+   bool enable_rex_aware = LiteRexAwareEnabled();
+   uint32_t gp_hot_force = 0;
+   uint32_t gp_hot_mask = 0;
++  // apklayer patch (0198): the one-decode scan of the region's first words (arm64_to_x86_64/region_scan.h), set by TryLiteTranslateRegion for
++  // the passes (null = the scans read the guest code themselves: berberis.region_scan=off, or a caller outside TryLiteTranslateRegion).
++  const class RegionScan* region_scan = nullptr;
+   // apklayer patch (0137): vector ALU forms on the mapped registers, and the widest mapping the planner may choose.
+   bool enable_xmm_alu = LiteXmmAluEnabled();
+   unsigned xmm_map_regs = LiteXmmMapRegs();

@@ -1,0 +1,28 @@
+From 16a4217225fd09cd51863397bfe46a4a5a42df25 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:52:44 +0100
+Subject: [PATCH] fix misplaced 0103 hunk in LockForGearUpTranslation
+
+---
+ runtime_primitives/translation_cache.cc | 8 --------
+ 1 file changed, 8 deletions(-)
+
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index c9a2e9a..41660f5 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -71,14 +71,6 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+ 
+ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+   std::lock_guard<std::mutex> lock(mutex_);
+-  // apklayer patch (0103): declared after the lock, so its destructor runs while the lock is still held. Publishes the region in RegionChains
+-  // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
+-  RegionChainsPublishScope chain_scope(pc,
+-                                       guest_size,
+-                                       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
+-                                       code.code,
+-                                       code.size);
+-
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry) {
+     // Entry could have been invalidated and erased.

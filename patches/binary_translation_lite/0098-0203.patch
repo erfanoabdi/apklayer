@@ -1,0 +1,251 @@
+From 970eb1da5be7b53c8dd352aa35875cdcd141fe60 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0203
+
+---
+ base/exec_region.cc                           | 99 +++++++++++++++++++
+ base/exec_region_test.cc                      | 33 +++++++
+ base/include/berberis/base/chain_sites.h      | 10 ++
+ .../arm64_to_x86_64/lite_translate_region.cc  |  5 +-
+ .../arm64_to_x86_64/lite_translator.h         |  1 +
+ .../runtime_primitives/region_chain.h         |  1 +
+ 6 files changed, 148 insertions(+), 1 deletion(-)
+
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index f49de02..b3b37c2 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -186,6 +186,105 @@ void ExecRegion::PatchU32Many(const PatchU32Item* items, size_t count, bool* ok)
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+ }
+ 
++// apklayer patch (0203): x86 rules this relies on (Intel SDM vol. 3, 8.1.1 and 8.1.3; AMD APM vol. 2, 7.3). (1) A store of 8 bytes aligned to
++// 8 is atomic for every other processor's data loads and instruction fetches of those bytes: a thread executing the site sees all of the
++// old bytes or all of the new ones, never a mix (PatchU32 relies on the weaker "within one cache line" guarantee of Intel P6+; here
++// the aligned form is used because AMD only promises atomicity inside an aligned 8-byte quantity). (2) Cross-modifying code is not
++// guaranteed to be seen by a thread that already fetched the old bytes; both the old (`jmp` to the next region, over the nop padding)
++// and the new form (nop, falling into the same padding) reach the same code, so a stale view is harmless, and no serialization is needed.
++bool ExecRegion::PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unchain) {
++#if defined(__x86_64__)
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(opcode_addr);
++  const uintptr_t word = addr & ~uintptr_t{7};
++  const unsigned shift = static_cast<unsigned>(addr - word);
++  if (shift > 3) {
++    return false;
++  }
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  const uintptr_t offset = word - it->first;
++  if (word < it->first || offset + 8 > it->second.size) {
++    return false;
++  }
++  if (!unchain && it->second.owner != getpid()) {
++    return false;
++  }
++  uint8_t bytes[5];
++  if (nop) {
++    static const uint8_t kNop5[5] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
++    memcpy(bytes, kNop5, 5);
++  } else {
++    bytes[0] = 0xe9;
++    memcpy(bytes + 1, &rel32, 4);
++  }
++  uint64_t mask = 0;
++  uint64_t bits = 0;
++  for (unsigned i = 0; i < 5; i++) {
++    mask |= uint64_t{0xff} << (8 * (shift + i));
++    bits |= uint64_t{bytes[i]} << (8 * (shift + i));
++  }
++  uint64_t* target = reinterpret_cast<uint64_t*>(it->second.write + offset);
++  uint64_t old = __atomic_load_n(target, __ATOMIC_RELAXED);
++  while (!__atomic_compare_exchange_n(target, &old, (old & ~mask) | bits, /* weak */ true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
++  }
++  return true;
++#else
++  (void)opcode_addr;
++  (void)nop;
++  (void)rel32;
++  (void)unchain;
++  return false;
++#endif
++}
++
++bool ExecRegion::FillNops(void* exec_addr, size_t size) {
++#if defined(__x86_64__)
++  if (size > 15) {
++    return false;
++  }
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  const uintptr_t offset = addr - it->first;
++  if (offset + size > it->second.size || it->second.owner != getpid()) {
++    return false;
++  }
++  static const uint8_t kNops[9][9] = {
++      {0},
++      {0x90},
++      {0x66, 0x90},
++      {0x0f, 0x1f, 0x00},
++      {0x0f, 0x1f, 0x40, 0x00},
++      {0x0f, 0x1f, 0x44, 0x00, 0x00},
++      {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00},
++      {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
++      {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
++  };
++  uint8_t* p = it->second.write + offset;
++  size_t left = size;
++  while (left > 0) {
++    const size_t n = left > 8 ? 8 : left;
++    memcpy(p, kNops[n], n);
++    p += n;
++    left -= n;
++  }
++  __atomic_thread_fence(__ATOMIC_RELEASE);
++  return true;
++#else
++  (void)exec_addr;
++  (void)size;
++  return false;
++#endif
++}
++
+ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
+   CHECK_LE(begin(), dst);
+   CHECK_GE(end(), dst + size);
+diff --git a/base/exec_region_test.cc b/base/exec_region_test.cc
+index f40d81d..1e9afa8 100644
+--- a/base/exec_region_test.cc
++++ b/base/exec_region_test.cc
+@@ -20,6 +20,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "berberis/base/chain_sites.h"  // apklayer patch (0203)
+ #include "berberis/base/exec_region.h"
+ #include "berberis/base/exec_region_anonymous.h"
+ 
+@@ -108,6 +109,38 @@ TEST(ExecRegion, WriteBulkAllSizesAndAlignments) {
+   exec.Free();
+ }
+ 
++// apklayer patch (0203): PatchJmp5 turns `jmp rel32` into the 5-byte nop and back with the neighbouring bytes kept; FillNops pads.
++TEST(ExecRegion, PatchJmp5NopAndBack) {
++  RegionChainingActiveFlag().store(true);
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(1);
++  std::vector<uint8_t> fill(64, 0xcc);
++  exec.Write(exec.begin(), fill.data(), fill.size());
++  uint8_t* site = const_cast<uint8_t*>(exec.begin()) + 8 + 3;  // opcode at offset 3 of its aligned word: the 5 bytes end at the word end
++  const uint8_t jmp[5] = {0xe9, 0x10, 0x00, 0x00, 0x00};
++  exec.Write(site, jmp, 5);
++  exec.Detach();  // keeps the alias registered
++  static const uint8_t kNop5[5] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
++  ASSERT_TRUE(ExecRegion::PatchJmp5(site, /* nop */ true, 0, /* unchain */ false));
++  EXPECT_EQ(0, std::memcmp(site, kNop5, 5));
++  EXPECT_EQ(0xcc, site[-1]);
++  EXPECT_EQ(0xcc, site[5]);
++  ASSERT_TRUE(ExecRegion::PatchJmp5(site, /* nop */ false, 0x12345678, /* unchain */ true));
++  const uint8_t back[5] = {0xe9, 0x78, 0x56, 0x34, 0x12};
++  EXPECT_EQ(0, std::memcmp(site, back, 5));
++  EXPECT_EQ(0xcc, site[-1]);
++  EXPECT_EQ(0xcc, site[5]);
++  // An opcode at offset 4 of its word would put the rel32 across the word: refused, nothing written.
++  EXPECT_FALSE(ExecRegion::PatchJmp5(site + 1, /* nop */ true, 0, /* unchain */ false));
++  EXPECT_EQ(0, std::memcmp(site, back, 5));
++  // FillNops: 7 bytes of nops after the site.
++  ASSERT_TRUE(ExecRegion::FillNops(site + 5, 7));
++  EXPECT_EQ(0x0f, site[5]);
++  EXPECT_EQ(0x1f, site[6]);
++  EXPECT_EQ(0xcc, site[12]);
++  EXPECT_FALSE(ExecRegion::FillNops(site + 5, 16));
++  exec.Free();
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 7d3d9d6..083c6f5 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -49,6 +49,16 @@ inline bool ChainBatchEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0203): a chain site that is the last instruction of its region, whose target code starts within 15 bytes after it, becomes a
++// 5-byte nop (the exit falls through, over nop padding, into the target). ON unless BERBERIS_CHAIN_FALLTHROUGH=off (berberis.chain_fallthrough=off).
++inline bool ChainFallthroughEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_CHAIN_FALLTHROUGH", "berberis.chain_fallthrough");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // True while the chaining registry (RegionChains) tracks publications. Starts as RegionChainingEnabled(); tests switch it on. Also read by
+ // ExecRegion::Detach (a write alias is kept for patching while it is true), so it must not be switched off once a region was chained.
+ inline std::atomic<bool>& RegionChainingActiveFlag() {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 9a12d1a..27ed5cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -29,6 +29,7 @@
+ #include <vector>  // apklayer patch (0165)
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"  // apklayer patch (0203)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/config_globals.h"  // apklayer patch (0114): ConfigStr (also reachable through lite_translate_region.h)
+@@ -199,7 +200,9 @@ bool LitePairXmmEnabled() {
+ }
+ 
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
++  translator->SetFallExit(ChainFallthroughEnabled() && translator->NoTrailingCode());  // apklayer patch (0203)
+   translator->ExitRegion(pc, /* check_pending_signals */ false);  // apklayer patch (0105): forward fall-through exit
++  translator->SetFallExit(false);
+   translator->EmitRecoveryExits();
+   translator->as()->Finalize();
+ }
+@@ -770,7 +773,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+       machine_code->install_size() != 0) {
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+-  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u);
++  const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u);
+   const uint64_t key = LiteRelocKey(start_pc, params, switches);
+   GuestAddr stop_pc;
+   if (cache->Find(key, start_pc, params, machine_code, &stop_pc)) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 633cf3b..f4b026e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -1290,6 +1290,7 @@ class LiteTranslator {
+   };
+   std::vector<PoolConst> const_pool_;
+   bool in_cold_exits_ = false;
++  bool fall_exit_ = false;  // apklayer patch (0203)
+   void NoteSpillLoad(int slot, Register reg) {
+     if (!success() || reg == no_register) return;
+     spill_loads_[spill_loads_next_++ % kSpillLoads] = {slot, reg};
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index a5c8c94..2542f8f 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -484,6 +484,7 @@ class RegionChains {
+         auto site = std::make_shared<Site>();
+         site->disp = pending[i].disp;
+         site->source = pc;  // apklayer patch (0187)
++        site->region_end = end;  // apklayer patch (0203)
+         if (pending[i].target_pc & kIndirectSiteFlag) {
+           // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
+           const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;

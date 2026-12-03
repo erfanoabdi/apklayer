@@ -1,0 +1,30 @@
+From 9d790231863b2b3c59a164d1c5664114f4e20ccf Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 14:52:38 +0100
+Subject: [PATCH] m8: initializer_list type in switch test
+
+---
+ .../arm64_to_x86_64/lite_translate_region_switch_tests.cc      | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+index bba0601..c382419 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_switch_tests.cc
+@@ -18,6 +18,7 @@
+ // synthetic guest memory; the translator is checked by running a 6-way switch through the real dispatch path (regions published in the
+ // TranslationCache) with the feature on and off, then with the table rewritten under the cached site (the guest-computed target must win).
+ 
++#include <initializer_list>
+ #include <gtest/gtest.h>
+ #include <sys/mman.h>
+ 
+@@ -282,7 +283,7 @@ TEST_F(Arm64LiteSwitchTableRunTest, WideIdiomEveryCaseOutOfRangeAndRewrittenTabl
+     image.Build();
+     ASSERT_TRUE(Translate(&image));
+     for (int round = 0; round < 2; round++) {
+-      for (uint64_t index : {0, 1, 2, 3, 4, 5, 6, 7, 255, 256, 0x100000001ull}) {
++      for (uint64_t index : std::initializer_list<uint64_t>{0, 1, 2, 3, 4, 5, 6, 7, 255, 256, 0x100000001ull}) {
+         const uint64_t low = index & 0xffffffffu;  // cmp w0: the low 32 bits select the case
+         EXPECT_EQ(Run(index), low < kCases ? low + 1 : 99) << "index " << index << " wide " << wide;
+       }

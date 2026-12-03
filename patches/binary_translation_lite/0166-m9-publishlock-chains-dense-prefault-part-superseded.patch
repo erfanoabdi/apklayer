@@ -1,0 +1,1250 @@
+From 1d441b30755d15a0af1e6a91c153e7e9798082a1 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:47:34 +0100
+Subject: [PATCH] m9: publishlock (chains+dense; prefault part superseded by
+ thpverify)
+
+---
+ base/include/berberis/base/chain_sites.h      |  20 ++
+ .../lite_translate_region_exec_tests.cc       | 301 ++++++++++++++++++
+ .../runtime_primitives/region_chain.h         | 162 +++++++++-
+ .../runtime_primitives/translation_cache.h    |   4 +
+ .../translation_dense_table.h                 | 247 +++++++++++++-
+ runtime_primitives/telemetry.cc               |   2 +
+ runtime_primitives/translation_cache.cc       |  26 ++
+ .../translation_dense_table_test.cc           | 217 +++++++++++++
+ 8 files changed, 976 insertions(+), 3 deletions(-)
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 0538a96..71058f2 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -49,6 +49,26 @@ inline bool ChainBatchEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (publish lock, round 9): the waiting sites of a republished target are patched AFTER the cache lock and the registry mutex are
++// released, in batches (RegionChains::DrainDeferred), instead of inside OnPublished. ON unless BERBERIS_CHAIN_DEFER=off (berberis.chain_defer=off).
++// Only lists longer than ChainDeferMinSites() are deferred (a short list is cheaper to patch in place); a batch is ChainDeferBatchSites() sites
++// per registry mutex hold. Tests change both (0 = defer every list).
++inline bool ChainDeferEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_CHAIN_DEFER", "berberis.chain_defer");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++inline std::atomic<size_t>& ChainDeferMinSites() {
++  static std::atomic<size_t> value{64};
++  return value;
++}
++inline std::atomic<size_t>& ChainDeferBatchSites() {
++  static std::atomic<size_t> value{256};
++  return value;
++}
++
+ // apklayer patch (0203): a chain site that is the last instruction of its region, whose target code starts within 15 bytes after it, becomes a
+ // 5-byte nop (the exit falls through, over nop padding, into the target). ON unless BERBERIS_CHAIN_FALLTHROUGH=off (berberis.chain_fallthrough=off).
+ inline bool ChainFallthroughEnabled() {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 95524b3..1e6bf31 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52747,6 +52747,307 @@ TEST_F(Arm64LiteRegionChainTest, NonChainableTargetKeepsSlotDispatch) {
+   cache->InvalidateGuestRange(code_start, code_start + 24);
+ }
+ 
++// apklayer patch (publish lock): the waiting sites of a republished target are patched after the cache lock is released (RegionChains::DrainDeferred).
++// kCallers regions `mov x1,#1; b B` (16 byte slots, stop stubs in the slot tails) all wait for B = `mov x2,#2` at the end of the array.
++constexpr int kDeferCallers = 200;
++alignas(64) static uint32_t g_defer_code[kDeferCallers * 4 + 8];
++
++class Arm64LiteRegionChainDeferTest : public Arm64LiteRegionChainTest {
++ protected:
++  void SetUp() override {
++    Arm64LiteRegionChainTest::SetUp();
++    for (int i = 0; i < kDeferCallers; i++) {
++      const int64_t b_index = i * 4 + 1;
++      const int64_t target_index = kDeferCallers * 4;
++      g_defer_code[i * 4 + 0] = 0xd2800021;  // mov x1, #1
++      g_defer_code[i * 4 + 1] = 0x14000000 | (static_cast<uint32_t>(target_index - b_index) & 0x3ffffff);  // b B
++      g_defer_code[i * 4 + 2] = 0xd503201f;
++      g_defer_code[i * 4 + 3] = 0xd503201f;
++    }
++    g_defer_code[kDeferCallers * 4 + 0] = 0xd2800042;  // mov x2, #2 (B)
++    g_defer_code[kDeferCallers * 4 + 1] = 0xd503201f;
++    g_defer_code[kDeferCallers * 4 + 2] = 0xd503201f;
++    min_before_ = ChainDeferMinSites().load();
++    ChainDeferMinSites().store(8);
++    RegionChains::DrainPausedForTesting().store(false);
++  }
++  void TearDown() override {
++    ChainDeferMinSites().store(min_before_);
++    RegionChains::DrainPausedForTesting().store(false);
++    RegionChains::GetInstance()->DrainDeferred();
++    TranslationCache::GetInstance()->InvalidateGuestRange(Base(), Base() + sizeof(g_defer_code));
++  }
++
++  static GuestAddr Base() { return ToGuestAddr(g_defer_code); }
++  static GuestAddr CallerPc(int i) { return Base() + i * 16; }
++  static GuestAddr BPc() { return Base() + kDeferCallers * 16; }
++
++  void PublishAllStops() {
++    for (int i = 0; i < kDeferCallers; i++) {
++      PublishStop(CallerPc(i) + 8);
++    }
++    PublishStop(BPc() + 4);
++  }
++
++  // Translates [pc, end_pc) after claiming the entry (the runtime's order); false when the entry is taken or the translation failed.
++  static bool TryPublish(GuestAddr pc, GuestAddr end_pc) {
++    auto* cache = TranslationCache::GetInstance();
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
++    if (entry == nullptr) {
++      return false;
++    }
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        pc, &machine_code, LiteTranslateParams{.end_pc = end_pc, .allow_dispatch = true, .allow_chaining = true});
++    if (!success) {
++      cache->AbandonTranslationAndUnlock(pc, entry);
++      return false;
++    }
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    cache->SetTranslatedAndUnlock(pc,
++                                  entry,
++                                  static_cast<uint32_t>(stop_pc - pc),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {host_code, machine_code.install_size()});
++    return true;
++  }
++
++  // A gear-up replacement of B's lite code by a new lite copy (the path of the background gear-up worker); false if B was invalidated meanwhile.
++  static bool GearUpB() {
++    auto* cache = TranslationCache::GetInstance();
++    HostCodeAddr lite = 0;
++    uint32_t guest_size = 0;
++    if (!cache->BeginBackgroundGearUp(BPc(), 0, &lite, &guest_size)) {
++      return false;
++    }
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        BPc(), &machine_code, LiteTranslateParams{.end_pc = BPc() + 4, .allow_dispatch = true, .allow_chaining = true});
++    if (!success) {
++      return false;
++    }
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    return cache->PublishGearUp(BPc(), lite, static_cast<uint32_t>(stop_pc - BPc()), GuestCodeEntry::Kind::kLiteTranslated,
++                                {host_code, machine_code.install_size()});
++  }
++
++  // Runs caller i from its start; with B chained (or dispatched) the run ends after B at B + 4.
++  void ExpectCallerRunsThroughB(int i) {
++    const HostCodeAddr host = TranslationCache::GetInstance()->GetHostCodePtr(CallerPc(i))->load();
++    state_.cpu.insn_addr = CallerPc(i);
++    state_.cpu.x[1] = 0;
++    state_.cpu.x[2] = 0;
++    TestingRunGeneratedCode(&state_, AsHostCode(host), BPc() + 4);
++    EXPECT_EQ(state_.cpu.insn_addr, BPc() + 4) << i;
++    EXPECT_EQ(state_.cpu.x[1], 1u) << i;
++    EXPECT_EQ(state_.cpu.x[2], 2u) << i;
++  }
++  // With B not chained to anything live the run stops at B.
++  void ExpectCallerStopsAtB(int i) {
++    const HostCodeAddr host = TranslationCache::GetInstance()->GetHostCodePtr(CallerPc(i))->load();
++    state_.cpu.insn_addr = CallerPc(i);
++    state_.cpu.x[1] = 0;
++    state_.cpu.x[2] = 0;
++    TestingRunGeneratedCode(&state_, AsHostCode(host), BPc());
++    EXPECT_EQ(state_.cpu.insn_addr, BPc()) << i;
++    EXPECT_EQ(state_.cpu.x[1], 1u) << i;
++    EXPECT_EQ(state_.cpu.x[2], 0u) << i;
++  }
++
++  size_t min_before_ = 64;
++};
++
++TEST_F(Arm64LiteRegionChainDeferTest, WaitingSitesAreChainedWhenThePublishingCallReturns) {
++  PublishAllStops();
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  auto before = RegionChains::GetInstance()->GetStats();
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  auto after = RegionChains::GetInstance()->GetStats();
++  if (after.refused != before.refused) {
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_EQ(after.deferred_lists, before.deferred_lists + 1);  // the list is longer than the test's threshold: patched by the drain
++  EXPECT_GE(after.deferred_sites, before.deferred_sites + kDeferCallers);
++  EXPECT_GE(after.deferred_batches, before.deferred_batches + 1);
++  EXPECT_EQ(after.live, before.live + kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  ExpectCallerRunsThroughB(0);
++  ExpectCallerRunsThroughB(kDeferCallers / 2);
++  ExpectCallerRunsThroughB(kDeferCallers - 1);
++}
++
++TEST_F(Arm64LiteRegionChainDeferTest, SmallBatchesAndTheSwitchOffGiveTheSameResult) {
++  PublishAllStops();
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  const size_t batch_before = ChainDeferBatchSites().load();
++  ChainDeferBatchSites().store(7);
++  auto before = RegionChains::GetInstance()->GetStats();
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  ChainDeferBatchSites().store(batch_before);
++  auto after = RegionChains::GetInstance()->GetStats();
++  if (after.refused != before.refused) {
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_GE(after.deferred_batches, before.deferred_batches + kDeferCallers / 7);
++  EXPECT_EQ(after.live, before.live + kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  // Threshold above the list size: the old in-place path, same state.
++  TranslationCache::GetInstance()->InvalidateGuestRange(BPc(), BPc() + 4);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++  ChainDeferMinSites().store(1000000);
++  auto mid = RegionChains::GetInstance()->GetStats();
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  auto inplace = RegionChains::GetInstance()->GetStats();
++  EXPECT_EQ(inplace.deferred_lists, mid.deferred_lists);
++  EXPECT_EQ(inplace.live, before.live + kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  ExpectCallerRunsThroughB(3);
++}
++
++// With the drain paused the state between the publication and the drain can be looked at: the sites are still on the dispatcher exit and the callers
++// still reach B through it. Resuming patches them.
++TEST_F(Arm64LiteRegionChainDeferTest, UnpatchedSitesAreCorrectUntilTheDrainRuns) {
++  PublishAllStops();
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  auto before = RegionChains::GetInstance()->GetStats();
++  RegionChains::DrainPausedForTesting().store(true);
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  auto paused = RegionChains::GetInstance()->GetStats();
++  EXPECT_EQ(paused.live, before.live);  // nothing patched yet
++  ExpectCallerStopsAtB(5);              // the exit goes through the dispatcher: the run ends at B's pc, nothing wrong runs
++  RegionChains::DrainPausedForTesting().store(false);
++  RegionChains::GetInstance()->DrainDeferred();
++  auto drained = RegionChains::GetInstance()->GetStats();
++  if (drained.refused != before.refused) {
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_EQ(drained.live, before.live + kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  ExpectCallerRunsThroughB(5);
++}
++
++// Invalidating B between the publication and the drain cancels the deferred work: the drain must not chain anything to the dead code.
++TEST_F(Arm64LiteRegionChainDeferTest, InvalidationBeforeTheDrainCancelsIt) {
++  PublishAllStops();
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  auto before = RegionChains::GetInstance()->GetStats();
++  RegionChains::DrainPausedForTesting().store(true);
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  TranslationCache::GetInstance()->InvalidateGuestRange(BPc(), BPc() + 4);
++  RegionChains::DrainPausedForTesting().store(false);
++  RegionChains::GetInstance()->DrainDeferred();
++  auto after = RegionChains::GetInstance()->GetStats();
++  EXPECT_EQ(after.live, before.live);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  PublishStop(BPc());  // B is now a stop stub (non-chainable): the callers stop at it
++  ExpectCallerStopsAtB(7);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, before.live);
++}
++
++// A gear-up replacement of B: until the drain the callers stay chained to the old (still correct) code; the drain moves them to the new code; an
++// invalidation of B in between unchains them at once (a stale chain must not outlive the invalidation).
++TEST_F(Arm64LiteRegionChainDeferTest, GearUpReplacementRechainsAndInvalidationUnchainsAtOnce) {
++  PublishAllStops();
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  auto before = RegionChains::GetInstance()->GetStats();
++  if (before.live < kDeferCallers) {
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  ExpectCallerRunsThroughB(1);
++  auto base = before;
++  RegionChains::DrainPausedForTesting().store(true);
++  ASSERT_TRUE(GearUpB());
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, base.live);  // still chained, to the old copy
++  ExpectCallerRunsThroughB(2);                                         // and the old copy is correct code
++  RegionChains::DrainPausedForTesting().store(false);
++  RegionChains::GetInstance()->DrainDeferred();
++  EXPECT_GE(RegionChains::GetInstance()->GetStats().deferred_sites, base.deferred_sites + kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, base.live);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);  // all chained to the new code now
++  ExpectCallerRunsThroughB(3);
++
++  RegionChains::DrainPausedForTesting().store(true);
++  ASSERT_TRUE(GearUpB());
++  TranslationCache::GetInstance()->InvalidateGuestRange(BPc(), BPc() + 4);
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, base.live - kDeferCallers);  // unchained synchronously
++  RegionChains::DrainPausedForTesting().store(false);
++  RegionChains::GetInstance()->DrainDeferred();
++  EXPECT_EQ(RegionChains::GetInstance()->GetStats().live, base.live - kDeferCallers);
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++}
++
++// Threads republish B (gear-up, or invalidate + publish) and the callers while others invalidate; at the end every site must match the published
++// state and the callers must run through B.
++TEST_F(Arm64LiteRegionChainDeferTest, ConcurrentGearUpInvalidateAndPublishStress) {
++  PublishAllStops();
++  for (int i = 0; i < kDeferCallers; i++) {
++    ASSERT_TRUE(TryPublish(CallerPc(i), CallerPc(i) + 8));
++  }
++  ASSERT_TRUE(TryPublish(BPc(), BPc() + 4));
++  auto before = RegionChains::GetInstance()->GetStats();
++  if (before.live < kDeferCallers) {
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  ChainDeferBatchSites().store(16);
++  auto* cache = TranslationCache::GetInstance();
++  std::vector<std::thread> threads;
++  for (int t = 0; t < 4; t++) {
++    threads.emplace_back([&, t] {
++      uint32_t x = 12345u + 7919u * t;
++      for (int iter = 0; iter < 150; iter++) {
++        x = x * 1664525u + 1013904223u;
++        switch ((x >> 16) % 5) {
++          case 0:
++          case 1:
++            GearUpB();  // false when B is invalidated at that moment
++            break;
++          case 2:
++            cache->InvalidateGuestRange(BPc(), BPc() + 4);
++            TryPublish(BPc(), BPc() + 4);
++            break;
++          case 3: {
++            const int i = (x >> 8) % kDeferCallers;
++            cache->InvalidateGuestRange(CallerPc(i), CallerPc(i) + 8);
++            TryPublish(CallerPc(i), CallerPc(i) + 8);
++            break;
++          }
++          default: {
++            const int i = (x >> 8) % kDeferCallers;
++            TryPublish(CallerPc(i), CallerPc(i) + 8);  // already published most of the time: nullptr, nothing happens
++            break;
++          }
++        }
++      }
++    });
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  ChainDeferBatchSites().store(256);
++  RegionChains::GetInstance()->DrainDeferred();
++  // Bring everything to the published state: B and every caller present (a thread may have left one invalidated).
++  TryPublish(BPc(), BPc() + 4);
++  for (int i = 0; i < kDeferCallers; i++) {
++    TryPublish(CallerPc(i), CallerPc(i) + 8);
++  }
++  RegionChains::GetInstance()->DrainDeferred();
++  EXPECT_EQ(RegionChains::GetInstance()->CountInconsistentSitesForTesting(), 0u);
++  for (int i = 0; i < kDeferCallers; i += 17) {
++    ExpectCallerRunsThroughB(i);  // every caller was published above (the threads are joined: none is being translated)
++  }
++}
++
+ // apklayer patch (0121): runs of LDR/STR off one base are emitted with one masked base. Each case runs through the JIT with the merge off and
+ // on, and through the interpreter; registers, SP and the buffer must be identical (tagged and untagged bases, base redefined by a load inside
+ // the run, data register equal to the base, 32-bit forms, LDUR/STUR with negative displacements, SP base, mixed kinds, runs longer than the cap).
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 073e090..e769b4d 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -58,6 +58,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <set>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -91,6 +92,8 @@ class RegionChains {
+     uint64_t spec_chains = 0;    // apklayer patch (0163): chains made to a specialised version
+     // apklayer patch (0210b): Flush (batched site patches): calls with work, sites written, wall ns total and longest single flush (mutex_ held throughout)
+     uint64_t flushes = 0, flush_sites = 0, flush_ns = 0, flush_max_ns = 0;
++    // apklayer patch (publish lock): lists deferred out of OnPublished, batches drained, sites visited by the drain, longest single batch (mutex_ held)
++    uint64_t deferred_lists = 0, deferred_batches = 0, deferred_sites = 0, deferred_batch_max_ns = 0;
+   };
+ 
+   static RegionChains* GetInstance() {
+@@ -164,6 +167,13 @@ class RegionChains {
+       }
+     }
+     // 2. This region is now what `pc` runs.
++    // apklayer patch (publish lock): what was published at pc before decides whether the waiting list may be patched later (see step 3).
++    const auto previous = published_.find(pc);
++    const bool had_previous = previous != published_.end();
++    const bool previous_chainable = had_previous && previous->second.chainable;
++    const uint32_t previous_size = had_previous ? previous->second.guest_size : 0;
++    const bool had_specs = specs_.find(pc) != specs_.end();
++    CancelDeferred(pc);  // a list still waiting for an older publication of pc is covered by what happens below
+     published_[pc] = Published{guest_size, chainable, code};
+     if (guest_size > max_published_size_) max_published_size_ = guest_size;
+     ForgetSpecs(pc);  // apklayer patch (0163): the versions specialised from the previous generic code do not belong to this one
+@@ -171,7 +181,19 @@ class RegionChains {
+     auto* waiting = by_target_.Find(pc);
+     if (waiting != nullptr) {
+       stall_scope.SetArg(fresh.size() + waiting->size() * 1000000);  // apklayer patch (stall trace): arg = waiting sites * 1e6 + new sites
+-      Apply(waiting, /* flush */ false);
++      // apklayer patch (publish lock): a long list is patched after the locks are released (DrainDeferred, called by the cache after its lock is
++      // dropped). Until then a site is on the dispatcher exit (correct, slower) or chained to the code this publication replaces. The latter is
++      // only allowed when that code runs the same guest bytes as the new one: a chainable region of the same pc whose guest span is not larger
++      // and that had no specialised versions (their spans are not tracked once forgotten). Any other case (a wrapper, a smaller new span) patches
++      // in place as before: a stale chain must never outlive an invalidation of bytes the new code does not cover.
++      const bool replaces_equivalent = !had_previous || (previous_chainable && previous_size <= guest_size && !had_specs);
++      if (ChainDeferEnabled() && ChainBatchEnabled() && chainable && replaces_equivalent && waiting->size() > ChainDeferMinSites().load(std::memory_order_relaxed)) {
++        deferred_.push_back(Deferred{pc, 0});
++        has_deferred_.store(true, std::memory_order_release);
++        stats_.deferred_lists++;
++      } else {
++        Apply(waiting, /* flush */ false);
++      }
+     }
+     const bool defer = ChainBatchEnabled();
+     for (auto& site : fresh) {
+@@ -182,6 +204,72 @@ class RegionChains {
+     Flush();
+   }
+ 
++  // apklayer patch (publish lock): patches the waiting sites OnPublished left for later. Called by the cache AFTER it released its own locks
++  // (RegionChainsDrainScope), by the thread that published; any thread may call it. Each round takes mutex_ for at most ChainDeferBatchSites()
++  // sites and a Flush, then lets go (and yields) so translating threads, indirect cache fills and invalidations get in between. Every round
++  // derives what to write from published_ as it is NOW, so an invalidation or a newer publication between two rounds is respected: both cancel
++  // the item (the whole list is applied in place by them), and a site that is skipped or stale is on the dispatcher exit or chained to code
++  // that is still correct (see OnPublished). Returns when the queue is empty.
++  // Tests: while true, DrainDeferred leaves the queue alone (to look at the state between a publication and its drain).
++  static std::atomic<bool>& DrainPausedForTesting() {
++    static std::atomic<bool> paused{false};
++    return paused;
++  }
++
++  void DrainDeferred() {
++    if (!has_deferred_.load(std::memory_order_acquire) || DrainPausedForTesting().load(std::memory_order_relaxed)) {
++      return;
++    }
++    for (;;) {
++      {
++        stall::Scope stall_scope("chains", "DrainDeferred");  // apklayer patch (stall trace): reports after the mutex is released
++        std::lock_guard<std::mutex> lock(mutex_);
++        stall_scope.Acquired();
++        if (!DrainOneBatchLocked()) {
++          return;
++        }
++      }
++      std::this_thread::yield();
++    }
++  }
++
++  // Tests: sites (not dead, not retired) whose patch state differs from what published_ implies, i.e. a site of a published chainable target
++  // that is not chained to that target's code (or to one of its specialised versions) or whose rel32 in memory does not say so, and a site of an
++  // unpublished or non-chainable target that is chained. Call when no drain is pending (DrainDeferred returned, no other thread publishes).
++  size_t CountInconsistentSitesForTesting() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    size_t bad = 0;
++    for (auto& entry : sources_) {
++      for (auto& site : entry.second.sites) {
++        if (site->dead || site->retired || site->ic != nullptr || site->pending) {
++          continue;
++        }
++        auto pub = published_.find(site->target);
++        if (pub == published_.end() || !pub->second.chainable) {
++          bad += site->chained ? 1 : 0;
++          continue;
++        }
++        bool ok = site->chained;
++        if (ok && site->chained_to != pub->second.code) {
++          ok = false;
++          auto versions = specs_.find(site->target);
++          if (versions != specs_.end()) {
++            for (const Spec& spec : versions->second) {
++              ok = ok || spec.code == site->chained_to;
++            }
++          }
++        }
++        if (ok && !site->nopped) {
++          int32_t rel;
++          std::memcpy(&rel, site->disp, sizeof(rel));
++          ok = static_cast<int64_t>(rel) == static_cast<int64_t>(site->chained_to) - (reinterpret_cast<int64_t>(site->disp) + 4);
++        }
++        bad += ok ? 0 : 1;
++      }
++    }
++    return bad;
++  }
++
+   // apklayer patch (0187): the guest pcs the published sites of the region at `pc` go to (the static edges of the call / chain graph; duplicates
+   // possible, the old copies of a re-translated region count too: same targets).
+   void Successors(GuestAddr pc, std::vector<GuestAddr>* out) {
+@@ -250,6 +338,7 @@ class RegionChains {
+     }
+     pending.resize(kept);
+     if (published_.erase(pc) != 0) {
++      CancelDeferred(pc);  // apklayer patch (publish lock): the full Apply below covers the whole list
+       ForgetSpecs(pc);  // apklayer patch (0163)
+       auto* waiting = by_target_.Find(pc);
+       if (waiting != nullptr) {
+@@ -309,6 +398,7 @@ class RegionChains {
+       it = versions.empty() ? specs_.erase(it) : std::next(it);
+     }
+     for (GuestAddr pc : gone) {
++      CancelDeferred(pc);  // apklayer patch (publish lock): unchaining is never deferred
+       auto* waiting = by_target_.Find(pc);
+       if (waiting != nullptr) {
+         Apply(waiting, /* flush */ false);
+@@ -491,6 +581,7 @@ class RegionChains {
+         stats_.sites++;
+       }
+     }
++    CancelDeferred(job.pc);  // apklayer patch (publish lock): the full Apply below covers the whole list
+     auto* waiting = by_target_.Find(job.pc);
+     if (waiting != nullptr) {
+       Apply(waiting, /* flush */ false);
+@@ -766,6 +857,59 @@ class RegionChains {
+     Flush();
+   }
+ 
++  // apklayer patch (publish lock): the work OnPublished deferred. `cursor` is the index of the first site of by_target_[pc] not visited yet. Lists
++  // only grow (push_back) between full Applies, and every full Apply of a list (which compacts it) first cancels its item, so the cursor stays
++  // valid; sites added after the item was queued are at the end and are visited too (or were applied by their own publication already).
++  struct Deferred {
++    GuestAddr pc;
++    size_t cursor;
++  };
++
++  // Needs mutex_.
++  void CancelDeferred(GuestAddr pc) {
++    for (auto it = deferred_.begin(); it != deferred_.end();) {
++      it = it->pc == pc ? deferred_.erase(it) : std::next(it);
++    }
++    has_deferred_.store(!deferred_.empty(), std::memory_order_release);
++  }
++
++  // One batch of the front item. Returns false when nothing is left (the caller returns), true when more may be. Needs mutex_.
++  bool DrainOneBatchLocked() {
++    if (deferred_.empty()) {
++      has_deferred_.store(false, std::memory_order_release);
++      return false;
++    }
++    const uint64_t t0 = telemetry::Detail() ? telemetry::NowNs() : 0;
++    Deferred& item = deferred_.front();
++    std::vector<SitePtr>* list = by_target_.Find(item.pc);
++    const size_t batch = std::max<size_t>(1, ChainDeferBatchSites().load(std::memory_order_relaxed));
++    size_t visited = 0;
++    if (list != nullptr) {
++      const auto it = published_.find(item.pc);
++      const Published* pub = it != published_.end() ? &it->second : nullptr;  // nullptr: the sites are put back on the dispatcher exit
++      const size_t end = std::min(list->size(), item.cursor + batch);
++      for (; item.cursor < end; item.cursor++) {
++        Site* site = (*list)[item.cursor].get();
++        if (!site->dead && !site->retired) {
++          ApplyWith(site, /* defer */ true, pub);
++        }
++        visited++;
++      }
++      Flush();
++    }
++    if (list == nullptr || item.cursor >= list->size()) {
++      deferred_.pop_front();
++    }
++    stats_.deferred_batches++;
++    stats_.deferred_sites += visited;
++    if (t0 != 0) {
++      const uint64_t ns = telemetry::NowNs() - t0;
++      if (ns > stats_.deferred_batch_max_ns) stats_.deferred_batch_max_ns = ns;
++    }
++    has_deferred_.store(!deferred_.empty(), std::memory_order_release);
++    return !deferred_.empty();
++  }
++
+   // Makes the sites match what is published for their target: chained to the published chainable region, else on the dispatcher exit.
+   // Dead and retired sites are dropped from the list. Needs mutex_.
+   void Apply(std::vector<SitePtr>* sites, bool flush = true) {
+@@ -1063,6 +1207,8 @@ class RegionChains {
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites
+   TargetTable by_target_;  // target pc -> sites going there (apklayer patch 0201: flat table)
+   std::vector<Op> ops_;    // apklayer patch (0201): queued patches
++  std::deque<Deferred> deferred_;       // apklayer patch (publish lock): lists to patch after the locks are released
++  std::atomic<bool> has_deferred_{false};  // apklayer patch (publish lock): lock free hint for DrainDeferred
+   std::vector<ExecRegion::PatchU32Item> items_;
+   uint32_t max_published_size_ = 0;
+   uint32_t max_source_size_ = 0;
+@@ -1113,6 +1259,20 @@ class RegionChainsPublishScope {
+   bool published_ = false;
+ };
+ 
++// apklayer patch (publish lock): declared FIRST in SetTranslatedAndUnlock / PublishGearUp (before the cache's lock holder), so it is destroyed
++// after the cache lock and the shard are released: the deferred chain patches then run with no cache lock held.
++class RegionChainsDrainScope {
++ public:
++  RegionChainsDrainScope() = default;
++  ~RegionChainsDrainScope() {
++    if (RegionChains::IsActive()) {
++      RegionChains::GetInstance()->DrainDeferred();
++    }
++  }
++  RegionChainsDrainScope(const RegionChainsDrainScope&) = delete;
++  RegionChainsDrainScope& operator=(const RegionChainsDrainScope&) = delete;
++};
++
+ class RegionChainsInvalidateScope {
+  public:
+   RegionChainsInvalidateScope(GuestAddr start, GuestAddr end) : start_(start), end_(end) {}
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 86cf6dd..a5588e4 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -307,6 +307,10 @@ class TranslationCache {
+     address_map_.CloseDefaultMemfdUnsafe();
+   }
+ 
++  // apklayer patch (publish lock): one step of the dense table's incremental growth (TranslationDenseTable::GrowKick) with mutex_ as the writer
++  // lock. Called by the publishing functions after they released every cache lock; also public for tests. Does nothing when nothing is requested.
++  void KickDenseGrow();
++
+   [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafeForTesting(GuestAddr pc) {
+     return LookupGuestCodeEntryUnsafe(pc);
+   }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index 54d42a0..f334afe 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -57,6 +57,18 @@
+ // a copy-on-write copy that is consistent as long as the fork is not taken in the middle of a growth (the cache mutex_ has that
+ // precondition anyway). A fork child that never translates keeps working from the copy.
+ //
++// INCREMENTAL GROWTH (apklayer patch, publish lock). The single step above holds mutex_ for the whole copy and the 32 MB empty fill (10-60 ms at
++// the last doubling, seen as a stall of every publishing and invalidating thread). From kAsyncMinLines lines on, a Publish that brings the load to
++// 3/4 of the limit only raises a request (phase_). Threads that publish then call GrowKick() AFTER they released the cache lock; every call does
++// one bounded step (at most one thread at a time, kick_busy_): map the new table, fill it with empties outside every lock (kFillChunk entries per
++// step), install it as next_ under the writer lock, copy the old entries into it kCopyChunk at a time under the writer lock, switch the descriptor
++// under the lock, then empty the old table outside it. While next_ exists, every Publish and Clear is applied to BOTH tables under the writer
++// lock (MirrorPublish/MirrorClear), and the copy skips a pc that next_ already holds, so the new table is exactly the old one when the copy ends;
++// a Clear can never be undone by a later copy step (the cleared entry is empty in the old table when the copy reaches it). The switch is the same
++// descriptor store as before, so readers see no difference. If the table fills up before the steps are done, Publish calls Grow(), which
++// finishes the work in place (copy the rest, switch, empty) or, when nothing was prepared, does the old single step. No helper thread is used
++// (no signal mask, fork or affinity questions): the steps run on the threads that publish.
++//
+ // ON unless BERBERIS_DENSE_TABLE=off (property berberis.dense_table=off). Off, no descriptor page below 2 GB, or not an x86-64 host:
+ // GetInstance() returns nullptr and EmitIndirectDispatch emits the old inline sparse walk (the sparse table is ALWAYS maintained: it is
+ // the truth, the dense table is only its mirror, so the two coexist and the switch changes only the code emitted for new regions;
+@@ -125,6 +137,16 @@ inline bool TranslationDenseWrappersEnabled() {
+   return value;
+ }
+ 
++// apklayer patch (publish lock): berberis.dense_async_grow=off (BERBERIS_DENSE_ASYNC_GROW=off): a table of 8192 lines or more is grown by the old single
++// step under TranslationCache::mutex_ (10-60 ms at the last doubling) instead of in small steps driven by publishing threads (see GrowKick).
++inline bool TranslationDenseAsyncGrowEnabled() {
++  static const bool value = []() {
++    static const ConfigStr config("BERBERIS_DENSE_ASYNC_GROW", "berberis.dense_async_grow");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return value;
++}
++
+ class TranslationDenseTable {
+  public:
+   static constexpr uint64_t kEmpty = ~uint64_t{0};
+@@ -225,6 +247,8 @@ class TranslationDenseTable {
+       return;
+     }
+     FreeTable(desc_->load(std::memory_order_relaxed));
++    if (fresh_ != nullptr) FreeTable(fresh_);  // apklayer patch (publish lock)
++    if (next_ != nullptr) FreeTable(next_);
+     for (size_t i = 0; i < retired_count_; ++i) {
+       FreeTable(retired_[i]);
+     }
+@@ -248,6 +272,7 @@ class TranslationDenseTable {
+       if (hot) {
+         Promote(table, pc, e);
+       }
++      MirrorPublish(pc, host, hot);
+       return;
+     }
+     if (count_ + 1 > static_cast<size_t>(table->lines) * (kEntriesPerLine / 2) && Grow()) {
+@@ -263,6 +288,8 @@ class TranslationDenseTable {
+     if (hot) {
+       Promote(table, pc, e);
+     }
++    MirrorPublish(pc, host, hot);
++    RequestIncrementalGrow(table);
+   }
+ 
+   void Clear(GuestAddr pc) {
+@@ -273,7 +300,90 @@ class TranslationDenseTable {
+       Write(*e, kEmpty, empty_host_);
+       --count_;
+     }
++    if (next_ != nullptr) {  // apklayer patch (publish lock): the table being built mirrors every Clear (also of a pc that was not copied yet)
++      if (Entry* d = Find(next_, pc)) {
++        Write(*d, kEmpty, empty_host_);
++        --next_count_;
++      }
++    }
++  }
++
++  // apklayer patch (publish lock): one bounded step of the incremental growth (see INCREMENTAL GROWTH). Call it with NO lock of the writer held,
++  // `lock`/`unlock` take and release the writer lock (TranslationCache::mutex_) around the steps that touch writer state. Returns true if a step ran.
++  // Cheap (one relaxed load) when nothing is requested. Several threads may call it: one runs a step, the others return at once.
++  using WriterLockFn = void (*)(void* arg);
++  bool GrowKick(WriterLockFn lock, WriterLockFn unlock, void* arg) {
++    if (desc_ == nullptr || phase_.load(std::memory_order_relaxed) == kPhaseIdle) {
++      return false;
++    }
++    if (kick_busy_.exchange(true, std::memory_order_acquire)) {
++      return false;
++    }
++    switch (phase_.load(std::memory_order_acquire)) {
++      case kPhaseWanted: {
++        Table* current = Current();
++        if (wanted_lines_.load(std::memory_order_relaxed) != current->lines || current->lines >= kMaxLines) {
++          phase_.store(kPhaseIdle, std::memory_order_release);  // a single step growth already did it
++          break;
++        }
++        fresh_ = AllocTable(current->lines * 2);
++        fill_pos_ = 0;
++        phase_.store(fresh_ != nullptr ? kPhaseFilling : kPhaseIdle, std::memory_order_release);
++        break;
++      }
++      case kPhaseFilling:
++        if (FillEmpty(fresh_, &fill_pos_, kFillChunk)) {
++          phase_.store(kPhaseFilled, std::memory_order_release);
++        }
++        break;
++      case kPhaseFilled: {
++        lock(arg);
++        if (next_ == nullptr && Current()->lines * 2 == fresh_->lines && retired_count_ < kMaxRetired) {
++          next_ = fresh_;
++          next_cursor_ = 0;
++          next_count_ = 0;
++          phase_.store(kPhaseCopying, std::memory_order_release);
++        } else {
++          FreeTable(fresh_);  // the table grew meanwhile (Grow() on a full table): what was prepared is useless
++          phase_.store(kPhaseIdle, std::memory_order_release);
++        }
++        fresh_ = nullptr;
++        unlock(arg);
++        break;
++      }
++      case kPhaseCopying: {
++        lock(arg);
++        if (next_ == nullptr) {
++          phase_.store(kPhaseIdle, std::memory_order_release);  // Grow() finished it in place
++        } else if (CopyChunkLocked(kCopyChunk)) {
++          empty_old_ = SwitchLocked();
++          empty_pos_ = 0;
++          phase_.store(kPhaseEmptying, std::memory_order_release);
++        }
++        unlock(arg);
++        break;
++      }
++      case kPhaseEmptying:
++        if (EmptyChunk(empty_old_, &empty_pos_, kEmptyChunk)) {
++          empty_old_ = nullptr;
++          phase_.store(kPhaseIdle, std::memory_order_release);
++        }
++        break;
++      default:
++        break;
++    }
++    kick_busy_.store(false, std::memory_order_release);
++    return true;
++  }
++
++  bool GrowPending() const { return phase_.load(std::memory_order_relaxed) != kPhaseIdle; }
++  // Tests (and a sanity check): a private instance with a smaller start of the incremental growth, or without it.
++  void SetIncrementalGrowForTesting(bool enabled, uint32_t min_lines) {
++    incremental_ = enabled;
++    incremental_min_lines_ = min_lines;
+   }
++  size_t NextTableCountForTesting() const { return next_ != nullptr ? next_count_ : 0; }
++  bool GrowingForTesting() const { return next_ != nullptr; }
+ 
+   // The reader protocol in C++ (what the generated code does, plus the second line): host code of pc, 0 if not mirrored.
+   HostCodeAddr Lookup(GuestAddr pc) const { return LookupIn(Current(), pc); }
+@@ -321,6 +431,17 @@ class TranslationDenseTable {
+ 
+   // An unpublished table, all entries empty.
+   Table* NewTable(uint32_t lines) {
++    Table* table = AllocTable(lines);
++    if (table == nullptr) {
++      return nullptr;
++    }
++    size_t pos = 0;
++    FillEmpty(table, &pos, SIZE_MAX);
++    return table;
++  }
++
++  // The mapping and the header of a table whose entries are not initialised yet (zero bytes: pc 0, host 0). Not a table readers may see.
++  Table* AllocTable(uint32_t lines) {
+     void* p = mmap(nullptr, TableBytes(lines), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if (p == MAP_FAILED) {
+       return nullptr;
+@@ -335,13 +456,103 @@ class TranslationDenseTable {
+     Table* table = static_cast<Table*>(p);
+     table->mask_bytes = (lines - 1) * sizeof(Line);
+     table->lines = lines;
++    return table;
++  }
++
++  // Marks up to n entries of `table` from *pos on as empty; true when the whole table is done.
++  bool FillEmpty(Table* table, size_t* pos, size_t n) {
++    const size_t total = (static_cast<size_t>(table->lines) + kProbeLines - 1) * kEntriesPerLine;
++    const size_t end = n >= total - *pos ? total : *pos + n;
+     Line* first = LinesOf(table);
+-    for (size_t i = 0; i < (static_cast<size_t>(lines) + kProbeLines - 1) * kEntriesPerLine; ++i) {
++    for (size_t i = *pos; i < end; ++i) {
+       Entry& e = first[i / kEntriesPerLine].entry[i % kEntriesPerLine];
+       e.pc.store(kEmpty, std::memory_order_relaxed);
+       e.host.store(static_cast<uint32_t>(empty_host_), std::memory_order_relaxed);
+     }
+-    return table;
++    *pos = end;
++    return end >= total;
++  }
++
++  // The entries of a retired table, emptied with the update protocol; true when done. No lock needed: nobody but the kick thread writes it.
++  bool EmptyChunk(Table* table, size_t* pos, size_t n) {
++    const size_t total = (static_cast<size_t>(table->lines) + kProbeLines - 1) * kEntriesPerLine;
++    const size_t end = n >= total - *pos ? total : *pos + n;
++    Line* first = LinesOf(table);
++    for (size_t i = *pos; i < end; ++i) {
++      Entry& e = first[i / kEntriesPerLine].entry[i % kEntriesPerLine];
++      if (e.pc.load(std::memory_order_relaxed) != kEmpty) {
++        Write(e, kEmpty, empty_host_);
++      }
++    }
++    *pos = end;
++    return end >= total;
++  }
++
++  // Writer lock held. Copies up to n entries of the current table, from next_cursor_ on, into next_ (skipping a pc next_ already holds: it is
++  // as new or newer, MirrorPublish keeps it equal). True when every entry was visited.
++  bool CopyChunkLocked(size_t n) {
++    Table* old_table = Current();
++    const size_t total = (static_cast<size_t>(old_table->lines) + kProbeLines - 1) * kEntriesPerLine;
++    const size_t end = n >= total - next_cursor_ ? total : next_cursor_ + n;
++    Line* old_first = LinesOf(old_table);
++    for (; next_cursor_ < end; ++next_cursor_) {
++      Entry& e = old_first[next_cursor_ / kEntriesPerLine].entry[next_cursor_ % kEntriesPerLine];
++      const uint64_t pc = e.pc.load(std::memory_order_relaxed);
++      if (pc == kEmpty || Find(next_, pc) != nullptr) {
++        continue;
++      }
++      if (Entry* dst = FindFree(next_, pc)) {  // not visible to readers: plain stores
++        dst->host.store(e.host.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        dst->pc.store(pc, std::memory_order_relaxed);
++        ++next_count_;
++      } else {
++        ++overflow_;
++      }
++    }
++    return next_cursor_ >= total;
++  }
++
++  // Writer lock held, next_ complete: makes it the current table; returns the old one (kept mapped, in retired_; the caller empties it).
++  Table* SwitchLocked() {
++    Table* old_table = Current();
++    count_ = next_count_;
++    desc_->store(next_, std::memory_order_release);  // the switch: readers that load from now on use the new table
++    retired_[retired_count_++] = old_table;
++    next_ = nullptr;
++    next_cursor_ = 0;
++    next_count_ = 0;
++    return old_table;
++  }
++
++  // Writer lock held: applies a Publish also to the table being built.
++  void MirrorPublish(GuestAddr pc, HostCodeAddr host, bool hot) {
++    if (next_ == nullptr) {
++      return;
++    }
++    Entry* d = Find(next_, pc);
++    if (d != nullptr) {
++      Write(*d, pc, host);
++    } else if ((d = FindFree(next_, pc)) != nullptr) {
++      Write(*d, pc, host);
++      ++next_count_;
++    } else {
++      ++overflow_;
++      return;
++    }
++    if (hot) {
++      Promote(next_, pc, d);
++    }
++  }
++
++  // Writer lock held, after an insert: asks for the incremental growth when the load reached 3/4 of the limit.
++  void RequestIncrementalGrow(const Table* table) {
++    if (!incremental_ || table->lines < incremental_min_lines_ || table->lines >= kMaxLines || retired_count_ >= kMaxRetired || next_ != nullptr ||
++        count_ * 8 < static_cast<size_t>(table->lines) * 12) {
++      return;
++    }
++    int expected = kPhaseIdle;
++    wanted_lines_.store(table->lines, std::memory_order_relaxed);
++    phase_.compare_exchange_strong(expected, kPhaseWanted, std::memory_order_release);
+   }
+ 
+   // apklayer patch (perf round 6): moves the entry `e` of `pc` to entry 0 of its home line. The first entry's occupant (if any) takes the place of `e`, but
+@@ -414,6 +625,16 @@ class TranslationDenseTable {
+     if (old_table->lines >= kMaxLines || retired_count_ >= kMaxRetired) {
+       return false;
+     }
++    if (next_ != nullptr) {
++      // apklayer patch (publish lock): the incremental growth was not done when the table filled up: copy what is left and switch. The old table is
++      // emptied here at once, like the single step does (the kick thread has not started emptying it: that phase begins only after the switch it makes).
++      stall::Scope stall_scope("dense-grow", "GrowFinish", old_table->lines);
++      CopyChunkLocked(SIZE_MAX);
++      Table* retired = SwitchLocked();
++      size_t pos = 0;
++      EmptyChunk(retired, &pos, SIZE_MAX);
++      return true;
++    }
+     stall::Scope stall_scope("dense-grow", "Grow", old_table->lines);  // apklayer patch (stall trace): under TranslationCache::mutex_ (up to 10-30 ms at 16 -> 32 MB)
+     Table* fresh = NewTable(old_table->lines * 2);
+     if (fresh == nullptr) {
+@@ -448,12 +669,34 @@ class TranslationDenseTable {
+     return true;
+   }
+ 
++  // apklayer patch (publish lock): incremental growth.
++  static constexpr int kPhaseIdle = 0, kPhaseWanted = 1, kPhaseFilling = 2, kPhaseFilled = 3, kPhaseCopying = 4, kPhaseEmptying = 5;
++  static constexpr size_t kFillChunk = 1 << 16;  // entries (16 bytes each: 1 MB) per step, outside every lock
++  static constexpr size_t kCopyChunk = 1024;     // old entries visited per step under the writer lock (~100 us)
++  static constexpr size_t kEmptyChunk = 1 << 14;
++  static constexpr uint32_t kIncrementalMinLines = 1u << 13;  // 512 KB table: below it the single step is a fraction of a millisecond
++
+   std::atomic<Table*>* desc_ = nullptr;
+   HostCodeAddr empty_host_;
+   size_t count_ = 0;
+   size_t overflow_ = 0;
+   Table* retired_[kMaxRetired] = {};
+   size_t retired_count_ = 0;
++  // Writer state (under the writer lock): the table being built and how far the copy is.
++  Table* next_ = nullptr;
++  size_t next_cursor_ = 0;
++  size_t next_count_ = 0;
++  bool incremental_ = TranslationDenseAsyncGrowEnabled();
++  uint32_t incremental_min_lines_ = kIncrementalMinLines;
++  // Kick state: phase_ and wanted_lines_ are atomics (Publish raises the request under the writer lock, kickers read it); the rest belongs to the
++  // thread that holds kick_busy_.
++  std::atomic<int> phase_{kPhaseIdle};
++  std::atomic<uint32_t> wanted_lines_{0};
++  std::atomic<bool> kick_busy_{false};
++  Table* fresh_ = nullptr;
++  size_t fill_pos_ = 0;
++  Table* empty_old_ = nullptr;
++  size_t empty_pos_ = 0;
+ };
+ 
+ // Scope guard for SetTranslatedAndUnlock: declared right after its lock_guard, so it runs (on every return) with the cache mutex held.
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 223d1d4..c5aa3c0 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -230,6 +230,8 @@ void LogLine(const char* tag = "berberis-telemetry") {
+     w->Add(" dense_lines=%u dense_n=%lu dense_ovf=%lu dense_grow=%lu", d->lines(), (unsigned long)d->count(),
+            (unsigned long)d->overflow(), (unsigned long)d->growths());
+   }
++  w->Add(" chain_defer=%lu/%lu/%lu/%lu", (unsigned long)cs.deferred_lists, (unsigned long)cs.deferred_batches,  // apklayer patch (publish lock): lists/batches/sites/max batch us
++         (unsigned long)cs.deferred_sites, (unsigned long)(cs.deferred_batch_max_ns / 1000));
+   w->Add(" flush=%lu/%lu/%lu/%lu ic_fill=%lu ic_bound=%lu hc_emit=%lu hc_miss=%lu reloc_hit=%lu reloc_miss=%lu reloc_twin=%lu reloc_stored=%lu "
+          "excl_fused=%lu excl_plain=%lu tc_wait=%lu/%lu tc_hold=%lu/%lu/%lu",
+          (unsigned long)cs.flushes, (unsigned long)cs.flush_sites, (unsigned long)(cs.flush_max_ns / 1000),
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 496398c..c0476b8 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -133,6 +133,28 @@ class TranslationCache::AllLock {
+   uint64_t hold_t0_ = 0;
+ };
+ 
++// apklayer patch (publish lock): the instance is created by the first publish; this is only the writer lock of the dense table's own steps.
++void TranslationCache::KickDenseGrow() {
++  if (this != GetInstance()) {
++    return;
++  }
++  TranslationDenseTable* dense = TranslationDenseTable::GetInstanceIfCreated();
++  if (dense == nullptr || !dense->GrowPending()) {
++    return;
++  }
++  dense->GrowKick([](void* cache) { static_cast<TranslationCache*>(cache)->mutex_.lock(); },
++                  [](void* cache) { static_cast<TranslationCache*>(cache)->mutex_.unlock(); },
++                  this);
++}
++
++namespace {
++// Declared before the cache lock holder: runs once the cache lock is released.
++struct DenseGrowKickScope {
++  TranslationCache* cache;
++  ~DenseGrowKickScope() { cache->KickDenseGrow(); }
++};
++}  // namespace
++
+ TranslationCache* TranslationCache::GetInstance() {
+   static auto* g_translation_cache = NewForever<TranslationCache>();
+   return g_translation_cache;
+@@ -216,6 +238,8 @@ bool TranslationCache::PublishGearUp(GuestAddr pc,
+                                      GuestCodeEntry::Kind kind,
+                                      HostCodePiece code) {
+   CHECK(kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized);
++  RegionChainsDrainScope chain_drain_scope;  // apklayer patch (publish lock): first = destroyed last, after the cache lock is released
++  DenseGrowKickScope dense_grow_kick_scope{this};  // apklayer patch (publish lock)
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207)
+   auto* entry = LookupGuestCodeEntryUnsafe(pc);
+   if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated ||
+@@ -268,6 +292,8 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
++  RegionChainsDrainScope chain_drain_scope;  // apklayer patch (publish lock): first = destroyed last, after the cache lock is released
++  DenseGrowKickScope dense_grow_kick_scope{this};  // apklayer patch (publish lock)
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207): mutex_ (mirrors are single writer) and the shard of pc
+   // apklayer patch (0118): runs on every return below, still under mutex_ (destroyed before `lock`): mirrors the real slot into the low table.
+   LowSlotPublishScope low_slot_scope(
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+index 7270a3d..484fcec 100644
+--- a/runtime_primitives/translation_dense_table_test.cc
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -20,6 +20,9 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <map>
++#include <mutex>
++#include <random>
+ #include <thread>
+ #include <vector>
+ 
+@@ -247,6 +250,220 @@ TEST(TranslationDenseTable, PromoteNeverHidesADisplacedEntryFromConcurrentReader
+   for (uint64_t pc : stable) EXPECT_EQ(table.Lookup(pc), host_of(pc, 0));
+ }
+ 
++
++// apklayer patch (publish lock): incremental growth (GrowKick). The writer lock of the tests is a plain mutex counted by the callbacks.
++struct KickLock {
++  std::mutex mutex;
++  std::atomic<int> locks{0};
++};
++void KickLockFn(void* arg) {
++  auto* lock = static_cast<KickLock*>(arg);
++  lock->mutex.lock();
++  lock->locks.fetch_add(1);
++}
++void KickUnlockFn(void* arg) { static_cast<KickLock*>(arg)->mutex.unlock(); }
++
++HostCodeAddr HostOf(uint64_t pc) { return 0x100000 + static_cast<HostCodeAddr>(((pc >> 2) & 0xfffff) * 16); }
++uint64_t PcOf(int i) { return 0x7b00'0000'0000 + uint64_t{static_cast<uint32_t>(i)} * 0x1d4 * 4; }
++
++// Kicks until nothing is pending (bounded: a step makes progress or the phase ends).
++void KickAll(TranslationDenseTable& table, KickLock& lock) {
++  for (int i = 0; i < 200000 && table.GrowPending(); ++i) {
++    table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);
++  }
++  ASSERT_FALSE(table.GrowPending());
++}
++
++TEST(TranslationDenseTable, IncrementalGrowthKeepsEverythingAndEmptiesTheOldTable) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(true, 16);
++  KickLock lock;
++  const void* first_table = table.Current();
++  constexpr int kN = 3000;
++  for (int i = 0; i < kN; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++    if (i % 7 == 0) {
++      table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);  // a step between publications, as the cache's publishers do
++    }
++  }
++  KickAll(table, lock);
++  EXPECT_GT(table.growths(), 0u);
++  EXPECT_FALSE(table.GrowingForTesting());
++  size_t found = 0;
++  for (int i = 0; i < kN; ++i) {
++    HostCodeAddr h = table.Lookup(PcOf(i));
++    if (h != 0) {
++      EXPECT_EQ(h, HostOf(PcOf(i)));
++      ++found;
++    }
++  }
++  EXPECT_GE(found + table.overflow(), size_t{kN});  // a pc that found no place is counted (once or twice: copy and mirror both try)
++  EXPECT_LT(table.overflow(), size_t{kN / 50});
++  EXPECT_EQ(table.count(), found);
++  EXPECT_LE(table.count() * 2, size_t{table.lines()} * 4);
++  EXPECT_EQ(TranslationDenseTable::LookupIn(static_cast<const TranslationDenseTable::Table*>(first_table), PcOf(4)), 0u);
++}
++
++TEST(TranslationDenseTable, FillStepsTakeNoWriterLockOnlyInstallAndCopyDo) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(true, 16);
++  KickLock lock;
++  for (int i = 0; i < 24 && !table.GrowPending(); ++i) {  // 16 lines: the request comes at 24 entries
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  ASSERT_TRUE(table.GrowPending());
++  const int before = lock.locks.load();
++  table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);  // map the new table
++  table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);  // fill (the table is tiny: one step)
++  EXPECT_EQ(lock.locks.load(), before);               // neither step took the writer lock
++  table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);  // install
++  EXPECT_GT(lock.locks.load(), before);
++  EXPECT_TRUE(table.GrowingForTesting());
++  KickAll(table, lock);
++  EXPECT_EQ(table.growths(), 1u);
++  EXPECT_EQ(table.lines(), 32u);
++}
++
++TEST(TranslationDenseTable, PublishAndClearWhileCopyingAreMirrored) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(true, 16);
++  KickLock lock;
++  constexpr int kN = 40;
++  for (int i = 0; i < 24; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  ASSERT_TRUE(table.GrowPending());
++  while (!table.GrowingForTesting()) {
++    table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);
++  }
++  // Mid copy (the copy step visits 1024 entries, the table has 72: kick once to copy part... one step copies it all; so mutate BEFORE the step).
++  for (int i = 0; i < kN; i += 3) {
++    table.Clear(PcOf(i));  // copied later: must not appear in the new table
++  }
++  for (int i = 24; i < kN; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));  // new while copying
++  }
++  table.Publish(PcOf(1), 0x777000);  // rewritten while copying: the new value wins
++  KickAll(table, lock);
++  EXPECT_EQ(table.lines(), 32u);
++  for (int i = 0; i < kN; ++i) {
++    const HostCodeAddr h = table.Lookup(PcOf(i));
++    if (i % 3 == 0 && i < 24) {
++      EXPECT_EQ(h, 0u) << i;
++    } else if (i == 1) {
++      EXPECT_EQ(h, 0x777000u);
++    } else if (h != 0) {
++      EXPECT_EQ(h, HostOf(PcOf(i))) << i;
++    }
++  }
++}
++
++TEST(TranslationDenseTable, FullTableFinishesTheIncrementalGrowthInPlace) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(true, 16);
++  KickLock lock;
++  for (int i = 0; i < 24; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  while (!table.GrowingForTesting()) {
++    table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);
++  }
++  // No more kicks: the table fills up (32 entries at 16 lines) and Publish must switch by itself.
++  for (int i = 24; i < 60; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  EXPECT_FALSE(table.GrowingForTesting());
++  EXPECT_GE(table.lines(), 32u);
++  KickAll(table, lock);  // the kick sees the finished growth and returns to idle
++  for (int i = 0; i < 60; ++i) {
++    const HostCodeAddr h = table.Lookup(PcOf(i));
++    if (h != 0) EXPECT_EQ(h, HostOf(PcOf(i))) << i;
++  }
++  EXPECT_GE(table.count() + table.overflow(), size_t{60});
++}
++
++TEST(TranslationDenseTable, SingleStepGrowthStillWorksWhenIncrementalIsOff) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(false, 16);
++  for (int i = 0; i < 500; ++i) {
++    table.Publish(PcOf(i), HostOf(PcOf(i)));
++  }
++  EXPECT_FALSE(table.GrowPending());
++  EXPECT_GT(table.growths(), 0u);
++}
++
++// Writers (serialized by the writer lock, like the cache) publish, rewrite and clear while kickers run steps and readers probe lock free. A reader
++// may see 0 or the host of its pc, never another pc's host. At the end the table equals the model.
++TEST(TranslationDenseTable, IncrementalGrowthStressWithReadersAndKickers) {
++  TranslationDenseTable table(kExit, 16);
++  table.SetIncrementalGrowForTesting(true, 16);
++  KickLock lock;
++  std::map<uint64_t, HostCodeAddr> model;  // under lock.mutex
++  std::atomic<bool> stop{false};
++  std::atomic<int> bad{0};
++  constexpr int kKeys = 6000;
++
++  std::vector<std::thread> threads;
++  for (int w = 0; w < 2; ++w) {
++    threads.emplace_back([&, w] {
++      std::mt19937 rng(1234 + w);
++      for (int i = 0; i < 40000; ++i) {
++        const int k = static_cast<int>(rng() % kKeys);
++        std::lock_guard<std::mutex> guard(lock.mutex);
++        if (rng() % 5 == 0) {
++          table.Clear(PcOf(k));
++          model.erase(PcOf(k));
++        } else {
++          table.Publish(PcOf(k), HostOf(PcOf(k)), /* hot */ rng() % 7 == 0);
++          model[PcOf(k)] = HostOf(PcOf(k));
++        }
++      }
++    });
++  }
++  for (int r = 0; r < 2; ++r) {
++    threads.emplace_back([&, r] {
++      std::mt19937 rng(99 + r);
++      while (!stop.load()) {
++        const int k = static_cast<int>(rng() % kKeys);
++        const HostCodeAddr h = table.Lookup(PcOf(k));
++        if (h != 0 && h != HostOf(PcOf(k))) {
++          bad.fetch_add(1);
++        }
++      }
++    });
++  }
++  for (int kck = 0; kck < 2; ++kck) {
++    threads.emplace_back([&] {
++      while (!stop.load()) {
++        table.GrowKick(&KickLockFn, &KickUnlockFn, &lock);
++        std::this_thread::yield();
++      }
++    });
++  }
++  threads[0].join();
++  threads[1].join();
++  stop.store(true);
++  for (size_t i = 2; i < threads.size(); ++i) {
++    threads[i].join();
++  }
++  EXPECT_EQ(bad.load(), 0);
++  KickAll(table, lock);
++  EXPECT_GT(table.growths(), 0u);
++  size_t present = 0;
++  for (int k = 0; k < kKeys; ++k) {
++    const HostCodeAddr h = table.Lookup(PcOf(k));
++    const bool in_model = model.count(PcOf(k)) != 0;
++    if (!in_model) {
++      EXPECT_EQ(h, 0u) << k;  // a cleared pc must never come back (a copy step undoing a Clear)
++    } else if (h != 0) {
++      EXPECT_EQ(h, HostOf(PcOf(k))) << k;
++      ++present;
++    }
++  }
++  EXPECT_EQ(present, table.count());
++  EXPECT_GE(present + table.overflow(), model.size());
++}
++
+ #endif  // defined(__x86_64__)
+ 
+ }  // namespace

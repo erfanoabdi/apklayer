@@ -1,0 +1,877 @@
+From 4b1ed92e67d99aa4e6b006f647df0f2092d3b637 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: siteslab-r14
+
+---
+ base/include/berberis/base/chain_sites.h      |  40 +++-
+ .../lite_translate_region_fwd_chain_tests.cc  |  62 +++++
+ .../runtime_primitives/low_slot_table.h       | 149 ++++++++++--
+ .../runtime_primitives/region_chain.h         | 213 +++++++++++-------
+ 4 files changed, 365 insertions(+), 99 deletions(-)
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index ef68826..8ee4ccc 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -19,6 +19,8 @@
+ #ifndef BERBERIS_BASE_CHAIN_SITES_H_
+ #define BERBERIS_BASE_CHAIN_SITES_H_
+ 
++#include <sys/mman.h>
++
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -159,6 +161,33 @@ static_assert(offsetof(IndirectIcEntry, done) == kIndirectIcDoneOffset);
+ static_assert(offsetof(IndirectIcEntry, pc) == kIcPcOffset);
+ static_assert(sizeof(IndirectIcEntry) == 64 && alignof(IndirectIcEntry) == 32);
+ 
++// apklayer patch (r14 siteslab): the entries of a 64-bit host are carved from one reserved address range (kIcArenaBytes, PROT_NONE until a chunk is
++// taken, so it costs no commit charge), which makes a 32-bit index (offset / 32, +1) enough to name an entry: RegionChains::Site stores that
++// instead of an 8-byte pointer. On a 32-bit host the address itself is the index (entries are 32-byte aligned: address / 32 + 1). If the range
++// cannot be reserved or is used up, entries come from the heap as before and have index 0: their sites are not made (the exit stays on the dispatcher).
++inline constexpr size_t kIcArenaBytes = size_t{1} << 29;
++inline uint8_t* IcArenaBase() {
++  static uint8_t* const base = []() -> uint8_t* {
++    if (sizeof(void*) < 8) return nullptr;
++    void* p = mmap(nullptr, kIcArenaBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
++  }();
++  return base;
++}
++// 0 = not an arena entry (no index).
++inline uint32_t IcEntryIndex(const IndirectIcEntry* e) {
++  const uintptr_t a = reinterpret_cast<uintptr_t>(e);
++  if (sizeof(void*) < 8) return static_cast<uint32_t>(a >> 5) + 1;
++  const uintptr_t base = reinterpret_cast<uintptr_t>(IcArenaBase());
++  if (base == 0 || a < base || a - base >= kIcArenaBytes || (a & 31) != 0) return 0;
++  return static_cast<uint32_t>((a - base) >> 5) + 1;
++}
++inline IndirectIcEntry* IcEntryFromIndex(uint32_t index) {
++  if (index == 0) return nullptr;
++  if (sizeof(void*) < 8) return reinterpret_cast<IndirectIcEntry*>(static_cast<uintptr_t>(index - 1) << 5);
++  return reinterpret_cast<IndirectIcEntry*>(IcArenaBase() + (static_cast<size_t>(index - 1) << 5));
++}
++
+ // An entry for a site with `ways` ways (1..kMaxIcWays). Packed (ways <= 2): 32 bytes, 32-byte aligned (the registry tags the way into the low 5
+ // bits of the address), never freed.
+ inline IndirectIcEntry* AllocIndirectIcEntry(uint32_t ways = kMaxIcWays) {
+@@ -172,7 +201,16 @@ inline IndirectIcEntry* AllocIndirectIcEntry(uint32_t ways = kMaxIcWays) {
+   std::lock_guard<std::mutex> lock(*mutex);
+   if (left < stride) {
+     constexpr size_t kChunk = 4096 * sizeof(IndirectIcEntry);
+-    void* mem = aligned_alloc(64, kChunk);
++    void* mem = nullptr;
++    static size_t arena_used = 0;  // apklayer patch (r14 siteslab): chunks of the reserved arena first (see IcEntryIndex)
++    uint8_t* arena = IcArenaBase();
++    if (arena != nullptr && arena_used + kChunk <= kIcArenaBytes &&
++        mprotect(arena + arena_used, kChunk, PROT_READ | PROT_WRITE) == 0) {
++      mem = arena + arena_used;
++      arena_used += kChunk;
++    } else {
++      mem = aligned_alloc(64, kChunk);
++    }
+     if (mem == nullptr) {
+       return nullptr;
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc
+index ab52e56..38c3197 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc
+@@ -2,13 +2,19 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/mman.h>
++
+ #include <atomic>
+ #include <cstdint>
++#include <cstring>
++#include <set>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/runtime_primitives/low_slot_table.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+ 
+ namespace berberis {
+@@ -59,6 +65,62 @@ TEST_F(Arm64LiteFwdChainTest, ForwardExitHasNoPendingTestAndOffSwitchKeepsIt) {
+   }
+ }
+ 
++// apklayer patch (r14 siteslab): the compact Site (target as a delta of 4-byte units from the region, +-8 GB) makes a direct exit a site only if its
++// target fits; the others stay on the dispatcher exit and are counted in Stats::far_sites. Near and indirect-cache sites are made as before.
++TEST(RegionChainsSiteTest, FarOrUnalignedTargetsAreNotSitesNearOnesAre) {
++  void* mem = mmap(nullptr, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++  if (mem == MAP_FAILED) GTEST_SKIP() << "no low mapping";
++  uint8_t* base = static_cast<uint8_t*>(mem);
++  RegionChains::SetActiveForTesting(true);
++  RegionChains* chains = RegionChains::GetInstance();
++  const GuestAddr src = GuestAddr{0x5a5a000000};
++  auto& pending = PendingChainSites();
++  pending.clear();
++  auto make = [&](size_t off, uint64_t target) {
++    uint8_t* disp = base + off + 1;
++    disp[-1] = 0xe9;
++    const int64_t rel = static_cast<int64_t>(kEntryExitGeneratedCode) - (reinterpret_cast<int64_t>(disp) + 4);
++    const int32_t rel32 = static_cast<int32_t>(rel);
++    std::memcpy(disp, &rel32, 4);
++    PendingChainSite site;
++    site.disp = disp;
++    site.target_pc = target;
++    pending.push_back(site);
++    return rel == rel32;
++  };
++  if (!make(0x100, src + 0x40) || !make(0x110, src + (GuestAddr{16} << 30)) || !make(0x120, src + 0x42) ||
++      !make(0x130, src - (GuestAddr{16} << 30) + 0x40) || !make(0x140, src + 0x1fffffffc)) {
++    GTEST_SKIP() << "the dispatcher exit is out of rel32 range of the low mapping";
++  }
++  const RegionChains::Stats before = chains->GetStats();
++  chains->OnPublished(src, 64, true, static_cast<HostCodeAddr>(reinterpret_cast<uintptr_t>(base) + 0x100), 0x80);
++  const RegionChains::Stats after = chains->GetStats();
++  EXPECT_EQ(after.sites - before.sites, 2u);  // +0x40 and +0x1fffffffc (the largest delta that fits)
++  EXPECT_EQ(after.far_sites - before.far_sites, 3u);
++  EXPECT_TRUE(pending.empty());
++  chains->OnInvalidated(src, src + 64);
++  munmap(mem, 1 << 16);
++}
++
++// apklayer patch (r14 siteslab): the LowSlotTable entries are a chunked sorted array; slots stay distinct and stable over many inserts in any order.
++TEST(LowSlotTableCompactTest, ManySlotsStayDistinctAndStable) {
++  auto* table = LowSlotTable::GetInstance();
++  std::set<uint64_t*> seen;
++  uint64_t* first = table->SlotFor(GuestAddr{0x6b6b000000});
++  if (first == nullptr) GTEST_SKIP() << "no low slot arena";
++  seen.insert(first);
++  for (int i = 1; i < 2000; i++) {  // ascending, descending and interleaved pcs
++    const GuestAddr pc = GuestAddr{0x6b6b000000} + static_cast<GuestAddr>(i % 2 ? 4 * i : -4 * i);
++    uint64_t* slot = table->SlotFor(pc);
++    ASSERT_NE(slot, nullptr);
++    EXPECT_TRUE(seen.insert(slot).second);
++  }
++  EXPECT_EQ(table->SlotFor(GuestAddr{0x6b6b000000}), first);
++  EXPECT_EQ(table->SlotFor(GuestAddr{0x6b6b000000} + 4 * 777), table->SlotFor(GuestAddr{0x6b6b000000} + 4 * 777));
++  table->OnInvalidated(GuestAddr{0x6b6b000000} - 4000, GuestAddr{0x6b6b000000} + 4000);
++  EXPECT_EQ(*first, uint64_t{kEntryExitGeneratedCode});
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+index 499a476..adde2d2 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/low_slot_table.h
+@@ -52,7 +52,8 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+-#include <map>
++#include <algorithm>
++#include <vector>
+ #include <mutex>
+ 
+ #include "berberis/base/config_globals.h"
+@@ -87,36 +88,37 @@ class LowSlotTable {
+   // The 8-byte slot of `pc`, below 2 GB, or nullptr (no arena). Created on first use with the current state of the pc.
+   uint64_t* SlotFor(GuestAddr pc) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    Entry& entry = entries_[pc];
+-    if (entry.slot == nullptr) {
+-      entry.slot = AllocateSlot();
+-      if (entry.slot == nullptr) {
++    Entry& entry = entries_.GetOrCreate(pc);
++    if (entry.slot == 0) {
++      uint64_t* slot = AllocateSlot();
++      if (slot == nullptr) {
+         return nullptr;
+       }
+-      Store(entry.slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
++      entry.slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));  // below 2 GB (AllocateSlot checks), so 32 bits
++      Store(slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
+     }
+-    return entry.slot;
++    return SlotPtr(entry);
+   }
+ 
+   // Called by SetTranslatedAndUnlock with TranslationCache::mutex_ held, after the real slot of pc was (or was not) set.
+   // is_code: published as lite/heavy translated code (else the pc is not mirrored).
+   void OnPublished(GuestAddr pc, uint32_t guest_size, bool is_code, HostCodeAddr code) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    auto it = entries_.find(pc);
+-    if (it == entries_.end()) {
++    Entry* found = entries_.Find(pc);
++    if (found == nullptr) {
+       if (!is_code) {
+         return;  // not mirrored and nothing to reset
+       }
+-      it = entries_.emplace(pc, Entry{}).first;
++      found = &entries_.GetOrCreate(pc);
+     }
+-    Entry& entry = it->second;
++    Entry& entry = *found;
+     entry.size = guest_size;
+     if (guest_size > max_size_) {
+       max_size_ = guest_size;
+     }
+     entry.host = (is_code && RealSlotCode(pc) == code) ? code : 0;
+-    if (entry.slot != nullptr) {
+-      Store(entry.slot, entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
++    if (entry.slot != 0) {
++      Store(SlotPtr(entry), entry.host != 0 ? entry.host : kEntryExitGeneratedCode);
+     }
+   }
+ 
+@@ -125,17 +127,17 @@ class LowSlotTable {
+   void OnInvalidated(GuestAddr start, GuestAddr end) {
+     std::lock_guard<std::mutex> lock(mutex_);
+     GuestAddr from = start > max_size_ ? start - max_size_ : 0;
+-    for (auto it = entries_.lower_bound(from); it != entries_.end() && it->first < end; ++it) {
+-      Entry& entry = it->second;
++    for (EntryMap::Cursor it = entries_.LowerBound(from); entries_.Valid(it) && entries_.At(it).pc() < end; entries_.Next(&it)) {
++      Entry& entry = entries_.At(it);
+       if (entry.host == 0) {
+         continue;  // nothing mirrored (the slot, if any, already holds the generic exit)
+       }
+-      if (it->first + entry.size <= start) {
++      if (entry.pc() + entry.size <= start) {
+         continue;
+       }
+       entry.host = 0;
+-      if (entry.slot != nullptr) {
+-        Store(entry.slot, kEntryExitGeneratedCode);
++      if (entry.slot != 0) {
++        Store(SlotPtr(entry), kEntryExitGeneratedCode);
+       }
+     }
+   }
+@@ -148,10 +150,117 @@ class LowSlotTable {
+   }
+ 
+  private:
++  // apklayer patch (r14 siteslab): 20 bytes in a chunked sorted array (was std::map<GuestAddr, Entry>: 24 byte payload + 32 byte node header, 64 bytes
++  // with the malloc header: 82 MB for the 1.28 M targets of the Endfield load phase). The pc is two 32 bit halves (4-byte alignment) and the slot
++  // is its low (< 2 GB) address.
+   struct Entry {
+-    uint64_t* slot = nullptr;
++    uint32_t pc_lo = 0, pc_hi = 0;
++    uint32_t slot = 0;      // address of the 8-byte slot, 0 = none yet
+     HostCodeAddr host = 0;  // the published lite/heavy code, 0 if none
+     uint32_t size = 0;      // guest bytes of the region
++    GuestAddr pc() const { return static_cast<GuestAddr>((static_cast<uint64_t>(pc_hi) << 32) | pc_lo); }
++  };
++  static_assert(sizeof(Entry) == 20 && alignof(Entry) == 4, "LowSlotTable entry is 20 bytes (r14 siteslab)");
++  static uint64_t* SlotPtr(const Entry& entry) { return reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(entry.slot)); }
++
++  // Sorted by pc, kChunkEntries per chunk at most (a full chunk splits in two halves), a vector of chunk pointers and a parallel vector of their
++  // first pcs for the binary search. Insert = binary search + memmove inside one chunk (<= 2.5 KB); entries never move between chunks except at
++  // a split, and references from GetOrCreate/Find are used only before the next insert.
++  class EntryMap {
++   public:
++    struct Cursor {
++      size_t chunk, index;
++    };
++    Entry* Find(GuestAddr pc) {
++      const size_t c = ChunkFor(pc);
++      if (c == kNone) return nullptr;
++      Chunk& chunk = *chunks_[c];
++      const size_t i = LowerInChunk(chunk, pc);
++      return i < chunk.count && chunk.entries[i].pc() == pc ? &chunk.entries[i] : nullptr;
++    }
++    Entry& GetOrCreate(GuestAddr pc) {
++      size_t c = ChunkFor(pc);
++      if (c == kNone) {
++        if (chunks_.empty()) {
++          chunks_.push_back(new Chunk());
++          firsts_.push_back(static_cast<uint64_t>(pc));
++        }
++        c = 0;  // pc is below every chunk's first pc: it becomes the new first of chunk 0
++      }
++      Chunk* chunk = chunks_[c];
++      size_t i = LowerInChunk(*chunk, pc);
++      if (i < chunk->count && chunk->entries[i].pc() == pc) return chunk->entries[i];
++      if (chunk->count == kChunkEntries) {
++        Chunk* upper = new Chunk();
++        if (i == chunk->count) {
++          // Appending behind a full chunk (ascending translation order): the new entry starts a fresh chunk, the full one stays 100% used.
++          chunks_.insert(chunks_.begin() + c + 1, upper);
++          firsts_.insert(firsts_.begin() + c + 1, static_cast<uint64_t>(pc));
++          c++;
++          i = 0;
++          chunk = upper;
++        } else {
++          const size_t half = kChunkEntries / 2;
++          std::memcpy(upper->entries, chunk->entries + half, (kChunkEntries - half) * sizeof(Entry));
++          upper->count = kChunkEntries - half;
++          chunk->count = half;
++          chunks_.insert(chunks_.begin() + c + 1, upper);
++          firsts_.insert(firsts_.begin() + c + 1, static_cast<uint64_t>(upper->entries[0].pc()));
++          if (i > half) {
++            c++;
++            i -= half;
++            chunk = upper;
++          }
++        }
++      }
++      std::memmove(chunk->entries + i + 1, chunk->entries + i, (chunk->count - i) * sizeof(Entry));
++      Entry& entry = chunk->entries[i];
++      entry = Entry{};
++      entry.pc_lo = static_cast<uint32_t>(pc);
++      entry.pc_hi = static_cast<uint32_t>(static_cast<uint64_t>(pc) >> 32);
++      chunk->count++;
++      if (i == 0) firsts_[c] = static_cast<uint64_t>(pc);
++      return entry;
++    }
++    // The first entry with pc >= `pc` (invalid cursor when none).
++    Cursor LowerBound(GuestAddr pc) const {
++      size_t c = ChunkFor(pc);
++      if (c == kNone) return Cursor{0, 0};
++      const Chunk& chunk = *chunks_[c];
++      const size_t i = LowerInChunk(chunk, pc);
++      return i < chunk.count ? Cursor{c, i} : Cursor{c + 1, 0};
++    }
++    bool Valid(const Cursor& it) const { return it.chunk < chunks_.size(); }
++    Entry& At(const Cursor& it) { return chunks_[it.chunk]->entries[it.index]; }
++    void Next(Cursor* it) const {
++      if (++it->index >= chunks_[it->chunk]->count) {
++        it->chunk++;
++        it->index = 0;
++      }
++    }
++
++   private:
++    static constexpr size_t kChunkEntries = 128;
++    static constexpr size_t kNone = ~size_t{0};
++    struct Chunk {
++      size_t count = 0;
++      Entry entries[kChunkEntries];
++    };
++    // The last chunk whose first pc is <= pc, kNone if pc is below all of them.
++    size_t ChunkFor(GuestAddr pc) const {
++      const auto it = std::upper_bound(firsts_.begin(), firsts_.end(), static_cast<uint64_t>(pc));
++      return it == firsts_.begin() ? kNone : static_cast<size_t>(it - firsts_.begin()) - 1;
++    }
++    static size_t LowerInChunk(const Chunk& chunk, GuestAddr pc) {
++      size_t lo = 0, hi = chunk.count;
++      while (lo < hi) {
++        const size_t mid = (lo + hi) / 2;
++        if (chunk.entries[mid].pc() < pc) lo = mid + 1; else hi = mid;
++      }
++      return lo;
++    }
++    std::vector<Chunk*> chunks_;
++    std::vector<uint64_t> firsts_;
+   };
+ 
+   // The real slot (lock-free read of the TableOfTables cell, no TranslationCache lock).
+@@ -200,7 +309,7 @@ class LowSlotTable {
+   }
+ 
+   std::mutex mutex_;
+-  std::map<GuestAddr, Entry> entries_;
++  EntryMap entries_;  // apklayer patch (r14 siteslab): was std::map<GuestAddr, Entry>
+   uint32_t max_size_ = 0;
+   [[maybe_unused]] uint64_t* chunk_ = nullptr;
+   [[maybe_unused]] size_t chunk_used_ = 0;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index 6274a51..0f5c4a0 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -53,6 +53,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <limits>
+ #include <map>
+ #include <iterator>
+ #include <memory>
+@@ -88,6 +89,7 @@ class RegionChains {
+     uint64_t unchains = 0;  // patches back to the dispatcher exit
+     uint64_t refused = 0;   // a chain that could not be made (out of rel32 range, no write alias, cache line)
+     uint64_t live = 0;      // sites chained now
++    uint64_t far_sites = 0;  // apklayer patch (r14 siteslab): exits not made sites (target unaligned or > 8 GB from the region, rel32 above 4 GB, no ic index, ic bind too far)
+     uint64_t spec_versions = 0;  // apklayer patch (0163): specialised versions published
+     uint64_t spec_chains = 0;    // apklayer patch (0163): chains made to a specialised version
+     // apklayer patch (0210b): Flush (batched site patches): calls with work, sites written, wall ns total and longest single flush (mutex_ held throughout)
+@@ -118,7 +120,9 @@ class RegionChains {
+ 
+   Stats GetStats() {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    return stats_;
++    Stats stats = stats_;
++    stats.far_sites = far_sites_.load(std::memory_order_relaxed);
++    return stats;
+   }
+ 
+   // apklayer patch (r9 heapfootprint): what the registry holds (telemetry "rc_*" fields, tests). Entry counts under mutex_; the slab numbers are lock free.
+@@ -158,10 +162,10 @@ class RegionChains {
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+-        if (site->ic != nullptr) {
+-          indirect_[site->ic][site->way] = site;  // apklayer patch (0150)
++        if (site->is_ic()) {
++          indirect_[site->ic()][site->way] = site;  // apklayer patch (0150)
+         } else {
+-          by_target_.Get(site->target).push_back(site);
++          by_target_.Get(site->target()).push_back(site);
+         }
+         stats_.sites++;
+       }
+@@ -197,7 +201,7 @@ class RegionChains {
+     }
+     const bool defer = ChainBatchEnabled();
+     for (auto& site : fresh) {
+-      if (site->ic == nullptr && site->target != pc) {
++      if (!site->is_ic() && site->target() != pc) {
+         Apply(site.get(), defer);
+       }
+     }
+@@ -241,10 +245,10 @@ class RegionChains {
+     size_t bad = 0;
+     for (auto& entry : sources_) {
+       for (auto& site : entry.second.sites) {
+-        if (site->dead || site->retired || site->ic != nullptr || site->pending) {
++        if (site->dead || site->retired || site->is_ic() || site->pending) {
+           continue;
+         }
+-        auto pub = published_.find(site->target);
++        auto pub = published_.find(site->target());
+         if (pub == published_.end() || !pub->second.chainable) {
+           bad += site->chained ? 1 : 0;
+           continue;
+@@ -252,7 +256,7 @@ class RegionChains {
+         bool ok = site->chained;
+         if (ok && site->chained_to != pub->second.code) {
+           ok = false;
+-          auto versions = specs_.find(site->target);
++          auto versions = specs_.find(site->target());
+           if (versions != specs_.end()) {
+             for (const Spec& spec : versions->second) {
+               ok = ok || spec.code == site->chained_to;
+@@ -261,8 +265,8 @@ class RegionChains {
+         }
+         if (ok && !site->nopped) {
+           int32_t rel;
+-          std::memcpy(&rel, site->disp, sizeof(rel));
+-          ok = static_cast<int64_t>(rel) == static_cast<int64_t>(site->chained_to) - (reinterpret_cast<int64_t>(site->disp) + 4);
++          std::memcpy(&rel, site->disp(), sizeof(rel));
++          ok = static_cast<int64_t>(rel) == static_cast<int64_t>(site->chained_to) - (reinterpret_cast<int64_t>(site->disp()) + 4);
+         }
+         bad += ok ? 0 : 1;
+       }
+@@ -278,7 +282,7 @@ class RegionChains {
+     for (auto it = range.first; it != range.second; ++it) {
+       for (auto& site : it->second.sites) {
+         if (!site->dead) {
+-          out->push_back(site->target);
++          out->push_back(site->target());
+         }
+       }
+     }
+@@ -370,8 +374,8 @@ class RegionChains {
+         for (auto& site : it->second.sites) {
+           site->dead = true;
+           Unchain(site.get(), ChainBatchEnabled());
+-          if (site->ic != nullptr) {
+-            indirect_.erase(site->ic);  // apklayer patch (0150)
++          if (site->is_ic()) {
++            indirect_.erase(site->ic());  // apklayer patch (0150)
+           }
+         }
+         it = sources_.erase(it);
+@@ -449,10 +453,14 @@ class RegionChains {
+         continue;
+       }
+       free_way = true;
+-      site->target = pc;
++      if (!site->set_target(pc)) {
++        far_sites_.fetch_add(1, std::memory_order_relaxed);  // apklayer patch (r14 siteslab): not representable (farther than 8 GB from the region): the way stays unbound
++        e->done = 1;
++        return false;
++      }
+       Apply(site.get());
+       if (!site->chained) {
+-        site->target = 0;  // refused (no write alias, cache line): leave the way unbound
++        site->set_target(0);  // refused (no write alias, cache line): leave the way unbound
+         e->done = 1;
+         return false;
+       }
+@@ -574,10 +582,10 @@ class RegionChains {
+       if (guest_size > max_source_size_) max_source_size_ = guest_size;
+       for (auto& site : fresh) {
+         source.sites.push_back(site);
+-        if (site->ic != nullptr) {
+-          indirect_[site->ic][site->way] = site;  // apklayer patch (0163 fix): as OnPublished (0150): an indirect-cache way is bound by BindIndirect, not by target
++        if (site->is_ic()) {
++          indirect_[site->ic()][site->way] = site;  // apklayer patch (0163 fix): as OnPublished (0150): an indirect-cache way is bound by BindIndirect, not by target
+         } else {
+-          by_target_.Get(site->target).push_back(site);
++          by_target_.Get(site->target()).push_back(site);
+         }
+         stats_.sites++;
+       }
+@@ -600,15 +608,23 @@ class RegionChains {
+   // the 16 byte control block plus the malloc header = 96 bytes, and 16 bytes per list slot). The sites of a region live in Source.sites and in
+   // one by_target_ / indirect_ list each; the references keep their old meaning (a dead site stays alive until its list drops it). 1.27 M lite
+   // regions at ~3 sites each made the registry the largest malloc'd structure of the translator (see the r9 heapfootprint report).
++  // apklayer patch (r14 siteslab): 32 bytes (was 56) with the same accessors. 4.4 M sites of the Endfield run were 243 MB of slab.
++  //  - orig_disp is derived: a site exists only if its rel32 held `kEntryExitGeneratedCode - (disp + 4)` at install time (CollectFresh checks it).
++  //  - disp, chained_to are 32 bit (HostCodeAddr: host code lives below 4 GB; a site whose rel32 lies above that is not made, see CollectFresh).
++  //  - target is a delta from `source` in units of 4 bytes (guest pcs are 4-aligned; BindIndirect already refuses others), +-8 GB. A direct exit
++  //    whose target is farther away or unaligned is not made a site (it stays on the dispatcher exit, counted in Stats::far_sites). kNoTarget = 0.
++  //  - ic is a 32 bit index of the IndirectIcEntry (IcEntryIndex: the entries come from one reserved arena), 0 = a direct site.
++  //  - region_end is `disp + 4` for a site that is the last instruction of its region (flag `last`), else 0 (never falls through).
++  //  - refs is 16 bit (at most 4 holders: fresh vector, Source.sites, one by_target_ / indirect_ list).
++  // Compile time only: the layout cannot be switched at run time (the slab stride is the struct size); the behaviour that can differ from the old
++  // layout (a far or unaligned direct target is not chained) is counted in Stats::far_sites.
+   struct Site {
+-    uint8_t* disp = nullptr;  // the rel32 field, exec address
+-    GuestAddr target = 0;
+     GuestAddr source = 0;  // apklayer patch (0187): pc of the region the site belongs to
+-    IndirectIcEntry* ic = nullptr;  // apklayer patch (0150): the site is way `way` of this indirect inline cache; target is 0 until bound
++    HostCodeAddr disp_ = 0;      // the rel32 field, exec address
+     HostCodeAddr chained_to = 0;
+-    HostCodeAddr region_end = 0;  // apklayer patch (0203): end of the host code of the site's region (host code lives below 4 GB on x86-64; a region ending exactly at 4 GB reads as 0 = never falls through)
+-    int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
+-    std::atomic<uint32_t> refs{0};
++    int32_t tdelta = kNoTarget;  // (target - source) / 4
++    uint32_t ic_idx = 0;         // apklayer patch (0150): the site is way `way` of this indirect inline cache (IcEntryIndex); target is 0 until bound
++    std::atomic<uint16_t> refs{0};
+     uint16_t facts = 0;  // apklayer patch (0163): EntryFacts id at the exit (0 = none)
+     int8_t gap_filled = -1;  // apklayer patch (0203): nop padding bytes written after the region end (-1 = none yet); never rewritten
+     uint8_t way = 0;
+@@ -617,8 +633,34 @@ class RegionChains {
+     uint8_t dead : 1 = 0;     // its region was invalidated
+     uint8_t retired : 1 = 0;  // apklayer patch (0201): its region was replaced at the same pc; the site is back on the dispatcher exit and never chained again
+     uint8_t pending : 1 = 0;  // apklayer patch (0201): a patch for it sits in ops_
++    uint8_t last : 1 = 0;     // apklayer patch (0203): the jmp is the last instruction of its (hot chunk) region: region_end() = disp + 4
++
++    static constexpr int32_t kNoTarget = INT32_MIN;
++    uint8_t* disp() const { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(disp_)); }
++    bool is_ic() const { return ic_idx != 0; }
++    IndirectIcEntry* ic() const { return IcEntryFromIndex(ic_idx); }
++    HostCodeAddr region_end() const { return last ? static_cast<HostCodeAddr>(disp_ + 4) : 0; }
++    // The displacement the dispatcher exit's rel32 had when the site was made (the check in CollectFresh guarantees it is this one).
++    int32_t orig_disp() const { return static_cast<int32_t>(static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(disp_) + 4)); }
++    GuestAddr target() const {
++      return tdelta == kNoTarget ? 0 : static_cast<GuestAddr>(static_cast<int64_t>(source) + static_cast<int64_t>(tdelta) * 4);
++    }
++    // False (nothing changed) if `pc` cannot be stored: not 4-aligned or farther than +-8 GB from the region. 0 = no target.
++    bool set_target(GuestAddr pc) {
++      if (pc == 0 && is_ic()) {
++        tdelta = kNoTarget;
++        return true;
++      }
++      const int64_t d = static_cast<int64_t>(pc) - static_cast<int64_t>(source);
++      if ((d & 3) != 0 || d / 4 <= INT32_MIN || d / 4 > INT32_MAX) {
++        return false;
++      }
++      tdelta = static_cast<int32_t>(d / 4);
++      return true;
++    }
+   };
+-  static_assert(sizeof(void*) != 8 || sizeof(HostCodeAddr) != 4 || sizeof(Site) == 56, "Site is 56 bytes on x86-64 (r9 heapfootprint)");
++  static_assert(sizeof(void*) != 8 || sizeof(HostCodeAddr) != 4 || sizeof(Site) == 32, "Site is 32 bytes on x86-64 (r14 siteslab)");
++  static_assert(sizeof(void*) != 4 || sizeof(Site) <= 28, "Site is at most 28 bytes on 32-bit hosts (r14 siteslab)");
+   // Slab of Sites with a free list (a Site whose last reference goes is reused). Chunks are never returned; the lock is leaf and only taken here.
+   class SiteSlab {
+    public:
+@@ -760,27 +802,34 @@ class RegionChains {
+       const uintptr_t site_addr = reinterpret_cast<uintptr_t>(pending[i].disp);
+       const uintptr_t addr = pending[i].owner != 0 ? pending[i].owner : site_addr;
+       if (begin <= addr && addr + 4 <= end) {
++        // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
++        // memory that was reused, must never be patched). apklayer patch (r14 siteslab): orig_disp() is derived from the exit address, so the
++        // installed rel32 must equal it; and every field must fit the compact Site (else the exit stays on the dispatcher exit: far_sites_).
++        int32_t installed_disp;
++        std::memcpy(&installed_disp, pending[i].disp, sizeof(installed_disp));
++        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(site_addr) + 4);
++        if (!(pending[i].disp[-1] == 0xe9 && installed_disp == exit_disp)) {
++          continue;
++        }
++        const bool indirect = (pending[i].target_pc & kIndirectSiteFlag) != 0;
++        const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
++        const uint32_t ic_idx = indirect ? IcEntryIndex(reinterpret_cast<IndirectIcEntry*>(v & ~uint64_t{31})) : 0;
+         SitePtr site = SitePtr::Make();
+-        site->disp = pending[i].disp;
+         site->source = pc;  // apklayer patch (0187)
+-        site->region_end = pending[i].owner != 0 ? 0 : static_cast<HostCodeAddr>(end);  // apklayer patch (0203); (r9 coldsplit) a cold-chunk site is never the last instruction of its region
+-        if (pending[i].target_pc & kIndirectSiteFlag) {
++        if (site_addr > std::numeric_limits<HostCodeAddr>::max() || (indirect ? ic_idx == 0 : !site->set_target(pending[i].target_pc))) {
++          far_sites_.fetch_add(1, std::memory_order_relaxed);
++          continue;  // `site` is released here
++        }
++        site->disp_ = static_cast<HostCodeAddr>(site_addr);
++        // apklayer patch (0203); (r9 coldsplit) a cold-chunk site is never the last instruction of its region
++        site->last = pending[i].owner == 0 && static_cast<HostCodeAddr>(end) != 0 && site_addr + 4 == static_cast<uintptr_t>(static_cast<HostCodeAddr>(end));
++        if (indirect) {
+           // apklayer patch (0150): the exit of an indirect inline cache; its target is bound later (BindIndirect).
+-          const uint64_t v = pending[i].target_pc & ~kIndirectSiteFlag;
+-          site->ic = reinterpret_cast<IndirectIcEntry*>(v & ~uint64_t{31});
++          site->ic_idx = ic_idx;
+           site->way = static_cast<uint8_t>(v & 31);  // apklayer patch (0230): the way is below kMaxIcWays (entries are 32 byte aligned)
+-          site->target = 0;
+-        } else {
+-          site->target = pending[i].target_pc;
+         }
+         site->facts = pending[i].facts;  // apklayer patch (0163)
+-        std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
+-        // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
+-        // memory that was reused, must never be patched).
+-        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(site_addr) + 4);
+-        if (site->disp[-1] == 0xe9 && site->orig_disp == exit_disp) {
+-          fresh->push_back(site);
+-        }
++        fresh->push_back(site);
+       } else {
+         pending[kept++] = pending[i];
+       }
+@@ -817,7 +866,7 @@ class RegionChains {
+     if (!EntryFactsGet(site->facts, &site_facts)) {
+       return generic;
+     }
+-    auto it = specs_.find(site->target);
++    auto it = specs_.find(site->target());
+     if (it != specs_.end()) {
+       for (const Spec& spec : it->second) {
+         EntryFacts key;
+@@ -826,9 +875,9 @@ class RegionChains {
+         }
+       }
+     }
+-    const uint64_t asked_key = (uint64_t{site->target} << 16) | site->facts;
++    const uint64_t asked_key = (uint64_t{site->target()} << 16) | site->facts;
+     if (requests_.size() < 256 && asked_.size() < 65536 && spec_bytes_ < kSpecBudgetBytes && asked_.insert(asked_key).second) {
+-      requests_.push_back(SpecRequest{site->target, site->facts});
++      requests_.push_back(SpecRequest{site->target(), site->facts});
+       has_requests_.store(true, std::memory_order_relaxed);  // apklayer patch (0197)
+     }
+     return generic;
+@@ -927,10 +976,10 @@ class RegionChains {
+       if (site->dead || site->retired) {
+         continue;
+       }
+-      if (!have_cache || site->target != cached_target) {
+-        auto it = published_.find(site->target);
++      if (!have_cache || site->target() != cached_target) {
++        auto it = published_.find(site->target());
+         pub = it != published_.end() ? &it->second : nullptr;
+-        cached_target = site->target;
++        cached_target = site->target();
+         have_cache = true;
+       }
+       ApplyWith(site.get(), defer, pub);
+@@ -947,11 +996,11 @@ class RegionChains {
+     if (site->pending) {
+       return;
+     }
+-    auto it = published_.find(site->target);
++    auto it = published_.find(site->target());
+     ApplyWith(site, defer, it != published_.end() ? &it->second : nullptr);
+   }
+ 
+-  // apklayer patch (0211): Apply with the published_ entry of site->target already looked up (nullptr = none).
++  // apklayer patch (0211): Apply with the published_ entry of site->target() already looked up (nullptr = none).
+   void ApplyWith(Site* site, bool defer, const Published* pub) {
+     if (site->pending) {
+       return;
+@@ -963,7 +1012,7 @@ class RegionChains {
+       if (site->chained && site->chained_to == code && site->nopped == want_nop) {
+         return;
+       }
+-      const int64_t disp = static_cast<int64_t>(code) - (reinterpret_cast<int64_t>(site->disp) + 4);
++      const int64_t disp = static_cast<int64_t>(code) - (reinterpret_cast<int64_t>(site->disp()) + 4);
+       // apklayer patch (0203): the nop form (and leaving it) is patched immediately even in a batch (PatchJmp5 is its own atomic 8-byte store, not a
+       // PatchU32Many item): a site is therefore never `pending` while nopped, and Flush only ever sees plain rel32 sites.
+       if (want_nop && TryNop(site, code)) {
+@@ -972,7 +1021,7 @@ class RegionChains {
+       }
+       if (disp == static_cast<int32_t>(disp)) {
+         if (site->nopped) {
+-          if (ExecRegion::PatchJmp5(site->disp - 1, /* nop */ false, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
++          if (ExecRegion::PatchJmp5(site->disp() - 1, /* nop */ false, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+             site->nopped = false;
+             CommitChain(site, code, spec);
+             return;
+@@ -981,7 +1030,7 @@ class RegionChains {
+           Queue(site, static_cast<uint32_t>(static_cast<int32_t>(disp)), code, spec, /* unchain */ false);
+           return;
+         }
+-        else if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
++        else if (ExecRegion::PatchU32(site->disp(), static_cast<uint32_t>(static_cast<int32_t>(disp)), /* unchain */ false)) {
+           CommitChain(site, code, spec);
+           return;
+         }
+@@ -997,28 +1046,28 @@ class RegionChains {
+   // padding, which FillNops makes nops. The opcode byte and rel32 must lie in one aligned 8-byte word (PatchJmp5). A site that was nopped
+   // for one gap size stays a jmp for a different gap (the pad bytes are executed by threads and never rewritten).
+   bool FallsThrough(const Site* site, HostCodeAddr code) const {
+-    if (!ChainFallthroughEnabled() || site->ic != nullptr || site->region_end == 0) {
++    if (!ChainFallthroughEnabled() || site->is_ic() || site->region_end() == 0) {
+       return false;
+     }
+-    const uintptr_t after_jmp = reinterpret_cast<uintptr_t>(site->disp) + 4;
+-    if (after_jmp != site->region_end || code < site->region_end || code - site->region_end > 15 || (code & 15) != 0) {
++    const uintptr_t after_jmp = reinterpret_cast<uintptr_t>(site->disp()) + 4;
++    if (after_jmp != site->region_end() || code < site->region_end() || code - site->region_end() > 15 || (code & 15) != 0) {
+       return false;
+     }
+-    if (((reinterpret_cast<uintptr_t>(site->disp) - 1) & 7) > 3) {
++    if (((reinterpret_cast<uintptr_t>(site->disp()) - 1) & 7) > 3) {
+       return false;
+     }
+-    return site->gap_filled < 0 || site->gap_filled == static_cast<int8_t>(code - site->region_end);
++    return site->gap_filled < 0 || site->gap_filled == static_cast<int8_t>(code - site->region_end());
+   }
+ 
+   // apklayer patch (0203): pads (once) and turns the jmp into the nop; false (nothing changed, the caller patches a jmp as usual) when the pad or the
+   // nop cannot be written. Needs mutex_.
+   bool TryNop(Site* site, HostCodeAddr code) {
+-    const size_t gap = code - site->region_end;
+-    if (site->gap_filled < 0 && ExecRegion::FillNops(reinterpret_cast<void*>(static_cast<uintptr_t>(site->region_end)), gap)) {
++    const size_t gap = code - site->region_end();
++    if (site->gap_filled < 0 && ExecRegion::FillNops(reinterpret_cast<void*>(static_cast<uintptr_t>(site->region_end())), gap)) {
+       site->gap_filled = static_cast<int8_t>(gap);
+     }
+     if (site->gap_filled == static_cast<int8_t>(gap) &&
+-        ExecRegion::PatchJmp5(site->disp - 1, /* nop */ true, 0, /* unchain */ false)) {
++        ExecRegion::PatchJmp5(site->disp() - 1, /* nop */ true, 0, /* unchain */ false)) {
+       site->nopped = true;
+       return true;
+     }
+@@ -1036,7 +1085,7 @@ class RegionChains {
+ 
+   void Queue(Site* site, uint32_t value, HostCodeAddr code, bool spec, bool unchain) {
+     site->pending = true;
+-    ops_.push_back(Op{site, value, code, unchain, spec, site->disp});
++    ops_.push_back(Op{site, value, code, unchain, spec, site->disp()});
+   }
+ 
+   // Writes the queued patches: one pass sorted by address (same cache line / page together), one alias lock. A chain that cannot be made
+@@ -1067,7 +1116,7 @@ class RegionChains {
+       op.site->pending = false;
+       if (op.unchain) {
+         if (!ok[i]) {
+-          LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", op.site->disp);
++          LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", op.site->disp());
+         }
+         CommitUnchain(op.site);
+       } else if (ok[i]) {
+@@ -1092,23 +1141,23 @@ class RegionChains {
+     }
+     if (site->nopped) {
+       // apklayer patch (0203): immediate even when `defer` (the nop form is never queued; Flush handles plain rel32 sites only).
+-      if (!ExecRegion::PatchJmp5(site->disp - 1, /* nop */ false, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
+-        LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
++      if (!ExecRegion::PatchJmp5(site->disp() - 1, /* nop */ false, static_cast<uint32_t>(site->orig_disp()), /* unchain */ true)) {
++        LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp());
+       }
+       site->nopped = false;
+       CommitUnchain(site);
+       return;
+     }
+     if (defer) {
+-      Queue(site, static_cast<uint32_t>(site->orig_disp), 0, false, /* unchain */ true);
++      Queue(site, static_cast<uint32_t>(site->orig_disp()), 0, false, /* unchain */ true);
+       return;
+     }
+-    if (ExecRegion::PatchU32(site->disp, static_cast<uint32_t>(site->orig_disp), /* unchain */ true)) {
++    if (ExecRegion::PatchU32(site->disp(), static_cast<uint32_t>(site->orig_disp()), /* unchain */ true)) {
+       CommitUnchain(site);
+     } else {
+       // Cannot happen: the alias that patched it is registered until the region is freed. A site that cannot be unchained would
+       // run stale code, so stop here.
+-      LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp);
++      LOG_ALWAYS_FATAL("region chain: cannot unchain site %p", site->disp());
+     }
+   }
+ 
+@@ -1128,7 +1177,7 @@ class RegionChains {
+     std::vector<SitePtr>* Find(GuestAddr pc) {
+       const Slot* slot = Probe(slots_, mask_, pc);
+       if (slot == nullptr && !old_.empty()) slot = Probe(old_, old_mask_, pc);  // not migrated yet
+-      return slot != nullptr ? &lists_[slot->index] : nullptr;
++      return slot != nullptr ? &lists_[slot->index()] : nullptr;
+     }
+     // Creates the entry if needed. The lists live in a deque, so a pointer from Find/Get stays valid across later Gets (also across a growth).
+     std::vector<SitePtr>& Get(GuestAddr pc) {
+@@ -1137,10 +1186,10 @@ class RegionChains {
+       // indirect cache, at each doubling (up_s=40, 150-200 in the Endfield telemetry). Now a slot is 16 bytes (pc, index into lists_) and
+       // kMigrateStep old slots move on every Get; lookups probe the new table, then the old one.
+       if (!old_.empty()) Migrate(kMigrateStep);
+-      if (const Slot* slot = Probe(slots_, mask_, pc)) return lists_[slot->index];
++      if (const Slot* slot = Probe(slots_, mask_, pc)) return lists_[slot->index()];
+       if (!old_.empty()) {
+         if (const Slot* slot = Probe(old_, old_mask_, pc)) {
+-          const uint32_t index = slot->index;
++          const uint32_t index = slot->index();
+           Insert(pc, index);
+           return lists_[index];
+         }
+@@ -1153,24 +1202,31 @@ class RegionChains {
+     }
+ 
+    private:
++    // apklayer patch (r14 siteslab): 12 bytes (was 16: the 8-byte pc forced 8-byte alignment around a 4-byte index and a bool). The pc is two 32-bit
++    // halves and `index1` is the list index + 1 (0 = empty slot), so the struct has 4-byte alignment.
+     struct Slot {
+-      GuestAddr pc = 0;
+-      uint32_t index = 0;
+-      bool used = false;
++      uint32_t pc_lo = 0;
++      uint32_t pc_hi = 0;
++      uint32_t index1 = 0;
++      bool used() const { return index1 != 0; }
++      uint32_t index() const { return index1 - 1; }
++      bool is(GuestAddr pc) const { return pc_lo == static_cast<uint32_t>(pc) && pc_hi == static_cast<uint32_t>(static_cast<uint64_t>(pc) >> 32); }
++      GuestAddr pc() const { return static_cast<GuestAddr>((static_cast<uint64_t>(pc_hi) << 32) | pc_lo); }
+     };
++    static_assert(sizeof(Slot) == 12 && alignof(Slot) == 4, "TargetTable slot is 12 bytes (r14 siteslab)");
+     static constexpr size_t kMigrateStep = 8;
+     static size_t Hash(GuestAddr pc) { return static_cast<size_t>(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 20); }
+     static const Slot* Probe(const std::vector<Slot>& table, size_t mask, GuestAddr pc) {
+       if (table.empty()) return nullptr;
+       for (size_t i = Hash(pc) & mask;; i = (i + 1) & mask) {
+-        if (table[i].used && table[i].pc == pc) return &table[i];
+-        if (!table[i].used) return nullptr;
++        if (table[i].used() && table[i].is(pc)) return &table[i];
++        if (!table[i].used()) return nullptr;
+       }
+     }
+     void Insert(GuestAddr pc, uint32_t index) {
+       for (size_t i = Hash(pc) & mask_;; i = (i + 1) & mask_) {
+-        if (!slots_[i].used) {
+-          slots_[i] = Slot{pc, index, true};
++        if (!slots_[i].used()) {
++          slots_[i] = Slot{static_cast<uint32_t>(pc), static_cast<uint32_t>(static_cast<uint64_t>(pc) >> 32), index + 1};
+           return;
+         }
+       }
+@@ -1179,7 +1235,7 @@ class RegionChains {
+     void Migrate(size_t n) {
+       while (n-- > 0 && migrated_ < old_.size()) {
+         const Slot& slot = old_[migrated_++];
+-        if (slot.used && Probe(slots_, mask_, slot.pc) == nullptr) Insert(slot.pc, slot.index);
++        if (slot.used() && Probe(slots_, mask_, slot.pc()) == nullptr) Insert(slot.pc(), slot.index());
+       }
+       if (migrated_ >= old_.size()) {
+         std::vector<Slot>().swap(old_);
+@@ -1207,11 +1263,12 @@ class RegionChains {
+     HostCodeAddr code;
+     bool unchain;
+     bool spec = false;  // apklayer patch (0211)
+-    uint8_t* disp = nullptr;  // apklayer patch (r12 dispatch): site->disp, the sort key and the patch address (set by Queue)
++    uint8_t* disp = nullptr;  // apklayer patch (r12 dispatch): site->disp(), the sort key and the patch address (set by Queue)
+   };
+ 
+   std::mutex mutex_;
+   Stats stats_;
++  std::atomic<uint64_t> far_sites_{0};  // apklayer patch (r14 siteslab): see Stats::far_sites (CollectFresh runs outside mutex_)
+   std::unordered_map<IndirectIcEntry*, std::array<SitePtr, kMaxIcWays>> indirect_;  // apklayer patch (0150): the sites (ways) of each indirect cache
+   std::map<GuestAddr, Published> published_;      // pc -> the region the slot holds (as OnPublished saw it)
+   std::multimap<GuestAddr, Source> sources_;      // region pc -> its sites

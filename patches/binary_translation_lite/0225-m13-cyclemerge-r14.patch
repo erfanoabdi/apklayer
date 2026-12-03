@@ -1,0 +1,273 @@
+From 9d2c8abb2f3401401f4a9803cda6d341f6df6dfc Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: cyclemerge-r14
+
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |   4 +-
+ ...lite_translate_region_cycle_merge_tests.cc | 133 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  17 +++
+ .../arm64_to_x86_64/lite_translator.h         |   7 +
+ .../arm64_to_x86_64/lite_translator_join.inc  |  28 ++++
+ 6 files changed, 189 insertions(+), 1 deletion(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 4865364..f411f8a 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -123,6 +123,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_fwd_chain_tests.cc",  // apklayer patch (0195)
+         "arm64_to_x86_64/lite_translate_region_cold_split_tests.cc",  // apklayer patch (r9 coldsplit)
+         "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
++        "arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc",  // apklayer patch (r14 cyclemerge)
+         "arm64_to_x86_64/lite_translate_region_inline_cont_tests.cc",  // apklayer patch (r9 blcont)
+         "arm64_to_x86_64/lite_translate_region_codesize_tests.cc",  // apklayer patch (r8 codesize)
+         "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index e60af56..8f35fb8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -461,6 +461,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+     translator.FreeTempRegs();
+     translator.IncrementInsnAddr(insn_size);
+     translator.AfterInsn();  // apklayer patch (0113)
++    if (insn_size == 4 && translator.is_region_end_reached()) translator.TryResumeAtJoinEdge(insn_word);  // apklayer patch (r14 cyclemerge)
+   }
+ 
+   {  // apklayer patch (r6 regionio): the end kind of this pass (read by RecordLiteSizeStats when this pass is the kept one)
+@@ -894,7 +895,8 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+   }
+   const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u) |
+                             (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 8u : 0u) |
+-                            (LiteJccRelaxEnabled() ? 16u : 0u);  // apklayer patch (0193): bit 8 (0203 took 4); (jccrelax): bit 16
++                            (LiteJccRelaxEnabled() ? 16u : 0u) |
++                            (LiteTranslator::CycleMergeEnabled() ? 32u : 0u);  // apklayer patch (r14 cyclemerge): bit 32  // apklayer patch (0193): bit 8 (0203 took 4); (jccrelax): bit 16
+   const uint64_t key = LiteRelocKey(start_pc, params, switches);
+   GuestAddr stop_pc;
+   if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc
+new file mode 100644
+index 0000000..a6b230b
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc
+@@ -0,0 +1,133 @@
++// apklayer patch (r14 cyclemerge): berberis.lite_cycle_merge. A path that ends in an unconditional exit (RET, BR, BL, B) while a forward branch
++// edge is pending no longer ends the region: the translation resumes at the edge's target (the join). The hot path of
++//   L: cbz x4, T ; <rare block: ...; ret> ; T: ...; subs; b.ne L
++// is then one region with an in-region loop instead of two regions chained to each other through two exits.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "lite_translator.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t AddImm(uint32_t n, uint32_t imm) { return 0x91000000u | (imm << 10) | (n << 5) | n; }  // add xN, xN, #imm
++constexpr uint32_t CbzX4(uint32_t insns) { return 0xb4000004u | (insns << 5); }                           // cbz x4, .+(insns * 4)
++constexpr uint32_t BneBack(uint32_t insns) { return 0x54000001 | (((0x80000 - insns) & 0x7ffff) << 5); }  // b.ne .-(insns * 4)
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;                                                            // subs x0, x0, #1
++constexpr uint32_t kRet = 0xd65f03c0;                                                                     // ret
++
++class Arm64LiteCycleMergeTest : public ::testing::Test {
++ protected:
++  void TearDown() override { LiteTranslator::SetCycleMergeOverrideForTesting(-1); }
++
++  struct Result {
++    decltype(ThreadState::cpu) cpu;
++    size_t stop_insn;
++    size_t host_bytes;
++  };
++
++  // One entry into the region translated from code[0] with the cycle merge on or off (dispatch off: every exit returns here at exit_pc).
++  template <size_t N>
++  Result Run(const uint32_t (&code)[N], const ThreadState& start, bool merge, GuestAddr exit_pc) {
++    LiteTranslator::SetCycleMergeOverrideForTesting(merge ? 1 : 0);
++    const GuestAddr base = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(base,
++                                                     &machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = base + N * 4,
++                                                         .allow_dispatch = false,
++                                                         .allow_in_region_loops = true,
++                                                         .hot_cold = true,
++                                                         .lite_region_join = true,
++                                                     });
++    EXPECT_TRUE(success);
++    const size_t bytes = machine_code.install_size();
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    ThreadState state{};
++    state.cpu = start.cpu;
++    TestingRunGeneratedCode(&state, host_code, exit_pc);
++    EXPECT_EQ(state.cpu.insn_addr, exit_pc);
++    return Result{state.cpu, (stop_pc - base) / 4, bytes};
++  }
++};
++
++// cbz x4, T; add x1; add x5; ret; T: add x6, 7; add x2, 3
++TEST_F(Arm64LiteCycleMergeTest, RetPathThenJoin) {
++  static const uint32_t code[] = {CbzX4(4), AddImm(1, 1), AddImm(5, 1), kRet, AddImm(6, 7), AddImm(2, 3)};
++  const GuestAddr base = ToGuestAddr(code);
++  ThreadState start{};
++  start.cpu.x[1] = 10;
++  start.cpu.x[2] = 20;
++  start.cpu.x[5] = 30;
++  start.cpu.x[6] = 40;
++  start.cpu.x[30] = base + 0x100;
++  for (int merge = 0; merge < 2; merge++) {
++    start.cpu.x[4] = 0;  // the edge: the join, then the end of the code
++    // Off: the region ends at the ret, the edge exits to T; the test sees the exit at T.
++    Result taken = Run(code, start, merge != 0, base + (merge ? 6 : 4) * 4);
++    EXPECT_EQ(taken.stop_insn, merge ? 6u : 4u);
++    EXPECT_EQ(taken.cpu.x[1], 10u);
++    EXPECT_EQ(taken.cpu.x[6], merge ? 47u : 40u);
++    EXPECT_EQ(taken.cpu.x[2], merge ? 23u : 20u);
++    start.cpu.x[4] = 1;  // the rare block: add, add, ret to x30
++    Result rare = Run(code, start, merge != 0, base + 0x100);
++    EXPECT_EQ(rare.cpu.x[1], 11u);
++    EXPECT_EQ(rare.cpu.x[5], 31u);
++    EXPECT_EQ(rare.cpu.x[6], 40u);
++    EXPECT_EQ(rare.cpu.x[2], 20u);
++  }
++}
++
++// L: cbz x4, T; add x1; ret; T: add x2; subs x0; b.ne L; add x6, 7
++// On: the hot path (x4 == 0) is one region with a loop: three iterations run in one entry and the region exits past the code.
++TEST_F(Arm64LiteCycleMergeTest, HotCycleIsOneLoop) {
++  static const uint32_t code[] = {CbzX4(3), AddImm(1, 1), kRet, AddImm(2, 1), kSubsX0X0Imm1, BneBack(5), AddImm(6, 7)};
++  const GuestAddr base = ToGuestAddr(code);
++  ThreadState start{};
++  start.cpu.x[0] = 3;
++  start.cpu.x[30] = base + 0x100;
++  Result on = Run(code, start, true, base + 7 * 4);
++  EXPECT_EQ(on.stop_insn, 7u);
++  EXPECT_EQ(on.cpu.x[0], 0u);
++  EXPECT_EQ(on.cpu.x[2], 3u);
++  EXPECT_EQ(on.cpu.x[6], 7u);
++  EXPECT_EQ(on.cpu.x[1], 0u);
++  // Off: the edge exits to T on the first iteration (one region per boundary).
++  Result off = Run(code, start, false, base + 3 * 4);
++  EXPECT_EQ(off.stop_insn, 3u);
++  EXPECT_EQ(off.cpu.x[2], 0u);
++  // The rare path (x4 != 0) leaves through the ret at once, x0 untouched.
++  start.cpu.x[4] = 1;
++  Result rare = Run(code, start, true, base + 0x100);
++  EXPECT_EQ(rare.cpu.x[1], 1u);
++  EXPECT_EQ(rare.cpu.x[0], 3u);
++  RecordProperty("host_bytes_on", static_cast<int>(on.host_bytes));
++  RecordProperty("host_bytes_off", static_cast<int>(off.host_bytes));
++}
++
++// A ret with no pending edge ends the region as before, with the switch on.
++TEST_F(Arm64LiteCycleMergeTest, NoEdgeNoChange) {
++  static const uint32_t code[] = {AddImm(1, 1), kRet, AddImm(2, 1)};
++  const GuestAddr base = ToGuestAddr(code);
++  ThreadState start{};
++  start.cpu.x[30] = base + 0x100;
++  Result on = Run(code, start, true, base + 0x100);
++  EXPECT_EQ(on.stop_insn, 2u);
++  EXPECT_EQ(on.cpu.x[1], 1u);
++  EXPECT_EQ(on.cpu.x[2], 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 932efdb..14c3742 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -725,6 +725,23 @@ bool LiteTranslator::ColdFwdUncheckedEnabled() {
+ // apklayer patch (r6 regionio): see lite_translator.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_backcond_override{-1};
+ 
++// apklayer patch (r14 cyclemerge): OFF unless BERBERIS_LITE_CYCLE_MERGE=on (property berberis.lite_cycle_merge=on).
++std::atomic<int> g_lite_cyclemerge_override{-1};
++
++bool LiteTranslator::CycleMergeEnabled() {
++  int override_value = g_lite_cyclemerge_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_CYCLE_MERGE", "berberis.lite_cycle_merge");
++    return config.get() != nullptr && (strcmp(config.get(), "on") == 0 || strcmp(config.get(), "1") == 0);
++  }();
++  return enabled;
++}
++
++void LiteTranslator::SetCycleMergeOverrideForTesting(int value) {
++  g_lite_cyclemerge_override.store(value, std::memory_order_relaxed);
++}
++
+ bool LiteTranslator::BackCondEnabled() {
+   int override_value = g_lite_backcond_override.load(std::memory_order_relaxed);
+   if (override_value >= 0) return override_value != 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 8f3588b..d3cc782 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -369,6 +369,13 @@ class LiteTranslator {
+   // in-region loop machinery needs the state of that back-edge at the region's end).
+   static bool BackCondEnabled();
+   bool BackBranchContinues(GuestAddr target) const { return params_.hot_cold && target != start_pc_ && BackCondEnabled(); }
++  // apklayer patch (r14 cyclemerge): an unconditional path end (BL, BLR, RET, BR, B that did not follow) while a forward branch edge is pending no
++  // longer ends the region: the translation resumes at the nearest pending edge target (the join), the bytes in between belong to the region that
++  // starts at the return address. The hot path of "if (rare) { ...; bl f; }" and of a spin loop with a call on its cold path then stays one region
++  // (and, when the join leads back to the region start, one in-region loop). OFF unless BERBERIS_LITE_CYCLE_MERGE=on (berberis.lite_cycle_merge=on);
++  // needs the joins (lite_region_join) and hot_cold. See TryResumeAtJoinEdge (lite_translator_join.inc).
++  static bool CycleMergeEnabled();
++  static void SetCycleMergeOverrideForTesting(int value);  // -1 = the environment, 0 = off, 1 = on
+   // apklayer patch (r6 regionio): the chain exit of a BL's continuation (the code the callee's RET lands on) has no pending-signals test (the
+   // RET fast path tested it just before, 0195's argument for forward exits). ON unless BERBERIS_LITE_RET_CONT_UNCHECKED=off.
+   static bool RetContUncheckedEnabled();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+index 1d081dd..61da485 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -85,6 +85,34 @@
+     return true;
+   }
+ 
++  // apklayer patch (r14 cyclemerge): region driver hook after an instruction that set is_region_end_reached_. `w` is that instruction (4 bytes).
++  // When it ended the live path unconditionally (B, BL, BLR, BR, RET: the exit to its target is emitted; the continuation of a BL/BLR is a chain
++  // exit of its own) and a joinable forward edge is still pending, the region goes on at the nearest edge target: only that edge reaches it
++  // (path_dead_), JoinAtInsn then makes the code there the join exactly as after TryJoinDiamond's dead B. The guest bytes skipped (after the
++  // ender, before the join) are the code of the region the return address starts; the region's guest range covers them (a superset range only
++  // invalidates more). State kept: mapped registers and the modified set are monotone (the call exit stored what it needed, an edge that
++  // arrives with fewer mappings loads in its conversion stub), pending flags must be none (the exit materialised them), every other fact is
++  // taken from the edges by JoinAtInsn (the dead path contributes nothing).
++  bool TryResumeAtJoinEdge(uint32_t w) {
++    if (!is_region_end_reached_ || join_pending_ == 0 || path_dead_ || !success_ || inline_ret_pc_ != 0 || !params_.lite_region_join ||
++        params_.lite_region_max_insns == 0 || insns_ + 1 >= params_.lite_region_max_insns || pending_nzcv_.valid || pending_fp_.valid ||
++        exact_exit_ || !CycleMergeEnabled()) {
++      return false;
++    }
++    const uint32_t top6 = w & 0xfc000000u;
++    const uint32_t reg = w & 0xfffffc1fu;
++    if (top6 != 0x14000000u && top6 != 0x94000000u && reg != 0xd61f0000u && reg != 0xd63f0000u && reg != 0xd65f0000u) return false;
++    GuestAddr best = 0;
++    for (const ColdExit& e : cold_exits_) {
++      if (e.joinable && !e.realized && e.target >= pc_ && e.target < params_.end_pc && (best == 0 || e.target < best)) best = e.target;
++    }
++    if (best == 0) return false;
++    pc_ = best;
++    is_region_end_reached_ = false;
++    path_dead_ = true;
++    return true;
++  }
++
+   // Region driver hook: before each guest instruction (before the NZCV flush for it). If joinable edges target the instruction, makes its
+   // address their join; see the file comment.
+   void JoinAtInsn() {

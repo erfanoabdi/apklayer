@@ -1,0 +1,22 @@
+From 73328a0131e5b345c4a47d208181afc1d1ae88ab Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:08:41 +0100
+Subject: [PATCH] m7: nodiscard in entry spec test
+
+---
+ .../arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc   | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+index b2e7259..4bc26e9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+@@ -175,7 +175,7 @@ TEST_F(Arm64LiteEntrySpecTest, BlContinuationChainSiteHasNoFacts) {
+   ASSERT_TRUE(success);
+   EXPECT_EQ(stop_pc, start + 3 * 4);
+   PendingChainSites().clear();
+-  GetDefaultCodePoolInstance()->Add(&machine_code);  // PerformRelocations fills PendingChainSites()
++  static_cast<void>(GetDefaultCodePoolInstance()->Add(&machine_code));  // PerformRelocations fills PendingChainSites()
+   bool saw_callee = false;
+   bool saw_continuation = false;
+   for (const PendingChainSite& site : PendingChainSites()) {

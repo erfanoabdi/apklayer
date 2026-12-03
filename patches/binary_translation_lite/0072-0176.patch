@@ -1,0 +1,727 @@
+From 28e6bacc2a65b91ff36cdb5a7c34a5a24504000b Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0176
+
+---
+ base/include/berberis/base/telemetry.h        |  88 +++++
+ runtime/arm64/translator.cc                   |   5 +
+ runtime/arm64/translator_x86_64.cc            |  15 +
+ runtime_primitives/Android.bp                 |   2 +
+ .../host_function_wrapper_impl.cc             |  25 ++
+ runtime_primitives/recovery_code.cc           |   2 +
+ runtime_primitives/telemetry.cc               | 373 ++++++++++++++++++
+ runtime_primitives/telemetry_test.cc          |  46 +++
+ runtime_primitives/translation_cache.cc       |   3 +
+ 9 files changed, 559 insertions(+)
+ create mode 100644 base/include/berberis/base/telemetry.h
+ create mode 100644 runtime_primitives/telemetry.cc
+ create mode 100644 runtime_primitives/telemetry_test.cc
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+new file mode 100644
+index 0000000..172e84f
+--- /dev/null
++++ b/base/include/berberis/base/telemetry.h
+@@ -0,0 +1,88 @@
++/*
++ * apklayer patch (0176): cheap always-on telemetry of the translator. See runtime_primitives/telemetry.cc.
++ * Counters are plain relaxed atomics (translation events: a few per millisecond at most) or per-thread
++ * non-RMW counters (dispatch slow path). Nothing here is touched by generated code.
++ * Off switch: berberis.telemetry=off (property) / BERBERIS_TELEMETRY=off (env).
++ */
++#ifndef BERBERIS_BASE_TELEMETRY_H_
++#define BERBERIS_BASE_TELEMETRY_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <ctime>
++
++namespace berberis::telemetry {
++
++enum Counter : unsigned {
++  kLite,            // regions installed by the lite tier
++  kHeavy,           // regions installed by the heavy tier
++  kInterp,          // regions that fell back to the interpreter
++  kHostBytes,       // host code bytes installed (all tiers)
++  kHeavyBytes,      // host code bytes of heavy regions (the proxy for the hot set)
++  kGuestBytes,      // guest bytes covered by installed regions
++  kTransNs,         // wall ns spent in TranslateRegion (lock wait included)
++  kGearUp,          // second-gear translations
++  kGearUpNs,        // wall ns of those
++  kNotTranslated,   // berberis_HandleNotTranslated entries
++  kInterpEntries,   // berberis_HandleInterpret entries
++  kInterpNs,        // wall ns inside InterpretBatch
++  kInvalidations,   // InvalidateGuestRange calls
++  kInvalidatedEntries,
++  kRecoveryFaults,  // faults resolved through a recovery stub
++  kNumCounters,
++};
++
++inline std::atomic<bool> g_enabled{true};
++inline std::atomic<uint64_t> g_counters[kNumCounters];
++inline std::atomic<uint64_t> g_worst_trans_ns{0};  // worst single translation since start
++inline std::atomic<uint64_t> g_frame_worst_ns{0};  // worst single translation since the last frame mark
++
++inline bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
++inline void Add(Counter c, uint64_t v = 1) {
++  if (Enabled()) g_counters[c].fetch_add(v, std::memory_order_relaxed);
++}
++inline uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++enum Tier : uint8_t { kTierLite = 0, kTierHeavy = 1, kTierInterp = 2 };
++
++struct ThreadCounters {
++  std::atomic<uint64_t> dispatch{0};  // single writer (the owner thread): load+store, no RMW
++  ThreadCounters* next = nullptr;
++};
++ThreadCounters* NewThreadCounters();  // registers a leaked node; not async-signal-safe
++inline thread_local ThreadCounters* t_counters = nullptr;
++// Dispatch slow path (berberis_GetDispatchAddress): ~2 ns.
++inline void NoteDispatch() {
++  if (!Enabled()) return;
++  ThreadCounters* t = t_counters;
++  if (t == nullptr) t = t_counters = NewThreadCounters();
++  t->dispatch.store(t->dispatch.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++}
++
++// Reads berberis.telemetry; call once at startup. Starts nothing.
++void Init();
++// One translation finished (tier, host/guest bytes, wall ns). Starts the reporter thread on first use.
++void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint64_t ns, bool gear_up);
++// Remembers a generated region for the perf map (host range, guest pc/size).
++void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier);
++// Frame boundary (one swap/present). Hooked on the wrapped host eglSwapBuffers*/vkQueuePresentKHR.
++void FrameMark();
++// Writes the report to logcat and the perf map file now (on the calling thread; not async-signal-safe).
++void Dump();
++// Extra counters of other patches (front cache, inline cache, 0149 code cap): define this in the patch that owns them.
++struct NamedCounter {
++  const char* name;
++  uint64_t value;
++};
++size_t BerberisTelemetryExtraCounters(NamedCounter* out, size_t max) __attribute__((weak));
++
++}  // namespace berberis::telemetry
++
++extern "C" void berberis_telemetry_frame();
++
++#endif  // BERBERIS_BASE_TELEMETRY_H_
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 8055064..c8d9e6d 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -67,6 +67,11 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+   }
+   HostCodeAddr host_code = pool->Add(machine_code);
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
++  // apklayer patch (0176): remember the region for the perf map (a null install is not recorded).
++  if (host_code != kNullHostCodeAddr) {
++    telemetry::RecordRegion(AsHostCode(host_code), machine_code->install_size(), pc, size,
++                            strcmp(prefix, "heavy") == 0 ? telemetry::kTierHeavy : telemetry::kTierLite);
++  }
+   return {host_code, machine_code->install_size()};
+ }
+ 
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 730272c..c15cfce 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -445,6 +445,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kInterpreted, {kEntryInterpret, 0});
+     return;
+   }
++  const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;  // apklayer patch (0176)
+   bool success = false;
+   HostCodePiece host_code_piece{kEntryInterpret, 0};
+   size_t size = first_insn_size;
+@@ -507,6 +508,12 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     kind = kInterpreted;
+   }
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
++  if (telemetry_t0 != 0) {  // apklayer patch (0176): tier, bytes and wall time of this translation (lock wait included)
++    telemetry::NoteTranslation(!success ? telemetry::kTierInterp
++                               : kind == kHeavyOptimized ? telemetry::kTierHeavy : telemetry::kTierLite,
++                               success ? host_code_piece.size : 0, size, telemetry::NowNs() - telemetry_t0,
++                               kGear == TranslationGear::kSecond);
++  }
+ 
+   // profiling
+   if (success) {
+@@ -635,6 +642,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   if (RestoreInterceptedGuestSymbol != nullptr && RestoreInterceptedGuestSymbol(state->cpu.insn_addr)) {
+     return;
+   }
++  telemetry::Add(telemetry::kNotTranslated);  // apklayer patch (0176)
+   TranslateRegion(state->cpu.insn_addr);
+ }
+ 
+@@ -667,7 +675,13 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+     InterpretBatch(state, 1, TranslationCache::GetInstance());
+     return;
+   }
++  // apklayer patch (0176): interpreted time and entries (two clock reads per 500-instruction batch).
++  const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;
+   InterpretBatch(state, 500, TranslationCache::GetInstance());
++  if (telemetry_t0 != 0) {
++    telemetry::Add(telemetry::kInterpEntries);
++    telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - telemetry_t0);
++  }
+   // post-SVC diagnostics
+   if (should_log && state->cpu.x[0] != pre_x0) {
+     TRACE_AND_ALOGD("berberis: post-interp x0=0x%lx (was 0x%lx) pc=0x%lx",
+@@ -683,6 +697,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
+   // dispatch watchdog for hang diagnosis
+   static thread_local uint64_t dispatch_count = 0;
+   dispatch_count++;
++  telemetry::NoteDispatch();  // apklayer patch (0176)
+   if (dispatch_count % 10000 == 0) {
+     TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx sp=0x%lx",
+                     (unsigned long)dispatch_count,
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index cef3379..cbea423 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -57,6 +57,7 @@ cc_library_static {
+         "profiler_interface.cc",
+         "recovery_code.cc",
+         "signal_queue.cc",
++        "telemetry.cc",  // apklayer patch (0176)
+         "translation_cache.cc",
+         "virtual_guest_call_frame.cc",
+     ],
+@@ -169,6 +170,7 @@ cc_test_library {
+         "slow_path_cache_test.cc",
+         "signal_queue_test.cc",
+         "table_of_tables_test.cc",
++        "telemetry_test.cc",  // apklayer patch (0176)
+     ],
+     header_libs: [
+         "berberis_test_utils_headers",
+diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
+index 73cb9e1..75850b9 100644
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -33,6 +33,27 @@ namespace berberis {
+ // apklayer patch (0071): callee names for the gate trace (defined in runtime/arm64/translator_x86_64.cc; absent elsewhere).
+ __attribute__((weak)) void GateTraceNoteName(GuestAddr pc, const char* name);
+ 
++namespace {
++
++// apklayer patch (0176): a swap/present call is a frame boundary. The wrapper marks the frame, then runs the original trampoline.
++struct FrameMarkTarget {
++  TrampolineFunc func;
++  HostCode arg;
++};
++
++void FrameMarkTrampoline(HostCode arg, ThreadState* state) {
++  telemetry::FrameMark();
++  auto* target = static_cast<const FrameMarkTarget*>(arg);
++  target->func(target->arg, state);
++}
++
++bool IsFrameBoundaryFunction(const char* name) {
++  return name && (strcmp(name, "eglSwapBuffers") == 0 || strcmp(name, "eglSwapBuffersWithDamageKHR") == 0 ||
++                  strcmp(name, "eglSwapBuffersWithDamageEXT") == 0 || strcmp(name, "vkQueuePresentKHR") == 0);
++}
++
++}  // namespace
++
+ void MakeTrampolineCallable(GuestAddr pc,
+                             bool is_host_func,
+                             TrampolineFunc func,
+@@ -56,6 +77,10 @@ void MakeTrampolineCallable(GuestAddr pc,
+     const HostCode host_arg = arg;  // apklayer patch (0164): before the errno wrapper replaces it
+     // apklayer patch (0087): pthread_* functions return their error code and never touch errno, and __errno only returns the guest's
+     // errno address: wrapping them (a records lookup and two errno swaps per call) was ~15% of Endfield's load (pthread_getspecific).
++    if (IsFrameBoundaryFunction(name)) {  // apklayer patch (0176)
++      arg = new FrameMarkTarget{func, arg};  // leaked on purpose: lives as long as the wrapper
++      func = FrameMarkTrampoline;
++    }
+     const bool keeps_errno = name && (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0);
+     if (&WrapHostCallForGuestErrno != nullptr && !keeps_errno) {  // apklayer patch: also the proxy libraries' stubs (not is_host_func)
+       WrapHostCallForGuestErrno(&func, &arg);
+diff --git a/runtime_primitives/recovery_code.cc b/runtime_primitives/recovery_code.cc
+index c37af0c..4c8739e 100644
+--- a/runtime_primitives/recovery_code.cc
++++ b/runtime_primitives/recovery_code.cc
+@@ -23,6 +23,7 @@
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/forever_map.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -92,6 +93,7 @@ uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
+   // fault addresses may be outside of generated code (e.g. interpreter).
+   recovery_addr = FindExtraRecoveryCodeUnsafe(fault_addr);
+   if (recovery_addr) {
++    telemetry::Add(telemetry::kRecoveryFaults);  // apklayer patch (0176)
+     TRACE("found recovery address outside of code pool");
+   }
+   return recovery_addr;
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+new file mode 100644
+index 0000000..05fd0e4
+--- /dev/null
++++ b/runtime_primitives/telemetry.cc
+@@ -0,0 +1,373 @@
++/*
++ * apklayer patch (0176): translator telemetry, reporter thread, frame view and perf map. See base/.../telemetry.h
++ * and the header of patch 0176 for the switches and for how to read an L2-miss profile.
++ */
++#include "berberis/base/telemetry.h"
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++
++#if defined(__BIONIC__)
++#include <sys/system_properties.h>
++#endif
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/logging.h"
++#include "berberis/base/maps_snapshot.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/region_chain.h"
++
++namespace berberis::telemetry {
++
++namespace {
++
++constexpr size_t kFrames = 256;  // last N frames kept
++constexpr size_t kChunk = 4096;
++constexpr size_t kMaxChunks = 64;  // 262144 regions (8 MB) at most, then new ones are only counted
++constexpr uint64_t kL2Bytes = 4u << 20;   // mp100
++constexpr uint64_t kL3Bytes = 16u << 20;  // mp100
++
++struct Frame {
++  uint64_t t_ns, dur_ns, trans_ns, trans_bytes, trans_n, interp_ns, worst_ns;
++};
++struct RegionRec {
++  uint64_t host, guest_pc;
++  uint32_t host_size, guest_size;
++  uint8_t tier;
++};
++
++std::atomic<ThreadCounters*> g_thread_head{nullptr};
++
++// Frame ring, written under g_frame_lock (try-lock: a frame mark that loses the race is dropped).
++std::atomic_flag g_frame_lock = ATOMIC_FLAG_INIT;
++Frame g_frames[kFrames];
++std::atomic<uint64_t> g_frame_count{0};
++uint64_t g_prev_t = 0, g_prev_trans_ns = 0, g_prev_bytes = 0, g_prev_n = 0, g_prev_interp_ns = 0;
++std::atomic<uint64_t> g_last_explicit_ns{0};
++
++std::mutex g_region_mutex;
++RegionRec* g_chunks[kMaxChunks];
++size_t g_region_count = 0;
++std::atomic<uint64_t> g_region_overflow{0};
++
++std::atomic<int> g_thread_pid{0};
++std::atomic<bool> g_dump_requested{false};
++uint64_t g_start_ns = 0;
++bool g_signal_on = false;
++
++uint64_t TotalRegions() {
++  return g_counters[kLite].load(std::memory_order_relaxed) + g_counters[kHeavy].load(std::memory_order_relaxed) +
++         g_counters[kInterp].load(std::memory_order_relaxed);
++}
++
++void FrameTick(uint64_t now) {
++  if (g_frame_lock.test_and_set(std::memory_order_acquire)) return;
++  uint64_t trans_ns = g_counters[kTransNs].load(std::memory_order_relaxed);
++  uint64_t bytes = g_counters[kHostBytes].load(std::memory_order_relaxed);
++  uint64_t n = TotalRegions();
++  uint64_t interp_ns = g_counters[kInterpNs].load(std::memory_order_relaxed);
++  uint64_t worst = g_frame_worst_ns.exchange(0, std::memory_order_relaxed);
++  if (g_prev_t != 0) {
++    uint64_t idx = g_frame_count.load(std::memory_order_relaxed);
++    g_frames[idx % kFrames] = {g_prev_t, now - g_prev_t, trans_ns - g_prev_trans_ns, bytes - g_prev_bytes,
++                               n - g_prev_n, interp_ns - g_prev_interp_ns, worst};
++    g_frame_count.store(idx + 1, std::memory_order_release);
++  }
++  g_prev_t = now;
++  g_prev_trans_ns = trans_ns;
++  g_prev_bytes = bytes;
++  g_prev_n = n;
++  g_prev_interp_ns = interp_ns;
++  g_frame_lock.clear(std::memory_order_release);
++}
++
++struct FrameStats {
++  size_t n = 0, spikes = 0, spikes_trans = 0;
++  uint64_t p50 = 0, p99 = 0, max = 0;
++  Frame copy[kFrames];
++};
++
++// A spike: longer than 2x the median and than 25 ms. Attributed to translation if translation took >= 25% of it.
++void CollectFrames(FrameStats* s) {
++  while (g_frame_lock.test_and_set(std::memory_order_acquire)) {
++  }
++  uint64_t total = g_frame_count.load(std::memory_order_relaxed);
++  s->n = std::min<uint64_t>(total, kFrames);
++  for (size_t i = 0; i < s->n; i++) s->copy[i] = g_frames[(total - s->n + i) % kFrames];
++  g_frame_lock.clear(std::memory_order_release);
++  if (s->n == 0) return;
++  uint64_t d[kFrames];
++  for (size_t i = 0; i < s->n; i++) d[i] = s->copy[i].dur_ns;
++  std::sort(d, d + s->n);
++  s->p50 = d[s->n / 2];
++  s->p99 = d[std::min(s->n - 1, s->n * 99 / 100)];
++  s->max = d[s->n - 1];
++  for (size_t i = 0; i < s->n; i++) {
++    const Frame& f = s->copy[i];
++    if (f.dur_ns > 25000000ull && f.dur_ns > 2 * s->p50) {
++      s->spikes++;
++      if (f.trans_ns * 4 >= f.dur_ns) s->spikes_trans++;
++    }
++  }
++}
++
++struct PoolSizes {
++  uint64_t def, cold, hot, wrap;
++};
++PoolSizes GetPoolSizes() {
++  PoolSizes p;
++  p.def = GetDefaultCodePoolInstance()->GetTotalSize();
++  p.cold = GetColdCodePoolInstance()->GetTotalSize();
++  p.hot = GetHotCodePoolInstance() == GetDefaultCodePoolInstance() ? 0 : GetHotCodePoolInstance()->GetTotalSize();
++  // Without bionic the wrapper pool is the default pool: do not count it twice.
++  p.wrap = static_cast<const void*>(GetFunctionWrapperCodePoolInstance()) == static_cast<const void*>(GetDefaultCodePoolInstance())
++               ? 0
++               : static_cast<uint64_t>(GetFunctionWrapperCodePoolInstance()->GetTotalSize());
++  return p;
++}
++
++uint64_t DispatchTotal() {
++  uint64_t sum = 0;
++  for (ThreadCounters* t = g_thread_head.load(std::memory_order_acquire); t; t = t->next) {
++    sum += t->dispatch.load(std::memory_order_relaxed);
++  }
++  return sum;
++}
++
++uint64_t C(Counter c) { return g_counters[c].load(std::memory_order_relaxed); }
++
++void LogLine() {
++  FrameStats* fs = new FrameStats;
++  CollectFrames(fs);
++  PoolSizes p = GetPoolSizes();
++  auto cs = RegionChains::GetInstance()->GetStats();
++  uint64_t hot = C(kHeavyBytes);
++  uint64_t code = C(kHostBytes);
++  char extra[256];
++  extra[0] = '\0';
++  if (&BerberisTelemetryExtraCounters != nullptr) {
++    NamedCounter nc[8];
++    size_t k = BerberisTelemetryExtraCounters(nc, 8);
++    size_t off = 0;
++    for (size_t i = 0; i < k && off + 48 < sizeof(extra); i++) {
++      off += snprintf(extra + off, sizeof(extra) - off, " %s=%lu", nc[i].name, (unsigned long)nc[i].value);
++    }
++  }
++  // grep key: "berberis-telemetry"
++  ALOGI("berberis-telemetry up_s=%lu lite=%lu heavy=%lu interp=%lu host_kb=%lu guest_kb=%lu pool_kb=def:%lu/cold:%lu/hot:%lu/wrap:%lu "
++        "heavy_kb=%lu heavy_vs_l2=%lu%% code_vs_l3=%lu%% trans_ms=%lu worst_us=%lu gearup=%lu/%lums not_trans=%lu dispatch=%lu "
++        "chains=%lu unchains=%lu live=%lu refused=%lu inval=%lu/%lu recov=%lu interp_n=%lu/%lums frames=%zu p50_ms=%lu p99_ms=%lu max_ms=%lu "
++        "spikes=%zu spikes_trans=%zu%s",
++        (unsigned long)((NowNs() - g_start_ns) / 1000000000ull), (unsigned long)C(kLite), (unsigned long)C(kHeavy),
++        (unsigned long)C(kInterp), (unsigned long)(code >> 10), (unsigned long)(C(kGuestBytes) >> 10),
++        (unsigned long)(p.def >> 10), (unsigned long)(p.cold >> 10), (unsigned long)(p.hot >> 10), (unsigned long)(p.wrap >> 10),
++        (unsigned long)(hot >> 10), (unsigned long)(hot * 100 / kL2Bytes), (unsigned long)(code * 100 / kL3Bytes),
++        (unsigned long)(C(kTransNs) / 1000000), (unsigned long)(g_worst_trans_ns.load(std::memory_order_relaxed) / 1000),
++        (unsigned long)C(kGearUp), (unsigned long)(C(kGearUpNs) / 1000000), (unsigned long)C(kNotTranslated),
++        (unsigned long)DispatchTotal(), (unsigned long)cs.chains, (unsigned long)cs.unchains, (unsigned long)cs.live,
++        (unsigned long)cs.refused, (unsigned long)C(kInvalidations), (unsigned long)C(kInvalidatedEntries),
++        (unsigned long)C(kRecoveryFaults), (unsigned long)C(kInterpEntries), (unsigned long)(C(kInterpNs) / 1000000), fs->n,
++        (unsigned long)(fs->p50 / 1000000), (unsigned long)(fs->p99 / 1000000), (unsigned long)(fs->max / 1000000), fs->spikes,
++        fs->spikes_trans, extra);
++  delete fs;
++}
++
++int OpenPerfMap() {
++  char path[200];
++  int pid = getpid();
++  const char* dir = GetAppPrivateDir();
++  // /tmp first (what perf reads), then the app private dir, then /data/local/tmp.
++  snprintf(path, sizeof(path), "/tmp/perf-%d.map", pid);
++  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  if (fd < 0 && dir) {
++    snprintf(path, sizeof(path), "%s/berberis-perf-%d.map", dir, pid);
++    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  }
++  if (fd < 0) {
++    snprintf(path, sizeof(path), "/data/local/tmp/berberis-perf-%d.map", pid);
++    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++  }
++  if (fd >= 0) ALOGI("berberis-telemetry perf map: %s", path);
++  return fd;
++}
++
++// Line: <host start hex> <size hex> <module tail>+0x<guest pc - mapping start>_<tier>_g<guest pc>+<guest size>
++size_t WritePerfMap() {
++  int fd = OpenPerfMap();
++  if (fd < 0) return 0;
++  static const char* const kTierNames[] = {"lite", "heavy", "interp"};
++  std::lock_guard<std::mutex> lock(g_region_mutex);
++  char buf[16384];
++  size_t used = 0, lines = 0;
++  for (size_t i = 0; i < g_region_count; i++) {
++    const RegionRec& r = g_chunks[i / kChunk][i % kChunk];
++    char mod[24] = "?";
++    uintptr_t off = r.guest_pc;
++    if (auto rec = MapsSnapshot::GetInstance()->GetMappedObjectRecordOrUpdateAndRetry(r.guest_pc)) {
++      const char* name = rec->pathname.c_str();
++      size_t len = strlen(name);
++      snprintf(mod, sizeof(mod), "%s", len > 16 ? name + len - 16 : name);
++      off = r.guest_pc - rec->start;
++    }
++    if (used + 200 > sizeof(buf)) {
++      if (write(fd, buf, used) < 0) break;
++      used = 0;
++    }
++    used += snprintf(buf + used, sizeof(buf) - used, "%lx %x %s+0x%lx_%s_g%lx+%u\n", (unsigned long)r.host, r.host_size, mod,
++                     (unsigned long)off, kTierNames[r.tier], (unsigned long)r.guest_pc, r.guest_size);
++    lines++;
++  }
++  if (used) (void)!write(fd, buf, used);
++  close(fd);
++  return lines;
++}
++
++void DumpImpl() {
++  LogLine();
++  FrameStats* fs = new FrameStats;
++  CollectFrames(fs);
++  PoolSizes p = GetPoolSizes();
++  ALOGI("berberis-telemetry-dump pools default=%lu cold=%lu hot=%lu wrapper=%lu bytes, hot-set proxy (heavy code) %lu of L2 %lu bytes, "
++        "all code %lu of L3 %lu bytes, regions recorded %zu overflow %lu",
++        (unsigned long)p.def, (unsigned long)p.cold, (unsigned long)p.hot, (unsigned long)p.wrap, (unsigned long)C(kHeavyBytes),
++        (unsigned long)kL2Bytes, (unsigned long)C(kHostBytes), (unsigned long)kL3Bytes, g_region_count,
++        (unsigned long)g_region_overflow.load());
++  size_t shown = 0;
++  for (size_t i = fs->n; i-- > 0 && shown < 20;) {  // newest first
++    const Frame& f = fs->copy[i];
++    if (f.dur_ns > 25000000ull && f.dur_ns > 2 * fs->p50) {
++      shown++;
++      ALOGI("berberis-telemetry-dump spike t_ms=%lu dur_ms=%lu trans_ms=%lu trans_regions=%lu trans_kb=%lu worst_trans_us=%lu interp_ms=%lu",
++            (unsigned long)(f.t_ns / 1000000), (unsigned long)(f.dur_ns / 1000000), (unsigned long)(f.trans_ns / 1000000),
++            (unsigned long)f.trans_n, (unsigned long)(f.trans_bytes >> 10), (unsigned long)(f.worst_ns / 1000),
++            (unsigned long)(f.interp_ns / 1000000));
++    }
++  }
++  delete fs;
++  size_t lines = WritePerfMap();
++  ALOGI("berberis-telemetry-dump perf map lines=%zu", lines);
++}
++
++void SignalHandler(int) { g_dump_requested.store(true, std::memory_order_relaxed); }
++
++void* ReporterMain(void*) {
++  uint64_t last_log = NowNs(), last_poll = 0, last_active = 0, last_n = 0;
++  char last_prop[96] = "";
++  for (;;) {
++    uint64_t now = NowNs();
++    uint64_t n = TotalRegions();
++    if (n != last_n) {
++      last_n = n;
++      last_active = now;
++    }
++    uint64_t ex = g_last_explicit_ns.load(std::memory_order_relaxed);
++    // Timer fallback: no swap/present hook seen for 2 s and the translator was active in the last second: synthetic 60 Hz frames.
++    bool synthetic = (ex == 0 || now - ex > 2000000000ull) && last_active != 0 && now - last_active < 1000000000ull;
++    if (synthetic) FrameTick(now);
++    if (now - last_poll >= 1000000000ull) {
++      last_poll = now;
++#if defined(__BIONIC__)
++      char val[PROP_VALUE_MAX] = "";
++      __system_property_get("berberis.telemetry.dump", val);
++      if (strcmp(val, last_prop) != 0) {
++        snprintf(last_prop, sizeof(last_prop), "%s", val);
++        if (val[0] != '\0' && strcmp(val, "0") != 0) g_dump_requested.store(true);
++      }
++#endif
++    }
++    if (g_dump_requested.exchange(false)) DumpImpl();
++    if (now - last_log >= 10000000000ull) {
++      last_log = now;
++      LogLine();
++    }
++    timespec ts = {0, synthetic ? 16666667 : 100000000};
++    nanosleep(&ts, nullptr);
++  }
++  return nullptr;
++}
++
++void EnsureReporter() {
++  int pid = getpid();
++  int cur = g_thread_pid.load(std::memory_order_relaxed);
++  if (cur == pid || !g_thread_pid.compare_exchange_strong(cur, pid)) return;  // a fork child starts its own
++  pthread_t th;
++  if (pthread_create(&th, nullptr, ReporterMain, nullptr) == 0) {
++    pthread_detach(th);
++  }
++  if (g_signal_on) signal(SIGUSR2, SignalHandler);
++}
++
++}  // namespace
++
++ThreadCounters* NewThreadCounters() {
++  auto* t = new ThreadCounters;
++  t->next = g_thread_head.load(std::memory_order_relaxed);
++  while (!g_thread_head.compare_exchange_weak(t->next, t, std::memory_order_release, std::memory_order_relaxed)) {
++  }
++  return t;
++}
++
++void Init() {
++  static ConfigStr mode("BERBERIS_TELEMETRY", "berberis.telemetry");
++  static ConfigStr sig("BERBERIS_TELEMETRY_SIGNAL", "berberis.telemetry.signal");
++  const char* m = mode.get();
++  if (m && strcmp(m, "off") == 0) g_enabled.store(false);
++  const char* s = sig.get();
++  g_signal_on = s && strcmp(s, "on") == 0;  // SIGUSR2 dump is opt-in: the guest may use SIGUSR2 itself
++  g_start_ns = NowNs();
++}
++
++void NoteTranslation(Tier tier, uint64_t host_bytes, uint64_t guest_bytes, uint64_t ns, bool gear_up) {
++  if (!Enabled()) return;
++  EnsureReporter();
++  Add(tier == kTierLite ? kLite : tier == kTierHeavy ? kHeavy : kInterp);
++  Add(kHostBytes, host_bytes);
++  if (tier == kTierHeavy) Add(kHeavyBytes, host_bytes);
++  Add(kGuestBytes, guest_bytes);
++  Add(kTransNs, ns);
++  if (gear_up) {
++    Add(kGearUp);
++    Add(kGearUpNs, ns);
++  }
++  for (auto* w : {&g_worst_trans_ns, &g_frame_worst_ns}) {
++    uint64_t cur = w->load(std::memory_order_relaxed);
++    while (ns > cur && !w->compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
++    }
++  }
++}
++
++void RecordRegion(const void* host, uint32_t host_size, uint64_t guest_pc, uint32_t guest_size, Tier tier) {
++  if (!Enabled()) return;
++  std::lock_guard<std::mutex> lock(g_region_mutex);
++  if (g_region_count >= kChunk * kMaxChunks) {
++    g_region_overflow.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  RegionRec*& chunk = g_chunks[g_region_count / kChunk];
++  if (chunk == nullptr) chunk = new RegionRec[kChunk];
++  chunk[g_region_count % kChunk] = {reinterpret_cast<uint64_t>(host), guest_pc, host_size, guest_size, tier};
++  g_region_count++;
++}
++
++void FrameMark() {
++  if (!Enabled()) return;
++  uint64_t now = NowNs();
++  g_last_explicit_ns.store(now, std::memory_order_relaxed);
++  FrameTick(now);
++}
++
++void Dump() { DumpImpl(); }
++
++}  // namespace berberis::telemetry
++
++extern "C" void berberis_telemetry_frame() {
++  berberis::telemetry::FrameMark();
++}
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+new file mode 100644
+index 0000000..5480e74
+--- /dev/null
++++ b/runtime_primitives/telemetry_test.cc
+@@ -0,0 +1,46 @@
++// apklayer patch (0176)
++#include "gtest/gtest.h"
++
++#include "berberis/base/telemetry.h"
++
++namespace berberis {
++namespace {
++
++using namespace telemetry;
++
++TEST(Telemetry, CountersAndWorst) {
++  uint64_t lite = g_counters[kLite].load();
++  uint64_t bytes = g_counters[kHostBytes].load();
++  NoteTranslation(kTierLite, 100, 40, 5000, false);
++  NoteTranslation(kTierHeavy, 300, 80, 9000, true);
++  EXPECT_EQ(lite + 1, g_counters[kLite].load());
++  EXPECT_EQ(bytes + 400, g_counters[kHostBytes].load());
++  EXPECT_GE(g_worst_trans_ns.load(), 9000u);
++  EXPECT_GE(g_counters[kGearUp].load(), 1u);
++}
++
++TEST(Telemetry, DispatchPerThread) {
++  NoteDispatch();
++  ASSERT_NE(t_counters, nullptr);
++  uint64_t v = t_counters->dispatch.load();
++  NoteDispatch();
++  EXPECT_EQ(v + 1, t_counters->dispatch.load());
++}
++
++TEST(Telemetry, FrameMarkAndRegionDoNotCrash) {
++  RecordRegion(&g_counters, 16, 0x1000, 8, kTierLite);
++  FrameMark();
++  NoteTranslation(kTierLite, 10, 4, 1000, false);
++  FrameMark();
++}
++
++TEST(Telemetry, DisabledCountsNothing) {
++  g_enabled.store(false);
++  uint64_t before = g_counters[kInvalidations].load();
++  Add(kInvalidations);
++  EXPECT_EQ(before, g_counters[kInvalidations].load());
++  g_enabled.store(true);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 65cb669..68c1942 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -25,6 +25,7 @@
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (0176)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_call_cache.h"  // apklayer patch (0164)
+@@ -375,6 +376,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // flush the guest code cache; a range with no such entry (e.g. freshly-written
+   // code not yet translated) lets the caller skip that very expensive step.
+   bool invalidated_executable = false;
++  telemetry::Add(telemetry::kInvalidations);  // apklayer patch (0176)
+ 
+   while (first != guest_entries_.end()) {
+     auto curr = first++;
+@@ -401,6 +403,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+       guest_entries_.erase(curr);
++      telemetry::Add(telemetry::kInvalidatedEntries);  // apklayer patch (0176)
+       invalidated_executable = true;
+     }
+   }

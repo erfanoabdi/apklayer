@@ -1,0 +1,236 @@
+From 441de04d82ba0ebd0261031418409d26d2b78b15 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 20:23:12 +0100
+Subject: [PATCH] 0202
+
+---
+ cpu_emulation/interpreter/Android.bp          |  1 +
+ .../interpreter/arm64/interp_batch_test.cc    | 72 +++++++++++++++
+ .../interpreter/arm64/interpreter-main.cc     | 13 +++
+ .../berberis/interpreter/arm64/interp_batch.h | 88 +++++++++++++++++++
+ 4 files changed, 174 insertions(+)
+ create mode 100644 cpu_emulation/interpreter/arm64/interp_batch_test.cc
+ create mode 100644 cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
+
+diff --git a/cpu_emulation/interpreter/Android.bp b/cpu_emulation/interpreter/Android.bp
+index 2929763..fdaec78 100644
+--- a/cpu_emulation/interpreter/Android.bp
++++ b/cpu_emulation/interpreter/Android.bp
+@@ -148,6 +148,7 @@ cc_test_library {
+     name: "libberberis_interpreter_arm64_unit_tests",
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
++        "arm64/interp_batch_test.cc",  // apklayer patch (0202)
+         "arm64/interpreter_memory_semantics_test.cc",
+         "arm64/interpreter_only_families_test.cc",
+     ],
+diff --git a/cpu_emulation/interpreter/arm64/interp_batch_test.cc b/cpu_emulation/interpreter/arm64/interp_batch_test.cc
+new file mode 100644
+index 0000000..986ae7b
+--- /dev/null
++++ b/cpu_emulation/interpreter/arm64/interp_batch_test.cc
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0202)
++#include "gtest/gtest.h"
++
++#include "berberis/interpreter/arm64/interp_batch.h"
++
++namespace berberis {
++namespace {
++
++constexpr uint32_t kAdd = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kB = 0x14000010;    // b .+0x40
++constexpr uint32_t kBlr = 0xd63f0000;  // blr x0
++constexpr uint32_t kSvc = 0xd4000001;  // svc #0
++constexpr uint32_t kCbz = 0xb4000040;  // cbz x0, .+8
++constexpr uint32_t kBcond = 0x54000040;
++constexpr uint32_t kLdr = 0xf9400000;  // ldr x0, [x0]
++
++TEST(InterpBatch, EndsBlock) {
++  EXPECT_FALSE(InterpBatchEndsBlock(kAdd));
++  EXPECT_FALSE(InterpBatchEndsBlock(kLdr));
++  for (uint32_t insn : {kB, kBlr, kSvc, kCbz, kBcond}) EXPECT_TRUE(InterpBatchEndsBlock(insn));
++}
++
++TEST(InterpBatch, ChainsBeforeContinuing) {
++  InterpRun run;
++  run.Begin(0x1000);  // first batch: nothing chained
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x1000, 0x1004, kAdd));
++  run.StopAtNotTranslated(0x1004);
++  run.Begin(0x1004);  // second batch: still the dispatcher
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x1004, 0x1008, kAdd));
++  run.StopAtNotTranslated(0x1008);
++  run.Begin(0x1008);  // third: chained twice
++  EXPECT_TRUE(run.ContinueOverNotTranslated(0x1008, 0x100c, kAdd));
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x1008, 0x100c, kBlr));  // branch ends the block
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x1008, 0x2000, kAdd));  // taken branch
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x1ffc, 0x2000, kAdd));  // page end
++}
++
++TEST(InterpBatch, BrokenChainResets) {
++  InterpRun run;
++  run.Begin(0x1000);
++  run.StopAtNotTranslated(0x1004);
++  run.Begin(0x1004);
++  run.StopAtNotTranslated(0x1008);
++  run.Begin(0x5000);  // the dispatcher ran translated code in between
++  EXPECT_EQ(0, run.streak());
++  EXPECT_FALSE(run.ContinueOverNotTranslated(0x5000, 0x5004, kAdd));
++}
++
++TEST(InterpBatch, SwitchOverride) {
++  InterpBatchTestOverride().store(0);
++  EXPECT_FALSE(InterpBatchEnabled());
++  InterpBatchTestOverride().store(-1);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index 67b6538..f39e8a9 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/interpreter/arm64/interp_batch.h"  // apklayer patch (0202)
+ 
+ #include <fcntl.h>
+ #include <sys/syscall.h>
+@@ -366,6 +367,10 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
+   Decoder decoder(&sem_player);
+   static const bool trace_on = Cfg().dir != nullptr;
+   static const bool dump_only = !trace_on && Cfg().dump_only && Cfg().ndump > 0;
++  // apklayer patch (0202): see interp_batch.h. Batches that chain over never-translated pcs interpret on to the end of the basic block.
++  static thread_local InterpRun run;
++  const bool batch_on = InterpBatchEnabled();
++  if (batch_on) run.Begin(state->cpu.insn_addr);
+ 
+   for (int i = 0; i < max_insns; i++) {
+     GuestAddr pc = state->cpu.insn_addr;
+@@ -403,6 +408,14 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
+     // interpreter (0035/0036/0041's FP forms) is followed by an address that starts no region yet; continuing interpreted ran the
+     // rest of the loop body here on every iteration (PGR: a quarter of its CPU in this loop). The dispatcher translates it instead.
+     if (code != kEntryInterpret && code != kEntryTranslating) {
++      // apklayer patch (0202): a never-translated pc after a chain of interpreted single-instruction entries: no dispatcher trip and no
++      // translation attempt per instruction, interpret straight on (translated pcs, taken branches, block ends and page ends still stop).
++      if (batch_on && code == kEntryNotTranslated) {
++        if (run.ContinueOverNotTranslated(pc, new_pc, *ToHostAddr<const uint32_t>(pc))) {
++          continue;
++        }
++        run.StopAtNotTranslated(new_pc);
++      }
+       break;
+     }
+   }
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
+new file mode 100644
+index 0000000..dd2640b
+--- /dev/null
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interp_batch.h
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0202): decision helper of InterpretBatch for runs of consecutive pcs the lite tier cannot translate.
++//
++// An interpreted cache entry covers ONE instruction. InterpretBatch used to stop after it whenever the next pc had no entry yet, so a
++// straight run of untranslatable instructions (pool cap 0149 reached, instructions the lite tier lacks, a library the translator
++// declines) cost per instruction: return to ExecuteGuest, slot lookup, berberis_HandleNotTranslated, a full TranslateRegion attempt
++// (cache lock, lite pass that fails again), an interpreted entry, and back. InterpRun notices that the batches chain (each starts where
++// the previous one stopped at a never-translated pc) and, from the third on, lets the batch interpret on up to the end of the basic
++// block instead. Only the translation attempts and dispatcher trips are skipped; every instruction still goes through the same
++// interpreter step with the same pending-signal and fault checks, so exceptions, signals and exclusives behave as before. The batch
++// still stops at any pc that has a translated region, at a taken branch (the target is looked up as before), after any branch/system
++// instruction, at a page boundary (the next page may be non-executable: the dispatcher decides) and after the instruction budget.
++//
++// Off with BERBERIS_INTERP_BATCH=off (property berberis.interp_batch=off).
++
++#ifndef BERBERIS_INTERPRETER_ARM64_INTERP_BATCH_H_
++#define BERBERIS_INTERPRETER_ARM64_INTERP_BATCH_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++inline std::atomic<int>& InterpBatchTestOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool InterpBatchEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_INTERP_BATCH", "berberis.interp_batch");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  int override_value = InterpBatchTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++// Branch, exception-generating and system instructions: op0 (bits 28:26) == 0b101.
++inline bool InterpBatchEndsBlock(uint32_t insn) { return ((insn >> 26) & 7) == 5; }
++
++// One per guest thread (thread_local in InterpretBatch).
++class InterpRun {
++ public:
++  static constexpr int kChainNeeded = 2;  // chained batches before the third interprets over never-translated pcs
++
++  // Start of a batch at pc.
++  void Begin(GuestAddr pc) {
++    streak_ = pc != expect_pc_ ? 0 : (streak_ < kChainNeeded ? streak_ + 1 : streak_);
++    expect_pc_ = 0;
++  }
++
++  // The batch stops because new_pc has never been translated: remember it so that the next batch can chain.
++  void StopAtNotTranslated(GuestAddr new_pc) { expect_pc_ = new_pc; }
++
++  // After the instruction `insn` at pc was interpreted and left new_pc whose entry is "never translated": go on interpreting?
++  bool ContinueOverNotTranslated(GuestAddr pc, GuestAddr new_pc, uint32_t insn) const {
++    return streak_ >= kChainNeeded && new_pc == pc + 4 && (new_pc >> 12) == (pc >> 12) && !InterpBatchEndsBlock(insn);
++  }
++
++  int streak() const { return streak_; }
++
++ private:
++  GuestAddr expect_pc_ = 0;
++  int streak_ = 0;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_INTERPRETER_ARM64_INTERP_BATCH_H_

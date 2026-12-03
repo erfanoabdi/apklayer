@@ -1,0 +1,84 @@
+From 37bd70be62eefdbd0cee52e875c9688b33f7f707 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:10 +0100
+Subject: [PATCH] 0172
+
+---
+ .../berberis/guest_state/guest_state_arch.h   | 48 ++++++++++++++-----
+ 1 file changed, 37 insertions(+), 11 deletions(-)
+
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index fb386f3..5b083a4 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_GUEST_STATE_GUEST_STATE_ARCH_H_
+ 
+ #include <array>
++#include <cstddef>
+ #include <atomic>
+ #include <cstdint>
+ 
+@@ -29,14 +30,38 @@
+ namespace berberis {
+ 
+ // Guest CPU state + interface to access guest memory.
+-struct ThreadState {
++// apklayer patch (0172): layout for the L2/L1 footprint of the translator's data side. (1) alignas(64): the thread state sits at a cache-line
++// boundary (CreateThreadState aligns it by alignof), so x0-x7 / the flag word / the hot group below never straddle two lines because of where the
++// 40-byte native-bridge header happens to end (before: alignof 16, the state started at offset 48 of a page, every field one line off).
++// (2) The fields every region exit / call / return touches (pending-signals flag, shadow-stack depth, host-rsp save, barrier scratch, residence,
++// guest tls/thread) are one 48-byte group in ONE line of their own, directly behind cpu (before: pending_signals_status, lite_sdepth and
++// lite_hsp were in three different lines, ~0.9 KB and 96 KB apart, plus the thread/tls pair). Everything cold (scratch area, instrument data,
++// storage pointer) follows. (3) lite_shadow starts on a line, so the 16-byte frames (4 per line) never straddle two lines. cpu stays at offset 0
++// (the heavy optimizer addresses rbp-relative from the state start) and lite_shadow stays the LAST member; every offset used by generated code
++// comes from offsetof. A rebuild changes the layout: no runtime switch (the ThreadState layout is shared by all code), the change is unconditional.
++struct alignas(64) ThreadState {
+   CPUState cpu;
+ 
+-  // Scratch space for host x87/MXCSR use by the inline-intrinsic lowering: some
+-  // host ops can only read/write memory operands. Mirrors the riscv64
+-  // ThreadState so the guest-agnostic inline_intrinsic.h scratch path
+-  // type-checks for the ARM64 optimizing backend too.
+-  alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
++  // ---- hot group: one cache line (64-byte aligned) ----
++  // Keep pending signals status here for fast checking in generated code.
++  // TODO(b/28058920): move to GuestThread!
++  alignas(64) std::atomic_uint_least8_t pending_signals_status;
++
++  // Is Optimized ABI currently enabled.
++  bool is_optimized_inter_region_abi_enabled = false;
++
++  GuestThreadResidence residence;
++
++  // Private host word for the locked instruction used as a full memory fence.
++  uint32_t barrier_scratch = 0;
++
++  // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
++  // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
++  // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
++  static constexpr uint32_t kLiteShadowMaxBytes = 4096 * 16;
++  static constexpr uint32_t kLiteShadowHeadroom = 32 * 1024;
++  uint64_t lite_sdepth = 0;
++  uint64_t lite_hsp = 0;  // host rsp while rsp is swapped to the shadow stack (a few instructions, no dispatch point inside)
+ 
+   // Guest thread pointer.
+   GuestThread* thread;
+@@ -48,11 +73,12 @@ struct ThreadState {
+   // TODO(b/36890513): guest should have its own TLS area for PIC objects too.
+   GuestAddr tls;
+ 
+-  // Keep pending signals status here for fast checking in generated code.
+-  // TODO(b/28058920): move to GuestThread!
+-  std::atomic_uint_least8_t pending_signals_status;
+-
+-  GuestThreadResidence residence;
++  // ---- cold ----
++  // Scratch space for host x87/MXCSR use by the inline-intrinsic lowering: some
++  // host ops can only read/write memory operands. Mirrors the riscv64
++  // ThreadState so the guest-agnostic inline_intrinsic.h scratch path
++  // type-checks for the ARM64 optimizing backend too.
++  alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
+ 
+   // Arbitrary per-thread data added by instrumentation.
+   void* instrument_data;

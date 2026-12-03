@@ -1,0 +1,559 @@
+From c1a5c0d84f0642591c83efea9662041015007b48 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 20:08:22 +0100
+Subject: [PATCH] m13: yieldpause-r14
+
+---
+ base/include/berberis/base/yield_pause.h      |  56 +++++++++
+ .../assembler/instructions/insn_def_x86.json  |   1 +
+ cpu_emulation/backend/gen_lir_lib.py          |   2 +-
+ .../backend/x86_64/lir_instructions.json      |   1 +
+ .../decoder/arm64_test/decoder_test.cc        |   1 +
+ .../include/berberis/decoder/arm64/decoder.h  |   5 +
+ .../berberis/decoder/arm64/semantics_player.h |   6 +
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         |   6 +
+ .../heavy_optimizer/arm64/frontend.h          |   1 +
+ .../arm64/heavy_yield_pause_tests.cc          | 112 ++++++++++++++++++
+ .../interpreter/arm64/decode_replay.h         |   6 +-
+ cpu_emulation/interpreter/arm64/interpreter.h |   8 ++
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../decoder_objdump_diff_test.cc              |   1 +
+ .../arm64_to_x86_64/lite_translator.h         |   1 +
+ .../lite_translator_integer_ctrl.inc          |   5 +
+ .../arm64_to_x86_64/lite_yield_pause_tests.cc | 105 ++++++++++++++++
+ device_arch_info/gen_device_insn_info_lib.py  |   2 +-
+ 19 files changed, 318 insertions(+), 3 deletions(-)
+ create mode 100644 base/include/berberis/base/yield_pause.h
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_yield_pause_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_yield_pause_tests.cc
+
+diff --git a/base/include/berberis/base/yield_pause.h b/base/include/berberis/base/yield_pause.h
+new file mode 100644
+index 0000000..c826574
+--- /dev/null
++++ b/base/include/berberis/base/yield_pause.h
+@@ -0,0 +1,56 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 yieldpause): ARM YIELD (HINT #1) and WFE (HINT #2) become the x86 PAUSE (F3 90) in the lite, heavy and interpreter tiers
++// (the decoder calls Yield() for them; SEV, SEVL, WFI and every other hint stay Nop). A guest spin loop that waits with YIELD/WFE then no longer
++// issues loads at full rate: PAUSE (about 65 cycles on Zen 2/3 per the AMD optimisation guide / uops.info measurements, ~140 on Skylake client,
++// ~40 on Ice Lake and newer) lets the SMT sibling run and lowers the power of the spinning core. PAUSE has no architectural effect (no register,
++// no flags, no memory), so the switch is semantics-preserving. Off: BERBERIS_YIELD_PAUSE=off (property berberis.yield_pause=off).
++
++#ifndef BERBERIS_BASE_YIELD_PAUSE_H_
++#define BERBERIS_BASE_YIELD_PAUSE_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace yield_pause_internal {
++inline std::atomic<int>& EnabledOverride() {  // -1: knob, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++}  // namespace yield_pause_internal
++
++inline bool YieldPauseEnabled() {
++  int forced = yield_pause_internal::EnabledOverride().load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_YIELD_PAUSE", "berberis.yield_pause");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++inline void YieldPauseSetEnabledForTest(int forced) {  // -1 back to the knob
++  yield_pause_internal::EnabledOverride().store(forced, std::memory_order_relaxed);
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_YIELD_PAUSE_H_
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index c70b84d..5aa9247 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1369,6 +1369,7 @@
+         "Lfence": { "opcodes": [ "0F", "AE", "E8" ] },
+         "Mfence": { "opcodes": [ "0F", "AE", "F0" ] },
+         "Nop": { "opcode": "90" },
++        "Pause": { "opcodes": [ "F3", "90" ] },
+         "Sfence": { "opcodes": [ "0F", "AE", "F8" ] },
+         "UD2": { "opcodes": [ "0F", "0B" ] },
+         "Wait": { "opcode": "9B" }
+diff --git a/cpu_emulation/backend/gen_lir_lib.py b/cpu_emulation/backend/gen_lir_lib.py
+index 5e97b02..90cecce 100755
+--- a/cpu_emulation/backend/gen_lir_lib.py
++++ b/cpu_emulation/backend/gen_lir_lib.py
+@@ -197,7 +197,7 @@ def _get_insn_operands(insn):
+   res = []
+   r = 0
+   # Int3, Lfence, Mfence, Sfence, and UD2 have side effects not related to arguments.
+-  side_effects = insn['name'] in ('Int3', 'Lfence', 'Mfence', 'Sfence', 'UD2')
++  side_effects = insn['name'] in ('Int3', 'Lfence', 'Mfence', 'Pause', 'Sfence', 'UD2')
+   for arg in insn.get('args'):
+     kind = arg.get('class')
+     if _is_reg(kind):
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index 9b7e515..afaa56e 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -144,6 +144,7 @@
+         "LzcntlRegReg",
+         "LzcntqRegReg",
+         "Mfence",
++        "Pause",
+         "MovbMemImmInsns",
+         "MovbMemRegInsns",
+         "MovdMemXRegInsns",
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index 117ef8d..4b6c0bc 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -280,6 +280,7 @@ class Recorder {
+   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { name = "DataProc2Src"; }
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
+   void Nop() { name = "Nop"; }
++  void Yield() { name = "Yield"; }  // apklayer patch (r14 yieldpause)
+   void ClearExclusive() { name = "ClearExclusive"; }  // apklayer patch (0033)
+   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
+   void IcIvau(uint8_t) { name = "IcIvau"; }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index 5ac87d5..d22e55b 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -2425,6 +2425,11 @@ class Decoder {
+         // every indirect-branch entry point starts with a BTI guard
+         // and all four mnemonics also appear as explicit inline-asm
+         // probes — process must not SIGILL.
++        // apklayer patch (r14 yieldpause): YIELD and WFE (CRm=0000, op2=001/010) go to Yield() (x86 PAUSE when enabled).
++        if (crm == 0 && (op2 == 1 || op2 == 2)) {
++          insn_consumer_->Yield();
++          return;
++        }
+         insn_consumer_->Nop();
+         return;
+       }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index f9ab4c7..2058610 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -435,6 +435,12 @@ class SemanticsPlayer {
+     listener_->Nop();
+   }
+ 
++  // apklayer patch (r14 yieldpause): YIELD / WFE.
++  void Yield() {
++    Tap(InsnKind::kNop, uint8_t{1});
++    listener_->Yield();
++  }
++
+   // apklayer patch (0033): CLREX.
+   void ClearExclusive() { listener_->ClearExclusive(); }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 913aa79..4db4077 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -94,6 +94,7 @@ cc_test_library {
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
++        "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+         "heavy_cost_calibration_tests.cc",  // apklayer patch (predictor2)
+         "heavy_region_replay_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 99ab966..a9397c4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -33,6 +33,7 @@
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/base/yield_pause.h"  // apklayer patch (r14 yieldpause)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ 
+@@ -2656,6 +2657,11 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+   }
+ }
+ 
++// apklayer patch (r14 yieldpause): YIELD / WFE emit PAUSE (a side-effect LIR instruction: it is never removed or reordered across other side effects).
++void HeavyOptimizerFrontend::Yield() {
++  if (YieldPauseEnabled()) GenRaw<x86_64::Pause>();
++}
++
+ // apklayer patch (0033): CLREX: reservation_address = 0 (STXR then compares it with its base and fails).
+ void HeavyOptimizerFrontend::ClearExclusive() {
+   GenRaw<x86_64::MovqOpReg>(
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 1330118..9e356a0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -197,6 +197,7 @@ class HeavyOptimizerFrontend {
+ 
+   void Undefined(BailReason reason = BailReason::kUnimplemented);
+   void Nop() {}
++  void Yield();  // apklayer patch (r14 yieldpause)
+   void ClearExclusive();  // apklayer patch (0033)
+ 
+   // DMB/DSB full barrier: lowers to MFENCE (x86 TSO lacks StoreLoad ordering).
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_yield_pause_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_yield_pause_tests.cc
+new file mode 100644
+index 0000000..133c332
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_yield_pause_tests.cc
+@@ -0,0 +1,112 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 yieldpause): the heavy tier emits PAUSE (F3 90) for ARM YIELD and WFE (a side-effect LIR instruction), the interpreter
++// executes the host pause; neither changes a register or the pc advance. berberis.yield_pause=off gives the old Nop.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <string>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/yield_pause.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kNop = 0xd503201f, kYield = 0xd503203f, kWfe = 0xd503205f, kWfi = 0xd503207f, kSev = 0xd503209f, kSevl = 0xd50320bf;
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;
++
++struct Bytes {
++  std::string text;
++  size_t size = 0;
++  bool ok = false;
++};
++
++// A region of [add x1,x1,#1; hint; add x1,x1,#1] (so the hint is not alone in the region).
++Bytes Heavy(uint32_t hint) {
++  alignas(64) static uint32_t code[4];
++  code[0] = kAddX1X1Imm1;
++  code[1] = hint;
++  code[2] = kAddX1X1Imm1;
++  code[3] = kNop;
++  const GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + 12});
++  (void)count;
++  Bytes b;
++  b.ok = ok && stop == start + 12;
++  mc.AsString(&b.text, InstructionSize::OneByte);
++  b.size = mc.install_size();
++  return b;
++}
++
++class YieldPauseTest : public ::testing::Test {
++ protected:
++  void TearDown() override { YieldPauseSetEnabledForTest(-1); }
++};
++
++TEST_F(YieldPauseTest, HeavyEmitsPause) {
++  YieldPauseSetEnabledForTest(1);
++  const Bytes nop = Heavy(kNop);
++  ASSERT_TRUE(nop.ok);
++  for (uint32_t insn : {kYield, kWfe}) {
++    const Bytes b = Heavy(insn);
++    ASSERT_TRUE(b.ok);
++    EXPECT_EQ(b.size, nop.size + 2) << std::hex << insn;
++    EXPECT_TRUE(b.text.find("f3 90") != std::string::npos || b.text.find("F3 90") != std::string::npos) << b.text;
++  }
++  for (uint32_t insn : {kWfi, kSev, kSevl}) EXPECT_EQ(Heavy(insn).size, nop.size) << std::hex << insn;
++}
++
++TEST_F(YieldPauseTest, HeavySwitchOff) {
++  YieldPauseSetEnabledForTest(0);
++  const Bytes nop = Heavy(kNop);
++  for (uint32_t insn : {kYield, kWfe}) EXPECT_EQ(Heavy(insn).text, nop.text);
++}
++
++// The interpreter: the hint advances the pc by 4 and leaves the registers alone, switch on and off, also on the decode-cache replay (second run).
++TEST_F(YieldPauseTest, InterpreterExecutes) {
++  alignas(64) static uint32_t code[1];
++  for (int on : {1, 0}) {
++    YieldPauseSetEnabledForTest(on);
++    for (uint32_t insn : {kYield, kWfe, kWfi, kSev, kSevl}) {
++      code[0] = insn;
++      for (int rep = 0; rep < 3; rep++) {
++        ThreadState st{};
++        st.cpu.x[1] = 0x1234;
++        st.cpu.insn_addr = ToGuestAddr(code);
++        if (rep == 0) {
++          InterpretInsn(&st);
++        } else {
++          InterpretInsnWithCache(&st);  // miss, then replay of the tapped entry
++        }
++        EXPECT_EQ(st.cpu.insn_addr, ToGuestAddr(code) + 4) << std::hex << insn;
++        EXPECT_EQ(st.cpu.x[1], 0x1234u);
++      }
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/interpreter/arm64/decode_replay.h b/cpu_emulation/interpreter/arm64/decode_replay.h
+index 898ed62..54c6576 100644
+--- a/cpu_emulation/interpreter/arm64/decode_replay.h
++++ b/cpu_emulation/interpreter/arm64/decode_replay.h
+@@ -148,7 +148,11 @@ inline void DecodeReplayRun(Player& player, const DecodedInsn& e) {
+       player.FpCondSelect(e.args[0], e.args[1], e.args[2], e.args[3], static_cast<typename D::Condition>(e.args[4]));
+       return;
+     case InsnKind::kNop:
+-      player.Nop();
++      if (e.args[0] != 0) {
++        player.Yield();  // apklayer patch (r14 yieldpause)
++      } else {
++        player.Nop();
++      }
+       return;
+     case InsnKind::kNone:
+       break;
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index bdce47b..00db672 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -34,6 +34,7 @@
+ #include "berberis/base/bit_util.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"  // apklayer patch (0020)
++#include "berberis/base/yield_pause.h"  // apklayer patch (r14 yieldpause)
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/insn_tap.h"  // apklayer patch (r9 capinterp)
+ #include "berberis/decoder/arm64/semantics_player.h"
+@@ -3436,6 +3437,13 @@ class Interpreter {
+ 
+   void Nop() {}
+ 
++  // apklayer patch (r14 yieldpause): YIELD / WFE.
++  void Yield() {
++#if defined(__x86_64__) || defined(__i386__)
++    if (YieldPauseEnabled()) __builtin_ia32_pause();
++#endif
++  }
++
+   // apklayer patch (0033): CLREX: no reservation, so a following STXR fails.
+   void ClearExclusive() { state_->cpu.reservation_address = 0; }
+ 
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index f411f8a..b14ea09 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -117,6 +117,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_inline_far_tests.cc",  // apklayer patch (r8 inlineleaf)
+         "arm64_to_x86_64/lite_stub_dedup_tests.cc",  // apklayer patch (0167)
+         "arm64_to_x86_64/lite_mem_hints_tests.cc",  // apklayer patch (0175)
++        "arm64_to_x86_64/lite_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "arm64_to_x86_64/lite_translate_region_coalesce_tests.cc",  // apklayer patch (0177)
+         "arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc",  // apklayer patch (0178)
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+index 5a62286..781b8a5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+@@ -187,6 +187,7 @@ class Recorder {
+   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { h = "DataProc2Src"; }
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { h = "DataProc3Src"; }
+   void Nop() { h = "Nop"; }
++  void Yield() { h = "Nop"; }  // apklayer patch (r14 yieldpause)
+   void ClearExclusive() { h = "Nop"; }  // apklayer patch (0033)
+   void DataMemoryBarrier(bool) { h = "DataMemoryBarrier"; }
+   void IcIvau(uint8_t) { h = "IcIvau"; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 3b8a99f..8943ec2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -37,6 +37,7 @@
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+ #include "berberis/base/lite_mem_hints.h"  // apklayer patch (0175)
++#include "berberis/base/yield_pause.h"  // apklayer patch (r14 yieldpause)
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0128)
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index a21125d..f11bced 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -2460,6 +2460,11 @@
+     }
+   }
+ 
++  // apklayer patch (r14 yieldpause): YIELD / WFE emit PAUSE (F3 90).
++  void Yield() {
++    if (success() && YieldPauseEnabled()) as_.Pause();
++  }
++
+   // apklayer patch (0033): CLREX: reservation_address = 0.
+   void ClearExclusive() {
+     as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_yield_pause_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_yield_pause_tests.cc
+new file mode 100644
+index 0000000..db412cc
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_yield_pause_tests.cc
+@@ -0,0 +1,105 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r14 yieldpause): the lite tier emits PAUSE (F3 90) for ARM YIELD and WFE; SEV, SEVL, WFI and NOP stay empty; the switch off
++// (berberis.yield_pause=off) restores the Nop translation; nothing else (an LL/SC loop without a YIELD) changes.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <string>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/yield_pause.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kNop = 0xd503201f, kYield = 0xd503203f, kWfe = 0xd503205f, kWfi = 0xd503207f, kSev = 0xd503209f, kSevl = 0xd50320bf;
++
++struct Bytes {
++  std::string text;
++  size_t size = 0;
++};
++
++Bytes Translate(uint32_t insn) {
++  static uint32_t code[1];
++  code[0] = insn;
++  GuestAddr start = ToGuestAddr(&code[0]);
++  MachineCode mc;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 4, .allow_dispatch = false});
++  EXPECT_TRUE(ok);
++  Bytes b;
++  mc.AsString(&b.text, InstructionSize::OneByte);
++  b.size = mc.install_size();
++  return b;
++}
++
++class LiteYieldPauseTest : public ::testing::Test {
++ protected:
++  void TearDown() override { YieldPauseSetEnabledForTest(-1); }
++};
++
++TEST_F(LiteYieldPauseTest, YieldAndWfeEmitPause) {
++  YieldPauseSetEnabledForTest(1);
++  const Bytes nop = Translate(kNop);
++  for (uint32_t insn : {kYield, kWfe}) {
++    const Bytes b = Translate(insn);
++    EXPECT_EQ(b.size, nop.size + 2) << std::hex << insn;  // exactly F3 90 more than a NOP
++    EXPECT_TRUE(b.text.find("f3 90") != std::string::npos || b.text.find("F3 90") != std::string::npos) << b.text;
++  }
++}
++
++TEST_F(LiteYieldPauseTest, OtherHintsStayEmpty) {
++  YieldPauseSetEnabledForTest(1);
++  const Bytes nop = Translate(kNop);
++  for (uint32_t insn : {kWfi, kSev, kSevl, 0xd503245fu /* bti c */, 0xd503229fu /* csdb */}) {
++    EXPECT_EQ(Translate(insn).size, nop.size) << std::hex << insn;
++  }
++}
++
++TEST_F(LiteYieldPauseTest, SwitchOffIsNop) {
++  YieldPauseSetEnabledForTest(0);
++  const Bytes nop = Translate(kNop);
++  for (uint32_t insn : {kYield, kWfe}) {
++    const Bytes b = Translate(insn);
++    EXPECT_EQ(b.size, nop.size);
++    EXPECT_EQ(b.text, nop.text);
++  }
++}
++
++// An exclusive-monitor loop without a YIELD (ldxr; stxr; cbnz) translates to the same bytes with the switch on and off.
++TEST_F(LiteYieldPauseTest, LlscLoopUnchanged) {
++  static uint32_t code[4] = {0xc85f7c08 /* ldxr x8,[x0] */, 0xc80a7c09 /* stxr w10,x9,[x0] */, 0x35ffffca /* cbnz w10,.-8 */, kNop};
++  GuestAddr start = ToGuestAddr(&code[0]);
++  auto run = [&](int on) {
++    YieldPauseSetEnabledForTest(on);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 12, .allow_dispatch = false});
++    EXPECT_TRUE(ok);
++    std::string s;
++    mc.AsString(&s, InstructionSize::OneByte);
++    return s;
++  };
++  EXPECT_EQ(run(1), run(0));
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/device_arch_info/gen_device_insn_info_lib.py b/device_arch_info/gen_device_insn_info_lib.py
+index 7cd7bcc..ae1ade3 100644
+--- a/device_arch_info/gen_device_insn_info_lib.py
++++ b/device_arch_info/gen_device_insn_info_lib.py
+@@ -72,7 +72,7 @@ class %s {
+        # Int3, Lfence, Mfence, Sfence, and UD2 have side effects not related to arguments.
+        # TODO: decide if we still need it (currently MachineIR treats all instructions without
+        # operands as volatile).
+-       'true' if insn['name'] in ('Int3', 'Lfence', 'Mfence', 'Sfence', 'UD2') or
++       'true' if insn['name'] in ('Int3', 'Lfence', 'Mfence', 'Pause', 'Sfence', 'UD2') or
+                  any(asm_defs.is_mem_op(arg['class']) and arg['usage'] != 'use'
+                      for arg in insn['args']) else 'false',
+        _get_opcode_reference(insn),

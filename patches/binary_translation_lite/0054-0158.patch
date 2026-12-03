@@ -1,0 +1,213 @@
+From 5a42a1f9c91452be0ed0fb2e627eb21274264086 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0158
+
+---
+ .../lite_translate_region_bp_tests.cc         | 101 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  41 ++++++-
+ .../lite_translator/lite_translate_region.h   |  10 ++
+ 3 files changed, 147 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
+new file mode 100644
+index 0000000..8508c35
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bp_tests.cc
+@@ -0,0 +1,101 @@
++// apklayer patch (0158): host branch-predictor friendly exits. The layout changes (inline dispatch tails in hot regions, the BL slow case out of
++// line, the BL continuation as a chain site) must not change what the guest sees: the same program runs with bp_friendly on and off, with chaining
++// on and off, hot (no self profiling) and first tier, and with a full shadow stack.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++// w0 movz x5,#1 | w1 bl w4 | w2 movz x6,#2 | w3 nop (stop) | w4 movz x7,#3 | w5 ret
++// regions: R0=[w0,w2) R2=[w2,w3) R4=[w4,w6)
++HostCodeAddr BpInstall(GuestAddr start, GuestAddr end_pc, LiteTranslateParams params, size_t* size) {
++  MachineCode mc;
++  params.end_pc = end_pc;
++  params.allow_dispatch = true;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &mc, params);
++  EXPECT_TRUE(ok);
++  if (size != nullptr) *size = mc.install_size();
++  auto* cache = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(start, 0);
++  EXPECT_NE(entry, nullptr);
++  HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++  cache->SetTranslatedAndUnlock(start, entry, static_cast<uint32_t>(stop - start),
++                                GuestCodeEntry::Kind::kLiteTranslated, {hc, mc.install_size()});
++  return hc;
++}
++
++// Runs the program once; returns the size of R0 (the BL region).
++size_t BpRun(ThreadState* st, bool bp, bool chaining, bool hot, bool shadow_full) {
++  alignas(16) static uint32_t w[8];
++  for (auto& x : w) x = 0xd503201fu;
++  w[0] = 0xd2800025u;  // movz x5,#1
++  w[1] = 0x94000003u;  // bl +3 words
++  w[2] = 0xd2800046u;  // movz x6,#2
++  w[4] = 0xd2800067u;  // movz x7,#3
++  w[5] = 0xd65f03c0u;  // ret
++  const GuestAddr s = ToGuestAddr(w);
++  LiteTranslateParams p;
++  p.bp_friendly = bp;
++  p.allow_chaining = chaining;
++  p.enable_self_profiling = !hot;
++  p.counter_location = nullptr;
++  if (!hot) {
++    // first tier needs a counter; give it one that never reaches the threshold
++    static uint32_t counter = 0;
++    p.counter_location = &counter;
++    p.counter_threshold = 0x7fffffffu;
++  }
++  size_t r0_size = 0;
++  BpInstall(s + 16, s + 24, p, nullptr);
++  BpInstall(s + 8, s + 12, p, nullptr);
++  HostCodeAddr r0 = BpInstall(s, s + 8, p, &r0_size);
++  for (int i = 0; i < 31; i++) st->cpu.x[i] = 0;
++  st->lite_sdepth = shadow_full ? ThreadState::kLiteShadowMaxBytes : 0;
++  st->lite_hsp = 0;
++  st->pending_signals_status.store(kPendingSignalsDisabled);
++  st->cpu.insn_addr = s;
++  TestingRunGeneratedCode(st, AsHostCode(r0), s + 12);
++  EXPECT_EQ(st->cpu.insn_addr, s + 12) << bp << chaining << hot << shadow_full;
++  EXPECT_EQ(st->cpu.x[5], 1u) << bp << chaining << hot << shadow_full;
++  EXPECT_EQ(st->cpu.x[6], 2u) << bp << chaining << hot << shadow_full;
++  EXPECT_EQ(st->cpu.x[7], 3u) << bp << chaining << hot << shadow_full;
++  EXPECT_EQ(st->cpu.x[30], s + 8) << bp << chaining << hot << shadow_full;
++  EXPECT_EQ(st->lite_sdepth, 0u) << bp << chaining << hot << shadow_full;
++  TranslationCache::GetInstance()->InvalidateGuestRange(s, s + 32);
++  return r0_size;
++}
++
++TEST(Arm64LiteBpFriendly, CallReturnSameResultAllCombinations) {
++  ThreadState* st = new ThreadState{};
++  for (int bits = 0; bits < 16; bits++) {
++    BpRun(st, bits & 1, bits & 2, bits & 4, bits & 8);
++  }
++  delete st;
++}
++
++// The out-of-line full case and the chain-site continuation are the whole size difference of a BL region: bp on is not smaller or larger than a
++// few nops' worth (the chain site may add up to 3 pad bytes), and the switch really changes the code.
++TEST(Arm64LiteBpFriendly, CallRegionSizeDiffersWithSwitch) {
++  ThreadState* st = new ThreadState{};
++  size_t on = BpRun(st, true, true, true, false);
++  size_t off = BpRun(st, false, true, true, false);
++  EXPECT_NE(on, off);
++  delete st;
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 9e491ae..0de90cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -198,6 +198,14 @@ void LiteTranslator::EmitRecoveryExits() {
+     EmitMxcsrToFpsrMirror();
+     EmitExitDispatch(exit.target, /* check_pending_signals */ true);
+   }
++  // apklayer patch (0158): the BL prefixes' "shadow stack full" case (forget all frames, plain exit), out of line so the push path falls through.
++  for (const NativeFullStub& stub : native_full_stubs_) {
++    as_.Bind(stub.full);
++    as_.Xorl(as_.rax, as_.rax);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, lite_sdepth))}, as_.rax);
++    as_.Jmp(*stub.plain);
++  }
++  native_full_stubs_.clear();
+   fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
+   cold_exits_.clear();
+@@ -274,6 +282,16 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+       // apklayer patch (0105): forward exit, no pending-signals test: jump straight to the code the slot holds.
+       as_.Movl(as_.rcx, {.base = as_.rcx});
+       as_.Jmp(as_.rcx);
++    } else if (params_.bp_friendly && !params_.enable_self_profiling && bp_inline_tails_ < kBpMaxInlineTails) {
++      // apklayer patch (0158): a region past its first tier (hot) gets its own copy of the tail (EmitDirectDispatch's sequence, 37 bytes
++      // against 25 + the shared 18), so this exit has its own `jmp rcx` in the host branch predictor instead of sharing one with every
++      // other exit of the region. The first kBpMaxInlineTails exits of a region only; the rest share the tail.
++      bp_inline_tails_++;
++      const int32_t offset = offsetof(ThreadState, pending_signals_status);
++      as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
++      as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
++      as_.Movl(as_.rcx, {.base = as_.rcx});
++      as_.Jmp(as_.rcx);
+     } else {
+       if (dispatch_tail_ == nullptr) {
+         dispatch_tail_ = as_.MakeLabel();
+@@ -590,10 +608,18 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   const int32_t hsp = NativeHspOff();
+   as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
+   as_.Cmpq(as_.rax, static_cast<int32_t>(ThreadState::kLiteShadowMaxBytes));
+-  as_.Jcc(Condition::kBelow, *push);
+-  as_.Xorl(as_.rax, as_.rax);
+-  as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
+-  as_.Jmp(*plain);
++  if (params_.bp_friendly) {
++    // apklayer patch (0158): the full case is the rare one: it goes to an out-of-line stub and the push path falls through (one taken branch
++    // less per call).
++    Assembler::Label* full = as_.MakeLabel();
++    as_.Jcc(Condition::kAboveEqual, *full);
++    native_full_stubs_.push_back({full, plain});
++  } else {
++    as_.Jcc(Condition::kBelow, *push);
++    as_.Xorl(as_.rax, as_.rax);
++    as_.Movq({.base = Assembler::rbp, .disp = sdepth}, as_.rax);
++    as_.Jmp(*plain);
++  }
+   as_.Bind(push);
+   as_.Movq({.base = Assembler::rbp, .disp = hsp}, as_.rsp);
+   as_.Negq(as_.rax);
+@@ -602,7 +628,12 @@ void LiteTranslator::EmitNativeCallPrefix(GuestAddr return_pc) {
+   as_.Movq({.base = as_.rsp}, as_.rax);
+   as_.Call(*body);
+   as_.Movq(as_.rsp, {.base = Assembler::rbp, .disp = hsp});
+-  EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
++  // apklayer patch (0158): the continuation (reached by the callee's host `ret`, so the host return-stack buffer predicts it) leaves through a
++  // chain site, a direct `jmp rel32` to the next region once published, instead of the indirect jump through the slot (two dependent loads
++  // before the branch can resolve). Same pending-signal test as the other chainable exits; rax = return_pc on every path.
++  if (!(params_.bp_friendly && params_.allow_chaining && EmitChainableExit(return_pc))) {
++    EmitDirectDispatch(&as_, return_pc, /* check_pending_signals */ false);
++  }
+   as_.Bind(body);
+   as_.Movq(as_.rax, {.base = Assembler::rbp, .disp = sdepth});
+   as_.Addq(as_.rax, int32_t{16});
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 8c09159..fd005d3 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -192,6 +192,16 @@ inline bool LiteShaNiEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (0158): host branch-predictor friendly layout of the lite tier's exits (inline dispatch tails in hot regions, BL slow case out of
++// line, BL continuation as a chain site). ON unless BERBERIS_BP_FRIENDLY=off (property berberis.bp_friendly=off).
++inline bool LiteBpFriendlyEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_BP_FRIENDLY", "berberis.bp_friendly");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
+   bool allow_dispatch = true;

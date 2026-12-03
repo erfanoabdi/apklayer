@@ -1,0 +1,186 @@
+From 1c89e5612a184fceacd959f353a9cd4799be9c57 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:51 +0100
+Subject: [PATCH] m7: fallbacks
+
+---
+ base/include/berberis/base/fallback_stats.h | 125 ++++++++++++++++++++
+ kernel_api/arm64/syscall_emulation.cc       |   2 +
+ runtime/arm64/translator_x86_64.cc          |   5 +
+ 3 files changed, 132 insertions(+)
+ create mode 100644 base/include/berberis/base/fallback_stats.h
+
+diff --git a/base/include/berberis/base/fallback_stats.h b/base/include/berberis/base/fallback_stats.h
+new file mode 100644
+index 0000000..38b8cfe
+--- /dev/null
++++ b/base/include/berberis/base/fallback_stats.h
+@@ -0,0 +1,125 @@
++/*
++ * apklayer patch (0230): which guest pcs the interpreter runs and which syscalls the guest issues, counted only with berberis.telemetry=detail
++ * (BERBERIS_TELEMETRY=detail; the same switch that writes the perf map). Header only (inline variables), no build change.
++ *
++ * Why: the 10 s telemetry line says interp=50 regions and interp_n ~ 20k entries/s at the Endfield spot, and nothing says WHICH instructions or
++ * how many syscalls per second the guest makes. Both paths measured small in the one profile that exists (build 19, perf-full: kernel 3.2% of all
++ * samples, libberberis outside the Predecessors loop 1.9%, interpreter time 6 ms per second), so no cut can be argued from data yet. This gives the
++ * next run the figures: a line "berberis-fallback" every 500000 interpreter entries (top 8 pcs with the instruction word and count) and every
++ * 1000000 syscalls (top 8 guest syscall numbers). Cold: one relaxed load of the detail flag when off.
++ */
++#ifndef BERBERIS_BASE_FALLBACK_STATS_H_
++#define BERBERIS_BASE_FALLBACK_STATS_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/base/telemetry.h"
++#include "berberis/base/tracing.h"
++
++namespace berberis::fallback_stats {
++
++inline constexpr size_t kSites = 256;  // power of two
++inline constexpr size_t kProbe = 16;
++inline constexpr size_t kSyscallNrs = 512;
++inline constexpr uint64_t kInterpReportEvery = 500000;
++inline constexpr uint64_t kSyscallReportEvery = 1000000;
++
++struct Site {
++  std::atomic<uint64_t> pc{0};
++  std::atomic<uint64_t> count{0};
++  std::atomic<uint32_t> insn{0};
++};
++inline Site g_sites[kSites];
++inline std::atomic<uint64_t> g_site_total{0};
++inline std::atomic<uint64_t> g_syscalls[kSyscallNrs];
++inline std::atomic<uint64_t> g_syscall_total{0};
++
++inline void ReportInterp() {
++  uint64_t pcs[8] = {}, counts[8] = {};
++  uint32_t insns[8] = {};
++  for (size_t i = 0; i < kSites; i++) {
++    const uint64_t c = g_sites[i].count.load(std::memory_order_relaxed);
++    if (c == 0) continue;
++    size_t k = 8;  // insert into the top 8 (descending)
++    while (k > 0 && counts[k - 1] < c) k--;
++    if (k >= 8) continue;
++    for (size_t j = 7; j > k; j--) {
++      pcs[j] = pcs[j - 1];
++      counts[j] = counts[j - 1];
++      insns[j] = insns[j - 1];
++    }
++    pcs[k] = g_sites[i].pc.load(std::memory_order_relaxed);
++    counts[k] = c;
++    insns[k] = g_sites[i].insn.load(std::memory_order_relaxed);
++  }
++  ALOGI("berberis-fallback interp entries=%lu top (pc:insn=count): %lx:%08x=%lu %lx:%08x=%lu %lx:%08x=%lu %lx:%08x=%lu %lx:%08x=%lu "
++        "%lx:%08x=%lu %lx:%08x=%lu %lx:%08x=%lu",
++        static_cast<unsigned long>(g_site_total.load(std::memory_order_relaxed)),
++        static_cast<unsigned long>(pcs[0]), insns[0], static_cast<unsigned long>(counts[0]),
++        static_cast<unsigned long>(pcs[1]), insns[1], static_cast<unsigned long>(counts[1]),
++        static_cast<unsigned long>(pcs[2]), insns[2], static_cast<unsigned long>(counts[2]),
++        static_cast<unsigned long>(pcs[3]), insns[3], static_cast<unsigned long>(counts[3]),
++        static_cast<unsigned long>(pcs[4]), insns[4], static_cast<unsigned long>(counts[4]),
++        static_cast<unsigned long>(pcs[5]), insns[5], static_cast<unsigned long>(counts[5]),
++        static_cast<unsigned long>(pcs[6]), insns[6], static_cast<unsigned long>(counts[6]),
++        static_cast<unsigned long>(pcs[7]), insns[7], static_cast<unsigned long>(counts[7]));
++}
++
++// One interpreter entry at pc (insn = the 32-bit word there). Detail mode only.
++inline void NoteInterp(uint64_t pc, uint32_t insn) {
++  if (!telemetry::Detail() || pc == 0) return;
++  const size_t h = static_cast<size_t>(((pc >> 2) * 0x9E3779B97F4A7C15ull) >> 56);  // 8 bits
++  for (size_t i = 0; i < kProbe; i++) {
++    Site& s = g_sites[(h + i) & (kSites - 1)];
++    uint64_t cur = s.pc.load(std::memory_order_relaxed);
++    if (cur == 0 && s.pc.compare_exchange_strong(cur, pc, std::memory_order_relaxed)) {
++      s.insn.store(insn, std::memory_order_relaxed);
++      cur = pc;
++    }
++    if (cur == pc) {  // claimed now or earlier; after a lost CAS race cur holds the winner's pc
++      s.count.fetch_add(1, std::memory_order_relaxed);
++      break;
++    }
++  }
++  if (g_site_total.fetch_add(1, std::memory_order_relaxed) % kInterpReportEvery == kInterpReportEvery - 1) ReportInterp();
++}
++
++inline void ReportSyscalls() {
++  uint64_t nrs[8] = {}, counts[8] = {};
++  for (size_t nr = 0; nr < kSyscallNrs; nr++) {
++    const uint64_t c = g_syscalls[nr].load(std::memory_order_relaxed);
++    if (c == 0) continue;
++    size_t k = 8;
++    while (k > 0 && counts[k - 1] < c) k--;
++    if (k >= 8) continue;
++    for (size_t j = 7; j > k; j--) {
++      nrs[j] = nrs[j - 1];
++      counts[j] = counts[j - 1];
++    }
++    nrs[k] = nr;
++    counts[k] = c;
++  }
++  ALOGI("berberis-fallback syscalls total=%lu top (nr=count): %lu=%lu %lu=%lu %lu=%lu %lu=%lu %lu=%lu %lu=%lu %lu=%lu %lu=%lu",
++        static_cast<unsigned long>(g_syscall_total.load(std::memory_order_relaxed)),
++        static_cast<unsigned long>(nrs[0]), static_cast<unsigned long>(counts[0]),
++        static_cast<unsigned long>(nrs[1]), static_cast<unsigned long>(counts[1]),
++        static_cast<unsigned long>(nrs[2]), static_cast<unsigned long>(counts[2]),
++        static_cast<unsigned long>(nrs[3]), static_cast<unsigned long>(counts[3]),
++        static_cast<unsigned long>(nrs[4]), static_cast<unsigned long>(counts[4]),
++        static_cast<unsigned long>(nrs[5]), static_cast<unsigned long>(counts[5]),
++        static_cast<unsigned long>(nrs[6]), static_cast<unsigned long>(counts[6]),
++        static_cast<unsigned long>(nrs[7]), static_cast<unsigned long>(counts[7]));
++}
++
++// One guest syscall (aarch64 number). Detail mode only.
++inline void NoteSyscall(uint64_t nr) {
++  if (!telemetry::Detail()) return;
++  g_syscalls[nr < kSyscallNrs ? nr : kSyscallNrs - 1].fetch_add(1, std::memory_order_relaxed);
++  if (g_syscall_total.fetch_add(1, std::memory_order_relaxed) % kSyscallReportEvery == kSyscallReportEvery - 1) ReportSyscalls();
++}
++
++}  // namespace berberis::fallback_stats
++
++#endif  // BERBERIS_BASE_FALLBACK_STATS_H_
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index ce7c8e5..34fea9c 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -35,6 +35,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include "berberis/base/fallback_stats.h"  // apklayer patch (0230)
+ #include "berberis/base/macros.h"
+ #include "berberis/base/scoped_errno.h"
+ #include "berberis/base/tracing.h"
+@@ -491,6 +492,7 @@ inline bool TrySvcFast(ThreadState* state) {
+ }  // namespace
+ 
+ void RunGuestSyscall(ThreadState* state) {
++  fallback_stats::NoteSyscall(state->cpu.x[8]);  // apklayer patch (0230): detail telemetry only
+   // apklayer patch (0169): getpid from the process-wide cache (no kernel entry, no disabler/errno scopes). GuestCachedGetpid() is 0 when
+   // BERBERIS_SYS_CACHE=off or a memory-sharing child process exists. Placed BEFORE patch 0142's TrySvcFast call.
+   if (state->cpu.x[8] == 172 && !kInstrumentSyscalls && !GuestSyscallLogEnabled()) {  // asm-generic __NR_getpid
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index b2e9745..64e1389 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -36,6 +36,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/fallback_stats.h"  // apklayer patch (0230)
+ #include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/base/hot_list.h"  // apklayer patch (0156)
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+@@ -955,6 +956,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+     InterpretBatch(state, 1, TranslationCache::GetInstance());
+     return;
+   }
++  if (telemetry::Detail()) {  // apklayer patch (0230): which pcs the interpreter runs (detail telemetry only)
++    const GuestAddr ipc = state->cpu.insn_addr;
++    fallback_stats::NoteInterp(ipc, (ipc & 3) == 0 ? *ToHostAddr<const uint32_t>(ipc) : 0);
++  }
+   // apklayer patch (0176): interpreted time and entries (two clock reads per 500-instruction batch).
+   const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;
+   InterpretBatch(state, 500, TranslationCache::GetInstance());

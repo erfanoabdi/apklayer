@@ -1,0 +1,100 @@
+From c10ff138f0e1a76e5dbea9f02e9880f083c9b933 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: cap-r12
+
+---
+ runtime/arm64/translator_x86_64.cc              | 17 ++++++++++++-----
+ runtime_primitives/code_pool_test.cc            |  6 ++++++
+ .../berberis/runtime_primitives/code_cap.h      | 11 +++++++++++
+ 3 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 4a2eadf..2ae5a35 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -204,11 +204,18 @@ static bool GearUpKeepLiteEnabled() {
+ }
+ 
+ // apklayer patch (tier fix): gear-ups (and the successors they pull) stop when the translation pools hold this percent of the code cap (0149).
+-static constexpr unsigned kGearUpBackoffPercent = 85;
++// apklayer patch (r12 cap): BERBERIS_GEARUP_BACKOFF_PCT / berberis.gearup_backoff_pct, default 85 (unchanged), see ParseGearUpBackoffPct.
++static unsigned GearUpBackoffPercent() {
++  static const unsigned pct = []() {
++    static const ConfigStr var("BERBERIS_GEARUP_BACKOFF_PCT", "berberis.gearup_backoff_pct");
++    return ParseGearUpBackoffPct(var.get());
++  }();
++  return pct;
++}
+ 
+ // apklayer patch (capadaptive): optional growth (speculation, pulled gear-ups) stops near the cap (as before) and, with BERBERIS_CODE_BUDGET=on, at high memory pressure.
+ static bool CodeGrowthBlocked() {
+-  return TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent) ||
++  return TranslationPoolsAtPercentOfCap(GearUpBackoffPercent()) ||
+          (code_budget::Active() && code_budget::OptionalWorkBlockedNow(TranslationPoolsUsedBytes()));
+ }
+ 
+@@ -1169,7 +1176,7 @@ size_t EagerTranslateRegion(GuestAddr pc, uint64_t* host_bytes, bool* settled, i
+   if (IsInterceptedGuestSymbol != nullptr && IsInterceptedGuestSymbol(pc)) {
+     return 0;
+   }
+-  if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++  if (TranslationPoolsAtPercentOfCap(GearUpBackoffPercent())) {
+     return 0;
+   }
+   GuestRoMap& ro_map = GuestRoMap::Get();
+@@ -1402,13 +1409,13 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // nothing changes (hot regions still settle on a counter-free lite copy as before).
+   // apklayer patch (capadaptive): at high memory pressure (not a property of the cap) the gear-up waits instead of being given up for good: the counter restarts.
+   if (code_budget::Active() && code_budget::OptionalWorkBlockedNow(TranslationPoolsUsedBytes()) &&
+-      !TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++      !TranslationPoolsAtPercentOfCap(GearUpBackoffPercent())) {
+     if (TranslationCache::GetInstance()->RearmGearUp(pc, 0)) {
+       g_tier_memory_no_record = false;
+       return;
+     }
+   }
+-  if (TranslationPoolsAtPercentOfCap(kGearUpBackoffPercent)) {
++  if (TranslationPoolsAtPercentOfCap(GearUpBackoffPercent())) {
+     if (TranslationCache::GetInstance()->RearmGearUp(pc, bg_gearup::kCounterNever)) {
+       if (skip_heavy && !g_tier_memory_no_record && tier_memory::Enabled()) {
+         tier_memory::Note(pc, tier_memory::kSettleLite, TierGuestHash(pc));
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index cbf9b97..95f5db5 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -320,6 +320,12 @@ TEST(CodeCap, ParseAndKinds) {
+   EXPECT_EQ(25u, ParseCapLitePct("25"));
+   EXPECT_EQ(0u, ParseCapLitePct("101"));
+   EXPECT_EQ(0u, ParseCapLitePct("x"));
++  EXPECT_EQ(85u, ParseGearUpBackoffPct(nullptr));  // apklayer patch (r12 cap)
++  EXPECT_EQ(95u, ParseGearUpBackoffPct("95"));
++  EXPECT_EQ(100u, ParseGearUpBackoffPct("100"));
++  EXPECT_EQ(85u, ParseGearUpBackoffPct("101"));
++  EXPECT_EQ(85u, ParseGearUpBackoffPct("49"));
++  EXPECT_EQ(85u, ParseGearUpBackoffPct("9x"));
+   EXPECT_TRUE(CapKindOfPrefix("lite") == CapKind::kLite);
+   EXPECT_TRUE(CapKindOfPrefix("lite_range") == CapKind::kLite);
+   EXPECT_TRUE(CapKindOfPrefix("lite_hot") == CapKind::kLiteHot);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_cap.h b/runtime_primitives/include/berberis/runtime_primitives/code_cap.h
+index 1ae9fad..d9c8f33 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_cap.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_cap.h
+@@ -69,6 +69,17 @@ inline unsigned ParseCapLitePct(const char* value) {
+   return static_cast<unsigned>(v);
+ }
+ 
++// apklayer patch (r12 cap): BERBERIS_GEARUP_BACKOFF_PCT: share of the cap at which gear-ups, pulled successors and speculation stop for good (default 85,
++// the old constant). 50..100 accepted, anything else = 85. A gear-up gives a HOT region its fast copy, so a higher value (e.g. 95) spends the last
++// headroom on hot code instead of keeping it for cold first-gear pcs; the hard refusal at 100 % is unchanged.
++inline unsigned ParseGearUpBackoffPct(const char* value) {
++  if (value == nullptr) return 85;
++  char* end = nullptr;
++  unsigned long v = strtoul(value, &end, 10);
++  if (end == value || *end != '\0' || v < 50 || v > 100) return 85;
++  return static_cast<unsigned>(v);
++}
++
+ // The cap decision. `used` bytes are in the pools, `extra` more are asked for, `cap` is the limit (0 = none), `lite_pct` the soft zone.
+ // Plain lite regions may go up to cap + cap * lite_pct / 100; everything else (heavy, hot copies, stubs) stops at `cap`.
+ inline bool CapRefuses(size_t used, size_t extra, size_t cap, unsigned lite_pct, CapKind kind) {

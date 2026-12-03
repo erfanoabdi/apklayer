@@ -1,0 +1,748 @@
+From b5ceaa407111a7628dc2a40afa1da5eba49509f6 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:34 +0100
+Subject: [PATCH] m9: thpverify (replaces itlb)
+
+---
+ base/Android.bp                               |   1 +
+ base/include/berberis/base/prefault.h         |  10 +-
+ base/include/berberis/base/thp_policy.h       | 144 ++++++++++++++++++
+ base/prefault_test.cc                         |   4 +
+ base/thp_policy_test.cc                       |  82 ++++++++++
+ kernel_api/sys_prctl_emulation.cc             |   5 +
+ runtime_primitives/code_placement_test.cc     |  19 +++
+ runtime_primitives/exec_region_anonymous.cc   |   4 +
+ .../exec_region_anonymous_test.cc             |  91 +++++++++++
+ .../berberis/runtime_primitives/code_pool.h   |  26 +++-
+ .../runtime_primitives/hot_relocate.h         |  20 ++-
+ .../translation_dense_table.h                 |   2 +
+ tests/ndk_program_tests/Android.bp            |   1 +
+ tests/ndk_program_tests/thp_prctl_test.cc     |  70 +++++++++
+ 14 files changed, 472 insertions(+), 7 deletions(-)
+ create mode 100644 base/include/berberis/base/thp_policy.h
+ create mode 100644 base/thp_policy_test.cc
+ create mode 100644 tests/ndk_program_tests/thp_prctl_test.cc
+
+diff --git a/base/Android.bp b/base/Android.bp
+index 500c6f8..fef8a84 100644
+--- a/base/Android.bp
++++ b/base/Android.bp
+@@ -116,6 +116,7 @@ cc_test_library {
+         "prefault_test.cc",  // apklayer patch (0186)
+         "stall_trace_test.cc",  // apklayer patch (stall trace)
+         "string_literal_test.cc",
++        "thp_policy_test.cc",  // apklayer patch (itlb)
+         "tuple_processing_test.cc",
+     ],
+     header_libs: ["libberberis_base_headers"],
+diff --git a/base/include/berberis/base/prefault.h b/base/include/berberis/base/prefault.h
+index b1076cb..4df730c 100644
+--- a/base/include/berberis/base/prefault.h
++++ b/base/include/berberis/base/prefault.h
+@@ -46,6 +46,10 @@ struct Config {
+   bool initial = true;  // the first kInitialBytes of every new anonymous code region are populated when it is created
+   bool ahead = true;    // CodePool::Add populates the next window(s) before the bump pointer gets there
+   bool guest = true;    // madvise(WILLNEED) on file-backed executable guest mappings (and on hot ranges, see AdviseGuestExec)
++  // apklayer patch (itlb): OFF by default. CodePool::Add runs the ahead populate after it released the pool mutex (a 2 MiB huge page is allocated, compacted
++  // and zeroed by the first window in it: with the mutex held every translating thread waits for that). Risk: the region may be detached meanwhile (the
++  // populate then fails or populates a new mapping at that address: allocation only, contents untouched).
++  bool unlocked = false;
+ };
+ 
+ inline Config ParseConfig(const char* value) {
+@@ -67,7 +71,7 @@ inline Config ParseConfig(const char* value) {
+     if (is("on")) {
+       cfg = Config{};
+     } else if (is("off") || is("0")) {
+-      cfg = Config{false, false, false};
++      cfg = Config{false, false, false, false};
+     } else if (is("initial")) {
+       cfg.initial = true;
+     } else if (is("ahead")) {
+@@ -80,6 +84,10 @@ inline Config ParseConfig(const char* value) {
+       cfg.ahead = false;
+     } else if (is("noguest")) {
+       cfg.guest = false;
++    } else if (is("unlocked")) {
++      cfg.unlocked = true;
++    } else if (is("locked")) {
++      cfg.unlocked = false;
+     }
+     p = end;
+   }
+diff --git a/base/include/berberis/base/thp_policy.h b/base/include/berberis/base/thp_policy.h
+new file mode 100644
+index 0000000..3120915
+--- /dev/null
++++ b/base/include/berberis/base/thp_policy.h
+@@ -0,0 +1,144 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (itlb): the guest (Endfield on mp100: THP_enabled: 0 in /proc/PID/status, only that process) calls
++// prctl(PR_SET_THP_DISABLE, 1). The host and the guest are ONE process, so the flag (MMF_DISABLE_THP of the mm) also switches off shmem and
++// anonymous huge pages for the translator's own code pool: every `/memfd:exec` region (VmFlags hg, MADV_HUGEPAGE advised by 0124/0154/layout)
++// was populated with 4 KB pages (432 MB Rss, 14 MB ShmemPmdMapped) and the hot code ran with 52 M iTLB misses per 10 s. MADV_HUGEPAGE does
++// not override the flag. This header lets the host (a) swallow the guest's request and (b) clear the flag when the pool is created.
++// berberis.thp_guest / BERBERIS_THP_GUEST: auto (default: ignore the request unless /sys/kernel/mm/transparent_hugepage/enabled is `always`,
++// where the guest's own memory would get huge pages it asked not to have), ignore (always ignore), pass (the old behaviour). Header only.
++
++#ifndef BERBERIS_BASE_THP_POLICY_H_
++#define BERBERIS_BASE_THP_POLICY_H_
++
++#include <fcntl.h>
++#include <sys/prctl.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++#ifndef PR_SET_THP_DISABLE
++#define PR_SET_THP_DISABLE 41
++#endif
++#ifndef PR_GET_THP_DISABLE
++#define PR_GET_THP_DISABLE 42
++#endif
++
++namespace berberis::thp {
++
++enum class GuestMode { kAuto, kIgnore, kPass };
++
++inline GuestMode ParseGuestMode(const char* value) {
++  if (value == nullptr) {
++    return GuestMode::kAuto;
++  }
++  if (strcmp(value, "ignore") == 0 || strcmp(value, "on") == 0) {
++    return GuestMode::kIgnore;
++  }
++  if (strcmp(value, "pass") == 0 || strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++    return GuestMode::kPass;
++  }
++  return GuestMode::kAuto;
++}
++
++// The selected word of a /sys/kernel/mm/transparent_hugepage/enabled style text ("always [madvise] never") is `word`.
++inline bool SelectedIs(const char* text, const char* word) {
++  const char* l = strchr(text, '[');
++  const char* r = l != nullptr ? strchr(l, ']') : nullptr;
++  return r != nullptr && static_cast<size_t>(r - l - 1) == strlen(word) && strncmp(l + 1, word, strlen(word)) == 0;
++}
++
++// The guest's own memory gets huge pages without asking when anonymous THP is `always`, or shmem THP is `always` / `force` (guest memfd,
++// ashmem, tmpfs mappings; `advise` and `within_size` need an madvise or a 2 MiB file and are left out).
++inline bool ReadSelected(const char* path, const char* const* words, size_t count) {
++  const int fd = open(path, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) {
++    return false;
++  }
++  char buf[128];
++  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
++  close(fd);
++  if (n <= 0) {
++    return false;
++  }
++  buf[n] = '\0';
++  for (size_t i = 0; i < count; i++) {
++    if (SelectedIs(buf, words[i])) {
++      return true;
++    }
++  }
++  return false;
++}
++
++inline bool SystemThpAlways() {
++  static const char* const kAnon[] = {"always"};
++  static const char* const kShmem[] = {"always", "force"};
++  return ReadSelected("/sys/kernel/mm/transparent_hugepage/enabled", kAnon, 1) ||
++         ReadSelected("/sys/kernel/mm/transparent_hugepage/shmem_enabled", kShmem, 2);
++}
++
++// Pure decision (testable): ignore the guest's THP disable request?
++inline bool IgnoreGuestDisable(GuestMode mode, bool system_always) {
++  return mode == GuestMode::kIgnore || (mode == GuestMode::kAuto && !system_always);
++}
++
++inline bool IgnoreGuestDisable() {
++  static const bool v = []() {
++    static const ConfigStr config("BERBERIS_THP_GUEST", "berberis.thp_guest");
++    const GuestMode mode = ParseGuestMode(config.get());
++    return IgnoreGuestDisable(mode, mode == GuestMode::kAuto && SystemThpAlways());
++  }();
++  return v;
++}
++
++// A guest prctl that must not reach the host: PR_SET_THP_DISABLE with a nonzero value (PR_GET_THP_DISABLE then reads 0, as the guest
++// never got it set). Clearing (arg2 == 0) is always passed.
++inline bool SwallowGuestPrctl(bool ignore, int option, unsigned long arg2) {
++  return ignore && option == PR_SET_THP_DISABLE && arg2 != 0;
++}
++inline std::atomic<unsigned>& SwallowedCount() {
++  static std::atomic<unsigned> n{0};
++  return n;
++}
++inline bool SwallowGuestPrctl(int option, unsigned long arg2) {
++  const bool swallow = SwallowGuestPrctl(IgnoreGuestDisable(), option, arg2);
++  if (swallow) {
++    SwallowedCount().fetch_add(1, std::memory_order_relaxed);
++  }
++  return swallow;
++}
++
++// Called before a code region or a big table is created (one cheap syscall, regions are 4 MiB): a flag inherited from the parent (fork/exec
++// keep it) or set before the guest ran is cleared (only when the policy ignores the guest's request). Returns true if the flag was set and is
++// cleared now. No once-flag: after a guest fork the child inherits the host's state, and a once-flag copied by fork made tests order dependent.
++// PR_GET_THP_DISABLE returns the flags on Linux 6.18+ (> 0 when disabled), 0/1 before.
++inline bool ClearHostDisable() {
++  if (!IgnoreGuestDisable()) {
++    return false;
++  }
++  if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) <= 0) {
++    return false;
++  }
++  return prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) == 0;
++}
++
++}  // namespace berberis::thp
++
++#endif  // BERBERIS_BASE_THP_POLICY_H_
+diff --git a/base/prefault_test.cc b/base/prefault_test.cc
+index 6d714f7..51bf36b 100644
+--- a/base/prefault_test.cc
++++ b/base/prefault_test.cc
+@@ -41,6 +41,10 @@ TEST(Prefault, ParseConfig) {
+   EXPECT_FALSE(ParseConfig("off,ahead").initial);
+   EXPECT_FALSE(ParseConfig("noahead noguest").ahead);
+   EXPECT_TRUE(ParseConfig("noahead noguest").initial);
++  EXPECT_FALSE(ParseConfig(nullptr).unlocked);  // apklayer patch (itlb)
++  EXPECT_TRUE(ParseConfig("unlocked").unlocked);
++  EXPECT_FALSE(ParseConfig("unlocked,locked").unlocked);
++  EXPECT_FALSE(ParseConfig("unlocked,off").unlocked);
+ }
+ 
+ // Populating must keep the contents (zero ahead of the bump pointer, written bytes below it) and work for both alias layouts.
+diff --git a/base/thp_policy_test.cc b/base/thp_policy_test.cc
+new file mode 100644
+index 0000000..c4c867b
+--- /dev/null
++++ b/base/thp_policy_test.cc
+@@ -0,0 +1,82 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (itlb)
++
++#include "gtest/gtest.h"
++
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "berberis/base/thp_policy.h"
++
++namespace berberis {
++namespace {
++
++TEST(ThpPolicy, ParseMode) {
++  using thp::GuestMode;
++  EXPECT_EQ(GuestMode::kAuto, thp::ParseGuestMode(nullptr));
++  EXPECT_EQ(GuestMode::kAuto, thp::ParseGuestMode("auto"));
++  EXPECT_EQ(GuestMode::kIgnore, thp::ParseGuestMode("ignore"));
++  EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("pass"));
++  EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("off"));
++}
++
++TEST(ThpPolicy, SelectedWord) {
++  EXPECT_TRUE(thp::SelectedIs("always [madvise] never\n", "madvise"));
++  EXPECT_FALSE(thp::SelectedIs("always [madvise] never\n", "always"));
++  EXPECT_TRUE(thp::SelectedIs("[always] madvise never", "always"));
++  EXPECT_FALSE(thp::SelectedIs("garbage", "always"));
++}
++
++TEST(ThpPolicy, Decision) {
++  using thp::GuestMode;
++  EXPECT_TRUE(thp::IgnoreGuestDisable(GuestMode::kAuto, false));
++  EXPECT_FALSE(thp::IgnoreGuestDisable(GuestMode::kAuto, true));
++  EXPECT_TRUE(thp::IgnoreGuestDisable(GuestMode::kIgnore, true));
++  EXPECT_FALSE(thp::IgnoreGuestDisable(GuestMode::kPass, false));
++  EXPECT_FALSE(thp::IgnoreGuestDisable(GuestMode::kPass, true));
++}
++
++TEST(ThpPolicy, SwallowOnlyTheDisableRequest) {
++  EXPECT_TRUE(thp::SwallowGuestPrctl(true, PR_SET_THP_DISABLE, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_SET_THP_DISABLE, 0));  // clearing is passed
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_GET_THP_DISABLE, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(true, PR_SET_NAME, 1));
++  EXPECT_FALSE(thp::SwallowGuestPrctl(false, PR_SET_THP_DISABLE, 1));
++}
++
++// A forked child: set the flag, the host clears it (policy permitting), PR_GET_THP_DISABLE reads 0 afterwards.
++TEST(ThpPolicy, ClearHostDisable) {
++  if (!thp::IgnoreGuestDisable()) {
++    GTEST_SKIP() << "policy passes the guest's request";
++  }
++  const pid_t pid = fork();
++  ASSERT_GE(pid, 0);
++  if (pid == 0) {
++    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(2);
++    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) <= 0) _exit(3);
++    if (!thp::ClearHostDisable()) _exit(4);
++    _exit(prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 0 ? 0 : 5);
++  }
++  int status = 0;
++  ASSERT_EQ(pid, waitpid(pid, &status, 0));
++  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/kernel_api/sys_prctl_emulation.cc b/kernel_api/sys_prctl_emulation.cc
+index 84e6001..3a01f61 100644
+--- a/kernel_api/sys_prctl_emulation.cc
++++ b/kernel_api/sys_prctl_emulation.cc
+@@ -25,6 +25,7 @@
+ 
+ #include <bit>
+ 
++#include "berberis/base/thp_policy.h"  // apklayer patch (itlb)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/syscall_numbers.h"
+ 
+@@ -35,6 +36,10 @@ int PrctlForGuest(int option,
+                   unsigned long arg3,
+                   unsigned long arg4,
+                   unsigned long arg5) {
++  // apklayer patch (itlb): the guest's PR_SET_THP_DISABLE would also disable huge pages for the translator's code pool (same process).
++  if (thp::SwallowGuestPrctl(option, arg2)) {
++    return 0;
++  }
+   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
+     auto prog = std::bit_cast<struct sock_fprog*>(arg3);
+     for (int i = 0; i < prog->len; i++) {
+diff --git a/runtime_primitives/code_placement_test.cc b/runtime_primitives/code_placement_test.cc
+index 4e97fbb..c6676f6 100644
+--- a/runtime_primitives/code_placement_test.cc
++++ b/runtime_primitives/code_placement_test.cc
+@@ -129,6 +129,25 @@ TEST(HotRelocate, ParseConfig) {
+   EXPECT_EQ(cfg.cap_bytes, size_t{3} << 20);
+ }
+ 
++// apklayer patch (itlb)
++TEST(HotRelocate, ColdAdviseRangeKeepsHugePagesWhole) {
++  constexpr uintptr_t kM = uintptr_t{1} << 20;
++  EXPECT_TRUE(ParseHotRelocate("coldany", nullptr).cold_any);
++  EXPECT_FALSE(ParseHotRelocate(nullptr, nullptr).cold_any);
++  uintptr_t pb = 0x40000000 + 0x3000, pe = 0x40000000 + 0x9000;
++  EXPECT_FALSE(ColdAdviseRange(true, false, &pb, &pe));  // a few pages inside a 2 MiB page: not advised
++  pb = 0x40000000 + 0x3000, pe = 0x40000000 + 0x9000;
++  EXPECT_TRUE(ColdAdviseRange(false, false, &pb, &pe));  // 4 KB pool: unchanged
++  EXPECT_EQ(pb, 0x40000000u + 0x3000);
++  EXPECT_EQ(pe, 0x40000000u + 0x9000);
++  pb = 0x40000000 + 0x3000, pe = 0x40000000 + 0x9000;
++  EXPECT_TRUE(ColdAdviseRange(true, true, &pb, &pe));  // coldany: unchanged
++  pb = 0x40000000 + 0x1000, pe = 0x40000000 + 6 * kM + 0x1000;  // aligned interior is [2M, 6M)
++  EXPECT_TRUE(ColdAdviseRange(true, false, &pb, &pe));
++  EXPECT_EQ(pb, 0x40000000u + 2 * kM);
++  EXPECT_EQ(pe, 0x40000000u + 6 * kM);
++}
++
+ TEST(HotRelocate, DeadRangesMergeAcrossPaddingOnly) {
+   DeadRangeMap map;
+   uintptr_t pb = 0, pe = 0;
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index e8ea5f1..5799c41 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/base/fd.h"
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/prefault.h"  // apklayer patch (0186)
++#include "berberis/base/thp_policy.h"  // apklayer patch (itlb)
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0124)
+ 
+ namespace berberis {
+@@ -75,6 +76,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   // the one aligned 2 MiB inside a 4 MiB region could be a huge page). Reserve size + 2 MiB, keep the aligned part, give the rest back
+   // (MunmapOrDie keeps code-window ranges reserved as PROT_NONE).
+   const bool align = WantHugeAlignedRegion(size);
++  if (GetCodePlacement().hugepage) {
++    thp::ClearHostDisable();  // apklayer patch (itlb): an inherited PR_SET_THP_DISABLE would make the whole pool 4 KB pages
++  }
+ #if defined(__x86_64__)
+   const bool code_window = GetExecutableMmapFlags() == kMmapBerberisCode32Bit;
+   const int span_flags = code_window ? kMmapBerberisCode32Bit : kMmapBerberis32Bit;
+diff --git a/runtime_primitives/exec_region_anonymous_test.cc b/runtime_primitives/exec_region_anonymous_test.cc
+index e71b920..1e747e5 100644
+--- a/runtime_primitives/exec_region_anonymous_test.cc
++++ b/runtime_primitives/exec_region_anonymous_test.cc
+@@ -16,8 +16,17 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
+ #include <utility>
+ 
++#include "berberis/base/prefault.h"
++#include "berberis/base/thp_policy.h"
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (0154)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ 
+@@ -73,6 +82,88 @@ TEST(ExecRegionAnonymous, HugeAlignedRegion) {
+   exec.Free();
+ }
+ 
++// apklayer patch (itlb): the kernel's own view of the mapping that contains `addr` (/proc/self/smaps). eligible = THPeligible (-1: field missing,
++// a kernel without THP). pmd = ShmemPmdMapped + FilePmdMapped + AnonHugePages in kB. rss in kB.
++struct ThpView {
++  bool found = false;
++  long eligible = -1, pmd = 0, rss = 0;
++};
++
++ThpView ReadThpView(uintptr_t addr) {
++  ThpView v;
++  FILE* f = fopen("/proc/self/smaps", "r");
++  if (f == nullptr) {
++    return v;
++  }
++  char line[512];
++  bool in = false;
++  while (fgets(line, sizeof(line), f) != nullptr) {
++    unsigned long lo, hi;
++    long x;
++    if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
++      in = lo <= addr && addr < hi;
++      v.found |= in;
++    } else if (in) {
++      if (sscanf(line, "THPeligible: %ld", &x) == 1) v.eligible = x;
++      if (sscanf(line, "Rss: %ld kB", &x) == 1) v.rss = x;
++      if (sscanf(line, "ShmemPmdMapped: %ld kB", &x) == 1) v.pmd += x;
++      if (sscanf(line, "FilePmdMapped: %ld kB", &x) == 1) v.pmd += x;
++      if (sscanf(line, "AnonHugePages: %ld kB", &x) == 1) v.pmd += x;
++    }
++  }
++  fclose(f);
++  return v;
++}
++
++// Creates a region, populates its first 2 MiB the way CodePool::Add does (write alias touched, nothing else) and reports the kernel's view of it.
++// Exit code style result: 0 ok / eligible and PMD mapped, 10 not found, 11 eligible but 4 KB pages only, 12 skip (THPeligible 0: kernel or process says no).
++int CheckRegionIsHuge() {
++  ExecRegion exec = ExecRegionAnonymousFactory::Create(ExecRegionAnonymousFactory::kExecRegionSize);
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec.begin());
++  if (addr == 0) return 10;
++  // The pool populates ahead of its bump pointer; touch the first and the last byte of the first 2 MiB through the write alias, then the exec alias.
++  const size_t kHuge = size_t{2} << 20;
++  prefault::PrefaultRange(exec.begin(), exec.write_begin(), 0, kHuge);
++  const ThpView v = ReadThpView(addr);
++  exec.Free();
++  if (!v.found) return 10;
++  if (v.eligible != 1) return 12;
++  return v.pmd > 0 ? 0 : 11;
++}
++
++TEST(ExecRegionAnonymous, ExecMappingIsPmdMappedWhenEligible) {
++  if (!GetCodePlacement().hugepage) {
++    GTEST_SKIP() << "huge pages off";
++  }
++  const int r = CheckRegionIsHuge();
++  if (r == 12) {
++    GTEST_SKIP() << "kernel says THPeligible != 1 (THP disabled for the process or the kernel)";
++  }
++  EXPECT_EQ(0, r) << "10 = region not in smaps, 11 = THPeligible: 1 but 4 KB pages only";
++}
++
++// The finding of the itlb agent end to end: a process that has PR_SET_THP_DISABLE (inherited from the parent, or set by the guest before the
++// first region: the guest's request is swallowed by PrctlForGuest, this is the inherited case) still gets a huge page code pool when the policy
++// ignores the request, because region creation clears the flag. In a child: the flag state of this process is not touched.
++TEST(ExecRegionAnonymous, InheritedThpDisableDoesNotCostTheHugePool) {
++  if (!GetCodePlacement().hugepage || !thp::IgnoreGuestDisable()) {
++    GTEST_SKIP() << "huge pages off or policy passes the guest's request";
++  }
++  if (CheckRegionIsHuge() != 0) {
++    GTEST_SKIP() << "this process is not eligible without the flag either (kernel without THP for this mapping)";
++  }
++  const pid_t pid = fork();
++  ASSERT_GE(pid, 0);
++  if (pid == 0) {
++    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(2);
++    _exit(CheckRegionIsHuge());  // 12 = still THPeligible: 0, the flag was not cleared
++  }
++  int status = 0;
++  ASSERT_EQ(pid, waitpid(pid, &status, 0));
++  ASSERT_TRUE(WIFEXITED(status)) << status;
++  EXPECT_EQ(0, WEXITSTATUS(status)) << "2 = prctl failed, 10 = not in smaps, 11 = eligible but 4 KB pages, 12 = flag not cleared";
++}
++
+ TEST(ExecRegionAnonymous, ParseAnonSwitch) {
+   EXPECT_TRUE(ParseCodePlacement(nullptr).anon);
+   EXPECT_FALSE(ParseCodePlacement("noanon").anon);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index f1d85a5..78364ae 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -72,7 +72,7 @@ class CodePool {
+   // apklayer patch (0167): `align` (a power of two, default 64) is the alignment of the new code; shared stubs use 16.
+   [[nodiscard]] HostCodeAddr Add(MachineCode* code, uint32_t align = 64) {
+     stall::Scope stall_scope("codepool", "Add", code->install_size());  // apklayer patch (stall trace): declared before the lock = reports after it is released
+-    std::lock_guard<std::mutex> lock(mutex_);
++    std::unique_lock<std::mutex> lock(mutex_);  // apklayer patch (itlb): unique_lock, the ahead populate may run after unlock
+     stall_scope.Acquired();
+ 
+     // region digitalis
+@@ -132,12 +132,18 @@ class CodePool {
+ 
+     code->Install(&exec_, result, &recovery_map_);
+     PublishTotalSize();  // apklayer patch (captests)
+-    PrefaultAhead();  // apklayer patch (0186)
++    const PrefaultJob job = PrefaultAhead();  // apklayer patch (0186); itlb: a job only in `unlocked` mode
+ 
+     if (IsConfigFlagSet(kPrintCodePoolSize)) {
+       TRACE("Code pool %p: new size %zu", this, GetTotalSize());
+     }
+ 
++    if (job.len != 0) {  // apklayer patch (itlb): the huge page allocation/compaction/zeroing does not hold up the other translating threads
++      lock.unlock();
++      stall::Scope stall_scope2("prefault", "PrefaultUnlocked", job.len);
++      prefault::PrefaultRange(job.exec, job.write, job.off, job.len);
++    }
++
+     return AsHostCodeAddr(result);
+   }
+ 
+@@ -216,23 +222,33 @@ class CodePool {
+   // populated on both aliases (never more than 2 windows beyond the window of the bump pointer: bounded RSS), so first touches by Install()
+   // and first instruction fetches by the guest do not fault. One compare per Add when nothing is due. If a background executor is registered
+   // (prefault::g_async) it does the madvise; otherwise it runs here, one window (16 pages, one call per alias) at a time and ahead of need.
+-  void PrefaultAhead() {
++  struct PrefaultJob {
++    const uint8_t* exec = nullptr;
++    uint8_t* write = nullptr;
++    size_t off = 0;
++    size_t len = 0;
++  };
++  PrefaultJob PrefaultAhead() {
+     if constexpr (kPrefaults) {
+       if (!prefault::GetConfig().ahead || exec_.begin() == nullptr) {
+-        return;
++        return {};
+       }
+       const size_t off = static_cast<size_t>(current_address_ - exec_.begin());
+       const size_t limit = std::min(
+           exec_.size(), (off & ~(prefault::kWindow - 1)) + prefault::kMaxWindowsAhead * prefault::kWindow);
+       if (prefaulted_ >= limit) {
+-        return;
++        return {};
+       }
+       // Pages below the bump pointer's page were already written by Install().
+       const size_t from = std::max(prefaulted_, off & ~(prefault::kPageSize - 1));
+       prefaulted_ = limit;
++      if (prefault::GetConfig().unlocked) {
++        return {exec_.begin(), exec_.write_begin(), from, limit - from};  // run by Add() after the unlock
++      }
+       stall::Scope stall_scope("prefault", "PrefaultAhead", limit - from);  // apklayer patch (stall trace): a THP page is allocated and zeroed (2 MB) by the first window in it
+       prefault::PrefaultRangeMaybeAsync(exec_.begin(), exec_.write_begin(), from, limit - from);
+     }
++    return {};
+   }
+ 
+   // apklayer patch (0174): layout of a compact pool (code_layout.h). A lane is a chunk [cur, end) of the exec region reserved by one thread,
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+index 2254c82..6626048 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_relocate.h
+@@ -34,6 +34,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/runtime_primitives/code_cap.h"  // apklayer patch (capevict)
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (itlb)
+ 
+ #ifndef MADV_COLD
+ #define MADV_COLD 20
+@@ -44,6 +45,7 @@ namespace berberis {
+ struct HotRelocateConfig {
+   bool on = true;    // lite code of regions that proved hot is re-emitted into the dense hot pool
+   bool cold = true;  // MADV_COLD (a pure hint, never destructive) on whole pages of dead copies
++  bool cold_any = false;  // apklayer patch (itlb): MADV_COLD also on dead ranges that do not cover a whole 2 MiB page (splits PMD-mapped THP)
+   size_t cap_bytes = size_t{3} << 20;  // budget of the dense hot area (mp100: 4 MB L2, 16 MB L3; leave room for data)
+ };
+ 
+@@ -56,6 +58,8 @@ inline HotRelocateConfig ParseHotRelocate(const char* value, const char* cap_kb)
+       cfg.cold = false;
+     } else if (strcmp(value, "nocold") == 0) {
+       cfg.cold = false;
++    } else if (strcmp(value, "coldany") == 0) {
++      cfg.cold_any = true;
+     }
+   }
+   if (cap_kb != nullptr) {
+@@ -143,6 +147,20 @@ class DeadRangeMap {
+   size_t dead_bytes_ = 0;
+ };
+ 
++// apklayer patch (itlb): the code pool is on 2 MiB pages (PMD-mapped shmem/anonymous THP). MADV_COLD on a part of such a page makes the kernel either
++// skip it (folio mapped by the W and the X alias counts as shared) or split the huge page (madvise_cold_or_pageout_pte_range: a range that is not the whole
++// PMD splits the folio), and a split page is never PMD-mapped again for the rest of the run. With huge pages only the 2 MiB aligned interior of the
++// dead range is advised (the range here is the few pages around the new dead copy since 0210, so the interior is empty: with huge pages MADV_COLD is effectively off;
++// BERBERIS_HOT_RELOCATE=coldany restores it). Returns false if nothing is left.
++inline bool ColdAdviseRange(bool huge_pool, bool any, uintptr_t* pb, uintptr_t* pe) {
++  if (huge_pool && !any) {
++    constexpr uintptr_t kHuge = uintptr_t{2} << 20;
++    *pb = (*pb + kHuge - 1) & ~(kHuge - 1);
++    *pe &= ~(kHuge - 1);
++  }
++  return *pe > *pb;
++}
++
+ // Called when the host copy [code, code + size) stops being referenced by the slot (a gear-up of the region starts). The bytes stay mapped
+ // and valid (a thread may still run there, or return into it); only whole dead pages get MADV_COLD, which on a shared mapping never drops
+ // content: a later touch just refaults the same bytes.
+@@ -170,7 +188,7 @@ inline void HotRelocateNoteDead(uintptr_t code, size_t size) {
+     const uintptr_t hi = (code + size + DeadRangeMap::kMergeGap + DeadRangeMap::kPage - 1) & ~(DeadRangeMap::kPage - 1);
+     pb = std::max(pb, lo);
+     pe = std::min(pe, hi);
+-    if (pe > pb) {
++    if (ColdAdviseRange(GetCodePlacement().hugepage, cfg.cold_any, &pb, &pe)) {
+       stall::Scope stall_scope("madv-cold", "HotRelocateNoteDead", pe - pb);  // apklayer patch (stall trace): runs under the cache's global lock
+       madvise(reinterpret_cast<void*>(pb), pe - pb, MADV_COLD);  // best effort, errors ignored
+       GetDeadCopyStats().cold_bytes.fetch_add(pe - pb, std::memory_order_relaxed);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index 797fb94..54d42a0 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -74,6 +74,7 @@
+ #include <mutex>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/thp_policy.h"  // apklayer patch (itlb)
+ #include "berberis/base/stall_trace.h"  // apklayer patch (stall trace)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+@@ -328,6 +329,7 @@ class TranslationDenseTable {
+     // 32 MB table is 8192 pages (more than the 2048 entry L2 DTLB, which also holds the guest's data), on 2 MB pages 16. The fill below touches every page anyway
+     // (the resident size does not change). No-op where THP is off or not in madvise/always mode; BERBERIS_DENSE_HUGEPAGE=off keeps 4 KB pages.
+     if (lines >= (1u << 16) && TranslationDenseHugepageEnabled()) {
++      thp::ClearHostDisable();  // apklayer patch (itlb): an inherited PR_SET_THP_DISABLE ignores MADV_HUGEPAGE
+       madvise(p, TableBytes(lines), MADV_HUGEPAGE);
+     }
+     Table* table = static_cast<Table*>(p);
+diff --git a/tests/ndk_program_tests/Android.bp b/tests/ndk_program_tests/Android.bp
+index 1f9deb7..d233441 100644
+--- a/tests/ndk_program_tests/Android.bp
++++ b/tests/ndk_program_tests/Android.bp
+@@ -45,6 +45,7 @@ filegroup {
+         "signal_test.cc",
+         "string_test.cc",
+         "sysconf_test.cc",
++        "thp_prctl_test.cc",  // apklayer patch (itlb)
+         "thread_test.cc",
+         "time_test.cc",
+         "user_test.cc",
+diff --git a/tests/ndk_program_tests/thp_prctl_test.cc b/tests/ndk_program_tests/thp_prctl_test.cc
+new file mode 100644
+index 0000000..148df57
+--- /dev/null
++++ b/tests/ndk_program_tests/thp_prctl_test.cc
+@@ -0,0 +1,70 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (itlb): a guest that calls prctl(PR_SET_THP_DISABLE, 1) (Endfield does) must not switch off huge pages for the translator's own
++// code pool (same process). With BERBERIS_THP_GUEST=auto/ignore the request is swallowed: the call succeeds, /proc/self/status keeps THP_enabled: 1.
++// With BERBERIS_THP_GUEST=pass (or THP `always`, where auto passes it) the old behaviour is expected: THP_enabled: 0 and the test only checks the
++// call and the read-back. Native (non-translated) runs pass the flag to the kernel; the test restores it.
++
++#include "gtest/gtest.h"
++
++#include <sys/prctl.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#ifndef PR_SET_THP_DISABLE
++#define PR_SET_THP_DISABLE 41
++#define PR_GET_THP_DISABLE 42
++#endif
++
++namespace {
++
++int StatusThpEnabled() {
++  FILE* f = fopen("/proc/self/status", "r");
++  if (f == nullptr) return -1;
++  char line[256];
++  int v = -1;
++  while (fgets(line, sizeof(line), f) != nullptr) {
++    if (sscanf(line, "THP_enabled: %d", &v) == 1) break;
++  }
++  fclose(f);
++  return v;  // -1: kernel older than 5.0 or no THP
++}
++
++TEST(ThpPrctl, GuestDisableRequestIsAcceptedAndReadBack) {
++  const int before = StatusThpEnabled();
++  ASSERT_EQ(0, prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0));
++  const int get = prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
++  const int after = StatusThpEnabled();
++  const char* mode = getenv("BERBERIS_THP_GUEST");
++  if (mode != nullptr && strcmp(mode, "pass") == 0) {
++    EXPECT_GT(get, 0);
++    if (after != -1) EXPECT_EQ(0, after);
++  } else if (mode != nullptr && strcmp(mode, "ignore") == 0) {
++    EXPECT_EQ(0, get);  // swallowed: the guest never got it set
++    if (before != -1) EXPECT_EQ(before, after);
++  } else {
++    // auto: either outcome is right (depends on the system THP mode), but status and prctl must agree
++    if (after != -1) EXPECT_EQ(get > 0, after == 0);
++  }
++  EXPECT_EQ(0, prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0));  // clearing is always passed
++  EXPECT_EQ(0, prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0));
++  if (before != -1) EXPECT_EQ(before, StatusThpEnabled());
++}
++
++}  // namespace

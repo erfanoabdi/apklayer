@@ -1,0 +1,70 @@
+From ec97c49c0e98f06d7d810539310a42ece0317486 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 12:29:54 +0100
+Subject: [PATCH] m8: bpred
+
+---
+ .../arm64_to_x86_64/lite_stub_dedup.h         | 21 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  3 ++-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+index ba34aa8..59a7657 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup.h
+@@ -28,6 +28,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <functional>
+ #include <mutex>
+ #include <string>
+@@ -35,6 +36,7 @@
+ #include <unordered_set>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (branch round 8): ConfigStr
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+@@ -47,6 +49,25 @@ namespace berberis {
+ // ret for the call form), so a repeat saves at least kLiteStubMinBytes - 6.
+ inline constexpr uint32_t kLiteStubMinBytes = 16;
+ 
++// apklayer patch (branch round 8): the minimum for the CALL form (cold-exit prefixes: flags, register stores, mirror). A taken guest branch runs
++// such a stub on the hot path: jcc (taken) -> call shared -> ret -> chain jmp32, two more taken transfers than the inline prefix, for a saving of
++// (size - 6) bytes per region. BERBERIS_STUB_CALL_MIN=<bytes> (property berberis.stub_call_min) raises that minimum (default kLiteStubMinBytes, 16);
++// a prefix shorter than it stays inline, exactly as with BERBERIS_STUB_DEDUP=off. A/B for the front end (ex_ret_brn_tkn, bp_l2_btb_correct,
++// ic_fetch_stall) against code size. Test switch: -1 = follow the setting.
++inline std::atomic<int> g_lite_stub_call_min_override{-1};
++inline uint32_t LiteStubCallMinBytes() {
++  const int override_value = g_lite_stub_call_min_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return static_cast<uint32_t>(override_value);
++  static const uint32_t min_bytes = []() -> uint32_t {
++    static const ConfigStr config("BERBERIS_STUB_CALL_MIN", "berberis.stub_call_min");
++    const char* s = config.get();
++    if (s == nullptr || *s < '0' || *s > '9') return kLiteStubMinBytes;
++    const unsigned long v = strtoul(s, nullptr, 10);
++    return v < kLiteStubMinBytes ? kLiteStubMinBytes : (v > 4096 ? 4096 : static_cast<uint32_t>(v));
++  }();
++  return min_bytes;
++}
++
+ struct LiteStubStats {
+   std::atomic<uint64_t> installed{0};        // stubs put in the pool
+   std::atomic<uint64_t> installed_bytes{0};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 3034382..4bb1030 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -132,7 +132,8 @@ uintptr_t LiteTranslator::SharedDispatchTailStub() {
+ 
+ // apklayer patch (0167): see the declaration. The size rule: a tail shorter than kLiteStubMinBytes is not worth a jump.
+ bool LiteTranslator::ShareTail(uint32_t begin, bool call_form) {
+-  if (!params_.stub_dedup || as_.pc() - begin < kLiteStubMinBytes) {
++  // apklayer patch (branch round 8): the call form (cold-exit prefixes, which run on every taken guest branch) has its own minimum.
++  if (!params_.stub_dedup || as_.pc() - begin < (call_form ? LiteStubCallMinBytes() : kLiteStubMinBytes)) {
+     return false;
+   }
+   std::string key;

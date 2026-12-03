@@ -1,0 +1,354 @@
+From 6289f9c3a12111fec33a0dbf7a2ed06fb8d57a27 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: hostcall-r12
+
+---
+ .../all_to_x86_64/code_gen_lib.cc             | 37 +++++++++-
+ .../arm64_to_x86_64/code_gen_lib.cc           | 21 ++++++
+ .../code_gen_lib/code_gen_lib_test.cc         | 10 +++
+ .../berberis/code_gen_lib/code_gen_lib.h      |  5 ++
+ .../riscv64_to_x86_64/code_gen_lib.cc         |  6 ++
+ .../lite_translate_region_host_call_tests.cc  | 74 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 48 ++++++++++++
+ 7 files changed, 198 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index f9f1728..54be97e 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <bit>
+ #include <cstdint>
++#include <cstring>  // apklayer patch (r12 hostcall)
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/assembler/x86_64.h"
+@@ -105,6 +106,29 @@ HostCodeAddr GetDenseMissStub() {
+ // LiteFpsrDeferEnabled). Calls into C++ that do not leave generated code through a berberis_entry_* stub (the trampoline adaptor below)
+ // mirror here instead. Same code as LiteTranslator::EmitMxcsrToFpsrMirror; rax, rcx, rdx are free at a region boundary and [rsp] is in
+ // the frame reserved by berberis_RunGeneratedCode.
++// apklayer patch (r12 hostcall): the host functions whose code never executes ldmxcsr / fnclex / fldenv / feclearexcept, so the MXCSR exception
++// bits are still there at the next mirror point (an exit through a berberis_entry_* stub, or the next adaptor that mirrors) and nothing is lost by
++// not mirroring here: pthread_*, __errno, the allocator, the <string.h> functions that touch only memory. The mirror is 14 instructions with a
++// stmxcsr store and a dependent reload chain per call. Everything else (libm, fenv, unknown proxy functions, callbacks into guest code that may
++// call feclearexcept) keeps it. ON unless BERBERIS_ADAPTOR_NOMIRROR=off (property berberis.adaptor_nomirror=off).
++bool AdaptorSkipsMirror(const char* name) {
++  if (name == nullptr) return false;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_ADAPTOR_NOMIRROR", "berberis.adaptor_nomirror");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  if (!enabled) return false;
++  if (strncmp(name, "pthread_", 8) == 0 || strcmp(name, "__errno") == 0) return true;
++  static const char* const kNoFp[] = {"malloc", "calloc", "realloc", "free", "cfree", "memalign", "posix_memalign", "aligned_alloc",
++                                      "malloc_usable_size", "memcpy", "memmove", "memset", "memcmp", "memchr", "memrchr", "bcmp", "strlen",
++                                      "strnlen", "strcmp", "strncmp", "strchr", "strrchr", "strchrnul", "strstr", "strcpy", "strncpy",
++                                      "stpcpy", "strcat", "strncat", "strdup", "__memcpy_chk", "__memset_chk", "__memmove_chk"};
++  for (const char* known : kNoFp) {
++    if (strcmp(name, known) == 0) return true;
++  }
++  return false;
++}
++
+ void EmitMxcsrToFpsrMirror(x86_64::Assembler* as) {
+   as->Stmxcsr({.base = as->rsp, .disp = 0});
+   as->Movzxbl(as->rax, {.base = as->rsp, .disp = 0});
+@@ -150,7 +174,7 @@ void GenTrampolineAdaptor(MachineCode* mc,
+   EmitStoreMappedRegsIfNeeded(&as);
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+   // apklayer patch (0206): not for GPU API calls (the host function's own FP flags, if any, are mirrored at the next region exit).
+-  if (!IsFastGpuWrapper(name)) EmitMxcsrToFpsrMirror(&as);  // apklayer patch (0138)
++  if (!IsFastGpuWrapper(name) && !AdaptorSkipsMirror(name)) EmitMxcsrToFpsrMirror(&as);  // apklayer patch (0138)
+ #endif
+ 
+   // void Trampoline(void*, ThreadState*);
+@@ -170,10 +194,17 @@ void GenTrampolineAdaptor(MachineCode* mc,
+ 
+   // jump to guest return address
+   // Prefer rdx, since rax/rcx will result in extra moves inside EmitIndirectDispatch.
+-  as.Movq(as.rdx, {.base = as.rbp, .disp = kReturnAddressRegisterOffset});
++  // apklayer patch (r12 hostcall): through the lite tier's host_ret stub (the shadow frame of the calling BL is popped, `ret` to its continuation)
++  // when it exists; not with the optimized inter-region ABI (r8..r13 were just reloaded; the stub's callers have them stored).
++  const bool shadow_ret = !IsConfigFlagSet(kOptimizedInterRegionABI);
++  as.Movq(shadow_ret ? as.rax : as.rdx, {.base = as.rbp, .disp = kReturnAddressRegisterOffset});
+   // We are returning to generated code.
+   as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, residence)}, kInsideGeneratedCode);
+-  EmitIndirectDispatch(&as, as.rdx);
++  if (shadow_ret) {
++    EmitShadowAdaptorRet(&as, as.rax);
++  } else {
++    EmitIndirectDispatch(&as, as.rdx);
++  }
+   as.Finalize();
+ }
+ 
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index 20c38b6..3721d35 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -129,6 +129,27 @@ void SetShadowRetStubProvider(HostCodeAddr (*provider)()) {
+   g_shadow_ret_stub_provider.store(provider, std::memory_order_release);
+ }
+ 
++namespace {
++std::atomic<HostCodeAddr (*)()> g_shadow_adaptor_ret_stub_provider{nullptr};  // apklayer patch (r12 hostcall)
++}  // namespace
++
++void SetShadowAdaptorRetStubProvider(HostCodeAddr (*provider)()) {
++  g_shadow_adaptor_ret_stub_provider.store(provider, std::memory_order_release);
++}
++
++void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  HostCodeAddr (*provider)() = g_shadow_adaptor_ret_stub_provider.load(std::memory_order_acquire);
++  const HostCodeAddr stub = (provider != nullptr && ShadowUsable(as)) ? provider() : kNullHostCodeAddr;
++  if (stub == kNullHostCodeAddr) {
++    EmitIndirectDispatch(as, target);
++    return;
++  }
++  if (target != as->rax) {
++    as->Movq(as->rax, target);
++  }
++  as->Jmp(static_cast<uintptr_t>(stub));  // absolute: the stub sits in the hot pool, possibly beyond rel32 reach
++}
++
+ void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr return_pc, bool check_pending_signals) {
+   if (!ShadowUsable(as)) {
+     EmitDirectDispatch(as, target, check_pending_signals);
+diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+index d330fe5..6f1955d 100644
+--- a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
++++ b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+@@ -74,6 +74,16 @@ TEST(CodeGenLib, GenTrampolineAdaptor) {
+   ASSERT_EQ(g_state.cpu.insn_addr, ToGuestAddr(&g_ret_insn));
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++// apklayer patch (r12 hostcall): the MXCSR mirror is left out of the adaptor of functions that never touch the FP environment (default on).
++TEST(CodeGenLib, GenTrampolineAdaptorMirrorSkippedForPthread) {
++  MachineCode with_mirror, without_mirror;
++  GenTrampolineAdaptor(&with_mirror, ToGuestAddr(&g_insn), AsHostCode(TestTrampoline), &g_arg, "cos");
++  GenTrampolineAdaptor(&without_mirror, ToGuestAddr(&g_insn), AsHostCode(TestTrampoline), &g_arg, "pthread_getspecific");
++  EXPECT_LT(without_mirror.install_size(), with_mirror.install_size());
++}
++#endif
++
+ #if defined(__i386__)
+ 
+ void GenMoveResidenceToReg(MachineCode* machine_code) {
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index 8916820..c9daa3e 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -65,6 +65,11 @@ void EmitShadowCallIndirect(x86_64::Assembler* as, x86_64::Assembler::Register t
+ void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ // The lite translator registers the provider of its shared RET stub address (kNullHostCodeAddr = none) at start-up.
+ void SetShadowRetStubProvider(HostCodeAddr (*provider)());
++// apklayer patch (r12 hostcall): the end of GenTrampolineAdaptor. EmitShadowAdaptorRet: guest pc in `target` (the return address of the wrapped host
++// function); jumps to the lite tier's host_ret stub (pops the shadow frame of the BL that called the wrapper when it is the top one, else the
++// plain dispatch), EmitIndirectDispatch when there is none (provider null or returns kNullHostCodeAddr: switch off, riscv64).
++void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register target);
++void SetShadowAdaptorRetStubProvider(HostCodeAddr (*provider)());
+ #elif defined(__riscv)
+ void EmitDirectDispatch(rv64i::Assembler* as, GuestAddr pc, bool check_pending_signals);
+ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register target);
+diff --git a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+index 1689864..9ddec0e 100644
+--- a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+@@ -43,4 +43,10 @@ void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+ 
+ void SetShadowRetStubProvider(HostCodeAddr (*/*provider*/)()) {}
+ 
++void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  EmitIndirectDispatch(as, target);
++}
++
++void SetShadowAdaptorRetStubProvider(HostCodeAddr (*/*provider*/)()) {}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc
+index 107c7b1..bd5b4a3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_host_call_tests.cc
+@@ -3,20 +3,29 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/assembler/x86_64.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"
++#include "berberis/code_gen_lib/gen_adaptor.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_call_cache.h"
++#include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+ 
++extern std::atomic<int> g_lite_adaptor_ret_override;  // lite_translator.cc (apklayer patch r12 hostcall)
++
+ namespace {
+ 
+ int g_calls = 0;
+@@ -210,6 +219,71 @@ TEST_F(Arm64LiteHostCallTest, OffSwitchEmitsTheOrdinaryBl) {
+   EXPECT_EQ(g_calls, 0);
+ }
+ 
++
++// apklayer patch (r12 hostcall): a wrapped host function returns through host_ret: the shadow frame of the BL that called it is popped (before:
++// every host call left one stale frame). The caller is the heavy tier's call prefix (EmitShadowCall, the same frame protocol as the lite BL); the
++// wrapper is a GenTrampolineAdaptor; the continuation stores the depth it finds into x0.
++void AdaptorRetTrampoline(void*, ThreadState* state) {
++  g_calls++;
++  state->cpu.x[1] = 77;  // the host function's result must reach the continuation
++}
++
++void AddEntry(GuestAddr pc, MachineCode* code) {
++  const HostCodeAddr addr = GetDefaultCodePoolInstance()->Add(code);
++  ASSERT_NE(addr, kNullHostCodeAddr);
++  auto* tc = TranslationCache::GetInstance();
++  GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
++  ASSERT_NE(entry, nullptr);
++  tc->SetTranslatedAndUnlock(pc, entry, 1, GuestCodeEntry::Kind::kSpecialHandler, {addr, code->install_size()});
++}
++
++void RunAdaptorRet(int override_value, uint64_t expected_depth) {
++  g_lite_adaptor_ret_override.store(override_value);
++  static uint32_t g_guest[8];  // only the addresses matter
++  const GuestAddr callee = ToGuestAddr(&g_guest[0]);
++  const GuestAddr return_pc = ToGuestAddr(&g_guest[2]);
++  const GuestAddr site = ToGuestAddr(&g_guest[4]);
++
++  MachineCode adaptor;
++  GenTrampolineAdaptor(&adaptor, callee, AsHostCode(AdaptorRetTrampoline), nullptr, "adaptor_ret_test");
++  AddEntry(callee, &adaptor);
++
++  MachineCode continuation;  // x0 = lite_sdepth; exit
++  {
++    x86_64::Assembler as(&continuation);
++    as.Movq(as.rdx, {.base = as.rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, lite_sdepth))});
++    as.Movq({.base = as.rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]))}, as.rdx);
++    as.Jmp(kEntryExitGeneratedCode);
++    as.Finalize();
++  }
++  AddEntry(return_pc, &continuation);
++
++  MachineCode caller;  // the BL: push a frame {continuation, return_pc}, dispatch to the wrapper
++  {
++    x86_64::Assembler as(&caller);
++    EmitShadowCall(&as, callee, return_pc, /* check_pending_signals */ false);
++    as.Finalize();
++  }
++  const HostCodeAddr caller_addr = GetDefaultCodePoolInstance()->Add(&caller);
++  ASSERT_NE(caller_addr, kNullHostCodeAddr);
++
++  ThreadState state{};
++  state.cpu.x[0] = 12345;
++  state.cpu.x[30] = return_pc;  // what the BL writes
++  g_calls = 0;
++  berberis_RunGeneratedCode(&state, AsHostCode(caller_addr));
++  EXPECT_EQ(g_calls, 1);
++  EXPECT_EQ(state.cpu.x[1], 77u);
++  EXPECT_EQ(state.cpu.x[0], expected_depth);  // the depth the continuation saw
++  EXPECT_EQ(state.lite_sdepth, expected_depth);
++
++  TranslationCache::GetInstance()->InvalidateGuestRange(callee, site);
++  g_lite_adaptor_ret_override.store(-1);
++}
++
++TEST(AdaptorRet, PopsTheCallersShadowFrame) { RunAdaptorRet(1, 0); }
++TEST(AdaptorRet, OffSwitchKeepsTheStaleFrame) { RunAdaptorRet(0, 16); }
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 967091b..133a3e0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -850,6 +850,7 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+ struct LiteOutlineStubs {
+   HostCodeAddr push = kNullHostCodeAddr;
+   HostCodeAddr ret = kNullHostCodeAddr;
++  HostCodeAddr host_ret = kNullHostCodeAddr;  // apklayer patch (r12 hostcall): the return of a wrapped host function (GenTrampolineAdaptor)
+ };
+ static const LiteOutlineStubs& GetLiteOutlineStubs();
+ 
+@@ -1305,11 +1306,41 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+     EmitIndirectDispatch(&as, as.rax);
+     as.Bind(to_resync);  // unreachable by fall-through: the dispatch above ends in a jump
+     as.Jmp(static_cast<uintptr_t>(resync));
++    // apklayer patch (r12 hostcall): host_ret. Entered by `jmp` from the end of a wrapped host function's adaptor (rax = x30, registers stored).
++    // The BL that called the wrapper pushed a shadow frame and a host `call`; the adaptor used to dispatch to x30 and leave both behind (a stale
++    // frame per host call: the caller's own RET then missed its top frame and resynced, and the return stack buffer lost an entry). This pops
++    // the frame like the RET stub does when the top frame is the one for rax, and `ret`s through it (the return predictor pairs with the BL's call,
++    // and the continuation is a chained exit instead of a dispatch lookup). No resync scan on a miss (callers without frames, e.g. the
++    // interpreter, take the plain dispatch at once, as the adaptor always did).
++    if (const uint32_t pad = (16 - (as.pc() & 15)) & 15; pad != 0) as.Nop(pad);
++    const uint32_t host_ret_offset = as.pc();
++    A::Label* hslow = as.MakeLabel();
++    as.Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as.Jcc(Condition::kEqual, *hslow);
++    as.Movq(as.rcx, {.base = A::rbp, .disp = sdepth});
++    as.Cmpq(as.rcx, int32_t{0});
++    as.Jcc(Condition::kEqual, *hslow);
++    as.Negq(as.rcx);
++    as.Cmpq(as.rax, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end + 8});
++    as.Jcc(Condition::kNotEqual, *hslow);
++    if (compact) {
++      as.Subq({.base = A::rbp, .disp = sdepth}, int32_t{16});
++    } else {
++      as.Movq(as.rdx, {.base = A::rbp, .disp = sdepth});
++      as.Subq(as.rdx, int32_t{16});
++      as.Movq({.base = A::rbp, .disp = sdepth}, as.rdx);
++    }
++    as.Movq({.base = A::rbp, .disp = NativeHspOff()}, as.rsp);
++    as.Leaq(as.rsp, {.base = A::rbp, .index = as.rcx, .scale = A::kTimesOne, .disp = end});
++    as.Ret();
++    as.Bind(hslow);
++    EmitIndirectDispatch(&as, as.rax);
+     as.Finalize();
+     const HostCodeAddr base = GetHotCodePoolInstance()->Add(&mc);
+     if (base != kNullHostCodeAddr) {
+       result.push = base;
+       result.ret = base + ret_offset;
++      result.host_ret = base + host_ret_offset;
+       // apklayer patch (0210b): perf map: the push helper is [0, ret_offset) (padding included), the RET helper the rest.
+       telemetry::RecordStub(AsHostCode(base), ret_offset, telemetry::CodeKind::kStubBlPush);
+       telemetry::RecordStub(AsHostCode(base + ret_offset), mc.install_size() - ret_offset, telemetry::CodeKind::kStubRet);
+@@ -1324,6 +1355,23 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+ static HostCodeAddr LiteRetStubForHeavy() { return GetLiteOutlineStubs().ret; }
+ [[maybe_unused]] static const bool g_lite_ret_stub_registered = (SetShadowRetStubProvider(&LiteRetStubForHeavy), true);
+ 
++// apklayer patch (r12 hostcall): berberis.adaptor_ret (env BERBERIS_ADAPTOR_RET), ON unless "off": a wrapped host function returns through
++// host_ret (pops the BL's shadow frame) instead of the plain dispatch. Evaluated when an adaptor is generated. Not with the optimized
++// inter-region ABI (the adaptor reloads r8..r13 there), without native call/ret (no frames exist), or with the shadow stack off.
++// g_lite_adaptor_ret_override: tests (-1 follow the setting, 0 off, 1 on).
++std::atomic<int> g_lite_adaptor_ret_override{-1};
++static HostCodeAddr LiteAdaptorRetStub() {
++  int override_value = g_lite_adaptor_ret_override.load(std::memory_order_relaxed);
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_ADAPTOR_RET", "berberis.adaptor_ret");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  if (override_value >= 0 ? override_value == 0 : !configured) return kNullHostCodeAddr;
++  if (!GetLiteNativeCall()) return kNullHostCodeAddr;
++  return GetLiteOutlineStubs().host_ret;
++}
++[[maybe_unused]] static const bool g_lite_adaptor_ret_registered = (SetShadowAdaptorRetStubProvider(&LiteAdaptorRetStub), true);
++
+ // BL/BLR prefix. Layout (rax scratch, flags dead: pending NZCV was flushed by the driver and the exit code clobbers them anyway):
+ //     mov rax,[sdepth]; cmp rax,MAX; jb push              full: forget all frames (sdepth = 0), no frame for this call, plain exit
+ //     push: mov [hsp],rsp; neg rax; lea rsp,[rbp+rax+END-8]    rsp = shadow, one slot for the guest pc

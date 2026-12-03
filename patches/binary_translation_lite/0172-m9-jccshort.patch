@@ -1,0 +1,1092 @@
+From 945ebb2cb8a73f15e3ca9620e1e90177439e1c7c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:50:11 +0100
+Subject: [PATCH] m9: jccshort
+
+---
+ cpu_emulation/assembler/Android.bp            |   1 +
+ .../include/berberis/assembler/common.h       |  63 ++++-
+ .../include/berberis/assembler/jump_relax.h   | 164 ++++++++++++
+ .../include/berberis/assembler/machine_code.h |   5 +
+ .../berberis/assembler/x86_32_or_x86_64.h     | 240 +++++++++++++++++-
+ cpu_emulation/assembler/jump_relax_test.cc    | 139 ++++++++++
+ cpu_emulation/assembler/machine_code.cc       |  29 +++
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |  19 +-
+ .../lite_translate_region_jcc_relax_tests.cc  |  86 +++++++
+ .../arm64_to_x86_64/lite_translator.cc        |  21 +-
+ 11 files changed, 739 insertions(+), 29 deletions(-)
+ create mode 100644 cpu_emulation/assembler/include/berberis/assembler/jump_relax.h
+ create mode 100644 cpu_emulation/assembler/jump_relax_test.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
+
+diff --git a/cpu_emulation/assembler/Android.bp b/cpu_emulation/assembler/Android.bp
+index 8046694..e73c8e0 100644
+--- a/cpu_emulation/assembler/Android.bp
++++ b/cpu_emulation/assembler/Android.bp
+@@ -252,6 +252,7 @@ cc_test_library {
+         "cycle_model_test.cc",  // apklayer patch (predictor2)
+         "immediates_test.cc",
+         "machine_code_test.cc",
++        "jump_relax_test.cc",  // apklayer patch (jccrelax)
+         "recovery_map_test.cc",  // apklayer patch (r8 codesize)
+     ],
+     generated_sources: ["libberberis_assembler_test_gen_sources"],
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 6052a10..4fac35f 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -23,6 +23,7 @@
+ #include <utility>
+ 
+ #include "berberis/assembler/host_symbol.h"  // apklayer patch (0160)
++#include "berberis/assembler/jump_relax.h"  // apklayer patch (jccrelax)
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_vector.h"
+@@ -33,7 +34,7 @@ namespace berberis {
+ 
+ class AssemblerBase {
+  public:
+-  explicit AssemblerBase(MachineCode* code) : jumps_(code->arena()), code_(code) {}
++  explicit AssemblerBase(MachineCode* code) : jumps_(code->arena()), relax_pads_(code->arena()), relax_bound_(code->arena()), code_(code) {}
+ 
+   ~AssemblerBase() {}
+ 
+@@ -102,7 +103,10 @@ class AssemblerBase {
+     return code_->StubFingerprint(begin, out);
+   }
+   [[nodiscard]] bool CollectsCost() const { return code_->collect_cost(); }
+-  void TruncateStub(uint32_t offset) { code_->TruncateStub(offset); }
++  void TruncateStub(uint32_t offset) {
++    DropRelaxRecords(offset);  // apklayer patch (jccrelax)
++    code_->TruncateStub(offset);
++  }
+   void CopyStubTo(uint32_t begin, MachineCode* dst) const { code_->CopyStubTo(begin, dst); }
+   // apklayer patch (0210b): see MachineCode::SetSectionMark (the perf map's section marks).
+   void SetSectionMark(unsigned i, uint32_t offset) { code_->SetSectionMark(i, offset); }
+@@ -178,6 +182,10 @@ class AssemblerBase {
+ 
+   Label* MakeLabel() { return NewInArena<Label>(code_->arena()); }
+ 
++  // apklayer patch (jccrelax): see jump_relax.h and Assembler::Finalize. Call before the first instruction is emitted.
++  void SetRelaxJumps(bool on) { relax_ = on; }
++  [[nodiscard]] bool relax_jumps() const { return relax_; }
++
+   void SetRecoveryPoint(Label* recovery_label) {
+     jumps_.push_back(Jump{recovery_label, pc(), Jump::kRecovery});
+   }
+@@ -205,7 +213,11 @@ class AssemblerBase {
+   }
+ 
+   // apklayer patch (0155)
+-  bool TruncateCode(uint32_t size) { return code_->TruncateTo(size); }
++  bool TruncateCode(uint32_t size) {
++    if (!code_->TruncateTo(size)) return false;
++    DropRelaxRecords(size);  // apklayer patch (jccrelax)
++    return true;
++  }
+ 
+   void AddRelocation(uint32_t dst, RelocationType type, uint32_t pc, intptr_t data) {
+     code_->AddRelocation(dst, type, pc, data);
+@@ -233,9 +245,54 @@ class AssemblerBase {
+     // apklayer patch (r9 recoverytable): a kRecovery jump with a guest pc is a direct recovery point (RelocRecoveryPointPc).
+     uint64_t guest_pc = 0;
+     bool has_guest_pc = false;
++    // apklayer patch (jccrelax): the field is the rel32 of a `jmp label` / `jcc label` (the relaxation may shrink the branch).
++    bool relaxable = false;
++    // apklayer patch (jccrelax): set by the relaxation: the label's position in the rewritten code (kNoTarget: use the label's own).
++    static constexpr uint32_t kNoTarget = 0xffff'ffffu;
++    uint32_t target = kNoTarget;
+   };
+   using JumpList = ArenaVector<Jump>;
+   JumpList jumps_;
++  // apklayer patch (jccrelax): branch relaxation (jump_relax.h). Off unless SetRelaxJumps(true) is called before the first instruction. When
++  // on, the assembler records what the relaxation needs besides the forward jumps (jumps_, `relaxable`): the alignment pads (nops whose length
++  // depends on their position) and the branches to labels that were already bound (their displacement changes when code between moves).
++  struct RelaxBound {
++    uint32_t pos;
++    uint32_t len;
++    uint32_t target;
++    uint8_t kind;  // jump_relax::kJmp / kJcc / kCall
++    uint8_t cc;
++  };
++  bool relax_ = false;
++  bool relax_unsupported_ = false;  // something was emitted that the relaxation cannot move (an explicit rel8 label jump): it does nothing
++  ArenaVector<jump_relax::Item> relax_pads_;
++  ArenaVector<RelaxBound> relax_bound_;
++
++  void NotePad(uint32_t pos, uint32_t len, uint8_t kind, uint32_t mask, uint32_t arg, uint32_t add) {
++    if (mask > 0xffffu || arg > 0xffffu || add > 0xffu) {
++      relax_unsupported_ = true;
++      return;
++    }
++    jump_relax::Item item{};
++    item.pos = pos;
++    item.old_len = len;
++    item.jump_index = jump_relax::kNoJump;
++    item.mask = static_cast<uint16_t>(mask);
++    item.arg = static_cast<uint16_t>(arg);
++    item.kind = kind;
++    item.add = static_cast<uint8_t>(add);
++    relax_pads_.push_back(item);
++  }
++  void NoteBoundBranch(uint32_t pos, uint8_t kind, uint8_t cc, uint32_t target) {
++    relax_bound_.push_back(RelaxBound{pos, pc() - pos, target, kind, cc});
++  }
++  // The code from `offset` on is gone (peephole, stub sharing): so are the records for it.
++  void DropRelaxRecords(uint32_t offset) {
++    while (!relax_pads_.empty() && relax_pads_.back().pos >= offset) relax_pads_.pop_back();
++    while (!relax_bound_.empty() && relax_bound_.back().pos >= offset) relax_bound_.pop_back();
++  }
++  MachineCode* machine_code() { return code_; }
++
+ 
+  private:
+   uint32_t last_bound_pc_ = 0xffff'ffff;  // apklayer patch (0155)
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/jump_relax.h b/cpu_emulation/assembler/include/berberis/assembler/jump_relax.h
+new file mode 100644
+index 0000000..a8a4caa
+--- /dev/null
++++ b/cpu_emulation/assembler/include/berberis/assembler/jump_relax.h
+@@ -0,0 +1,164 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_ASSEMBLER_JUMP_RELAX_H_
++#define BERBERIS_ASSEMBLER_JUMP_RELAX_H_
++
++// apklayer patch (jccrelax): branch relaxation for x86 code, a pure computation on plain data (no assembler, no MachineCode), so it can be
++// unit tested alone.
++//
++// The assembler emits every label branch in its long form (jmp rel32 = 5 bytes, jcc rel32 = 6 bytes; a bound label gets rel8 when it fits) and,
++// at Finalize, runs this: the code is a sequence of ITEMS, the only places whose size may change, ordered by position and not overlapping:
++//   * a branch to a label (kJmp, kJcc: 2 bytes when the displacement fits int8, else 5/6; kCall: always 5, but its displacement changes),
++//   * a pad (kPadAlign, kPadStraddle): the nops the emitter put in front of an aligned thing (const pool, loop head, chain-site rel32 that must
++//     not cross a line). The pad is a FUNCTION OF ITS POSITION (PadLen): a shrunk jump in front of it changes its length, so it is recomputed
++//     with the rule the emitter used.
++// Solve picks, for each branch, the short form if it fits in the final layout, and nothing else: it starts with every jump short, lays the code
++// out, turns the ones that do not fit into long jumps and repeats. A jump only ever goes short -> long, so it ends; the layout it ends with is
++// the one every short jump was checked against (pads that grow while a jump spans them are covered by the same check). Everything else that is
++// a position (relocations, labels, section marks) is moved with Map: p + the size change of all items that end at or before p.
++
++#include <cstddef>
++#include <cstdint>
++
++namespace berberis {
++namespace jump_relax {
++
++enum ItemKind : uint8_t {
++  kPadAlign,     // pad = (-pos) & mask, none if it is more than `arg`
++  kPadStraddle,  // x = pos + add; pad = mask + 1 - (x & mask) if (x & mask) > arg, else none
++  kJmp,
++  kJcc,
++  kCall,
++};
++
++constexpr uint32_t kNoJump = 0xffff'ffffu;
++constexpr uint32_t kMaxIterations = 40;
++
++struct Item {
++  uint32_t pos;      // position of the first byte (before relaxation)
++  uint32_t old_len;  // its length (before relaxation)
++  uint32_t target;   // branches: position of the target label (before relaxation)
++  uint32_t jump_index;  // branches that were forward when emitted: index into the assembler's jump list, else kNoJump
++  uint16_t mask;     // pads
++  uint16_t arg;      // pads
++  uint8_t kind;
++  uint8_t cc;        // kJcc: the condition nibble
++  uint8_t add;       // kPadStraddle
++  uint8_t is_short;  // branches: the decision (the input is 1 for kJmp/kJcc: optimistic)
++  uint32_t new_len;  // the result
++};
++
++inline uint32_t PadLen(const Item& it, uint32_t new_pos) {
++  if (it.kind == kPadAlign) {
++    const uint32_t pad = (0u - new_pos) & it.mask;
++    return pad > it.arg ? 0u : pad;
++  }
++  const uint32_t rest = (new_pos + it.add) & it.mask;
++  return rest > it.arg ? it.mask + 1u - rest : 0u;
++}
++
++inline uint32_t BranchLen(const Item& it) {
++  switch (it.kind) {
++    case kJmp:
++      return it.is_short ? 2u : 5u;
++    case kJcc:
++      return it.is_short ? 2u : 6u;
++    default:
++      return 5u;
++  }
++}
++
++inline bool IsPad(const Item& it) {
++  return it.kind == kPadAlign || it.kind == kPadStraddle;
++}
++
++// Sets new_len of every item for the current decisions; cums[i] = total size change of items 0..i.
++inline void Layout(Item* items, uint32_t n, int32_t* cums) {
++  int32_t delta = 0;
++  for (uint32_t i = 0; i < n; i++) {
++    Item& it = items[i];
++    it.new_len = IsPad(it) ? PadLen(it, it.pos + static_cast<uint32_t>(delta)) : BranchLen(it);
++    delta += static_cast<int32_t>(it.new_len) - static_cast<int32_t>(it.old_len);
++    cums[i] = delta;
++  }
++}
++
++// The new position of the old position p: p plus the size change of all items whose old end is at or before p. `ends` is nondecreasing.
++inline uint32_t Map(const uint32_t* ends, const int32_t* cums, uint32_t n, uint32_t p) {
++  uint32_t lo = 0;
++  uint32_t hi = n;
++  while (lo < hi) {
++    const uint32_t mid = lo + (hi - lo) / 2;
++    if (ends[mid] <= p) {
++      lo = mid + 1;
++    } else {
++      hi = mid;
++    }
++  }
++  return lo == 0 ? p : p + static_cast<uint32_t>(cums[lo - 1]);
++}
++
++// items must be ordered by pos, not overlapping (pos[i] >= pos[i-1] + old_len[i-1]; a pad of length 0 may sit at the same position as the item
++// after it). ends/cums have n entries. On true, items[i].new_len / is_short are final and ends/cums are filled for Map. false = no layout found
++// (the caller leaves the code as it is).
++inline bool Solve(Item* items, uint32_t n, uint32_t* ends, int32_t* cums) {
++  for (uint32_t i = 0; i < n; i++) {
++    ends[i] = items[i].pos + items[i].old_len;
++  }
++  for (uint32_t iteration = 0; iteration < kMaxIterations; iteration++) {
++    Layout(items, n, cums);
++    bool changed = false;
++    for (uint32_t i = 0; i < n; i++) {
++      Item& it = items[i];
++      if (!it.is_short || IsPad(it)) {
++        continue;
++      }
++      const int32_t before = i == 0 ? 0 : cums[i - 1];
++      const int64_t new_pos = static_cast<int64_t>(it.pos) + before;
++      const int64_t target = Map(ends, cums, n, it.target);
++      const int64_t disp = target - (new_pos + 2);
++      if (disp < -128 || disp > 127) {
++        it.is_short = 0;
++        changed = true;
++      }
++    }
++    if (!changed) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Stable merge of two position-ordered item lists (on a tie `a` goes first: a pad of length 0 in front of a branch at the same position).
++template <class Vec>
++inline void Merge(const Vec& a, const Vec& b, Vec* out) {
++  out->reserve(a.size() + b.size());
++  size_t i = 0;
++  size_t j = 0;
++  while (i < a.size() || j < b.size()) {
++    if (j >= b.size() || (i < a.size() && a[i].pos <= b[j].pos)) {
++      out->push_back(a[i++]);
++    } else {
++      out->push_back(b[j++]);
++    }
++  }
++}
++
++}  // namespace jump_relax
++}  // namespace berberis
++
++#endif  // BERBERIS_ASSEMBLER_JUMP_RELAX_H_
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index 8f9952c..f67b496 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -180,6 +180,11 @@ class MachineCode {
+     relocations_.push_back(Relocation{dst, type, pc, data});
+   }
+ 
++  // apklayer patch (jccrelax): the assembler's branch relaxation (jump_relax.h) rewrote the code: `bytes` replace it and every position kept here
++  // (relocation fields and ends, section marks) moves with jump_relax::Map(ends, cums, n, p). False (nothing changed) if the code holds a
++  // relocation that is not a position of this kind (a recovery point is only made at Finalize, after the relaxation) or cost records.
++  [[nodiscard]] bool ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n);
++
+   // Install to executable memory.
+   template <typename ExecRegionType>
+   void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 4659756..745c988 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -228,16 +228,37 @@ class Assembler : public AssemblerBase {
+   };
+ 
+   // Macro operations.
+-  void Finalize() { ResolveJumps(); }
++  void Finalize() {
++    if (relax_) RelaxJumps();  // apklayer patch (jccrelax)
++    ResolveJumps();
++  }
+ 
+   void P2Align(uint32_t m) {
+     uint32_t mask = m - 1;
+     uint32_t addr = pc();
+     Nop((m - (addr & mask)) & mask);
++    if (relax_) NotePad(addr, pc() - addr, jump_relax::kPadAlign, mask, mask, 0);  // apklayer patch (jccrelax)
+   }
+ 
+-  void Nop(uint32_t bytes) {
+-    auto cost_scope = TrackInsnCost(0, CodeCostFlow::kNext);
++  // apklayer patch (jccrelax): nops up to the next multiple of mask + 1, but none if that is more than max_pad bytes (the loop head rule).
++  void AlignPad(uint32_t mask, uint32_t max_pad) {
++    const uint32_t start = pc();
++    const uint32_t pad = (0u - start) & mask;
++    if (pad != 0 && pad <= max_pad) Nop(pad);
++    if (relax_) NotePad(start, pc() - start, jump_relax::kPadAlign, mask, max_pad, 0);
++  }
++
++  // apklayer patch (jccrelax): nops that move the next instruction on when ((pc + add) & mask) > threshold, so that (pc + add) & mask becomes 0
++  // (the chain-site rule: the rel32 at pc + 1 must not cross a 64 byte line; the fall-through exit rule: jmp opcode at offset % 8 <= 3).
++  void StraddlePad(uint32_t mask, uint32_t threshold, uint32_t add) {
++    const uint32_t start = pc();
++    const uint32_t rest = (start + add) & mask;
++    if (rest > threshold) Nop(mask + 1 - rest);
++    if (relax_) NotePad(start, pc() - start, jump_relax::kPadStraddle, mask, threshold, add);
++  }
++
++  // The nop of `len` (1..15) bytes the assembler uses.
++  static const uint8_t* NopBytes(uint32_t len) {
+     static const uint32_t kNumNops = 15;
+     static const uint8_t nop1[] = {0x90};
+     static const uint8_t nop2[] = {0x66, 0x90};
+@@ -275,9 +296,15 @@ class Assembler : public AssemblerBase {
+                                             nop13,
+                                             nop14,
+                                             nop15};
++    return nops[len - 1];
++  }
++
++  void Nop(uint32_t bytes) {
++    auto cost_scope = TrackInsnCost(0, CodeCostFlow::kNext);
++    static const uint32_t kNumNops = 15;
+     // Common case.
+     if (bytes == 1) {
+-      Emit8(nop1[0]);
++      Emit8(0x90);
+       return;
+     }
+ 
+@@ -286,7 +313,7 @@ class Assembler : public AssemblerBase {
+       if (len > kNumNops) {
+         len = kNumNops;
+       }
+-      EmitSequence(nops[len - 1], len);
++      EmitSequence(NopBytes(len), len);
+       bytes -= len;
+     }
+   }
+@@ -843,6 +870,7 @@ class Assembler : public AssemblerBase {
+   }
+ 
+   constexpr void ResolveJumps();
++  void RelaxJumps();  // apklayer patch (jccrelax)
+ 
+  private:
+   Assembler() = delete;
+@@ -870,7 +898,9 @@ template <typename DerivedAssemblerType>
+ constexpr inline void Assembler<DerivedAssemblerType>::Call(const Label& label) {
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    const uint32_t start = pc();
+     CallRel(offset);
++    if (relax_) NoteBoundBranch(start, jump_relax::kCall, 0, label.position());  // apklayer patch (jccrelax)
+   } else {
+     auto cost_scope = TrackInsnCost(20, CodeCostFlow::kUnknown);
+     Emit8(0xe8);
+@@ -892,11 +922,13 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jcc(Condition cc, const L
+   // Then jcc by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    const uint32_t start = pc();
+     JccRel(cc, offset);
++    if (relax_) NoteBoundBranch(start, jump_relax::kJcc, static_cast<uint8_t>(cc), label.position());  // apklayer patch (jccrelax)
+   } else {
+     auto cost_scope = TrackInsnCost(2, CodeCostFlow::kBranch);
+     Emit16(0x800f | (static_cast<uint8_t>(cc) << 8));
+-    jumps_.push_back(Jump{&label, pc()});
++    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, relax_});  // apklayer patch (jccrelax)
+     Emit32(0xffff'fffc);
+   }
+ }
+@@ -914,11 +946,14 @@ constexpr inline void Assembler<DerivedAssemblerType>::JccShort(Condition cc, co
+   // Then jcc by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    const uint32_t start = pc();
+     JccRel(cc, offset);
++    if (relax_) NoteBoundBranch(start, jump_relax::kJcc, static_cast<uint8_t>(cc), label.position());  // apklayer patch (jccrelax)
+   } else {
+     Emit8(0x70 | static_cast<uint8_t>(cc));
+     jumps_.push_back(Jump{&label, pc(), kShortJump});
+     Emit8(0xff);
++    if (relax_) relax_unsupported_ = true;  // apklayer patch (jccrelax): a fixed rel8 forward jump cannot be moved
+   }
+ }
+ 
+@@ -928,11 +963,13 @@ constexpr inline void Assembler<DerivedAssemblerType>::Jmp(const Label& label) {
+   // Then jmp by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    const uint32_t start = pc();
+     JmpRel(offset);
++    if (relax_) NoteBoundBranch(start, jump_relax::kJmp, 0, label.position());  // apklayer patch (jccrelax)
+   } else {
+     auto cost_scope = TrackInsnCost(2, CodeCostFlow::kJump);
+     Emit8(0xe9);
+-    jumps_.push_back(Jump{&label, pc()});
++    jumps_.push_back(Jump{&label, pc(), Jump::kDefault, relax_});  // apklayer patch (jccrelax)
+     Emit32(0xffff'fffc);
+   }
+ }
+@@ -943,11 +980,14 @@ constexpr inline void Assembler<DerivedAssemblerType>::JmpShort(const Label& lab
+   // Then jmp by label will be of fixed size (5 bytes)
+   if (label.IsBound()) {
+     int32_t offset = label.position() - pc();
++    const uint32_t start = pc();
+     JmpRel(offset);
++    if (relax_) NoteBoundBranch(start, jump_relax::kJmp, 0, label.position());  // apklayer patch (jccrelax)
+   } else {
+     Emit8(0xeb);
+     jumps_.push_back(Jump{&label, pc(), kShortJump});
+     Emit8(0xff);
++    if (relax_) relax_unsupported_ = true;  // apklayer patch (jccrelax)
+   }
+ }
+ 
+@@ -955,27 +995,31 @@ template <typename DerivedAssemblerType>
+ constexpr inline void Assembler<DerivedAssemblerType>::ResolveJumps() {
+   for (const auto& jump : jumps_) {
+     const Label* label = jump.label;
++    if (label == nullptr) {
++      continue;  // apklayer patch (jccrelax): a branch the relaxation wrote completely
++    }
+     uint32_t pc = jump.pc;
+     CHECK(label->IsBound());
++    const uint32_t label_position = jump.target != Jump::kNoTarget ? jump.target : label->position();  // apklayer patch (jccrelax)
+     switch (jump.label_type) {
+       case Jump::kRecovery:
+         // Add pc -> label correspondence to recovery map.
+         if (jump.has_guest_pc) {  // apklayer patch (r9 recoverytable)
+           AddRelocation(static_cast<uint32_t>(jump.guest_pc), RelocationType::RelocRecoveryPointPc, pc,
+-                        static_cast<intptr_t>((jump.guest_pc >> 32 << 32) | label->position()));
++                        static_cast<intptr_t>((jump.guest_pc >> 32 << 32) | label_position));
+           break;
+         }
+-        AddRelocation(0, RelocationType::RelocRecoveryPoint, pc, label->position());
++        AddRelocation(0, RelocationType::RelocRecoveryPoint, pc, label_position);
+         break;
+       case kShortJump: {
+-        int32_t offset = label->position() - pc;
++        int32_t offset = label_position - pc;
+         int8_t adjusted_offset = *AddrAs<int8_t>(pc) + offset;
+         CHECK_EQ(*AddrAs<int8_t>(pc) + offset, adjusted_offset);
+         *AddrAs<int8_t>(pc) = adjusted_offset;
+         break;
+       }
+       default: {
+-        int32_t offset = label->position() - pc;
++        int32_t offset = label_position - pc;
+         *AddrAs<int32_t>(pc) += offset;
+         break;
+       }
+@@ -983,6 +1027,180 @@ constexpr inline void Assembler<DerivedAssemblerType>::ResolveJumps() {
+   }
+ }
+ 
++// apklayer patch (jccrelax): branch relaxation, see jump_relax.h. Runs in Finalize, before the jumps are resolved, and only if SetRelaxJumps(true)
++// was called before the first instruction. It rewrites the code with every label jmp/jcc in its short form where it fits, recomputes the
++// alignment pads (NotePad), fixes the displacement of the branches to already bound labels and moves every position (relocations, section marks,
++// the jump list). A branch it wrote completely gets label = nullptr in the jump list (ResolveJumps skips it). It does nothing, and leaves the code
++// exactly as emitted, whenever anything is unexpected (cost records, a fixed rel8 forward jump, a recovery relocation, an item that is not what
++// the record says, no stable layout).
++template <typename DerivedAssemblerType>
++inline void Assembler<DerivedAssemblerType>::RelaxJumps() {
++  using jump_relax::Item;
++  relax_ = false;  // once
++  MachineCode* mc = machine_code();
++  const uint32_t size = pc();
++  if (relax_unsupported_ || mc->collect_cost() || size == 0) {
++    return;
++  }
++  Arena* arena = mc->arena();
++  const uint8_t* code = AddrAs<uint8_t>(0);
++
++  ArenaVector<Item> forward(arena);
++  for (uint32_t i = 0; i < jumps_.size(); i++) {
++    const Jump& jump = jumps_[i];
++    if (jump.label_type == kShortJump) {
++      return;
++    }
++    if (!jump.relaxable) {
++      continue;
++    }
++    if (!jump.label->IsBound() || jump.pc < 1 || jump.pc + 4 > size) {
++      return;
++    }
++    Item item{};
++    const uint8_t last = code[jump.pc - 1];
++    if (last == 0xe9) {
++      item.kind = jump_relax::kJmp;
++      item.pos = jump.pc - 1;
++      item.old_len = 5;
++    } else if ((last & 0xf0) == 0x80 && jump.pc >= 2 && code[jump.pc - 2] == 0x0f) {
++      item.kind = jump_relax::kJcc;
++      item.pos = jump.pc - 2;
++      item.old_len = 6;
++      item.cc = last & 0x0f;
++    } else {
++      return;
++    }
++    item.target = jump.label->position();
++    item.jump_index = i;
++    item.is_short = 1;
++    forward.push_back(item);
++  }
++
++  ArenaVector<Item> bound(arena);
++  for (const RelaxBound& b : relax_bound_) {
++    if (b.pos + b.len > size) {
++      return;
++    }
++    const uint8_t* p = code + b.pos;
++    bool ok;
++    if (b.kind == jump_relax::kJmp) {
++      ok = (b.len == 2 && p[0] == 0xeb) || (b.len == 5 && p[0] == 0xe9);
++    } else if (b.kind == jump_relax::kJcc) {
++      ok = (b.len == 2 && p[0] == (0x70 | b.cc)) || (b.len == 6 && p[0] == 0x0f && p[1] == (0x80 | b.cc));
++    } else {
++      ok = b.len == 5 && p[0] == 0xe8;
++    }
++    if (!ok) {
++      return;
++    }
++    Item item{};
++    item.kind = b.kind;
++    item.pos = b.pos;
++    item.old_len = b.len;
++    item.target = b.target;
++    item.jump_index = jump_relax::kNoJump;
++    item.cc = b.cc;
++    item.is_short = b.kind != jump_relax::kCall ? 1 : 0;
++    bound.push_back(item);
++  }
++
++  ArenaVector<Item> first(arena);
++  ArenaVector<Item> items(arena);
++  jump_relax::Merge(relax_pads_, forward, &first);
++  jump_relax::Merge(first, bound, &items);
++  const uint32_t n = items.size();
++  if (n == 0) {
++    return;
++  }
++  bool has_branch = false;
++  for (uint32_t i = 0; i < n; i++) {
++    const Item& item = items[i];
++    if (item.pos + item.old_len > size || (i > 0 && item.pos < items[i - 1].pos + items[i - 1].old_len)) {
++      return;
++    }
++    if (jump_relax::IsPad(item)) {
++      if (jump_relax::PadLen(item, item.pos) != item.old_len) {
++        return;  // the record does not describe what was emitted
++      }
++    } else {
++      has_branch = true;
++    }
++  }
++  if (!has_branch) {
++    return;
++  }
++
++  ArenaVector<uint32_t> ends(n, 0u, ArenaAllocator<uint32_t>(arena));
++  ArenaVector<int32_t> cums(n, 0, ArenaAllocator<int32_t>(arena));
++  if (!jump_relax::Solve(items.data(), n, ends.data(), cums.data())) {
++    return;
++  }
++  if (cums[n - 1] >= 0) {
++    return;  // nothing saved (a pad that grew can eat the gain): keep the code as emitted
++  }
++
++  ArenaVector<uint8_t> out(arena);
++  out.reserve(size + static_cast<uint32_t>(cums[n - 1]));
++  uint32_t cursor = 0;
++  for (uint32_t i = 0; i < n; i++) {
++    const Item& item = items[i];
++    out.insert(out.end(), code + cursor, code + item.pos);
++    const uint32_t new_pos = out.size();
++    if (jump_relax::IsPad(item)) {
++      for (uint32_t left = item.new_len; left > 0;) {
++        const uint32_t len = left > 15 ? 15 : left;
++        const uint8_t* nop = NopBytes(len);
++        out.insert(out.end(), nop, nop + len);
++        left -= len;
++      }
++    } else {
++      const int64_t disp = static_cast<int64_t>(jump_relax::Map(ends.data(), cums.data(), n, item.target)) - (static_cast<int64_t>(new_pos) + item.new_len);
++      if (item.new_len == 2) {
++        CHECK(disp >= -128 && disp <= 127);
++        out.push_back(item.kind == jump_relax::kJmp ? 0xeb : static_cast<uint8_t>(0x70 | item.cc));
++        out.push_back(static_cast<uint8_t>(static_cast<int8_t>(disp)));
++      } else {
++        if (item.kind == jump_relax::kJmp) {
++          out.push_back(0xe9);
++        } else if (item.kind == jump_relax::kJcc) {
++          out.push_back(0x0f);
++          out.push_back(static_cast<uint8_t>(0x80 | item.cc));
++        } else {
++          out.push_back(0xe8);
++        }
++        const uint32_t d = static_cast<uint32_t>(static_cast<int32_t>(disp));
++        for (int shift = 0; shift < 32; shift += 8) {
++          out.push_back(static_cast<uint8_t>(d >> shift));
++        }
++      }
++    }
++    CHECK_EQ(out.size(), new_pos + item.new_len);
++    cursor = item.pos + item.old_len;
++  }
++  out.insert(out.end(), code + cursor, code + size);
++
++  if (!mc->ReplaceCodeRelaxed(out.data(), out.size(), ends.data(), cums.data(), n)) {
++    return;
++  }
++  for (const Item& item : items) {
++    if (item.jump_index != jump_relax::kNoJump) {
++      jumps_[item.jump_index].label = nullptr;
++    }
++  }
++  for (Jump& jump : jumps_) {
++    if (jump.label == nullptr) {
++      continue;
++    }
++    jump.pc = jump_relax::Map(ends.data(), cums.data(), n, jump.pc);
++    if (jump.label->IsBound()) {
++      jump.target = jump_relax::Map(ends.data(), cums.data(), n, jump.label->position());
++    }
++  }
++  relax_pads_.clear();
++  relax_bound_.clear();
++}
++
+ // Code size optimized instructions: they have different variants depending on registers used.
+ 
+ template <typename DerivedAssemblerType>
+diff --git a/cpu_emulation/assembler/jump_relax_test.cc b/cpu_emulation/assembler/jump_relax_test.cc
+new file mode 100644
+index 0000000..7208d80
+--- /dev/null
++++ b/cpu_emulation/assembler/jump_relax_test.cc
+@@ -0,0 +1,139 @@
++// apklayer patch (jccrelax): tests of the branch relaxation (jump_relax.h, Assembler::RelaxJumps).
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <vector>
++
++#include "berberis/assembler/jump_relax.h"
++#include "berberis/assembler/x86_64.h"
++
++namespace berberis {
++
++namespace {
++
++using A = x86_64::Assembler;
++
++std::vector<uint8_t> Bytes(MachineCode& mc) {
++  const uint8_t* p = mc.AddrAs<uint8_t>(0);
++  return std::vector<uint8_t>(p, p + mc.install_size());
++}
++
++// jcc over `gap` bytes of nops (forward label), then a marker byte.
++std::vector<uint8_t> JccOver(uint32_t gap, bool relax, uint32_t* size = nullptr) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetRelaxJumps(relax);
++  A::Label* l = as.MakeLabel();
++  as.Jcc(A::Condition::kEqual, *l);
++  as.Nop(gap);
++  as.Bind(l);
++  as.Emit8(0xc3);
++  as.Finalize();
++  if (size != nullptr) *size = mc.install_size();
++  return Bytes(mc);
++}
++
++TEST(JumpRelaxTest, BoundaryDistances127And128) {
++  uint32_t size = 0;
++  auto b127 = JccOver(127, true, &size);
++  EXPECT_EQ(size, 2u + 127u + 1u);
++  EXPECT_EQ(b127[0], 0x74);
++  EXPECT_EQ(b127[1], 127);
++  auto b128 = JccOver(128, true, &size);
++  EXPECT_EQ(size, 6u + 128u + 1u);  // does not fit: stays rel32
++  EXPECT_EQ(b128[0], 0x0f);
++  EXPECT_EQ(b128[1], 0x84);
++  auto off127 = JccOver(127, false, &size);
++  EXPECT_EQ(size, 6u + 127u + 1u);
++}
++
++TEST(JumpRelaxTest, ShrinkingOneJumpBringsAnotherInRange) {
++  // The first jump is 131 bytes from its label with the jcc in its long form, 122 with the jcc short: both become short.
++  MachineCode mc;
++  A as(&mc);
++  as.SetRelaxJumps(true);
++  A::Label* l = as.MakeLabel();
++  as.Jmp(*l);
++  as.Jcc(A::Condition::kEqual, *l);
++  as.Nop(120);
++  as.Bind(l);
++  as.Emit8(0xc3);
++  as.Finalize();
++  auto b = Bytes(mc);
++  ASSERT_EQ(b.size(), 2u + 2u + 120u + 1u);
++  EXPECT_EQ(b[0], 0xeb);
++  EXPECT_EQ(b[1], 122);
++  EXPECT_EQ(b[2], 0x74);
++  EXPECT_EQ(b[3], 120);
++}
++
++TEST(JumpRelaxTest, ChainSiteRuleKeptAfterShrink) {
++  for (uint32_t gap = 0; gap < 80; gap++) {
++    MachineCode mc;
++    A as(&mc);
++    as.SetRelaxJumps(true);
++    A::Label* l = as.MakeLabel();
++    as.Jcc(A::Condition::kEqual, *l);
++    as.Nop(gap);
++    as.Bind(l);
++    as.StraddlePad(63, 60, 1);
++    as.Emit8(0xe9);
++    as.Emit32(0);
++    as.MarkChainSite(0x1234);
++    as.Finalize();
++    ASSERT_TRUE(mc.ChainSitesFitAt(0)) << gap;
++    ASSERT_EQ(mc.relocations().size(), 1u);
++    EXPECT_EQ(mc.relocations()[0].pc, mc.relocations()[0].dst + 4);
++    EXPECT_EQ(mc.AddrAs<uint8_t>(0)[mc.relocations()[0].dst - 1], 0xe9);
++  }
++}
++
++TEST(JumpRelaxTest, RecoveryPointAndSectionMarkMove) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetRelaxJumps(true);
++  A::Label* l = as.MakeLabel();
++  A::Label* rec = as.MakeLabel();
++  as.Jmp(*l);       // 5 -> 2
++  as.SetRecoveryPoint(rec);
++  as.Emit8(0x90);   // the "faulting" instruction
++  as.Bind(l);
++  as.SetSectionMark(1, as.pc());
++  as.Bind(rec);
++  as.Emit8(0xc3);
++  as.Finalize();
++  EXPECT_EQ(mc.install_size(), 2u + 1u + 1u);
++  EXPECT_EQ(mc.section_marks()[1], 3u);
++  bool found = false;
++  for (const auto& r : mc.relocations()) {
++    if (r.type == RelocationType::RelocRecoveryPoint) {
++      found = true;
++      EXPECT_EQ(r.pc, 2u);
++      EXPECT_EQ(r.data, 3);
++    }
++  }
++  EXPECT_TRUE(found);
++}
++
++TEST(JumpRelaxTest, BackwardJumpAcrossShrunkJump) {
++  MachineCode mc;
++  A as(&mc);
++  as.SetRelaxJumps(true);
++  A::Label* top = as.MakeLabel();
++  A::Label* fwd = as.MakeLabel();
++  as.Bind(top);
++  as.Jcc(A::Condition::kEqual, *fwd);  // 6 -> 2
++  as.Nop(5);
++  as.Jmp(*top);                        // bound: rel8 either way, displacement changes
++  as.Bind(fwd);
++  as.Emit8(0xc3);
++  as.Finalize();
++  auto b = Bytes(mc);
++  ASSERT_EQ(b.size(), 2u + 5u + 2u + 1u);
++  EXPECT_EQ(b[7], 0xeb);
++  EXPECT_EQ(static_cast<int8_t>(b[8]), -9);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index 47c8bce..f8a79f9 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -21,6 +21,7 @@
+ #include <iterator>  // apklayer patch (loadtime)
+ #include <string>
+ 
++#include "berberis/assembler/jump_relax.h"  // apklayer patch (jccrelax)
+ #include "berberis/base/bit_util.h"
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0103)
+ #include "berberis/base/tracing.h"
+@@ -119,6 +120,34 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+   }
+ }
+ 
++// apklayer patch (jccrelax)
++bool MachineCode::ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n) {
++  if (!cost_insns_.empty()) {
++    return false;
++  }
++  for (const auto& rel : relocations_) {
++    if (rel.type == RelocationType::RelocRecoveryPoint) {
++      return false;
++    }
++  }
++  code_.assign(bytes, bytes + size);
++  for (auto& rel : relocations_) {
++    const uint32_t old_dst = rel.dst;
++    rel.dst = jump_relax::Map(ends, cums, n, old_dst);
++    if (rel.type != RelocationType::RelocHostSymbol) {  // its `pc` is the width (4 or 8), not a position
++      // `pc` is the end of the instruction holding the field: keep its distance from the field (mapping it alone would move it past a pad
++      // that follows the instruction and has just grown).
++      rel.pc = rel.dst + (rel.pc - old_dst);
++    }
++  }
++  for (uint32_t& mark : section_marks_) {
++    if (mark != 0) {
++      mark = jump_relax::Map(ends, cums, n, mark);
++    }
++  }
++  return true;
++}
++
+ // apklayer patch (0167)
+ bool MachineCode::StubFingerprint(uint32_t begin, std::string* out) const {
+   const uint32_t end = code_.size();
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 6730e4e..6fe5640 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -123,6 +123,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_tail_share_tests.cc",  // apklayer patch (0184)
+         "arm64_to_x86_64/lite_translate_region_simd_compact_tests.cc",  // apklayer patch (0192)
+         "arm64_to_x86_64/lite_translate_region_rollback_tests.cc",  // apklayer patch (0193)
++        "arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc",  // apklayer patch (jccrelax)
+         "arm64_to_x86_64/lite_scratch_tests.cc",  // apklayer patch (0208)
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index dd14b75..d65c015 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -71,6 +71,9 @@ std::atomic<int> g_lite_frame_fuse_override{-1};
+ // apklayer patch (0155): test switch for the emission-time peepholes: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_peephole_override{-1};
+ 
++// apklayer patch (jccrelax): test switch for the branch relaxation (jump_relax.h): -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_jcc_relax_override{-1};
++
+ // apklayer patch (0168): test switch for the pass-saving translation driver: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_fast_emit_override{-1};
+ 
+@@ -118,6 +121,18 @@ bool LitePeepholeEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (jccrelax): OFF unless BERBERIS_LITE_JCC_RELAX=on (property berberis.lite_jcc_relax=on): the label jumps and jccs of a region are
++// emitted long (rel32) and shrunk to rel8 at Finalize where the final layout allows it (Assembler::RelaxJumps).
++bool LiteJccRelaxEnabled() {
++  int override_value = g_lite_jcc_relax_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_JCC_RELAX", "berberis.lite_jcc_relax");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0168): ON unless BERBERIS_FAST_EMIT=off (property berberis.fast_emit=off).
+ bool LiteFastEmitEnabled() {
+   int override_value = g_lite_fast_emit_override.load(std::memory_order_relaxed);
+@@ -319,6 +334,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+                          std::vector<uint64_t>* ro_pages = nullptr) {  // apklayer patch (0165): the pages folded from, for the kept pass
+   LiteTranslator translator(machine_code, start_pc, params);
+   translator.as()->SetPeephole(LitePeepholeEnabled());  // apklayer patch (0155)
++  translator.as()->SetRelaxJumps(LiteJccRelaxEnabled());  // apklayer patch (jccrelax)
+   SemanticsPlayer sem_player(&translator);
+   Decoder decoder(&sem_player);
+ 
+@@ -879,7 +895,8 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+     return TranslateWithRoDeps(start_pc, machine_code, params, &folded);
+   }
+   const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u) |
+-                            (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 8u : 0u);  // apklayer patch (0193): bit 8 (0203 took 4)
++                            (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 8u : 0u) |
++                            (LiteJccRelaxEnabled() ? 16u : 0u);  // apklayer patch (0193): bit 8 (0203 took 4); (jccrelax): bit 16
+   const uint64_t key = LiteRelocKey(start_pc, params, switches);
+   GuestAddr stop_pc;
+   if (params.partial_fail_pc != nullptr) *params.partial_fail_pc = 0;  // apklayer patch (0193): a cached region is a plain one
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
+new file mode 100644
+index 0000000..98ecfe2
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_jcc_relax_tests.cc
+@@ -0,0 +1,86 @@
++// apklayer patch (jccrelax): a region translated with the branch relaxation (BERBERIS_LITE_JCC_RELAX=on) must compute what the plain one does,
++// and be smaller when it has forward conditional branches.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++#include <tuple>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_jcc_relax_override;
++
++namespace {
++
++constexpr uint32_t kCbzX0Skip1 = 0xb4000040;  // cbz x0, .+8
++constexpr uint32_t kCbzX2Skip1 = 0xb4000042;  // cbz x2, .+8
++constexpr uint32_t kBeqSkip1 = 0x54000040;    // b.eq .+8
++constexpr uint32_t kAddX1 = 0x91000421;       // add x1, x1, #1
++constexpr uint32_t kAddX3 = 0x91000463;       // add x3, x3, #1
++constexpr uint32_t kAddX4 = 0x91000484;       // add x4, x4, #1
++constexpr uint64_t kFlagZ = 0x4000;
++
++class Arm64LiteJccRelaxTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_jcc_relax_override = -1; }
++
++  template <size_t N>
++  uint32_t Translate(const uint32_t (&code)[N], int relax, MachineCode* mc, GuestAddr* stop) {
++    g_lite_jcc_relax_override = relax;
++    GuestAddr start = ToGuestAddr(code);
++    LiteTranslateParams params{.end_pc = start + N * 4, .allow_dispatch = false};
++    params.enable_rex_aware = false;
++    auto [ok, stop_pc] = TryLiteTranslateRegion(start, mc, params);
++    EXPECT_TRUE(ok);
++    *stop = stop_pc;
++    return mc->install_size();
++  }
++
++  ThreadState Run(MachineCode* mc, GuestAddr start, GuestAddr stop, uint64_t x0, uint64_t x2, uint64_t flags) {
++    ThreadState state{};
++    state.cpu.insn_addr = start;
++    state.cpu.x[0] = x0;
++    state.cpu.x[2] = x2;
++    state.cpu.flags = flags;
++    HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(mc));
++    TestingRunGeneratedCode(&state, host_code, stop);
++    return state;
++  }
++};
++
++TEST_F(Arm64LiteJccRelaxTest, SameResultsAndSmaller) {
++  static const uint32_t code[] = {kCbzX0Skip1, kAddX1, kCbzX2Skip1, kAddX3, kBeqSkip1, kAddX4};
++  GuestAddr start = ToGuestAddr(code);
++  for (int x0 = 0; x0 < 2; x0++) {
++    for (int x2 = 0; x2 < 2; x2++) {
++      for (uint64_t flags : {uint64_t{0}, kFlagZ}) {
++        MachineCode plain, relaxed;
++        GuestAddr stop_plain = 0, stop_relaxed = 0;
++        uint32_t size_plain = Translate(code, 0, &plain, &stop_plain);
++        uint32_t size_relaxed = Translate(code, 1, &relaxed, &stop_relaxed);
++        EXPECT_EQ(stop_plain, stop_relaxed);
++        EXPECT_LT(size_relaxed, size_plain);
++        EXPECT_TRUE(relaxed.ChainSitesFitAt(0));
++        ThreadState a = Run(&plain, start, stop_plain, x0, x2, flags);
++        ThreadState b = Run(&relaxed, start, stop_relaxed, x0, x2, flags);
++        for (int i = 0; i < 5; i++) {
++          EXPECT_EQ(a.cpu.x[i], b.cpu.x[i]) << "x" << i;
++        }
++        EXPECT_EQ(a.cpu.insn_addr, b.cpu.insn_addr);
++      }
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index fdcee85..c83e31b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -749,13 +749,12 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool ch
+     as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+     as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+   }
+-  if (fall && (as_.pc() & 7) > 3) {  // apklayer patch (0203)
+-    as_.Nop(8 - (as_.pc() & 7));  // runs only on the fall-through path
+-  }
+-  const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode
+-  if ((rel32_offset & 63) > 60) {
+-    as_.Nop(64 - (rel32_offset & 63));  // runs only on the fall-through path
++  // apklayer patch (jccrelax): the two pads are Assembler::StraddlePad (same rules, but recorded so that the branch relaxation can recompute them)
++  if (fall) {  // apklayer patch (0203)
++    as_.StraddlePad(7, 3, 0);  // runs only on the fall-through path
+   }
++  // the rel32 (after the 0xe9 opcode) must not cross a 64-byte line (ExecRegion::PatchU32)
++  as_.StraddlePad(63, 60, 1);  // runs only on the fall-through path
+   as_.Jmp32(kEntryExitGeneratedCode);
+   as_.MarkChainSite(target, facts);  // apklayer patch (0163)
+   return true;
+@@ -783,10 +782,7 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+   // never per iteration), only if at most 24 bytes are needed. CodePool::Add installs every region at a 64 byte aligned address, so an offset
+   // that is a multiple of 32 in the MachineCode is one in memory (a different install path only loses the alignment, never correctness).
+   if (GetCodePlacement().align) {
+-    const uint32_t pad = PlacementPadding(as_.pc(), kPlacementLoopHeadAlign);
+-    if (pad != 0 && pad <= kPlacementMaxLoopHeadPad) {
+-      as_.Nop(pad);
+-    }
++    as_.AlignPad(kPlacementLoopHeadAlign - 1, kPlacementMaxLoopHeadPad);  // apklayer patch (jccrelax): was PlacementPadding + Nop
+     as_.RequireAlign32();  // apklayer patch (0174): CodePool::Add must not pack such a region off a 32 byte boundary
+   }
+   loop_head_ = as_.MakeLabel();
+@@ -994,10 +990,7 @@ void LiteTranslator::EmitIndirectExitDispatch() {
+     }
+     as_.Cmpb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+     as_.Jcc32(Condition::kEqual, kEntryExitGeneratedCode);
+-    const uint32_t rel32_offset = as_.pc() + 1;  // after the 0xe9 opcode; the rel32 must not cross a 64-byte line (ExecRegion::PatchU32)
+-    if ((rel32_offset & 63) > 60) {
+-      as_.Nop(64 - (rel32_offset & 63));  // runs on the hit path only
+-    }
++    as_.StraddlePad(63, 60, 1);  // the rel32 (after the 0xe9 opcode) must not cross a 64-byte line (ExecRegion::PatchU32); runs on the hit path only
+     as_.Jmp32(kEntryExitGeneratedCode);
+     as_.MarkChainSite(kIndirectSiteFlag | std::bit_cast<uint64_t>(entry) | w);
+     if (w + 1 < ways) {

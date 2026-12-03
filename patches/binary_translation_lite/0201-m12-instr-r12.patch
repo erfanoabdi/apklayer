@@ -1,0 +1,128 @@
+From 3d486ce4a9f6a897bfcbd5b3420ae5de63840a5a Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: instr-r12
+
+---
+ base/include/berberis/base/telemetry.h |  9 +++++++++
+ runtime/arm64/translator_x86_64.cc     | 16 ++++++----------
+ runtime_primitives/telemetry.cc        | 15 ++++++++++++---
+ runtime_primitives/telemetry_test.cc   | 17 +++++++++++++++++
+ 4 files changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 18bf931..238fba9 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -61,6 +61,15 @@ inline bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
+ // mutex and a 40 byte record) is on only with berberis.lean_bookkeeping=off, or berberis.telemetry=detail. The counters stay on.
+ inline std::atomic<bool> g_detail{false};
+ inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
++// apklayer patch (r12 instr): two more costs of the default telemetry, now opt-in (Init() sets them; detail turns both on).
++//  * BERBERIS_TELEMETRY_INTERP_TIME=on / berberis.telemetry_interp_time=on: two clock_gettime per interpreter entry for the interp_n=<n>/<ms> field
++//    (the entries are always counted; ms stays 0 without it).
++//  * BERBERIS_TELEMETRY_HEAP=on / berberis.telemetry_heap=on: mallinfo2() in the 10 s line (heap_kb=). glibc's mallinfo2 takes every malloc arena
++//    lock in turn and walks all free chunks (millions at the Endfield spot), stalling any thread that allocates meanwhile; off prints 0/0.
++inline std::atomic<bool> g_interp_time{false};
++inline std::atomic<bool> g_heap_stats{false};
++inline bool InterpTime() { return Enabled() && g_interp_time.load(std::memory_order_relaxed); }
++inline bool HeapStats() { return g_heap_stats.load(std::memory_order_relaxed); }
+ inline void Add(Counter c, uint64_t v = 1) {
+   if (Enabled()) g_counters[c].fetch_add(v, std::memory_order_relaxed);
+ }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2ae5a35..5afb76a 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1263,12 +1263,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   if (g_budget_deferred) {
+     // apklayer patch (capadaptive): the throttle did not translate this pc yet: run its straight-line block here (to the first branch, 64 instructions at most).
+     g_budget_deferred = false;
+-    const uint64_t t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;
++    const uint64_t t0 = telemetry::InterpTime() ? telemetry::NowNs() : 0;  // apklayer patch (r12 instr): clock reads only on request
+     InterpretBatch(state, 64, TranslationCache::GetInstance(), /* through_not_translated */ true);
+-    if (t0 != 0) {
+-      telemetry::Add(telemetry::kInterpEntries);
+-      telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - t0);
+-    }
++    telemetry::Add(telemetry::kInterpEntries);
++    if (t0 != 0) telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - t0);
+   }
+ }
+ 
+@@ -1306,12 +1304,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+     fallback_stats::NoteInterp(ipc, (ipc & 3) == 0 ? *ToHostAddr<const uint32_t>(ipc) : 0);
+   }
+   // apklayer patch (0176): interpreted time and entries (two clock reads per 500-instruction batch).
+-  const uint64_t telemetry_t0 = telemetry::Enabled() ? telemetry::NowNs() : 0;
++  const uint64_t telemetry_t0 = telemetry::InterpTime() ? telemetry::NowNs() : 0;  // apklayer patch (r12 instr): clock reads only on request
+   InterpretBatch(state, InterpBatchMaxInsns(), TranslationCache::GetInstance());  // apklayer patch (r9 capinterp): 2000 (500 with BERBERIS_INTERP_FASTPATH=off)
+-  if (telemetry_t0 != 0) {
+-    telemetry::Add(telemetry::kInterpEntries);
+-    telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - telemetry_t0);
+-  }
++  telemetry::Add(telemetry::kInterpEntries);
++  if (telemetry_t0 != 0) telemetry::Add(telemetry::kInterpNs, telemetry::NowNs() - telemetry_t0);
+   // post-SVC diagnostics
+   if (should_log && state->cpu.x[0] != pre_x0) {
+     TRACE_AND_ALOGD("berberis: post-interp x0=0x%lx (was 0x%lx) pc=0x%lx",
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index f5d00ea..48116fa 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -255,9 +255,11 @@ void LogLine(const char* tag = "berberis-telemetry") {
+     unsigned long heap_kb = 0, mmap_kb = 0;
+ #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+ #if __GLIBC_PREREQ(2, 33)
+-    const struct mallinfo2 mi = mallinfo2();
+-    heap_kb = static_cast<unsigned long>(mi.uordblks >> 10);
+-    mmap_kb = static_cast<unsigned long>(mi.hblkhd >> 10);
++    if (HeapStats()) {  // apklayer patch (r12 instr): off by default, see telemetry.h
++      const struct mallinfo2 mi = mallinfo2();
++      heap_kb = static_cast<unsigned long>(mi.uordblks >> 10);
++      mmap_kb = static_cast<unsigned long>(mi.hblkhd >> 10);
++    }
+ #endif
+ #endif
+     w->Add(" heap_kb=%lu/%lu rc=%lu/%lu/%lu/%lu rc_sites=%lu/%lukb", heap_kb, mmap_kb, (unsigned long)f.published, (unsigned long)f.sources,
+@@ -429,6 +431,13 @@ void Init() {
+   const char* m = mode.get();
+   if (m && strcmp(m, "off") == 0) g_enabled.store(false);
+   g_detail.store(DetailRequested());  // apklayer patch (0197, 0210b): detail = wall clock per translation, perf map records
++  {  // apklayer patch (r12 instr): opt-in extras, on with detail
++    static ConfigStr interp_time("BERBERIS_TELEMETRY_INTERP_TIME", "berberis.telemetry_interp_time");
++    static ConfigStr heap("BERBERIS_TELEMETRY_HEAP", "berberis.telemetry_heap");
++    auto on = [](const ConfigStr& c) { return c.get() != nullptr && (strcmp(c.get(), "on") == 0 || strcmp(c.get(), "1") == 0); };
++    g_interp_time.store(on(interp_time) || g_detail.load());
++    g_heap_stats.store(on(heap) || g_detail.load());
++  }
+   const char* s = sig.get();
+   g_signal_on = s && strcmp(s, "on") == 0;  // SIGUSR2 dump is opt-in: the guest may use SIGUSR2 itself
+   g_start_ns = NowNs();
+diff --git a/runtime_primitives/telemetry_test.cc b/runtime_primitives/telemetry_test.cc
+index 4fcf758..4aa2f1d 100644
+--- a/runtime_primitives/telemetry_test.cc
++++ b/runtime_primitives/telemetry_test.cc
+@@ -87,5 +87,22 @@ TEST(Telemetry, DisabledCountsNothing) {
+   g_enabled.store(true);
+ }
+ 
++// apklayer patch (r12 instr): the interpreter clock reads and mallinfo2 are opt-in; detail turns them on.
++TEST(Telemetry, InterpTimeAndHeapAreOptIn) {
++  g_interp_time.store(false);
++  g_heap_stats.store(false);
++  EXPECT_FALSE(InterpTime());
++  EXPECT_FALSE(HeapStats());
++  g_interp_time.store(true);
++  g_heap_stats.store(true);
++  EXPECT_TRUE(InterpTime());
++  EXPECT_TRUE(HeapStats());
++  g_enabled.store(false);
++  EXPECT_FALSE(InterpTime());  // telemetry=off wins
++  g_enabled.store(true);
++  g_interp_time.store(false);
++  g_heap_stats.store(false);
++}
++
+ }  // namespace
+ }  // namespace berberis

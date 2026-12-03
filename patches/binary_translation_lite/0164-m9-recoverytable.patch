@@ -1,0 +1,1347 @@
+From f2538c2a171dd575b2a39c40f1dc895002c8d58e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:47:10 +0100
+Subject: [PATCH] m9: recoverytable
+
+---
+ cpu_emulation/assembler/Android.bp            |   1 +
+ .../assembler/direct_recovery_table_test.cc   | 148 +++++++++++++
+ .../include/berberis/assembler/common.h       |  19 ++
+ .../assembler/direct_recovery_table.h         | 201 ++++++++++++++++++
+ .../include/berberis/assembler/machine_code.h |   4 +
+ .../include/berberis/assembler/recovery_map.h |   4 +
+ .../berberis/assembler/x86_32_or_x86_64.h     |   5 +
+ cpu_emulation/assembler/machine_code.cc       |  11 +-
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_stub_dedup_tests.cc  |   3 +-
+ .../lite_translate_region_arith_tests.cc      |   3 +-
+ .../lite_translate_region_bulk_mem_tests.cc   |   3 +-
+ .../lite_translate_region_codesize_tests.cc   |   3 +
+ ..._translate_region_direct_recovery_tests.cc | 190 +++++++++++++++++
+ .../lite_translate_region_loop_tests.cc       |   3 +-
+ .../lite_translate_region_mem_elim_tests.cc   |   3 +-
+ .../lite_translate_region_mem_fold_tests.cc   |   3 +-
+ .../lite_translate_region_pair_xmm_tests.cc   |   3 +-
+ .../lite_translate_region_recovery_tests.cc   |   3 +-
+ .../lite_translate_region_xmm_map_tests.cc    |   3 +-
+ .../arm64_to_x86_64/lite_translator.cc        |  39 +++-
+ .../arm64_to_x86_64/lite_translator.h         |  11 +-
+ guest_os_primitives/guest_signal_handling.cc  |  23 +-
+ .../berberis/runtime_primitives/code_pool.h   |  12 +-
+ .../runtime_primitives/recovery_code.h        |   8 +-
+ .../runtime_primitives/slow_path_cache.h      |  14 +-
+ runtime_primitives/recovery_code.cc           |  21 +-
+ runtime_primitives/slow_path_cache_test.cc    |  19 ++
+ .../berberis/test_utils/recovery_for_test.h   |  29 +++
+ 29 files changed, 765 insertions(+), 25 deletions(-)
+ create mode 100644 cpu_emulation/assembler/direct_recovery_table_test.cc
+ create mode 100644 cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
+ create mode 100644 test_utils/include/berberis/test_utils/recovery_for_test.h
+
+diff --git a/cpu_emulation/assembler/Android.bp b/cpu_emulation/assembler/Android.bp
+index 1789e63..12fec43 100644
+--- a/cpu_emulation/assembler/Android.bp
++++ b/cpu_emulation/assembler/Android.bp
+@@ -246,6 +246,7 @@ cc_test_library {
+     host_supported: true,
+     header_libs: ["berberis_test_utils_headers"],
+     srcs: [
++        "direct_recovery_table_test.cc",  // apklayer patch (r9 recoverytable)
+         "assembler_test.cc",
+         "immediates_test.cc",
+         "machine_code_test.cc",
+diff --git a/cpu_emulation/assembler/direct_recovery_table_test.cc b/cpu_emulation/assembler/direct_recovery_table_test.cc
+new file mode 100644
+index 0000000..e481c38
+--- /dev/null
++++ b/cpu_emulation/assembler/direct_recovery_table_test.cc
+@@ -0,0 +1,148 @@
++// apklayer patch (r9 recoverytable): DirectRecoveryTable (direct_recovery_table.h) against a std::map reference, plus the relocation that fills it.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <map>
++#include <utility>
++
++#include "berberis/assembler/direct_recovery_table.h"
++#include "berberis/assembler/machine_code.h"
++
++namespace berberis {
++
++namespace {
++
++struct Ref {
++  uintptr_t tail;
++  uint64_t pc;
++};
++
++void ExpectSame(const DirectRecoveryTable& table, const std::map<uintptr_t, Ref>& ref) {
++  EXPECT_EQ(table.size(), ref.size());
++  for (const auto& [fault, want] : ref) {
++    uintptr_t tail = 0;
++    uint64_t pc = 0;
++    ASSERT_TRUE(table.Find(fault, &tail, &pc)) << fault;
++    EXPECT_EQ(tail, want.tail);
++    EXPECT_EQ(pc, want.pc);
++    // The neighbours are not entries.
++    EXPECT_FALSE(table.Find(fault + 1, &tail, &pc));
++    EXPECT_FALSE(table.Find(fault - 1, &tail, &pc));
++  }
++}
++
++TEST(DirectRecoveryTable, EmptyFindsNothing) {
++  DirectRecoveryTable table;
++  uintptr_t tail;
++  uint64_t pc;
++  EXPECT_FALSE(table.Find(0x1000, &tail, &pc));
++  EXPECT_EQ(table.size(), 0u);
++}
++
++TEST(DirectRecoveryTable, AscendingDescendingAndInterleavedInsertsKeepEverything) {
++  for (int mode = 0; mode < 3; mode++) {
++    DirectRecoveryTable table;
++    std::map<uintptr_t, Ref> ref;
++    const uintptr_t base = 0x7f12'3400'0000ull;  // several chunks and a high half boundary: 0x7f12'3500'0000 is below
++    for (int i = 0; i < 3000; i++) {
++      int k = mode == 0 ? i : mode == 1 ? 2999 - i : (i % 2 == 0 ? i / 2 : 2999 - i / 2);
++      const uintptr_t fault = base + static_cast<uintptr_t>(k) * 3 + (k >= 1500 ? 0x1'0000'0000ull : 0);
++      const uintptr_t tail = fault + 8 + static_cast<uintptr_t>(k % 100);
++      const uint64_t pc = 0x75'1234'5678ull + static_cast<uint64_t>(k) * 4;
++      table.Insert(fault, tail, pc);
++      ref[fault] = Ref{tail, pc};
++    }
++    ExpectSame(table, ref);
++  }
++}
++
++TEST(DirectRecoveryTable, OverwriteKeepsOneEntry) {
++  DirectRecoveryTable table;
++  table.Insert(0x5000'1000, 0x5000'1100, 0x4000);
++  table.Insert(0x5000'1000, 0x5000'1200, 0x8000);
++  uintptr_t tail;
++  uint64_t pc;
++  ASSERT_TRUE(table.Find(0x5000'1000, &tail, &pc));
++  EXPECT_EQ(tail, 0x5000'1200u);
++  EXPECT_EQ(pc, 0x8000u);
++  EXPECT_EQ(table.size(), 1u);
++}
++
++TEST(DirectRecoveryTable, ReplacingAnEntryByOneOfTheOtherKindWins) {
++  DirectRecoveryTable table;
++  uintptr_t tail;
++  uint64_t pc;
++  table.Insert(0x7000, 0x7010, 0x40);        // a chunk entry
++  table.Insert(0x7000, 0x7000 + 0x20000, 0x44);  // replaced by a far one
++  ASSERT_TRUE(table.Find(0x7000, &tail, &pc));
++  EXPECT_EQ(tail, 0x7000u + 0x20000);
++  EXPECT_EQ(pc, 0x44u);
++  table.Insert(0x7000, 0x7020, 0x48);  // and by a chunk one again
++  ASSERT_TRUE(table.Find(0x7000, &tail, &pc));
++  EXPECT_EQ(tail, 0x7020u);
++  EXPECT_EQ(pc, 0x48u);
++}
++
++TEST(DirectRecoveryTable, FarEntriesKeepTheFullValues) {
++  DirectRecoveryTable table;
++  uintptr_t tail;
++  uint64_t pc;
++  table.Insert(0x1000, 0x1000 + 0x10000, 0x10);       // 65536 bytes away: too far for 16 bits
++  table.Insert(0x2000, 0x2000 + 0xffff, 0x20);        // the largest delta that fits
++  table.Insert(0x3000, 0x3000 - 8, 0x30);             // a tail before the fault
++  table.Insert(0x4000, 0x4100, 0x1'0000'0000'0000ull);  // a pc of 49 bits
++  table.Insert(0x5000, 0x5000, 0x50);                 // the same address (delta 0)
++  ASSERT_TRUE(table.Find(0x1000, &tail, &pc));
++  EXPECT_EQ(tail, 0x1000u + 0x10000);
++  EXPECT_EQ(pc, 0x10u);
++  ASSERT_TRUE(table.Find(0x2000, &tail, &pc));
++  EXPECT_EQ(tail, 0x2000u + 0xffff);
++  EXPECT_EQ(pc, 0x20u);
++  ASSERT_TRUE(table.Find(0x3000, &tail, &pc));
++  EXPECT_EQ(tail, 0x3000u - 8);
++  ASSERT_TRUE(table.Find(0x4000, &tail, &pc));
++  EXPECT_EQ(pc, 0x1'0000'0000'0000ull);
++  ASSERT_TRUE(table.Find(0x5000, &tail, &pc));
++  EXPECT_EQ(tail, 0x5000u);
++  EXPECT_EQ(table.size(), 5u);
++}
++
++TEST(DirectRecoveryTable, FullGuestPcUpTo48BitsRoundTrips) {
++  DirectRecoveryTable table;
++  const uint64_t pcs[] = {0, 4, 0xffff'fffcull, 0x1'0000'0000ull, 0x7fff'ffff'fffcull, 0xffff'ffff'fffcull};
++  uintptr_t fault = 0x6000'0000;
++  for (uint64_t want : pcs) {
++    table.Insert(fault, fault + 20, want);
++    uintptr_t tail;
++    uint64_t pc;
++    ASSERT_TRUE(table.Find(fault, &tail, &pc));
++    EXPECT_EQ(pc, want);
++    EXPECT_EQ(tail, fault + 20);
++    fault += 16;
++  }
++}
++
++// A MachineCode with one direct recovery point installs one direct entry (no stub entry); a plain recovery point installs a stub entry.
++TEST(DirectRecoveryTable, InstallFillsTheDirectTableFromTheRelocation) {
++  uint8_t buffer[64]{};
++  RecoveryMap map;
++  MachineCode code;
++  for (int i = 0; i < 32; i++) code.AddU8(static_cast<uint8_t>(i));
++  // fault at 4, tail at 20, guest pc 0x75'1234'5678.
++  code.AddRelocation(static_cast<uint32_t>(0x75'1234'5678ull), RelocationType::RelocRecoveryPointPc, 4,
++                     static_cast<intptr_t>((uint64_t{0x75} << 32) | 20));
++  code.AddRelocation(0, RelocationType::RelocRecoveryPoint, 8, 24);
++  code.InstallUnsafe(buffer, &map);
++  uintptr_t tail;
++  uint64_t pc;
++  ASSERT_TRUE(map.direct.Find(reinterpret_cast<uintptr_t>(buffer) + 4, &tail, &pc));
++  EXPECT_EQ(tail, reinterpret_cast<uintptr_t>(buffer) + 20);
++  EXPECT_EQ(pc, 0x75'1234'5678ull);
++  EXPECT_FALSE(map.direct.Find(reinterpret_cast<uintptr_t>(buffer) + 8, &tail, &pc));
++  EXPECT_EQ(map[reinterpret_cast<uintptr_t>(buffer) + 8], reinterpret_cast<uintptr_t>(buffer) + 24);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index cefa4cf..6052a10 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -182,6 +182,22 @@ class AssemblerBase {
+     jumps_.push_back(Jump{recovery_label, pc(), Jump::kRecovery});
+   }
+ 
++  // apklayer patch (r9 recoverytable): makes the newest recovery point of `recovery_label` a direct one: the label will be bound to the shared
++  // tail itself and the access recovers there with rax = guest_pc (no stub). false (nothing changed) when the label has no recovery point among
++  // the last jumps, or the pc does not fit 48 bits: the caller then emits a stub as before.
++  bool SetRecoveryGuestPc(const Label* recovery_label, uint64_t guest_pc) {
++    if ((guest_pc >> 48) != 0) return false;
++    for (size_t i = jumps_.size(), seen = 0; i > 0 && seen < 8; i--, seen++) {
++      Jump& jump = jumps_[i - 1];
++      if (jump.label == recovery_label && jump.label_type == Jump::kRecovery) {
++        jump.guest_pc = guest_pc;
++        jump.has_guest_pc = true;
++        return true;
++      }
++    }
++    return false;
++  }
++
+  protected:
+   template <typename T>
+   T* AddrAs(uint32_t offset) {
+@@ -214,6 +230,9 @@ class AssemblerBase {
+       kDefault = 0,
+       kRecovery = 1,
+     } label_type = Jump::kDefault;
++    // apklayer patch (r9 recoverytable): a kRecovery jump with a guest pc is a direct recovery point (RelocRecoveryPointPc).
++    uint64_t guest_pc = 0;
++    bool has_guest_pc = false;
+   };
+   using JumpList = ArenaVector<Jump>;
+   JumpList jumps_;
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+new file mode 100644
+index 0000000..4f6edd9
+--- /dev/null
++++ b/cpu_emulation/assembler/include/berberis/assembler/direct_recovery_table.h
+@@ -0,0 +1,201 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r9 recoverytable): direct recovery points of the lite tier.
++//
++// A guest load/store of the lite tier used to have a recovery STUB (`mov rax, guest_pc ; jmp shared tail`, 10-15 bytes of cold code) and a
++// recovery-map node (fault host address -> stub address). Here the map entry itself names the shared tail and carries the guest pc:
++// {fault host pc -> tail address, guest pc}. The fault handler sets rax = guest pc and rip = tail (the stub's two instructions), so a memory
++// access costs no stub bytes at all and 12 bytes of map. The tails (register stores + MXCSR mirror + exit, see
++// LiteTranslator::EmitRecoveryExits) are emitted once per distinct state of a region and shared by every access with that state.
++//
++// Layout: sorted chunks, one chunk per run of fault addresses with the same high 32 bits; an entry is {low 32 bits of the fault address,
++// low 32 bits of the guest pc, tail - fault (16 bits, the tails follow the region body), high 16 bits of the guest pc (a guest pc is below 2^48)}
++// = 12 bytes. An access whose tail is not 1..65535 bytes after it (a region of more than 64 KB, or a tail in another region) goes to a small
++// ForeverMap. NOT thread safe: the code pool's mutex covers it (as it covers the std::map of stub entries); the signal handler reads it only
++// through CodePool::FindRecoveryCode behind the lock-free cache of recovery_code.cc.
++
++#ifndef BERBERIS_ASSEMBLER_DIRECT_RECOVERY_TABLE_H_
++#define BERBERIS_ASSEMBLER_DIRECT_RECOVERY_TABLE_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "berberis/base/forever_map.h"
++
++namespace berberis {
++
++class DirectRecoveryTable {
++ public:
++  DirectRecoveryTable() = default;
++  DirectRecoveryTable(const DirectRecoveryTable&) = delete;
++  DirectRecoveryTable& operator=(const DirectRecoveryTable&) = delete;
++
++  size_t size() const { return count_ + far_.size(); }
++
++  // true and *tail, *guest_pc set when `fault` has an entry.
++  bool Find(uintptr_t fault, uintptr_t* tail, uint64_t* guest_pc) const {
++    if (!far_.empty()) {  // first: a far entry shadows a chunk entry of the same address (Insert erases the other kind, see there)
++      auto it = far_.find(fault);
++      if (it != far_.end()) {
++        *tail = it->second.tail;
++        *guest_pc = it->second.guest_pc;
++        return true;
++      }
++    }
++    if (!chunks_.empty()) {
++      const uint32_t hi = HighHalf(fault);
++      const uint32_t lo = static_cast<uint32_t>(fault);
++      const size_t index = ChunkFor(hi, lo);
++      if (index != kNone && chunks_[index].hi == hi) {
++        const std::vector<Entry>& v = chunks_[index].entries;
++        auto it = std::lower_bound(v.begin(), v.end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++        if (it != v.end() && it->fault == lo) {
++          *tail = fault + it->tail_delta;
++          *guest_pc = (static_cast<uint64_t>(it->pc_hi) << 32) | it->pc_lo;
++          return true;
++        }
++      }
++    }
++    return false;
++  }
++
++  // guest_pc must be below 2^48 (the caller checks; a larger pc is never given a direct entry).
++  // An address is only ever inserted once in practice (code of the pools is never reused); a second insert replaces the first, but when the two
++  // are of different kinds (chunk, far) the old chunk entry stays behind, shadowed by the far one (size() counts it).
++  void Insert(uintptr_t fault, uintptr_t tail, uint64_t guest_pc) {
++    const uintptr_t delta = tail - fault;
++    if (tail <= fault || delta > 0xffffu || (guest_pc >> 48) != 0) {
++      far_[fault] = Far{tail, guest_pc};
++      return;
++    }
++    if (!far_.empty()) far_.erase(fault);
++    const uint32_t hi = HighHalf(fault);
++    const uint32_t lo = static_cast<uint32_t>(fault);
++    const Entry entry{lo, static_cast<uint32_t>(guest_pc), static_cast<uint16_t>(delta), static_cast<uint16_t>(guest_pc >> 32)};
++    size_t index = chunks_.empty() ? kNone : ChunkFor(hi, lo);
++    if (index == kNone || chunks_[index].hi != hi) {
++      // No chunk of this high half holds or precedes `lo`: a new chunk after `index` (at the front for kNone), except that the first chunk of the
++      // same high half (whose first address is above `lo`) takes it.
++      const size_t next = index == kNone ? 0 : index + 1;
++      if (next < chunks_.size() && chunks_[next].hi == hi) {
++        index = next;
++      } else {
++        index = InsertChunk(next, hi);
++      }
++    }
++    std::vector<Entry>* v = &chunks_[index].entries;
++    auto it = std::lower_bound(v->begin(), v->end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++    if (it != v->end() && it->fault == lo) {
++      *it = entry;  // assign
++      return;
++    }
++    if (v->size() >= kChunkEntries) {
++      if (it == v->end()) {
++        // Appending to a full chunk (the ascending case): a fresh chunk, no split.
++        index = InsertChunk(index + 1, hi);
++        chunks_[index].entries.push_back(entry);
++        chunks_[index].first = lo;
++        count_++;
++        hint_ = index;
++        return;
++      }
++      // Inside a full chunk: split in two halves, then insert into the half that covers `lo`.
++      const size_t mid = v->size() / 2;
++      const size_t new_index = InsertChunk(index + 1, hi);  // may reallocate chunks_: take the references again
++      Chunk& low = chunks_[index];
++      Chunk& high = chunks_[new_index];
++      high.entries.assign(low.entries.begin() + static_cast<std::ptrdiff_t>(mid), low.entries.end());
++      low.entries.resize(mid);
++      high.first = high.entries.front().fault;
++      if (lo >= high.first) index = new_index;
++      v = &chunks_[index].entries;
++      auto pos = std::lower_bound(v->begin(), v->end(), lo, [](const Entry& e, uint32_t key) { return e.fault < key; });
++      pos = v->insert(pos, entry);
++      if (pos == v->begin()) chunks_[index].first = lo;
++      count_++;
++      hint_ = index;
++      return;
++    }
++    it = v->insert(it, entry);
++    if (it == v->begin()) chunks_[index].first = lo;
++    count_++;
++    hint_ = index;
++  }
++
++ private:
++  struct Entry {
++    uint32_t fault;
++    uint32_t pc_lo;
++    uint16_t tail_delta;
++    uint16_t pc_hi;
++  };
++  static_assert(sizeof(Entry) == 12);
++  struct Far {
++    uintptr_t tail;
++    uint64_t guest_pc;
++  };
++  static constexpr size_t kChunkEntries = 512;  // 6 KB of entries
++  static constexpr size_t kNone = ~size_t{0};
++
++  struct Chunk {
++    uint32_t hi = 0;
++    uint32_t first = 0;  // entries.front().fault (0 while empty)
++    std::vector<Entry> entries;
++  };
++
++  static uint32_t HighHalf(uintptr_t fault) { return static_cast<uint32_t>(static_cast<uint64_t>(fault) >> 32); }
++
++  // The index of the last chunk whose (hi, first) is <= (hi, lo), kNone if there is none. chunks_ is sorted by (hi, first) and not empty.
++  size_t ChunkFor(uint32_t hi, uint32_t lo) const {
++    auto before_or_equal = [](const Chunk& c, uint32_t chi, uint32_t clo) { return c.hi < chi || (c.hi == chi && c.first <= clo); };
++    if (hint_ < chunks_.size() && before_or_equal(chunks_[hint_], hi, lo) &&
++        (hint_ + 1 == chunks_.size() || !before_or_equal(chunks_[hint_ + 1], hi, lo))) {
++      return hint_;
++    }
++    size_t low = 0;
++    size_t high = chunks_.size();
++    while (low < high) {
++      const size_t mid = low + (high - low) / 2;
++      if (before_or_equal(chunks_[mid], hi, lo)) {
++        low = mid + 1;
++      } else {
++        high = mid;
++      }
++    }
++    return low == 0 ? kNone : low - 1;
++  }
++
++  size_t InsertChunk(size_t at, uint32_t hi) {
++    Chunk chunk;
++    chunk.hi = hi;
++    chunk.entries.reserve(kChunkEntries);
++    chunks_.insert(chunks_.begin() + static_cast<std::ptrdiff_t>(at), std::move(chunk));
++    return at;
++  }
++
++  std::vector<Chunk> chunks_;
++  size_t count_ = 0;
++  mutable size_t hint_ = 0;  // only an optimization; ChunkFor revalidates it
++  ForeverMap<uintptr_t, Far> far_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_ASSEMBLER_DIRECT_RECOVERY_TABLE_H_
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index f70345f..f71cb57 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -26,6 +26,7 @@
+ #include <type_traits>  // apklayer patch (loadtime)
+ 
+ #include "berberis/assembler/code_cost.h"
++#include "berberis/assembler/direct_recovery_table.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/assembler/recovery_map.h"  // apklayer patch (r8 codesize)
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_vector.h"
+@@ -58,6 +59,9 @@ enum class RelocationType {
+   // apklayer patch (0160): the `pc` bytes (4 or 8) at `dst` hold the process-specific host address named by `data` (PackHostSymbol, see
+   // host_symbol.h). Nothing is changed at install; the relocatable code cache stores the symbol and resolves it at load.
+   RelocHostSymbol,
++  // apklayer patch (r9 recoverytable): a direct recovery point (direct_recovery_table.h): the access at `pc` recovers at the shared tail at offset
++  // (data & 0xffffffff) with rax = guest pc, whose low 32 bits are `dst` and high bits are data >> 32 (below 2^16). No stub is emitted for it.
++  RelocRecoveryPointPc,
+ };
+ 
+ // apklayer patch (r8 codesize): RecoveryMap is the chunked 8-byte-entry map of recovery_map.h (was ForeverMap<uintptr_t, uintptr_t>, 48 bytes per entry).
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+index 951b29a..30d2720 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/recovery_map.h
+@@ -35,6 +35,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "berberis/assembler/direct_recovery_table.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/base/forever_map.h"
+ 
+ namespace berberis {
+@@ -51,6 +52,9 @@ class RecoveryMap {
+     bool operator!=(const Found& other) const { return valid != other.valid; }
+   };
+ 
++  // apklayer patch (r9 recoverytable): the direct entries of the lite tier (no stub); the 8-byte entries above stay for stubs.
++  DirectRecoveryTable direct;
++
+   RecoveryMap() = default;
+   RecoveryMap(const RecoveryMap&) = delete;
+   RecoveryMap& operator=(const RecoveryMap&) = delete;
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 3954dd1..4659756 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -960,6 +960,11 @@ constexpr inline void Assembler<DerivedAssemblerType>::ResolveJumps() {
+     switch (jump.label_type) {
+       case Jump::kRecovery:
+         // Add pc -> label correspondence to recovery map.
++        if (jump.has_guest_pc) {  // apklayer patch (r9 recoverytable)
++          AddRelocation(static_cast<uint32_t>(jump.guest_pc), RelocationType::RelocRecoveryPointPc, pc,
++                        static_cast<intptr_t>((jump.guest_pc >> 32 << 32) | label->position()));
++          break;
++        }
+         AddRelocation(0, RelocationType::RelocRecoveryPoint, pc, label->position());
+         break;
+       case kShortJump: {
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index d0ed39e..ded6737 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -92,6 +92,15 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+         recovery_map->insert_or_assign(fault_addr, recovery_addr);  // apklayer patch (loadtime, r8 codesize)
+         break;
+       }
++      case RelocationType::RelocRecoveryPointPc: {
++        // apklayer patch (r9 recoverytable): no stub, the entry names the shared tail and the guest pc (see direct_recovery_table.h).
++        if (recovery_map != nullptr) {
++          uintptr_t start = std::bit_cast<uintptr_t>(code);
++          const uint64_t guest_pc = ((static_cast<uint64_t>(rel.data) >> 32) << 32) | rel.dst;
++          recovery_map->direct.Insert(start + rel.pc, start + (static_cast<uint64_t>(rel.data) & 0xffff'ffffu), guest_pc);
++        }
++        break;
++      }
+       case RelocationType::RelocChainSite: {
+         // apklayer patch (0103): only remembered here, the code is not written yet; RegionChains::OnPublished attaches it to its region.
+         // apklayer patch (0163): bits 48..63 of the data are the exit's EntryFacts id.
+@@ -144,7 +153,7 @@ bool MachineCode::StubFingerprint(uint32_t begin, std::string* out) const {
+       const int64_t target = rel.data;
+       records.append(reinterpret_cast<const char*>(rec), sizeof(rec));
+       records.append(reinterpret_cast<const char*>(&target), sizeof(target));
+-    } else if (rel.type == RelocationType::RelocRecoveryPoint) {
++    } else if (rel.type == RelocationType::RelocRecoveryPoint || rel.type == RelocationType::RelocRecoveryPointPc) {  // apklayer patch (r9 recoverytable)
+       if (rel.pc >= begin) {
+         return false;  // a faulting instruction inside the range (the label is the site's own)
+       }
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 2e174a4..2483372 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -125,6 +125,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_arith_tests.cc",  // apklayer patch (0230)
+         "arm64_to_x86_64/lite_translate_region_scan_tests.cc",  // apklayer patch (0198)
+         "arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc",  // apklayer patch (r6-mem)
++        "arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc",  // apklayer patch (r9 recoverytable)
+         "arm64_to_x86_64/lite_translate_region_faultaudit_tests.cc",  // apklayer patch (audit fault)
+         "arm64_to_x86_64/decoder_objdump_diff_test.cc",
+         "arm64_to_x86_64/lite_translate_region_dump_tests.cc",  // apklayer patch (r8 hotloop2)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc
+index db8d04d..1b3d458 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stub_dedup_tests.cc
+@@ -16,6 +16,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -40,7 +41,7 @@ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+index e15fbf7..4ea42e3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_arith_tests.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ #include "lite_diff_harness.h"
+ 
+@@ -366,7 +367,7 @@ TEST_F(Arm64LiteArithTest, NewFormsAreSmaller) {
+ uintptr_t g_recovery_rip;
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+index dab178b..54321a7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bulk_mem_tests.cc
+@@ -20,6 +20,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -49,7 +50,7 @@ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index 3da0165..d5bc7b2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -32,6 +32,7 @@ namespace berberis {
+ extern std::atomic<int> g_lite_cold_fwd_unchecked_override;
+ extern std::atomic<int> g_lite_ic_miss_share_override;
+ extern std::atomic<int> g_lite_recovery_pc_split_override;
++extern std::atomic<int> g_lite_direct_recovery_override;  // apklayer patch (r9 recoverytable)
+ 
+ namespace {
+ 
+@@ -60,6 +61,7 @@ class Arm64LiteCodeSizeTest : public ::testing::Test {
+     g_lite_cold_fwd_unchecked_override = -1;
+     g_lite_ic_miss_share_override = -1;
+     g_lite_recovery_pc_split_override = -1;
++    g_lite_direct_recovery_override = -1;  // apklayer patch (r9 recoverytable)
+   }
+ 
+   // Guest code in a fresh mapping (its address is above 4 GB, as every real guest pc).
+@@ -163,6 +165,7 @@ TEST_F(Arm64LiteCodeSizeTest, RecoveryStubKeepsTheFullPcAboveFourGb) {
+   sigemptyset(&sa.sa_mask);
+   ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa), 0);
+ 
++  g_lite_direct_recovery_override = 0;  // apklayer patch (r9 recoverytable): this test is about the pc of the per-access stub
+   const uint32_t words[] = {kAddX1, kAddX5, kAddX6, kAddX7, kLdrX2X0};
+   const uintptr_t hints[] = {0, 0x0000'5a5a'8000'0000ull, 0x0000'6b6b'1234'0000ull, 0};
+   uint32_t sizes_on[4] = {}, size_off = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
+new file mode 100644
+index 0000000..a2c1fe2
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_direct_recovery_tests.cc
+@@ -0,0 +1,190 @@
++// apklayer patch (r9 recoverytable): direct recovery points. A lite load/store has no recovery stub: the code pool's recovery entry names the
++// shared tail of the access' state and carries the guest pc, the fault handler sets rax = pc and continues at the tail. Real SIGSEGVs: every access
++// exits at its own guest pc with the registers modified before it flushed, with the switch on and off; the entries of accesses with the same state
++// name the same tail; the region is smaller than with a stub per access.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <ucontext.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/recovery_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++extern std::atomic<int> g_lite_direct_recovery_override;
++
++namespace {
++
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kAddX5X5Imm1 = 0x910004a5;  // add x5, x5, #1
++constexpr uint32_t kStrX2X3Off8 = 0xf9000462;  // str x2, [x3, #8]
++constexpr uint32_t kStrX2X4Off8 = 0xf9000482;  // str x2, [x4, #8]
++constexpr uint32_t kStrX2X6Off8 = 0xf90004c2;  // str x2, [x6, #8]
++constexpr uint32_t kStrX2X7Off8 = 0xf90004e2;  // str x2, [x7, #8]
++
++constexpr uint64_t kFaultingAddr = 0x10;  // never mapped
++
++uintptr_t g_fault_rip;
++uintptr_t g_recovery;        // the recovery address the pool gave with a guest pc
++uintptr_t g_recovery_plain;  // the one-argument lookup (stub entries only)
++uint64_t g_recovery_pc;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_plain = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  g_recovery_pc = kNoRecoveryPc;
++  g_recovery = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip, &g_recovery_pc);
++  if (g_recovery == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  if (g_recovery_pc != kNoRecoveryPc) {
++    context->uc_mcontext.gregs[REG_RAX] = static_cast<decltype(context->uc_mcontext.gregs[REG_RAX])>(g_recovery_pc);
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery;
++}
++
++class Arm64LiteDirectRecoveryTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    LiteTbiLazySetEnabledForTest(0);  // this handler only recovers
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    LiteTbiLazySetEnabledForTest(-1);
++    g_lite_direct_recovery_override = -1;
++  }
++
++  template <size_t N>
++  HostCode Translate(const uint32_t (&code)[N], int direct, uint32_t* size = nullptr) {
++    g_lite_direct_recovery_override = direct;
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = start + N * 4, .allow_dispatch = false, .stub_dedup = true});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, start + N * 4);
++    if (size != nullptr) *size = machine_code.install_size();
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  }
++
++  void RunUntil(HostCode host_code, GuestAddr stop_pc) {
++    g_fault_rip = 0;
++    g_recovery = 0;
++    g_recovery_plain = 0;
++    g_recovery_pc = 0;
++    TestingRunGeneratedCode(&state_, host_code, stop_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, stop_pc);
++  }
++
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++// Three stores that fault one after the other (the first two bases are good in the later runs); registers modified before the 1st and 2nd.
++TEST_F(Arm64LiteDirectRecoveryTest, EveryAccessExitsAtItsOwnPcWithRegistersFlushed) {
++  for (int direct = 0; direct <= 1; direct++) {
++    alignas(4) static const uint32_t code_off[] = {kAddX1X1Imm1, kStrX2X3Off8, kAddX5X5Imm1, kStrX2X4Off8, kStrX2X6Off8};
++    alignas(4) static const uint32_t code_on[] = {kAddX1X1Imm1, kStrX2X3Off8, kAddX5X5Imm1, kStrX2X4Off8, kStrX2X6Off8};
++    const uint32_t* code = direct ? code_on : code_off;
++    HostCode host = direct ? Translate(code_on, 1) : Translate(code_off, 0);
++    alignas(8) static uint64_t cells[4];
++    const uint64_t good = ToGuestAddr(&cells[0]);  // [good + 8] is mapped
++
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[1] = 41;
++    state_.cpu.x[3] = kFaultingAddr;
++    state_.cpu.x[4] = good;
++    state_.cpu.x[5] = 5;
++    state_.cpu.x[6] = good;
++    RunUntil(host, ToGuestAddr(&code[1]));
++    EXPECT_EQ(state_.cpu.x[1], 42u);
++    EXPECT_EQ(state_.cpu.x[5], 5u);  // not yet modified
++    ASSERT_NE(g_recovery, 0u);
++    if (direct) {
++      EXPECT_EQ(g_recovery_plain, 0u);  // the one-argument lookup does not serve a tail that expects rax
++      EXPECT_EQ(g_recovery_pc, ToGuestAddr(&code[1]));
++    } else {
++      EXPECT_EQ(g_recovery_plain, g_recovery);
++      EXPECT_EQ(g_recovery_pc, kNoRecoveryPc);
++    }
++
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[1] = 41;
++    state_.cpu.x[3] = good;
++    state_.cpu.x[4] = kFaultingAddr;
++    state_.cpu.x[5] = 5;
++    state_.cpu.x[6] = good;
++    RunUntil(host, ToGuestAddr(&code[3]));
++    EXPECT_EQ(state_.cpu.x[1], 42u);
++    EXPECT_EQ(state_.cpu.x[5], 6u);
++    if (direct) EXPECT_EQ(g_recovery_pc, ToGuestAddr(&code[3]));
++
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[1] = 41;
++    state_.cpu.x[3] = good;
++    state_.cpu.x[4] = good;
++    state_.cpu.x[5] = 5;
++    state_.cpu.x[6] = kFaultingAddr;
++    RunUntil(host, ToGuestAddr(&code[4]));
++    EXPECT_EQ(state_.cpu.x[1], 42u);
++    EXPECT_EQ(state_.cpu.x[5], 6u);
++    if (direct) EXPECT_EQ(g_recovery_pc, ToGuestAddr(&code[4]));
++  }
++}
++
++// Accesses that see the same captured state share one tail; one that sees another state has its own.
++TEST_F(Arm64LiteDirectRecoveryTest, AccessesWithTheSameStateShareOneTail) {
++  alignas(4) static const uint32_t code[] = {kStrX2X3Off8, kStrX2X4Off8, kAddX1X1Imm1, kStrX2X6Off8};
++  HostCode host = Translate(code, 1);
++  alignas(8) static uint64_t cells[4];
++  const uint64_t good = ToGuestAddr(&cells[0]);
++  uintptr_t tails[3];
++  const int which[3] = {0, 1, 3};
++  for (int i = 0; i < 3; i++) {
++    memset(&state_.cpu, 0, sizeof(state_.cpu));
++    state_.cpu.x[1] = 1;
++    state_.cpu.x[3] = which[i] == 0 ? kFaultingAddr : good;
++    state_.cpu.x[4] = which[i] == 1 ? kFaultingAddr : good;
++    state_.cpu.x[6] = which[i] == 3 ? kFaultingAddr : good;
++    RunUntil(host, ToGuestAddr(&code[which[i]]));
++    EXPECT_EQ(g_recovery_pc, ToGuestAddr(&code[which[i]]));
++    tails[i] = g_recovery;
++    EXPECT_EQ(state_.cpu.x[1], which[i] == 3 ? 2u : 1u);
++  }
++  EXPECT_EQ(tails[0], tails[1]);  // nothing modified before either
++  EXPECT_NE(tails[0], tails[2]);  // x1 was modified before the third
++}
++
++// The same region without a stub per access is smaller: four stores in the same state, one tail instead of four stubs (>= 9 bytes each).
++TEST_F(Arm64LiteDirectRecoveryTest, RegionIsSmallerThanWithAStubPerAccess) {
++  alignas(4) static const uint32_t code_a[] = {kStrX2X3Off8, kStrX2X4Off8, kStrX2X6Off8, kStrX2X7Off8};
++  alignas(4) static const uint32_t code_b[] = {kStrX2X3Off8, kStrX2X4Off8, kStrX2X6Off8, kStrX2X7Off8};
++  uint32_t size_stubs = 0;
++  uint32_t size_direct = 0;
++  Translate(code_a, 0, &size_stubs);
++  Translate(code_b, 1, &size_direct);
++  EXPECT_LE(size_direct + 3 * 9, size_stubs);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index b8f0d1c..b6d842f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -22,6 +22,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -62,7 +63,7 @@ uintptr_t g_recovery_rip;
+ // generated code: continue at the access's recovery code.
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+index 8a5ada8..5d3e458 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+@@ -19,6 +19,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -54,7 +55,7 @@ uintptr_t g_elim_recovery_rip;
+ 
+ void ElimSegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_elim_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_elim_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_elim_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
+index cd00214..33ede4a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_fold_tests.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -79,7 +80,7 @@ uintptr_t g_fold_recovery_rip;
+ 
+ void FoldSegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_fold_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_fold_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_fold_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
+index 8871efa..4683725 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc
+@@ -18,6 +18,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -46,7 +47,7 @@ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+index 78fefcc..578be6f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -21,6 +21,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -50,7 +51,7 @@ void RecoverySegvHandler(int, siginfo_t* info, void* raw_context) {
+   g_fault_si_code = info->si_code;  // apklayer patch (0128)
+   g_fault_si_addr = reinterpret_cast<uint64_t>(info->si_addr);
+   g_fault_rip = context->uc_mcontext.gregs[REG_RIP];
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(g_fault_rip);
++  g_recovery_rip = FindRecoveryCodeForTest(context, g_fault_rip);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index 29dd3ba..2424255 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -18,6 +18,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"  // apklayer patch (r9 recoverytable)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ #include "simd_map.h"
+@@ -101,7 +102,7 @@ uintptr_t g_recovery_rip;
+ 
+ void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
+   auto* context = static_cast<ucontext_t*>(raw_context);
+-  g_recovery_rip = GetDefaultCodePoolInstance()->FindRecoveryCode(context->uc_mcontext.gregs[REG_RIP]);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);  // apklayer patch (r9 recoverytable)
+   if (g_recovery_rip == 0) {
+     signal(SIGSEGV, SIG_DFL);
+     return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 6346541..91988ac 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -262,6 +262,19 @@ static bool RecoveryAliasEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r9 recoverytable): test switch for the direct recovery points: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_lite_direct_recovery_override{-1};
++
++bool LiteTranslator::DirectRecoveryEnabled() {
++  int override_value = g_lite_direct_recovery_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_DIRECT_RECOVERY", "berberis.lite_direct_recovery");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0181): test switch for the compact exits: -1 = follow the setting, 0 = off, 1 = on.
+ std::atomic<int> g_lite_compact_exit_override{-1};
+ 
+@@ -356,8 +369,32 @@ void LiteTranslator::EmitRecoveryExits() {
+   bool fp_dirty = fp_dirty_;
+   as_.SetSectionMark(0, as_.pc());  // apklayer patch (0210b): perf map sections: recovery exits | cold exits | ic miss | dispatch tail | const pool
+   const bool alias = RecoveryAliasEnabled();  // apklayer patch (r8 prologue)
++  // apklayer patch (r9 recoverytable): the direct exits (no stub, see AddRecoveryExit) with the same captured state share one tail; every label of
++  // the group is bound to it. The access' recovery entry carries the guest pc (RelocRecoveryPointPc) and the handler sets rax before the tail runs.
++  LiteScratchVec<uint8_t, 3> direct_done;
++  direct_done.assign(recovery_exits_.size(), 0);
+   for (size_t ri = 0; ri < recovery_exits_.size(); ri++) {
+     const auto& exit = recovery_exits_[ri];
++    if (exit.direct) {
++      if (direct_done[ri]) continue;
++      as_.Bind(exit.label);
++      for (size_t j = ri + 1; j < recovery_exits_.size(); j++) {
++        const auto& other = recovery_exits_[j];
++        if (other.direct && !direct_done[j] && other.fp_dirty == exit.fp_dirty && other.simd_dirty == exit.simd_dirty && other.modified == exit.modified &&
++            other.lazy.bits == exit.lazy.bits && other.lazy.values == exit.lazy.values) {
++          as_.Bind(other.label);
++          direct_done[j] = 1;
++        }
++      }
++      fp_dirty_ = exit.fp_dirty;
++      const uint32_t tail = as_.pc();
++      StoreMappedRegs(exit.modified, exit.lazy);
++      EmitStoreSimdDirty(exit.simd_dirty);
++      EmitMxcsrToFpsrMirror();  // stub_dedup: preserves rax
++      EmitExitGeneratedCode(&as_, as_.rax);
++      ShareTail(tail, /* call_form */ false);
++      continue;
++    }
+     as_.Bind(exit.label);
+     // apklayer patch (r8 prologue): the accesses of ONE guest instruction (the two elements of an LDP/STP, the members of a structure
+     // load) that captured the same state need the same stub: same guest pc, same modified registers, same lazy constants, same dirty
+@@ -366,7 +403,7 @@ void LiteTranslator::EmitRecoveryExits() {
+     // accesses of one instruction are pushed back to back, and an equal record never differs in anything the stub reads.
+     while (alias && ri + 1 < recovery_exits_.size()) {
+       const auto& next = recovery_exits_[ri + 1];
+-      if (next.pc != exit.pc || next.modified != exit.modified || next.fp_dirty != exit.fp_dirty || next.simd_dirty != exit.simd_dirty ||
++      if (next.direct || next.pc != exit.pc || next.modified != exit.modified || next.fp_dirty != exit.fp_dirty || next.simd_dirty != exit.simd_dirty ||
+           next.lazy.bits != exit.lazy.bits || !(next.lazy.values == exit.lazy.values)) {
+         break;
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index d2e8d20..9d20fec 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -430,10 +430,18 @@ class LiteTranslator {
+   // far and mirrors MXCSR if FP work happened so far: exactly what an inline
+   // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
+   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
++    // apklayer patch (r9 recoverytable): a direct exit has no stub: the label is bound to the shared tail of its state and the fault handler sets
++    // rax = guest pc (EmitRecoveryExits). Needs the rax-preserving mirror (stub_dedup) and plain, non relocatable code (the code cache keeps the
++    // pc as a guest field of a stub).
++    const bool direct = params_.stub_dedup && !as_.relocatable() && DirectRecoveryEnabled() && as_.SetRecoveryGuestPc(recovery_label, GetInsnAddr());
+     // apklayer patch (0130): lazy constant registers are part of the captured state (the stub stores them as immediates).
+-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, simd_dirty_, CaptureLazy()});
++    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, simd_dirty_, CaptureLazy(), direct});
+   }
+ 
++  // apklayer patch (r9 recoverytable): ON unless BERBERIS_LITE_DIRECT_RECOVERY=off (property berberis.lite_direct_recovery=off): every access gets
++  // its own recovery stub as before.
++  static bool DirectRecoveryEnabled();
++
+   // apklayer patch (0123): label of an out-of-line (cold) exit to the guest address `target`, for a forward conditional branch to jump to
+   // when it is taken. EmitRecoveryExits emits the stub after the region body: [EmitFinishNZCV if finish_nzcv != 0 (1 = add-like, 2 =
+   // sub-like: EAX still holds the flags LAHF/SETO captured at the branch)], StoreMappedRegs of the registers modified at the branch, the
+@@ -1453,6 +1461,7 @@ class LiteTranslator {
+     bool fp_dirty;
+     uint32_t simd_dirty;  // apklayer patch (0125): mapped SIMD registers newer than ThreadState at the access
+     LazySnapshot lazy;  // apklayer patch (0130)
++    bool direct;  // apklayer patch (r9 recoverytable): the label is bound to the state's shared tail, no stub
+   };
+   LiteScratchVec<RecoveryExit> recovery_exits_;  // apklayer patch (0208)
+   // apklayer patch (0130): constant propagation state (see lite_translator_constprop.inc for the invariant). Per guest slot: the value is known at
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 82e9aeb..7363125 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -160,6 +160,21 @@ void SetHostRegIP(ucontext* ucontext, uintptr_t addr) {
+ #endif
+ }
+ 
++// apklayer patch (r9 recoverytable): the first instruction of a lite access' recovery stub (`mov rax, guest_pc`), done here: the recovery entry
++// names the shared tail directly (direct_recovery_table.h). kNoRecoveryPc: the entry is a stub that sets rax itself.
++static void SetHostRegRecoveryPc(ucontext_t* ucontext, uint64_t guest_pc) {
++  if (guest_pc == kNoRecoveryPc) {
++    return;
++  }
++#if defined(__x86_64__)
++  ucontext->uc_mcontext.gregs[REG_RAX] = guest_pc;
++#else
++  // Only the x86_64 lite translator emits direct recovery entries.
++  (void)ucontext;
++  CHECK(false);
++#endif
++}
++
+ // region digitalis - nested-signal recursion depth tracking
+ // The count of how many HandleHostSignal frames are active on this thread right now is the
+ // thread's GuestThread::host_signal_depth(). depth > 1 means a nested signal arrived while we were
+@@ -223,7 +238,8 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+ 
+     // Run recovery code to restore precise context and exit generated code.
+     uintptr_t addr = GetHostRegIP(ucontext);
+-    uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
++    uint64_t recovery_pc = kNoRecoveryPc;  // apklayer patch (r9 recoverytable)
++    uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state(), &recovery_pc);
+ 
+     if (recovery_addr) {
+       if (!IsConfigFlagSet(kAccurateSigsegv)) {
+@@ -242,6 +258,7 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+             " Other registers may be stale.");
+       }
+       SetHostRegIP(ucontext, recovery_addr);
++      SetHostRegRecoveryPc(ucontext, recovery_pc);  // apklayer patch (r9 recoverytable)
+       TRACE("guest signal handler suspended, run recovery for host pc %p at host pc %p",
+             std::bit_cast<void*>(addr),
+             std::bit_cast<void*>(recovery_addr));
+@@ -871,9 +888,11 @@ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
+ 
+   GuestThread* thread = GetCurrentGuestThread();
+   if (thread) {
+-    uintptr_t recovery = FindRecoveryCode(fault_pc, thread->state());
++    uint64_t recovery_pc = kNoRecoveryPc;  // apklayer patch (r9 recoverytable)
++    uintptr_t recovery = FindRecoveryCode(fault_pc, thread->state(), &recovery_pc);
+     if (recovery) {
+       SetHostRegIP(ucontext, recovery);
++      SetHostRegRecoveryPc(ucontext, recovery_pc);  // apklayer patch (r9 recoverytable)
+ 
+       // Queue the signal for guest delivery. On real hardware, a SIGSEGV
+       // during guest execution would be delivered to the guest's signal handler.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 78364ae..f6957b6 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -40,6 +40,7 @@
+ #include "berberis/runtime_primitives/code_layout.h"  // apklayer patch (0174)
+ #include "berberis/runtime_primitives/exec_region_anonymous.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/recovery_code.h"  // apklayer patch (r9 recoverytable): kNoRecoveryPc
+ 
+ #if defined(__BIONIC__)
+ #include "berberis/runtime_primitives/exec_region_elf_backed.h"
+@@ -154,8 +155,17 @@ class CodePool {
+     lane_slot_ = next_slot.fetch_add(1, std::memory_order_relaxed);
+   }
+ 
+-  [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
++  // apklayer patch (r9 recoverytable): with `guest_pc` a direct entry (the shared tail of a lite access, which expects rax = *guest_pc) is found
++  // too; *guest_pc is kNoRecoveryPc for a stub. Without it direct entries are not served (a caller that cannot set rax must not run a tail).
++  [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr, uint64_t* guest_pc = nullptr) const {
+     std::lock_guard<std::mutex> lock(mutex_);
++    if (guest_pc != nullptr) {
++      uintptr_t tail;
++      if (recovery_map_.direct.Find(fault_addr, &tail, guest_pc)) {
++        return tail;
++      }
++      *guest_pc = kNoRecoveryPc;
++    }
+     auto it = recovery_map_.find(fault_addr);
+     if (it != recovery_map_.end()) {
+       return it->second;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/recovery_code.h b/runtime_primitives/include/berberis/runtime_primitives/recovery_code.h
+index cc1fc79..714e29c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/recovery_code.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/recovery_code.h
+@@ -25,11 +25,17 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (r9 recoverytable): "no guest pc": the recovery code found is a stub that sets rax itself (a heavy recovery block, a stub-form
++// lite exit, a test).
++inline constexpr uint64_t kNoRecoveryPc = ~uint64_t{0};
++
+ // Can only be called one time during single-threaded initialization.
+ void InitExtraRecoveryCodeUnsafe(
+     std::initializer_list<std::pair<uintptr_t, uintptr_t>> fault_recovery_pairs);
+ 
+-uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state);
++// apklayer patch (r9 recoverytable): with `guest_pc` the result may be the shared tail of a lite access (direct_recovery_table.h): the caller must
++// then set host rax = *guest_pc before running it (*guest_pc == kNoRecoveryPc: a stub, rax is not touched). Without it only stubs are found.
++uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state, uint64_t* guest_pc = nullptr);
+ 
+ }  // namespace berberis
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h b/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h
+index 184459a..1ef0235 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/slow_path_cache.h
+@@ -49,10 +49,17 @@ class SlowPathCache {
+ 
+  public:
+   bool Lookup(const uint64_t (&key)[kKeyWords], uint64_t* value) const {
++    uint64_t unused;
++    return Lookup(key, value, &unused);
++  }
++
++  // apklayer patch (r9 recoverytable): a second value per entry (written and read under the same sequence number).
++  bool Lookup(const uint64_t (&key)[kKeyWords], uint64_t* value, uint64_t* value2) const {
+     const Slot& slot = slots_[Hash(key) & (kSlots - 1)];
+     uint32_t seq = slot.seq.load(std::memory_order_acquire);
+     if (seq == 0 || (seq & 1) != 0) return false;  // empty or being written
+     uint64_t v = slot.value.load(std::memory_order_relaxed);
++    uint64_t v2 = slot.value2.load(std::memory_order_relaxed);
+     bool equal = true;
+     for (size_t i = 0; i < kKeyWords; ++i) {
+       equal &= slot.key[i].load(std::memory_order_relaxed) == key[i];
+@@ -60,17 +67,21 @@ class SlowPathCache {
+     std::atomic_thread_fence(std::memory_order_acquire);
+     if (slot.seq.load(std::memory_order_relaxed) != seq || !equal) return false;
+     *value = v;
++    *value2 = v2;
+     return true;
+   }
+ 
+   // Best effort: another writer on the same slot (or a signal that interrupted one on this thread) makes this a no-op.
+-  void Insert(const uint64_t (&key)[kKeyWords], uint64_t value) {
++  void Insert(const uint64_t (&key)[kKeyWords], uint64_t value) { Insert(key, value, 0); }
++
++  void Insert(const uint64_t (&key)[kKeyWords], uint64_t value, uint64_t value2) {
+     Slot& slot = slots_[Hash(key) & (kSlots - 1)];
+     uint32_t seq = slot.seq.load(std::memory_order_relaxed);
+     if ((seq & 1) != 0) return;
+     if (!slot.seq.compare_exchange_strong(seq, seq + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
+     for (size_t i = 0; i < kKeyWords; ++i) slot.key[i].store(key[i], std::memory_order_relaxed);
+     slot.value.store(value, std::memory_order_relaxed);
++    slot.value2.store(value2, std::memory_order_relaxed);
+     slot.seq.store(seq + 2 == 0 ? 2 : seq + 2, std::memory_order_release);  // never wraps back to "empty"
+   }
+ 
+@@ -79,6 +90,7 @@ class SlowPathCache {
+     std::atomic<uint32_t> seq{0};  // 0: empty, odd: being written
+     std::atomic<uint64_t> key[kKeyWords] = {};
+     std::atomic<uint64_t> value{0};
++    std::atomic<uint64_t> value2{0};  // apklayer patch (r9 recoverytable)
+   };
+ 
+   static size_t Hash(const uint64_t (&key)[kKeyWords]) {
+diff --git a/runtime_primitives/recovery_code.cc b/runtime_primitives/recovery_code.cc
+index 6cc67f2..a92a34a 100644
+--- a/runtime_primitives/recovery_code.cc
++++ b/runtime_primitives/recovery_code.cc
+@@ -48,13 +48,13 @@ uintptr_t FindExtraRecoveryCodeUnsafe(uintptr_t fault_addr) {
+ 
+ // TODO(b/232598137): Add an interface that we'll traverse all existing code pools, and
+ // hide these implementation details from the caller.
+-uintptr_t FindRecoveryCodeInPools(uintptr_t fault_addr) {
+-  uintptr_t recovery_addr = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_addr);
++uintptr_t FindRecoveryCodeInPools(uintptr_t fault_addr, uint64_t* guest_pc) {
++  uintptr_t recovery_addr = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
+   if (recovery_addr) return recovery_addr;
+-  recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr);
++  recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
+   if (recovery_addr) return recovery_addr;
+   // apklayer patch (0124): heavy code lives in the hot pool (the default pool again with `nohot`; a second lookup there just misses).
+-  return GetHotCodePoolInstance()->FindRecoveryCode(fault_addr);
++  return GetHotCodePoolInstance()->FindRecoveryCode(fault_addr, guest_pc);
+ }
+ 
+ }  // namespace
+@@ -68,9 +68,10 @@ void InitExtraRecoveryCodeUnsafe(
+   g_recovery_map_initialized_ = true;
+ }
+ 
+-uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
++uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state, uint64_t* guest_pc) {
+   uintptr_t recovery_addr;
+   CHECK(state);
++  if (guest_pc != nullptr) *guest_pc = kNoRecoveryPc;  // apklayer patch (r9 recoverytable)
+   // Only look up in CodePool if we are inside generated code (interrupted by a
+   // signal). If a signal interrupts CodePool::Add then calling FindRecoveryCode
+   // in this state can cause deadlock.
+@@ -79,13 +80,17 @@ uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
+     const bool use_cache = SlowCachesEnabled();
+     const uint64_t key[1] = {fault_addr};
+     uint64_t cached;
+-    if (use_cache && g_recovery_cache.Lookup(key, &cached)) {
++    uint64_t cached_pc;  // apklayer patch (r9 recoverytable): kNoRecoveryPc for a stub entry
++    if (use_cache && g_recovery_cache.Lookup(key, &cached, &cached_pc) && (guest_pc != nullptr || cached_pc == kNoRecoveryPc)) {
++      if (guest_pc != nullptr) *guest_pc = cached_pc;
+       telemetry::Add(telemetry::kRecoveryFaults);  // apklayer patch (0176)
+       return static_cast<uintptr_t>(cached);
+     }
+-    recovery_addr = FindRecoveryCodeInPools(fault_addr);
++    uint64_t found_pc = kNoRecoveryPc;
++    recovery_addr = FindRecoveryCodeInPools(fault_addr, guest_pc != nullptr ? &found_pc : nullptr);
+     if (recovery_addr) {
+-      if (use_cache) g_recovery_cache.Insert(key, recovery_addr);
++      if (use_cache) g_recovery_cache.Insert(key, recovery_addr, found_pc);
++      if (guest_pc != nullptr) *guest_pc = found_pc;
+       telemetry::Add(telemetry::kRecoveryFaults);  // apklayer patch (0176)
+       return recovery_addr;
+     }
+diff --git a/runtime_primitives/slow_path_cache_test.cc b/runtime_primitives/slow_path_cache_test.cc
+index c4fd6f9..4ec637d 100644
+--- a/runtime_primitives/slow_path_cache_test.cc
++++ b/runtime_primitives/slow_path_cache_test.cc
+@@ -35,6 +35,25 @@ TEST(SlowPathCache, MissThenHit) {
+   EXPECT_EQ(42u, value);
+ }
+ 
++// apklayer patch (r9 recoverytable): the second value travels with the first.
++TEST(SlowPathCache, SecondValueIsKeptAndTwoArgumentFormsStayCompatible) {
++  SlowPathCache<1, 16> cache;
++  const uint64_t key[1] = {99};
++  uint64_t value = 0;
++  uint64_t value2 = 0;
++  EXPECT_FALSE(cache.Lookup(key, &value, &value2));
++  cache.Insert(key, 5, 0x75'1234'5678ull);
++  ASSERT_TRUE(cache.Lookup(key, &value, &value2));
++  EXPECT_EQ(5u, value);
++  EXPECT_EQ(0x75'1234'5678ull, value2);
++  cache.Insert(key, 6);  // the one-value insert stores 0 as the second value
++  ASSERT_TRUE(cache.Lookup(key, &value, &value2));
++  EXPECT_EQ(6u, value);
++  EXPECT_EQ(0u, value2);
++  ASSERT_TRUE(cache.Lookup(key, &value));
++  EXPECT_EQ(6u, value);
++}
++
+ TEST(SlowPathCache, ZeroValueIsAHit) {
+   SlowPathCache<1, 16> cache;
+   const uint64_t key[1] = {7};
+diff --git a/test_utils/include/berberis/test_utils/recovery_for_test.h b/test_utils/include/berberis/test_utils/recovery_for_test.h
+new file mode 100644
+index 0000000..b7706ee
+--- /dev/null
++++ b/test_utils/include/berberis/test_utils/recovery_for_test.h
+@@ -0,0 +1,29 @@
++// apklayer patch (r9 recoverytable): what the runtime's fault handler does for a fault inside generated code of the default pool, for the
++// SIGSEGV handlers of tests: the recovery address of the faulting host pc and, for a direct recovery point (the shared tail of a lite access,
++// direct_recovery_table.h), rax = guest pc as the stub's first instruction would have set it.
++
++#ifndef BERBERIS_TEST_UTILS_RECOVERY_FOR_TEST_H_
++#define BERBERIS_TEST_UTILS_RECOVERY_FOR_TEST_H_
++
++#include <ucontext.h>
++
++#include <cstdint>
++
++#include "berberis/runtime_primitives/recovery_code.h"
++#include "berberis/runtime_primitives/code_pool.h"
++
++namespace berberis {
++
++// 0 when there is no recovery point for `fault_rip`.
++inline uintptr_t FindRecoveryCodeForTest(ucontext_t* context, uintptr_t fault_rip) {
++  uint64_t guest_pc = kNoRecoveryPc;
++  const uintptr_t recovery = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_rip, &guest_pc);
++  if (recovery != 0 && guest_pc != kNoRecoveryPc) {
++    context->uc_mcontext.gregs[REG_RAX] = static_cast<decltype(context->uc_mcontext.gregs[REG_RAX])>(guest_pc);
++  }
++  return recovery;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_TEST_UTILS_RECOVERY_FOR_TEST_H_

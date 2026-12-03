@@ -1,0 +1,383 @@
+From 83b3968b156a705199bf27c64d8d574c185abfba Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 10:40:50 +0100
+Subject: [PATCH] m7: atomics
+
+---
+ .../arm64_to_x86_64/lite_atomics.h            |  28 +++++
+ .../lite_translate_region_exec_tests.cc       | 112 ++++++++++++++++++
+ .../lite_translator_int_carry_excl.inc        | 107 ++++++++++++++---
+ 3 files changed, 229 insertions(+), 18 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 77862cf..36092f5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -94,6 +94,31 @@ inline bool LiteAtomicsLseEnabled() {
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_LSE", "berberis.lite_atomics_lse", &ready, &value);
+ }
+ 
++// apklayer patch (0215): three more switches (each also off with berberis.lite_atomics=off), each ON unless its value is "off":
++//  * berberis.lite_atomics_silent (env BERBERIS_LITE_ATOMICS_SILENT): a plain (no acquire/release) fused ORR/AND whose result equals the loaded
++//    value (the bits are already set/clear) does no locked access at all (see TryEmitFusedLlsc),
++//  * berberis.lite_atomics_precheck (env BERBERIS_LITE_ATOMICS_PRECHECK): a fused compare-exchange whose compare fails does no locked access,
++//  * berberis.lite_atomics_spin (env BERBERIS_LITE_ATOMICS_SPIN): the entry lock spins on a plain load with PAUSE, not on XCHG.
++// Tests only: -1 = use the property, 0 = off, 1 = on.
++inline int& LiteAtomicsSilentTestOverride() { static int value = -1; return value; }
++inline int& LiteAtomicsPrecheckTestOverride() { static int value = -1; return value; }
++inline int& LiteAtomicsSpinTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsSilentEnabled() {
++  if (LiteAtomicsSilentTestOverride() >= 0) return LiteAtomicsSilentTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_SILENT", "berberis.lite_atomics_silent", &ready, &value);
++}
++inline bool LiteAtomicsPrecheckEnabled() {
++  if (LiteAtomicsPrecheckTestOverride() >= 0) return LiteAtomicsPrecheckTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_PRECHECK", "berberis.lite_atomics_precheck", &ready, &value);
++}
++inline bool LiteAtomicsSpinEnabled() {
++  if (LiteAtomicsSpinTestOverride() >= 0) return LiteAtomicsSpinTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_SPIN", "berberis.lite_atomics_spin", &ready, &value);
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+@@ -106,6 +131,7 @@ struct LlscIdiom {
+   bool has_imm;
+   uint32_t imm;         // 12-bit unsigned immediate of add/sub
+   uint8_t words;        // instructions the idiom spans, the load included: 4 (alu) or 3 (swap)
++  bool ordered;         // apklayer patch (0215): the load is LDAXR or the store STLXR (acquire/release)
+ };
+ 
+ namespace llsc_idiom_internal {
+@@ -159,6 +185,7 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+     m.new_reg = 31;
+     m.operand_reg = static_cast<uint8_t>(rt);
+     m.words = 3;
++    m.ordered = ((ldx >> 15) & 1u) || ((w[1] >> 15) & 1u);
+     *out = m;
+     return true;
+   }
+@@ -208,6 +235,7 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+   m.status_reg = static_cast<uint8_t>(rs);
+   m.new_reg = static_cast<uint8_t>(rd);
+   m.words = 4;
++  m.ordered = ((ldx >> 15) & 1u) || ((w[2] >> 15) & 1u);
+   *out = m;
+   return true;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index ae97cbb..c524926 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -860,8 +860,11 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedCasMatchesTheLoop) {
+   };
+   for (const Case& c : cases) {
+     for (bool match : {true, false}) {
++     for (int precheck : {1, 0}) {  // apklayer patch (0215): with and without the failing-compare pre-check (no lock, no locked instruction)
++      LiteAtomicsPrecheckTestOverride() = precheck;
+       const Result loop = run(c, false, match);
+       const Result fused = run(c, true, match);
++      LiteAtomicsPrecheckTestOverride() = -1;
+       EXPECT_EQ(loop.x1, fused.x1) << c.name << match;
+       EXPECT_EQ(loop.x2, fused.x2) << c.name << match;
+       EXPECT_EQ(loop.x8, fused.x8) << c.name << match;
+@@ -871,6 +874,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedCasMatchesTheLoop) {
+       EXPECT_EQ(loop.epoch, fused.epoch) << c.name << match;
+       EXPECT_EQ(fused.x10, match ? 0u : 0x5555u) << c.name;
+       if (match) EXPECT_EQ(fused.resv, 0u) << c.name;
++     }
+     }
+   }
+ }
+@@ -957,6 +961,114 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscInvalidatesAPeerMonitor) {
+   EXPECT_EQ(mem, 5u);
+ }
+ 
++// apklayer patch (0215): a plain fused ORR/AND whose result equals the loaded value does no locked access and no counter bump; everything else
++// (a change, the ordered LDAXR/STLXR forms, the switch off) is the locked path of 0126. Registers, memory and monitor equal the loop's.
++TEST_F(Arm64LiteTranslateRegionTest, FusedLlscSilentOrAnd) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++    bool is64;
++    bool is_or;
++    bool ordered;
++  };
++  const uint32_t kCbnz12 = 0x35ffffaa;
++  const std::vector<Case> cases = {
++      {"orr w plain", {0x885f7c08, 0x2a010109, 0x880a7c09, kCbnz12}, false, true, false},
++      {"orr x plain", {0xc85f7c08, 0xaa010109, 0xc80a7c09, kCbnz12}, true, true, false},
++      {"and w plain", {0x885f7c08, 0x0a010109, 0x880a7c09, kCbnz12}, false, false, false},
++      {"and x plain", {0xc85f7c08, 0x8a010109, 0xc80a7c09, kCbnz12}, true, false, false},
++      {"orr x acq/rel", {0xc85ffc08, 0xaa010109, 0xc80afc09, kCbnz12}, true, true, true},
++      {"and w acq/rel", {0x885ffc08, 0x0a010109, 0x880afc09, kCbnz12}, false, false, true},
++  };
++  struct Result {
++    uint64_t x1, x8, x9, x10, mem, resv, epoch;
++  };
++  auto run = [&](const Case& c, bool fused, bool silent, bool unchanged) {
++    LiteAtomicsScope scope(fused);
++    LiteAtomicsSilentTestOverride() = silent ? 1 : 0;
++    const uint64_t operand = c.is64 ? 0x00F0000000000F0FULL : 0x00F00F0FULL;
++    // ORR: unchanged when the operand's bits are all set already; AND: unchanged when every bit outside the operand is already clear.
++    uint64_t init = c.is_or ? (unchanged ? (operand | 0x1100ULL) : 0x1100ULL) : (unchanged ? (operand & 0x00A00A05ULL) : (operand | 0x0000F000ULL));
++    alignas(8) uint64_t mem = init | (c.is64 ? 0 : 0xAAAAAAAA00000000ULL);
++    alignas(16) uint32_t code[4];
++    for (size_t i = 0; i < 4; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[1] = operand;
++    state_.cpu.x[8] = 0x1111111111111111ULL;
++    state_.cpu.x[9] = 0x2222222222222222ULL;
++    state_.cpu.x[10] = 0x5555ULL;
++    state_.cpu.reservation_address = 0x1234;
++    GuestAddr start = ToGuestAddr(code);
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    LiteAtomicsSilentTestOverride() = -1;
++    return Result{state_.cpu.x[1], state_.cpu.x[8], state_.cpu.x[9], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before};
++  };
++  for (const Case& c : cases) {
++    for (bool unchanged : {true, false}) {
++      const Result loop = run(c, false, true, unchanged);
++      for (bool silent : {true, false}) {
++        const Result fused = run(c, true, silent, unchanged);
++        EXPECT_EQ(loop.x1, fused.x1) << c.name << unchanged << silent;
++        EXPECT_EQ(loop.x8, fused.x8) << c.name << unchanged << silent;
++        EXPECT_EQ(loop.x9, fused.x9) << c.name << unchanged << silent;
++        EXPECT_EQ(loop.x10, fused.x10) << c.name << unchanged << silent;
++        EXPECT_EQ(loop.mem, fused.mem) << c.name << unchanged << silent;
++        EXPECT_EQ(loop.resv, fused.resv) << c.name << unchanged << silent;
++        EXPECT_EQ(fused.x10, 0u) << c.name;
++        if (unchanged) EXPECT_EQ(fused.x9, fused.x8) << c.name << ": the new value equals the old one";
++        else EXPECT_NE(fused.x9, fused.x8) << c.name << ": the case must change the value";
++        const bool is_silent = silent && unchanged && !c.ordered;
++        EXPECT_EQ(fused.epoch, ExclEpochTable() && !is_silent ? 1u : 0u) << c.name << unchanged << silent << ": only the silent path skips the bump";
++      }
++    }
++  }
++}
++
++// apklayer patch (0215): a DMB right after a fused atomic that ran a locked instruction is redundant (no store in between); after the silent
++// path (no locked instruction) and after the unfused emulation it is kept.
++TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsElideTheFollowingDmb) {
++  auto count_fences = [&](std::vector<uint32_t> insns) {
++    static uint32_t code[8];
++    for (size_t i = 0; i < insns.size(); i++) code[i] = insns[i];
++    GuestAddr start = ToGuestAddr(&code[0]);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 4 * insns.size(), .allow_dispatch = false});
++    EXPECT_TRUE(ok);
++    std::string s;
++    mc.AsString(&s, InstructionSize::OneByte);
++    size_t n = 0;
++    for (size_t pos = 0; (pos = s.find("f0 f7 95", pos)) != std::string::npos; pos += 8) n++;
++    for (size_t pos = 0; (pos = s.find("F0 F7 95", pos)) != std::string::npos; pos += 8) n++;
++    return n;
++  };
++  const uint32_t kDmbIsh = 0xd5033bbf;
++  const std::vector<uint32_t> add_loop = {0x885ffc08, 0x0b010109, 0x880afc09, 0x35ffffaa};              // ldaxr/add/stlxr/cbnz
++  // ldaxr/cmp/b.ne +16 (past the DMB: a branch to the DMB would make it a join, which keeps its fence)/stlxr/cbnz
++  const std::vector<uint32_t> cas_loop = {0x885ffc08, 0x6b01011f, 0x54000081, 0x880afc02, 0x35ffff8a};
++  const std::vector<uint32_t> orr_plain = {0x885f7c08, 0x2a010109, 0x880a7c09, 0x35ffffaa};             // ldxr/orr/stxr/cbnz
++  auto with_dmb = [&](std::vector<uint32_t> v) {
++    v.push_back(kDmbIsh);
++    return v;
++  };
++  {
++    LiteAtomicsScope on(true);
++    EXPECT_EQ(count_fences(with_dmb(add_loop)), 0u) << "the LOCK XADD is the barrier";
++    EXPECT_EQ(count_fences(with_dmb(cas_loop)), 0u) << "the LOCK CMPXCHG is the barrier";
++    LiteAtomicsSilentTestOverride() = 1;
++    EXPECT_EQ(count_fences(with_dmb(orr_plain)), 1u) << "the silent path has no locked instruction";
++    LiteAtomicsSilentTestOverride() = 0;
++    EXPECT_EQ(count_fences(with_dmb(orr_plain)), 0u) << "silent off: the locked path";
++    LiteAtomicsSilentTestOverride() = -1;
++  }
++  {
++    LiteAtomicsScope off(false);
++    EXPECT_EQ(count_fences(with_dmb(add_loop)), 1u) << "unfused emulation keeps the fence";
++  }
++}
++
+ // The recognizer: exactly the shapes whose fused outcome equals the loop's.
+ TEST(LiteAtomicsRecognizer, ShapesAndRegisterConstraints) {
+   const uint32_t ldaxr_w8 = 0x885ffc08, ldaxr_x8 = 0xc85ffc08, ldxr_w8 = 0x885f7c08;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 15152f7..9f9007a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -293,6 +293,32 @@
+   void ConditionalCompare(bool is_neg, bool is_64bit, Register rn, Register rm,
+                            Decoder::Condition cond, uint8_t nzcv);  // implemented in .cc
+ 
++  // apklayer patch (0215): take the entry lock of exclusive_epoch.h (idx = the entry's offset, tbl = the table address; the lock word is at
++  // tbl + 8). The first attempt is the XCHG of before; when the lock is held the spin reads it with PAUSE until it looks free (a test-and-
++  // test-and-set, as ExclEpochLock in the interpreter does) instead of hammering the line with locked writes, which slowed the holder down.
++  // berberis.lite_atomics_spin=off restores the plain XCHG loop. Clobbers RAX.
++  void EmitEntryLockSpin(Register idx, int32_t tbl) {
++    AssemblerBase::Label* spin = as_.MakeLabel();
++    as_.Bind(spin);
++    as_.Movq(Assembler::rax, static_cast<int64_t>(1));
++    as_.Xchgq(Assembler::rax, {.base = idx, .disp = tbl + 8});
++    as_.Testl(Assembler::rax, Assembler::rax);
++    if (!LiteAtomicsSpinEnabled()) {
++      as_.Jcc(Condition::kNotEqual, *spin);
++      return;
++    }
++    AssemblerBase::Label* got = as_.MakeLabel();
++    AssemblerBase::Label* wait = as_.MakeLabel();
++    as_.Jcc(Condition::kEqual, *got);
++    as_.Bind(wait);
++    as_.Byte(uint8_t{0xf3}, uint8_t{0x90});  // PAUSE
++    as_.Movq(Assembler::rax, {.base = idx, .disp = tbl + 8});
++    as_.Testl(Assembler::rax, Assembler::rax);
++    as_.Jcc(Condition::kNotEqual, *wait);
++    as_.Jmp(*spin);
++    as_.Bind(got);
++  }
++
+   // apklayer patch (0126): fuse an LL/SC read-modify-write loop (lite_atomics.h) into one locked x86 instruction. Called at the exclusive load
+   // with the (TBI-masked) base. Returns false, with nothing emitted, when the code after the load is not such a loop (the normal LDXR emulation
+   // follows); true when the whole loop was translated: then the instructions after the load are consumed (IncrementInsnAddr) and the driver's
+@@ -345,16 +371,42 @@
+       as_.Bind(cont);
+     };
+ 
++    // apklayer patch (0215): a plain ORR/AND that changes nothing (the bit-set of a page bitmap: IL2CPP's write barrier is `ldxr x10,[x8]; orr
++    // x10,x10,x9; stxr w11,x10,[x8]; cbnz` at 330k sites of Endfield's libil2cpp, and after the first mark of a page every later one finds its bit
++    // set) takes no lock and no locked instruction: load, compute, compare, and only a change goes on to the locked path. The outcome is the loop's
++    // (Wd = Wn2 = the value, Ws = 0, monitor cleared) except that no store happens and the entry's counter is not bumped. Why that is allowed: the
++    // loop's store of an unchanged value is invisible to every reader of the value, and a legal arm64 execution (the RMW read the latest value
++    // and wrote the same one just after it; a peer's clear between the load and the store makes the real STXR fail and retry, which is the same as
++    // our load having come first); a peer's LDXR..STXR on the word gets the same data either way, and the false failures the bump gave it only
++    // go away. Not done for LDAXR/STLXR (their acquire/release pairing stays exact) nor for ADD/SUB/EOR (they change the value, bar a zero
++    // operand). A DMB after it is kept (no fence_clean_ at the end of this function). berberis.lite_atomics_silent=off restores the lock.
++    const bool silent = (m.op == LlscIdiom::kOrr || m.op == LlscIdiom::kAnd) && !m.ordered && opr != no_register && LiteAtomicsSilentEnabled();
++    AssemblerBase::Label* tail = nullptr;
++    if (silent) {
++      tail = as_.MakeLabel();
++      AssemblerBase::Label* changed = as_.MakeLabel();
++      AssemblerBase::Label* pre_recovery = as_.MakeLabel();
++      as_.SetRecoveryPoint(pre_recovery);
++      if (w64) as_.Movq(Assembler::rax, mem); else as_.Movl(Assembler::rax, mem);
++      AddRecoveryExit(pre_recovery);  // no lock is held yet: exit at the load's pc, the interpreter re-runs the loop and raises the fault there
++      if (w64) as_.Movq(t_new, Assembler::rax); else as_.Movl(t_new, Assembler::rax);
++      if (m.op == LlscIdiom::kOrr) {
++        if (w64) as_.Orq(t_new, opr); else as_.Orl(t_new, opr);
++      } else {
++        if (w64) as_.Andq(t_new, opr); else as_.Andl(t_new, opr);
++      }
++      if (w64) as_.Cmpq(t_new, Assembler::rax); else as_.Cmpl(t_new, Assembler::rax);
++      as_.Jcc(Condition::kNotEqual, *changed);
++      if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);
++      as_.Jmp(*tail);
++      as_.Bind(changed);
++    }
++
+     // Entry lock: the spin of STXR (exclusive_epoch.h: [0] counter, [1] lock).
+     if (excl_table) {
+       as_.Movq(idx, base);
+       as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
+-      AssemblerBase::Label* spin = as_.MakeLabel();
+-      as_.Bind(spin);
+-      as_.Movq(Assembler::rax, static_cast<int64_t>(1));
+-      as_.Xchgq(Assembler::rax, {.base = idx, .disp = tbl + 8});
+-      as_.Testl(Assembler::rax, Assembler::rax);
+-      as_.Jcc(Condition::kNotEqual, *spin);
++      EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+     }
+ 
+     switch (m.op) {
+@@ -431,12 +483,17 @@
+       unlock();
+     }
+ 
++    if (silent) as_.Bind(*tail);  // apklayer patch (0215): the unchanged ORR/AND joins here with t_old = t_new = the value
+     SetReg(m.old_reg, t_old);
+     if (m.op != LlscIdiom::kSwap) SetReg(m.new_reg, t_new);
+     as_.Xorl(t_new, t_new);
+     SetReg(m.status_reg, t_new);  // STXR succeeded
+     as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));
+     IncrementInsnAddr(static_cast<uint8_t>(4 * (m.words - 1)));
++    // apklayer patch (0215): every path of the fused code ran a LOCKed instruction (a full barrier, which also drained the stores before it) and
++    // translated no guest store since, so a DMB right after is redundant (EmitFullFence): the seq_cst RMW idiom `ldaxr/stlxr loop; dmb ish`.
++    // Not after the silent path, which has no locked instruction.
++    if (!silent) fence_clean_ = tso_fence_;
+     return true;
+   }
+ 
+@@ -473,15 +530,30 @@
+     }
+     if (m.new_reg >= 31) as_.Xorl(opr, opr);
+ 
++    // apklayer patch (0215): a compare that fails needs no lock and no locked instruction. The loop's own outcome on that path is an exclusive
++    // load, a compare and the b.ne: no store, no counter bump (a spinning try-lock is this path, over and over, and every LOCK CMPXCHG and
++    // XCHG of it took the cache line exclusive from the holder). Load the value; when it differs from the expected one, go on with Wd = the value,
++    // Ws unchanged (t_st holds it), flags of the compare below, reservation cleared. The load is the acquire of LDAXR on x86. A value that
++    // matches (or changes after this load) takes the locked path as before, which loads it again. berberis.lite_atomics_precheck=off removes it.
++    AssemblerBase::Label* have_old = nullptr;
++    if (LiteAtomicsPrecheckEnabled()) {
++      have_old = as_.MakeLabel();
++      AssemblerBase::Label* pre_recovery = as_.MakeLabel();
++      as_.SetRecoveryPoint(pre_recovery);
++      if (w64) as_.Movq(t_old, mem); else as_.Movl(t_old, mem);
++      AddRecoveryExit(pre_recovery);  // no lock is held yet: exit at the load's pc, the interpreter re-runs the loop and raises the fault there
++      if (m.has_imm) {
++        if (w64) as_.Cmpq(t_old, static_cast<int32_t>(m.imm)); else as_.Cmpl(t_old, static_cast<int32_t>(m.imm));
++      } else {
++        if (w64) as_.Cmpq(t_old, exp); else as_.Cmpl(t_old, exp);
++      }
++      as_.Jcc(Condition::kNotEqual, *have_old);
++    }
++
+     if (excl_table) {  // the entry lock of STXR (exclusive_epoch.h: [0] counter, [1] lock)
+       as_.Movq(idx, base);
+       as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
+-      AssemblerBase::Label* spin = as_.MakeLabel();
+-      as_.Bind(spin);
+-      as_.Movq(Assembler::rax, static_cast<int64_t>(1));
+-      as_.Xchgq(Assembler::rax, {.base = idx, .disp = tbl + 8});
+-      as_.Testl(Assembler::rax, Assembler::rax);
+-      as_.Jcc(Condition::kNotEqual, *spin);
++      EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+     }
+     auto unlock = [&]() {
+       if (excl_table) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
+@@ -510,6 +582,7 @@
+     unlock();
+ 
+     if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);  // RAX: the value found (a failed CMPXCHG loads it)
++    if (have_old) as_.Bind(*have_old);  // apklayer patch (0215): the failed pre-check arrives with t_old = the value
+     SetReg(m.old_reg, t_old);
+     SetReg(m.status_reg, t_st);
+     as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));
+@@ -523,6 +596,9 @@
+     IncrementInsnAddr(8);  // at the b.ne
+     BranchCond(Decoder::Condition::kNe, m.branch_offset);
+     IncrementInsnAddr(8);  // past the cbnz's predecessor; the driver adds the 4 bytes of the load's own slot
++    // apklayer patch (0215): the code after the b.ne is reached only when the LOCK CMPXCHG ran (a full barrier; the failed pre-check always
++    // takes the branch), so a DMB right after it is redundant: the seq_cst compare-exchange idiom `ldaxr/stlxr loop; dmb ish`.
++    fence_clean_ = tso_fence_;
+     return true;
+   }
+ 
+@@ -754,12 +830,7 @@
+           if (!success()) return;
+           as_.Movq(idx, base);
+           as_.Andq(idx, static_cast<int32_t>(kExclEpochMask));
+-          AssemblerBase::Label* spin = as_.MakeLabel();
+-          as_.Bind(spin);
+-          as_.Movq(Assembler::rax, static_cast<int64_t>(1));
+-          as_.Xchgq(Assembler::rax, {.base = idx, .disp = tbl + 8});
+-          as_.Testl(Assembler::rax, Assembler::rax);
+-          as_.Jcc(Condition::kNotEqual, *spin);
++          EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+           as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
+           as_.Cmpq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_val_off + 8});
+           as_.Jcc(Condition::kNotEqual, *fail_locked);

@@ -1,0 +1,25 @@
+From cc6d5fecd8fe7984038862fba88490b1fa62406c Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 11:34:36 +0100
+Subject: [PATCH] m7: dmbfence
+
+---
+ .../arm64_to_x86_64/lite_translate_region_exec_tests.cc      | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index f1b03e5..b5cb0f2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -1067,7 +1067,10 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsElideTheFollowingDmb) {
+   }
+   {
+     LiteAtomicsScope off(false);
+-    EXPECT_EQ(count_fences(with_dmb(add_loop)), 1u) << "unfused emulation keeps the fence";
++    // The unfused loop's backward CBNZ (to the region start) ends the region, so the DMB after it is never translated into it (not a
++    // fence question: 0 fences). The fence is tested on the same LL/SC emulation without the branch: ldaxr/add/stlxr, DMB.
++    const std::vector<uint32_t> add_no_branch(add_loop.begin(), add_loop.end() - 1);
++    EXPECT_EQ(count_fences(with_dmb(add_no_branch)), 1u) << "unfused emulation keeps the fence";
+   }
+ }
+ 

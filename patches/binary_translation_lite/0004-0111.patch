@@ -1,0 +1,126 @@
+From 423cc55e7ff9adf7426a46902c70177d072e45c4 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:13 +0100
+Subject: [PATCH] 0111
+
+---
+ .../lite_translate_region_exec_tests.cc       | 50 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         | 12 ++++-
+ .../lite_translator_integer_ctrl.inc          |  4 +-
+ 3 files changed, 63 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index ff65f1e..8cabe86 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -26,6 +26,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <string>
++#include <sys/mman.h>
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -4409,6 +4410,55 @@ TEST_F(Arm64LiteTranslateRegionTest, FlagSetterBranchDifferential) {
+   }
+ }
+ 
++// apklayer patch (0111): ADR/ADRP/LDR (literal) addresses and BL's link value are 32-bit `mov` immediates when they fit. Code in a MAP_32BIT
++// page (low addresses: the short form) and in a static array (high addresses: movabs), JIT vs interpreter: x0-x4, x30 and where the region stops.
++TEST_F(Arm64LiteTranslateRegionTest, PcRelativeAndLinkImmediatesDifferential) {
++  void* low = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++  alignas(4096) static uint32_t high[1024];
++  uint32_t* bases[2] = {low == MAP_FAILED ? nullptr : static_cast<uint32_t*>(low), high};
++  for (uint32_t* code : bases) {
++    if (code == nullptr) continue;
++    const uint32_t insns[] = {
++        0xB0000000,  // adrp x0, +1 page
++        0xF0FFFFE1,  // adrp x1, -1 page
++        0x10000042,  // adr  x2, +8
++        0x10FFFFE3,  // adr  x3, -4
++        0x58000084,  // ldr  x4, +16 (the literal at code[8..9])
++        0x94000002,  // bl   +8 (ends the region)
++    };
++    for (size_t i = 0; i < 6; i++) code[i] = insns[i];
++    code[8] = 0x55667788u;
++    code[9] = 0x11223344u;
++    GuestAddr start = ToGuestAddr(code);
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 24, .allow_dispatch = false});
++    ASSERT_TRUE(ok);
++    HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
++    auto setup = [&]() {
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++      state_.cpu.x[30] = 0xdeadbeef;
++      state_.cpu.insn_addr = start;
++    };
++    setup();
++    TestingRunGeneratedCode(&state_, AsHostCode(hc), start);
++    uint64_t j[6] = {state_.cpu.x[0], state_.cpu.x[1], state_.cpu.x[2], state_.cpu.x[3], state_.cpu.x[4], state_.cpu.x[30]};
++    GuestAddr j_pc = state_.cpu.insn_addr;
++    setup();
++    for (int k = 0; k < 6; k++) InterpretInsn(&state_);
++    EXPECT_EQ(j[0], state_.cpu.x[0]);
++    EXPECT_EQ(j[1], state_.cpu.x[1]);
++    EXPECT_EQ(j[2], state_.cpu.x[2]);
++    EXPECT_EQ(j[3], state_.cpu.x[3]);
++    EXPECT_EQ(j[4], state_.cpu.x[4]);
++    EXPECT_EQ(j[4], 0x1122334455667788ULL);
++    EXPECT_EQ(j[5], state_.cpu.x[30]);
++    EXPECT_EQ(j[5], start + 24);
++    EXPECT_EQ(j_pc, state_.cpu.insn_addr);
++    EXPECT_EQ(j_pc, start + 28);
++  }
++  if (low != MAP_FAILED) munmap(low, 4096);
++}
++
+ // Memory-backed GP load/store differential fuzzer with WRITEBACK. The Skia
+ // rasterizer advances row/source pointers with post/pre-indexed loads and stores
+ // (`ldrb w,[src],#1`, `str ...,[dst],#stride`); a wrong writeback or address
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index c5ec025..3b18e17 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -170,9 +170,19 @@ class LiteTranslator {
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+   }
+ 
++  // apklayer patch (0111): a constant that fits 32 bits is a 5-byte `mov r32, imm32` (zero-extends, flags untouched), not the 10-byte movabs.
++  // Used for GetImm (BL/BLR's link value), ADR/ADRP and LDR (literal) addresses.
++  void EmitMovImm(Register reg, uint64_t imm) {
++    if (imm <= 0xFFFFFFFFULL) {
++      as_.Movl(reg, static_cast<int32_t>(static_cast<uint32_t>(imm)));
++    } else {
++      as_.Movq(reg, imm);
++    }
++  }
++
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+     Register imm_reg = AllocTempReg();
+-    as_.Movq(imm_reg, imm);
++    EmitMovImm(imm_reg, imm);
+     return imm_reg;
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index af09579..a1f9ed4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -201,7 +201,7 @@
+     } else {
+       target = pc + offset;
+     }
+-    as_.Movq(res, target);
++    EmitMovImm(res, target);
+     return res;
+   }
+ 
+@@ -212,7 +212,7 @@
+   Register LoadLiteral(Decoder::LoadStoreSize size, bool is_signed, int64_t offset) {
+     GuestAddr target = GetInsnAddr() + offset;
+     Register addr = AllocTempReg();
+-    as_.Movq(addr, target);
++    EmitMovImm(addr, target);
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }

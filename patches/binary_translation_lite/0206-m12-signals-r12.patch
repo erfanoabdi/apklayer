@@ -1,0 +1,188 @@
+From 14d94dae9e5a0420dff0a0732d3552dbe1a9b4ac Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Thu, 3 Dec 2026 19:14:10 +0100
+Subject: [PATCH] m12: signals-r12
+
+---
+ guest_os_primitives/guest_signal_handling.cc  | 44 ++++++++++++++++++-
+ guest_os_primitives/guest_thread_manager.cc   |  1 +
+ .../guest_thread_manager_impl.h               |  4 ++
+ guest_os_primitives/guest_thread_test.cc      | 40 +++++++++++++++++
+ 4 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 8c1af6f..51ca2d7 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -20,6 +20,7 @@
+ #include <ucontext.h>
+ #include <unistd.h>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include <atomic>
+@@ -187,6 +188,10 @@ static void SetHostRegRecoveryPc(ucontext_t* ucontext, uint64_t guest_pc) {
+ // again under the arena lock the thread already held, and the thread hung for ever.
+ // endregion
+ 
++// apklayer patch (r12 signals): the cap of the "LowAddr fault" log below, see there. Set by InitPendingSignalsFastPath.
++static std::atomic<uint32_t> g_lowaddr_cap{32};
++static std::atomic<uint32_t> g_lowaddr_logged{0};
++
+ // Can be interrupted by another HandleHostSignal!
+ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+   spec_hooks::OnFaultSignal(sig);  // apklayer patch (0140): a fault of the speculative translation worker never becomes a guest signal
+@@ -274,9 +279,14 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+       // "Imprecise context" warning still applies for JIT execution —
+       // for interpreter execution state is precise.
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++      // apklayer patch (r12 signals): the first 32 faults per process only (each is four logcat writes, a few microseconds, on top of the
++      // kernel's signal delivery; a guest that takes null-page faults by design, as a managed runtime's null check can, paid that every time).
++      // BERBERIS_LOWADDR_LOG_MAX=<n> (property berberis.lowaddr_log_max) changes the cap, 0 = unlimited (the old behaviour).
++      // (the cap is read by InitPendingSignalsFastPath at start, not here: a property read may allocate)
+       if (thread &&
+           (sig == SIGSEGV || sig == SIGBUS) &&
+-          reinterpret_cast<uintptr_t>(info->si_addr) < 0x100000000ULL) {
++          reinterpret_cast<uintptr_t>(info->si_addr) < 0x100000000ULL &&
++          (g_lowaddr_cap == 0 || g_lowaddr_logged.fetch_add(1, std::memory_order_relaxed) < g_lowaddr_cap)) {
+         auto& cpu = thread->state()->cpu;
+         __android_log_print(ANDROID_LOG_ERROR, "berberis",
+             "LowAddr fault: sig=%d si_addr=%p si_code=%d guest_pc=0x%lx "
+@@ -744,10 +754,39 @@ static bool LiteTbiLazyFixup(const siginfo_t* si, ThreadState* state) {
+ }
+ #endif
+ 
++// apklayer patch (r12 signals): BERBERIS_PENDING_FAST=off (property berberis.pending_fast) restores the locked compare-exchange in the two
++// steps below that change nothing. Default on. A failed compare_exchange leaves the status as it was, so a relaxed load that already shows
++// the answer gives the same result without the `lock cmpxchg` (~20 cycles, a full barrier on x86): TestAndEnable when the status is Enabled
++// or Present (the usual state when a host library calls back into guest code: every RunGuestCall's Enabler), ProcessAndDisable when it is
++// already Disabled (a nested scope). Transitions that WRITE stay locked: the store would need the barrier, because FlushGuestCodeCache on
++// another thread CASes Enabled -> Present and must see Enabled before this thread runs guest code. If another thread changes the status
++// right after the load, the CAS of the old code would have lost or won the same race. Read at init, never first in a signal handler.
++// -1 = not read yet (locked path).
++static std::atomic<int> g_pending_fast_state{-1};
++
++void InitPendingSignalsFastPath() {
++  if (g_pending_fast_state.load(std::memory_order_relaxed) >= 0) return;
++  static const ConfigStr config("BERBERIS_PENDING_FAST", "berberis.pending_fast");
++  const char* str = config.get();
++  const bool off = str != nullptr && ((str[0] == 'o' && str[1] == 'f' && str[2] == 'f' && str[3] == '\0') || (str[0] == '0' && str[1] == '\0'));
++  g_pending_fast_state.store(off ? 0 : 1, std::memory_order_relaxed);
++  static const ConfigStr cap_config("BERBERIS_LOWADDR_LOG_MAX", "berberis.lowaddr_log_max");
++  if (cap_config.get() != nullptr && cap_config.get()[0] != '\0') {
++    g_lowaddr_cap.store(static_cast<uint32_t>(strtoul(cap_config.get(), nullptr, 10)), std::memory_order_relaxed);
++  }
++}
++
++void SetPendingSignalsFastPathForTest(int value) { g_pending_fast_state.store(value, std::memory_order_relaxed); }  // -1 slow until init, 0 off, 1 on
++
++static inline bool PendingFastPath() { return g_pending_fast_state.load(std::memory_order_relaxed) > 0; }
++
+ bool GuestThread::ProcessAndDisablePendingSignals() {
+   for (;;) {
+     // If pending signals are not present, cas should disable them.
+     // Otherwise, process pending signals and try again.
++    if (PendingFastPath() && GetPendingSignalsStatusAtomic(*state_).load(std::memory_order_relaxed) == kPendingSignalsDisabled) {
++      return false;  // apklayer patch (r12 signals): already disabled; the CAS below would fail and report the same
++    }
+     uint8_t old_status = kPendingSignalsEnabled;
+     if (GetPendingSignalsStatusAtomic(*state_).compare_exchange_weak(
+             old_status, kPendingSignalsDisabled, std::memory_order_acq_rel)) {
+@@ -763,6 +802,9 @@ bool GuestThread::ProcessAndDisablePendingSignals() {
+ bool GuestThread::TestAndEnablePendingSignals() {
+   // If pending signals are disabled, cas should mark them enabled.
+   // Otherwise, pending signals are already enabled.
++  if (PendingFastPath() && GetPendingSignalsStatusAtomic(*state_).load(std::memory_order_relaxed) != kPendingSignalsDisabled) {
++    return true;  // apklayer patch (r12 signals): Enabled or Present, the CAS would fail without changing anything
++  }
+   uint8_t old_status = kPendingSignalsDisabled;
+   return !GetPendingSignalsStatusAtomic(*state_).compare_exchange_strong(
+       old_status, kPendingSignalsEnabled, std::memory_order_acq_rel);
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 7607441..35fec87 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -116,6 +116,7 @@ void InitGuestThreadManager() {
+   // apklayer patch (0169): read the switch now; a fork by the host's libc (not our clone path) also drops the cached pid.
+   SysCacheEnabled();
+   GetThreadLight();  // apklayer patch (0204): read now, not first inside a signal handler
++  InitPendingSignalsFastPath();  // apklayer patch (r12 signals)
+   pthread_atfork(nullptr, nullptr, ResetCachedPidAfterFork);
+ }
+ 
+diff --git a/guest_os_primitives/guest_thread_manager_impl.h b/guest_os_primitives/guest_thread_manager_impl.h
+index 07f67f1..def6ec2 100644
+--- a/guest_os_primitives/guest_thread_manager_impl.h
++++ b/guest_os_primitives/guest_thread_manager_impl.h
+@@ -29,6 +29,10 @@ void InsertCurrentThread(GuestThread* thread, bool register_dtor);
+ // inherited the fully blocked mask): no second sigprocmask pair.
+ void InsertCurrentThreadSignalsBlocked(GuestThread* thread, bool register_dtor);
+ 
++// apklayer patch (r12 signals): see GuestThread::TestAndEnablePendingSignals. Init reads the switch (InitGuestThreadManager, never in a signal handler).
++void InitPendingSignalsFastPath();
++void SetPendingSignalsFastPathForTest(int value);  // -1 locked path until init, 0 off, 1 on
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_IMPL_H_
+\ No newline at end of file
+diff --git a/guest_os_primitives/guest_thread_test.cc b/guest_os_primitives/guest_thread_test.cc
+index 6d4f7f3..e2d28bd 100644
+--- a/guest_os_primitives/guest_thread_test.cc
++++ b/guest_os_primitives/guest_thread_test.cc
+@@ -30,7 +30,9 @@
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // apklayer patch (0169)
+ #include "berberis/guest_state/guest_state_opaque.h"
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"  // apklayer patch (r12 signals)
+ #include "berberis/runtime_primitives/host_stack.h"
++#include "guest_thread_manager_impl.h"                             // apklayer patch (r12 signals): SetPendingSignalsFastPathForTest
+ 
+ namespace berberis {
+ 
+@@ -205,6 +207,44 @@ TEST(GuestThreadTest, ReusedThreadStateIsClean) {
+   DestroyThreadState(state);
+ }
+ 
++// apklayer patch (r12 signals): Enabler/Disabler return values and status transitions are the same with the lock-free no-change shortcut
++// (1), without it (0) and before the switch was read (-1), from every start state.
++TEST(GuestThreadTest, PendingSignalsTransitionsSameInAllModes) {
++  for (int mode : {-1, 0, 1}) {
++    SetPendingSignalsFastPathForTest(mode);
++    ThreadState* state = CreateThreadState();
++    ASSERT_NE(nullptr, state);
++    GuestThread* thread = GuestThread::CreateForTest(state);
++    ASSERT_NE(nullptr, thread);
++    auto status = [&]() { return GetPendingSignalsStatusAtomic(*state).load(); };
++    for (uint8_t start : {kPendingSignalsDisabled, kPendingSignalsEnabled}) {
++      SetPendingSignalsStatusAtomic(*state, static_cast<PendingSignalsStatus>(start));
++      EXPECT_EQ(start == kPendingSignalsEnabled, thread->TestAndEnablePendingSignals()) << mode << " " << int{start};
++      EXPECT_EQ(kPendingSignalsEnabled, status());
++      EXPECT_TRUE(thread->ProcessAndDisablePendingSignals());
++      EXPECT_EQ(kPendingSignalsDisabled, status());
++      EXPECT_FALSE(thread->ProcessAndDisablePendingSignals());  // nested: already disabled
++      EXPECT_EQ(kPendingSignalsDisabled, status());
++      {
++        ScopedPendingSignalsEnabler enabler(thread);  // from Disabled: enables, and disables again at the end
++        EXPECT_EQ(kPendingSignalsEnabled, status());
++        {
++          ScopedPendingSignalsEnabler nested(thread);  // already enabled: no change
++          EXPECT_EQ(kPendingSignalsEnabled, status());
++        }
++        EXPECT_EQ(kPendingSignalsEnabled, status());
++        ScopedPendingSignalsDisabler disabler(thread);
++        EXPECT_EQ(kPendingSignalsDisabled, status());
++        ScopedPendingSignalsDisabler nested_disabler(thread);
++        EXPECT_EQ(kPendingSignalsDisabled, status());
++      }
++      EXPECT_EQ(kPendingSignalsDisabled, status());
++    }
++    GuestThread::Destroy(thread);
++  }
++  SetPendingSignalsFastPathForTest(-1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis

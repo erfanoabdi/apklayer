@@ -1,0 +1,854 @@
+From fb4215e97b50869e84094bbf3dfbed97e9370799 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Mon, 30 Nov 2026 19:19:09 +0100
+Subject: [PATCH] 0163
+
+---
+ base/include/berberis/base/chain_sites.h      |   1 +
+ base/include/berberis/base/entry_spec.h       | 153 ++++++++++++
+ .../include/berberis/assembler/common.h       |   6 +-
+ cpu_emulation/assembler/machine_code.cc       |   6 +-
+ .../arm64_to_x86_64/lite_translate_region.cc  |   7 +
+ .../lite_translate_region_entry_spec_tests.cc | 135 +++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |   4 +-
+ .../arm64_to_x86_64/lite_translator.h         |  35 ++-
+ .../lite_translator/lite_translate_region.h   |   1 +
+ runtime/arm64/translator_x86_64.cc            |  12 +
+ .../runtime_primitives/region_chain.h         | 223 +++++++++++++++++-
+ 11 files changed, 575 insertions(+), 8 deletions(-)
+ create mode 100644 base/include/berberis/base/entry_spec.h
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+
+diff --git a/base/include/berberis/base/chain_sites.h b/base/include/berberis/base/chain_sites.h
+index 4809d60..a631f33 100644
+--- a/base/include/berberis/base/chain_sites.h
++++ b/base/include/berberis/base/chain_sites.h
+@@ -52,6 +52,7 @@ inline std::atomic<bool>& RegionChainingActiveFlag() {
+ struct PendingChainSite {
+   uint8_t* disp;
+   uint64_t target_pc;
++  uint16_t facts = 0;  // apklayer patch (0163): interned EntryFacts id of the exit (entry_spec.h), 0 = none
+ };
+ 
+ // The sites of the code this thread installed and has not published yet. Filled by MachineCode::PerformRelocations, consumed (and
+diff --git a/base/include/berberis/base/entry_spec.h b/base/include/berberis/base/entry_spec.h
+new file mode 100644
+index 0000000..12ee1ed
+--- /dev/null
++++ b/base/include/berberis/base/entry_spec.h
+@@ -0,0 +1,153 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0163): region entry-state cache, the facts a chain site proves about the guest registers (see region_chain.h).
++//
++// EntryFacts = "guest register xS holds exactly V" for at most kMax registers (x0..x28; never x29/x30/SP). The lite translator records the
++// facts of its constant propagation (0130) at every chainable exit; an interned 16-bit id of the set travels in the top 16 bits of the chain
++// site's relocation data. A specialised version of a region is translated with the facts of its key seeded as "known, not lazy" constants.
++// Soundness is by construction: a version is entered only through a chain site whose facts IMPLY its key (EntryFactsImply), and the generic
++// version stays the target of every other path (slot dispatch, indirect branches, sites without a matching fact).
++//
++// Off: BERBERIS_ENTRY_SPEC=off (property berberis.entry_spec=off). Then no fact id is ever created (id 0 = no facts) and nothing else changes.
++
++#ifndef BERBERIS_BASE_ENTRY_SPEC_H_
++#define BERBERIS_BASE_ENTRY_SPEC_H_
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <vector>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// Test switch: -1 follow the setting, 0 off, 1 on.
++inline std::atomic<int>& EntrySpecOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool EntrySpecEnabled() {
++  const int override_value = EntrySpecOverride().load(std::memory_order_relaxed);
++  if (override_value >= 0) {
++    return override_value != 0;
++  }
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_ENTRY_SPEC", "berberis.entry_spec");
++    const char* s = config.get();
++    return s == nullptr || strcmp(s, "off") != 0;
++  }();
++  return enabled;
++}
++
++struct EntryFacts {
++  static constexpr unsigned kMax = 4;
++  static constexpr unsigned kMaxSlot = 29;  // slots 0..28 only: x29 (frame) and x30 (return address) differ per call site and never help
++  uint8_t count = 0;
++  uint8_t slot[kMax] = {};  // ascending
++  uint64_t value[kMax] = {};
++};
++
++// The facts of `key` that hold in `site` (every key entry is present in site with the same value). The empty key is implied by everything.
++inline bool EntryFactsImply(const EntryFacts& site, const EntryFacts& key) {
++  for (unsigned k = 0; k < key.count; k++) {
++    bool found = false;
++    for (unsigned s = 0; s < site.count; s++) {
++      if (site.slot[s] == key.slot[k] && site.value[s] == key.value[k]) {
++        found = true;
++        break;
++      }
++    }
++    if (!found) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Only the entries whose slot is in `mask` (bit i = slot i).
++inline EntryFacts EntryFactsPrune(const EntryFacts& facts, uint32_t mask) {
++  EntryFacts result;
++  for (unsigned i = 0; i < facts.count; i++) {
++    if ((mask >> facts.slot[i]) & 1u) {
++      result.slot[result.count] = facts.slot[i];
++      result.value[result.count] = facts.value[i];
++      result.count++;
++    }
++  }
++  return result;
++}
++
++namespace entry_spec_internal {
++
++struct Table {
++  std::mutex mutex;
++  std::vector<EntryFacts> by_id;  // id - 1
++  std::map<std::array<uint64_t, 1 + EntryFacts::kMax>, uint16_t> ids;
++};
++
++inline Table& GetTable() {
++  static Table* table = new Table();
++  return *table;
++}
++
++}  // namespace entry_spec_internal
++
++// Small integer id of a fact set (the 16-bit key of the cache: sets are shared by all sites with the same facts). 0 = no facts, also returned
++// when the table is full (65535 distinct sets): that site simply never specialises. A leaf lock: nothing is called while it is held.
++inline uint16_t EntryFactsIntern(const EntryFacts& facts) {
++  if (facts.count == 0 || facts.count > EntryFacts::kMax) {
++    return 0;
++  }
++  std::array<uint64_t, 1 + EntryFacts::kMax> key = {};
++  key[0] = facts.count;
++  for (unsigned i = 0; i < facts.count; i++) {
++    key[0] |= static_cast<uint64_t>(facts.slot[i]) << (8 + 8 * i);
++    key[1 + i] = facts.value[i];
++  }
++  auto& table = entry_spec_internal::GetTable();
++  std::lock_guard<std::mutex> lock(table.mutex);
++  auto it = table.ids.find(key);
++  if (it != table.ids.end()) {
++    return it->second;
++  }
++  if (table.by_id.size() >= 0xffff) {
++    return 0;
++  }
++  table.by_id.push_back(facts);
++  const uint16_t id = static_cast<uint16_t>(table.by_id.size());
++  table.ids.emplace(key, id);
++  return id;
++}
++
++inline bool EntryFactsGet(uint16_t id, EntryFacts* out) {
++  auto& table = entry_spec_internal::GetTable();
++  std::lock_guard<std::mutex> lock(table.mutex);
++  if (id == 0 || id > table.by_id.size()) {
++    return false;
++  }
++  *out = table.by_id[id - 1];
++  return true;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_ENTRY_SPEC_H_
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index 39858c1..7039027 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -64,8 +64,10 @@ class AssemblerBase {
+ 
+   // apklayer patch (0103): marks the rel32 field of the `jmp rel32` just emitted (the last 4 bytes) as a chain site for guest pc
+   // `target_pc` (RelocationType::RelocChainSite).
+-  void MarkChainSite(uint64_t target_pc) {
+-    code_->AddRelocation(pc() - 4, RelocationType::RelocChainSite, pc(), static_cast<intptr_t>(target_pc));
++  // apklayer patch (0163): `facts` (an EntryFacts id, 0 = none) travels in bits 48..63 of the relocation data (a guest pc has 48 bits).
++  void MarkChainSite(uint64_t target_pc, uint16_t facts = 0) {
++    code_->AddRelocation(
++        pc() - 4, RelocationType::RelocChainSite, pc(), static_cast<intptr_t>(target_pc | (static_cast<uint64_t>(facts) << 48)));
+   }
+ 
+   // apklayer patch (0160): the code emitted so far holds a process-specific address no relocation names (never cached).
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index 12256e0..6561983 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -89,8 +89,10 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+       }
+       case RelocationType::RelocChainSite: {
+         // apklayer patch (0103): only remembered here, the code is not written yet; RegionChains::OnPublished attaches it to its region.
+-        PendingChainSites().push_back(
+-            PendingChainSite{const_cast<uint8_t*>(code) + rel.dst, static_cast<uint64_t>(rel.data)});
++        // apklayer patch (0163): bits 48..63 of the data are the exit's EntryFacts id.
++        PendingChainSites().push_back(PendingChainSite{const_cast<uint8_t*>(code) + rel.dst,
++                                                       static_cast<uint64_t>(rel.data) & 0x0000'ffff'ffff'ffffULL,
++                                                       static_cast<uint16_t>(static_cast<uint64_t>(rel.data) >> 48)});
+         break;
+       }
+       case RelocationType::RelocHostSymbol:
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 94790a9..d89e996 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -146,6 +146,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   if (params.enable_self_profiling) {
+     GenIncrementProfileCounter(translator.as(), params);
+   }
++  if (params.entry_facts.count != 0 && LiteConstPropEnabled()) translator.SeedEntryFacts(params.entry_facts);  // apklayer patch (0163)
+   translator.EmitTbiRegSetup();  // apklayer patch (0115): the TBI mask register, set at every region start (before the loop head)
+   if (loop_entry != nullptr) {
+     translator.EmitLoopHead(*loop_entry);
+@@ -222,6 +223,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   // still goes to the real next pc; the bytes between that pc and the callee are not executed by this region.
+   GuestAddr stop_pc = translator.GetInsnAddr();
+   if (translator.InlineCoverEnd() > stop_pc) stop_pc = translator.InlineCoverEnd();
++  if (params.live_in_out != nullptr) *params.live_in_out = translator.LiveInMask();  // apklayer patch (0163): the last pass written wins
+   return {translator.success(), stop_pc, translator.saw_self_back_edge(), loop_state};
+ }
+ 
+@@ -358,6 +360,11 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+     // version written to machine_code.
+     MachineCode probe_code;
+     auto probe = TranslatePass(start_pc, &probe_code, params, nullptr);
++    // apklayer patch (0163): a version specialised for entry facts is never looped (the facts do not hold at the loop head): the region is
++    // then not worth specialising and the attempt fails (the generic region stays what runs).
++    if (probe.success && probe.saw_self_back_edge && params.entry_facts.count != 0) {
++      return {false, start_pc};
++    }
+     if (probe.success && probe.saw_self_back_edge) {
+       MachineCode check_code;
+       auto check = TranslatePass(start_pc, &check_code, params, &probe.loop_entry);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+new file mode 100644
+index 0000000..1ad789f
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_entry_spec_tests.cc
+@@ -0,0 +1,135 @@
++// apklayer patch (0163): region entry-state cache. The fact algebra (base/entry_spec.h) and a region translated with entry facts seeded
++// (LiteTranslateParams::entry_facts): same results as the generic region whenever the facts hold, smaller code, and no version of a region
++// that loops (the facts would not hold at the loop head).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <initializer_list>
++#include <utility>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/entry_spec.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kCbzX1Fwd8 = 0xb4000041;   // cbz x1, .+8
++constexpr uint32_t kAddX0X0Imm1 = 0x91000400;  // add x0, x0, #1
++constexpr uint32_t kAddX0X0Imm2 = 0x91000800;  // add x0, x0, #2
++constexpr uint32_t kSubsX0X0Imm1 = 0xf1000400;  // subs x0, x0, #1
++constexpr uint32_t kBneBack1 = 0x54ffffe1;      // b.ne .-4
++
++EntryFacts Facts(std::initializer_list<std::pair<uint8_t, uint64_t>> list) {
++  EntryFacts facts;
++  for (const auto& entry : list) {
++    facts.slot[facts.count] = entry.first;
++    facts.value[facts.count] = entry.second;
++    facts.count++;
++  }
++  return facts;
++}
++
++TEST(EntrySpec0163Facts, InternGetImplyPrune) {
++  EntryFacts a = Facts({{1, 7}, {3, 0x1000}});
++  EntryFacts b = Facts({{1, 7}, {3, 0x1001}});
++  EXPECT_EQ(EntryFactsIntern(EntryFacts{}), 0);
++  const uint16_t id_a = EntryFactsIntern(a);
++  EXPECT_NE(id_a, 0);
++  EXPECT_EQ(id_a, EntryFactsIntern(a));
++  EXPECT_NE(id_a, EntryFactsIntern(b));
++  EntryFacts back;
++  ASSERT_TRUE(EntryFactsGet(id_a, &back));
++  EXPECT_EQ(back.count, 2);
++  EXPECT_EQ(back.slot[1], 3);
++  EXPECT_EQ(back.value[1], 0x1000u);
++  EXPECT_FALSE(EntryFactsGet(0, &back));
++
++  EXPECT_TRUE(EntryFactsImply(a, Facts({{3, 0x1000}})));
++  EXPECT_TRUE(EntryFactsImply(a, EntryFacts{}));
++  EXPECT_FALSE(EntryFactsImply(a, Facts({{3, 0x1001}})));  // same register, other value
++  EXPECT_FALSE(EntryFactsImply(a, Facts({{2, 7}})));       // other register
++  EXPECT_FALSE(EntryFactsImply(Facts({{1, 7}}), a));       // the site proves less than the key needs
++
++  EntryFacts pruned = EntryFactsPrune(a, 1u << 3);
++  EXPECT_EQ(pruned.count, 1);
++  EXPECT_EQ(pruned.slot[0], 3);
++  EXPECT_EQ(EntryFactsPrune(a, 0).count, 0);
++}
++
++class Arm64LiteEntrySpecTest : public ::testing::Test {
++ protected:
++  template <size_t N>
++  bool Translate(const uint32_t (&code)[N], const EntryFacts& facts, bool loops, HostCode* host, uint32_t* size) {
++    MachineCode machine_code;
++    const GuestAddr start = ToGuestAddr(code);
++    LiteTranslateParams params;
++    params.end_pc = start + N * 4;
++    params.allow_dispatch = false;
++    params.allow_in_region_loops = loops;
++    params.entry_facts = facts;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start, &machine_code, params);
++    if (!success) {
++      return false;
++    }
++    EXPECT_EQ(stop_pc, start + N * 4);
++    *size = machine_code.install_size();
++    *host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++    return true;
++  }
++
++  template <size_t N>
++  uint64_t Run(const uint32_t (&code)[N], HostCode host, uint64_t x0, uint64_t x1) {
++    state_ = {};
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = x1;
++    TestingRunGeneratedCode(&state_, host, ToGuestAddr(code) + N * 4);
++    return state_.cpu.x[0];
++  }
++
++  ThreadState state_{};
++};
++
++// cbz x1 with x1 known non-zero: the compare and the branch are gone, the result is what the generic region gives for that x1.
++TEST_F(Arm64LiteEntrySpecTest, SeededConstantFoldsBranchSameResult) {
++  static const uint32_t code[] = {kCbzX1Fwd8, kAddX0X0Imm1, kAddX0X0Imm2};
++  HostCode generic = nullptr;
++  HostCode spec = nullptr;
++  uint32_t generic_size = 0;
++  uint32_t spec_size = 0;
++  ASSERT_TRUE(Translate(code, EntryFacts{}, false, &generic, &generic_size));
++  ASSERT_TRUE(Translate(code, Facts({{1, 7}}), false, &spec, &spec_size));
++  EXPECT_LT(spec_size, generic_size);
++  EXPECT_EQ(Run(code, spec, 10, 7), 13u);
++  EXPECT_EQ(Run(code, generic, 10, 7), 13u);
++  EXPECT_EQ(Run(code, generic, 10, 0), 12u);  // the generic region stays right for every other caller
++}
++
++// x1 known zero takes the branch at translation time.
++TEST_F(Arm64LiteEntrySpecTest, SeededZeroTakesBranch) {
++  static const uint32_t code[] = {kCbzX1Fwd8, kAddX0X0Imm1, kAddX0X0Imm2};
++  HostCode spec = nullptr;
++  uint32_t spec_size = 0;
++  ASSERT_TRUE(Translate(code, Facts({{1, 0}}), false, &spec, &spec_size));
++  EXPECT_EQ(Run(code, spec, 10, 0), 12u);
++}
++
++// A region that branches back to its start is not specialised (the facts do not hold at the loop head).
++TEST_F(Arm64LiteEntrySpecTest, LoopingRegionRefusesFacts) {
++  static const uint32_t code[] = {kSubsX0X0Imm1, kBneBack1};
++  HostCode host = nullptr;
++  uint32_t size = 0;
++  EXPECT_TRUE(Translate(code, EntryFacts{}, true, &host, &size));
++  EXPECT_FALSE(Translate(code, Facts({{5, 1}}), true, &host, &size));
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index d905e84..0b8b245 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -319,7 +319,7 @@ void LiteTranslator::EmitExitDispatch(GuestAddr target, bool check_pending_signa
+ // address modulo 64.
+ // Not used (false) when links between regions are disabled by config, or the target is published as something the slot dispatch must
+ // keep serving (a wrapper, an interpreted entry): those keep EmitDirectDispatch.
+-bool LiteTranslator::EmitChainableExit(GuestAddr target) {
++bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts) {
+   if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
+       RegionChains::GetInstance()->QueryTarget(target) == RegionChains::TargetState::kOther) {
+     return false;
+@@ -334,7 +334,7 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target) {
+     as_.Nop(64 - (rel32_offset & 63));  // runs only on the fall-through path
+   }
+   as_.Jmp32(kEntryExitGeneratedCode);
+-  as_.MarkChainSite(target);
++  as_.MarkChainSite(target, facts);  // apklayer patch (0163)
+   return true;
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 220ba3d..d79be91 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -92,6 +92,37 @@ class LiteTranslator {
+ 
+   GuestAddr GetInsnAddr() const { return pc_; }
+ 
++  // apklayer patch (0163): the guest registers in `facts` hold these constants when the region is entered (a specialised version, see
++  // base/entry_spec.h): "known, not lazy" in the sense of lite_translator_constprop.inc (the register or its ThreadState slot really holds the
++  // value, the translator may also fold it). Call before the first instruction.
++  void SeedEntryFacts(const EntryFacts& facts) {
++    for (unsigned i = 0; i < facts.count; i++) {
++      if (facts.slot[i] < EntryFacts::kMaxSlot) {
++        const_known_[facts.slot[i]] = true;
++        const_lazy_[facts.slot[i]] = false;
++        const_val_[facts.slot[i]] = facts.value[i];
++      }
++    }
++  }
++  // Guest registers read (loaded from ThreadState) before any write in the code translated so far; a heuristic for pruning facts (a register
++  // missing here only means one fewer fact is seeded, never a wrong one).
++  uint32_t LiveInMask() const { return static_cast<uint32_t>(live_in_.to_ulong()); }
++  // The constants known right now, interned (entry_spec.h); 0 = none or the cache is off. Recorded in every chainable exit.
++  uint16_t CurrentExitFacts() const {
++    if (!const_known_.any() || !EntrySpecEnabled()) {
++      return 0;
++    }
++    EntryFacts facts;
++    for (unsigned i = 0; i < EntryFacts::kMaxSlot && facts.count < EntryFacts::kMax; i++) {
++      if (const_known_[i]) {
++        facts.slot[facts.count] = static_cast<uint8_t>(i);
++        facts.value[facts.count] = const_val_[i];
++        facts.count++;
++      }
++    }
++    return EntryFactsIntern(facts);
++  }
++
+   // apklayer patch (0113): the region driver calls this after IncrementInsnAddr for every instruction: counts it and, if the instruction was a
+   // followed forward B (Branch set follow_target_), moves the translation address to the target.
+   void AfterInsn() {
+@@ -115,6 +146,7 @@ class LiteTranslator {
+       } else {
+         if (is_new_mapping) {
+           int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
++          live_in_.set(reg);  // apklayer patch (0163)
+           as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
+         } else if (const_lazy_[reg]) {
+           MaterializeConst(reg);  // apklayer patch (0130): the register holds a constant that was never written to the host register
+@@ -126,6 +158,7 @@ class LiteTranslator {
+     if (Register cached = FindSpillLoad(reg); cached != no_register) return cached;
+     Register result = AllocTempReg();
+     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
++    live_in_.set(reg);  // apklayer patch (0163)
+     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+     NoteSpillLoad(reg, result);
+     return result;
+@@ -224,7 +257,7 @@ class LiteTranslator {
+   }
+ 
+   // apklayer patch (0103): the chainable form of ExitRegion's dispatch (false: not applicable, emit nothing).
+-  bool EmitChainableExit(GuestAddr target);
++  bool EmitChainableExit(GuestAddr target, uint16_t facts);  // apklayer patch (0163): facts = EntryFacts id at the exit
+   // apklayer patch (0118): the dispatch of ExitRegion through the low slot table (false: not applicable, nothing emitted).
+   bool EmitLowSlotDispatch(GuestAddr target);
+   // apklayer patch (0150): the end of an indirect exit (rax = target pc, registers stored): the patched inline cache in front of the generic
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index fd005d3..bf0db37 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -25,6 +25,7 @@
+ #include "berberis/base/chain_sites.h"  // apklayer patch (0103)
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 958a1d6..2f0dc14 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -160,6 +160,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   if (IsConfigFlagSet(kDisableRegMap)) {
+     params.enable_reg_mapping = false;
+   }
++  uint32_t live_in = 0;  // apklayer patch (0163)
++  const bool note_generic = EntrySpecEnabled() && RegionChains::IsActive();
++  if (note_generic) params.live_in_out = &live_in;
+   auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
+ 
+   size_t size = stop_pc - pc;
+@@ -175,6 +178,10 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     if (piece.code == kNullHostCodeAddr) {
+       return {false, {}, 0, {}};
+     }
++    if (note_generic) {  // apklayer patch (0163)
++      RegionChains::GetInstance()->NoteGeneric(
++          pc, piece.code, live_in, params.enable_self_profiling ? params.counter_location : nullptr, params.allow_in_region_loops);
++    }
+     return {true, piece, size, kLiteTranslated};
+     // endregion
+   }
+@@ -198,6 +205,10 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     return {false, {}, 0, {}};
+   }
+   // endregion
++  if (note_generic) {  // apklayer patch (0163)
++    RegionChains::GetInstance()->NoteGeneric(
++        pc, range_piece.code, live_in, params.enable_self_profiling ? params.counter_location : nullptr, params.allow_in_region_loops);
++  }
+   return {true, range_piece, size, kLiteTranslated};
+ }
+ 
+@@ -510,6 +521,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+                         ? (unsigned long)(g_translation_stats.total_jit_insns / g_translation_stats.jit_successes)
+                         : 0UL);
+   }
++  EntrySpecDrain();  // apklayer patch (0163)
+ }
+ 
+ // apklayer patch (0140): speculative translation of the region at pc on the background worker thread (see speculative_translate.h). The same steps
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+index cb3923c..19c6c76 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/region_chain.h
+@@ -50,13 +50,16 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <map>
++#include <iterator>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ #include <unordered_map>
+ #include <vector>
+ 
+ #include "berberis/base/chain_sites.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/entry_spec.h"  // apklayer patch (0163)
+ #include "berberis/base/exec_region.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntryExitGeneratedCode
+@@ -78,6 +81,8 @@ class RegionChains {
+     uint64_t unchains = 0;  // patches back to the dispatcher exit
+     uint64_t refused = 0;   // a chain that could not be made (out of rel32 range, no write alias, cache line)
+     uint64_t live = 0;      // sites chained now
++    uint64_t spec_versions = 0;  // apklayer patch (0163): specialised versions published
++    uint64_t spec_chains = 0;    // apklayer patch (0163): chains made to a specialised version
+   };
+ 
+   static RegionChains* GetInstance() {
+@@ -158,6 +163,7 @@ class RegionChains {
+     // 2. This region is now what `pc` runs.
+     published_[pc] = Published{guest_size, chainable, code};
+     if (guest_size > max_published_size_) max_published_size_ = guest_size;
++    ForgetSpecs(pc);  // apklayer patch (0163): the versions specialised from the previous generic code do not belong to this one
+     // 3. Sites waiting for pc (or chained to a region this one replaces), and the new sites to published targets.
+     auto waiting = by_target_.find(pc);
+     if (waiting != by_target_.end()) {
+@@ -187,6 +193,7 @@ class RegionChains {
+     }
+     pending.resize(kept);
+     if (published_.erase(pc) != 0) {
++      ForgetSpecs(pc);  // apklayer patch (0163)
+       auto waiting = by_target_.find(pc);
+       if (waiting != by_target_.end()) {
+         Apply(&waiting->second);
+@@ -223,6 +230,24 @@ class RegionChains {
+         ++it;
+       }
+     }
++    // apklayer patch (0163): specialised versions whose guest span overlaps are dead (their sites went with the sources above); the sites that
++    // were chained to them go to the generic code, or to another version.
++    for (auto it = specs_.begin(); it != specs_.end();) {
++      auto& versions = it->second;
++      bool changed = false;
++      for (size_t i = 0; i < versions.size();) {
++        if (Overlaps(it->first, versions[i].guest_size, start, end)) {
++          versions.erase(versions.begin() + i);
++          changed = true;
++        } else {
++          i++;
++        }
++      }
++      if (changed) {
++        gone.push_back(it->first);
++      }
++      it = versions.empty() ? specs_.erase(it) : std::next(it);
++    }
+     for (GuestAddr pc : gone) {
+       auto waiting = by_target_.find(pc);
+       if (waiting != by_target_.end()) {
+@@ -288,10 +313,109 @@ class RegionChains {
+     return false;
+   }
+ 
++  // ---- apklayer patch (0163): region entry-state cache ----
++  static constexpr unsigned kMaxSpecVersions = 2;               // per guest pc, besides the generic code
++  static constexpr uint64_t kSpecBudgetBytes = 16ull << 20;    // host code of all specialised versions together (cumulative)
++
++  struct SpecJob {
++    GuestAddr pc = 0;
++    EntryFacts key;           // the facts to seed (the site's facts restricted to what the region reads)
++    uint16_t key_id = 0;
++    HostCodeAddr generic_code = 0;
++    uint32_t* counter = nullptr;  // the generic region's hotness counter (nullptr = settled lite code, no profiling)
++    bool loops = false;           // the generic region was translated with in-region loops allowed
++  };
++
++  // The generic lite code just built for `pc` at `code`: the guest registers it reads before writing (bit i = slot i) and its hotness counter.
++  // Called before publication; a note whose code is not what is published at `pc` later is ignored.
++  void NoteGeneric(GuestAddr pc, HostCodeAddr code, uint32_t live_in, uint32_t* counter, bool loops) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    generics_[pc] = Generic{code, live_in, counter, loops};
++  }
++
++  // The next specialisation to build (false: none). Skips what is stale, useless or over the limits. The caller translates it OUTSIDE every
++  // lock and reports through OnSpecPublished.
++  bool TakeSpecJob(SpecJob* job) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    while (!requests_.empty()) {
++      const SpecRequest request = requests_.back();
++      requests_.pop_back();
++      if (spec_bytes_ >= kSpecBudgetBytes) {
++        requests_.clear();
++        return false;
++      }
++      auto pub = published_.find(request.pc);
++      auto gen = generics_.find(request.pc);
++      if (pub == published_.end() || !pub->second.chainable || gen == generics_.end() || gen->second.code != pub->second.code) {
++        continue;
++      }
++      auto versions = specs_.find(request.pc);
++      if (versions != specs_.end() && versions->second.size() >= kMaxSpecVersions) {
++        continue;
++      }
++      EntryFacts site_facts;
++      if (!EntryFactsGet(request.facts, &site_facts)) {
++        continue;
++      }
++      const EntryFacts key = EntryFactsPrune(site_facts, gen->second.live_in);
++      const uint16_t key_id = EntryFactsIntern(key);
++      if (key_id == 0 || HasVersion(request.pc, key_id)) {
++        continue;
++      }
++      job->pc = request.pc;
++      job->key = key;
++      job->key_id = key_id;
++      job->generic_code = pub->second.code;
++      job->counter = gen->second.counter;
++      job->loops = gen->second.loops;
++      return true;
++    }
++    return false;
++  }
++
++  // The version for `job` was installed at [code, code + host_size) (its guest span is guest_size bytes). False: refused (the generic code
++  // changed meanwhile, limit reached); the code is then never entered. Called WITHOUT the cache lock (the translating thread), so the checks
++  // are repeated here under the registry mutex: OnPublished/OnInvalidated of the generic code take the same mutex.
++  bool OnSpecPublished(const SpecJob& job, uint32_t guest_size, HostCodeAddr code, uint32_t host_size) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::vector<SitePtr> fresh;
++    CollectFresh(code, host_size, &fresh);  // the sites of the new code are its own either way; dead ones are never patched
++    auto pub = published_.find(job.pc);
++    auto& versions = specs_[job.pc];
++    const bool ok = pub != published_.end() && pub->second.chainable && pub->second.code == job.generic_code &&
++                    versions.size() < kMaxSpecVersions && !HasVersion(job.pc, job.key_id);
++    if (!ok) {
++      if (versions.empty()) specs_.erase(job.pc);
++      return false;
++    }
++    versions.push_back(Spec{job.key_id, guest_size, code});
++    spec_bytes_ += host_size;
++    stats_.spec_versions++;
++    if (!fresh.empty()) {
++      Source& source = sources_.emplace(job.pc, Source{})->second;
++      source.guest_size = guest_size;
++      if (guest_size > max_source_size_) max_source_size_ = guest_size;
++      for (auto& site : fresh) {
++        source.sites.push_back(site);
++        by_target_[site->target].push_back(site);
++        stats_.sites++;
++      }
++    }
++    auto waiting = by_target_.find(job.pc);
++    if (waiting != by_target_.end()) {
++      Apply(&waiting->second);
++    }
++    for (auto& site : fresh) {
++      Apply(site.get());
++    }
++    return true;
++  }
++
+  private:
+   struct Site {
+     uint8_t* disp = nullptr;  // the rel32 field, exec address
+     GuestAddr target = 0;
++    uint16_t facts = 0;  // apklayer patch (0163): EntryFacts id at the exit (0 = none)
+     int32_t orig_disp = 0;  // the dispatcher exit's displacement, written back by an unchain
+     HostCodeAddr chained_to = 0;
+     bool chained = false;
+@@ -310,8 +434,98 @@ class RegionChains {
+     std::vector<SitePtr> sites;
+   };
+ 
++  // apklayer patch (0163)
++  struct Spec {
++    uint16_t key_id;
++    uint32_t guest_size;
++    HostCodeAddr code;
++  };
++  struct Generic {
++    HostCodeAddr code;
++    uint32_t live_in;
++    uint32_t* counter;
++    bool loops;
++  };
++  struct SpecRequest {
++    GuestAddr pc;
++    uint16_t facts;
++  };
++
+   RegionChains() = default;
+ 
++  // Step 1 of a publication: the pending sites of this thread inside [code, code + host_size) become `fresh` (only real `jmp rel32` to the
++  // dispatcher exit); the others stay pending (another install of this thread, not published yet).
++  void CollectFresh(HostCodeAddr code, uint32_t host_size, std::vector<SitePtr>* fresh) {
++    auto& pending = PendingChainSites();
++    const uintptr_t begin = code;
++    const uintptr_t end = begin + host_size;
++    size_t kept = 0;
++    for (size_t i = 0; i < pending.size(); i++) {
++      const uintptr_t addr = reinterpret_cast<uintptr_t>(pending[i].disp);
++      if (begin <= addr && addr + 4 <= end) {
++        auto site = std::make_shared<Site>();
++        site->disp = pending[i].disp;
++        site->target = pending[i].target_pc;
++        site->facts = pending[i].facts;  // apklayer patch (0163)
++        std::memcpy(&site->orig_disp, site->disp, sizeof(int32_t));  // the dispatcher exit's rel32, as installed
++        // Only a real `jmp rel32` that goes to the dispatcher exit is a site (a stale pending entry of code that was never published, in
++        // memory that was reused, must never be patched).
++        const int64_t exit_disp = static_cast<int64_t>(kEntryExitGeneratedCode) - (static_cast<int64_t>(addr) + 4);
++        if (site->disp[-1] == 0xe9 && site->orig_disp == exit_disp) {
++          fresh->push_back(site);
++        }
++      } else {
++        pending[kept++] = pending[i];
++      }
++    }
++    pending.resize(kept);
++    if (pending.size() > 4096) {
++      pending.clear();  // installs that were never published: not worth keeping
++    }
++  }
++
++  bool HasVersion(GuestAddr pc, uint16_t key_id) const {
++    auto it = specs_.find(pc);
++    if (it == specs_.end()) return false;
++    for (const Spec& spec : it->second) {
++      if (spec.key_id == key_id) return true;
++    }
++    return false;
++  }
++
++  // The generic code of `pc` was (re)published or discarded: its specialised versions go (their sites stay chained until Apply sends them
++  // to the new code; the code itself is never freed) and its requests may be made again. Needs mutex_.
++  void ForgetSpecs(GuestAddr pc) {
++    specs_.erase(pc);
++    asked_.erase(asked_.lower_bound(uint64_t{pc} << 16), asked_.upper_bound((uint64_t{pc} << 16) | 0xffff));
++  }
++
++  // The code a site with facts enters: the first version of its target whose key the facts imply, else `generic`. Asks for a version when
++  // there is none yet (one request per pc and fact set). Needs mutex_.
++  HostCodeAddr ChooseTarget(const Site* site, HostCodeAddr generic) {
++    if (site->facts == 0 || !EntrySpecEnabled()) {
++      return generic;
++    }
++    EntryFacts site_facts;
++    if (!EntryFactsGet(site->facts, &site_facts)) {
++      return generic;
++    }
++    auto it = specs_.find(site->target);
++    if (it != specs_.end()) {
++      for (const Spec& spec : it->second) {
++        EntryFacts key;
++        if (EntryFactsGet(spec.key_id, &key) && EntryFactsImply(site_facts, key)) {
++          return spec.code;
++        }
++      }
++    }
++    const uint64_t asked_key = (uint64_t{site->target} << 16) | site->facts;
++    if (requests_.size() < 256 && asked_.size() < 65536 && spec_bytes_ < kSpecBudgetBytes && asked_.insert(asked_key).second) {
++      requests_.push_back(SpecRequest{site->target, site->facts});
++    }
++    return generic;
++  }
++
+   static GuestAddr Below(GuestAddr start, uint32_t size) { return start > size ? start - size : 0; }
+ 
+   static bool Overlaps(GuestAddr pc, uint32_t size, GuestAddr start, GuestAddr end) {
+@@ -335,7 +549,7 @@ class RegionChains {
+   void Apply(Site* site) {
+     auto it = published_.find(site->target);
+     if (it != published_.end() && it->second.chainable) {
+-      const HostCodeAddr code = it->second.code;
++      const HostCodeAddr code = ChooseTarget(site, it->second.code);  // apklayer patch (0163): a version specialised for the site's facts
+       if (site->chained && site->chained_to == code) {
+         return;
+       }
+@@ -346,6 +560,7 @@ class RegionChains {
+         site->chained = true;
+         site->chained_to = code;
+         stats_.chains++;
++        if (code != it->second.code) stats_.spec_chains++;
+         return;
+       }
+       stats_.refused++;  // fall through: a site chained to older code must not stay there
+@@ -377,6 +592,12 @@ class RegionChains {
+   std::unordered_map<GuestAddr, std::vector<SitePtr>> by_target_;  // target pc -> sites going there
+   uint32_t max_published_size_ = 0;
+   uint32_t max_source_size_ = 0;
++  // apklayer patch (0163): region entry-state cache.
++  std::map<GuestAddr, std::vector<Spec>> specs_;     // pc -> specialised versions (<= kMaxSpecVersions), reachable only through chain sites
++  std::unordered_map<GuestAddr, Generic> generics_;  // pc -> the generic lite code last built there
++  std::vector<SpecRequest> requests_;                // versions asked for by Apply, taken by TakeSpecJob
++  std::set<uint64_t> asked_;                         // (pc << 16 | facts id) already requested
++  uint64_t spec_bytes_ = 0;                          // host bytes of all versions installed so far
+ };
+ 
+ // apklayer patch (0150): the miss path of an indirect inline cache calls this (SysV ABI) with the missed guest pc and the site's entry. It

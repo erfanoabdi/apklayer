@@ -1,0 +1,463 @@
+From e0f33c737784c17c4408ed56a6d7977b7e5a40ed Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:13 +0100
+Subject: [PATCH] 0115
+
+---
+ .../arm64_to_x86_64/allocator.h               |  65 ++++++-
+ .../arm64_to_x86_64/lite_translate_region.cc  |   1 +
+ .../lite_translate_region_exec_tests.cc       | 172 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |  12 ++
+ .../arm64_to_x86_64/lite_translator.h.rej     |   9 +
+ .../lite_translator_integer_ctrl.inc          |  80 +++++++-
+ 6 files changed, 330 insertions(+), 9 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index 9163aa9..a61a349 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -18,9 +18,13 @@
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_ALLOCATOR_H_
+ 
+ #include <algorithm>  // std::max
++#include <atomic>     // apklayer patch (0115)
++#include <cstring>    // apklayer patch (0115): strcmp
+ #include <optional>
++#include <type_traits>  // apklayer patch (0115)
+ 
+ #include "berberis/assembler/x86_64.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (0115): ConfigStr
+ #include "berberis/base/dependent_false.h"
+ 
+ namespace berberis {
+@@ -76,6 +80,36 @@ static_assert(
+     }(),
+     "allocatable GP pool must exclude rax (guest PC), rbp (ThreadState ptr), and rsp (host stack)");
+ 
++// apklayer patch (0115): the lite tier keeps the constant 0x00FFFFFFFFFFFFFF (the TBI mask: top byte cleared) in one host register for the
++// whole region, so masking a guest pointer is `mov t,base; and t,reg` instead of `mov; shl 8; shr 8`. The register is taken OUT of the
++// allocatable pool above (the array itself is unchanged): r15, index 11, callee-saved, hard-coded nowhere else in the lite translator.
++// Cost: the pool has 12 registers, so with the 6 reserved temporaries at most 6 guest registers are mapped (was 7); the temp order is
++// kept (rdx first, then r14..r10), which the CASP code (rdx = ApplyTbi's temp, five more temps that are none of rbx/rcx/rdx) relies on.
++// LiteTbiRegMode(): 0 = off (the 13-register pool, shifts); 1 = on, no mask cache; 2 = on with the per-region mask cache (default).
++// BERBERIS_LITE_TBI_REG / berberis.lite_tbi_reg: "off" = 0, "nocache" = 1, anything else or unset = 2.
++inline constexpr x86_64::Assembler::Register kLiteTbiReg = x86_64::Assembler::r15;
++inline constexpr unsigned kLiteTbiPoolIndex = 11;
++static_assert(kAllocatableRegisters<x86_64::Assembler::Register>[kLiteTbiPoolIndex] == kLiteTbiReg,
++              "the TBI mask register is the pool entry at kLiteTbiPoolIndex (r15)");
++
++inline std::atomic<int> g_lite_tbi_reg_test_mode{-1};  // >= 0 overrides the configuration (tests only)
++
++inline void SetLiteTbiRegModeForTesting(int mode) { g_lite_tbi_reg_test_mode.store(mode); }
++
++inline int LiteTbiRegMode() {
++  int test_mode = g_lite_tbi_reg_test_mode.load(std::memory_order_relaxed);
++  if (test_mode >= 0) return test_mode;
++  static const int mode = []() -> int {
++    static const ConfigStr config("BERBERIS_LITE_TBI_REG", "berberis.lite_tbi_reg");
++    const char* str = config.get();
++    if (str == nullptr) return 2;
++    if (strcmp(str, "off") == 0 || strcmp(str, "0") == 0) return 0;
++    if (strcmp(str, "nocache") == 0 || strcmp(str, "1") == 0) return 1;
++    return 2;
++  }();
++  return mode;
++}
++
+ template <>
+ inline constexpr x86_64::Assembler::XMMRegister
+     kAllocatableRegisters<x86_64::Assembler::XMMRegister>[] = {x86_64::Assembler::xmm0,
+@@ -121,26 +155,45 @@ class Allocator {
+     // std::max(temp_regs_allocated, kReservedTempRegs): temps live right now
+     // (mid-instruction) may already reach below the reserve line; never hand
+     // out a register a live temp occupies.
+-    if (regs_allocated_ + std::max(temp_regs_allocated, kReservedTempRegs) >= kNumRegister) {
++    if (regs_allocated_ + std::max(temp_regs_allocated, kReservedTempRegs) >= num_registers_) {
+       return std::nullopt;
+     }
+-    return std::optional<RegType>(kAllocatableRegisters<RegType>[regs_allocated_++]);
++    return std::optional<RegType>(Reg(regs_allocated_++));
+   }
+ 
+   std::optional<RegType> AllocTemp() {
+-    if (regs_allocated_ + temp_regs_allocated >= kNumRegister) {
++    if (regs_allocated_ + temp_regs_allocated >= num_registers_) {
+       return std::nullopt;
+     }
+-    auto res = std::optional<RegType>(
+-        kAllocatableRegisters<RegType>[kNumRegister - 1 - temp_regs_allocated]);
++    auto res = std::optional<RegType>(Reg(num_registers_ - 1 - temp_regs_allocated));
+     temp_regs_allocated++;
+     return res;
+   }
+ 
+   void FreeTemps() { temp_regs_allocated = 0; }
+ 
++  // apklayer patch (0115): true when kLiteTbiReg is not handed out (the lite translator then keeps the TBI mask in it).
++  bool tbi_reg_reserved() const { return reserved_index_ != kNoIndex; }
++
+  private:
+-  inline static const uint32_t kNumRegister = std::size(kAllocatableRegisters<RegType>);
++  static constexpr uint32_t kNoIndex = ~0u;
++
++  // apklayer patch (0115): the GP pool without kLiteTbiReg when LiteTbiRegMode() != 0, read once per allocator (= per translation).
++  static uint32_t ReservedIndex() {
++    if constexpr (std::is_same_v<RegType, x86_64::Assembler::Register>) {
++      return LiteTbiRegMode() != 0 ? kLiteTbiPoolIndex : kNoIndex;
++    } else {
++      return kNoIndex;
++    }
++  }
++
++  // Logical pool index (0 .. num_registers_ - 1) to the register: entries from the reserved one on shift down by one.
++  RegType Reg(uint32_t i) const {
++    return kAllocatableRegisters<RegType>[(reserved_index_ != kNoIndex && i >= reserved_index_) ? i + 1 : i];
++  }
++
++  uint32_t reserved_index_ = ReservedIndex();
++  uint32_t num_registers_ = std::size(kAllocatableRegisters<RegType>) - (reserved_index_ != kNoIndex ? 1 : 0);
+ 
+   uint32_t regs_allocated_ = 0;
+   uint32_t temp_regs_allocated = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index d430415..fdae4b4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -75,6 +75,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   if (params.enable_self_profiling) {
+     GenIncrementProfileCounter(translator.as(), params);
+   }
++  translator.EmitTbiRegSetup();  // apklayer patch (0115): the TBI mask register, set at every region start (before the loop head)
+   if (loop_entry != nullptr) {
+     translator.EmitLoopHead(*loop_entry);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 4399d39..33b1949 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "arm64_to_x86_64/allocator.h"  // apklayer patch (0115): Allocator, LiteTbiRegMode (UNVERIFIED include path)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -51022,6 +51023,177 @@ TEST_F(Arm64LiteTranslateRegionTest, PairAndOffsetAccessJitVsExpected) {
+   EXPECT_EQ(state_.cpu.sp, ToGuestAddr(buf + 64));
+ }
+ 
++// apklayer patch (0115): the TBI mask register (r15) and the per-region masked-base cache. Every test runs the sequence in all three modes
++// (0 = shifts and the 13-register pool, 1 = mask register, 2 = mask register and cache) and compares with the interpreter and, for the
++// tagged pointers, with the expected untagged access. SetLiteTbiRegModeForTesting changes the mode only between translations.
++struct ScopedLiteTbiRegMode {
++  explicit ScopedLiteTbiRegMode(int mode) { SetLiteTbiRegModeForTesting(mode); }
++  ~ScopedLiteTbiRegMode() { SetLiteTbiRegModeForTesting(-1); }
++};
++
++TEST(LiteAllocatorTbiRegTest, MaskRegisterIsOutOfThePoolAndTempOrderIsKept) {
++  using Reg = x86_64::Assembler::Register;
++  {
++    ScopedLiteTbiRegMode mode(2);
++    Allocator<Reg> mapped;
++    EXPECT_TRUE(mapped.tbi_reg_reserved());
++    int count = 0;
++    while (auto r = mapped.Alloc()) {
++      EXPECT_NE(r.value(), kLiteTbiReg);
++      count++;
++    }
++    EXPECT_EQ(count, 6);  // 12 registers minus 6 reserved temporaries
++    Allocator<Reg> temps;
++    const Reg expected[] = {x86_64::Assembler::rdx, x86_64::Assembler::r14, x86_64::Assembler::r13,
++                            x86_64::Assembler::r12, x86_64::Assembler::r11, x86_64::Assembler::r10};
++    for (Reg want : expected) {  // the CASP code needs: first temp rdx, the next five none of rbx/rcx/rdx
++      auto r = temps.AllocTemp();
++      ASSERT_TRUE(r.has_value());
++      EXPECT_EQ(r.value(), want);
++    }
++    int more = 0;
++    while (auto r = temps.AllocTemp()) {
++      EXPECT_NE(r.value(), kLiteTbiReg);
++      more++;
++    }
++    EXPECT_EQ(6 + more, 12);
++  }
++  {
++    ScopedLiteTbiRegMode mode(0);
++    Allocator<Reg> mapped;
++    EXPECT_FALSE(mapped.tbi_reg_reserved());
++    int count = 0;
++    while (mapped.Alloc()) count++;
++    EXPECT_EQ(count, 7);  // the old pool
++    Allocator<Reg> temps;
++    auto first = temps.AllocTemp();
++    ASSERT_TRUE(first.has_value());
++    EXPECT_EQ(first.value(), x86_64::Assembler::rdx);
++    auto second = temps.AllocTemp();
++    ASSERT_TRUE(second.has_value());
++    EXPECT_EQ(second.value(), kLiteTbiReg);  // r15 is an ordinary temporary again
++  }
++}
++
++// Loads, stores and pairs through bases with every interesting top byte, x0 the base: LDR, LDP, LDRB, STR, STP.
++TEST_F(Arm64LiteTranslateRegionTest, TbiRegTaggedBaseAllModes) {
++  static const uint32_t code[] = {
++      0xF9400001,  // ldr x1, [x0]
++      0xA9410C02,  // ldp x2, x3, [x0, #16]
++      0x39400406,  // ldrb w6, [x0, #1]
++      0xF9001007,  // str x7, [x0, #32]
++      0xA9029404,  // stp x4, x5, [x0, #40]
++  };
++  for (int mode : {0, 1, 2}) {
++    ScopedLiteTbiRegMode scoped(mode);
++    for (uint64_t tag : {0x00ull, 0x01ull, 0x55ull, 0x7full, 0x80ull, 0xaaull, 0xffull}) {
++      alignas(16) uint8_t jit_buf[64];
++      alignas(16) uint8_t ref_buf[64];
++      for (int i = 0; i < 64; i++) jit_buf[i] = ref_buf[i] = static_cast<uint8_t>(0x10 + i * 7);
++      auto setup = [&](uint8_t* buf) {
++        for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++        state_.cpu.x[0] = reinterpret_cast<uint64_t>(buf) | (tag << 56);
++        state_.cpu.x[4] = 0x0123456789abcdefull;
++        state_.cpu.x[5] = 0xfedcba9876543210ull;
++        state_.cpu.x[7] = 0xa5a5a5a5c3c3c3c3ull;
++      };
++      setup(jit_buf);
++      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code))) << "mode " << mode << " tag " << std::hex << tag;
++      uint64_t j_x[8];
++      for (int i = 0; i < 8; i++) j_x[i] = state_.cpu.x[i];
++      setup(ref_buf);
++      state_.cpu.insn_addr = ToGuestAddr(code);
++      for (size_t k = 0; k < sizeof(code) / sizeof(code[0]); k++) InterpretInsn(&state_);
++      EXPECT_EQ(j_x[0] >> 56, tag) << "the base keeps its tag, mode " << mode;
++      for (int i = 1; i < 8; i++) EXPECT_EQ(j_x[i], state_.cpu.x[i]) << "x" << i << " mode " << mode << " tag " << std::hex << tag;
++      EXPECT_EQ(0, std::memcmp(jit_buf, ref_buf, sizeof(jit_buf))) << "mode " << mode << " tag " << std::hex << tag;
++      EXPECT_EQ(j_x[6], uint64_t{0x10 + 7 * 1}) << "mode " << mode << " tag " << std::hex << tag;  // ldrb w6, [x0, #1]
++    }
++  }
++}
++
++// The mask cache: x0 is used four times as a base (the third use fills the cache, the fourth reads it), is then redefined by ADD (the
++// cache must not serve the old masked value), used again four times, then replaced by a different tagged pointer through MOV x0, x9 (the
++// cache must not serve the first buffer's address) and used four times more. Registers x0-x16 exceed the mapping pool, so spills mix in.
++TEST_F(Arm64LiteTranslateRegionTest, TbiRegMaskCacheInvalidatedByWrites) {
++  static const uint32_t code[] = {
++      0xF9400001,  // ldr x1, [x0]
++      0xF9400402,  // ldr x2, [x0, #8]
++      0xF9400803,  // ldr x3, [x0, #16]        (third use: cache fill)
++      0xF9400C04,  // ldr x4, [x0, #24]        (cache hit)
++      0xF9001007,  // str x7, [x0, #32]        (cache hit, a store)
++      0xA9429805,  // ldp x5, x6, [x0, #40]    (cache hit, a pair)
++      0x91010000,  // add x0, x0, #64          (x0 redefined: cache invalid)
++      0xF9400008,  // ldr x8, [x0]
++      0xF940040A,  // ldr x10, [x0, #8]
++      0xF940080B,  // ldr x11, [x0, #16]       (fill again)
++      0xF9400C0C,  // ldr x12, [x0, #24]       (hit)
++      0xAA0903E0,  // mov x0, x9               (x0 = another tagged buffer: cache invalid)
++      0xF940000D,  // ldr x13, [x0]
++      0xF940040E,  // ldr x14, [x0, #8]
++      0xF940080F,  // ldr x15, [x0, #16]
++      0xF9400C10,  // ldr x16, [x0, #24]
++  };
++  for (int mode : {0, 1, 2}) {
++    ScopedLiteTbiRegMode scoped(mode);
++    for (uint64_t tag : {0x00ull, 0x5aull, 0xb5ull, 0xffull}) {
++      alignas(16) uint8_t jit_buf[128], ref_buf[128], jit_buf2[64], ref_buf2[64];
++      for (int i = 0; i < 128; i++) jit_buf[i] = ref_buf[i] = static_cast<uint8_t>(0x30 + i * 5);
++      for (int i = 0; i < 64; i++) jit_buf2[i] = ref_buf2[i] = static_cast<uint8_t>(0xe0 - i * 3);
++      auto setup = [&](uint8_t* buf, uint8_t* buf2) {
++        for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++        state_.cpu.x[0] = reinterpret_cast<uint64_t>(buf) | (tag << 56);
++        state_.cpu.x[7] = 0x1122334455667788ull;
++        state_.cpu.x[9] = reinterpret_cast<uint64_t>(buf2) | ((tag ^ 0xffull) << 56);
++      };
++      setup(jit_buf, jit_buf2);
++      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code))) << "mode " << mode << " tag " << std::hex << tag;
++      uint64_t j_x[17];
++      for (int i = 0; i < 17; i++) j_x[i] = state_.cpu.x[i];
++      setup(ref_buf, ref_buf2);
++      state_.cpu.insn_addr = ToGuestAddr(code);
++      for (size_t k = 0; k < sizeof(code) / sizeof(code[0]); k++) InterpretInsn(&state_);
++      for (int i = 0; i < 17; i++) {
++        // the pointers themselves differ between the two buffers' addresses: compare the data registers and the tags
++        if (i == 0 || i == 9) {
++          EXPECT_EQ(j_x[i] >> 56, state_.cpu.x[i] >> 56) << "x" << i << " tag, mode " << mode << " tag " << std::hex << tag;
++        } else {
++          EXPECT_EQ(j_x[i], state_.cpu.x[i]) << "x" << i << " mode " << mode << " tag " << std::hex << tag;
++        }
++      }
++      EXPECT_EQ(0, std::memcmp(jit_buf, ref_buf, sizeof(jit_buf))) << "mode " << mode << " tag " << std::hex << tag;
++      EXPECT_EQ(0, std::memcmp(jit_buf2, ref_buf2, sizeof(jit_buf2))) << "mode " << mode << " tag " << std::hex << tag;
++      uint64_t w;
++      std::memcpy(&w, jit_buf + 32, 8);
++      EXPECT_EQ(w, 0x1122334455667788ull) << "the store through the cached mask, mode " << mode << " tag " << std::hex << tag;
++    }
++  }
++}
++
++// A region that loops back to its start keeps the mask register (set before the loop head) and refills the cache in every iteration:
++// x0 walks a tagged buffer with a post-incremented base and a counter, x1 sums the loaded bytes.
++TEST_F(Arm64LiteTranslateRegionTest, TbiRegSurvivesInRegionLoop) {
++  static const uint32_t code[] = {
++      0x38401402,  // ldrb w2, [x0], #1        (post-index: the base is written every iteration)
++      0x8B020021,  // add x1, x1, x2
++      0xF1000463,  // subs x3, x3, #1
++      0x54FFFFA1,  // b.ne -12  (back to the ldrb)
++  };
++  for (int mode : {0, 1, 2}) {
++    ScopedLiteTbiRegMode scoped(mode);
++    alignas(16) uint8_t buf[32];
++    for (int i = 0; i < 32; i++) buf[i] = static_cast<uint8_t>(i + 1);
++    for (uint64_t tag : {0x00ull, 0xc3ull}) {
++      for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++      state_.cpu.x[0] = reinterpret_cast<uint64_t>(buf) | (tag << 56);
++      state_.cpu.x[3] = 32;
++      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code))) << "mode " << mode;
++      EXPECT_EQ(state_.cpu.x[1], uint64_t{32 * 33 / 2}) << "mode " << mode << " tag " << std::hex << tag;
++      EXPECT_EQ(state_.cpu.x[0], (reinterpret_cast<uint64_t>(buf) + 32) | (tag << 56)) << "mode " << mode;
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 3b18e17..50f3147 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -821,6 +821,18 @@ class LiteTranslator {
+     bool fp_dirty;
+   };
+   std::vector<RecoveryExit> recovery_exits_;
++  // apklayer patch (0115): the TBI mask register (kLiteTbiReg) holds 0x00FFFFFFFFFFFFFF from EmitTbiRegSetup on (region entry); without it
++  // ApplyTbi falls back to the shifts. tbi_cache_: one permanently allocated register holding the masked value of a guest register that
++  // is mapped to a host register, valid until that guest register is written (SetReg) and for the rest of the region (no join points).
++  bool tbi_reg_ready_ = false;
++  bool tbi_cache_enabled_ = false;
++  static constexpr unsigned kTbiCacheMinUses = 2;  // masked uses of a base before the third one is cached
++  struct TbiCacheEntry {
++    int slot = -1;
++    Register reg = no_register;
++  };
++  TbiCacheEntry tbi_cache_[1];
++  uint8_t tbi_uses_[kNumSlots] = {};
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
+new file mode 100644
+index 0000000..e0134e8
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h.rej
+@@ -0,0 +1,9 @@
++--- cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+++++ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++@@ -152,5 +164,6 @@
++     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
++     // bail early if already in error state (e.g. from Undefined())
++     if (!success()) return;
+++    TbiInvalidate(reg);  // apklayer patch (0115): a cached masked copy of this register is stale from here on
++     if (IsRegMappingEnabled()) {
++       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index f87e4e5..001074c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -534,7 +534,14 @@
+   // reach the top byte, so a base that is a temporary GetSp() loaded or AddImm() derived from one in this guest instruction needs no mask:
+   // saves a register move and two shifts (which also write the flags) on every stack access. LoadUntagged/StoreUntagged only read
+   // their base, so the temporary itself is used. Any other base still goes through ApplyTbi.
+-  Register ApplyTbiUnlessSp(Register base) { return IsSpTemp(base) ? base : ApplyTbi(base); }
++  // apklayer patch (0115): a base that is a mapped guest register used for its third (or later) masked access since it was last
++  // written uses the cached masked copy (TbiCachedMask), so the base is masked once per region and write. The result is read-only,
++  // like the SP temporary's. ApplyTbi itself (atomics, exclusives, CASP, which rely on it allocating a fresh temp) never returns a cache.
++  Register ApplyTbiUnlessSp(Register base) {
++    if (IsSpTemp(base)) return base;
++    if (Register cached = TbiCachedMask(base); cached != no_register) return cached;
++    return ApplyTbi(base);
++  }
+ 
+   void NoteSpTemp(Register reg) { sp_temps_[sp_temps_next_++ % kSpTemps] = reg; }
+ 
+@@ -549,11 +556,78 @@
+     for (Register& sp : sp_temps_) sp = no_register;
+   }
+ 
++  // apklayer patch (0115): region entry code. Loads the TBI mask into kLiteTbiReg (r15, outside the allocatable pool when
++  // LiteTbiRegMode() != 0: no guest register or temporary ever lives there, so nothing in the region overwrites it; the lite code makes no
++  // host calls; guest signal handlers and fault recovery leave the region through its exits and re-enter at a region start, which runs this
++  // again). Called once per translation pass, before the loop head, so a loop's back-edge keeps it. Without it (mode 0, or a user of
++  // LiteTranslator that does not call it) ApplyTbi emits the shifts.
++  void EmitTbiRegSetup() {
++    if (!success() || !gp_allocator_.tbi_reg_reserved()) return;
++    as_.Movq(kLiteTbiReg, static_cast<int64_t>(0x00FFFFFFFFFFFFFFull));  // 10 bytes (movabs)
++    tbi_reg_ready_ = true;
++    tbi_cache_enabled_ = LiteTbiRegMode() >= 2;
++  }
++
++  // The slot of the guest register mapped to `reg`, or -1 (a temporary, SP, an unmapped value).
++  int TbiMappedSlotOf(Register reg) {
++    if (reg == no_register || !IsRegMappingEnabled()) return -1;
++    for (unsigned i = 0; i < kNumGuestRegs; i++) {
++      if (gp_maintainer_.IsMapped(i) && gp_maintainer_.GetMapped(i) == reg) return static_cast<int>(i);
++    }
++    return -1;
++  }
++
++  // apklayer patch (0115): the per-region masked-base cache. Returns the register holding (guest register & 0x00FFFFFFFFFFFFFF) when
++  // `base` is a mapped guest register already masked by a cache fill that no write (SetReg) has invalidated since; on the third masked
++  // use of such a register since its last write it allocates the cache register permanently (Allocator::Alloc, which never takes a
++  // register a live temporary holds, and gives up when the mapping pool is full), emits `mov c,base; and c,mask` and returns it.
++  // Straight-line code (a region has no join points but its start, where nothing is cached yet), so every later use is dominated by the fill.
++  Register TbiCachedMask(Register base) {
++    if (!tbi_cache_enabled_ || !tbi_reg_ready_ || !success()) return no_register;
++    int slot = TbiMappedSlotOf(base);
++    if (slot < 0) return no_register;
++    for (TbiCacheEntry& entry : tbi_cache_) {
++      if (entry.slot == slot) return entry.reg;
++    }
++    if (tbi_uses_[slot] < kTbiCacheMinUses) {
++      tbi_uses_[slot]++;
++      return no_register;
++    }
++    for (TbiCacheEntry& entry : tbi_cache_) {
++      if (entry.slot >= 0) continue;
++      if (entry.reg == no_register) {
++        auto reg_option = gp_allocator_.Alloc();
++        if (!reg_option) return no_register;
++        entry.reg = reg_option.value();
++      }
++      as_.Movq(entry.reg, base);
++      as_.Andq(entry.reg, kLiteTbiReg);
++      entry.slot = slot;
++      return entry.reg;
++    }
++    return no_register;
++  }
++
++  // A write of guest register `slot` (SetReg): its masked copy and its use count are stale.
++  void TbiInvalidate(unsigned slot) {
++    if (slot >= kNumSlots) return;
++    tbi_uses_[slot] = 0;
++    for (TbiCacheEntry& entry : tbi_cache_) {
++      if (entry.slot == static_cast<int>(slot)) entry.slot = -1;
++    }
++  }
++
+   Register ApplyTbi(Register base) {
+     Register tbi = AllocTempReg();
+     as_.Movq(tbi, base);
+-    as_.Shlq(tbi, static_cast<int8_t>(8));
+-    as_.Shrq(tbi, static_cast<int8_t>(8));
++    if (tbi_reg_ready_) {
++      // apklayer patch (0115): one AND with the mask register (clears bits 63..56, zero-extends, no sign extension: same result as
++      // SHL 8 / SHR 8 for every input; the flags are written by both).
++      as_.Andq(tbi, kLiteTbiReg);
++    } else {
++      as_.Shlq(tbi, static_cast<int8_t>(8));
++      as_.Shrq(tbi, static_cast<int8_t>(8));
++    }
+     return tbi;
+   }
+ 

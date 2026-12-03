@@ -1,0 +1,283 @@
+From d0cdfdf92338c5459e4512b3edf9de2bb2865e40 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 30 Nov 2026 14:37:12 +0100
+Subject: [PATCH] 0107
+
+---
+ .../lite_translate_region_exec_tests.cc       | 111 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |  17 ++-
+ .../lite_translator_integer_ctrl.inc          |  62 +++++++---
+ 3 files changed, 175 insertions(+), 15 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 24ea1ca..2af54c5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -50775,6 +50775,117 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
++// apklayer patch (0107): MOVZ/MOVN/MOVK constants, ADD/SUB immediate (lea) and logical immediates (imm32 operand).
++constexpr uint32_t Imm0107MoveWide(uint32_t base, uint8_t rd, uint16_t imm16, uint8_t hw) {
++  return base | (static_cast<uint32_t>(hw) << 21) | (static_cast<uint32_t>(imm16) << 5) | rd;
++}
++constexpr uint32_t Imm0107MovzX(uint8_t rd, uint16_t i, uint8_t hw) { return Imm0107MoveWide(0xD2800000, rd, i, hw); }
++constexpr uint32_t Imm0107MovnX(uint8_t rd, uint16_t i, uint8_t hw) { return Imm0107MoveWide(0x92800000, rd, i, hw); }
++constexpr uint32_t Imm0107MovkX(uint8_t rd, uint16_t i, uint8_t hw) { return Imm0107MoveWide(0xF2800000, rd, i, hw); }
++constexpr uint32_t Imm0107MovzW(uint8_t rd, uint16_t i, uint8_t hw) { return Imm0107MoveWide(0x52800000, rd, i, hw); }
++constexpr uint32_t Imm0107MovkW(uint8_t rd, uint16_t i, uint8_t hw) { return Imm0107MoveWide(0x72800000, rd, i, hw); }
++
++// A full 64-bit constant from MOVZ + 3 MOVK (folded into one mov-immediate per instruction), each width of constant.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107MovzMovkChain64) {
++  static const uint32_t code[] = {
++      Imm0107MovzX(0, 0x1111, 0), Imm0107MovkX(0, 0x2222, 1), Imm0107MovkX(0, 0x3333, 2), Imm0107MovkX(0, 0x4444, 3),
++      Imm0107MovzX(1, 0xffff, 1),   // 0xffff0000: below 2^32
++      Imm0107MovzX(2, 0x8000, 1),   // 0x80000000: not a sign-extended imm32
++      Imm0107MovnX(3, 0, 0),        // -1
++      Imm0107MovnX(4, 0x8000, 1),   // ~0x80000000 = 0xffffffff7fffffff, movabs
++      Imm0107MovzX(5, 0x1234, 3),   // movabs
++      Imm0107MovzX(6, 0, 0),        // 0 (no xor: flags may be live)
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[0], 0x4444333322221111ULL);
++  EXPECT_EQ(state_.cpu.x[1], 0xffff0000ULL);
++  EXPECT_EQ(state_.cpu.x[2], 0x80000000ULL);
++  EXPECT_EQ(state_.cpu.x[3], ~0ULL);
++  EXPECT_EQ(state_.cpu.x[4], 0xffffffff7fffffffULL);
++  EXPECT_EQ(state_.cpu.x[5], 0x1234000000000000ULL);
++  EXPECT_EQ(state_.cpu.x[6], 0ULL);
++}
++
++// MOVN followed by MOVK keeps the ones of the MOVN.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107MovnMovk) {
++  static const uint32_t code[] = {Imm0107MovnX(1, 0, 0), Imm0107MovkX(1, 0xabcd, 1), Imm0107MovkX(1, 0x0001, 3)};
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[1], 0x0001ffffabcdffffULL);
++}
++
++// 32-bit MOVZ/MOVK clear the upper half of the register, also of a previously 64-bit constant.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107MovkW) {
++  static const uint32_t code[] = {Imm0107MovzX(2, 0x1111, 3), Imm0107MovzW(2, 0x8000, 1), Imm0107MovkW(2, 1, 0),
++                                  Imm0107MovzX(3, 0x7777, 2), Imm0107MovkW(3, 0x5, 0)};
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[2], 0x80000001ULL);
++  EXPECT_EQ(state_.cpu.x[3], 0x5ULL);  // MOVZ X3 = 0x7777<<32; MOVK W3 keeps only the low word
++}
++
++// A MOVK that does not directly follow the MOVZ of its register must use the register's real value.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107MovkNotAdjacent) {
++  state_.cpu.x[5] = 0xaaaabbbbccccddddULL;
++  static const uint32_t code[] = {
++      Imm0107MovzX(3, 0x1234, 0), AddImmX(3, 3, 0x100), Imm0107MovkX(3, 0xbeef, 1),   // add in between
++      Imm0107MovzX(4, 1, 0), Imm0107MovkX(5, 1, 0),                                    // MOVK of another register
++      Imm0107MovzX(6, 0x1000, 0), Imm0107MovzX(7, 0x2000, 0), Imm0107MovkX(6, 0x1, 1),  // another MOVZ in between
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[3], 0xbeef1334ULL);
++  EXPECT_EQ(state_.cpu.x[4], 1ULL);
++  EXPECT_EQ(state_.cpu.x[5], 0xaaaabbbbcccc0001ULL);
++  EXPECT_EQ(state_.cpu.x[6], 0x11000ULL);
++  EXPECT_EQ(state_.cpu.x[7], 0x2000ULL);
++}
++
++// MOVK of a register that was not set by a MOVZ in the region (state from ThreadState).
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107MovkOfLoadedRegister) {
++  state_.cpu.x[8] = 0x0123456789abcdefULL;
++  static const uint32_t code[] = {Imm0107MovkX(8, 0, 0), Imm0107MovkX(8, 0xffff, 2), Imm0107MovkX(8, 0x4321, 3)};
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[8], 0x4321ffff89ab0000ULL);
++}
++
++// ADD/SUB immediate without flags (lea), in place, 32-bit, wrapping.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107AddSubImmLea) {
++  state_.cpu.x[1] = 0x7ffffffffffff000ULL;
++  state_.cpu.x[6] = 0;
++  state_.cpu.x[9] = 0x00000000ffffffffULL;
++  static const uint32_t code[] = {
++      AddImmX(2, 1, 0xfff),
++      SubImmX(3, 1, 0xfff),
++      AddImmX(4, 1, 0),
++      SubImmX(7, 6, 1),         // 0 - 1 wraps
++      AddImmX(1, 1, 5),         // rd == rn
++      0x11000400 | (9 << 5) | 10,  // ADD W10, W9, #1: 32-bit wrap to 0
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[2], 0x7fffffffffffffffULL);
++  EXPECT_EQ(state_.cpu.x[3], 0x7fffffffffffe001ULL);
++  EXPECT_EQ(state_.cpu.x[4], 0x7ffffffffffff000ULL);
++  EXPECT_EQ(state_.cpu.x[7], ~0ULL);
++  EXPECT_EQ(state_.cpu.x[1], 0x7ffffffffffff005ULL);
++  EXPECT_EQ(state_.cpu.x[10], 0ULL);
++}
++
++// ORR/AND (immediate): sign-extended imm32 masks as immediate operands, other 64-bit masks through a register.
++TEST_F(Arm64LiteTranslateRegionTest, Imm0107LogicalImm) {
++  state_.cpu.x[1] = 0x1122334455667788ULL;
++  static const uint32_t code[] = {
++      0xB2401C00 | (1 << 5) | 2,   // ORR X2, X1, #0xff
++      0xB200F000 | (1 << 5) | 3,   // ORR X3, X1, #0x5555555555555555
++      0x927CEC00 | (1 << 5) | 4,   // AND X4, X1, #0xfffffffffffffff0
++      0xB2607C00 | (1 << 5) | 5,   // ORR X5, X1, #0xffffffff00000000
++      0x32000000 | (1 << 5) | 6,   // ORR W6, W1, #1
++  };
++  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[2], 0x11223344556677ffULL);
++  EXPECT_EQ(state_.cpu.x[3], 0x1122334455667788ULL | 0x5555555555555555ULL);
++  EXPECT_EQ(state_.cpu.x[4], 0x1122334455667780ULL);
++  EXPECT_EQ(state_.cpu.x[5], 0xffffffff55667788ULL);
++  EXPECT_EQ(state_.cpu.x[6], 0x55667789ULL);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 6e3515c..c5ec025 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -112,7 +112,11 @@ class LiteTranslator {
+     if (IsRegMappingEnabled()) {
+       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
+       if (success()) {
+-        as_.Movq(mapped_reg, value);
++        // apklayer patch (0107): no self-move; a MOVZ/MOVN result is remembered for the MOVK that may follow (see MoveWideKeep).
++        if (mapped_reg != value) as_.Movq(mapped_reg, value);
++        if (value != no_register && pending_const_.reg == value && pending_const_.pc == GetInsnAddr()) {
++          known_const_ = {mapped_reg, pending_const_.value, GetInsnAddr()};
++        }
+         gp_maintainer_.NoticeModified(reg);
+         return;
+       }
+@@ -785,6 +789,17 @@ class LiteTranslator {
+   static constexpr unsigned kSpTemps = 4;
+   Register sp_temps_[kSpTemps] = {no_register, no_register, no_register, no_register};
+   unsigned sp_temps_next_ = 0;
++  // apklayer patch (0107): constants that MOVZ/MOVN/MOVK left in a host register, so a following MOVK of the same register at the next guest
++  // address becomes one mov-immediate. pending_const_ is MoveWide's result temp (valid within its own guest instruction), known_const_ the
++  // mapped register that SetReg gave it. Only the immediately preceding guest instruction counts (pc + 4), so nothing in between can have
++  // changed the register.
++  struct KnownConst {
++    Register reg = no_register;
++    uint64_t value = 0;
++    GuestAddr pc = 0;
++  };
++  KnownConst pending_const_;
++  KnownConst known_const_;
+   // Set while a NonRaisingSimdScope is open.
+   bool in_non_raising_simd_insn_ = false;
+   // Fault exits deferred by AddRecoveryExit, with the state captured at the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 8a93e57..f57aa08 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -31,6 +31,12 @@
+   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
+                      Register src, uint32_t imm) {
+     Register res = AllocTempReg();
++    if (is_64bit && !set_flags && imm != 0) {
++      // apklayer patch (0107): one lea instead of mov + add/sub (lea does not touch EFLAGS, which the non-flag-setting form never defined).
++      int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
++      as_.Leaq(res, {.base = src, .disp = disp});
++      return res;
++    }
+     if (is_64bit) {
+       as_.Movq(res, src);
+       // Always emit the op when setting flags (even imm==0) so EFLAGS are valid.
+@@ -71,20 +77,27 @@
+   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
+                       Register src, uint64_t imm) {
+     Register res = AllocTempReg();
+-    Register imm_reg = AllocTempReg();
+-    as_.Movq(imm_reg, static_cast<int64_t>(imm));
++    // apklayer patch (0107): a mask that is a sign-extended imm32 (every 32-bit one, and the 64-bit ones like 0xff, 0xfff...f0) is an
++    // immediate operand; only the other 64-bit masks need a register.
++    const bool use_imm = !is_64bit || static_cast<int64_t>(imm) == static_cast<int32_t>(imm);
++    const int32_t imm32 = static_cast<int32_t>(imm);
++    Register imm_reg = no_register;
++    if (!use_imm) {
++      imm_reg = AllocTempReg();
++      as_.Movq(imm_reg, static_cast<int64_t>(imm));
++    }
+     if (is_64bit) {
+       as_.Movq(res, src);
+       switch (opcode) {
+         case Decoder::LogicalImmOpcode::kAnd:
+         case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andq(res, imm_reg);
++          if (use_imm) as_.Andq(res, imm32); else as_.Andq(res, imm_reg);
+           break;
+         case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orq(res, imm_reg);
++          if (use_imm) as_.Orq(res, imm32); else as_.Orq(res, imm_reg);
+           break;
+         case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorq(res, imm_reg);
++          if (use_imm) as_.Xorq(res, imm32); else as_.Xorq(res, imm_reg);
+           break;
+         default:
+           Undefined();
+@@ -95,13 +108,13 @@
+       switch (opcode) {
+         case Decoder::LogicalImmOpcode::kAnd:
+         case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andl(res, imm_reg);
++          as_.Andl(res, imm32);
+           break;
+         case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orl(res, imm_reg);
++          as_.Orl(res, imm32);
+           break;
+         case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorl(res, imm_reg);
++          as_.Xorl(res, imm32);
+           break;
+         default:
+           Undefined();
+@@ -126,20 +139,41 @@
+       value &= 0xFFFFFFFFULL;
+     }
+     as_.Movq(res, static_cast<int64_t>(value));
++    pending_const_ = {res, value, GetInsnAddr()};  // apklayer patch (0107)
+     return res;
+   }
+ 
+   Register MoveWideKeep(Register current, uint16_t imm16, uint8_t shift, bool is_64bit) {
+-    Register res = AllocTempReg();
+     uint64_t mask = static_cast<uint64_t>(0xFFFF) << shift;
+     uint64_t value = static_cast<uint64_t>(imm16) << shift;
++    // apklayer patch (0107): the previous guest instruction (pc - 4) left a known constant in this very host register (MOVZ/MOVN/MOVK
++    // of the same guest register), so the whole new value is known: one mov-immediate into the register instead of the clear-and-or
++    // sequence. The caller's SetReg of the result onto itself emits nothing.
++    if (current != no_register && known_const_.reg == current && known_const_.pc + 4 == GetInsnAddr()) {
++      uint64_t folded = (known_const_.value & ~mask) | value;
++      if (!is_64bit) {
++        folded &= 0xFFFFFFFFULL;
++      }
++      as_.Movq(current, static_cast<int64_t>(folded));
++      known_const_ = {current, folded, GetInsnAddr()};
++      return current;
++    }
++    Register res = AllocTempReg();
+     // Clear the 16-bit window, then OR in the new value.
+-    Register mask_reg = AllocTempReg();
+     as_.Movq(res, current);
+-    as_.Movq(mask_reg, static_cast<int64_t>(~mask));
+-    as_.Andq(res, mask_reg);
+-    as_.Movq(mask_reg, static_cast<int64_t>(value));
+-    as_.Orq(res, mask_reg);
++    if (shift == 0) {
++      // apklayer patch (0107): ~0xFFFF is a sign-extended imm32, imm16 a positive one.
++      as_.Andq(res, static_cast<int32_t>(~mask));
++      if (imm16 != 0) as_.Orq(res, static_cast<int32_t>(value));
++    } else {
++      Register mask_reg = AllocTempReg();
++      as_.Movq(mask_reg, static_cast<int64_t>(~mask));
++      as_.Andq(res, mask_reg);
++      if (imm16 != 0) {
++        as_.Movq(mask_reg, static_cast<int64_t>(value));
++        as_.Orq(res, mask_reg);
++      }
++    }
+     if (!is_64bit) {
+       as_.Movl(res, res);  // zero-extend 32->64
+     }

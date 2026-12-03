@@ -1,0 +1,1542 @@
+From 77c5e65c71ff057184e94bb7de491e4f3ae0979e Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Wed, 2 Dec 2026 16:46:39 +0100
+Subject: [PATCH] m9: heavycost
+
+---
+ .../include/berberis/base/heavy_phase_stats.h |  95 +++++++++
+ .../berberis/backend/x86_64/code_gen.h        |   3 +
+ cpu_emulation/backend/x86_64/code_gen.cc      |  56 ++++--
+ .../arm64/heavy_optimize_region.cc            |  17 +-
+ .../arm64/heavy_optimize_region.h             |   1 +
+ .../arm64/heavy_optimize_region.h.rej         |  17 ++
+ .../arm64/tier_coverage_test.cc               |  81 ++++++++
+ runtime/arm64/bg_gearup.cc                    | 143 ++++++++++++-
+ runtime/arm64/bg_gearup.h                     |   4 +
+ runtime/arm64/bg_gearup_test.cc               |  77 +++++++
+ runtime/arm64/heavy_predict.cc                | 189 +++++++++++++++++-
+ runtime/arm64/heavy_predict.h                 | 120 +++++++++++
+ runtime/arm64/heavy_predict_test.cc           | 123 ++++++++++++
+ runtime/arm64/tiering_policy.cc               |   6 +-
+ runtime/arm64/tiering_policy.h                |   1 +
+ runtime/arm64/translator_x86_64.cc            | 115 ++++++++++-
+ 16 files changed, 1004 insertions(+), 44 deletions(-)
+ create mode 100644 base/include/berberis/base/heavy_phase_stats.h
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
+
+diff --git a/base/include/berberis/base/heavy_phase_stats.h b/base/include/berberis/base/heavy_phase_stats.h
+new file mode 100644
+index 0000000..f227656
+--- /dev/null
++++ b/base/include/berberis/base/heavy_phase_stats.h
+@@ -0,0 +1,95 @@
++/*
++ * apklayer patch (heavycost): wall time per phase of the heavy compile (frontend, each backend pass, register allocation, emit, the lite candidate of the
++ * cost model, install), summed over all compiles. On only with berberis.telemetry=detail (telemetry::Detail()) or BERBERIS_HEAVY_PHASES=1
++ * (property berberis.heavy_phases=1): the cost is two clock reads per phase of a multi-millisecond compile. The sums are printed with the
++ * HEAVY_COST line (see heavy_predict.cc). Header only: the backend library records, the runtime prints.
++ */
++#ifndef BERBERIS_BASE_HEAVY_PHASE_STATS_H_
++#define BERBERIS_BASE_HEAVY_PHASE_STATS_H_
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"
++
++namespace berberis::heavy_phase {
++
++enum Phase : unsigned {
++  kFrontend,   // decoder + frontend IR build + Finalize (ResolveJumps)
++  kLowerSsa,
++  kCheck1,     // CheckMachineIR before the passes
++  kMerge,
++  kCold,
++  kLoop,       // RemoveLoopGuestContextAccesses
++  kFwd,        // ForwardGuestContextGetsAcrossRecoverySplits
++  kRenameV,
++  kLocal,      // RemoveLocalGuestContextAccesses
++  kPut,        // RemoveRedundantPut
++  kFold,
++  kRenameCopy,
++  kDce,
++  kFlags,
++  kVex,
++  kLea,
++  kAlloc,      // AllocRegs (liveness + register assignment)
++  kPost,       // nop moves, forwarder blocks, block placement
++  kCheck2,     // CheckMachineIR after allocation
++  kEmit,       // machine_ir->Emit + Finalize
++  kCostLite,   // gear-up cost model: the lite candidate + both AnalyzeCodeCost
++  kInstall,    // InstallTranslated
++  kNumPhases,
++};
++
++inline constexpr const char* kPhaseNames[kNumPhases] = {"frontend", "lower",  "check1", "merge", "cold",  "loop", "fwd",   "renamev",
++                                                        "local",    "put",    "fold",   "rencopy", "dce", "flags", "vex",   "lea",
++                                                        "alloc",    "post",   "check2", "emit",  "costlite", "install"};
++
++inline std::atomic<uint64_t> g_phase_ns[kNumPhases];
++inline std::atomic<uint64_t> g_phase_compiles{0};  // compiles that reached the backend (GenCode)
++
++inline bool On() {
++  static const bool env = []() {
++    ConfigStr config("BERBERIS_HEAVY_PHASES", "berberis.heavy_phases");
++    const char* v = config.get();
++    return v != nullptr && *v != '\0' && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
++  }();
++  return env || telemetry::Detail();
++}
++
++// RAII timer of one phase; costs one relaxed load when off.
++class Scope {
++ public:
++  explicit Scope(Phase phase) : phase_(phase), t0_(On() ? telemetry::NowNs() : 0) {}
++  ~Scope() {
++    if (t0_ != 0) g_phase_ns[phase_].fetch_add(telemetry::NowNs() - t0_, std::memory_order_relaxed);
++  }
++  Scope(const Scope&) = delete;
++  Scope& operator=(const Scope&) = delete;
++
++ private:
++  Phase phase_;
++  uint64_t t0_;
++};
++
++inline void Print(const char* why) {
++  char line[640];
++  int len = snprintf(line, sizeof(line), "HEAVY_PHASES (%s): compiles=%llu ms:", why,
++                     static_cast<unsigned long long>(g_phase_compiles.load(std::memory_order_relaxed)));
++  for (unsigned i = 0; i < kNumPhases && len < 580; i++) {
++    len += snprintf(line + len, sizeof(line) - len, " %s=%llu", kPhaseNames[i],
++                    static_cast<unsigned long long>(g_phase_ns[i].load(std::memory_order_relaxed) / 1000000));
++  }
++  fprintf(stderr, "%s\n", line);
++}
++
++inline void ResetForTesting() {
++  for (auto& a : g_phase_ns) a = 0;
++  g_phase_compiles = 0;
++}
++
++}  // namespace berberis::heavy_phase
++
++#endif  // BERBERIS_BASE_HEAVY_PHASE_STATS_H_
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/code_gen.h b/cpu_emulation/backend/include/berberis/backend/x86_64/code_gen.h
+index d1e4aa9..ceb410b 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/code_gen.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/code_gen.h
+@@ -24,6 +24,9 @@ namespace berberis::x86_64 {
+ 
+ struct GenCodeParams {
+   bool skip_emit = false;
++  // apklayer patch (heavycost): 0 = every pass and both IR checks (default). 1 = no CheckMachineIR (the disable-ir-check flag, per region).
++  // 2 = level 1, and the passes "fwd", "lea", "place" are skipped (large regions: BERBERIS_HEAVY_BIG). Never skips a pass the allocator needs.
++  uint8_t cheap = 0;
+ };
+ 
+ void GenCode(MachineIR* machine_ir, MachineCode* mc, const GenCodeParams& params = GenCodeParams());
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 8cc5d43..736c625 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -41,6 +41,7 @@
+ #include "berberis/backend/x86_64/rename_vregs.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "berberis/base/host_environment.h"
+ #include "berberis/base/tracing.h"
+ // region digitalis
+@@ -67,16 +68,24 @@ bool HeavySkip(const char* name) {
+   return false;
+ }
+ 
++// apklayer patch (heavycost): HeavySkip, plus the passes a cheap level 2 drops.
++bool Skip(const GenCodeParams& params, const char* name) {
++  if (HeavySkip(name)) return true;
++  return params.cheap >= 2 && (strcmp(name, "fwd") == 0 || strcmp(name, "lea") == 0 || strcmp(name, "place") == 0);
++}
++
+ }  // namespace
+ 
+ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodeParams& params) {
+-  LowerSSAInstructions(machine_ir);
++  heavy_phase::g_phase_compiles.fetch_add(heavy_phase::On() ? 1 : 0, std::memory_order_relaxed);
++  { heavy_phase::Scope phase(heavy_phase::kLowerSsa); LowerSSAInstructions(machine_ir); }
+   // region digitalis
+   // MachineIR validation costs a full IR walk per translation; production
+   // images opt out via ro.berberis.flags=disable-ir-check, while host tests
+   // (no flags configured) always validate.
+-  if (!IsConfigFlagSet(kDisableIrCheck)) {
++  if (!IsConfigFlagSet(kDisableIrCheck) && params.cheap == 0) {
+     // endregion
++    heavy_phase::Scope phase(heavy_phase::kCheck1);
+     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
+     // region digitalis
+   }
+@@ -89,28 +98,29 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+     // Must be called before any IR passes which introduce bb live_in's and live_out's
+-    if (!HeavySkip("merge")) MergeBasicBlocks(machine_ir);
++    heavy_phase::Scope phase(heavy_phase::kMerge);
++    if (!Skip(params, "merge")) MergeBasicBlocks(machine_ir);
+   }
+ 
+   // Required unconditionally by RenameVRegs.
+   RemoveCriticalEdges(machine_ir);
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+-    if (!HeavySkip("cold")) MoveColdBlocksToEnd(machine_ir);
+-    if (!HeavySkip("loop")) RemoveLoopGuestContextAccesses(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kCold); if (!Skip(params, "cold")) MoveColdBlocksToEnd(machine_ir); }
++    { heavy_phase::Scope phase(heavy_phase::kLoop); if (!Skip(params, "loop")) RemoveLoopGuestContextAccesses(machine_ir); }
+     // region digitalis
+     // Values the local pass cannot carry past the end of a recovery split.
+-    if (!HeavySkip("fwd")) ForwardGuestContextGetsAcrossRecoverySplits(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kFwd); if (!Skip(params, "fwd")) ForwardGuestContextGetsAcrossRecoverySplits(machine_ir); }
+     // endregion digitalis
+   }
+ 
+   // Required unconditionally for the correct work of AllocRegs.
+-  RenameVRegs(machine_ir);
++  { heavy_phase::Scope phase(heavy_phase::kRenameV); RenameVRegs(machine_ir); }
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+-    if (!HeavySkip("local")) RemoveLocalGuestContextAccesses(machine_ir);
+-    if (!HeavySkip("put")) RemoveRedundantPut(machine_ir);
+-    if (!HeavySkip("fold")) FoldInsns(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kLocal); if (!Skip(params, "local")) RemoveLocalGuestContextAccesses(machine_ir); }
++    { heavy_phase::Scope phase(heavy_phase::kPut); if (!Skip(params, "put")) RemoveRedundantPut(machine_ir); }
++    { heavy_phase::Scope phase(heavy_phase::kFold); if (!Skip(params, "fold")) FoldInsns(machine_ir); }
+     // Call this after all phases that create copy instructions.
+     // region digitalis
+     // Skipped for the ARM64 guest. This frontend's IR mixes forms: some
+@@ -130,36 +140,39 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     // codegen change for the benchmark gate to drive.
+ #if !defined(BERBERIS_GUEST_FRONTEND_EMITS_NON_SSA)
+     // endregion
+-    RenameCopyUses(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kRenameCopy); RenameCopyUses(machine_ir); }
+     // region digitalis
+ #endif
+     // endregion
+-    if (!HeavySkip("dce")) RemoveDeadCode(machine_ir);
+-    if (!HeavySkip("flags")) OptimizeReadFlags(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kDce); if (!Skip(params, "dce")) RemoveDeadCode(machine_ir); }
++    { heavy_phase::Scope phase(heavy_phase::kFlags); if (!Skip(params, "flags")) OptimizeReadFlags(machine_ir); }
+     // region digitalis
+     if (host_platform::kHasAVX) {
+-      if (!HeavySkip("vex")) UseVexThreeOperandForms(machine_ir);
++      heavy_phase::Scope phase(heavy_phase::kVex);
++      if (!Skip(params, "vex")) UseVexThreeOperandForms(machine_ir);
+     }
+-    if (!HeavySkip("lea")) UseLeaForCopiedAdds(machine_ir);
++    { heavy_phase::Scope phase(heavy_phase::kLea); if (!Skip(params, "lea")) UseLeaForCopiedAdds(machine_ir); }
+     // endregion
+   }
+ 
+-  AllocRegs(machine_ir);
++  { heavy_phase::Scope phase(heavy_phase::kAlloc); AllocRegs(machine_ir); }
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+-    if (!HeavySkip("nop")) RemoveNopCopyAndMovq(machine_ir);
++    heavy_phase::Scope phase(heavy_phase::kPost);
++    if (!Skip(params, "nop")) RemoveNopCopyAndMovq(machine_ir);
+         // region digitalis
+-    if (!HeavySkip("nop")) RemoveNopRegMoves(machine_ir);
++    if (!Skip(params, "nop")) RemoveNopRegMoves(machine_ir);
+     // endregion
+-    if (!HeavySkip("fwdblk")) x86_64::RemoveForwarderBlocks(machine_ir);
++    if (!Skip(params, "fwdblk")) x86_64::RemoveForwarderBlocks(machine_ir);
+     // region digitalis
+-    if (!HeavySkip("place")) PlaceBlocksBeforeBranchTargets(machine_ir);
++    if (!Skip(params, "place")) PlaceBlocksBeforeBranchTargets(machine_ir);
+     // endregion
+   }
+ 
+   // region digitalis
+-  if (!IsConfigFlagSet(kDisableIrCheck)) {
++  if (!IsConfigFlagSet(kDisableIrCheck) && params.cheap == 0) {
+     // endregion
++    heavy_phase::Scope phase(heavy_phase::kCheck2);
+     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
+     // region digitalis
+   }
+@@ -178,6 +191,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+   }
+ 
+   if (!params.skip_emit) {
++    heavy_phase::Scope phase(heavy_phase::kEmit);
+     CodeEmitter emitter(
+         machine_code, machine_ir->FrameSize(), machine_ir->NumBasicBlocks(), machine_ir->arena());
+     bool region_contains_calls = machine_ir->Emit(&emitter);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index d61de5e..0a80b40 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -21,7 +21,9 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstdio>
++#include <algorithm>
+ #include <cstring>
++#include <optional>
+ #include <string>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -32,6 +34,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "berberis/base/tracing.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+@@ -143,6 +146,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+ 
++  std::optional<heavy_phase::Scope> frontend_phase(std::in_place, heavy_phase::kFrontend);  // apklayer patch (heavycost)
+   while (number_of_instructions != params.max_number_of_instructions &&
+          frontend.GetInsnAddr() < params.end_pc && !frontend.IsRegionEndReached()) {
+     frontend.StartInsn();
+@@ -172,7 +176,18 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     *out_has_in_region_backedge = frontend.has_in_region_backedge();
+   }
+ 
+-  x86_64::GenCode(&machine_ir, machine_code);
++  frontend_phase.reset();  // apklayer patch (heavycost): the frontend (decode, IR, ResolveJumps) ends here
++  if (params.skip_codegen_on_bail && !frontend.success() && !frontend.has_in_region_backedge()) {
++    // apklayer patch (heavycost): the caller discards a bailed region without a loop prefix: no passes, no register allocation, no emit.
++    DumpHeavyRegion(pc, number_of_instructions);  // apklayer patch (diagnostic, 0081)
++    return {stop_pc, false, number_of_instructions};
++  }
++  x86_64::GenCodeParams gen_params;  // apklayer patch (heavycost)
++  if (params.no_ir_check) gen_params.cheap = 1;
++  if (params.cheap_above_insns != 0 && number_of_instructions >= params.cheap_above_insns) {
++    gen_params.cheap = std::max<uint8_t>(gen_params.cheap, params.cheap_level);
++  }
++  x86_64::GenCode(&machine_ir, machine_code, gen_params);
+   DumpHeavyRegion(pc, number_of_instructions);  // apklayer patch (diagnostic, 0081)
+ 
+   return {stop_pc, frontend.success(), number_of_instructions};
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index d4aeba5..2b0b5d7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_OPTIMIZE_REGION_H_
+ 
+ #include <cstddef>
++#include <cstdint>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
+new file mode 100644
+index 0000000..7c47dfe
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h.rej
+@@ -0,0 +1,17 @@
++--- cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+++++ cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++@@ -31,6 +32,14 @@ struct HeavyOptimizeParams {
++   // use grows with region length, so cap region size like the riscv64 tier.
++   size_t max_number_of_instructions = 200;
++   GuestAddr end_pc = GetGuestAddrRangeEnd();
+++  // apklayer patch (heavycost): when the frontend bails and no in-region loop back-edge was captured the caller discards the region: skip
+++  // the whole backend (GenCode: passes, register allocation, emit) for the prefix. Off (false) keeps the old behaviour (tests inspect the code).
+++  bool skip_codegen_on_bail = false;
+++  // apklayer patch (heavycost): regions of this many guest insns or more (0 = never) get GenCodeParams::cheap = cheap_level (BERBERIS_HEAVY_BIG).
+++  size_t cheap_above_insns = 0;
+++  uint8_t cheap_level = 2;
+++  // apklayer patch (heavycost): GenCodeParams::cheap = 1 for every region (no CheckMachineIR; BERBERIS_HEAVY_IR_CHECK=off).
+++  bool no_ir_check = false;
++ };
++ 
++ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/cpu_emulation/heavy_optimizer/arm64/tier_coverage_test.cc b/cpu_emulation/heavy_optimizer/arm64/tier_coverage_test.cc
+index 8ce001f..a02b73c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/tier_coverage_test.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/tier_coverage_test.cc
+@@ -195,6 +195,87 @@ TEST(Arm64TierCoverage, NoTierLosesCoverage) {
+   EXPECT_TRUE(regressions.empty()) << "tier coverage regressed:" << detail;
+ }
+ 
++// apklayer patch (heavycost): the runtime's pre-check (runtime/arm64/heavy_predict.h IsExclusiveWord, same mask here) skips the heavy compile of a region
++// that contains one of these words before any loop back-edge. Every such encoding of the decoder corpus must be one the heavy tier does not translate,
++// else the pre-check would refuse regions it could compile.
++bool IsExclusiveWordMirror(uint32_t w) { return (w & 0x3FA00000u) == 0x08000000u; }
++
++TEST(Arm64TierCoverage, PrecheckExclusiveWordsAreNeverTranslatedByHeavy) {
++  std::ifstream f(DataPath(kCorpusFile));
++  ASSERT_TRUE(f.good());
++  std::string line;
++  int checked = 0;
++  while (std::getline(f, line)) {
++    if (line.empty() || line[0] == '#') continue;
++    std::istringstream ss(line);
++    std::string enc_hex, mnemonic;
++    if (!(ss >> enc_hex >> mnemonic)) continue;
++    const uint32_t enc = static_cast<uint32_t>(std::strtoul(enc_hex.c_str(), nullptr, 16));
++    if (!IsExclusiveWordMirror(enc)) continue;
++    checked++;
++    EXPECT_FALSE(HeavyTranslates(enc)) << enc_hex << " " << mnemonic;
++  }
++  EXPECT_GT(checked, 100);  // ldxr/ldaxr/stxr/stlxr (+ b/h forms) are in the corpus
++}
++
++// A bailed region with no loop prefix: with skip_codegen_on_bail the backend does not run (no code), else as before (code of the prefix); a loop
++// prefix is still compiled and installable either way.
++TEST(Arm64HeavySkipCodegen, BailWithoutLoopSkipsTheBackend) {
++  static const uint32_t code[] = {0xd503201f /* nop */, 0xc85f7c20 /* ldxr x0, [x1] */, 0xd65f03c0 /* ret */};
++  GuestAddr start = ToGuestAddr(code);
++  for (bool skip : {false, true}) {
++    MachineCode mc;
++    bool loop = false;
++    auto [stop, ok, num] = HeavyOptimizeRegion(
++        start, &mc, HeavyOptimizeParams{.end_pc = start + sizeof(code), .skip_codegen_on_bail = skip}, &loop);
++    EXPECT_FALSE(ok);
++    EXPECT_FALSE(loop);
++    EXPECT_EQ(stop, start + 4);
++    EXPECT_EQ(num, 1u);
++    if (skip) {
++      EXPECT_EQ(mc.install_size(), 0u);
++    } else {
++      EXPECT_GT(mc.install_size(), 0u);
++    }
++  }
++}
++
++TEST(Arm64HeavySkipCodegen, LoopPrefixBeforeBailIsStillCompiled) {
++  // top: nop; cbnz x0, top; ldxr x0, [x1]; ret   (back-edge captured before the bail)
++  static const uint32_t code[] = {0xd503201f, 0xb5ffffe0 /* cbnz x0, .-4 */, 0xc85f7c20, 0xd65f03c0};
++  GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  bool loop = false;
++  auto [stop, ok, num] = HeavyOptimizeRegion(
++      start, &mc, HeavyOptimizeParams{.end_pc = start + sizeof(code), .skip_codegen_on_bail = true}, &loop);
++  EXPECT_FALSE(ok);
++  EXPECT_TRUE(loop);
++  EXPECT_GT(mc.install_size(), 0u);
++  (void)stop;
++  (void)num;
++}
++
++// BERBERIS_HEAVY_BIG / BERBERIS_HEAVY_IR_CHECK levels still produce the same code for a region that has no skipped pass to act on, and run.
++TEST(Arm64HeavySkipCodegen, CheapLevelsCompile) {
++  static const uint32_t code[] = {0xd503201f, 0x91000400 /* add x0, x0, #1 */, 0xd65f03c0};
++  GuestAddr start = ToGuestAddr(code);
++  for (uint8_t level : {1, 2}) {
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(
++        start, &mc, HeavyOptimizeParams{.end_pc = start + sizeof(code), .cheap_above_insns = 1, .cheap_level = level});
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(num, 3u);
++    EXPECT_GT(mc.install_size(), 0u);
++    (void)stop;
++  }
++  MachineCode mc;
++  auto [stop, ok, num] =
++      HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + sizeof(code), .no_ir_check = true});
++  EXPECT_TRUE(ok);
++  (void)stop;
++  (void)num;
++}
++
+ // Writes a fresh table to stdout when asked. Keeping the generator in the test
+ // binary means the table can never be produced by a different notion of
+ // "translates" than the assertion uses.
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index 9d6c946..82c1759 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -40,10 +40,12 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <vector>
+ 
+ #include "berberis/base/bg_gearup_hooks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/telemetry.h"  // apklayer patch (heavycost)
+ #include "berberis/base/tracing.h"
+ #include "berberis/base/worker_sched.h"  // apklayer patch (stall trace)
+ 
+@@ -57,6 +59,8 @@ constexpr size_t kRefusedCap = 4096;
+ struct Job {
+   GuestAddr pc;
+   HostCodeAddr lite_code;  // what the slot held when the job was queued: the publish only replaces exactly this
++  uint32_t trips;          // apklayer patch (heavycost): counter trips since queued (the region ran another threshold's worth while it waited)
++  uint64_t queued_ns;
+ };
+ 
+ struct State {
+@@ -78,6 +82,47 @@ State* GetState() {
+   return st;
+ }
+ 
++// apklayer patch (heavycost): which job the worker takes next. BERBERIS_BG_GEARUP_PRIO (property berberis.bg_gearup_prio):
++//   off  = first in, first out (as before 0173 follow-up);
++//   hot  = the job whose region ran most since it was queued (trips * 2^32 + the live counter) first;
++//   cold = hot, and a job whose region is no longer a lite region (invalidated, replaced) or ran NOT AT ALL in kColdMs since it was queued is dropped
++//          without a compile. Nothing is lost: the counter was re-armed at Submit, so a region that gets hot again trips again and is queued again.
++// BERBERIS_BG_GEARUP_COLD_MS (default 20) is that age.
++enum class Prio : uint8_t { kOff, kHot, kCold };
++std::atomic<int> g_prio_override{-1};  // tests
++std::atomic<uint64_t> g_cold_ns_override{0};
++Prio GetPrio() {
++  const int forced = g_prio_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return static_cast<Prio>(forced);
++  static const Prio prio = []() {
++    static const ConfigStr config("BERBERIS_BG_GEARUP_PRIO", "berberis.bg_gearup_prio");
++    const char* v = config.get();
++    if (v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0)) return Prio::kOff;
++    if (v != nullptr && strcmp(v, "hot") == 0) return Prio::kHot;
++    return Prio::kCold;
++  }();
++  return prio;
++}
++uint64_t ColdNs() {
++  if (const uint64_t forced = g_cold_ns_override.load(std::memory_order_relaxed)) return forced;
++  static const uint64_t ns = []() {
++    static const ConfigStr config("BERBERIS_BG_GEARUP_COLD_MS", "berberis.bg_gearup_cold_ms");
++    const char* v = config.get();
++    unsigned long ms = v != nullptr ? strtoul(v, nullptr, 10) : 20;
++    return static_cast<uint64_t>(ms) * 1000000ull;
++  }();
++  return ns;
++}
++std::atomic<uint64_t> g_cold_dropped{0}, g_stale_dropped{0}, g_queue_max{0};
++
++size_t BgTelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  if (max < 3) return 0;
++  out[0] = {"bg_cold", g_cold_dropped.load(std::memory_order_relaxed)};
++  out[1] = {"bg_stale", g_stale_dropped.load(std::memory_order_relaxed)};
++  out[2] = {"bg_qmax", g_queue_max.load(std::memory_order_relaxed)};
++  return 3;
++}
++
+ std::atomic<bool> g_enabled{false};
+ std::atomic<bool> g_dead{false};        // fork child, thread creation failed
+ std::atomic<bool> g_no_thread{false};   // tests
+@@ -150,6 +195,55 @@ void SetNever(GuestAddr pc, HostCodeAddr lite_code) {
+   }
+ }
+ 
++// apklayer patch (heavycost): takes the job to compile next out of the queue (st->mu held on entry and exit; released while the live counters are read:
++// the cache's shard locks must never be taken under mu). Only the worker (or the test drain) removes jobs; Submit appends and bumps trips, so the
++// snapshot's positions stay valid. False: the chosen job was dropped without a compile (see Prio::kCold); `out` is not set.
++bool TakeNext(State* st, std::unique_lock<std::mutex>& lock, Job* out) {
++  auto remove_at = [st](size_t index) {  // index counted from head
++    for (size_t i = index; i + 1 < st->count; i++) st->queue[(st->head + i) % kQueueCap] = st->queue[(st->head + i + 1) % kQueueCap];
++    st->count--;
++  };
++  const Prio prio = GetPrio();
++  if (prio == Prio::kOff) {
++    *out = st->queue[st->head];
++    st->head = (st->head + 1) % kQueueCap;
++    st->count--;
++    return true;
++  }
++  Job snapshot[kQueueCap];
++  const size_t n = st->count;
++  for (size_t i = 0; i < n; i++) snapshot[i] = st->queue[(st->head + i) % kQueueCap];
++  lock.unlock();
++  const uint64_t now = telemetry::NowNs();
++  size_t best = n;
++  uint64_t best_score = 0;
++  bool best_drop = false, best_stale = false;
++  for (size_t i = 0; i < n; i++) {
++    TranslationCache::GearUpInfo info;
++    const bool lite = TranslationCache::GetInstance()->GetGearUpInfo(snapshot[i].pc, &info);
++    if (!lite) {  // invalidated or already gear-upped meanwhile: the compile would be published nowhere
++      best = i;
++      best_drop = best_stale = true;
++      break;
++    }
++    const uint64_t score = (static_cast<uint64_t>(snapshot[i].trips) << 32) | info.counter;
++    if (best == n || score > best_score) {  // ties keep the older job
++      best = i;
++      best_score = score;
++      best_drop = prio == Prio::kCold && score == 0 && now - snapshot[i].queued_ns >= ColdNs();
++    }
++  }
++  lock.lock();
++  if (st->paused > 0) return false;  // a fork/exit paused the worker while the counters were read: take nothing now (the caller waits for paused == 0)
++  *out = st->queue[(st->head + best) % kQueueCap];
++  remove_at(best);
++  if (best_drop) {
++    (best_stale ? g_stale_dropped : g_cold_dropped).fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  return true;
++}
++
+ void Process(const Job& job) {
+   HostCodePiece piece{};
+   size_t size = 0;
+@@ -206,9 +300,8 @@ void* WorkerMain(void*) {
+   std::unique_lock<std::mutex> lock(st->mu);
+   for (;;) {
+     st->cv.wait(lock, [st] { return st->count > 0 && st->paused == 0; });
+-    Job job = st->queue[st->head];
+-    st->head = (st->head + 1) % kQueueCap;
+-    st->count--;
++    Job job;
++    if (!TakeNext(st, lock, &job)) continue;  // apklayer patch (heavycost): dropped without a compile (stale or cold), next
+     st->running_pc = job.pc;
+     st->busy = true;
+     lock.unlock();
+@@ -250,6 +343,7 @@ void Init(CompileFn compile) {
+   static std::once_flag once;
+   std::call_once(once, [compile]() {
+     g_compile = compile;
++    telemetry::RegisterExtraSource(BgTelemetrySource);  // apklayer patch (heavycost)
+     bg_gearup_hooks::g_fork_hook.store(ForkHook, std::memory_order_release);
+     pthread_atfork(AtforkPrepare, AtforkParent, AtforkChild);  // host fork(); the emulated fork/clone call the hook themselves
+     atexit(AtExitHook);
+@@ -270,7 +364,14 @@ bool Submit(GuestAddr pc) {
+     std::lock_guard<std::mutex> lock(st->mu);
+     never = guest_size / 4 > g_max_insns.load(std::memory_order_relaxed) || IsRefused(st, pc);
+     if (!never) {
+-      if (Contains(st, pc) || st->paused > 0 || st->count == kQueueCap) return true;  // in flight / busy: the next trip retries
++      if (Contains(st, pc) || st->paused > 0 || st->count == kQueueCap) {  // in flight / busy: the next trip retries
++        // apklayer patch (heavycost): tripped again while it waited = it keeps running: that raises its place in the queue.
++        for (size_t i = 0; i < st->count; i++) {
++          Job& queued = st->queue[(st->head + i) % kQueueCap];
++          if (queued.pc == pc && queued.trips < UINT32_MAX) queued.trips++;
++        }
++        return true;
++      }
+       if (!st->started && !g_no_thread.load(std::memory_order_relaxed)) {
+         if (!StartWorkerLocked()) {
+           g_dead.store(true, std::memory_order_relaxed);
+@@ -278,8 +379,9 @@ bool Submit(GuestAddr pc) {
+         }
+         st->started = true;
+       }
+-      st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code};
++      st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code, 0, telemetry::NowNs()};
+       st->count++;
++      if (st->count > g_queue_max.load(std::memory_order_relaxed)) g_queue_max.store(st->count, std::memory_order_relaxed);
+       st->cv.notify_all();
+       return true;
+     }
+@@ -295,20 +397,41 @@ size_t DrainForTesting() {
+   size_t n = 0;
+   for (;;) {
+     Job job;
++    bool compile;
+     {
+-      std::lock_guard<std::mutex> lock(st->mu);
++      std::unique_lock<std::mutex> lock(st->mu);
+       if (st->count == 0) return n;
+-      job = st->queue[st->head];
+-      st->head = (st->head + 1) % kQueueCap;
+-      st->count--;
++      compile = TakeNext(st, lock, &job);
+     }
+-    Process(job);
++    if (compile) Process(job);
+     n++;
+   }
+ }
+ 
++std::vector<GuestAddr> DrainOrderForTesting() {  // apklayer patch (heavycost): the pcs in the order the jobs were taken (dropped ones with 1 as marker bit 0 set)
++  State* st = GetState();
++  std::vector<GuestAddr> order;
++  for (;;) {
++    Job job;
++    bool compile;
++    {
++      std::unique_lock<std::mutex> lock(st->mu);
++      if (st->count == 0) return order;
++      compile = TakeNext(st, lock, &job);
++    }
++    order.push_back(compile ? job.pc : (job.pc | 1));
++    if (compile) Process(job);
++  }
++}
++
++void SetPrioForTesting(int prio, uint64_t cold_ns) {
++  g_prio_override.store(prio, std::memory_order_relaxed);
++  g_cold_ns_override.store(cold_ns, std::memory_order_relaxed);
++}
++
+ void SetEnabledForTesting(bool enabled, size_t max_guest_insns, CompileFn compile) {
+   g_compile = compile;
++  SetPrioForTesting(static_cast<int>(Prio::kHot), 1);  // existing tests: order only, no drops by age (tests of the policy set their own)
+   g_no_thread.store(true, std::memory_order_relaxed);
+   g_max_insns.store(max_guest_insns, std::memory_order_relaxed);
+   g_enabled.store(enabled, std::memory_order_relaxed);
+diff --git a/runtime/arm64/bg_gearup.h b/runtime/arm64/bg_gearup.h
+index 18eddff..adcd796 100644
+--- a/runtime/arm64/bg_gearup.h
++++ b/runtime/arm64/bg_gearup.h
+@@ -23,6 +23,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <vector>
+ 
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -43,6 +44,9 @@ bool Submit(GuestAddr pc);
+ 
+ // Tests: process the queue on the calling thread, without a worker thread.
+ size_t DrainForTesting();
++// apklayer patch (heavycost): the pcs in the order the queued jobs are taken (a job dropped as stale/cold is listed with bit 0 set and not compiled); prio 0 = off (FIFO), 1 = hot, 2 = cold.
++std::vector<GuestAddr> DrainOrderForTesting();
++void SetPrioForTesting(int prio, uint64_t cold_ns);
+ void SetEnabledForTesting(bool enabled, size_t max_guest_insns, CompileFn compile);
+ 
+ // Hotness counter value that means "never again" for the lite code (`cmp counter, threshold; jg` is signed: a negative counter needs 2^31 runs).
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index 7055431..34af4d4 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -162,6 +162,83 @@ TEST(BgGearUp, OffHandlesNothing) {
+   EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
+ }
+ 
++// ---- apklayer patch (heavycost): which queued job the worker takes next (prio: 0 off = FIFO, 1 hot, 2 hot + drop what did not run) ----
++TEST(BgGearUp, HotJobsGoFirst) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kA = 0x7100'0100, kB = 0x7100'0200, kC = 0x7100'0300;
++  GuestCodeEntry* ea = MakeLite(kA, 64);
++  GuestCodeEntry* eb = MakeLite(kB, 64);
++  GuestCodeEntry* ec = MakeLite(kC, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kA));
++  ASSERT_TRUE(bg_gearup::Submit(kB));
++  ASSERT_TRUE(bg_gearup::Submit(kC));
++  ea->invocation_counter = 5;  // executions since queued
++  eb->invocation_counter = 50;
++  ec->invocation_counter = 10;
++  bg_gearup::SetPrioForTesting(1, 1);
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 3u);
++  EXPECT_EQ(order[0], kB);
++  EXPECT_EQ(order[1], kC);
++  EXPECT_EQ(order[2], kA);
++}
++
++TEST(BgGearUp, FifoWhenPrioOff) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kA = 0x7100'0400, kB = 0x7100'0500;
++  MakeLite(kA, 64);
++  GuestCodeEntry* eb = MakeLite(kB, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kA));
++  ASSERT_TRUE(bg_gearup::Submit(kB));
++  eb->invocation_counter = 1000;
++  bg_gearup::SetPrioForTesting(0, 1);
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 2u);
++  EXPECT_EQ(order[0], kA);
++  EXPECT_EQ(order[1], kB);
++}
++
++TEST(BgGearUp, TrippingAgainWhileQueuedRaisesThePlace) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kA = 0x7100'0600, kB = 0x7100'0700;
++  GuestCodeEntry* ea = MakeLite(kA, 64);
++  GuestCodeEntry* eb = MakeLite(kB, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kA));
++  ASSERT_TRUE(bg_gearup::Submit(kB));
++  ea->invocation_counter = 3;
++  eb->invocation_counter = 900;  // a big counter alone ...
++  ASSERT_TRUE(bg_gearup::Submit(kA));  // ... loses against a second trip of A (trips count above the counter)
++  bg_gearup::SetPrioForTesting(1, 1);
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 2u);
++  EXPECT_EQ(order[0], kA);
++  EXPECT_EQ(order[1], kB);
++}
++
++TEST(BgGearUp, ColdAndStaleJobsAreDroppedWithoutCompile) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kCold = 0x7100'0800, kHot = 0x7100'0900, kGone = 0x7100'0A00;
++  MakeLite(kCold, 64);
++  GuestCodeEntry* hot = MakeLite(kHot, 64);
++  MakeLite(kGone, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kGone));
++  ASSERT_TRUE(bg_gearup::Submit(kCold));
++  ASSERT_TRUE(bg_gearup::Submit(kHot));
++  TranslationCache::GetInstance()->InvalidateGuestRange(kGone, kGone + 4);
++  hot->invocation_counter = 7;
++  bg_gearup::SetPrioForTesting(2, 1);  // cold: not executed at all in the 1 ns since it was queued
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 3u);
++  EXPECT_EQ(order[0], kGone | 1);  // stale first (costs nothing), dropped
++  EXPECT_EQ(order[1], kHot);       // the region that ran is compiled
++  EXPECT_EQ(order[2], kCold | 1);  // nothing ran: dropped; the counter stays armed, it queues again when it trips
++  auto* tc = TranslationCache::GetInstance();
++  EXPECT_EQ(tc->GetHostCodePtr(kCold)->load(), kLiteCode);
++  EXPECT_TRUE(bg_gearup::Submit(kCold));  // can be queued again
++  bg_gearup::SetPrioForTesting(1, 1);
++  EXPECT_EQ(bg_gearup::DrainOrderForTesting().size(), 1u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index 52df6eb..d00e0f1 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ 
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ 
+ namespace berberis::heavy_predict {
+@@ -24,6 +25,54 @@ Table& T() {
+   return *table;
+ }
+ 
++// apklayer patch (heavycost): counters of the heavy compile by outcome kind, the bail histogram, the learned bail words (see heavy_predict.h).
++constexpr uint32_t kKinds = static_cast<uint32_t>(HeavyKind::kCount);
++constexpr uint32_t kClasses = static_cast<uint32_t>(BailClass::kCount);
++constexpr uint32_t kLearnSlots = 512;
++struct CostTable {
++  std::atomic<uint64_t> n[kKinds], ns[kKinds];
++  std::atomic<uint64_t> bail_class[kClasses];
++  std::atomic<uint64_t> bail_insns{0};      // guest insns translated before the bails (their wasted frontend work)
++  std::atomic<uint64_t> pre_learn{0};       // learn mode: skipped by a learned word
++  std::atomic<uint64_t> shadow_would{0}, shadow_hit{0}, shadow_miss{0};
++  std::atomic<uint32_t> learn_key[kLearnSlots];
++  std::atomic<uint8_t> learn_n[kLearnSlots];
++};
++CostTable& CT() {
++  static CostTable* table = new CostTable;
++  return *table;
++}
++thread_local bool t_shadow_would = false;
++
++uint32_t LearnKey(uint32_t w) { return (w & 0xFFE0FC00u) | 1u; }  // Rd, Rn and Rm (bits 20:16) masked; never 0
++uint32_t LearnSlot(uint32_t key) { return (key * 0x9E3779B1u) >> 23; }  // 9 bits
++
++void Learn(uint32_t w) {
++  CostTable& c = CT();
++  const uint32_t key = LearnKey(w), first = LearnSlot(key);
++  for (uint32_t probe = 0; probe < 8; probe++) {
++    const uint32_t slot = (first + probe) & (kLearnSlots - 1);
++    uint32_t cur = c.learn_key[slot].load(std::memory_order_relaxed);
++    if (cur == 0 && c.learn_key[slot].compare_exchange_strong(cur, key, std::memory_order_relaxed)) cur = key;
++    if (cur == key) {
++      if (c.learn_n[slot].load(std::memory_order_relaxed) < 255) c.learn_n[slot].fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++  }
++}
++
++bool Learned(uint32_t w) {  // bailed at least twice (a first bail may be a fluke of the masked key)
++  CostTable& c = CT();
++  const uint32_t key = LearnKey(w), first = LearnSlot(key);
++  for (uint32_t probe = 0; probe < 8; probe++) {
++    const uint32_t slot = (first + probe) & (kLearnSlots - 1);
++    const uint32_t cur = c.learn_key[slot].load(std::memory_order_relaxed);
++    if (cur == key) return c.learn_n[slot].load(std::memory_order_relaxed) >= 2;
++    if (cur == 0) return false;
++  }
++  return false;
++}
++
+ bool StatsOn() {
+   ConfigStr config("BERBERIS_HEAVY_PREDICT_STATS", "berberis.heavy_predict_stats");
+   const char* v = config.get();
+@@ -40,6 +89,23 @@ size_t TelemetrySource(telemetry::NamedCounter* out, size_t max) {
+   return 3;
+ }
+ 
++// apklayer patch (heavycost): the heavy compile by outcome (n), wasted ms (bail + small + cost-lite + install fail); the rest is in HEAVY_COST.
++size_t CostTelemetrySource(telemetry::NamedCounter* out, size_t max) {
++  if (max < 8) return 0;
++  const CostTable& c = CT();
++  auto n = [&](HeavyKind k) { return c.n[static_cast<uint32_t>(k)].load(std::memory_order_relaxed); };
++  auto ns = [&](HeavyKind k) { return c.ns[static_cast<uint32_t>(k)].load(std::memory_order_relaxed); };
++  out[0] = {"hc_pre", n(HeavyKind::kPrecheck)};
++  out[1] = {"hc_bail", n(HeavyKind::kBail)};
++  out[2] = {"hc_small", n(HeavyKind::kSmall)};
++  out[3] = {"hc_clite", n(HeavyKind::kCostLite)};
++  out[4] = {"hc_cheavy", n(HeavyKind::kCostHeavy)};
++  out[5] = {"hc_wms", (ns(HeavyKind::kBail) + ns(HeavyKind::kSmall) + ns(HeavyKind::kCostLite) + ns(HeavyKind::kInstallFail)) / 1000000};
++  out[6] = {"hc_ldx", c.bail_class[static_cast<uint32_t>(BailClass::kExclusive)].load(std::memory_order_relaxed)};
++  out[7] = {"hc_shadow", c.shadow_would.load(std::memory_order_relaxed)};
++  return 8;
++}
++
+ }  // namespace
+ 
+ // apklayer patch (tiering2): also called from the periodic TIERING line (a game run is usually ended without a clean exit, so the atexit line is lost).
+@@ -49,6 +115,25 @@ void PrintStats(const char* why) {
+           static_cast<unsigned long long>(t.asked.load()), static_cast<unsigned long long>(t.skipped.load()),
+           static_cast<unsigned long long>(t.probes.load()), static_cast<unsigned long long>(t.outcomes.load()),
+           static_cast<unsigned long long>(t.outcomes_paid.load()));
++  // apklayer patch (heavycost): one line per kind (count/ms), the bail classes, the shadow statistics, the pass times (detail telemetry only).
++  const CostTable& c = CT();
++  static const char* kKindNames[kKinds] = {"none", "precheck", "bail", "small", "cost_lite", "cost_heavy", "loop_heavy", "len_heavy", "install_fail"};
++  static const char* kClassNames[kClasses] = {"excl", "ldst", "simdldst", "simd", "fp", "dpreg", "dpimm", "branch", "other"};
++  char line[1024];
++  int len = snprintf(line, sizeof(line), "HEAVY_COST (%s):", why);
++  for (uint32_t k = 1; k < kKinds && len < 800; k++) {
++    len += snprintf(line + len, sizeof(line) - len, " %s=%llu/%llums", kKindNames[k], static_cast<unsigned long long>(c.n[k].load()),
++                    static_cast<unsigned long long>(c.ns[k].load() / 1000000));
++  }
++  len += snprintf(line + len, sizeof(line) - len, " bail_insns=%llu bails_by_class:", static_cast<unsigned long long>(c.bail_insns.load()));
++  for (uint32_t k = 0; k < kClasses && len < 900; k++) {
++    len += snprintf(line + len, sizeof(line) - len, " %s=%llu", kClassNames[k], static_cast<unsigned long long>(c.bail_class[k].load()));
++  }
++  snprintf(line + len, sizeof(line) - len, " learn_skip=%llu shadow_would=%llu hit=%llu miss=%llu", static_cast<unsigned long long>(c.pre_learn.load()),
++           static_cast<unsigned long long>(c.shadow_would.load()), static_cast<unsigned long long>(c.shadow_hit.load()),
++           static_cast<unsigned long long>(c.shadow_miss.load()));
++  fprintf(stderr, "%s\n", line);
++  if (heavy_phase::On()) heavy_phase::Print(why);
+ }
+ 
+ namespace {
+@@ -56,6 +141,7 @@ namespace {
+ void RegisterExitStats() {
+   static const bool registered = []() {
+     telemetry::RegisterExtraSource(TelemetrySource);
++    telemetry::RegisterExtraSource(CostTelemetrySource);  // apklayer patch (heavycost)
+     if (StatsOn()) atexit([]() { PrintStats("exit"); });
+     return true;
+   }();
+@@ -102,10 +188,25 @@ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries) {
+ }
+ 
+ void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes, uint64_t lite_bytes) {
++  NoteOutcomePaid(f, installed_heavy && lite_bytes != 0 && heavy_bytes * 5 <= lite_bytes * 4);
++}
++
++// apklayer patch (heavycost): BERBERIS_HEAVY_PREDICT_FEEDBACK=cost (property berberis.heavy_predict_feedback): "paid" is the verdict the gear-up cost
++// model gave (heavy installed by the model or by loop/length rule), not code size. The size rule calls lite's compact SSE "no gain" although the
++// model (PreferHeavyCode: score <= 90% of lite) is what decides what is installed; default stays size.
++bool FeedbackIsCost() {
++  static const bool cost = []() {
++    ConfigStr config("BERBERIS_HEAVY_PREDICT_FEEDBACK", "berberis.heavy_predict_feedback");
++    const char* v = config.get();
++    return v != nullptr && strcmp(v, "cost") == 0;
++  }();
++  return cost;
++}
++
++void NoteOutcomePaid(const Features& f, bool paid) {
+   if (!Enabled()) return;
+   Table& t = T();
+   const uint32_t b = Bucket(f);
+-  const bool paid = installed_heavy && lite_bytes != 0 && heavy_bytes * 5 <= lite_bytes * 4;
+   t.outcomes.fetch_add(1, std::memory_order_relaxed);
+   if (paid) t.outcomes_paid.fetch_add(1, std::memory_order_relaxed);
+   // Racy halving is fine: the counters are statistics. Keeps the table adaptive.
+@@ -116,7 +217,93 @@ void NoteOutcome(const Features& f, bool installed_heavy, uint64_t heavy_bytes,
+   if (paid) t.paid[b].fetch_add(1, std::memory_order_relaxed);
+ }
+ 
++PrecheckMode GetPrecheckMode() {
++  static const PrecheckMode mode = []() {
++    ConfigStr config("BERBERIS_HEAVY_PRECHECK", "berberis.heavy_precheck");
++    const char* v = config.get();
++    if (v == nullptr || *v == '\0' || strcmp(v, "shadow") == 0) return PrecheckMode::kShadow;
++    if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) return PrecheckMode::kOff;
++    if (strcmp(v, "static") == 0) return PrecheckMode::kStatic;
++    if (strcmp(v, "learn") == 0) return PrecheckMode::kLearn;
++    return PrecheckMode::kShadow;
++  }();
++  return mode;
++}
++
++namespace {
++PrecheckMode g_mode_for_testing_value = PrecheckMode::kOff;
++bool g_mode_for_testing_set = false;
++}  // namespace
++void SetPrecheckModeForTesting(PrecheckMode mode) {
++  g_mode_for_testing_value = mode;
++  g_mode_for_testing_set = true;
++}
++namespace {
++PrecheckMode Mode() { return g_mode_for_testing_set ? g_mode_for_testing_value : GetPrecheckMode(); }
++}  // namespace
++
++bool PrecheckSkips(const uint32_t* code, uint32_t max_insns, uint32_t* bail_index) {
++  const PrecheckMode mode = Mode();
++  t_shadow_would = false;
++  if (mode == PrecheckMode::kOff) return false;
++  RegisterExitStats();
++  PrecheckResult r = ScanForBail(code, max_insns, IsExclusiveWord);
++  if (r.bails && !r.backedge_before) {
++    if (bail_index != nullptr) *bail_index = r.index;
++    return true;
++  }
++  if (mode == PrecheckMode::kStatic) return false;
++  r = ScanForBail(code, max_insns, [](uint32_t w) { return IsExclusiveWord(w) || Learned(w); });
++  if (!r.bails || r.backedge_before) return false;
++  if (mode == PrecheckMode::kLearn) {
++    CT().pre_learn.fetch_add(1, std::memory_order_relaxed);
++    if (bail_index != nullptr) *bail_index = r.index;
++    return true;
++  }
++  t_shadow_would = true;  // shadow: compile as usual, NoteHeavyCompile compares
++  CT().shadow_would.fetch_add(1, std::memory_order_relaxed);
++  return false;
++}
++
++void NoteHeavyCompile(HeavyKind kind, uint64_t ns, uint32_t bail_word, uint32_t guest_insns) {
++  RegisterExitStats();
++  CostTable& c = CT();
++  const uint32_t k = static_cast<uint32_t>(kind);
++  c.n[k].fetch_add(1, std::memory_order_relaxed);
++  c.ns[k].fetch_add(ns, std::memory_order_relaxed);
++  if (kind == HeavyKind::kBail) {
++    c.bail_class[static_cast<uint32_t>(ClassifyWord(bail_word))].fetch_add(1, std::memory_order_relaxed);
++    c.bail_insns.fetch_add(guest_insns, std::memory_order_relaxed);
++    if (!IsExclusiveWord(bail_word)) Learn(bail_word);
++  }
++  if (t_shadow_would) {
++    (kind == HeavyKind::kBail ? c.shadow_hit : c.shadow_miss).fetch_add(1, std::memory_order_relaxed);
++    t_shadow_would = false;
++  }
++  // PrintStats rides on the tiering stats line; with detail telemetry (a profile run) also every 512th compile.
++  if (telemetry::Detail() && (T().outcomes.load(std::memory_order_relaxed) & 511) == 511) PrintStats("periodic");
++}
++
+ void ResetForTesting() {
++  CostTable& c = CT();
++  for (uint32_t i = 0; i < kKinds; i++) {
++    c.n[i] = 0;
++    c.ns[i] = 0;
++  }
++  for (uint32_t i = 0; i < kClasses; i++) c.bail_class[i] = 0;
++  for (uint32_t i = 0; i < kLearnSlots; i++) {
++    c.learn_key[i] = 0;
++    c.learn_n[i] = 0;
++  }
++  c.bail_insns = 0;
++  c.pre_learn = 0;
++  c.shadow_would = 0;
++  c.shadow_hit = 0;
++  c.shadow_miss = 0;
++  g_mode_for_testing_set = false;
++  t_shadow_would = false;
++
++
+   Table& t = T();
+   for (uint32_t i = 0; i < kBuckets; i++) {
+     t.tries[i] = 0;
+diff --git a/runtime/arm64/heavy_predict.h b/runtime/arm64/heavy_predict.h
+index 1be6091..30aee16 100644
+--- a/runtime/arm64/heavy_predict.h
++++ b/runtime/arm64/heavy_predict.h
+@@ -77,6 +77,126 @@ inline bool IsSimdDominated(const Features& f) { return f.simd * 100 >= std::max
+ // Pure decision on a bucket's counters (tries = outcomes, paid = outcomes that paid).
+ inline bool BucketSaysSkip(uint32_t tries, uint32_t paid) { return tries >= kMinOutcomes && paid * 8 <= tries; }
+ 
++// ---- apklayer patch (heavycost): pre-check, outcome kinds and cost counters of the heavy compile ----
++//
++// The heavy frontend decides bails from the guest WORD (and the host CPU) alone, and a bail leaves the region unusable unless an in-region loop
++// back-edge was captured before it (HeavyOptimizeAndInstallRegion installs that prefix). So a region whose first words (up to the bail)
++// contain such a word and no back-edge before it is a certain failure: the frontend + register allocation of the prefix, and the lite
++// re-translation after it, are spent for nothing. PrecheckRegion finds that case before the compile.
++//   * static: LDXR/LDAXR/STXR/STLXR (frontend.cc LoadStoreExclusive, apklayer patch 0084: the heavy tier has no exclusive-monitor epochs),
++//   * learned (BERBERIS_HEAVY_PRECHECK=learn): words (Rd/Rn/Rm masked) that bailed twice before in this process; "shadow" (default) only counts
++//     what learn would have skipped and whether the compile then really bailed (hc_sh_hit / hc_sh_miss), nothing is acted on.
++// Region extent follows HeavyOptimizeRegion: linear from pc, at most 200 insns / end_pc, ends after B, BL, BR/BLR/RET/ERET, SVC/BRK/HLT, B.cond AL/NV
++// unless a branch seen earlier targets the next insn. Where the scan cannot tell (too many branch targets) it answers "no bail" (never wrong
++// on the safe side: a missed skip only costs the compile that happened before).
++inline constexpr uint32_t kHeavyMaxInsns = 200;  // HeavyOptimizeParams::max_number_of_instructions
++
++// LDXR, LDAXR, STXR, STLXR of every size (decoder: o2 = 0, o1 = 0, V = 0). LDXP/STXP (o1 = 1) and LDAR/STLR (o2 = 1) are translated.
++inline bool IsExclusiveWord(uint32_t w) { return (w & 0x3FA00000u) == 0x08000000u; }
++
++struct PrecheckResult {
++  bool bails = false;        // a bail word was met before any region end
++  bool backedge_before = false;  // a backward branch into the region precedes it (the prefix would be installed heavy)
++  uint32_t index = 0;        // insn index of the bail word
++};
++
++template <typename IsBad>
++inline PrecheckResult ScanForBail(const uint32_t* code, uint32_t max_insns, IsBad is_bad) {
++  PrecheckResult r;
++  const uint32_t n = std::min(max_insns, kHeavyMaxInsns);
++  constexpr uint32_t kMaxTargets = 48;
++  uint32_t targets[kMaxTargets];
++  uint32_t num_targets = 0;
++  bool overflow = false, prev_uncond = false;
++  for (uint32_t i = 0; i < n; i++) {
++    if (prev_uncond) {  // the region goes on only if an earlier branch targets this insn
++      bool is_target = false;
++      for (uint32_t k = 0; k < num_targets; k++) is_target |= targets[k] == i;
++      if (!is_target || overflow) return r;
++      prev_uncond = false;
++    }
++    const uint32_t w = code[i];
++    if (is_bad(w)) {
++      r.bails = true;
++      r.index = i;
++      return r;
++    }
++    int64_t imm = 0;
++    bool has_target = false, uncond = false;
++    if ((w & 0x7C000000u) == 0x14000000u) {  // B, BL
++      imm = static_cast<int32_t>(w << 6) >> 6;
++      has_target = uncond = true;
++    } else if ((w & 0xFF000010u) == 0x54000000u) {  // B.cond
++      imm = static_cast<int32_t>((w >> 5) << 13) >> 13;
++      has_target = true;
++      uncond = (w & 0xFu) >= 14;
++    } else if ((w & 0x7E000000u) == 0x34000000u) {  // CBZ, CBNZ
++      imm = static_cast<int32_t>((w >> 5) << 13) >> 13;
++      has_target = true;
++    } else if ((w & 0x7E000000u) == 0x36000000u) {  // TBZ, TBNZ
++      imm = static_cast<int32_t>((w >> 5) << 18) >> 18;
++      has_target = true;
++    } else if ((w & 0xFE000000u) == 0xD6000000u || (w & 0xFF000000u) == 0xD4000000u) {  // BR/BLR/RET/ERET..., SVC/BRK/HLT
++      uncond = true;
++    }
++    if (has_target) {
++      const int64_t t = static_cast<int64_t>(i) + imm;
++      if (t <= static_cast<int64_t>(i)) {
++        if (t >= 0) r.backedge_before = true;
++      } else if (t < n) {
++        if (num_targets < kMaxTargets) {
++          targets[num_targets++] = static_cast<uint32_t>(t);
++        } else {
++          overflow = true;
++        }
++      }
++    }
++    prev_uncond = uncond;
++  }
++  return r;
++}
++
++// Where a heavy compile ended (apklayer patch heavycost): one kind per attempt, for the counters and (BERBERIS_HEAVY_PREDICT_FEEDBACK=cost) the
++// predictor's idea of "paid".
++enum class HeavyKind : uint8_t {
++  kNone = 0,
++  kPrecheck,    // not compiled: PrecheckRegion
++  kBail,        // the frontend bailed, no loop prefix: failed, region settles on lite
++  kSmall,       // compiled, then declined (< BERBERIS_GEARUP_MIN_INSNS insns, no loop): wasted
++  kCostLite,    // compiled + lite candidate compiled, cost model chose lite: wasted
++  kCostHeavy,   // cost model chose heavy
++  kLoopHeavy,   // heavy installed unseen by the cost model (captured loop, also a bailed prefix with a loop)
++  kLenHeavy,    // heavy installed by the length rule
++  kInstallFail, // compiled, install refused (pool full / cap)
++  kCount,
++};
++inline bool HeavyKindPaid(HeavyKind k) { return k == HeavyKind::kCostHeavy || k == HeavyKind::kLoopHeavy || k == HeavyKind::kLenHeavy; }
++
++// ARM64 encoding groups of a bail word (op0 = bits 28:25), for the bail histogram.
++enum class BailClass : uint8_t { kExclusive, kLdstInt, kLdstSimd, kSimd, kFp, kDpReg, kDpImm, kBranchSys, kOther, kCount };
++inline BailClass ClassifyWord(uint32_t w) {
++  if (IsExclusiveWord(w)) return BailClass::kExclusive;
++  const uint32_t op0 = (w >> 25) & 0xF;
++  if (op0 == 0x7) return BailClass::kSimd;
++  if (op0 == 0xF) return BailClass::kFp;
++  if ((op0 & 0x5) == 0x4) return (w & (1u << 26)) ? BailClass::kLdstSimd : BailClass::kLdstInt;
++  if ((op0 & 0x7) == 0x5) return BailClass::kDpReg;
++  if ((op0 & 0xE) == 0x8) return BailClass::kDpImm;
++  if ((op0 & 0xE) == 0xA) return BailClass::kBranchSys;
++  return BailClass::kOther;
++}
++
++enum class PrecheckMode : uint8_t { kOff, kStatic, kShadow, kLearn };
++PrecheckMode GetPrecheckMode();
++void SetPrecheckModeForTesting(PrecheckMode mode);  // reset by ResetForTesting  // BERBERIS_HEAVY_PRECHECK=off|static|shadow(default)|learn (property berberis.heavy_precheck)
++// Scans the region at `code` (max_insns words). True: the heavy compile would certainly bail with no loop prefix: skip it. Counts hc_pre.
++bool PrecheckSkips(const uint32_t* code, uint32_t max_insns, uint32_t* bail_index);
++// After a compile ended: kind, wall ns, the bail word (kBail only, else 0) and whether learn would have skipped it (shadow statistics).
++void NoteHeavyCompile(HeavyKind kind, uint64_t ns, uint32_t bail_word, uint32_t guest_insns);
++// "paid" = feedback of one attempt, directly (BERBERIS_HEAVY_PREDICT_FEEDBACK=cost uses the cost model's verdict instead of the size rule).
++void NoteOutcomePaid(const Features& f, bool paid);
++bool FeedbackIsCost();  // BERBERIS_HEAVY_PREDICT_FEEDBACK=cost (default: size)
++
+ bool Enabled();
+ // True: do not compile this hot region with the heavy tier (settle on lite). `entries` = executions counted in the lite code so far.
+ bool ShouldSkip(const uint32_t* code, uint32_t guest_size, uint32_t entries);
+diff --git a/runtime/arm64/heavy_predict_test.cc b/runtime/arm64/heavy_predict_test.cc
+index e0ceb34..fdd2679 100644
+--- a/runtime/arm64/heavy_predict_test.cc
++++ b/runtime/arm64/heavy_predict_test.cc
+@@ -80,6 +80,129 @@ TEST(HeavyPredict, SimdDominatedRegionsAreNeverSkipped) {
+   ResetForTesting();
+ }
+ 
++// ---- apklayer patch (heavycost) ----
++constexpr uint32_t kLdxr = 0xc85f7c20;    // ldxr x0, [x1]
++constexpr uint32_t kLdaxrW = 0x885ffc20;  // ldaxr w0, [x1]
++constexpr uint32_t kStxr = 0xc8027c20;    // stxr w2, x0, [x1]
++constexpr uint32_t kStlxrB = 0x0802fc20;  // stlxrb w2, w0, [x1]
++constexpr uint32_t kLdar = 0xc8dffc20;    // ldar x0, [x1]   (translated by the heavy tier)
++constexpr uint32_t kStlr = 0xc89ffc20;    // stlr x0, [x1]
++constexpr uint32_t kLdxp = 0xc87f0440;    // ldxp x0, x1, [x2]  (translated)
++constexpr uint32_t kCas = 0xc8a07c22;     // cas x0, x2, [x1]   (translated)
++constexpr uint32_t kCbnzBack = 0xb5ffffe0;  // cbnz x0, .-4
++constexpr uint32_t kBFwd8 = 0x14000002;   // b .+8
++constexpr uint32_t kBlr = 0xd63f0100;     // blr x8
++
++TEST(HeavyPredictPrecheck, ExclusiveWords) {
++  for (uint32_t w : {kLdxr, kLdaxrW, kStxr, kStlxrB}) EXPECT_TRUE(IsExclusiveWord(w)) << std::hex << w;
++  for (uint32_t w : {kLdar, kStlr, kLdxp, kCas, kNop, kLdr, kRet}) EXPECT_FALSE(IsExclusiveWord(w)) << std::hex << w;
++}
++
++TEST(HeavyPredictPrecheck, ScanFindsTheBailAndTheRegionEnd) {
++  auto scan = [](std::vector<uint32_t> code) { return ScanForBail(code.data(), code.size(), IsExclusiveWord); };
++  // straight line: bail at 2
++  PrecheckResult r = scan({kNop, kLdr, kLdxr, kRet});
++  EXPECT_TRUE(r.bails);
++  EXPECT_EQ(r.index, 2u);
++  EXPECT_FALSE(r.backedge_before);
++  // the region ends at RET: the word behind it is not part of it
++  EXPECT_FALSE(scan({kNop, kRet, kLdxr}).bails);
++  // ... unless an earlier forward branch targets it: cbnz x0, .+8 (idx 0) -> idx 2
++  EXPECT_TRUE(scan({0xb5000040 /* cbnz x0, .+8 */, kRet, kLdxr}).bails);
++  // B .+8 skips idx 1: the region ends after the B (idx 1 is no branch target), idx 2 is never decoded
++  EXPECT_FALSE(scan({kBFwd8, kNop, kLdxr}).bails);
++  // BL / BLR / SVC end the region too
++  EXPECT_FALSE(scan({0x94000010, kLdxr}).bails);
++  EXPECT_FALSE(scan({kBlr, kLdxr}).bails);
++  EXPECT_FALSE(scan({0xd4000001 /* svc #0 */, kLdxr}).bails);
++  // a backward branch before the bail: the heavy tier installs the loop prefix, so nothing may be skipped
++  r = scan({kNop, kCbnzBack, kLdxr, kRet});
++  EXPECT_TRUE(r.bails);
++  EXPECT_TRUE(r.backedge_before);
++  // a backward branch AFTER the bail does not count (the frontend stops at the bail)
++  r = scan({kLdxr, kCbnzBack});
++  EXPECT_TRUE(r.bails);
++  EXPECT_FALSE(r.backedge_before);
++  // limit: words beyond max_insns are not looked at
++  std::vector<uint32_t> long_code(300, kNop);
++  long_code[250] = kLdxr;
++  EXPECT_FALSE(ScanForBail(long_code.data(), 300, IsExclusiveWord).bails);
++  long_code[150] = kLdxr;
++  EXPECT_TRUE(ScanForBail(long_code.data(), 300, IsExclusiveWord).bails);
++  EXPECT_FALSE(ScanForBail(long_code.data(), 100, IsExclusiveWord).bails);
++}
++
++TEST(HeavyPredictPrecheck, StaticSkipAndModes) {
++  ResetForTesting();
++  const uint32_t code[] = {kNop, kLdxr, kRet};
++  const uint32_t loop[] = {kNop, kCbnzBack, kLdxr, kRet};
++  uint32_t index = 99;
++  SetPrecheckModeForTesting(PrecheckMode::kOff);
++  EXPECT_FALSE(PrecheckSkips(code, 3, &index));
++  for (PrecheckMode mode : {PrecheckMode::kStatic, PrecheckMode::kShadow, PrecheckMode::kLearn}) {
++    SetPrecheckModeForTesting(mode);
++    EXPECT_TRUE(PrecheckSkips(code, 3, &index));
++    EXPECT_EQ(index, 1u);
++    EXPECT_FALSE(PrecheckSkips(loop, 4, &index));
++  }
++  ResetForTesting();
++}
++
++TEST(HeavyPredictPrecheck, LearnedWordsNeedTwoBailsAndIgnoreRegisters) {
++  ResetForTesting();
++  const uint32_t bad_a = 0x5e20fc41;  // frecps s1, s2, s0   (heavy bails on all frecps)
++  const uint32_t bad_b = 0x5e21fc62;  // same instruction, other registers
++  const uint32_t code[] = {kNop, bad_b, kRet};
++  SetPrecheckModeForTesting(PrecheckMode::kLearn);
++  EXPECT_FALSE(PrecheckSkips(code, 3, nullptr));
++  NoteHeavyCompile(HeavyKind::kBail, 1000, bad_a, 1);
++  EXPECT_FALSE(PrecheckSkips(code, 3, nullptr));  // once is a fluke
++  NoteHeavyCompile(HeavyKind::kBail, 1000, bad_a, 1);
++  uint32_t index = 0;
++  EXPECT_TRUE(PrecheckSkips(code, 3, &index));
++  EXPECT_EQ(index, 1u);
++  // shadow: not skipped, but counted; the next compile's outcome says hit (bail) or miss
++  SetPrecheckModeForTesting(PrecheckMode::kShadow);
++  EXPECT_FALSE(PrecheckSkips(code, 3, nullptr));
++  NoteHeavyCompile(HeavyKind::kBail, 1000, bad_b, 1);
++  EXPECT_FALSE(PrecheckSkips(code, 3, nullptr));
++  NoteHeavyCompile(HeavyKind::kCostHeavy, 1000, 0, 0);
++  testing::internal::CaptureStderr();
++  PrintStats("test");
++  const std::string out = testing::internal::GetCapturedStderr();
++  EXPECT_NE(out.find("shadow_would=2 hit=1 miss=1"), std::string::npos) << out;
++  EXPECT_NE(out.find("bail=3/"), std::string::npos) << out;
++  ResetForTesting();
++}
++
++TEST(HeavyPredictPrecheck, ClassifiesBailWords) {
++  EXPECT_EQ(ClassifyWord(kLdxr), BailClass::kExclusive);
++  EXPECT_EQ(ClassifyWord(kLdr), BailClass::kLdstInt);
++  EXPECT_EQ(ClassifyWord(0xbd400001 /* ldr s1, [x0] */), BailClass::kLdstSimd);
++  EXPECT_EQ(ClassifyWord(0x4ea28421 /* add v1.4s */), BailClass::kSimd);
++  EXPECT_EQ(ClassifyWord(kFadd), BailClass::kFp);
++  EXPECT_EQ(ClassifyWord(0x8b0700c6 /* add x6, x6, x7 */), BailClass::kDpReg);
++  EXPECT_EQ(ClassifyWord(0x91002000 /* add x0, x0, #8 */), BailClass::kDpImm);
++  EXPECT_EQ(ClassifyWord(kRet), BailClass::kBranchSys);
++}
++
++TEST(HeavyPredictPrecheck, CostFeedbackLearnsFromVerdicts) {
++  ResetForTesting();
++  EXPECT_FALSE(FeedbackIsCost());  // default: the size rule
++  std::vector<uint32_t> line(40, kNop);
++  line.push_back(kRet);
++  const uint32_t bytes = static_cast<uint32_t>(line.size() * 4);
++  for (int i = 0; i < 10; i++) NoteOutcomePaid(Extract(line.data(), line.size()), false);
++  EXPECT_TRUE(ShouldSkip(line.data(), bytes, 1000));
++  for (int i = 0; i < 40; i++) NoteOutcomePaid(Extract(line.data(), line.size()), true);
++  EXPECT_FALSE(ShouldSkip(line.data(), bytes, 1000));
++  EXPECT_TRUE(HeavyKindPaid(HeavyKind::kCostHeavy));
++  EXPECT_TRUE(HeavyKindPaid(HeavyKind::kLoopHeavy));
++  EXPECT_FALSE(HeavyKindPaid(HeavyKind::kCostLite));
++  EXPECT_FALSE(HeavyKindPaid(HeavyKind::kBail));
++  ResetForTesting();
++}
++
+ // apklayer patch (tiering2): the stats line the periodic TIERING output carries.
+ TEST(HeavyPredict, PrintStatsLine) {
+   ResetForTesting();
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 3f2f0f8..188b1bb 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -167,8 +167,12 @@ uint32_t FirstGear(const Params& params, GuestAddr pc, const uint32_t* code, uin
+ }
+ 
+ void NoteHeavyFailed(GuestAddr pc, uint64_t code_hash) {
++  S().failed.fetch_add(1, std::memory_order_relaxed);
++  NoteHeavySkipped(pc, code_hash);
++}
++
++void NoteHeavySkipped(GuestAddr pc, uint64_t code_hash) {
+   State& s = S();
+-  s.failed.fetch_add(1, std::memory_order_relaxed);
+   std::lock_guard<std::mutex> lock(s.mutex);
+   s.negative[pc] = code_hash;
+   s.negative_count.store(static_cast<uint32_t>(s.negative.size()), std::memory_order_relaxed);
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 3609c49..1419b24 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -97,6 +97,7 @@ bool IsNegative(GuestAddr pc, uint64_t code_hash);
+ // Threshold to emit for pc (records it when it differs from the base: the handler needs it).
+ uint32_t FirstGear(const Params& params, GuestAddr pc, const uint32_t* code, uint32_t max_insns);
+ void NoteHeavyFailed(GuestAddr pc, uint64_t code_hash);
++void NoteHeavySkipped(GuestAddr pc, uint64_t code_hash);  // apklayer patch (heavycost): as NoteHeavyFailed (negative entry) for a start the pre-check refused; not counted as a failure
+ void NoteHeavyDone(bool success, uint64_t heavy_host_bytes, uint64_t elapsed_ns);
+ class HeavyScope {  // counts the heavy compiles in flight
+  public:
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 7d1b0d3..76f5ddd 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -29,7 +29,9 @@
+ #include <cstdio>  // apklayer patch (tierparity): fprintf
+ #include <cstdlib>
+ #include <cstring>
++#include <optional>
+ #include <tuple>
++#include <utility>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+@@ -49,6 +51,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "heavy_predict.h"  // apklayer patch (0199)
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+@@ -366,6 +369,48 @@ bool UseGearUpCostModel() {
+   return enabled;
+ }
+ 
++static HostCodePiece InstallTimed(MachineCode* machine_code, GuestAddr pc, size_t size, const char* name) {
++  heavy_phase::Scope phase(heavy_phase::kInstall);
++  return InstallTranslated(machine_code, pc, size, name);
++}
++
++// apklayer patch (heavycost): the heavy compile's parameters. Switches (env / property):
++//  * BERBERIS_HEAVY_BAIL_CODEGEN=full / berberis.heavy_bail_codegen=full: a bailed region without a loop prefix still runs the backend (old);
++//    default: skipped (HeavyOptimizeParams::skip_codegen_on_bail; the result of that backend run was always discarded).
++//  * BERBERIS_HEAVY_BIG=N[:L] / berberis.heavy_big: regions of N+ guest insns use backend level L (default 2: no "fwd", "lea", "place" passes, no IR check; 1: no IR
++//    check only). Default 0 = off.
++//  * BERBERIS_HEAVY_IR_CHECK=off / berberis.heavy_ir_check=off: no CheckMachineIR in the heavy backend (the disable-ir-check flag, per switch). Default on.
++static HeavyOptimizeParams MakeHeavyParams(GuestAddr pc) {
++  static const bool skip_codegen = []() {
++    ConfigStr config("BERBERIS_HEAVY_BAIL_CODEGEN", "berberis.heavy_bail_codegen");
++    return !(config.get() != nullptr && strcmp(config.get(), "full") == 0);
++  }();
++  static const bool no_ir_check = []() {
++    ConfigStr config("BERBERIS_HEAVY_IR_CHECK", "berberis.heavy_ir_check");
++    return config.get() != nullptr && (strcmp(config.get(), "off") == 0 || strcmp(config.get(), "0") == 0);
++  }();
++  static const std::pair<size_t, uint8_t> big = []() -> std::pair<size_t, uint8_t> {
++    ConfigStr config("BERBERIS_HEAVY_BIG", "berberis.heavy_big");
++    if (config.get() == nullptr) return {0, 2};
++    char* end = nullptr;
++    unsigned long n = strtoul(config.get(), &end, 10);
++    unsigned long level = (end != nullptr && *end == ':') ? strtoul(end + 1, nullptr, 10) : 2;
++    return {static_cast<size_t>(n), static_cast<uint8_t>(level == 1 ? 1 : 2)};
++  }();
++  HeavyOptimizeParams params;
++  params.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc));  // apklayer patch (0166)
++  params.skip_codegen_on_bail = skip_codegen;
++  params.no_ir_check = no_ir_check;
++  params.cheap_above_insns = big.first;
++  params.cheap_level = big.second;
++  return params;
++}
++
++// apklayer patch (heavycost): how the last HeavyOptimizeAndInstallRegion of this thread ended (read by GearUpTranslateEx for the counters and the
++// predictor's feedback); the word the frontend bailed on and the insns translated before it.
++static thread_local heavy_predict::HeavyKind g_heavy_kind = heavy_predict::HeavyKind::kNone;
++static thread_local uint32_t g_heavy_bail_word = 0, g_heavy_bail_insns = 0;
++
+ // Build and install a hot region. Prefer heavy for captured in-region loops.
+ // Otherwise the cost policy can install a settled lite candidate directly.
+ // Unscorable regions use the guest-length policy; a declined heavy candidate
+@@ -383,8 +428,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     if (neg) neg->Record(pc, NegativeCache::kSettleLite, static_cast<uint32_t>(guest_bytes + NegativeCache::kLiteFailSpan), neg_generation);
+   };
+   bool has_in_region_backedge = false;
+-  auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+-      pc, &machine_code, {.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc))}, &has_in_region_backedge);  // apklayer patch (0166)
++  g_heavy_kind = heavy_predict::HeavyKind::kNone;
++  auto [stop_pc, success, number_of_instructions] =
++      HeavyOptimizeRegion(pc, &machine_code, MakeHeavyParams(pc), &has_in_region_backedge);  // apklayer patch (0166, heavycost)
+   size_t size = stop_pc - pc;
+   // When the heavy frontend bails partway through, the prefix it did translate is
+   // still a valid region ending in an exit to the bailing PC. Install that prefix
+@@ -398,13 +444,19 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   if (!success) {
+     if (has_in_region_backedge && size > 0) {
+       // region digitalis
+-      HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
++      HostCodePiece heavy_piece = InstallTimed(&machine_code, pc, size, "heavy");
+       if (heavy_piece.code == kNullHostCodeAddr) {
++        g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+         return {false, {}, 0, {}};
+       }
++      g_heavy_kind = heavy_predict::HeavyKind::kLoopHeavy;
+       return {true, heavy_piece, size, kHeavyOptimized};
+       // endregion
+     }
++    // apklayer patch (heavycost): the bail word (the frontend did not advance past it) and how far the frontend got.
++    g_heavy_kind = heavy_predict::HeavyKind::kBail;
++    g_heavy_bail_word = stop_pc >= pc ? *ToHostAddr<const uint32_t>(stop_pc) : 0;
++    g_heavy_bail_insns = static_cast<uint32_t>(number_of_instructions);
+     settle_lite(size);  // apklayer patch (0162)
+     return {false, {}, 0, {}};
+   }
+@@ -415,12 +467,14 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     g_gearup_cost_stats.attempts.fetch_add(1, std::memory_order_relaxed);
+     auto heavy_cost = AnalyzeCodeCost(machine_code);
+     if (heavy_cost.valid) {
++      std::optional<heavy_phase::Scope> lite_phase(std::in_place, heavy_phase::kCostLite);  // apklayer patch (heavycost)
+       MachineCode lite_code(true);
+       LiteTranslateParams params;
+       params.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc));  // apklayer patch (0166): same bound as the heavy candidate
+       params.allow_in_region_loops = true;
+       auto [lite_success, lite_stop] = TryLiteTranslateRegion(pc, &lite_code, params);
+       auto lite_cost = AnalyzeCodeCost(lite_code);
++      lite_phase.reset();
+       // Do not compare a truncated or differently bounded guest region.
+       if (lite_success && lite_stop == stop_pc && lite_cost.valid &&
+           heavy_cost.backedges == lite_cost.backedges) {
+@@ -449,8 +503,10 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+               g_gearup_cost_stats.promoted_short.load(std::memory_order_relaxed),
+               g_gearup_cost_stats.declined_long.load(std::memory_order_relaxed));
+         auto* chosen = prefer_heavy ? &machine_code : &lite_code;
+-        auto piece = InstallTranslated(chosen, pc, size, prefer_heavy ? "heavy" : "lite_hot");  // apklayer patch (0171)
++        auto piece = InstallTimed(chosen, pc, size, prefer_heavy ? "heavy" : "lite_hot");  // apklayer patch (0171)
++        g_heavy_kind = prefer_heavy ? heavy_predict::HeavyKind::kCostHeavy : heavy_predict::HeavyKind::kCostLite;
+         if (piece.code == kNullHostCodeAddr) {
++          g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+           return {false, {}, 0, {}};
+         }
+         if (!prefer_heavy) settle_lite(size);  // apklayer patch (0162)
+@@ -460,8 +516,10 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+       // even if its natural boundary differs, instead of translating it again.
+       if (lite_success && number_of_instructions < GetGearUpMinInsns()) {
+         size_t lite_size = lite_stop - pc;
+-        auto piece = InstallTranslated(&lite_code, pc, lite_size, "lite_hot");  // apklayer patch (0171)
++        auto piece = InstallTimed(&lite_code, pc, lite_size, "lite_hot");  // apklayer patch (0171)
++        g_heavy_kind = heavy_predict::HeavyKind::kSmall;
+         if (piece.code == kNullHostCodeAddr) {
++          g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+           return {false, {}, 0, {}};
+         }
+         settle_lite(size);  // apklayer patch (0162)
+@@ -474,14 +532,17 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   // The caller re-lite-translates declined regions without self-profiling, so
+   // they settle on the lite tier instead of retrying gear-up at each threshold.
+   if (number_of_instructions < GetGearUpMinInsns() && !has_in_region_backedge) {
++    g_heavy_kind = heavy_predict::HeavyKind::kSmall;  // apklayer patch (heavycost)
+     settle_lite(size);  // apklayer patch (0162)
+     return {false, {}, 0, {}};
+   }
+   // region digitalis
+-  HostCodePiece heavy_piece2 = InstallTranslated(&machine_code, pc, size, "heavy");
++  HostCodePiece heavy_piece2 = InstallTimed(&machine_code, pc, size, "heavy");
+   if (heavy_piece2.code == kNullHostCodeAddr) {
++    g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+     return {false, {}, 0, {}};
+   }
++  g_heavy_kind = has_in_region_backedge ? heavy_predict::HeavyKind::kLoopHeavy : heavy_predict::HeavyKind::kLenHeavy;
+   return {true, heavy_piece2, size, kHeavyOptimized};
+   // endregion
+ }
+@@ -588,12 +649,46 @@ static bool GearUpTranslateEx(GuestAddr pc, bool skip_heavy, HostCodePiece* piec
+       have_predict = true;
+     }
+     uint64_t t_start = tiering::NowNs();
+-    std::tie(success, *piece, *size, *kind) = HeavyOptimizeAndInstallRegion(pc);
++    // apklayer patch (heavycost): a region the heavy frontend certainly bails on (LDXR/STXR before any loop back-edge, heavy_predict.h) is not compiled:
++    // same end as a failed compile (settled lite, negative entries) without the frontend, the backend and the heavy_failed count.
++    bool prechecked = false;
++    if (heavy_predict::GetPrecheckMode() != heavy_predict::PrecheckMode::kOff) {
++      const GuestAddr heavy_end = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc));
++      const uint32_t max_insns = static_cast<uint32_t>(std::min<GuestAddr>((heavy_end - pc) / 4, heavy_predict::kHeavyMaxInsns));
++      uint32_t bail_index = 0;
++      NegativeCache* neg = NegCacheEnabled() ? NegativeCache::GetInstance() : nullptr;
++      const uint64_t neg_generation = neg ? neg->Generation() : 0;
++      if (heavy_predict::PrecheckSkips(ToHostAddr<const uint32_t>(pc), max_insns, &bail_index)) {
++        prechecked = true;
++        if (neg) neg->Record(pc, NegativeCache::kSettleLite, bail_index * 4 + NegativeCache::kLiteFailSpan, neg_generation);
++        *piece = {};
++        *size = 0;
++        *kind = {};
++        heavy_predict::NoteHeavyCompile(heavy_predict::HeavyKind::kPrecheck, 0, 0, bail_index);
++      }
++    }
++    if (!prechecked) {
++      std::tie(success, *piece, *size, *kind) = HeavyOptimizeAndInstallRegion(pc);
++    }
++    const uint64_t heavy_ns = tiering::NowNs() - t_start;
++    if (!prechecked) {
++      heavy_predict::NoteHeavyCompile(g_heavy_kind, heavy_ns, g_heavy_bail_word, g_heavy_bail_insns);
++    }
+     if (have_predict) {
+-      heavy_predict::NoteOutcome(predict_features, success && *kind == kHeavyOptimized, piece->size, predict_info.host_size);
++      if (heavy_predict::FeedbackIsCost()) {  // apklayer patch (heavycost): the cost model's verdict, not code size
++        heavy_predict::NoteOutcomePaid(predict_features, !prechecked && heavy_predict::HeavyKindPaid(g_heavy_kind));
++      } else {
++        heavy_predict::NoteOutcome(predict_features, success && *kind == kHeavyOptimized, piece->size, predict_info.host_size);
++      }
++    }
++    tiering::NoteHeavyDone(success && *kind == kHeavyOptimized, piece->size, heavy_ns);
++    if (!success && tiering::Enabled()) {
++      if (prechecked) {
++        tiering::NoteHeavySkipped(pc, TieringCodeHash(pc));
++      } else {
++        tiering::NoteHeavyFailed(pc, TieringCodeHash(pc));
++      }
+     }
+-    tiering::NoteHeavyDone(success && *kind == kHeavyOptimized, piece->size, tiering::NowNs() - t_start);
+-    if (!success && tiering::Enabled()) tiering::NoteHeavyFailed(pc, TieringCodeHash(pc));
+   }
+   if (!success) {
+     g_installing_hot_region = true;  // apklayer patch (0171): reset right after the call below
