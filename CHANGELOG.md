@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: A single-NVIDIA machine loads only NVIDIA's GL and Vulkan drivers (branch perf2/memory)
+- With exactly one GPU, on NVIDIA's own driver, the CLI sets __EGL_VENDOR_LIBRARY_FILENAMES, VK_DRIVER_FILES and VK_ICD_FILENAMES to NVIDIA's manifests (cli/gpu_loaders.cpp), after its probes. Not when the user set one of the loader variables; APKLAYER_GPU_LOADERS=all turns it off. A launch from inside the instance and a host browser drop what was set. llvmpipe is no longer a second Vulkan device there.
+- Checked on the RTX 5060 Ti PC with glibc probes under limitGpuLoaders: a Vulkan device 38.8 -> 26.8 MB PSS, Private_Dirty 23.5-24.7 -> 14.5-15.5 MB; an EGL GLES context 27.3 -> 15.8 MB PSS, Private_Dirty 20.3-21.3 -> 11.4-12.3 MB; no LLVM, gallium or Mesa ICD mapped. The built CLI's `apklayer env` (private HOME, ANGLE off) gives the same environment from a terminal and from inside. Not run: an instance with this CLI, the gpu and vulkan groups, Flatpak, a hybrid machine.
+
 ## 2026-12-04: libEGL: host GPU drivers load at the first display, not when libapklayer_egl is linked (branch perf2/memory, UNBUILT as a module)
 - The load-time constructor asked glvnd's eglGetProcAddress for the extension names, which loads every host EGL vendor into every process linking libEGL. It now takes only exported names; the others are looked up (lock-free) at the first eglGetDisplay/eglGetPlatformDisplay/eglInitialize or eglGetProcAddress.
 - Measured with perf-all's and the new Egl.cpp built for glibc with stubs (not the Android module), RTX 5060 Ti: after dlopen Private_Dirty 16668 -> 460 kB, load 27-28 -> 1.5 ms, no NVIDIA or Mesa mappings; after display, context and fence sync through a forwarded KHR entry point both are at 22.7 MB. Not run: the AOSP module build, an instance, Mesa GPUs, the FCL deadlock case, the gpu groups.

@@ -2,6 +2,7 @@
 
 #include "apps.h"
 #include "gapps.h"
+#include "gpu_loaders.h"
 #include "gpus.h"
 #include "binder.h"
 #include "halium.h"
@@ -274,6 +275,7 @@ Env hostToolEnv() {
     Env env = currentEnv();
     env.erase("LD_PRELOAD");
     env.erase("LD_LIBRARY_PATH");
+    dropGpuLoaderLimit(env);
     return env;
 }
 
@@ -347,6 +349,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     NativeEnv result;
     Env& env = result.env;
     env = currentEnv();
+    dropGpuLoaderLimit(env);  // a launch from inside the instance: the probes below see every driver
     // the desktop's Qt session variables (the shell's, the portal's) mean nothing to Android's processes and showed in the guest's exec environment (identity matrix)
     for (auto it = env.begin(); it != env.end();) it = it->first.rfind("QT_", 0) == 0 ? env.erase(it) : std::next(it);
     const std::string& n = layout.native;
@@ -526,6 +529,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     }
     if (!useAngle && env.count("MESA_GLES_VERSION_OVERRIDE")) gles = env["MESA_GLES_VERSION_OVERRIDE"];
     if (!gles.empty()) env["APKLAYER_GLES_VERSION"] = gles;  // the stack's ro.opengles.version (cli/stack.cpp)
+    limitGpuLoaders(gpus, env);  // after the probes
     return result;
 }
 

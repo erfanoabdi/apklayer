@@ -1,4 +1,5 @@
 #include "portal.h"
+#include "gpu_loaders.h"
 #include "sandbox.h"
 
 #include <cerrno>
@@ -52,7 +53,7 @@ int portalCommand(const Layout& l, const Instance& inst, const std::vector<std::
     if (args.size() == 2 && args[0] == "open") {
         std::string scheme = args[1].substr(0, args[1].find(':'));
         for (const char* allowed : {"http", "https", "mailto", "tel", "geo"})  // as HostPortals.open: links, never files or programs
-            if (scheme == allowed) { Spawn s; s.argv = {"xdg-open", args[1]}; s.env = currentEnv(); return runAndWait(s); }
+            if (scheme == allowed) { Spawn s; s.argv = {"xdg-open", args[1]}; s.env = currentEnv(); dropGpuLoaderLimit(s.env); return runAndWait(s); }
         fprintf(stderr, "apklayer: portal open takes http(s), mailto, tel and geo links\n");
         return 2;
     }
