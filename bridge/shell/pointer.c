@@ -20,6 +20,7 @@ static struct window *pointer_nav_win;   /* window whose navigation bar the poin
 void pointer_forget_window(struct window *w)
 {
     tablet_forget_window(w);
+    pointerlock_forget_window(w);
     if (pointer_focus != w && pointer_decor_win != w && pointer_nav_win != w) return;
     pointer_focus = pointer_decor_win = pointer_nav_win = NULL;
     ptr_down = 0;
@@ -148,6 +149,11 @@ static void set_themed_cursor(const char *name)
 static void update_cursor(void)
 {
     struct window *w = pointer_decor_win ? pointer_decor_win : pointer_focus;
+    if (pointerlock_active(pointer_focus)) {  /* captured: no cursor */
+        cursor_name_cur = NULL;
+        if (the_pointer) wl_pointer_set_cursor(the_pointer, ptr_enter_serial, NULL, 0, 0);
+        return;
+    }
     uint32_t edge = 0;
     if (w) edge = resize_edge(w, ptr_x, ptr_y + (pointer_decor_win ? 0 : W_BAR(w)));
     const char *name = edge_cursor_name(edge);
@@ -172,6 +178,9 @@ static void update_cursor(void)
         set_themed_cursor(name);
     }
 }
+
+struct wl_pointer *pointer_object(void) { return the_pointer; }
+void pointer_cursor_changed(void) { cursor_name_cur = NULL; update_cursor(); }
 
 static void toggle_maximize(struct window *w)
 {
@@ -206,6 +215,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     (void)d; (void)p;
     last_input_serial = s;
     int pressed = st == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (pointerlock_active(pointer_focus)) {  /* captured: every button is the app's, as a mouse's */
+        pointer_send_button(pointer_focus, b, pressed, ptr_x, ptr_y);
+        return;
+    }
     if (b == 0x113 || b == 0x116) {  /* BTN_SIDE / BTN_BACK: the mouse's back button is Android's Back (the title bar has none under server-side decorations) */
         if (pressed && pointer_focus) window_send_back(pointer_focus, 0);
         return;
@@ -235,8 +248,8 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
         uint32_t edge = b == 0x110 ? resize_edge(pointer_focus, ptr_x, ptr_y + W_BAR(pointer_focus)) : 0;
         if (edge) { xdg_toplevel_resize(pointer_focus->toplevel, seat, s, edge); return; }
     }
-    if (b == 0x111 && pressed && pointer_focus) { /* right click = long press */
-        send_input(pointer_focus, EV_SECONDARY, ptr_x, ptr_y);
+    if (b >= 0x111 && b <= 0x115) { /* right, middle, extra, forward: mouse buttons (an unhandled right click is a long press) */
+        if (pointer_focus) pointer_send_button(pointer_focus, b, pressed, ptr_x, ptr_y);
         return;
     }
     if (b != 0x110 /* BTN_LEFT */ || pointer_decor_win) return;
@@ -316,6 +329,11 @@ void pointer_inject(struct window *w, int x, int y, int button)
     if ((bar ? pointer_decor_win : nav ? pointer_nav_win : pointer_focus) != w) {
         if (pointer_focus || pointer_decor_win || pointer_nav_win) ptr_leave(NULL, the_pointer, 0, NULL);
         ptr_enter(NULL, the_pointer, ptr_enter_serial, sf, fx, fy);
+    }
+    if (pointerlock_wanted(w)) {  /* captured: x, y are the motion, a button needs no grant of the compositor's */
+        if (x || y) pointerlock_motion(w, x, y);
+        if (button) pointer_send_button(w, (uint32_t)abs(button), button > 0, 0, 0);
+        return;
     }
     ptr_motion(NULL, the_pointer, 0, fx, fy);
     if (button) ptr_button(NULL, the_pointer, last_input_serial, (uint32_t)now_ms(), (uint32_t)abs(button),

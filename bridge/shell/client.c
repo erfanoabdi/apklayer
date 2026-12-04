@@ -223,6 +223,11 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         if (w) window_nav_layer(w);
         break;
     }
+    case MSG_POINTER_CAPTURE: {
+        struct window *w = len >= 8 ? window_find_input(c, v[0]) : NULL;
+        if (w) pointerlock_set(w, v[1]);
+        break;
+    }
     case MSG_PAD_RUMBLE:
         gamepad_rumble(v, len);
         break;

@@ -110,27 +110,24 @@ final class HostWindows {
     }
 
     /**
-     * Wheel events: hit-test the topmost visible window ourselves and offer the event to the view
-     * under the pointer and then its ancestors (what Android's generic-pointer routing does).
-     * UiAutomation's injector offers them to the first touch-modal root instead, which can be a
-     * stopped activity's window, and its dispatch doesn't reach nested scrollers here.
+     * Wheel and mouse button events (screen coordinates) go to the topmost visible window under the pointer, through its own generic motion
+     * dispatch as a window's input channel delivers them: the activity, listeners, views that override the dispatch (Compose scrolls there).
+     * UiAutomation's injector offers them to the first touch-modal root instead, which can be a stopped activity's window.
      */
     static boolean dispatchToTopWindow(MotionEvent e) {
         Object wmg = android.view.WindowManagerGlobal.getInstance();
         List<View> views = org.robolectric.util.ReflectionHelpers.getField(wmg, "mViews");
         View root = topWindow(views, (int) e.getX(), (int) e.getY());
         if (root == null) return false;
-        View target = viewAt(root, (int) e.getX(), (int) e.getY());
-        boolean debug = Boolean.getBoolean("apklayer.debugwheel");
-        for (View v = target; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
-            if (v.onGenericMotionEvent(e)) {
-                if (debug) System.out.println("[apklayer] wheel handled by " + v.getClass().getSimpleName());
-                return true;
-            }
-        }
-        if (debug) System.out.println("[apklayer] wheel at " + e.getX() + "," + e.getY() + ": no view handled it (target "
-                + (target == null ? "none" : target.getClass().getSimpleName()) + ")");
-        return false;
+        int[] at = new int[2];
+        root.getLocationOnScreen(at);
+        MotionEvent local = MotionEvent.obtain(e);
+        local.offsetLocation(-at[0], -at[1]);
+        boolean handled = root.dispatchGenericMotionEvent(local);
+        local.recycle();
+        if (Boolean.getBoolean("apklayer.debugwheel"))
+            System.out.println("[apklayer] " + MotionEvent.actionToString(e.getAction()) + " at " + e.getX() + "," + e.getY() + (handled ? ": handled" : ": not handled"));
+        return handled;
     }
 
     /** Deepest visible view containing the screen point (x, y), topmost child first. */

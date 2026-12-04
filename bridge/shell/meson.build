@@ -14,6 +14,8 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     'cursor-shape-v1': protodir / 'staging/cursor-shape/cursor-shape-v1.xml',
     'text-input-v3': protodir / 'unstable/text-input/text-input-unstable-v3.xml',
     'tablet-v2': protodir / 'unstable/tablet/tablet-unstable-v2.xml',
+    'pointer-constraints-v1': protodir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',  # mouse capture (pointerlock.c)
+    'relative-pointer-v1': protodir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
     'linux-dmabuf-v1': protodir / 'stable/linux-dmabuf/linux-dmabuf-v1.xml',
     'viewporter': protodir / 'stable/viewporter/viewporter.xml',  # buffers of any scale shown at the window's logical size
     'fractional-scale-v1': protodir / 'staging/fractional-scale/fractional-scale-v1.xml',  # the compositor's preferred (fractional) scale per surface
@@ -62,7 +64,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args)
   endif
   executable('apklayer-shell',
-    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'sharpen_win.c', sharpen_src, generated],
+    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'sharpen_win.c', sharpen_src, generated],
     dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
     c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args],
     install: true, install_dir: pkg_lib / 'bridge/shell')

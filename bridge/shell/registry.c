@@ -170,7 +170,7 @@ static void registry(void *d, struct wl_registry *r, uint32_t name, const char *
         activation = wl_registry_bind(r, name, &xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name))
         deco_mgr = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
-    else tablet_bind(r, name, iface, ver);
+    else { tablet_bind(r, name, iface, ver); pointerlock_bind(r, name, iface); }
 }
 static void registry_rm(void *d, struct wl_registry *r, uint32_t n)
 {

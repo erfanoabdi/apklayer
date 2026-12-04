@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04: Mouse: wheel through the window's dispatch, right/middle/forward buttons, pointer capture (compiled only, not run)
+- The wheel went to `onGenericMotionEvent` of the views under the pointer only; it now goes through the window root's `dispatchGenericMotionEvent` (activity, listeners, dispatch overrides such as Compose's). Hover carries TOOL_TYPE_MOUSE.
+- The primary button stays a finger on the touchscreen. Right, middle, extra and forward buttons come as MSG_MOUSE: ACTION_BUTTON_PRESS/RELEASE (an unhandled right press is still a long press), forward is KEYCODE_FORWARD.
+- Pointer capture: ShadowHostViewRootImpl -> HostMouse -> MSG_POINTER_CAPTURE; the shell locks the pointer (zwp_pointer_constraints_v1, zwp_relative_pointer_v1, bridge/shell/pointerlock.c) and events are SOURCE_MOUSE_RELATIVE. Released when the window loses focus. TEST_POINTER on a capturing window injects motion and buttons.
+- Checked: the shell builds (meson against ~/apklayer-build-deb/prebuilts); the changed host classes compile against mp100's 0.5.9 runtime jars. Not run: anything on a device, and the groups `input`, `input-wheel-pen`, `input-gamepad` (no VM config on this PC). Needs a shell and a runtime of the same build.
+
 ## 2026-12-04: GApps on a clean trixie install (mp100, deb 0.5.9): a start from inside onStartCommand is posted
 - Report: no Google sign-in after `setup --gapps`. Logs: PreAddAccount ended with "Checkin timed out" (10 s) and the error page, twice; no `Checkin.xml` existed. After an instance restart device check-in succeeded (17:04:56). Why it did not on the first boot is not known.
 - With APKLAYER_LOGCAT=1 the restarted `:persistent` process exited 1 twice: StackOverflowError, IntegrityApiPersistentChimeraService.onStartCommand starts its own service from a lazy constructor and `Services.startService` on the main thread delivered it inline. A start while an onStartCommand runs is now posted, as Android never delivers one inside the call.

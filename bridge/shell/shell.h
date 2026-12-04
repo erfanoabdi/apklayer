@@ -113,6 +113,9 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_TABLET 117        /* shell -> app: a pen's event (tablet.c) */
 #define MSG_PAD_DEVICE 119    /* shell -> app: {i32 dev, i32 added (0: removed, nothing follows), vendor, product, version, naxes, has rumble, {code, min, max, flat, value}[naxes]} utf8 name (gamepad.c) */
 #define MSG_PAD_EVENT 120     /* shell -> app: {i32 dev, {i32 evdev type, code, value}*}: EV_KEY, EV_ABS and SYN_REPORT of a gamepad, to the focused window's app */
+#define MSG_POINTER_CAPTURE 20 /* app -> shell: {own window id, on}: View.requestPointerCapture (pointerlock.c) */
+#define MSG_MOUSE 121         /* shell -> app: {id, MOUSE_*, a, b, x, y}: motion: a, b = captured deltas * 100; button: a = evdev code, b = pressed, x, y px */
+enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
 #define MSG_PAD_RUMBLE 19     /* app -> shell: {i32 dev, strong 0..65535, weak 0..65535, ms (0: stop)} */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop window gets the navigation bar when the compositor draws its title bar (auto), always, never */
@@ -399,6 +402,15 @@ void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_
 int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset in effect (logical) */
 void window_minimize(struct window *w);          /* pointer.c: the app stops, then the compositor minimizes */
 int print_display_info(void);                    /* --display-info (cli/stack.cpp: ro.sf.lcd_density) */
+struct wl_pointer *pointer_object(void);  /* pointer.c */
+void pointer_cursor_changed(void);        /* pointer.c: the capture hides the cursor or gives it back */
+void pointerlock_bind(struct wl_registry *r, uint32_t name, const char *iface);  /* pointerlock.c */
+void pointerlock_set(struct window *w, int on);
+int pointerlock_wanted(const struct window *w);
+int pointerlock_active(const struct window *w);
+void pointerlock_motion(struct window *w, double dx, double dy);
+void pointerlock_forget_window(const struct window *w);
+void pointer_send_button(struct window *w, uint32_t button, int pressed, int x, int y);
 extern const struct wl_pointer_listener ptr_listener;  /* pointer.c */
 extern const struct wl_keyboard_listener kb_listener;  /* keyboard.c */
 extern const struct wl_registry_listener registry_listener;  /* registry.c */

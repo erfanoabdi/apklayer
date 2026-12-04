@@ -93,13 +93,13 @@ final class HostInput {
     }
 
     final HostGamepad gamepad = new HostGamepad(this);
+    final HostMouse mouse = new HostMouse(this);
 
     /** Shell input {type, a, b, 0} (bridge/shell/shell.c): pointer -> MotionEvent, Esc/Backspace -> Back. */
     void onHostEvent(int[] ev) {
         long now = SystemClock.uptimeMillis();
         if (ev[0] == 3) { // hover: {3, x, y}
-            MotionEvent hover = MotionEvent.obtain(now, now, MotionEvent.ACTION_HOVER_MOVE, ev[1], ev[2], 0);
-            hover.setSource(android.view.InputDevice.SOURCE_MOUSE);
+            MotionEvent hover = mouse.event(now, MotionEvent.ACTION_HOVER_MOVE, ev[1], ev[2], 0, android.view.InputDevice.SOURCE_MOUSE);
             main.post(() -> HostWindows.dispatchHover(hover));
         } else if (ev[0] == 4) { // right click: {4, x, y}: long press on the view under the pointer
             main.post(() -> HostWindows.longClickAt(ev[1], ev[2]));
@@ -120,7 +120,9 @@ final class HostInput {
             MotionEvent scroll = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1,
                     new MotionEvent.PointerProperties[] {pp}, new MotionEvent.PointerCoords[] {pc},
                     ev.length > 5 ? ev[5] : 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0);
-            main.post(() -> HostWindows.dispatchToTopWindow(scroll));
+            main.post(() -> mouse.scroll(scroll));
+        } else if (ev[0] == 20) { // mouse: {20, kind, a, b, x, y} (HostMouse)
+            mouse.onEvent(now, ev);
         } else if (ev[0] == 18 || ev[0] == 19) { // gamepad added or removed {18, ...}, its evdev events {19, dev, {type, code, value}*} (HostGamepad)
             gamepad.onEvent(now, ev);
         } else if (ev[0] == 17) { // pen: {17, action, x, y, tool, buttons, pressure, distance, tilt x, tilt y, rotation, slider, wheel clicks} (ShellClient)
@@ -128,6 +130,7 @@ final class HostInput {
         } else if (ev[0] == 16) { // touch: {16, action, finger, x, y}
             touch(now, ev[1], ev[2], ev[3], ev[4]);
         } else if (ev[0] == 15) { // window state: {15, flags}
+            if ((ev[1] & 1) == 0) main.post(HostMouse::release);  // a window without focus holds no capture
             onConfigure.state(ev[1]);
         } else if (ev[0] == 14) { // configure: {14, logical w, logical h, scale*100, dpi, navigation bar px, output w, h px, keyboard px}
             onConfigure.configure(ev[1], ev[2], ev[3], ev.length > 5 ? ev[4] : 0, ev.length > 5 ? ev[5] : 0,

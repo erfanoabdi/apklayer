@@ -21,6 +21,7 @@ final class ShellClient {
     private static final int INPUT = 101, CLOSE = 103, KEY = 105, SCROLL = 106, TABLET = 117,
             CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
             LAYOUT = 118, PAD_DEVICE = 119, PAD_EVENT = 120, PAD_RUMBLE = 19, DISPLAY = 112, VSYNC = 113, VSYNC_REQUEST = 7, DECOR_DARK = 13, WINDOW_MODE = 15, NAVBAR = 16, FULLSCREEN = 18;
+    private static final int POINTER_CAPTURE = 20, MOUSE = 121;
     private static final int WINDOW_ID = 1;
 
     private final SocketChannel channel;
@@ -136,6 +137,15 @@ final class ShellClient {
         }
     }
 
+    /** The app captures the mouse (View.requestPointerCapture) or lets it go: the shell locks the pointer to the window. */
+    void sendPointerCapture(boolean on) {
+        try {
+            send(POINTER_CAPTURE, buf(8).putInt(WINDOW_ID).putInt(on ? 1 : 0));
+        } catch (IOException e) {
+            // shell gone: the read loop notices
+        }
+    }
+
     /** The app goes fullscreen (hides the status bar) or leaves it: the shell asks the compositor for a fullscreen window. */
     void sendFullscreen(boolean on) {
         try {
@@ -209,6 +219,9 @@ final class ShellClient {
                     // {13, x, y, vscroll*10000, hscroll*10000, android meta}
                     input.add(new int[] {13, body.getInt(4), body.getInt(8), body.getInt(12),
                             body.getInt(16), len >= 24 ? body.getInt(20) : 0});
+                } else if (type == MOUSE) {
+                    // {20, kind, a, b, x, y} (HostMouse)
+                    input.add(new int[] {20, body.getInt(4), body.getInt(8), body.getInt(12), body.getInt(16), body.getInt(20)});
                 } else if (type == TABLET) {
                     // {17, action, x, y, tool, buttons, pressure*10000, distance*10000, tilt x deg*100, tilt y deg*100, rotation deg*100, slider*10000, tool wheel clicks}
                     int[] ev = new int[13];

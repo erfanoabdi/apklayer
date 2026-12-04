@@ -202,6 +202,7 @@ public final class AppHost implements Runnable {
         StartTrace.mark("window configured by the shell");
         this.shell = shell;
         input.gamepad.shell = shell;
+        HostMouse.shell = shell;
         if (shell != null) org.robolectric.shadows.NavigationBarInset.onVisibility(shell::sendNavigationBar);  // immersive mode: the shell hides its bar
         if (shell != null) org.robolectric.shadows.NavigationBarInset.onFullscreen(shell::sendFullscreen);  // the shell makes the window fullscreen
         if (shell != null && HostConfiguration.night() != null) shell.sendDecorDark(HostConfiguration.night());
