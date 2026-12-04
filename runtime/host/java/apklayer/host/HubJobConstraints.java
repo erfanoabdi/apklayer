@@ -9,7 +9,7 @@ import java.io.File;
  * Whether a job's constraints hold on the host, as JobSchedulerService's controllers decide them: the network request against the host's network
  * (ConnectivityController: NetworkRequest.canBeSatisfiedBy), charging and battery not low from the power supplies (BatteryController: low is at most 15 %
  * on battery), storage not low for the instance's data (DeviceStorageMonitorService: under 5 % or 500 MB free).
- * shortcut: device idle counts as met (the hub does not know the screen state), and storage changes are seen only with a network or power event.
+ * shortcut: device idle counts as met (the hub does not know the screen state). Network and power changes are events; storage is looked at each minute.
  */
 final class HubJobConstraints {
     private static final long STORAGE_LOW_MAX = 500L << 20;

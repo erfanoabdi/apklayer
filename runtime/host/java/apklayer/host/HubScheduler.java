@@ -46,6 +46,8 @@ final class HubScheduler {
 
     HubScheduler(HubDirectory directory, HubPendingIntents pendingIntents, HubBroadcasts broadcasts) {
         this.directory = directory; this.pendingIntents = pendingIntents; this.broadcasts = broadcasts; timer.setRemoveOnCancelPolicy(true);
+        // storage has no host event: DeviceStorageMonitorService.DEFAULT_CHECK_INTERVAL
+        timer.scheduleWithFixedDelay(() -> firing.execute(this::checkStorage), 60, 60, TimeUnit.SECONDS);
     }
 
     /** AlarmManager.set*(operation): fires {@code delayMs} from now, and every {@code intervalMs} after when that is positive. */
@@ -110,10 +112,13 @@ final class HubScheduler {
 
     /** Its delay passed: it runs now if its constraints hold (or its deadline passed), else when they do (constraintsChanged). */
     private void due(List<Object> key, Job job) {
+        synchronized (jobs) {
+            if (jobs.get(key) != job) return;
+            job.due = true;  // before the look at the host: constraintsChanged runs on changes only, and one after the look must find the job waiting
+        }
         int unmet = HubJobConstraints.unmet(job.info);
         synchronized (jobs) {
             if (jobs.get(key) != job) return;
-            job.due = true;
             if (unmet != 0 && !job.pastDeadline) { System.out.println("[apklayer-hub] job " + job.info.getId() + " of " + job.pkg + " waits for its constraints (" + unmet + ")"); return; }
         }
         start(key, job);
@@ -138,6 +143,7 @@ final class HubScheduler {
         synchronized (jobs) { all = List.copyOf(jobs.entrySet()); }
         for (Map.Entry<List<Object>, Job> entry : all) {
             Job job = entry.getValue();
+            if (!job.due && !job.running) continue;  // its delay has not passed, or it ran
             int unmet = HubJobConstraints.unmet(job.info);
             if (job.due && unmet == 0) firing.execute(() -> start(entry.getKey(), job));
             else if (job.running && unmet != 0 && !job.pastDeadline) {
@@ -148,6 +154,11 @@ final class HubScheduler {
                         request -> { request.writeInt(job.info.getId()); request.writeInt(unmet); }, reply -> null));
             }
         }
+    }
+
+    private void checkStorage() {
+        synchronized (jobs) { if (jobs.values().stream().noneMatch(job -> (job.due || job.running) && job.info.isRequireStorageNotLow())) return; }
+        constraintsChanged();
     }
 
     /** 0 and the start is counted, or the wait in ms until a start leaves the window. */
