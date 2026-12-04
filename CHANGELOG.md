@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04: Performance round (branch perf-round, not released, not pushed)
+- Idle Looper threads no longer wake on every clock advance (ShadowHostMessageQueue). The network watcher reads once per burst of `ip monitor` lines and reports only a changed state; the hub looks only at due or running jobs, reads the host once per pass and looks at waiting jobs each minute. Render filter: a 1 px size mismatch is shown as it is, and its GPU state is built only when a frame needs a resample. Spare key ignores desktop-launcher and terminal variables. DenyInstrument and VerifyInstall run on all cores. Path layer: 26 -> 3 syscalls per read-only open+close; JDK root cached per process (an app opening /proc/self/exe now gets the app_process64 stand-in).
+- Checked together on the NVIDIA PC: full meson build, `meson test --suite bionic` 51 OK, 4 skipped; an own instance under a virtual kwin (installed 0.5.6 runtime with the changed host classes, preload and shell; installed CLI): UiBench installed and run, no filtered frame at native size, filtered at render-scale 75, DenyInstrument output on its 2272 classes the same as the old tool's. Not run: the VM test groups (services, providers, broadcasts, webview, hub-services, push, proc-view, runtime-identity, system, properties, spare-race, the sharpen groups), hub jobs with constraints.
+- Not taken: berberis 0258-0261 (branch perf/berberis, never built for Android).
+
 ## 2026-12-04: builds move to the server
 Owner: build on the server (`ssh aer_erfan_ubuntu`, tree `~/los24`), not on the Mac. Checked read-only: its binary_translation working tree has tree hash 672d1a41 (build 37) and its generic_x86_64 `libberberis_arm64.so` is 4370b74f, the released one. Nothing built.
 
