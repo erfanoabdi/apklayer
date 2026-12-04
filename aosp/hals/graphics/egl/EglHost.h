@@ -16,9 +16,12 @@ namespace apklayer::egl {
 void* hostLib();  // the host's glvnd libEGL.so.1
 
 // A function of the host's libEGL (eglGetProcAddress is the fallback: glvnd exports only the core entry points by name), or with a
-// "gbm_" name of its libgbm. Looked up once, at load (Egl.cpp, kHostNames): a lookup takes the shim linker's lock, and windowsLock is
+// "gbm_" name of its libgbm. Looked up once (Egl.cpp, kHostNames): a lookup takes the shim linker's lock, and windowsLock is
 // held across host calls while another thread's library constructor, holding the linker's lock, may call EGL (FCL's game hung so).
 void* hostSym(const char* name);
+// The names the host libEGL does not export, through its eglGetProcAddress, which loads the host's GPU drivers: not at load, but at the
+// first display or eglGetProcAddress. Never call it under a lock of ours.
+void resolveHostExtensions();
 
 template <typename F>
 F host(const char* name) {
