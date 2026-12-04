@@ -6,6 +6,7 @@
 
 #include "../../HostEnvironment.h"
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <aidl/android/hardware/graphics/composer3/BnComposer.h>
 #include <aidl/android/hardware/graphics/composer3/BnComposerClient.h>
@@ -72,7 +73,7 @@ class Client : public BnComposerClient {
         switch (attr) {
             case DisplayAttribute::WIDTH: *out = mWidth; break;
             case DisplayAttribute::HEIGHT: *out = mHeight; break;
-            case DisplayAttribute::VSYNC_PERIOD: *out = static_cast<int32_t>(mPeriodNs); break;
+            case DisplayAttribute::VSYNC_PERIOD: *out = static_cast<int32_t>(mModeNs = mPeriodNs.load()); break;
             case DisplayAttribute::DPI_X: case DisplayAttribute::DPI_Y: *out = mDpi * 1000; break;
             case DisplayAttribute::CONFIG_GROUP: *out = 0; break;
             default: return error(kUnsupported);
@@ -87,7 +88,7 @@ class Client : public BnComposerClient {
         c.height = mHeight;
         c.dpi = DisplayConfiguration::Dpi{static_cast<float>(mDpi), static_cast<float>(mDpi)};
         c.configGroup = 0;
-        c.vsyncPeriod = static_cast<int32_t>(mPeriodNs);
+        c.vsyncPeriod = static_cast<int32_t>(mModeNs = mPeriodNs.load());
         out->push_back(c);
         return ScopedAStatus::ok();
     }
@@ -294,15 +295,27 @@ class Client : public BnComposerClient {
 
     // ---- the display's callbacks (the host display HAL's reader thread) ----
     static void onVsyncStatic(void* u, int64_t ts) { static_cast<Client*>(u)->onVsync(ts); }
-    static void onRefreshStatic(void* u, uint32_t mhz) {
-        auto* self = static_cast<Client*>(u);
-        self->mRefreshMhz = mhz;
-        if (mhz) {
-            self->mPeriodNs = 1000000000000LL / mhz;
-            if (self->mTimeline) self->mTimeline->setPeriod(self->mPeriodNs);
-        }
-    }
+    static void onRefreshStatic(void* u, uint32_t mhz) { static_cast<Client*>(u)->onRefresh(mhz); }
     static void onReleasedStatic(void*, int) {}
+
+    // The window moved to a monitor of another rate (or the first rate came after SurfaceFlinger read the config). SurfaceFlinger takes the
+    // vsync period from the display's mode only and rejects ticks off it: a 60 Hz mode on a 144 Hz monitor gave apps about 36 fps, a 144 Hz
+    // mode on a 60 Hz monitor kept composing at 144. A second CONNECTED hotplug makes it read the configs again (the display keeps its token).
+    // Not for rates within 2 % of the mode's (60.00 and 59.94 Hz monitors side by side): its model follows the ticks there.
+    void onRefresh(uint32_t mhz) {
+        if (mhz == 0) return;
+        mRefreshMhz = mhz;
+        const int64_t period = 1000000000000LL / mhz, mode = mModeNs;
+        mPeriodNs = period;
+        if (mTimeline) mTimeline->setPeriod(period);
+        if (mode == 0 || std::llabs(period - mode) * 50 <= mode) return;  // SurfaceFlinger has not read a config yet, or it holds
+        std::shared_ptr<IComposerCallback> cb;
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            cb = mCallback;
+        }
+        if (cb) cb->onHotplugEvent(kDisplay, aidl::android::hardware::graphics::common::DisplayHotplugEvent::CONNECTED);
+    }
 
     // a real frame of the compositor (the shell's frame callback): only the grid's phase
     void onVsync(int64_t ts) { mTimeline->addSample(ts); }
@@ -325,6 +338,7 @@ class Client : public BnComposerClient {
     int32_t mWidth, mHeight, mDpi;
     std::atomic<int64_t> mPeriodNs{16666667};
     std::atomic<uint32_t> mRefreshMhz{0};
+    std::atomic<int64_t> mModeNs{0};  // the period in the config SurfaceFlinger last read, 0 = none yet
     std::atomic<bool> mVsyncEnabled{false};
     apklayer::composer::PresentFences mFences;
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;
