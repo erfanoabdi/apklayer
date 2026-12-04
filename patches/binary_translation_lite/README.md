@@ -23,3 +23,4 @@ with `git apply --check` in order. **No berberis library has been built or run w
 | Patch | Change | Switch | Checked |
 |---|---|---|---|
 | 0258 | translation cache tables: 4 MB memfd regions (8 MB shmem per process, was 128 MB) | `BERBERIS_TABLE_SMALL=off` (`berberis.table_small`) | real header + memfd code on the host: construction 7-9 ms, was 110-204 ms |
+| 0259 | guest map shadow scanned and cleared a 64-page word at a time | `BERBERIS_SHADOW_WORDS=off` (`berberis.shadow_words`) | real file and its test on the host (gtest shim): 32 GiB scan 6 ms -> 0.1-0.3 ms, clear 14 ms -> 0.2-0.3 ms |

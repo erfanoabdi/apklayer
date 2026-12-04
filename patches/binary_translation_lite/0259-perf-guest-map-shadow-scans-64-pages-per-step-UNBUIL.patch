@@ -1,0 +1,142 @@
+From d118fcdf1138f4d57d0c5f331e8fba621d85f42c Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 19:34:44 +0100
+Subject: [PATCH 259/261] perf: guest map shadow scans 64 pages per step
+ (UNBUILT)
+
+GetExecutableRegionSize and ClearExecutable walked the shadow bitmap one 4 KB page at a time:
+/proc/self/maps emulation does it for every mapping on every open (a Unity game maps about
+32 GiB), and every non-exec guest mmap and munmap clears its range, writing even bits that are
+already 0. Whole uniform 64-bit words are now stepped over; ClearExecutable writes only bits
+that are set. BERBERIS_SHADOW_WORDS=off (berberis.shadow_words) restores the old loops.
+
+Not built for Android. guest_map_shadow.cc and guest_map_shadow_test.cc (with a new
+word-boundary test) compiled with the host g++ against stubs and a gtest shim: 6 cases and
+200000 random operations against a reference model pass, switch on and off. Ryzen 5 5600:
+scanning 32 GiB 0.09-0.27 ms (was 5.8-6.0), clearing 32 GiB 0.19-0.31 ms (was 14.1-14.3),
+clearing 1 GiB 0.004-0.007 ms (was 0.42-0.44).
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ guest_os_primitives/guest_map_shadow.cc      | 47 +++++++++++++++++++-
+ guest_os_primitives/guest_map_shadow_test.cc | 21 +++++++++
+ 2 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index 003a1e38..eb7cbda0 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -20,6 +20,7 @@
+ #include <climits>  // CHAR_BIT
+ #include <cmath>
+ #include <cstddef>
++#include <cstring>
+ #include <mutex>
+ #include <tuple>
+ 
+@@ -68,6 +69,32 @@ bool DoIntervalsIntersect(const void* start,
+   return !not_intersect;
+ }
+ 
++// apklayer patch (shadow words): the scans below step over 64 pages (one 8-byte word of the shadow) at a time where the whole word already has
++// the wanted value. /proc/self/maps emulation walks every mapping of the process (32 GiB of reservations in a Unity game: about 12 ms per open
++// page by page), and every non-exec mmap and every munmap clears its range. BERBERIS_SHADOW_WORDS=off (property berberis.shadow_words) restores
++// the page by page loops.
++constexpr size_t kPagesPerWord = 64;
++
++bool ShadowWordsEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_SHADOW_WORDS", "berberis.shadow_words");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// True when the 64 pages from `pc` (which must start a shadow word, within the guest address range) all have the bits of `value` (0 or ~0) and
++// end at or before `end`.
++inline bool IsUniformWord(const uint8_t* shadow, GuestAddr pc, GuestAddr end, uint64_t value) {
++  const uintptr_t page = pc >> kGuestPageSizeLog2;
++  if ((page % kPagesPerWord) != 0 || pc > kMaxGuestAddress || end < pc || end - pc < kPagesPerWord * kGuestPageSize) {
++    return false;
++  }
++  uint64_t word;
++  memcpy(&word, shadow + (page >> 3), sizeof(word));
++  return word == value;
++}
++
+ // region digitalis - per-thread Set/ClearExecutable counters. arm64-guest-only
+ // diagnostic consumed by linker_callbacks.cc's DlOpen latency trace.
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+@@ -160,10 +187,17 @@ std::tuple<bool, size_t> GuestMapShadow::GetExecutableRegionSize(GuestAddr start
+   GuestAddr scan_end_pc = AlignUpGuestPageSize(start + scan_size);
+ 
+   bool is_exec = IsExecAddr(pc);
+-  for (pc += kGuestPageSize; pc < scan_end_pc; pc += kGuestPageSize) {
++  const bool words = ShadowWordsEnabled();  // apklayer patch (shadow words)
++  const uint64_t same = is_exec ? ~uint64_t{0} : uint64_t{0};
++  for (pc += kGuestPageSize; pc < scan_end_pc;) {
++    if (words && IsUniformWord(shadow_, pc, scan_end_pc, same)) {
++      pc += kPagesPerWord * kGuestPageSize;
++      continue;
++    }
+     if (is_exec != IsExecAddr(pc)) {
+       break;
+     }
++    pc += kGuestPageSize;
+   }
+   return {is_exec, pc - start};
+ }
+@@ -209,7 +243,18 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
+   GuestAddr end = AlignUpGuestPageSize(start + size);
+   GuestAddr pc = AlignDownGuestPageSize(start);
+   bool changed = false;
++  const bool words = ShadowWordsEnabled();  // apklayer patch (shadow words)
+   while (pc < end) {
++    if (words) {
++      if (IsUniformWord(shadow_, pc, end, 0)) {
++        pc += kPagesPerWord * kGuestPageSize;
++        continue;
++      }
++      if (!IsExecAddr(pc)) {  // nothing to clear: no write (an untouched shadow page stays unallocated)
++        pc += kGuestPageSize;
++        continue;
++      }
++    }
+     changed |= SetExecAddr(pc, 0);
+     pc += kGuestPageSize;
+   }
+diff --git a/guest_os_primitives/guest_map_shadow_test.cc b/guest_os_primitives/guest_map_shadow_test.cc
+index 322fcf17..5aa1d2be 100644
+--- a/guest_os_primitives/guest_map_shadow_test.cc
++++ b/guest_os_primitives/guest_map_shadow_test.cc
+@@ -174,6 +174,27 @@ TEST_F(GuestMapShadowTest, GetExecutableRegionSize) {
+   ExpectExecRegionSize<true, kGuestRegionSize>(kGuestAddr, kGuestRegionSize * 2);
+ }
+ 
++// apklayer patch (shadow words): scans and clears that start, end and change inside and across 64-page shadow words.
++TEST_F(GuestMapShadowTest, WordBoundaries) {
++  constexpr GuestAddr kPage = 4096;
++  constexpr GuestAddr kBase = GuestAddr{0x40} * 64 * kPage;  // starts a shadow word
++  for (size_t first : {0, 1, 63, 64, 65, 127, 128}) {
++    for (size_t pages : {1, 63, 64, 65, 128, 191, 192}) {
++      const GuestAddr start = kBase + first * kPage;
++      const size_t size = pages * kPage;
++      shadow_.SetExecutable(start, size);
++      auto [is_exec, exec_size] = shadow_.GetExecutableRegionSize(start, 1024 * kPage);
++      EXPECT_TRUE(is_exec);
++      EXPECT_EQ(exec_size, size);
++      auto [before_exec, before_size] = shadow_.GetExecutableRegionSize(kBase - 128 * kPage, 1024 * kPage);
++      EXPECT_FALSE(before_exec);
++      EXPECT_EQ(before_size, (128 + first) * kPage);
++      shadow_.ClearExecutable(kBase - 128 * kPage, 1024 * kPage);
++      EXPECT_EQ(kBitUnset, shadow_.GetExecutable(kBase - 128 * kPage, 1024 * kPage));
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.43.0
+
