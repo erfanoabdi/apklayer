@@ -7,7 +7,8 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.Enumeration;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
@@ -27,6 +28,8 @@ import org.robolectric.util.inject.Injector;
  * that carry its ShadowedObject marker) instead of rewriting ~3600 of them with ASM on every start. Robolectric's own preinstrumented/JarInstrumentor,
  * except that the configuration is the one the app JVM's sandbox uses (the simulator SandboxBuilder's, with the same interceptors), so the bytes
  * equal what the sandbox loader would produce; a class the instrumentor rejects stays as it is (the loader then instruments it, as before).
+ * The classes are instrumented on every core (OrderedWork; one instrumentor and node cache for all, as the sandbox loader's threads share
+ * theirs) and written in the input's order.
  *
  * <p>Usage (runtime/android-all-instrumented/meson.build): java -cp overlay.jar:host-classes.jar:sim-classes:Robolectric_all.jar apklayer.tools.PreInstrument <in.jar> <out.jar>
  */
@@ -38,15 +41,14 @@ public final class PreInstrument {
         InstrumentationConfiguration config = (InstrumentationConfiguration) build.invoke(SandboxBuilder.newBuilder(), new Interceptors(AndroidInterceptors.all()));
         ClassInstrumentor instrumentor = new Injector.Builder().build().getInstance(ClassInstrumentor.class);
         Path out = Path.of(args[1]), partial = Path.of(args[1] + ".partial");
-        int instrumented = 0, kept = 0;
+        AtomicInteger instrumented = new AtomicInteger(), kept = new AtomicInteger();
         try (JarFile in = new JarFile(args[0]);
              JarOutputStream jar = new JarOutputStream(new BufferedOutputStream(Files.newOutputStream(partial), 1 << 20))) {
             ClassNodeProvider provider = new ClassNodeProvider() {
                 @Override
                 protected byte[] getClassBytes(String name) throws ClassNotFoundException { return classBytes(in, name); }
             };
-            for (Enumeration<JarEntry> entries = in.entries(); entries.hasMoreElements(); ) {
-                JarEntry entry = entries.nextElement();
+            OrderedWork.forEach(Collections.list(in.entries()), entry -> {
                 String name = entry.getName();
                 byte[] bytes;
                 try (InputStream data = in.getInputStream(entry)) { bytes = data.readAllBytes(); }
@@ -55,10 +57,10 @@ public final class PreInstrument {
                     if (config.shouldInstrument(details)) {
                         try {
                             bytes = instrumentor.instrument(details, config, provider);
-                            instrumented++;
+                            instrumented.incrementAndGet();
                         } catch (RuntimeException rejected) {
                             System.err.println("PreInstrument: left " + name + " to the sandbox loader: " + rejected);
-                            kept++;
+                            kept.incrementAndGet();
                         }
                     }
                 }
@@ -71,12 +73,14 @@ public final class PreInstrument {
                 copy.setSize(bytes.length);
                 copy.setCompressedSize(bytes.length);
                 copy.setCrc(crc.getValue());
-                jar.putNextEntry(copy);
-                jar.write(bytes);
-            }
+                return java.util.Map.entry(copy, bytes);
+            }, made -> {
+                jar.putNextEntry(made.getKey());
+                jar.write(made.getValue());
+            });
         }
         Files.move(partial, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        System.out.printf("PreInstrument: %d classes instrumented, %d left as they are, %.1f s -> %s%n", instrumented, kept, (System.nanoTime() - t0) / 1e9, out);
+        System.out.printf("PreInstrument: %d classes instrumented, %d left as they are, %.1f s -> %s%n", instrumented.get(), kept.get(), (System.nanoTime() - t0) / 1e9, out);
     }
 
     /** A class of the jar, else of the JDK (the hierarchy the instrumentor computes frames against). */
