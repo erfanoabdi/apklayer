@@ -13,3 +13,16 @@ quiescence, recovery tables, atomics, round-10 fixes, boot-crash diagnostics, ro
   `BERBERIS_LITE_NEON_EXTRA` are default OFF. Unit tests ran on mp100 for build 33 only (65 known baseline failures, 0 new).
 * Build the proxy libs together with libberberis_arm64: `libberberis_proxy_*.so` read `ThreadState` offsets (a stale proxy crashed the boot
   of builds 24-32); patch r12 `statelayout` adds an ABI hash check that aborts with a message.
+
+## 0258 on: performance fixes of 2026-12-04, UNBUILT
+
+Made against the reconstructed build 37 tree (`abefbe2b` + patches 0001-0099 + this series 0001-0257, tree `672d1a41`) and checked there
+with `git apply --check` in order. **No berberis library has been built or run with them.** Each has a switch that restores the old code
+(environment variable, or the property in brackets where one exists).
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0258 | translation cache tables: 4 MB memfd regions (8 MB shmem per process, was 128 MB) | `BERBERIS_TABLE_SMALL=off` (`berberis.table_small`) | real header + memfd code on the host: construction 7-9 ms, was 110-204 ms |
+| 0259 | guest map shadow scanned and cleared a 64-page word at a time | `BERBERIS_SHADOW_WORDS=off` (`berberis.shadow_words`) | real file and its test on the host (gtest shim): 32 GiB scan 6 ms -> 0.1-0.3 ms, clear 14 ms -> 0.2-0.3 ms |
+| 0260 | proxy libc free check: arena heaps in a direct-mapped table, not a 64-entry list (module `libberberis_proxy_libc`) | `BERBERIS_ARENA_TABLE=off` | lookup cut out on the host: 96 heaps 395 ns -> 4 ns per check, no more mincore |
+| 0261 | arm64 guest: a thread reaching a pc under translation interprets a block instead of spinning | `BERBERIS_TRANSLATING_INTERP=off` (`berberis.translating_interp`) | only the new file compiled; not run, not measured |

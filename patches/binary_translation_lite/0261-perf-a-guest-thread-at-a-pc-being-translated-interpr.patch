@@ -1,0 +1,128 @@
+From c6b8ffadf36c3027ea5f91c355991f7db3be6158 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 19:36:11 +0100
+Subject: [PATCH 261/261] perf: a guest thread at a pc being translated
+ interprets, not spins (UNBUILT)
+
+berberis_entry_Translating was only a return: ExecuteGuest read the same slot and entered it
+again, a busy loop for the whole translation, on a core the claim holder may need (the
+speculative and gear-up workers run SCHED_IDLE; a heavy gear-up takes milliseconds). On the
+arm64 guest the thread now interprets one block (64 instructions at most, the path the
+translation throttle already uses; the interpreter already runs through Translating entries)
+and reads the slot again. A page that is no longer executable is not fetched from: yield.
+BERBERIS_TRANSLATING_INTERP=off (berberis.translating_interp) restores the return.
+
+Not built, not run, not measured: only translating_wait.cc was compiled (host g++, stub
+ThreadState). The trampoline change and the Android.bp line are unchecked by a compiler.
+Needs libberberis_arm64, the execute_guest/translator tests and the self-modifying-code tests.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ runtime/arm64/Android.bp                      |  1 +
+ runtime/arm64/translating_wait.cc             | 64 +++++++++++++++++++
+ .../runtime_library/runtime_library_x86_64.cc |  4 ++
+ 3 files changed, 69 insertions(+)
+ create mode 100644 runtime/arm64/translating_wait.cc
+
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index e724d28b..d0f1c132 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -36,6 +36,7 @@ cc_library_static {
+                 "hot_dense.cc",  // apklayer patch (r14 hotdense)
+                 "speculative_translate.cc",  // apklayer patch (0140)
+                 "tiering_policy.cc",  // apklayer patch (0147)
++                "translating_wait.cc",  // apklayer patch (translating interp)
+                 "translator_x86_64.cc",
+             ],
+             header_libs: [
+diff --git a/runtime/arm64/translating_wait.cc b/runtime/arm64/translating_wait.cc
+new file mode 100644
+index 00000000..e2059aa2
+--- /dev/null
++++ b/runtime/arm64/translating_wait.cc
+@@ -0,0 +1,64 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (translating interp): what a guest thread does when it reaches a pc another thread is translating. The slot's trampoline
++// (kEntryTranslating) only returned to ExecuteGuest, which read the same slot and came back: a busy loop for the whole translation (a heavy
++// gear-up takes milliseconds), on a core the holder of the claim may need, in particular the SCHED_IDLE speculative and gear-up workers. The
++// thread now interprets the block instead, as it does for a pc the translation throttle defers. BERBERIS_TRANSLATING_INTERP=off
++// (property berberis.translating_interp) restores the plain return.
++
++#include <sched.h>
++
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++bool TranslatingInterpEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_TRANSLATING_INTERP", "berberis.translating_interp");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++constexpr int kMaxInsns = 64;  // one block, then the slot is read again
++
++}  // namespace
++
++// The sibling call of berberis_entry_Translating (runtime_library_x86_64.cc).
++extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleTranslating(ThreadState* state) {
++  if (!TranslatingInterpEnabled()) {
++    return;
++  }
++  const GuestAddr pc = state->cpu.insn_addr;
++  // The claim was made on an executable pc, but the page may be gone by now (the entry then turns Invalidating): never fetch from it.
++  if (!GuestMapShadow::GetInstance()->IsExecutable(pc, 4)) {
++    sched_yield();
++    return;
++  }
++  InterpretBatch(state, kMaxInsns, TranslationCache::GetInstance(), /* through_not_translated */ true);
++}
++
++}  // namespace berberis
+diff --git a/runtime/runtime_library/runtime_library_x86_64.cc b/runtime/runtime_library/runtime_library_x86_64.cc
+index 7a87c3e4..8ed0dca8 100644
+--- a/runtime/runtime_library/runtime_library_x86_64.cc
++++ b/runtime/runtime_library/runtime_library_x86_64.cc
+@@ -302,8 +302,12 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Translating() {
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  END_GENERATED_CODE("jmp berberis_HandleTranslating");  // apklayer patch (translating interp): runtime/arm64/translating_wait.cc
++#else
+   // TODO(b/232598137): Run interpreter while translation is in progress.
+   END_GENERATED_CODE("ret");
++#endif
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Invalidating() {
+-- 
+2.43.0
+
