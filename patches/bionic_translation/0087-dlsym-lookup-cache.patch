@@ -201,8 +201,9 @@ diff --git a/tests/dlsym_cache_test.c b/tests/dlsym_cache_test.c
 new file mode 100644
 --- /dev/null
 +++ b/tests/dlsym_cache_test.c
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +/* host check: bionic_dlsym(RTLD_DEFAULT, ...) gives the same answer cached and uncached, and a miss stays a miss. */
++#define _GNU_SOURCE  /* RTLD_DEFAULT */
 +#include <dlfcn.h>
 +#include <stdio.h>
 +#include <string.h>
