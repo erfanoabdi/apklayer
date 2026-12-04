@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-04: Build log: berberis 0258-0260 (performance round) on the server
+- Build log (server, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`): `m libberberis_arm64`, the exec region and 21 proxy libs, `berberis_arm64_host_tests`, with patches 0258-0260 applied to the build-37 working tree (0261 left out). The released libraries were copied to `~/apklayer-perf/base37/` first.
+
 ## 2026-12-04: Release v0.5.10 (hot release)
 - GApps: a startService from inside onStartCommand is posted (Play services' `:persistent` StackOverflowError). Mouse: wheel through the window's dispatch, cursor position of mouse events (wheel and hover reach child views), right/middle/forward buttons, pointer capture; left click stays a finger. Runtime bundle unchanged: 0.5.9, prebuilts 3c0ea154 (tag `prebuilts-v0.5.10`).
 - Tested only as in the entries below (mp100, 15 of 15 scripted mouse checks); the test groups were not run, and the compositor's lock with a real mouse is unchecked.
