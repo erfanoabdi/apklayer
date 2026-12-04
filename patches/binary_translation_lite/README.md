@@ -38,3 +38,4 @@ failures; with 0262-0264 4369 tests, the same 70 failures, none new.
 | Patch | Change | Switch | Measured (Ryzen 5 5600, host binary) |
 |---|---|---|---|
 | 0262 | lite (default tier): in-region loops keep the mapped vector registers in XMM across the back edge | `BERBERIS_LITE_XMM_LOOP=off` (`berberis.lite_xmm_loop`) | DigitalisBench neon, lite-translate-or-interpret: 2008 -> 3157 Mips; int, mem, fp, syscall unchanged |
+| 0263 | heavy tier (two-gear): the local guest-context optimizer visits the mapped CPU-state slots, not all 816 | `BERBERIS_HEAVY_CTX_SLOTS=off` (`berberis.heavy_ctx_slots`) | 2687 functions of the arm64 libicui18n.so: same host bytes, heavy compile time 1490 -> 1201 ms |
