@@ -13,7 +13,7 @@ import org.robolectric.shadows.ShadowLocationManager;
 
 /**
  * LocationManager from the host's location service (GeoClue over D-Bus, bridge/portal/geoclue.py): with GeoClue the network provider reports its location and follows its
- * updates; without it location is off and no provider is enabled (a machine without a GNSS receiver says so instead of inventing a position). The gps provider
+ * updates while the app asks (HostNetworkLocation); without it location is off and no provider is enabled (a machine without a GNSS receiver says so instead of inventing a position). The gps provider
  * is the instance's GNSS HAL (providers.toml; the geoclue backend on a desktop) through the hub's one client of it (HubGnss).
  */
 final class HostLocation {
@@ -41,12 +41,13 @@ final class HostLocation {
         else shadow.setProviderEnabled(LocationManager.GPS_PROVIDER, gps);
         shadow.setProviderEnabled(LocationManager.NETWORK_PROVIDER, network);
         if (!manager.isLocationEnabled()) return;  // the host has no location service
-        if (network) follow(shadow, LocationManager.NETWORK_PROVIDER, helper("geoclue.py"));
-        // the GNSS HAL (providers.toml) through the hub's one client of it (HubGnss), whose pipe speaks the same lines, while this app has a gps
-        // request (LocationRequests, robolectric 0018); Robolectric's LocationManager stays the framework side (no LocationManagerService or
-        // GnssLocationProvider in the hub), fed with the HAL's fixes
-        if (gps) org.robolectric.shadows.LocationRequests.listener = (provider, active) -> {
-            if (LocationManager.GPS_PROVIDER.equals(provider)) GPS.execute(() -> gps(shadow, active));  // the listener runs under the provider's lock
+        if (network) HostNetworkLocation.install(shadow);
+        // both sources run only while this app asks (LocationRequests, robolectric 0018): GeoClue (HostNetworkLocation), and the GNSS HAL
+        // (providers.toml) through the hub's one client of it (HubGnss), whose pipe speaks the same lines; Robolectric's LocationManager stays the
+        // framework side (no LocationManagerService or GnssLocationProvider in the hub), fed with their fixes
+        org.robolectric.shadows.LocationRequests.listener = (provider, active) -> {
+            if (gps && LocationManager.GPS_PROVIDER.equals(provider)) GPS.execute(() -> gps(shadow, active));  // the listener runs under the provider's lock
+            if (network && LocationManager.NETWORK_PROVIDER.equals(provider)) HostNetworkLocation.requests(shadow, active);
         };
     }
 
@@ -66,7 +67,7 @@ final class HostLocation {
         gpsFollowed = active;
         if (!active) return;
         java.io.InputStream fixes = new android.os.ParcelFileDescriptor.AutoCloseInputStream(pipe);
-        follow(shadow, LocationManager.GPS_PROVIDER, fixes, () -> { try { fixes.close(); } catch (IOException ignored) { } });
+        follow(shadow, LocationManager.GPS_PROVIDER, fixes, () -> { try { fixes.close(); } catch (IOException ignored) { } }, () -> {});
     }
 
     /** Whether this stack declares the GNSS HAL (cli/stack.cpp stages its manifest when providers.toml configures it). */
@@ -75,20 +76,8 @@ final class HostLocation {
         return root != null && new java.io.File(root, "vendor/etc/vintf/manifest/apklayer-gnss.xml").exists();
     }
 
-    /** Runs a location helper and follows it. */
-    private static void follow(ShadowLocationManager shadow, String provider, java.util.List<String> command) {
-        try {
-            ProcessBuilder builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT);
-            // the app JVM's preload and bionic library path (cli/env.cpp) are not for the host's python3: it segfaulted (exit 139) with them, so no network provider
-            builder.environment().keySet().removeAll(java.util.List.of("LD_PRELOAD", "LD_LIBRARY_PATH"));
-            Process helper = builder.start();
-            Runtime.getRuntime().addShutdownHook(new Thread(helper::destroy));
-            follow(shadow, provider, helper.getInputStream(), helper::destroy);
-        } catch (IOException noHelper) { System.out.println("[apklayer] location: " + provider + ": " + noHelper.getMessage() + ", provider removed"); shadow.removeProvider(provider); }
-    }
-
-    /** Reports a location source's fixes (`ready`, then `location LAT LON ACCURACY` lines) as the provider's. */
-    private static void follow(ShadowLocationManager shadow, String provider, java.io.InputStream source, Runnable close) {
+    /** Reports a location source's fixes (`ready`, then `location LAT LON ACCURACY` lines) as the provider's; {@code fixed} runs after the first. */
+    static void follow(ShadowLocationManager shadow, String provider, java.io.InputStream source, Runnable close, Runnable fixed) {
         try {
             BufferedReader in = new BufferedReader(new InputStreamReader(source));
             String first = in.readLine();  // `ready`, or why the source is not usable
@@ -101,14 +90,15 @@ final class HostLocation {
                 shadow.removeProvider(provider);
                 return;
             }
-            Thread follower = new Thread(() -> follow(in, shadow, provider), "apklayer-location-" + provider);
+            Thread follower = new Thread(() -> follow(in, shadow, provider, fixed), "apklayer-location-" + provider);
             follower.setDaemon(true);
             follower.start();
         } catch (IOException ended) { System.out.println("[apklayer] location: " + provider + ": " + ended.getMessage() + ", provider removed"); close.run(); shadow.removeProvider(provider); }
     }
 
-    private static void follow(BufferedReader in, ShadowLocationManager shadow, String provider) {
+    private static void follow(BufferedReader in, ShadowLocationManager shadow, String provider, Runnable fixed) {
         Pattern update = Pattern.compile("location (\\S+) (\\S+) (\\S+)");
+        boolean first = true;
         try {
             for (String line; (line = in.readLine()) != null; ) {
                 Matcher m = update.matcher(line);
@@ -119,7 +109,10 @@ final class HostLocation {
                 location.setAccuracy((float) Double.parseDouble(m.group(3)));
                 location.setTime(System.currentTimeMillis());
                 location.setElapsedRealtimeNanos(android.os.SystemClock.elapsedRealtimeNanos());
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> shadow.simulateLocation(location));
+                android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+                main.post(() -> shadow.simulateLocation(location));
+                if (first) main.post(fixed);  // after the fix is the provider's
+                first = false;
             }
         } catch (IOException ended) { /* the source went away */ }
         try { in.close(); } catch (IOException ignored) { }
