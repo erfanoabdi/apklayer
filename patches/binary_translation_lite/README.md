@@ -13,3 +13,13 @@ quiescence, recovery tables, atomics, round-10 fixes, boot-crash diagnostics, ro
   `BERBERIS_LITE_NEON_EXTRA` are default OFF. Unit tests ran on mp100 for build 33 only (65 known baseline failures, 0 new).
 * Build the proxy libs together with libberberis_arm64: `libberberis_proxy_*.so` read `ThreadState` offsets (a stale proxy crashed the boot
   of builds 24-32); patch r12 `statelayout` adds an ABI hash check that aborts with a message.
+
+## 0258 on: performance fixes of 2026-12-04, UNBUILT
+
+Made against the reconstructed build 37 tree (`abefbe2b` + patches 0001-0099 + this series 0001-0257, tree `672d1a41`) and checked there
+with `git apply --check` in order. **No berberis library has been built or run with them.** Each has a switch that restores the old code
+(environment variable, or the property in brackets where one exists).
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0258 | translation cache tables: 4 MB memfd regions (8 MB shmem per process, was 128 MB) | `BERBERIS_TABLE_SMALL=off` (`berberis.table_small`) | real header + memfd code on the host: construction 7-9 ms, was 110-204 ms |

@@ -1,0 +1,124 @@
+From b2bbc762c8267b8697e8461879f2371c9f1086c7 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 19:33:53 +0100
+Subject: [PATCH 258/261] perf: translation cache tables use 4 MB memfd regions
+ (UNBUILT)
+
+The default child table and the main table of TableOfTables are each backed by a memfd region
+that is written in full at construction: 2 x 64 MB of committed shmem and about 100 ms of init
+in every arm64 process. 4 MB regions: 8 MB and under 10 ms; a child table is 16 VMAs (was 1),
+the main table 32 (was 2). BERBERIS_TABLE_SMALL=off (berberis.table_small) restores 64 MB.
+
+Not built for Android. table_of_tables.h and base/memfd_backed_mmap.cc compiled with the host
+g++ against stub Android headers and run on a Ryzen 5 5600: construction 6.8-8.8 ms and 8192 kB
+shmem (5 runs) against 110-204 ms and 131072 kB with the switch off; Put/Get across 11 child
+tables checked.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../runtime_primitives/table_of_tables.h      | 45 ++++++++++---------
+ 1 file changed, 23 insertions(+), 22 deletions(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index bfc137bd..a4e99abd 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -21,9 +21,11 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstring>
+ #include <mutex>
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (small tables)
+ // region digitalis
+ #include "berberis/base/fd.h"
+ #include "berberis/base/tracing.h"
+@@ -42,11 +44,11 @@ class TableOfTables {
+     static_assert(sizeof(T) == sizeof(uintptr_t) || sizeof(T) == sizeof(uint32_t));
+     CHECK_NE(default_value, T{0});
+     default_table_ = static_cast<decltype(default_table_)>(CreateMemfdBackedMapOrDie(
+-        GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
++        GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, MemfdRegionSize()));
+ 
+-    int main_memfd = CreateAndFillMemfd("main", kMemfdRegionSize, default_table_);
++    int main_memfd = CreateAndFillMemfd("main", MemfdRegionSize(), default_table_);
+     main_table_ = static_cast<decltype(main_table_)>(
+-        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), kMemfdRegionSize));
++        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), MemfdRegionSize()));
+     // region digitalis - CreateAndFillMemfd tags its memfds as host-owned;
+     // close with the tag so the fdsan slot is left clean for reuse.
+     // close(main_memfd);
+@@ -156,7 +158,7 @@ class TableOfTables {
+     }
+     // endregion
+     if (default_memfd_ == -1) {
+-      default_memfd_ = CreateAndFillMemfd("child", kMemfdRegionSize, default_value_);
++      default_memfd_ = CreateAndFillMemfd("child", MemfdRegionSize(), default_value_);
+       // region digitalis - stamp the memfd identity so a later dup replacement
+       // is detectable above.
+       default_memfd_id_ = GetFdIdentityUnsafe(default_memfd_);
+@@ -179,7 +181,7 @@ class TableOfTables {
+     // Check again since the value could have been modified by other threads.
+     if (main_table_[high_word] == default_table_) {
+       auto tmp = static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
+-          GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
++          GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, MemfdRegionSize()));
+       // Use fence to make sure the allocated table has been fully initialized
+       // before main_table_ is updated to point to it.
+       std::atomic_thread_fence(std::memory_order_release);
+@@ -191,23 +193,13 @@ class TableOfTables {
+   // On 64-bit architectures the effective pointer bits are limited to 48
+   // which makes it possible to split tables into 2^24 + 2^24.
+   static constexpr size_t kTableBits = 24;
+-  // Use a 16Mb memfd region to fill the main/default table.
+-  // Linux has a limited number of maps (sysctl vm.max_map_count).
+-  // A larger region size allows us to stay within the limit.
+-  // region digitalis - use a 64Mb region rather than the upstream 16Mb (kept
+-  // commented below). Each memfd chunk is mapped at file offset 0, so chunks
+-  // never coalesce -- every chunk is its own VMA. With sizeof(T)==4 a child
+-  // table is 64Mb, so a 64Mb region makes each child table a single VMA (was
+-  // four) and the 128Mb main table two (was eight): ~4x fewer maps for this
+-  // structure, which matters inside a VMA-heavy translated host near
+-  // vm.max_map_count (e.g. a Chromium GPU/renderer process). Cost: the shared
+-  // default memfd commits one region of tmpfs, ~48Mb more RAM per translation
+-  // cache; use 1 << 25 (32Mb, two VMAs/child) if RAM is tighter than map
+-  // headroom. Reserved address space is unchanged, so this does not help
+-  // against an RLIMIT_AS ceiling.
+-  // static constexpr size_t kMemfdRegionSize = 1 << 24;
+-  static constexpr size_t kMemfdRegionSize = 1 << 26;
+-  // endregion
++  // Each memfd region is written in full (committed shmem) when its table is constructed, once for the default child table and once for the
++  // main table, and each chunk of a table is one VMA (every chunk maps file offset 0, so chunks never coalesce).
++  // apklayer patch (small tables): 4 MB regions: 8 MB of shmem and a few ms of start-up instead of 128 MB and about 100 ms; 16 VMAs per child
++  // table and 32 for the main table. BERBERIS_TABLE_SMALL=off (property berberis.table_small) restores the 64 MB regions (one VMA per child
++  // table), for a host with a low vm.max_map_count.
++  static constexpr size_t kLargeMemfdRegionSize = 1 << 26;
++  static constexpr size_t kMemfdRegionSize = 1 << 22;
+   static_assert(sizeof(Key) == 8);
+ #elif !defined(BERBERIS_GUEST_LP64)
+   static constexpr size_t kTableBits = 16;
+@@ -215,10 +207,19 @@ class TableOfTables {
+   // Linux has a limited number of maps (sysctl vm.max_map_count).
+   // A larger region size allows us to stay within the limit.
+   static constexpr size_t kMemfdRegionSize = 1 << 16;
++  static constexpr size_t kLargeMemfdRegionSize = kMemfdRegionSize;
+   static_assert(sizeof(Key) == 4);
+ #else
+ #error "Unsupported combination of a 32-bit host with a 64-bit guest"
+ #endif
++  static size_t MemfdRegionSize() {
++    static const bool small = []() {
++      static const ConfigStr config("BERBERIS_TABLE_SMALL", "berberis.table_small");
++      return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++    }();
++    return small ? kMemfdRegionSize : kLargeMemfdRegionSize;
++  }
++
+   static constexpr size_t kTableSize = 1 << kTableBits;
+   static constexpr size_t kChildTableBytes = kTableSize * sizeof(T);
+   std::mutex mutex_;
+-- 
+2.43.0
+
