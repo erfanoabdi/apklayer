@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Version 0.5.9 (owner: "add it to the prebuild and do a release for prebuild and apklayer it self")
+
+- Release v0.5.9: runtime bundle 0.5.9 from prebuilts 3c0ea154 (tag `prebuilts-v0.5.9`): the x86_64 native bridge `libberberis_arm64` 4370b74f with its 21 proxy libs (binary_translation lite series 0100-0257, build 37; the 22 files are one set), the prebuilts' first bridge since build 20 (2744f8fd). Built by the `release` workflow from the tags. Tested: host suite 4359 run / 66 fail (65 baseline + the cyclemerge test, off by default); Endfield on mp100 14 min without a crash, 40.9 and 42.9 fps; no same-session comparison with the previous library yet, so the speed-up over it is not measured; the silent game deaths of build 33 (35 s, 7.2 min) are not explained, the SIMD recovery point (0256) is a candidate.
+
 ## 2026-12-04: binary_translation build 37 (patches 0254-0257), release 0.5.9
 - `patches/binary_translation_lite/` 0254-0257 (257 in all; `git am` onto `e3ca829` gives tree 672d1a41): two compile fixes of build 36 (`IsRegMappingEnabled` const; `lite_translator.h` includes `code_gen_lib.h`) and the two fixes of the host-suite triage of build 36.
 - Triage of build 36 (6 new host failures): `Arm64LiteBulkMemTest.SimdFoldFaultsKeepTheState` segfaulted because the round-11 fpneon fast path emitted the masked-temporary form of `ldr/str qN,[xN,xM,lsl #4]` without a recovery point (the memaccess fold that covered it was dropped in the hand merge): a guest fault there killed the host process. Fixed (0256). The cold LL/SC copy followed the old inline path and was bigger than it; it now uses the compact forms and follows the `atomicsmajor` no-lock mode (0257); four tests were updated for default flips (dispatch IC-miss inline, counter slab, compact hot pool).
