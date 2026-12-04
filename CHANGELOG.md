@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04: Shell: app windows are opaque to the compositor (branch fix/display-shell, not released, not pushed)
+- The virtual display's buffers are RGBA_8888 (ABGR8888 dmabufs) and the shell set no opaque region, so the compositor took every app window as translucent: what is under it painted each frame, then blended. window.c now sets an opaque region on dmabuf windows once, at creation (an Android panel has no alpha).
+- Measured on the NVIDIA PC (instance perfagent-dshell, installed 0.5.6 runtime copy, shell built with gcc from the tree, virtual KWin 6.8.80, UiBench TrivialAnimationActivity fullscreen over a fullscreen static window, KWIN_LOG_PERFORMANCE_DATA render time, other agents loading the machine), per-run p50 without -> with: 3840x2160: 569, 481, 538 -> 436, 439, 456 us; 1920x1080: 343, 362, 404 -> 309, 290, 275 us (one more pair 682 -> 309 under heavy load). KWin CPU time: no difference seen. Not measured: direct scanout, overlay planes (a virtual output has none), a real output, another compositor or GPU. Not run: VM test groups.
+- The rest of the shell's frame path measured small at 60 fps (498x887 window): attach, damage_buffer, commit and one release per frame, 0 fds after the first imports, 8 vsync requests/s, shell CPU 2.8 ms/s.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.

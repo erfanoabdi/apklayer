@@ -126,6 +126,17 @@ static int window_buffers(struct window *w, int width, int height, const char *p
     return 0;
 }
 
+/* A dmabuf window is an Android display: a panel has no alpha. SurfaceFlinger's buffers are RGBA_8888 (ABGR8888 dmabufs), which without an opaque region
+ * the compositor takes as translucent: it paints what is under the window for every frame, blends, and cannot let a fullscreen window cover the rest. The
+ * region is surface state and larger than any window: set once, kept through resizes. */
+static void window_opaque(struct wl_surface *s)
+{
+    struct wl_region *r = wl_compositor_create_region(compositor);
+    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_opaque_region(s, r);
+    wl_region_destroy(r);
+}
+
 void window_create(struct client *c, int id, int width, int height, const char *path,
                           const char *title)
 {
@@ -152,6 +163,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
         memset(w, 0, sizeof *w);
         return;
     }
+    if (!path[0]) window_opaque(w->surface);
     w->bar_hover = DECOR_NONE;
     w->nav.pressed = NAV_NONE;
     w->dark = decor_dark();
