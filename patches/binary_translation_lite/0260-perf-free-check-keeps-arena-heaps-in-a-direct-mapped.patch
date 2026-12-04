@@ -1,0 +1,96 @@
+From 7a1d637f694c03ba3b9ba8bd5d4bc5d4687f6b2b Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 19:35:30 +0100
+Subject: [PATCH 260/261] perf: free check keeps arena heaps in a direct-mapped
+ table (UNBUILT)
+
+ArenaHeap (the glibc chunk check of the proxy libc's free) remembered mapped heap bases in a
+64-entry list that never evicted. glibc allows 8 arenas per core, so a many-threaded game goes
+past 64 (68 heap-shaped mappings in one running game); every free in an unlisted heap then made
+a mincore, on entry and again at eviction. A 4096-entry table indexed by the base replaces it.
+BERBERIS_ARENA_TABLE=off restores the list. Also: a base of 0 (a garbage pointer below 64 MB)
+matched an empty slot and was read; it is now refused.
+
+Not built for Android. free_quarantine.cc compiles with the host g++ against stubs; the lookup
+cut out of it, on fake heaps, Ryzen 5 5600, uniformly random heaps, per check (list -> table):
+1 heap 2.7 -> 3.0 ns, 64 heaps 16 -> 3.4 ns, 68 heaps 82 ns and 59 mincore per 1000 -> 3.6 ns
+and 0, 96 heaps 395-431 ns and 332 per 1000 -> 4.2 ns and 0. The share of frees that hit
+unlisted heaps in a real app was not measured.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ android_api/libc/free_quarantine.cc | 54 ++++++++++++++++++++++-------
+ 1 file changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/android_api/libc/free_quarantine.cc b/android_api/libc/free_quarantine.cc
+index 2589481d..da5ffe2f 100644
+--- a/android_api/libc/free_quarantine.cc
++++ b/android_api/libc/free_quarantine.cc
+@@ -117,23 +117,51 @@ uintptr_t MainHeapStart() {
+   return s;
+ }
+ 
+-// A non-main arena's heap (glibc's heap_info at the HEAP_MAX_SIZE-aligned base: ar_ptr, prev, size): [lo, hi) of its chunks, false when
+-// the base is no mapping (mincore, once per base) or no plausible heap_info.
++// apklayer patch (arena table): the heap bases already known to be mapped. The 64-entry list it replaces never evicted: glibc allows 8 arenas
++// per core (96 on 12 threads), and once the list was full every free in an unlisted heap made a mincore, twice (on entry and at eviction). Now a
++// direct-mapped table of 4096 entries indexed by the base (distinct for heaps within 256 GB of each other), overwritten on collision.
++// BERBERIS_ARENA_TABLE=off restores the list.
+ constexpr uintptr_t kHeapMax = static_cast<uintptr_t>(64) << 20;
+-bool ArenaHeap(uintptr_t addr, uintptr_t* lo, uintptr_t* hi) {
+-  static std::atomic<uintptr_t> known[64];
+-  uintptr_t base = addr & ~(kHeapMax - 1);
+-  bool seen = false;
+-  for (auto& k : known)
+-    if (k.load(std::memory_order_relaxed) == base) { seen = true; break; }
+-  if (!seen) {
+-    unsigned char vec;
+-    if (mincore(reinterpret_cast<void*>(base), static_cast<size_t>(getpagesize()), &vec) != 0) return false;
+-    for (auto& k : known) {
++constexpr size_t kHeapSlots = 4096;
++constexpr size_t kHeapListSlots = 64;
++
++bool ArenaTable() {
++  static const bool on = [] {
++    const char* value = berberis::HostGetenv("BERBERIS_ARENA_TABLE");
++    return value == nullptr || strcmp(value, "off") != 0;
++  }();
++  return on;
++}
++
++bool HeapBaseMapped(uintptr_t base) {
++  static std::atomic<uintptr_t> known[kHeapSlots];
++  if (base == 0) return false;  // an empty slot is 0: a garbage pointer below 64 MB must not match it
++  const bool table = ArenaTable();
++  std::atomic<uintptr_t>& slot = known[(base / kHeapMax) % kHeapSlots];
++  if (table) {
++    if (slot.load(std::memory_order_relaxed) == base) return true;
++  } else {
++    for (size_t i = 0; i < kHeapListSlots; i++)
++      if (known[i].load(std::memory_order_relaxed) == base) return true;
++  }
++  unsigned char vec;
++  if (mincore(reinterpret_cast<void*>(base), static_cast<size_t>(getpagesize()), &vec) != 0) return false;
++  if (table) {
++    slot.store(base, std::memory_order_relaxed);
++  } else {
++    for (size_t i = 0; i < kHeapListSlots; i++) {
+       uintptr_t expected = 0;
+-      if (k.compare_exchange_strong(expected, base, std::memory_order_relaxed)) break;
++      if (known[i].compare_exchange_strong(expected, base, std::memory_order_relaxed)) break;
+     }
+   }
++  return true;
++}
++
++// A non-main arena's heap (glibc's heap_info at the HEAP_MAX_SIZE-aligned base: ar_ptr, prev, size): [lo, hi) of its chunks, false when
++// the base is no mapping (mincore, once while the base stays in the table) or no plausible heap_info.
++bool ArenaHeap(uintptr_t addr, uintptr_t* lo, uintptr_t* hi) {
++  uintptr_t base = addr & ~(kHeapMax - 1);
++  if (!HeapBaseMapped(base)) return false;
+   const size_t* info = reinterpret_cast<const size_t*>(base);
+   size_t size = info[2];
+   if (info[0] == 0 || size < 4 * sizeof(size_t) || size > kHeapMax) return false;
+-- 
+2.43.0
+
