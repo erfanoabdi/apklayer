@@ -1,5 +1,6 @@
 #include "apps.h"
 #include "sandbox.h"
+#include "digest_cache.h"
 
 #include "desktop.h"
 #include "manage.h"  // settingsChanged: `ime` applies to a running instance
@@ -35,7 +36,7 @@ std::string cacheKey(const Layout& l, const std::string& apk, const std::vector<
     std::vector<std::string> jars = listDir(l.frameworkDir());
     std::sort(jars.begin(), jars.end());
     for (const std::string& j : jars)
-        if (j.size() > 4 && j.substr(j.size() - 4) == ".jar") text += sha256File(join(l.frameworkDir(), j)) + "\n";
+        if (j.size() > 4 && j.substr(j.size() - 4) == ".jar") text += cachedSha256File(join(l.frameworkDir(), j)) + "\n";  // 170 MB each
     if (auto commit = readFile(join(l.root, "runtime/dex2jvm/.dex2jvm-commit"))) text += *commit;
     text += sha256File(l.dex2jvmJar()) + "\n";  // the converter as built: a change to its code converts again
     return sha256Text(text);

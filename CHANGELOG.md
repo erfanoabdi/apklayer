@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Install: the framework jars are hashed once, not at every install (branch perf2/daemons, not released, not pushed)
+- Every install and reconvert computed the conversion's cache key by hashing both 170 MB framework jars with the CLI's scalar SHA-256. Their digests are now kept in `$XDG_CACHE_HOME/apklayer/digests` per device and inode, valid for the same size, modification and change time (cli/digest_cache.cpp); the key is unchanged, so converted classes are still reused.
+- Measured on the NVIDIA PC (isolated instance, 0.5.6 runtime copy): reinstall of one small APK, alternating, 5 runs each: 4.14-4.92 s (median 4.2) before, 3.02-3.26 s (median 3.1) after; the first install that fills the cache 4.2 s; the same `key` file from both CLIs. Harness: a second name of the file hits the entry, a rewrite with the same size and a restored mtime is hashed again, an unusable cache directory still gives the digest. Not run: the VM test groups.
+
 ## 2026-12-04: GeoClue only while an app asks for location (branch perf2/daemons, not released, not pushed)
 - Every app and component process started `geoclue.py` (setpriv + python3) at start when the network provider was allowed, waited for its `ready` and kept it for life (the owner's running session, /proc: 7 of them, 7.6-8.0 MB PSS+SwapPss each). It now runs from the network provider's first request to its last, or from the first getLastKnownLocation (network or passive) to its first fix (HostNetworkLocation; robolectric 0018 reports the query).
 - Difference: the first getLastKnownLocation of a process that requested nothing returns null; the next has the fix. A passive listener alone no longer gets network fixes (as on Android).
