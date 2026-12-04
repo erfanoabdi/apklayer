@@ -50,6 +50,8 @@ public final class Services {
     private static int startId;
     /** ServiceController.create (and destroy) idles the main looper: a bind queued behind the one that creates a service would run inside it and create the service again. */
     private static boolean creating;
+    /** An onStartCommand runs (main thread). */
+    private static boolean delivering;
     private static final java.util.ArrayDeque<Runnable> DEFERRED = new java.util.ArrayDeque<>();
 
     private Services() {}
@@ -173,9 +175,10 @@ public final class Services {
     public static ComponentName startService(Context ctx, Intent intent) {
         ComponentName cn = resolve(ctx, intent);
         if (cn == null) return ctx.startService(intent);
-        if (Looper.myLooper() != Looper.getMainLooper()) {
+        if (Looper.myLooper() != Looper.getMainLooper() || delivering) {
             // Android's startService returns before onCreate runs: a caller that holds a lock the service's onCreate takes (WorkManager's
-            // Processor starting SystemForegroundService) would otherwise deadlock with the main thread
+            // Processor starting SystemForegroundService) would otherwise deadlock with the main thread. A start from inside onStartCommand
+            // is posted too: delivered inline, Play Integrity's start of itself recursed until StackOverflowError
             Runnable start = () -> {
                 try { deliver(cn, intent, intent); }
                 catch (ClassNotFoundException e) { System.out.println("[apklayer] service class missing: " + cn); }
@@ -205,7 +208,9 @@ public final class Services {
         Running r = instance(cn, created);
         r.started = true;
         r.lastStartId = ++startId;
-        r.startResult = r.service.onStartCommand(delivered, 0, r.lastStartId);
+        boolean nested = delivering;
+        delivering = true;
+        try { r.startResult = r.service.onStartCommand(delivered, 0, r.lastStartId); } finally { delivering = nested; }
         for (Runnable next; (next = DEFERRED.poll()) != null; ) next.run();  // binds that arrived while the service was being created
         return new int[] {r.lastStartId, r.startResult};
     }
