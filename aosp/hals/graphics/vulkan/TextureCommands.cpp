@@ -25,35 +25,58 @@ struct Push {
     uint32_t offset;
     std::vector<uint8_t> bytes;
 };
+// The last kKeep entries, oldest first. The slots and the vectors in them are used again: no allocation per call once they have grown.
+template<class T> struct Recent {
+    std::vector<T> slots;
+    size_t count = 0, oldest = 0;  // oldest stays 0 until all kKeep are taken
+    T& add() {
+        if (count < kKeep) {
+            if (count == slots.size()) slots.emplace_back();
+            return slots[count++];
+        }
+        T& slot = slots[oldest];
+        oldest = (oldest + 1) % kKeep;
+        return slot;
+    }
+    const T& operator[](size_t i) const { return slots[(oldest + i) % count]; }
+    void clear() { count = oldest = 0; }
+};
 struct Command {
     Device* device = nullptr;
     VkPipeline compute = VK_NULL_HANDLE;
-    std::vector<SetBind> sets;
-    std::vector<Push> pushes;
+    Recent<SetBind> sets;
+    Recent<Push> pushes;
     void reset() { compute = VK_NULL_HANDLE; sets.clear(); pushes.clear(); }
 };
 std::unordered_map<VkCommandBuffer, std::unique_ptr<Command>> gCommands;
+std::atomic<uint64_t> gCommandsChanged{1};  // counted up under gLock with every change of gCommands
 
-// a command buffer is used by one thread at a time (externally synchronized): its Command needs the lock only to be found
+// A command buffer is used by one thread at a time (externally synchronized): its Command needs the lock only to be found, and a thread
+// that records into the same buffer as last time, with the map unchanged, not even then (the render threads all met on gLock here, on
+// every compute bind and every push constant with a compute stage).
 Command* findCommand(VkCommandBuffer buffer) {
+    struct Last { VkCommandBuffer buffer; Command* command; uint64_t changed; };
+    static thread_local Last last;
+    if (last.buffer == buffer && last.changed == gCommandsChanged.load(std::memory_order_acquire)) return last.command;
     std::lock_guard<std::mutex> lock(gLock);
     auto it = gCommands.find(buffer);
-    return it == gCommands.end() ? nullptr : it->second.get();
-}
-
-template<class T> void keep(std::vector<T>& list, T&& item) {
-    if (list.size() == kKeep) list.erase(list.begin());
-    list.push_back(std::move(item));
+    last = {buffer, it == gCommands.end() ? nullptr : it->second.get(), gCommandsChanged.load(std::memory_order_relaxed)};
+    return last.command;
 }
 
 void restore(VkCommandBuffer buffer, const Command* c) {
     if (!c) return;
     const VulkanDispatch& vk = c->device->vk;
     if (c->compute) vk.vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, c->compute);
-    for (const auto& s : c->sets)
+    for (size_t i = 0; i < c->sets.count; i++) {
+        const SetBind& s = c->sets[i];
         vk.vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, s.first, s.sets.size(), s.sets.data(), s.offsets.size(),
                                    s.offsets.data());
-    for (const auto& p : c->pushes) vk.vkCmdPushConstants(buffer, p.layout, p.stages, p.offset, p.bytes.size(), p.bytes.data());
+    }
+    for (size_t i = 0; i < c->pushes.count; i++) {
+        const Push& p = c->pushes[i];
+        vk.vkCmdPushConstants(buffer, p.layout, p.stages, p.offset, p.bytes.size(), p.bytes.data());
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* buffers) {
@@ -66,6 +89,7 @@ VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkC
         c->device = d;
         gCommands[buffers[i]] = std::move(c);
     }
+    gCommandsChanged.fetch_add(1, std::memory_order_release);
     return result;
 }
 
@@ -73,6 +97,7 @@ VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice device, VkCommandPool poo
     {
         std::lock_guard<std::mutex> lock(gLock);
         for (uint32_t i = 0; i < count; i++) gCommands.erase(buffers[i]);
+        gCommandsChanged.fetch_add(1, std::memory_order_release);
     }
     host<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(device, pool, count, buffers);
 }
@@ -91,8 +116,13 @@ VKAPI_ATTR void VKAPI_CALL cmdBindPipeline(VkCommandBuffer buffer, VkPipelineBin
 VKAPI_ATTR void VKAPI_CALL cmdBindDescriptorSets(VkCommandBuffer buffer, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first,
                                                  uint32_t count, const VkDescriptorSet* sets, uint32_t offsetCount, const uint32_t* offsets) {
     if (point == VK_PIPELINE_BIND_POINT_COMPUTE)
-        if (Command* c = findCommand(buffer))
-            keep(c->sets, SetBind{layout, first, {sets, sets + count}, {offsets, offsets + offsetCount}});
+        if (Command* c = findCommand(buffer)) {
+            SetBind& s = c->sets.add();
+            s.layout = layout;
+            s.first = first;
+            s.sets.assign(sets, sets + count);
+            s.offsets.assign(offsets, offsets + offsetCount);
+        }
     APKLAYER_VK_HOST_FN(PFN_vkCmdBindDescriptorSets, hostSymbol("vkCmdBindDescriptorSets"))(buffer, point, layout, first, count, sets, offsetCount, offsets);
 }
 
@@ -101,7 +131,11 @@ VKAPI_ATTR void VKAPI_CALL cmdPushConstants(VkCommandBuffer buffer, VkPipelineLa
     if (stages & VK_SHADER_STAGE_COMPUTE_BIT)
         if (Command* c = findCommand(buffer)) {
             auto* bytes = static_cast<const uint8_t*>(values);
-            keep(c->pushes, Push{layout, stages, offset, {bytes, bytes + size}});
+            Push& p = c->pushes.add();
+            p.layout = layout;
+            p.stages = stages;
+            p.offset = offset;
+            p.bytes.assign(bytes, bytes + size);
         }
     APKLAYER_VK_HOST_FN(PFN_vkCmdPushConstants, hostSymbol("vkCmdPushConstants"))(buffer, layout, stages, offset, size, values);
 }
@@ -322,6 +356,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const
 void forgetCommands(Device* device) {
     for (auto it = gCommands.begin(); it != gCommands.end();)
         it = it->second->device == device ? gCommands.erase(it) : std::next(it);
+    gCommandsChanged.fetch_add(1, std::memory_order_release);
 }
 
 PFN_vkVoidFunction commandProc(VkDevice device, const char* name) {
