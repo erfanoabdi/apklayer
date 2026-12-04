@@ -544,6 +544,7 @@ int apklayer_gfx_readback(struct gbm_device *gbm, int fd, uint32_t width, uint32
 }
 
 static bool xrgb_rgb_only;  /* an XRGB8888 BGRA upload failed once: the driver's image has an RGB base format */
+static bool argb_as_abgr;   /* an ARGB8888 BGRA upload failed once and went through an ABGR8888 import: the driver's image is plain RGBA */
 
 int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
                         uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride)
@@ -551,6 +552,9 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     unsigned bpp = pixel_bytes(fourcc);
     if (!bpp || !src || !width || !height || width > src_stride / bpp || height > INT_MAX) return -ENOTSUP;
     if (!load()) return -ENOSYS;
+    /* NVIDIA's ARGB8888 images have an RGBA base format, so BGRA is GL_INVALID_OPERATION there. An ABGR8888 import of the same dma-buf
+     * has the same texels with R and B named the other way round: uploading as RGBA into it stores the source's B,G,R,A bytes unchanged. */
+    if (fourcc == DRM_FORMAT_ARGB8888 && argb_as_abgr) fourcc = DRM_FORMAT_ABGR8888;
     struct pixel_upload upload = {
         .pixels = src, .format = GL_RGBA, .type = GL_UNSIGNED_BYTE, .alignment = 4,
     };
@@ -601,6 +605,10 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     if (r && fourcc == DRM_FORMAT_XRGB8888 && !xrgb_rgb_only) {
         xrgb_rgb_only = true;
         return apklayer_gfx_upload(gbm, fd, width, height, fourcc, stride, offset, modifier, src, src_stride);
+    }
+    if (r == -EIO && fourcc == DRM_FORMAT_ARGB8888) {
+        r = apklayer_gfx_upload(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride);
+        if (!r) argb_as_abgr = true;
     }
     return r;
 }
