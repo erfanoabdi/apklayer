@@ -123,6 +123,12 @@ final class HubEndpoint extends Binder {
             main.post(Services::exitIfIdle);
             reply.writeNoException(); return true;
         }
+        if (code == HubProtocol.ENDPOINT_STATUS) {
+            request.enforceNoDataAvail(); reply.writeNoException(); reply.writeInt(ComponentHost.status()); return true;
+        }
+        if (code == HubProtocol.ENDPOINT_END) {
+            request.enforceNoDataAvail(); main.post(ComponentHost::endUnneeded); reply.writeNoException(); return true;
+        }
         if (code == HubProtocol.ENDPOINT_NOTIFY) {
             android.net.Uri uri = request.readTypedObject(android.net.Uri.CREATOR); int changeFlags = request.readInt(); request.enforceNoDataAvail();
             main.post(() -> ShadowHostContentResolver.deliver(context, uri, changeFlags));

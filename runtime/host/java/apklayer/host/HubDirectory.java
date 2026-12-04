@@ -44,6 +44,7 @@ final class HubDirectory extends Binder {
     private final HubProviders providers;
     private final HubActivities activities;
     private final HubStartedServices startedServices;
+    private final HubTrim trim = new HubTrim(this);
     private final HubPendingIntents pendingIntents;
     private final HubNotifications notifications;
     private final HubScheduler scheduler;
@@ -125,6 +126,7 @@ final class HubDirectory extends Binder {
     /** The host's network or power supply changed (job constraints). */
     void hostChanged() { scheduler.constraintsChanged(); }
     HubProviders providers() { return providers; }
+    void forgetStarted(java.util.Set<Integer> pids) { startedServices.forget(pids); }
     HubServiceBindings bindings() { return bindings; }
     HubVpn vpn() { return vpn; }
     HubPendingIntents pendingIntents() { return pendingIntents; }
@@ -439,6 +441,10 @@ final class HubDirectory extends Binder {
                 Peer caller = caller(); Intent intent = request.readTypedObject(Intent.CREATOR); request.enforceNoDataAvail();
                 boolean stopped = startedServices.stop(caller, intent);
                 reply.writeNoException(); reply.writeBoolean(stopped); return true;
+            }
+            case HubProtocol.MAY_END -> {
+                Peer caller = caller(); int status = request.readInt(); request.enforceNoDataAvail();
+                reply.writeNoException(); reply.writeBoolean(trim.mayEnd(caller, status)); return true;
             }
             case HubProtocol.SERVICE_STOPPED -> {
                 Peer caller = caller(); android.content.ComponentName name = request.readTypedObject(android.content.ComponentName.CREATOR); request.enforceNoDataAvail();

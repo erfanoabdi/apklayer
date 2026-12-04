@@ -277,6 +277,10 @@ run = ["python3 -u tests/vm/hub.py services start", "python3 -u tests/vm/hub.py 
        "python3 -u tests/vm/hub.py services late", "python3 -u tests/vm/hub.py services oneway", "python3 -u tests/vm/hub.py services respawn",
        "python3 -u tests/vm/hub.py services rebind", "python3 -u tests/vm/hub.py services framework", "python3 -u tests/vm/hub.py services stoplock"]
 
+[hostidle]  # which processes without a window end, and which stay (ComponentHost, HubTrim): about a minute, the app's foreground service runs 50 s
+apps = ["hello-idle"]
+run = ["python3 -u tests/vm/hostidle.py"]
+
 [sharedlib]
 # <uses-library> and the implicit libraries by target SDK (HostSharedLibraries); hello-sharedlib carries hello-sharedlib-missing (install refuses it)
 apps = ["hello-sharedlib", "hello-sharedlib-old"]

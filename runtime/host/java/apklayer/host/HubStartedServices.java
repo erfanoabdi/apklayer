@@ -106,6 +106,9 @@ final class HubStartedServices {
         synchronized (started) { Started record = started.get(name); if (record != null && record.pid() == caller.pid()) started.remove(name); }
     }
 
+    /** These processes end for being unneeded: their services were stopped, none restarts. */
+    void forget(java.util.Set<Integer> pids) { synchronized (started) { started.values().removeIf(record -> pids.contains(record.pid())); } }
+
     /** A process died: its sticky services start again (redelivering the intent for START_REDELIVER_INTENT, a null intent otherwise). */
     void died(HubDirectory.Peer peer) {
         java.util.List<Started> restart;

@@ -320,6 +320,12 @@ public final class HubClient {
                 reply -> reply.readTypedObject(android.media.AudioDeviceAttributes.CREATOR));
     }
 
+    /** An unneeded component host: whether it ends now (HubTrim). */
+    boolean mayEnd(int status) {
+        try { return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.MAY_END, request -> request.writeInt(status), reply -> reply.readBoolean()); }
+        catch (IllegalStateException gone) { return false; }  // the hub is ending: the loop sees that itself
+    }
+
     /** Alarms and jobs live in the hub (HubScheduler). */
     void setAlarm(android.app.PendingIntent operation, long delayMs, long intervalMs) {
         HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.ALARM_SET, request -> { request.writeStrongBinder(operation.getTarget().asBinder()); request.writeLong(delayMs); request.writeLong(intervalMs); }, reply -> null);

@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hello.idle">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+  <application android:label="idle-check">
+    <activity android:name=".Main" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name=".Services$Started" android:process=":started"/>
+    <service android:name=".Services$Foreground" android:process=":fg" android:foregroundServiceType="specialUse"/>
+    <service android:name=".Services$Held" android:process=":held"/>
+    <service android:name=".Services$Bound" android:process=":bound"/>
+    <service android:name=".Services$CycleA" android:process=":a"/>
+    <service android:name=".Services$CycleB" android:process=":b"/>
+  </application>
+</manifest>

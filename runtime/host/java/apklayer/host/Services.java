@@ -56,6 +56,48 @@ public final class Services {
 
     private Services() {}
 
+    /** When a service was last started, bound, unbound or destroyed here: a process's use of itself (ComponentHost). */
+    static volatile long touched = System.nanoTime();
+    /** The process ends as unneeded: its services' ends no longer end it on their own (saveDueWork runs first). */
+    private static boolean ending;
+
+    /** HubTrim's bits for the services running here (any thread): a foreground service; started services, which keep an exempt app. */
+    static int status(boolean exempt) {
+        int status = creating ? HubTrim.NEEDED : 0;
+        for (Running r : RUNNING.values()) {
+            if (foreground(r)) status |= HubTrim.NEEDED | HubTrim.FOREGROUND;
+            else if (r.started) status |= exempt ? HubTrim.NEEDED : HubTrim.STARTED;
+        }
+        return status;
+    }
+
+    private static boolean foreground(Running r) {
+        org.robolectric.shadows.ShadowService shadow = org.robolectric.shadow.api.Shadow.extract(r.service);
+        return shadow.getLastForegroundNotification() != null && !shadow.isForegroundStopped();
+    }
+
+    /** The running services, for the log. */
+    static String describe() {
+        StringBuilder all = new StringBuilder();
+        RUNNING.forEach((name, r) -> all.append(' ').append(name.substring(name.lastIndexOf('.') + 1))
+                .append(foreground(r) ? "[foreground]" : r.started ? "[started]" : "[bound " + r.connections + "]"));
+        return all.length() == 0 ? " none" : all.toString();
+    }
+
+    /** As ActiveServices.stopInBackgroundLocked: the started services of a process nothing keeps are stopped (onDestroy), then it ends (main thread). */
+    static void stopInBackground() {
+        ending = true;
+        for (Map.Entry<String, Running> one : RUNNING.entrySet()) {
+            Running r = one.getValue();
+            if (!r.started) continue;
+            r.started = false;
+            if (r.connections > 0) continue;
+            System.out.println("[apklayer] stopping background service " + one.getKey());
+            try { destroy(one.getKey(), r); }
+            catch (RuntimeException failure) { System.out.println("[apklayer] its onDestroy failed: " + failure); }
+        }
+    }
+
     /** The app's service class named by the intent, or null if it is not one of ours. */
     private static ComponentName resolve(Context ctx, Intent intent) {
         ComponentName cn = intent.getComponent();
@@ -114,6 +156,7 @@ public final class Services {
         creating = true;
         try { r.controller.destroy(); } finally { creating = nested; }
         RUNNING.remove(key);
+        touched = System.nanoTime();
         if (!nested) for (Runnable next; (next = DEFERRED.poll()) != null; ) next.run();
         if (HUB_CALLS.get() == 0) exitIfIdle();  // inside a hub request the reply goes first: the hub asks again once it has it
     }
@@ -131,7 +174,7 @@ public final class Services {
      * schedules its job from another thread.
      */
     static void exitIfIdle() {
-        if (!Boolean.getBoolean("apklayer.componenthost") || !RUNNING.isEmpty() || creating) return;
+        if (!Boolean.getBoolean("apklayer.componenthost") || !RUNNING.isEmpty() || creating || ending) return;
         if (!HostJobs.scheduled) { exit(); return; }
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             // a service came meanwhile, or a client's call runs (a provider's): the next service end or the idle rule decides
@@ -206,6 +249,7 @@ public final class Services {
     /** Creates the service when needed and delivers one start command (this call's intent: the controller would resend the creation one); {start id, onStartCommand's result}. */
     private static int[] deliver(ComponentName cn, Intent created, Intent delivered) throws ClassNotFoundException {
         Running r = instance(cn, created);
+        touched = System.nanoTime();
         r.started = true;
         r.lastStartId = ++startId;
         boolean nested = delivering;
@@ -294,6 +338,7 @@ public final class Services {
             if (creating) { DEFERRED.add(() -> bind(ctx, cn, intent, conn, flags, executor)); return true; }
             try {
                 Running r = instance(cn, intent);
+                touched = System.nanoTime();
                 Bound pair = new Bound(className(cn), new Intent.FilterComparison(new Intent(intent)));
                 java.util.List<Bound> bound;
                 synchronized (CONNECTIONS) { bound = CONNECTIONS.computeIfAbsent(conn, c -> new java.util.ArrayList<>()); }
@@ -365,6 +410,7 @@ public final class Services {
         java.util.List<Bound> pairs;
         synchronized (CONNECTIONS) { pairs = CONNECTIONS.remove(conn); }
         if (pairs == null) return false;
+        touched = System.nanoTime();
         for (Bound pair : pairs) onMain(() -> {
             Running r = RUNNING.get(pair.service());
             if (r == null) return null;

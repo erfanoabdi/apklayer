@@ -39,6 +39,7 @@ final class HubProtocol {
             CONFIRM_CREDENTIAL = 58,  // {title, description, challenge} -> whether the person confirmed with the login password (HubLockScreen.confirm)
             MICROPHONE_MUTE = 59,  // {on} -> the microphone mute after the request (HubCallAudio: AudioService.setMicrophoneMute and its broadcast)
             BLUETOOTH_PIN = 60;  // {address, name, pairing variant, key} -> the PIN or passkey the person typed for a pairing BlueZ asked about ("yes" to a comparison), null when refused (HubBluetooth.pin)
+    static final int MAY_END = 70;  // {status bits, HubTrim} -> whether the caller, an unneeded component host, ends now: nothing needed binds it
     static final int USB_OPEN = 69;  // {device name} -> the device node opened read-write by the hub (as the user: an app uid of the sandbox cannot), null without the caller's permission (HubUsb.open)
     static final int VPN = 68;  // {op}: "consent" -> whether the person lets the caller set up a VPN (HubVpn; asks once per app); "protect" {socket fd} -> whether the VPN's guard bound the owner's socket to the host's own interface; "disconnect" (the CLI, the manager) -> whether a VPN ended: its owner is revoked
     static final int EJECT_VOLUME = 64;  // {volume id} -> whether the drive is unmounted: StorageManager.unmount (HubVolumes.eject: the instance's processes holding files on it end first)
@@ -53,7 +54,9 @@ final class HubProtocol {
     static final int ENDPOINT_BIND = 1, ENDPOINT_UNBIND = 2, ENDPOINT_START = 3, ENDPOINT_STOP = 4, ENDPOINT_GET_PROVIDER = 5, ENDPOINT_NOTIFY = 6, ENDPOINT_START_ACTIVITY = 7, ENDPOINT_EXIT_IF_IDLE = 8, ENDPOINT_PACKAGE_CHANGED = 9, ENDPOINT_CONFIGURATION = 10, ENDPOINT_JOB = 11,
             ENDPOINT_JOB_STOP = 12,  // {job id, JobParameters stop reason}: a constraint stopped holding (HostJobs.stop)
             ENDPOINT_CALL_AUDIO = 13,  // {mode, AudioDeviceAttributes or null}: another app changed the instance's audio mode or communication device (HubCallAudio)
-            ENDPOINT_VOLUME = 14;  // {VolumeInfo in its new state, old state}: a removable drive came or went (HubVolumes, ShadowHostStorageManager.changed)
+            ENDPOINT_VOLUME = 14,  // {VolumeInfo in its new state, old state}: a removable drive came or went (HubVolumes, ShadowHostStorageManager.changed)
+            ENDPOINT_STATUS = 15,  // {} -> what keeps this process (HubTrim's bits); not a use of it (ShadowHostRealBinder)
+            ENDPOINT_END = 16;  // a component host bound only among unneeded processes: it ends (HubTrim)
     private HubProtocol() {}
     static <T> T call(IBinder target, String descriptor, int code, Consumer<Parcel> write, Function<Parcel, T> read) {
         Parcel request = Parcel.obtain(), reply = Parcel.obtain();
