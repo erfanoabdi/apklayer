@@ -3,7 +3,8 @@
 Goal and plan: `goal.md`, `docs/PLAN.md`. Status and local reference projects: `STATUS.md`. **A new session starts from `STATUS.md`** (state and the next task).
 This file is the single home of the binding rules; other docs point here instead of repeating them.
 
-## Builds in `~/los24` (OrbStack VM `ubuntu22-x86`)
+## Builds in `~/los24` (the build server `aer_erfan_ubuntu`)
+Owner, 2026-12-04: build on the server, not on the Mac any more. `ssh aer_erfan_ubuntu` (Host entry in `~/.ssh/config`; user `ubuntu`, sudo needs a password); the tree is `~/los24` there. It replaces the OrbStack VM below: the rules of this section apply to that tree (also: do not touch `~/lineage_bass_android_a16` or other trees there). It is outside the LAN: the 1 GB upload limit applies. Its disk was 88% full (158 GB free) on 2026-12-04: check `df -h /` before a build.
 Current authorization (2026-10-27, user): build anything needed in `~/los24` autonomously. This replaces the earlier rule (2026-10-26) to only edit and ask the user to trigger builds.
 - Only incremental builds of `gsi_arm64 userdebug`: `cd ~/los24 && source build/envsetup.sh && breakfast gsi_arm64 userdebug && m <target>`.
 - Also allowed (user, 2026-11-04): incremental builds of `gsi_x86_64 userdebug` in the same tree (`breakfast gsi_x86_64 userdebug && m <target>`; its outputs are `out/target/product/generic_x86_64`, beside the arm64 ones). One build at a time (`flock -n ~/los24-build.lock`); the arm64 product stays the default.

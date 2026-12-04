@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-04: builds move to the server
+Owner: build on the server (`ssh aer_erfan_ubuntu`, tree `~/los24`), not on the Mac. Checked read-only: its binary_translation working tree has tree hash 672d1a41 (build 37) and its generic_x86_64 `libberberis_arm64.so` is 4370b74f, the released one. Nothing built.
+
 ## 2026-12-04: Release v0.5.10 (hot release)
 - GApps: a startService from inside onStartCommand is posted (Play services' `:persistent` StackOverflowError). Mouse: wheel through the window's dispatch, cursor position of mouse events (wheel and hover reach child views), right/middle/forward buttons, pointer capture; left click stays a finger. Runtime bundle unchanged: 0.5.9, prebuilts 3c0ea154 (tag `prebuilts-v0.5.10`).
 - Tested only as in the entries below (mp100, 15 of 15 scripted mouse checks); the test groups were not run, and the compositor's lock with a real mouse is unchecked.
