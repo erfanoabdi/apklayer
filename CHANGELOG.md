@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04: Vulkan texture emulation: compute binds and push constants without the global lock (branch perf2/graphics, UNBUILT for Android)
+- On a GPU without ASTC/ETC2 every compute bind and every push constant with a compute stage (VK_SHADER_STAGE_ALL too) looked its command buffer up under the HAL's global lock and allocated a copy (TextureCommands.cpp). The last command buffer is now kept per thread until the map changes, and the kept binds are ring slots whose storage is used again.
+- Measured with the HAL's texture sources in a host program (glibc, g++ -O2, RTX 5060 Ti, 615.71.09, 20000 calls x 30, median, 2 runs, desktop not idle), ns per call, driver alone 22-28: push constants 64 B 1 thread 95-96 -> 40-41, 4 threads 253-261 -> 41-43; compute descriptor sets 1 thread 141-202 -> 36-38, 4 threads 267-331 -> 37. What a game gains depends on how many such calls it makes (not measured).
+- Checked: vulkan-textures-test (built by hand) passes; a replay log of what the HAL binds again after a decode (0-48 calls, interleaved buffers, free and reallocate, a destroyed pool) is the same before and after (374 lines). Not built: `m vulkan.apklayer`; no instance, no game.
+- Not taken: an opt-in ASTC->BC3 decode (the vendored NewBc3 path) to cut emulated textures' video memory. Forced in vulkan-astc-probe on the same GPU, level 0 of layer 0 is a plausible BC3 (256x256 against the RGBA8 decode: 33-44 dB on four test pictures), but array layer 1 comes out wrong in every image (4-9 dB) and so do many mip levels (10-27 dB), where the default decoder is within 1 of astcenc on all of them.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
