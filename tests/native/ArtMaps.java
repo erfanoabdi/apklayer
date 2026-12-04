@@ -20,6 +20,9 @@ class ArtMaps {
                     throw new AssertionError("NIO runtime identity");
             }
         }
+        byte[] exe = Files.readAllBytes(Path.of("/proc/self/exe"));  // the app_process64 stand-in (proc_view.c), not the JDK's launcher
+        if (exe.length > 256 || exe[0] != 0x7f || exe[1] != 'E')
+            throw new AssertionError("/proc/self/exe opens the host's java: " + exe.length + " bytes");
         System.out.println("PASS real JVM: FileReader and NIO see ART without JDK mappings");
     }
 }
