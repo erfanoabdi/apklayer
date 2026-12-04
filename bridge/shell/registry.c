@@ -11,7 +11,9 @@ static void seat_caps(void *d, struct wl_seat *st, uint32_t caps)
     static int have_ptr, have_kb, have_touch;
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !have_ptr) {
         have_ptr = 1;
-        wl_pointer_add_listener(wl_seat_get_pointer(st), &ptr_listener, NULL);
+        struct wl_pointer *pointer = wl_seat_get_pointer(st);
+        wl_pointer_add_listener(pointer, &ptr_listener, NULL);
+        pointer_set_object(pointer);
     }
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !have_touch) {
         have_touch = 1;

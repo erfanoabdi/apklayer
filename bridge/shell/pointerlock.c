@@ -50,9 +50,9 @@ static void relative_motion(void *d, struct zwp_relative_pointer_v1 *p, uint32_t
 static const struct zwp_relative_pointer_v1_listener relative_listener = { .relative_motion = relative_motion };
 
 static void locked(void *d, struct zwp_locked_pointer_v1 *l)
-{ (void)d; (void)l; active = 1; pointer_cursor_changed(); }
+{ (void)d; (void)l; active = 1; if (debug_input) fprintf(stderr, "[shell] pointer locked\n"); pointer_cursor_changed(); }
 static void unlocked(void *d, struct zwp_locked_pointer_v1 *l)
-{ (void)d; (void)l; active = 0; pointer_cursor_changed(); }
+{ (void)d; (void)l; active = 0; if (debug_input) fprintf(stderr, "[shell] pointer unlocked\n"); pointer_cursor_changed(); }
 static const struct zwp_locked_pointer_v1_listener lock_listener = { .locked = locked, .unlocked = unlocked };
 
 static void release(void)
@@ -85,6 +85,7 @@ void pointerlock_set(struct window *w, int on)
         return;
     }
     wanted = w;
+    if (debug_input) fprintf(stderr, "[shell] pointer capture asked\n");
     relative = zwp_relative_pointer_manager_v1_get_relative_pointer(relative_mgr, p);
     zwp_relative_pointer_v1_add_listener(relative, &relative_listener, NULL);
     lock = zwp_pointer_constraints_v1_lock_pointer(constraints, w->surface, p, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);

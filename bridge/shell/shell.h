@@ -403,6 +403,7 @@ int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset
 void window_minimize(struct window *w);          /* pointer.c: the app stops, then the compositor minimizes */
 int print_display_info(void);                    /* --display-info (cli/stack.cpp: ro.sf.lcd_density) */
 struct wl_pointer *pointer_object(void);  /* pointer.c */
+void pointer_set_object(struct wl_pointer *p);
 void pointer_cursor_changed(void);        /* pointer.c: the capture hides the cursor or gives it back */
 void pointerlock_bind(struct wl_registry *r, uint32_t name, const char *iface);  /* pointerlock.c */
 void pointerlock_set(struct window *w, int on);

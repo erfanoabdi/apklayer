@@ -1,10 +1,12 @@
 # Changelog
 
-## 2026-12-04: Mouse: wheel through the window's dispatch, right/middle/forward buttons, pointer capture (compiled only, not run)
+## 2026-12-04: Mouse: wheel through the window's dispatch, right/middle/forward buttons, pointer capture
 - The wheel went to `onGenericMotionEvent` of the views under the pointer only; it now goes through the window root's `dispatchGenericMotionEvent` (activity, listeners, dispatch overrides such as Compose's). Hover carries TOOL_TYPE_MOUSE.
 - The primary button stays a finger on the touchscreen. Right, middle, extra and forward buttons come as MSG_MOUSE: ACTION_BUTTON_PRESS/RELEASE (an unhandled right press is still a long press), forward is KEYCODE_FORWARD.
 - Pointer capture: ShadowHostViewRootImpl -> HostMouse -> MSG_POINTER_CAPTURE; the shell locks the pointer (zwp_pointer_constraints_v1, zwp_relative_pointer_v1, bridge/shell/pointerlock.c) and events are SOURCE_MOUSE_RELATIVE. Released when the window loses focus. TEST_POINTER on a capturing window injects motion and buttons.
-- Checked: the shell builds (meson against ~/apklayer-build-deb/prebuilts); the changed host classes compile against mp100's 0.5.9 runtime jars. Not run: anything on a device, and the groups `input`, `input-wheel-pen`, `input-gamepad` (no VM config on this PC). Needs a shell and a runtime of the same build.
+- First runs found two faults, fixed: ShadowMotionEvent answered a cursor position of 0,0, so a ViewGroup delivered mouse events (wheel, hover, buttons; hover also before this change) only to what lay at the window's corner (ShadowHostMotionEvent); the shell knew the wl_pointer only after a first enter and refused a capture before it.
+- Checked on mp100 (private copy ~/apklayer-mousetest with its own runtime, shell, XDG dirs and instance `mousetest`; throwaway app t.mouse built with Google's aapt2 8.7.3 and d8; shell test input): 15 of 15: left click stays SOURCE_TOUCHSCREEN finger (also after a release), hover and wheel reach a child view's dispatch, right (unhandled: long press), middle and forward buttons, capture on, relative motion, left/right buttons and wheel captured as SOURCE_MOUSE_RELATIVE, release by the app and by focus loss. Not checked: the compositor's actual lock with a real mouse (test input cannot give it; docs/PLAN.md), real apps, the groups `input`, `input-wheel-pen`, `input-gamepad`.
+- Cleaned: mp100 ~/apklayer-mousetest (1.7 GB). Nothing of it was installed into mp100's default instance or /usr/lib.
 
 ## 2026-12-04: GApps on a clean trixie install (mp100, deb 0.5.9): a start from inside onStartCommand is posted
 - Report: no Google sign-in after `setup --gapps`. Logs: PreAddAccount ended with "Checkin timed out" (10 s) and the error page, twice; no `Checkin.xml` existed. After an instance restart device check-in succeeded (17:04:56). Why it did not on the first boot is not known.

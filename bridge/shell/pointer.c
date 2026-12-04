@@ -180,6 +180,7 @@ static void update_cursor(void)
 }
 
 struct wl_pointer *pointer_object(void) { return the_pointer; }
+void pointer_set_object(struct wl_pointer *p) { the_pointer = p; }
 void pointer_cursor_changed(void) { cursor_name_cur = NULL; update_cursor(); }
 
 static void toggle_maximize(struct window *w)
