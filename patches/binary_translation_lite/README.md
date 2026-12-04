@@ -27,7 +27,9 @@ with `git apply --check` in order. **No berberis library has been built or run w
 | 0260 | proxy libc free check: arena heaps in a direct-mapped table, not a 64-entry list (module `libberberis_proxy_libc`) | `BERBERIS_ARENA_TABLE=off` | lookup cut out on the host: 96 heaps 395 ns -> 4 ns per check, no more mincore |
 | 0261 | arm64 guest: a thread reaching a pc under translation interprets a block instead of spinning | `BERBERIS_TRANSLATING_INTERP=off` (`berberis.translating_interp`) | only the new file compiled; not run, not measured |
 
-## 0262 on: translation and translated-code overhead, device library UNBUILT
+## 0262 on: translation and translated-code overhead
+
+Built for gsi_x86_64 with 0270-0271 on the server (2026-12-04, CHANGELOG "Build log"): host suite 66 failures before and after, the same names, new tests pass. Not run in any app or game. The paragraph below describes the checks made before that build.
 
 Made against the build server's working tree of 2026-12-04 (build 37 + 0258-0261); `git apply --check` and apply in number order on a fresh
 copy of the server's `cpu_emulation/{backend,heavy_optimizer,lite_translator}`. The device library was not built and nothing was built on
@@ -41,7 +43,9 @@ failures; with 0262-0264 4369 tests, the same 70 failures, none new.
 | 0263 | heavy tier (two-gear): the local guest-context optimizer visits the mapped CPU-state slots, not all 816 | `BERBERIS_HEAVY_CTX_SLOTS=off` (`berberis.heavy_ctx_slots`) | 2687 functions of the arm64 libicui18n.so: same host bytes, heavy compile time 1490 -> 1201 ms |
 | 0264 | lite: the XMM planner counts the read of an accumulating form's destination (needs 0262 to pay off) | `BERBERIS_LITE_XMM_ACC=off` (`berberis.lite_xmm_acc`) | FMLA reduction loop (temporary kernel): 1698 -> 5520 Mips with 0262; this switch off 1702 |
 
-## 0270 on: second performance round of 2026-12-04, UNBUILT
+## 0270 on: second performance round of 2026-12-04
+
+Built on the server with 0262-0264 (see above): no new host-suite failure, `JniEnvCacheTest` and `GuestVarStoreTest` pass there; not run in any app. Only `libberberis_arm64.so` changes, the proxy libs stay byte-identical. The paragraph below describes the checks made before that build.
 
 Made against the server's current source (build 37 + 0258-0261) and checked on a fresh copy of it with `git apply --check` in number order.
 Numbers 0262-0269 are not used by this branch. **Not built for Android, not run in libberberis or any app.** Host checks used the real source

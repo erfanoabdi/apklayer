@@ -2,6 +2,12 @@
 
 ## 2026-12-04: Build log: berberis 0262-0264 and 0270-0271 verified on the server (branch perf2/bt-verified)
 - Build log (server, `gsi_x86_64 userdebug`, incremental, `flock ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`), baseline: `m libberberis_arm64 libberberis_exec_region`, the 21 `libberberis_proxy_*` and `berberis_arm64_host_tests` on the unchanged tree (build 37 + 0258-0261), for a baseline of the host suite and of the shipped libraries.
+- Result: succeeded (4:19, 0 build steps: `out/` already held the 0261 build, `libberberis_arm64.so` 183a8e0a). Host suite, every test in its own process: 4359 listed, 66 failed (plus 3 `DISABLED_` ones that run nothing).
+- Build log (same): the same targets with 0262, 0263, 0264, 0270 and 0271 applied (`git apply`, number order).
+- Result: succeeded (4:45, 122 steps), but without the proxy libs: the script's proxy list came out empty in both builds (the baseline test run reused the directory it was read from).
+- Build log (same, patches still applied): `m libberberis_arm64 libberberis_exec_region`, all 21 `libberberis_proxy_*` named and `berberis_arm64_host_tests`.
+- Result: succeeded (2:43, 189 steps, the 21 proxy libs relinked). `libberberis_arm64.so` af0b6e563713d7608a0cf1d218512122cdac134c2d9b4f5d314301c52e5c603a; all 21 proxy libs and `libberberis_exec_region.so` byte-identical to those of the 0261 tree (libc 2ba1cb8b, exec region 2f552cd8). Host suite per test (binary 62f99387): 4378 listed, 66 failed (plus the 3 `DISABLED_`), the same names as the baseline; the 19 new tests pass. No new failure, so nothing was rerun and no patch dropped.
+- The server's binary_translation working tree now holds build 37 + 0258-0264 + 0270-0271, and `out/` the library built from it. The saved copies of the 0261 libraries were deleted with `~/apklayer-perf2`. Not run in any app or game, not copied into prebuilts, not run on Android (the fork hook of 0270 is only compiled).
 
 ## 2026-12-04: berberis 0262-0264: vector loops in the lite tier, heavy compile time (branch perf2/bt-translate, device library UNBUILT)
 - Checked in a host test binary relinked on the NVIDIA PC from the server's static libraries (server tree read and copied only, nothing built or written there): unchanged 4359 tests / 70 failures, with 0262-0264 4369 / the same 70. No device library, app or game run.
