@@ -114,7 +114,12 @@ const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "XDG_ACTIVATION_TOK
                                            // the terminal's own (a launch from another terminal or tab is the same app)
                                            "WINDOWID", "TERM_SESSION_ID", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "STY", "TMUX", "TMUX_PANE",
                                            "KONSOLE_DBUS_SESSION", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SERVICE", "VTE_VERSION", "GNOME_TERMINAL_SCREEN",
-                                           "GNOME_TERMINAL_SERVICE", "ITERM_SESSION_ID", "LC_TERMINAL", "LC_TERMINAL_VERSION", "WT_SESSION"};
+                                           "GNOME_TERMINAL_SERVICE", "ITERM_SESSION_ID", "LC_TERMINAL", "LC_TERMINAL_VERSION", "WT_SESSION",
+                                           "SHELL_SESSION_ID", "KONSOLE_VERSION", "KONSOLE_DBUS_ACTIVATION_COOKIE", "COLORFGBG",
+                                           // what a desktop launcher adds of its own (a KDE program's children have the first, plasmashell has not; GNOME names
+                                           // the .desktop file it started) and systemd's per-unit memory pressure file
+                                           "KDE_KIRIGAMI_FORMS_STYLE", "KDE_SESSION_UID", "GIO_LAUNCHED_DESKTOP_FILE", "GIO_LAUNCHED_DESKTOP_FILE_PID",
+                                           "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE"};
 // APKLAYER_EXTRA_ETC (cli/env.cpp) is deliberately in neither set: installing or removing Google's apps changes it, and that difference is
 // what makes a spare which loaded the old allowlists count as stale, so the next launch starts cold instead of serving a stale configuration.
 
@@ -129,7 +134,21 @@ std::string firstDifference(const std::string& spare, const std::string& launch)
         size_t end = s.find_first_of(separators, start);
         return start > s.size() ? std::string() : s.substr(start, (end == std::string::npos ? s.size() : end) - start).substr(0, 200);
     };
-    return "spare has '" + entry(spare) + "', the launch '" + entry(launch) + "'";
+    // and the names of every variable that differs: with the first alone, each fix of the list above found the next one only a release later
+    auto variables = [](const std::string& s) {
+        std::set<std::string> result;
+        for (const std::string& e : split(s, '\0')) {
+            size_t eq = e.find('=');
+            if (eq != std::string::npos && eq > 0 && e.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == eq) result.insert(e);
+        }
+        return result;
+    };
+    std::set<std::string> mine = variables(spare), theirs = variables(launch), names;
+    for (const std::string& e : mine) if (!theirs.count(e)) names.insert(e.substr(0, e.find('=')));
+    for (const std::string& e : theirs) if (!mine.count(e)) names.insert(e.substr(0, e.find('=')));
+    std::string all;
+    for (const std::string& n : names) all += (all.empty() ? "; differing variables: " : ", ") + n;
+    return "spare has '" + entry(spare) + "', the launch '" + entry(launch) + "'" + all;
 }
 
 // The spare's output before its launch (its holder's log: the native runtime's registration lines), first in the launch's own output.
