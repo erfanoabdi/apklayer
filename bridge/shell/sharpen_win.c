@@ -268,17 +268,22 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
     k->valid = 1; k->n = nfds > 4 ? 4 : nfds; k->w = m[3]; k->h = m[4]; k->fourcc = (uint32_t)m[2];
     k->modifier = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
     for (int i = 0; i < k->n; i++) { k->fd[i] = dup(fds[i]); k->stride[i] = (uint32_t)m[8 + i]; k->offset[i] = (uint32_t)m[12 + i]; }
-    if (sw->state == S_NONE) {  /* the helper prepares the pass from this first buffer while the frames go the normal way */
-        struct kept *s = &sw->sample;
-        *s = *k;
-        for (int i = 0; i < s->n; i++) s->fd[i] = dup(k->fd[i]);
-        sw->thread_done = 0;
-        if (pthread_create(&sw->thread, NULL, prepare_thread, sw) == 0) sw->state = S_PREPARING;
-        else { kept_close(s); sw->state = S_OFF; }
-    } else if (sw->state == S_READY && import_kept(sw, buf) < 0) {
+    if (sw->state == S_READY && import_kept(sw, buf) < 0) {
         fprintf(stderr, "[shell] %s: render filter: the GPU could not import a buffer of the app (shown as it is)\n", w->title);
         sw->w[buf] = 0;
     }
+}
+
+/* The first frame that needs a resample starts the helper, which prepares the pass from that buffer while frames go the normal way. A window shown at its
+ * own pixels never builds it (an EGL context, the shaders: ~100 ms and tens of MB in the shell for each window). */
+static void prepare_start(struct swin *sw, int buf)
+{
+    struct kept *k = &sw->kept[buf], *s = &sw->sample;
+    *s = *k;
+    for (int i = 0; i < s->n; i++) s->fd[i] = dup(k->fd[i]);
+    sw->thread_done = 0;
+    if (pthread_create(&sw->thread, NULL, prepare_thread, sw) == 0) sw->state = S_PREPARING;
+    else { kept_close(s); sw->state = S_OFF; }
 }
 
 /* the main loop: the helper may be done; then the kept buffers are imported and the frame on screen is shown again through the pass */
@@ -348,6 +353,11 @@ int sharpen_win_show(struct window *w, int buf)
     if (sw && sw->pending >= 0 && sw->pending != buf) {  /* a newer frame arrived: the waiting one must not be drawn over it later, whichever way the new one is shown (review finding) */
         give_back(w, sw->pending, "replaced by a newer frame");
         sw->pending = -1;
+    }
+    if (w->filter && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+        int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
+        window_output_px(w, lw, lh, &ow, &oh);
+        if (ow > 0 && oh > 0 && !own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) prepare_start(sw, buf);
     }
     if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
