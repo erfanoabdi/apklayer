@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Java Choreographers on one vsync phase (branch fix/display-host, not released, not pushed)
+- With a phase per DisplayEventReceiver, the receiver that fired cleared the run loop's one next-vsync time, so a second Choreographer's (another looper's) later deadline was forgotten until the loop woke for something else. patches/robolectric 0031: all receivers fire on one grid of the frame interval.
+- Measured on the NVIDIA PC (instance perfagent-dhost, installed 0.5.6 runtime with this branch's host classes, virtual kwin, a throwaway app with a main and a HandlerThread Choreographer; other agents were loading the host), installed native-runtime.jar -> the same with the new classes. Callback lateness of the second Choreographer at 60 Hz, callbacks only: p50 up to 8.1 ms across base runs (depends on the random phase; 2.7 ms in the last) -> 0.7 ms, equal to the main one's in every phase (except Android's own one-frame buffer-stuffing offset on the main one). 144 Hz, two runs each: p95 6.3 / 2.7 ms -> 1.2 / 1.2 ms (second Choreographer); run loop passes per 2 s about 460 / 432 -> 375 / 378 (60 Hz: no difference). Frame rates while drawing varied too much between runs to compare. Not run: the VM test groups, a game.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
