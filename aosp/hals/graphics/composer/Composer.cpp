@@ -72,7 +72,7 @@ class Client : public BnComposerClient {
         switch (attr) {
             case DisplayAttribute::WIDTH: *out = mWidth; break;
             case DisplayAttribute::HEIGHT: *out = mHeight; break;
-            case DisplayAttribute::VSYNC_PERIOD: *out = static_cast<int32_t>(mPeriodNs); break;
+            case DisplayAttribute::VSYNC_PERIOD: *out = configPeriod(); break;
             case DisplayAttribute::DPI_X: case DisplayAttribute::DPI_Y: *out = mDpi * 1000; break;
             case DisplayAttribute::CONFIG_GROUP: *out = 0; break;
             default: return error(kUnsupported);
@@ -87,7 +87,7 @@ class Client : public BnComposerClient {
         c.height = mHeight;
         c.dpi = DisplayConfiguration::Dpi{static_cast<float>(mDpi), static_cast<float>(mDpi)};
         c.configGroup = 0;
-        c.vsyncPeriod = static_cast<int32_t>(mPeriodNs);
+        c.vsyncPeriod = configPeriod();
         out->push_back(c);
         return ScopedAStatus::ok();
     }
@@ -186,6 +186,13 @@ class Client : public BnComposerClient {
     }
 
   private:
+    // the period of the one display config, as SurfaceFlinger reads it (it keeps it until the next hotplug)
+    int32_t configPeriod() {
+        const int64_t period = mPeriodNs;
+        mSfPeriodNs = period;
+        return static_cast<int32_t>(period);
+    }
+
     void execute(const DisplayCommand& c, int32_t index, std::vector<CommandResultPayload>* out) {
         auto fail = [&](int32_t code) {
             CommandError e;
@@ -314,6 +321,16 @@ class Client : public BnComposerClient {
             std::lock_guard<std::mutex> l(mLock);
             cb = mCallback;
         }
+        // SurfaceFlinger runs at its config's period, whatever the ticks say: ticks of a faster output on a slower config (it read the config
+        // before the shell told the output's rate, or the window moved to a faster output) made it present at neither (144 Hz ticks, a 60 Hz
+        // config: 52 fps). A hotplug makes it read the config again; asked again after a second if it has not. By more than 2 % (59.94 is 60).
+        // A slower output needs none: SurfaceFlinger on its faster config follows the slower app, and keeps serving a window on the faster one.
+        const int64_t sf = mSfPeriodNs;
+        if (cb && sf > period + period / 50 && ts - mHotplugAt > 1000000000LL) {
+            mHotplugAt = ts;
+            ALOGI("refresh rate: period %lld -> %lld ns: hotplug", static_cast<long long>(sf), static_cast<long long>(period));
+            cb->onHotplugEvent(kDisplay, aidl::android::hardware::graphics::common::DisplayHotplugEvent::CONNECTED);
+        }
         if (cb && mVsyncEnabled) cb->onVsync(kDisplay, ts, static_cast<int32_t>(period));
     }
 
@@ -325,6 +342,8 @@ class Client : public BnComposerClient {
     int32_t mWidth, mHeight, mDpi;
     std::atomic<int64_t> mPeriodNs{16666667};
     std::atomic<uint32_t> mRefreshMhz{0};
+    std::atomic<int64_t> mSfPeriodNs{0};  // the config period SurfaceFlinger read last (0: not yet)
+    int64_t mHotplugAt = 0;               // the last hotplug for a faster output (the timeline's thread)
     std::atomic<bool> mVsyncEnabled{false};
     apklayer::composer::PresentFences mFences;
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;
