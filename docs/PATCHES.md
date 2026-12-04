@@ -279,7 +279,7 @@ Behaviour that differs from Android or from stock Robolectric without editing up
 - bionic_translation 0065-app-uid-passwd: `bionic_getpwuid` and `bionic_getpwuid_r` answer an Android app uid (0056's) as bionic's grp_pwd.cpp app_id_to_passwd does (`u<user>_a<n>`, home `/data`, shell `/bin/sh`, gid = uid); glibc had no entry for it, getpwuid(getuid()) was NULL and Unity's libunity read pw_dir from it (PGR, SIGSEGV at 0x20 on UnityMain). Other uids stay glibc's.
 - frameworks/native 0003-vulkan-host-dispatch (2026-11-08): the host-dispatch hooks are `VKAPI_ATTR` (their casts broke the arm32 build: `-Wcast-calling-convention`).
 - hardware/interfaces 0004-gnss-no-mock-fix-from-a-subclass: `Gnss::reportsMockLocation()` (virtual, true); a subclass without a fix reports none.
-- robolectric 0018-location-manager-requests-listener: ProviderEntry tells `LocationRequests` (runtime/patches) when a provider's first request comes and its last goes.
+- robolectric 0018-location-manager-requests-listener: ProviderEntry tells `LocationRequests` (runtime/patches) when a provider's first request comes and its last goes, and getLastKnownLocation tells it of the query: GeoClue (HostNetworkLocation) and the GNSS HAL (HubGnss) run only while the app asks.
 
 ## Slint (Sailfish RPM, `tools/release/sailfish-slint.sh`)
 - slint-platform.h fallback `owning_view` gets a default constructor (a sed in the script, checked by grep): gcc 10's C++20 views must be

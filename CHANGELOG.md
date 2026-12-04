@@ -1,5 +1,7 @@
 # Changelog
 
+
+
 ## 2026-12-04: Install: the framework jars are hashed once, not at every install (branch perf2/daemons, not released, not pushed)
 - Every install and reconvert computed the conversion's cache key by hashing both 170 MB framework jars with the CLI's scalar SHA-256. Their digests are now kept in `$XDG_CACHE_HOME/apklayer/digests` per device and inode, valid for the same size, modification and change time (cli/digest_cache.cpp); the key is unchanged, so converted classes are still reused.
 - Measured on the NVIDIA PC (isolated instance, 0.5.6 runtime copy): reinstall of one small APK, alternating, 5 runs each: 4.14-4.92 s (median 4.2) before, 3.02-3.26 s (median 3.1) after; the first install that fills the cache 4.2 s; the same `key` file from both CLIs. Harness: a second name of the file hits the entry, a rewrite with the same size and a restored mtime is hashed again, an unusable cache directory still gives the digest. Not run: the VM test groups.
@@ -8,6 +10,8 @@
 - Every app and component process started `geoclue.py` (setpriv + python3) at start when the network provider was allowed, waited for its `ready` and kept it for life (the owner's running session, /proc: 7 of them, 7.6-8.0 MB PSS+SwapPss each). It now runs from the network provider's first request to its last, or from the first getLastKnownLocation (network or passive) to its first fix (HostNetworkLocation; robolectric 0018 reports the query).
 - Difference: the first getLastKnownLocation of a process that requested nothing returns null; the next has the fix. A passive listener alone no longer gets network fixes (as on Android).
 - Checked on the NVIDIA PC (instances perfagent2-daemons-*, private HOME/XDG/D-Bus under a virtual kwin, copy of the 0.5.6 runtime, a stand-in geoclue.py, throwaway app hello.netloc): before, the app's helper started with the process and ended with it; after, none at start, one for the first getLastKnownLocation ending ~0.3 s later (first answer null, the next the fix), one per request ending at removeUpdates (twice; 6 fixes in 2 s, as before 6-7). HostLocation start step, 7 starts, median 31 -> 27 ms with the stand-in (no gi import; the real one was not run). Not run: real GeoClue, the groups `sysprov`, `system-apps`, `sandbox`, `gnss`.
+
+
 
 ## 2026-12-04: Vulkan texture emulation: compute binds and push constants without the global lock (branch perf2/graphics, UNBUILT for Android)
 - On a GPU without ASTC/ETC2 every compute bind and every push constant with a compute stage (VK_SHADER_STAGE_ALL too) looked its command buffer up under the HAL's global lock and allocated a copy (TextureCommands.cpp). The last command buffer is now kept per thread until the map changes, and the kept binds are ring slots whose storage is used again.
