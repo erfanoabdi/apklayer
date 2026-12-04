@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04: Start-up: HWUI preload before the first activity; parallel PreInstrument (branch perf2/startup, not released, not pushed)
+- A window process calls `HardwareRenderer.preload()` once the application exists (HostRendererPreload), as ActivityThread does before a hardware accelerated activity: the GPU driver no longer loads inside the first draw.
+- Measured on the NVIDIA PC (instance perfagent2-startup, installed 0.5.6 CLI and a private runtime copy with this tree's host classes, virtual kwin, preload switched per launch by a flag file in a test jar, spare-taken launches), medians without -> with: hello.input (5 each) activity resumed->first frame 645 -> 252 ms, spare target->first frame 1590 -> 1277 ms; UiBench (3 each) 577 -> 196 and 1506 -> 1208 ms; hello.input pinned to 4 CPUs (4 each) 617 -> 248 and 1556 -> 1256 ms. UiBench's log differed only by the new perf mark. Not run: screenshots, the VM test groups, Mesa GPUs, phones.
+- PreInstrument (runtime setup after each update) instruments on every core, same bytes (cmp): 43242 classes 8.0 -> 4.3 s and 14.8 -> 6.9 s (two pairs, other load); on 4 CPUs with -Xmx512m 9.6 -> 5.6 s, -Xmx384m 11.6 -> 6.5 s. Peak RSS with the default heap 1.2-1.6 -> 1.7-2.0 GB. Not run: arm64, a phone.
+- Tried, not taken: sending the "launch started" byte (the next spare's start) at the first frame instead of at resume gained 12-45 ms of resumed->first frame without the preload and nothing measurable beyond noise with it (idle PC, also on 4 CPUs).
+
 ## 2026-12-04: Build log: berberis 0262-0264 and 0270-0271 verified on the server (branch perf2/bt-verified)
 - Build log (server, `gsi_x86_64 userdebug`, incremental, `flock ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`), baseline: `m libberberis_arm64 libberberis_exec_region`, the 21 `libberberis_proxy_*` and `berberis_arm64_host_tests` on the unchanged tree (build 37 + 0258-0261), for a baseline of the host suite and of the shipped libraries.
 - Result: succeeded (4:19, 0 build steps: `out/` already held the 0261 build, `libberberis_arm64.so` 183a8e0a). Host suite, every test in its own process: 4359 listed, 66 failed (plus 3 `DISABLED_` ones that run nothing).

@@ -93,6 +93,7 @@ public final class AppHost implements Runnable {
             return;
         }
         StartTrace.mark("application created (onCreate done)");
+        HostRendererPreload.start(app.getApplicationInfo());  // the GPU driver loads beside the rest of the start
         AppEnvironment.startRuntime(app);
         StartTrace.mark("runtime started");
         HubClient.attach(app);
