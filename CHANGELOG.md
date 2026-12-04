@@ -6,6 +6,10 @@
 - PreInstrument (runtime setup after each update) instruments on every core, same bytes (cmp): 43242 classes 8.0 -> 4.3 s and 14.8 -> 6.9 s (two pairs, other load); on 4 CPUs with -Xmx512m 9.6 -> 5.6 s, -Xmx384m 11.6 -> 6.5 s. Peak RSS with the default heap 1.2-1.6 -> 1.7-2.0 GB. Not run: arm64, a phone.
 - Tried, not taken: sending the "launch started" byte (the next spare's start) at the first frame instead of at resume gained 12-45 ms of resumed->first frame without the preload and nothing measurable beyond noise with it (idle PC, also on 4 CPUs).
 
+## 2026-12-04: libEGL: host GPU drivers load at the first display, not when libapklayer_egl is linked (branch perf2/memory, UNBUILT as a module)
+- The load-time constructor asked glvnd's eglGetProcAddress for the extension names, which loads every host EGL vendor into every process linking libEGL. It now takes only exported names; the others are looked up (lock-free) at the first eglGetDisplay/eglGetPlatformDisplay/eglInitialize or eglGetProcAddress.
+- Measured with perf-all's and the new Egl.cpp built for glibc with stubs (not the Android module), RTX 5060 Ti: after dlopen Private_Dirty 16668 -> 460 kB, load 27-28 -> 1.5 ms, no NVIDIA or Mesa mappings; after display, context and fence sync through a forwarded KHR entry point both are at 22.7 MB. Not run: the AOSP module build, an instance, Mesa GPUs, the FCL deadlock case, the gpu groups.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
@@ -88,12 +92,6 @@ Owner: build on the server (`ssh aer_erfan_ubuntu`, tree `~/los24`), not on the 
 - Host suite on mp100 (each test alone, nice 10, 4 at a time): run 1 3970 ok / 130 fail; five fix agents (llsc, fuzz, crash, newp, fp) -> 4008 / 94 (11 new failures from a too-broad `Branch()` follow, reverted); two more agents (r2a, r2b) -> run 3 (build 18) 4033 ok / 69 fail, no new failures. Left: about 45 baseline heavy-tier FP estimate tests (0035/0041/0084 expectations), about 11 x86-vs-ARM default-NaN sign fuzz failures, HltDeliversSigtrap (SIGILL).
 - Real translator bugs fixed by the tests: lost-update claim in FusedLlsc was a test harness issue (failed STXR leaves the region), the others are listed in docs/PATCHES.md (0209 entry).
 - Upload limit raised by the owner to 1 GB; test binary and the full-merge library sent to mp100 (about 120 MB total).
-
-
-
-
-
-
 
 ## 2026-11-30: the full 0131-0192 merge synced to the server; patches 0193-0208 (re-translation and overhead)
 - `docs/wip/binary_translation-full-merge-0131-0192-vs-0100-0130.diff` is the full merge as a diff against the merged 0100-0130 tree (179 files, 62 patches applied with `patch -F1`, 200 rejected hunks resolved by six agents by file, plus the crash fixes and the LiteSimdAssembler -> LitePeepholeAssembler chain). 0141 and 0157 are dropped (replaced by 0160 and 0185).

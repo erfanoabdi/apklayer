@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,6 +68,7 @@ apklayer_gfx* apklayer::egl::gfx() {
 }
 
 EGLDisplay apklayer::egl::gbmDisplay() {
+    resolveHostExtensions();  // before the static's guard and any lock of ours (EglHost.h)
     static EGLDisplay d = [] {
         EGLDisplay display = EGL_NO_DISPLAY;
         void* gbm = apklayer_gfx_gbm_device(gfx());
@@ -188,7 +190,8 @@ EGLImage apklayer::egl::imageFromNativeBuffer(EGLDisplay dpy, ANativeWindowBuffe
     return image;
 }
 
-// Every name host<>, gl<> and gbmFn<> use (EglHost.h), resolved in resolveForwarded below; a name missing here is looked up on each call.
+// Every name host<>, gl<> and gbmFn<> use (EglHost.h): those the host libraries export are resolved at load (resolveExported below), the
+// others at the first display or eglGetProcAddress (resolveHostExtensions); a name missing here is looked up on each call.
 static constexpr const char* kHostNames[] = {
     "eglChooseConfig", "eglCreateContext", "eglCreateImage", "eglCreateImageKHR", "eglCreatePlatformWindowSurface", "eglCreateSyncKHR",
     "eglDestroyContext", "eglDestroyImageKHR", "eglDestroySurface", "eglDestroySyncKHR", "eglDupNativeFenceFDANDROID", "eglGetConfigAttrib",
@@ -208,16 +211,20 @@ static_assert([] {
         if (std::string_view(kHostNames[i - 1]) >= kHostNames[i]) return false;
     return true;
 }(), "host function names must be sorted for lookup");
-static void* hostSyms[kHostCount];
-static bool hostResolved[kHostCount];  // written by the constructor only, before any other thread can call in
+static std::atomic<void*> hostSyms[kHostCount];
+static std::atomic<bool> extensionsResolved;
 
-static void* lookupHost(const char* name) {
+static void* exportedHost(const char* name) {
     if (!strncmp(name, "gbm_", 4)) {
         static void* gbm = dlopen("libgbm.so.1", RTLD_NOW | RTLD_GLOBAL);
         return gbm ? dlsym(gbm, name) : nullptr;
     }
-    void* p = dlsym(hostLib(), name);
-    if (!p && strcmp(name, "eglGetProcAddress") != 0) {
+    return dlsym(hostLib(), name);
+}
+
+static void* lookupHost(const char* name) {
+    void* p = exportedHost(name);
+    if (!p && strncmp(name, "gbm_", 4) != 0 && strcmp(name, "eglGetProcAddress") != 0) {
         auto proc = reinterpret_cast<void* (*)(const char*)>(dlsym(hostLib(), "eglGetProcAddress"));
         if (proc) p = proc(name);
     }
@@ -231,7 +238,8 @@ void* apklayer::egl::hostSym(const char* name) {
     });
     if (it != end && !strcmp(*it, name)) {
         size_t index = it - kHostNames;
-        return hostResolved[index] ? hostSyms[index] : lookupHost(name);
+        if (void* p = hostSyms[index].load(std::memory_order_acquire)) return p;
+        return extensionsResolved.load(std::memory_order_acquire) ? nullptr : lookupHost(name);
     }
     ALOGW("host symbol %s is not in kHostNames: looked up on every call", name);
     return lookupHost(name);
@@ -442,6 +450,7 @@ FORWARDED(DEFINE_STUB)
 
 // extensions an app or library may ask eglGetProcAddress for: ours where we implement them, the host's otherwise
 __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
+    resolveHostExtensions();
     struct { const char* n; void* f; } ours[] = {
         {"eglInitialize", (void*)eglInitialize}, {"eglTerminate", (void*)eglTerminate},
         {"eglCreateImageKHR", (void*)eglCreateImageKHR}, {"eglCreateImage", (void*)eglCreateImage},
@@ -469,22 +478,38 @@ static long unsupportedForwarded() {
     return 0;
 }
 
-__attribute__((constructor)) static void resolveForwarded() {
-    for (size_t i = 0; i < kHostCount; i++) {
-        hostSyms[i] = lookupHost(kHostNames[i]);
-        hostResolved[i] = true;
-    }
-    // glvnd's libEGL exports only the core entry points by name; extension functions (eglDestroyImageKHR, the *SyncKHR and
-    // *ANDROID ones...) come from its eglGetProcAddress
-    auto proc = host<__eglMustCastToProperFunctionPointerType (*)(const char*)>("eglGetProcAddress");
-#define RESOLVE(name)                                                                        \
-    host_slot_##name = dlsym(hostLib(), #name);                                              \
-    if (!host_slot_##name && proc) host_slot_##name = reinterpret_cast<void*>(proc(#name));  \
-    if (!host_slot_##name) { ALOGW("host EGL has no " #name); host_slot_##name = reinterpret_cast<void*>(&unsupportedForwarded); }
-    FORWARDED(RESOLVE)
+// At load: only what the host libraries export by name. Asking glvnd's eglGetProcAddress here loaded every host GPU driver (NVIDIA, Mesa,
+// LLVM: ~16 MB private memory on an NVIDIA PC) into every process that merely links libEGL.
+__attribute__((constructor)) static void resolveExported() {
+    for (size_t i = 0; i < kHostCount; i++) hostSyms[i].store(exportedHost(kHostNames[i]), std::memory_order_release);
+#define RESOLVE_EXPORTED(name)                  \
+    host_slot_##name = dlsym(hostLib(), #name); \
+    if (!host_slot_##name) host_slot_##name = reinterpret_cast<void*>(&unsupportedForwarded);
+    FORWARDED(RESOLVE_EXPORTED)
 }
 
 }  // extern "C"
+
+// The rest: glvnd's libEGL exports only the core entry points by name; extension functions (eglDestroyImageKHR, the *SyncKHR and *ANDROID
+// ones...) come from its eglGetProcAddress. Every use of them follows a display or eglGetProcAddress. No lock and no static guard: a lookup
+// takes the shim linker's lock, which another thread's library constructor may hold while it calls EGL (EglHost.h), so two first callers
+// both look up and store the same pointers.
+void apklayer::egl::resolveHostExtensions() {
+    if (extensionsResolved.load(std::memory_order_acquire)) return;
+    for (size_t i = 0; i < kHostCount; i++)
+        if (!hostSyms[i].load(std::memory_order_acquire)) hostSyms[i].store(lookupHost(kHostNames[i]), std::memory_order_release);
+    auto proc = host<void* (*)(const char*)>("eglGetProcAddress");
+    void* const missing = reinterpret_cast<void*>(&unsupportedForwarded);
+#define RESOLVE(name)                                                      \
+    if (__atomic_load_n(&host_slot_##name, __ATOMIC_ACQUIRE) == missing) { \
+        if (void* found = proc ? proc(#name) : nullptr)                    \
+            __atomic_store_n(&host_slot_##name, found, __ATOMIC_RELEASE);  \
+        else                                                               \
+            ALOGW("host EGL has no " #name);                               \
+    }
+    FORWARDED(RESOLVE)
+    extensionsResolved.store(true, std::memory_order_release);
+}
 
 // Android's libEGL exports this one with C++ linkage (_Z13eglBeginFramePvS_); callers in the framework expect that symbol.
 void eglBeginFrame(void*, void*) {}
