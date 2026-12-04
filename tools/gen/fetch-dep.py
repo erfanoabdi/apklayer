@@ -29,14 +29,20 @@ def maven(coord, local=()):
     for d in local:  # an AAR beside the jars (the Flatpak's pinned sources: flatpak/deps-sources.json); its classes.jar is checked by the caller
         f = Path(d) / Path(rel).name
         if f.is_file(): return f.read_bytes()
-    for base in (MAVEN, 'https://maven.google.com', 'https://maven-central.storage-download.googleapis.com/maven2'):  # androidx.test.* and other Google artifacts are only on Google's; the last is Google's mirror of Central, for when Central rate-limits (429) a whole CI run
-        for attempt in range(5):  # Maven Central answers 429 when parallel jobs fetch at once: back off and try again
-            try:
-                with urllib.request.urlopen(base + '/' + rel) as r: return r.read()
-            except (OSError, http.client.IncompleteRead) as e:  # a connection cut mid-file or before the answer is tried again too
-                print('fetch-dep: %s/%s: %s' % (base, rel, e), file=sys.stderr)
-                if not isinstance(e, (http.client.IncompleteRead, ConnectionError)) and getattr(e, 'code', None) not in (429, 500, 502, 503, 504): break
-                time.sleep(3 * 2 ** attempt)
+    # Central first, then Google's mirror of Central (for when Central rate-limits, 429, a whole CI run), then maven.google.com (androidx.test.* and other
+    # Google artifacts are only there; it answers 404 for the rest, which is not an error). A 429 or 5xx moves on to the next source after one retry; the
+    # round is repeated with a growing pause (Central's limit passes in a minute or so), so a run with parallel jobs does not sit 90 s on Central first.
+    bases = (MAVEN, 'https://maven-central.storage-download.googleapis.com/maven2', 'https://maven.google.com')
+    for rnd in range(4):
+        for base in bases:
+            for attempt in range(2):
+                try:
+                    with urllib.request.urlopen(base + '/' + rel) as r: return r.read()
+                except (OSError, http.client.IncompleteRead) as e:  # a connection cut mid-file or before the answer is tried again too
+                    print('fetch-dep: %s/%s: %s' % (base, rel, e), file=sys.stderr)
+                    if not isinstance(e, (http.client.IncompleteRead, ConnectionError)) and getattr(e, 'code', None) not in (429, 500, 502, 503, 504): break
+                    time.sleep(2 * (attempt + 1))
+        time.sleep(10 * 3 ** rnd)  # 10, 30, 90, 270 s between the rounds
     raise SystemExit('fetch-dep: %s not found' % coord)
 
 
