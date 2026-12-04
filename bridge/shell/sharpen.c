@@ -636,7 +636,8 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     int k = pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
     struct slot *o = &s->out[k];
-    if (s->mid_w != ow || s->mid_h != oh) {  /* the intermediate (upscaled, unsharpened) picture */
+    int shrink = s->down_prog && (s->in[buf].w > ow || s->in[buf].h > oh);  /* render scale above 100: one pass, no EASU */
+    if (!shrink && (s->mid_w != ow || s->mid_h != oh)) {  /* the intermediate (upscaled, unsharpened) picture */
         if (s->mid_fbo) glDeleteFramebuffers(1, &s->mid_fbo);
         if (s->mid_tex) glDeleteTextures(1, &s->mid_tex);
         glGenTextures(1, &s->mid_tex);
@@ -667,9 +668,9 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     static int said_aa, said_cmaa;
     if (!s->aa_off && !s->cmaa && s->smaa && !said_cmaa++) fprintf(stderr, "[sharpen] CMAA2 needs OpenGL ES 3.1 compute, not available here: SMAA ultra runs\n");
     if (!s->aa_off && !s->smaa && !said_aa++) fprintf(stderr, "[sharpen] SMAA unavailable on this GPU: no anti-aliasing\n");
-    GLuint dst = aa ? rt_ensure(&s->t0, ow, oh) : o->fbo;
-    if (aa && !dst) { aa = 0; dst = o->fbo; }
-    if (s->down_prog && (s->in[buf].w > ow || s->in[buf].h > oh)) {  /* render scale above 100: the larger picture is shrunk with the Lanczos 2 area filter, one pass straight into dst */
+    GLuint dst = aa && shrink ? rt_ensure(&s->t0, ow, oh) : o->fbo;  /* t0: only a shrunk picture waits there for its anti-aliasing (an upscale is anti-aliased before EASU) */
+    if (!dst) { aa = 0; dst = o->fbo; }
+    if (shrink) {  /* the larger picture is shrunk with the Lanczos 2 area filter, one pass straight into dst */
         glBindFramebuffer(GL_FRAMEBUFFER, dst);
         glViewport(0, 0, ow, oh);
         glUseProgram(s->down_prog);
