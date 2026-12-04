@@ -21,6 +21,11 @@ until flatpak-builder --user --install-deps-from=flathub --force-clean --disable
 done
 # bytehook needs the linker's .symtab (the manifest restores libdl_bio after stripping)
 readelf -S "$OUT"/build/files/lib/apklayer/bionic_translation/b/libdl_bio.so.*.*.* | grep -q "\.symtab" || { echo "build.sh: libdl_bio lost its .symtab" >&2; exit 1; }
+# the JNI shim must bind lazily (bridge/native/meson.build): with BIND_NOW no Android process starts, setup installs no system app
+shim=$(mktemp -d "$OUT/shim.XXXXXX")
+unzip -q "$OUT"/build/files/lib/apklayer/native/native-runtime.jar "native/linux/$(flatpak --default-arch)/libandroid_runtime.so" -d "$shim"
+! readelf -d "$shim"/native/linux/*/libandroid_runtime.so | grep -q BIND_NOW || { echo "build.sh: libandroid_runtime.so is linked -z now" >&2; exit 1; }
+rm -rf "$shim"
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$OUT/repo" \
     "$OUT/apklayer-$V-$(flatpak --default-arch).flatpak" io.github.erfanoabdi.Apklayer
 rm -rf "$OUT/build"

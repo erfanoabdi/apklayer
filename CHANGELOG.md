@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Flatpak: system apps failed to install (branch fix/flatpak-sysapps)
+- Cause: the Flatpak SDK's LDFLAGS carry `-z now`, the deb and the RPM drop packagers' flags. The JNI shim `libandroid_runtime.so` calls libc_bio's `bionic_getenv`/`setenv`/`environment_slot` (environment_runtime.c, since 0.5.0) but only needs libdl_bio, so with BIND_NOW its load fails (`undefined symbol: bionic_getenv`): no Android process starts, all 10 system APKs of `apklayer setup` fail ("could not read ..."). Reproduced with the released v0.5.10 x86_64 Flatpak and runtime 0.5.9.
+- Fix: the shim is linked `-z lazy` (bridge/native/meson.build); flatpak/build.sh fails a build whose shim has BIND_NOW.
+
 ## 2026-12-04: builds move to the server
 Owner: build on the server (`ssh aer_erfan_ubuntu`, tree `~/los24`), not on the Mac. Checked read-only: its binary_translation working tree has tree hash 672d1a41 (build 37) and its generic_x86_64 `libberberis_arm64.so` is 4370b74f, the released one. Nothing built.
 
