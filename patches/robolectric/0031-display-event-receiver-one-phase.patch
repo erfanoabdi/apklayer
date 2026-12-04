@@ -1,0 +1,50 @@
+From: apklayer
+Subject: [PATCH] ShadowDisplayEventReceiver: every receiver on one vsync phase
+
+Each receiver kept the phase of its own first request. The loop knows one next-vsync time: the receiver that fired cleared it, and
+the later deadline of a second Choreographer (another looper) was forgotten until the loop woke for something else (its frames
+about 8 ms late at 60 Hz). All receivers now fire on one grid of the frame interval, as on a display's vsync.
+
+Against external/robolectric 87aa52b08 (REVISION), after 0030.
+---
+diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowDisplayEventReceiver.java b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowDisplayEventReceiver.java
+--- a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowDisplayEventReceiver.java
++++ b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowDisplayEventReceiver.java
+@@ -182,7 +182,6 @@
+     // apklayer patch: this receiver's own pending vsync. The shared next-vsync time alone went to whichever receiver's listener ran first,
+     // so a Choreographer on another looper (Unity's UnityChoreographer thread) never got one while the main thread's kept scheduling.
+     private long vsyncAt = 0;
+-    private long lastVsyncAt = 0;
+ 
+     public NativeDisplayEventReceiver(WeakReference<DisplayEventReceiver> receiverRef) {
+       this.receiverRef = receiverRef;
+@@ -201,7 +200,6 @@
+         // Keep the scheduled phase across a late wakeup. Skip expired frames instead of
+         // making the next deadline one full interval after the thread happened to wake.
+         frameTimeNanos = interval > 0 ? now - (now - vsyncAt) % interval : now;
+-        lastVsyncAt = frameTimeNanos;
+         vsyncAt = 0;
+         if (ShadowChoreographer.getNextVsyncTimeNanos() <= now) {
+           ShadowChoreographer.setNextVsyncTimeNanos(0);
+@@ -222,10 +220,9 @@
+           long now = ShadowPausedSystemClock.uptimeNanos();
+           if (vsyncAt == 0) {
+             long interval = frameDelay.toNanos();
+-            vsyncAt = now + interval;
+-            if (lastVsyncAt != 0 && interval > 0) {
+-              vsyncAt -= (now - lastVsyncAt) % interval;
+-            }
++            // apklayer patch: one phase for every receiver, as one display's vsync. With a phase per receiver, the one that fired
++            // cleared the shared next-vsync time and another's later deadline was forgotten until the loop woke for something else.
++            vsyncAt = interval > 0 ? now - now % interval + interval : now;
+           }
+           long next = ShadowChoreographer.getNextVsyncTimeNanos();
+           if (next <= now || next > vsyncAt) {
+@@ -314,7 +311,6 @@
+       frame = 0;
+       latestVsyncEventData = null;
+       vsyncAt = 0;
+-      lastVsyncAt = 0;
+     }
+   }
+ 
