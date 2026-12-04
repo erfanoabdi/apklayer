@@ -49,7 +49,12 @@ static int proc_file_of(int fd, long *tid, long *foreign)
 {
     char link[64], path[PATH_MAX], task[80];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, path, sizeof path - 1);
+    /* the kernel's own link text, by the real syscall: this runs after every read-only open, and the preload's readlink wrapper judged the fd link as an app path
+     * (a magic link: realpath, one readlink per component of the target: 24 syscalls per open) and projected a JDK target (bin/java never matched below) */
+    static long (*real)(long, ...);
+    long (*raw)(long, ...) = __atomic_load_n(&real, __ATOMIC_RELAXED);
+    if (!raw) { raw = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"); __atomic_store_n(&real, raw, __ATOMIC_RELAXED); }
+    ssize_t n = raw(SYS_readlinkat, AT_FDCWD, link, path, sizeof path - 1);
     *foreign = 0;
     if (n < 0) return 0;
     path[n] = 0;
@@ -57,6 +62,7 @@ static int proc_file_of(int fd, long *tid, long *foreign)
         const char *jdk = jdk_root();
         if (jdk[0] && strlen(jdk) == (size_t)n - 9 && !strncmp(path, jdk, n - 9)) return 11;
     }
+    if (strncmp(path, "/proc/", 6)) return 0;  /* an ordinary file */
     unsigned long pid, id;
     char leaf[16];
     int end = 0;
@@ -399,11 +405,11 @@ static int proc_filter(int fd)
 {
     const char *view = getenv("APKLAYER_PROC_VIEW");
     if (fd < 0 || !apklayer_own_data_env() || (view && !strcmp(view, "host"))) return fd;
-    int flags = fcntl(fd, F_GETFL), cloexec = fcntl(fd, F_GETFD);
-    if (flags < 0 || (flags & (O_PATH | O_ACCMODE)) != O_RDONLY) return fd;
     long tid = 0, foreign = 0;
     int kind = proc_file_of(fd, &tid, &foreign);
     if (!kind || kind == 3) return fd;
+    int flags = fcntl(fd, F_GETFL), cloexec = fcntl(fd, F_GETFD);  /* only for a view to be served: every other open pays no more than the link */
+    if (flags < 0 || (flags & (O_PATH | O_ACCMODE)) != O_RDONLY) return fd;
     if (kind == 11) { unsigned char elf[128]; size_t size = apklayer_app_process_elf(elf); return proc_replace(fd, cloexec, "app_process64", (const char *)elf, size); }
     if (kind == 12) {  /* an app's SELinux context, as on a device and as the translator's 0018 spells it (c<id & 255>,c<256 + id / 256>,c512,c768) */
         long id = apklayer_app_uid() % 100000 - 10000;
