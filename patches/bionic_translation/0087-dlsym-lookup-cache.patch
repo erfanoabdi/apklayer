@@ -233,5 +233,5 @@ diff --git a/tests/meson.build b/tests/meson.build
  	],
  )
 +
-+dlsym_cache_test = executable('dlsym_cache_test', 'dlsym_cache_test.c', link_with: dl_bio)
++dlsym_cache_test = executable('dlsym_cache_test', 'dlsym_cache_test.c', link_with: dl_bio, dependencies: dependency('dl'))
 +test('dlsym_cache', dlsym_cache_test)
