@@ -1,0 +1,25 @@
+From 0ac5a888578a18e4c41ebcdb8e257e6ccdfa56c1 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Fri, 4 Dec 2026 11:27:59 +0100
+Subject: [PATCH 255/257] m14: lite_translator.h includes code_gen_lib.h (build
+ 36 fix 2)
+
+---
+ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 113839d..0e5bd80 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -33,6 +33,7 @@
+ #include "berberis/assembler/common.h"
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"  // apklayer patch (r11 codesize): EmitExitGeneratedCode, used by lite_translator_llsc_cold.inc
+ #include "berberis/base/config_globals.h"  // apklayer patch (0021): ConfigStr
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
+ #include "berberis/base/guest_ro_map.h"  // apklayer patch (0165)
+-- 
+2.43.0
+

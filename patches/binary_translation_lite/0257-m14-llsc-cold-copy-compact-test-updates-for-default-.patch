@@ -1,0 +1,192 @@
+From 3e3df26201af0d155ab8b176509235e8ac0282ae Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Fri, 4 Dec 2026 12:01:10 +0100
+Subject: [PATCH 257/257] m14: llsc cold copy compact + test updates for
+ default flips (triage b)
+
+---
+ .../arm64_to_x86_64/lite_reloc_cache_tests.cc |  4 +-
+ .../lite_translate_region_codesize_tests.cc   |  3 ++
+ .../lite_translator_int_carry_excl.inc        |  2 +-
+ .../lite_translator_llsc_cold.inc             | 38 +++++++++++++------
+ runtime/arm64/code_cap_test.cc                |  7 +++-
+ 5 files changed, 38 insertions(+), 16 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
+index 60ed47f..94a3fd4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_reloc_cache_tests.cc
+@@ -134,7 +134,7 @@ TEST_F(LiteRelocCacheTest, SlabCounterPrologueIsSymbolicAndRebuilt) {
+     if (e.kind == static_cast<uint32_t>(LiteRelocKind::kSymbol) && e.sym == static_cast<uint32_t>(HostSymbol::kCounterCell)) {
+       cells++;
+       EXPECT_EQ(e.pc, 4u);
+-      EXPECT_EQ(e.data, 1);  // one instruction byte (the imm8) after the disp32
++      EXPECT_EQ(e.data, 0);  // no instruction byte after the disp32: the counter is `dec dword [rip+disp32]` (r14 counterprologue, no imm8)
+     }
+   }
+   EXPECT_EQ(cells, 1u);
+@@ -150,7 +150,7 @@ TEST_F(LiteRelocCacheTest, SlabCounterPrologueIsSymbolicAndRebuilt) {
+       if (rel.type != RelocationType::RelocCounterDisp32) continue;
+       n++;
+       EXPECT_EQ(rel.data, reinterpret_cast<intptr_t>(cell_c));
+-      EXPECT_EQ(rel.pc, rel.dst + 5);
++      EXPECT_EQ(rel.pc, rel.dst + 4);  // the disp32 ends the instruction (DecCounterCell)
+     }
+     EXPECT_EQ(n, 1u);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+index 275e418..7854896 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_codesize_tests.cc
+@@ -38,6 +38,7 @@ namespace berberis {
+ 
+ extern std::atomic<int> g_lite_cold_fwd_unchecked_override;
+ extern std::atomic<int> g_lite_ic_miss_share_override;
++extern std::atomic<int> g_lite_ic_miss_inline_override;  // apklayer patch (r11 dispatch)
+ extern std::atomic<int> g_lite_recovery_pc_split_override;
+ extern std::atomic<int> g_lite_direct_recovery_override;  // apklayer patch (r9 recoverytable)
+ extern std::atomic<int> g_lite_wide_const_store_override;  // apklayer patch (r13 regalloc)
+@@ -135,6 +136,7 @@ TEST_F(Arm64LiteCodeSizeTest, IndirectIcMissPathIsOneSharedStub) {
+   ASSERT_NE(code, nullptr);
+   const GuestAddr a = ToGuestAddr(code);
+   uint32_t size[2];
++  g_lite_ic_miss_inline_override = 0;  // apklayer patch (r11 dispatch): a hot region's own miss dispatch (bp_friendly, default) is not the shared stub measured here
+   for (int on = 0; on < 2; on++) {
+     g_lite_ic_miss_share_override = on;
+     MachineCode machine_code;
+@@ -150,6 +152,7 @@ TEST_F(Arm64LiteCodeSizeTest, IndirectIcMissPathIsOneSharedStub) {
+       EXPECT_EQ(state.cpu.insn_addr, a + 4);
+     }
+   }
++  g_lite_ic_miss_inline_override = -1;
+   if (size[0] != size[1]) {  // the region has an inline cache (RegionChains active): the miss body is gone from it
+     EXPECT_LT(size[1] + 100, size[0]);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 6421da3..62eb3b5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -440,7 +440,7 @@
+       if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);
+       if (LlscColdApplies()) {  // apklayer patch (r11 codesize): the changed path goes to the cold chunk (lite_translator_llsc_cold.inc); this path falls into the tail
+         deferred_llsc_.push_back({changed, tail, pc, w64, m.op == LlscIdiom::kAnd, excl_table != nullptr, base, t_old, t_new, idx, opr, tbl,
+-                                  ModifiedMappedRegs(), CaptureLazy(), fp_dirty_});
++                                  ModifiedMappedRegs(), CaptureLazy(), fp_dirty_, nolock});
+         goto llsc_tail;
+       }
+       as_.Jmp(*tail);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+index 0b78cb2..74f87aa 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+@@ -19,6 +19,7 @@
+     std::bitset<kNumSlots> modified;
+     LazySnapshot lazy;
+     bool fp_dirty;
++    bool nolock;  // apklayer patch (r13 atomicsmajor x r11 codesize): no entry lock (the main path's `nolock`)
+   };
+   std::vector<LlscCold> deferred_llsc_;
+ 
+@@ -28,31 +29,37 @@
+     Assembler::Operand mem{.base = c.base, .disp = 0};
+     const bool saved_fp_dirty = fp_dirty_;
+     auto unlock = [&]() {
+-      if (c.has_table) as_.Movq({.base = c.idx, .disp = c.tbl + 8}, static_cast<int32_t>(0));
++      if (c.has_table && !c.nolock) as_.Movq({.base = c.idx, .disp = c.tbl + 8}, static_cast<int32_t>(0));
+     };
+     // As ExitGeneratedCode(pc) at the site: the stores of the state captured there, the mirror, then the exit.
+-    auto fault_exit = [&](AssemblerBase::Label* recovery) {
+-      AssemblerBase::Label* cont = as_.MakeLabel();
+-      as_.Jmp(*cont);
+-      as_.Bind(recovery);
++    auto fault_stub = [&]() {
+       unlock();
+       fp_dirty_ = c.fp_dirty;
+       StoreMappedRegs(c.modified, c.lazy);
+       EmitMxcsrToFpsrMirror();
+       as_.Movq(as_.rax, c.pc);
+       EmitExitGeneratedCode(&as_, as_.rax);
++    };
++    auto fault_exit = [&](AssemblerBase::Label* recovery) {
++      AssemblerBase::Label* cont = as_.MakeLabel();
++      as_.Jmp(*cont);
++      as_.Bind(recovery);
++      fault_stub();
+       as_.Bind(cont);
+     };
++    // apklayer patch (r11 atomics x r11 codesize): the compact form of the main path: one shared fault stub for the load and the LOCK CMPXCHG
++    // (after the final jmp, so no jump over it) and a single `add dword [entry], 1` for the bump.
++    const bool shared_stub = LiteAtomicsCompactEnabled();
+     as_.Bind(c.changed);
+     if (c.has_table) {
+       as_.Movq(c.idx, c.base);
+       EmitExclEpochOffset(as_, c.idx);
+-      EmitEntryLockSpin(c.idx, c.tbl);
++      if (!c.nolock) EmitEntryLockSpin(c.idx, c.tbl);
+     }
+     AssemblerBase::Label* load_recovery = as_.MakeLabel();
+     as_.SetRecoveryPoint(load_recovery);
+     if (c.w64) as_.Movq(Assembler::rax, mem); else as_.Movl(Assembler::rax, mem);
+-    fault_exit(load_recovery);
++    if (!shared_stub) fault_exit(load_recovery);
+     AssemblerBase::Label* loop_top = as_.MakeLabel();
+     as_.Bind(loop_top);
+     if (c.w64) as_.Movq(c.t_new, Assembler::rax); else as_.Movl(c.t_new, Assembler::rax);
+@@ -64,16 +71,25 @@
+     AssemblerBase::Label* recovery = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery);
+     if (c.w64) as_.LockCmpXchgq(mem, c.t_new); else as_.LockCmpXchgl(mem, c.t_new);
+-    fault_exit(recovery);
++    if (!shared_stub) fault_exit(recovery);
+     as_.Jcc(Condition::kNotEqual, *loop_top);  // ZF = 0: RAX was refreshed from memory
+     if (c.w64) as_.Movq(c.t_old, Assembler::rax); else as_.Movl(c.t_old, Assembler::rax);
+     if (c.has_table) {  // the bump of a successful STXR, then unlock (as TryEmitFusedLlsc)
+-      as_.Movl(Assembler::rax, {.base = c.idx, .disp = c.tbl});
+-      as_.Addl(Assembler::rax, static_cast<int32_t>(1));
+-      as_.Movl({.base = c.idx, .disp = c.tbl}, Assembler::rax);
++      if (shared_stub) {
++        as_.Addl({.base = c.idx, .disp = c.tbl}, static_cast<int32_t>(1));
++      } else {
++        as_.Movl(Assembler::rax, {.base = c.idx, .disp = c.tbl});
++        as_.Addl(Assembler::rax, static_cast<int32_t>(1));
++        as_.Movl({.base = c.idx, .disp = c.tbl}, Assembler::rax);
++      }
+       unlock();
+     }
+     as_.Jmp(*c.tail);
++    if (shared_stub) {
++      as_.Bind(load_recovery);
++      as_.Bind(recovery);
++      fault_stub();
++    }
+     fp_dirty_ = saved_fp_dirty;
+   }
+ 
+diff --git a/runtime/arm64/code_cap_test.cc b/runtime/arm64/code_cap_test.cc
+index cdbc0bd..16ac96c 100644
+--- a/runtime/arm64/code_cap_test.cc
++++ b/runtime/arm64/code_cap_test.cc
+@@ -368,7 +368,9 @@ TEST_F(CodeCapEndToEnd, FillsStepByStep) {
+     GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kLiteTranslated;
+     EXPECT_TRUE(GearUpTranslate(prog.Addr(6), &piece, &size, &kind));
+     EXPECT_NE(piece.code, kNullHostCodeAddr);
+-    EXPECT_GT(Used(), before);
++    EXPECT_GT(piece.size, 0u);
++    // r11 placement: the hot pool is compact (16 byte packing in 8 KiB lanes), so a small copy that fits the thread's open lane does not grow the pool.
++    EXPECT_GE(Used(), before);
+   }
+   // Speculative translation below 85%: the successor (slot 101: the tbnz target of the function in slot 100) is translated ahead.
+   {
+@@ -489,7 +491,8 @@ TEST_F(CodeCapEndToEnd, FillsStepByStep) {
+       TranslateRegionGearUpForTesting(prog.Addr(k), /*skip_heavy=*/k == 18);
+       EXPECT_TRUE(IsLite(prog, k)) << "slot " << k << ": the failed gear-up must keep the lite copy";
+       EXPECT_EQ(Cache()->GetHostCodePtr(prog.Addr(k))->load(), lite_code);
+-      EXPECT_EQ(EntryOf(prog, k)->invocation_counter, bg_gearup::kCounterNever) << "the counter is parked";
++      // r11 instrumentation: the counter slab is on, the entry's field is stale: read it through Counter().
++      EXPECT_EQ(EntryOf(prog, k)->Counter(), bg_gearup::kCounterNever) << "the counter is parked";
+       ASSERT_TRUE(RunAndCheck(prog, k, 2)) << "slot " << k;
+       EXPECT_TRUE(IsLite(prog, k));
+     }
+-- 
+2.43.0
+

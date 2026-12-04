@@ -1,0 +1,25 @@
+From 752d6935bbfd05e23733f1a0e0bb6f3fbc07e006 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Fri, 4 Dec 2026 11:21:18 +0100
+Subject: [PATCH 254/257] m14: IsRegMappingEnabled const (build 36 fix)
+
+---
+ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index c3a942f..113839d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -795,7 +795,7 @@ class LiteTranslator {
+   // start (see above), else ExitRegion.
+   void ExitRegionOrLoop(GuestAddr target);
+ 
+-  bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
++  bool IsRegMappingEnabled() const { return params_.enable_reg_mapping; }
+ 
+   std::bitset<kNumSlots> ModifiedMappedRegs() {
+     // apklayer patch (r11 transtime): from the maintainer's bit word (same value as the loop over IsModified(i) it replaces).
+-- 
+2.43.0
+

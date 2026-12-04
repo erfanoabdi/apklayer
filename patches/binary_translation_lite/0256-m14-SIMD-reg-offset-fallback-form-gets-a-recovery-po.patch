@@ -1,0 +1,46 @@
+From 59a4df71b28d5fbfbc996adfd665c9563feb9611 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Fri, 4 Dec 2026 12:01:10 +0100
+Subject: [PATCH 256/257] m14: SIMD reg-offset fallback form gets a recovery
+ point (triage a)
+
+---
+ .../arm64_to_x86_64/lite_translator_simd_regoff.inc | 13 ++++---------
+ 1 file changed, 4 insertions(+), 9 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
+index 2880c00..57efae6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_regoff.inc
+@@ -12,10 +12,9 @@
+   void SimdLoadStoreRegFast(const Decoder::SimdLoadStoreRegArgs& args, Register base, Register offset_reg) {
+     NonRaisingSimdScope non_raising(this);
+     Assembler::Operand mem;
+-    bool direct = false;
+     if (prov_enabled_ && success() && RegOffsetNeedsNoMask(base, offset_reg, args.extend_type) &&
+         RegOffsetOperand(base, offset_reg, args.extend_type, args.shift_amount, &mem)) {
+-      direct = true;
++      // direct [base + index*scale]
+     } else {
+       if (!success()) return;
+       Register addr = AllocTempReg();
+@@ -27,13 +26,9 @@
+       as_.Shrq(addr, static_cast<int8_t>(8));
+       mem = Assembler::Operand{.base = addr, .disp = 0};
+     }
+-    auto access = [&](auto emit) {
+-      if (direct) {
+-        SimdAccess(emit);
+-      } else {
+-        emit();
+-      }
+-    };
++    // The masked-temporary form has a recovery point too (Q with LSL #4, shift > 3, never takes the direct form): a guest fault there must leave the
++    // region at the instruction with the registers unchanged, not crash the host.
++    auto access = [&](auto emit) { SimdAccess(emit); };
+     const Assembler::Operand vreg = {.base = Assembler::rbp, .disp = VRegOffset(args.rt)};
+     switch (args.size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-- 
+2.43.0
+
