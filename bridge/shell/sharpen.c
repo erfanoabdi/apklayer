@@ -517,6 +517,12 @@ static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int 
     o->used = ++s->tick;
     s->last = k;
     *slot = k;
+    if (s->nn_slow == 12) {  /* the pass is over for this window: its feature maps (1.5 GB for a 4K source), snapshots and temporal pictures go */
+        nn_free(s->nn);
+        s->nn = NULL;
+        tmpl_drop(s->tmpl_nn);
+        glFinish();  /* once: without it the driver (NVIDIA) frees them after FSR 1's pictures were made, and keeps 500 MB more */
+    }
     return 0;
 }
 
