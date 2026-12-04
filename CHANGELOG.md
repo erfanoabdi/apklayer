@@ -2,6 +2,8 @@
 
 ## 2026-12-04: Build log: berberis 0258-0260 (performance round) on the server
 - Build log (server, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`): `m libberberis_arm64`, the exec region and 21 proxy libs, `berberis_arm64_host_tests`, with patches 0258-0260 applied to the build-37 working tree (0261 left out). The released libraries were copied to `~/apklayer-perf/base37/` first.
+- Result: succeeded (3:20); of the shipped set only `libberberis_arm64.so` and `libberberis_proxy_libc.so` differ from build 37. Host suite `berberis_arm64_host_tests`, every test in its own process (the whole binary dies of SIGILL part-way): 4359 ran, 66 failed, the count of the build-37 baseline (65 + `HotCycleIsOneLoop`).
+- Build log (same): the same targets plus the host tests holding the 0258/0259 unit tests, with 0261 added (owner asked for it).
 
 ## 2026-12-04: Release v0.5.10 (hot release)
 - GApps: a startService from inside onStartCommand is posted (Play services' `:persistent` StackOverflowError). Mouse: wheel through the window's dispatch, cursor position of mouse events (wheel and hover reach child views), right/middle/forward buttons, pointer capture; left click stays a finger. Runtime bundle unchanged: 0.5.9, prebuilts 3c0ea154 (tag `prebuilts-v0.5.10`).
