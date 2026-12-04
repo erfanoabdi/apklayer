@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: libEGL: host GPU drivers load at the first display, not when libapklayer_egl is linked (branch perf2/memory, UNBUILT as a module)
+- The load-time constructor asked glvnd's eglGetProcAddress for the extension names, which loads every host EGL vendor into every process linking libEGL. It now takes only exported names; the others are looked up (lock-free) at the first eglGetDisplay/eglGetPlatformDisplay/eglInitialize or eglGetProcAddress.
+- Measured with perf-all's and the new Egl.cpp built for glibc with stubs (not the Android module), RTX 5060 Ti: after dlopen Private_Dirty 16668 -> 460 kB, load 27-28 -> 1.5 ms, no NVIDIA or Mesa mappings; after display, context and fence sync through a forwarded KHR entry point both are at 22.7 MB. Not run: the AOSP module build, an instance, Mesa GPUs, the FCL deadlock case, the gpu groups.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
