@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: A single-NVIDIA machine loads only NVIDIA's GL and Vulkan drivers (branch perf2/memory)
+- With exactly one GPU, on NVIDIA's own driver, the CLI sets __EGL_VENDOR_LIBRARY_FILENAMES, VK_DRIVER_FILES and VK_ICD_FILENAMES to NVIDIA's manifests (cli/gpu_loaders.cpp), after its probes. Not when the user set one of the loader variables; APKLAYER_GPU_LOADERS=all turns it off. A launch from inside the instance and a host browser drop what was set. llvmpipe is no longer a second Vulkan device there.
+- Checked on the RTX 5060 Ti PC with glibc probes under limitGpuLoaders: a Vulkan device 38.8 -> 26.8 MB PSS, Private_Dirty 23.5-24.7 -> 14.5-15.5 MB; an EGL GLES context 27.3 -> 15.8 MB PSS, Private_Dirty 20.3-21.3 -> 11.4-12.3 MB; no LLVM, gallium or Mesa ICD mapped. The built CLI's `apklayer env` (private HOME, ANGLE off) gives the same environment from a terminal and from inside. Not run: an instance with this CLI, the gpu and vulkan groups, Flatpak, a hybrid machine.
+
 ## 2026-12-04: Start-up: HWUI preload before the first activity; parallel PreInstrument (branch perf2/startup, not released, not pushed)
 - A window process calls `HardwareRenderer.preload()` once the application exists (HostRendererPreload), as ActivityThread does before a hardware accelerated activity: the GPU driver no longer loads inside the first draw.
 - Measured on the NVIDIA PC (instance perfagent2-startup, installed 0.5.6 CLI and a private runtime copy with this tree's host classes, virtual kwin, preload switched per launch by a flag file in a test jar, spare-taken launches), medians without -> with: hello.input (5 each) activity resumed->first frame 645 -> 252 ms, spare target->first frame 1590 -> 1277 ms; UiBench (3 each) 577 -> 196 and 1506 -> 1208 ms; hello.input pinned to 4 CPUs (4 each) 617 -> 248 and 1556 -> 1256 ms. UiBench's log differed only by the new perf mark. Not run: screenshots, the VM test groups, Mesa GPUs, phones.
