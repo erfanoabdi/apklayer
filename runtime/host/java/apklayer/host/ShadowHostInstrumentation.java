@@ -53,6 +53,8 @@ public class ShadowHostInstrumentation extends ShadowInstrumentation {
         if (intent.getComponent() == null && HubActivityClient.enabled() && !HostPortals.hostAnswers(intent)
                 && who.getPackageManager().resolveActivity(intent, 0) == null && !HubActivityClient.resolvable(intent))
             throw new android.content.ActivityNotFoundException("No Activity found to handle " + intent);
-        return super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
+        ActivityResult result = super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
+        if (!android.os.Looper.getMainLooper().isCurrentThread()) LoopWake.wake();  // the run loop starts it (ActivityTask.followNavigation)
+        return result;
     }
 }

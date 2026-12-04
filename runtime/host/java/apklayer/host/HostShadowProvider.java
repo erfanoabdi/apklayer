@@ -58,6 +58,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.view.MotionEvent", ShadowHostMotionEvent.class.getName()),
                 Map.entry("android.view.ViewRootImpl", ShadowHostViewRootImpl.class.getName()),  // pointer capture (HostMouse)
                 Map.entry("android.app.PendingIntent", ShadowHostRealPendingIntent.class.getName()),
+                Map.entry("android.view.DisplayEventReceiver", ShadowHostDisplayEventReceiver.class.getName()),  // the run loop sleeps until a scheduled vsync
                 Map.entry("android.app.Service", ShadowHostService.class.getName()),
                 Map.entry("android.app.IntentService", ShadowHostIntentService.class.getName()),  // its shadow must be a ShadowHostService (stopSelf)
                 Map.entry("android.net.VpnService", ShadowHostVpnService.class.getName()),  // the real prepare/establish/protect (docs/VPN.md), not Robolectric's stubs

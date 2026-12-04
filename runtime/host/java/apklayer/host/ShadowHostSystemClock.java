@@ -48,11 +48,12 @@ public class ShadowHostSystemClock extends ShadowPausedSystemClock {
         }
         if (Thread.currentThread() != thread) return;  // other threads read through read()
         long now = ShadowPausedSystemClock.uptimeNanos();  // the paused clock
-        if (now != lastNanos) { lastNanos = now; reads = 0; return; }
-        if (++reads < SPIN_READS) return;
+        if (now != lastNanos && !LoopWake.sleeping()) { lastNanos = now; reads = 0; return; }
+        // in the run loop's sleep the code that reads is a native looper's callback: it starts with the time of now, not of before the sleep
+        if (++reads < SPIN_READS && !LoopWake.sleeping()) return;
         reads = 0;
         long lag = System.nanoTime() - now;  // this class is not instrumented: the JVM's CLOCK_MONOTONIC
-        if (lag > 0) ShadowSystemClock.advanceBy(Duration.ofNanos(lag));
+        if (lag > (LoopWake.sleeping() ? 1_000_000L : 0)) ShadowSystemClock.advanceBy(Duration.ofNanos(lag));
     }
 
     public static class Picker extends ShadowSystemClock.Picker {

@@ -277,10 +277,12 @@ final class ShellClient {
                     System.out.println("[apklayer] the desktop closed the window");
                     closed = true;
                 }
+                if (type != VSYNC) LoopWake.wake();  // the run loop takes what was queued (a vsync goes to native code, 60 times a second)
             }
         } catch (IOException e) {
             System.out.println("[apklayer] shell connection lost: " + e.getMessage());
             closed = true; // shell went away
+            LoopWake.wake();
         }
     }
 

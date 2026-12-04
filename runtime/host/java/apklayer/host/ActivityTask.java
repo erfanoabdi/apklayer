@@ -326,6 +326,11 @@ final class ActivityTask {
         else top.pause().stop().destroy();
     }
 
+    /** A start or a finish() that followNavigation has not taken yet (it takes one per pass). */
+    boolean navigationWaits() {
+        return !stack.isEmpty() && (stack.peek().get().isFinishing() || ((ShadowApplication) Shadow.extract(RuntimeEnvironment.getApplication())).peekNextStartedActivity() != null);
+    }
+
     /** Follows the app's startActivity() calls and finish() of the top activity. */
     void followNavigation() {
         ShadowApplication shadowApp = Shadow.extract(RuntimeEnvironment.getApplication());
