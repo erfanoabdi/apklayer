@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 21:48:31 +0100
+Subject: [PATCH 264/264] perf: lite XMM planner counts the read of an
+ accumulating form's destination (device library UNBUILT)
+
+PlanXmmMap scored the destination of FMLA / BSL / BIT / BIF as a destination only. The accumulator
+of a reduction loop (one `fmla v0.4s, v1.4s, v2.4s` per iteration) scored 2, below the threshold,
+and stayed in ThreadState: loaded and stored on every iteration. Its read now counts like any
+source's. Together with the loop carry of the previous patch the accumulator then stays in a host
+register for the whole loop (without the carry the planner change alone measured no gain).
+BERBERIS_LITE_XMM_ACC=off (berberis.lite_xmm_acc) restores the old score.
+
+Checked in a host test binary linked on a developer PC from the build server's static libraries
+with this tree's lite translator, runtime, heavy and backend sources recompiled: with patches
+0262-0264, 4369 tests and the same 70 failures as the unchanged relink, none new (also none new
+with BERBERIS_LITE_XMM_SCALAR=on). A temporary kernel (ldr q1, ldr q2, fmla v0, subs, b.ne),
+lite-translate-or-interpret, Ryzen 5 5600, 5 runs, median: 1698 -> 5520 Mips with 0262 and this;
+this switch off 1702; both off 1698.
+The device library was not built; no app or game was run with it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../arm64_to_x86_64/lite_translate_region.cc        |  6 +++---
+ .../lite_translate_region_xmm_loop_tests.cc         | 13 +++++++++++++
+ .../lite_translator/arm64_to_x86_64/simd_map.h      |  5 ++++-
+ .../lite_translator/lite_translate_region.h         | 11 +++++++++++
+ 4 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 4b8adb7..6e2306d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -704,7 +704,7 @@ std::tuple<bool, GuestAddr> TranslateRegionFastEmit(GuestAddr start_pc,
+     params.xmm_map_mask = 0;
+     bool done = false;
+     if (wide && params.enable_xmm_alu && params.xmm_map_force == 0) {
+-      params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar);
++      params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar, params.enable_xmm_acc);
+       if (params.xmm_map_mask != 0) {
+         machine_code->Reset();
+         result = TranslatePass(start_pc, machine_code, params, nullptr, ro_pages);
+@@ -765,7 +765,7 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+     params.xmm_map_mask = params.xmm_map_force != 0
+         ? params.xmm_map_force
+         : PlanXmmMap(start_pc, params.end_pc, params.enable_xmm_alu ? params.xmm_map_regs : 4, params.enable_xmm_alu,
+-                      params.enable_xmm_alu && params.enable_xmm_scalar);  // apklayer patch (0137)
++                      params.enable_xmm_alu && params.enable_xmm_scalar, params.enable_xmm_acc);  // apklayer patch (0137, xmmacc)
+   }
+   // apklayer patch (0198): ONE decode of the region's first words for the plans below and the dead-register scans of the passes (the old
+   // scans each decoded them again). Off with berberis.region_scan=off. Heap, not stack: 256 records of 28 bytes.
+@@ -813,7 +813,7 @@ static std::tuple<bool, GuestAddr> TryLiteTranslateRegionUncached(GuestAddr star
+       const bool wide = __builtin_popcount(params.xmm_map_mask) > 4;
+       params.xmm_map_mask = 0;
+       if (wide && params.enable_xmm_alu && params.xmm_map_force == 0) {
+-        params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar);
++        params.xmm_map_mask = PlanXmmMap(start_pc, params.end_pc, 4, true, params.enable_xmm_scalar, params.enable_xmm_acc);
+         if (params.xmm_map_mask != 0) {
+           MachineCode trial_code4;
+           probe = TranslatePass(start_pc, &trial_code4, params, nullptr);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
+index 2606251..7f1b956 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
+@@ -26,6 +26,8 @@
+ #include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#include "simd_map.h"
++
+ namespace berberis {
+ 
+ namespace {
+@@ -275,6 +277,17 @@ TEST_F(Arm64LiteXmmLoopTest, FaultAfterDefinitionsOfTheIteration) {
+   }
+ }
+ 
++// apklayer patch (xmmacc): the accumulator of one FMLA per iteration is mapped only when its read counts; the loop then matches.
++TEST_F(Arm64LiteXmmLoopTest, ReductionAccumulatorIsPlanned) {
++  const std::vector<uint32_t> code = {LdrQ(1, 0, 0), LdrQ(2, 0, 16), Rrr(kFmlaV4S, 0, 1, 2), kAddX0X0Imm32, kSubsX3X3Imm1, BneBack(5)};
++  const GuestAddr start = ToGuestAddr(code.data());
++  const GuestAddr end = start + code.size() * 4;
++  EXPECT_EQ(PlanXmmMap(start, end, 8, true, false, false) & 1u, 0u);
++  const uint32_t planned = PlanXmmMap(start, end, 8, true, false, true);
++  EXPECT_EQ(planned, 7u);
++  for (uint64_t iterations : {1u, 3u, 40u}) Check(code, planned, 0, iterations);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+index cc26b3e..e3bb6e7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+@@ -250,7 +250,9 @@ inline bool IsMappableSimdMemory(uint32_t w, unsigned* rt, int* rt2) {
+ // maps itself, 1 per read as Rn or Rm of other AdvSIMD/FP instructions. Needs one mappable access and a total of at least 4. The scan
+ // stops at the first branch the region cannot follow (EndsRegionScan) or after kScanLimit words; it only steers a choice, a wrong guess costs
+ // speed, never correctness. Reads the guest code like the translator does.
+-inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bool alu = false, bool scalar = false) {
++// apklayer patch (xmmacc): with acc an accumulating vector form (FMLA, BSL, BIT, BIF) also counts its read of Rd, like any source: the
++// accumulator of a reduction (one `fmla v0, v1, v2` per iteration) scored 2 and stayed in ThreadState, loaded and stored every iteration.
++inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bool alu = false, bool scalar = false, bool acc = false) {
+   constexpr unsigned kScanLimit = 256;
+   unsigned score[32] = {};
+   unsigned mappable_accesses = 0;
+@@ -270,6 +272,7 @@ inline uint32_t PlanXmmMap(GuestAddr pc, GuestAddr end_pc, unsigned max_regs, bo
+       score[alu_insn.rd] += 2;
+       if (alu_insn.kind != SimdAluKind::kDupGen && alu_insn.rn < 32) score[alu_insn.rn] += 2;
+       if (alu_insn.rm < 32) score[alu_insn.rm] += 2;
++      if (acc && SimdAluReadsRd(alu_insn.kind)) score[alu_insn.rd] += 2;  // apklayer patch (xmmacc)
+     } else if (scalar && DecodeSimdScalarAlu(w).kind != SimdAluKind::kNone) {  // apklayer patch (r12 simd): scalar FP forms count like the vector ALU ones
+       const SimdScalarAlu sc = DecodeSimdScalarAlu(w);
+       mappable_accesses++;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index a4e20cb..581bf5c 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -98,6 +98,16 @@ inline bool LiteXmmLoopEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (xmmacc): the XMM register planner counts the read of an accumulating form's destination (PlanXmmMap) unless
++// berberis.lite_xmm_acc=off (env BERBERIS_LITE_XMM_ACC=off).
++inline bool LiteXmmAccEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_ACC", "berberis.lite_xmm_acc");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0135): forward branch exits whose target the translation reaches in the same region become joins (arm64_to_x86_64/
+ // lite_translator_join.inc) unless berberis.lite_region_join=off (env BERBERIS_LITE_REGION_JOIN=off).
+ inline bool LiteRegionJoinEnabled() {
+@@ -389,6 +399,7 @@ struct LiteTranslateParams {
+   uint32_t xmm_map_force = 0;
+   uint32_t xmm_map_mask = 0;
+   bool enable_xmm_loop = LiteXmmLoopEnabled();  // apklayer patch (xmmloop)
++  bool enable_xmm_acc = LiteXmmAccEnabled();    // apklayer patch (xmmacc)
+   // apklayer patch (0178): choose the permanently mapped guest general registers by use count. gp_plan_force (tests) is the plan (bit r = x
+   // register r, bit 31 = SP) instead of PlanGpMap's choice; gp_plan_mask is the plan the passes use (set by TryLiteTranslateRegion, 0 = none).
+   bool enable_gp_plan = LiteRegAssignEnabled();
+-- 
+2.43.0
+

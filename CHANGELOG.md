@@ -4,6 +4,7 @@
 - Checked in a host test binary relinked on the NVIDIA PC from the server's static libraries (server tree read and copied only, nothing built or written there): unchanged 4359 tests / 70 failures, with 0262-0264 4369 / the same 70. No device library, app or game run.
 - 0262, lite loops keep mapped vector registers in XMM over the back edge (`BERBERIS_LITE_XMM_LOOP=off`): DigitalisBench neon 2008 -> 3157 Mips (lite-translate-or-interpret, Ryzen 5 5600).
 - 0263, heavy local guest-context optimizer visits only mapped slots (`BERBERIS_HEAVY_CTX_SLOTS=off`): same bytes for 2687 libicui18n functions, heavy compile time 1490 -> 1201 ms. Two-gear only.
+- 0264, lite XMM planner counts accumulator reads (`BERBERIS_LITE_XMM_ACC=off`): an FMLA reduction loop 1698 -> 5520 Mips with 0262 (1702 with only 0262).
 
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
