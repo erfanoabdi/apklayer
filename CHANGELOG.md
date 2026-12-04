@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04: Second performance round integrated (branch perf-round2, not released, not pushed)
+- From perf-all: berberis 0262-0264 and 0270-0271 (perf2/bt-verified, same tree; they reverse-apply to the server's working tree), parallel PreInstrument, HWUI preload, NVIDIA-only GPU loaders, the Vulkan texture command lookup (needs an AOSP module build), the framework jar digest cache, GeoClue on demand. The entries below describe each.
+- Left out: perf2/memory 4b072a05 (libEGL loads the drivers at the first display): never built as a module or run, and it can move the driver load from the spare into the app's start; not measured.
+- Compiled: full `meson setup` and `ninja` of the combined tree on the NVIDIA PC. Not run here: instances, VM test groups, any app or game; no prebuilts changed, so the berberis and Vulkan HAL changes reach no user yet.
+- Open, found by the runtime check (also in perf-all): after a runtime change a launch that takes the AOT training spare as its training ends exits 0 and the app never starts (likely `CdsDump.aotCreateAndExit`; not fixed).
+
 
 
 ## 2026-12-04: Install: the framework jars are hashed once, not at every install (branch perf2/daemons, not released, not pushed)
