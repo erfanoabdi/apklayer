@@ -156,7 +156,8 @@ struct client {
 struct window {
     struct client *client;
     int id, w, h, configured;   /* w,h: pixels of the shown buffer */
-    int scale;                  /* percent: buffer pixels per logical pixel of what is shown (input mapping), set by window_layout */
+    int scale;                  /* percent: buffer pixels per logical pixel of what is shown (logs), set by window_layout */
+    int shown_lw;               /* the logical width those w pixels are shown at (window_px), 0 = no layout yet */
     int pref_scale120;          /* the same in 120ths as the compositor sent it (0 = unknown): the buffer the compositor expects is round(logical * this / 120) */
     int sharpl;                    /* the app's render-sharpness (DMABUF_FRAME flags bits 11-13: 0 default, 1 off, 2 low, 3 medium, 4 high) */
     int pref_scale;             /* percent: the compositor's preferred scale for this surface (wp_fractional_scale_v1), 0 = output_scale */
@@ -228,6 +229,9 @@ struct window {
 };
 /* who an input, state or size message about a window goes to, and under which window id */
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
+/* Logical content coordinates in the shown buffer's pixels (input). From the two widths, not the percent: 801 logical shown from 1001 px is 124.97 %,
+ * and a truncated 124 put a touch at the far edge 8 px off (20 px in a 2560 px wide window). */
+static inline int window_px(const struct window *w, int v) { return w->shown_lw > 0 ? (int)((long)v * w->w / w->shown_lw) : v; }
 #define W_ID(w) ((w)->proxy ? (w)->proxy_id : (w)->id)
 /* logical height of our title bar above the content: none in mobile style or under the compositor's (server-side) bar */
 /* the window has the navigation bar: mobile style, or a desktop window under the compositor's title bar (deskbar) */

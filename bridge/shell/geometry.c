@@ -104,6 +104,7 @@ void window_layout(struct window *w)
     if (w->viewport) wp_viewport_set_destination(w->viewport, lw, lh);
     else  /* without wp_viewporter only whole multiples of the logical size are shown at their size (every desktop compositor has it) */
         wl_surface_set_buffer_scale(w->surface, w->w % lw == 0 && w->h % lh == 0 && w->w / lw == w->h / lh ? w->w / lw : 1);
+    w->shown_lw = lw;
     w->scale = w->w * 100 / lw;
     lh += turned_nav(w);
     if (!w->mobile) { if (w->fullscreen) decor_hide(&w->decor); else decor_update(&w->decor, lw, window_scale(w), w->maximized, w->bar_hover, w->activated); }

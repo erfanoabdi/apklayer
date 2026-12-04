@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Input at fractional scales maps by the buffer's pixels, not the truncated percent (branch fix/display, not released, not pushed)
+- The shell mapped touch, pointer, wheel, pen and captured-mouse coordinates with `buffer width * 100 / logical width` truncated to a whole percent: 801 logical shown from 1001 px read as 124 %. Now from the two widths (`window_px`, shell.h).
+- Checked on the NVIDIA PC (instance perfagent-display, installed 0.5.6 with a private runtime copy, shell built from perf-all with and without the change, virtual kwin, test input, UiBench, `-Dapklayer.debugkeys`): a click at the window's far corner, before -> after: 125 % at 801 px logical 7 px off -> 0; 150 % at 803: 8 -> 0; 175 % at 799: 8 -> 0; 100 % unchanged. Not run: the VM input groups, a real fractional compositor scale (the test sets whole percents), touch, pen and wheel paths (same helper, not clicked).
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
