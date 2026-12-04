@@ -43,21 +43,13 @@ public final class VerifyInstall {
             for (DexClass c : DexFile.parse(dex).classes()) if (!dexClasses.add(c.name())) duplicates++;
 
         Set<String> jarClasses = new HashSet<>();
-        int checked = 0;
+        int[] checked = {0};
         try (JarFile in = new JarFile(jar.toFile())) {
-            for (JarEntry e : Collections.list(in.entries())) {
-                String n = e.getName();
-                if (!n.endsWith(".class")) continue;
-                try (InputStream is = in.getInputStream(e)) {
-                    ClassReader r = new ClassReader(is.readAllBytes());
-                    if (!(r.getClassName() + ".class").equals(n)) throw new IllegalStateException("entry holds class " + r.getClassName());
-                    r.accept(new CheckClassAdapter(null, false), 0);
-                    jarClasses.add(r.getClassName());
-                    checked++;
-                } catch (Exception | LinkageError bad) {
-                    problems.add("class " + n + " fails the structural check: " + bad);
-                }
-            }
+            List<JarEntry> classes = Collections.list(in.entries()).stream().filter(e -> e.getName().endsWith(".class")).toList();
+            OrderedWork.forEach(classes, e -> check(in, e), result -> {
+                if (result.problem() != null) problems.add(result.problem());
+                else { jarClasses.add(result.name()); checked[0]++; }
+            });
         }
 
         // DenyInstrument moves an app's own java.* classes under apklayer/relocated/ (apps keep their library copies: they have their own class loader)
@@ -88,12 +80,27 @@ public final class VerifyInstall {
             }
         }
 
-        System.out.println("[apklayer] verified " + checked + " classes (" + dexClasses.size() + " in the DEX files, " + duplicates + " defined twice), " + resources
+        System.out.println("[apklayer] verified " + checked[0] + " classes (" + dexClasses.size() + " in the DEX files, " + duplicates + " defined twice), " + resources
                 + " java resources, " + providers + " service providers in " + (System.currentTimeMillis() - t0) + " ms");
         if (problems.isEmpty()) return;
         for (String p : problems.subList(0, Math.min(SHOWN, problems.size()))) System.out.println("[apklayer] verify: " + p);
         if (problems.size() > SHOWN) System.out.println("[apklayer] verify: ... and " + (problems.size() - SHOWN) + " more");
         System.exit(1);
+    }
+
+    private record Checked(String name, String problem) {}
+
+    /** One jar entry's structural check (on OrderedWork's pool). */
+    private static Checked check(JarFile in, JarEntry e) {
+        String n = e.getName();
+        try (InputStream is = in.getInputStream(e)) {
+            ClassReader r = new ClassReader(is.readAllBytes());
+            if (!(r.getClassName() + ".class").equals(n)) throw new IllegalStateException("entry holds class " + r.getClassName());
+            r.accept(new CheckClassAdapter(null, false), 0);
+            return new Checked(r.getClassName(), null);
+        } catch (Exception | LinkageError bad) {
+            return new Checked(null, "class " + n + " fails the structural check: " + bad);
+        }
     }
 
     /** What a class loader serves from the APK: not the DEX, the Android resources and manifest, native libraries, assets or the signature. */

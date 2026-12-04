@@ -108,7 +108,7 @@ public final class DenyInstrument {
     }
 
     /** True if the call lands on the framework's Context method (not on a method the app declares). */
-    private boolean isFrameworkContextCall(String owner, String name, String desc) {
+    private synchronized boolean isFrameworkContextCall(String owner, String name, String desc) {  // the one state transform writes (main's pool)
         String c = sourceName(owner);
         java.util.Set<String> seen = new java.util.HashSet<>();
         while (c != null && seen.add(c)) {
@@ -195,8 +195,8 @@ public final class DenyInstrument {
         return runtimeName;
     }
 
-    /** Exactly the installed-jar postprocessing for one lazy class. Callers serialize per session:
-     * the CLI is sequential and the dynamic loader holds its own shadow lock. */
+    /** Exactly the installed-jar postprocessing for one lazy class. Safe on several threads once every class of the session is added
+     * (the CLI's pool; the dynamic loader holds its own shadow lock). */
     public byte[] transform(byte[] bytes) {
         boolean relocate = !JAVA_OWN.isEmpty();
         ClassReader cr = new ClassReader(bytes);
@@ -335,19 +335,19 @@ public final class DenyInstrument {
         }
         try (JarFile in = new JarFile(args[0]);
              JarOutputStream out = new JarOutputStream(new BufferedOutputStream(new FileOutputStream(args[1])))) {
-            int count = 0;
-            for (JarEntry entry : Collections.list(in.entries())) {
-                if (!entry.getName().endsWith(".class")) continue;
+            java.util.List<JarEntry> classes = Collections.list(in.entries()).stream().filter(e -> e.getName().endsWith(".class")).toList();
+            OrderedWork.forEach(classes, entry -> {
                 byte[] bytes;
                 try (InputStream input = in.getInputStream(entry)) { bytes = input.readAllBytes(); }
                 String name = entry.getName();
                 name = transformer.mappedName(name.substring(0, name.length() - 6)) + ".class";
-                out.putNextEntry(new JarEntry(name));
-                out.write(transformer.transform(bytes));
+                return java.util.Map.entry(name, transformer.transform(bytes));
+            }, done -> {
+                out.putNextEntry(new JarEntry(done.getKey()));
+                out.write(done.getValue());
                 out.closeEntry();
-                count++;
-            }
-            System.out.println("[apklayer] DoNotInstrument stamped on " + count + " classes"
+            });
+            System.out.println("[apklayer] DoNotInstrument stamped on " + classes.size() + " classes"
                     + (transformer.JAVA_OWN.isEmpty() ? "" : " (" + transformer.JAVA_OWN.size() + " java.* classes relocated)"));
         }
     }
