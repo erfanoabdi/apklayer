@@ -80,6 +80,23 @@ void window_output(const struct window *w, int *px_w, int *px_h, int *scale)
         if (outs[i].o == w->out && outs[i].w > 0) { *px_w = outs[i].w; *px_h = outs[i].h; *scale = (outs[i].scale > 0 ? outs[i].scale : 1) * 100; }
 }
 
+/* wl_surface.enter and leave. A window across two monitors is on both: leaving the one it entered last (dragged back before it left the other)
+ * leaves it on the other, not on none, which fell back to the largest monitor's size, scale and refresh rate. */
+void window_output_changed(struct window *w, struct wl_output *o, int entered)
+{
+    for (int i = 0; i < MAX_OUTPUTS; i++)
+        if (outs[i].o == o) w->outputs = entered ? w->outputs | 1u << i : w->outputs & ~(1u << i);
+    if (entered) w->out = o;
+    else if (w->out != o) return;
+    else {
+        w->out = NULL;
+        for (int i = 0; i < MAX_OUTPUTS && !w->out; i++)
+            if (w->outputs & 1u << i) w->out = outs[i].o;
+    }
+    if (w->out) window_display_changed(w);  /* on none (minimized): the app keeps its screen until the window is shown again */
+    display_refresh_changed();
+}
+
 /* Test input: the compositor says w entered the index-th live output (wl_surface.enter), -1 it left them all. 0 done, -2 no such output. */
 int window_output_inject(struct window *w, int index)
 {
@@ -88,6 +105,8 @@ int window_output_inject(struct window *w, int index)
         if (outs[i].o && n++ == index) o = outs[i].o;
     if (index >= 0 && !o) return -2;
     w->out = o;
+    w->outputs = 0;
+    for (int i = 0; i < MAX_OUTPUTS && o; i++) if (outs[i].o == o) w->outputs = 1u << i;
     window_display_changed(w);
     display_refresh_changed();
     return 0;
@@ -179,7 +198,10 @@ static void registry_rm(void *d, struct wl_registry *r, uint32_t n)
     (void)d; (void)r;
     for (int i = 0; i < MAX_OUTPUTS; i++)
         if (outs[i].o && outs[i].name == n) {
-            for (int k = 0; k < MAX_WINDOWS; k++) if (windows[k].out == outs[i].o) windows[k].out = NULL;  /* no dangling proxy (its address may be reused) */
+            for (int k = 0; k < MAX_WINDOWS; k++) {
+                windows[k].outputs &= ~(1u << i);
+                if (windows[k].out == outs[i].o) windows[k].out = NULL;  /* no dangling proxy (its address may be reused) */
+            }
             wl_output_destroy(outs[i].o);
             outs[i] = (struct out){ 0 };
             outputs_changed();

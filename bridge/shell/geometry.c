@@ -208,9 +208,9 @@ static const struct xdg_toplevel_listener top_listener = { .configure = top_conf
 
 /* The surface moved to another output (wl_surface.enter/leave): its size and scale are the app's screen. */
 static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
-{ (void)s; struct window *w = d; w->out = o; window_display_changed(w); display_refresh_changed(); }
+{ (void)s; window_output_changed(d, o, 1); }
 static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
-{ (void)s; struct window *w = d; if (w->out == o) { w->out = NULL; display_refresh_changed(); } }
+{ (void)s; window_output_changed(d, o, 0); }
 static const struct wl_surface_listener surf_listener = { surf_enter, surf_leave };
 
 /* The compositor prefers another scale for the window (pref: percent, 0 = follow the outputs): the bars redraw, the app re-renders. */

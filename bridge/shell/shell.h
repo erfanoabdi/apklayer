@@ -158,6 +158,7 @@ struct window {
     int id, w, h, configured;   /* w,h: pixels of the shown buffer */
     int scale;                  /* percent: buffer pixels per logical pixel of what is shown (logs), set by window_layout */
     int shown_lw;               /* the logical width those w pixels are shown at (window_px), 0 = no layout yet */
+    unsigned outputs;           /* the outputs the surface is on (wl_surface.enter/leave), a bit per registry.c slot */
     int pref_scale120;          /* the same in 120ths as the compositor sent it (0 = unknown): the buffer the compositor expects is round(logical * this / 120) */
     int sharpl;                    /* the app's render-sharpness (DMABUF_FRAME flags bits 11-13: 0 default, 1 off, 2 low, 3 medium, 4 high) */
     int pref_scale;             /* percent: the compositor's preferred scale for this surface (wp_fractional_scale_v1), 0 = output_scale */
@@ -261,6 +262,7 @@ extern int output_mode_w, output_mode_h;  /* logical size of the largest output,
 extern int output_scale;                  /* percent: the largest integer wl_output scale (fallback without wp_fractional_scale_v1) */
 extern int output_px_w, output_px_h, output_mm_w, output_mm_h;  /* the largest output's mode in pixels and its physical size (0: unknown) */
 void window_output(const struct window *w, int *px_w, int *px_h, int *scale);
+void window_output_changed(struct window *w, struct wl_output *o, int entered);  /* registry.c: wl_surface.enter and leave */
 int window_output_inject(struct window *w, int index);  /* registry.c, test input: the surface enters the index-th output (-1: none) */  /* registry.c: the output w is on, else the largest */
 extern struct window windows[MAX_WINDOWS];
 extern struct window *pointer_focus, *keyboard_focus;
