@@ -26,3 +26,15 @@ with `git apply --check` in order. **No berberis library has been built or run w
 | 0259 | guest map shadow scanned and cleared a 64-page word at a time | `BERBERIS_SHADOW_WORDS=off` (`berberis.shadow_words`) | real file and its test on the host (gtest shim): 32 GiB scan 6 ms -> 0.1-0.3 ms, clear 14 ms -> 0.2-0.3 ms |
 | 0260 | proxy libc free check: arena heaps in a direct-mapped table, not a 64-entry list (module `libberberis_proxy_libc`) | `BERBERIS_ARENA_TABLE=off` | lookup cut out on the host: 96 heaps 395 ns -> 4 ns per check, no more mincore |
 | 0261 | arm64 guest: a thread reaching a pc under translation interprets a block instead of spinning | `BERBERIS_TRANSLATING_INTERP=off` (`berberis.translating_interp`) | only the new file compiled; not run, not measured |
+
+## 0262 on: translation and translated-code overhead, device library UNBUILT
+
+Made against the build server's working tree of 2026-12-04 (build 37 + 0258-0261); `git apply --check` and apply in number order on a fresh
+copy of the server's `cpu_emulation/{backend,heavy_optimizer,lite_translator}`. The device library was not built and nothing was built on
+the server. Tests ran in a host test binary linked on the NVIDIA PC from the server's static libraries (clang r596125, the server's flags)
+with the lite translator, heavy optimizer, backend and arm64 runtime sources of this tree recompiled: unchanged relink 4359 tests, 70
+failures; with 0262-0264 4369 tests, the same 70 failures, none new.
+
+| Patch | Change | Switch | Measured (Ryzen 5 5600, host binary) |
+|---|---|---|---|
+| 0262 | lite (default tier): in-region loops keep the mapped vector registers in XMM across the back edge | `BERBERIS_LITE_XMM_LOOP=off` (`berberis.lite_xmm_loop`) | DigitalisBench neon, lite-translate-or-interpret: 2008 -> 3157 Mips; int, mem, fp, syscall unchanged |

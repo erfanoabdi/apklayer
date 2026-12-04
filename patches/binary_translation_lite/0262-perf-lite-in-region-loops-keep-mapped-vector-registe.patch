@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 21:33:10 +0100
+Subject: [PATCH 262/264] perf: lite in-region loops keep mapped vector
+ registers in XMM over the back edge (device library UNBUILT)
+
+The lite translator (the default tier) maps guest vector registers to host XMM registers, but an
+in-region loop stored every dirty one to ThreadState before the jump back and the body loaded
+them again, on every iteration. The loop head now loads the set that was valid at the back edge
+once, the jump back keeps it in the registers, and only the exits and recovery stubs store (the
+head's dirty set is part of the translation state there, as for the general registers). A back
+edge brings whatever state it has to the head's: stores what the head takes as current in
+ThreadState, loads what the head wants valid.
+BERBERIS_LITE_XMM_LOOP=off (berberis.lite_xmm_loop) restores the old back edge.
+
+Checked in a host test binary linked on a developer PC from the build server's static libraries
+with this tree's lite translator, runtime and heavy sources recompiled (clang r596125, the
+server's flags): 4367 tests, the same 70 failures as the unchanged relink, none new; the 8 new
+Arm64LiteXmmLoopTest cases pass, also with the random-loop case at 40000 loops.
+DigitalisBench neon, lite-translate-or-interpret, Ryzen 5 5600, 5 runs: 2009 -> 3156 Mips
+(switch off: 2008); int, mem, fp, branch, call, syscall unchanged.
+The device library was not built; no app or game was run with it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../lite_translate_region_xmm_loop_tests.cc   | 280 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        |   8 +-
+ .../arm64_to_x86_64/lite_translator.h         |   9 +
+ .../lite_translator_simd_map.inc              |  37 ++-
+ .../lite_translator/lite_translate_region.h   |  12 +
+ 6 files changed, 343 insertions(+), 4 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 5722c41..783c7f5 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -100,6 +100,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc",  // apklayer patch (counterprologue)
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc",  // apklayer patch (xmmloop)
+         "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
+         "arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc",  // apklayer patch (r11 fpneon)
+         "arm64_to_x86_64/lite_translate_region_provenance_tests.cc",  // apklayer patch (0133)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
+new file mode 100644
+index 0000000..2606251
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc
+@@ -0,0 +1,280 @@
++// apklayer patch (xmmloop): mapped guest vector registers carried over the back edge of an in-region loop (berberis.lite_xmm_loop,
++// lite_translator_simd_map.inc). Each case runs the same guest loop without the XMM mapping and with it, the carry on and off, and
++// compares every guest register and memory byte: after the whole loop, after a fault in a later iteration and after a pending-signal
++// exit on the back edge.
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <random>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/test_utils/recovery_for_test.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t LdrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3DC00000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrQ(unsigned rt, unsigned rn, unsigned off) { return 0x3D800000u | ((off / 16) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrD(unsigned rt, unsigned rn, unsigned off) { return 0xFD400000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t StrD(unsigned rt, unsigned rn, unsigned off) { return 0xFD000000u | ((off / 8) << 10) | (rn << 5) | rt; }
++constexpr uint32_t LdrS(unsigned rt, unsigned rn, unsigned off) { return 0xBD400000u | ((off / 4) << 10) | (rn << 5) | rt; }
++constexpr uint32_t PairImm(int off) { return (static_cast<uint32_t>(off / 16) & 0x7Fu) << 15; }
++constexpr uint32_t LdpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD400000u | PairImm(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t StpQ(unsigned rt, unsigned rt2, unsigned rn, int off) { return 0xAD000000u | PairImm(off) | (rt2 << 10) | (rn << 5) | rt; }
++constexpr uint32_t Rrr(uint32_t base, unsigned rd, unsigned rn, unsigned rm) { return base | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t kAddV4S = 0x4EA08400u, kEorV = 0x6E201C00u, kFaddV4S = 0x4E20D400u, kFmlaV4S = 0x4E20CC00u, kBsl = 0x6E601C00u;
++// Not emitted on the mapped registers: their handlers read and write ThreadState behind the fence.
++constexpr uint32_t kFmlsV4S = 0x4EA0CC00u, kTbl = 0x4E000000u, kUmaxV4S = 0x6EA06400u;
++constexpr uint32_t kFaddS = 0x1E202800u, kFmaddS = 0x1F000000u;
++constexpr uint32_t kAddX0X0Imm32 = 0x91008000u;  // add x0, x0, #32
++constexpr uint32_t kSubsX3X3Imm1 = 0xF1000463u;
++constexpr uint32_t BneBack(uint32_t insns) { return 0x54000001u | (((0x80000u - insns) & 0x7ffffu) << 5); }
++constexpr uint32_t CbzForwardX(unsigned rt, uint32_t insns) { return 0xB4000000u | (insns << 5) | rt; }
++
++static_assert(Rrr(kFmlaV4S, 0, 1, 2) == 0x4E22CC20u);
++
++constexpr GuestAddr kAnyExit = 1;  // Run: the region may leave through any of its exits
++
++uintptr_t g_recovery_rip;
++
++void RecoverySegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  g_recovery_rip = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++// Source data with two readable pages followed by an unreadable one, and a writable destination.
++class Arm64LiteXmmLoopTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = RecoverySegvHandler;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    page_ = sysconf(_SC_PAGESIZE);
++    src_ = static_cast<uint8_t*>(mmap(nullptr, 3 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(src_, MAP_FAILED);
++    std::mt19937 random(7);
++    for (size_t i = 0; i < 2 * page_; i++) src_[i] = static_cast<uint8_t>(random());
++    ASSERT_EQ(mprotect(src_ + 2 * page_, page_, PROT_NONE), 0);
++  }
++  void TearDown() override {
++    munmap(src_, 3 * page_);
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++  }
++
++  struct Result {
++    ThreadState state{};
++    std::vector<uint8_t> memory;
++    bool faulted = false;
++    size_t code_size = 0;
++  };
++
++  // x0 = source + offset, x2 = destination, x3 = iterations, x4 = x4. stop 0: the region's end.
++  using Ptr = std::unique_ptr<Result>;  // ThreadState cannot be copied
++
++  Ptr Run(const std::vector<uint32_t>& code, uint32_t xmm_set, bool carry, size_t offset, uint64_t iterations,
++             uint64_t x4 = 1, GuestAddr stop = 0, bool pending_signal = false) {
++    Ptr result = std::make_unique<Result>();
++    Result& r = *result;
++    r.memory.assign(1024, 0xEE);
++    for (unsigned v = 0; v < 32; v++) {
++      uint32_t lanes[4];
++      for (unsigned i = 0; i < 4; i++) lanes[i] = 0x3F800000u + v * 0x10000u + i * 0x100u;
++      std::memcpy(&r.state.cpu.v[v], lanes, 16);
++    }
++    r.state.cpu.x[0] = ToGuestAddr(src_) + offset;
++    r.state.cpu.x[2] = ToGuestAddr(r.memory.data());
++    r.state.cpu.x[3] = iterations;
++    r.state.cpu.x[4] = x4;
++    GuestAddr start = ToGuestAddr(code.data());
++    r.state.cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, end] = TryLiteTranslateRegion(start,
++                                                 &machine_code,
++                                                 LiteTranslateParams{
++                                                     .end_pc = start + code.size() * 4,
++                                                     .allow_dispatch = false,
++                                                     .allow_in_region_loops = true,
++                                                     .enable_xmm_map = xmm_set != 0,
++                                                     .xmm_map_force = xmm_set,
++                                                     .enable_xmm_loop = carry,
++                                                     .enable_xmm_alu = true,
++                                                     .enable_xmm_scalar = scalar_,
++                                                     .lite_bulk_mem = false,  // it merges differently around mapped registers: other join points
++                                                 });
++    EXPECT_TRUE(success);
++    if (!success) return result;
++    r.code_size = machine_code.install_size();
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    if (pending_signal) r.state.pending_signals_status = kPendingSignalsPresent;
++    g_recovery_rip = 0;
++    GuestAddr expected = stop != 0 && stop != kAnyExit ? stop : end;
++    TestingRunGeneratedCode(&r.state, AsHostCode(host_code), expected);
++    if (stop != kAnyExit) EXPECT_EQ(r.state.cpu.insn_addr, expected);
++    r.faulted = g_recovery_rip != 0;
++    return result;
++  }
++
++  static void ExpectSame(const Result& a, const Result& b, const char* what) {
++    for (unsigned v = 0; v < 32; v++) EXPECT_EQ(std::memcmp(&a.state.cpu.v[v], &b.state.cpu.v[v], 16), 0) << what << ": v" << v;
++    for (unsigned x = 0; x < 31; x++) {
++      if (x != 2) EXPECT_EQ(a.state.cpu.x[x], b.state.cpu.x[x]) << what << ": x" << x;
++    }
++    EXPECT_EQ(a.state.cpu.x[2] - ToGuestAddr(a.memory.data()), b.state.cpu.x[2] - ToGuestAddr(b.memory.data())) << what << ": x2";
++    EXPECT_EQ(a.state.cpu.flags, b.state.cpu.flags) << what;
++    EXPECT_EQ(a.memory, b.memory) << what << ": memory";
++    EXPECT_EQ(a.faulted, b.faulted) << what;
++    EXPECT_EQ(a.state.cpu.insn_addr, b.state.cpu.insn_addr) << what << ": exit pc";
++  }
++
++  void Check(const std::vector<uint32_t>& code, uint32_t set, size_t offset, uint64_t iterations, uint64_t x4 = 1, GuestAddr stop = 0,
++             bool pending_signal = false) {
++    Ptr plain = Run(code, 0, false, offset, iterations, x4, stop, pending_signal);
++    Ptr old_way = Run(code, set, false, offset, iterations, x4, stop, pending_signal);
++    Ptr carried = Run(code, set, true, offset, iterations, x4, stop, pending_signal);
++    ExpectSame(*old_way, *plain, "carry off");
++    ExpectSame(*carried, *plain, "carry on");
++  }
++
++  bool scalar_ = false;  // the scalar S forms on the mapped registers too (berberis.lite_xmm_scalar)
++  struct sigaction old_sa_ = {};
++  uint8_t* src_ = nullptr;
++  size_t page_ = 0;
++};
++
++// v1 accumulates, v2 is only read, v0 is reloaded each iteration, v3 is stored.
++const std::vector<uint32_t> kAccumulate = {
++    LdrQ(0, 0, 0), Rrr(kFmlaV4S, 1, 0, 2), Rrr(kAddV4S, 3, 1, 0), StrQ(3, 2, 0), kAddX0X0Imm32, kSubsX3X3Imm1, BneBack(6),
++};
++
++TEST_F(Arm64LiteXmmLoopTest, AccumulatorLoop) {
++  for (uint32_t set : {0xFu, 0x2u, 0x9u}) {
++    for (uint64_t iterations : {1u, 2u, 17u}) Check(kAccumulate, set, 0, iterations);
++  }
++}
++
++TEST_F(Arm64LiteXmmLoopTest, CarryChangesTheCode) {
++  EXPECT_NE(Run(kAccumulate, 0xF, true, 0, 3)->code_size, Run(kAccumulate, 0xF, false, 0, 3)->code_size);
++}
++
++// The load of the fourth iteration faults before v0 is redefined: the accumulator and the values of the third iteration are in ThreadState.
++TEST_F(Arm64LiteXmmLoopTest, FaultInALaterIteration) {
++  GuestAddr load = ToGuestAddr(kAccumulate.data());
++  Check(kAccumulate, 0xF, 2 * page_ - 3 * 32, 10, 1, load);
++  EXPECT_TRUE(Run(kAccumulate, 0xF, true, 2 * page_ - 3 * 32, 10, 1, load)->faulted);
++}
++
++// A pending signal leaves the loop at the first back edge.
++TEST_F(Arm64LiteXmmLoopTest, PendingSignalOnTheBackEdge) {
++  Check(kAccumulate, 0xF, 0, 10, 1, ToGuestAddr(kAccumulate.data()), true);
++}
++
++// Handlers behind the fence read dirty carried registers (FMLS, TBL) and overwrite carried ones (v1, v4): the back edge reloads.
++TEST_F(Arm64LiteXmmLoopTest, HandlersInsideTheLoop) {
++  std::vector<uint32_t> code = {
++      Rrr(kFaddV4S, 4, 4, 1), LdrQ(0, 0, 0), Rrr(kFmlsV4S, 1, 0, 2), Rrr(kTbl, 4, 4, 0), Rrr(kEorV, 5, 5, 4),
++      Rrr(kUmaxV4S, 2, 2, 0), kAddX0X0Imm32, kSubsX3X3Imm1,          BneBack(8),
++  };
++  for (uint32_t set : {0x37u, 0x12u}) {
++    for (uint64_t iterations : {1u, 2u, 9u}) Check(code, set, 0, iterations);
++  }
++}
++
++// A forward branch inside the loop: the join and the cold edge see the carried state.
++TEST_F(Arm64LiteXmmLoopTest, ForwardBranchInsideTheLoop) {
++  std::vector<uint32_t> code = {
++      Rrr(kAddV4S, 1, 1, 2), CbzForwardX(4, 3), LdrQ(2, 0, 0), Rrr(kEorV, 1, 1, 2), kAddX0X0Imm32, kSubsX3X3Imm1, BneBack(6),
++  };
++  for (uint64_t x4 : {0u, 1u}) Check(code, 0x6, 0, 7, x4);
++}
++
++// Random loop bodies over v0..v7 with loads from the source, stores to the destination, mapped and unmapped vector forms and forward
++// branches.
++TEST_F(Arm64LiteXmmLoopTest, RandomLoops) {
++  std::mt19937 random(20261204);
++  auto pick = [&](unsigned n) { return static_cast<unsigned>(random() % n); };
++  for (unsigned n = 0; n < 1500; n++) {
++    scalar_ = n % 2 != 0;
++    std::vector<uint32_t> code;
++    const unsigned length = 2 + pick(10);
++    while (code.size() < length) {
++      const unsigned d = pick(8), a = pick(8), b = pick(8), off = pick(2) * 16;
++      switch (pick(18)) {
++        case 15: code.push_back(Rrr(kFaddS, d, a, b)); break;
++        case 16: code.push_back(Rrr(kFmaddS, d, a, b) | (pick(8) << 10)); break;
++        case 0: code.push_back(LdrQ(d, 0, off)); break;
++        case 1: code.push_back(LdrD(d, 0, off)); break;
++        case 2: code.push_back(LdrS(d, 0, off)); break;
++        case 3: code.push_back(LdpQ(d, (d + 1) % 8, 0, 0)); break;
++        case 4: code.push_back(StrQ(d, 2, off)); break;
++        case 5: code.push_back(StrD(d, 2, off)); break;
++        case 6: code.push_back(StpQ(d, a, 2, 32)); break;
++        case 7: code.push_back(Rrr(kAddV4S, d, a, b)); break;
++        case 8: code.push_back(Rrr(kEorV, d, a, b)); break;
++        case 9: code.push_back(Rrr(kFaddV4S, d, a, b)); break;
++        case 10: code.push_back(Rrr(kFmlaV4S, d, a, b)); break;
++        case 11: code.push_back(Rrr(kBsl, d, a, b)); break;
++        case 12: code.push_back(Rrr(kFmlsV4S, d, a, b)); break;
++        case 13: code.push_back(Rrr(kTbl, d, a, b)); break;
++        case 14: code.push_back(Rrr(kUmaxV4S, d, a, b)); break;
++        default: code.push_back(CbzForwardX(4 + pick(2), 1 + pick(2))); break;
++      }
++    }
++    code.push_back(Rrr(kEorV, 7, 7, pick(8)));
++    code.push_back(Rrr(kEorV, 6, 6, pick(8)));
++    code.push_back(kAddX0X0Imm32);
++    code.push_back(kSubsX3X3Imm1);
++    code.push_back(BneBack(static_cast<uint32_t>(code.size())));
++    const uint32_t set = 1 + pick(255);
++    const uint64_t iterations = 1 + pick(6);
++    const uint64_t x4 = pick(2);
++    Ptr plain = Run(code, 0, false, 0, iterations, x4, kAnyExit);
++    Ptr carried = Run(code, set, true, 0, iterations, x4, kAnyExit);
++    ExpectSame(*carried, *plain, "random");
++    if (HasFailure()) {
++      for (uint32_t w : code) fprintf(stderr, "%08x ", w);
++      fprintf(stderr, "set=%x iterations=%lu x4=%lu\n", set, static_cast<unsigned long>(iterations), static_cast<unsigned long>(x4));
++      return;
++    }
++  }
++}
++
++// A loop whose second load of the third iteration crosses into the unreadable page, after definitions of that iteration: every mapped set.
++TEST_F(Arm64LiteXmmLoopTest, FaultAfterDefinitionsOfTheIteration) {
++  std::vector<uint32_t> code = {
++      Rrr(kFmlaV4S, 1, 2, 3), Rrr(kAddV4S, 2, 2, 1), LdrQ(3, 0, 0),   Rrr(kFmlsV4S, 4, 3, 1), StrQ(4, 2, 0),
++      LdrQ(5, 0, 16),         Rrr(kEorV, 6, 6, 5),   kAddX0X0Imm32,   kSubsX3X3Imm1,          BneBack(9),
++  };
++  for (uint32_t set = 1; set < 128; set++) {
++    // Third iteration: the second load (offset 16) is the first byte past the readable pages.
++    Check(code, set, 2 * page_ - 2 * 32 - 16, 8, 1, ToGuestAddr(&code[5]));
++    if (HasFailure()) return;
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index acfac90..01fffb7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -871,6 +871,7 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+     }
+   }
+   fp_dirty_ = state.fp_dirty;
++  EmitSimdLoopHead(state.simd_valid, state.simd_dirty);  // apklayer patch (xmmloop)
+   // apklayer patch (0124): start the loop body on a 32 byte block, with one multi-byte nop run in front of it (executed once per region entry,
+   // never per iteration), only if at most 24 bytes are needed. CodePool::Add installs every region at a 64 byte aligned address, so an offset
+   // that is a multiple of 32 in the MachineCode is one in memory (a different install path only loses the alignment, never correctness).
+@@ -885,10 +886,11 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+   if (params_.allow_in_region_loops && target == start_pc_ && !crossed_call_) {  // apklayer patch (r9 blcont): no loop across an inlined call
+     saw_self_back_edge_ = true;
++    NoteSimdBackEdge();  // apklayer patch (xmmloop)
+     if (loop_head_ != nullptr && !mapped_after_loop_head_) {
+-      // apklayer patch (0125): the loop head assumes no mapped SIMD register is valid (nothing is loaded before it), so the dirty ones are
+-      // stored before the jump back. The stores change no translation state; the exit below stores them again on the signal path.
+-      EmitStoreSimdDirty(simd_dirty_);
++      // apklayer patch (0125, xmmloop): the mapped SIMD registers get the state the loop head assumes. This changes no translation state;
++      // the exit below stores the dirty ones on the signal path.
++      EmitSimdBackEdge();
+       // apklayer patch (0130): the loop head expects real values in the mapped registers; write the lazy constants on this path only.
+       EmitLazyConstsForJump();
+       // Same check as the dispatch's (EmitDirectDispatch): with a signal
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 0e5bd80..e5092a1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -774,6 +774,8 @@ class LiteTranslator {
+     std::bitset<kNumSlots> mapped;
+     std::bitset<kNumSlots> modified;
+     bool fp_dirty = false;
++    uint32_t simd_valid = 0;  // apklayer patch (xmmloop): the mapped vector registers the back edge keeps in their XMM registers
++    uint32_t simd_dirty = 0;  // apklayer patch (xmmloop): those among them that ThreadState may lag behind at the loop head
+   };
+ 
+   [[nodiscard]] bool saw_self_back_edge() const { return saw_self_back_edge_; }
+@@ -785,6 +787,8 @@ class LiteTranslator {
+     }
+     state.modified = ModifiedMappedRegs() | modified_before_calls_;  // apklayer patch (r9 blcont): what the stores at inlined calls cleared
+     state.fp_dirty = fp_dirty_;
++    state.simd_valid = back_edge_simd_valid_;  // apklayer patch (xmmloop)
++    state.simd_dirty = back_edge_simd_dirty_;
+     return state;
+   }
+ 
+@@ -1647,6 +1651,11 @@ class LiteTranslator {
+   unsigned simd_mapped_count_ = 0;
+   uint32_t simd_valid_ = 0;
+   uint32_t simd_dirty_ = 0;
++  // apklayer patch (xmmloop): what the loop head assumes (looping pass) and what the back edge had (first pass).
++  uint32_t loop_simd_valid_ = 0;
++  uint32_t loop_simd_dirty_ = 0;
++  uint32_t back_edge_simd_valid_ = 0;
++  uint32_t back_edge_simd_dirty_ = 0;
+   // apklayer patch (0123): cold exits deferred by AddColdExit.
+   struct ColdExit {
+     Assembler::Label* label;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+index a73ad75..28ce1ce 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+@@ -9,7 +9,7 @@
+  *   dirty: valid and newer than ThreadState (the value was loaded straight into the XMM, memory was not written).
+  * Loads are lazy: no code at region entry; a mapping becomes valid at the first mapped load. Dirty registers are stored at every exit and
+  * recovery stub (StoreMappedRegs / EmitRecoveryExits) next to the mapped general registers; a store does not change the state, as for the
+- * general registers.
++ * general registers. An in-region loop carries the copies over its back edge (apklayer patch (xmmloop), see EmitSimdLoopHead).
+  *
+  * The handlers (hundreds of them) keep reading and writing ThreadState, so around each guest instruction:
+  *   - TryMappedSimd translates LDR/STR Q/D/S (unsigned offset) and LDP/STP Q/D (signed offset) of mapped registers itself, on the XMM;
+@@ -62,6 +62,41 @@
+     simd_dirty_ |= 1u << v;
+   }
+ 
++  // apklayer patch (xmmloop): the mapped registers across the back edge of an in-region loop. The loop head assumes: every register of
++  // loop_simd_valid_ is in its XMM, ThreadState may be stale for those of loop_simd_dirty_ and is current for all others. The region entry
++  // establishes it (EmitSimdLoopHead loads from ThreadState) and so does every jump back (EmitSimdBackEdge), whatever the state there:
++  // a register the head takes as current in ThreadState but that is dirty is stored, one the head wants valid but that is not is loaded.
++  // Both sets are empty with berberis.lite_xmm_loop=off: then the back edge stores every dirty register and nothing is loaded.
++
++  // At a back edge: remembers what is valid and dirty there (the first pass; CaptureLoopEntryState hands it to the looping pass).
++  void NoteSimdBackEdge() {
++    if (!params_.enable_xmm_loop) return;
++    back_edge_simd_valid_ = simd_valid_;
++    back_edge_simd_dirty_ = simd_dirty_;
++  }
++
++  // Before the loop head is bound.
++  void EmitSimdLoopHead(uint32_t valid, uint32_t dirty) {
++    EmitLoadSimd(valid);
++    simd_valid_ = loop_simd_valid_ = valid;
++    simd_dirty_ = loop_simd_dirty_ = dirty & valid;
++  }
++
++  // Before the jump to the loop head. Changes no state: the signal exit behind the jump stores from the same state, and what is loaded here
++  // is a copy of ThreadState that the exit does not need.
++  void EmitSimdBackEdge() {
++    EmitStoreSimdDirty(simd_dirty_ & ~loop_simd_dirty_);
++    EmitLoadSimd(loop_simd_valid_ & ~simd_valid_);
++  }
++
++  void EmitLoadSimd(uint32_t mask) {
++    for (unsigned v = 0; v < 32; v++) {
++      if (((mask >> v) & 1u) != 0 && SimdMapped(v)) {
++        as_.Movdqu(SimdMappedReg(v), {.base = Assembler::rbp, .disp = VRegOffset(v)});
++      }
++    }
++  }
++
+   // Driver hook, before the decoder runs an instruction that TryMappedSimd did not take (see the model above).
+   void SimdFence(uint32_t w) {
+     if (!SimdMapActive()) return;
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 9eb334c..a4e20cb 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -87,6 +87,17 @@ inline bool LiteXmmMapEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (xmmloop): an in-region loop keeps the mapped vector registers in their XMM registers across the back edge (loaded once before
++// the loop head; stored by the exits and recovery stubs only) unless berberis.lite_xmm_loop=off (env BERBERIS_LITE_XMM_LOOP=off): then the
++// back edge stores every dirty one and the body loads them again, as before.
++inline bool LiteXmmLoopEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_LOOP", "berberis.lite_xmm_loop");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // apklayer patch (0135): forward branch exits whose target the translation reaches in the same region become joins (arm64_to_x86_64/
+ // lite_translator_join.inc) unless berberis.lite_region_join=off (env BERBERIS_LITE_REGION_JOIN=off).
+ inline bool LiteRegionJoinEnabled() {
+@@ -377,6 +388,7 @@ struct LiteTranslateParams {
+   bool enable_xmm_map = LiteXmmMapEnabled();
+   uint32_t xmm_map_force = 0;
+   uint32_t xmm_map_mask = 0;
++  bool enable_xmm_loop = LiteXmmLoopEnabled();  // apklayer patch (xmmloop)
+   // apklayer patch (0178): choose the permanently mapped guest general registers by use count. gp_plan_force (tests) is the plan (bit r = x
+   // register r, bit 31 = SP) instead of PlanGpMap's choice; gp_plan_mask is the plan the passes use (set by TryLiteTranslateRegion, 0 = none).
+   bool enable_gp_plan = LiteRegAssignEnabled();
+-- 
+2.43.0
+

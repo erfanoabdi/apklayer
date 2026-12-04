@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: berberis 0262-0264: vector loops in the lite tier, heavy compile time (branch perf2/bt-translate, device library UNBUILT)
+- Checked in a host test binary relinked on the NVIDIA PC from the server's static libraries (server tree read and copied only, nothing built or written there): unchanged 4359 tests / 70 failures, with 0262-0264 4369 / the same 70. No device library, app or game run.
+- 0262, lite loops keep mapped vector registers in XMM over the back edge (`BERBERIS_LITE_XMM_LOOP=off`): DigitalisBench neon 2008 -> 3157 Mips (lite-translate-or-interpret, Ryzen 5 5600).
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
