@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Release v0.5.10 (hot release)
+- GApps: a startService from inside onStartCommand is posted (Play services' `:persistent` StackOverflowError). Mouse: wheel through the window's dispatch, cursor position of mouse events (wheel and hover reach child views), right/middle/forward buttons, pointer capture; left click stays a finger. Runtime bundle unchanged: 0.5.9, prebuilts 3c0ea154 (tag `prebuilts-v0.5.10`).
+- Tested only as in the entries below (mp100, 15 of 15 scripted mouse checks); the test groups were not run, and the compositor's lock with a real mouse is unchecked.
+
 ## 2026-12-04: Mouse build installed on mp100's default instance (owner)
 - `/usr/lib/apklayer/bridge/shell/apklayer-shell` replaced (stripped build of this tree made on the NVIDIA PC; packaged one kept as `apklayer-shell.orig-0.5.9`); `runtime/0.5.9/aosp/host-classes.jar` -> `host-classes.apklayer-mousefix.jar` (with the onStartCommand fix). After a restart of the instance the new shell runs, stack and binder are up, no class or overflow errors in the logs (about 40 s). An apt upgrade or reinstall of apklayer replaces the shell.
 - Back: `sudo cp -a /usr/lib/apklayer/bridge/shell/apklayer-shell.orig-0.5.9 /usr/lib/apklayer/bridge/shell/apklayer-shell`, `ln -sfn /usr/lib/apklayer/native/aosp/host-classes.jar ~/.local/share/apklayer/runtime/0.5.9/aosp/host-classes.jar`, restart `apklayer-instance@default`.
