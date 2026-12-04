@@ -32,7 +32,7 @@ static void send_mouse(struct window *w, int32_t kind, int32_t a, int32_t b, int
 void pointer_send_button(struct window *w, uint32_t button, int pressed, int x, int y)
 {
     window_to_app(w, &x, &y);
-    send_mouse(w, MOUSE_BUTTON, (int32_t)button, pressed, x * w->scale / 100, y * w->scale / 100);
+    send_mouse(w, MOUSE_BUTTON, (int32_t)button, pressed, window_px(w, x), window_px(w, y));
 }
 
 /* Captured motion in 1/100 of a count, + = right/down. */

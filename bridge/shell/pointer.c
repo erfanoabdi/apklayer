@@ -302,7 +302,7 @@ static void ptr_frame(void *d, struct wl_pointer *p)
         if (debug_input) fprintf(stderr, "[shell] scroll v=%.3f h=%.3f notches at %d,%d\n", nv, nh, ptr_x, ptr_y);
         int sx = ptr_x, sy = ptr_y;
         window_to_app(w, &sx, &sy);
-        int32_t v[6] = { W_ID(w), sx * w->scale / 100, sy * w->scale / 100, (int32_t)lround(-nv * 10000), (int32_t)lround(nh * 10000),
+        int32_t v[6] = { W_ID(w), window_px(w, sx), window_px(w, sy), (int32_t)lround(-nv * 10000), (int32_t)lround(nh * 10000),
                          scroll_meta >= 0 ? scroll_meta : (int32_t)kb_android_meta() };
         send_msg(W_TARGET(pointer_focus), MSG_SCROLL, v, 6);
     }

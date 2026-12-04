@@ -28,7 +28,7 @@ static void emit(struct tool *t, int action)
     struct window *w = t->w;
     int x = (int)t->x, y = (int)t->y;
     window_to_app(w, &x, &y);
-    int32_t v[13] = { W_ID(w), action, x * w->scale / 100, y * w->scale / 100, t->type, t->buttons,
+    int32_t v[13] = { W_ID(w), action, window_px(w, x), window_px(w, y), t->type, t->buttons,
                       t->pressure * 10000 / 65535, t->distance * 10000 / 65535,
                       (int32_t)(t->tilt_x * 100), (int32_t)(t->tilt_y * 100), (int32_t)(t->rot * 100), t->slider * 10000 / 65535, t->wheel };
     if (debug_input) fprintf(stderr, "[shell] tablet action %d at %d,%d pressure %d tool %d\n", action, x, y, t->pressure, t->type);

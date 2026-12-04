@@ -10,9 +10,9 @@ static int nav_finger;
 static void send_touch(int action, int finger, wl_fixed_t fx, wl_fixed_t fy)
 {
     if (!touch_window) return;
-    int scale = touch_window->scale, x = wl_fixed_to_int(fx), y = wl_fixed_to_int(fy);
+    int x = wl_fixed_to_int(fx), y = wl_fixed_to_int(fy);
     window_to_app(touch_window, &x, &y);
-    int32_t v[5] = { W_ID(touch_window), action, finger, x * scale / 100, y * scale / 100 };
+    int32_t v[5] = { W_ID(touch_window), action, finger, window_px(touch_window, x), window_px(touch_window, y) };
     send_msg(W_TARGET(touch_window), MSG_TOUCH, v, 5);
 }
 
