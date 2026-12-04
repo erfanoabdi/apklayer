@@ -68,6 +68,15 @@ static void give_back(struct window *w, int buf, const char *why)
 
 static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float sh);
 
+/* 1: a bw x bh buffer is the window's own picture, nothing to resample (ow x oh: the window's pixels). The app sizes its buffers as content size x scale
+ * percent, truncated (vdisplay, AppHost); the compositor rounds content size x 120ths / 120: at 125, 150, 175 or 225 % an odd size is a pixel apart, which
+ * sent every frame of such a window through the whole pass for a 1 px stretch (850x391 @225%: 1912x879 -> 1913x880). A rounded percent (117 %) is more. */
+static int own_pixels(const struct window *w, int bw, int bh, int ow, int oh)
+{
+    int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, s = window_scale(w);
+    return (abs(bw - ow) <= 1 && abs(bh - oh) <= 1) || (bw == lw * s / 100 && bh == lh * s / 100);
+}
+
 static void slot_released(void *data, struct wl_buffer *b)
 {
     struct swin *sw = data;
@@ -345,7 +354,7 @@ int sharpen_win_show(struct window *w, int buf)
          * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. */
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
-        if (ow > 0 && oh > 0 && !(sw->kept[buf].w == ow && sw->kept[buf].h == oh)) {
+        if (ow > 0 && oh > 0 && !own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
             if (sw->pending >= 0 && sw->pending != buf) give_back(w, sw->pending, "replaced while the pass starts");
             sw->pending = buf;
             return 1;
@@ -358,7 +367,7 @@ int sharpen_win_show(struct window *w, int buf)
     }
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
     window_output_px(w, lw, lh, &ow, &oh);
-    if (ow <= 0 || oh <= 0 || (sw->w[buf] == ow && sw->h[buf] == oh)) return 0;  /* the window's own pixels: nothing to resample */
+    if (ow <= 0 || oh <= 0 || own_pixels(w, sw->w[buf], sw->h[buf], ow, oh)) return 0;  /* the window's own pixels: nothing to resample */
     int slot = -1, fresh = 0;
     if (sw->pending >= 0 && sw->pending != buf) {  /* a newer frame replaces the waiting one */
         give_back(w, sw->pending, "replaced before it was drawn");
