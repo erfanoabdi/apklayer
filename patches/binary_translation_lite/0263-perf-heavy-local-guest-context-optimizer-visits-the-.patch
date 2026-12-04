@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 21:35:42 +0100
+Subject: [PATCH 263/264] perf: heavy local guest-context optimizer visits the
+ mapped slots, not all of CPUState (device library UNBUILT)
+
+LocalGuestContextOptimizer keeps one entry per byte of CPUState (816, about 45 KB). It walked all
+of them for every register definition of every instruction and under register pressure, and cleared
+all of them for every basic block (recovery splits make about one block per guest memory access).
+It now lists the offsets that were given a mapping in the block and visits those. Only the lookup
+changes, the emitted code is the same. Only the heavy tier (two-gear) runs this pass.
+BERBERIS_HEAVY_CTX_SLOTS=off (berberis.heavy_ctx_slots) scans the whole map as before.
+
+Checked in a host test binary linked on a developer PC from the build server's static libraries
+with this tree's backend, heavy, lite and runtime sources recompiled: the new
+Arm64HeavyCtxSlots test (600 random regions, same host bytes both ways) passes; a local probe
+over 2687 function entries of the arm64 libicui18n.so gave identical bytes for all and 1490 ->
+1201 ms of HeavyOptimizeRegion thread CPU time over 4 alternating rounds (Ryzen 5 5600).
+The device library was not built; no app or game was run with it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../x86_64/local_guest_context_optimizer.h    | 49 ++++++++++++-
+ .../x86_64/local_guest_context_optimizer.cc   | 42 +++++------
+ .../heavy_optimizer/arm64/Android.bp          |  1 +
+ .../arm64/heavy_ctx_slots_tests.cc            | 70 +++++++++++++++++++
+ 4 files changed, 138 insertions(+), 24 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_ctx_slots_tests.cc
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+index c8322e0..6ed95e6 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+@@ -17,7 +17,11 @@
+ #ifndef BERBERIS_BACKEND_X86_64_LOCAL_GUEST_CONTEXT_OPTIMIZER_H_
+ #define BERBERIS_BACKEND_X86_64_LOCAL_GUEST_CONTEXT_OPTIMIZER_H_
+ 
++#include <atomic>
++#include <bitset>
+ #include <cstddef>
++#include <cstdint>
++#include <cstring>
+ #include <optional>
+ #include <variant>
+ 
+@@ -28,9 +32,24 @@
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (ctxslots): the pass keeps the offsets that may hold a mapping in a list, so the per-register-definition scan, the
++// pressure unmapping and the per-block clear visit those and not all sizeof(CPUState) entries (over a fifth of a heavy translation's
++// cycles went there). The same code comes out. BERBERIS_HEAVY_CTX_SLOTS=off (berberis.heavy_ctx_slots=off) scans the whole map as before.
++inline std::atomic<int> g_heavy_ctx_slots_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyCtxSlotsEnabled() {
++  const int override_value = g_heavy_ctx_slots_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_CTX_SLOTS", "berberis.heavy_ctx_slots");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct OptimizeLocalParams {
+   size_t general_reg_limit = 13;
+   size_t simd_reg_limit = 13;
++  bool use_slot_list = HeavyCtxSlotsEnabled();  // apklayer patch (ctxslots)
+ };
+ 
+ struct PredecessorReg {
+@@ -68,12 +87,14 @@ class LocalGuestContextOptimizer {
+                            RegLifetimeCounter(machine_ir)}),
+         params_(params),
+         global_mappings_(machine_ir->arena()),
+-        offsets_used_reservation_(machine_ir->arena()) {
++        offsets_used_reservation_(machine_ir->arena()),
++        slots_(machine_ir->arena()) {
+     params_.general_reg_limit =
+         machine_ir_->abi() == MachineIR::ABI::kOptimizedEnabled
+             ? (params_.general_reg_limit >= 6 ? params_.general_reg_limit - 6 : 0UL)
+             : params_.general_reg_limit;
+     offsets_used_reservation_.reserve(sizeof(CPUState));
++    slots_.reserve(sizeof(CPUState));
+     global_mappings_.resize(machine_ir->NumBasicBlocks(),
+                             ArenaVector<DispRegMapping>(machine_ir->arena()));
+   }
+@@ -118,6 +139,30 @@ class LocalGuestContextOptimizer {
+   void InvalidateMappingsForDefs(const berberis::MachineInsn* insn);
+ #endif
+   // endregion
++  // apklayer patch (ctxslots): every offset whose mem_reg_map entry may hold a mapping is listed once; a reset entry stays listed until
++  // the next block. Only SetMapping makes an empty entry non-empty.
++  void SetMapping(size_t disp, const MappedRegUsage& usage) {
++    context_map_.mem_reg_map.at(disp) = usage;
++    if (!listed_[disp]) {
++      listed_.set(disp);
++      slots_.push_back(static_cast<uint32_t>(disp));
++    }
++  }
++  template <typename Visit>
++  void ForEachMapping(Visit visit) {
++    MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
++    if (params_.use_slot_list) {
++      for (uint32_t disp : slots_) visit(mem_reg_map[disp]);
++    } else {
++      for (auto& mapping : mem_reg_map) visit(mapping);
++    }
++  }
++  void ClearMappings() {
++    ForEachMapping([](std::optional<MappedRegUsage>& mapping) { mapping = std::nullopt; });
++    slots_.clear();
++    listed_.reset();
++  }
++
+   // apklayer patch (0078): the mappings and pending stores an access to the CPU state overlaps, by byte range.
+   void InvalidateOverlappingSlots(const berberis::MachineInsn* insn);
+ 
+@@ -129,6 +174,8 @@ class LocalGuestContextOptimizer {
+   ArenaVector<ArenaVector<DispRegMapping>> global_mappings_;
+   // Kept as member variable as optimization to prevent reallocations.
+   ArenaVector<uint32_t> offsets_used_reservation_;
++  ArenaVector<uint32_t> slots_;  // apklayer patch (ctxslots)
++  std::bitset<sizeof(CPUState)> listed_;
+ };
+ 
+ void RemoveLocalGuestContextAccesses(x86_64::MachineIR* machine_ir,
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index afa11f2..2b2cdf1 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -56,31 +56,30 @@ ContextAccess GetContextAccess(const berberis::MachineInsn* insn) {
+ using OffsetCounterMap = ArenaVector<std::pair<size_t, int>>;
+ 
+ void LocalGuestContextOptimizer::UnmapOlderThan(size_t pos, RegType reg_type_to_unmap) {
+-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+   RegLifetimeCounter& reg_counter = context_map_.reg_counter;
+-  for (auto& mapping : mem_reg_map) {
++  ForEachMapping([&](std::optional<MappedRegUsage>& mapping) {  // apklayer patch (ctxslots)
+     if (!mapping.has_value()) {
+-      continue;
++      return;
+     }
+     auto reg_usage = mapping.value();
+     // Ignore immediates.
+     if (std::holds_alternative<uint64_t>(reg_usage.value)) {
+-      continue;
++      return;
+     } else if (std::holds_alternative<PredecessorReg>(reg_usage.value)) {
+       mapping = std::nullopt;
+-      continue;
++      return;
+     }
+ 
+     MachineReg mapped_reg = std::get<MachineReg>(reg_usage.value);
+     const auto& mapped_lifetime = reg_counter.GetLifetimeAt(mapped_reg);
+     if (mapped_lifetime.reg_type != reg_type_to_unmap) {
+-      continue;
++      return;
+     }
+ 
+     if (mapped_lifetime.end_pos <= pos) {
+       mapping = std::nullopt;
+     }
+-  }
++  });
+ }
+ 
+ // region digitalis
+@@ -93,14 +92,13 @@ void LocalGuestContextOptimizer::UnmapOlderThan(size_t pos, RegType reg_type_to_
+ // Upstream's riscv64 frontend never redefines a register while it is mapped, so
+ // this never fires for that guest.
+ void LocalGuestContextOptimizer::InvalidateMappingsForDefs(const berberis::MachineInsn* insn) {
+-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+   for (int i = 0; i < insn->NumRegOperands(); i++) {
+     if (!insn->RegKindAt(i).IsDef()) {
+       continue;
+     }
+     MachineReg def_reg = insn->RegAt(i);
+-    for (auto& mapping : mem_reg_map) {
+-      if (!mapping.has_value()) continue;
++    ForEachMapping([def_reg](std::optional<MappedRegUsage>& mapping) {  // apklayer patch (ctxslots)
++      if (!mapping.has_value()) return;
+       const auto& value = mapping.value().value;
+       // apklayer patch (0091): a mapping inherited from the predecessor (PredecessorReg) names the same vreg; the ARM64
+       // frontend redefines vregs in place in the successor (after a recovery split), so it is stale too.
+@@ -108,7 +106,7 @@ void LocalGuestContextOptimizer::InvalidateMappingsForDefs(const berberis::Machi
+           (std::holds_alternative<PredecessorReg>(value) && std::get<PredecessorReg>(value).reg == def_reg)) {
+         mapping = std::nullopt;
+       }
+-    }
++    });
+   }
+ }
+ #endif
+@@ -144,8 +142,7 @@ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+   nonloop_nodes = FindNonloopNodes(machine_ir_);
+ 
+   for (auto* bb : machine_ir_->bb_list()) {
+-    MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+-    std::fill(mem_reg_map.begin(), mem_reg_map.end(), std::nullopt);
++    ClearMappings();  // apklayer patch (ctxslots)
+     InitMemRegMapFromPreds(bb);
+     RegLifetimeCounter& reg_counter = context_map_.reg_counter;
+     reg_counter.Count(bb);
+@@ -216,21 +213,20 @@ bool LocalGuestContextOptimizer::EligibleForGlobalOpt(const MachineBasicBlockLis
+ }
+ 
+ void LocalGuestContextOptimizer::InitMemRegMapFromPreds(MachineBasicBlock* bb) {
+-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+   if (bb->in_edges().size() == 1) {
+     auto* pred_bb = bb->in_edges().front()->src();
+     for (const auto& m : global_mappings_.at(pred_bb->id())) {
+       if (std::holds_alternative<uint64_t>(m.value)) {
+-        mem_reg_map.at(m.disp) = MappedRegUsage{.value = std::get<uint64_t>(m.value),
+-                                                .last_store = std::nullopt,
+-                                                .access = m.access};
++        SetMapping(m.disp, MappedRegUsage{.value = std::get<uint64_t>(m.value),
++                                          .last_store = std::nullopt,
++                                          .access = m.access});
+       } else if (std::holds_alternative<MachineReg>(m.value)) {
+         // We convert it to a predecessor reg here so we know that we need to
+         // add it to live_in/out later if we use it.
+-        mem_reg_map.at(m.disp) =
+-            MappedRegUsage{.value = PredecessorReg{std::get<MachineReg>(m.value)},
+-                           .last_store = std::nullopt,
+-                           .access = m.access};
++        SetMapping(m.disp,
++                   MappedRegUsage{.value = PredecessorReg{std::get<MachineReg>(m.value)},
++                                  .last_store = std::nullopt,
++                                  .access = m.access});
+       }
+       // else ignore PredecessorRegs.
+     }
+@@ -280,7 +276,7 @@ std::optional<MachineReg> LocalGuestContextOptimizer::ReplaceGetAndUpdateMap(
+   if (!mem_reg_map[disp].has_value() || mem_reg_map[disp].value().access.size < access.size ||
+       mem_reg_map[disp].value().access.is_simd != access.is_simd ||
+       (access.is_simd && mem_reg_map[disp].value().access.size != access.size)) {
+-    mem_reg_map[disp] = {dst, {}, access};
++    SetMapping(disp, {dst, {}, access});
+   // endregion
+     return std::nullopt;
+   }
+@@ -341,7 +337,7 @@ void LocalGuestContextOptimizer::ReplacePutAndUpdateMap(MachineBasicBlock* bb,
+     new_value = insn->RegAt(1);
+   }
+   // region digitalis
+-  mem_reg_map[disp] = {new_value, {insn_it}, GetContextAccess(*insn_it)};
++  SetMapping(disp, {new_value, {insn_it}, GetContextAccess(*insn_it)});
+   // endregion
+ }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 4db4077..d1e01b9 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -97,6 +97,7 @@ cc_test_library {
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+         "heavy_cost_calibration_tests.cc",  // apklayer patch (predictor2)
++        "heavy_ctx_slots_tests.cc",  // apklayer patch (ctxslots)
+         "heavy_region_replay_tests.cc",
+         "loop_context_tests.cc",
+         "tier_coverage_test.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_ctx_slots_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_ctx_slots_tests.cc
+new file mode 100644
+index 0000000..f6f12f0
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_ctx_slots_tests.cc
+@@ -0,0 +1,70 @@
++// apklayer patch (ctxslots): the local guest-context optimizer walks a list of the mapped CPU-state offsets instead of the whole map
++// (BERBERIS_HEAVY_CTX_SLOTS, local_guest_context_optimizer.h). The list changes how the entries are found, never which: random regions
++// compile to the same host bytes with it and without it.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/local_guest_context_optimizer.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++
++namespace berberis {
++
++namespace {
++
++std::string Compile(const std::vector<uint32_t>& code, int slot_list, bool* ok) {
++  x86_64::g_heavy_ctx_slots_override.store(slot_list);
++  MachineCode machine_code;
++  GuestAddr start = ToGuestAddr(code.data());
++  auto [stop, success, count] = HeavyOptimizeRegion(start, &machine_code, HeavyOptimizeParams{.end_pc = start + code.size() * 4});
++  x86_64::g_heavy_ctx_slots_override.store(-1);
++  *ok = success;
++  std::string text;
++  if (success) machine_code.AsString(&text, InstructionSize::OneByte);
++  return text;
++}
++
++TEST(Arm64HeavyCtxSlots, RandomRegionsCompileToTheSameBytes) {
++  std::mt19937 random(20261204);
++  auto pick = [&](unsigned n) { return static_cast<unsigned>(random() % n); };
++  unsigned compiled = 0;
++  for (unsigned n = 0; n < 600; n++) {
++    std::vector<uint32_t> code;
++    const unsigned length = 3 + pick(30);
++    while (code.size() < length) {
++      const unsigned d = pick(12), a = pick(12), b = pick(12), off = pick(64);
++      switch (pick(9)) {
++        case 0: code.push_back(0x8B000000u | (b << 16) | (a << 5) | d); break;                // add x, x, x
++        case 1: code.push_back(0xCA000000u | (b << 16) | (a << 5) | d); break;                // eor x, x, x
++        case 2: code.push_back(0xEB000000u | (b << 16) | (a << 5) | d); break;                // subs x, x, x
++        case 3: code.push_back(0xF9400000u | (off << 10) | (a << 5) | d); break;              // ldr x
++        case 4: code.push_back(0xF9000000u | (off << 10) | (a << 5) | d); break;              // str x
++        case 5: code.push_back(0x3DC00000u | (off << 10) | (a << 5) | d); break;              // ldr q
++        case 6: code.push_back(0x4E20D400u | (b << 16) | (a << 5) | d); break;                // fadd v.4s
++        case 7: code.push_back(0xA9400000u | (off % 32 << 15) | (b << 10) | (a << 5) | d); break;  // ldp x, x
++        default: code.push_back(0x9A800000u | (b << 16) | (pick(14) << 12) | (a << 5) | d); break;  // csel x
++      }
++      if (code.back() >> 22 == 0x2A5 && d == b) code.back() ^= 1;  // ldp with rt == rt2 is unpredictable
++    }
++    if (n % 2 == 0) code.push_back(0x54000001u | (((0x80000u - code.size()) & 0x7ffffu) << 5));  // b.ne to the start
++    code.push_back(0xD65F03C0u);  // ret
++    bool ok_list = false, ok_full = false;
++    const std::string with_list = Compile(code, 1, &ok_list);
++    const std::string full_scan = Compile(code, 0, &ok_full);
++    ASSERT_EQ(ok_list, ok_full) << n;
++    ASSERT_EQ(with_list, full_scan) << n;
++    compiled += ok_list ? 1 : 0;
++  }
++  EXPECT_GT(compiled, 300u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.43.0
+
