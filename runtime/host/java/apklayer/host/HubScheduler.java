@@ -46,8 +46,9 @@ final class HubScheduler {
 
     HubScheduler(HubDirectory directory, HubPendingIntents pendingIntents, HubBroadcasts broadcasts) {
         this.directory = directory; this.pendingIntents = pendingIntents; this.broadcasts = broadcasts; timer.setRemoveOnCancelPolicy(true);
-        // storage has no host event: DeviceStorageMonitorService.DEFAULT_CHECK_INTERVAL
-        timer.scheduleWithFixedDelay(() -> firing.execute(this::checkStorage), 60, 60, TimeUnit.SECONDS);
+        // storage has no host event (DeviceStorageMonitorService.DEFAULT_CHECK_INTERVAL), and the network watcher reports only a state that differs from its
+        // last one: a job that looked during a change shorter than its settle time would otherwise wait for the next change
+        timer.scheduleWithFixedDelay(() -> firing.execute(this::checkWaiting), 60, 60, TimeUnit.SECONDS);
     }
 
     /** AlarmManager.set*(operation): fires {@code delayMs} from now, and every {@code intervalMs} after when that is positive. */
@@ -141,10 +142,11 @@ final class HubScheduler {
     void constraintsChanged() {
         List<Map.Entry<List<Object>, Job>> all;
         synchronized (jobs) { all = List.copyOf(jobs.entrySet()); }
+        HubJobConstraints.Look host = new HubJobConstraints.Look();
         for (Map.Entry<List<Object>, Job> entry : all) {
             Job job = entry.getValue();
             if (!job.due && !job.running) continue;  // its delay has not passed, or it ran
-            int unmet = HubJobConstraints.unmet(job.info);
+            int unmet = host.unmet(job.info);
             if (job.due && unmet == 0) firing.execute(() -> start(entry.getKey(), job));
             else if (job.running && unmet != 0 && !job.pastDeadline) {
                 HubDirectory.Peer target = directory.peer(job.pkg);
@@ -156,8 +158,8 @@ final class HubScheduler {
         }
     }
 
-    private void checkStorage() {
-        synchronized (jobs) { if (jobs.values().stream().noneMatch(job -> (job.due || job.running) && job.info.isRequireStorageNotLow())) return; }
+    private void checkWaiting() {
+        synchronized (jobs) { if (jobs.values().stream().noneMatch(job -> job.due || job.running && job.info.isRequireStorageNotLow())) return; }
         constraintsChanged();
     }
 
