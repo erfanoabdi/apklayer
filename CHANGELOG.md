@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04: berberis 0270-0271: JNIEnv translation and proxied variables (branch perf2/bt-calls, UNBUILT)
+- 0270: every guest JNI call and every Java-to-guest native call took the process-wide JNI mutex, made a gettid syscall under it and walked std::maps. Each thread now keeps its last pair (`BERBERIS_JNI_ENV_CACHE=off`). Real `jni_trampolines.cc` on the NVIDIA PC (clang, glibc, stubs, load average about 10, back-to-back calls, 200 other threads in the map): ToHostJNIEnv 376 -> 2.3 ns on 1 thread, 3601 -> 2.9 on 4, 7145 -> 4.4 on 8; ToGuestJNIEnv 414 -> 5.4, 3470 -> 4.6, 6837 -> 5.5.
+- 0271: each proxied variable parsed `/proc/self/maps` (162 for libmediandk). A writable slot is now stored with process_vm_writev (`BERBERIS_VAR_STORE_PROBE=off`). Real `proxy_library_builder.cc`, 162 variables: 37-44 -> 0.24-0.29 ms at 1042 mappings, 72-79 -> 0.23 ms at 3043, 250-268 -> 0.22-0.30 ms at 10044.
+- Not built for Android, nothing written on the server, no app run; no app speed-up measured (JNI call rates and mapping counts of apps unknown). Unit tests `JniEnvCacheTest` (5) and `GuestVarStoreTest` (4) pass on the host; guest_os_primitives' fork hook of 0270 only compiled.
+- Not taken: the guest free quarantine (a deliberate safety net, cost in an app not measured), the va_list JNI upcalls' vector and shorty lookup (not measured, small beside the ART call).
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.

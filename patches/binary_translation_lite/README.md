@@ -26,3 +26,16 @@ with `git apply --check` in order. **No berberis library has been built or run w
 | 0259 | guest map shadow scanned and cleared a 64-page word at a time | `BERBERIS_SHADOW_WORDS=off` (`berberis.shadow_words`) | real file and its test on the host (gtest shim): 32 GiB scan 6 ms -> 0.1-0.3 ms, clear 14 ms -> 0.2-0.3 ms |
 | 0260 | proxy libc free check: arena heaps in a direct-mapped table, not a 64-entry list (module `libberberis_proxy_libc`) | `BERBERIS_ARENA_TABLE=off` | lookup cut out on the host: 96 heaps 395 ns -> 4 ns per check, no more mincore |
 | 0261 | arm64 guest: a thread reaching a pc under translation interprets a block instead of spinning | `BERBERIS_TRANSLATING_INTERP=off` (`berberis.translating_interp`) | only the new file compiled; not run, not measured |
+
+## 0270 on: second performance round of 2026-12-04, UNBUILT
+
+Made against the server's current source (build 37 + 0258-0261) and checked on a fresh copy of it with `git apply --check` in number order.
+Numbers 0262-0269 are not used by this branch. **Not built for Android, not run in libberberis or any app.** Host checks used the real source
+files, linked with stubs by the clang of the ANGLE checkout (glibc, not bionic). The new unit tests sit in
+`libberberis_guest_os_primitives_arm64_unit_tests` (part of `berberis_arm64_host_tests`). Build the proxy libs with the library as usual.
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0270 | JNI: each thread keeps its last JNIEnv pair; no JNI mutex, gettid syscall or map walk on a hit; JavaVM read from an atomic | `BERBERIS_JNI_ENV_CACHE=off` (`berberis.jni_env_cache`) | real `jni_trampolines.cc` on the host: behaviour checks pass before and after; ToHostJNIEnv 376 -> 2.3 ns (1 thread), 7145 -> 4.4 ns (8 threads, back to back); `JniEnvCacheTest` 5/5 |
+| 0271 | proxied variables: a writable slot is stored with process_vm_writev; `/proc/self/maps` is read only for a slot that refuses it | `BERBERIS_VAR_STORE_PROBE=off` (`berberis.var_store_probe`) | real `proxy_library_builder.cc` on the host: 162 variables at 3043 mappings 79 -> 0.23 ms; `GuestVarStoreTest` 4/4 |
+
