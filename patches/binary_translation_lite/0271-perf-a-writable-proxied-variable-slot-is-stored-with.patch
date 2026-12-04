@@ -1,0 +1,243 @@
+From 4552ed1164e7bdb9a5006287eb69e11b13544ec3 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 21:05:23 +0100
+Subject: [PATCH 271/271] perf: a writable proxied-variable slot is stored
+ without reading /proc/self/maps (UNBUILT)
+
+StoreGuestVariable opened and parsed /proc/self/maps up to the slot's line for every proxied
+variable, under the proxy mutex, to find RELRO slots: 162 variables for libmediandk, 53 for
+OpenSLES, 41 for OpenMAXAL, whose stubs pass their own writable .bss words. It now first stores
+with process_vm_writev on its own process, which writes only writable pages and raises no signal;
+if that does not write all bytes (read-only slot, or the call refused) the old path runs unchanged,
+so a RELRO slot is still opened and restored to its exact protection. errno is kept.
+BERBERIS_VAR_STORE_PROBE=off (property berberis.var_store_probe) restores the maps read per slot.
+
+Not built for Android. Checked on the host (clang from the ANGLE checkout, glibc; Ryzen 5 5600,
+load average about 5): the real proxy_library_builder.cc, before and after, intercepting 162
+variables with the slot in the middle of padding mappings, one run, ms for all 162:
+    41 mappings   7.3 -> 0.28
+  1042 mappings    44 -> 0.29
+  3043 mappings    79 -> 0.23
+ 10044 mappings   268 -> 0.30
+(switch off: as before). Values were right and a read-only slot was written and stayed read-only
+in every case. The mapping count of a real app when these libraries load was not measured. The new
+unit test (GuestVarStoreTest, 4 tests) passes on the host. bionic's SYSCALLS.TXT in the
+server tree lists process_vm_writev for all processes; not run on a device.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ guest_os_primitives/Android.bp                |  2 +
+ .../arm64/guest_var_store_test.cc             | 75 +++++++++++++++++++
+ .../berberis/proxy_loader/guest_var_store.h   | 50 +++++++++++++
+ proxy_loader/proxy_library_builder.cc         | 18 ++++-
+ 4 files changed, 143 insertions(+), 2 deletions(-)
+ create mode 100644 guest_os_primitives/arm64/guest_var_store_test.cc
+ create mode 100644 proxy_loader/include/berberis/proxy_loader/guest_var_store.h
+
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 60bc16d..1b93f4c 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -293,6 +293,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "arm64/guest_signal_action_dual_abi_test.cc",
++        "arm64/guest_var_store_test.cc",  // apklayer patch (var store probe)
+         "arm64/jni_env_cache_test.cc",  // apklayer patch (jni env cache): here to run in berberis_arm64_host_tests
+         "arm64/ucontext_layout_test.cc",
+     ],
+@@ -309,6 +310,7 @@ cc_test_library {
+     ],
+     header_libs: [
+         "libberberis_base_headers",
++        "libberberis_proxy_loader_headers",  // apklayer patch (var store probe)
+         "libberberis_guest_abi_arm64_headers",
+         "libberberis_guest_os_primitives_headers",
+         "libberberis_guest_os_primitives_arm64_headers",
+diff --git a/guest_os_primitives/arm64/guest_var_store_test.cc b/guest_os_primitives/arm64/guest_var_store_test.cc
+new file mode 100644
+index 0000000..8954387
+--- /dev/null
++++ b/guest_os_primitives/arm64/guest_var_store_test.cc
+@@ -0,0 +1,75 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdint>
++
++#include "berberis/proxy_loader/guest_var_store.h"
++
++namespace berberis {
++
++namespace {
++
++class GuestVarStoreTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    page_size_ = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++    void* mem = mmap(nullptr, 2 * page_size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    ASSERT_NE(mem, MAP_FAILED);
++    pages_ = static_cast<char*>(mem);
++  }
++  void TearDown() override { munmap(pages_, 2 * page_size_); }
++
++  uint64_t* Slot(size_t offset) { return reinterpret_cast<uint64_t*>(pages_ + offset); }
++
++  size_t page_size_ = 0;
++  char* pages_ = nullptr;
++  const uint64_t value_ = 0x1122334455667788;
++};
++
++TEST_F(GuestVarStoreTest, WritableSlotIsStored) {
++  errno = EDOM;
++  EXPECT_TRUE(TryStoreIfWritable(Slot(64), &value_, sizeof(value_)));
++  EXPECT_EQ(*Slot(64), value_);
++  EXPECT_EQ(errno, EDOM);
++}
++
++TEST_F(GuestVarStoreTest, ReadOnlySlotIsLeftAlone) {
++  ASSERT_EQ(mprotect(pages_, page_size_, PROT_READ), 0);
++  errno = EDOM;
++  EXPECT_FALSE(TryStoreIfWritable(Slot(64), &value_, sizeof(value_)));
++  EXPECT_EQ(*Slot(64), 0u);
++  EXPECT_EQ(errno, EDOM);
++}
++
++TEST_F(GuestVarStoreTest, InaccessibleSlotFailsWithoutASignal) {
++  ASSERT_EQ(mprotect(pages_, page_size_, PROT_NONE), 0);
++  EXPECT_FALSE(TryStoreIfWritable(Slot(64), &value_, sizeof(value_)));
++}
++
++TEST_F(GuestVarStoreTest, SlotReachingIntoAReadOnlyPageIsNotDone) {
++  ASSERT_EQ(mprotect(pages_ + page_size_, page_size_, PROT_READ), 0);
++  EXPECT_FALSE(TryStoreIfWritable(pages_ + page_size_ - 4, &value_, sizeof(value_)));
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/proxy_loader/include/berberis/proxy_loader/guest_var_store.h b/proxy_loader/include/berberis/proxy_loader/guest_var_store.h
+new file mode 100644
+index 0000000..a8a169f
+--- /dev/null
++++ b/proxy_loader/include/berberis/proxy_loader/guest_var_store.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (var store probe): write a proxied variable's guest slot without reading /proc/self/maps first (proxy_library_builder.cc).
++//
++// StoreGuestVariable parsed /proc/self/maps up to the slot's line for EVERY proxied variable, under the proxy mutex, to learn whether the
++// slot is RELRO read-only: 162 variables for libmediandk, 53 for OpenSLES, 41 for OpenMAXAL, whose stubs pass their own writable .bss
++// words. process_vm_writev on the own process writes only where the page is writable (no forced write, no signal): when it writes all
++// bytes the slot was writable and is done; otherwise (read-only, or the call refused) nothing is assumed and the caller takes the old
++// path. Off with BERBERIS_VAR_STORE_PROBE=off (property berberis.var_store_probe).
++
++#ifndef BERBERIS_PROXY_LOADER_GUEST_VAR_STORE_H_
++#define BERBERIS_PROXY_LOADER_GUEST_VAR_STORE_H_
++
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstddef>
++
++namespace berberis {
++
++// True: all `size` bytes were stored at dst, whose pages are writable. False: the caller must find out and store itself.
++inline bool TryStoreIfWritable(void* dst, const void* src, size_t size) {
++  const int saved_errno = errno;
++  iovec local = {const_cast<void*>(src), size};
++  iovec remote = {dst, size};
++  // Both by syscall: no feature macro or API level to declare it, and a libc's cached pid may be a parent's after a guest's raw fork.
++  const long written = syscall(__NR_process_vm_writev, syscall(__NR_getpid), &local, 1UL, &remote, 1UL, 0UL);
++  errno = saved_errno;
++  return written == static_cast<long>(size);
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_PROXY_LOADER_GUEST_VAR_STORE_H_
+diff --git a/proxy_loader/proxy_library_builder.cc b/proxy_loader/proxy_library_builder.cc
+index e2b67d0..cc0f41e 100644
+--- a/proxy_loader/proxy_library_builder.cc
++++ b/proxy_loader/proxy_library_builder.cc
+@@ -32,9 +32,11 @@
+ #include <mutex>
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (var store probe)
+ #include "berberis/base/logging.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
++#include "berberis/proxy_loader/guest_var_store.h"  // apklayer patch (var store probe)
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+ 
+ // region digitalis
+@@ -235,9 +237,18 @@ ChainedTrampoline* AllocChainedOverride(TrampolineFunc marshal_and_call, void* t
+   return chain;
+ }
+ 
++// apklayer patch (var store probe): see guest_var_store.h.
++bool VarStoreProbeEnabled() {
++  static const bool enabled = [] {
++    static const ConfigStr config("BERBERIS_VAR_STORE_PROBE", "berberis.var_store_probe");
++    return config.get() == nullptr || (strcmp(config.get(), "off") != 0 && strcmp(config.get(), "0") != 0);
++  }();
++  return enabled;
++}
++
+ // Current protection (PROT_* mask) of the mapping containing `addr`, or -1 if
+-// unknown. Parses /proc/self/maps; only called on the cold variable-interception
+-// path, so the scan cost is irrelevant.
++// unknown. Parses /proc/self/maps: a scan of the whole list up to the address,
++// so only for a slot that the probe could not write (apklayer patch (var store probe)).
+ int GuestPageProt(const void* addr) {
+   FILE* f = fopen("/proc/self/maps", "re");
+   if (f == nullptr) {
+@@ -273,6 +284,9 @@ int GuestPageProt(const void* addr) {
+ // pre-relro writable page read-only, which would break the guest linker's later
+ // relocations into the same page. Reached only under InterceptGuestSymbol's mutex.
+ void StoreGuestVariable(void* dst, const void* src, size_t size) {
++  if (VarStoreProbeEnabled() && TryStoreIfWritable(dst, src, size)) {
++    return;  // apklayer patch (var store probe): a writable slot, the usual case
++  }
+   int prot = GuestPageProt(dst);
+   if (prot >= 0 && !(prot & PROT_WRITE)) {
+     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+-- 
+2.43.0
+

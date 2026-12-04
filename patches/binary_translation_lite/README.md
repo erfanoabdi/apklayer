@@ -40,3 +40,16 @@ failures; with 0262-0264 4369 tests, the same 70 failures, none new.
 | 0262 | lite (default tier): in-region loops keep the mapped vector registers in XMM across the back edge | `BERBERIS_LITE_XMM_LOOP=off` (`berberis.lite_xmm_loop`) | DigitalisBench neon, lite-translate-or-interpret: 2008 -> 3157 Mips; int, mem, fp, syscall unchanged |
 | 0263 | heavy tier (two-gear): the local guest-context optimizer visits the mapped CPU-state slots, not all 816 | `BERBERIS_HEAVY_CTX_SLOTS=off` (`berberis.heavy_ctx_slots`) | 2687 functions of the arm64 libicui18n.so: same host bytes, heavy compile time 1490 -> 1201 ms |
 | 0264 | lite: the XMM planner counts the read of an accumulating form's destination (needs 0262 to pay off) | `BERBERIS_LITE_XMM_ACC=off` (`berberis.lite_xmm_acc`) | FMLA reduction loop (temporary kernel): 1698 -> 5520 Mips with 0262; this switch off 1702 |
+
+## 0270 on: second performance round of 2026-12-04, UNBUILT
+
+Made against the server's current source (build 37 + 0258-0261) and checked on a fresh copy of it with `git apply --check` in number order.
+Numbers 0262-0269 are not used by this branch. **Not built for Android, not run in libberberis or any app.** Host checks used the real source
+files, linked with stubs by the clang of the ANGLE checkout (glibc, not bionic). The new unit tests sit in
+`libberberis_guest_os_primitives_arm64_unit_tests` (part of `berberis_arm64_host_tests`). Build the proxy libs with the library as usual.
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0270 | JNI: each thread keeps its last JNIEnv pair; no JNI mutex, gettid syscall or map walk on a hit; JavaVM read from an atomic | `BERBERIS_JNI_ENV_CACHE=off` (`berberis.jni_env_cache`) | real `jni_trampolines.cc` on the host: behaviour checks pass before and after; ToHostJNIEnv 376 -> 2.3 ns (1 thread), 7145 -> 4.4 ns (8 threads, back to back); `JniEnvCacheTest` 5/5 |
+| 0271 | proxied variables: a writable slot is stored with process_vm_writev; `/proc/self/maps` is read only for a slot that refuses it | `BERBERIS_VAR_STORE_PROBE=off` (`berberis.var_store_probe`) | real `proxy_library_builder.cc` on the host: 162 variables at 3043 mappings 79 -> 0.23 ms; `GuestVarStoreTest` 4/4 |
+

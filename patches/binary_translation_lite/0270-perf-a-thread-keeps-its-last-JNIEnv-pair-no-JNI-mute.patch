@@ -1,0 +1,359 @@
+From 3e7f90862b76a1499ae1eac7ad03fab74ad71f06 Mon Sep 17 00:00:00 2001
+From: recon <recon@local>
+Date: Fri, 4 Dec 2026 21:03:47 +0100
+Subject: [PATCH 270/271] perf: a thread keeps its last JNIEnv pair, no JNI
+ mutex or gettid per call (UNBUILT)
+
+Every JNIEnv call of guest code (ToHostJNIEnv, 225 uses in the generated trampolines) and every
+Java call into a guest native method (ToGuestJNIEnv) took the process-wide JNI mutex (ToGuest took
+two), made a gettid syscall while holding it and searched std::maps. Each thread now keeps the pair
+it resolved last in a thread_local entry: a hit takes no lock and makes no syscall. Removing a
+guest thread's mappings and a guest fork bump a generation that empties every entry; ToGuestJNIEnv
+also compares the host dispatch table (CheckJNI swaps it). ToHostJavaVM (every guest GetEnv) reads
+the one JavaVM from an atomic. The entry is the thread's own, so a guest env of another thread
+still misses and is passed on as before. BERBERIS_JNI_ENV_CACHE=off (property
+berberis.jni_env_cache) fills no entry and publishes no JavaVM.
+
+Not built for Android. Checked on the host (clang from the ANGLE checkout, glibc/libstdc++, not
+bionic/libc++; Ryzen 5 5600, load average about 10): the real jni_trampolines.cc, before and after,
+linked with stubs and a driver: same behaviour checks pass (both directions, table swap, two envs
+on a thread, a foreign env, removal at thread exit, 4 users beside thread churn). With 200 other
+threads in the map, 1M back-to-back calls per thread, ns per call, before -> after (switch off is
+as before):
+  ToHostJNIEnv   1 thread 376 -> 2.3, 4 threads 3601 -> 2.9, 8 threads 7145 -> 4.4
+  ToGuestJNIEnv  1 thread 414 -> 5.4, 4 threads 3470 -> 4.6, 8 threads 6837 -> 5.5
+  ToHostJavaVM   1 thread 8.7 -> 2.7, 8 threads 243 -> 3.0
+A gettid syscall alone is about 295 ns on this PC. JNI call rates of an app were not measured, so
+no app speed-up is claimed. RunGuestCall's own gettid on a Java-to-native call stays. The new unit
+test (JniEnvCacheTest, 5 tests) passes on the host.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ base/include/berberis/base/jni_env_cache.h    | 68 +++++++++++++++++
+ guest_os_primitives/Android.bp                |  1 +
+ .../arm64/jni_env_cache_test.cc               | 73 +++++++++++++++++++
+ guest_os_primitives/guest_thread_manager.cc   |  2 +
+ jni/jni_trampolines.cc                        | 57 ++++++++++++++-
+ 5 files changed, 200 insertions(+), 1 deletion(-)
+ create mode 100644 base/include/berberis/base/jni_env_cache.h
+ create mode 100644 guest_os_primitives/arm64/jni_env_cache_test.cc
+
+diff --git a/base/include/berberis/base/jni_env_cache.h b/base/include/berberis/base/jni_env_cache.h
+new file mode 100644
+index 0000000..95c4aa8
+--- /dev/null
++++ b/base/include/berberis/base/jni_env_cache.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (jni env cache): the last guest/host JNIEnv pair a thread resolved (jni_trampolines.cc).
++//
++// Every JNIEnv call of guest code and every Java call into a guest native method took the process-wide JNI mutex, made a gettid syscall
++// under it and searched two std::maps. A thread nearly always asks for the same pair again, so it keeps that pair in a thread_local entry:
++// a hit takes no lock and makes no syscall. A pair never changes while it exists (a guest env copy keeps its host env); it only disappears
++// when a guest thread's mappings are removed, and every removal (and a guest fork, whose child has a new tid) bumps the generation, which
++// empties all entries. The entry is the thread's own, so a hit keeps the old per-thread rule: a guest env of another thread misses.
++// (A raw guest clone shares its parent's host TLS, hence also ART's thread and JNIEnv: it could only be answered with the same host env.)
++// Off with BERBERIS_JNI_ENV_CACHE=off (property berberis.jni_env_cache): no entry is ever filled.
++//
++// Pointers are void* so that the cache needs no jni.h and has a host test.
++
++#ifndef BERBERIS_BASE_JNI_ENV_CACHE_H_
++#define BERBERIS_BASE_JNI_ENV_CACHE_H_
++
++#include <atomic>
++#include <cstdint>
++
++namespace berberis {
++
++struct JniEnvCacheEntry {
++  uint64_t generation;  // 0: empty
++  void* guest_env;
++  void* host_env;
++  const void* host_table;   // the host env's dispatch table when ToGuestJNIEnv filled the entry, nullptr if ToHostJNIEnv did
++  const void* guest_table;  // the guest's copy of host_table
++};
++
++inline std::atomic<uint64_t> g_jni_env_cache_generation{1};
++
++inline uint64_t JniEnvCacheGeneration() { return g_jni_env_cache_generation.load(std::memory_order_acquire); }
++
++inline void InvalidateJniEnvCaches() { g_jni_env_cache_generation.fetch_add(1, std::memory_order_release); }
++
++// The host env of guest_env, or nullptr on a miss.
++inline void* JniEnvCacheHostEnv(const JniEnvCacheEntry& entry, const void* guest_env) {
++  if (entry.guest_env != guest_env || entry.generation != JniEnvCacheGeneration()) return nullptr;
++  return entry.host_env;
++}
++
++// The guest env of host_env whose dispatch table is host_table now, or nullptr on a miss (ART swaps tables for CheckJNI).
++inline void* JniEnvCacheGuestEnv(const JniEnvCacheEntry& entry, const void* host_env, const void* host_table) {
++  if (entry.host_env != host_env || entry.host_table != host_table || host_table == nullptr ||
++      entry.generation != JniEnvCacheGeneration()) {
++    return nullptr;
++  }
++  return entry.guest_env;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_BASE_JNI_ENV_CACHE_H_
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 1b9e5e4..60bc16d 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -293,6 +293,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "arm64/guest_signal_action_dual_abi_test.cc",
++        "arm64/jni_env_cache_test.cc",  // apklayer patch (jni env cache): here to run in berberis_arm64_host_tests
+         "arm64/ucontext_layout_test.cc",
+     ],
+     local_include_dirs: [
+diff --git a/guest_os_primitives/arm64/jni_env_cache_test.cc b/guest_os_primitives/arm64/jni_env_cache_test.cc
+new file mode 100644
+index 0000000..ab2f8b6
+--- /dev/null
++++ b/guest_os_primitives/arm64/jni_env_cache_test.cc
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <thread>
++
++#include "berberis/base/jni_env_cache.h"
++
++namespace berberis {
++
++namespace {
++
++int g_guest_env;
++int g_host_env;
++int g_table;
++int g_other_table;
++int g_guest_table;
++
++JniEnvCacheEntry Filled(const void* host_table) {
++  return {JniEnvCacheGeneration(), &g_guest_env, &g_host_env, host_table, &g_guest_table};
++}
++
++TEST(JniEnvCacheTest, EmptyEntryMissesEverything) {
++  JniEnvCacheEntry entry{};
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, nullptr), nullptr);
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, &g_guest_env), nullptr);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, nullptr, nullptr), nullptr);
++}
++
++TEST(JniEnvCacheTest, FilledEntryAnswersBothDirections) {
++  JniEnvCacheEntry entry = Filled(&g_table);
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, &g_guest_env), &g_host_env);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_host_env, &g_table), &g_guest_env);
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, &g_host_env), nullptr);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_guest_env, &g_table), nullptr);
++}
++
++TEST(JniEnvCacheTest, SwappedHostTableMisses) {
++  JniEnvCacheEntry entry = Filled(&g_table);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_host_env, &g_other_table), nullptr);
++}
++
++TEST(JniEnvCacheTest, EntryFilledByToHostDoesNotAnswerToGuest) {
++  JniEnvCacheEntry entry = Filled(nullptr);
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, &g_guest_env), &g_host_env);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_host_env, &g_table), nullptr);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_host_env, nullptr), nullptr);
++}
++
++TEST(JniEnvCacheTest, InvalidationFromAnotherThreadEmptiesTheEntry) {
++  JniEnvCacheEntry entry = Filled(&g_table);
++  std::thread([] { InvalidateJniEnvCaches(); }).join();
++  EXPECT_EQ(JniEnvCacheHostEnv(entry, &g_guest_env), nullptr);
++  EXPECT_EQ(JniEnvCacheGuestEnv(entry, &g_host_env, &g_table), nullptr);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 35fec87..2a7eb4c 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/base/bg_gearup_hooks.h"  // apklayer patch (0173)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/gettid.h"  // apklayer patch (0169)
++#include "berberis/base/jni_env_cache.h"  // apklayer patch (jni env cache)
+ #include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
+ #include "berberis/base/config_globals.h"  // apklayer patch
+ #include "berberis/base/tracing.h"
+@@ -141,6 +142,7 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
+   spec_hooks::ForkChild();  // apklayer patch (0140): the speculative translation worker does not exist in the child
+   bg_gearup_hooks::ForkChild();  // apklayer patch (0173): the gear-up worker does not exist in the child
+   ResetCachedPidAfterFork();  // apklayer patch (0169)
++  InvalidateJniEnvCaches();  // apklayer patch (jni env cache): the child's tid has no JNIEnv mappings
+   // region digitalis
+   thread->SetProcessId(GetpidSyscall());
+   // endregion
+diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
+index ed8a793..688223d 100644
+--- a/jni/jni_trampolines.cc
++++ b/jni/jni_trampolines.cc
+@@ -19,6 +19,7 @@
+ #include <bit>
+ #include <sys/mman.h>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
+ #include <deque>
+@@ -30,7 +31,9 @@
+ #include <jvmti.h>
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (jni env cache)
+ #include "berberis/base/gettid.h"
++#include "berberis/base/jni_env_cache.h"  // apklayer patch (jni env cache)
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_abi/function_wrappers.h"
+ #include "berberis/guest_abi/guest_arguments.h"
+@@ -335,9 +338,33 @@ JavaVM* g_host_java_vm;
+ // from this map.
+ std::map<pid_t, JNIEnvMapping> g_jni_env_mappings;
+ 
++// apklayer patch (jni env cache): see jni_env_cache.h. The published JavaVM is g_host_java_vm for readers without the mutex.
++thread_local JniEnvCacheEntry t_jni_env_cache;
++std::atomic<JavaVM*> g_published_host_java_vm{nullptr};
++
++bool JniEnvCacheEnabled() {
++  static const bool enabled = [] {
++    static const ConfigStr config("BERBERIS_JNI_ENV_CACHE", "berberis.jni_env_cache");
++    return config.get() == nullptr || (strcmp(config.get(), "off") != 0 && strcmp(config.get(), "0") != 0);
++  }();
++  return enabled;
++}
++
++// g_jni_guard_mutex held: no removal can come between the lookup and the generation stored with it.
++void CacheJNIEnvPair(JNIEnv* guest_env,
++                     JNIEnv* host_env,
++                     const JNINativeInterface* host_table,
++                     const JNINativeInterface* guest_table) {
++  if (JniEnvCacheEnabled()) {
++    t_jni_env_cache = {JniEnvCacheGeneration(), guest_env, host_env, host_table, guest_table};
++  }
++}
++
+ void RemoveJNIEnvMappingForTid(pid_t tid) {
+   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+-  g_jni_env_mappings.erase(tid);
++  if (g_jni_env_mappings.erase(tid) != 0) {
++    InvalidateJniEnvCaches();  // apklayer patch (jni env cache): the guest env copies of this thread are gone
++  }
+ }
+ 
+ void DoJavaVMTrampoline_DestroyJavaVM(HostCode /* callee */, ProcessState* state) {
+@@ -567,6 +594,16 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+   if (!host_jni_env) {
+     return 0;
+   }
++  // apklayer patch (jni env cache): the pair this thread resolved last, for the same table: no lock, no syscall.
++  const JNINativeInterface* host_table = host_jni_env->functions;
++  if (void* cached = JniEnvCacheGuestEnv(t_jni_env_cache, host_jni_env, host_table)) {
++    JNIEnv* cached_env = static_cast<JNIEnv*>(cached);
++    auto* cached_table = static_cast<const JNINativeInterface*>(t_jni_env_cache.guest_table);
++    if (cached_env->functions != cached_table) {
++      cached_env->functions = cached_table;  // as below: the guest env points at the copy of the current table
++    }
++    return cached_env;
++  }
+   // region digitalis
+   // Wrap this host env's JNINativeInterface table the first time we see it, and
+   // take the guest-private copy of it to point the guest env at. Per-table (not
+@@ -590,6 +627,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+       cached_guest_jni_env->functions = guest_table;
+     }
+     // endregion
++    CacheJNIEnvPair(cached_guest_jni_env, host_jni_env, host_table, guest_table);  // apklayer patch (jni env cache)
+     return it->second;
+   }
+ 
+@@ -606,10 +644,16 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+       mapping.guest_to_host_jni_env.try_emplace(guest_jni_env, host_jni_env);
+   CHECK(guest_to_host_inserted);
+ 
++  CacheJNIEnvPair(guest_jni_env, host_jni_env, host_table, guest_table);  // apklayer patch (jni env cache)
+   return guest_jni_env;
+ }
+ 
+ JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
++  // apklayer patch (jni env cache)
++  if (void* cached = JniEnvCacheHostEnv(t_jni_env_cache, ToHostAddr(guest_jni_env))) {
++    return static_cast<JNIEnv*>(cached);
++  }
++
+   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+   pid_t thread_id = GettidSyscall();
+   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
+@@ -623,6 +667,7 @@ JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
+     return ToHostAddr(guest_jni_env);
+   }
+ 
++  CacheJNIEnvPair(ToHostAddr(guest_jni_env), it->second, nullptr, nullptr);  // apklayer patch (jni env cache)
+   return it->second;
+ }
+ 
+@@ -714,6 +759,9 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
+     GrantHiddenApiExemptions(host_java_vm);
+ #endif
+     // endregion
++    if (JniEnvCacheEnabled()) {  // apklayer patch (jni env cache): after the exemptions, as for a reader that waited on the mutex
++      g_published_host_java_vm.store(host_java_vm, std::memory_order_release);
++    }
+   }
+ 
+   if (g_host_java_vm != host_java_vm) {
+@@ -727,6 +775,13 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
+ }
+ 
+ JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
++  // apklayer patch (jni env cache): the one JavaVM is set once; every guest GetEnv comes through here.
++  if (ToHostAddr(guest_java_vm) == &g_guest_java_vm) {
++    if (JavaVM* vm = g_published_host_java_vm.load(std::memory_order_acquire)) {
++      return vm;
++    }
++  }
++
+   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+   if (ToHostAddr(guest_java_vm) == &g_guest_java_vm) {
+     return g_host_java_vm;
+-- 
+2.43.0
+
