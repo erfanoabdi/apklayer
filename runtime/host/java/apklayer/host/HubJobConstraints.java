@@ -17,21 +17,33 @@ final class HubJobConstraints {
     private HubJobConstraints() {}
 
     /** 0 when every constraint holds, else the JobParameters stop reason of the first that does not. */
-    static int unmet(JobInfo job) {
-        if (job.getRequiredNetwork() != null) {
-            HostNetwork.State network = HostNetwork.read();
-            if (network == null || !job.getRequiredNetwork().canBeSatisfiedBy(HostNetwork.capabilities(network))) return JobParameters.STOP_REASON_CONSTRAINT_CONNECTIVITY;
+    static int unmet(JobInfo job) { return new Look().unmet(job); }
+
+    /**
+     * One look at the host for any number of jobs: the network and the power supplies are read when the first job asks for them, and once (reading them
+     * for each of some 45 waiting jobs on every `ip monitor` line took most of a hub's CPU time).
+     */
+    static final class Look {
+        private HostNetwork.State network;
+        private boolean lookedAtNetwork;
+        private HostBattery.State power;
+
+        int unmet(JobInfo job) {
+            if (job.getRequiredNetwork() != null) {
+                if (!lookedAtNetwork) { network = HostNetwork.read(); lookedAtNetwork = true; }
+                if (network == null || !job.getRequiredNetwork().canBeSatisfiedBy(HostNetwork.capabilities(network))) return JobParameters.STOP_REASON_CONSTRAINT_CONNECTIVITY;
+            }
+            if (job.isRequireCharging() || job.isRequireBatteryNotLow()) {
+                if (power == null) power = HostBattery.read();
+                boolean charging = power.plugged() != 0 && (!power.present() || power.status() == BatteryManager.BATTERY_STATUS_CHARGING || power.status() == BatteryManager.BATTERY_STATUS_FULL);
+                if (job.isRequireCharging() && !charging) return JobParameters.STOP_REASON_CONSTRAINT_CHARGING;
+                if (job.isRequireBatteryNotLow() && power.present() && power.plugged() == 0 && power.level() <= 15) return JobParameters.STOP_REASON_CONSTRAINT_BATTERY_NOT_LOW;
+            }
+            if (job.isRequireStorageNotLow()) {
+                File data = new File(System.getProperty("apklayer.storage", "/"));
+                if (data.getUsableSpace() < Math.min(data.getTotalSpace() / 20, STORAGE_LOW_MAX)) return JobParameters.STOP_REASON_CONSTRAINT_STORAGE_NOT_LOW;
+            }
+            return 0;
         }
-        if (job.isRequireCharging() || job.isRequireBatteryNotLow()) {
-            HostBattery.State power = HostBattery.read();
-            boolean charging = power.plugged() != 0 && (!power.present() || power.status() == BatteryManager.BATTERY_STATUS_CHARGING || power.status() == BatteryManager.BATTERY_STATUS_FULL);
-            if (job.isRequireCharging() && !charging) return JobParameters.STOP_REASON_CONSTRAINT_CHARGING;
-            if (job.isRequireBatteryNotLow() && power.present() && power.plugged() == 0 && power.level() <= 15) return JobParameters.STOP_REASON_CONSTRAINT_BATTERY_NOT_LOW;
-        }
-        if (job.isRequireStorageNotLow()) {
-            File data = new File(System.getProperty("apklayer.storage", "/"));
-            if (data.getUsableSpace() < Math.min(data.getTotalSpace() / 20, STORAGE_LOW_MAX)) return JobParameters.STOP_REASON_CONSTRAINT_STORAGE_NOT_LOW;
-        }
-        return 0;
     }
 }

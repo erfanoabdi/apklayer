@@ -116,11 +116,26 @@ final class HostNetwork {
             try { Runtime.getRuntime().addShutdownHook(new Thread(monitor::destroy)); } catch (IllegalStateException shuttingDown) { monitor.destroy(); return; }
             changed.run();  // a change while the monitor was starting
             try (BufferedReader in = new BufferedReader(new InputStreamReader(monitor.getInputStream()))) {
-                while (in.readLine() != null) changed.run();
-            } catch (IOException ended) { /* the monitor stopped with the JVM */ }
+                while (in.readLine() != null) {
+                    settle(in);
+                    changed.run();
+                }
+            } catch (IOException | InterruptedException ended) { /* the monitor stopped with the JVM */ }
         }, "apklayer-network");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    /**
+     * One change prints several lines (an address update two, a link more) and changes come in runs (address lifetimes refreshed, a Wi-Fi reassociating):
+     * the lines are taken until a quarter second brings none, so the host is read once for them, and after a second at the latest.
+     */
+    private static void settle(BufferedReader in) throws IOException, InterruptedException {
+        for (int quarter = 0; quarter < 4; quarter++) {
+            Thread.sleep(250);
+            if (!in.ready()) return;
+            while (in.ready() && in.readLine() != null) { /* the same look covers them */ }
+        }
     }
 
     private static synchronized void apply(Application app, State next) {

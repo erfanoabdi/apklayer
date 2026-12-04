@@ -136,9 +136,10 @@ final class HubScheduler {
     void constraintsChanged() {
         List<Map.Entry<List<Object>, Job>> all;
         synchronized (jobs) { all = List.copyOf(jobs.entrySet()); }
+        HubJobConstraints.Look host = new HubJobConstraints.Look();
         for (Map.Entry<List<Object>, Job> entry : all) {
             Job job = entry.getValue();
-            int unmet = HubJobConstraints.unmet(job.info);
+            int unmet = host.unmet(job.info);
             if (job.due && unmet == 0) firing.execute(() -> start(entry.getKey(), job));
             else if (job.running && unmet != 0 && !job.pastDeadline) {
                 HubDirectory.Peer target = directory.peer(job.pkg);
