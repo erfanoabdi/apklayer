@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04: Render filter: video memory (branch fix/display-filter, not released, not pushed)
+- A window whose neural pass the guard ended kept its GPU memory: now freed (3840x2160 -> 3848x2168: 2038 -> 776 MiB). Output-sized targets that are never drawn into are no longer made (t0 on an upscale, the EASU intermediate on a downscale: 16 MiB at 2560x1440, 58 MiB for 4K -> 5120x2880).
+- Measured with GL timestamp queries (RTX 5060 Ti, 1920x1080 -> 2560x1440, FSR 1 path): 0.90 ms GPU a frame (CMAA2 0.25, EASU 0.15, RCAS 0.06, temporal 0.45), 1.2-1.5 ms wall and about 0.3 ms CPU on the shell's main thread. Neural 18 ms (1080p source), 9-10 ms (720p).
+- Checked: a scratch harness over sharpen.c, output byte-identical before and after (upscale, 1:1, downscale, CMAA2 and SMAA; the frames after the guard); sharpen.py and sharpen_parity.py pass; shimmer.py, ghost.py and evalfilter.py numbers unchanged. Not run: a real instance or compositor, Mesa GPUs.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.
