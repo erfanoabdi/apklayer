@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04: GeoClue only while an app asks for location (branch perf2/daemons, not released, not pushed)
+- Every app and component process started `geoclue.py` (setpriv + python3) at start when the network provider was allowed, waited for its `ready` and kept it for life (the owner's running session, /proc: 7 of them, 7.6-8.0 MB PSS+SwapPss each). It now runs from the network provider's first request to its last, or from the first getLastKnownLocation (network or passive) to its first fix (HostNetworkLocation; robolectric 0018 reports the query).
+- Difference: the first getLastKnownLocation of a process that requested nothing returns null; the next has the fix. A passive listener alone no longer gets network fixes (as on Android).
+- Checked on the NVIDIA PC (instances perfagent2-daemons-*, private HOME/XDG/D-Bus under a virtual kwin, copy of the 0.5.6 runtime, a stand-in geoclue.py, throwaway app hello.netloc): before, the app's helper started with the process and ended with it; after, none at start, one for the first getLastKnownLocation ending ~0.3 s later (first answer null, the next the fix), one per request ending at removeUpdates (twice; 6 fixes in 2 s, as before 6-7). HostLocation start step, 7 starts, median 31 -> 27 ms with the stand-in (no gi import; the real one was not run). Not run: real GeoClue, the groups `sysprov`, `system-apps`, `sandbox`, `gnss`.
+
 ## 2026-12-04: BGRA CPU uploads on NVIDIA (branch perf/bgra, not released, not pushed)
 - CPU writes to tiled BGRA_8888 buffers were lost: NVIDIA imports an ARGB8888 dma-buf as a texture with base format RGBA (driver 615.71.09), so glTexSubImage2D(GL_BGRA_EXT) is GL_INVALID_OPERATION. After such a failure readback.c uploads the same bytes as RGBA through an ABGR8888 import of the buffer (no CPU swizzle); drivers that take the BGRA upload are unchanged.
 - readback-test (built with gcc from the tree, RTX 5060 Ti): 9 passed, 2 failed -> 11 passed, 0 failed. Not run: Mesa GPUs, a real instance with a software-drawn BGRA window.

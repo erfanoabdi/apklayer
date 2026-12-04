@@ -1,12 +1,21 @@
-apklayer patch: ShadowLocationManager tells LocationRequests (runtime/patches) when a provider's first request comes and its last goes,
-so the instance hub's GNSS HAL client runs only while some app has a gps request (HostLocation, HubGnss).
+apklayer patch: ShadowLocationManager tells LocationRequests (runtime/patches) when a provider's first request comes and its last goes, and of each
+getLastKnownLocation, so the location sources (the instance hub's GNSS HAL client, an app's GeoClue helper) run only while the app asks
+(HostLocation, HostNetworkLocation, HubGnss).
 Against external/robolectric 87aa52b08 (REVISION). Applied by runtime/meson.build onto the staged
 upstream sources (<native>/aosp/robolectric-src); the result is compiled into native-runtime.jar ahead of Robolectric_all.jar.
 ---
 diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocationManager.java b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocationManager.java
 --- a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocationManager.java
 +++ b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocationManager.java
-@@ -1672,6 +1672,7 @@
+@@ -568,6 +568,7 @@
+   @Implementation
+   @Nullable
+   protected Location getLastKnownLocation(String provider) {
++    LocationRequests.query(provider); // apklayer patch
+     ProviderEntry providerEntry = getProviderEntry(provider);
+     if (providerEntry == null) {
+       return null;
+@@ -1672,6 +1673,7 @@
          if (!transport.invokeOnProviderEnabled(name, enabled)) {
            synchronized (this) {
              Iterables.removeIf(locationTransports, current -> current == transport);
@@ -14,7 +23,7 @@ diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocat
            }
          }
        }
-@@ -1703,6 +1704,7 @@
+@@ -1703,6 +1705,7 @@
          if (!transport.invokeOnLocations(locations)) {
            synchronized (this) {
              Iterables.removeIf(locationTransports, current -> current == transport);
@@ -22,7 +31,7 @@ diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocat
            }
          }
        }
-@@ -1758,6 +1760,7 @@
+@@ -1758,6 +1761,7 @@
        synchronized (this) {
          Iterables.removeIf(locationTransports, current -> current.getKey() == transport.getKey());
          locationTransports.add(transport);
@@ -30,7 +39,7 @@ diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocat
          invokeOnProviderEnabled = !enabled;
        }
  
-@@ -1765,13 +1768,26 @@
+@@ -1765,13 +1769,26 @@
          if (!transport.invokeOnProviderEnabled(name, false)) {
            synchronized (this) {
              Iterables.removeIf(locationTransports, current -> current == transport);
@@ -57,7 +66,7 @@ diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowLocat
      }
  
      public void requestFlush(Object key, int requestCode) {
-@@ -1787,6 +1803,7 @@
+@@ -1787,6 +1804,7 @@
        if (!transport.invokeOnFlush(requestCode)) {
          synchronized (this) {
            Iterables.removeIf(locationTransports, current -> current == transport);
