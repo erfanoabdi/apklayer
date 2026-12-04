@@ -99,25 +99,36 @@ final class HostNetwork {
 
     static void install(Application app) {
         apply(app, read());
-        watch(() -> {
-            State next = read();
+        watch(next -> {
             if (hubSend != null) apply(app, next);  // the hub's main thread does not loop
             else new Handler(Looper.getMainLooper()).post(() -> apply(app, next));
         });
     }
 
-    /** Runs {@code changed} on every route or address event of the host (the hub's job constraints, an app's networks). */
-    static void watch(Runnable changed) {
+    /** The events of `ip monitor` come in bursts (a link's several lines, an interface coming up): the state is read once they are in. */
+    private static final long SETTLE_MS = 250;
+
+    /**
+     * Gives {@code changed} the host's network when a route, address or link event left it different (the hub's job constraints, an app's networks). Most
+     * events change nothing (address lifetimes, link notes), and a hub that read the state anew for each job on every line spent most of its CPU on that.
+     */
+    static void watch(java.util.function.Consumer<State> changed) {
         // the monitor starts on its own thread: a process launch in the app JVM takes ~1.1 s (measured on Parallels), which was on the start-up path
         Thread thread = new Thread(() -> {
             Process monitor;
             try { monitor = new ProcessBuilder(HostProcess.dying("ip", "monitor", "route", "address", "link")).redirectErrorStream(true).start(); }
             catch (IOException noIp) { System.out.println("[apklayer] network: no `ip` tool, the state is read once"); return; }
             try { Runtime.getRuntime().addShutdownHook(new Thread(monitor::destroy)); } catch (IllegalStateException shuttingDown) { monitor.destroy(); return; }
-            changed.run();  // a change while the monitor was starting
+            State seen = read();
+            changed.accept(seen);  // a change while the monitor was starting
             try (BufferedReader in = new BufferedReader(new InputStreamReader(monitor.getInputStream()))) {
-                while (in.readLine() != null) changed.run();
-            } catch (IOException ended) { /* the monitor stopped with the JVM */ }
+                while (in.readLine() != null) {
+                    Thread.sleep(SETTLE_MS);
+                    while (in.ready() && in.readLine() != null) { /* the rest of the burst */ }
+                    State next = read();
+                    if (!java.util.Objects.equals(seen, next)) changed.accept(seen = next);
+                }
+            } catch (IOException | InterruptedException ended) { /* the monitor stopped with the JVM */ }
         }, "apklayer-network");
         thread.setDaemon(true);
         thread.start();
