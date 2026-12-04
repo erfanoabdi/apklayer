@@ -19,7 +19,9 @@ public class ShadowHostMessageQueue extends ShadowPausedMessageQueue {
         // only a real Looper.loop() polls here (Robolectric's idle and poll do not): on the main thread that is the app's own loop, which the run loop goes on in
         if (queue == android.os.Looper.getMainLooper().getQueue() && AppHost.stepInAppLoop()) return;
         long looper = NativeLooper.forThread();
-        if (looper == 0) { super.nativePollOnce(ptr, timeoutMillis); return; }
+        // apklayer: Robolectric takes each clock advance off a poll's timeout and wakes the queue at <= 0, which an endless wait (-1) always is: every idle
+        // looper thread woke on every advance (the run loops advance the clock on each pass). It waits as long as an int allows instead; posts still wake it.
+        if (looper == 0) { super.nativePollOnce(ptr, timeoutMillis < 0 ? Integer.MAX_VALUE : timeoutMillis); return; }
         NATIVE_LOOPERS.put(ptr, looper);
         NativeLooper.pollOnce(timeoutMillis);
     }
