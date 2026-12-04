@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04: Mouse build installed on mp100's default instance (owner)
+- `/usr/lib/apklayer/bridge/shell/apklayer-shell` replaced (stripped build of this tree made on the NVIDIA PC; packaged one kept as `apklayer-shell.orig-0.5.9`); `runtime/0.5.9/aosp/host-classes.jar` -> `host-classes.apklayer-mousefix.jar` (with the onStartCommand fix). After a restart of the instance the new shell runs, stack and binder are up, no class or overflow errors in the logs (about 40 s). An apt upgrade or reinstall of apklayer replaces the shell.
+- Back: `sudo cp -a /usr/lib/apklayer/bridge/shell/apklayer-shell.orig-0.5.9 /usr/lib/apklayer/bridge/shell/apklayer-shell`, `ln -sfn /usr/lib/apklayer/native/aosp/host-classes.jar ~/.local/share/apklayer/runtime/0.5.9/aosp/host-classes.jar`, restart `apklayer-instance@default`.
+
 ## 2026-12-04: Mouse: wheel through the window's dispatch, right/middle/forward buttons, pointer capture
 - The wheel went to `onGenericMotionEvent` of the views under the pointer only; it now goes through the window root's `dispatchGenericMotionEvent` (activity, listeners, dispatch overrides such as Compose's). Hover carries TOOL_TYPE_MOUSE.
 - The primary button stays a finger on the touchscreen. Right, middle, extra and forward buttons come as MSG_MOUSE: ACTION_BUTTON_PRESS/RELEASE (an unhandled right press is still a long press), forward is KEYCODE_FORWARD.
