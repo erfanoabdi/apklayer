@@ -1,7 +1,7 @@
 // android.hardware.graphics.composer3 for apklayer: a HWC with ONE display that is a window of apklayer-shell. Every layer is
 // client composition: SurfaceFlinger composites on the GPU (RenderEngine), the finished client-target buffer is a dmabuf that
-// goes to the compositor through the host display HAL (bridge/hals/graphics/display.h), zero copy. Vsync is the compositor's real
-// frame callback; the period reported is measured from those callbacks, not the (possibly wrong) output mode.
+// goes to the compositor through the host display HAL (bridge/hals/graphics/display.h), zero copy. Vsync is a timeline phase-locked
+// to the compositor's real frame callbacks (VsyncTimeline.h); it pauses while SurfaceFlinger presents nothing.
 #define LOG_TAG "apklayer.composer"
 
 #include "../../HostEnvironment.h"
@@ -180,6 +180,7 @@ class Client : public BnComposerClient {
     }
 
     ScopedAStatus executeCommands(const std::vector<DisplayCommand>& commands, std::vector<CommandResultPayload>* out) override {
+        mTimeline->activity();  // the vsync timeline pauses without it (VsyncTimeline.h)
         for (size_t i = 0; i < commands.size(); i++) execute(commands[i], static_cast<int32_t>(i), out);
         return ScopedAStatus::ok();
     }

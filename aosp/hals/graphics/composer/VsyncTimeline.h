@@ -2,6 +2,10 @@
 // SurfaceFlinger's VSyncPredictor needs evenly spaced vsync timestamps on one grid. The shell has real frames only while one of its windows is
 // mapped (frame-callback times, whole milliseconds, one per request); this thread ticks at the output's period on the grid, and each real sample
 // nudges the grid's phase. With no window mapped no sample comes and the grid just keeps running.
+// SurfaceFlinger never turns this vsync off: with PRESENT_FENCE_IS_NOT_RELIABLE its VSyncReactor asks for HW vsync for as long as it ignores
+// present fences (always, then). So the timeline pauses itself kIdleNs after SurfaceFlinger's last activity (a present, an enable, a new period),
+// or an idle instance runs 60 ticks a second through composer, binderd and SurfaceFlinger. SurfaceFlinger schedules frames from its own model
+// meanwhile, and a gap over 200 ms only restarts the model from the next ticks.
 #pragma once
 
 #include <time.h>
@@ -27,6 +31,8 @@ class VsyncTimeline {
     using Tick = std::function<void(int64_t timestampNs, int64_t periodNs)>;  // a vsync for SurfaceFlinger
     using Want = std::function<void()>;                                       // ask the shell for a real sample
 
+    static constexpr int64_t kIdleNs = 1000000000LL;
+
     VsyncTimeline(int64_t periodNs, Tick tick, Want want) : mTick(std::move(tick)), mWant(std::move(want)), mPeriod(periodNs) {
         mThread = std::thread([this] { run(); });
     }
@@ -43,14 +49,24 @@ class VsyncTimeline {
         {
             std::lock_guard<std::mutex> l(mLock);
             mEnabled = enabled;
-            if (enabled) mLastSample = 0;  // a fresh sample soon
+            if (enabled) {
+                mLastSample = 0;  // a fresh sample soon
+                activeLocked();
+            }
         }
         mCond.notify_all();
     }
     void setPeriod(int64_t periodNs) {
         if (periodNs <= 0) return;
         std::lock_guard<std::mutex> l(mLock);
+        if (mPeriod == periodNs) return;
         mPeriod = periodNs;
+        activeLocked();  // SurfaceFlinger learns the new period from the ticks
+    }
+    // SurfaceFlinger is working (it presented a frame): ticks for another kIdleNs.
+    void activity() {
+        std::lock_guard<std::mutex> l(mLock);
+        activeLocked();
     }
     int64_t period() {
         std::lock_guard<std::mutex> l(mLock);
@@ -81,6 +97,14 @@ class VsyncTimeline {
     }
 
   private:
+    void activeLocked() {
+        mActive = monotonicNs();
+        if (!mPaused) return;
+        mPaused = false;
+        mLastSample = mAsked = 0;  // ask for a sample at the first tick
+        mCond.notify_all();
+    }
+
     // the first grid time after `after`
     int64_t nextAfter(int64_t after) const {
         if (after < mAnchor) return mAnchor;
@@ -97,6 +121,12 @@ class VsyncTimeline {
                 continue;
             }
             const int64_t now = monotonicNs();
+            if (now - mActive > kIdleNs) {
+                mPaused = true;
+                last = 0;
+                mCond.wait(l);
+                continue;
+            }
             if (mAnchor == 0) mAnchor = now;
             const int64_t next = nextAfter(std::max(last, now - mPeriod / 2));  // never a tick older than half a period
             if (now < next) {
@@ -123,7 +153,8 @@ class VsyncTimeline {
     int64_t mAnchor = 0;      // a time on the grid (CLOCK_MONOTONIC ns), 0 = none yet
     int64_t mLastSample = 0;  // when the last real sample came
     int64_t mAsked = 0;       // when a sample was last asked for (0 = none outstanding)
-    bool mEnabled = false, mQuit = false;
+    int64_t mActive = 0;      // SurfaceFlinger's last activity
+    bool mEnabled = false, mPaused = false, mQuit = false;
     std::thread mThread;
 };
 
