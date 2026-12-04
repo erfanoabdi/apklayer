@@ -94,9 +94,14 @@ static int app_proc_view(void)
     return apklayer_own_data_env() && (!view || strcmp(view, "host"));
 }
 
-/* JVM libraries live for the process lifetime; cache only a discovered root, never a failed lookup. */
+/* JVM libraries live for the process lifetime; cache only a discovered root, never a failed lookup. One cache for the process: a per-thread one made every new
+ * thread read the maps again, up to libjvm's line near their end (1 ms with 3000 mappings). No lock (wrappers and signal handlers come here): until the root is
+ * published a thread reads the maps into its own buffer, and the first to find it publishes. */
 static const char *jdk_root(void)
 {
+    static char shared[PATH_MAX];
+    static int state;  /* 0 unknown, 1 being written, 2 published */
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return shared;
     static __thread char root[PATH_MAX];
     if (root[0]) return root;
     long (*raw)(long, ...) = dlsym(RTLD_NEXT, "syscall");
@@ -112,6 +117,11 @@ static const char *jdk_root(void)
         }
     }
     free(line); fclose(maps);
+    int unknown = 0;
+    if (root[0] && __atomic_compare_exchange_n(&state, &unknown, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        strcpy(shared, root);
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    }
     return root;
 }
 
