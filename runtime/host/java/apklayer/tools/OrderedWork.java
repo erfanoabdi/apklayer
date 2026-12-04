@@ -8,7 +8,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
- * The install tools' per-class passes (DenyInstrument, VerifyInstall) on every core: the work runs on a pool, the results reach one consumer on the
+ * The jar tools' per-class passes (DenyInstrument, VerifyInstall, PreInstrument) on every core: the work runs on a pool, the results reach one consumer on the
  * calling thread in the items' order (a jar written from them is the one a single thread writes). Only a batch's results are held at a time, as in
  * dex2jvm's DexConverter.forEach: a large app's classes do not all fit the heap.
  */
