@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <climits>
 #include <cstring>
+#include <ctime>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -45,6 +46,14 @@ constexpr int kSlots = 8;
 
 const char* hostEnv(const char* name) { return apklayer::hostGetenv(name); }
 const bool kReleaseWakeAll = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_RELEASE_WAKE"); return v && !strcmp(v, "all"); }();
+// APKLAYER_VDISPLAY_TIMES=1: one stderr line per presented frame with the present thread's stages (CLOCK_MONOTONIC; the shell's t= lines
+// use the same clock): where frames that SurfaceFlinger composed on its grid get bunched before the shell (display audit, item C)
+const bool kTimes = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_TIMES"); return v && !strcmp(v, "1"); }();
+int64_t nowUs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+}
 
 class Sink : public ConsumerBase::FrameAvailableListener {
   public:
@@ -205,15 +214,18 @@ class Sink : public ConsumerBase::FrameAvailableListener {
     void onFrameAvailable(const BufferItem&) override {
         std::lock_guard<std::mutex> lock(mQueueLock);
         mQueued++;
+        if (kTimes) mQueuedUs = nowUs();
         mQueueCv.notify_one();
     }
 
     void presentLoop() {
         for (;;) {
+            int64_t queuedUs = 0, wokeUs = 0;
             {
                 std::unique_lock<std::mutex> lock(mQueueLock);
                 mQueueCv.wait(lock, [this] { return mQueued > 0; });
                 mQueued--;
+                if (kTimes) { queuedUs = mQueuedUs; wokeUs = nowUs(); }
             }
             BufferItem item;
             status_t acquired;
@@ -245,13 +257,23 @@ class Sink : public ConsumerBase::FrameAvailableListener {
                     continue;
                 }
             }
+            const int64_t acquiredUs = kTimes ? nowUs() : 0;
             status_t fenceStatus = item.mFence != nullptr ? item.mFence->waitForever("apklayer-vdisplay") : OK;
+            const int64_t fencedUs = kTimes ? nowUs() : 0;
             std::lock_guard<std::mutex> lock(mLock);
             if (fenceStatus != OK) {
                 mConsumer->releaseBuffer(item, item.mFence);
                 continue;
             }
             present(item);
+            if (kTimes) {  // queued: SurfaceFlinger's last queueBuffer (onFrameAvailable); the others in us after it
+                const int64_t presentedUs = nowUs();
+                fprintf(stderr, "[vdisplay] t=%lld.%06lld frame %llu queued +0 woke +%lld acquired +%lld fenced +%lld presented +%lld\n",
+                        static_cast<long long>(queuedUs / 1000000 % 1000), static_cast<long long>(queuedUs % 1000000),
+                        static_cast<unsigned long long>(item.mFrameNumber), static_cast<long long>(wokeUs - queuedUs),
+                        static_cast<long long>(acquiredUs - queuedUs), static_cast<long long>(fencedUs - queuedUs),
+                        static_cast<long long>(presentedUs - queuedUs));
+            }
             if (!mFramed) {  // the app's first frame (no other layer is shown before it): the bar joins from the next one
                 mFramed = true;
                 if (mBar != nullptr) SurfaceComposerClient::Transaction().show(mBar).apply();
@@ -383,6 +405,7 @@ class Sink : public ConsumerBase::FrameAvailableListener {
     std::mutex mQueueLock;  // frames SurfaceFlinger queued that the present thread has not acquired yet
     std::condition_variable mQueueCv;
     int mQueued = 0;
+    int64_t mQueuedUs = 0;     // APKLAYER_VDISPLAY_TIMES: when SurfaceFlinger last queued a frame
     uint64_t mReleaseGen = 0;  // bumped by onReleased: the present loop retries a refused acquire after it
     int mAcquireRetries = 0;
     uint32_t mStack = 0, mWidth = 0, mHeight = 0;
