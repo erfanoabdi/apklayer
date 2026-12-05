@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-05: all performance branches merged into main (owner)
+- perf3/verified (fix1 Vulkan HAL switch and replay test, fix4 composer slower-output hotplug, fix5 LoopWake), berberis 0272 (perf3/fix2) and 0288 (perf3/fix3, whose author advises against shipping it), perf2/memory's libEGL change.
+- 0272, 0288, the composer, Vulkan HAL and libEGL changes have never been built for Android: main is not verified for a runtime build until the tree is rebuilt.
+
 ## 2026-12-05: `~/los24` on the build server destroyed; combined build merged into main
 - 10:21 UTC: a workflow agent's build script deleted `~/los24` including `out/` on `aer_erfan_ubuntu`. A shell variable `T` held a vendor source directory, `source build/envsetup.sh` / `breakfast` in the same shell overwrote it (inferred, not traced), and the restore step ran `rm -rf "$T"`. Five composer files remained. No recovery was carried out. How the tree was made: entry "2026-11-30: LineageOS tree on the Hetzner server".
 - Build scripts: run envsetup in a subshell, do not keep paths in `T`/`OUT`, no `rm -rf` of a variable path inside the tree.
