@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 270b5767a4d6cd46b3c8cd2f39de5720d3d7499d Mon Sep 17 00:00:00 2001
 From: apklayer <noreply@anthropic.com>
 Date: Sat, 5 Dec 2026 17:00:00 +0000
-Subject: [PATCH] perf: a guest's sched_setaffinity is accepted and not applied on an x86_64 host
+Subject: [PATCH] perf: a guest's sched_setaffinity is accepted and not applied
+ on an x86_64 host
 
 apklayer patch (0289). Unity pins its hot threads with sched_setaffinity as on a phone's big cores. On mp100 (Ryzen 7 5825U, 8 cores / 16
 threads, cpufreq hidden from the guest by bridge/native/paths.c) Endfield's UnityMain, UnityGfxDeviceW, Job.Worker 0-5 and both
@@ -17,10 +18,14 @@ RISK: low. Affinity is a placement hint, never correctness; a game that reads it
 report). On an Intel hybrid CPU the guest's choice (made without cpufreq) was blind anyway; the kernel prefers P-cores for busy threads.
 TEST: unbuilt. On a Unity game: `taskset -pc <UnityMain tid>` shows 0-15 (was 0-7); compare frame times with =keep.
 ---
+ kernel_api/arm64/syscall_emulation.cc | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
 diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index b8537116..1c198e75 100644
 --- a/kernel_api/arm64/syscall_emulation.cc
 +++ b/kernel_api/arm64/syscall_emulation.cc
-@@ -489,7 +489,18 @@ inline bool TrySvcFast(ThreadState* state) {
+@@ -490,6 +490,17 @@ inline bool TrySvcFast(ThreadState* state) {
    return true;
  }
  
@@ -38,8 +43,7 @@ diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_em
  }  // namespace
  
  void RunGuestSyscall(ThreadState* state) {
-   fallback_stats::NoteSyscall(state->cpu.x[8]);  // apklayer patch (0230): detail telemetry only
-@@ -505,6 +516,11 @@ void RunGuestSyscall(ThreadState* state) {
+@@ -504,6 +515,11 @@ void RunGuestSyscall(ThreadState* state) {
    }
    if (TrySvcFast(state)) return;  // apklayer patch (0142)
  
@@ -51,3 +55,6 @@ diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_em
    // apklayer patch (quiescence): from here the syscall may block or run a guest signal handler; the calling region is pinned (code_epoch.h).
    CodeEpochSyscallScope epoch_scope(state, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
  
+-- 
+2.34.1
+
