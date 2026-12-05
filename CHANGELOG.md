@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-05: `~/los24` on the build server destroyed; combined build merged into main
+- 10:21 UTC: a workflow agent's build script deleted `~/los24` including `out/` on `aer_erfan_ubuntu`. A shell variable `T` held a vendor source directory, `source build/envsetup.sh` / `breakfast` in the same shell overwrote it (inferred, not traced), and the restore step ran `rm -rf "$T"`. Five composer files remained. No recovery was carried out. How the tree was made: entry "2026-11-30: LineageOS tree on the Hetzner server".
+- Build scripts: run envsetup in a subshell, do not keep paths in `T`/`OUT`, no `rm -rf` of a variable path inside the tree.
+- main = branch perf-mp100 (the build installed on mp100 on 2026-12-05; VM test groups not run). Not merged: perf2/memory's libEGL change and the perf3/* changes (never built for Android).
+
 ## 2026-12-05: Endfield at several refresh rates (mp100, combined build)
 - 3440x1440 open world, characters idle, `dumpsys SurfaceFlinger --frametimeline` (SurfaceFlinger's times, not the screen's). Saved settings: render 2580x1080, `video_frame_rate_mobile_1 = 1000` (menu label not checked).
 - SurfaceFlinger at 100 Hz: 3440x1440@100 49.3-51.5 fps, later 46.5; screen at 50: 43.2; at 2560x1080@60: 39.3 (90 ms gaps). SurfaceFlinger at 120 Hz: 2560x1080@120 42.8; back on 3440x1440@100 first 37.5 (150 ms gaps), a minute later 51.2 (no gaps; intervals 16.8/25 ms). Readings right after a mode change vary too much to rank. A faster rate did not raise the rate to 60: not a vsync-step limit alone. GPU 43-52 % busy, UnityMain 73-100 % of a core.
