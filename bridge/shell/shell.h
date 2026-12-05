@@ -340,7 +340,7 @@ extern struct dmabuf_pair dmabuf_pairs[DMABUF_PAIRS_MAX]; /* the compositor's 88
 extern int dmabuf_pairs_n;
 int dmabuf_tracked_format(uint32_t fmt);  /* one of the 8888 formats whose pairs are kept */
 int dmabuf_compositor_lists(uint32_t fmt, uint64_t mod);
-int print_compositor_modifiers(void);  /* feedback.c: those pairs (--compositor-modifiers) */
+int print_compositor_modifiers(void);  /* feedback.c: those pairs (APKLAYER_SHELL_QUERY=modifiers on --compositor-gpu) */
 int print_compositor_gpu(void);  /* feedback.c: the compositor's main device (--compositor-gpu) */
 void window_request_size(struct window *w, int lw, int lh);
 void window_attach_input(struct client *c, int own_id, const char *title);  /* window.c */

@@ -19,8 +19,9 @@ struct Gpu {
 };
 
 std::vector<Gpu> listGpus(const Layout& layout);
-// The compositor's 8888 format/modifier pairs ("fourcc:modifier" hex words, the shell's `--compositor-modifiers`, bridge/shell/feedback.c); "" when
-// unknown. The graphics HAL gives a GPU-render buffer that may reach the compositor a tiled modifier from these (bridge/hals/graphics/modifiers.c).
+// The compositor's 8888 format/modifier pairs ("fourcc:modifier" hex words, the shell's `--compositor-gpu` with APKLAYER_SHELL_QUERY=modifiers, bridge/shell/feedback.c),
+// cached per compositor socket in $XDG_RUNTIME_DIR/apklayer-compositor-modifiers; "" when unknown (not cached). The graphics HAL gives a
+// GPU-render buffer that may reach the compositor a tiled modifier from these (bridge/hals/graphics/modifiers.c).
 std::string compositorModifiers(const Layout& layout);
 // The instance's GPU: APKLAYER_GPU, else <instance root>/gpu, else the compositor's, else a real GPU, else a software (cardOnly) device, else the first.
 // nullptr: no DRM device at all.

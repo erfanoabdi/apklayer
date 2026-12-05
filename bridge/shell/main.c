@@ -41,7 +41,10 @@ static int listen_socket(const char *path)
 int main(int argc, char **argv)
 {
     int query_gpu = argc == 2 && !strcmp(argv[1], "--compositor-gpu");  /* print the compositor's GPU and exit (cli/gpus.cpp) */
-    int query_mods = argc == 2 && !strcmp(argv[1], "--compositor-modifiers");  /* print its 8888 modifiers and exit (cli/gpus.cpp) */
+    /* print its 8888 modifiers instead and exit (cli/gpus.cpp): asked by an environment variable on --compositor-gpu, so that a shell without this
+     * query answers with its GPU and exits too (an unknown argument would start it in full, and the CLI would wait for it for ever) */
+    const char *qenv = getenv("APKLAYER_SHELL_QUERY");
+    int query_mods = query_gpu && qenv && !strcmp(qenv, "modifiers");
     int query_display = argc == 2 && !strcmp(argv[1], "--display-info");  /* print the density and style apps get, and exit (cli/stack.cpp) */
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt) { fprintf(stderr, "[shell] XDG_RUNTIME_DIR is not set\n"); return 1; }
@@ -62,8 +65,8 @@ int main(int argc, char **argv)
     wl_registry_add_listener(reg, &registry_listener, NULL);
     wl_display_roundtrip(display);
     wl_display_roundtrip(display); /* bound wl_output objects deliver their initial mode/scale, the dmabuf feedback its events */
-    if (query_gpu) return print_compositor_gpu();
     if (query_mods) return print_compositor_modifiers();
+    if (query_gpu) return print_compositor_gpu();
     if (query_display) return print_display_info();
     decor_setup(compositor, subcompositor, shm, viewporter);
     navbar_setup(compositor, subcompositor, shm, viewporter);

@@ -1,5 +1,7 @@
 #include "gpus.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cstdio>
 
@@ -53,19 +55,49 @@ std::string hexId(const std::string& sysfsFile) {  // "0x8086\n" -> "8086"
 }
 }  // namespace
 
+// The compositor the shell would connect to, as "<socket>@<dev>:<inode>:<ctime>": a restarted compositor (kwin --replace) or another one under the
+// same runtime dir (a new session, a nested one) has another socket file. "": none to ask.
+static std::string compositorKey(const Layout& l) {
+    std::string name = getenvOr("WAYLAND_DISPLAY", "wayland-0");
+    std::string path = name[0] == '/' ? name : join(l.runtimeHome, name);
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) return "";
+    return path + "@" + std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_ctim.tv_sec) + "." +
+           std::to_string(st.st_ctim.tv_nsec);
+}
+
+// "fourcc:modifier" hex words only (a shell without the query prints its GPU's path instead)
+static bool modifierList(const std::string& text) {
+    if (text.empty()) return false;
+    for (const std::string& word : split(text, ' ')) {
+        size_t colon = word.find(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 == word.size()) return false;
+        if (word.find_first_not_of("0123456789abcdef:") != std::string::npos || word.find(':', colon + 1) != std::string::npos) return false;
+    }
+    return true;
+}
+
 std::string compositorModifiers(const Layout& l) {
-    std::string cache = join(l.runtimeHome, "apklayer-compositor-modifiers");  // once per session, as the compositor's GPU
-    if (auto cached = readFile(cache)) return trim(*cached) == "-" ? "" : trim(*cached);
+    // cached per compositor (its socket's identity on the first line): a stale list would make the HAL pick a modifier the compositor no longer takes
+    std::string key = compositorKey(l);
+    if (key.empty()) return "";  // no compositor to ask: LINEAR, nothing cached
+    std::string cache = join(l.runtimeHome, "apklayer-compositor-modifiers");
+    if (auto cached = readFile(cache)) {
+        std::vector<std::string> lines = split(*cached, '\n');
+        if (lines.size() >= 2 && lines[0] == key && modifierList(trim(lines[1]))) return trim(lines[1]);
+    }
     std::string mods;
     if (isExecutable(l.shellBinary())) {
         Spawn q;
-        q.argv = {l.shellBinary(), "--compositor-modifiers"};
+        q.argv = {l.shellBinary(), "--compositor-gpu"};  // with the variable the shell prints its modifiers; one without the query prints its GPU and exits
         q.env = currentEnv();
+        q.env["APKLAYER_SHELL_QUERY"] = "modifiers";
+        q.dieWithParent = true;
         int status = 0;
         mods = trim(runCapture(q, &status));
-        if (status != 0) mods.clear();  // no feedback: the HAL keeps such buffers LINEAR (the shell is this build's: one without the flag would start in full)
+        if (status != 0 || !modifierList(mods)) mods.clear();  // no feedback, or an older shell: the HAL keeps such buffers LINEAR
     }
-    writeFile(cache, (mods.empty() ? "-" : mods) + "\n");
+    if (!mods.empty()) writeFile(cache, key + "\n" + mods + "\n");  // a failed query is not cached: the next launch asks again
     return mods;
 }
 

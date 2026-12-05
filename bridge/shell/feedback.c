@@ -23,7 +23,7 @@ static void add_linear(uint32_t fmt)
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX];
 int dmabuf_xrgb_n;
 /* every 8888 format/modifier pair it takes: an explicit modifier it did not list must not reach create_immed (dmabuf.c); printed for the
- * graphics HAL, which gives GPU-render buffers a tiled modifier from these (--compositor-modifiers, cli/gpus.cpp) */
+ * graphics HAL, which gives GPU-render buffers a tiled modifier from these (APKLAYER_SHELL_QUERY=modifiers on --compositor-gpu, cli/gpus.cpp) */
 struct dmabuf_pair dmabuf_pairs[DMABUF_PAIRS_MAX];
 int dmabuf_pairs_n;
 int dmabuf_tracked_format(uint32_t fmt) { return fmt == 0x34324241u || fmt == 0x34324258u || fmt == 0x34325241u || fmt == 0x34325258u; }  /* AB24 XB24 AR24 XR24 */
@@ -126,7 +126,8 @@ int print_compositor_gpu(void)
     return 0;
 }
 
-/* The compositor's 8888 format/modifier pairs as "fourcc:modifier" hex words (--compositor-modifiers, read by the CLI: cli/gpus.cpp). */
+/* The compositor's 8888 format/modifier pairs as "fourcc:modifier" hex words (APKLAYER_SHELL_QUERY=modifiers on --compositor-gpu, read by the CLI:
+ * cli/gpus.cpp). */
 int print_compositor_modifiers(void)
 {
     for (int i = 0; i < dmabuf_pairs_n; i++) printf("%s%x:%llx", i ? " " : "", dmabuf_pairs[i].format, (unsigned long long)dmabuf_pairs[i].modifier);
