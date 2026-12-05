@@ -45,8 +45,8 @@ final class ActivityTask {
     private final java.util.Map<HostApps.Routed, Object[]> crossApp = new java.util.HashMap<>();
     /** The activity another app started this process for (its result goes back, PLAN archive P6). */
     private Activity incomingActivity;
-    /** Activities started with startActivityForResult -> the request intent, to return their setResult. */
-    private final java.util.Map<Activity, Intent> resultFor = new java.util.IdentityHashMap<>();
+    /** Activities started with startActivityForResult -> the request (intent and request code), to return their setResult. */
+    private final java.util.Map<Activity, ShadowActivity.IntentForResult> resultFor = new java.util.IdentityHashMap<>();
     final Set<Activity> stopped = new HashSet<>();
     /** Activities another app started through the hub for a result -> where their result goes. */
     private final java.util.Map<Activity, android.os.ResultReceiver> hubResults = new java.util.IdentityHashMap<>();
@@ -187,8 +187,11 @@ final class ActivityTask {
         taskRootBuilding = bottom;
         HostRoles.install();
         Activity made;
-        try { made = AppFactory.activity(cls, intent); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
-        ActivityController<? extends Activity> built = made == null ? Robolectric.buildActivity(cls, intent) : ActivityController.of(made, intent);
+        // a start for a result gives the activity its own copy, as Android does: the requester's record is keyed by this intent (Intent.FilterComparison
+        // keeps its hash), and an activity that changes its getIntent() in place (Play services' account picker) left the result unmatched
+        Intent own = wantsResult ? new Intent(intent) : intent;
+        try { made = AppFactory.activity(cls, own); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+        ActivityController<? extends Activity> built = made == null ? Robolectric.buildActivity(cls, own) : ActivityController.of(made, own);
         String caller = intent.getStringExtra(HubActivityClient.CALLER);  // the app that started it for a result (Activity.getCallingPackage)
         android.content.ComponentName callingActivity = android.content.ComponentName.unflattenFromString(String.valueOf(intent.getStringExtra(HubActivityClient.CALLING_ACTIVITY)));
         if (caller == null && requester != null) {  // started for a result without the hub (same process): Android names the resultTo activity too
@@ -203,6 +206,7 @@ final class ActivityTask {
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);
         android.os.Bundle savedState = intent.getBundleExtra(SAVED_STATE);  // a restarted activity gets what it saved before its process died
         intent.removeExtra(SAVED_STATE);
+        own.removeExtra(SAVED_STATE);
         ActivityController<? extends Activity> c = built.create(savedState);
         org.robolectric.shadows.WindowOrder.activityOrder(c.get().getActivityToken());  // its place in the task from its start (ActivityRecord)
         taskRootBuilding = false;
@@ -230,7 +234,7 @@ final class ActivityTask {
         // finish() and then startActivity() (an activity restarting itself): Android destroys the finished one once the new one is up
         for (ActivityController<? extends Activity> old : List.copyOf(stack))
             if (old != c && old.get().isFinishing()) { stack.remove(old); if (!stopped.remove(old.get())) old.stop(); old.destroy(); }
-        if (wantsResult) resultFor.put(c.get(), intent);
+        if (wantsResult) resultFor.put(c.get(), new ShadowActivity.IntentForResult(intent, request.requestCode));
         // An activity that adds a window in onCreate (e.g. a dialog) otherwise never records its
         // own decor's first draw, and the composed screen would show nothing behind the dialog.
         c.get().getWindow().getDecorView().invalidate();
@@ -357,10 +361,15 @@ final class ActivityTask {
             }
             android.os.ResultReceiver answerTo = hubResults.remove(top);
             if (answerTo != null) HubActivityClient.answer(answerTo, ((ShadowActivity) Shadow.extract(top)).getResultCode(), ((ShadowActivity) Shadow.extract(top)).getResultIntent());
-            Intent request = resultFor.remove(top);
+            ShadowActivity.IntentForResult request = resultFor.remove(top);
             if (request != null && !stack.isEmpty()) {
-                ShadowActivity child = Shadow.extract(top);
-                ((ShadowActivity) Shadow.extract(stack.peek().get())).receiveResult(request, child.getResultCode(), child.getResultIntent());
+                ShadowActivity child = Shadow.extract(top), parent = Shadow.extract(stack.peek().get());
+                try {
+                    parent.receiveResult(request.intent, child.getResultCode(), child.getResultIntent());
+                } catch (NullPointerException unmatched) {  // Robolectric found no record for the intent (its key's hash is from the start): answer by the request code
+                    if (unmatched.getMessage() == null || !unmatched.getMessage().startsWith("No intent matches")) throw unmatched;
+                    parent.internalCallDispatchActivityResult(null, request.requestCode, child.getResultCode(), child.getResultIntent());
+                }
             }
             System.out.println("[apklayer] finished " + top.getClass().getName() + " depth=" + stack.size());
             if (!stack.isEmpty()) {
