@@ -1,0 +1,510 @@
+From 3e62353393365a615652c8349f16096db8b26c40 Mon Sep 17 00:00:00 2001
+From: wesley van neck <wesleyvanneck550@gmail.com>
+Date: Sat, 5 Dec 2026 11:12:53 +0100
+Subject: [PATCH] perf: the code pool stays on huge pages under the guest's THP
+ disable on THP=always hosts
+
+PR_SET_THP_DISABLE is per process, and 0159's auto mode passes it to the
+kernel when the system gives huge pages unasked (anonymous THP always,
+shmem THP always/force): the translator's code regions and dense table are
+then on 4 KB pages. In that case auto now means "pool": the guest's request
+stays in force, and the host clears the flag only while it creates and fully
+populates one code region, or fills one chunk of a big dense table, then sets
+it again. Pages populated as huge stay huge (kernel probe: 6.17 anonymous,
+7.3.6 memfd and anonymous). Clearing for mmap/madvise alone gives nothing,
+populating 256 KB gives only the first 2 MiB, populating the write alias
+alone leaves the executable alias on 4 KB pages.
+
+A leaf lock holds guest PR_SET/GET_THP_DISABLE calls off while a window is
+open. A forked child (pthread_atfork; the emulated guest fork calls it
+itself) gets the flag back and a fresh lock; no lock in a prepare handler,
+because the translator's workers create regions. /proc/self/status can show
+the cleared flag for the length of a window, and other threads faulting then
+may get huge pages.
+
+Off: BERBERIS_THP_GUEST=pass (property berberis.thp_guest). New value pool
+forces the mode. ignore, and auto on other hosts, are unchanged.
+---
+ base/include/berberis/base/thp_policy.h       | 121 +++++++++++++++++-
+ base/thp_policy_test.cc                       | 118 +++++++++++++++++
+ guest_os_primitives/guest_thread_clone.cc     |   2 +
+ kernel_api/sys_prctl_emulation.cc             |   3 +
+ runtime_primitives/exec_region_anonymous.cc   |   7 +
+ .../exec_region_anonymous_test.cc             |  36 ++++++
+ .../translation_dense_table.h                 |   7 +-
+ tests/ndk_program_tests/thp_prctl_test.cc     |   4 +-
+ 8 files changed, 288 insertions(+), 10 deletions(-)
+
+diff --git a/base/include/berberis/base/thp_policy.h b/base/include/berberis/base/thp_policy.h
+index 3120915..59abda4 100644
+--- a/base/include/berberis/base/thp_policy.h
++++ b/base/include/berberis/base/thp_policy.h
+@@ -19,18 +19,28 @@
+ // anonymous huge pages for the translator's own code pool: every `/memfd:exec` region (VmFlags hg, MADV_HUGEPAGE advised by 0124/0154/layout)
+ // was populated with 4 KB pages (432 MB Rss, 14 MB ShmemPmdMapped) and the hot code ran with 52 M iTLB misses per 10 s. MADV_HUGEPAGE does
+ // not override the flag. This header lets the host (a) swallow the guest's request and (b) clear the flag when the pool is created.
+-// berberis.thp_guest / BERBERIS_THP_GUEST: auto (default: ignore the request unless /sys/kernel/mm/transparent_hugepage/enabled is `always`,
+-// where the guest's own memory would get huge pages it asked not to have), ignore (always ignore), pass (the old behaviour). Header only.
++// berberis.thp_guest / BERBERIS_THP_GUEST: auto (default: ignore the request; but `pool` when the system gives huge pages unasked (anonymous
++// THP `always`, shmem THP `always`/`force`), where the guest's own memory would get huge pages it asked not to have), ignore (always ignore),
++// pool, pass (the guest's request reaches the kernel and nothing else happens). Header only.
++// apklayer patch (0272): pool: the guest's request stays in force, and the host clears it only while it creates and fully populates one of its
++// own code regions (or fills a chunk of a dense table), then sets it again (PoolWindow). Pages populated as huge stay huge. Clearing for the
++// mmap/madvise alone, or populating part of a region, leaves the rest on 4 KB pages. Guest prctl calls of the two THP options take the same
++// lock, so the guest's PR_GET_THP_DISABLE never sees a window; /proc/self/status (THP_enabled) can for its length. Other threads that fault
++// during a window are not held back and may get huge pages.
+ 
+ #ifndef BERBERIS_BASE_THP_POLICY_H_
+ #define BERBERIS_BASE_THP_POLICY_H_
+ 
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <sys/prctl.h>
+ #include <unistd.h>
+ 
+ #include <atomic>
++#include <cerrno>
+ #include <cstring>
++#include <mutex>
++#include <new>
+ 
+ #include "berberis/base/config_globals.h"
+ 
+@@ -43,7 +53,7 @@
+ 
+ namespace berberis::thp {
+ 
+-enum class GuestMode { kAuto, kIgnore, kPass };
++enum class GuestMode { kAuto, kIgnore, kPass, kPool };
+ 
+ inline GuestMode ParseGuestMode(const char* value) {
+   if (value == nullptr) {
+@@ -55,6 +65,9 @@ inline GuestMode ParseGuestMode(const char* value) {
+   if (strcmp(value, "pass") == 0 || strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
+     return GuestMode::kPass;
+   }
++  if (strcmp(value, "pool") == 0) {
++    return GuestMode::kPool;
++  }
+   return GuestMode::kAuto;
+ }
+ 
+@@ -99,13 +112,34 @@ inline bool IgnoreGuestDisable(GuestMode mode, bool system_always) {
+   return mode == GuestMode::kIgnore || (mode == GuestMode::kAuto && !system_always);
+ }
+ 
+-inline bool IgnoreGuestDisable() {
+-  static const bool v = []() {
++// apklayer patch (0272): what the process does with the guest's request.
++enum class Policy { kPass, kIgnore, kPool };
++
++// Pure decision (testable).
++inline Policy DecidePolicy(GuestMode mode, bool system_always) {
++  if (IgnoreGuestDisable(mode, system_always)) {
++    return Policy::kIgnore;
++  }
++  return mode == GuestMode::kPass ? Policy::kPass : Policy::kPool;
++}
++
++inline std::atomic<int>& PolicyTestOverride() {  // -1: none, else a Policy (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline Policy GetPolicy() {
++  static const Policy configured = []() {
+     static const ConfigStr config("BERBERIS_THP_GUEST", "berberis.thp_guest");
+     const GuestMode mode = ParseGuestMode(config.get());
+-    return IgnoreGuestDisable(mode, mode == GuestMode::kAuto && SystemThpAlways());
++    return DecidePolicy(mode, mode == GuestMode::kAuto && SystemThpAlways());
+   }();
+-  return v;
++  const int forced = PolicyTestOverride().load(std::memory_order_relaxed);
++  return forced < 0 ? configured : static_cast<Policy>(forced);
++}
++
++inline bool IgnoreGuestDisable() {
++  return GetPolicy() == Policy::kIgnore;
+ }
+ 
+ // A guest prctl that must not reach the host: PR_SET_THP_DISABLE with a nonzero value (PR_GET_THP_DISABLE then reads 0, as the guest
+@@ -139,6 +173,79 @@ inline bool ClearHostDisable() {
+   return prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) == 0;
+ }
+ 
++// apklayer patch (0272), policy pool. The lock is a leaf: its holders only call prctl and touch their own new pages.
++inline std::mutex& WindowMutex() {
++  static std::mutex m;
++  return m;
++}
++// "Disabled completely" as last seen by a window or set through GuestPrctl: what a forked child must have.
++inline std::atomic<bool>& GuestDisabled() {
++  static std::atomic<bool> v{false};
++  return v;
++}
++
++// In a forked child (pthread_atfork for host forks; the emulated guest fork is a raw clone and calls it itself). The fork may have copied the
++// parent's mm in the middle of a window (flag cleared) and the lock held by a thread that does not exist here. No lock in a prepare handler:
++// the translator's worker threads create regions, and their own prepare handlers wait for them to be idle.
++inline void ForkChild() {
++  if (GetPolicy() != Policy::kPool) {
++    return;
++  }
++  new (&WindowMutex()) std::mutex();
++  if (GuestDisabled().load(std::memory_order_relaxed)) {
++    prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
++  }
++}
++
++// While this object lives and cleared() is true, the process has no PR_SET_THP_DISABLE flag; the destructor sets it again. Only for the
++// "disabled completely" state (PR_GET_THP_DISABLE == 1): Linux 6.18's "except advised" (3) leaves advised mappings huge anyway.
++class PoolWindow {
++ public:
++  explicit PoolWindow(bool wanted) {
++    if (!wanted || GetPolicy() != Policy::kPool) {
++      return;
++    }
++    static const int registered = pthread_atfork(nullptr, nullptr, []() { ForkChild(); });
++    static_cast<void>(registered);
++    lock_ = std::unique_lock<std::mutex>(WindowMutex());
++    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1) {
++      GuestDisabled().store(true, std::memory_order_seq_cst);  // before the clear: a fork in between restores it
++      cleared_ = prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) == 0;
++    }
++    if (!cleared_) {
++      lock_.unlock();
++    }
++  }
++  ~PoolWindow() {
++    if (cleared_) {
++      const int saved_errno = errno;
++      prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
++      errno = saved_errno;
++    }
++  }
++  PoolWindow(const PoolWindow&) = delete;
++  PoolWindow& operator=(const PoolWindow&) = delete;
++  bool cleared() const { return cleared_; }
++
++ private:
++  std::unique_lock<std::mutex> lock_;
++  bool cleared_ = false;
++};
++
++// A guest prctl of PR_SET_THP_DISABLE / PR_GET_THP_DISABLE that SwallowGuestPrctl did not take: the kernel's answer (and errno). With policy
++// pool it waits for an open window, so the guest reads and changes its own state only.
++inline int GuestPrctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5) {
++  std::unique_lock<std::mutex> lock;
++  if (GetPolicy() == Policy::kPool) {
++    lock = std::unique_lock<std::mutex>(WindowMutex());
++  }
++  const int result = prctl(option, arg2, arg3, arg4, arg5);
++  if (lock.owns_lock() && option == PR_SET_THP_DISABLE && result == 0) {
++    GuestDisabled().store(arg2 != 0 && arg3 == 0, std::memory_order_seq_cst);
++  }
++  return result;
++}
++
+ }  // namespace berberis::thp
+ 
+ #endif  // BERBERIS_BASE_THP_POLICY_H_
+diff --git a/base/thp_policy_test.cc b/base/thp_policy_test.cc
+index c4c867b..e015544 100644
+--- a/base/thp_policy_test.cc
++++ b/base/thp_policy_test.cc
+@@ -18,10 +18,18 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sched.h>
++#include <signal.h>
++#include <sys/mman.h>
+ #include <sys/prctl.h>
++#include <sys/syscall.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
++#include <atomic>
++#include <cerrno>
++#include <thread>
++
+ #include "berberis/base/thp_policy.h"
+ 
+ namespace berberis {
+@@ -34,6 +42,7 @@ TEST(ThpPolicy, ParseMode) {
+   EXPECT_EQ(GuestMode::kIgnore, thp::ParseGuestMode("ignore"));
+   EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("pass"));
+   EXPECT_EQ(GuestMode::kPass, thp::ParseGuestMode("off"));
++  EXPECT_EQ(GuestMode::kPool, thp::ParseGuestMode("pool"));  // apklayer patch (0272)
+ }
+ 
+ TEST(ThpPolicy, SelectedWord) {
+@@ -78,5 +87,114 @@ TEST(ThpPolicy, ClearHostDisable) {
+   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+ }
+ 
++// apklayer patch (0272)
++TEST(ThpPolicy, Policy) {
++  using thp::GuestMode;
++  using thp::Policy;
++  EXPECT_EQ(Policy::kIgnore, thp::DecidePolicy(GuestMode::kAuto, false));
++  EXPECT_EQ(Policy::kPool, thp::DecidePolicy(GuestMode::kAuto, true));
++  EXPECT_EQ(Policy::kIgnore, thp::DecidePolicy(GuestMode::kIgnore, true));
++  EXPECT_EQ(Policy::kPool, thp::DecidePolicy(GuestMode::kPool, false));
++  EXPECT_EQ(Policy::kPass, thp::DecidePolicy(GuestMode::kPass, true));
++}
++
++int ThpFlag() {
++  return prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
++}
++
++// Runs `body` in a forked child with the given policy and the flag set by the "guest"; returns the child's exit code (-1: did not exit).
++template <typename Body>
++int InChild(thp::Policy policy, Body body) {
++  const pid_t pid = fork();
++  if (pid == 0) {
++    thp::PolicyTestOverride().store(static_cast<int>(policy));
++    if (thp::GuestPrctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(100);
++    _exit(body());
++  }
++  int status = 0;
++  if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
++  return WEXITSTATUS(status);
++}
++
++TEST(ThpPolicy, WindowClearsAndRestores) {
++  EXPECT_EQ(0, InChild(thp::Policy::kPool, []() {
++    {
++      const thp::PoolWindow window(true);
++      if (!window.cleared() || ThpFlag() != 0) return 1;
++    }
++    if (ThpFlag() != 1) return 2;
++    {
++      const thp::PoolWindow unwanted(false);
++      if (unwanted.cleared() || ThpFlag() != 1) return 3;
++    }
++    // a failing populate inside a window: the flag comes back, errno survives
++    {
++      const thp::PoolWindow window(true);
++      if (madvise(reinterpret_cast<void*>(4096), 4096, MADV_WILLNEED) == 0) return 4;
++    }
++    if (errno != ENOMEM || ThpFlag() != 1) return 5;
++    // the guest cleared it: nothing to do, and it stays clear
++    if (thp::GuestPrctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0) return 6;
++    const thp::PoolWindow window(true);
++    return window.cleared() || ThpFlag() != 0 ? 7 : 0;
++  }));
++}
++
++TEST(ThpPolicy, PassAndIgnoreOpenNoWindow) {
++  for (const thp::Policy policy : {thp::Policy::kPass, thp::Policy::kIgnore}) {
++    EXPECT_EQ(0, InChild(policy, []() {
++      const thp::PoolWindow window(true);
++      return window.cleared() || ThpFlag() != 1 ? 1 : 0;  // GuestPrctl passes through: the flag is set under both
++    }));
++  }
++}
++
++TEST(ThpPolicy, GuestReadWaitsForTheWindow) {
++  EXPECT_EQ(0, InChild(thp::Policy::kPool, []() {
++    std::atomic<bool> started{false};
++    std::atomic<int> seen{-2};
++    std::thread guest;
++    {
++      const thp::PoolWindow window(true);
++      guest = std::thread([&]() {
++        started.store(true);
++        seen.store(thp::GuestPrctl(PR_GET_THP_DISABLE, 0, 0, 0, 0));
++      });
++      while (!started.load()) sched_yield();
++      for (int i = 0; i < 1000; i++) sched_yield();
++      if (seen.load() != -2) return 1;
++    }
++    guest.join();
++    return seen.load() == 1 ? 0 : 2;
++  }));
++}
++
++// A fork while a window is open: the host fork() (pthread_atfork) and the raw clone of the emulated guest fork (explicit ForkChild) both give a
++// child that has the flag and can open windows of its own.
++TEST(ThpPolicy, ForkInsideAWindowRestoresTheChild) {
++  for (const bool raw : {false, true}) {
++    EXPECT_EQ(0, InChild(thp::Policy::kPool, [raw]() {
++      pid_t pid;
++      {
++        const thp::PoolWindow window(true);
++        pid = raw ? static_cast<pid_t>(syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0)) : fork();
++        if (pid == 0) {
++          if (raw) thp::ForkChild();
++          if (ThpFlag() != 1) _exit(1);
++          alarm(10);  // a lock left held would hang here
++          {
++            const thp::PoolWindow again(true);
++            if (!again.cleared()) _exit(2);
++          }
++          _exit(ThpFlag() == 1 ? 0 : 3);
++        }
++      }
++      int status = 0;
++      if (pid < 0 || waitpid(pid, &status, 0) != pid) return 4;
++      return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
++    })) << "raw=" << raw;
++  }
++}
++
+ }  // namespace
+ }  // namespace berberis
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index fc162ed..7c31721 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/base/spec_translate_hooks.h"  // apklayer patch (0140)
++#include "berberis/base/thp_policy.h"  // apklayer patch (0272)
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
+ #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -176,6 +177,7 @@ pid_t CloneGuestThread(GuestThread* thread,
+     if (pid != 0) spec_hooks::ForkParent();  // apklayer patch (0140)
+     if (pid != 0) bg_gearup_hooks::ForkParent();  // apklayer patch (0173)
+     if (pid == 0) {
++      thp::ForkChild();  // apklayer patch (0272): before anything here creates a code region
+       // Child, reset thread table.
+       ResetCurrentGuestThreadAfterFork(thread);
+       if (guest_stack_top) {
+diff --git a/kernel_api/sys_prctl_emulation.cc b/kernel_api/sys_prctl_emulation.cc
+index 3a01f61..5aec217 100644
+--- a/kernel_api/sys_prctl_emulation.cc
++++ b/kernel_api/sys_prctl_emulation.cc
+@@ -40,6 +40,9 @@ int PrctlForGuest(int option,
+   if (thp::SwallowGuestPrctl(option, arg2)) {
+     return 0;
+   }
++  if (option == PR_SET_THP_DISABLE || option == PR_GET_THP_DISABLE) {
++    return thp::GuestPrctl(option, arg2, arg3, arg4, arg5);  // apklayer patch (0272): not while a pool window has the flag cleared
++  }
+   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
+     auto prog = std::bit_cast<struct sock_fprog*>(arg3);
+     for (int i = 0; i < prog->len; i++) {
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 27b5eff..cf0e797 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -44,7 +44,14 @@ ExecRegion CreateImpl(size_t size, bool fatal);
+ // apklayer patch (0186): populate the first 256 KB of both aliases now (MAP_POPULATE equivalent: the region is created by the thread that is
+ // about to translate into it, 64 pages in one call each instead of 64 faults inside the first translations). CodePool::Add continues
+ // from there (code_pool.h). Not for the first region of an unused pool beyond these 256 KB: RSS cost <= 512 KB per pool, 4 pools.
++// apklayer patch (0272): with THP policy pool and the guest's disable flag set, the whole region is populated here, inside a window without the
++// flag: huge pages only come from faults taken then, and both aliases must be mapped then. CodePool's ahead populate later finds the pages present.
+ void PrefaultInitial(uint8_t* exec, uint8_t* write, size_t size) {
++  const thp::PoolWindow window(GetCodePlacement().hugepage && size >= kPlacementHugePageSize);
++  if (window.cleared()) {
++    prefault::PrefaultRange(exec, write, 0, size);
++    return;
++  }
+   if (const size_t n = prefault::InitialBytes(size); n != 0) {
+     prefault::PrefaultRange(exec, write, 0, n);
+   }
+diff --git a/runtime_primitives/exec_region_anonymous_test.cc b/runtime_primitives/exec_region_anonymous_test.cc
+index 1e747e5..101477c 100644
+--- a/runtime_primitives/exec_region_anonymous_test.cc
++++ b/runtime_primitives/exec_region_anonymous_test.cc
+@@ -164,6 +164,42 @@ TEST(ExecRegionAnonymous, InheritedThpDisableDoesNotCostTheHugePool) {
+   EXPECT_EQ(0, WEXITSTATUS(status)) << "2 = prctl failed, 10 = not in smaps, 11 = eligible but 4 KB pages, 12 = flag not cleared";
+ }
+ 
++// apklayer patch (0272): a region created the way the pool does it and used like the pool does afterwards (ahead windows, installs, execution),
++// in a child that has the guest's flag and the given policy. 0: all huge on the executable mapping, 10: none, 11: part, 1/2/3: the flag is wrong.
++// (THPeligible reads 0 under the flag, so only the mapped huge pages are looked at.)
++int RegionUnderGuestFlag(thp::Policy policy) {
++  const pid_t pid = fork();
++  if (pid == 0) {
++    thp::PolicyTestOverride().store(static_cast<int>(policy));
++    if (thp::GuestPrctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(1);
++    const size_t size = ExecRegionAnonymousFactory::kExecRegionSize;
++    ExecRegion exec = ExecRegionAnonymousFactory::Create(size);
++    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) _exit(2);
++    for (size_t off = prefault::kInitialBytes; off < size; off += prefault::kWindow) {
++      prefault::PrefaultRange(exec.begin(), exec.write_begin(), off, prefault::kWindow);
++    }
++    for (size_t off = 0; off < size; off += 4096) {
++      const uint8_t ret = 0xc3;
++      exec.Write(exec.begin() + off, &ret, 1);
++      (void)*static_cast<const volatile uint8_t*>(exec.begin() + off);
++    }
++    const long kb = ReadThpView(reinterpret_cast<uintptr_t>(exec.begin())).pmd;
++    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) _exit(3);
++    _exit(kb == static_cast<long>(size >> 10) ? 0 : kb == 0 ? 10 : 11);
++  }
++  int status = 0;
++  if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
++  return WEXITSTATUS(status);
++}
++
++TEST(ExecRegionAnonymous, PoolWindowGivesHugePagesUnderTheGuestFlag) {
++  if (!GetCodePlacement().hugepage || CheckRegionIsHuge() != 0) {
++    GTEST_SKIP() << "no huge pages for a code region here even without the flag (THP sysfs settings)";
++  }
++  EXPECT_EQ(0, RegionUnderGuestFlag(thp::Policy::kPool));
++  EXPECT_EQ(10, RegionUnderGuestFlag(thp::Policy::kPass));  // the off switch: as before
++}
++
+ TEST(ExecRegionAnonymous, ParseAnonSwitch) {
+   EXPECT_TRUE(ParseCodePlacement(nullptr).anon);
+   EXPECT_FALSE(ParseCodePlacement("noanon").anon);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index a767277..a31f5db 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -474,18 +474,23 @@ class TranslationDenseTable {
+     // apklayer patch (perf round 6): a big table on 2 MB pages. The hot dispatch targets are spread over the whole table (a hash), one line each: on 4 KB pages a
+     // 32 MB table is 8192 pages (more than the 2048 entry L2 DTLB, which also holds the guest's data), on 2 MB pages 16. The fill below touches every page anyway
+     // (the resident size does not change). No-op where THP is off or not in madvise/always mode; BERBERIS_DENSE_HUGEPAGE=off keeps 4 KB pages.
+-    if (lines >= (1u << 16) && TranslationDenseHugepageEnabled()) {
++    if (WantHugeTable(lines)) {
+       thp::ClearHostDisable();  // apklayer patch (itlb): an inherited PR_SET_THP_DISABLE ignores MADV_HUGEPAGE
+       madvise(p, TableBytes(lines), MADV_HUGEPAGE);
+     }
+     Table* table = static_cast<Table*>(p);
++    const thp::PoolWindow window(WantHugeTable(lines));  // apklayer patch (0272): the header write is a first touch too
+     table->mask_bytes = (lines - 1) * sizeof(Line);
+     table->lines = lines;
+     return table;
+   }
+ 
++  static bool WantHugeTable(uint32_t lines) { return lines >= (1u << 16) && TranslationDenseHugepageEnabled(); }
++
+   // Marks up to n entries of `table` from *pos on as empty; true when the whole table is done.
+   bool FillEmpty(Table* table, size_t* pos, size_t n) {
++    // apklayer patch (0272): these writes allocate the table's pages: a window per chunk (THP policy pool with the guest's disable flag).
++    const thp::PoolWindow window(WantHugeTable(table->lines));
+     const size_t total = (static_cast<size_t>(table->lines) + kProbeLines - 1) * kEntriesPerLine;
+     const size_t end = n >= total - *pos ? total : *pos + n;
+     Line* first = LinesOf(table);
+diff --git a/tests/ndk_program_tests/thp_prctl_test.cc b/tests/ndk_program_tests/thp_prctl_test.cc
+index 148df57..5252be1 100644
+--- a/tests/ndk_program_tests/thp_prctl_test.cc
++++ b/tests/ndk_program_tests/thp_prctl_test.cc
+@@ -16,7 +16,7 @@
+ 
+ // apklayer patch (itlb): a guest that calls prctl(PR_SET_THP_DISABLE, 1) (Endfield does) must not switch off huge pages for the translator's own
+ // code pool (same process). With BERBERIS_THP_GUEST=auto/ignore the request is swallowed: the call succeeds, /proc/self/status keeps THP_enabled: 1.
+-// With BERBERIS_THP_GUEST=pass (or THP `always`, where auto passes it) the old behaviour is expected: THP_enabled: 0 and the test only checks the
++// With BERBERIS_THP_GUEST=pass or pool (or THP `always`, where auto means pool) the old behaviour is expected: THP_enabled: 0 and the test only checks the
+ // call and the read-back. Native (non-translated) runs pass the flag to the kernel; the test restores it.
+ 
+ #include "gtest/gtest.h"
+@@ -52,7 +52,7 @@ TEST(ThpPrctl, GuestDisableRequestIsAcceptedAndReadBack) {
+   const int get = prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
+   const int after = StatusThpEnabled();
+   const char* mode = getenv("BERBERIS_THP_GUEST");
+-  if (mode != nullptr && strcmp(mode, "pass") == 0) {
++  if (mode != nullptr && (strcmp(mode, "pass") == 0 || strcmp(mode, "pool") == 0)) {
+     EXPECT_GT(get, 0);
+     if (after != -1) EXPECT_EQ(0, after);
+   } else if (mode != nullptr && strcmp(mode, "ignore") == 0) {
+-- 
+2.43.0
+

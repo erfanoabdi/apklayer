@@ -43,6 +43,15 @@ failures; with 0262-0264 4369 tests, the same 70 failures, none new.
 | 0263 | heavy tier (two-gear): the local guest-context optimizer visits the mapped CPU-state slots, not all 816 | `BERBERIS_HEAVY_CTX_SLOTS=off` (`berberis.heavy_ctx_slots`) | 2687 functions of the arm64 libicui18n.so: same host bytes, heavy compile time 1490 -> 1201 ms |
 | 0264 | lite: the XMM planner counts the read of an accumulating form's destination (needs 0262 to pay off) | `BERBERIS_LITE_XMM_ACC=off` (`berberis.lite_xmm_acc`) | FMLA reduction loop (temporary kernel): 1698 -> 5520 Mips with 0262; this switch off 1702 |
 
+## 0272: huge pages for the translator under the guest's THP disable, UNBUILT
+
+Made against the eight files as copied from the server's tree (build 37 + 0258-0264 + 0270-0271) on 2026-12-05; the tree was lost before it
+could be built (CHANGELOG). Tested locally only, with older headers (CHANGELOG).
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0272 | THP=always hosts: the guest's `PR_SET_THP_DISABLE` stays, but is cleared while a code region is created and fully populated or a dense-table chunk is filled | `BERBERIS_THP_GUEST=pass` (`berberis.thp_guest`); `pool` forces it | `ThpPolicy` 10/10, `ExecRegionAnonymous` 6/6 on the host; region under the flag 0 -> 4 MB huge, 32 MB table 0 -> 32 MB huge |
+
 ## 0270 on: second performance round of 2026-12-04
 
 Built on the server with 0262-0264 (see above): no new host-suite failure, `JniEnvCacheTest` and `GuestVarStoreTest` pass there; not run in any app. Only `libberberis_arm64.so` changes, the proxy libs stay byte-identical. The paragraph below describes the checks made before that build.
