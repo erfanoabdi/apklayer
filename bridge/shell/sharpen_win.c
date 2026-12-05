@@ -190,7 +190,7 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
 {
     if (fresh || !sw->wl[slot]) {
         struct sharpen_out o;
-        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title); static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX }; window_dmabuf_attach(w, buf, whole); return; }
+        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title); static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX }; if (!keep) window_dmabuf_attach(w, buf, whole); return; }  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
         if (sw->wl[slot]) wl_buffer_destroy(sw->wl[slot]);
         struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf_mgr);
         uint64_t modifier = o.modifier;
