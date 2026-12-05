@@ -15,7 +15,11 @@ fi
 exec 9>"$native/.setup.lock" && flock 9
 host_classes_changed=0
 [ ! -f "$half/aosp/host-classes.jar" ] || [ ! "$half/aosp/host-classes.jar" -nt "$native/aosp/host-classes.jar" ] || host_classes_changed=1
-[ "$(stat -c %Y "$native/.setup" 2>/dev/null)" != "$(stat -c %Y "$half/native-runtime.jar")" ] || [ "$host_classes_changed" = 1 ] || exit 0  # another CLI did it meanwhile
+# the setup mark carries native-runtime.jar's time. Flatpak and Nix date every file 0 or 1, where an update shows in the jar's checksum alone: then
+# the mark holds that too, else nothing (cli/layout.cpp Layout::setUpBundle compares the same)
+jar="$half/native-runtime.jar" mark="$native/.setup" sum=""
+[ "$(stat -c %Y "$jar")" -gt 1 ] || sum="$(sha256sum < "$jar" | cut -c1-64)"
+[ "$(stat -c %Y "$mark" 2>/dev/null)" != "$(stat -c %Y "$jar")" ] || [ "$(cat "$mark")" != "$sum" ] || [ "$host_classes_changed" = 1 ] || exit 0  # another CLI did it meanwhile
 echo "apklayer: setting up the Android runtime in $native (after each update, a few minutes)" >&2
 chmod 755 "$native"  # unpacked as 0700 before 0.4.6: sandboxed apps (other uids) could not read the runtime
 for f in "$half"/* "$half"/aosp/*; do  # links to the package's files, so an update reaches them; the bundle's own files stay
@@ -67,4 +71,4 @@ for j in "$native"/aosp/android-all/*.jar; do  # the SDK provider names the jar 
 done
 wait "$jdk_pid"
 echo "apklayer: 3/3 done" >&2
-touch -r "$half/native-runtime.jar" "$native/.setup"
+printf %s "$sum" > "$mark" && touch -r "$jar" "$mark"

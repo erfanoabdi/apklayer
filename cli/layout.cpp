@@ -85,7 +85,10 @@ Layout Layout::detect(bool setUp) {
 bool Layout::setUpBundle(bool fatal) const {
     if (!exists(join(native, "runtime.json"))) return true;  // not downloaded yet: nativeEnv says so when something needs it
     struct stat made{}, jar{};
-    if (stat(join(build, "native/native-runtime.jar").c_str(), &jar) == 0 && stat(join(native, ".setup").c_str(), &made) == 0 && made.st_mtime == jar.st_mtime) return true;
+    const std::string half = join(build, "native/native-runtime.jar"), mark = join(native, ".setup");
+    // the mark carries the jar's time; Flatpak and Nix date every file 0 or 1: there also its checksum, else no update would be seen (setup-runtime.sh)
+    if (stat(half.c_str(), &jar) == 0 && stat(mark.c_str(), &made) == 0 && made.st_mtime == jar.st_mtime &&
+        (jar.st_mtime > 1 || readFile(mark).value_or("") == sha256File(half))) return true;
     Spawn setup;
     setup.argv = {"sh", join(root, "tools/setup-runtime.sh"), native, join(build, "native")};
     setup.env = currentEnv();
