@@ -7,8 +7,10 @@
 #include <limits.h>
 #include <poll.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -255,7 +257,38 @@ char** toEnvp(const Env& env, std::vector<std::string>& storage, std::vector<cha
     return pointers.data();
 }
 
+int displaySliceUs() {
+    const char* v = std::getenv("APKLAYER_DISPLAY_SLICE_US");
+    return v && *v ? std::atoi(v) : 100;
+}
+
 namespace {
+// The display path's processes wake for every frame and run briefly (SurfaceFlinger's main thread ~0.2 ms, the shell's dispatch less), but at
+// nice 0 a woken one waits out a busy thread's slice (EEVDF base slice, 2.8 ms on a 16-thread Ryzen) before it runs: with the cpus full
+// (a game's job threads, shader or translation bursts) that is 1-5 ms per hop, enough to miss a vsync at 100 Hz. Android runs them SCHED_FIFO,
+// which a desktop user may not have (SurfaceFlinger's own requests fail with EPERM). A short slice (sched_attr::sched_runtime for SCHED_OTHER,
+// Linux 6.12+, no privilege; older kernels ignore it) lets the woken thread preempt at once; its share of the cpu stays that of nice 0.
+// Set in the child before exec: kept over exec and inherited by every thread it starts. Best effort: the result is ignored (ENOSYS before 3.14,
+// a seccomp filter), so a start never fails on it. The kernel clamps the slice to 0.1-100 ms. An inherited other policy (SCHED_BATCH/IDLE, a
+// real-time one the user gave the CLI) is kept.
+void shortSlice(int us) {
+    if (sched_getscheduler(0) != SCHED_OTHER) return;
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+    } a{};
+    a.size = sizeof a;  // SCHED_ATTR_SIZE_VER0 (48)
+    a.policy = SCHED_OTHER;
+    errno = 0;
+    int nice = getpriority(PRIO_PROCESS, 0);
+    a.nice = errno ? 0 : nice;  // keep the inherited nice (sched_setattr sets it too)
+    a.runtime = static_cast<uint64_t>(us) * 1000;
+    (void)syscall(SYS_sched_setattr, 0, &a, 0);
+}
+
 [[noreturn]] void execChild(const Spawn& original) {
     Spawn spec = original;
     if (!spec.unit.empty()) scopeSpawn(spec, spec.unit);
@@ -266,6 +299,7 @@ namespace {
     if (spec.blockSigpipe) sigaddset(&none, SIGPIPE);
     sigprocmask(SIG_SETMASK, &none, nullptr);
     if (spec.newSession) setsid();
+    if (spec.displayPath && displaySliceUs() > 0) shortSlice(displaySliceUs());
     if (spec.dieWithParent) prctl(PR_SET_PDEATHSIG, SIGTERM);
     if (!spec.cwd.empty() && chdir(spec.cwd.c_str()) != 0) _exit(126);
     if (!spec.logFile.empty()) {

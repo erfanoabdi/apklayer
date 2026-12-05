@@ -201,6 +201,7 @@ bool startShell(const Layout& l, Spawn shell) {
     if (pipe2(ready, O_CLOEXEC) != 0) die("pipe failed");
     fcntl(ready[1], F_SETFD, 0);  // the shell inherits the write end
     shell.argv = {l.shellBinary()};
+    shell.displayPath = true;  // every frame of every window
     shell.env["APKLAYER_SHELL_READY_FD"] = std::to_string(ready[1]);
     int pid = spawn(shell);
     close(ready[1]);
@@ -479,6 +480,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         }
         if (!backend.empty()) s.env["APKLAYER_HOST_LIBS"] += (s.env["APKLAYER_HOST_LIBS"].empty() ? "" : ":") + backend;  // a HAL front's backend (bridge/hals/<domain>)
         s.logFile = join(inst.logs(), name + ".log");
+        s.displayPath = name == "surfaceflinger" || name == "composer";  // every frame: composition and vsync
         return s;
     };
     auto start = [&](const std::string& name, const std::string& lib, const std::vector<std::string>& args, const std::string& backend = "") {
