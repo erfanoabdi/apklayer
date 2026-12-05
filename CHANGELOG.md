@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05: Display audit item G: another looper's Choreographer gets its vsync from a thread of its own (branch display/choreo)
+- Cause: a Java Choreographer on a looper other than main (Unity's UnityChoreographer) got its vsync only from the main run loop's clock advance (LoopWake.sleep -> advance), so main-thread work delayed it.
+- Fix (LoopWake, ShadowHostDisplayEventReceiver, ShadowHostSystemClock): the daemon thread `apklayer-vsync-clock` parks until such a receiver's deadline and advances the clock; advances are serialized. Off: `-Dapklayer.vsync.offmain=false`.
+- Measured on mp100 (private instance and runtime copy, virtual KWin 2560x1080 at 60 Hz, UiBench plus an in-JVM probe: a HandlerThread Choreographer, lateness = CLOCK_MONOTONIC - frameTimeNanos, 2400 frames per run, Endfield not running). Main thread stalled 3 ms every 10 ms: stock p90 2300/2241/2046 us, p99 3249/3268/3166 us, frames over 2 ms 353/302/255; fix p90 524/542/551/525 us, p99 724/778/769/765 us, over 2 ms 1. Off switch: p90 2172/2232/2182, p99 3266/3254/3236 (= stock). Idle main thread: stock p90 469/373, p99 775/688 us; fix p90 624/621, p99 903/923 us (about +0.1 ms mean: two wakes instead of one).
+- Not run: the VM test groups, headless mode, 120 Hz, CPU saturation, a real Unity game (Endfield also has Swappy; whether it paces with this path is not shown).
+
 ## 2026-12-05: Google Sign-In: the account picker knows its caller too (Endfield on mp100, owner report)
 - Result: owner, after the second fix: Endfield's Google login works on mp100 (patched 0.5.11 host-classes.jar d269e2d5 there).
 - Report (owner): Endfield's Google login failed on mp100 (0.5.11). Play services' `signin.activity.SignInActivity` now opened (0f138625), but its `common.account.AccountPickerActivity` finished in onCreate: `[PackageUtil] Unable to get caller identity`, `[AccountPicker] Caller package name could not be determined, finishing early`.
