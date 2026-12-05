@@ -161,6 +161,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyBufferToImage(VkCommandBuffer buffer, VkBuffer
                        (VkDeviceSize)region.imageExtent.width * region.imageExtent.height * region.imageExtent.depth * 16, VK_FORMAT_UNDEFINED,
                        regions[r].imageExtent.width, regions[r].imageExtent.height);
         fn(buffer, src, info->compressedMipmap(regions[r].imageSubresource.mipLevel), layout, 1, &region);
+        info->markWritten(buffer, regions[r].imageSubresource.mipLevel, regions[r].imageOffset, regions[r].imageExtent, false);
     }
 }
 
@@ -181,6 +182,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyBufferToImage2(VkCommandBuffer buffer, const V
         one.regionCount = 1;
         one.pRegions = &region;
         c->device->copyBufferToImage2(buffer, &one);
+        info->markWritten(buffer, copy->pRegions[r].imageSubresource.mipLevel, copy->pRegions[r].imageOffset, copy->pRegions[r].imageExtent, false);
     }
 }
 
@@ -212,6 +214,12 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer2(VkCommandBuffer buffer, const V
     }
 }
 
+// a copy's extent counts the source's texels: the destination's region in texels is the same only for the same block size (an uncompressed
+// source's texel is a whole block of the destination: the level is taken as written whole)
+bool sameBlocks(const CompressedImageInfo* from, const CompressedImageInfo* to) {
+    return from && from->blockSize().width == to->blockSize().width && from->blockSize().height == to->blockSize().height;
+}
+
 VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer buffer, VkImage src, VkImageLayout srcLayout, VkImage dst, VkImageLayout dstLayout,
                                         uint32_t count, const VkImageCopy* regions) {
     auto fn = APKLAYER_VK_HOST_FN(PFN_vkCmdCopyImage, hostSymbol("vkCmdCopyImage"));
@@ -225,6 +233,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer buffer, VkImage src, VkI
         VkImageCopy region = CompressedImageInfo::getCompressedMipmapsImageCopy(regions[r], from, to);
         fn(buffer, from ? from->compressedMipmap(regions[r].srcSubresource.mipLevel) : src, srcLayout,
            to ? to->compressedMipmap(regions[r].dstSubresource.mipLevel) : dst, dstLayout, 1, &region);
+        if (to) to->markWritten(buffer, regions[r].dstSubresource.mipLevel, regions[r].dstOffset, regions[r].extent, !sameBlocks(from, to));
     }
 }
 
@@ -244,6 +253,7 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImage2(VkCommandBuffer buffer, const VkCopyIma
         one.regionCount = 1;
         one.pRegions = &region;
         c->device->copyImage2(buffer, &one);
+        if (to) to->markWritten(buffer, copy->pRegions[r].dstSubresource.mipLevel, copy->pRegions[r].dstOffset, copy->pRegions[r].extent, !sameBlocks(from, to));
     }
 }
 

@@ -57,6 +57,7 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `APKLAYER_COMPOSITOR_GPU` | the compositor's GPU (id or render node), where its dmabuf feedback names none (a nested or virtual KWin) |
 | `APKLAYER_GPU` | the instance's GPU for one command (the persistent choice is `apklayer gpu set`) |
 | `APKLAYER_VULKAN_TEXTURE_EMULATION` | ASTC/ETC2 emulation of the Vulkan HAL on a device without them (TextureEmulation.cpp): `0` off, `force` on every device (group `vulkan-textures`) |
+| `APKLAYER_VULKAN_TEXTURE_REDECODE`, `APKLAYER_VULKAN_TEXTURE_REGION` | emulated ASTC/ETC2 (compressed_image_info.cpp): `REDECODE=1` decodes again at a barrier from a read-only layout (default: no decode, the blocks cannot have changed); `REGION=0` decodes whole mip levels after a copy (default: only the 8x8 groups the copies of that command buffer wrote) |
 | `APKLAYER_VULKAN_TEXTURE_TRACE` | `1`: log each emulated ASTC/ETC2 image's creation, memory requirements, bind, views, copies and decodes, and any image with size-0 requirements; `nodecode` (diagnostic): also skip the decoder |
 | `APKLAYER_GFX_LINEAR` | `0`: GPU-render buffers keep GBM's own layout (the default on NVIDIA); `1`: always LINEAR where GBM makes one. Unset: LINEAR on AMD and Intel (Mesa GBM's tiled layout is exported without a modifier, Endfield's tiles on RADV) |
 | `APKLAYER_VULKAN_ASTC_DECODER` | `old`: the Vulkan HAL's ASTC emulation decodes per block with the old shader instead of the per-pixel default (diagnostic, Endfield's tiles on RADV) |

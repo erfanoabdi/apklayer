@@ -12,7 +12,8 @@ struct VulkanDispatch {
     X(vkCmdPipelineBarrier) X(vkCmdPushConstants) X(vkCreateDescriptorPool) X(vkCreateImage) X(vkCreateImageView)                    \
     X(vkDestroyDescriptorPool) X(vkDestroyImage) X(vkDestroyImageView) X(vkGetImageMemoryRequirements) X(vkUpdateDescriptorSets)  \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateComputePipelines) X(vkDestroyPipeline)                              \
-    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout)
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout)      \
+    X(vkCmdDispatchBase)  /* apklayer patch: the decode of the written region only (null on a Vulkan 1.0 device: whole mips) */
 #define APKLAYER_VK_MEMBER(name) PFN_##name name = nullptr;
     APKLAYER_VK_DISPATCH(APKLAYER_VK_MEMBER)
 #undef APKLAYER_VK_MEMBER

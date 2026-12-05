@@ -181,6 +181,13 @@ bool imageWillBecomeReadable(const VkImageMemoryBarrier& barrier) {
     // decompress it.
     if (barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
 
+    // apklayer patch: from a read-only layout (SHADER_READ_ONLY, TRANSFER_SRC, READ_ONLY) nothing can have written the blocks since the barrier
+    // that made the image readable, and that one decoded them; the output image keeps its texels through the plain transition. Unity's texture
+    // streaming moves every mip of a texture it copies SHADER_READ_ONLY -> TRANSFER_SRC -> SHADER_READ_ONLY (Endfield's trace, 2026-11-21): each
+    // of those decoded the mip again on the GPU. GENERAL is writable and still decodes. APKLAYER_VULKAN_TEXTURE_REDECODE=1: decode as before.
+    static const bool redecode = [] { const char* v = apklayer::hostGetenv("APKLAYER_VULKAN_TEXTURE_REDECODE"); return v && !strcmp(v, "1"); }();
+    if (fromReadable && !isWritableImageLayout(barrier.oldLayout) && !redecode) return false;
+
     // TODO(gregschlom): Address the corner case of GENERAL, which is both readable and writable.
     // For example, the image could be transitioned only once, from UNDEFINED to GENERAL.
     // Currently, there is no way to perform decompression in this case.
@@ -464,11 +471,16 @@ bool CompressedImageInfo::decompressIfNeeded(VulkanDispatch* vk, VkCommandBuffer
                                              const VkImageMemoryBarrier& targetBarrier,
                                              std::vector<VkImageMemoryBarrier>& outputBarriers) {
     std::vector<VkImageMemoryBarrier> imageBarriers = getImageBarriers(targetBarrier);
+    const VkImageSubresourceRange range = getImageSubresourceRange(targetBarrier.subresourceRange);
 
     if (!imageWillBecomeReadable(targetBarrier)) {
         // We're not going to read from the image, no need to decompress it.
         // Apply the target barrier to the compressed mipmaps and the decompressed image.
         outputBarriers.insert(outputBarriers.end(), imageBarriers.begin(), imageBarriers.end());
+        if (targetBarrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {  // apklayer patch: the content is discarded, so is what was written
+            std::lock_guard<std::mutex> lock(mWrittenLock);
+            for (uint32_t i = range.baseMipLevel; i < range.baseMipLevel + range.levelCount && i < mWritten.size(); i++) mWritten[i] = {};
+        }
         return false;
     }
 
@@ -478,6 +490,26 @@ bool CompressedImageInfo::decompressIfNeeded(VulkanDispatch* vk, VkCommandBuffer
         return false;
     }
 
+    // apklayer patch: the region each level had written in this command buffer (taken: the next decode starts afresh). A level decoded only in
+    // part keeps the rest of its texels, so the output image is not transitioned from UNDEFINED then. The marks do not tell the layers apart (a
+    // barrier of one layer takes the level's mark): an image with several layers decodes whole levels.
+    static const bool regions = [] { const char* v = apklayer::hostGetenv("APKLAYER_VULKAN_TEXTURE_REGION"); return !(v && !strcmp(v, "0")); }();
+    std::vector<Written> written(range.levelCount);
+    bool partial = false;
+    {
+        std::lock_guard<std::mutex> lock(mWrittenLock);
+        for (uint32_t j = 0; j < range.levelCount; j++) {
+            uint32_t i = range.baseMipLevel + j;
+            if (i >= mWritten.size()) continue;
+            if (regions && vk->vkCmdDispatchBase && mLayerCount == 1 && mWritten[i].commandBuffer == commandBuffer && !mWritten[i].whole) {
+                written[j] = mWritten[i];
+                const VkExtent3D size = mipmapExtent(i);
+                partial |= written[j].x0 > 0 || written[j].y0 > 0 || written[j].x1 < size.width || written[j].y1 < size.height;
+            }
+            mWritten[i] = {};
+        }
+    }
+
     // Transition the layout of all the compressed mipmaps so that the shader can read from them.
     for (auto& barrier : imageBarriers) {
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -485,8 +517,10 @@ bool CompressedImageInfo::decompressIfNeeded(VulkanDispatch* vk, VkCommandBuffer
     }
 
     // Transition the layout of the output image so that we can write to it.
-    imageBarriers.back().srcAccessMask = 0;
-    imageBarriers.back().oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!partial) {
+        imageBarriers.back().srcAccessMask = 0;
+        imageBarriers.back().oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
     imageBarriers.back().dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     imageBarriers.back().newLayout = VK_IMAGE_LAYOUT_GENERAL;
 
@@ -495,7 +529,7 @@ bool CompressedImageInfo::decompressIfNeeded(VulkanDispatch* vk, VkCommandBuffer
                              0, nullptr, 0, nullptr, imageBarriers.size(), imageBarriers.data());
 
     // Run the decompression shader
-    decompress(vk, commandBuffer, getImageSubresourceRange(targetBarrier.subresourceRange));
+    decompress(vk, commandBuffer, range, written);
 
     // Finally, transition the layout of all images to match the target barrier.
     for (auto& barrier : imageBarriers) {
@@ -750,8 +784,26 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
     return VK_SUCCESS;
 }
 
+void CompressedImageInfo::markWritten(VkCommandBuffer commandBuffer, uint32_t level, VkOffset3D offset, VkExtent3D extent, bool whole) {
+    if (level >= mMipLevels) return;
+    const VkExtent3D size = mipmapExtent(level);
+    const uint32_t x0 = std::min<uint32_t>(std::max(offset.x, 0), size.width), y0 = std::min<uint32_t>(std::max(offset.y, 0), size.height);
+    const uint32_t x1 = whole ? size.width : std::min<uint64_t>(uint64_t(x0) + extent.width, size.width);
+    const uint32_t y1 = whole ? size.height : std::min<uint64_t>(uint64_t(y0) + extent.height, size.height);
+    std::lock_guard<std::mutex> lock(mWrittenLock);
+    if (mWritten.empty()) mWritten.resize(mMipLevels);
+    Written& w = mWritten[level];
+    if (!w.commandBuffer) {
+        w = {commandBuffer, false, whole ? 0 : x0, whole ? 0 : y0, x1, y1};
+        return;
+    }
+    if (w.commandBuffer != commandBuffer) w.whole = true;  // written in two command buffers: their order of execution is not known here
+    w.x0 = std::min(w.x0, x0); w.y0 = std::min(w.y0, y0);
+    w.x1 = std::max(w.x1, x1); w.y1 = std::max(w.y1, y1);
+}
+
 void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
-                                     const VkImageSubresourceRange& range) {
+                                     const VkImageSubresourceRange& range, const std::vector<Written>& written) {
     vk->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                           mDecompPipeline->pipeline());
     uint32_t dispatchZ = mExtent.depth == 1 ? range.layerCount : mExtent.depth;
@@ -792,9 +844,23 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                                     mDecompPipeline->pipelineLayout(), 0, 1,
                                     mDecompDescriptorSets.data() + i, 0, nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
-        apklayer::vulkan::perf::addPixels(commandBuffer, uint64_t(extent.width) * extent.height * dispatchZ);
-        vk->vkCmdDispatch(commandBuffer, ceil_div(extent.width, 8), ceil_div(extent.height, 8),
-                          dispatchZ);
+        // apklayer patch: a level with a known written region dispatches the 8x8 groups that cover it (in pixels, or in blocks for the per-block
+        // shaders); the shaders' gl_GlobalInvocationID carries vkCmdDispatchBase's offset
+        uint32_t gx0 = 0, gy0 = 0, gx1 = ceil_div(extent.width, 8), gy1 = ceil_div(extent.height, 8);
+        const Written& w = written[i - range.baseMipLevel];
+        if (w.commandBuffer) {
+            const uint32_t ux = perPixel ? 1 : mBlock.width, uy = perPixel ? 1 : mBlock.height;
+            gx0 = std::min(gx1, w.x0 / ux / 8);
+            gy0 = std::min(gy1, w.y0 / uy / 8);
+            gx1 = std::min(gx1, ceil_div(ceil_div(w.x1, ux), 8));
+            gy1 = std::min(gy1, ceil_div(ceil_div(w.y1, uy), 8));
+        }
+        if (gx1 <= gx0 || gy1 <= gy0) continue;
+        apklayer::vulkan::perf::addPixels(commandBuffer, uint64_t(std::min(gx1 * 8, extent.width) - gx0 * 8) * (std::min(gy1 * 8, extent.height) - gy0 * 8) * dispatchZ);
+        if (gx0 || gy0)
+            vk->vkCmdDispatchBase(commandBuffer, gx0, gy0, 0, gx1 - gx0, gy1 - gy0, dispatchZ);
+        else
+            vk->vkCmdDispatch(commandBuffer, gx1, gy1, dispatchZ);
     }
 }
 
