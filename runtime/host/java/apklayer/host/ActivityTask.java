@@ -181,6 +181,7 @@ final class ActivityTask {
             destroyTop(); // CLEAR_TOP on a standard activity: it is recreated
         }
         ActivityController<? extends Activity> previous = stack.peek();
+        Activity requester = wantsResult && previous != null ? previous.get() : null;  // a start for a result inside this process: the caller is that activity
         if (previous != null) previous.pause();
         boolean bottom = stack.isEmpty();  // the first activity of the task answers isTaskRoot() already while it is created
         taskRootBuilding = bottom;
@@ -189,8 +190,12 @@ final class ActivityTask {
         try { made = AppFactory.activity(cls, intent); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
         ActivityController<? extends Activity> built = made == null ? Robolectric.buildActivity(cls, intent) : ActivityController.of(made, intent);
         String caller = intent.getStringExtra(HubActivityClient.CALLER);  // the app that started it for a result (Activity.getCallingPackage)
-        if (caller != null) ((ShadowActivity) Shadow.extract(built.get())).setCallingPackage(caller);
         android.content.ComponentName callingActivity = android.content.ComponentName.unflattenFromString(String.valueOf(intent.getStringExtra(HubActivityClient.CALLING_ACTIVITY)));
+        if (caller == null && requester != null) {  // started for a result without the hub (same process): Android names the resultTo activity too
+            caller = requester.getPackageName();  // (Play services' account picker, opened by its own sign-in activity, finishes without a caller)
+            callingActivity = requester.getComponentName();
+        }
+        if (caller != null) ((ShadowActivity) Shadow.extract(built.get())).setCallingPackage(caller);
         if (caller != null && callingActivity != null && caller.equals(callingActivity.getPackageName()))
             ((ShadowActivity) Shadow.extract(built.get())).setCallingActivity(callingActivity);  // Activity.getCallingActivity (Play services checks its sign-in caller so)
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
