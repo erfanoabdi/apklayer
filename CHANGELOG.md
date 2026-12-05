@@ -9,6 +9,7 @@
 ## 2026-12-05: Release v0.5.11 (owner: "bump runtime and do a release")
 - Runtime bundle 0.5.11 from prebuilts 39c34c8d (tag `prebuilts-v0.5.11`): 91534c8a's 8 libraries (x86_64 berberis f165e250 = build 37 + 0258-0264, 0270-0272, 0288, with proxy libc 2ba1cb8b; composer, EGL and Vulkan HAL of main 59dd5fd7 on both cpus) plus their MANIFEST/README lines. `tools/release/versions` runtime=0.5.11, meson 0.5.11, `nix/prebuilts.nix` rev 39c34c8d with both sparse-checkout hashes (NAR sha256 computed without nix, the method checked against 4a7d6542 first).
 - In the package since 0.5.10: the performance rounds 2 and 3 (HWUI preload before the first activity, parallel PreInstrument, framework jar hashes kept, NVIDIA-only GL/Vulkan loaders, GeoClue helper on demand, LoopWake within the millisecond), the display fixes (window across monitors, input mapping), Google Sign-In's calling activity (0f138625).
+- Published 2026-12-05 13:11 UTC (release run 47522477776, all 13 jobs green incl. flatpak, Sailfish and click): 6 debs (noble, trixie, resolute x arm64, amd64), 2 flatpaks, the click, Sailfish RPMs, runtime bundles arm64 (515 MB) and x86_64 (551 MB); releases.json latest 0.5.11, runtime 0.5.11 from 39c34c8d.
 - Tested: berberis host suite (the known 66 failures, no new one); every other lock file bit-identical to the tree. NOT tested: the new composer, EGL, Vulkan HAL and berberis libraries in any app or on a device; the Google Sign-In change's test groups; the VM test groups.
 
 ## 2026-12-05: Nix: prebuilts pin 91534c8a with both hashes
