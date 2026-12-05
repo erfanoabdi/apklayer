@@ -27,6 +27,8 @@ template<class T> static T inst(const char* name) {
     return sym<T>(name);
 }
 
+#include "vulkan-textures-replay.h"
+
 // an ASTC void-extent block: one RGBA colour (UNORM16 each) for the whole block
 static void voidExtent(uint8_t* block, uint16_t r, uint16_t g, uint16_t b, uint16_t a) {
     uint64_t low = 0xFFFFFFFFFFFFFDFCull, high = uint64_t(r) | uint64_t(g) << 16 | uint64_t(b) << 32 | uint64_t(a) << 48;
@@ -211,6 +213,7 @@ int main() {
     dev<PFN_vkFreeMemory>("vkFreeMemory")(gDevice, bufferMemory, nullptr);
     dev<PFN_vkFreeMemory>("vkFreeMemory")(gDevice, imageMemory, nullptr);
     }
+    replay::run(gpu, family);
     tx::destroyed(gDevice);
     sym<PFN_vkDestroyDevice>("vkDestroyDevice")(gDevice, nullptr);
     sym<PFN_vkDestroyInstance>("vkDestroyInstance")(instance, nullptr);

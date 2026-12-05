@@ -14,10 +14,12 @@
 #include <cstring>
 #include <string>
 
+#include "../../HostEnvironment.h"
+
 namespace apklayer::vulkan {
 
 inline bool symbolCacheEnabled() {
-    static const bool enabled = []() { const char* v = getenv("APKLAYER_VK_SYMBOL_CACHE"); return !v || strcmp(v, "off") != 0; }();
+    static const bool enabled = []() { const char* v = apklayer::hostGetenv("APKLAYER_VK_SYMBOL_CACHE"); return !v || strcmp(v, "off") != 0; }();
     return enabled;
 }
 
