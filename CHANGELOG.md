@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-05: Endfield at several refresh rates (mp100, combined build)
+- 3440x1440 open world, characters idle, `dumpsys SurfaceFlinger --frametimeline` (SurfaceFlinger's times, not the screen's). Saved settings: render 2580x1080, `video_frame_rate_mobile_1 = 1000` (menu label not checked).
+- SurfaceFlinger at 100 Hz: 3440x1440@100 49.3-51.5 fps, later 46.5; screen at 50: 43.2; at 2560x1080@60: 39.3 (90 ms gaps). SurfaceFlinger at 120 Hz: 2560x1080@120 42.8; back on 3440x1440@100 first 37.5 (150 ms gaps), a minute later 51.2 (no gaps; intervals 16.8/25 ms). Readings right after a mode change vary too much to rank. A faster rate did not raise the rate to 60: not a vsync-step limit alone. GPU 43-52 % busy, UnityMain 73-100 % of a core.
+- Found: with the chosen composer fix (76801c36, hotplug for a faster output only) SurfaceFlinger stays at 120 Hz after the screen returns to 100 Hz, until apklayer restarts. fix/display's variant (02d9fa15) sends the hotplug both ways.
+
 ## 2026-12-05: Combined build for mp100 (branch perf-mp100, not pushed)
 - perf-round2, perf/loop-hosts, fix/flatpak-sysapps, fix/display-filter, -shell, -host, -composer (the composer fix chosen over fix/display's) and fix/display's two shell commits.
 - Build log (server, `gsi_x86_64 userdebug`, incremental, blocking `flock ~/los24-build.lock`): `m libapklayer_composer` with this branch's `aosp/hals/graphics/composer` over the server's (backed up, restored after). `vulkan.apklayer` is not rebuilt: the released one predates the unbuilt Vulkan changes of 2d7c843c, which a build from this tree would ship too.
