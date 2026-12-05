@@ -103,6 +103,18 @@ struct tmpl *tmpl_create(GLuint (*prog)(const char *fs), int src2d)
     return t;
 }
 
+void tmpl_drop(struct tmpl *t)
+{
+    if (!t) return;
+    struct rt *r[] = { &t->cur[0], &t->cur[1], &t->cnt[0], &t->cnt[1], &t->hist, &t->prev };
+    for (int i = 0; i < 6; i++) {
+        if (r[i]->fbo) glDeleteFramebuffers(1, &r[i]->fbo);
+        if (r[i]->tex) glDeleteTextures(1, &r[i]->tex);
+        memset(r[i], 0, sizeof *r[i]);
+    }
+    t->ok = 0;
+}
+
 void tmpl_free(struct tmpl *t) { free(t); }
 
 static void draw(GLuint prog, GLuint vbo, GLuint fbo, int w, int h)
