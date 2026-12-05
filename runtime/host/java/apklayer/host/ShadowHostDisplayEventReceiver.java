@@ -17,6 +17,6 @@ public class ShadowHostDisplayEventReceiver extends ShadowDisplayEventReceiver {
         ShadowDisplayEventReceiver.nativeScheduleVsync(ptr);
         NativeObjRegistry<?> receivers = ReflectionHelpers.getStaticField(ShadowDisplayEventReceiver.class, "nativeObjRegistry");
         long at = ReflectionHelpers.getField(receivers.getNativeObject(ptr), "vsyncAt");  // patches/robolectric 0024
-        if (at != 0) LoopWake.vsync(ptr, at);
+        if (at != 0) { android.os.Looper main = android.os.Looper.getMainLooper(); LoopWake.vsync(ptr, at, main == null || main.isCurrentThread()); }
     }
 }
