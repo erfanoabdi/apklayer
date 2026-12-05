@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-05: perf3-endfield: the reviewed perf3 fixes for Endfield (branch from perf-mp100, not pushed, not installed)
+- perf3/verified (fix1 Vulkan HAL, fix4 composer, fix5 LoopWake) with one change: the composer's slower-output hotplug is now off by default (`APKLAYER_COMPOSER_SLOWER_HOTPLUG=1` turns it on), because it has never run on Android and lets the focused window's slower monitor cap the whole instance. Berberis 0272 and 0288 stay out (never compiled for Android).
+- NVIDIA PC: meson setup and ninja pass (temporary `vulkan.pc` on gfxstream's headers); meson test 53 ok, 4 skipped, 2 failed (bionic_tests_from_cts, camera-fake: the same as in perf3/runtime-check, in sources this branch does not change). vulkan-textures-test passes default, PRECREATE+PERF, forced, forced with the three caches off, and under ThreadSanitizer on lavapipe (forced, no report); vulkan-select-test real and RefreshHotplugTest pass. VM groups not run.
+- The runtime check of LoopWake (a private instance, Java Choreographer probe: vsync callback lateness mean 553-763 -> 73-91 us in later rounds) is in branch perf3/runtime-check. `vulkan.apklayer` and `libapklayer_composer` are not built (no build tree). No game run, no frame rate gain measured.
+
 ## 2026-12-05: perf3/verified: the fix branches merged, nothing built for Android (not pushed, not installed)
 - No build and no berberis host suite: `~/los24` on the build server is destroyed (see the composer entry below). Looked again read-only at 10:31-10:35 UTC: only five composer files (sha256 equal to `~/apklayer-sfrate-build/before.sha256`), no `out/`, `/` 769G used and 465G free, no soong or ninja process. Nothing was written to the server. The 66-of-4359 baseline was not rerun.
 - The five files left are the server's vendor copy from before that build; `Composer.cpp` (2ba866f0) and `VsyncTimeline.h` (d0a06964) differ from perf-mp100's.
