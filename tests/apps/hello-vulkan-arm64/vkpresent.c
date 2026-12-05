@@ -2,7 +2,9 @@
  * proxy of the host's Android loader. A C copy of aosp/tools/vktest.cpp's present(): solid magenta frames on a SurfaceView's window, the
  * same "vkswap:" lines (tests/vm/vulkan-present.py). Two probe lines: "vkswap: affinity" (a guest sched_setaffinity to cpu 0 and the mask
  * read back: berberis 0289 accepts it without applying it) and "vkswap: display_timing" (VK_GOOGLE_display_timing offered, enabled, its
- * refresh cycle, a VkPresentTimesInfoGOOGLE on every present, past timings at the end). */
+ * refresh cycle, a VkPresentTimesInfoGOOGLE on every present, past timings at the end). With display timing the first half of the frames
+ * asks for no present time and the second half for one every second refresh cycle: SurfaceFlinger's frame timeline then shows 2-vsync
+ * intervals there (half the rate) if the desired present times reach it. */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_ANDROID_KHR
 #define VK_NO_PROTOTYPES
@@ -10,7 +12,9 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -121,6 +125,7 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
     VkCommandBuffer command; CHECK(vkAllocateCommandBuffers(device, &commandInfo, &command));
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     int presented = 0;
+    uint64_t target = 0;  /* the last desired present time (CLOCK_MONOTONIC ns) */
     for (int frame = 0; frame < frames; frame++) {
         uint32_t index;
         VkResult r = vkAcquireNextImageKHR(device, swapchain, 2000000000ull, acquired, VK_NULL_HANDLE, &index);
@@ -142,7 +147,14 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired, .pWaitDstStageMask = &wait,
                                .commandBufferCount = 1, .pCommandBuffers = &command, .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered};
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-        VkPresentTimeGOOGLE when = {.presentID = (uint32_t)frame + 1, .desiredPresentTime = 0};  /* 0: no constraint, only the path is exercised */
+        VkPresentTimeGOOGLE when = {.presentID = (uint32_t)frame + 1, .desiredPresentTime = 0};  /* 0: no constraint */
+        if (refreshCycle && cycle.refreshDuration && frame >= frames / 2) {  /* every second refresh cycle from the middle on */
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t soon = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + cycle.refreshDuration;
+            target = target + 2 * cycle.refreshDuration > soon ? target + 2 * cycle.refreshDuration : soon;
+            when.desiredPresentTime = target;
+        }
         VkPresentTimesInfoGOOGLE times = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &when};
         VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = refreshCycle ? &times : NULL, .waitSemaphoreCount = 1,
                                     .pWaitSemaphores = &rendered, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
