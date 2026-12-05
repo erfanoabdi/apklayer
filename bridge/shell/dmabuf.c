@@ -58,6 +58,13 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
             /* a tiled modifier the compositor did not list: create_immed would be a fatal protocol error (every window of the shell gone) */
             fprintf(stderr, "[shell] the compositor does not list fourcc 0x%x modifier 0x%llx: buffer %d not shown\n", (uint32_t)m[2], (unsigned long long)modifier, buf);
             zwp_linux_buffer_params_v1_destroy(p);
+            /* the index no longer names what it named before: its later frames (no fds) are released below, never shown as the old buffer */
+            if (w->dbufs[buf]) {
+                if (w->plain_buf == buf) w->plain_buf = -1;
+                sharpen_win_forget(w, buf);
+                wl_buffer_destroy(w->dbufs[buf]);
+                w->dbufs[buf] = NULL;
+            }
             send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
             return;
         }
@@ -82,7 +89,11 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         wl_buffer_add_listener(w->dbufs[buf], &dbuf_listener, w);
         sharpen_win_import(w, buf, m, fds, nfds);  /* the render filter's own import of the same buffer (it may fail: the buffer is shown as it is) */
     }
-    if (!w->dbufs[buf] && !(w->dshm && !dmabuf_mgr)) return;
+    if (!w->dbufs[buf] && !(w->dshm && !dmabuf_mgr)) {
+        /* an index the shell cannot show (its import was refused, or it was given back at a resize): the producer still holds this frame until a release */
+        if (dmabuf_mgr) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        return;
+    }
 pending:
     if (!w->configured) {  // the first configure has not been acknowledged yet: show it from there
         if (w->pending_dbuf >= 0 && w->pending_dbuf != buf)
