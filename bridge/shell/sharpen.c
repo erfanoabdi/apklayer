@@ -72,6 +72,8 @@ struct sharpen {
     int tmp_off;
     int nn_want, nn_want_env, nn_tried, nn_slow;  /* nn_slow: frames in a row over the budget; at 12 the pass is switched off for this window */
     double nn_ms;                                 /* moving average of a neural frame, ms */
+    double fsr_ms;                                /* the same for an FSR 1 frame (passes and the GPU wait); fsr_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
+    int fsr_slow;
     double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
@@ -79,6 +81,7 @@ struct sharpen {
     struct svk *vk;  /* the Vulkan backend, when it took over (sharpen_vk.h) */
 #endif
     struct slot out[SLOTS];
+    int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
     int last;
     uint64_t accept[64];
     int accept_n;
@@ -335,6 +338,7 @@ void sharpen_accept(struct sharpen *s, const uint64_t *mods, int n)
     if (!s) return;
     s->accept_n = n > 64 ? 64 : n < 0 ? 0 : n;
     for (int i = 0; i < s->accept_n; i++) s->accept[i] = mods[i];
+    s->nobuf_w = s->nobuf_h = 0;  /* a new list: the failed size may work now */
 }
 
 static int slot_finish(struct sharpen *s, struct slot *o, int w, int h)
@@ -359,12 +363,28 @@ static int slot_finish(struct sharpen *s, struct slot *o, int w, int h)
 
 static int slot_make(struct sharpen *s, struct slot *o, int w, int h)
 {
-    /* a modifier the compositor listed (the driver picks one of them), else LINEAR: the shell knows it takes those */
+    /* a modifier the compositor listed (the driver picks one of them), else LINEAR: the shell knows it takes those. Only single-plane modifiers: the output
+     * is imported and handed on as one plane (slot_finish, sharpen_out), and AMD's DCC modifiers carry 2-3 (the metadata), which made every import fail
+     * with KWin on AMD (EGL_BAD_MATCH: "no output buffer" each frame, the filter never ran); the Vulkan backend filters the same way (apklayer patch) */
     slot_free(s, o);
-    if (s->accept_n > 0) {
-        o->bo = gbm_bo_create_with_modifiers2(s->gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, s->accept, (unsigned)s->accept_n, GBM_BO_USE_RENDERING);
-        if (o->bo && slot_finish(s, o, w, h) == 0) return 0;
+    uint64_t one[64];
+    unsigned n1 = 0;
+    for (int i = 0; i < s->accept_n; i++)
+        if (s->accept[i] != 0x00ffffffffffffffull && gbm_device_get_format_modifier_plane_count(s->gbm, GBM_FORMAT_XRGB8888, s->accept[i]) == 1) one[n1++] = s->accept[i];
+    if (n1 == 0)  /* the driver cannot tell the plane counts: the whole list as before, a buffer with more planes is refused below */
+        for (int i = 0; i < s->accept_n; i++) one[n1++] = s->accept[i];
+    if (n1 > 0) {
+        o->bo = gbm_bo_create_with_modifiers2(s->gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, one, n1, GBM_BO_USE_RENDERING);
+        if (o->bo && gbm_bo_get_plane_count(o->bo) == 1 && slot_finish(s, o, w, h) == 0) {
+            static int said;
+            if (!said++) fprintf(stderr, "[sharpen] output buffers %dx%d, modifier 0x%llx\n", w, h, (unsigned long long)o->modifier);
+            return 0;
+        }
+        slot_free(s, o);
     }
+    static const uint64_t linear = 0;  /* LINEAR asked for by its modifier: a plain USE_LINEAR buffer reports DRM_FORMAT_MOD_INVALID on radeonsi and was refused below */
+    o->bo = gbm_bo_create_with_modifiers2(s->gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, &linear, 1, GBM_BO_USE_RENDERING);
+    if (o->bo && gbm_bo_get_modifier(o->bo) == 0 && slot_finish(s, o, w, h) == 0) { static int said; if (!said++) fprintf(stderr, "[sharpen] output buffers %dx%d, LINEAR\n", w, h); return 0; }
     static const uint32_t usage[] = { GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR, GBM_BO_USE_WRITE | GBM_BO_USE_LINEAR };
     for (unsigned u = 0; u < sizeof usage / sizeof usage[0]; u++) {
         slot_free(s, o);
@@ -551,7 +571,7 @@ static int capture_impl(struct sharpen *s, int buf, int ow, int oh, int snap)
 {
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
-    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h)) return -1;
+    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h) || (s->nobuf_w == ow && s->nobuf_h == oh)) return -1;
     if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, snap, s->vbo) != 0) return -1;
     nn_aa(s, snap, ow);
     if (getenv("APKLAYER_SHARPEN_DUMP") && getenv("APKLAYER_SHARPEN_DUMP_SEQ")) {  /* a test aid: once the file <dir>/go exists, the next N captures one after the other (seq-NNNN.ppm), to measure shimmer on real content */
@@ -609,10 +629,32 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
     struct slot *o = &s->out[k];
     *fresh = 0;
     if (!o->bo || o->w != ow || o->h != oh) {
-        if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
+        if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed at this size before: not three 4-byte-per-pixel allocations again on every frame */
+        if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
         *fresh = 1;
     }
     return k;
+}
+
+/* FSR 1's budget (apklayer patch): a pass that takes over FSR_BUDGET ms a frame (a weak GPU at a large output: Vega 8 iGPU, 1720x720 -> 3440x1440 under a game,
+ * ~45 ms) holds the shell's main thread that long each frame and takes the GPU from the game; after 12 such frames in a row the window is shown unfiltered */
+#define FSR_BUDGET 16.0  /* APKLAYER_SHARPEN_BUDGET_MS sets it, 0 turns the guard off */
+static void fsr_timed(struct sharpen *s, const struct timespec *t0, int iw, int ih, int ow, int oh)
+{
+    static double budget = -1;
+    if (budget < 0) { const char *e = getenv("APKLAYER_SHARPEN_BUDGET_MS"); budget = e && *e ? atof(e) : FSR_BUDGET; }
+    if (budget <= 0) return;
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (double)(t1.tv_sec - t0->tv_sec) * 1000 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
+    s->fsr_ms = s->fsr_ms ? s->fsr_ms * 0.8 + ms * 0.2 : ms;
+    s->fsr_slow = s->fsr_ms > budget ? s->fsr_slow + 1 : 0;
+    if (s->fsr_slow == 12) fprintf(stderr, "[sharpen] the filter takes %.0f ms per frame at %dx%d -> %dx%d: the window is shown unfiltered\n", s->fsr_ms, iw, ih, ow, oh);
+}
+
+int sharpen_gave_up(struct sharpen *s, int ow, int oh)
+{
+    return s && (s->fsr_slow >= 12 || (s->nobuf_w == ow && s->nobuf_h == oh));
 }
 
 static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh)
@@ -632,6 +674,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         if (!said_in++) fprintf(stderr, "[sharpen] nothing to draw: buffer %d %s\n", buf, s && buf >= 0 && buf < BUFS && s->in[buf].image ? "ok" : "not imported");
         return -1;
     }
+    if (s->fsr_slow >= 12) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     int k = pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
@@ -657,6 +700,8 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
     int up = ow > s->in[buf].w && oh > s->in[buf].h;  /* an upscale: SMAA / CMAA2 run on the app's buffer before EASU */
+    struct timespec ft0;
+    clock_gettime(CLOCK_MONOTONIC, &ft0);
     nn_available(s);
     if (s->nn && s->nn_want && up && s->nn_slow < 12) {
         if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, slot) == 0) return 0;
@@ -738,6 +783,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     if (s->in[buf].w <= ow && s->in[buf].h <= oh)  /* no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
         tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness);
     gpu_wait(s);  /* the compositor reads the dmabuf next: no explicit sync here */
+    fsr_timed(s, &ft0, s->in[buf].w, s->in[buf].h, ow, oh);
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;

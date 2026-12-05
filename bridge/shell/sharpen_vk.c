@@ -98,6 +98,7 @@ void svk_accept(struct svk *s, const uint64_t *mods, int n)
 {
     s->accept_n = n > 64 ? 64 : n < 0 ? 0 : n;
     for (int i = 0; i < s->accept_n; i++) s->accept[i] = mods[i];
+    s->nobuf_w = s->nobuf_h = 0;
 }
 
 static void slot_free(struct svk *s, struct svk_slot *o)
@@ -171,7 +172,8 @@ int svk_render(struct svk *s, int buf, int ow, int oh, float sharp, int *slot, i
     struct svk_slot *o = &s->out[k];
     *fresh = 0;
     if (!o->i.img || o->i.w != ow || o->i.h != oh) {
-        if (slot_make(s, o, ow, oh) < 0) { fprintf(stderr, "[sharpen] Vulkan: no output buffer %dx%d (%d modifiers offered)\n", ow, oh, s->accept_n); return -1; }
+        if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed before: not an image allocation and a device query per frame */
+        if (slot_make(s, o, ow, oh) < 0) { s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] Vulkan: no output buffer %dx%d (%d modifiers offered)\n", ow, oh, s->accept_n); return -1; }
         *fresh = 1;
     }
     if (svk_record(s, buf, ow, oh, sharp, o) < 0) return -1;

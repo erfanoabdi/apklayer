@@ -57,6 +57,7 @@ struct svk {
     uint64_t accept[64];
     int accept_n, last;
     uint64_t tick;  /* the render count: the output slot used least recently is drawn into next */
+    int nobuf_w, nobuf_h;  /* the output size no buffer could be made for: not tried again each frame (a new modifier list tries again) */
 };
 
 int svk_prepare(struct svk **out, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod);

@@ -59,6 +59,7 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `APKLAYER_VULKAN_TEXTURE_EMULATION` | ASTC/ETC2 emulation of the Vulkan HAL on a device without them (TextureEmulation.cpp): `0` off, `force` on every device (group `vulkan-textures`) |
 | `APKLAYER_VULKAN_TEXTURE_TRACE` | `1`: log each emulated ASTC/ETC2 image's creation, memory requirements, bind, views, copies and decodes, and any image with size-0 requirements; `nodecode` (diagnostic): also skip the decoder |
 | `APKLAYER_GFX_LINEAR` | `0`: GPU-render buffers keep GBM's own layout (the default on NVIDIA); `1`: always LINEAR where GBM makes one. Unset: LINEAR on AMD and Intel (Mesa GBM's tiled layout is exported without a modifier, Endfield's tiles on RADV) |
+| `APKLAYER_SHARPEN_BUDGET_MS`, `APKLAYER_SHARPEN_WAKEFD` | the shell's render filter: FSR 1's time budget per frame (default 16 ms; after 12 frames in a row over it the window is shown unfiltered; `0` turns the guard off); `0`: the main loop polls every 2 ms while a filter job runs instead of being woken by the render thread's eventfd |
 | `APKLAYER_VULKAN_ASTC_DECODER` | `old`: the Vulkan HAL's ASTC emulation decodes per block with the old shader instead of the per-pixel default (diagnostic, Endfield's tiles on RADV) |
 | `APKLAYER_BOOT_BROADCASTS`, `APKLAYER_MEDIA_WATCHES` | `0`/a package: BOOT_COMPLETED receivers; the hub's inotify budget |
 | `APKLAYER_DISPLAY_WIDTH`, `_HEIGHT`, `_DPI` | the virtual display (720x1280, 320 dpi) |

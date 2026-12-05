@@ -40,6 +40,8 @@ void sharpen_forget(struct sharpen *s, int buf);
 int sharpen_render(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
+/* 1: the pass gave up for this window (no output buffer at its size, or FSR 1 over its time budget): its frames are shown as they are */
+int sharpen_gave_up(struct sharpen *s, int out_w, int out_h);
 /* The neural pass without holding the app's buffer: snapshot `snap` (0 or 1) takes a copy of app buffer `buf` (0: the GPU has made it, `buf` may go back at once; -1: the neural pass cannot
  * take this frame, draw it with sharpen_render), sharpen_render_snapshot draws a snapshot into output slot *slot (0, -1 nothing drawn, -2 all output buffers held). */
 int sharpen_neural_capture(struct sharpen *s, int buf, int out_w, int out_h, int snap);

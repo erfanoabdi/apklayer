@@ -80,8 +80,8 @@ int main(int argc, char **argv)
     }
 
     for (;;) {
-        struct pollfd pfd[2 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
-        struct client *who[2 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct pollfd pfd[3 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct client *who[3 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
         int n = 0;
         while (wl_display_prepare_read(display) != 0) wl_display_dispatch_pending(display);
         wl_display_flush(display);
@@ -93,6 +93,8 @@ int main(int argc, char **argv)
         n += MALIIT_FDS;
         gamepad_pollfds(pfd + n);
         n += GAMEPAD_FDS;
+        { int wfd = sharpen_win_fd(); if (wfd >= 0) pfd[n++] = (struct pollfd){ .fd = wfd, .events = POLLIN }; }  /* the render filter's job is done (drained by sharpen_win_poll) */
+        int cbase = n;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].fd < 0) continue;
             who[n] = &clients[i];
@@ -128,7 +130,7 @@ int main(int argc, char **argv)
             if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; }
             else if (cfd >= 0) close(cfd);
         }
-        for (int i = 2 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS; i < n; i++) {
+        for (int i = cbase; i < n; i++) {
             if (who[i]->fd >= 0 && (pfd[i].revents & POLLOUT)) client_flush(who[i]);
             if (who[i]->fd >= 0 && (pfd[i].revents & (POLLIN | POLLHUP | POLLERR))) client_read(who[i]);
         }
