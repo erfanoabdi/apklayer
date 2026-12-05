@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import org.robolectric.shadows.ShadowSystemClock;
 
 /**
@@ -69,7 +70,7 @@ final class LoopWake {
     private static final boolean OFF_MAIN_THREAD = !"false".equals(System.getProperty("apklayer.vsync.offmain"));
     private static final Map<Long, Long> OFF_MAIN = new ConcurrentHashMap<>();  // another looper's receiver: its pending vsync
     private static volatile Thread vsyncClock;
-    private static final Object ADVANCE = new Object();
+    private static final ReentrantLock ADVANCE = new ReentrantLock();
 
     private static synchronized Thread startVsyncClock() {
         if (vsyncClock != null) return vsyncClock;
@@ -90,7 +91,7 @@ final class LoopWake {
             if (next == Long.MAX_VALUE) { LockSupport.park(); continue; }
             long left = next - System.nanoTime();
             if (left > 0) LockSupport.parkNanos(left);
-            else advance();
+            else if (!advance()) LockSupport.parkNanos(MS / 10);  // another thread is advancing: its advance delivers this one too
         }
     }
 
@@ -153,10 +154,19 @@ final class LoopWake {
         }
     }
 
-    /** One advance at a time: two threads that read the same paused clock would both add the lag, and the clock would run ahead of real time. */
-    static void advance() {
-        synchronized (ADVANCE) {
+    /**
+     * Advances the paused clock to CLOCK_MONOTONIC. One advance at a time: two threads that read the same paused clock would both add the lag, and the
+     * clock would run ahead of real time. Never waits: Robolectric calls the clock's listeners (each receiver's vsync, which posts to its looper's queue)
+     * outside its own lock, and a thread holding a MessageQueue's monitor reads the clock (MessageQueue.next), so a blocking lock here could deadlock
+     * with the thread delivering a vsync to that queue. A thread that finds an advance running returns false: that advance brings the clock to now.
+     */
+    static boolean advance() {
+        if (!ADVANCE.tryLock()) return false;
+        try {
             ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, System.nanoTime() - org.robolectric.shadows.ShadowSystem.nanoTime())));
+            return true;
+        } finally {
+            ADVANCE.unlock();
         }
     }
 }

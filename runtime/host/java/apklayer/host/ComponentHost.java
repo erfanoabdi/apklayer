@@ -3,12 +3,10 @@ package apklayer.host;
 import android.app.Application;
 import android.os.Looper;
 import java.nio.file.Path;
-import java.time.Duration;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.internal.AndroidSandbox;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowPausedLooper;
-import org.robolectric.shadows.ShadowSystemClock;
 
 /** Headless application process: service/provider lifecycle uses the normal sandbox main looper. */
 public final class ComponentHost implements Runnable {
@@ -126,7 +124,7 @@ public final class ComponentHost implements Runnable {
         long wait = next == 0 ? IDLE_POLL_MS : Math.max(1, Math.min(IDLE_POLL_MS, next - android.os.SystemClock.uptimeMillis()));
         looper.poll(NativeLooper.forThread() != 0 ? Math.min(wait, 8) : wait);
         if (NativeLooper.forThread() != 0) NativeLooper.pollOnce(0);
-        ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, System.nanoTime() - org.robolectric.shadows.ShadowSystem.nanoTime())));
+        LoopWake.advance();  // serialized with the vsync clock thread's advances
         looper.idle();
     }
 }
