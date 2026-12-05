@@ -1,6 +1,69 @@
 {
-  "latest": "0.5.10",
+  "latest": "0.5.11",
   "releases": [
+    {
+      "version": "0.5.11",
+      "date": "2026-12-05",
+      "notes_url": "https://github.com/erfanoabdi/apklayer/releases/tag/v0.5.11",
+      "converter_abi": 11,
+      "data_format": 1,
+      "runtime": {
+        "version": "0.5.11",
+        "prebuilts": "39c34c8d2f26edb03a9aa70fbbe0d3706a245a3b",
+        "assets": {
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer-runtime-arm64-0.5.11.tar.zst",
+            "sha256": "a865ca41a25a37ff4c4bc81f2bda6558f1e84d8c3644c721859cea313692f0e1",
+            "size": 515419880,
+            "unpacked_size": 901089280
+          },
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer-runtime-x86_64-0.5.11.tar.zst",
+            "sha256": "a47ff8bf96f50ca484cc90270b3d6decc4e3ff05dda7638c54f96180b9c16414",
+            "size": 551254121,
+            "unpacked_size": 1041336320
+          }
+        }
+      },
+      "debs": {
+        "noble": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.noble1_amd64.deb",
+            "sha256": "2aa184592a0c0bfa8f2ac4f8a2cfbdae80c62127002078f36a47a1e21d945401"
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.noble1_arm64.deb",
+            "sha256": "f40ae20c610b8d90916d86280e82c4470a46693288e74ac03afcfbd8e2eca0f7"
+          }
+        },
+        "resolute": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.resolute1_amd64.deb",
+            "sha256": "a22eec4822e1381cf0a80ee01dec68788752859b960f0dd4a873ce0415931a48"
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.resolute1_arm64.deb",
+            "sha256": "a573fac631cffba55fd72c4fdb6104f58a7171debee38ef1c83dcc18b3256eb1"
+          }
+        },
+        "trixie": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.trixie1_amd64.deb",
+            "sha256": "b01fc9e16b02351bab7c6484d16d35ecd74ed0ed89d773453a891d5f26bd164e"
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer_0.5.11-1.trixie1_arm64.deb",
+            "sha256": "f6a37a401f1ffdcc14e661e96d1ed4e996ccd7cbcb8b38ceecedba284c376df2"
+          }
+        }
+      },
+      "clicks": {
+        "arm64": {
+          "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.11/apklayer.erfanoabdi_0.5.11_arm64.click",
+          "sha256": "89c328065fe2b5dcbe8fa229e8d2588fcae91c06cade45d8743d54935fddc031"
+        }
+      }
+    },
     {
       "version": "0.5.10",
       "date": "2026-12-04",
