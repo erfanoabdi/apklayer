@@ -34,6 +34,7 @@
 
 #include "apklayer/display.h"
 #include "gralloc_handle.h"
+#include "../../HostEnvironment.h"
 
 using namespace android;
 using namespace apklayer::gralloc;
@@ -41,6 +42,9 @@ using namespace apklayer::gralloc;
 namespace {
 
 constexpr int kSlots = 8;
+
+const char* hostEnv(const char* name) { return apklayer::hostGetenv(name); }
+const bool kReleaseWakeAll = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_RELEASE_WAKE"); return v && !strcmp(v, "all"); }();
 
 class Sink : public ConsumerBase::FrameAvailableListener {
   public:
@@ -342,7 +346,10 @@ class Sink : public ConsumerBase::FrameAvailableListener {
         {
             std::lock_guard<std::mutex> ql(self->mQueueLock);
             self->mReleaseGen++;
-            self->mQueueCv.notify_one();
+            // apklayer patch: only the acquire-retry wait (mQueued put back) needs a release; an idle present thread waits for a frame, and
+            // waking it at every wl_buffer.release cost one futex wake and one context switch per frame for nothing.
+            // APKLAYER_VDISPLAY_RELEASE_WAKE=all: every release wakes it (as before)
+            if (self->mQueued > 0 || kReleaseWakeAll) self->mQueueCv.notify_one();
         }
     }
 
