@@ -71,6 +71,7 @@ Only what is still to do; done items are deleted. Only the lead edits this file.
 - Bluetooth PIN dialog on a legacy device. A real USB serial adapter.
 - Push: a real Telegram/WhatsApp message with microG; the unit starting the stack at login.
 - By eye: window raise, text magnifier, portal file chooser, pkexec, Google sign-in, playback, audio, colours, IME look.
+- Needs a human check: Google Sign-In in an app with Play services (OctuCode, user report 2026-12-05) on a build with 0f138625 (getCallingActivity for starts for a result): the account picker stays up and the app gets the account (CHANGELOG 2026-12-05).
 - Needs a human check: mouse capture with a real mouse (the pointer locks and hides, movement arrives, it comes back on release and on Alt+Tab); wheel scrolling in Play Store.
 - Fullscreen: NewPipe player on GNOME and the X23; default insets of new windows; no configuration-changed broadcast.
 - Apps: a Godot 4 game, JW Library thumbnails, a NewPipe download.
