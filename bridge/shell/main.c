@@ -41,6 +41,7 @@ static int listen_socket(const char *path)
 int main(int argc, char **argv)
 {
     int query_gpu = argc == 2 && !strcmp(argv[1], "--compositor-gpu");  /* print the compositor's GPU and exit (cli/gpus.cpp) */
+    int query_mods = argc == 2 && !strcmp(argv[1], "--compositor-modifiers");  /* print its 8888 modifiers and exit (cli/gpus.cpp) */
     int query_display = argc == 2 && !strcmp(argv[1], "--display-info");  /* print the density and style apps get, and exit (cli/stack.cpp) */
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt) { fprintf(stderr, "[shell] XDG_RUNTIME_DIR is not set\n"); return 1; }
@@ -62,6 +63,7 @@ int main(int argc, char **argv)
     wl_display_roundtrip(display);
     wl_display_roundtrip(display); /* bound wl_output objects deliver their initial mode/scale, the dmabuf feedback its events */
     if (query_gpu) return print_compositor_gpu();
+    if (query_mods) return print_compositor_modifiers();
     if (query_display) return print_display_info();
     decor_setup(compositor, subcompositor, shm, viewporter);
     navbar_setup(compositor, subcompositor, shm, viewporter);

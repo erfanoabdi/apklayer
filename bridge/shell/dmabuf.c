@@ -54,6 +54,12 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
             int ok = 0;
             for (int i = 0; i < dmabuf_linear_n; i++) ok |= dmabuf_linear[i] == (uint32_t)m[2];
             if (!ok) modifier = 0x00ffffffffffffffull;  /* DRM_FORMAT_MOD_INVALID */
+        } else if (modifier != 0x00ffffffffffffffull && dmabuf_pairs_n && dmabuf_tracked_format((uint32_t)m[2]) && !dmabuf_compositor_lists((uint32_t)m[2], modifier)) {
+            /* a tiled modifier the compositor did not list: create_immed would be a fatal protocol error (every window of the shell gone) */
+            fprintf(stderr, "[shell] the compositor does not list fourcc 0x%x modifier 0x%llx: buffer %d not shown\n", (uint32_t)m[2], (unsigned long long)modifier, buf);
+            zwp_linux_buffer_params_v1_destroy(p);
+            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+            return;
         }
         for (int i = 0; i < nfds; i++)
             zwp_linux_buffer_params_v1_add(p, fds[i], i, (uint32_t)m[12 + i], (uint32_t)m[8 + i], (uint32_t)(modifier >> 32), (uint32_t)modifier);
