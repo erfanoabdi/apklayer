@@ -60,7 +60,8 @@ class Client : public BnComposerClient {
         LOG_ALWAYS_FATAL_IF(mDisplay == nullptr, "cannot open the display (is apklayer-shell running?)");
         mPeriodNs = mRefreshMhz ? 1000000000000LL / mRefreshMhz : 16666667;
         mTimeline = std::make_unique<apklayer::composer::VsyncTimeline>(
-            mPeriodNs, [this](int64_t ts, int64_t period) { onTick(ts, period); }, [this] { apklayer_display_request_vsync(mDisplay); });
+            mPeriodNs, [this](int64_t ts, int64_t period, bool settling) { onTick(ts, period, settling); },
+            [this] { apklayer_display_request_vsync(mDisplay); });
     }
     ~Client() override { mTimeline.reset(); apklayer_display_close(mDisplay); }
 
@@ -152,7 +153,7 @@ class Client : public BnComposerClient {
 
     ScopedAStatus registerCallback(const std::shared_ptr<IComposerCallback>& callback) override {
         {
-            std::lock_guard<std::mutex> l(mLock);
+            std::lock_guard<std::mutex> l(mCallbackLock);
             mCallback = callback;
         }
         callback->onHotplugEvent(kDisplay, aidl::android::hardware::graphics::common::DisplayHotplugEvent::CONNECTED);
@@ -267,9 +268,14 @@ class Client : public BnComposerClient {
             out->push_back(CommandResultPayload::make<CommandResultPayload::Tag::releaseFences>(std::move(rf)));
             return;
         }
-        if (mClientFence >= 0) {  // wait for the GPU to finish the composition
-            pollfd p = {mClientFence, POLLIN, 0};
-            poll(&p, 1, 1000);
+        // The display is headless (apklayer_display_open_headless: nothing shows the primary's buffer): no CPU wait for the composition's GPU
+        // fence here. It held SurfaceFlinger's main thread (executeCommands is synchronous) for the whole GPU composition, up to 1 s, each frame
+        // that composed anything onto the primary. APKLAYER_COMPOSER_CLIENT_FENCE_WAIT=1: wait as before.
+        if (mClientFence >= 0) {
+            if (mClientFenceWait) {
+                pollfd p = {mClientFence, POLLIN, 0};
+                poll(&p, 1, 1000);
+            }
             close(mClientFence);
             mClientFence = -1;
         }
@@ -316,10 +322,15 @@ class Client : public BnComposerClient {
     void onVsync(int64_t ts) { mTimeline->addSample(ts); }
 
     // a vsync of the timeline, for SurfaceFlinger
-    void onTick(int64_t ts, int64_t period) {
+    // Not under mLock: that one is held for a whole executeCommands, so a tick could wait behind SurfaceFlinger's validate/present.
+    // APKLAYER_COMPOSER_VSYNC_EVERY=N: on a steady grid only every Nth tick goes to SurfaceFlinger (default 1, all). It asks for HW vsync for
+    // ever (PRESENT_FENCE_IS_NOT_RELIABLE), and each one is a oneway binder call through the composer, binderd and a SurfaceFlinger binder thread
+    // (about 0.13 ms of the composer's CPU alone on mp100, 2026-12-05). VSyncPredictor fits skipped vsyncs of the same grid; a settling timeline,
+    // a mode SurfaceFlinger has not taken yet and the time after a hotplug get every tick (period confirmation needs consecutive ones).
+    void onTick(int64_t ts, int64_t period, bool settling) {
         std::shared_ptr<IComposerCallback> cb;
         {
-            std::lock_guard<std::mutex> l(mLock);
+            std::lock_guard<std::mutex> l(mCallbackLock);
             cb = mCallback;
         }
         // SurfaceFlinger runs at its config's period, whatever the ticks say: a hotplug makes it read the config again (RefreshHotplug.h)
@@ -327,8 +338,13 @@ class Client : public BnComposerClient {
         if (cb && mHotplug.due(sf, period, ts)) {
             ALOGI("refresh rate: period %lld -> %lld ns: hotplug", static_cast<long long>(sf), static_cast<long long>(period));
             cb->onHotplugEvent(kDisplay, aidl::android::hardware::graphics::common::DisplayHotplugEvent::CONNECTED);
+            mFullRateUntil = ts + apklayer::composer::VsyncTimeline::kSettleNs;
         }
-        if (cb && mVsyncEnabled) cb->onVsync(kDisplay, ts, static_cast<int32_t>(period));
+        if (!cb || !mVsyncEnabled) return;
+        const bool steady = !settling && ts >= mFullRateUntil && sf == period;
+        if (steady && mVsyncEvery > 1 && ++mSkipped < mVsyncEvery) return;
+        mSkipped = 0;
+        cb->onVsync(kDisplay, ts, static_cast<int32_t>(period));
     }
 
     struct HandleDeleter {
@@ -343,9 +359,14 @@ class Client : public BnComposerClient {
     // the timeline's thread; a hotplug for a faster output only, APKLAYER_COMPOSER_SLOWER_HOTPLUG=1: for a slower one too (not yet run on Android)
     apklayer::composer::RefreshHotplug mHotplug{envInt("APKLAYER_COMPOSER_SLOWER_HOTPLUG", 0) != 0};
     std::atomic<bool> mVsyncEnabled{false};
+    const int mVsyncEvery = envInt("APKLAYER_COMPOSER_VSYNC_EVERY", 1);
+    const bool mClientFenceWait = envInt("APKLAYER_COMPOSER_CLIENT_FENCE_WAIT", 0) != 0;
+    int mSkipped = 0;             // the timeline's thread
+    int64_t mFullRateUntil = 0;   // the timeline's thread: every tick until then (after a hotplug)
     apklayer::composer::PresentFences mFences;
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;
     std::mutex mLock;
+    std::mutex mCallbackLock;  // mCallback only
     std::shared_ptr<IComposerCallback> mCallback;
     std::map<int64_t, Composition> mLayers;
     int64_t mNextLayer = 0;

@@ -6,6 +6,8 @@
 // present fences (always, then). So the timeline pauses itself kIdleNs after SurfaceFlinger's last activity (a present, an enable, a new period),
 // or an idle instance runs 60 ticks a second through composer, binderd and SurfaceFlinger. SurfaceFlinger schedules frames from its own model
 // meanwhile, and a gap over 200 ms only restarts the model from the next ticks.
+// Each tick says whether the timeline is settling (kSettleNs after an enable, a new period or a resume): the composer may thin out the ticks of a
+// steady grid (APKLAYER_COMPOSER_VSYNC_EVERY), never those of a settling one (SurfaceFlinger confirms a new period from consecutive vsyncs).
 #pragma once
 
 #include <time.h>
@@ -28,10 +30,11 @@ inline int64_t monotonicNs() {
 
 class VsyncTimeline {
   public:
-    using Tick = std::function<void(int64_t timestampNs, int64_t periodNs)>;  // a vsync for SurfaceFlinger
+    using Tick = std::function<void(int64_t timestampNs, int64_t periodNs, bool settling)>;  // a vsync for SurfaceFlinger
     using Want = std::function<void()>;                                       // ask the shell for a real sample
 
     static constexpr int64_t kIdleNs = 1000000000LL;
+    static constexpr int64_t kSettleNs = 2000000000LL;
 
     VsyncTimeline(int64_t periodNs, Tick tick, Want want) : mTick(std::move(tick)), mWant(std::move(want)), mPeriod(periodNs) {
         mThread = std::thread([this] { run(); });
@@ -51,6 +54,7 @@ class VsyncTimeline {
             mEnabled = enabled;
             if (enabled) {
                 mLastSample = 0;  // a fresh sample soon
+                mSettleUntil = monotonicNs() + kSettleNs;
                 activeLocked();
             }
         }
@@ -61,6 +65,7 @@ class VsyncTimeline {
         std::lock_guard<std::mutex> l(mLock);
         if (mPeriod == periodNs) return;
         mPeriod = periodNs;
+        mSettleUntil = monotonicNs() + kSettleNs;
         activeLocked();  // SurfaceFlinger learns the new period from the ticks
     }
     // SurfaceFlinger is working (it presented a frame): ticks for another kIdleNs.
@@ -101,6 +106,7 @@ class VsyncTimeline {
         mActive = monotonicNs();
         if (!mPaused) return;
         mPaused = false;
+        mSettleUntil = mActive + kSettleNs;  // SurfaceFlinger restarts its model after the gap
         mLastSample = mAsked = 0;  // ask for a sample at the first tick
         mCond.notify_all();
     }
@@ -135,11 +141,12 @@ class VsyncTimeline {
             }
             last = next;
             const int64_t period = mPeriod;
+            const bool settling = now < mSettleUntil;
             const bool ask = mAsked == 0 || now - mAsked > 500000000LL;
             const bool want = ask && now - mLastSample > 100000000LL;  // a real sample about every 100 ms
             if (want) mAsked = now;
             l.unlock();
-            mTick(next, period);
+            mTick(next, period, settling);
             if (want) mWant();
             l.lock();
         }
@@ -154,6 +161,7 @@ class VsyncTimeline {
     int64_t mLastSample = 0;  // when the last real sample came
     int64_t mAsked = 0;       // when a sample was last asked for (0 = none outstanding)
     int64_t mActive = 0;      // SurfaceFlinger's last activity
+    int64_t mSettleUntil = 0; // every tick goes out until then
     bool mEnabled = false, mPaused = false, mQuit = false;
     std::thread mThread;
 };

@@ -25,6 +25,7 @@
 
 #include "gralloc_format.h"
 #include "gralloc_handle.h"
+#include "../../HostEnvironment.h"
 
 using namespace ::aidl::android::hardware::graphics::common;
 using namespace ::android::hardware::graphics::mapper;
@@ -34,6 +35,8 @@ using namespace apklayer::gralloc;
 namespace {
 
 constexpr const char* kStandardName = "android.hardware.graphics.common.StandardMetadataType";
+// APKLAYER_MAPPER_META_KEEP=0: the metadata page is mapped for each query and unmapped after it, as before
+const bool kKeepMetadata = [] { const char* v = apklayer::hostGetenv("APKLAYER_MAPPER_META_KEEP"); return !(v && !strcmp(v, "0")); }();
 
 struct Locked {
     apklayer_gfx_mapping* mapping;
@@ -123,6 +126,12 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
         if (!decode(handle, &d)) return AIMAPPER_ERROR_BAD_BUFFER;
         native_handle_t* clone = native_handle_clone(handle);  // dups the fds
         if (clone == nullptr) return AIMAPPER_ERROR_NO_RESOURCES;
+        // the metadata page stays mapped while the buffer is imported: SurfaceFlinger asks for the dataspace of every latched
+        // buffer (Layer::gatherBufferInfo), and a map + unmap per query cost 8-10 us (mp100, 16-40 threads: munmap's TLB shootdown)
+        if (SharedMetadata* meta = kKeepMetadata ? mapMetadata(clone) : nullptr) {
+            std::lock_guard<std::mutex> l(mMutex);
+            mMeta[clone] = meta;
+        }
         *out = clone;
         return AIMAPPER_ERROR_NONE;
     }
@@ -134,6 +143,8 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
             std::lock_guard<std::mutex> l(mMutex);
             auto it = mLocked.find(buffer);
             if (it != mLocked.end()) { apklayer_gfx_unmap(it->second.mapping); mLocked.erase(it); }
+            auto meta = mMeta.find(buffer);
+            if (meta != mMeta.end()) { unmapMetadata(meta->second); mMeta.erase(meta); }
         }
         native_handle_t* h = const_cast<native_handle_t*>(buffer);
         native_handle_close(h);
@@ -225,12 +236,10 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
             default:
                 return AIMAPPER_ERROR_UNSUPPORTED;
         }
-        SharedMetadata* meta = mapMetadata(buffer);
-        if (meta == nullptr) return AIMAPPER_ERROR_NO_RESOURCES;
+        MetaRef meta = metadata(buffer);
+        if (!meta) return AIMAPPER_ERROR_NO_RESOURCES;
         auto applier = [&]<StandardMetadataType T>(auto&& value) -> AIMapper_Error { return set<T>(*meta, value); };
-        AIMapper_Error r = applyStandardMetadata(type, data, size, applier);
-        unmapMetadata(meta);
-        return r;
+        return applyStandardMetadata(type, data, size, applier);
     }
 
     AIMapper_Error listSupportedMetadataTypes(const AIMapper_MetadataTypeDescription** list, size_t* count) override {
@@ -264,6 +273,28 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
     }
 
   private:
+    // The buffer's metadata page: the mapping kept since its import, or (a handle not imported here) one mapped for this call.
+    struct MetaRef {
+        SharedMetadata* meta = nullptr;
+        bool owned = false;
+        MetaRef() = default;
+        MetaRef(SharedMetadata* m, bool o) : meta(m), owned(o) {}
+        MetaRef(const MetaRef&) = delete;
+        MetaRef& operator=(const MetaRef&) = delete;
+        ~MetaRef() { if (owned && meta) unmapMetadata(meta); }
+        explicit operator bool() const { return meta != nullptr; }
+        SharedMetadata& operator*() const { return *meta; }
+    };
+
+    MetaRef metadata(buffer_handle_t buffer) {
+        {
+            std::lock_guard<std::mutex> l(mMutex);
+            auto it = mMeta.find(buffer);
+            if (it != mMeta.end()) return MetaRef(it->second, false);
+        }
+        return MetaRef(mapMetadata(buffer), true);
+    }
+
     // The host HAL's view of an imported handle (fds are borrowed from the handle).
     static apklayer_gfx_buffer toBuffer(const native_handle_t* h, const HandleData& d) {
         apklayer_gfx_buffer b = {};
@@ -330,8 +361,8 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
     }
 
     template <StandardMetadataType T, typename F>
-    static int32_t getShared(buffer_handle_t buffer, F&& provide) {
-        const std::unique_ptr<SharedMetadata, decltype(&unmapMetadata)> meta(mapMetadata(buffer), unmapMetadata);
+    int32_t getShared(buffer_handle_t buffer, F&& provide) {
+        const MetaRef meta = metadata(buffer);
         if (!meta) return -AIMAPPER_ERROR_NO_RESOURCES;
         const SharedMetadata& m = *meta;
         if constexpr (T == StandardMetadataType::NAME) return provide(std::string(m.name));
@@ -384,6 +415,7 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
     apklayer_gfx* mGfx;
     std::mutex mMutex;
     std::unordered_map<buffer_handle_t, Locked> mLocked;
+    std::unordered_map<buffer_handle_t, SharedMetadata*> mMeta;  // imported buffers' metadata pages, mapped once
 };
 
 }  // namespace

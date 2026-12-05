@@ -1,0 +1,60 @@
+From 270b5767a4d6cd46b3c8cd2f39de5720d3d7499d Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 17:00:00 +0000
+Subject: [PATCH] perf: a guest's sched_setaffinity is accepted and not applied
+ on an x86_64 host
+
+apklayer patch (0289). Unity pins its hot threads with sched_setaffinity as on a phone's big cores. On mp100 (Ryzen 7 5825U, 8 cores / 16
+threads, cpufreq hidden from the guest by bridge/native/paths.c) Endfield's UnityMain, UnityGfxDeviceW, Job.Worker 0-5 and both
+CrossFrameJob threads all carry the mask 0-7: four physical cores (SMT pairs 0-1 .. 6-7) for ten busy threads while cpus 8-15 idle (75 % of
+the machine idle). Measured passively (schedstat, 2 x 20 s): UnityMain (81-85 % of a cpu, the frame's critical path) had its SMT sibling busy
+30 % of its run time, UnityGfxDeviceW 50 %; each job worker waited 10-45 ms per second in the run queue. An SMT co-runner costs a thread
+36 % (64 KiB working set) to 57-71 % (4 MiB) of its speed on that cpu (measured, tests below), so UnityMain's frame time swings with what the
+workers do in that frame. The kernel's own placement (idle physical core first) spreads them over 8 cores when nothing pins them.
+
+RunGuestSyscall answers asm-generic __NR_sched_setaffinity (122) with 0 and leaves the thread's mask as it is (the whole machine).
+sched_getaffinity still reports the real mask. BERBERIS_GUEST_AFFINITY=keep (berberis.guest_affinity=keep) applies the guest's mask again.
+RISK: low. Affinity is a placement hint, never correctness; a game that reads its mask back sees all cpus (as a phone without pinning would
+report). On an Intel hybrid CPU the guest's choice (made without cpufreq) was blind anyway; the kernel prefers P-cores for busy threads.
+TEST: unbuilt. On a Unity game: `taskset -pc <UnityMain tid>` shows 0-15 (was 0-7); compare frame times with =keep.
+---
+ kernel_api/arm64/syscall_emulation.cc | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index b8537116..1c198e75 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -490,6 +490,17 @@ inline bool TrySvcFast(ThreadState* state) {
+   return true;
+ }
+ 
++// apklayer patch (0289): a guest's sched_setaffinity is a phone's big-core choice; on an x86_64 desktop (SMT, cpufreq hidden from the guest)
++// it crowded Unity's ten busy threads onto four physical cores. Accepted, not applied, unless BERBERIS_GUEST_AFFINITY=keep.
++bool GuestAffinityIgnored() {
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_GUEST_AFFINITY", "berberis.guest_affinity");
++    const char* str = var.get();
++    return !(str != nullptr && str[0] == 'k' && str[1] == 'e' && str[2] == 'e' && str[3] == 'p' && str[4] == '\0');
++  }();
++  return value;
++}
++
+ }  // namespace
+ 
+ void RunGuestSyscall(ThreadState* state) {
+@@ -504,6 +515,11 @@ void RunGuestSyscall(ThreadState* state) {
+   }
+   if (TrySvcFast(state)) return;  // apklayer patch (0142)
+ 
++  if (state->cpu.x[8] == 122 && GuestAffinityIgnored()) {  // apklayer patch (0289): asm-generic __NR_sched_setaffinity
++    state->cpu.x[0] = 0;
++    return;
++  }
++
+   // apklayer patch (quiescence): from here the syscall may block or run a guest signal handler; the calling region is pinned (code_epoch.h).
+   CodeEpochSyscallScope epoch_scope(state, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+ 
+-- 
+2.34.1
+

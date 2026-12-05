@@ -75,3 +75,4 @@ Made against the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 
 | Patch | Change | Switch | Checked |
 |---|---|---|---|
 | 0288 | lite: no fall-through exit behind an unconditional region end; a split region keeps the jmp that ends its hot chunk | `BERBERIS_LITE_DEAD_EXIT=on` (`berberis.lite_dead_exit=on`) emits the exit again; `=trap` emits UD2 | `patch` applies; nothing else |
+| 0289 | a guest's sched_setaffinity is accepted and not applied (Unity pinned ten busy threads to cpus 0-7 = 4 SMT cores on mp100) | `BERBERIS_GUEST_AFFINITY=keep` (`berberis.guest_affinity=keep`) applies it again | built 2026-12-05 for gsi_x86_64 (server 270b5767 on e58bb010; libberberis_arm64 01399324); host suite: the known 66 failures, nothing new; mp100, hello-vulkan-arm64's probe: a guest sched_setaffinity to cpu 0 reads back 16 cpus (stock and `=keep`: 1 cpu); not run in a game |

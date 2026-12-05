@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -103,6 +104,11 @@ class CompressedImageInfo {
     VkBufferImageCopy getBufferImageCopy(const VkBufferImageCopy& origRegion) const;
     VkBufferImageCopy2 getBufferImageCopy(const VkBufferImageCopy2& origRegion) const;
 
+    // apklayer patch: a copy into this image wrote the texels [offset, offset + extent) of `level` (whole: all of it, or unknown) in
+    // `commandBuffer`; the next decode of that level recorded into the same command buffer dispatches that region alone
+    void markWritten(VkCommandBuffer commandBuffer, uint32_t level, VkOffset3D offset, VkExtent3D extent, bool whole);
+    VkExtent2D blockSize() const { return mBlock; }
+
     // Releases all the resources used by this class. It may no longer be used after calling this.
     void destroy(VulkanDispatch* vk);
 
@@ -130,9 +136,18 @@ class CompressedImageInfo {
     // No-op if this was already called successfully.
     VkResult initializeDecompressionPipeline(VulkanDispatch* vk, VkDevice device);
 
-    // Runs the decompression shader
+    // apklayer patch: the texels written per mip level since its last decode (markWritten), in one command buffer; whole: all
+    struct Written {
+        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;  // null: nothing known (the whole level is decoded)
+        bool whole = false;
+        uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    };
+    std::vector<Written> mWritten;
+    std::mutex mWrittenLock;  // copies into one image may be recorded on several threads
+
+    // Runs the decompression shader (apklayer patch: `written`, one per level of `range`, limits a level to its written region)
     void decompress(VulkanDispatch* vk, VkCommandBuffer commandBuffer,
-                    const VkImageSubresourceRange& range);
+                    const VkImageSubresourceRange& range, const std::vector<Written>& written);
 
     // Returns the size of the image at a given mip level
     VkExtent3D mipmapExtent(uint32_t level) const;

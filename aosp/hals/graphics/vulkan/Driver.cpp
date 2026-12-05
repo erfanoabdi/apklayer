@@ -473,6 +473,19 @@ VkResult enumerateDeviceExtensions(VkPhysicalDevice physical, const char* layer,
         strcpy(native.extensionName, VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME);
         native.specVersion = 7;  // gralloc usage 1 and 2; vkAcquireImageANDROID and vkQueueSignalReleaseImageANDROID
         properties.push_back(native);
+        // apklayer patch: VK_GOOGLE_display_timing for ANativeWindow swapchains. Android's loader implements it on its own (desired present
+        // time = the buffer's timestamp, refresh cycle = SurfaceFlinger's period) and takes it out of the device's enabled list, so the
+        // HAL needs no entry point. The loader offers it only with service.sf.present_timestamp=1, which SurfaceFlinger sets to 0 because
+        // the composer's present fences are hand-over times (PRESENT_FENCE_IS_NOT_RELIABLE): without it Swappy (Endfield ships it) takes
+        // its Vulkan fallback and cannot set a desired present time. Past presentation timings stay empty (no display present times).
+        // APKLAYER_VULKAN_DISPLAY_TIMING=0: not offered (as before).
+        static const bool timingOffered = [] { const char* v = apklayer::hostGetenv("APKLAYER_VULKAN_DISPLAY_TIMING"); return !(v && !strcmp(v, "0")); }();
+        if (timingOffered) {
+            VkExtensionProperties timing = {};
+            strcpy(timing.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            timing.specVersion = VK_GOOGLE_DISPLAY_TIMING_SPEC_VERSION;
+            properties.push_back(timing);
+        }
     }
     if (hardwareBufferSupported(physical)) {
         VkExtensionProperties ahb = {};
@@ -589,6 +602,7 @@ VkResult createDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
         if (!strcmp(info->ppEnabledExtensionNames[i], VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME)) native = true;
         else if (!strcmp(info->ppEnabledExtensionNames[i], apklayer::vulkan::hardware_buffer::kName)) hardwareBuffer = true;
+        else if (!strcmp(info->ppEnabledExtensionNames[i], VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) continue;  // the loader's own (enumerateDeviceExtensions)
         else names.push_back(info->ppEnabledExtensionNames[i]);
     }
     auto add = [&](const char* name) {

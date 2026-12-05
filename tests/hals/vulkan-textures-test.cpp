@@ -4,6 +4,7 @@
 // RGBA8 texels and the blocks read back (the block copy through the emulation, the texels from the app's image as the host
 // sees it); once with version-1 barriers and copies, once with synchronization2. On a device with ASTC the emulation is forced (APKLAYER_VULKAN_TEXTURE_EMULATION=force).
 #include "../../aosp/hals/graphics/vulkan/TextureEmulation.h"
+#include "../../aosp/hals/graphics/vulkan/TexturePerf.h"
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
@@ -198,6 +199,37 @@ int main() {
     for (int i = 0; i < 16; i++) {
         const uint8_t* px = data + texels + 256 + i * 4;
         CHECK(!memcmp(px, colors[4], 4), "mip 1 texel %d = %d %d %d %d", i, px[0], px[1], px[2], px[3]);
+    }
+    if (!sync2) {
+        // a decoded image moved between read-only layouts and then given one new block (Unity's texture streaming): the read-only step needs
+        // no decode, the update decodes the 8x8 group of the block it wrote and keeps the other texels (APKLAYER_VULKAN_TEXTURE_REDECODE=1 and
+        // APKLAYER_VULKAN_TEXTURE_REGION=0 decode whole levels at both). Decoded pixels are counted with APKLAYER_VULKAN_TEXTURE_PERF=1.
+        apklayer::vulkan::perf::takePixels(cb);
+        dev<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &begin);
+        VkImageMemoryBarrier step = toRead;
+        step.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; step.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        step.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; step.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &step);
+        step.srcAccessMask = VK_ACCESS_SHADER_READ_BIT; step.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        step.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; step.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &step);
+        VkBufferImageCopy one = {64, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {4, 4, 0}, {4, 4, 1}};  // colour 4 over block (1,1) of mip 0
+        dev<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(cb, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &one);
+        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+        memset(data + texels, 0xAA, 256);
+        sym<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, decoded);
+        dev<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+        const unsigned long long pixels = apklayer::vulkan::perf::takePixels(cb);  // counted while recording (the submit takes them)
+        CHECK(dev<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS, "submit");
+        CHECK(dev<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(queue) == VK_SUCCESS, "wait");
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++) {
+                const uint8_t* px = data + texels + (y * 8 + x) * 4;
+                const uint8_t* want = x >= 4 && y >= 4 ? colors[4] : colors[(y / 4) * 2 + x / 4];
+                CHECK(!memcmp(px, want, 4), "updated mip 0 texel %d,%d = %d %d %d %d, want %d %d %d %d", x, y, px[0], px[1], px[2], px[3], want[0], want[1],
+                      want[2], want[3]);
+            }
+        printf("read-only steps and a one-block update: %llu pixels decoded\n", pixels);
     }
     // a view of the compressed format is made (on the decoded image)
     VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,

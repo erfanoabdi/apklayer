@@ -232,6 +232,8 @@ bool GpuDecompressionPipeline::initialize() {
                   .pName = "main"},
         .layout = mPipelineLayout,
     };
+    // apklayer patch: CompressedImageInfo::decompress dispatches a written region alone with vkCmdDispatchBase, which needs this flag
+    if (mVk->vkCmdDispatchBase) computePipelineInfo.flags |= VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
     {
         apklayer::vulkan::perf::Scope timing(apklayer::vulkan::perf::kPipelineCompute);  // the driver compiles the shader here: tens to hundreds of ms
         result = mVk->vkCreateComputePipelines(mDevice, nullptr, 1, &computePipelineInfo, nullptr, &mPipeline);
