@@ -25,7 +25,7 @@ final class HubProtocol {
             BLUETOOTH = 44,  // {address, uuid or RFCOMM channel, service name, secure} (all null: a session; no address: a server socket's listener) -> two descriptors to a BlueZ helper (HubBluetooth)
             USB_PERMISSION = 45,  // {device name, ask} -> whether the caller may open the USB device (HubUsb); ask: the person decides now
             GNSS = 46,  // {follow} -> true: a pipe of the gps fixes from the hub's one GNSS HAL client (HubGnss); false: the caller's pipes end (null)
-            PI_SEND_FOR_RESULT = 47,  // {sender, fill-in, ResultReceiver} -> status: Activity.startIntentSenderForResult (an activity PendingIntent answers the receiver)
+            PI_SEND_FOR_RESULT = 47,  // {sender, fill-in, ResultReceiver, requesting activity's class} -> status: Activity.startIntentSenderForResult (an activity PendingIntent answers the receiver)
             ALARM_SET = 48,  // {operation (a hub PendingIntent), delay ms, interval ms}: HubScheduler fires it even when no app process runs
             ALARM_CANCEL = 49,  // {operation}
             JOB_SCHEDULE = 50,  // {JobInfo, delay ms}: HubScheduler has the app run the job (ENDPOINT_JOB) when due

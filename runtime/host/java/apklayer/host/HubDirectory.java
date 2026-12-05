@@ -463,9 +463,9 @@ final class HubDirectory extends Binder {
                 reply.writeNoException(); reply.writeInt(pendingIntents.send(sender, resultCode, fillIn, finished, permission)); return true;
             }
             case HubProtocol.PI_SEND_FOR_RESULT -> {
-                caller(); IBinder sender = request.readStrongBinder(); Intent fillIn = request.readTypedObject(Intent.CREATOR);
-                android.os.ResultReceiver resultTo = request.readTypedObject(android.os.ResultReceiver.CREATOR); request.enforceNoDataAvail();
-                reply.writeNoException(); reply.writeInt(pendingIntents.sendForResult(sender, fillIn, resultTo)); return true;
+                Peer caller = caller(); IBinder sender = request.readStrongBinder(); Intent fillIn = request.readTypedObject(Intent.CREATOR);
+                android.os.ResultReceiver resultTo = request.readTypedObject(android.os.ResultReceiver.CREATOR); String requesterClass = request.readString(); request.enforceNoDataAvail();
+                reply.writeNoException(); reply.writeInt(pendingIntents.sendForResult(caller, requesterClass, sender, fillIn, resultTo)); return true;
             }
             case HubProtocol.PI_CANCEL -> {
                 Peer caller = caller(); IBinder sender = request.readStrongBinder(); request.enforceNoDataAvail();

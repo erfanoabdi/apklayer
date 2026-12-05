@@ -39,7 +39,7 @@ final class HubPendingIntents {
             return this.creator.equals(creator) && this.type == type && this.requestCode == requestCode && java.util.Objects.equals(this.resultWho, resultWho) && mine.filterEquals(theirs);
         }
         @Override public void send(int code, Intent intent, String resolvedType, IBinder whitelistToken, IIntentReceiver finished, String requiredPermission, Bundle options) {
-            dispatch(this, code, intent, finished == null ? null : finished.asBinder(), requiredPermission, null);
+            dispatch(this, code, intent, finished == null ? null : finished.asBinder(), requiredPermission, null, null);
         }
     }
 
@@ -75,7 +75,7 @@ final class HubPendingIntents {
      * Any other IIntentSender (an app's own, as IntentSender wraps one) gets the call itself, as IntentSender.sendIntent makes it.
      */
     int send(IBinder sender, int code, Intent fillIn, IBinder finished, String requiredPermission) {
-        if (sender instanceof Record record) return dispatch(record, code, fillIn, finished, requiredPermission, null);
+        if (sender instanceof Record record) return dispatch(record, code, fillIn, finished, requiredPermission, null, null);
         if (sender == null) return CANCELED;
         try { IIntentSender.Stub.asInterface(sender).send(code, fillIn, null, null, IIntentReceiver.Stub.asInterface(finished), requiredPermission, null); return 0; }
         catch (android.os.RemoteException gone) { return CANCELED; }
@@ -83,20 +83,26 @@ final class HubPendingIntents {
 
     /**
      * Activity.startIntentSenderForResult: as send, and an activity PendingIntent's activity answers resultTo when it finishes (Android's resultTo/requestCode
-     * of ActivityTaskManager.startActivityIntentSender). Other types, and senders that are not the hub's, are sent without a result.
+     * of ActivityTaskManager.startActivityIntentSender). Other types, and senders that are not the hub's, are sent without a result. The started activity's
+     * getCallingActivity/getCallingPackage are the requester's (ActivityTaskManagerService.getCallingActivity: the resultTo activity), not the creator's: Play
+     * services' signin.activity.SignInActivity, sent so by its GoogleApiActivity, finishes at once without one (Google Sign-In in apps then fails).
      */
-    int sendForResult(IBinder sender, Intent fillIn, android.os.ResultReceiver resultTo) {
-        if (sender instanceof Record record) return dispatch(record, 0, fillIn, null, null, resultTo);
+    int sendForResult(HubDirectory.Peer requester, String requesterClass, IBinder sender, Intent fillIn, android.os.ResultReceiver resultTo) {
+        android.content.ComponentName calling = resultTo == null || requesterClass == null ? null : new android.content.ComponentName(requester.name(), requesterClass);
+        if (sender instanceof Record record) return dispatch(record, 0, fillIn, null, null, resultTo, calling);
         return send(sender, 0, fillIn, null, null);
     }
 
-    private int dispatch(Record record, int code, Intent fillIn, IBinder finished, String requiredPermission, android.os.ResultReceiver resultTo) {
+    private int dispatch(Record record, int code, Intent fillIn, IBinder finished, String requiredPermission, android.os.ResultReceiver resultTo, android.content.ComponentName calling) {
         synchronized (records) {
             if (record.canceled) return CANCELED;
             if ((record.flags & ONE_SHOT) != 0) { record.canceled = true; records.remove(record); }
         }
         Intent intent = new Intent(record.last());
         if (fillIn != null && (record.flags & IMMUTABLE) == 0) intent.fillIn(fillIn, 0);
+        intent.removeExtra(HubActivityClient.CALLER); intent.removeExtra(HubActivityClient.CALLING_ACTIVITY);  // only the hub names a PendingIntent activity's caller
+        if (calling != null && record.type == ACTIVITY)
+            intent.putExtra(HubActivityClient.CALLER, calling.getPackageName()).putExtra(HubActivityClient.CALLING_ACTIVITY, calling.flattenToString());
         HubDirectory.Peer creator = new HubDirectory.Peer(-1, record.uid, record.creator, null, null, true, record.uid, null, null);
         System.out.println("[apklayer-hub] PendingIntent of " + record.creator + " type " + record.type + " sent: " + intent.getAction() + " " + intent.getComponent());
         switch (record.type) {

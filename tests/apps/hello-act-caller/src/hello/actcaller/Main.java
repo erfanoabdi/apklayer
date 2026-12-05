@@ -80,6 +80,9 @@ public class Main extends Activity {
             require(Uri.parse("content://x/y?z=1").equals(data.getParcelableExtra("uri", Uri.class)), "uri");
             require(nested != null && "v".equals(nested.getString("k")) && nested.getLong("l") == (1L << 40), "nested bundle");
             if (getIntent() != null && "again".equals(System.getProperty("hello.act"))) require("newintent".equals(data.getStringExtra("how")), "how " + data.getStringExtra("how"));
+            if ("create".equals(data.getStringExtra("how")))  // Activity.getCallingActivity/getCallingPackage name this activity
+                require(getComponentName().flattenToString().equals(data.getStringExtra("callingActivity")) && getPackageName().equals(data.getStringExtra("callingPackage")),
+                        "calling " + data.getStringExtra("callingPackage") + " " + data.getStringExtra("callingActivity"));
             System.out.println("[act] PASS result: other app's activity answered pid=" + data.getIntExtra("pid", -1) + " echo=" + data.getStringExtra("echo"));
         } catch (Throwable failure) { failure.printStackTrace(System.out); System.out.println("[act] FAIL " + failure); }
     }

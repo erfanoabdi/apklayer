@@ -76,8 +76,11 @@ public class Main extends Activity {
         System.out.println("[pi] result request=" + requestCode + " code=" + resultCode + " echo=" + echo);
         try {
             require(resultCode == RESULT_OK && (requestCode == 11 ? "later!" : "now!").equals(echo), "wrong result");
+            // the started activity's caller is the requester (Play services' sign-in activity checks getCallingActivity so)
+            require(getPackageName().equals(data.getStringExtra("callingPackage")) && getComponentName().flattenToString().equals(data.getStringExtra("callingActivity")),
+                    "calling package/activity " + data.getStringExtra("callingPackage") + " " + data.getStringExtra("callingActivity"));
             if (requestCode == 11) forResult(true);
-            else System.out.println("[pi] PASS forresult: startIntentSenderForResult delivers the activity's result (finished later and in onCreate)");
+            else System.out.println("[pi] PASS forresult: startIntentSenderForResult delivers the activity's result (finished later and in onCreate) and names its calling activity");
         } catch (Throwable failure) { System.out.println("[pi] FAIL " + failure); }
     }
 

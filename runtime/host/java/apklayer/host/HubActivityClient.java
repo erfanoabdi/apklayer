@@ -45,6 +45,8 @@ final class HubActivityClient {
 
     /** Intent extra naming the app that started an activity for a result (AppHost sets it as the activity's calling package). */
     static final String CALLER = "apklayer.callingPackage";
+    /** Intent extra with the requesting activity's flattened component (Activity.getCallingActivity: Play services' sign-in checks its caller so). */
+    static final String CALLING_ACTIVITY = "apklayer.callingActivity";
 
     static boolean enabled() { return HubClient.connected(); }
 
@@ -62,7 +64,7 @@ final class HubActivityClient {
     private static boolean start(Intent intent, Activity requester, BiConsumer<Integer, Intent> answer, Runnable done) {
         if (!enabled()) return false;
         ResultReceiver receiver = null;
-        if (requester != null) intent.putExtra(CALLER, requester.getPackageName());
+        if (requester != null) intent.putExtra(CALLER, requester.getPackageName()).putExtra(CALLING_ACTIVITY, requester.getComponentName().flattenToString());
         if (requester != null || done != null) {
             java.util.concurrent.atomic.AtomicBoolean answered = new java.util.concurrent.atomic.AtomicBoolean();
             receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
@@ -95,8 +97,9 @@ final class HubActivityClient {
             }
         };
         android.os.IBinder target = sender.getTarget().asBinder();
+        String requesterClass = receiver == null ? null : requester.getComponentName().getClassName();  // the hub names it the started activity's calling activity
         int status = HubProtocol.call(HubClient.current().binder(), HubProtocol.DESCRIPTOR, HubProtocol.PI_SEND_FOR_RESULT,
-                parcel -> { parcel.writeStrongBinder(target); parcel.writeTypedObject(fillIn, 0); parcel.writeTypedObject(receiver, 0); }, reply -> reply.readInt());
+                parcel -> { parcel.writeStrongBinder(target); parcel.writeTypedObject(fillIn, 0); parcel.writeTypedObject(receiver, 0); parcel.writeString(requesterClass); }, reply -> reply.readInt());
         if (status < 0) throw new android.content.IntentSender.SendIntentException("PendingIntent was canceled");
     }
 
