@@ -24,6 +24,7 @@
 
 #include "apklayer/display.h"
 #include "PresentFence.h"
+#include "RefreshHotplug.h"
 #include "VsyncTimeline.h"
 #include "gralloc_handle.h"
 
@@ -321,13 +322,9 @@ class Client : public BnComposerClient {
             std::lock_guard<std::mutex> l(mLock);
             cb = mCallback;
         }
-        // SurfaceFlinger runs at its config's period, whatever the ticks say: ticks of a faster output on a slower config (it read the config
-        // before the shell told the output's rate, or the window moved to a faster output) made it present at neither (144 Hz ticks, a 60 Hz
-        // config: 52 fps). A hotplug makes it read the config again; asked again after a second if it has not. By more than 2 % (59.94 is 60).
-        // A slower output needs none: SurfaceFlinger on its faster config follows the slower app, and keeps serving a window on the faster one.
+        // SurfaceFlinger runs at its config's period, whatever the ticks say: a hotplug makes it read the config again (RefreshHotplug.h)
         const int64_t sf = mSfPeriodNs;
-        if (cb && sf > period + period / 50 && ts - mHotplugAt > 1000000000LL) {
-            mHotplugAt = ts;
+        if (cb && mHotplug.due(sf, period, ts)) {
             ALOGI("refresh rate: period %lld -> %lld ns: hotplug", static_cast<long long>(sf), static_cast<long long>(period));
             cb->onHotplugEvent(kDisplay, aidl::android::hardware::graphics::common::DisplayHotplugEvent::CONNECTED);
         }
@@ -343,7 +340,8 @@ class Client : public BnComposerClient {
     std::atomic<int64_t> mPeriodNs{16666667};
     std::atomic<uint32_t> mRefreshMhz{0};
     std::atomic<int64_t> mSfPeriodNs{0};  // the config period SurfaceFlinger read last (0: not yet)
-    int64_t mHotplugAt = 0;               // the last hotplug for a faster output (the timeline's thread)
+    // the timeline's thread; APKLAYER_COMPOSER_SLOWER_HOTPLUG=0: a hotplug for a faster output only
+    apklayer::composer::RefreshHotplug mHotplug{envInt("APKLAYER_COMPOSER_SLOWER_HOTPLUG", 1) != 0};
     std::atomic<bool> mVsyncEnabled{false};
     apklayer::composer::PresentFences mFences;
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;

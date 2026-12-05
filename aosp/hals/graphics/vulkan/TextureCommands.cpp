@@ -51,13 +51,20 @@ struct Command {
 std::unordered_map<VkCommandBuffer, std::unique_ptr<Command>> gCommands;
 std::atomic<uint64_t> gCommandsChanged{1};  // counted up under gLock with every change of gCommands
 
+// APKLAYER_VK_COMMAND_CACHE=off: every findCommand takes gLock and looks in the map
+bool commandCacheEnabled() {
+    static const bool on = [] { const char* v = apklayer::hostGetenv("APKLAYER_VK_COMMAND_CACHE"); return !v || strcmp(v, "off") != 0; }();
+    return on;
+}
+
 // A command buffer is used by one thread at a time (externally synchronized): its Command needs the lock only to be found, and a thread
 // that records into the same buffer as last time, with the map unchanged, not even then (the render threads all met on gLock here, on
-// every compute bind and every push constant with a compute stage).
+// every compute bind and every push constant with a compute stage). A handle freed with its pool (vkDestroyCommandPool is not wrapped)
+// stays in the map until the host hands it out again, and that allocation counts as a change.
 Command* findCommand(VkCommandBuffer buffer) {
     struct Last { VkCommandBuffer buffer; Command* command; uint64_t changed; };
     static thread_local Last last;
-    if (last.buffer == buffer && last.changed == gCommandsChanged.load(std::memory_order_acquire)) return last.command;
+    if (last.buffer == buffer && last.changed == gCommandsChanged.load(std::memory_order_acquire) && commandCacheEnabled()) return last.command;
     std::lock_guard<std::mutex> lock(gLock);
     auto it = gCommands.find(buffer);
     last = {buffer, it == gCommands.end() ? nullptr : it->second.get(), gCommandsChanged.load(std::memory_order_relaxed)};
