@@ -22,8 +22,26 @@ static void add_linear(uint32_t fmt)
 /* the modifiers the compositor takes for XRGB8888 (sharpen_win.c allocates its output with one of them, never one it was not told about) */
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX];
 int dmabuf_xrgb_n;
+/* every 8888 format/modifier pair it takes: an explicit modifier it did not list must not reach create_immed (dmabuf.c); printed for the
+ * graphics HAL, which gives GPU-render buffers a tiled modifier from these (--compositor-modifiers, cli/gpus.cpp) */
+struct dmabuf_pair dmabuf_pairs[DMABUF_PAIRS_MAX];
+int dmabuf_pairs_n;
+int dmabuf_tracked_format(uint32_t fmt) { return fmt == 0x34324241u || fmt == 0x34324258u || fmt == 0x34325241u || fmt == 0x34325258u; }  /* AB24 XB24 AR24 XR24 */
+static void add_pair(uint32_t fmt, uint64_t mod)
+{
+    if (!dmabuf_tracked_format(fmt)) return;
+    for (int i = 0; i < dmabuf_pairs_n; i++) if (dmabuf_pairs[i].format == fmt && dmabuf_pairs[i].modifier == mod) return;
+    if (dmabuf_pairs_n < DMABUF_PAIRS_MAX) dmabuf_pairs[dmabuf_pairs_n++] = (struct dmabuf_pair){ fmt, mod };
+}
+int dmabuf_compositor_lists(uint32_t fmt, uint64_t mod)
+{
+    for (int i = 0; i < dmabuf_pairs_n; i++) if (dmabuf_pairs[i].format == fmt && dmabuf_pairs[i].modifier == mod) return 1;
+    return 0;
+}
+
 static void add_xrgb(uint32_t fmt, uint64_t mod)
 {
+    add_pair(fmt, mod);
     if (fmt != 0x34325258u) return;  /* DRM_FORMAT_XRGB8888 */
     for (int i = 0; i < dmabuf_xrgb_n; i++) if (dmabuf_xrgb_mods[i] == mod) return;
     if (dmabuf_xrgb_n < DMABUF_MODS_MAX) dmabuf_xrgb_mods[dmabuf_xrgb_n++] = mod;
@@ -106,4 +124,12 @@ int print_compositor_gpu(void)
     if (!realpath(link, path)) { fprintf(stderr, "[shell] %s: %s\n", link, strerror(errno)); return 1; }
     printf("%s\n", path);
     return 0;
+}
+
+/* The compositor's 8888 format/modifier pairs as "fourcc:modifier" hex words (--compositor-modifiers, read by the CLI: cli/gpus.cpp). */
+int print_compositor_modifiers(void)
+{
+    for (int i = 0; i < dmabuf_pairs_n; i++) printf("%s%x:%llx", i ? " " : "", dmabuf_pairs[i].format, (unsigned long long)dmabuf_pairs[i].modifier);
+    printf("\n");
+    return dmabuf_pairs_n ? 0 : 1;
 }

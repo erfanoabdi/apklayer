@@ -426,6 +426,9 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         env["GST_VAAPI_DRM_DEVICE"] = gpu->node;
         for (const Gpu& g : gpus)
             if (g.compositor) env["APKLAYER_COMPOSITOR_NODE"] = g.node;
+        // the compositor's modifiers, for window buffers rendered on its own GPU (graphics.c: tiled instead of LINEAR on Mesa)
+        if (gpu->compositor && !getenv("APKLAYER_COMPOSITOR_MODIFIERS"))
+            if (std::string mods = compositorModifiers(layout); !mods.empty()) env["APKLAYER_COMPOSITOR_MODIFIERS"] = mods;
     }
     std::string angleMode = getenvOr("APKLAYER_GLES_ANGLE", "auto");
     if (angleMode != "auto" && angleMode != "on" && angleMode != "off") die("APKLAYER_GLES_ANGLE: auto, on, or off");

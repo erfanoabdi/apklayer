@@ -283,12 +283,21 @@ int apklayer_gfx_alloc(struct apklayer_gfx *gfx, uint32_t width, uint32_t height
             if (lin && gbm_bo_get_stride_for_plane(lin, 0) != gbm_bo_get_stride_for_plane(bo, 0)) { gbm_bo_destroy(bo); bo = lin; }
             else if (lin) gbm_bo_destroy(lin);
         }
-        /* AMD and Intel (Mesa GBM): a GPU-render buffer is made an explicit LINEAR one. GBM's implicit tiled layout is exported with no modifier and its
+        /* AMD and Intel (Mesa GBM): a GPU-render buffer gets an explicit modifier. GBM's implicit tiled layout is exported with no modifier and its
          * importers (the Vulkan HAL's swapchain images, the shell, SurfaceFlinger) read that as LINEAR: Endfield's title screen came out cut into repeating
-         * tiles on RADV Renoir (its data and decode were right; with LINEAR the picture is clean, CHANGELOG 2026-11-23). APKLAYER_GFX_LINEAR=0 turns this
-         * off, =1 makes it so on any GPU (NVIDIA's GBM refuses LINEAR render targets: it keeps its own layout there). */
+         * tiles on RADV Renoir (its data and decode were right; with LINEAR the picture is clean, CHANGELOG 2026-11-23). First choice: an explicit tiled
+         * modifier every importer lists (modifiers.c apklayer_gfx_tiled_modifiers); else LINEAR. APKLAYER_GFX_LINEAR=0 keeps GBM's implicit layout,
+         * =1 makes every GPU-render buffer LINEAR on any GPU (NVIDIA's GBM refuses LINEAR render targets: it keeps its own layout there). */
         const char *lin_env = getenv("APKLAYER_GFX_LINEAR");
         bool want_linear = lin_env ? strcmp(lin_env, "0") != 0 : (gfx->amd || gfx->intel);
+        if (bo && !lin_env && !gfx->angle && (gfx->amd || gfx->intel) && (usage & APKLAYER_GFX_RENDER) && !(flags & GBM_BO_USE_LINEAR)) {
+            uint64_t mods[64];
+            int n = apklayer_gfx_tiled_modifiers(gfx->gbm, fourcc, (usage & APKLAYER_GFX_SCANOUT) != 0, mods, 64);
+            struct gbm_bo *tiled = n > 0 ? gbm_bo_create_with_modifiers2(gfx->gbm, width, height, fourcc, mods, (unsigned)n, flags) : NULL;
+            if (getenv("APKLAYER_GFX_DEBUG")) fprintf(stderr, "apklayer-gfx: render buffer %ux%u fourcc 0x%x usage 0x%x: %d tiled modifiers -> %s 0x%llx\n", width, height, fourcc,
+                                                      usage, n, tiled ? "tiled" : "linear", tiled ? (unsigned long long)gbm_bo_get_modifier(tiled) : 0ull);
+            if (tiled) { gbm_bo_destroy(bo); bo = tiled; want_linear = false; }
+        }
         if (bo && (usage & APKLAYER_GFX_RENDER) && want_linear) {
             uint64_t linear = DRM_FORMAT_MOD_LINEAR;
             struct gbm_bo *lin = gbm_bo_create_with_modifiers2(gfx->gbm, width, height, fourcc, &linear, 1, flags & ~GBM_BO_USE_LINEAR);

@@ -53,6 +53,22 @@ std::string hexId(const std::string& sysfsFile) {  // "0x8086\n" -> "8086"
 }
 }  // namespace
 
+std::string compositorModifiers(const Layout& l) {
+    std::string cache = join(l.runtimeHome, "apklayer-compositor-modifiers");  // once per session, as the compositor's GPU
+    if (auto cached = readFile(cache)) return trim(*cached) == "-" ? "" : trim(*cached);
+    std::string mods;
+    if (isExecutable(l.shellBinary())) {
+        Spawn q;
+        q.argv = {l.shellBinary(), "--compositor-modifiers"};
+        q.env = currentEnv();
+        int status = 0;
+        mods = trim(runCapture(q, &status));
+        if (status != 0) mods.clear();  // no feedback: the HAL keeps such buffers LINEAR (the shell is this build's: one without the flag would start in full)
+    }
+    writeFile(cache, (mods.empty() ? "-" : mods) + "\n");
+    return mods;
+}
+
 std::vector<Gpu> listGpus(const Layout& l) {
     std::vector<Gpu> gpus;
     std::string compositor = compositorDevice(l);

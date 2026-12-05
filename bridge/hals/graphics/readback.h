@@ -23,3 +23,6 @@ int apklayer_gfx_egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t
  * block-linear kinds, which its Vulkan driver does not list (an AHardwareBuffer that ANGLE imports through Vulkan). The count, 0 when
  * GBM's own choice is fine (no NVIDIA block-linear modifiers listed); at most max (modifiers.c). */
 int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int max);
+/* Mesa: the explicit single-plane tiled modifiers EGL imports for fourcc, for a GPU-render buffer; with scanout only those the compositor
+ * lists too (APKLAYER_COMPOSITOR_MODIFIERS). The count, 0 when none (the buffer stays LINEAR); at most max (modifiers.c). */
+int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *mods, int max);

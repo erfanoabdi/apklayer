@@ -334,6 +334,13 @@ extern int dmabuf_linear_n;
 extern uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX]; /* the modifiers it takes for XRGB8888 (feedback.c) */
 extern int dmabuf_xrgb_n;
 void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* feedback.c */
+#define DMABUF_PAIRS_MAX 256
+struct dmabuf_pair { uint32_t format; uint64_t modifier; };
+extern struct dmabuf_pair dmabuf_pairs[DMABUF_PAIRS_MAX]; /* the compositor's 8888 format/modifier pairs (feedback.c) */
+extern int dmabuf_pairs_n;
+int dmabuf_tracked_format(uint32_t fmt);  /* one of the 8888 formats whose pairs are kept */
+int dmabuf_compositor_lists(uint32_t fmt, uint64_t mod);
+int print_compositor_modifiers(void);  /* feedback.c: those pairs (--compositor-modifiers) */
 int print_compositor_gpu(void);  /* feedback.c: the compositor's main device (--compositor-gpu) */
 void window_request_size(struct window *w, int lw, int lh);
 void window_attach_input(struct client *c, int own_id, const char *title);  /* window.c */

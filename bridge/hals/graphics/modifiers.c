@@ -7,8 +7,10 @@
  * on other GPUs there are none, and GBM keeps choosing. */
 #include "readback.h"
 
+#include <drm_fourcc.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MOD_VENDOR_NVIDIA 0x03ull
@@ -51,6 +53,68 @@ int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint6
     }
     int copied = seen[found].count < max ? seen[found].count : max;
     memcpy(out, seen[found].mods, sizeof(uint64_t) * (size_t)copied);
+    pthread_mutex_unlock(&lock);
+    return copied;
+}
+
+/* Mesa (AMD, Intel): the explicit tiled modifiers a GPU-render buffer of fourcc may use, so that every importer gets the layout by name.
+ * gbm_bo_create alone gives an implicit tiled layout exported as DRM_FORMAT_MOD_INVALID, which the Vulkan HAL, the shell and SurfaceFlinger
+ * read as LINEAR (Endfield's scrambled tiles, CHANGELOG 2026-11-23); an explicit LINEAR buffer costs the GPU 1.4-3.4x per pass on Vega
+ * (mp100: a 3440x1440 composite 0.63 ms LINEAR, 0.19 ms 64KB_D_X). Kept: what EGL lists as texture-importable (SurfaceFlinger's EGL; the
+ * Vulkan HAL's RADV/ANV of the same Mesa list the same set), single-plane (DCC/CCS have metadata planes: APKLAYER_GFX_DCC=1 allows
+ * them, unverified through the gralloc handle) and, for a buffer that may reach the compositor (scanout), what the compositor lists
+ * (APKLAYER_COMPOSITOR_MODIFIERS: "fourcc:modifier" hex pairs from the shell, cli/gpus.cpp): an explicit modifier it did not list is a
+ * fatal protocol error in the shell. 0: none (the caller keeps LINEAR). */
+static bool compositor_lists(uint32_t fourcc, uint64_t mod)
+{
+    const char *env = getenv("APKLAYER_COMPOSITOR_MODIFIERS");
+    if (!env) return false;
+    for (const char *p = env; *p;) {
+        char *end;
+        unsigned long long f = strtoull(p, &end, 16);
+        if (*end != ':') break;
+        unsigned long long m = strtoull(end + 1, &end, 16);
+        if (f == fourcc && m == mod) return true;
+        while (*end == ' ' || *end == ',') end++;
+        if (end == p) break;
+        p = end;
+    }
+    return false;
+}
+
+int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *out, int max)
+{
+    enum { kMax = 64 };
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint32_t fourcc; int count; uint64_t mods[kMax]; } seen[16];
+    static int nseen;
+    pthread_mutex_lock(&lock);
+    int found = -1;
+    for (int i = 0; i < nseen; i++) if (seen[i].fourcc == fourcc) found = i;
+    if (found < 0 && nseen < (int)(sizeof seen / sizeof *seen)) {
+        uint64_t mods[256];
+        unsigned ext[256];
+        int n = apklayer_gfx_egl_modifiers(gbm, fourcc, mods, ext, 256), count = 0;
+        const char *dcc = getenv("APKLAYER_GFX_DCC");
+        bool multi = dcc && strcmp(dcc, "0") != 0;
+        for (int i = 0; i < n && count < kMax; i++) {
+            if (ext[i] || mods[i] == DRM_FORMAT_MOD_LINEAR || mods[i] == DRM_FORMAT_MOD_INVALID) continue;
+            if (!multi) {  /* the plane count of a modifier is the driver's: a small buffer of it alone tells */
+                struct gbm_bo *probe = gbm_bo_create_with_modifiers2(gbm, 64, 64, fourcc, &mods[i], 1, GBM_BO_USE_RENDERING);
+                int planes = probe ? gbm_bo_get_plane_count(probe) : 0;
+                if (probe) gbm_bo_destroy(probe);
+                if (planes != 1) continue;
+            }
+            seen[nseen].mods[count++] = mods[i];
+        }
+        found = nseen++;
+        seen[found].fourcc = fourcc;
+        seen[found].count = count;
+        if (getenv("APKLAYER_GFX_DEBUG")) fprintf(stderr, "apklayer-gfx: fourcc 0x%x: %d tiled modifiers for GPU-render buffers\n", fourcc, count);
+    }
+    int copied = 0;
+    for (int i = 0; found >= 0 && i < seen[found].count && copied < max; i++)
+        if (!scanout || compositor_lists(fourcc, seen[found].mods[i])) out[copied++] = seen[found].mods[i];
     pthread_mutex_unlock(&lock);
     return copied;
 }
