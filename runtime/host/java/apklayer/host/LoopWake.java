@@ -3,6 +3,7 @@ package apklayer.host;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.LockSupport;
 import org.robolectric.shadows.ShadowSystemClock;
 
 /**
@@ -16,11 +17,15 @@ final class LoopWake {
     /** The longest sleep: what the loop still only polls for (a finish() or a start off the main thread, a dp-less host's answers) waits at most this. */
     static final long CAP_NS = 100_000_000L;
     private static final long TICK_NS = 8_000_000L, MS = 1_000_000L, STALE_NS = 1_000_000_000L;
+    private static final int POLL_TIMEOUT = -3;  // ALOOPER_POLL_TIMEOUT
+    /** The looper counts whole milliseconds (rounded up: a vsync came 0 to 1 ms late): the rest of one is parked. -Dapklayer.loop.precise=false: rounded up. */
+    private static final boolean PRECISE = !"false".equals(System.getProperty("apklayer.loop.precise"));
 
     private static final Object LOCK = new Object();
     private static boolean pending;  // a wake that no sleep has taken yet; guarded by LOCK
     private static volatile boolean sleeping;
     private static volatile long nativeLooper;  // the main thread's, 0: none
+    private static volatile Thread parked;  // the run loop's thread while it parks the end of a sleep
     /** The sleep's deadline; MIN_VALUE while the loop runs (it reads the registrations before it sleeps), MAX_VALUE while it computes one. */
     private static volatile long target = Long.MIN_VALUE;
     private static final Map<Object, Long> WAITS = new ConcurrentHashMap<>();  // a looper thread's timed wait, until that thread removes it
@@ -32,6 +37,8 @@ final class LoopWake {
      */
     static void wake() {
         synchronized (LOCK) { pending = true; LOCK.notifyAll(); }
+        Thread end = parked;
+        if (end != null) LockSupport.unpark(end);
         long looper = nativeLooper;
         if (sleeping && looper != 0) NativeLooper.wake(looper);
     }
@@ -72,7 +79,9 @@ final class LoopWake {
                 else if (looper == 0 && left > 0) LOCK.wait(left / MS, (int) (left % MS));
             }
             if (looper != 0) {
-                int result = NativeLooper.pollOnce((int) Math.max(0, (left + MS - 1) / MS));
+                int result = NativeLooper.pollOnce((int) Math.max(0, (PRECISE ? left : left + MS - 1) / MS));
+                // the rest of the last millisecond; a descriptor that gets ready in it waits for the next pass, a wake() ends it
+                if (PRECISE && left > 0 && result == POLL_TIMEOUT) park(until);
                 // ALOOPER_POLL_* results are negative; an identifier is a descriptor its owner reads itself, ready until then: the old tick, not a spin
                 if (result >= 0 && left > 0) Thread.sleep(Math.min(8, left / MS));
             }
@@ -86,6 +95,18 @@ final class LoopWake {
         // to the monotonic clock, which native code (Gecko's vsync) reads too. Wall time since the previous advance, not since this pass began: time
         // spent running the looper and the follow-ups was dropped, so the app's clock ran at a third of real time under load (ExoPlayer at 8 fps)
         advance();
+    }
+
+    private static void park(long until) {
+        parked = Thread.currentThread();
+        try {
+            for (long left; (left = until - System.nanoTime()) > 0 && !Thread.currentThread().isInterrupted(); ) {
+                synchronized (LOCK) { if (pending) return; }
+                LockSupport.parkNanos(left);
+            }
+        } finally {
+            parked = null;
+        }
     }
 
     static void advance() {
