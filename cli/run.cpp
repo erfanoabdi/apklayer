@@ -276,6 +276,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         if (!appShell.empty()) sink.env["APKLAYER_SHELL"] = appShell;
         sink.env["APKLAYER_CLOSE_ENDS"] = std::to_string(self);  // the window closed before the app took it ends this launch (bridge/hals/graphics/display.c)
         sink.logFile = join(inst.logs(), "vdisplay-" + package + "-" + std::to_string(self) + ".log");
+        sink.displayPath = true;
         vdisplay = spawn(sink);
         window = {"-Dapklayer.layerstack=" + std::to_string(self), "-Dapklayer.displaywindow=" + title};
         if (!appShell.empty()) window.push_back("-Dapklayer.shell=" + appShell);

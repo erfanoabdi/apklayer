@@ -118,6 +118,7 @@ void ensureBinderDaemon(const std::string& runtimeHome, const std::string& nativ
     d.env.erase("LD_PRELOAD");  // the daemon is no Android process
     d.logFile = logFile;
     d.detach = true;
+    d.displayPath = true;  // every binder hop of a frame (a queued buffer, a present, a release) passes its loop threads
     int pid = spawn(d);
     close(s);
     writeFile(join(dir, id + ".pid"), std::to_string(pid) + "\n");
