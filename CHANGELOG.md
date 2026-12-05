@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-05: rebuilding `~/los24` on the build server (owner: rebuild, the deleted tree is given up)
+- Build log (server): `repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs`, `repo sync -c --no-tags`, the REVISION pins of patches/aosp and patches/robolectric, `frameworks/libs/binary_translation` at Digitalis abefbe2b + patches/aosp 0001-0099 + patches/binary_translation_lite, `vendor/apklayer` from `aosp/` of main, the `vendor/extra` hooks; then incremental `gsi_x86_64 userdebug` builds under `flock ~/los24-build.lock`. How it was made before: 2026-11-30 "LineageOS tree on the Hetzner server".
+
 ## 2026-12-05: all performance branches merged into main (owner)
 - perf3/verified (fix1 Vulkan HAL switch and replay test, fix4 composer slower-output hotplug, fix5 LoopWake), berberis 0272 (perf3/fix2) and 0288 (perf3/fix3, whose author advises against shipping it), perf2/memory's libEGL change.
 - 0272, 0288, the composer, Vulkan HAL and libEGL changes have never been built for Android: main is not verified for a runtime build until the tree is rebuilt.
