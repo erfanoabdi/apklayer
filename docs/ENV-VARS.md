@@ -66,6 +66,7 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `BERBERIS_HEAVY_DUMP` | file that gets each heavy region appended (`pc count words...`, hex), to replay a game's regions in a test (binary_translation 0082) |
 | `APKLAYER_UNSTRIPPED` | a directory of unstripped libraries for `tools/debug/symbolize-trace.py` |
 | `-Dapklayer.perf`, `.runms`, `.debugkeys`, `.debugwheel`, `.runtimetrace`, `.rawtraces`, `.traceroots`, `.tracebind`, `.tracestart`, `.traceuncaught` (every exception reaching the default uncaught handler, printed before the app's own handler, which may end the process: Play services), `.threads`, `.tracewindows` | JVM-side traces and the run time of a test launch (through the `jvm-options` setting) |
+| `-Dapklayer.loop.precise=false` | the window run loop's sleep rounded up to whole milliseconds again (default: the end of the last millisecond is parked, so a Java Choreographer's vsync is not up to 1 ms late) |
 
 ## Test only
 
