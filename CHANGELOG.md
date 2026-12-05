@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05: GPU-render buffers on AMD/Intel get an explicit tiled modifier instead of LINEAR (display audit item F)
+- Change: graphics HAL, shell and CLI (one build): a GPU-render buffer gets an explicit single-plane tiled modifier that EGL imports and, for scanout, the compositor lists (`apklayer-shell --compositor-modifiers` -> APKLAYER_COMPOSITOR_MODIFIERS); none: LINEAR as before. The shell releases a buffer whose modifier the compositor did not list. Off switch: APKLAYER_GFX_LINEAR=1.
+- Checked on mp100 (Barcelo RADV/radeonsi, private instance and copied runtime, virtual KWin 2560x1080 at 60 Hz, fullscreen window, the CLI setting the variable itself): every swapchain image and vdisplay buffer 0x0200000000401a01. A 16x16-block pattern from an arm64 (berberis) and an x86_64 Vulkan swapchain, through SurfaceFlinger's capture and KWin's ScreenShot2: 0 neighbour jumps in 5.19M pixel pairs in every tiled run (a 128x128 tile shuffle scores 0.68%), same as LINEAR; SurfaceFlinger and KWin captures byte-identical. hello-vulkan-arm64 and hello-vulkan 3 runs each: 600/600 frames, 0 SURFACE_LOST, 94% magenta. uibench tiled: no import errors, no "does not list" line.
+- Measured (amdgpu fdinfo drm-engine-gfx, frames 120-570, A B A B A B, arm64 pattern app): SurfaceFlinger 1409/1401/1468 us per frame LINEAR vs 1284/1288/1284 tiled (-140 us, -10%); the app 1298/1287/1326 vs 1214/1206/1218 (-90 us). uibench SF 68.2 vs 63.8 ms GPU per second.
+- Note: the CLI caches the compositor's modifiers per XDG_RUNTIME_DIR; a CLI run with no compositor caches "-" and the session stays LINEAR (safe).
+
 ## 2026-12-05: Google Sign-In: the account picker knows its caller too (Endfield on mp100, owner report)
 - Result: owner, after the second fix: Endfield's Google login works on mp100 (patched 0.5.11 host-classes.jar d269e2d5 there).
 - Report (owner): Endfield's Google login failed on mp100 (0.5.11). Play services' `signin.activity.SignInActivity` now opened (0f138625), but its `common.account.AccountPickerActivity` finished in onCreate: `[PackageUtil] Unable to get caller identity`, `[AccountPicker] Caller package name could not be determined, finishing early`.
