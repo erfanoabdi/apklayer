@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-05: Release v0.5.12 (hot release; owner: "push it make a hotfix release")
+- Owner, after installing 0.5.12 on mp100 (deb and runtime bundle of the release run, 2560x1080 at 120 Hz with adaptive sync, render filter off for Endfield): Endfield's uneven frame rate while walking is fixed. Judged by the owner while playing; no frame-timeline numbers were recorded for it.
 - Google Sign-In: Play services' account picker gets its caller and its result (a1aaa2dd, cef2bdcc; Endfield's Google login confirmed working on mp100 by the owner).
 - Display path (the 20-agent audit for Endfield's uneven frames while walking on mp100, then display/combined with review fixes): render filter on AMD/KWin works and no longer releases buffers twice or retries every frame; tiled instead of LINEAR GPU-render buffers on AMD/Intel (Mesa), checked against the compositor's and Vulkan's lists; 100 us scheduler slice for the display-path processes; off-main-looper Choreographer vsync from its own thread; Vulkan HAL offers VK_GOOGLE_display_timing and texture emulation no longer re-decodes; composer, vdisplay, mapper fixes; berberis 0289 (guest sched_setaffinity not applied). Every change has an off switch (docs/ENV-VARS.md).
 - Runtime bundle 0.5.12 from prebuilts a655b924 (tag `prebuilts-v0.5.12`): the 5 x86_64 libraries of that build (libberberis_arm64, vulkan.apklayer, libapklayer_composer, libapklayer_vdisplay, mapper.apklayer); arm64 android-libs not rebuilt. Nix pin with both hashes (NAR method rechecked against 39c34c8d on both cpus).
