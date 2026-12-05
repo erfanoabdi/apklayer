@@ -340,8 +340,8 @@ class Client : public BnComposerClient {
     std::atomic<int64_t> mPeriodNs{16666667};
     std::atomic<uint32_t> mRefreshMhz{0};
     std::atomic<int64_t> mSfPeriodNs{0};  // the config period SurfaceFlinger read last (0: not yet)
-    // the timeline's thread; APKLAYER_COMPOSER_SLOWER_HOTPLUG=0: a hotplug for a faster output only
-    apklayer::composer::RefreshHotplug mHotplug{envInt("APKLAYER_COMPOSER_SLOWER_HOTPLUG", 1) != 0};
+    // the timeline's thread; a hotplug for a faster output only, APKLAYER_COMPOSER_SLOWER_HOTPLUG=1: for a slower one too (not yet run on Android)
+    apklayer::composer::RefreshHotplug mHotplug{envInt("APKLAYER_COMPOSER_SLOWER_HOTPLUG", 0) != 0};
     std::atomic<bool> mVsyncEnabled{false};
     apklayer::composer::PresentFences mFences;
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;
