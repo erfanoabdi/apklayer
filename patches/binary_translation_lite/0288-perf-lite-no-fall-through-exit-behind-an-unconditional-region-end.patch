@@ -1,5 +1,8 @@
+From e58bb010015d38c5d57030d57cd36e6b90256ec2 Mon Sep 17 00:00:00 2001
 From: apklayer <noreply@anthropic.com>
-Subject: [PATCH] perf: lite: no fall-through exit behind an unconditional region end
+Date: Sat, 5 Dec 2026 12:01:28 +0000
+Subject: [PATCH] perf: lite: no fall-through exit behind an unconditional
+ region end
 
 apklayer patch (0288). Finalize emitted ExitRegion(next pc) unconditionally; after B, BL, BLR, BR, RET, SVC, IC IVAU, a host call or a
 constant-folded branch ended the region nothing can run it. It is left out when the unconditional transfer is still the last code and no join
@@ -9,11 +12,26 @@ Also: the 0155 peephole no longer removes a jmp that ends the hot chunk of a spl
 cold chunk; without the dead exit that jmp can be a live one.
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I876e5da79d2fcea43c68975806c053b543272bb3
 ---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_peephole_assembler.h |   2 +
+ .../arm64_to_x86_64/lite_translate_region.cc  |  25 +++
+ .../lite_translate_region_dead_exit_tests.cc  | 206 ++++++++++++++++++
+ .../lite_translate_region_dump_tests.cc       |  26 ++-
+ .../arm64_to_x86_64/lite_translator.cc        |   1 +
+ .../arm64_to_x86_64/lite_translator.h         |   7 +
+ .../lite_translator_host_call.inc             |   2 +
+ .../lite_translator_integer_ctrl.inc          |  12 +-
+ .../arm64_to_x86_64/lite_translator_join.inc  |   1 +
+ 10 files changed, 273 insertions(+), 10 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_exit_tests.cc
+
 diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 783c7f5f..2c0b3df4 100644
 --- a/cpu_emulation/lite_translator/Android.bp
 +++ b/cpu_emulation/lite_translator/Android.bp
-@@ -128,6 +128,7 @@
+@@ -128,6 +128,7 @@ cc_test_library {
          "arm64_to_x86_64/lite_translate_region_cold_split_tests.cc",  // apklayer patch (r9 coldsplit)
          "arm64_to_x86_64/lite_translate_region_backcond_tests.cc",  // apklayer patch (r6 regionio)
          "arm64_to_x86_64/lite_translate_region_cycle_merge_tests.cc",  // apklayer patch (r14 cyclemerge)
@@ -22,9 +40,10 @@ diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_trans
          "arm64_to_x86_64/lite_translate_region_codesize_tests.cc",  // apklayer patch (r8 codesize)
          "arm64_to_x86_64/lite_translate_region_rex_aware_tests.cc",  // apklayer patch (0182)
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
+index e00d0be2..c3ca9922 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembler.h
-@@ -130,6 +130,8 @@
+@@ -130,6 +130,8 @@ class LitePeepholeAssembler : public x86_64::Assembler {
    void RemoveJumpToNext(Label* label) {
      const uint32_t end = pc();
      if (end < 5 || last_bound_pc() == end || jumps_.empty()) return;
@@ -34,9 +53,10 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_peephole_assembl
      if (jmp.label_type != Jump::kDefault || jmp.pc != end - 4 || *AddrAs<uint8_t>(end - 5) != 0xe9) return;
      const uint32_t start = end - 5;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 6e2306d7..54a0e6a6 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
-@@ -92,6 +92,9 @@
+@@ -92,6 +92,9 @@ std::atomic<int> g_lite_fast_emit_override{-1};
  std::atomic<LiteRegionEntryProbe> g_lite_region_entry_probe{nullptr};
  std::atomic<int> g_lite_tail_share_override{-1};
  std::atomic<int> g_lite_rollback_override{-1};  // apklayer patch (0193): see lite_translate_region.h
@@ -46,7 +66,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
  std::atomic<uint64_t> g_lite_tail_splits{0};  // regions that ended early at an existing region's entry (read by the size statistics)
  
  namespace {
-@@ -234,7 +237,28 @@
+@@ -234,7 +237,28 @@ bool LitePairXmmEnabled() {
    return enabled;
  }
  
@@ -75,7 +95,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
    // apklayer patch (r9 coldsplit): with a cold chunk the body ends with this exit whatever follows it in the buffer, and the hot chunk's end is the
    // region end the chain registry sees (a contiguous install of the same code simply never falls through: its region end is later).
    translator->SetFallExit(ChainFallthroughEnabled() && (translator->NoTrailingCode() || translator->ColdSplitApplies()));  // apklayer patch (0203)
-@@ -916,6 +940,7 @@
+@@ -916,6 +940,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
    const uint64_t switches = (LiteConstPropEnabled() ? 1u : 0u) | (LiteMemMergeEnabled() ? 2u : 0u) | (ChainFallthroughEnabled() ? 4u : 0u) |
                              (params.partial_fail_pc != nullptr && LiteRollbackEnabled() ? 8u : 0u) |
                              (LiteJccRelaxEnabled() ? 16u : 0u) |
@@ -85,6 +105,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
    GuestAddr stop_pc;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_exit_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_exit_tests.cc
 new file mode 100644
+index 00000000..b20ce6e9
 --- /dev/null
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dead_exit_tests.cc
 @@ -0,0 +1,206 @@
@@ -166,7 +187,7 @@ new file mode 100644
 +    return mc->install_size();
 +  }
 +
-+  static ThreadState Run(int mode, const uint32_t* code, size_t n, const ThreadState& in, GuestAddr exit_pc) {
++  static CPUState Run(int mode, const uint32_t* code, size_t n, const ThreadState& in, GuestAddr exit_pc) {
 +    MachineCode mc;
 +    Translate(mode, code, n, /* dispatch */ false, &mc);
 +    ThreadState state{};
@@ -174,15 +195,15 @@ new file mode 100644
 +    state.cpu.insn_addr = ToGuestAddr(code + 2);
 +    TestingRunGeneratedCode(&state, AsHostCode(GetDefaultCodePoolInstance()->Add(&mc)), exit_pc);
 +    EXPECT_EQ(state.cpu.insn_addr, exit_pc) << "mode " << mode;
-+    return state;
++    return state.cpu;
 +  }
 +
 +  static void RunAll(const uint32_t* code, size_t n, const ThreadState& in, GuestAddr exit_pc) {
-+    const ThreadState keep = Run(kKeep, code, n, in, exit_pc);
++    const CPUState keep = Run(kKeep, code, n, in, exit_pc);
 +    for (int mode : {kSkip, kTrap}) {
-+      const ThreadState got = Run(mode, code, n, in, exit_pc);
-+      EXPECT_EQ(0, memcmp(got.cpu.x, keep.cpu.x, sizeof(keep.cpu.x))) << "mode " << mode;
-+      EXPECT_EQ(got.cpu.flags, keep.cpu.flags) << "mode " << mode;
++      const CPUState got = Run(mode, code, n, in, exit_pc);
++      EXPECT_EQ(0, memcmp(got.x, keep.x, sizeof(keep.x))) << "mode " << mode;
++      EXPECT_EQ(got.flags, keep.flags) << "mode " << mode;
 +    }
 +  }
 +
@@ -208,18 +229,16 @@ new file mode 100644
 +    MachineCode mc;
 +    Translate(mode, code, n, /* dispatch */ true, &mc);
 +    PendingChainSites().clear();
-+    GetDefaultCodePoolInstance()->Add(&mc);
++    (void)GetDefaultCodePoolInstance()->Add(&mc);
 +    const size_t sites = PendingChainSites().size();
 +    PendingChainSites().clear();
 +    return sites;
 +  }
 +
-+  static ThreadState Start() {
-+    ThreadState s{};
-+    s.cpu.x[0] = 5;
-+    s.cpu.x[1] = 10;
-+    s.cpu.x[2] = 20;
-+    return s;
++  static void Start(ThreadState* s) {
++    s->cpu.x[0] = 5;
++    s->cpu.x[1] = 10;
++    s->cpu.x[2] = 20;
 +  }
 +};
 +
@@ -239,7 +258,8 @@ new file mode 100644
 +}
 +
 +TEST_F(Arm64LiteDeadExitTest, SameBehaviourInEveryMode) {
-+  ThreadState in = Start();
++  ThreadState in{};
++  Start(&in);
 +  in.cpu.x[30] = ToGuestAddr(kRetProgram) + 0x200;
 +  in.cpu.x[9] = ToGuestAddr(kRetProgram) + 0x300;
 +  RunAll(kRetProgram, 4, in, in.cpu.x[30]);
@@ -258,7 +278,8 @@ new file mode 100644
 +TEST_F(Arm64LiteDeadExitTest, JoinBehindTheRet) {
 +  for (int merge : {0, 1}) {
 +    LiteTranslator::SetCycleMergeOverrideForTesting(merge);
-+    ThreadState in = Start();
++    ThreadState in{};
++    Start(&in);
 +    in.cpu.x[30] = ToGuestAddr(kJoinProgram) + 0x200;
 +    in.cpu.x[4] = 1;  // the RET path
 +    RunAll(kJoinProgram, 7, in, in.cpu.x[30]);
@@ -295,6 +316,7 @@ new file mode 100644
 +
 +}  // namespace berberis
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
+index 64c9cef3..a144173e 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_dump_tests.cc
 @@ -21,6 +21,7 @@
@@ -305,7 +327,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
  #include "berberis/guest_state/guest_addr.h"
  #include "berberis/lite_translator/lite_translate_region.h"
  #include "berberis/runtime_primitives/code_pool.h"
-@@ -77,19 +78,32 @@
+@@ -77,19 +78,32 @@ TEST(DigitalisDump, FromEnv) {
      auto [success, stop_pc] = TryLiteTranslateRegion(cur, &machine_code, params);
      if (!success) {
        printf("DUMP %d guest %lx FAILED at %lx\n", k, static_cast<unsigned long>(cur), static_cast<unsigned long>(stop_pc));
@@ -345,9 +367,10 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
      cur = stop_pc;
    }
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 01fffb74..3a0347a0 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
-@@ -382,6 +382,7 @@
+@@ -382,6 +382,7 @@ void LiteTranslator::Svc(uint16_t imm) {
    EmitMxcsrToFpsrMirror(/* force */ true);  // apklayer patch (0138): RunGuestSyscall is called, not exited to
    is_region_end_reached_ = true;
    EmitSyscall(&as_, GetInsnAddr());
@@ -356,9 +379,10 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/
  
  void LiteTranslator::EmitRecoveryExits() {
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index e5092a1d..1be89872 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
-@@ -687,6 +687,9 @@
+@@ -687,6 +687,9 @@ class LiteTranslator {
    [[nodiscard]] Assembler* as() { return &as_; }
    [[nodiscard]] bool success() const { return success_; }
    bool is_region_end_reached() const { return is_region_end_reached_; }
@@ -368,7 +392,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/c
    void FlushPendingNzcvAtInsn(uint32_t next_insn) { FlushPendingNzcv(next_insn); }  // apklayer patch (0089): for the region driver
    // apklayer patch (0122): end of the highest callee inlined so far (0 = none): the region driver raises the stop pc it reports to it.
    GuestAddr InlineCoverEnd() const { return inline_cover_end_; }
-@@ -1591,6 +1594,10 @@
+@@ -1591,6 +1594,10 @@ class LiteTranslator {
    bool in_cold_exits_ = false;
    bool dispatch_unshareable_ = false;  // apklayer patch (r14 exitbytes): set by EmitExitDispatch when the sequence it emitted must not be jumped to (0158 per-site tail)
    bool fall_exit_ = false;  // apklayer patch (0203)
@@ -380,6 +404,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/c
    // the call's own exits jump away) must not claim the constants known before the call.
    bool after_native_call_ = false;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
+index 3a90b034..09543d7d 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_call.inc
 @@ -133,6 +133,7 @@
@@ -398,6 +423,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_host_
      return true;
    }
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index e152bf7a..b4b14a88 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 @@ -629,8 +629,10 @@
@@ -427,6 +453,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integ
  
    // apklayer patch (0129): BL (not B) to a target other than the region start becomes: prefix (shadow frame + call, continuation = dispatch to pc+4)
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+index 61da485b..7b4479ad 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
 @@ -124,6 +124,7 @@
@@ -437,3 +464,6 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.
      // apklayer patch (0136 x 0135 fix): the edges arrive without the fence state of the path in between (a store before the branch, a DMB
      // between the branch and the join that the edge skipped): a DMB at the join must not be elided as redundant.
      fence_clean_ = false;
+-- 
+2.34.1
+
