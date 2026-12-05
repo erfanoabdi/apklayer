@@ -256,7 +256,7 @@ public final class AppHost implements Runnable {
         // runms holds in headless mode too, on the sandbox clock step() advances (Simulator's advanceTo + idleFor); with a window real time drives it
         pausedMode = shell == null;
         runMs = Long.getLong("apklayer.runms", pausedMode ? 3000 : Long.MAX_VALUE);
-        clockNanos = perfAt = System.nanoTime();
+        perfAt = System.nanoTime();
         perfUptime = SystemClock.uptimeMillis();
         loopStart = pausedMode ? SystemClock.uptimeMillis() : System.nanoTime() / 1_000_000;
         running = this;
@@ -311,12 +311,13 @@ public final class AppHost implements Runnable {
             return false;
         }
 
+        boolean took = false;  // this pass took something from the host: its follow-ups run before a sleep
         if (shell != null) HostConfiguration.setRefreshRate(shell.refreshMhz());
-        for (int[] ev; shell != null && (ev = shell.poll()) != null; ) input.onHostEvent(ev);
-        for (Object[] ime; shell != null && (ime = shell.pollIme()) != null; ) text.ime((int) ime[0], (int) ime[1], (String) ime[2], (String) ime[3]);
-        for (String tag; shell != null && (tag = shell.pollLayout()) != null; ) HostInputMethods.layout(tag);
-        for (String clip; shell != null && (clip = shell.pollClipboard()) != null; ) text.clipboardIn(clip);
-        while (!script.isEmpty() && script.firstKey() <= elapsed) scriptRunner.runStep(script.pollFirstEntry().getValue());
+        for (int[] ev; shell != null && (ev = shell.poll()) != null; took = true) input.onHostEvent(ev);
+        for (Object[] ime; shell != null && (ime = shell.pollIme()) != null; took = true) text.ime((int) ime[0], (int) ime[1], (String) ime[2], (String) ime[3]);
+        for (String tag; shell != null && (tag = shell.pollLayout()) != null; took = true) HostInputMethods.layout(tag);
+        for (String clip; shell != null && (clip = shell.pollClipboard()) != null; took = true) text.clipboardIn(clip);
+        for (; !script.isEmpty() && script.firstKey() <= elapsed; took = true) scriptRunner.runStep(script.pollFirstEntry().getValue());
 
         long nextTask = looper.getNextScheduledTaskTime().toMillis();
         long nextVsync = ShadowChoreographer.getNextVsyncTime();
@@ -330,17 +331,9 @@ public final class AppHost implements Runnable {
             }
             if (!inAppLoop) looper.idle();
         } else {
-            // Shell mode: a live window; real time drives everything. Bounded poll
-            // so host input and scripted steps are serviced while idle.
-            long wait = timeout == 0 ? 8 : max(1, min(8, timeout - SystemClock.uptimeMillis()));
-            looper.poll(wait);
-            pollNativeLooper();
-            // Wall time since the previous advance, not since the top of this iteration: the time spent running the looper and
-            // the follow-ups below was dropped, so the app's clock ran at a third of real time under load (ExoPlayer played
-            // video at 8 fps and starved the audio, its clock being SystemClock).
+            // Shell mode: a live window; real time drives everything. The loop sleeps to the next deadline; host input and the other sources wake it
+            LoopWake.sleep(took ? 0 : deadline(nextTask, ShadowChoreographer.getNextVsyncTimeNanos()), inAppLoop);
             long clockNow = System.nanoTime();
-            ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, clockNow - org.robolectric.shadows.ShadowSystem.nanoTime())));  // to the monotonic clock, which native code (Gecko's vsync) reads too
-            clockNanos = clockNow;
             if (Boolean.getBoolean("apklayer.perf") && clockNow - perfAt > 2_000_000_000L) { // app clock against wall time, and the loop's pace
                 System.out.println("[apklayer] clock: app " + (SystemClock.uptimeMillis() - perfUptime) + " ms, wall " + (clockNow - perfAt) / 1_000_000 + " ms, loops " + perfLoops);
                 perfAt = clockNow; perfUptime = SystemClock.uptimeMillis(); perfLoops = 0;
@@ -354,7 +347,19 @@ public final class AppHost implements Runnable {
         followOrientation();
         text.followTextInput();
         task.deliverCrossAppResults();
+        if (task.navigationWaits()) LoopWake.wake();
         return true;
+    }
+
+    /** When the run loop has something of its own to do next (CLOCK_MONOTONIC ns): the main looper's next message (ms) and frame (ns), 0: none. */
+    private long deadline(long nextTaskMs, long vsyncNanos) {
+        long now = System.nanoTime(), soon = now + 1_000_000L;  // due already, or behind a barrier that waits for its frame
+        long next = Math.min(nextTaskMs == 0 ? Long.MAX_VALUE : nextTaskMs * 1_000_000L, vsyncNanos == 0 ? Long.MAX_VALUE : vsyncNanos);
+        next = Math.max(next, soon);
+        if (!script.isEmpty()) next = Math.min(next, Math.max(soon, (loopStart + script.firstKey()) * 1_000_000L));
+        else if (runMs != Long.MAX_VALUE) next = Math.min(next, Math.max(soon, (loopStart + runMs) * 1_000_000L));
+        if (stack.isEmpty() && task.graceUntilMs * 1_000_000L > now) next = Math.min(next, task.graceUntilMs * 1_000_000L);
+        return next;
     }
 
     private void end() {
@@ -370,20 +375,11 @@ public final class AppHost implements Runnable {
         }
     }
 
-    private long clockNanos = System.nanoTime(), perfAt = System.nanoTime(), perfUptime;
+    private long perfAt = System.nanoTime(), perfUptime;
     private int perfLoops;
 
     private static final boolean TRACE_ROOTS = Boolean.getBoolean("apklayer.traceroots");
     private long lastRootTrace;
-
-    private boolean nativeLooperSeen;
-    /** Native code (Chromium) that runs a message pump on the main thread waits on the thread's native looper: run what is ready. */
-    private void pollNativeLooper() {
-        long looper = NativeLooper.forThread();
-        if (looper == 0) return;
-        if (!nativeLooperSeen) { nativeLooperSeen = true; System.out.println("[apklayer] the main thread has a native looper: polling it"); }
-        NativeLooper.pollOnce(0);
-    }
 
     /**
      * PLAN archive P2.3: a portrait/landscape request from the top activity (manifest screenOrientation or

@@ -52,6 +52,11 @@ public class ShadowHostActivity extends ShadowActivity {
         real.startActivity(new android.content.Intent(upIntent).setComponent(dest));
         return true;
     }
+    /** A finish() off the main thread ends the run loop's sleep: it is the loop that finishes the activity (ActivityTask.followNavigation). */
+    @Implementation @Override protected void finish() {
+        super.finish();
+        if (!android.os.Looper.getMainLooper().isCurrentThread()) LoopWake.wake();
+    }
     /** Posted as ActivityThread does; the host's relaunch path (AppHost.recreate) instead of ActivityController.recreate. */
     @Implementation protected void recreate() { new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> AppHost.recreate(real)); }
     @Implementation protected boolean isTaskRoot() { return ActivityTask.isTaskRoot(real); }

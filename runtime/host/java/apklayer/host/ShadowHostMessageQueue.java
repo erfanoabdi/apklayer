@@ -22,9 +22,33 @@ public class ShadowHostMessageQueue extends ShadowPausedMessageQueue {
         // apklayer patch: Robolectric's wait has no time of its own; every clock advance (each pass of the main loop) takes the advance off the timeout and
         // wakes the queue at zero, which an endless poll (-1) already is: every idle HandlerThread woke at the main loop's rate. The longest finite
         // timeout (24 days of advances) waits for a message's nativeWake, as Android's epoll does.
-        if (looper == 0) { super.nativePollOnce(ptr, timeoutMillis < 0 ? Integer.MAX_VALUE : timeoutMillis); return; }
+        if (looper == 0) {
+            if (timeoutMillis <= 0 || mainQueue()) { super.nativePollOnce(ptr, timeoutMillis < 0 ? Integer.MAX_VALUE : timeoutMillis); return; }
+            // the wait ends with the clock advance that passes it: the run loop must not sleep beyond that (LoopWake)
+            LoopWake.waiting(this, org.robolectric.shadows.ShadowSystem.nanoTime() + timeoutMillis * 1_000_000L);
+            try { super.nativePollOnce(ptr, timeoutMillis); } finally { LoopWake.done(this); }
+            return;
+        }
         NATIVE_LOOPERS.put(ptr, looper);
         NativeLooper.pollOnce(timeoutMillis);
+    }
+
+    private boolean mainQueue() {
+        android.os.Looper main = android.os.Looper.getMainLooper();
+        return main != null && queue == main.getQueue();
+    }
+
+    /** Another thread's message for the main looper ends the run loop's sleep, when it is due before that would end by itself. */
+    @Implementation @Override protected boolean enqueueMessage(android.os.Message message, long when) {
+        boolean queued = super.enqueueMessage(message, when);
+        if (queued && mainQueue() && !android.os.Looper.getMainLooper().isCurrentThread() && when * 1_000_000L <= System.nanoTime() + LoopWake.CAP_NS) LoopWake.wake();
+        return queued;
+    }
+
+    /** A barrier another thread lifts makes the messages behind it due. */
+    @Implementation @Override protected void removeSyncBarrier(int token) {
+        super.removeSyncBarrier(token);
+        if (mainQueue() && !android.os.Looper.getMainLooper().isCurrentThread()) LoopWake.wake();
     }
 
     @Implementation protected static void nativeWake(long ptr) {

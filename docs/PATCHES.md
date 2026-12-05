@@ -101,6 +101,7 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 | 0026-window-app-visibility | ShadowWindowManagerGlobal.addToDisplay leaves out ADD_FLAG_APP_VISIBLE for a window of a hidden (stopped) activity; ShadowUiAutomation skips windows whose app is not visible (runtime/patches AppVisibility) |
 | 0027-ime-inset-source | ShadowWindowManagerGlobal puts the IME's insets source (InsetsSource.ID_IME, Type.ime()) into every window's InsetsState: the host's on-screen keyboard (`NavigationBarInset.putIme`), so ViewRootImpl applies softInputMode (adjustResize, adjustPan) |
 | 0029-view-haptic-feedback-real | ShadowView.performHapticFeedback(int) calls the real View's (ViewRootImpl, the hub's vibrator_manager, the vibrator HAL) instead of recording the constant and answering true. Needs the upstream ShadowView.java (before the `@Filter` migration, 2026-03) in the prebuilts' robolectric-src |
+| 0031-display-event-receiver-one-phase | (after 0030) ShadowDisplayEventReceiver: every receiver's vsync lies on one grid of the frame interval, as a display's. With a phase per receiver (0030) the receiver that fired cleared the one next-vsync time and a second Choreographer's later deadline was forgotten until the run loop woke for something else |
 
 ## LineageOS tree (`patches/aosp/<project>/`)
 | Patch | Purpose |

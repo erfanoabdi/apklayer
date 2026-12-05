@@ -33,6 +33,13 @@ final class HostJobs {
     private static final Map<Integer, Runnable> PLANNED = new HashMap<>();
     private static final Map<Integer, Integer> FAILURES = new HashMap<>();  // without a hub: job id: how many runs in a row asked to be rescheduled
     private static final Map<Integer, java.util.function.IntConsumer> RUNNING = new HashMap<>();  // job id: stops its run with a JobParameters stop reason
+    private static final Map<Integer, Long> SINCE = new HashMap<>();  // job id: when its run began
+    private static final long RUN_LIMIT_NS = 600_000_000_000L;  // JobSchedulerService's execution limit (10 min)
+    /** A job runs, within the time Android lets one: it keeps its process (ComponentHost). */
+    static synchronized boolean running() {
+        long now = System.nanoTime();
+        return RUNNING.keySet().stream().anyMatch(id -> now - SINCE.getOrDefault(id, now) < RUN_LIMIT_NS);
+    }
     private static final Map<Integer, java.util.ArrayDeque<android.app.job.JobWorkItem>> WORK = new HashMap<>();  // job id: work not yet completed, in order
     private static int nextWorkId = 1;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -187,6 +194,7 @@ final class HostJobs {
         synchronized (HostJobs.class) {
             if (RUNNING.containsKey(job.getId())) { System.out.println("[apklayer] job " + job.getId() + " is already running"); return; }
             // a stop: onStopJob with the reason (JobServiceContext.sendStopMessageLocked); a run whose service is not up yet just ends
+            SINCE.put(job.getId(), System.nanoTime());
             RUNNING.put(job.getId(), reason -> MAIN.post(() -> {
                 stopReason[0] = reason;
                 if (service2[0] == null) { callback.end(false); return; }

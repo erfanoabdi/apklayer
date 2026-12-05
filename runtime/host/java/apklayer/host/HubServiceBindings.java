@@ -74,6 +74,23 @@ final class HubServiceBindings {
             for (Binding binding : bound) { bindings.remove(key(binding)); commands.execute(() -> detach(binding)); }  // unbindService ends every binding of the connection
         }
     }
+    /** The processes bound (or waiting to be) to a service of this one. */
+    List<HubDirectory.Peer> clients(HubDirectory.Peer target) {
+        synchronized (bindings) {
+            return bindings.values().stream().filter(binding -> binding.target == null ? binding.key.equals(HubDirectory.key(target)) : binding.target.pid() == target.pid())
+                    .map(binding -> binding.caller).distinct().toList();
+        }
+    }
+    /** These processes are about to end together (HubTrim): their bindings go first; services elsewhere are unbound. */
+    void drop(java.util.Set<Integer> pids) {
+        synchronized (bindings) {
+            for (Binding binding : List.copyOf(bindings.values())) {
+                if (!pids.contains(binding.caller.pid())) continue;
+                bindings.remove(key(binding));
+                if (binding.target != null && !pids.contains(binding.target.pid())) commands.execute(() -> detach(binding));
+            }
+        }
+    }
     boolean needsHost(String name) {
         synchronized (bindings) {
             return bindings.values().stream().anyMatch(binding -> binding.target == null &&

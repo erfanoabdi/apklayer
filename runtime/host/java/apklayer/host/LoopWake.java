@@ -1,0 +1,94 @@
+package apklayer.host;
+
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.robolectric.shadows.ShadowSystemClock;
+
+/**
+ * The window run loop's sleep (AppHost.step): until the next time anything in the sandbox waits for, or until a host source wakes it. The paused clock
+ * moves only when the run loop advances it, and with it the timed waits of the other loopers (ShadowHostMessageQueue) and their vsyncs
+ * (ShadowHostDisplayEventReceiver): those register here. Deadlines are CLOCK_MONOTONIC nanoseconds, which the paused clock is advanced to.
+ */
+final class LoopWake {
+    private LoopWake() {}
+
+    /** The longest sleep: what the loop still only polls for (a finish() or a start off the main thread, a dp-less host's answers) waits at most this. */
+    static final long CAP_NS = 100_000_000L;
+    private static final long TICK_NS = 8_000_000L, MS = 1_000_000L, STALE_NS = 1_000_000_000L;
+
+    private static final Object LOCK = new Object();
+    private static boolean pending;  // a wake that no sleep has taken yet; guarded by LOCK
+    private static volatile boolean sleeping;
+    private static volatile long nativeLooper;  // the main thread's, 0: none
+    /** The sleep's deadline; MIN_VALUE while the loop runs (it reads the registrations before it sleeps), MAX_VALUE while it computes one. */
+    private static volatile long target = Long.MIN_VALUE;
+    private static final Map<Object, Long> WAITS = new ConcurrentHashMap<>();  // a looper thread's timed wait, until that thread removes it
+    private static final Map<Long, Long> VSYNCS = new ConcurrentHashMap<>();   // a receiver's pending vsync: the advance that passes it delivers it
+
+    /**
+     * A host source has something for the run loop (any thread). Kept until a sleep takes it, whenever it comes: that sleep's pass runs the looper and
+     * the follow-ups after it, and what a host queue holds is drained at the start of the next pass, before its sleep.
+     */
+    static void wake() {
+        synchronized (LOCK) { pending = true; LOCK.notifyAll(); }
+        long looper = nativeLooper;
+        if (sleeping && looper != 0) NativeLooper.wake(looper);
+    }
+
+    /** The run loop is in its sleep: native callbacks on the main thread run now, with a clock that has not been advanced (ShadowHostSystemClock). */
+    static boolean sleeping() { return sleeping; }
+
+    static void waiting(Object queue, long deadline) { WAITS.put(queue, deadline); if (deadline < target) wake(); }
+    static void done(Object queue) { WAITS.remove(queue); }
+    static void vsync(long receiver, long deadline) { VSYNCS.put(receiver, deadline); if (deadline < target) wake(); }
+
+    /**
+     * Sleeps until {@code deadline} (the main looper's, the script's), an earlier registered one, {@link #CAP_NS} or a wake, then runs what is ready on
+     * the main thread's native looper (Chromium's pump, native app code) and advances the clock to CLOCK_MONOTONIC. A native looper is also what the
+     * sleep waits on: its file descriptors and ALooper_wake end it. {@code tick}: at most 8 ms (an app's own Looper.loop() runs the follow-ups late).
+     */
+    static void sleep(long deadline, boolean tick) {
+        long looper = NativeLooper.forThread();
+        nativeLooper = looper;
+        target = Long.MAX_VALUE;
+        long now = System.nanoTime(), until = Math.min(deadline, now + (tick ? TICK_NS : CAP_NS));
+        long clock = org.robolectric.shadows.ShadowSystem.nanoTime();  // the paused clock
+        VSYNCS.values().removeIf(at -> at <= clock);
+        for (long at : VSYNCS.values()) until = Math.min(until, at);
+        for (Map.Entry<Object, Long> wait : WAITS.entrySet()) {
+            long at = wait.getValue();
+            if (at > clock) until = Math.min(until, at);
+            // advanced past it and the thread still waits: it began its wait after the advance that should have counted, a little more ends it
+            else if (clock - at < STALE_NS) until = Math.min(until, now + MS);
+            else WAITS.remove(wait.getKey(), at);
+        }
+        target = until;
+        sleeping = true;
+        try {
+            long left = until - System.nanoTime();
+            synchronized (LOCK) {
+                if (pending) left = 0;
+                else if (looper == 0 && left > 0) LOCK.wait(left / MS, (int) (left % MS));
+            }
+            if (looper != 0) {
+                int result = NativeLooper.pollOnce((int) Math.max(0, (left + MS - 1) / MS));
+                // ALOOPER_POLL_* results are negative; an identifier is a descriptor its owner reads itself, ready until then: the old tick, not a spin
+                if (result >= 0 && left > 0) Thread.sleep(Math.min(8, left / MS));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            synchronized (LOCK) { pending = false; }  // taken: the looper and the follow-ups come after this
+            sleeping = false;
+            target = Long.MIN_VALUE;
+        }
+        // to the monotonic clock, which native code (Gecko's vsync) reads too. Wall time since the previous advance, not since this pass began: time
+        // spent running the looper and the follow-ups was dropped, so the app's clock ran at a third of real time under load (ExoPlayer at 8 fps)
+        advance();
+    }
+
+    static void advance() {
+        ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, System.nanoTime() - org.robolectric.shadows.ShadowSystem.nanoTime())));
+    }
+}

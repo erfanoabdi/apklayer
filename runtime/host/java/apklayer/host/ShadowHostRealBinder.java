@@ -87,13 +87,14 @@ public class ShadowHostRealBinder {
      * runs; ActivityThread's ApplicationThread and Binder's own accounting ask getCallingUid before the stub's enforceInterface reads the work source.
      */
     @Implementation protected boolean execTransact(int code, long dataObj, long replyObj, int flags) {
-        IN_FLIGHT.incrementAndGet();
+        boolean use = !(real instanceof HubEndpoint && code == HubProtocol.ENDPOINT_STATUS);  // the hub asking what keeps a process is no use of it
+        if (use) IN_FLIGHT.incrementAndGet();
         Integer previous = HEADER_UID.get();
         HEADER_UID.set(Binder.getCallingPid() == 0 ? headerUid(dataObj) : null);
         try { return (Boolean) EXEC_TRANSACT.invoke(real, code, dataObj, replyObj, flags); }
         catch (java.lang.reflect.InvocationTargetException failed) { throw sneaky(failed.getCause()); }
         catch (IllegalAccessException impossible) { throw new IllegalStateException(impossible); }
-        finally { HEADER_UID.set(previous); LAST_TRANSACTION = System.nanoTime(); IN_FLIGHT.decrementAndGet(); }
+        finally { HEADER_UID.set(previous); if (use) { LAST_TRANSACTION = System.nanoTime(); IN_FLIGHT.decrementAndGet(); } }
     }
 
     /** Incoming transactions being served, and when the last one ended: a component host with neither for a while is idle (ComponentHost). */
