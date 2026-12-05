@@ -2,7 +2,7 @@
 
 ## 2026-12-05: Combined build for mp100 (branch perf-mp100, not pushed)
 - perf-round2, perf/loop-hosts, fix/flatpak-sysapps, fix/display-filter, -shell, -host, -composer (the composer fix chosen over fix/display's) and fix/display's two shell commits.
-- Build log (server, `gsi_x86_64 userdebug`, incremental, blocking `flock ~/los24-build.lock`): `m libapklayer_composer vulkan.apklayer` with this branch's `aosp/hals/graphics` over `~/los24/vendor/apklayer/hals/graphics` (backed up, restored after). The server's Vulkan sources were older than main's.
+- Build log (server, `gsi_x86_64 userdebug`, incremental, blocking `flock ~/los24-build.lock`): `m libapklayer_composer` with this branch's `aosp/hals/graphics/composer` over the server's (backed up, restored after). `vulkan.apklayer` is not rebuilt: the released one predates the unbuilt Vulkan changes of 2d7c843c, which a build from this tree would ship too.
 
 ## 2026-12-04: Second performance round integrated (branch perf-round2, not released, not pushed)
 - From perf-all: berberis 0262-0264 and 0270-0271 (perf2/bt-verified, same tree; they reverse-apply to the server's working tree), parallel PreInstrument, HWUI preload, NVIDIA-only GPU loaders, the Vulkan texture command lookup (needs an AOSP module build), the framework jar digest cache, GeoClue on demand. The entries below describe each.
