@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05: berberis 0288: no lite fall-through exit behind an unconditional region end (branch perf3/fix3, UNBUILT, do not ship)
+- `Finalize` emits the exit to the next pc also behind B, BL, BLR, BR, RET, SVC, IC IVAU, a host call or a constant-folded branch, where nothing runs it. 0288 leaves it out there (`BERBERIS_LITE_DEAD_EXIT=on` emits it, `=trap` puts UD2 in its place), keeps the 0155 peephole from removing a jmp that ends the hot chunk of a split region, adds `lite_translate_region_dead_exit_tests.cc` and chain-site count, skip-failed and one-file output to DigitalisDump.
+- **Not compiled, not tested, nothing measured** (no sizes, chain sites or DigitalisBench). It was only checked to apply to a copy of the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 + 0270-0271). No libraries.
+- Build log: planned `m libberberis_arm64 libberberis_exec_region`, 21 proxy libs, `berberis_arm64_host_tests` on the server; **no build ran**: the one attempt waited for `~/los24-build.lock` and gave up. At 10:21:00 server time another task's build script (sfrate, `/home/wesley/apklayer-endfield-prof/sfrate/NOTE.txt`) deleted `~/los24` including `out/`.
+- To do before shipping: build, host suite by name (default, `=on`, and once with `=trap`), the new tests, DigitalisBench default against `=on`, `/home/wesley/apklayer-endfield-prof/deadexit/measure.py` (sizes, chain sites, static check that no skipped exit is reachable). A build script must not keep paths in `T`: `build/envsetup.sh`/`breakfast` overwrite it.
+
 ## 2026-12-05: Endfield at several refresh rates (mp100, combined build)
 - 3440x1440 open world, characters idle, `dumpsys SurfaceFlinger --frametimeline` (SurfaceFlinger's times, not the screen's). Saved settings: render 2580x1080, `video_frame_rate_mobile_1 = 1000` (menu label not checked).
 - SurfaceFlinger at 100 Hz: 3440x1440@100 49.3-51.5 fps, later 46.5; screen at 50: 43.2; at 2560x1080@60: 39.3 (90 ms gaps). SurfaceFlinger at 120 Hz: 2560x1080@120 42.8; back on 3440x1440@100 first 37.5 (150 ms gaps), a minute later 51.2 (no gaps; intervals 16.8/25 ms). Readings right after a mode change vary too much to rank. A faster rate did not raise the rate to 60: not a vsync-step limit alone. GPU 43-52 % busy, UnityMain 73-100 % of a core.
