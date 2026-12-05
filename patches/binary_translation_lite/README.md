@@ -66,3 +66,10 @@ files, linked with stubs by the clang of the ANGLE checkout (glibc, not bionic).
 | 0270 | JNI: each thread keeps its last JNIEnv pair; no JNI mutex, gettid syscall or map walk on a hit; JavaVM read from an atomic | `BERBERIS_JNI_ENV_CACHE=off` (`berberis.jni_env_cache`) | real `jni_trampolines.cc` on the host: behaviour checks pass before and after; ToHostJNIEnv 376 -> 2.3 ns (1 thread), 7145 -> 4.4 ns (8 threads, back to back); `JniEnvCacheTest` 5/5 |
 | 0271 | proxied variables: a writable slot is stored with process_vm_writev; `/proc/self/maps` is read only for a slot that refuses it | `BERBERIS_VAR_STORE_PROBE=off` (`berberis.var_store_probe`) | real `proxy_library_builder.cc` on the host: 162 variables at 3043 mappings 79 -> 0.23 ms; `GuestVarStoreTest` 4/4 |
 
+## 0288: third performance round (2026-12-05)
+
+Made against the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 + 0270-0271). **UNBUILT: never compiled or run.**
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0288 | lite: no fall-through exit behind an unconditional region end; a split region keeps the jmp that ends its hot chunk | `BERBERIS_LITE_DEAD_EXIT=on` (`berberis.lite_dead_exit=on`) emits the exit again; `=trap` emits UD2 | `patch` applies; nothing else |
