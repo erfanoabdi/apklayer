@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2026-12-05: Google Sign-In: the account picker knows its caller too (Endfield on mp100, owner report)
+- Result: owner, after the second fix: Endfield's Google login works on mp100 (patched 0.5.11 host-classes.jar d269e2d5 there).
 - Report (owner): Endfield's Google login failed on mp100 (0.5.11). Play services' `signin.activity.SignInActivity` now opened (0f138625), but its `common.account.AccountPickerActivity` finished in onCreate: `[PackageUtil] Unable to get caller identity`, `[AccountPicker] Caller package name could not be determined, finishing early`.
 - Cause: GMS 26.45.31 (brvm.a -> btsc.o -> btsb.h) reads the container activity's `getCallingActivity()`. SignInActivity starts the picker for a result inside its own process; `ActivityTask.launchNow` builds such an activity directly, and only starts through the hub carried the caller extras, so a same-process start for a result had no calling package or activity (Android names the resultTo activity either way).
 - Fix (ActivityTask): a start for a result without the caller extras takes the requesting activity (the stack's top) as calling package and calling activity.
