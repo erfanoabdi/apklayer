@@ -1,12 +1,17 @@
 /* An arm64-only Vulkan swapchain (hello-vulkan-arm64): on an x86_64 host it runs only through the native bridge, its libvulkan the guest
  * proxy of the host's Android loader. A C copy of aosp/tools/vktest.cpp's present(): solid magenta frames on a SurfaceView's window, the
- * same "vkswap:" lines (tests/vm/vulkan-present.py). */
+ * same "vkswap:" lines (tests/vm/vulkan-present.py). Two probe lines: "vkswap: affinity" (a guest sched_setaffinity to cpu 0 and the mask
+ * read back: berberis 0289 accepts it without applying it) and "vkswap: display_timing" (VK_GOOGLE_display_timing offered, enabled, its
+ * refresh cycle, a VkPresentTimesInfoGOOGLE on every present, past timings at the end). */
+#define _GNU_SOURCE
 #define VK_USE_PLATFORM_ANDROID_KHR
 #define VK_NO_PROTOTYPES
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <sched.h>
 #include <stdio.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "vkswap: %s = %d line %d\n", #x, r_, __LINE__); return 1; } } while (0)
@@ -14,9 +19,23 @@
 #define INSTANCE(name) PFN_##name name = (PFN_##name)get(instance, #name); REQUIRE(name)
 #define DEVICE(name) PFN_##name name = (PFN_##name)deviceProc(device, #name); REQUIRE(name)
 
+/* the calling thread's cpus, a mask of cpu 0 set, what reads back; the old mask is put back */
+static void affinityProbe(void)
+{
+    cpu_set_t before, one, after;
+    CPU_ZERO(&before); CPU_ZERO(&after); CPU_ZERO(&one); CPU_SET(0, &one);
+    int got = sched_getaffinity(0, sizeof(before), &before);
+    int set = sched_setaffinity(0, sizeof(one), &one);
+    int read = sched_getaffinity(0, sizeof(after), &after);
+    sched_setaffinity(0, sizeof(before), &before);
+    printf("vkswap: affinity before %d cpus (rc %d), set cpu 0 rc %d, after %d cpus (rc %d)\n", CPU_COUNT(&before), got, set, CPU_COUNT(&after), read);
+    fflush(stdout);
+}
+
 JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass c, jobject surface, jint frames)
 {
     (void)c;
+    affinityProbe();
     void *library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL); REQUIRE(library);
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface); REQUIRE(window);
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr"); REQUIRE(get);
@@ -48,9 +67,16 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
     float priority = 1;
     VkDeviceQueueCreateInfo queueInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1,
                                          .pQueuePriorities = &priority};
-    const char *deviceExtensions[] = {"VK_KHR_swapchain"};
+    INSTANCE(vkEnumerateDeviceExtensionProperties);
+    VkExtensionProperties offered[256];
+    uint32_t offeredCount = 256;
+    VkResult listedExtensions = vkEnumerateDeviceExtensionProperties(gpu, NULL, &offeredCount, offered);
+    int timing = 0;
+    for (uint32_t i = 0; (listedExtensions == VK_SUCCESS || listedExtensions == VK_INCOMPLETE) && i < offeredCount; i++)
+        if (!strcmp(offered[i].extensionName, "VK_GOOGLE_display_timing")) timing = 1;
+    const char *deviceExtensions[] = {"VK_KHR_swapchain", "VK_GOOGLE_display_timing"};
     VkDeviceCreateInfo deviceInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queueInfo,
-                                     .enabledExtensionCount = 1, .ppEnabledExtensionNames = deviceExtensions};
+                                     .enabledExtensionCount = timing ? 2 : 1, .ppEnabledExtensionNames = deviceExtensions};
     VkDevice device; CHECK(vkCreateDevice(gpu, &deviceInfo, NULL, &device));
     DEVICE(vkDestroyDevice); DEVICE(vkGetDeviceQueue); DEVICE(vkCreateSwapchainKHR); DEVICE(vkDestroySwapchainKHR); DEVICE(vkGetSwapchainImagesKHR);
     DEVICE(vkAcquireNextImageKHR); DEVICE(vkQueuePresentKHR); DEVICE(vkCreateSemaphore); DEVICE(vkDestroySemaphore); DEVICE(vkCreateCommandPool);
@@ -79,6 +105,12 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
     VkImage images[16];
     uint32_t imageCount = 16; CHECK(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images));
     printf("vkswap: %s swapchain %ux%u format %d, %u images\n", properties.deviceName, extent.width, extent.height, format.format, imageCount); fflush(stdout);
+    PFN_vkGetRefreshCycleDurationGOOGLE refreshCycle = timing ? (PFN_vkGetRefreshCycleDurationGOOGLE)deviceProc(device, "vkGetRefreshCycleDurationGOOGLE") : NULL;
+    PFN_vkGetPastPresentationTimingGOOGLE pastTiming = timing ? (PFN_vkGetPastPresentationTimingGOOGLE)deviceProc(device, "vkGetPastPresentationTimingGOOGLE") : NULL;
+    VkRefreshCycleDurationGOOGLE cycle = {0};
+    VkResult cycleResult = refreshCycle ? refreshCycle(device, swapchain, &cycle) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    printf("vkswap: display_timing offered %d of %u extensions, entry points %d/%d, refresh cycle %llu ns (result %d)\n", timing, offeredCount,
+           refreshCycle != NULL, pastTiming != NULL, (unsigned long long)cycle.refreshDuration, cycleResult); fflush(stdout);
     VkSemaphoreCreateInfo semaphoreInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VkSemaphore acquired, rendered; CHECK(vkCreateSemaphore(device, &semaphoreInfo, NULL, &acquired)); CHECK(vkCreateSemaphore(device, &semaphoreInfo, NULL, &rendered));
     VkCommandPoolCreateInfo poolInfo = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -110,8 +142,10 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired, .pWaitDstStageMask = &wait,
                                .commandBufferCount = 1, .pCommandBuffers = &command, .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered};
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-        VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &rendered,
-                                    .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
+        VkPresentTimeGOOGLE when = {.presentID = (uint32_t)frame + 1, .desiredPresentTime = 0};  /* 0: no constraint, only the path is exercised */
+        VkPresentTimesInfoGOOGLE times = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &when};
+        VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = refreshCycle ? &times : NULL, .waitSemaphoreCount = 1,
+                                    .pWaitSemaphores = &rendered, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
         r = vkQueuePresentKHR(queue, &present);
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "vkswap: present %d on frame %d\n", r, frame); break; }
         CHECK(vkQueueWaitIdle(queue));
@@ -119,6 +153,11 @@ JNIEXPORT jint JNICALL Java_hello_vulkan_arm64_Main_present(JNIEnv *env, jclass 
         if (presented % 30 == 0) { printf("vkswap: presented %d frames\n", presented); fflush(stdout); }
     }
     vkDeviceWaitIdle(device);
+    if (pastTiming) {
+        uint32_t past = 0;
+        VkResult pastResult = pastTiming(device, swapchain, &past, NULL);
+        printf("vkswap: display_timing past presentation timings %u (result %d)\n", past, pastResult); fflush(stdout);
+    }
     vkDestroyCommandPool(device, pool, NULL); vkDestroySemaphore(device, acquired, NULL); vkDestroySemaphore(device, rendered, NULL);
     vkDestroySwapchainKHR(device, swapchain, NULL); vkDestroyDevice(device, NULL);
     vkDestroySurfaceKHR(instance, vkSurface, NULL); vkDestroyInstance(instance, NULL);
