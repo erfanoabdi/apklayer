@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-05: display path, Android side (Endfield's uneven frame rate on mp100; branch display/android)
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`; envsetup/breakfast in a script of their own, no path variables, no rm): berberis 0289 (guest sched_setaffinity not applied) with `git am` on the server's e58bb010; `vendor/apklayer` synced from this branch (`tools/sync-aosp.sh` with the paths `hals/graphics/vulkan`, `hals/graphics/composer`, `hals/graphics/vdisplay`, `hals/graphics/mapper`); then `m libberberis_arm64 libberberis_exec_region libberberis_proxy_<21 libs> berberis_arm64_host_tests vulkan.apklayer libapklayer_composer libapklayer_vdisplay mapper.apklayer`. Why: first build of 0289, the Vulkan HAL's texture-emulation, display-timing and composer/vdisplay/mapper changes of the display audit (items B, H, C and the small ones). Result: pending.
+
 ## 2026-12-05: Google Sign-In: the account picker knows its caller too (Endfield on mp100, owner report)
 - Result: owner, after the second fix: Endfield's Google login works on mp100 (patched 0.5.11 host-classes.jar d269e2d5 there).
 - Report (owner): Endfield's Google login failed on mp100 (0.5.11). Play services' `signin.activity.SignInActivity` now opened (0f138625), but its `common.account.AccountPickerActivity` finished in onCreate: `[PackageUtil] Unable to get caller identity`, `[AccountPicker] Caller package name could not be determined, finishing early`.
