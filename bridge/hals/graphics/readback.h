@@ -26,3 +26,6 @@ int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint6
 /* Mesa: the explicit single-plane tiled modifiers EGL imports for fourcc, for a GPU-render buffer; with scanout only those the compositor
  * lists too (APKLAYER_COMPOSITOR_MODIFIERS). The count, 0 when none (the buffer stays LINEAR); at most max (modifiers.c). */
 int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *mods, int max);
+/* The single-plane modifiers (sampled, colour attachment) every host Vulkan device of the gbm device's GPU lists for fourcc; -1 when unknown (no
+ * Vulkan loader or no device of that GPU: the caller keeps its list); 0 for a format the check does not map; at most max (vkmodifiers.c). */
+int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int max);

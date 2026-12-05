@@ -61,7 +61,7 @@ int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint6
  * gbm_bo_create alone gives an implicit tiled layout exported as DRM_FORMAT_MOD_INVALID, which the Vulkan HAL, the shell and SurfaceFlinger
  * read as LINEAR (Endfield's scrambled tiles, CHANGELOG 2026-11-23); an explicit LINEAR buffer costs the GPU 1.4-3.4x per pass on Vega
  * (mp100: a 3440x1440 composite 0.63 ms LINEAR, 0.19 ms 64KB_D_X). Kept: what EGL lists as texture-importable (SurfaceFlinger's EGL; the
- * Vulkan HAL's RADV/ANV of the same Mesa list the same set), single-plane (DCC/CCS have metadata planes: APKLAYER_GFX_DCC=1 allows
+ * Vulkan HAL's drivers too: vkmodifiers.c), single-plane (DCC/CCS have metadata planes: APKLAYER_GFX_DCC=1 allows
  * them, unverified through the gralloc handle) and, for a buffer that may reach the compositor (scanout), what the compositor lists
  * (APKLAYER_COMPOSITOR_MODIFIERS: "fourcc:modifier" hex pairs from the shell, cli/gpus.cpp): an explicit modifier it did not list is a
  * fatal protocol error in the shell. 0: none (the caller keeps LINEAR). */
@@ -106,6 +106,16 @@ int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool s
                 if (planes != 1) continue;
             }
             seen[nseen].mods[count++] = mods[i];
+        }
+        /* the Vulkan HAL imports them too: only what the host's Vulkan drivers of this GPU list (vkmodifiers.c); APKLAYER_GFX_VK_CHECK=0 skips it */
+        const char *vkc = getenv("APKLAYER_GFX_VK_CHECK");
+        if (count && !(vkc && !strcmp(vkc, "0"))) {
+            uint64_t vk[kMax];
+            int nvk = apklayer_gfx_vk_modifiers(gbm, fourcc, vk, kMax), kept = 0;
+            for (int i = 0; nvk >= 0 && i < count; i++)
+                for (int j = 0; j < nvk; j++) if (seen[nseen].mods[i] == vk[j]) { seen[nseen].mods[kept++] = seen[nseen].mods[i]; break; }
+            if (getenv("APKLAYER_GFX_DEBUG")) fprintf(stderr, "apklayer-gfx: fourcc 0x%x: Vulkan lists %d, %d of %d EGL modifiers kept\n", fourcc, nvk, nvk >= 0 ? kept : count, count);
+            if (nvk >= 0) count = kept;
         }
         found = nseen++;
         seen[found].fourcc = fourcc;

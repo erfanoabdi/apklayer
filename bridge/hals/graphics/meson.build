@@ -1,10 +1,18 @@
 # apklayer graphics HAL, host side (PLAN P7.1): GPU buffers from libgbm.
 gbm_dep = dependency('gbm', required: false)
 drm_dep = dependency('libdrm', required: false)
+vulkan_dep = dependency('vulkan', required: false)
 if gbm_dep.found() and drm_dep.found()
   gfx_inc = include_directories('include')
-  libgfx = shared_library('apklayer-hal-graphics', ['graphics.c', 'readback.c', 'display.c', 'modifiers.c'],
-    include_directories: gfx_inc, dependencies: [gbm_dep, drm_dep, dependency('threads'), dependency('dl')], install: true, install_dir: native_dir)
+  # vkmodifiers.c needs only the Vulkan headers (the loader is dlopened); without them it keeps buffers LINEAR
+  gfx_vk = []
+  if vulkan_dep.found()
+    gfx_vk = [vulkan_dep.partial_dependency(includes: true, compile_args: true)]
+  elif prebuilts != '' and fs.exists(prebuilts / 'common/gfxstream/third_party/vulkan/include/vulkan/vulkan.h')  # as bridge/shell/meson.build
+    gfx_vk = [declare_dependency(include_directories: include_directories(prebuilts / 'common/gfxstream/third_party/vulkan/include', is_system: true))]
+  endif
+  libgfx = shared_library('apklayer-hal-graphics', ['graphics.c', 'readback.c', 'display.c', 'modifiers.c', 'vkmodifiers.c'],
+    include_directories: gfx_inc, dependencies: [gbm_dep, drm_dep, dependency('threads'), dependency('dl')] + gfx_vk, install: true, install_dir: native_dir)
   executable('graphics-test', '../../../tests/hals/graphics-test.c',
     include_directories: gfx_inc, dependencies: [drm_dep], link_with: libgfx)
   executable('readback-test', '../../../tests/hals/readback-test.c',
@@ -20,7 +28,6 @@ if gbm_dep.found() and drm_dep.found()
 endif
 
 # the instance-GPU Vulkan filter (aosp/hals/graphics/vulkan/DeviceSelect.h): the header itself on the host, with a log.h stand-in
-vulkan_dep = dependency('vulkan', required: false)
 if vulkan_dep.found()
   executable('vulkan-select-test', '../../../tests/hals/vulkan-select-test.cpp', override_options: ['b_ndebug=false'],
     include_directories: include_directories('../../../tests/hals/include'), dependencies: [vulkan_dep, dependency('dl')])
