@@ -125,6 +125,7 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 
 ## Deviations that are not patches
 Behaviour that differs from Android or from stock Robolectric without editing upstream, where the reason is not obvious from the code:
+- The composer's one display mode follows the host window's refresh rate by a repeated primary hotplug (`aosp/hals/graphics/composer/RefreshHotplug.h`): a faster rate at once, a slower one once it has held for 2 s and 5 s after the last hotplug (`APKLAYER_COMPOSER_SLOWER_HOTPLUG=0`: faster only). Host test: `RefreshHotplugTest.cpp` beside it. Module libapklayer_composer.
 - Per-app class loader: app classes child-first, boot and host packages parent-first, as through `LoadedApk` (`runtime/host/java/apklayer/host/AppClassLoader.java`, `runtime/patches/org/robolectric/internal/bytecode/ApklayerAppHook.java`).
 - `DenyInstrument` (`runtime/host/java/apklayer/tools/DenyInstrument.java`) rewrites converted apps: `@DoNotInstrument` on every class, app java.* classes to a private package, start/stop/bind/unbindService -> `Services`, `Unsafe.getUnsafe()` (also via `Method.invoke`) -> `UnsafeAccess`, `MultiDex.install` a no-op.
 - java.base additions (`--patch-module`): libcore-only members in `JdkMembers.java` (found by `apklayer.tools.JdkScan`; `DatagramSocket.getFileDescriptor$`, `Cipher/Mac/KeyAgreement/Signature.getCurrentSpi` by reflection inside java.base), FileDescriptor `getOwnerId$/getInt$/setInt$` and Android's `ArrayList$Itr` limit in `JdkPatch.java`.
