@@ -74,6 +74,7 @@ struct sharpen {
     double nn_ms;                                 /* moving average of a neural frame, ms */
     double fsr_ms;                                /* the same for an FSR 1 frame (passes and the GPU wait); fsr_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
     int fsr_slow;
+    int fsr_ow, fsr_oh, fsr_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
     double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
@@ -639,11 +640,22 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
 /* FSR 1's budget (apklayer patch): a pass that takes over FSR_BUDGET ms a frame (a weak GPU at a large output: Vega 8 iGPU, 1720x720 -> 3440x1440 under a game,
  * ~45 ms) holds the shell's main thread that long each frame and takes the GPU from the game; after 12 such frames in a row the window is shown unfiltered */
 #define FSR_BUDGET 16.0  /* APKLAYER_SHARPEN_BUDGET_MS sets it, 0 turns the guard off */
-static void fsr_timed(struct sharpen *s, const struct timespec *t0, int iw, int ih, int ow, int oh)
+#define FSR_WARMUP 4      /* frames not counted at a new output size: output buffers, the intermediate texture and first-use shader work */
+static void fsr_size(struct sharpen *s, int ow, int oh)
+{
+    if (ow == s->fsr_ow && oh == s->fsr_oh) return;
+    s->fsr_ow = ow; s->fsr_oh = oh;  /* a new size (a resize, another render scale): measured from scratch, a window that gave up tries again */
+    s->fsr_ms = 0;
+    s->fsr_slow = 0;
+    s->fsr_skip = FSR_WARMUP;
+}
+
+static void fsr_timed(struct sharpen *s, const struct timespec *t0, int fresh, int iw, int ih, int ow, int oh)
 {
     static double budget = -1;
     if (budget < 0) { const char *e = getenv("APKLAYER_SHARPEN_BUDGET_MS"); budget = e && *e ? atof(e) : FSR_BUDGET; }
     if (budget <= 0) return;
+    if (s->fsr_skip > 0 || fresh) { if (s->fsr_skip > 0) s->fsr_skip--; return; }  /* warm-up or a newly made output buffer: not the filter's steady cost */
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0->tv_sec) * 1000 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
@@ -654,7 +666,7 @@ static void fsr_timed(struct sharpen *s, const struct timespec *t0, int iw, int 
 
 int sharpen_gave_up(struct sharpen *s, int ow, int oh)
 {
-    return s && (s->fsr_slow >= 12 || (s->nobuf_w == ow && s->nobuf_h == oh));
+    return s && ((s->fsr_slow >= 12 && s->fsr_ow == ow && s->fsr_oh == oh) || (s->nobuf_w == ow && s->nobuf_h == oh));
 }
 
 static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh)
@@ -674,6 +686,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         if (!said_in++) fprintf(stderr, "[sharpen] nothing to draw: buffer %d %s\n", buf, s && buf >= 0 && buf < BUFS && s->in[buf].image ? "ok" : "not imported");
         return -1;
     }
+    fsr_size(s, ow, oh);
     if (s->fsr_slow >= 12) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     int k = pick_slot(s, ow, oh, fresh);
@@ -783,7 +796,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     if (s->in[buf].w <= ow && s->in[buf].h <= oh)  /* no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
         tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness);
     gpu_wait(s);  /* the compositor reads the dmabuf next: no explicit sync here */
-    fsr_timed(s, &ft0, s->in[buf].w, s->in[buf].h, ow, oh);
+    fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;
