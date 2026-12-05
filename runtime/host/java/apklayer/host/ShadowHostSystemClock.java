@@ -2,7 +2,6 @@ package apklayer.host;
 
 import android.os.Looper;
 import android.os.SystemClock;
-import java.time.Duration;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowPausedSystemClock;
@@ -53,7 +52,7 @@ public class ShadowHostSystemClock extends ShadowPausedSystemClock {
         if (++reads < SPIN_READS && !LoopWake.sleeping()) return;
         reads = 0;
         long lag = System.nanoTime() - now;  // this class is not instrumented: the JVM's CLOCK_MONOTONIC
-        if (lag > (LoopWake.sleeping() ? 1_000_000L : 0)) ShadowSystemClock.advanceBy(Duration.ofNanos(lag));
+        if (lag > (LoopWake.sleeping() ? 1_000_000L : 0)) LoopWake.advance();  // under its lock: the vsync clock thread advances too
     }
 
     public static class Picker extends ShadowSystemClock.Picker {

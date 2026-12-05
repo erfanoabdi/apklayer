@@ -48,7 +48,51 @@ final class LoopWake {
 
     static void waiting(Object queue, long deadline) { WAITS.put(queue, deadline); if (deadline < target) wake(); }
     static void done(Object queue) { WAITS.remove(queue); }
-    static void vsync(long receiver, long deadline) { VSYNCS.put(receiver, deadline); if (deadline < target) wake(); }
+
+    /**
+     * A receiver's scheduled vsync. The main thread's Choreographers are the run loop's (it sleeps until their frame). Another looper's (Unity's
+     * UnityChoreographer) is delivered by a thread of its own at its time: from the run loop it came only when the main thread finished what it was
+     * running (input, layout, an app's message) and the main thread woke at every one of its frames. -Dapklayer.vsync.offmain=false: the run loop's.
+     */
+    static void vsync(long receiver, long deadline, boolean mainThread) {
+        if (!mainThread && OFF_MAIN_THREAD) {
+            OFF_MAIN.put(receiver, deadline);
+            Thread clock = vsyncClock;
+            if (clock == null) clock = startVsyncClock();
+            LockSupport.unpark(clock);
+            return;
+        }
+        VSYNCS.put(receiver, deadline);
+        if (deadline < target) wake();
+    }
+
+    private static final boolean OFF_MAIN_THREAD = !"false".equals(System.getProperty("apklayer.vsync.offmain"));
+    private static final Map<Long, Long> OFF_MAIN = new ConcurrentHashMap<>();  // another looper's receiver: its pending vsync
+    private static volatile Thread vsyncClock;
+    private static final Object ADVANCE = new Object();
+
+    private static synchronized Thread startVsyncClock() {
+        if (vsyncClock != null) return vsyncClock;
+        Thread t = new Thread(LoopWake::vsyncClock, "apklayer-vsync-clock");
+        t.setDaemon(true);
+        vsyncClock = t;
+        t.start();
+        return t;
+    }
+
+    /** Parks until the next vsync of another looper's receiver and delivers it by advancing the clock (which delivers every receiver due then). */
+    private static void vsyncClock() {
+        while (true) {
+            long clock = org.robolectric.shadows.ShadowSystem.nanoTime();
+            OFF_MAIN.values().removeIf(at -> at <= clock);  // delivered by an advance (this thread's or the run loop's)
+            long next = Long.MAX_VALUE;
+            for (long at : OFF_MAIN.values()) next = Math.min(next, at);
+            if (next == Long.MAX_VALUE) { LockSupport.park(); continue; }
+            long left = next - System.nanoTime();
+            if (left > 0) LockSupport.parkNanos(left);
+            else advance();
+        }
+    }
 
     /**
      * Sleeps until {@code deadline} (the main looper's, the script's), an earlier registered one, {@link #CAP_NS} or a wake, then runs what is ready on
@@ -109,7 +153,10 @@ final class LoopWake {
         }
     }
 
+    /** One advance at a time: two threads that read the same paused clock would both add the lag, and the clock would run ahead of real time. */
     static void advance() {
-        ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, System.nanoTime() - org.robolectric.shadows.ShadowSystem.nanoTime())));
+        synchronized (ADVANCE) {
+            ShadowSystemClock.advanceBy(Duration.ofNanos(Math.max(0, System.nanoTime() - org.robolectric.shadows.ShadowSystem.nanoTime())));
+        }
     }
 }
