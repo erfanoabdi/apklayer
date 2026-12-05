@@ -45,7 +45,7 @@ failures; with 0262-0264 4369 tests, the same 70 failures, none new.
 
 ## 0272: huge pages for the translator under the guest's THP disable
 
-Built for gsi_x86_64 with 0288 on the rebuilt server tree (2026-12-05, CHANGELOG "Build log"): `libberberis_arm64.so` f165e250; not run in any app; host suite not run.
+Built for gsi_x86_64 with 0288 on the rebuilt server tree (2026-12-05, CHANGELOG "Build log"): `libberberis_arm64.so` f165e250; host suite: the same 66 failures as before, new tests pass; not run in any app.
 
 Made against the eight files as copied from the server's tree (build 37 + 0258-0264 + 0270-0271) on 2026-12-05; the tree was lost before it
 could be built (CHANGELOG). Tested locally only, with older headers (CHANGELOG).
@@ -70,7 +70,7 @@ files, linked with stubs by the clang of the ANGLE checkout (glibc, not bionic).
 
 ## 0288: third performance round (2026-12-05)
 
-Made against the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 + 0270-0271). Built with 0272 on 2026-12-05 after a fix to its unit test (it copied a `ThreadState`, which holds atomics, and ignored a `[[nodiscard]]` result); not run in any app, host suite not run. The owner (its author) OKed shipping it once it builds (2026-12-05).
+Made against the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 + 0270-0271). Built with 0272 on 2026-12-05 after a fix to its unit test (it copied a `ThreadState`, which holds atomics, and ignored a `[[nodiscard]]` result); host suite: no new failure; not run in any app. The owner (its author) OKed shipping it once it builds (2026-12-05).
 
 | Patch | Change | Switch | Checked |
 |---|---|---|---|
