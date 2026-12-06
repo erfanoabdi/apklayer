@@ -71,6 +71,7 @@ static struct {
     EGLp (*getPlatformDisplay)(unsigned, void *, const EGLAttrib *);
     EGLp (*getDisplay)(EGLp);
     unsigned (*initialize)(EGLp, int *, int *);
+    unsigned (*terminate)(EGLp);
     unsigned (*bindAPI)(unsigned);
     EGLp (*createContext)(EGLp, EGLp, EGLp, const int *);
     unsigned (*destroyContext)(EGLp, EGLp);
@@ -144,6 +145,7 @@ static void load_symbols(void)
     gl.getProcAddress = (void *(*)(const char *))symbol("eglGetProcAddress");
     if (angle_backend && !angle_host_backend) gl.getDisplay = (EGLp (*)(EGLp))symbol("eglGetDisplay");
     gl.initialize = (unsigned (*)(EGLp, int *, int *))symbol("eglInitialize");
+    gl.terminate = (unsigned (*)(EGLp))symbol("eglTerminate");
     gl.bindAPI = (unsigned (*)(unsigned))symbol("eglBindAPI");
     gl.createContext = (EGLp (*)(EGLp, EGLp, EGLp, const int *))symbol("eglCreateContext");
     gl.destroyContext = (unsigned (*)(EGLp, EGLp))symbol("eglDestroyContext");
@@ -643,9 +645,33 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     return r;
 }
 
+/* APKLAYER_GFX_EGL_RELEASE=1 (the allocator service, cli/stack.cpp): a display opened only for a modifier query is terminated again. Its EGL
+ * (ANGLE on Vulkan, or the host driver) otherwise kept the GPU driver's device and memory for the process's life: ~30 MB on NVIDIA (M) in a
+ * process that never draws; each further format's first query initializes it again (the results are cached per fourcc by the callers). */
+static void release_display(EGLp dpy)
+{
+    static int release = -1;
+    if (release < 0) { const char *v = getenv("APKLAYER_GFX_EGL_RELEASE"); release = v && *v && strcmp(v, "0"); }
+    if (!release || !gl.terminate) return;
+    pthread_mutex_lock(&ctx_lock);
+    if (!ctx || ctx_dpy != dpy) gl.terminate(dpy);  /* never under this process's copy context */
+    pthread_mutex_unlock(&ctx_lock);
+}
+
 /* The EGL display's modifiers for fourcc (eglQueryDmaBufModifiersEXT, ANGLE's in an ANGLE instance): their count (0: none listed or no
  * query), at most max into mods and ext (external-only flags). */
+static int egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, unsigned *ext, int max);
+
 int apklayer_gfx_egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, unsigned *ext, int max)
+{
+    static pthread_mutex_t query_lock = PTHREAD_MUTEX_INITIALIZER;  /* a query never meets another thread's eglTerminate */
+    pthread_mutex_lock(&query_lock);
+    int n = egl_modifiers(gbm, fourcc, mods, ext, max);
+    pthread_mutex_unlock(&query_lock);
+    return n;
+}
+
+static int egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, unsigned *ext, int max)
 {
     unsigned (*query)(EGLp, int, int, uint64_t *, unsigned *, int *) = NULL;
     EGLp dpy = NULL;
@@ -654,11 +680,15 @@ int apklayer_gfx_egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t
         dpy = gl.getPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
         query = (unsigned (*)(EGLp, int, int, uint64_t *, unsigned *, int *))gl.getProcAddress("eglQueryDmaBufModifiersEXT");
     }
-    if (!dpy || !query || !gl.initialize(dpy, &major, &minor) || !query(dpy, (int)fourcc, 0, NULL, NULL, &n) || n <= 0) return 0;
-    if (n > max) n = max;
-    // ANGLE's Vulkan modifier query can return the list without filling external_only: ordinary texture imports unless it says otherwise
-    for (int i = 0; i < n; i++) ext[i] = 0;
-    return query(dpy, (int)fourcc, n, mods, ext, &n) ? n : 0;
+    if (!dpy || !query || !gl.initialize(dpy, &major, &minor)) return 0;
+    if (query(dpy, (int)fourcc, 0, NULL, NULL, &n) && n > 0) {
+        if (n > max) n = max;
+        // ANGLE's Vulkan modifier query can return the list without filling external_only: ordinary texture imports unless it says otherwise
+        for (int i = 0; i < n; i++) ext[i] = 0;
+        if (!query(dpy, (int)fourcc, n, mods, ext, &n)) n = 0;
+    } else n = 0;
+    release_display(dpy);
+    return n;
 }
 
 /* Whether a LINEAR buffer of fourcc is unusable as GL_TEXTURE_2D: listed only as external-only (NVIDIA), or not listed at all by a driver
