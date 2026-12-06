@@ -7,6 +7,9 @@ ro.boot.hardware=apklayer
 ro.hardware=apklayer
 ro.hardware.egl=apklayer
 ro.hardware.vulkan=apklayer
+# Android's EGL blob cache (ANGLE's translated shaders, program binaries and Vulkan pipeline cache; the app's code_cache, HostRendererPreload):
+# one file per entry with a 32 MB limit, as Pixels set it; the monolithic file holds 2 MB in all and no entry over 64 KB.
+ro.egl.blobcache.multifile=true
 ro.hardware.gralloc=apklayer
 ro.zygote=zygote64
 # The device an instance presents (what a device's vendor partition defines; the GSI's system values say "generic", which apps take for an emulator).
