@@ -179,6 +179,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     std::string appShell = getenvOr("APKLAYER_APP_SHELL", "");  // a Lomiri drawer launch's own shell (cli/halium.cpp): this window's only, not what the launch starts
     unsetenv("APKLAYER_APP_SHELL");
     NativeEnv ne = nativeEnv(l, inst);
+    trace("native env");
     if (!ensureStack(l, inst)) return 1;
     trace("stack ready");
     if (!ensureShell(l, inst, ne)) return 1;
@@ -209,6 +210,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     if (arm32) ne32.env["APKLAYER_NATIVE"] = l.native;  // the CLI it runs (other launches, the hub) is the 64-bit one, with the 64-bit runtime
     NativeEnv& nj = arm32 ? ne32 : ne;
     std::vector<std::string> jvm = windowJvmArgs(lj, inst, nj), window;
+    trace("jvm args");
     if (arm32) {  // its armhf preloads reach the JVM through its loader (bin/java), not the 64-bit shell and tools on the way
         ne32.env["APKLAYER_ARM32_PRELOAD"] = ne32.env["LD_PRELOAD"];
         ne32.env.erase("LD_PRELOAD");
@@ -380,6 +382,7 @@ int runHub(const Layout& l, const Instance& inst) {
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(getpid()) + "\n");  // the lock's holder: the unit's hub ends it (above), `stop` too
     trace("hub start");
     if (!ensureStack(l, inst)) return 1;
+    trace("hub: stack ready");
     std::vector<std::string> jvm = hostJvmArgs(l, inst, ne);
     // uid 1000: the hub is the instance's system_server, also as the uid its oneway calls carry (HubProviders.check)
     jvm.insert(jvm.end(), {"-Dapklayer.uid=1000", "-Dapklayer.apps=" + l.appsDir, "-Dapklayer.cli=" + l.cliBinary()});
@@ -406,6 +409,7 @@ int runHub(const Layout& l, const Instance& inst) {
     hub.env["APKLAYER_HUB_READY_FD"] = std::to_string(ready[1]);
     if (sandboxOn()) sandboxSpawn(l, inst, hub, "-");  // in the instance's user namespace: the kernel names its callers by their app uids
     int pid = spawn(hub);
+    trace("hub: jvm spawned");
     close(ready[1]);
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(pid) + "\n" + std::to_string(getpid()) + "\n");  // the JVM, then this launcher (it holds hub.lock until the JVM is gone)
     int jvmFd = pidfdOpen(pid);

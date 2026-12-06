@@ -392,7 +392,9 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
 int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std::string>& tool) {
     if (sandboxOn()) enterInstanceUserNs();  // first: everything the stack starts is in the instance's user namespace (cli/sandbox.cpp)
     if (!userspaceBinder(inst.root) && binderDevice(inst.id).empty()) die("instance " + inst.id + ": " + binderDeviceWhy(inst.id));  // cli/binder.cpp: no second instance without binderfs
+    trace("stack: daemon");
     NativeEnv ne = nativeEnv(l, inst);
+    trace("stack: native env");
     const std::string& n = l.native;
     for (const std::string& f : listDir(inst.logs()))
         // the previous stack's logs become <name>.log.1: a service that crashed (and ended that stack) keeps its reason; stack.log is this daemon's own stderr, already open
@@ -429,7 +431,9 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     for (const ProviderService& p : providers) stageManifest(inst, l, true, "apklayer-" + p.name + ".xml", p.manifest);
     if (deviceGraphics(l, inst)) undeclareOwnGraphics(inst, l);
     if (deviceDomain(l, inst, "media")) stageDeviceCodecXml(inst);
+    trace("stack: manifests staged");
     loadProperties(l, inst, ne);
+    trace("stack: properties loaded");
     Spawn prop;
     prop.env = ne.env;
     // Android init creates this directory (in the instance's /data) and announces it to RenderEngine.
@@ -439,6 +443,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     prop.argv = {join(n, "bin/aprop"), "set", "service.sf.cache_dir_available", "1"};
     runAndWait(prop);
 
+    trace("stack: cache dir announced");
     ensureShell(l, inst, ne);  // `run` asks again and fails on its own when this did not work
 
     std::vector<Service> running;
@@ -568,6 +573,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
             start("test-display", "libapklayer_vdisplay.so", {"apklayer:test", "0", getenvOr("APKLAYER_DISPLAY_WIDTH", "720"), getenvOr("APKLAYER_DISPLAY_HEIGHT", "1280")});
         start("tool", tool[0], std::vector<std::string>(tool.begin() + 1, tool.end()));
     }
+    trace("stack: services spawned");
     writeFile(inst.pidFile(), std::to_string(getpid()) + "\n");
     writeFile(join(inst.runtimeDir, "stack.pid"), std::to_string(getpid()) + "\n");  // the session's shell is shared with this stack (endShellUnlessShared)
 
@@ -638,6 +644,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
                 fds[i].fd = -1;  // done: poll ignores negative descriptors
                 // btload's exit status is not the tool's: the printed "NAME: found" is the result (as the old script grepped it)
                 auto out = readFile(join(inst.logs(), "ready-" + waitFor[i - nServices] + ".log"));
+                trace("stack: found " + waitFor[i - nServices]);
                 if (out && out->find(": found") != std::string::npos && --pending == 0) {
                     setProperty(l, ne, kReadyProperty, "1");
                 }
