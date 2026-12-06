@@ -207,6 +207,49 @@ final class InitRepointPlan {
      * against the real type inference before the invokespecial is emitted (see
      * Translator.MethodTranslator.invalidRepoints).
      */
+    /** One class's constructor references for {@link #build}: (start, named owner, descriptor) triples and "class desc" keys. */
+    private record Hit(String start, String owner, String desc) {}
+    private record ClassHits(String name, Set<Hit> candidates, Set<String> named) {}
+
+    private static ClassHits scanClass(DexClass c) {
+        Set<Hit> candidates = new java.util.HashSet<>();  // a class names a constructor many times: once each
+        Set<String> named = new java.util.HashSet<>();
+        // Released at the bottom of this iteration. transientCode below is
+        // careful not to memoize a code_item for the same reason, but that
+        // was only half the story: c.methods() itself memoizes the whole
+        // class_data parse onto a DexClass the Session holds for its entire
+        // life, so a scan of every class in the app pinned every class in
+        // the app. See DexClass.releaseMembers.
+        for (DexMethod m : c.methods()) {
+            DexCode code = transientCode(m);
+            if (code == null) continue;
+            Instruction[] decoded;
+            try {
+                decoded = InstructionDecoder.decode(code.insns());
+            } catch (RuntimeException e) {
+                // A method we cannot even decode is one Translator will fail
+                // on too; it must not take the whole plan down with it.
+                continue;
+            }
+            scanMethod(decoded, m, code, (offset, uninitThis, allocated, ref) -> {
+                String start = uninitThis ? c.superclassName() : allocated;
+                if (start == null) return;
+                String owner = DexFile.internalName(ref.declaringClass());
+                String desc = ref.proto().descriptor();
+                candidates.add(new Hit(start, owner, desc));
+            });
+            for (Instruction in : decoded) {
+                if (in.isPayload() || (in.opcode() != 0x70 && in.opcode() != 0x76)) continue;
+                DexFile.MethodRef ref;
+                try { ref = c.dex().methodRef(in.index()); } catch (RuntimeException e) { continue; }
+                if (ref == null || !"<init>".equals(ref.name())) continue;
+                named.add(DexFile.internalName(ref.declaringClass()) + ' ' + ref.proto().descriptor());
+            }
+        }
+        c.releaseMembers();
+        return new ClassHits(c.name(), candidates, named);
+    }
+
     static InitRepointPlan build(Map<String, DexClass> byName) {
         // Candidate (startClass, namedOwner, descriptor) triples. Sorted so a
         // debug dump is stable; correctness does not depend on the order.
@@ -214,43 +257,14 @@ final class InitRepointPlan {
         // apklayer patch: "class desc" -> the classes naming class.<init>(desc), for the constructors R8 names but
         // deleted (see the resolution below the scan)
         final Map<String, java.util.TreeSet<String>> named = new TreeMap<>();
-        for (DexClass c : byName.values()) {
-            // Released at the bottom of this iteration. transientCode below is
-            // careful not to memoize a code_item for the same reason, but that
-            // was only half the story: c.methods() itself memoizes the whole
-            // class_data parse onto a DexClass the Session holds for its entire
-            // life, so a scan of every class in the app pinned every class in
-            // the app. See DexClass.releaseMembers.
-            for (DexMethod m : c.methods()) {
-                DexCode code = transientCode(m);
-                if (code == null) continue;
-                Instruction[] decoded;
-                try {
-                    decoded = InstructionDecoder.decode(code.insns());
-                } catch (RuntimeException e) {
-                    // A method we cannot even decode is one Translator will fail
-                    // on too; it must not take the whole plan down with it.
-                    continue;
-                }
-                scanMethod(decoded, m, code, (offset, uninitThis, allocated, ref) -> {
-                    String start = uninitThis ? c.superclassName() : allocated;
-                    if (start == null) return;
-                    String owner = DexFile.internalName(ref.declaringClass());
-                    String desc = ref.proto().descriptor();
-                    candidates.computeIfAbsent(start + ' ' + owner + ' ' + desc,
-                                    k -> new Candidate(start, owner, desc))
-                              .referrers.add(c.name());
-                });
-                for (Instruction in : decoded) {
-                    if (in.isPayload() || (in.opcode() != 0x70 && in.opcode() != 0x76)) continue;
-                    DexFile.MethodRef ref;
-                    try { ref = c.dex().methodRef(in.index()); } catch (RuntimeException e) { continue; }
-                    if (ref == null || !"<init>".equals(ref.name())) continue;
-                    named.computeIfAbsent(DexFile.internalName(ref.declaringClass()) + ' ' + ref.proto().descriptor(),
-                            k -> new java.util.TreeSet<>()).add(c.name());
-                }
+        // apklayer patch: the scan of every method runs on all cores (it decoded the whole app on one thread, ~1 s of
+        // Play services' conversion); each class's hits are merged here, into sorted maps, so the plan does not change.
+        List<ClassHits> hits = new ArrayList<>(byName.values()).parallelStream().map(InitRepointPlan::scanClass).toList();
+        for (ClassHits h : hits) {
+            for (Hit t : h.candidates) {
+                candidates.computeIfAbsent(t.start() + ' ' + t.owner() + ' ' + t.desc(), k -> new Candidate(t.start(), t.owner(), t.desc())).referrers.add(h.name);
             }
-            c.releaseMembers();
+            for (String key : h.named) named.computeIfAbsent(key, k -> new java.util.TreeSet<>()).add(h.name);
         }
 
         // class -> own descriptor -> super descriptor. A TreeMap because the
