@@ -43,6 +43,12 @@ public final class Services {
     private static final class Filter { IBinder binder; int clients; boolean rebind, received; }
 
     private static final Map<String, Running> RUNNING = new java.util.concurrent.ConcurrentHashMap<>();  // read off the main thread too (stopSelf, stopService)
+    /** The created services (HostTrimMemory's onTrimMemory goes to each). */
+    static java.util.List<Service> running() {
+        java.util.List<Service> services = new java.util.ArrayList<>();
+        for (Running r : RUNNING.values()) if (r.service != null) services.add(r.service);
+        return services;
+    }
     /** The services each connection is bound to (one ServiceConnection may be bound to several, as on Android). */
     private record Bound(String service, Intent.FilterComparison filter) {}
     private static final Map<ServiceConnection, java.util.List<Bound>> CONNECTIONS = new IdentityHashMap<>();  // guarded by itself
