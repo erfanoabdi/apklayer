@@ -24,9 +24,10 @@ final class HostTextBridge {
         if (editor != imeField) {
             imeField = editor;
             surrounding = "";
-            webIc = null;
-            EditorInfo info = new EditorInfo();
-            if (editor != null) editor.onCreateInputConnection(info);
+            ic = null;
+            EditorInfo info = icInfo;
+            info.inputType = info.imeOptions = 0;
+            if (editor != null) connection(editor);  // its type and options; ime() edits through the same connection
             shell.sendTextInput(editor == null ? 0 : 1, info.inputType, info.imeOptions);
             if (Boolean.getBoolean("apklayer.debugkeys"))
                 System.out.println("[apklayer] text input " + (editor != null ? "on, type 0x" + Integer.toHexString(info.inputType) + " options 0x" + Integer.toHexString(info.imeOptions) : "off"));
@@ -52,8 +53,6 @@ final class HostTextBridge {
         shell.sendSurrounding(e - from, s - from, around);  // Qt's cursor is the selection's moving end (Android's end), its anchor the start
     }
 
-    private android.view.inputmethod.InputConnection webIc;  // the focused non-TextView field's connection, made on first use
-    private int webType;                                      // its EditorInfo.inputType
     private long webAt;                                       // when it was last asked
     private volatile boolean webBusy;
 
@@ -63,13 +62,8 @@ final class HostTextBridge {
         long now = System.nanoTime();
         if (webBusy || now - webAt < 300_000_000L) return;
         webAt = now;
-        if (webIc == null) {
-            EditorInfo info = new EditorInfo();
-            webIc = imeField.onCreateInputConnection(info);
-            webType = info.inputType;
-        }
-        android.view.inputmethod.InputConnection ic = webIc;
-        int variation = webType & (android.text.InputType.TYPE_MASK_CLASS | android.text.InputType.TYPE_MASK_VARIATION);
+        android.view.inputmethod.InputConnection ic = connection(imeField);  // the one ime() edits through
+        int variation = icInfo.inputType & (android.text.InputType.TYPE_MASK_CLASS | android.text.InputType.TYPE_MASK_VARIATION);
         if (ic == null || variation == 0x81 || variation == 0x91 || variation == 0xe1 || variation == 0x12) return;
         View field = imeField;
         Runnable ask = () -> {
@@ -106,11 +100,37 @@ final class HostTextBridge {
      * shortcut: any window token hides it (Android ignores a token of a window that is not the served one); check the token if an app needs it */
     @org.robolectric.annotation.Implements(value = InputMethodManager.class, isInAndroidSdk = false)
     public static final class ImeShadow extends ShadowInputMethodManager {
+        /** restartInput: the field's connection is made again, as the IMM does (Chromium: the page moved focus to another field) */
+        @org.robolectric.annotation.Implementation
+        @Override protected void restartInput(View view) {
+            restarts++;
+            super.restartInput(view);
+        }
+
         @org.robolectric.annotation.Implementation
         @Override protected boolean hideSoftInputFromWindow(android.os.IBinder token, int flags, android.os.ResultReceiver receiver) {
             ReflectionHelpers.setStaticField(ShadowInputMethodManager.class, "softInputVisible", true);
             return super.hideSoftInputFromWindow(token, flags, receiver);
         }
+    }
+
+    private static volatile int restarts;  // InputMethodManager.restartInput calls (ImeShadow)
+    private View icView;                   // the field ime() edits through ic, made for it at icRestarts
+    private android.view.inputmethod.InputConnection ic;
+    private final EditorInfo icInfo = new EditorInfo();
+    private int icRestarts;
+
+    /** The focused field's connection, made once per focus (and per restartInput), as the IMM's startInput does. One per typed character
+     * re-initialized Chromium's input connection on every key (a WebView field: the Google sign-in page typed slowly, owner 2026-12-06). */
+    private android.view.inputmethod.InputConnection connection(View f) {
+        if (f != icView || icRestarts != restarts || ic == null) {
+            icView = f;
+            icRestarts = restarts;
+            icInfo.imeOptions = 0;
+            icInfo.inputType = 0;
+            ic = f.onCreateInputConnection(icInfo);
+        }
+        return ic;
     }
 
     /**
@@ -120,9 +140,9 @@ final class HostTextBridge {
     void ime(int before, int after, String commit, String preedit) {
         View f = HostWindows.focusedEditor();
         if (f == null) return;
-        EditorInfo info = new EditorInfo();
-        android.view.inputmethod.InputConnection ic = f.onCreateInputConnection(info);
+        android.view.inputmethod.InputConnection ic = connection(f);
         if (ic == null) return;
+        EditorInfo info = icInfo;
         boolean hadPreedit = composingIn == f;
         composingIn = preedit.isEmpty() ? null : f;
         Runnable edit = () -> {
@@ -141,14 +161,13 @@ final class HostTextBridge {
             else if (commit.isEmpty() && hadPreedit) ic.setComposingText("", 1);
             ic.endBatchEdit();
         };
-        // an InputConnection names the thread its methods must run on (getHandler): Chromium's (a WebView text field) asserts it
+        // an InputConnection names the thread its methods must run on (getHandler): Chromium's (a WebView text field) asserts it. Posted, not
+        // waited for, as an IME's calls arrive: Chromium's blocking calls on that thread (getSelectedText here, the surrounding text's queries) need
+        // this main thread to answer, and waiting for the edit here stalled both until a timeout. Order holds: Chromium sends the window's key
+        // events through the same thread (ThreadedInputConnection.sendKeyEventOnUiThread), and ime() events queue there in turn.
         android.os.Handler handler = ic.getHandler();
         if (handler == null || handler.getLooper() == android.os.Looper.myLooper()) edit.run();
-        else {
-            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
-            handler.post(() -> { try { edit.run(); } finally { done.countDown(); } });
-            try { done.await(2, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
-        }
+        else handler.post(edit);
         if (Boolean.getBoolean("apklayer.debugkeys") && f instanceof android.widget.TextView tv)
             System.out.println("[apklayer] ime applied, field text: " + tv.getText());
     }
