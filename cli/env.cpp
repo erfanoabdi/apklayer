@@ -483,13 +483,19 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         // presentation use the normal native EGL path in this mode.
         env["APKLAYER_ANGLE_GLES"] = "1";
     }
+    if (angleVulkan || angleDevice) {
+        // VK_EXT_device_fault (ANGLE enables it when the driver has it, for its device-lost report): NVIDIA's driver then runs a thread per VkDevice that
+        // polls /dev/nvidia0 every 10 ms, for the life of the process: ~100 wakeups/s in the allocator, SurfaceFlinger and every app's RenderThread of
+        // an idle instance (measured 2026-12-06, driver 620.70). Off unless the environment asks for other overrides
+        env["ANGLE_FEATURE_OVERRIDES_DISABLED"] = getenvOr("ANGLE_FEATURE_OVERRIDES_DISABLED", "supportsDeviceFault");
+    }
     if (useAngle) {
         // The app's Vulkan setting can differ from the stack's. Pass the backend through
         // to Bionic's app environment, where ANGLE can use it for this process.
         env["ANGLE_DEFAULT_PLATFORM"] = angleVulkan ? "vulkan" : "gl";
         auto& passthrough = env["APKLAYER_GUEST_ENV_PASSTHROUGH"];
         const auto names = split(passthrough, ',');
-        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED"}) {
+        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED"}) {
             if (env.count(name) && std::find(names.begin(), names.end(), name) == names.end())
                 passthrough = name + (passthrough.empty() ? std::string() : "," + passthrough);
         }
