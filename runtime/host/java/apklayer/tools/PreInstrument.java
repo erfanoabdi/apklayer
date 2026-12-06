@@ -40,7 +40,8 @@ public final class PreInstrument {
         InstrumentationConfiguration config = (InstrumentationConfiguration) build.invoke(SandboxBuilder.newBuilder(), new Interceptors(AndroidInterceptors.all()));
         // apklayer: delegators of methods no shadow can take call their original directly (DirectCallInstrumentor, ShadowIndex)
         ShadowIndex shadows = ShadowIndex.scan(Path.of(args[0]));
-        DirectCallInstrumentor instrumentor = new DirectCallInstrumentor(shadows);
+        // APKLAYER_PREINSTRUMENT_DIRECT=0: every delegator through invokedynamic, as the sandbox loader makes them (comparisons, a suspected direct call)
+        DirectCallInstrumentor instrumentor = new DirectCallInstrumentor(shadows, !"0".equals(System.getenv("APKLAYER_PREINSTRUMENT_DIRECT")));
         Path out = Path.of(args[1]), partial = Path.of(args[1] + ".partial");
         AtomicInteger instrumented = new AtomicInteger(), kept = new AtomicInteger();
         try (JarFile in = new JarFile(args[0]);

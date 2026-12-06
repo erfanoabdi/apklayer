@@ -15,16 +15,18 @@ import org.robolectric.internal.bytecode.RobolectricGeneratorAdapter;
  */
 final class DirectCallInstrumentor extends ClassInstrumentor {
     private final ShadowIndex index;
+    private final boolean enabled;
     final AtomicInteger direct = new AtomicInteger(), dynamic = new AtomicInteger();
 
-    DirectCallInstrumentor(ShadowIndex index) {
+    DirectCallInstrumentor(ShadowIndex index, boolean enabled) {
         this.index = index;
+        this.enabled = enabled;
     }
 
     @Override
     protected void generateClassHandlerCall(MutableClass mutableClass, MethodNode originalMethod, String originalMethodName,
                                             RobolectricGeneratorAdapter generator, boolean isNativeMethod) {
-        if (!index.direct(mutableClass.getName(), originalMethodName, isNativeMethod)) {
+        if (!enabled || !index.direct(mutableClass.getName(), originalMethodName, isNativeMethod)) {
             dynamic.incrementAndGet();
             super.generateClassHandlerCall(mutableClass, originalMethod, originalMethodName, generator, isNativeMethod);
             return;
