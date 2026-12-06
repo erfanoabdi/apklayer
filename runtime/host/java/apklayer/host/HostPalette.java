@@ -78,7 +78,44 @@ final class HostPalette {
         if (loader != null && !res.getLoaders().contains(loader)) res.addLoaders(loader);
     }
 
+    /**
+     * The loader for this palette: the table from an earlier process of the app when one was written for the same inputs (seed, scheme, contrast,
+     * night mode, the framework's template, colour names and defaults, monet's code), else built (monet's schemes: 80-1000 ms a process start).
+     */
     private static ResourcesLoader build(Resources res, int seed, boolean dark, float contrast) throws Exception {
+        byte[] template;
+        try (InputStream in = res.openRawResource(com.android.internal.R.raw.remote_views_color_resources)) { template = in.readAllBytes(); }
+        java.util.zip.CRC32 inputs = new java.util.zip.CRC32();
+        inputs.update(template);
+        for (int id = FIRST; id <= LAST; id++) {
+            String name;
+            try { name = res.getResourceEntryName(id); } catch (Resources.NotFoundException none) { continue; }
+            inputs.update(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            int value = res.getColor(id, null);
+            inputs.update(new byte[] {(byte) id, (byte) (id >> 8), (byte) value, (byte) (value >> 8), (byte) (value >> 16), (byte) (value >>> 24)});
+        }
+        for (Class<?> code : new Class<?>[] {ColorScheme.class, DynamicColors.class, DynamicColor.class}) {  // monet's code (its classes' bytes)
+            try (InputStream in = code.getResourceAsStream(code.getSimpleName() + ".class")) { if (in != null) inputs.update(in.readAllBytes()); }
+        }
+        String key = String.format("%08x-%b-%08x-%d-%08x", seed, dark, Float.floatToIntBits(contrast),
+                res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK, inputs.getValue());
+        // a directory per table (ApkAssets is cached by path); memfd as in ColorResources is not needed on a JVM
+        File dir = new File(RuntimeEnvironment.getApplication().getCodeCacheDir(), "apklayer-palette/" + key), arsc = new File(dir, "resources.arsc");
+        if (arsc.length() != template.length) {
+            byte[] table = table(res, template, seed, dark, contrast);
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
+            // written beside and renamed: another process of the app may read it at the same time
+            java.nio.file.Path part = java.nio.file.Files.createTempFile(dir.toPath(), "resources", ".part");
+            java.nio.file.Files.write(part, table);
+            java.nio.file.Files.move(part, arsc.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        }
+        ResourcesLoader made = new ResourcesLoader();
+        made.addProvider(ResourcesProvider.loadFromDirectory(dir.getPath(), null));
+        return made;
+    }
+
+    /** The template table with the scheme's colours (SystemUI's ThemeOverlayController values) in place of the framework's. */
+    private static byte[] table(Resources res, byte[] template, int seed, boolean dark, float contrast) {
         int style = new ColorScheme(seed, false).getStyle();
         ColorScheme light = new ColorScheme(seed, false, style, contrast), night = new ColorScheme(seed, true, style, contrast);
         Map<String, DynamicColor> tokens = new HashMap<>();
@@ -100,8 +137,7 @@ final class HostPalette {
             if (colour != null) colours.put(id, colour.getArgb(scheme.getMaterialScheme()));
         }
         // RemoteViews.ColorResources.createCompiledResourcesContent: the template's values are the last entries, indexed by the id's low half
-        byte[] table;
-        try (InputStream in = res.openRawResource(com.android.internal.R.raw.remote_views_color_resources)) { table = in.readAllBytes(); }
+        byte[] table = template.clone();
         int values = table.length - (LAST & 0xffff) * ENTRY_SIZE - 4;
         if (values < 0) throw new IllegalStateException("the colour table template is invalid");
         for (int id = FIRST; id <= LAST; id++) {
@@ -111,13 +147,7 @@ final class HostPalette {
         // at night framework-res's values-night entries (system_accent1_0 -> @color/system_accent1_0_dark) outrank the template's default
         // config; a loader wins only at an equal config, so the dark table carries the night qualifier (ResTable_config.uiMode)
         if (dark) table[typeConfig(table) + 29] = (byte) Configuration.UI_MODE_NIGHT_YES;
-        // a directory per table (ApkAssets is cached by path); memfd as in ColorResources is not needed on a JVM
-        File dir = new File(RuntimeEnvironment.getApplication().getCodeCacheDir(), "apklayer-palette/" + Integer.toHexString(java.util.Arrays.hashCode(table)));
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
-        java.nio.file.Files.write(new File(dir, "resources.arsc").toPath(), table);
-        ResourcesLoader made = new ResourcesLoader();
-        made.addProvider(ResourcesProvider.loadFromDirectory(dir.getPath(), null));
-        return made;
+        return table;
     }
 
     /** Offset of the ResTable_config in the table's one RES_TABLE_TYPE_TYPE chunk (after its 20-byte head), found by walking the chunks. */
