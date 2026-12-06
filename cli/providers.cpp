@@ -107,23 +107,27 @@ void writeProviders(const std::string& file, const std::vector<ProviderConfig>& 
 // options: the backend's apklayer_<domain>_options, a line "key<TAB>default<TAB>kind" per option it takes (kind text or file), "" without
 // (read in this process: a constant string, nothing to start).
 // needs: its apklayer_<domain>_needs (what it needs on the host), "" without.
-// A probe is started (its child forked) and finished (its answer collected) apart: several run at once (defaultChoices).
+// A probe is started (its child forked) and finished (its answer collected) apart: several run at once (defaultChoices). Without the
+// declarations (options, needs, why refused: a listing's) the parent loads nothing: the child checks the ABI too (refused: as unloadable).
 struct Probe { pid_t pid = -1; };
-Probe startProbe(const std::string& lib, const std::string& domain, std::string& options, std::string& refused, std::string& needs) {
-    options.clear();
-    refused.clear();
-    needs.clear();
-    if (void* handle = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL)) {
-        refused = abiRefusal(handle);
-        if (auto declared = static_cast<const char*>(dlsym(handle, ("apklayer_" + domain + "_options").c_str()))) options = declared;
-        if (auto declared = static_cast<const char*>(dlsym(handle, ("apklayer_" + domain + "_needs").c_str()))) needs = declared;
+Probe startProbe(const std::string& lib, const std::string& domain, std::string* options, std::string* refused, std::string* needs) {
+    if (options) {
+        options->clear();
+        refused->clear();
+        needs->clear();
+    }
+    if (void* handle = options ? dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL) : nullptr) {
+        *refused = abiRefusal(handle);
+        if (auto declared = static_cast<const char*>(dlsym(handle, ("apklayer_" + domain + "_options").c_str()))) *options = declared;
+        if (auto declared = static_cast<const char*>(dlsym(handle, ("apklayer_" + domain + "_needs").c_str()))) *needs = declared;
         // not dlclose'd before the fork below? The child loads it again: a constructor of the library runs only there
         dlclose(handle);
-        if (!refused.empty()) return {};
+        if (!refused->empty()) return {};
     }
     pid_t pid = fork();
     if (pid == 0) {
         void* handle = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (handle && !options && !abiRefusal(handle).empty()) _exit(255);
         auto fn = handle ? reinterpret_cast<int (*)()>(dlsym(handle, ("apklayer_" + domain + "_probe").c_str())) : nullptr;
         if (!fn) _exit(255);
         int q = fn();
@@ -139,7 +143,7 @@ int finishProbe(const Probe& p) {
 }
 
 int probe(const std::string& lib, const std::string& domain, std::string& options, std::string& refused, std::string& needs) {
-    return finishProbe(startProbe(lib, domain, options, refused, needs));
+    return finishProbe(startProbe(lib, domain, &options, &refused, &needs));
 }
 
 // a domain's backends in the plugin dirs: name -> library (the first of a name)
@@ -196,10 +200,7 @@ std::vector<std::string> defaultChoices(const Layout& l, const std::vector<const
     std::vector<bool> device(domains.size());
     for (size_t i = 0; i < domains.size(); i++) {
         if ((device[i] = deviceWorks(l, *domains[i]))) continue;
-        for (const auto& [name, lib] : backends(l, domains[i]->name)) {
-            std::string unusedOptions, unusedRefusal, unusedNeeds;
-            running.push_back({i, name, startProbe(lib, domains[i]->name, unusedOptions, unusedRefusal, unusedNeeds)});
-        }
+        for (const auto& [name, lib] : backends(l, domains[i]->name)) running.push_back({i, name, startProbe(lib, domains[i]->name, nullptr, nullptr, nullptr)});
     }
     for (const Running& r : running)  // in start order: of equal qualities the first backend wins, as one probe after the other
         if (int q = finishProbe(r.probe); q > bestQuality[r.domain]) best[r.domain] = r.name, bestQuality[r.domain] = q;
