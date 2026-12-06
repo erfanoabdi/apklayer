@@ -73,6 +73,15 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
 void *apklayer_gfx_map_linear(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, bool write,
                              uint32_t *stride, struct apklayer_gfx_mapping **mapping);
 void apklayer_gfx_unmap(struct apklayer_gfx_mapping *mapping);
+/* The rows [top, bottom) the CPU writes during this map (the mapper lock's access region): a mapping whose pixels go to the buffer through a
+ * copy at the unmap (a tiled buffer's GPU upload, a driver map at another stride) copies only those rows. Call before writing; bottom <= top:
+ * the whole buffer (the default). */
+void apklayer_gfx_mapping_rows(struct apklayer_gfx_mapping *mapping, uint32_t top, uint32_t bottom);
+/* Ends the CPU access of a mapping that is a plain mmap of the buffer (DMA_BUF_IOCTL_SYNC end) and keeps it mapped: 1. 0: not such a
+ * mapping (nothing done; unmap it). A kept mapping is used again with apklayer_gfx_mapping_resume and freed with apklayer_gfx_unmap. */
+int apklayer_gfx_mapping_suspend(struct apklayer_gfx_mapping *mapping);
+/* Starts the CPU access of a suspended mapping again (DMA_BUF_IOCTL_SYNC start, the access it was made with): 0 or -errno (then unmap it). */
+int apklayer_gfx_mapping_resume(struct apklayer_gfx_mapping *mapping);
 
 #ifdef __cplusplus
 }

@@ -395,6 +395,8 @@ struct apklayer_gfx_mapping {
     uint32_t upload_w, upload_h, upload_fourcc, upload_stride, upload_offset;
     uint64_t upload_modifier;
     void *shadow;                        /* shadow.c's token: stage is its persistent copy (not freed here) */
+    uint32_t row_top, row_bottom;        /* apklayer_gfx_mapping_rows: the rows written back at the unmap (bottom 0: all) */
+    bool suspended;                      /* apklayer_gfx_mapping_suspend: kept mapped, the CPU access ended */
 };
 
 /* One diagnostic per graphics-HAL process: Surface lock/unlock may request
@@ -694,16 +696,52 @@ void *apklayer_gfx_map_linear(struct apklayer_gfx *gfx, const struct apklayer_gf
     return m->stage;
 }
 
+void apklayer_gfx_mapping_rows(struct apklayer_gfx_mapping *m, uint32_t top, uint32_t bottom)
+{
+    if (!m) return;
+    m->row_top = bottom > top ? top : 0;
+    m->row_bottom = bottom > top ? bottom : 0;
+}
+
+/* A plain mmap of the buffer (no copy, GBM map or GPU transfer behind it) stays valid between locks: the mapper keeps it per buffer
+ * instead of an mmap, page faults and an munmap (a TLB shootdown on every CPU) per lock. */
+int apklayer_gfx_mapping_suspend(struct apklayer_gfx_mapping *m)
+{
+    if (!m || m->suspended || !m->blob || m->stage || m->bo || m->shadow || m->upload_gbm || m->mapped || m->planes) return 0;
+    for (int p = 0; p < m->num_dma_fds; p++)
+        if (dma_buf_sync(m->dma_fds[p], DMA_BUF_SYNC_END | m->dma_access) < 0)
+            fprintf(stderr, "apklayer-gfx: finishing a linear DMA-BUF CPU access failed: %s\n", strerror(errno));
+    m->suspended = true;
+    m->row_top = m->row_bottom = 0;
+    return 1;
+}
+
+int apklayer_gfx_mapping_resume(struct apklayer_gfx_mapping *m)
+{
+    if (!m || !m->suspended) return -EINVAL;
+    for (int p = 0; p < m->num_dma_fds; p++)
+        if (dma_buf_sync(m->dma_fds[p], DMA_BUF_SYNC_START | m->dma_access) < 0) {
+            int error = errno;
+            while (p--) dma_buf_sync(m->dma_fds[p], DMA_BUF_SYNC_END | m->dma_access);
+            return -error;
+        }
+    m->suspended = false;
+    return 0;
+}
+
 void apklayer_gfx_unmap(struct apklayer_gfx_mapping *m)
 {
     if (!m) return;
-    if (m->mapped && m->write)  /* CPU writes go back through the driver's map */
-        for (uint32_t y = 0; y < m->rows; y++)
+    if (m->mapped && m->write) {  /* CPU writes go back through the driver's map: the rows written (apklayer_gfx_mapping_rows) */
+        uint32_t y = m->row_bottom ? m->row_top : 0, end = m->row_bottom && m->row_bottom < m->rows ? m->row_bottom : m->rows;
+        for (; y < end; y++)
             memcpy((char *)m->mapped + (size_t)y * m->map_stride, (char *)m->stage + (size_t)y * m->stage_stride, m->row_bytes);
+    }
     int upload = 0;
-    if (m->upload_gbm) {
-        upload = apklayer_gfx_upload(m->upload_gbm, m->upload_fd, m->upload_w, m->upload_h, m->upload_fourcc, m->upload_stride, m->upload_offset,
-                                     m->upload_modifier, m->stage, m->upload_stride);
+    if (m->upload_gbm) {  /* the rows written; all of them without a region (upload_rows clamps) */
+        uint32_t rows = m->row_bottom ? m->row_bottom - m->row_top : m->upload_h;
+        upload = apklayer_gfx_upload_rows(m->upload_gbm, m->upload_fd, m->upload_w, m->upload_h, m->upload_fourcc, m->upload_stride, m->upload_offset,
+                                          m->upload_modifier, m->stage, m->upload_stride, m->row_bottom ? m->row_top : 0, rows);
         if (upload) fprintf(stderr, "apklayer-gfx: writing a %ux%u tiled buffer through the GPU failed: %s\n", m->upload_w, m->upload_h, strerror(-upload));
     }
     if (m->shadow) {  /* the copy stays for the next lock */
@@ -717,7 +755,7 @@ void apklayer_gfx_unmap(struct apklayer_gfx_mapping *m)
         }
         free(m->stage);
     }
-    for (int p = 0; p < m->num_dma_fds; p++)
+    for (int p = 0; !m->suspended && p < m->num_dma_fds; p++)
         if (dma_buf_sync(m->dma_fds[p], DMA_BUF_SYNC_END | m->dma_access) < 0)
             fprintf(stderr, "apklayer-gfx: finishing a linear DMA-BUF CPU access failed: %s\n", strerror(errno));
     if (m->blob) munmap(m->blob, m->blob_len);

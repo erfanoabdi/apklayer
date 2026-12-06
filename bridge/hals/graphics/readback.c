@@ -233,9 +233,10 @@ static void from_rgba(uint32_t fourcc, const uint8_t *s, uint8_t *d, uint32_t n)
 }
 
 struct pixel_upload {
-    const uint8_t *pixels;
+    const uint8_t *pixels;  /* row y's first byte */
     unsigned format, type;
     int row_length, alignment;
+    int y, rows;            /* the rows of the buffer written */
 };
 
 /* RGBX uploads use RGB texels. BGRX uploads use opaque BGRA texels. */
@@ -478,7 +479,7 @@ static int gpu_copy(struct gbm_device *gbm, int fd, uint32_t width, uint32_t hei
                 why = "a GL error while uploading into dma-buf";
                 gl.pixelStorei(GL_UNPACK_ALIGNMENT, upload->alignment);
                 gl.pixelStorei(GL_UNPACK_ROW_LENGTH, upload->row_length);
-                gl.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (int)width, (int)height, upload->format, upload->type, upload->pixels);
+                gl.texSubImage2D(GL_TEXTURE_2D, 0, 0, upload->y, (int)width, upload->rows, upload->format, upload->type, upload->pixels);
                 unsigned error = gl.getError();
                 gl.finish();  /* the pixels are in the buffer before the consumer gets it */
                 unsigned finish_error = gl.getError();
@@ -562,22 +563,30 @@ static bool xbgr_repack;    /* an ABGR8888 import of an XBGR8888 buffer refused 
 int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
                         uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride)
 {
+    return apklayer_gfx_upload_rows(gbm, fd, width, height, fourcc, stride, offset, modifier, src, src_stride, 0, height);
+}
+
+int apklayer_gfx_upload_rows(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
+                             uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride, uint32_t top, uint32_t rows)
+{
     unsigned bpp = pixel_bytes(fourcc);
     if (!bpp || !src || !width || !height || width > src_stride / bpp || height > INT_MAX) return -ENOTSUP;
+    if (top >= height || !rows || rows > height - top) { top = 0; rows = height; }
     if (!load()) return -ENOSYS;
     /* XBGR8888 is ABGR8888's layout with the alpha byte unused, and every reader imports it as XBGR (the X byte ignored): an ABGR8888
      * import of the same dma-buf takes the rows as plain RGBA, with no repack to RGB texels and no driver conversion (a whole window
      * every frame: NVIDIA, 1080p, about 2.5 ms of an unlock). A driver that refuses it gets the RGB texels from then on. */
     if (fourcc == DRM_FORMAT_XBGR8888 && !xbgr_repack) {
-        int r = apklayer_gfx_upload(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride);
+        int r = apklayer_gfx_upload_rows(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride, top, rows);
         if (r != -EIO) return r;
         xbgr_repack = true;
     }
     /* NVIDIA's ARGB8888 images have an RGBA base format, so BGRA is GL_INVALID_OPERATION there. An ABGR8888 import of the same dma-buf
      * has the same texels with R and B named the other way round: uploading as RGBA into it stores the source's B,G,R,A bytes unchanged. */
     if (fourcc == DRM_FORMAT_ARGB8888 && argb_as_abgr) fourcc = DRM_FORMAT_ABGR8888;
+    const uint8_t *first = (const uint8_t *)src + (size_t)top * src_stride;  /* only these rows go to the buffer */
     struct pixel_upload upload = {
-        .pixels = src, .format = GL_RGBA, .type = GL_UNSIGNED_BYTE, .alignment = 4,
+        .pixels = first, .format = GL_RGBA, .type = GL_UNSIGNED_BYTE, .alignment = 4, .y = (int)top, .rows = (int)rows,
     };
     unsigned upload_bpp = bpp;
     switch (fourcc) {
@@ -617,15 +626,15 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     uint8_t *packed = NULL;
     if (repack) {
         size_t row_bytes = (size_t)width * upload_bpp;
-        if (row_bytes > SIZE_MAX / height) return -ENOMEM;
+        if (row_bytes > SIZE_MAX / rows) return -ENOMEM;
         pthread_mutex_lock(&scratch_lock);
-        if (scratch_size < row_bytes * height) {
+        if (scratch_size < row_bytes * rows) {
             free(scratch);
-            scratch_size = (scratch = malloc(row_bytes * height)) ? row_bytes * height : 0;
+            scratch_size = (scratch = malloc(row_bytes * rows)) ? row_bytes * rows : 0;
         }
         if (!(packed = scratch)) { pthread_mutex_unlock(&scratch_lock); return -ENOMEM; }
-        for (uint32_t y = 0; y < height; ++y)
-            pack_upload_row(fourcc, width, upload_bpp, (const uint8_t *)src + (size_t)y * src_stride, packed + (size_t)y * row_bytes);
+        for (uint32_t y = 0; y < rows; ++y)
+            pack_upload_row(fourcc, width, upload_bpp, first + (size_t)y * src_stride, packed + (size_t)y * row_bytes);
         upload.pixels = packed;
     } else if (src_stride / upload_bpp != width) {
         upload.row_length = (int)(src_stride / upload_bpp);
@@ -634,10 +643,10 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     if (packed) pthread_mutex_unlock(&scratch_lock);
     if (r && fourcc == DRM_FORMAT_XRGB8888 && !xrgb_rgb_only) {
         xrgb_rgb_only = true;
-        return apklayer_gfx_upload(gbm, fd, width, height, fourcc, stride, offset, modifier, src, src_stride);
+        return apklayer_gfx_upload_rows(gbm, fd, width, height, fourcc, stride, offset, modifier, src, src_stride, top, rows);
     }
     if (r == -EIO && fourcc == DRM_FORMAT_ARGB8888) {
-        r = apklayer_gfx_upload(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride);
+        r = apklayer_gfx_upload_rows(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride, top, rows);
         if (!r) argb_as_abgr = true;
     }
     return r;
