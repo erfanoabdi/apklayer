@@ -3,7 +3,8 @@
  * process of an instance sees the same ones. No property service: any process of the instance may set (security is the
  * host's), but ro.* properties are write-once as on Android. The file is per instance:
  * $APKLAYER_PROPERTIES, else $XDG_RUNTIME_DIR/apklayer/<$APKLAYER_INSTANCE or "default">/properties.
- * Layout: header + fixed-size records found by a linear scan (a build has a few hundred properties). A record's serial is
+ * Layout: header + fixed-size records, appended and never removed or renamed; each process finds them through its own hash index of the
+ * names (built as records appear; a linear scan cost ~1.1 us a lookup with a few hundred properties). A record's serial is
  * (value length << 24 | counter), the low bit set while a writer is updating (the same protocol as bionic's prop_info).
  * Exported under bionic's names; bionic_translation's stubs for the three it defines are removed by
  * patches/bionic_translation/0002-properties-from-apklayer.patch so these are what bionic libraries resolve. */
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -99,13 +101,65 @@ static long futex(_Atomic uint32_t *addr, int op, uint32_t val, const struct tim
     return syscall(SYS_futex, addr, op, val, ts, NULL, 0);
 }
 
+/* The process's index of the area's names: open addressing, slot = record index + 1 (0: empty). Records are only appended and a name never changes,
+ * so an entry stays right for the mapping's lifetime; lookups read it without a lock, records the index has not seen yet are added under index_lock.
+ * A new file (a new stack's store, __system_property_set_filename) is a new mapping: the index starts over. */
+#define INDEX_SLOTS 4096 /* a power of two, over twice MAX_RECORDS */
+_Static_assert(INDEX_SLOTS >= 2 * MAX_RECORDS, "property index too small");
+static _Atomic uint16_t index_slot[INDEX_SLOTS];
+static _Atomic uint32_t index_count;            /* records [0, index_count) are in the index */
+static struct prop_area *_Atomic index_area;   /* the mapping the index describes */
+static pthread_mutex_t index_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t name_hash(const char *name)
+{
+    uint32_t h = 2166136261u; /* FNV-1a */
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = (h ^ *p) * 16777619u;
+    return h;
+}
+
+static const struct prop_info *index_lookup(struct prop_area *a, const char *name, uint32_t h)
+{
+    for (uint32_t i = h & (INDEX_SLOTS - 1);; i = (i + 1) & (INDEX_SLOTS - 1)) {
+        uint32_t v = atomic_load_explicit(&index_slot[i], memory_order_acquire);
+        if (!v) return NULL;
+        if (!strcmp(a->records[v - 1].name, name)) return &a->records[v - 1];
+    }
+}
+
+/* adds the records appended since the last call (any process's) */
+static void index_catch_up(struct prop_area *a, uint32_t n)
+{
+    pthread_mutex_lock(&index_lock);
+    if (atomic_load(&index_area) != a) {
+        for (uint32_t i = 0; i < INDEX_SLOTS; i++) atomic_store_explicit(&index_slot[i], 0, memory_order_relaxed);
+        atomic_store(&index_count, 0);
+        atomic_store(&index_area, a);
+    }
+    for (uint32_t k = atomic_load(&index_count); k < n && k < MAX_RECORDS; k++) {
+        const char *name = a->records[k].name;
+        uint32_t h = name_hash(name);
+        if (!index_lookup(a, name, h)) { /* a duplicate (two processes appended the same name at once): the first record answers, as the scan did */
+            uint32_t i = h & (INDEX_SLOTS - 1);
+            while (atomic_load_explicit(&index_slot[i], memory_order_relaxed)) i = (i + 1) & (INDEX_SLOTS - 1);
+            atomic_store_explicit(&index_slot[i], (uint16_t)(k + 1), memory_order_release);
+        }
+        atomic_store_explicit(&index_count, k + 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&index_lock);
+}
+
 const struct prop_info *__system_property_find(const char *name)
 {
     struct prop_area *a = open_area();
     if (!a || !name) return NULL;
-    uint32_t n = atomic_load(&a->count);
-    for (uint32_t i = 0; i < n; i++) if (!strcmp(a->records[i].name, name)) return &a->records[i];
-    return NULL;
+    uint32_t h = name_hash(name), n = atomic_load(&a->count);
+    if (atomic_load_explicit(&index_area, memory_order_acquire) == a) {
+        const struct prop_info *pi = index_lookup(a, name, h);
+        if (pi || atomic_load_explicit(&index_count, memory_order_acquire) >= n) return pi;
+    }
+    index_catch_up(a, n);
+    return index_lookup(a, name, h);
 }
 
 void __system_property_read_callback(const struct prop_info *pi, void (*cb)(void *, const char *, const char *, uint32_t), void *cookie)
