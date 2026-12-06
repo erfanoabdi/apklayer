@@ -4,8 +4,32 @@
 #pragma once
 #include "DecodeProbe.h"
 #include <android/binder_manager.h>
+#include <dirent.h>
+#include <string>
 #include <vector>
 namespace apklayer {
+// CPU time (user + system, ms) of the store process: the one whose command line runs libapklayer_codec2.so without --bench
+inline long long storeCpuMs() {
+    std::unique_ptr<DIR, decltype(&closedir)> proc(opendir("/proc"), closedir);
+    for (dirent *e; proc && (e = readdir(proc.get()));) {
+        std::string dir = std::string("/proc/") + e->d_name;
+        std::unique_ptr<FILE, decltype(&fclose)> cmd(fopen((dir + "/cmdline").c_str(), "rb"), fclose);
+        if (!cmd) continue;
+        char line[4096];
+        size_t n = fread(line, 1, sizeof line - 1, cmd.get());
+        std::string args(line, n);
+        if (args.find("libapklayer_codec2.so") == std::string::npos || args.find("--bench") != std::string::npos) continue;
+        std::unique_ptr<FILE, decltype(&fclose)> stat(fopen((dir + "/stat").c_str(), "r"), fclose);
+        char text[1024] = {};
+        if (!stat || !fgets(text, sizeof text, stat.get())) continue;
+        const char *p = strrchr(text, ')');
+        unsigned long long utime = 0, stime = 0;
+        // fields after the command: state(3) ... utime(14) stime(15)
+        if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) == 2)
+            return (utime + stime) * 1000 / sysconf(_SC_CLK_TCK);
+    }
+    return -1;
+}
 inline int benchProbe(const char *path, const char *component) {
     if (__builtin_available(android 31, *)) {
         ndk::SpAIBinder binder(AServiceManager_waitForService("android.hardware.media.c2.IComponentStore/apklayer"));
@@ -25,6 +49,7 @@ inline int benchProbe(const char *path, const char *component) {
     struct Stop { std::shared_ptr<android::Codec2Client::Component> codec; ~Stop() { codec->stop(); codec->release(); } } stop{codec};
     auto allocator = std::make_shared<android::C2AllocatorBlob>(C2AllocatorStore::PLATFORM_START + 10);
     C2BasicLinearBlockPool pool(allocator);
+    long long cpu0 = storeCpuMs();
     auto t0 = std::chrono::steady_clock::now();
     unsigned queued = 0, pictures = 0;
     bool eos = false;
@@ -61,7 +86,9 @@ inline int benchProbe(const char *path, const char *component) {
         if (!out.buffers.empty()) pictures++;
     }
     long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "codec2: BENCH %s %ux%u %u pictures in %lld ms\n", component, width, height, pictures, ms);
+    long long cpu = storeCpuMs() - cpu0;
+    fprintf(stderr, "codec2: BENCH %s %ux%u %u pictures in %lld ms, store process cpu %lld ms (%.2f ms per picture)\n", component, width, height,
+            pictures, ms, cpu, pictures ? double(cpu) / pictures : 0.0);
     return pictures == count ? 0 : 1;
 }
 }
