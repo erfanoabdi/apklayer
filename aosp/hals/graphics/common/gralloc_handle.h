@@ -56,7 +56,13 @@ struct SharedMetadata {
     float primaryRed[2], primaryGreen[2], primaryBlue[2], whitePoint[2], maxLuminance, minLuminance;  // SMPTE 2086
     float maxContentLightLevel, maxFrameAverageLightLevel;                                             // CTA 861.3
     char name[128];
+    // A virtual display's output buffer, written by the composer at each present (composer/VirtualDisplays.h), read by vdisplay: the
+    // display's frame number (0: never written, an older composer) and the frame's damage against the frame numbered one less.
+    uint32_t vdsSeq;
+    uint32_t vdsFlags;     // kVdsDamage: vdsDamage holds it (else the whole buffer); kVdsSkip: the buffer holds no frame, drop it
+    int32_t vdsDamage[4];  // x, y, w, h
 };
+constexpr uint32_t kVdsDamage = 1, kVdsSkip = 2;
 static_assert(sizeof(SharedMetadata) <= kMetadataSize);
 
 inline int metadataFd(const native_handle_t* h) { return h->data[h->numFds - 1]; }

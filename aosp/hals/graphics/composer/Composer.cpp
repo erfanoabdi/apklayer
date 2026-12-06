@@ -1,4 +1,5 @@
-// android.hardware.graphics.composer3 for apklayer: a HWC with ONE display that is a window of apklayer-shell. Every layer is
+// android.hardware.graphics.composer3 for apklayer: a HWC with ONE physical display (headless) and the apps' windows as virtual displays
+// (VirtualDisplays.h: a window that is one opaque full-size layer is a GPU copy of it, no RenderEngine). Every layer of the primary is
 // client composition: SurfaceFlinger composites on the GPU (RenderEngine), the finished client-target buffer is a dmabuf that
 // goes to the compositor through the host display HAL (bridge/hals/graphics/display.h), zero copy. Vsync is a timeline phase-locked
 // to the compositor's real frame callbacks (VsyncTimeline.h); it pauses while SurfaceFlinger presents nothing.
@@ -25,6 +26,7 @@
 #include "apklayer/display.h"
 #include "PresentFence.h"
 #include "RefreshHotplug.h"
+#include "VirtualDisplays.h"
 #include "VsyncTimeline.h"
 #include "gralloc_handle.h"
 
@@ -56,6 +58,7 @@ class Client : public BnComposerClient {
         mHeight = envInt("APKLAYER_DISPLAY_HEIGHT", 1280);
         mDpi = envInt("APKLAYER_DISPLAY_DPI", 320);
         apklayer_display_callbacks cb = {this, &Client::onVsyncStatic, &Client::onRefreshStatic, &Client::onReleasedStatic};
+        mVds.mFences = [this] { return mFences.presented(); };
         mDisplay = apklayer_display_open_headless("apklayer", &cb);
         LOG_ALWAYS_FATAL_IF(mDisplay == nullptr, "cannot open the display (is apklayer-shell running?)");
         mPeriodNs = mRefreshMhz ? 1000000000000LL / mRefreshMhz : 16666667;
@@ -132,13 +135,24 @@ class Client : public BnComposerClient {
     ScopedAStatus clearBootDisplayConfig(int64_t) override { return error(kUnsupported); }
     ScopedAStatus getPreferredBootDisplayConfig(int64_t, int32_t* out) override { *out = 0; return ScopedAStatus::ok(); }
     ScopedAStatus setAutoLowLatencyMode(int64_t, bool) override { return error(kUnsupported); }
-    ScopedAStatus setPowerMode(int64_t d, PowerMode) override { return d == kDisplay ? ScopedAStatus::ok() : error(kBadDisplay); }
+    ScopedAStatus setPowerMode(int64_t d, PowerMode) override { return known(d) ? ScopedAStatus::ok() : error(kBadDisplay); }
     ScopedAStatus setIdleTimerEnabled(int64_t, int32_t) override { return error(kUnsupported); }
     ScopedAStatus setRefreshRateChangedCallbackDebugEnabled(int64_t, bool) override { return error(kUnsupported); }
-    ScopedAStatus setClientTargetSlotCount(int64_t d, int32_t) override { return d == kDisplay ? ScopedAStatus::ok() : error(kBadDisplay); }
-    ScopedAStatus getMaxVirtualDisplayCount(int32_t* out) override { *out = 0; return ScopedAStatus::ok(); }
-    ScopedAStatus createVirtualDisplay(int32_t, int32_t, PixelFormat, int32_t, VirtualDisplay*) override { return error(kUnsupported); }
-    ScopedAStatus destroyVirtualDisplay(int64_t) override { return error(kUnsupported); }
+    ScopedAStatus setClientTargetSlotCount(int64_t d, int32_t) override { return known(d) ? ScopedAStatus::ok() : error(kBadDisplay); }
+    // the apps' windows (VirtualDisplays.h)
+    ScopedAStatus getMaxVirtualDisplayCount(int32_t* out) override { *out = mVds.maxCount(); return ScopedAStatus::ok(); }
+    ScopedAStatus createVirtualDisplay(int32_t w, int32_t h, PixelFormat, int32_t, VirtualDisplay* out) override {
+        std::lock_guard<std::mutex> l(mLock);
+        const int64_t id = mVds.create(w, h);
+        if (id < 0) return error(IComposerClient::EX_NO_RESOURCES);
+        out->display = id;
+        out->format = PixelFormat::RGBA_8888;
+        return ScopedAStatus::ok();
+    }
+    ScopedAStatus destroyVirtualDisplay(int64_t d) override {
+        std::lock_guard<std::mutex> l(mLock);
+        return mVds.destroy(d) ? ScopedAStatus::ok() : error(kBadDisplay);
+    }
     ScopedAStatus getHdrConversionCapabilities(std::vector<aidl::android::hardware::graphics::common::HdrConversionCapability>* out) override { out->clear(); return ScopedAStatus::ok(); }
     ScopedAStatus setHdrConversionStrategy(const aidl::android::hardware::graphics::common::HdrConversionStrategy&, aidl::android::hardware::graphics::common::Hdr*) override { return error(kUnsupported); }
     ScopedAStatus notifyExpectedPresent(int64_t, const ClockMonotonicTimestamp&, int32_t) override { return ScopedAStatus::ok(); }
@@ -169,15 +183,15 @@ class Client : public BnComposerClient {
 
     // ---- layers: all client composition, so only their lifetime and composition types matter ----
     ScopedAStatus createLayer(int64_t d, int32_t, int64_t* out) override {
-        if (d != kDisplay) return error(kBadDisplay);
         std::lock_guard<std::mutex> l(mLock);
+        if (d != kDisplay) return mVds.createLayer(d, *out = ++mNextLayer) ? ScopedAStatus::ok() : error(kBadDisplay);
         *out = ++mNextLayer;
         mLayers[*out] = Composition::INVALID;
         return ScopedAStatus::ok();
     }
     ScopedAStatus destroyLayer(int64_t d, int64_t layer) override {
-        if (d != kDisplay) return error(kBadDisplay);
         std::lock_guard<std::mutex> l(mLock);
+        if (d != kDisplay) return mVds.has(d) ? (mVds.destroyLayer(d, layer) ? ScopedAStatus::ok() : error(kBadLayer)) : error(kBadDisplay);
         return mLayers.erase(layer) ? ScopedAStatus::ok() : error(kBadLayer);
     }
 
@@ -188,6 +202,11 @@ class Client : public BnComposerClient {
     }
 
   private:
+    bool known(int64_t d) {
+        std::lock_guard<std::mutex> l(mLock);
+        return d == kDisplay || mVds.has(d);
+    }
+
     // the period of the one display config, as SurfaceFlinger reads it (it keeps it until the next hotplug)
     int32_t configPeriod() {
         const int64_t period = mPeriodNs;
@@ -202,8 +221,8 @@ class Client : public BnComposerClient {
             e.errorCode = code;
             out->push_back(CommandResultPayload::make<CommandResultPayload::Tag::error>(e));
         };
-        if (c.display != kDisplay) return fail(kBadDisplay);
         std::lock_guard<std::mutex> l(mLock);
+        if (c.display != kDisplay) return mVds.has(c.display) ? mVds.execute(c, out, fail) : fail(kBadDisplay);
 
         for (const LayerCommand& lc : c.layers) {
             if (lc.layerLifecycleBatchCommandType == LayerLifecycleBatchCommandType::CREATE) mLayers.emplace(lc.layer, Composition::INVALID);
@@ -364,6 +383,7 @@ class Client : public BnComposerClient {
     int mSkipped = 0;             // the timeline's thread
     int64_t mFullRateUntil = 0;   // the timeline's thread: every tick until then (after a hotplug)
     apklayer::composer::PresentFences mFences;
+    apklayer::composer::VirtualDisplays mVds{envInt("APKLAYER_VDS_DEVICE", 1) != 0};
     std::unique_ptr<apklayer::composer::VsyncTimeline> mTimeline;
     std::mutex mLock;
     std::mutex mCallbackLock;  // mCallback only
