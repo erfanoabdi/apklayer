@@ -24,6 +24,8 @@ final class FramePerf implements Window.OnFrameMetricsAvailableListener {
 
     private FramePerf(String name) { this.name = name; }
 
+    private int draws;  // UI-thread draw passes (ViewTreeObserver), counted even when no frame metrics arrive
+
     static synchronized void watch(Activity a) {
         if (handler == null) {
             HandlerThread t = new HandlerThread("apklayer-frameperf");
@@ -31,18 +33,32 @@ final class FramePerf implements Window.OnFrameMetricsAvailableListener {
             t.start();
             handler = new Handler(t.getLooper());
         }
-        a.getWindow().addOnFrameMetricsAvailableListener(new FramePerf(a.getClass().getSimpleName()), handler);
+        FramePerf perf = new FramePerf(a.getClass().getSimpleName());
+        // with the window's renderer only (View.addFrameMetricsListener drops a listener added before it exists): after the first frame
+        a.getWindow().getDecorView().getViewTreeObserver().registerFrameCommitCallback(() -> a.getWindow().addOnFrameMetricsAvailableListener(perf, handler));
+        a.getWindow().getDecorView().getViewTreeObserver().addOnDrawListener(() -> { synchronized (perf) { perf.draws++; } });
+        Thread report = new Thread(() -> {  // a report every 2 s while the app draws: not tied to the metrics' delivery
+            while (true) {
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                perf.report();
+            }
+        }, "apklayer-frameperf-report");
+        report.setDaemon(true);
+        report.start();
     }
 
     @Override
-    public void onFrameMetricsAvailable(Window window, FrameMetrics m, int dropCountSinceLastInvocation) {
+    public synchronized void onFrameMetricsAvailable(Window window, FrameMetrics m, int dropCountSinceLastInvocation) {
         if (count == samples[0].length) for (int i = 0; i < FIELDS.length; i++) samples[i] = Arrays.copyOf(samples[i], count * 2);
         for (int i = 0; i < FIELDS.length; i++) samples[i][count] = m.getMetric(FIELDS[i]);
         count++;
+    }
+
+    private synchronized void report() {
         long now = System.nanoTime();
-        if (now - since < 2_000_000_000L) return;
-        StringBuilder line = new StringBuilder("[apklayer] frames " + name + ": " + count + " in " + (now - since) / 1_000_000 + " ms;");
-        for (int i = 0; i < FIELDS.length; i++) {
+        if (draws == 0 && count == 0) { since = now; threadCpu(); return; }  // idle: nothing drawn, no line
+        StringBuilder line = new StringBuilder("[apklayer] frames " + name + ": " + draws + " draws, " + count + " metrics in " + (now - since) / 1_000_000 + " ms;");
+        for (int i = 0; i < FIELDS.length && count > 0; i++) {
             long[] v = Arrays.copyOf(samples[i], count);
             Arrays.sort(v);
             line.append(' ').append(NAMES[i]).append(' ').append(ms(v[count / 2])).append('/').append(ms(v[count * 9 / 10]));
@@ -50,13 +66,14 @@ final class FramePerf implements Window.OnFrameMetricsAvailableListener {
         System.out.println(line);
         System.out.println("[apklayer] threads cpu ms: " + threadCpu());
         count = 0;
+        draws = 0;
         since = now;
     }
 
     private static final java.util.Map<String, Long> lastCpu = new java.util.HashMap<>();
 
     /** CPU time (utime+stime, ms) per thread name since the last report, the busiest first: the process's whole cost, Java or not. */
-    private static String threadCpu() {
+    private static synchronized String threadCpu() {
         java.util.Map<String, Long> now = new java.util.HashMap<>();
         java.io.File[] tasks = new java.io.File("/proc/self/task").listFiles();
         for (java.io.File t : tasks == null ? new java.io.File[0] : tasks) {
