@@ -140,7 +140,9 @@ void client_vsync_request(struct client *c, int id)
 /* the main loop: ms until unanswered requests are due from the clock (-1: none), and their answer */
 static long long due_ms(void)
 {
-    if (!request_slots || !pending_since) return -1;
+    static int on = -1;  /* APKLAYER_VSYNC_CLOCK=0: only the compositor answers, as before (a test knob) */
+    if (on < 0) { const char *e = getenv("APKLAYER_VSYNC_CLOCK"); on = !(e && !strcmp(e, "0")); }
+    if (!on || !request_slots || !pending_since) return -1;
     long long iv = interval_us();
     long long wait = iv * 3 / 2 / 1000;  /* the compositor's answer is late by half a frame */
     long long due = pending_since + wait;
