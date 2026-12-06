@@ -21,13 +21,20 @@ import org.robolectric.annotation.Config;
 /** APK launcher metadata, shared by install and launch. */
 final class AppMetadata {
     private static ResolveInfo launcher(Application app) {
+        return launcher(app, 0);
+    }
+
+    private static ResolveInfo launcher(Application app, int flags) {
         Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(app.getPackageName());
-        List<ResolveInfo> found = app.getPackageManager().queryIntentActivities(query, 0);
+        List<ResolveInfo> found = app.getPackageManager().queryIntentActivities(query, flags);
         return found.isEmpty() ? null : found.get(0);
     }
 
+    /** What `apklayer run <package>` opens. With no enabled launcher activity, the one its app disabled: Play services' Google settings page
+     * (a phone's Settings app links to it) opens instead of failing (ActivityTask.componentInfo). The desktop entry and label keep to enabled ones. */
     static Intent launcherIntent(Application app) {
         ResolveInfo resolved = launcher(app);
+        if (resolved == null) resolved = launcher(app, PackageManager.MATCH_DISABLED_COMPONENTS);
         if (resolved == null) throw new IllegalStateException("No launcher activity in " + app.getPackageName());
         return new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(app.getPackageName(), resolved.activityInfo.name);

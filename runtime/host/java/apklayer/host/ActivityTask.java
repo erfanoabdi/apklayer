@@ -117,26 +117,42 @@ final class ActivityTask {
     /** Work that needs the launch under way finished (its activity on the stack): the cover of an activity that started another process's in onCreate. */
     private final Deque<Runnable> afterLaunch = new ArrayDeque<>();
 
+    /**
+     * The started component's info. The user's own launcher start (the process's first, nothing above it) also takes a launcher activity its app
+     * disabled: Play services disables its Google settings page (the phone's Settings app links to it), and opening Play services from the desktop
+     * crashed in the fallback below (owner, 2026-12-06). An app's own start of a disabled activity is refused, as on Android.
+     */
+    private ActivityInfo componentInfo(Intent intent) throws android.content.pm.PackageManager.NameNotFoundException {
+        android.content.pm.PackageManager pm = RuntimeEnvironment.getApplication().getPackageManager();
+        try {
+            return pm.getActivityInfo(intent.getComponent(), 0);
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            if (!stack.isEmpty() || !intent.hasCategory(Intent.CATEGORY_LAUNCHER)) throw e;
+            System.out.println("[apklayer] launcher activity " + intent.getComponent().getClassName() + " is disabled by its app: started as the desktop's launcher entry");
+            return pm.getActivityInfo(intent.getComponent(), android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS);
+        }
+    }
+
     private void launchNow(Intent intent, ShadowActivity.IntentForResult request) {
         if (Boolean.getBoolean("apklayer.tracestart")) System.out.println("[apklayer] launch " + intent + " flags=0x" + Integer.toHexString(intent.getFlags()));
         boolean wantsResult = request != null && request.requestCode >= 0;
         Class<? extends Activity> cls;
         ActivityInfo info;
         try {
-            info = intent.getComponent() != null
-                    ? RuntimeEnvironment.getApplication().getPackageManager().getActivityInfo(intent.getComponent(), 0)
-                    : resolved(intent);
+            info = intent.getComponent() != null ? componentInfo(intent) : resolved(intent);
             // an <activity-alias> names its real class in targetActivity
             cls = Class.forName(info.targetActivity != null ? info.targetActivity : info.name)
                     .asSubclass(Activity.class);
         } catch (ClassNotFoundException | NullPointerException | android.content.pm.PackageManager.NameNotFoundException e) {
-            if (HostInstallIntents.handle(intent, wantsResult ? stack.peek().get() : null)) return;  // the package installer's activities are the hub's
-            if (HostVpnIntents.handle(intent, stack.peek().get(), wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
+            // the requester; none for the process's first launch (an app whose launcher activity cannot start: the stack is empty)
+            Activity top = stack.isEmpty() ? null : stack.peek().get();
+            if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
+            if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
             if (HostPortals.open(intent)) return;
-            if (HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, stack.peek().get())) return;
-            if (HostPortals.requestRole(intent, stack.peek().get(), wantsResult)) return;
-            if (HostPortals.notificationSettings(intent, stack.peek().get(), wantsResult)) return;
-            if (HostPortals.confirmCredential(intent, stack.peek().get(), wantsResult)) return;
+            if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
+            if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;
+            if (top != null && HostPortals.notificationSettings(intent, top, wantsResult)) return;
+            if (top != null && HostPortals.confirmCredential(intent, top, wantsResult)) return;
             // the Storage Access Framework pickers belong to the installed DocumentsUI (through the hub); the desktop's file dialog answers only when no installed app does
             // (a picker command of the user's, APKLAYER_PICKER, is the desktop's dialog by choice: it answers first)
             if (HostPortals.isPicker(intent) && System.getenv("APKLAYER_PICKER") == null && HubActivityClient.route(intent, wantsResult ? stack.peek().get() : null, intent)) return;
