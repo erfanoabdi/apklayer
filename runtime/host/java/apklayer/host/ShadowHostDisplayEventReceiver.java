@@ -9,7 +9,8 @@ import org.robolectric.util.ReflectionHelpers;
 
 /**
  * A scheduled vsync (a Choreographer of any thread) is delivered by the clock advance that passes it: the run loop learns when (LoopWake). The one
- * shared next-vsync time of ShadowChoreographer loses receivers when another one's vsync is delivered (patches/robolectric 0024).
+ * shared next-vsync time of ShadowChoreographer loses receivers when another one's vsync is delivered (patches/robolectric 0024). The main thread's
+ * waits for the compositor's frame callback (HostFrames) when the app has a window.
  */
 @Implements(value = DisplayEventReceiver.class, isInAndroidSdk = false)
 public class ShadowHostDisplayEventReceiver extends ShadowDisplayEventReceiver {
@@ -17,6 +18,14 @@ public class ShadowHostDisplayEventReceiver extends ShadowDisplayEventReceiver {
         ShadowDisplayEventReceiver.nativeScheduleVsync(ptr);
         NativeObjRegistry<?> receivers = ReflectionHelpers.getStaticField(ShadowDisplayEventReceiver.class, "nativeObjRegistry");
         long at = ReflectionHelpers.getField(receivers.getNativeObject(ptr), "vsyncAt");  // patches/robolectric 0024
-        if (at != 0) { android.os.Looper main = android.os.Looper.getMainLooper(); LoopWake.vsync(ptr, at, main == null || main.isCurrentThread()); }
+        if (at == 0) return;
+        android.os.Looper main = android.os.Looper.getMainLooper();
+        boolean mainThread = main == null || main.isCurrentThread();
+        LoopWake.vsync(ptr, mainThread ? HostFrames.schedule(ptr, at) : at, mainThread);
+    }
+
+    @Override protected void onVsync(long frameTimeNanos, int frame, Object vsyncEventData) {
+        HostFrames.delivered(ReflectionHelpers.getField(realReceiver, "mReceiverPtr"));
+        super.onVsync(frameTimeNanos, frame, vsyncEventData);
     }
 }

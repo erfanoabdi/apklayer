@@ -82,6 +82,8 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `-Dapklayer.perf`, `.runms`, `.debugkeys`, `.debugwheel`, `.runtimetrace`, `.rawtraces`, `.traceroots`, `.tracebind`, `.tracestart`, `.traceuncaught` (every exception reaching the default uncaught handler, printed before the app's own handler, which may end the process: Play services), `.threads`, `.tracewindows` | JVM-side traces and the run time of a test launch (through the `jvm-options` setting) |
 | `-Dapklayer.vsync.offmain=false` | a Java Choreographer on a looper other than main (Unity's) gets its vsync from the main run loop's clock advance again (default: the `apklayer-vsync-clock` thread delivers it at its time; LoopWake.java); through `APKLAYER_JOPTS` or the `jvm-options` setting |
 | `-Dapklayer.loop.precise=false` | the window run loop's sleep rounded up to whole milliseconds again (default: the end of the last millisecond is parked, so a Java Choreographer's vsync is not up to 1 ms late) |
+| `-Dapklayer.vsync.frames=false` | the main thread's Java Choreographer on the refresh-interval timer alone again (default: each frame waits for the shell's frame callback of the compositor, the timer only when none comes within two intervals; HostFrames.java). With `-Dapklayer.perf` the clock line counts compositor refreshes with 0/1/2+ Java frames and their phase, in both modes |
+| `-Dapklayer.input.batch=false` | every pointer move goes to the app at once again (default: moves between two frames reach it as one MotionEvent with history at the frame's input callback, as InputEventReceiver batches them; HostMotionBatch.java) |
 
 ## Test only
 
