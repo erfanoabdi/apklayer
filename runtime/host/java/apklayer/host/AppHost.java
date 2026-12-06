@@ -245,18 +245,20 @@ public final class AppHost implements Runnable {
     /**
      * Before Application.onCreate, as a device has them by then (bindApplication's configuration; HWUI starts its RenderThread at the first
      * activity): the shell's window is asked for, so its configure is usually there when onCreate returns, and HWUI loads the GPU driver while the
-     * app's code runs. Null when the app's ApplicationInfo is not bound yet or there is no shell: run() does both after onCreate as before.
+     * app's code runs. Null without the launch's package or a shell: run() does both after onCreate as before.
      */
-    private static ShellClient startBesideOnCreate() {
-        android.content.pm.ApplicationInfo info;
-        try {
-            info = org.robolectric.util.ReflectionHelpers.getField(org.robolectric.util.ReflectionHelpers.getField(RuntimeEnvironment.getActivityThread(), "mBoundApplication"), "appInfo");
-        } catch (RuntimeException notBound) {
-            return null;
+    private ShellClient startBesideOnCreate() {
+        // the Application (and Robolectric's bound ApplicationInfo with it) is created lazily by onCreate: the launch names the package, the APK its
+        // target SDK; apps from API 14 on are hardware accelerated unless their manifest says otherwise (then the preload is spent for nothing)
+        String pkg = System.getProperty("apklayer.package");
+        if (pkg == null || apk == null) return null;
+        int target = ApkSdk.target(apk.toFile());
+        if (target >= 14) {
+            android.content.pm.ApplicationInfo info = new android.content.pm.ApplicationInfo();
+            info.flags = android.content.pm.ApplicationInfo.FLAG_HARDWARE_ACCELERATED;
+            HostRendererPreload.start(info);
         }
-        if (info == null || info.packageName == null) return null;
-        HostRendererPreload.start(info);
-        ShellClient shell = ShellClient.connect(info.packageName);
+        ShellClient shell = ShellClient.connect(pkg);
         if (shell == null) return null;
         try {
             shell.createWindow(0, 0, null);
