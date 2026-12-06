@@ -107,7 +107,9 @@ void writeProviders(const std::string& file, const std::vector<ProviderConfig>& 
 // options: the backend's apklayer_<domain>_options, a line "key<TAB>default<TAB>kind" per option it takes (kind text or file), "" without
 // (read in this process: a constant string, nothing to start).
 // needs: its apklayer_<domain>_needs (what it needs on the host), "" without.
-int probe(const std::string& lib, const std::string& domain, std::string& options, std::string& refused, std::string& needs) {
+// A probe is started (its child forked) and finished (its answer collected) apart: several run at once (defaultChoices).
+struct Probe { pid_t pid = -1; };
+Probe startProbe(const std::string& lib, const std::string& domain, std::string& options, std::string& refused, std::string& needs) {
     options.clear();
     refused.clear();
     needs.clear();
@@ -117,7 +119,7 @@ int probe(const std::string& lib, const std::string& domain, std::string& option
         if (auto declared = static_cast<const char*>(dlsym(handle, ("apklayer_" + domain + "_needs").c_str()))) needs = declared;
         // not dlclose'd before the fork below? The child loads it again: a constructor of the library runs only there
         dlclose(handle);
-        if (!refused.empty()) return INT32_MIN;
+        if (!refused.empty()) return {};
     }
     pid_t pid = fork();
     if (pid == 0) {
@@ -127,9 +129,17 @@ int probe(const std::string& lib, const std::string& domain, std::string& option
         int q = fn();
         _exit(q < 0 ? 0 : 1 + (q > 253 ? 253 : q));  // exit status: 0 unusable, 1 + quality, 255 unloadable
     }
+    return {pid};
+}
+
+int finishProbe(const Probe& p) {
     int st = 0;
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) == 255) return INT32_MIN;
+    if (p.pid < 0 || waitpid(p.pid, &st, 0) != p.pid || !WIFEXITED(st) || WEXITSTATUS(st) == 255) return INT32_MIN;
     return WEXITSTATUS(st) == 0 ? -1 : WEXITSTATUS(st) - 1;
+}
+
+int probe(const std::string& lib, const std::string& domain, std::string& options, std::string& refused, std::string& needs) {
+    return finishProbe(startProbe(lib, domain, options, refused, needs));
 }
 
 // a domain's backends in the plugin dirs: name -> library (the first of a name)
@@ -177,17 +187,29 @@ std::vector<Candidate> candidates(const Layout& l, const Domain& d) {
 
 // the choice for a domain providers.toml does not name: the device's HAL when it works, else the staged backend with the highest probe()
 // above 0, else the stack's own; "" when there is none (the domain stays off)
-std::string defaultChoice(const Layout& l, const Domain& d) {
-    if (deviceWorks(l, d)) return "device";
-    std::string best;
-    int bestQuality = 0;
-    for (const auto& [name, lib] : backends(l, d.name)) {
-        std::string unusedOptions, unusedRefusal, unusedNeeds;
-        int q = probe(lib, d.name, unusedOptions, unusedRefusal, unusedNeeds);
-        if (q > bestQuality) best = name, bestQuality = q;
+// of several domains at once: every backend's probe runs beside the others' (the stack's start waits for the slowest, not for their sum)
+std::vector<std::string> defaultChoices(const Layout& l, const std::vector<const Domain*>& domains) {
+    struct Running { size_t domain; std::string name; Probe probe; };
+    std::vector<Running> running;
+    std::vector<std::string> best(domains.size());
+    std::vector<int> bestQuality(domains.size(), 0);
+    std::vector<bool> device(domains.size());
+    for (size_t i = 0; i < domains.size(); i++) {
+        if ((device[i] = deviceWorks(l, *domains[i]))) continue;
+        for (const auto& [name, lib] : backends(l, domains[i]->name)) {
+            std::string unusedOptions, unusedRefusal, unusedNeeds;
+            running.push_back({i, name, startProbe(lib, domains[i]->name, unusedOptions, unusedRefusal, unusedNeeds)});
+        }
     }
-    return best.empty() && d.own ? "apklayer" : best;
+    for (const Running& r : running)  // in start order: of equal qualities the first backend wins, as one probe after the other
+        if (int q = finishProbe(r.probe); q > bestQuality[r.domain]) best[r.domain] = r.name, bestQuality[r.domain] = q;
+    for (size_t i = 0; i < domains.size(); i++)
+        if (device[i]) best[i] = "device";
+        else if (best[i].empty() && domains[i]->own) best[i] = "apklayer";
+    return best;
 }
+
+std::string defaultChoice(const Layout& l, const Domain& d) { return defaultChoices(l, {&d})[0]; }
 
 const ProviderConfig* named(const std::vector<ProviderConfig>& configs, const std::string& domain) {
     for (const ProviderConfig& c : configs) if (c.domain == domain) return &c;
@@ -232,11 +254,13 @@ std::vector<ProviderConfig> readProviders(const std::string& file) {
 std::vector<ProviderService> providerServices(const Layout& l, const Instance& inst) {
     std::vector<ProviderService> services;
     std::vector<ProviderConfig> configs = readProviders(providersFile(inst));
-    for (const Domain& d : kDomains) {  // a domain the file does not name: the best this host has, if any (docs/history/PLAN-2026-11-10.md, providers 3)
-        if (!d.front || named(configs, d.name)) continue;
-        std::string choice = defaultChoice(l, d);
-        if (choice == "device") configs.push_back({d.name, "device", "", {}});
-        else if (!choice.empty()) configs.push_back({d.name, "apklayer", choice, {}});
+    std::vector<const Domain*> unnamed;  // a domain the file does not name: the best this host has, if any (docs/history/PLAN-2026-11-10.md, providers 3)
+    for (const Domain& d : kDomains)
+        if (d.front && !named(configs, d.name)) unnamed.push_back(&d);
+    std::vector<std::string> choices = defaultChoices(l, unnamed);
+    for (size_t i = 0; i < unnamed.size(); i++) {
+        if (choices[i] == "device") configs.push_back({unnamed[i]->name, "device", "", {}});
+        else if (!choices[i].empty()) configs.push_back({unnamed[i]->name, "apklayer", choices[i], {}});
     }
     for (const ProviderConfig& c : configs) {
         const Domain* d = findDomain(c.domain);
