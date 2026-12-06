@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -24,6 +25,24 @@ const char *apklayer_proc_status_line(const char *line);
 int apklayer_proc_parent_is_host_tool(long pid);
 int apklayer_proc_foreign_environment(long pid);
 const char *apklayer_proc_map_name(const char *host, char *out, size_t size);
+int apklayer_proc_in_btload(void);
+
+/* apklayer patch (perf4 paths): glibc's syscall() past the preload's wrapper, looked up once (dlsym per call took the loader lock: every getdents64 of a
+ * translated app, every served view); APKLAYER_PROC_VIEW read once at load (a getenv per open walked environ while another thread's setenv may move it) */
+static long (*raw_syscall_fn)(long, ...);
+static int host_view_env;
+__attribute__((constructor)) static void proc_view_init(void)
+{
+    raw_syscall_fn = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall");
+    const char *v = getenv("APKLAYER_PROC_VIEW");
+    host_view_env = v && !strcmp(v, "host");
+}
+static long (*real_syscall(void))(long, ...)
+{
+    long (*raw)(long, ...) = __atomic_load_n(&raw_syscall_fn, __ATOMIC_RELAXED);
+    if (!raw) { raw = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"); __atomic_store_n(&raw_syscall_fn, raw, __ATOMIC_RELAXED); }
+    return raw;
+}
 
 static int proc_file_kind(const char *leaf)
 {
@@ -45,17 +64,48 @@ static int proc_file_kind(const char *leaf)
 /* Resolve the opened file, so relative openat, symlinks and per-thread spellings share one check. *tid: the thread the file describes
  * (/proc/<tid>/... too). A file of another process sets *foreign to its pid and returns its kind (0 for an own file). */
 static const char *jdk_root(void);
+static int jdk_published(void);
+
+/* apklayer patch (perf4 paths): whether the open file `fd` can be one proc_file_of names: a file of procfs, the process's executable or the JDK's bin/java
+ * (kind 11). One fstat (no path walk) in place of the readlink of /proc/self/fd/N that every open of an app process paid (an open cost twice the raw one).
+ * The ids of /proc, /proc/self/exe and the JDK's java are read once; 1 (the full check) when one of them cannot be read. */
+static struct file_id { int known; dev_t dev; ino_t ino; } proc_id, exe_id, java_id;
+static int file_id(struct file_id *id, const char *path)
+{
+    if (!__atomic_load_n(&id->known, __ATOMIC_ACQUIRE)) {
+        struct stat st;
+        if (real_syscall()(SYS_newfstatat, AT_FDCWD, path, &st, 0)) return 0;
+        id->dev = st.st_dev; id->ino = st.st_ino;
+        __atomic_store_n(&id->known, 1, __ATOMIC_RELEASE);
+    }
+    return 1;
+}
+static int may_be_view(int fd)
+{
+    struct stat st;
+    int saved = errno;
+    if (real_syscall()(SYS_fstat, fd, &st) || !file_id(&proc_id, "/proc") || !file_id(&exe_id, "/proc/self/exe")) { errno = saved; return 1; }
+    if (st.st_dev == proc_id.dev || (st.st_dev == exe_id.dev && st.st_ino == exe_id.ino)) return 1;
+    if (!S_ISREG(st.st_mode) || !jdk_published()) return 0;  /* the JDK's java: a regular file, and only once the root is known (no maps read here) */
+    char java[PATH_MAX];
+    const char *jdk = jdk_root();
+    if (strlen(jdk) + 10 > sizeof java) { errno = saved; return 1; }
+    memcpy(java, jdk, strlen(jdk)); strcpy(java + strlen(jdk), "/bin/java");
+    int known = file_id(&java_id, java);
+    errno = saved;
+    return !known || (st.st_dev == java_id.dev && st.st_ino == java_id.ino);
+}
+
 static int proc_file_of(int fd, long *tid, long *foreign)
 {
     char link[64], path[PATH_MAX], task[80];
+    long (*raw)(long, ...) = real_syscall();
+    *foreign = 0;
+    if (!may_be_view(fd)) return 0;
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     /* the kernel's own link text, by the real syscall: this runs after every read-only open, and the preload's readlink wrapper judged the fd link as an app path
      * (a magic link: realpath, one readlink per component of the target: 24 syscalls per open) and projected a JDK target (bin/java never matched below) */
-    static long (*real)(long, ...);
-    long (*raw)(long, ...) = __atomic_load_n(&real, __ATOMIC_RELAXED);
-    if (!raw) { raw = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"); __atomic_store_n(&real, raw, __ATOMIC_RELAXED); }
     ssize_t n = raw(SYS_readlinkat, AT_FDCWD, link, path, sizeof path - 1);
-    *foreign = 0;
     if (n < 0) return 0;
     path[n] = 0;
     if (n > 9 && !strcmp(path + n - 9, "/bin/java")) {  /* the JDK's java: what /proc/self/exe opens (its link reads app_process64, proc_task.c) */
@@ -69,7 +119,7 @@ static int proc_file_of(int fd, long *tid, long *foreign)
     if (sscanf(path, "/proc/%lu/%15s%n", &pid, leaf, &end) == 2 && end && !path[end] && (!strchr(leaf, '/') || !strcmp(leaf, "attr/current"))) {
         snprintf(task, sizeof task, "/proc/self/task/%lu", pid);
         *tid = (long)pid;
-        if (access(task, F_OK) == 0) return proc_file_kind(leaf);
+        if (raw(SYS_faccessat, AT_FDCWD, task, F_OK, 0) == 0) return proc_file_kind(leaf);  /* the kernel's (access() is the path layer's wrapper) */
         *foreign = (long)pid;
         return proc_file_kind(leaf);
     }
@@ -90,21 +140,25 @@ static int own_proc_file(int fd)
 
 static int app_proc_view(void)
 {
-    const char *view = getenv("APKLAYER_PROC_VIEW");
-    return apklayer_own_data_env() && (!view || strcmp(view, "host"));
+    return apklayer_own_data_env() && !host_view_env;
 }
 
 /* JVM libraries live for the process lifetime; cache only a discovered root, never a failed lookup. One cache for the process: a per-thread one made every new
  * thread read the maps again, up to libjvm's line near their end (1 ms with 3000 mappings). No lock (wrappers and signal handlers come here): until the root is
  * published a thread reads the maps into its own buffer, and the first to find it publishes. */
+static int jdk_state;  /* 0 unknown, 1 being written, 2 published */
+/* apklayer patch (perf4 paths): the root the maps view being made found ("" for none), for the map names of its lines: in a process without a JVM (btload, a
+ * guest's program) each line's name read the whole maps again (a failed lookup is not cached), O(lines^2) */
+static __thread const char *jdk_hint;
+static int jdk_published(void) { return __atomic_load_n(&jdk_state, __ATOMIC_ACQUIRE) == 2; }
 static const char *jdk_root(void)
 {
     static char shared[PATH_MAX];
-    static int state;  /* 0 unknown, 1 being written, 2 published */
-    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return shared;
+    if (__atomic_load_n(&jdk_state, __ATOMIC_ACQUIRE) == 2) return shared;
+    if (jdk_hint) return jdk_hint;
     static __thread char root[PATH_MAX];
     if (root[0]) return root;
-    long (*raw)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+    long (*raw)(long, ...) = real_syscall();
     int fd = raw(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
     FILE *maps = fd < 0 ? NULL : fdopen(fd, "r");
     if (!maps) { if (fd >= 0) close(fd); return root; }
@@ -118,9 +172,9 @@ static const char *jdk_root(void)
     }
     free(line); fclose(maps);
     int unknown = 0;
-    if (root[0] && __atomic_compare_exchange_n(&state, &unknown, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (root[0] && __atomic_compare_exchange_n(&jdk_state, &unknown, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         strcpy(shared, root);
-        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&jdk_state, 2, __ATOMIC_RELEASE);
     }
     return root;
 }
@@ -157,16 +211,18 @@ int apklayer_proc_map_dir(int fd)
 /* Used by the shared path layer as well as readdir/getdents, including relative and symlink aliases. */
 int apklayer_proc_map_hidden(int dirfd, const char *path)
 {
-    if (!path || !app_proc_view()) return 0;
+    if (!path) return 0;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
+    /* apklayer patch (perf4 paths): a map_files name is "<hex>-<hex>"; every path call and readdir entry comes here, sscanf only for such a name */
+    if (!((*base >= '0' && *base <= '9') || (*base >= 'a' && *base <= 'f')) || !strchr(base, '-') || !app_proc_view()) return 0;
     int saved = errno;
     unsigned long start, end; int consumed = 0;
     int parsed = sscanf(base, "%lx-%lx%n", &start, &end, &consumed);
     errno = saved;
     if (parsed != 2 || !consumed || base[consumed] || start >= end) return 0;
     int parent = dirfd, owned = -1, hidden = 0;
-    long (*raw)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+    long (*raw)(long, ...) = real_syscall();
     if (base != path) {
         size_t len = base - path;
         if (len >= PATH_MAX) return 0;
@@ -212,7 +268,7 @@ static void numa_line(FILE *out, const char *line)
 /* Replace only a successfully opened readable proc file; keep its descriptor and close-on-exec flag. */
 static int proc_replace(int fd, int cloexec, const char *name, const char *text, size_t size)
 {
-    long (*raw)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+    long (*raw)(long, ...) = real_syscall();
     int out = raw(SYS_memfd_create, name, 1 /* MFD_CLOEXEC */), result = -1;
     if (out < 0) return -1;
     for (size_t at = 0; at < size;) {
@@ -365,21 +421,23 @@ static int task_filter(int fd, int cloexec, int kind, long tid, long foreign)
     int result = fd;
     if (kind == 7) {
         text[strcspn(text, "\n")] = 0;
-        int n = snprintf(out, sizeof out, "%s\n", apklayer_proc_thread_name(tid, text, name));
-        result = proc_replace(fd, cloexec, "comm", out, (size_t)n);
+        const char *shown = apklayer_proc_thread_name(tid, text, name);
+        int n = snprintf(out, sizeof out, "%s\n", shown);
+        if (strcmp(shown, text)) result = proc_replace(fd, cloexec, "comm", out, (size_t)n);  /* apklayer patch (perf4 paths): the kernel's file when the name stays (slurp_fd preads) */
     } else if (kind == 8) {  /* pid (comm) state ...: comm may hold ')' itself, so up to the last one */
         char *open_paren = strchr(text, '('), *close_paren = strrchr(text, ')');
         if (open_paren && close_paren && close_paren > open_paren) {
             char real[64], *joined = NULL;
             snprintf(real, sizeof real, "%.*s", (int)(close_paren - open_paren - 1), open_paren + 1);
-            int n = asprintf(&joined, "%.*s(%s%s", (int)(open_paren - text), text, apklayer_proc_thread_name(tid, real, name), close_paren);
+            const char *shown = apklayer_proc_thread_name(tid, real, name);
+            int n = strcmp(shown, real) ? asprintf(&joined, "%.*s(%s%s", (int)(open_paren - text), text, shown, close_paren) : -1;  /* perf4 paths: kept when the name stays */
             if (n >= 0) result = proc_replace(fd, cloexec, "stat", joined, (size_t)n);
             free(joined);
         }
     } else if (kind == 9) {
         int n = apklayer_proc_cgroup(out, sizeof out, getpid());
         result = proc_replace(fd, cloexec, "cgroup", out, (size_t)n);
-    } else if (kind == 10 && dlsym(RTLD_DEFAULT, "apklayer_btload_program")) {  /* btload's moved arguments: no NUL padding after them */
+    } else if (kind == 10 && apklayer_proc_in_btload()) {  /* btload's moved arguments: no NUL padding after them */
         while (size > 1 && !text[size - 1] && !text[size - 2]) size--;
         result = proc_replace(fd, cloexec, "cmdline", text, size);
     }
@@ -413,8 +471,7 @@ size_t apklayer_app_process_elf(unsigned char *out)
 /* fd remains owned by the caller, including on failure. */
 static int proc_filter(int fd)
 {
-    const char *view = getenv("APKLAYER_PROC_VIEW");
-    if (fd < 0 || !apklayer_own_data_env() || (view && !strcmp(view, "host"))) return fd;
+    if (fd < 0 || !apklayer_own_data_env() || host_view_env) return fd;
     long tid = 0, foreign = 0;
     int kind = proc_file_of(fd, &tid, &foreign);
     if (!kind || kind == 3) return fd;
@@ -454,6 +511,7 @@ static int proc_filter(int fd)
         if (jvm) { size_t len = jvm - path; if (len < sizeof jdk) { memcpy(jdk, path, len); jdk[len] = 0; } break; }
     }
     if (ferror(in) || fseek(in, 0, SEEK_SET)) goto buffered;
+    if (kind == 1) jdk_hint = jdk;
     while (getline(&line, &cap, in) >= 0) {
         if (kind == 4) { numa_line(buffer, line); continue; }
         if (kind == 2) {
@@ -523,6 +581,7 @@ static int proc_filter(int fd)
 buffered:
     fclose(buffer);
 done:
+    jdk_hint = NULL;
     { int saved = errno; free(line); free(text); fclose(in); errno = saved; }
     return result;
 }
@@ -541,8 +600,11 @@ FILE *apklayer_proc_file(FILE *file)
 /* Same visibility predicate as readdir and the translator: a raw libc syscall must not expose extra PIDs. */
 long apklayer_proc_getdents64(int fd, void *buf, size_t count)
 {
-    long (*raw)(long, ...) = dlsym(RTLD_NEXT, "syscall");
-    int proc = apklayer_own_data_env() && apklayer_proc_is_dir(fd);
+    long (*raw)(long, ...) = real_syscall();
+    /* apklayer patch (perf4 paths): only a directory of procfs is filtered; one fstat tells the rest (two stats and a readlink per call before) */
+    struct stat st;
+    if (!apklayer_own_data_env() || (file_id(&proc_id, "/proc") && !raw(SYS_fstat, fd, &st) && st.st_dev != proc_id.dev)) return raw(SYS_getdents64, fd, buf, count);
+    int proc = apklayer_proc_is_dir(fd);
     int maps = apklayer_proc_map_dir(fd);
     int filter = proc || maps;
     for (;;) {
