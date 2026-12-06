@@ -516,15 +516,7 @@ final class HubDirectory extends Binder {
             }
             case HubProtocol.GET_PACKAGE -> {
                 caller(); String name = request.readString(); request.enforceNoDataAvail();
-                reply.writeNoException();
-                android.content.pm.PackageInfo info = packages.packageInfo(name);
-                reply.writeTypedObject(info, 0);
-                if (info != null) for (boolean services : new boolean[] {false, true}) {
-                    var filters = packages.filters(name, services);
-                    reply.writeInt(filters.size());
-                    for (var component : filters.entrySet()) { reply.writeString(component.getKey()); reply.writeTypedList(component.getValue()); }
-                }
-                return true;
+                reply.writeNoException(); packages.writePackage(name, reply); return true;
             }
             case HubProtocol.TOAST_SLOT -> {
                 caller(); long ms = request.readLong(); request.enforceNoDataAvail();
