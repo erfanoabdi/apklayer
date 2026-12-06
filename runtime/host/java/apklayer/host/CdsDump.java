@@ -100,7 +100,12 @@ final class CdsDump {
         for (String arg : args)
             if (!arg.startsWith("-XX:AOTMode=") && !arg.startsWith("-XX:AOTConfiguration=") && !arg.startsWith("-Dapklayer.cdsdump=")) cmd.add(arg);
         cmd.addAll(java.util.List.of("-cp", System.getProperty("java.class.path")));
-        new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        ProcessBuilder create = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        // not one of the instance's processes for `apklayer stop` (cli/stop.cpp finds them by these): a stop during the create (a test run's end) killed it, its
+        // log stayed, and the cache was never made again for this runtime (trainSpare's one attempt); it runs no app code, the instance's next start finds the cache
+        create.environment().remove("APKLAYER_INSTANCE");
+        create.environment().remove("APKLAYER_LOGS");
+        create.start();
         System.out.println("[apklayer] cds: training done (" + linked + " classes linked first), the JVM ends to write the AOT configuration");
         System.exit(0);
     }

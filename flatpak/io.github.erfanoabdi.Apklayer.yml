@@ -27,8 +27,9 @@ finish-args:
   - --system-talk-name=org.bluez
   - --system-talk-name=org.freedesktop.GeoClue2
   - --talk-name=org.freedesktop.Notifications
-  # the JDK apps run on (the openjdk25 extension's JRE, installed into /app/jre)
-  - --env=APKLAYER_NATIVE_JAVA=/app/jre/bin/java
+  # the JDK apps run on (the openjdk25 extension's full JDK, installed into /app/jdk): its jlink makes the runtime's JDK image (class data sharing,
+  # tools/release/jdk-image.sh); the extension's JRE (install.sh, /app/jre) has none, and every app JVM ran without CDS
+  - --env=APKLAYER_NATIVE_JAVA=/app/jdk/bin/java
 build-options:
   append-path: /usr/lib/sdk/openjdk25/bin
   env:
@@ -40,7 +41,7 @@ modules:
   - name: openjdk
     buildsystem: simple
     build-commands:
-      - /usr/lib/sdk/openjdk25/install.sh
+      - /usr/lib/sdk/openjdk25/installjdk.sh
 
   # bionic_translation's libbsd (the 26.08 SDK has neither); the same releases as rpm/sources
   - name: libmd
