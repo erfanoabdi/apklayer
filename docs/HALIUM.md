@@ -287,11 +287,11 @@ The Volla X23 runs Ubuntu Touch 24.04 (noble, glibc 2.39, arm64): the normal `ap
 Install (needs root once, as any deb on Ubuntu Touch; the rootfs is read-only and 4 GB with ~540 MB free):
 ```sh
 sudo mount -o remount,rw /
-sudo apt install ./apklayer_<version>_arm64.deb     # pulls openjdk-25-jre-headless (~200 MB); `sudo apt-get clean` afterwards
+sudo apt install ./apklayer_<version>_arm64.deb     # pulls openjdk-25-jdk-headless (jlink: the JDK image for class data sharing); `sudo apt-get clean` afterwards
 sudo mount -o remount,ro /
 ```
 The rootfs is `/dev/mapper/system_a`: an OTA update replaces it, and the deb (with its Java) must be installed again; `/home` is separate and keeps the
-runtime, the apps and their data. Without the Java dependency (`dpkg -i --ignore-depends=openjdk-25-jre-headless`, as on the test phone) name a Java 25 with
+runtime, the apps and their data. Without the Java dependency (`dpkg -i --ignore-depends=openjdk-25-jdk-headless`, as on the test phone) name a Java 25 with
 `apklayer config set java <jdk>/bin/java`; `apklayer setup` says when there is none.
 
 What needs root, and where it happens (nothing at runtime):
