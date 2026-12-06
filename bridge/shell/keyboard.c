@@ -195,6 +195,7 @@ long long now_ms(void)
 /* Sends one xkb-translated key event to the focused window. evdev = Linux key code. */
 void key_event(uint32_t evdev, int down)
 {
+    pointer_motion_flush();  /* a waiting pointer motion goes before the key */
     if (!keyboard_focus) return;
     if (!xkb_state) { send_input(keyboard_focus, EV_KEY, (int32_t)evdev, down); return; }
     xkb_keycode_t kc = evdev + 8; /* evdev -> xkb keycode */

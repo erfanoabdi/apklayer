@@ -106,6 +106,7 @@ int main(int argc, char **argv)
             pfd[n++] = (struct pollfd){ .fd = clients[i].fd, .events = (short)(POLLIN | (clients[i].pend_len ? POLLOUT : 0)) };
         }
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
+        { int pt = pointer_motion_timeout(); if (pt >= 0 && (timeout < 0 || pt < timeout)) timeout = pt; }  /* a coalesced pointer motion waits for the frame's end */
         if (repeat_key >= 0) {
             long long wait = repeat_next_ms - now_ms();
             if (timeout < 0 || wait < timeout) timeout = wait > 0 ? (int)wait : 0;
@@ -121,6 +122,7 @@ int main(int argc, char **argv)
         }
         wl_display_dispatch_pending(display);
         sharpen_win_poll();
+        pointer_motion_due();
         clipboard_dispatch(pfd + 2);
         maliit_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + MALIIT_FDS);

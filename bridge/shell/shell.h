@@ -306,6 +306,9 @@ long long now_ms(void);  /* keyboard.c */
 void perf_turn_begin(void);  /* perf.c: APKLAYER_SHELL_PERF=1 */
 void perf_turn_end(void);
 void perf_motion(int sent);
+void pointer_motion_flush(void);  /* pointer.c: the coalesced pointer motion that waits, sent now */
+int pointer_motion_timeout(void);
+void pointer_motion_due(void);
 double perf_now(void);
 void perf_filter(double t0);  /* the render filter's main-thread time of one frame since perf_now() */  /* a pointer motion arrived (0) / went to an app (1) */
 void key_event(uint32_t evdev, int down);  /* keyboard.c */
