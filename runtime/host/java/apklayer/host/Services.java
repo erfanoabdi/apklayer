@@ -53,8 +53,34 @@ public final class Services {
     /** An onStartCommand runs (main thread). */
     private static boolean delivering;
     private static final java.util.ArrayDeque<Runnable> DEFERRED = new java.util.ArrayDeque<>();
+    /**
+     * Application.onCreate has returned (ShadowHostInstrumentation). Before that a start waits in BEFORE_APPLICATION, as Android creates services only
+     * after bindApplication: created inline, ServiceController.create idles the main looper, a queued receiver's handleReceiver makes a second
+     * Application under the first one's attachBaseContext (Play services' first start regenerates its module config there and starts services: its
+     * GmsApplication constructor throws, the process dies, and device check-in with it).
+     */
+    private static volatile boolean applicationReady;
+    private static final java.util.ArrayDeque<Runnable> BEFORE_APPLICATION = new java.util.ArrayDeque<>();  // guarded by itself (the lazy Application may be made off the main thread)
 
     private Services() {}
+
+    /** Application.onCreate returned: the starts made before it are delivered on the main thread, each as its own message. */
+    static void applicationCreated() {
+        java.util.List<Runnable> held;
+        synchronized (BEFORE_APPLICATION) {
+            if (applicationReady) return;
+            applicationReady = true;
+            held = new java.util.ArrayList<>(BEFORE_APPLICATION);
+            BEFORE_APPLICATION.clear();
+        }
+        for (Runnable start : held) new Handler(Looper.getMainLooper()).post(() -> later(start));
+    }
+
+    /** A posted start (main thread): after the Application, and after a service being created. */
+    private static void later(Runnable start) {
+        synchronized (BEFORE_APPLICATION) { if (!applicationReady) { BEFORE_APPLICATION.add(start); return; } }
+        if (creating) DEFERRED.add(start); else start.run();
+    }
 
     /** When a service was last started, bound, unbound or destroyed here: a process's use of itself (ComponentHost). */
     static volatile long touched = System.nanoTime();
@@ -218,15 +244,16 @@ public final class Services {
     public static ComponentName startService(Context ctx, Intent intent) {
         ComponentName cn = resolve(ctx, intent);
         if (cn == null) return ctx.startService(intent);
-        if (Looper.myLooper() != Looper.getMainLooper() || delivering) {
+        if (Looper.myLooper() != Looper.getMainLooper() || delivering || !applicationReady) {
             // Android's startService returns before onCreate runs: a caller that holds a lock the service's onCreate takes (WorkManager's
             // Processor starting SystemForegroundService) would otherwise deadlock with the main thread. A start from inside onStartCommand
-            // is posted too: delivered inline, Play Integrity's start of itself recursed until StackOverflowError
+            // is posted too: delivered inline, Play Integrity's start of itself recursed until StackOverflowError. One made before the
+            // Application exists waits for it (applicationReady).
             Runnable start = () -> {
                 try { deliver(cn, intent, intent); }
                 catch (ClassNotFoundException e) { System.out.println("[apklayer] service class missing: " + cn); }
             };
-            new Handler(Looper.getMainLooper()).post(() -> { if (creating) DEFERRED.add(start); else start.run(); });
+            new Handler(Looper.getMainLooper()).post(() -> later(start));
             return cn;
         }
         if (creating) {  // a start from inside a service's creation (its factory, its onCreate): later, as Android's startService returns at once

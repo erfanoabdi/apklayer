@@ -19,7 +19,7 @@ public class ShadowHostInstrumentation extends ShadowInstrumentation {
     protected void callApplicationOnCreate(Application app) {
         // as Android's bindApplication: the system's and other apps' providers (Settings among them) answer from Application.onCreate on
         // the hub's own package (HubHost) attaches and creates its providers once the hub is published
-        if (HubHost.booting) { Shadow.directlyOn(real, "android.app.Instrumentation", "callApplicationOnCreate", org.robolectric.util.ReflectionHelpers.ClassParameter.from(Application.class, app)); return; }
+        if (HubHost.booting) { Shadow.directlyOn(real, "android.app.Instrumentation", "callApplicationOnCreate", org.robolectric.util.ReflectionHelpers.ClassParameter.from(Application.class, app)); Services.applicationCreated(); return; }
         if (System.getProperty("apklayer.package") != null && !AppEnvironment.installing) {
             HubClient.attach(app);
             HubClient.applySettingsBeforeOnCreate();  // the desktop's locale and night mode before the app's onCreate, as bindApplication's configuration
@@ -36,6 +36,7 @@ public class ShadowHostInstrumentation extends ShadowInstrumentation {
             AppEnvironment.installProviders(app);
         }
         Shadow.directlyOn(real, "android.app.Instrumentation", "callApplicationOnCreate", org.robolectric.util.ReflectionHelpers.ClassParameter.from(Application.class, app));
+        Services.applicationCreated();  // the services started before now (attachBaseContext, onCreate) are created after it, as on Android
     }
 
     /**
