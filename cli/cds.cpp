@@ -2,6 +2,7 @@
 
 #include "apps.h"
 #include "env.h"
+#include "sandbox.h"
 
 #include <fcntl.h>
 #include <glob.h>
@@ -82,7 +83,12 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
     size_t ver = rel.find("JAVA_VERSION=\"");
     bool aot = ver != std::string::npos && atoi(rel.c_str() + ver + 14) >= 25 && getenvOr("APKLAYER_AOT", "") != "off";
     snprintf(name, sizeof name, aot ? "%016zx.aot" : "%016zx.jsa", std::hash<std::string>{}(key));
-    std::string jsa = join(inst.stateDir, std::string("cds/") + name);
+    // one archive per runtime and JDK (the key) for all instances, in the cache home: per instance it was 135 MB each and every new instance trained
+    // and dumped again (~500 MB written). The dump's own rules keep the directory to the current key's file (CdsDump: an older archive goes once a new
+    // one is made; the create step removes the other .aot files) and serialize instances (its dump.lock). A sandboxed JVM keeps the instance's
+    // directory: only the instance's own trees are in its view (cli/sandbox.cpp)
+    std::string dir = sandboxOn() ? join(inst.stateDir, "cds") : join(getenvOr("XDG_CACHE_HOME", join(homeDir(), ".cache")), "apklayer/cds");
+    std::string jsa = join(dir, name);
     const bool hasArchive = exists(jsa);
     bool preferArchiveAddress = !aot && hasArchive;
 #if defined(__x86_64__)

@@ -11,6 +11,7 @@ cd "$(dirname "$0")/../.."
 pkg="$1" marker="${2:-}"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/${APKLAYER_INSTANCE:-default}"
 out="$state/cds-run"
+cds="${XDG_CACHE_HOME:-$HOME/.cache}/apklayer/cds"  # shared by the instances (cli/cds.cpp cdsArgs; the instance's own under the sandbox)
 native="${APKLAYER_NATIVE:-inst/lib/apklayer/native}"
 ext=jsa
 grep -q 'JAVA_VERSION="\(2[5-9]\|[3-9][0-9]\)' "$native/jdk/release" 2> /dev/null && [ "${APKLAYER_AOT:-}" != off ] && ext=aot
@@ -19,7 +20,7 @@ fail() { echo "FAIL cds-dump: $1"; bin/apklayer stop; exit 1; }
 await_create() { for p in $(pgrep -f '[A]OTMode=create'); do tail --pid="$p" -f /dev/null; done; }
 bin/apklayer stop
 await_create
-rm -rf "$state/cds" "$state"/cds-dump-*.log "$state"/cds-load-*.log
+rm -rf "$cds" "$state/cds" "$state"/cds-dump-*.log "$state"/cds-load-*.log
 if [ $ext = aot ]; then
     # (1+2) no launch trains: the idle spare (the one started after a launch) records, links its classes and ends; a detached JVM creates the cache.
     # The holder's end (its spare JVM's end) is waited for on its pid, as is the create JVM
@@ -29,16 +30,16 @@ if [ $ext = aot ]; then
     await_create; bin/apklayer stop
     grep -aq "cds: training done" "$state/app-spare.log" || { tail -5 "$state/app-spare.log"; fail "the idle spare did not reach its training end"; }
     grep -aq "SIGSEGV\|A fatal error" "$state/app-spare.log" && fail "the spare crashed in its training"
-    ls "$state"/cds/*.aot > /dev/null 2>&1 || { tail -5 "$state"/cds/*.aot.log 2> /dev/null; fail "no AOT cache after the spare's training"; }
+    ls "$cds"/*.aot > /dev/null 2>&1 || { tail -5 "$cds"/*.aot.log 2> /dev/null; fail "no AOT cache after the spare's training"; }
     echo "(trained by the idle spare)"
 else
 # (1) runms counts from the first activity; the dump starts 3 s after it and takes 2-3 s (Parallels: the native exit ends HotSpot's write)
 APKLAYER_JOPTS="-Dapklayer.runms=4500 $APKLAYER_EXTRA_JOPTS" bin/apklayer run "$pkg" > "$out.1" 2>&1
 await_create  # before the stop: it ends the create JVM too
 bin/apklayer stop
-if ls "$state"/cds/*.jsa > /dev/null 2>&1; then
+if ls "$cds"/*.jsa > /dev/null 2>&1; then
     grep -aq "cds: archive .* written" "$out.1" || fail "an archive kept from a dump its JVM's end interrupted"
-    echo "(the dump finished before the app ended: kept)"; rm -f "$state"/cds/*.jsa
+    echo "(the dump finished before the app ended: kept)"; rm -f "$cds"/*.jsa
 fi
 # (2)
 APKLAYER_JOPTS="-Dapklayer.runms=12000 -Xlog:cds+class=debug:file=$state/cds-dump-%p.log $APKLAYER_EXTRA_JOPTS" bin/apklayer run "$pkg" > "$out.2" 2>&1
@@ -47,8 +48,8 @@ bin/apklayer stop
 grep -a "cds: " "$out.2"
 [ -z "$marker" ] || grep -aqF -- "$marker" "$out.2" || fail "no '$marker' in the first full launch"
 fi
-ls "$state"/cds/*."$ext" > /dev/null 2>&1 || fail "no archive after a full first launch"
-ls "$state"/cds/*.tmp* "$state"/cds/*.aotconf* > /dev/null 2>&1 && fail "an interrupted dump's file left beside the archive"
+ls "$cds"/*."$ext" > /dev/null 2>&1 || fail "no archive after a full first launch"
+ls "$cds"/*.tmp* "$cds"/*.aotconf* > /dev/null 2>&1 && fail "an interrupted dump's file left beside the archive"
 unlinked=$(cat "$state"/cds-dump-*.log 2> /dev/null | grep -ac "unreg .*unlinked")
 rm -f "$state"/cds-dump-*.log
 [ "$unlinked" = 0 ] || fail "$unlinked unlinked custom-loader classes in the archive"
@@ -62,7 +63,7 @@ n=$(cat "$state"/cds-load-*.log | grep -ac "source: shared objects file")
 rm -f "$state"/cds-load-*.log
 [ "$n" -gt 3000 ] || fail "a launch on the archive took only $n classes from it"
 # (4) garbage where the archive is: the JVM runs without it (-Xshare:auto, AOTMode auto)
-for f in "$state"/cds/*."$ext"; do rm -f "$f"; head -c 4096 /dev/urandom > "$f"; done
+for f in "$cds"/*."$ext"; do rm -f "$f"; head -c 4096 /dev/urandom > "$f"; done
 APKLAYER_JOPTS="-Dapklayer.runms=5000 $APKLAYER_EXTRA_JOPTS" bin/apklayer run "$pkg" > "$out.4" 2>&1
 bin/apklayer stop
 grep -aq "SIGSEGV\|A fatal error" "$out.4" && fail "the JVM crashed on a garbage archive"
