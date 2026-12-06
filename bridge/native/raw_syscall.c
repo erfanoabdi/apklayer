@@ -1,5 +1,5 @@
-/* Raw syscalls of guest code on native arm64 (docs/PLAN.md "Raw syscalls of guest code", PATCHES: bionic_translation 0074).
- * An `svc #0` in a library the bionic linker loaded (an app's anti-tamper code, a Go runtime, a static libc) reaches the kernel past every
+/* Raw syscalls of guest code on native arm64 and native x86_64 (docs/PLAN.md "Raw syscalls of guest code", PATCHES: bionic_translation 0074).
+ * An `svc #0` (x86_64: `syscall`) in a library the bionic linker loaded (an app's anti-tamper code, a Go runtime, a static libc) reaches the kernel past every
  * view the libc wrappers and the path layer give: it saw the desktop uid and the JVM in /proc/self/maps. The bionic linker places the
  * libraries it loads in one 4 GiB window (apklayer_guest_window_take, below); one seccomp-bpf filter turns the few syscalls that carry
  * identity into SIGSYS when the instruction pointer is in that window, and the handler answers them through the views the libc path has
@@ -7,8 +7,10 @@
  * is outside the window: the filter costs it one compare. mkdirat/unlinkat/bind/connect/inotify_add_watch (a Go runtime's, at /data/data/<pkg>) are answered
  * by a handler that uses no libc at all (fast_syscall below): the libc-based handler corrupts a Go thread's state ("systemstack called from unexpected
  * goroutine" after an openat of /proc/sys/net/core/somaxconn, so /proc/sys opens are fast too), and a thread that waits for a supervisor (seccomp user
- * notification was tried) makes Go's scheduler take its processor away ("stoplockedm: inconsistent locking"). Only the app process (APKLAYER_OWN_DATA) gets the window; x86_64 hosts translate
- * guest code, whose syscalls the translator already sees. APKLAYER_RAW_SYSCALL_VIEW=off turns it off. */
+ * notification was tried) makes Go's scheduler take its processor away ("stoplockedm: inconsistent locking"). Only the app process (APKLAYER_OWN_DATA) gets the window. On x86_64 it is the native
+ * route's (an app's x86_64 libraries; PairIP reads /proc/self/maps, status and map_files through its own `syscall` instruction): translated arm64 code
+ * (BERBERIS_FLAGS, the native bridge) makes its syscalls through the translator's host libc, which the path layer already sees, so the translator's
+ * own library gets no window address. APKLAYER_RAW_SYSCALL_VIEW=off turns it off. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -29,7 +31,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -38,7 +40,30 @@
 #define SYS_SECCOMP 1  /* si_code of a seccomp trap (asm-generic/siginfo.h) */
 #endif
 #ifndef __NR_statx
+#if defined(__aarch64__)
 #define __NR_statx 291  /* arm64's number; Sailfish OS 5.0's kernel headers (3.18) lack it */
+#else
+#define __NR_statx 332
+#endif
+#endif
+
+/* The trapped syscall in the signal frame: its number, arguments and result register, the owner ids' place in the kernel's struct stat, the size of the
+ * kernel's struct sigaction (x86_64 has sa_restorer) */
+#if defined(__aarch64__)
+#define GUEST_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#define UC_NR(uc) ((long)(uc)->uc_mcontext.regs[8])
+#define UC_ARG(uc, i) ((long)(uc)->uc_mcontext.regs[i])
+#define UC_SET_RESULT(uc, v) ((uc)->uc_mcontext.regs[0] = (unsigned long)(v))
+#define STAT_UID_OFFSET 24
+#define KERNEL_SIGACTION_WORDS 3
+#else
+#define GUEST_AUDIT_ARCH AUDIT_ARCH_X86_64
+static const int uc_arg_reg[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9 };
+#define UC_NR(uc) ((long)(uc)->uc_mcontext.gregs[REG_RAX])  /* a seccomp trap rolls rax back to the number (syscall_rollback) */
+#define UC_ARG(uc, i) ((long)(uc)->uc_mcontext.gregs[uc_arg_reg[i]])
+#define UC_SET_RESULT(uc, v) ((uc)->uc_mcontext.gregs[REG_RAX] = (greg_t)(v))
+#define STAT_UID_OFFSET 28
+#define KERNEL_SIGACTION_WORDS 4
 #endif
 #define WINDOW_SIZE (1UL << 32)
 #define REAL(name) ({ static void *f_; if (!f_) f_ = dlsym(RTLD_NEXT, #name); f_; })
@@ -96,8 +121,8 @@ static long guest_syscall(long nr, const long a[6])
                 unsigned *o = (unsigned *)((char *)a[4] + 20);
                 if (o[0] == host) o[0] = (unsigned)uid;
                 if (o[1] == host) o[1] = (unsigned)uid;
-            } else {  /* arm64 struct stat: st_uid @24, st_gid @28 */
-                unsigned *o = (unsigned *)((char *)a[2] + 24);
+            } else {  /* struct stat: st_uid @24 on arm64, @28 on x86_64, st_gid after it */
+                unsigned *o = (unsigned *)((char *)a[2] + STAT_UID_OFFSET);
                 if (o[0] == host) o[0] = (unsigned)uid;
                 if (o[1] == host) o[1] = (unsigned)uid;
             }
@@ -105,7 +130,7 @@ static long guest_syscall(long nr, const long a[6])
         return r < 0 ? -errno : r;
     }
     case __NR_rt_sigaction:  /* SIGSYS only (the filter): the handler is ours, the guest's is never installed (a Go runtime installs its own through the kernel) */
-        if (a[2]) memset((void *)a[2], 0, 3 * sizeof(unsigned long));  /* the old action (the kernel's arm64 struct: handler, flags, mask) reads as the default */
+        if (a[2]) memset((void *)a[2], 0, KERNEL_SIGACTION_WORDS * sizeof(unsigned long));  /* the old action (the kernel's struct: handler, flags, [restorer,] mask) reads as the default */
         return 0;
     default:
         break;
@@ -140,9 +165,16 @@ static void fast_paths_init(void)
 
 static NO_CANARY long bare_svc(long nr, long a0, long a1, long a2, long a3, long a4)
 {
+#if defined(__aarch64__)
     register long x8 __asm__("x8") = nr, x0 __asm__("x0") = a0, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3, x4 __asm__("x4") = a4;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
     return x0;
+#else
+    register long r10 __asm__("r10") = a3, r8 __asm__("r8") = a4;
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    return r;
+#endif
 }
 
 static NO_CANARY bool starts(const char *s, const char *prefix)
@@ -231,21 +263,21 @@ static void on_sigsys(int sig, siginfo_t *info, void *context)
     ucontext_t *uc = context;
     if (info->si_code == SYS_SECCOMP) {  /* before errno or any libc: the thread may be a Go runtime's */
         long fast_a[6], fast_r;
-        for (int i = 0; i < 6; i++) fast_a[i] = (long)uc->uc_mcontext.regs[i];
-        if (fast_syscall((long)uc->uc_mcontext.regs[8], fast_a, &fast_r)) { uc->uc_mcontext.regs[0] = (unsigned long)fast_r; return; }
+        for (int i = 0; i < 6; i++) fast_a[i] = UC_ARG(uc, i);
+        if (fast_syscall(UC_NR(uc), fast_a, &fast_r)) { UC_SET_RESULT(uc, fast_r); return; }
     }
     if (fast_debug) {  /* APKLAYER_RAW_SYSCALL_TRACE: the number and path of what the libc handler is about to answer, written without libc */
         char msg[32] = "[sigsys nr ";
-        long v = (long)uc->uc_mcontext.regs[8];
+        long v = UC_NR(uc);
         int n = 11;
         char d[8]; int k = 0;
         do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
         while (k) msg[n++] = d[--k];
         msg[n++] = ']'; msg[n++] = '\n';
         bare_svc(__NR_write, 2, (long)msg, n, 0, 0);
-        long pv = (long)uc->uc_mcontext.regs[8];
+        long pv = UC_NR(uc);
         if (pv == __NR_openat || pv == __NR_newfstatat || pv == __NR_readlinkat) {
-            const char *pp = (const char *)uc->uc_mcontext.regs[1];
+            const char *pp = (const char *)UC_ARG(uc, 1);
             size_t pl = cstr_len(pp, 200);
             bare_svc(__NR_write, 2, (long)pp, (long)pl, 0, 0);
             bare_svc(__NR_write, 2, (long)"\n", 1, 0, 0);
@@ -259,8 +291,8 @@ static void on_sigsys(int sig, siginfo_t *info, void *context)
         return;
     }
     long a[6];
-    for (int i = 0; i < 6; i++) a[i] = (long)uc->uc_mcontext.regs[i];
-    long nr = (long)uc->uc_mcontext.regs[8];
+    for (int i = 0; i < 6; i++) a[i] = UC_ARG(uc, i);
+    long nr = UC_NR(uc);
     long r;
     if (nr == __NR_rt_sigprocmask && a[3] == 8) {  /* the handler's own mask is restored at sigreturn: the guest's mask is the saved one, SIGSYS never in it */
         unsigned long *m = (unsigned long *)&uc->uc_sigmask, was = *m & ~(1UL << (SIGSYS - 1));
@@ -272,7 +304,7 @@ static void on_sigsys(int sig, siginfo_t *info, void *context)
             if (!r) *m = was & ~(1UL << (SIGSYS - 1));
         }
     } else r = guest_syscall(nr, a);
-    uc->uc_mcontext.regs[0] = (unsigned long)r;
+    UC_SET_RESULT(uc, r);
     errno = saved;
 }
 
@@ -290,7 +322,7 @@ static int install_filter(unsigned long base)
 #define OFF_IP_HI 12  /* instruction_pointer (8 bytes at 8), its upper word on a little-endian machine */
 #define OFF_ARG0 16
     f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_ARCH);
-    f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0);
+    f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, GUEST_AUDIT_ARCH, 1, 0);
     f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_IP_HI);
     f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)(base >> 32), 1, 0);
@@ -346,6 +378,9 @@ static void reserve_and_install(void)
 void *apklayer_guest_window_take(size_t size)
 {
     if (!apklayer_own_data_env()) return NULL;
+#if defined(__x86_64__)
+    if (getenv("BERBERIS_FLAGS")) return NULL;  /* the native bridge's translator (see the header) */
+#endif
     void *r = NULL;
     pthread_mutex_lock(&window_lock);
     if (!window_tried) reserve_and_install();

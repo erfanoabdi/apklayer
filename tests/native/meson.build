@@ -157,8 +157,8 @@ if is_variable('c_bio') and is_variable('apklayer_preload')
     suite: 'bionic', timeout: 30)
 endif
 
-# guest code on native arm64 (bionic_translation 0073/0074): raw `svc` syscalls answered through the process views, and the app namespace's
-# dlopen/dladdr/dl_iterate_phdr (the library has no libc; the bionic linker loads it in the app namespace). Skipped (77) off arm64.
+# guest code on native arm64 and x86_64 (bionic_translation 0073/0074): raw `svc`/`syscall` syscalls answered through the process views, and the app namespace's
+# dlopen/dladdr/dl_iterate_phdr (the library has no libc; the bionic linker loads it in the app namespace). Skipped (77) on other architectures.
 if is_variable('apklayer_preload') and is_variable('dl_bio')
   raw_syscall_lib = shared_module('raw-syscall-lib', 'raw-syscall-lib.c', link_args: ['-nostdlib'], c_args: ['-fno-stack-protector'])
   raw_syscall_test = executable('raw-syscall-test', 'raw-syscall.c', dependencies: [dependency('dl'), dependency('threads')])

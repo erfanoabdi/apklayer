@@ -1,10 +1,10 @@
-/* What guest code sees on native arm64 (bionic_translation 0073, 0074; bridge/native/raw_syscall.c). A library loaded by bionic_translation's linker
+/* What guest code sees on native arm64 and native x86_64 (bionic_translation 0073, 0074; bridge/native/raw_syscall.c). A library loaded by bionic_translation's linker
  * in the app namespace (raw-syscall-lib.c) makes raw `svc #0` syscalls and inspects the process through dlopen, dladdr and dl_iterate_phdr.
  *   app mode (APKLAYER_OWN_DATA): raw getuid/getgid/getresuid/getgroups answer the app's ids, raw openat maps /system paths through the
  *     path layer, a raw rt_sigaction of SIGSYS is accepted, threads and forks keep the view; dlopen of the host's libraries fails as
  *     Android's namespace refuses them, public libraries open; dladdr/dl_iterate_phdr show Android modules only.
  *   off mode (APKLAYER_RAW_SYSCALL_VIEW=off): raw syscalls are the kernel's, as before.
- * argv: libdl_bio, the library's name (found in BIONIC_LD_LIBRARY_PATH), "app" or "off". Skipped (77) off arm64. */
+ * argv: libdl_bio, the library's name (found in BIONIC_LD_LIBRARY_PATH), "app" or "off". Skipped (77) on other architectures. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dlfcn.h>
@@ -24,12 +24,21 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #ifndef SYS_statx
+#if defined(__aarch64__)
 #define SYS_statx 291  /* arm64; Sailfish OS 5.0's kernel headers (3.18) lack it */
+#else
+#define SYS_statx 332
+#endif
 #endif
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) || defined(__x86_64__)
 #if defined(__aarch64__)
+#define STAT_UID_OFFSET 24  /* the kernel's struct stat */
+#else
+#define STAT_UID_OFFSET 28
+#endif
 static long (*raw_)(long, long, long, long, long, long);
 #define raw(n, a, b, c, d) raw_(n, a, b, c, d, 0)
 static void *thread_main(void *arg)
@@ -134,7 +143,7 @@ int main(int argc, char **argv)
         char st[256] = {0};
         long hostme = host_uid;
         assert(raw(SYS_newfstatat, AT_FDCWD, (long)"/proc/self/status", (long)st, 0) == 0 || 1);
-        unsigned *o = (unsigned *)(st + 24);
+        unsigned *o = (unsigned *)(st + STAT_UID_OFFSET);
         if (o[0] || o[1]) assert(o[0] != hostme || hostme == 10001);
         char sx[512] = {0};
         long sr = raw_(SYS_statx, AT_FDCWD, (long)"/proc/self/status", 0, 0xfff, (long)sx);
@@ -198,5 +207,5 @@ int main(int argc, char **argv)
     return 0;
 }
 #else
-int main(void) { puts("SKIP: arm64 only"); return 77; }
+int main(void) { puts("SKIP: arm64 and x86_64 only"); return 77; }
 #endif

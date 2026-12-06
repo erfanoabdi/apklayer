@@ -1,6 +1,6 @@
 /* The guest side of raw-syscall.c: a library with no libc, loaded by bionic_translation's linker (the app namespace), that makes raw `svc #0`
- * syscalls as anti-tamper code and static runtimes do, and inspects the process through the linker's dl* entries (resolved from libdl_bio). */
-#if defined(__aarch64__)
+ * (x86_64: `syscall`) syscalls as anti-tamper code and static runtimes do, and inspects the process through the linker's dl* entries (resolved from libdl_bio). */
+#if defined(__aarch64__) || defined(__x86_64__)
 typedef unsigned long size_t;
 typedef struct { const char *fname; void *fbase; const char *sname; void *saddr; } dl_info_t;
 struct phdr_info { unsigned long addr; const char *name; };
@@ -12,9 +12,16 @@ int dl_iterate_phdr(int (*)(struct phdr_info *, size_t, void *), void *);
 
 long raw_sys(long n, long a, long b, long c, long d, long e)
 {
+#if defined(__aarch64__)
     register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
     return x0;
+#else
+    register long r10 __asm__("r10") = d, r8 __asm__("r8") = e;
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    return r;
+#endif
 }
 
 static int has(const char *s, const char *needle)
