@@ -11,8 +11,12 @@ import android.graphics.HardwareRenderer;
 final class HostRendererPreload {
     private HostRendererPreload() {}
 
-    static void start(ApplicationInfo app) {
-        if ((app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
+    private static boolean started;
+
+    /** Once (AppHost asks before Application.onCreate when it can, and after it). */
+    static synchronized void start(ApplicationInfo app) {
+        if (started || (app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
+        started = true;
         HardwareRenderer.preload();
         StartTrace.mark("renderer preload asked");
     }
