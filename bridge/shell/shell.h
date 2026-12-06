@@ -184,7 +184,10 @@ struct window {
     int ime_hidden;              /* the app asked to hide the keyboard (hideSoftInputFromWindow): text-input-v3 disabled until a show or a new field */
     int input_type, ime_options; /* the focused field's EditorInfo (MSG_TEXT_INPUT): the keyboard's layout and Enter key */
     int ime_px;                 /* app pixels the host's on-screen keyboard covers at the bottom (maliit.c): the app's IME inset (CONFIGURE) */
-    int minimized;              /* set by our Minimize button, cleared when the window is activated again */
+    int minimized;              /* set by our Minimize button, cleared when the window is activated again; also while the compositor suspends the window */
+    int suspended;              /* xdg_toplevel's suspended state (xdg_wm_base v6): the compositor does not show the window (minimized, another desktop) */
+    int suspend_min;            /* minimized was set by the suspended state (not by our button): cleared when the window is shown again */
+    int wm_caps;                /* xdg_toplevel.wm_capabilities (v5) as bits 1 << XDG_TOPLEVEL_WM_CAPABILITIES_*, -1 unknown (all assumed) */
     struct decor decor;         /* title bar subsurface (desktop style without server-side decorations only) */
     struct zxdg_toplevel_decoration_v1 *deco;  /* decoration.c */
     int ssd;                    /* the compositor draws the title bar (decoration.c): no bar of ours */
