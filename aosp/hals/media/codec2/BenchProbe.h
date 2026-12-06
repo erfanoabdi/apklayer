@@ -5,6 +5,7 @@
 #include "DecodeProbe.h"
 #include <android/binder_manager.h>
 #include <dirent.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 namespace apklayer {
