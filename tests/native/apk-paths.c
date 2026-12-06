@@ -14,6 +14,16 @@
 #include <unistd.h>
 
 #define PKG "com.example.apk"
+/* the host's ABI: no info.properties here, so no native-bridge route (paths.c installed_lib_abi) */
+#if defined(__x86_64__)
+#define LIBABI "x86_64"
+#elif defined(__i386__)
+#define LIBABI "x86"
+#elif defined(__aarch64__)
+#define LIBABI "arm64"
+#else
+#define LIBABI "arm"
+#endif
 
 static void touch(const char *path) { int fd = open(path, O_CREAT | O_WRONLY, 0600); assert(fd >= 0); close(fd); }
 
@@ -62,7 +72,7 @@ int main(int argc, char **argv) {
     n = readlink(link, got, sizeof got - 1);
     got[n > 0 ? n : 0] = 0;
     printf("lib reads back as: %s\n", got);
-    assert(strstr(got, "/lib/arm64/libgame.so") != NULL || n > (ssize_t)strlen("/data/app/~~Zl3q8XvKc0bYtqN2dHkP5Q==/" PKG "-Zl3q8XvKc0bYtqN2dHkP5Q==/lib/arm64/libgame.so"));
+    assert(strstr(got, "/lib/" LIBABI "/libgame.so") != NULL || n > (ssize_t)strlen("/data/app/~~Zl3q8XvKc0bYtqN2dHkP5Q==/" PKG "-Zl3q8XvKc0bYtqN2dHkP5Q==/lib/" LIBABI "/libgame.so"));
     close(fd);
     snprintf(host, sizeof host, "%s/apklayer/apps/" PKG, tmp);                         /* the app's working directory is its install directory */
     assert(chdir(host) == 0);

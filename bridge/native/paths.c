@@ -149,7 +149,7 @@ static bool data_path(char **path)
  * they do not exist. <uid> is its Android uid: without the sandbox the process runs as the user, and Android code is told the app uid (its ids,
  * the owner of the user's files: bionic_translation 0056) and the supplementary <gid>s zygote gives an app (getgroups: 0061); under the sandbox
  * the real ids are the app's and nothing changes. */
-struct own_data { char *env, *pkg, *dir, *device, *apps; long uid; int ngroups; gid_t groups[16]; };
+struct own_data { char *env, *pkg, *dir, *device, *apps; const char *libabi; long uid; int ngroups; gid_t groups[16]; };
 static struct own_data *own_data;
 
 /* the app uid bionic code sees, or -1 (none known, or the real uid is the app's: the sandbox) */
@@ -194,6 +194,30 @@ static void relink(const char *target, const char *link)
     }
 }
 
+/* Android's lib/<abi> directory name of the app's native libraries, as HostBuild.appAbi names them for the ApplicationInfo: the host's ABI, arm64 when
+ * the app's code goes through the native bridge (info.properties nativeRoute=bridge-arm64). A mismatch tells the app its library is not where
+ * nativeLibraryDir says (PairIP's VM in Minecraft decrypts garbage and crashes). */
+static const char *installed_lib_abi(const char *apps)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    const char *host = sizeof(void *) == 8 ? "x86_64" : "x86";
+    char *props = NULL, line[256];
+    if (!apps || asprintf(&props, "%s/info.properties", apps) < 0) return host;
+    FILE *f = fopen(props, "re");
+    free(props);
+    if (!f) return host;
+    const char *abi = host;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "nativeRoute=bridge-arm64", 24)) { abi = "arm64"; break; }
+        else if (!strncmp(line, "nativeRoute=bridge-arm", 22)) { abi = "arm"; break; }
+    fclose(f);
+    return abi;
+#else
+    (void)apps;
+    return sizeof(void *) == 8 ? "arm64" : "arm";
+#endif
+}
+
 /* groups: the app's supplementary gids, comma separated ("" or NULL: none) */
 void apklayer_map_own_data(const char *pkg, long uid, const char *groups, const char *root)
 {
@@ -215,6 +239,7 @@ void apklayer_map_own_data(const char *pkg, long uid, const char *groups, const 
             free(tail);
         }
     }
+    o->libabi = installed_lib_abi(o->apps);
     for (char *end; *groups && o->ngroups < (int)(sizeof o->groups / sizeof *o->groups); groups = end + (*end == ',')) {
         o->groups[o->ngroups] = (gid_t)strtoul(groups, &end, 10);
         if (end == groups || (*end && *end != ',')) break;
@@ -1088,7 +1113,7 @@ static long own_data_spelling(char *buf, long n, long size)
             const char *rest = buf + k;
             int restn = (int)(n - k), m;
             if (restn >= 4 && !strncmp(rest, "/lib", 4) && (restn == 4 || rest[4] == '/'))
-                m = snprintf(spelled, sizeof spelled, "/data/app/~~Zl3q8XvKc0bYtqN2dHkP5Q==/%s-Zl3q8XvKc0bYtqN2dHkP5Q==/lib%s%.*s", o->pkg, sizeof(void *) == 8 ? "/arm64" : "/arm", restn - 4, rest + 4);
+                m = snprintf(spelled, sizeof spelled, "/data/app/~~Zl3q8XvKc0bYtqN2dHkP5Q==/%s-Zl3q8XvKc0bYtqN2dHkP5Q==/lib%s%s%.*s", o->pkg, o->libabi ? "/" : "", o->libabi ? o->libabi : "", restn - 4, rest + 4);
             else
                 m = snprintf(spelled, sizeof spelled, "/data/app/~~Zl3q8XvKc0bYtqN2dHkP5Q==/%s-Zl3q8XvKc0bYtqN2dHkP5Q==%.*s", o->pkg, restn, rest);
             if (m > 0 && m < (int)sizeof spelled && m <= size) { memcpy(buf, spelled, (size_t)m); return m; }
