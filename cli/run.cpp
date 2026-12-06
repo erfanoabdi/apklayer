@@ -409,10 +409,24 @@ int runHub(const Layout& l, const Instance& inst) {
     close(ready[1]);
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(pid) + "\n" + std::to_string(getpid()) + "\n");  // the JVM, then this launcher (it holds hub.lock until the JVM is gone)
     int jvmFd = pidfdOpen(pid);
-    pollfd fds[2] = {{jvmFd, POLLIN, 0}, {ready[0], POLLIN, 0}};
+    // the stack this hub's binder and service registrations live in: when it ends (an essential service crashed), the hub is cut off from the
+    // service manager and would hold hub.lock against every new stack's hub while it loops on dead binders (2026-12-06: SurfaceFlinger crashed,
+    // the old hub kept the lock, every launch waited). Its JVM ends with it; the failure restarts the always-on unit (Restart=on-failure).
+    auto stackPidText = readFile(inst.pidFile());
+    int stackFd = stackPidText ? pidfdOpen(atoi(stackPidText->c_str())) : -1;
+    pollfd fds[3] = {{jvmFd, POLLIN, 0}, {ready[0], POLLIN, 0}, {stackFd, POLLIN, 0}};
     int status = 0;
+    bool stackEnded = false;
     for (bool ended = false; !ended;) {
-        if (poll(fds, 2, -1) < 0) continue;
+        if (poll(fds, 3, -1) < 0) continue;
+        if (fds[2].revents & POLLIN) {
+            printf("[apklayer] the instance's Android services ended: the hub ends with them\n");
+            fflush(stdout);
+            stackEnded = true;
+            fds[2].fd = -1;
+            terminate(pid);  // SIGTERM (its due work is saved), SIGKILL after 5 s; the pidfd below reports the exit
+            continue;
+        }
         if (fds[1].revents & (POLLIN | POLLHUP)) {
             char byte;
             if (read(ready[0], &byte, 1) == 1) { setProperty(l, ne, kHubReadyProperty, "1"); trace("hub ready"); }
@@ -424,7 +438,9 @@ int runHub(const Layout& l, const Instance& inst) {
         }
     }
     close(ready[0]);
+    if (stackFd >= 0) close(stackFd);
     setProperty(l, ne, kHubReadyProperty, "0");  // before the lock is released: a waiting launcher never sees a gone hub as ready
+    if (stackEnded) return 1;  // not a stop: the unit restarts the instance
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
