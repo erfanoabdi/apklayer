@@ -48,7 +48,7 @@ private:
         if (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) return;
         if (!mCodec) {
             apklayer_codec_config config = {mParams->info().mime, mParams->width(), mParams->height(), nullptr, 0};
-            if (apklayer_codec_open(&config, &mCodec)) { work->result = C2_CANNOT_DO; return; }
+            if (openHostCodec(&config, &mCodec)) { work->result = C2_CANNOT_DO; return; }
         }
         bool hasInput = !work->input.buffers.empty();
         unsigned visible = 0;
@@ -123,7 +123,7 @@ private:
     }
 };
 std::shared_ptr<C2Component> makeDecoder(c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper, const DecoderInfo& info) {
-    if (info.type == DecoderInfo::AVC) return makeReorderedDecoder(id, helper, info);
+    if (info.type == DecoderInfo::AVC || info.type == DecoderInfo::HEVC || info.type == DecoderInfo::AV1) return makeReorderedDecoder(id, helper, info);
     return std::make_shared<HostDecoder>(id, std::make_shared<DecoderParams>(helper, info));
 }
 std::shared_ptr<C2ComponentInterface> makeDecoderInterface(c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper, const DecoderInfo& info) {

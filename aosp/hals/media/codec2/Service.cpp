@@ -1,6 +1,7 @@
 /* AOSP media/codec2/hal/services/vendor.cpp AIDL registration, without Android
  * init/minijail: the normal Linux launcher owns this process. */
 #include "../../HostEnvironment.h"
+#include "../LazyGrace.h"
 #include "HostDecoder.h"
 #include "DecodeProbe.h"
 #include "ReorderProbe.h"
@@ -12,6 +13,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <C2Config.h>
 // whether the interface's field may take the value (its possible values: a range or a list); true when it does not say
 static bool takes(const std::shared_ptr<C2ComponentInterface>& interface, const C2ParamField& field, uint32_t value) {
@@ -55,6 +60,14 @@ static int probeVideo(const std::shared_ptr<C2ComponentInterface>& interface, co
     ok = ok && interface->query_vb({&size}, {}, C2_MAY_BLOCK, &heap) == C2_OK && size.width == 64 && size.height == 48;
     fprintf(stderr, "codec2: %s %s interface config/query %ux%u\n", ok ? "PASS" : "FAIL", name.c_str(), size.width, size.height);
     return ok ? 0 : 1;
+}
+
+// a lazy service without clients ends; when a client came meanwhile, the registrar registers its services again
+static void endLazy() {
+    if (__builtin_available(android 31, *)) {
+        if (AServiceManager_tryUnregister()) _exit(0);
+        AServiceManager_reRegister();
+    }
 }
 
 extern "C" int main(int argc, char** argv) {
@@ -113,11 +126,31 @@ extern "C" int main(int argc, char** argv) {
     int32_t result = -1;
     if (!apklayer::hostGetenv("APKLAYER_LAZY_SERVICE")) result = AServiceManager_addService(service->asBinder().get(), name.c_str());
     else if (__builtin_available(android 31, *)) {
+        // it ends after lazyGraceSeconds() without clients (a player's next video comes back within it); the callback and the watcher's
+        // unregistering are serialized by one lock (the registrar's own is not taken outside its callback, b/191781736)
+        static std::mutex lock;
+        static std::condition_variable changed;
+        static bool idle = false;
+        static int64_t since = 0;
+        static const int grace = apklayer::lazyGraceSeconds();
         AServiceManager_setActiveServicesCallback([](bool clients, void*) {
-            if (!clients && AServiceManager_tryUnregister()) _exit(0);
-            if (!clients) AServiceManager_reRegister();
+            std::lock_guard<std::mutex> hold(lock);
+            idle = !clients;
+            since = apklayer::monotonicSeconds();
+            if (!clients && grace <= 0) endLazy();
+            changed.notify_all();
             return true;
         }, nullptr);
+        if (grace > 0) std::thread([] {
+            std::unique_lock<std::mutex> hold(lock);
+            for (;;) {
+                changed.wait(hold, [] { return idle; });
+                if (changed.wait_for(hold, std::chrono::seconds(grace), [] { return !idle; })) continue;
+                if (apklayer::monotonicSeconds() - since < grace) continue;  // idle again since (a client came and went)
+                endLazy();  // returns when a client came meanwhile: the next grace
+                since = apklayer::monotonicSeconds();
+            }
+        }).detach();
         result = AServiceManager_registerLazyService(service->asBinder().get(), name.c_str());
     }
     if (result != EX_NONE) { fprintf(stderr, "codec2: registration failed %d\n", result); return 1; }

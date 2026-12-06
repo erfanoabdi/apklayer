@@ -43,6 +43,32 @@ public:
                 .withSetter(ProfileSetter).build());
             addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
                 .withConstValue(new C2PortActualDelayTuning::output(16)).build());
+        } else if (info.type == DecoderInfo::HEVC) {
+            // AOSP C2SoftHevcDec's 8-bit vocabulary (the host copies 8-bit 4:2:0 only)
+            addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
+                .withDefault(new C2StreamProfileLevelInfo::input(0u, C2Config::PROFILE_HEVC_MAIN, C2Config::LEVEL_HEVC_MAIN_5_1))
+                .withFields({C2F(mProfile, profile).oneOf({C2Config::PROFILE_HEVC_MAIN, C2Config::PROFILE_HEVC_MAIN_STILL}),
+                    C2F(mProfile, level).oneOf({C2Config::LEVEL_HEVC_MAIN_1, C2Config::LEVEL_HEVC_MAIN_2, C2Config::LEVEL_HEVC_MAIN_2_1,
+                        C2Config::LEVEL_HEVC_MAIN_3, C2Config::LEVEL_HEVC_MAIN_3_1, C2Config::LEVEL_HEVC_MAIN_4, C2Config::LEVEL_HEVC_MAIN_4_1,
+                        C2Config::LEVEL_HEVC_MAIN_5, C2Config::LEVEL_HEVC_MAIN_5_1, C2Config::LEVEL_HEVC_MAIN_5_2,
+                        C2Config::LEVEL_HEVC_HIGH_4, C2Config::LEVEL_HEVC_HIGH_4_1, C2Config::LEVEL_HEVC_HIGH_5,
+                        C2Config::LEVEL_HEVC_HIGH_5_1, C2Config::LEVEL_HEVC_HIGH_5_2})})
+                .withSetter(ProfileSetter).build());
+            addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                .withConstValue(new C2PortActualDelayTuning::output(16)).build());
+        } else if (info.type == DecoderInfo::AV1) {
+            // AOSP C2SoftGav1Dec's vocabulary, profile 0 (8-bit 4:2:0) only
+            addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
+                .withDefault(new C2StreamProfileLevelInfo::input(0u, C2Config::PROFILE_AV1_0, C2Config::LEVEL_AV1_5_1))
+                .withFields({C2F(mProfile, profile).equalTo(C2Config::PROFILE_AV1_0),
+                    C2F(mProfile, level).oneOf({C2Config::LEVEL_AV1_2, C2Config::LEVEL_AV1_2_1, C2Config::LEVEL_AV1_2_2,
+                        C2Config::LEVEL_AV1_2_3, C2Config::LEVEL_AV1_3, C2Config::LEVEL_AV1_3_1, C2Config::LEVEL_AV1_3_2,
+                        C2Config::LEVEL_AV1_3_3, C2Config::LEVEL_AV1_4, C2Config::LEVEL_AV1_4_1, C2Config::LEVEL_AV1_4_2,
+                        C2Config::LEVEL_AV1_4_3, C2Config::LEVEL_AV1_5, C2Config::LEVEL_AV1_5_1, C2Config::LEVEL_AV1_5_2,
+                        C2Config::LEVEL_AV1_5_3})})
+                .withSetter(ProfileSetter).build());
+            addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                .withConstValue(new C2PortActualDelayTuning::output(16)).build());
         } else {
             addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
                 .withDefault(new C2StreamProfileLevelInfo::input(0u, C2Config::PROFILE_VP8_0, C2Config::LEVEL_UNUSED))

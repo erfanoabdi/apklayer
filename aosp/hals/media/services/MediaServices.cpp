@@ -1,6 +1,7 @@
 /* AOSP media/mediaserver/main_mediaserver.cpp service registration, run as a
  * shared-library entrypoint under btload. No replacement media/player policy. */
 #include "../../HostEnvironment.h"
+#include "../LazyGrace.h"
 #include <MediaPlayerService.h>
 #include <MediaExtractorService.h>
 #include <ResourceManagerService.h>
@@ -32,6 +33,8 @@
 static int gDriver = -1;
 static std::set<uintptr_t> gRegistered;
 static std::atomic<bool> gClients{true};
+static std::atomic<int64_t> gIdleSince{0};  // when the last client let go (monotonic seconds)
+static int grace() { static const int seconds = apklayer::lazyGraceSeconds(); return seconds; }
 static std::mutex gExitLock;
 
 static std::set<uintptr_t> nodes(bool heldOnly) {
@@ -62,8 +65,9 @@ static void lazy(const char* name) {
     if (!apklayer::hostGetenv("APKLAYER_LAZY_SERVICE")) return;
     auto& registrar = android::binder::LazyServiceRegistrar::getInstance();
     registrar.setActiveServicesCallback([&registrar](bool clients) {
+        gIdleSince = apklayer::monotonicSeconds();
         gClients = clients;
-        if (!clients) tryExit(registrar);
+        if (!clients && grace() <= 0) tryExit(registrar);  // else the watcher (below) ends it after the grace period
         return true;
     });
     auto sm = android::defaultServiceManager();
@@ -72,16 +76,18 @@ static void lazy(const char* name) {
     (void)sm->checkService(android::String16(name));
 }
 
-// The extractor's own check (above): servicemanager reports the service's clients only, so the handed-out objects' end is noticed by polling.
-static void watchHandedOut() {
+// The watcher: the end after the grace period without clients (apklayer::lazyGraceSeconds), and the extractor's own check (above): servicemanager
+// reports the service's clients only, so the handed-out objects' end is noticed by polling.
+static void watch(bool handedOut) {
     if (!apklayer::hostGetenv("APKLAYER_LAZY_SERVICE")) return;
+    if (!handedOut && grace() <= 0) return;  // the callback ends it
     // the driver's fd (ProcessState has no other accessor); this thread joins the pool as a looper below anyway
-    if (android::IPCThreadState::self()->setupPolling(&gDriver) != 0) return;
-    gRegistered = nodes(false);  // before the thread pool starts: no client has an object yet
+    if (handedOut && android::IPCThreadState::self()->setupPolling(&gDriver) != 0) return;
+    if (handedOut) gRegistered = nodes(false);  // before the thread pool starts: no client has an object yet
     std::thread([] {
         for (;;) {
             sleep(5);
-            if (!gClients) tryExit(android::binder::LazyServiceRegistrar::getInstance());
+            if (!gClients && apklayer::monotonicSeconds() - gIdleSince >= grace()) tryExit(android::binder::LazyServiceRegistrar::getInstance());
         }
     }).detach();
 }
@@ -91,12 +97,13 @@ extern "C" int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--extractor")) {
         android::MediaExtractorService::instantiate();
         lazy("media.extractor");
-        watchHandedOut();
+        watch(true);
         fprintf(stderr, "media: registered extractor service\n");
     } else {
         android::MediaPlayerService::instantiate();
         android::ResourceManagerService::instantiate();
         for (const char* name : {"media.player", "media.resource_manager", "media.resource_observer"}) lazy(name);
+        watch(false);
         fprintf(stderr, "media: registered player/resource-manager services\n");
     }
     android::ProcessState::self()->startThreadPool();
