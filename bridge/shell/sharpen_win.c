@@ -395,9 +395,9 @@ void sharpen_win_poll(void)
 int sharpen_win_timeout(void)
 {
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;
+        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog */  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
+        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
     return -1;
