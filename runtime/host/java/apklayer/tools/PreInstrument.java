@@ -16,12 +16,10 @@ import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import org.robolectric.interceptors.AndroidInterceptors;
 import org.robolectric.internal.bytecode.ClassDetails;
-import org.robolectric.internal.bytecode.ClassInstrumentor;
 import org.robolectric.internal.bytecode.ClassNodeProvider;
 import org.robolectric.internal.bytecode.InstrumentationConfiguration;
 import org.robolectric.internal.bytecode.Interceptors;
 import org.robolectric.simulator.SandboxBuilder;
-import org.robolectric.util.inject.Injector;
 
 /**
  * Instruments the framework jar ahead of time, so the app JVMs' sandbox loader finds every class already instrumented (Robolectric skips classes
@@ -29,9 +27,10 @@ import org.robolectric.util.inject.Injector;
  * except that the configuration is the one the app JVM's sandbox uses (the simulator SandboxBuilder's, with the same interceptors), so the bytes
  * equal what the sandbox loader would produce; a class the instrumentor rejects stays as it is (the loader then instruments it, as before).
  * The classes are instrumented on every core (OrderedWork; one instrumentor and node cache for all, as the sandbox loader's threads share
- * theirs) and written in the input's order.
+ * theirs) and written in the input's order. Unlike the sandbox loader, a delegator of a method no shadow can take calls its original directly
+ * (DirectCallInstrumentor): the framework jar must be on the class path (ShadowIndex: the host's shadow provider names framework classes).
  *
- * <p>Usage (runtime/android-all-instrumented/meson.build): java -cp overlay.jar:host-classes.jar:sim-classes:Robolectric_all.jar apklayer.tools.PreInstrument <in.jar> <out.jar>
+ * <p>Usage (runtime/android-all-instrumented/meson.build): java -cp overlay.jar:host-classes.jar:sim-classes:Robolectric_all.jar:<in.jar> apklayer.tools.PreInstrument <in.jar> <out.jar>
  */
 public final class PreInstrument {
     public static void main(String[] args) throws Exception {
@@ -39,7 +38,9 @@ public final class PreInstrument {
         Method build = SandboxBuilder.class.getDeclaredMethod("buildInstrumentationConfiguration", Interceptors.class);
         build.setAccessible(true);
         InstrumentationConfiguration config = (InstrumentationConfiguration) build.invoke(SandboxBuilder.newBuilder(), new Interceptors(AndroidInterceptors.all()));
-        ClassInstrumentor instrumentor = new Injector.Builder().build().getInstance(ClassInstrumentor.class);
+        // apklayer: delegators of methods no shadow can take call their original directly (DirectCallInstrumentor, ShadowIndex)
+        ShadowIndex shadows = ShadowIndex.scan(Path.of(args[0]));
+        DirectCallInstrumentor instrumentor = new DirectCallInstrumentor(shadows);
         Path out = Path.of(args[1]), partial = Path.of(args[1] + ".partial");
         AtomicInteger instrumented = new AtomicInteger(), kept = new AtomicInteger();
         try (JarFile in = new JarFile(args[0]);
@@ -80,7 +81,8 @@ public final class PreInstrument {
             });
         }
         Files.move(partial, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        System.out.printf("PreInstrument: %d classes instrumented, %d left as they are, %.1f s -> %s%n", instrumented.get(), kept.get(), (System.nanoTime() - t0) / 1e9, out);
+        System.out.printf("PreInstrument: %d classes instrumented, %d left as they are, %d shadow classes, %d delegators call their original directly, %d through invokedynamic, %.1f s -> %s%n",
+                instrumented.get(), kept.get(), shadows.shadowCount(), instrumentor.direct.get(), instrumentor.dynamic.get(), (System.nanoTime() - t0) / 1e9, out);
     }
 
     /** A class of the jar, else of the JDK (the hierarchy the instrumentor computes frames against). */
