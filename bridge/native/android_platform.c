@@ -149,10 +149,12 @@ struct android_log_message { size_t size; int32_t buffer_id; int32_t priority; c
 /* the log's own descriptor (logd's socket on Android), a copy of stderr taken when the logger is installed: an app that points fd 2 at a pipe it reads and
  * logs (VLC's "VLC-std") would otherwise read its own log lines back, fill the pipe and block every writer of stderr, the JVM's exit included */
 static int log_fd = 2;
+static bool log_debug;       /* APKLAYER_RUNTIME_DEBUG: every priority */
+static const char *log_dump; /* APKLAYER_DUMP_ON; both read once, when the logger is installed (not a scan of environ per line) */
 static void stderr_logger(const struct android_log_message *m)
 {
-    if (m->priority >= 4 || getenv("APKLAYER_RUNTIME_DEBUG")) dprintf(log_fd, "[log %d] %s: %s\n", m->priority, m->tag, m->message);
-    const char *dump = getenv("APKLAYER_DUMP_ON"); /* debug: the first log line containing this text prints the JVM's thread dump and exits */
+    if (m->priority >= 4 || log_debug) dprintf(log_fd, "[log %d] %s: %s\n", m->priority, m->tag, m->message);
+    const char *dump = log_dump; /* debug: the first log line containing this text prints the JVM's thread dump and exits */
     if (dump && strstr(m->message, dump)) {
         if (getenv("APKLAYER_DUMP_ABORT")) abort(); /* with -Dapklayer.runtimetrace=true: the native call chain instead */
         kill(getpid(), SIGQUIT);
@@ -168,6 +170,12 @@ void apklayer_log_to_stderr(void)
     if (!set_logger) return;
     int fd = fcntl(2, F_DUPFD_CLOEXEC, 100);
     if (fd >= 0) log_fd = fd;
+    log_debug = getenv("APKLAYER_RUNTIME_DEBUG") != NULL;
+    log_dump = getenv("APKLAYER_DUMP_ON");
+    /* the logger drops debug and verbose lines: liblog drops them before it formats them (__android_log_print's vsnprintf into 4 KB,
+     * after the tag's level properties); a log.tag.<TAG> property still turns a tag's lower levels on, as on Android */
+    int (*set_min)(int) = log_debug || log_dump ? NULL : bionic_dlsym(liblog, "__android_log_set_minimum_priority");
+    if (set_min) set_min(4 /* ANDROID_LOG_INFO */);
     set_logger(stderr_logger);
 }
 
