@@ -3880,7 +3880,7 @@ public final class Translator {
             // entries, same order -- see DexCode.positionTable().
             int[] positions = code.positionTable();
             if (positions.length == 0) return;
-            java.util.Set<Integer> seen = new java.util.HashSet<>();
+            int written = -1;  // apklayer patch: addresses never decrease, so a repeated one is the previous written one (no boxed set)
             for (int i = 0; i < positions.length; i += 2) {
                 int address = positions[i];
                 int line = positions[i + 1];
@@ -3892,7 +3892,8 @@ public final class Translator {
                 if (l == null || !l.isMarked()) continue;
                 // Inlined frames emit several positions at one address; the
                 // first is the one the stack trace should name.
-                if (!seen.add(address)) continue;
+                if (address == written) continue;
+                written = address;
                 // Routed by owner so a position inside a hoisted region lands in
                 // that region's own LineNumberTable, where its label resolves.
                 ownerOf(l).lineNumber(line, l);
