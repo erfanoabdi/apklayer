@@ -92,3 +92,7 @@ hwservicemanager.disabled=true
 persist.sys.fuse.backup.internal_db_backup=false
 persist.sys.fuse.backup.external_volume_backup=false
 persist.sys.fuse.backup.public_db_backup=false
+# init sets it once the device has booted; here the stack is booted when it runs. keystore2 waits for it (globals.rs await_boot_completed) under a
+# 5-minute watchdog that otherwise reports the wait every ~26 s for the stack's whole life (500 lines an hour in keystore2.log of an always-on
+# instance), and runs its key-blob garbage collection only after it
+sys.boot_completed=1
