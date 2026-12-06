@@ -300,6 +300,9 @@ void send_input(struct window *w, int32_t type, int32_t a, int32_t b);  /* clien
 void client_read(struct client *c);  /* client.c */
 uint32_t kb_android_meta(void);  /* keyboard.c */
 long long now_ms(void);  /* keyboard.c */
+void perf_turn_begin(void);  /* perf.c: APKLAYER_SHELL_PERF=1 */
+void perf_turn_end(void);
+void perf_motion(int sent);  /* a pointer motion arrived (0) / went to an app (1) */
 void key_event(uint32_t evdev, int down);  /* keyboard.c */
 int keyboard_inject_layout(const char *spec);  /* keyboard.c: test input */
 struct window *window_for_surface(struct wl_surface *s);  /* window.c */

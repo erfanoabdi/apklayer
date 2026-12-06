@@ -88,8 +88,9 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
         return;
     }
     if (pointer_nav_win || (!ptr_down && in_remote_strip(pointer_focus))) return;
-    if (ptr_down) send_input(pointer_focus, EV_MOVE, ptr_x, ptr_y);
-    else if (pointer_focus) send_input(pointer_focus, EV_HOVER, ptr_x, ptr_y);
+    perf_motion(0);
+    if (ptr_down) { perf_motion(1); send_input(pointer_focus, EV_MOVE, ptr_x, ptr_y); }
+    else if (pointer_focus) { perf_motion(1); send_input(pointer_focus, EV_HOVER, ptr_x, ptr_y); }
 }
 
 

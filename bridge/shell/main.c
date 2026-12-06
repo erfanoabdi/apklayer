@@ -110,7 +110,9 @@ int main(int argc, char **argv)
             long long wait = repeat_next_ms - now_ms();
             if (timeout < 0 || wait < timeout) timeout = wait > 0 ? (int)wait : 0;
         }
+        perf_turn_end();
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) { wl_display_cancel_read(display); break; }
+        perf_turn_begin();
 
         if (pfd[0].revents & POLLIN) {
             if (wl_display_read_events(display) < 0) break;
