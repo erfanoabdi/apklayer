@@ -86,6 +86,9 @@ struct sharpen {
     int last;
     uint64_t accept[64];
     int accept_n;
+    int async, fence;                             /* sharpen_render_async: the pass is submitted, not waited for; fence: its native fence fd (-1: done already) */
+    struct timespec pend_t0;                      /* the submitted frame's start and sizes, for the budget guard when its fence signals (sharpen_render_done) */
+    int pend_timed, pend_fresh, pend_iw, pend_ih, pend_ow, pend_oh;
 };
 
 static const char *FS_BLIT =
@@ -416,6 +419,24 @@ static void gpu_wait(struct sharpen *s)
     glFinish();
 }
 
+/* The end of a pass: waited for (gpu_wait) or, for sharpen_render_async, a native fence fd of it in s->fence (-1: the GPU is done, glFinish where the
+ * driver has no native fences). The shell's main thread never waits for the GPU then: the window commits when the fence signals (sharpen_win.c). */
+static void gpu_end(struct sharpen *s)
+{
+    s->fence = -1;
+    if (!s->async) { gpu_wait(s); return; }
+    if (s->create_sync && s->destroy_sync && s->dup_fence) {
+        EGLSyncKHR sy = s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        if (sy != EGL_NO_SYNC_KHR) {
+            glFlush();  /* the fence is in the command stream: it signals when the passes before it are done */
+            s->fence = s->dup_fence(s->dpy, sy);
+            s->destroy_sync(s->dpy, sy);
+            if (s->fence >= 0) return;
+        }
+    }
+    gpu_wait(s);
+}
+
 static void draw(void)
 {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -677,7 +698,10 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     if (s && s->vk) {
         static int said_vkaa;
         if (!s->aa_off && !said_vkaa++) fprintf(stderr, "[sharpen] the Vulkan backend has no anti-aliasing (SMAA and CMAA2 are GLES only): none is applied\n");
+        s->vk->want_fd = s->async;
         int rc = svk_render(s->vk, buf, ow, oh, sharpness, slot, fresh);
+        s->vk->want_fd = 0;
+        if (s->async) { s->fence = s->vk->out_fd; s->vk->out_fd = -1; }
         if (rc == -2 && !said_busy++) fprintf(stderr, "[sharpen] all %d output buffers are held by the compositor: the newest frame waits for a release\n", SVK_SLOTS);
         return rc;
     }
@@ -741,7 +765,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
         draw();
         if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)s->in[buf].w, aa);
-        gpu_wait(s);
+        gpu_end(s);
         o->busy = 1;
         o->used = ++s->tick;
         s->last = k;
@@ -795,8 +819,9 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)s->in[buf].w, aa);
     if (s->in[buf].w <= ow && s->in[buf].h <= oh)  /* no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
         tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness);
-    gpu_wait(s);  /* the compositor reads the dmabuf next: no explicit sync here */
-    fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
+    gpu_end(s);  /* the compositor reads the dmabuf next: no explicit sync here (async: the window commits when the fence signals) */
+    if (s->fence >= 0) { s->pend_timed = 1; s->pend_t0 = ft0; s->pend_fresh = *fresh; s->pend_iw = s->in[buf].w; s->pend_ih = s->in[buf].h; s->pend_ow = ow; s->pend_oh = oh; }
+    else fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;
@@ -856,6 +881,31 @@ int sharpen_render(struct sharpen *s, int buf, int ow, int oh, float sharpness, 
     if (!s) return -1;
     LOCKED(s, rc = render_impl(s, buf, ow, oh, sharpness, slot, fresh));
     return rc;
+}
+
+int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh, int *fence)
+{
+    int rc = -1;
+    *fence = -1;
+    if (!s) return -1;
+    pthread_mutex_lock(&s->lock);
+    s->async = 1;
+    s->fence = -1;
+    LOCKED(s, rc = render_impl(s, buf, ow, oh, sharpness, slot, fresh));
+    s->async = 0;
+    if (rc == 0) *fence = s->fence;
+    else if (s->fence >= 0) close(s->fence);
+    s->fence = -1;
+    pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
+void sharpen_render_done(struct sharpen *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    if (s->pend_timed) { s->pend_timed = 0; fsr_timed(s, &s->pend_t0, s->pend_fresh, s->pend_iw, s->pend_ih, s->pend_ow, s->pend_oh); }
+    pthread_mutex_unlock(&s->lock);
 }
 
 int sharpen_neural_capture(struct sharpen *s, int buf, int ow, int oh, int snap)
