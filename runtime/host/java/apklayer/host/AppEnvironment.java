@@ -94,6 +94,11 @@ final class AppEnvironment {
         // each activity gets its own activity ContextImpl (ContextImpl.createActivityContext, a UI context: Context.isUiContext), not the
         // application's: StrictMode reported every activity and DecorContext as an "incorrect context use"
         System.setProperty("robolectric.createActivityContexts", "true");
+        // ShadowAbsSpinner.setSelection fires onItemSelected() synchronously, inline; the real AbsSpinner posts the
+        // SelectionNotifier to the next frame and fires only when the position changed. An app that calls setSelection
+        // from inside onItemSelected (MJLauncher's AccountSpinner: onItemSelected -> createAccount -> setSelection)
+        // then recurses forever -> StackOverflowError. This makes the shadow delegate to the real, async, guarded path.
+        System.setProperty("robolectric.useRealSpinnerSelection", "true");
         StartTrace.mark("manifest and config read");
         sandbox.getTestEnvironment().setUpApplicationState("apklayer", configuration(describing), manifest);
         StartTrace.mark("robolectric application state set up");
