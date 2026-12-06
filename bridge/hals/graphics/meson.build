@@ -11,7 +11,7 @@ if gbm_dep.found() and drm_dep.found()
   elif prebuilts != '' and fs.exists(prebuilts / 'common/gfxstream/third_party/vulkan/include/vulkan/vulkan.h')  # as bridge/shell/meson.build
     gfx_vk = [declare_dependency(include_directories: include_directories(prebuilts / 'common/gfxstream/third_party/vulkan/include', is_system: true))]
   endif
-  libgfx = shared_library('apklayer-hal-graphics', ['graphics.c', 'map.c', 'readback.c', 'shadow.c', 'display.c', 'modifiers.c', 'vkmodifiers.c'],
+  libgfx = shared_library('apklayer-hal-graphics', ['graphics.c', 'map.c', 'readback.c', 'blit.c', 'shadow.c', 'display.c', 'modifiers.c', 'vkmodifiers.c'],
     include_directories: gfx_inc, dependencies: [gbm_dep, drm_dep, dependency('threads'), dependency('dl')] + gfx_vk, install: true, install_dir: native_dir)
   executable('graphics-test', '../../../tests/hals/graphics-test.c',
     include_directories: gfx_inc, dependencies: [drm_dep], link_with: libgfx)

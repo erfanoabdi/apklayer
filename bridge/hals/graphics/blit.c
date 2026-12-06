@@ -1,0 +1,336 @@
+/* apklayer graphics HAL, host side: the composer's GPU copy of an app's buffer into a virtual display's output buffer (the "device"
+ * composition of a window that is one opaque full-size layer, aosp/hals/graphics/composer/VirtualDisplays.h). SurfaceFlinger then skips
+ * RenderEngine for that frame. The copy waits for the app's acquire fence and the output buffer's fence on the GPU (EGL_KHR_wait_sync on
+ * imported sync_files) and returns a sync_file of its own completion: no CPU wait anywhere. Own EGL context (host EGL on GBM, or the host
+ * ANGLE build in an ANGLE instance, as readback.c), surfaceless; imports are kept per allocation (dma-buf inode) until forgotten. */
+#define _GNU_SOURCE
+#include "apklayer/graphics.h"
+
+#include <dlfcn.h>
+#include <drm_fourcc.h>
+#include <errno.h>
+#include <gbm.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef void *EGLp;
+typedef intptr_t EGLAttrib;
+#define EGL_NONE 0x3038
+#define EGL_WIDTH 0x3057
+#define EGL_HEIGHT 0x3056
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_CONTEXT_MAJOR_VERSION 0x3098
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#define EGL_LINUX_DMA_BUF_EXT 0x3270
+#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
+#define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
+#define EGL_DMA_BUF_PLANE0_OFFSET_EXT 0x3273
+#define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
+#define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
+#define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
+#define EGL_DRAW 0x3059
+#define EGL_READ 0x305A
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_NEAREST 0x2600
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_TRIANGLES 0x0004
+#define GL_BLEND 0x0BE2
+#define GL_SCISSOR_TEST 0x0C11
+#define GL_NO_ERROR 0
+
+static struct {
+    void *(*getProcAddress)(const char *);
+    EGLp (*getPlatformDisplay)(unsigned, void *, const EGLAttrib *);
+    unsigned (*initialize)(EGLp, int *, int *), (*bindAPI)(unsigned);
+    EGLp (*createContext)(EGLp, EGLp, EGLp, const int *);
+    unsigned (*makeCurrent)(EGLp, EGLp, EGLp, EGLp);
+    EGLp (*getCurrentContext)(void), (*getCurrentDisplay)(void), (*getCurrentSurface)(int);
+    EGLp (*createImage)(EGLp, EGLp, unsigned, void *, const EGLAttrib *);
+    unsigned (*destroyImage)(EGLp, EGLp);
+    EGLp (*createSync)(EGLp, unsigned, const EGLAttrib *);
+    unsigned (*destroySync)(EGLp, EGLp), (*waitSync)(EGLp, EGLp, int);
+    int (*dupNativeFence)(EGLp, EGLp);
+    void (*imageTargetTexture2D)(unsigned, void *);
+    void (*genTextures)(int, unsigned *), (*deleteTextures)(int, const unsigned *), (*bindTexture)(unsigned, unsigned);
+    void (*texParameteri)(unsigned, unsigned, int);
+    void (*genFramebuffers)(int, unsigned *), (*deleteFramebuffers)(int, const unsigned *), (*bindFramebuffer)(unsigned, unsigned);
+    void (*framebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
+    unsigned (*checkFramebufferStatus)(unsigned);
+    unsigned (*createShader)(unsigned), (*createProgram)(void);
+    void (*shaderSource)(unsigned, int, const char *const *, const int *), (*compileShader)(unsigned);
+    void (*getShaderiv)(unsigned, unsigned, int *), (*deleteShader)(unsigned);
+    void (*attachShader)(unsigned, unsigned), (*linkProgram)(unsigned), (*getProgramiv)(unsigned, unsigned, int *);
+    void (*useProgram)(unsigned), (*activeTexture)(unsigned), (*uniform1i)(int, int);
+    int (*getUniformLocation)(unsigned, const char *);
+    void (*viewport)(int, int, int, int), (*drawArrays)(unsigned, int, int), (*flush)(void), (*finish)(void), (*disable)(unsigned);
+    unsigned (*getError)(void);
+} gl;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t load_once = PTHREAD_ONCE_INIT;
+static void *egl_handle;
+static struct gbm_device *ctx_gbm;
+static EGLp dpy, ctx;
+static unsigned program;
+static bool told_fence;
+
+struct import {
+    dev_t dev;
+    ino_t ino;
+    uint64_t modifier, used;
+    uint32_t width, height, fourcc, stride, offset;
+    unsigned tex, fb;  /* fb: 0 until the import is a copy's target */
+    bool forgotten;    /* its buffer is gone: deleted at the next copy (the context is current then) */
+};
+static struct import imports[32];
+static uint64_t clock_;
+
+static void load_symbols(void)
+{
+    const char *active = getenv("APKLAYER_ANGLE_ACTIVE"), *host_angle = getenv("APKLAYER_ANGLE_HOST_EGL");
+    if (active && *active && !(host_angle && *host_angle)) return;  /* as readback.c: ANGLE instances import through the host ANGLE build */
+    egl_handle = dlopen(active && *active ? host_angle : "libEGL.so.1", RTLD_NOW);
+    if (!egl_handle) return;
+#define E(field, name) gl.field = (__typeof__(gl.field))dlsym(egl_handle, name)
+    E(getProcAddress, "eglGetProcAddress"); E(getPlatformDisplay, "eglGetPlatformDisplay"); E(initialize, "eglInitialize");
+    E(bindAPI, "eglBindAPI"); E(createContext, "eglCreateContext"); E(makeCurrent, "eglMakeCurrent");
+    E(getCurrentContext, "eglGetCurrentContext"); E(getCurrentDisplay, "eglGetCurrentDisplay"); E(getCurrentSurface, "eglGetCurrentSurface");
+    E(createImage, "eglCreateImage"); E(destroyImage, "eglDestroyImage"); E(createSync, "eglCreateSync");
+    E(destroySync, "eglDestroySync"); E(waitSync, "eglWaitSync");
+#undef E
+    if (!gl.getProcAddress || !gl.getPlatformDisplay || !gl.initialize || !gl.bindAPI || !gl.createContext || !gl.makeCurrent ||
+        !gl.getCurrentContext || !gl.getCurrentDisplay || !gl.getCurrentSurface || !gl.createImage || !gl.destroyImage) return;
+    gl.dupNativeFence = (int (*)(EGLp, EGLp))gl.getProcAddress("eglDupNativeFenceFDANDROID");
+    struct { void **slot; const char *name; } fns[] = {
+#define F(field, name) { (void **)&gl.field, name }
+        F(imageTargetTexture2D, "glEGLImageTargetTexture2DOES"), F(genTextures, "glGenTextures"), F(deleteTextures, "glDeleteTextures"),
+        F(bindTexture, "glBindTexture"), F(texParameteri, "glTexParameteri"), F(genFramebuffers, "glGenFramebuffers"),
+        F(deleteFramebuffers, "glDeleteFramebuffers"), F(bindFramebuffer, "glBindFramebuffer"), F(framebufferTexture2D, "glFramebufferTexture2D"),
+        F(checkFramebufferStatus, "glCheckFramebufferStatus"), F(createShader, "glCreateShader"), F(shaderSource, "glShaderSource"),
+        F(compileShader, "glCompileShader"), F(getShaderiv, "glGetShaderiv"), F(deleteShader, "glDeleteShader"),
+        F(createProgram, "glCreateProgram"), F(attachShader, "glAttachShader"), F(linkProgram, "glLinkProgram"),
+        F(getProgramiv, "glGetProgramiv"), F(useProgram, "glUseProgram"), F(getUniformLocation, "glGetUniformLocation"),
+        F(activeTexture, "glActiveTexture"), F(uniform1i, "glUniform1i"), F(viewport, "glViewport"), F(drawArrays, "glDrawArrays"),
+        F(flush, "glFlush"), F(finish, "glFinish"), F(disable, "glDisable"), F(getError, "glGetError"),
+#undef F
+    };
+    for (size_t i = 0; i < sizeof fns / sizeof *fns; i++)
+        if (!(*fns[i].slot = gl.getProcAddress(fns[i].name))) { gl.getError = NULL; return; }
+}
+
+static bool context(struct gbm_device *gbm)
+{
+    if (ctx && ctx_gbm == gbm) return true;
+    if (ctx) return false;  /* one GPU per process (the composer's) */
+    EGLp d = gl.getPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
+    int major, minor;
+    if (!d || !gl.initialize(d, &major, &minor) || !gl.bindAPI(EGL_OPENGL_ES_API)) return false;
+    static const int attrs[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    EGLp c = gl.createContext(d, NULL /* EGL_NO_CONFIG_KHR */, NULL, attrs);
+    if (!c) return false;
+    dpy = d, ctx = c, ctx_gbm = gbm;
+    return true;
+}
+
+static bool ensure_program(void)
+{
+    if (program) return true;
+    static const char *vertex =
+        "#version 300 es\n"
+        "out vec2 uv;\n"
+        "void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
+    static const char *fragment =  /* opaque: the alpha a composition of an opaque layer writes */
+        "#version 300 es\n"
+        "precision highp float;in vec2 uv;uniform sampler2D src;out vec4 color;"
+        "void main(){color=vec4(texture(src,uv).rgb,1.0);}\n";
+    unsigned vs = gl.createShader(GL_VERTEX_SHADER), fs = gl.createShader(GL_FRAGMENT_SHADER), p = 0;
+    int ok = 0;
+    gl.shaderSource(vs, 1, &vertex, NULL); gl.compileShader(vs); gl.getShaderiv(vs, GL_COMPILE_STATUS, &ok);
+    if (ok) { gl.shaderSource(fs, 1, &fragment, NULL); gl.compileShader(fs); gl.getShaderiv(fs, GL_COMPILE_STATUS, &ok); }
+    if (ok) {
+        p = gl.createProgram();
+        gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p); gl.getProgramiv(p, GL_LINK_STATUS, &ok);
+    }
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!ok) return false;
+    program = p;
+    gl.useProgram(program);
+    gl.uniform1i(gl.getUniformLocation(program, "src"), 0);
+    return true;
+}
+
+static void drop(struct import *e)
+{
+    if (e->fb) gl.deleteFramebuffers(1, &e->fb);
+    if (e->tex) gl.deleteTextures(1, &e->tex);
+    memset(e, 0, sizeof *e);
+}
+
+/* The import of img (kept), its texture bound; NULL when EGL refuses it. */
+static struct import *import(const struct apklayer_gfx_blit_image *img)
+{
+    struct stat st;
+    if (fstat(img->fd, &st) != 0) return NULL;
+    struct import *slot = &imports[0];
+    for (size_t i = 0; i < sizeof imports / sizeof *imports; i++) {
+        struct import *e = &imports[i];
+        if (e->forgotten) drop(e);
+        if (e->tex && e->dev == st.st_dev && e->ino == st.st_ino && e->width == img->width && e->height == img->height &&
+            e->fourcc == img->fourcc && e->stride == img->stride && e->offset == img->offset && e->modifier == img->modifier) {
+            e->used = ++clock_;
+            gl.bindTexture(GL_TEXTURE_2D, e->tex);
+            return e;
+        }
+        if (e->used < slot->used) slot = e;
+    }
+    EGLAttrib attrs[] = { EGL_WIDTH, img->width, EGL_HEIGHT, img->height, EGL_LINUX_DRM_FOURCC_EXT, img->fourcc,
+        EGL_DMA_BUF_PLANE0_FD_EXT, img->fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, img->offset, EGL_DMA_BUF_PLANE0_PITCH_EXT, img->stride,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLAttrib)(img->modifier & 0xffffffff), EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        (EGLAttrib)(img->modifier >> 32), EGL_NONE };
+    if (img->modifier == DRM_FORMAT_MOD_INVALID) attrs[12] = EGL_NONE;
+    EGLp image = gl.createImage(dpy, NULL, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    if (!image) return NULL;
+    drop(slot);
+    gl.genTextures(1, &slot->tex);
+    gl.bindTexture(GL_TEXTURE_2D, slot->tex);
+    gl.imageTargetTexture2D(GL_TEXTURE_2D, image);
+    gl.destroyImage(dpy, image);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (gl.getError() != GL_NO_ERROR) { drop(slot); return NULL; }
+    slot->dev = st.st_dev, slot->ino = st.st_ino, slot->modifier = img->modifier, slot->used = ++clock_;
+    slot->width = img->width, slot->height = img->height, slot->fourcc = img->fourcc, slot->stride = img->stride, slot->offset = img->offset;
+    return slot;
+}
+
+/* The GPU waits for the sync_file fence (not closed); a CPU wait when EGL cannot import it (not a sync_file). */
+static void wait_fence(int fence)
+{
+    if (fence < 0) return;
+    if (gl.createSync && gl.waitSync) {
+        int fd = dup(fence);
+        EGLAttrib attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE };
+        EGLp sync = fd >= 0 ? gl.createSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs) : NULL;
+        if (sync) {  /* EGL owns fd now */
+            unsigned ok = gl.waitSync(dpy, sync, 0);
+            gl.destroySync(dpy, sync);
+            if (ok) return;
+        } else if (fd >= 0) {
+            close(fd);
+        }
+    }
+    struct pollfd p = { fence, POLLIN, 0 };
+    poll(&p, 1, 1000);
+}
+
+/* A sync_file that signals when the GPU work so far is done, or -1 (then the work is finished before this returns). */
+static int done_fence(void)
+{
+    int fd = -1;
+    if (gl.createSync && gl.dupNativeFence) {
+        EGLAttrib none[] = { EGL_NONE };
+        EGLp sync = gl.createSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, none);
+        if (sync) {
+            gl.flush();
+            fd = gl.dupNativeFence(dpy, sync);
+            gl.destroySync(dpy, sync);
+        }
+    }
+    if (fd < 0) {
+        if (!told_fence) { told_fence = true; fprintf(stderr, "apklayer-gfx: no EGL native fences: the composer's copies finish on the CPU\n"); }
+        gl.finish();
+    }
+    return fd;
+}
+
+int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
+                      const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done)
+{
+    *done = -1;
+    pthread_once(&load_once, load_symbols);
+    if (!gl.getError) return -ENOSYS;
+    pthread_mutex_lock(&lock);
+    if (!context(gbm)) { pthread_mutex_unlock(&lock); return -ENODEV; }
+    EGLp old_dpy = gl.getCurrentDisplay(), old_ctx = gl.getCurrentContext(), old_draw = gl.getCurrentSurface(EGL_DRAW),
+         old_read = gl.getCurrentSurface(EGL_READ);
+    int r = -EIO;
+    if (gl.makeCurrent(dpy, NULL, NULL, ctx)) {
+        while (gl.getError() != GL_NO_ERROR) {}
+        struct import *out = import(dst), *in = NULL;
+        if (out && !out->fb) {
+            gl.genFramebuffers(1, &out->fb);
+            gl.bindFramebuffer(GL_FRAMEBUFFER, out->fb);
+            gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out->tex, 0);
+            if (gl.checkFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { drop(out); out = NULL; r = -ENOTSUP; }
+        } else if (out) {
+            gl.bindFramebuffer(GL_FRAMEBUFFER, out->fb);
+        }
+        if (out) out->used = ++clock_;  /* not the slot the source's import takes */
+        if (out && (in = import(src)) != NULL && ensure_program()) {
+            wait_fence(src_fence);
+            wait_fence(dst_fence);
+            gl.disable(GL_BLEND);
+            gl.disable(GL_SCISSOR_TEST);
+            gl.viewport(0, 0, (int)dst->width, (int)dst->height);
+            gl.activeTexture(GL_TEXTURE0);
+            gl.bindTexture(GL_TEXTURE_2D, in->tex);
+            gl.useProgram(program);
+            gl.drawArrays(GL_TRIANGLES, 0, 3);
+            r = gl.getError() == GL_NO_ERROR ? 0 : -EIO;
+            *done = done_fence();
+        } else if (out && !in) {
+            r = -ENOTSUP;
+        }
+        gl.bindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    if (old_ctx) gl.makeCurrent(old_dpy, old_draw, old_read, old_ctx);
+    else gl.makeCurrent(dpy, NULL, NULL, NULL);
+    pthread_mutex_unlock(&lock);
+    if (r && *done >= 0) { close(*done); *done = -1; }
+    return r;
+}
+
+/* Whether the GPU can sample src (imported and kept): the composer asks at validate, before it takes the frame. */
+bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src)
+{
+    pthread_once(&load_once, load_symbols);
+    if (!gl.getError) return false;
+    pthread_mutex_lock(&lock);
+    bool ok = false;
+    if (context(gbm)) {
+        EGLp old_dpy = gl.getCurrentDisplay(), old_ctx = gl.getCurrentContext(), old_draw = gl.getCurrentSurface(EGL_DRAW),
+             old_read = gl.getCurrentSurface(EGL_READ);
+        if (gl.makeCurrent(dpy, NULL, NULL, ctx)) ok = import(src) != NULL;
+        if (old_ctx) gl.makeCurrent(old_dpy, old_draw, old_read, old_ctx);
+        else gl.makeCurrent(dpy, NULL, NULL, NULL);
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+void apklayer_gfx_blit_forget(int fd)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof imports / sizeof *imports; i++)
+        if (imports[i].tex && imports[i].dev == st.st_dev && imports[i].ino == st.st_ino) imports[i].forgotten = true;
+    pthread_mutex_unlock(&lock);
+}
