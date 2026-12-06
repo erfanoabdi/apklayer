@@ -235,7 +235,7 @@ class Client : public BnComposerClient {
             const Buffer& b = c.clientTarget->buffer;
             if (b.slot < 0 || b.slot >= kMaxSlots) return fail(IComposerClient::EX_BAD_PARAMETER);
             if (b.handle) {  // a new buffer for the slot
-                mClientTargets[b.slot].reset(::android::makeFromAidl(*b.handle));
+                mClientTargets[b.slot].reset(::android::dupFromAidl(*b.handle));
                 apklayer_display_invalidate_slot(mDisplay, b.slot);
             }
             mClientSlot = b.slot;

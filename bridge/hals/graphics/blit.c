@@ -68,6 +68,7 @@ static struct {
     EGLp (*createSync)(EGLp, unsigned, const EGLAttrib *);
     unsigned (*destroySync)(EGLp, EGLp), (*waitSync)(EGLp, EGLp, int);
     int (*dupNativeFence)(EGLp, EGLp);
+    int (*eglError)(void);
     void (*imageTargetTexture2D)(unsigned, void *);
     void (*genTextures)(int, unsigned *), (*deleteTextures)(int, const unsigned *), (*bindTexture)(unsigned, unsigned);
     void (*texParameteri)(unsigned, unsigned, int);
@@ -91,6 +92,7 @@ static struct gbm_device *ctx_gbm;
 static EGLp dpy, ctx;
 static unsigned program;
 static bool told_fence;
+static int last_egl;  /* the EGL error of the last refused import */
 
 struct import {
     dev_t dev;
@@ -115,7 +117,7 @@ static void load_symbols(void)
     E(bindAPI, "eglBindAPI"); E(createContext, "eglCreateContext"); E(makeCurrent, "eglMakeCurrent");
     E(getCurrentContext, "eglGetCurrentContext"); E(getCurrentDisplay, "eglGetCurrentDisplay"); E(getCurrentSurface, "eglGetCurrentSurface");
     E(createImage, "eglCreateImage"); E(destroyImage, "eglDestroyImage"); E(createSync, "eglCreateSync");
-    E(destroySync, "eglDestroySync"); E(waitSync, "eglWaitSync");
+    E(destroySync, "eglDestroySync"); E(waitSync, "eglWaitSync"); E(eglError, "eglGetError");
 #undef E
     if (!gl.getProcAddress || !gl.getPlatformDisplay || !gl.initialize || !gl.bindAPI || !gl.createContext || !gl.makeCurrent ||
         !gl.getCurrentContext || !gl.getCurrentDisplay || !gl.getCurrentSurface || !gl.createImage || !gl.destroyImage) return;
@@ -189,7 +191,7 @@ static void drop(struct import *e)
 static struct import *import(const struct apklayer_gfx_blit_image *img)
 {
     struct stat st;
-    if (fstat(img->fd, &st) != 0) return NULL;
+    if (fstat(img->fd, &st) != 0) { last_egl = -errno; return NULL; }
     struct import *slot = &imports[0];
     for (size_t i = 0; i < sizeof imports / sizeof *imports; i++) {
         struct import *e = &imports[i];
@@ -208,7 +210,7 @@ static struct import *import(const struct apklayer_gfx_blit_image *img)
         (EGLAttrib)(img->modifier >> 32), EGL_NONE };
     if (img->modifier == DRM_FORMAT_MOD_INVALID) attrs[12] = EGL_NONE;
     EGLp image = gl.createImage(dpy, NULL, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-    if (!image) return NULL;
+    if (!image) { last_egl = gl.eglError ? gl.eglError() : 0; return NULL; }
     drop(slot);
     gl.genTextures(1, &slot->tex);
     gl.bindTexture(GL_TEXTURE_2D, slot->tex);
@@ -273,18 +275,24 @@ int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_ima
     EGLp old_dpy = gl.getCurrentDisplay(), old_ctx = gl.getCurrentContext(), old_draw = gl.getCurrentSurface(EGL_DRAW),
          old_read = gl.getCurrentSurface(EGL_READ);
     int r = -EIO;
+    unsigned err = 0;
+    const char *why = "eglMakeCurrent failed";
     if (gl.makeCurrent(dpy, NULL, NULL, ctx)) {
+        why = "the output buffer does not import or is not renderable";
         while (gl.getError() != GL_NO_ERROR) {}
         struct import *out = import(dst), *in = NULL;
         if (out && !out->fb) {
             gl.genFramebuffers(1, &out->fb);
             gl.bindFramebuffer(GL_FRAMEBUFFER, out->fb);
             gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out->tex, 0);
-            if (gl.checkFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { drop(out); out = NULL; r = -ENOTSUP; }
+            unsigned status = gl.checkFramebufferStatus(GL_FRAMEBUFFER);
+            if (status != GL_FRAMEBUFFER_COMPLETE) { drop(out); out = NULL; r = -ENOTSUP; err = status; why = "the output buffer is not renderable (status in GL)"; }
         } else if (out) {
             gl.bindFramebuffer(GL_FRAMEBUFFER, out->fb);
         }
         if (out) out->used = ++clock_;  /* not the slot the source's import takes */
+        if (out) why = "the layer's buffer does not import, or no program";
+        else if (r != -ENOTSUP) why = "the output buffer does not import (EGL error, or -errno of its fd)";
         if (out && (in = import(src)) != NULL && ensure_program()) {
             wait_fence(src_fence);
             wait_fence(dst_fence);
@@ -295,7 +303,9 @@ int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_ima
             gl.bindTexture(GL_TEXTURE_2D, in->tex);
             gl.useProgram(program);
             gl.drawArrays(GL_TRIANGLES, 0, 3);
-            r = gl.getError() == GL_NO_ERROR ? 0 : -EIO;
+            err = gl.getError();
+            r = err == GL_NO_ERROR ? 0 : -EIO;
+            why = "a GL error";
             *done = done_fence();
         } else if (out && !in) {
             r = -ENOTSUP;
@@ -305,6 +315,9 @@ int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_ima
     if (old_ctx) gl.makeCurrent(old_dpy, old_draw, old_read, old_ctx);
     else gl.makeCurrent(dpy, NULL, NULL, NULL);
     pthread_mutex_unlock(&lock);
+    if (r) fprintf(stderr, "apklayer-gfx: composer copy %ux%u (0x%llx, stride %u) -> %ux%u (0x%llx, stride %u offset %u) failed: %s (GL 0x%x, EGL 0x%x)\n",
+                   src->width, src->height, (unsigned long long)src->modifier, src->stride, dst->width, dst->height,
+                   (unsigned long long)dst->modifier, dst->stride, dst->offset, why, err, last_egl);
     if (r && *done >= 0) { close(*done); *done = -1; }
     return r;
 }

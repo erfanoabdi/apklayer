@@ -107,7 +107,7 @@ class VirtualDisplays {
         if (c.clientTarget) {
             const c3::Buffer& b = c.clientTarget->buffer;
             if (b.slot < 0 || b.slot >= kClientSlots) return fail(c3::IComposerClient::EX_BAD_PARAMETER);
-            if (b.handle) v.clientTargets[b.slot].reset(::android::makeFromAidl(*b.handle));
+            if (b.handle) v.clientTargets[b.slot].reset(::android::dupFromAidl(*b.handle));
             closeFd(v.clientFence);
             v.clientFence = b.fence.get() >= 0 ? dup(b.fence.get()) : -1;
         }
@@ -194,7 +194,7 @@ class VirtualDisplays {
             if (b.handle) {
                 Handle& slot = l.buffers[b.slot];
                 forget(slot.get());
-                slot.reset(::android::makeFromAidl(*b.handle));
+                slot.reset(::android::dupFromAidl(*b.handle));
             }
             l.slot = b.slot;
             closeFd(l.fence);
@@ -219,7 +219,7 @@ class VirtualDisplays {
         v.outputFence = b.fence.get() >= 0 ? dup(b.fence.get()) : -1;
         v.current = 0;
         if (!b.handle) return;
-        Handle h(::android::makeFromAidl(*b.handle));
+        Handle h(::android::dupFromAidl(*b.handle));
         gralloc::HandleData d;
         if (!h || !gralloc::decode(h.get(), &d)) return;
         v.current = d.id;
