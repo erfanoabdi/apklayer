@@ -72,7 +72,10 @@ class Sink : public ConsumerBase::FrameAvailableListener {
         mStack = stack;
         mWidth = w;
         mHeight = h;
-        auto [consumer, surface] = BufferItemConsumer::create(GraphicBuffer::USAGE_HW_COMPOSER | GraphicBuffer::USAGE_HW_TEXTURE, kSlots - 2);
+        // HW_RENDER too: with HAL virtual displays the composer's GPU copy writes the output buffers (and SurfaceFlinger's device frames would
+        // otherwise get buffers made for HW_COMPOSER alone, not renderable on NVIDIA, and reallocate them at each switch to RenderEngine)
+        auto [consumer, surface] = BufferItemConsumer::create(
+            GraphicBuffer::USAGE_HW_COMPOSER | GraphicBuffer::USAGE_HW_TEXTURE | GraphicBuffer::USAGE_HW_RENDER, kSlots - 2);
         mConsumer = consumer;
         mSurface = surface;
         mConsumer->setName(String8("apklayer-vdisplay"));

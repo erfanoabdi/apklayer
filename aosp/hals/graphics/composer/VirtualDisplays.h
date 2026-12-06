@@ -113,6 +113,12 @@ class VirtualDisplays {
         }
         if (c.virtualDisplayOutputBuffer) setOutput(v, *c.virtualDisplayOutputBuffer);
         if (c.validateDisplay || c.presentOrValidateDisplay) validate(c.display, v, out);
+        if (c.presentOrValidateDisplay) {  // never presented here: SurfaceFlinger presents after the validate (it fails the frame without this)
+            c3::PresentOrValidate r;
+            r.display = c.display;
+            r.result = c3::PresentOrValidate::Result::Validated;
+            out->push_back(c3::CommandResultPayload::make<c3::CommandResultPayload::Tag::presentOrValidateResult>(r));
+        }
         if (c.presentDisplay) present(c.display, v, out);
     }
 
@@ -279,6 +285,7 @@ class VirtualDisplays {
         for (auto& [id, l] : v.layers) {
             l.chosen = id == v.bypass ? c3::Composition::DEVICE : c3::Composition::CLIENT;
             if (l.requested != l.chosen) changed.layers.push_back({id, l.chosen});
+            l.requested = l.chosen;  // SurfaceFlinger takes the change and sends a type again only when it wants another one
         }
         if (!changed.layers.empty()) out->push_back(c3::CommandResultPayload::make<c3::CommandResultPayload::Tag::changedCompositionTypes>(changed));
         if (v.bypass < 0) {

@@ -1,14 +1,15 @@
 /* apklayer graphics HAL, host side: the composer's GPU copy of an app's buffer into a virtual display's output buffer (the "device"
  * composition of a window that is one opaque full-size layer, aosp/hals/graphics/composer/VirtualDisplays.h). SurfaceFlinger then skips
  * RenderEngine for that frame. The copy waits for the app's acquire fence and the output buffer's fence on the GPU (EGL_KHR_wait_sync on
- * imported sync_files) and returns a sync_file of its own completion: no CPU wait anywhere. Own EGL context (host EGL on GBM, or the host
- * ANGLE build in an ANGLE instance, as readback.c), surfaceless; imports are kept per allocation (dma-buf inode) until forgotten. */
+ * imported sync_files) and returns a sync_file of its own completion: no CPU wait anywhere. Own EGL context (the host driver's EGL on GBM,
+ * also in ANGLE instances), surfaceless; imports are kept per allocation (dma-buf inode) until forgotten. */
 #define _GNU_SOURCE
 #include "apklayer/graphics.h"
 
 #include <dlfcn.h>
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <gbm.h>
 #include <poll.h>
 #include <pthread.h>
@@ -104,9 +105,10 @@ static uint64_t clock_;
 
 static void load_symbols(void)
 {
-    const char *active = getenv("APKLAYER_ANGLE_ACTIVE"), *host_angle = getenv("APKLAYER_ANGLE_HOST_EGL");
-    if (active && *active && !(host_angle && *host_angle)) return;  /* as readback.c: ANGLE instances import through the host ANGLE build */
-    egl_handle = dlopen(active && *active ? host_angle : "libEGL.so.1", RTLD_NOW);
+    /* the host driver's own EGL, also in an ANGLE instance: nothing else in the composer's process uses EGL, and ANGLE's GBM display and
+     * native fences are not what this needs (its readback crashes in eglInitialize on a GBM device here; its fence fds broke the
+     * composer's binder fd) */
+    egl_handle = dlopen("libEGL.so.1", RTLD_NOW);
     if (!egl_handle) return;
 #define E(field, name) gl.field = (__typeof__(gl.field))dlsym(egl_handle, name)
     E(getProcAddress, "eglGetProcAddress"); E(getPlatformDisplay, "eglGetPlatformDisplay"); E(initialize, "eglInitialize");
@@ -232,7 +234,7 @@ static void wait_fence(int fence)
             unsigned ok = gl.waitSync(dpy, sync, 0);
             gl.destroySync(dpy, sync);
             if (ok) return;
-        } else if (fd >= 0) {
+        } else if (fd >= 0 && fcntl(fd, F_GETFD) != -1) {  /* not taken: ours to close (an EGL that closed it anyway leaves nothing) */
             close(fd);
         }
     }
