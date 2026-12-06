@@ -215,7 +215,7 @@ int apklayer_proc_map_hidden(int dirfd, const char *path)
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
     /* apklayer patch (perf4 paths): a map_files name is "<hex>-<hex>"; every path call and readdir entry comes here, sscanf only for such a name */
-    if (!((*base >= '0' && *base <= '9') || (*base >= 'a' && *base <= 'f')) || !strchr(base, '-') || !app_proc_view()) return 0;
+    if (!*base || base[strspn(base, "0123456789abcdef-")] || !strchr(base, '-') || !app_proc_view()) return 0;
     int saved = errno;
     unsigned long start, end; int consumed = 0;
     int parsed = sscanf(base, "%lx-%lx%n", &start, &end, &consumed);
