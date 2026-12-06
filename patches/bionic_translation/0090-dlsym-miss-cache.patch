@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Sun, 6 Dec 2026 00:00:00 +0000
+Subject: [PATCH] linker: dlsym misses cached (keyed on glibc's load/unload counts too); a host caller's address memoized as in no library
+
+apklayer patch 0090 (docs/PATCHES.md): bionic dlsym of a name no library has walked every library and asked glibc twice on every call
+(~1.8 us with the platform libraries loaded, ~10 us a call with four threads contending); a caller outside the bionic libraries (the JVM,
+ANGLE, the Vulkan loader) made even a cached hit walk the whole library list to learn it is no app code (~0.6 us). Misses now enter
+0087's cache; since a lookup also asks glibc's global scope, every entry carries glibc's dlpi_adds/dlpi_subs and counts only while
+they are unchanged (read with dl_iterate_phdr before apkenv_dl_lock). apkenv_find_containing_library remembers the thread's last address
+that is in no library, for the lookup generation it was found in.
+---
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -17,6 +17,7 @@
+ #include <gelf.h>
+ #include <link.h>
+ #include <pthread.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -177,11 +178,26 @@
+ #define DLSYM_CACHE_NAME 120
+ static struct dlsym_cache_entry {
+ 	unsigned long gen;
+-	void *handle, *ret;
++	unsigned long long host_adds, host_subs; /* apklayer patch (0090): glibc's load and unload counts when made */
++	void *handle, *ret; /* ret NULL: not found (0090) */
+ 	bool app;
+ 	char name[DLSYM_CACHE_NAME];
+ } dlsym_cache[DLSYM_CACHE_SLOTS];
+ 
++/* apklayer patch (0090): misses are cached too (a GL or Vulkan loader probing names an implementation lacks asks again and again; a miss
++ * walks every library). A lookup also asks glibc's global scope, which a host dlopen/dlclose changes: an entry counts only while glibc's
++ * load and unload counts (dl_iterate_phdr's dlpi_adds/dlpi_subs) are the ones it was made with. Read before apkenv_dl_lock is taken. */
++struct host_gen { unsigned long long adds, subs; };
++static int host_gen_cb(struct dl_phdr_info *info, size_t size, void *data)
++{
++	struct host_gen *g = data;
++	if (size >= offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(info->dlpi_subs)) {
++		g->adds = info->dlpi_adds;
++		g->subs = info->dlpi_subs;
++	}
++	return 1;
++}
++
+ static struct dlsym_cache_entry *dlsym_cache_slot(void *handle, const char *symbol, size_t len)
+ {
+ 	static int enabled = -1;
+@@ -197,11 +213,13 @@
+ 	return &dlsym_cache[h % DLSYM_CACHE_SLOTS];
+ }
+ 
+-static void dlsym_cache_put(struct dlsym_cache_entry *e, void *handle, const char *symbol, bool app, void *ret)
++static void dlsym_cache_put(struct dlsym_cache_entry *e, void *handle, const char *symbol, bool app, void *ret, const struct host_gen *host)
+ {
+-	if (!e)
++	if (!e || !host->adds)
+ 		return;
+ 	e->gen = apkenv_lookup_generation;
++	e->host_adds = host->adds;
++	e->host_subs = host->subs;
+ 	e->handle = handle;
+ 	e->ret = ret;
+ 	e->app = app;
+@@ -219,6 +237,11 @@
+ 	ElfW(Sym) *sym;
+ 	unsigned bind;
+ 
++	struct host_gen hg = {0, 0};
++	bool cacheable = handle != RTLD_NEXT && (handle == RTLD_DEFAULT || do_we_have_this_handle(handle));
++	if (cacheable)
++		dl_iterate_phdr(host_gen_cb, &hg);
++
+ 	pthread_mutex_lock(&apkenv_dl_lock);
+ 
+ 	if (unlikely(symbol == 0)) {
+@@ -236,13 +259,16 @@
+ 
+ 	struct dlsym_cache_entry *ce = NULL;
+ 	bool ce_app = false;
+-	if (handle != RTLD_NEXT && (handle == RTLD_DEFAULT || do_we_have_this_handle(handle))) {
++	if (cacheable) {
+ 		size_t len = strlen(symbol);
+ 		ce = dlsym_cache_slot(handle, symbol, len);
+ 		if (ce) {
+ 			ce_app = apkenv_in_app_namespace(caller);
+-			if (ce->gen == apkenv_lookup_generation && ce->handle == handle && ce->app == ce_app && !strcmp(ce->name, symbol)) {
++			if (ce->gen == apkenv_lookup_generation && ce->host_adds == hg.adds && ce->host_subs == hg.subs && ce->handle == handle &&
++			    ce->app == ce_app && !strcmp(ce->name, symbol)) {
+ 				void *ret = ce->ret;
++				if (!ret)
++					set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
+ 				pthread_mutex_unlock(&apkenv_dl_lock);
+ 				return ret;
+ 			}
+@@ -284,7 +310,7 @@
+ 	if ((sym = dlsym(RTLD_DEFAULT, wrap_sym_name))) {
+ 		pthread_mutex_unlock(&apkenv_dl_lock);
+ 		verbose("RTLD_DEFAULT: found bionic_ version");
+-		dlsym_cache_put(ce, handle, symbol, ce_app, sym);
++		dlsym_cache_put(ce, handle, symbol, ce_app, sym, &hg);
+ 		return wrapper_create(symbol, sym);
+ 	} else {
+ 		verbose("RTLD_DEFAULT: haven't found bionic_ nor system version; dlerror: >%s<", dlerror());
+@@ -295,7 +321,7 @@
+ 		if (!sym) { /* apklayer patch: the host libraries too, as Android's RTLD_DEFAULT finds libc's symbols (glibc's here) */
+ 			void *host = apkenv_in_app_namespace(caller) && apkenv_app_symbol_hidden(symbol) ? NULL : dlsym(RTLD_DEFAULT, symbol);
+ 			if (host) {
+-				dlsym_cache_put(ce, handle, symbol, ce_app, host);
++				dlsym_cache_put(ce, handle, symbol, ce_app, host, &hg);
+ 				pthread_mutex_unlock(&apkenv_dl_lock);
+ 				return wrapper_create(symbol, host);
+ 			}
+@@ -327,14 +353,16 @@
+ 
+ 		if (likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
+ 			intptr_t ret = sym->st_value + found->base;
+-			dlsym_cache_put(ce, handle, symbol, ce_app, (void *)ret);
++			dlsym_cache_put(ce, handle, symbol, ce_app, (void *)ret, &hg);
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			return wrapper_create((char *)symbol, (void *)ret);
+ 		}
+ 
+ 		set_dlerror(DL_ERR_SYMBOL_NOT_GLOBAL);
+-	} else
++	} else {
+ 		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
++		dlsym_cache_put(ce, handle, symbol, ce_app, NULL, &hg); /* apklayer patch (0090) */
++	}
+ 
+ err:
+ 	verbose("symbol %s has not been hooked\n", symbol);
+diff --git a/linker/linker.c b/linker/linker.c
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -851,6 +851,14 @@
+ 	    (intptr_t)addr >= si->base && (intptr_t)addr - si->base < si->size)
+ 		return si;
+ 
++	/* apklayer patch (0090): and the thread's last address that is in none of them (a host caller: the JVM, ANGLE, the Vulkan loader
++	 * asking dlsym from one call site walked the whole list on every call), while the set of libraries is the same */
++	static __thread const void *last_miss;
++	static __thread unsigned long last_miss_gen;
++	unsigned long gen = __atomic_load_n(&apkenv_lookup_generation, __ATOMIC_ACQUIRE);
++	if (addr == last_miss && gen == last_miss_gen)
++		return NULL;
++
+ 	for (si = apkenv_solist; si != NULL; si = si->next) {
+ 		if ((intptr_t)addr >= si->base && (intptr_t)addr - si->base < si->size) {
+ 			last = si;
+@@ -858,6 +866,8 @@
+ 		}
+ 	}
+ 
++	last_miss = addr;
++	last_miss_gen = gen;
+ 	return NULL;
+ }
+ 
