@@ -99,29 +99,34 @@ volatile sig_atomic_t forwardTo = 0, forwarded = 0;
 void forward(int sig) { if (forwardTo > 0) kill(forwardTo, sig); forwarded = 1; }
 
 // A launch's own environment, which the runtime reads after its target: a spare gets it with the target (spare_target.c sets it, Java reads
-// -Dapklayer.env.<name>), a cold JVM in its environment. Neither in the key nor in the spare's own environment.
-const std::set<std::string> kLaunchEnv = {"APKLAYER_INTENT_FILE", "APKLAYER_INTENT_TEXT", "APKLAYER_RESULT_FILE", "APKLAYER_COMPONENT_HOST", "APKLAYER_ISOLATED", "APKLAYER_PROCESS", "APKLAYER_CWD"};
-// What differs from launch to launch and the runtime never reads: the JOPTS (in argv, but the launch's own late ones), a desktop launcher's
-// activation token, pipes of the process that started the launch (the hub's ready pipe, a launch's started pipe), the login session's and the shell's bookkeeping
-const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD",
-                                           "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "XDG_SESSION_ID", "PWD", "OLDPWD", "SHLVL", "_",
-                                           // the systemd unit's own (each launch and the spare run in units of their own: cli/unit.h)
-                                           "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGERPID",
-                                           // who started the launch (lomiri-app-launch's identity of apklayer-manager or of a drawer entry, the
-                                           // manager's scale), not the app: the spare the hub started has none of them
-                                           "APP_ID", "APP_DESKTOP_FILE_PATH", "APP_EXEC", "APP_URIS", "DESKTOP_FILE_HINT", "XDG_SESSION_TYPE",
-                                           "SLINT_SCALE_FACTOR",
-                                           // the terminal's own (a launch from another terminal or tab is the same app)
-                                           "WINDOWID", "TERM_SESSION_ID", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "STY", "TMUX", "TMUX_PANE",
-                                           "KONSOLE_DBUS_SESSION", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SERVICE", "VTE_VERSION", "GNOME_TERMINAL_SCREEN",
-                                           "GNOME_TERMINAL_SERVICE", "ITERM_SESSION_ID", "LC_TERMINAL", "LC_TERMINAL_VERSION", "WT_SESSION",
-                                           "SHELL_SESSION_ID", "KONSOLE_VERSION", "KONSOLE_DBUS_ACTIVATION_COOKIE", "COLORFGBG",
-                                           // what a desktop launcher adds of its own (a KDE program's children have the first, plasmashell has not; GNOME names
-                                           // the .desktop file it started) and systemd's per-unit memory pressure file
-                                           "KDE_KIRIGAMI_FORMS_STYLE", "KDE_SESSION_UID", "GIO_LAUNCHED_DESKTOP_FILE", "GIO_LAUNCHED_DESKTOP_FILE_PID",
-                                           "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE"};
-// APKLAYER_EXTRA_ETC (cli/env.cpp) is deliberately in neither set: installing or removing Google's apps changes it, and that difference is
-// what makes a spare which loaded the old allowlists count as stale, so the next launch starts cold instead of serving a stale configuration.
+// -Dapklayer.env.<name>), a cold JVM in its environment. Neither in the key nor in the spare's own environment. APKLAYER_RUNTIME_DEBUG: the manager
+// sets it for its launches (manager/src/backend.cpp), the hub's spare has none; a spare-born app prints the debug lines from its target on.
+const std::set<std::string> kLaunchEnv = {"APKLAYER_INTENT_FILE", "APKLAYER_INTENT_TEXT", "APKLAYER_RESULT_FILE", "APKLAYER_COMPONENT_HOST", "APKLAYER_ISOLATED",
+                                          "APKLAYER_PROCESS", "APKLAYER_CWD", "APKLAYER_RUNTIME_DEBUG"};
+// The key holds only what the spare's JVM and the libraries in it read at their start (an allowlist): the whole environment less a denylist refused
+// most launches (PERF-REVIEW-2026-12-06 item 2: the manager's LANGUAGE, a terminal's PATH and TERM, an IDE's own variables), and each refusal killed the
+// warm spare (~2.3 s more per launch). apklayer's and Android's own, the loaders', the JVM's, the GPU drivers' (Mesa, NVIDIA, Vulkan, ANGLE), the
+// session's sockets and directories, the locale HotSpot and glibc take at start (LANG, LC_*; not gettext's LANGUAGE), the audio and the allocator.
+// Not PATH: the runtime's bin/ comes first (getprop) whatever follows.
+const std::set<std::string> kKeyEnv = {"HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR",
+                                       "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS",
+                                       "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "JAVA_HOME", "JAVA_TOOL_OPTIONS",
+                                       "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GLIBC_TUNABLES", "FLATPAK_ID"};
+const char* const kKeyEnvPrefixes[] = {"APKLAYER_", "BIONIC_", "ANDROID_", "BERBERIS_", "LD_", "LC_", "MESA_", "GALLIUM_", "LIBGL_", "LIBVA_", "VDPAU_",
+                                       "__GL", "__EGL", "__NV", "__VK", "EGL_", "VK_", "ANGLE_", "DRI_", "RADV_", "ANV_", "ZINK_", "TU_", "FD_", "PAN_", "LP_",
+                                       "NV_", "GBM_", "PULSE_", "PIPEWIRE_", "GST_", "MALLOC_"};
+// What differs from launch to launch among those and the runtime never reads: the JOPTS (in argv, but the launch's own late ones), pipes of the
+// process that started the launch (the hub's ready pipe, a launch's started pipe)
+const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD"};
+// APKLAYER_EXTRA_ETC (cli/env.cpp) is deliberately in the key: installing or removing Google's apps changes it, and that difference is what makes a
+// spare which loaded the old allowlists count as stale, so the next launch starts cold instead of serving a stale configuration.
+
+bool inKey(const std::string& name) {
+    if (kIgnoredEnv.count(name) || kLaunchEnv.count(name)) return false;
+    if (kKeyEnv.count(name)) return true;
+    for (const char* prefix : kKeyEnvPrefixes) if (name.rfind(prefix, 0) == 0) return true;
+    return false;
+}
 
 // The first entry (NUL-separated) in which a launch's key differs from the spare's: why a spare could not take it.
 std::string firstDifference(const std::string& spare, const std::string& launch) {
@@ -165,7 +170,7 @@ std::string appSpareKey(const Layout& l, const Instance& inst, const std::vector
     std::string key;
     for (const std::string& a : argv) key += a + '\0';
     for (const auto& [name, value] : env)
-        if (!kIgnoredEnv.count(name) && !kLaunchEnv.count(name)) key += name + "=" + value + '\0';
+        if (inKey(name)) key += name + "=" + value + '\0';
     // the runtime build it loaded (a rebuild replaces these) and the stack whose binder it holds
     for (const std::string& path : {l.hostClasses(), join(l.native, "native-runtime.jar"), join(l.native, "aosp/Robolectric_all.jar"),
                                     join(l.native, "aosp/android-all-instrumented"), l.native, l.bionic, l.androidLibs, l.cliBinary()})
