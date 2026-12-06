@@ -25,6 +25,8 @@ void makeDirs(const std::string& path);
 void removeTree(const std::string& path);
 std::optional<std::string> readFile(const std::string& path);
 bool writeFile(const std::string& path, const std::string& content);
+// writes only when the content differs, through a temporary renamed into place (made in the parent of its directory): readers (other processes starting) never see it empty or half written
+bool updateFile(const std::string& path, const std::string& content);
 std::vector<std::string> listDir(const std::string& path);
 std::vector<std::string> split(const std::string& text, char separator);
 std::string trim(const std::string& text);

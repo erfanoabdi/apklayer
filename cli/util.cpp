@@ -110,6 +110,15 @@ bool writeFile(const std::string& path, const std::string& content) {
     return static_cast<bool>(out);
 }
 
+bool updateFile(const std::string& path, const std::string& content) {
+    if (readFile(path) == content) return true;
+    // beside the directory, not in it: a loader that reads every file of a directory (bionic_translation's cfg.d) never sees the temporary
+    const std::string tmp = join(dirName(dirName(path)), "." + baseName(path) + ".tmp." + std::to_string(getpid()));
+    if (writeFile(tmp, content) && rename(tmp.c_str(), path.c_str()) == 0) return true;
+    unlink(tmp.c_str());
+    return false;
+}
+
 std::vector<std::string> listDir(const std::string& path) {
     std::vector<std::string> names;
     if (DIR* dir = opendir(path.c_str())) {

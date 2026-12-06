@@ -338,7 +338,7 @@ static void deviceGraphicsEnv(const Instance& instance, Env& env, const std::str
     if (!env.count("BIONIC_VENDOR_SHARED_LIBS")) env["BIONIC_VENDOR_SHARED_LIBS"] = "libhidlbase.so";
     std::string share = join(instance.root, "device-graphics/share");
     makeDirs(join(share, "bionic_translation/cfg.d"));
-    writeFile(join(share, "bionic_translation/cfg.d/device-graphics.cfg"),
+    updateFile(join(share, "bionic_translation/cfg.d/device-graphics.cfg"),
               "# graphics = device: Android's own EGL loader and GLES (the device's driver), not apklayer's host EGL\n"
               "libEGL.so libEGL.so\nlibGLESv1_CM.so libGLESv1_CM.so\nlibGLESv2.so libGLESv2.so\nlibGLESv3.so libGLESv3.so\n" + vulkanDriverLines(lib));
     env["XDG_DATA_DIRS"] = prepend(share, env["XDG_DATA_DIRS"]);
@@ -507,7 +507,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         for (const std::string& name : shared) if (!name.empty()) sharedLibs += (sharedLibs.empty() ? "" : ":") + name;
         env["BIONIC_VENDOR_SHARED_LIBS"] = sharedLibs;
         makeDirs(join(angleShare, "bionic_translation/cfg.d"));
-        writeFile(join(angleShare, "bionic_translation/cfg.d/angle.cfg"),
+        updateFile(join(angleShare, "bionic_translation/cfg.d/angle.cfg"),
                   "# Android's EGL loader selects the ANGLE vendor libraries from ro.hardware.egl=angle\n"
                   "libEGL.so libEGL.so\n"
                   "libGLESv1_CM.so libGLESv1_CM.so\n"

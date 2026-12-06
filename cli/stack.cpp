@@ -471,7 +471,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
             std::string hostEglShare = join(inst.root, "host-egl/share");
             std::string hostEglCfg = join(hostEglShare, "bionic_translation/cfg.d/host-egl.cfg");
             makeDirs(dirName(hostEglCfg));
-            writeFile(hostEglCfg,
+            updateFile(hostEglCfg,
                       "libEGL.so libapklayer_egl.so\n"
                       "libGLESv1_CM.so libGLESv1_CM.so\n"
                       "libGLESv2.so libapklayer_hostGLESv2.so\n"
