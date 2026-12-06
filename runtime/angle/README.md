@@ -48,21 +48,21 @@ Run `gn gen` and `autoninja -C` for each output directory. Copy the resulting `l
 |---|---|---|
 | x86_64 | `libEGL_angle.so` | `ae78e0ac613c94f3426dd55b46429c5d68fe662c70ea89f7f4c56b9908ad1a06` |
 | x86_64 | `libGLESv1_CM_angle.so` | `63c2e858fb1d99aba9e896bfa1f7c31b789ec6d20da71fec74a64751bd213999` |
-| x86_64 | `libGLESv2_angle.so` | `84d93594591d6072907444172ce8bfe23e702c990a52eca2eed2850313db391d` |
+| x86_64 | `libGLESv2_angle.so` | `38dd56f82406248a178a0d9cfe84a6b9fa7d9eb0840a83aff9e2d0654a49df1f` |
 | x86 | `libEGL_angle.so` | `fd23048764fe33787f56cfc9927d7134e6a317c5924596785a57a347c36ebfc6` |
 | x86 | `libGLESv1_CM_angle.so` | `e7af29754e1cd5038be6507e19968120ce2eaacf333fa63658ea18c513e9274a` |
-| x86 | `libGLESv2_angle.so` | `57b0dd47d062f72248fd45136b4df5467d012125880921e9cffee894e335727f` |
+| x86 | `libGLESv2_angle.so` | `f4faf4dde6148b83d422595fa45ae6371faf497387d2fe7984c6ed6c4f9d968a` |
 
 Linux host SHA-256:
 
 | Library | SHA-256 |
 |---|---|
 | `libEGL_angle.so` | `eee504738cc482eb4e3411af5dbc09b4a182dd453a89afbf4105258bd6e90936` |
-| `libGLESv2_angle.so` | `eb17f2857b7d2444fb937106733fb2e906e7bac47313e941b25a75c383c222e2` |
+| `libGLESv2_angle.so` | `efe10840e0ff3c64687c9d12efa2cf94ebc2a762ed895bbbb430294989b8fdef` |
 
 ## aarch64 (Linux host and arm64 Android guest)
 
-Same revision and patches (`patches/apply angle <checkout>` applied all seven cleanly). Google ships no Linux arm64 clang or gn, so the build runs on an x86_64 Linux machine and cross-compiles with Chromium's clang and the Debian bullseye arm64 sysroot (`python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64`); `gclient sync --no-history` with `target_os = ["android"]`. Use the checkout's own `third_party/ninja/ninja` (1.12; Ubuntu 22.04's 1.11 cannot read the generated files) and `buildtools/linux64/gn gen`.
+Same revision and patches (`patches/apply angle <checkout>` applied all eight cleanly; the arm64 set in the prebuilts branch predates patch 0008 and must be rebuilt to carry the ReBAR change). Google ships no Linux arm64 clang or gn, so the build runs on an x86_64 Linux machine and cross-compiles with Chromium's clang and the Debian bullseye arm64 sysroot (`python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64`); `gclient sync --no-history` with `target_os = ["android"]`. Use the checkout's own `third_party/ninja/ninja` (1.12; Ubuntu 22.04's 1.11 cannot read the generated files) and `buildtools/linux64/gn gen`.
 
 | Output directory | Additional GN arguments (plus the common ones above) | Ninja targets |
 |---|---|---|

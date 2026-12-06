@@ -14,11 +14,12 @@ device-local buffers already were), and GL_MAP_READ_BIT buffers keep host cached
 memory. A discrete GPU without ReBAR keeps today's behaviour. Works on the NVIDIA
 proprietary driver, not only NVK.
 
-NOTE (apklayer): the source patch is based on ANGLE c1a25085 and states the code is
-unchanged on ANGLE main; apklayer's pinned revision is in patches/angle/REVISION
-(f0d596b6). This has NOT yet been verified to apply against that revision or
-rebuilt. At the next ANGLE build: git apply onto the checkout, rebuild the Android
-and Linux-host libraries, and update the SHA-256 table in runtime/angle/README.md.
+NOTE (apklayer): the source patch is based on ANGLE c1a25085; it applies cleanly onto
+apklayer's pinned revision (patches/angle/REVISION, f0d596b6) with no rebase. The
+x86_64, x86 and Linux-host libraries in runtime/angle were rebuilt with it on
+2026-12-06 (only the three libGLESv2_angle.so changed; libEGL and libGLESv1_CM came
+out bit-identical to the previous build). The arm64 set (prebuilts branch) has not
+been rebuilt and still lacks this change.
 
 diff --git a/src/libANGLE/renderer/vulkan/BufferVk.cpp b/src/libANGLE/renderer/vulkan/BufferVk.cpp
 index 3bfcb32988..4aee823c6c 100644
