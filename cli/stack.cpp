@@ -100,6 +100,8 @@ void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
 
 // Android's way: readiness is a system property of the instance (apklayer.stack.ready=1), waited on with the property store's own wait.
 const char* kReadyProperty = "apklayer.stack.ready";
+// Its property store is complete and the binder daemon runs, the services are starting (a cold start's JVMs boot meanwhile: ensureStack(loaded))
+const char* kLoadedProperty = "apklayer.stack.loaded";
 
 bool propertyIs(const Layout& l, const NativeEnv& ne, const char* name, const char* value) {
     Spawn get;
@@ -400,6 +402,14 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (sandboxOn()) enterInstanceUserNs();  // first: everything the stack starts is in the instance's user namespace (cli/sandbox.cpp)
     if (!userspaceBinder(inst.root) && binderDevice(inst.id).empty()) die("instance " + inst.id + ": " + binderDeviceWhy(inst.id));  // cli/binder.cpp: no second instance without binderfs
     trace("stack: daemon");
+    // SIGTERM/SIGINT/SIGHUP stay pending until the signalfd below reads them: the pid file is written before the services are all spawned
+    // (a `stop` meanwhile ends them all once they are), and a spawned child gets the default mask (execChild)
+    sigset_t sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGTERM);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGHUP);  // `apklayer providers set|unset` changed providers.toml
+    sigprocmask(SIG_BLOCK, &sigs, nullptr);
     NativeEnv ne = nativeEnv(l, inst);
     trace("stack: native env");
     const std::string& n = l.native;
@@ -421,8 +431,11 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     stageManifest(inst, l, staged(l, "libapklayer_keystore2.so"), "apklayer-keystore2.xml", "aosp/hals/security/keystore2-manifest.xml", "system");  // a framework HAL: keystore2 may register its service
     stageManifest(inst, l, gatekeeper(l), "apklayer-gatekeeper.xml", "aosp/hals/security/gatekeeper-manifest.xml");
     // the hardware providers of providers.toml: their HALs are declared for this stack's lifetime (servicemanager reads the manifests once)
+    trace("stack: own manifests staged");
     std::vector<ProviderService> providers = providerServices(l, inst);
+    trace("stack: providers probed");
     const bool hostHals = writeHostHals(l, inst);  // domains set to the device: their HALs come from the host binder contexts, no front starts
+    trace("stack: host HALs written");
     // An instance hwservicemanager (docs/HIDL.md) for the HIDL clients of old system apps and the apps' own HALs. libhwbinder takes the real manager
     // when /system/bin/hwservicemanager exists, so the file is made in the instance's own root only: an instance with host HALs keeps libhidl's
     // stand-in, which forwards the listed names to the host (libhidl 0001-0003) and the rest to the manager running beside it (0004, its marker file).
@@ -523,6 +536,10 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     };
     const std::string hals = join(l.root, "aosp/hals/audio");
     if (userspaceBinder(inst.root)) ensureBinderDaemon(l.runtimeHome, n, inst.id, join(inst.logs(), "binderd.log"));  // docs/BINDER.md
+    writeFile(inst.pidFile(), std::to_string(getpid()) + "\n");
+    writeFile(join(inst.runtimeDir, "stack.pid"), std::to_string(getpid()) + "\n");  // the session's shell is shared with this stack (endShellUnlessShared)
+    setProperty(l, ne, kLoadedProperty, "1");  // a launch's JVM starts now, beside the services, and waits for kReadyProperty before its first binder call
+    trace("stack: loaded");
     {
         Spawn s = spec("servicemanager", "libapklayer_servicemanager.so", {"/dev/binder"});
         if (lazyFd >= 0) {
@@ -537,6 +554,9 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     start("permission", "libapklayer_permission.so", {});  // libbinder's checkPermission() asks this (no system_server PermissionController)
     if (!deviceGraphics(l, inst)) start("allocator", "libapklayer_allocator.so", {});  // a Halium device's own: the host context
     start("composer", "libapklayer_composer.so", {});
+    // the service the stack's readiness and every window wait for, right after the HALs it opens: its start (the GPU driver, RenderEngine) is
+    // the longest, the others start beside it
+    start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
     if (staged(l, "libapklayer_codec2.so") && !deviceDomain(l, inst, "media")) lazy("codec2", "libapklayer_codec2.so", {});  // media = device: the host's Codec2 store
     if (staged(l, "libapklayer_mediaserver.so")) {
         lazy("media", "libapklayer_mediaserver.so", {});
@@ -573,7 +593,6 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (!sensors && staged(l, "libapklayer_sensorservice.so")) start("sensorservice", "libapklayer_sensorservice.so", {});
     // camera = device: the device's HIDL provider through the host hwbinder context, cameraserver over it (libhidl 0003 lists it)
     if (deviceDomain(l, inst, "camera") && staged(l, "libapklayer_cameraserver.so")) lazy("cameraserver", "libapklayer_cameraserver.so", {});
-    start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
     if (!tool.empty()) {
         // smoke tools draw on stack 0: give them the same virtual-display sink an app uses
         if (staged(l, "libapklayer_vdisplay.so"))
@@ -581,8 +600,6 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         start("tool", tool[0], std::vector<std::string>(tool.begin() + 1, tool.end()));
     }
     trace("stack: services spawned");
-    writeFile(inst.pidFile(), std::to_string(getpid()) + "\n");
-    writeFile(join(inst.runtimeDir, "stack.pid"), std::to_string(getpid()) + "\n");  // the session's shell is shared with this stack (endShellUnlessShared)
 
     // Ready when SurfaceFlinger has registered, and the audio policy when audio services run (an AudioTrack created before it exists gets
     // "server died"). One waiter per service blocks in waitForService; the daemon sets the ready property after all of them returned.
@@ -604,12 +621,6 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     size_t nServices = fds.size();
     std::vector<int> waiterFds;
     for (int pid : waiters) { waiterFds.push_back(pidfdOpen(pid)); fds.push_back({waiterFds.back(), POLLIN, 0}); }
-    sigset_t sigs;
-    sigemptyset(&sigs);
-    sigaddset(&sigs, SIGTERM);
-    sigaddset(&sigs, SIGINT);
-    sigaddset(&sigs, SIGHUP);  // `apklayer providers set|unset` changed providers.toml
-    sigprocmask(SIG_BLOCK, &sigs, nullptr);
     int sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
     fds.push_back({sfd, POLLIN, 0});
     fds.push_back({lazyFd, POLLIN, 0});
@@ -717,13 +728,14 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     return status;
 }
 
-bool ensureStack(const Layout& l, const Instance& inst) {
+bool ensureStack(const Layout& l, const Instance& inst, bool loaded) {
+    const char* wanted = loaded ? kLoadedProperty : kReadyProperty;
     int lock = open(join(inst.stateDir, "start.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     struct Unlock { int fd; ~Unlock() { close(fd); } } unlock{lock};  // closing releases the flock: the hub JVM asks for the stack itself
     flock(lock, LOCK_EX);  // concurrent launches share one start
     auto pid = readFile(inst.pidFile());
     NativeEnv ne = nativeEnv(l, inst);
-    if (pid && alive(atoi(pid->c_str())) && propertyIs(l, ne, kReadyProperty, "1")) return true;
+    if (pid && alive(atoi(pid->c_str())) && propertyIs(l, ne, wanted, "1")) return true;
     if (!(pid && alive(atoi(pid->c_str())))) {
         removeTree(inst.runtimeDir);  // the new stack's property store: made before the waiter opens it, so both see the same file
         makeDirs(inst.runtimeDir);
@@ -735,11 +747,23 @@ bool ensureStack(const Layout& l, const Instance& inst) {
         d.newSession = true;
         int child = spawn(d);
         int death = pidfdOpen(child);
-        bool ok = waitReady(l, ne, death);
+        bool ok = waitForProperty(l, ne, wanted, "1", death);
+        close(death);
         if (!ok) fprintf(stderr, "apklayer: the Android services did not come up; logs in %s\n", inst.logs().c_str());
         return ok;
     }
-    return waitReady(l, ne, -1);
+    return waitForProperty(l, ne, wanted, "1", -1);
+}
+
+bool stackReady(const Layout& l, const NativeEnv& ne) { return propertyIs(l, ne, kReadyProperty, "1"); }
+
+bool awaitStackReady(const Layout& l, const Instance& inst, const NativeEnv& ne) {
+    auto pid = readFile(inst.pidFile());  // written before kLoadedProperty: the daemon's end is a failure, not a wait forever
+    int death = pid ? pidfdOpen(atoi(pid->c_str())) : -1;
+    bool ok = death >= 0 && waitReady(l, ne, death);
+    if (death >= 0) close(death);
+    if (!ok) fprintf(stderr, "apklayer: the Android services did not come up; logs in %s\n", inst.logs().c_str());
+    return ok;
 }
 
 int execTool(const Layout& l, const Instance& inst, const std::vector<std::string>& args) {

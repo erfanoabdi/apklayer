@@ -167,6 +167,29 @@ std::vector<std::string> launchOptions(const std::vector<std::string>& window, c
 }
 }  // namespace
 
+namespace {
+// A JVM started on a loaded stack (ensureStack(loaded)) waits at its gate (Main.awaitStack, before its first binder call) for one byte on this
+// pipe: the option names the read end it inherits; openStackGate waits for the services, runs what needs them first, then lets it through
+// (end of file instead when they did not come up: the JVM ends).
+std::string stackGate(int gate[2]) {
+    if (pipe2(gate, O_CLOEXEC) != 0) die("pipe failed");
+    fcntl(gate[0], F_SETFD, 0);
+    return "-Dapklayer.stackgatefd=" + std::to_string(gate[0]);
+}
+
+template <typename F>
+bool openStackGate(const Layout& l, const Instance& inst, const NativeEnv& ne, int gate[2], F&& beforeOpening) {
+    if (gate[0] >= 0) close(gate[0]);
+    bool ready = awaitStackReady(l, inst, ne);
+    if (ready) beforeOpening();
+    if (gate[1] >= 0) {
+        if (ready) (void)!write(gate[1], "1", 1);
+        close(gate[1]);
+    }
+    return ready;
+}
+}  // namespace
+
 int runApp(const Layout& l, const Instance& inst, const std::string& package, RunMode mode) {
     applySettings(package);  // the app's own settings over the global ones (cli/config.cpp)
     std::vector<std::string> own = packageJvmArgs(l, inst, package);
@@ -180,8 +203,12 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     unsetenv("APKLAYER_APP_SHELL");
     NativeEnv ne = nativeEnv(l, inst);
     trace("native env");
-    if (!ensureStack(l, inst)) return 1;
-    trace("stack ready");
+    // a cold start: the app's JVM boots beside the services (from the stack's loaded property store) and waits for them before its first
+    // binder call (stackGate); the window sink, a SurfaceFlinger client, starts once they are ready
+    bool early = mode == RunMode::App && !sandboxOn();
+    if (!ensureStack(l, inst, early)) return 1;
+    early = early && !stackReady(l, ne);
+    trace(early ? "stack loaded" : "stack ready");
     if (!ensureShell(l, inst, ne)) return 1;
     // a process for another android:process is always a new one (the hub starts it only when that process is not running)
     std::string process = getenvOr("APKLAYER_PROCESS", "");
@@ -234,6 +261,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     std::string sandboxPackage = sandboxOn() ? package : "";
     std::string spareKey = appSpareKey(l, inst, jvm, nj.env, sandboxPackage);
     int vdisplay = 0;
+    Spawn sink;
     int self = getpid();
     passSignalsTo(0);  // from here a SIGTERM (the window closed before the app took it: display.c) is kept and given to the JVM once it exists
     // one virtual display per app window (its own layer stack and sink per launch); pid-based ids cannot collide, and the title identifies instance and
@@ -272,14 +300,13 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (pct < 40) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = "40";
             }
         }
-        Spawn sink;
         sink.argv = {l.btload(), l.androidLibs, "libapklayer_vdisplay.so", "--main", title, std::to_string(self), getenvOr("APKLAYER_DISPLAY_WIDTH", "720"), getenvOr("APKLAYER_DISPLAY_HEIGHT", "1280")};
         sink.env = ne.env;
         if (!appShell.empty()) sink.env["APKLAYER_SHELL"] = appShell;
         sink.env["APKLAYER_CLOSE_ENDS"] = std::to_string(self);  // the window closed before the app took it ends this launch (bridge/hals/graphics/display.c)
         sink.logFile = join(inst.logs(), "vdisplay-" + package + "-" + std::to_string(self) + ".log");
         sink.displayPath = true;
-        vdisplay = spawn(sink);
+        if (!early) vdisplay = spawn(sink);
         window = {"-Dapklayer.layerstack=" + std::to_string(self), "-Dapklayer.displaywindow=" + title};
         if (!appShell.empty()) window.push_back("-Dapklayer.shell=" + appShell);
         if (nj.env.count("APKLAYER_RENDER_SCALE")) window.push_back("-Dapklayer.renderscale=" + nj.env["APKLAYER_RENDER_SCALE"]);  // the host's scale per launch (a spare JVM's environment predates it)
@@ -296,6 +323,8 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         if (jvmPid > 0) trace("app spare taken");
     }
     jvm.insert(jvm.end() - 3, late.begin(), late.end());
+    int gate[2] = {-1, -1};
+    if (early && jvmPid <= 0) jvm.insert(jvm.end() - 3, stackGate(gate));
     jvm.insert(jvm.end(), files.begin(), files.end());
 
     Spawn app;
@@ -317,6 +346,10 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         trace("app jvm spawned");
     }
     if (started[1] >= 0) close(started[1]);
+    if (early) {
+        bool ready = openStackGate(l, inst, ne, gate, [&] { if (mode == RunMode::App) vdisplay = spawn(sink); });
+        trace(ready ? "stack ready" : "stack failed");  // failed: the JVM ends at its gate (end of file)
+    }
     // `apklayer stop` ends what this launch started: the JVM and its window sink
     // third line: the Android process the JVM runs. A spare's JVM shows the package only once it renamed itself (AppEnvironment.nameProcessEarly,
     // seconds on a loaded phone): until then `stop <package>`, `info` and relaunch would not know the launch (launches())
@@ -381,9 +414,13 @@ int runHub(const Layout& l, const Instance& inst) {
     }
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(getpid()) + "\n");  // the lock's holder: the unit's hub ends it (above), `stop` too
     trace("hub start");
-    if (!ensureStack(l, inst)) return 1;
-    trace("hub: stack ready");
+    bool early = !sandboxOn();  // its JVM boots beside the services, as a cold launch's (runApp)
+    if (!ensureStack(l, inst, early)) return 1;
+    early = early && !stackReady(l, ne);
+    trace(early ? "hub: stack loaded" : "hub: stack ready");
     std::vector<std::string> jvm = hostJvmArgs(l, inst, ne);
+    int gate[2] = {-1, -1};
+    if (early) jvm.push_back(stackGate(gate));
     // uid 1000: the hub is the instance's system_server, also as the uid its oneway calls carry (HubProviders.check)
     jvm.insert(jvm.end(), {"-Dapklayer.uid=1000", "-Dapklayer.apps=" + l.appsDir, "-Dapklayer.cli=" + l.cliBinary()});
     for (const std::string& o : split(getenvOr("APKLAYER_JOPTS", ""), ' ')) if (o.rfind("-Dapklayer.perf", 0) == 0) jvm.push_back(o);  // the hub's own start-up marks (startup-timeline.py)
@@ -412,6 +449,7 @@ int runHub(const Layout& l, const Instance& inst) {
     trace("hub: jvm spawned");
     close(ready[1]);
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(pid) + "\n" + std::to_string(getpid()) + "\n");  // the JVM, then this launcher (it holds hub.lock until the JVM is gone)
+    if (early) trace(openStackGate(l, inst, ne, gate, [] {}) ? "hub: stack ready" : "hub: stack failed");  // failed: the JVM ends at its gate
     int jvmFd = pidfdOpen(pid);
     // the stack this hub's binder and service registrations live in: when it ends (an essential service crashed), the hub is cut off from the
     // service manager and would hold hub.lock against every new stack's hub while it loops on dead binders (2026-12-06: SurfaceFlinger crashed,

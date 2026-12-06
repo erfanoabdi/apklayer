@@ -50,6 +50,22 @@ public final class Main {
         } catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
     }
 
+    /** A cold start's JVM boots beside the instance's Android services (cli run.cpp stackGate): one byte on this fd once they are up, before
+     *  its first binder call; end of file: they did not come up. */
+    private static void awaitStack() {
+        String fd = System.getProperty("apklayer.stackgatefd");
+        if (fd == null) return;
+        StartTrace.mark("stack gate");
+        int got;
+        try (java.io.InputStream in = new java.io.FileInputStream("/proc/self/fd/" + fd)) { got = in.read(); }
+        catch (java.io.IOException failure) { got = -1; }
+        StartTrace.mark("stack gate open");
+        if (got != '1') {
+            System.err.println("apklayer: the instance's Android services did not come up");
+            System.exit(1);
+        }
+    }
+
     public static void main(String[] args) {
         StartTrace.mark("jvm main");
         openJavaBase();
@@ -60,6 +76,7 @@ public final class Main {
                 sandbox.runOnMainThread(() -> {
                     try {
                         if (apk != null) Thread.currentThread().setContextClassLoader(appLoader(sandbox, apk, classes));
+                        awaitStack();
                         sandbox.bootstrappedClass(HubHost.class).getMethod("run", AndroidSandbox.class, Path.class).invoke(null, sandbox, apk);
                     }
                     catch (ReflectiveOperationException failure) { throw new RuntimeException(failure); }
@@ -99,6 +116,7 @@ public final class Main {
                     StartTrace.mark("app loader built");
                     Class<?> host = sandbox.bootstrappedClass(componentHost ? ComponentHost.class : AppHost.class);
                     StartTrace.mark("host class loaded");
+                    awaitStack();
                     Constructor<?> ctor = host.getConstructor(AndroidSandbox.class, Path.class, Path.class);
                     ((Runnable) ctor.newInstance(sandbox, apk, out)).run();
                 } catch (ReflectiveOperationException e) {
