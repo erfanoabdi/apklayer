@@ -15,7 +15,7 @@ import java.util.Map;
 final class HubNotifications {
     private static final int IMPORTANCE_LOW = 2, IMPORTANCE_HIGH = 4, DISMISSED_BY_USER = 2;
     private record Key(String pkg, String tag, int id) {}
-    private static final class Posted { Notification notification; int desktopId; long clickedAt; }
+    private static final class Posted { Notification notification; int desktopId; long clickedAt; android.graphics.Bitmap icon; String iconPath = ""; }
 
     private final HubPackages packages;
     private final HubPendingIntents pendingIntents;
@@ -58,7 +58,7 @@ final class HubNotifications {
             if (!quiet && !again) { hints.put("x-nemo-preview-summary", summary); hints.put("x-nemo-preview-body", body); }  // the banner
             if (ongoing) hints.put("resident", true);
         }
-        String icon = largeIcon(notification, pkg, id);
+        String icon = largeIcon(notification, pkg, tag, id, record);
         if (!icon.isEmpty()) hints.put("image-path", icon);
         int popup = desktop.show(pkg, record.desktopId, icon, summary, body, actions, hints);
         synchronized (posted) { record.desktopId = popup; }
@@ -71,15 +71,26 @@ final class HubNotifications {
         return false;
     }
 
-    /** The large icon as a PNG file in the runtime dir (the shell shows it as the notification's picture); "" when there is none. */
-    private static String largeIcon(Notification notification, String pkg, int id) {
+    /**
+     * The large icon as a PNG file in the runtime dir (the shell shows it as the notification's picture); "" when there is none. Encoded only when it
+     * changed: an update (a progress bar, many a second) usually carries the same picture, whose PNG at quality 100 took the hub milliseconds each time.
+     */
+    private static String largeIcon(Notification notification, String pkg, String tag, int id, Posted record) {
         try {
             android.graphics.drawable.Icon icon = notification.getLargeIcon();
             String dir = System.getenv("XDG_RUNTIME_DIR");
             if (icon == null || dir == null || icon.getType() != android.graphics.drawable.Icon.TYPE_BITMAP) return "";
-            java.io.File file = new java.io.File(dir, "apklayer-notification-" + pkg + "-" + id + ".png");
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) { icon.getBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out); }
-            return file.length() > 0 ? file.getPath() : "";
+            android.graphics.Bitmap bitmap = icon.getBitmap();
+            synchronized (record) {
+                if (record.icon != null && !record.iconPath.isEmpty() && (record.icon == bitmap || record.icon.sameAs(bitmap)) && new java.io.File(record.iconPath).length() > 0) return record.iconPath;
+                // per notification (package, tag, id): two tags with one id must not write each other's picture
+                java.io.File file = new java.io.File(dir, "apklayer-notification-" + pkg + "-" + id + (tag == null ? "" : "-" + Integer.toHexString(tag.hashCode())) + ".png");
+                java.io.File tmp = new java.io.File(dir, file.getName() + ".tmp");
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out); }
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);  // the shell may read the old one now
+                record.icon = bitmap; record.iconPath = file.length() > 0 ? file.getPath() : "";
+                return record.iconPath;
+            }
         } catch (java.io.IOException | RuntimeException failure) { System.out.println("[apklayer-hub] notification icon: " + failure); return ""; }
     }
 
