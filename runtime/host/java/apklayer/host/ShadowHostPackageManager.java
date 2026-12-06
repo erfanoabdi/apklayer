@@ -132,12 +132,22 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     static String installerOf(String packageName) {
         String apps = System.getProperty("apklayer.apps");
         if (apps == null || packageName == null) return null;
-        java.util.Properties info = new java.util.Properties();
-        try (java.io.Reader in = java.nio.file.Files.newBufferedReader(java.nio.file.Path.of(apps, packageName, "info.properties"))) { info.load(in); }
-        catch (java.io.IOException | RuntimeException none) { return null; }
-        String by = info.getProperty("installer", "");
+        java.nio.file.Path file = java.nio.file.Path.of(apps, packageName, "info.properties");
+        String by;
+        try {
+            long stamp = java.nio.file.Files.getLastModifiedTime(file).to(java.util.concurrent.TimeUnit.NANOSECONDS);
+            String[] known = INSTALLERS.get(packageName);  // {stamp, installer}: read again when an install or update wrote the file
+            if (known != null && known[0].equals(Long.toString(stamp))) by = known[1];
+            else {
+                java.util.Properties info = new java.util.Properties();
+                try (java.io.Reader in = java.nio.file.Files.newBufferedReader(file)) { info.load(in); }
+                by = info.getProperty("installer", "");
+                INSTALLERS.put(packageName, new String[] {Long.toString(stamp), by});
+            }
+        } catch (java.io.IOException | RuntimeException none) { return null; }
         return by.isEmpty() ? null : by;
     }
+    private static final java.util.Map<String, String[]> INSTALLERS = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Where an installed app's APK and libraries are (Robolectric leaves them null, Chromium's crash reporter builds file paths from them in Application.onCreate). */
     static void installedPaths(android.content.pm.ApplicationInfo app) {
@@ -184,7 +194,7 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
         android.content.pm.Signature[] real = HostCertificate.of(packageName);
         if (real.length != 1 || !MICROG_REAL_SHA256.equalsIgnoreCase(android.util.PackageUtils.computeSha256Digest(real[0].toByteArray()))) return null;
         try {
-            android.content.pm.PackageInfo full = super.getPackageInfo(packageName, PackageManager.GET_META_DATA);
+            android.content.pm.PackageInfo full = PackageInfoTrim.call(packageName, PackageManager.GET_META_DATA, () -> super.getPackageInfo(packageName, PackageManager.GET_META_DATA));
             android.os.Bundle metaData = full == null || full.applicationInfo == null ? null : full.applicationInfo.metaData;
             String hex = metaData == null ? null : metaData.getString("fake-signature");
             if (hex == null || hex.isEmpty()) return null;
@@ -195,8 +205,8 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
 
     @Implementation
     protected android.content.pm.PackageInfo getPackageInfo(String packageName, int flags) throws PackageManager.NameNotFoundException {
-        try { return signed(super.getPackageInfo(packageName, flags), flags); }
-        catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; return signed(super.getPackageInfo(packageName, flags), flags); }
+        try { return signed(PackageInfoTrim.call(packageName, flags, () -> super.getPackageInfo(packageName, flags)), flags); }
+        catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; return signed(PackageInfoTrim.call(packageName, flags, () -> super.getPackageInfo(packageName, flags)), flags); }
     }
 
     /** The other installed apps register with this JVM when it first meets the hub, which can be late (Play Services clients ask for com.android.vending at start): an installed package not known yet attaches now, or registers alone when it was installed later. */
@@ -209,8 +219,8 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
 
     @Implementation(minSdk = android.os.Build.VERSION_CODES.TIRAMISU)
     protected android.content.pm.PackageInfo getPackageInfo(String packageName, PackageManager.PackageInfoFlags flags) throws PackageManager.NameNotFoundException {
-        try { return signed(super.getPackageInfo(packageName, flags), flags.getValue()); }
-        catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; return signed(super.getPackageInfo(packageName, flags), flags.getValue()); }
+        try { return signed(PackageInfoTrim.call(packageName, flags.getValue(), () -> super.getPackageInfo(packageName, flags)), flags.getValue()); }
+        catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; return signed(PackageInfoTrim.call(packageName, flags.getValue(), () -> super.getPackageInfo(packageName, flags)), flags.getValue()); }
     }
 
     /** Another app's ApplicationInfo with its paths and shared libraries (getPackageInfo's, for apps that ask for the info alone). */
@@ -241,7 +251,7 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     /** The installed packages with their signatures as getPackageInfo has them (Robolectric's list skips it; F-Droid's update check refused a package without signers). */
     @Implementation
     @Override public java.util.List<android.content.pm.PackageInfo> getInstalledPackages(int flags) {
-        java.util.List<android.content.pm.PackageInfo> all = new java.util.ArrayList<>(super.getInstalledPackages(flags));
+        java.util.List<android.content.pm.PackageInfo> all = new java.util.ArrayList<>(installed(flags, () -> super.getInstalledPackages(flags)));
         all.replaceAll(info -> signed(info, flags));
         return all;
     }
@@ -249,9 +259,15 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     @Implementation(minSdk = android.os.Build.VERSION_CODES.TIRAMISU)
     @Override protected java.util.List<android.content.pm.PackageInfo> getInstalledPackages(@org.robolectric.annotation.ClassName("android.content.pm.PackageManager$PackageInfoFlags") Object flags) {
         long value = ((PackageManager.PackageInfoFlags) flags).getValue();
-        java.util.List<android.content.pm.PackageInfo> all = new java.util.ArrayList<>(super.getInstalledPackages(flags));
+        java.util.List<android.content.pm.PackageInfo> all = new java.util.ArrayList<>(installed(value, () -> super.getInstalledPackages(flags)));
         all.replaceAll(info -> signed(info, value));
         return all;
+    }
+
+    /** Every package trimmed to the components the flags ask for (PackageInfoTrim): Robolectric copies each one whole. */
+    private static java.util.List<android.content.pm.PackageInfo> installed(long flags, PackageInfoTrim.Call<java.util.List<android.content.pm.PackageInfo>> list) {
+        try { return PackageInfoTrim.call(null, flags, list); }
+        catch (PackageManager.NameNotFoundException impossible) { throw new IllegalStateException(impossible); }
     }
 
     /**
