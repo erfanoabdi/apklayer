@@ -80,7 +80,8 @@ diff --git a/nativeruntime/src/main/java/org/robolectric/nativeruntime/DefaultNa
                    invokeDeferredStaticInitializers();
 -                  setNativeSystemProperty("ro.hyphen.data.dir", hyphenDataDir);
 +                  // apklayer patch: set once by instance startup, shared by all app JVMs.
-                   Typeface.loadPreinstalledSystemFontMap();
+-                  Typeface.loadPreinstalledSystemFontMap();
++                  FontMapCache.load(); // apklayer patch: the serialized map one JVM wrote, as apps get it from system_server
                  } else {
                    System.setProperty("hyphen.data.dir", hyphenDataDir);
 @@ -287,6 +302,25 @@
