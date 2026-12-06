@@ -1,5 +1,6 @@
 /* Real compositor frame timing shared by Android clients. The primary display
  * may be covered by an app, so its own surface cannot be the sole clock. */
+#include <math.h>
 #include "shell.h"
 
 struct request { struct client *client; int id; };
@@ -9,15 +10,48 @@ _Static_assert(MAX_WINDOWS > 0 && MAX_WINDOWS <= 64, "vsync request slots must f
 static uint64_t request_slots;
 static struct wl_callback *callback;
 static struct wl_surface *source;
+static struct window *source_win;
+/* The compositor's frame callback answers only when it repaints the window: KWin sends none for a window it suspends (a locked screen, displays
+ * off, another desktop, minimized: the owner's desktop gave 0 of 82 answers) and none while nothing on the output changes (an app that asks for
+ * its first frame of an animation). Requests the compositor leaves unanswered for 1.5 frames are answered from the clock (apklayer patch),
+ * at the window's refresh, aligned to the compositor's last answer; at 10 Hz while the window is suspended. */
+static long long pending_since, last_answer_ms, last_comp_ms;
+static long answers_comp, answers_timer;
+static int dbg = -1;
 
-static void done(void *data, struct wl_callback *cb, uint32_t ms)
+static int debug_on(void) { if (dbg < 0) dbg = getenv("APKLAYER_VSYNC_DEBUG") != NULL; return dbg; }
+
+static long long interval_us(void)
 {
-    (void)data;
-    static int dbg = -1; if (dbg < 0) dbg = getenv("APKLAYER_VSYNC_DEBUG") != NULL;
-    if (dbg) fprintf(stderr, "[shell] vsync done (%d requests)\n", __builtin_popcountll(request_slots));
-    wl_callback_destroy(cb);
-    callback = NULL;
-    source = NULL;
+    int mhz = source_win ? window_refresh_mhz(source_win) : output_refresh_mhz;
+    if (mhz <= 0) mhz = 60000;
+    return source_win && source_win->suspended ? 100000 : 1000000000LL / mhz;
+}
+
+static void stats(long long now)
+{
+    static long long t0, last, sum, sum2, mx;
+    static long n;
+    if (!debug_on()) return;
+    if (last) { long long d = now - last; n++; sum += d; sum2 += d * d; if (d > mx) mx = d; }
+    last = now;
+    if (!t0) t0 = now;
+    if (now - t0 < 5000) return;
+    double avg = n ? (double)sum / n : 0, sd = n ? sqrt((double)sum2 / n - avg * avg) : 0;
+    fprintf(stderr, "[shell] vsync: %ld compositor + %ld clock answers in %.1f s, delta avg %.2f ms, sd %.2f, max %lld\n", answers_comp, answers_timer,
+            (now - t0) / 1000.0, avg, sd, mx);
+    t0 = now; n = 0; sum = sum2 = mx = 0; answers_comp = answers_timer = 0;
+}
+
+static void answer(uint32_t ms, int from_compositor)
+{
+    if (!request_slots) return;
+    long long now = now_ms();
+    if (from_compositor) answers_comp++; else answers_timer++;
+    if (debug_on()) fprintf(stderr, "[shell] vsync done (%d requests%s)\n", __builtin_popcountll(request_slots), from_compositor ? "" : ", clock");
+    last_answer_ms = now;
+    pending_since = 0;
+    stats(now);
     uint64_t slots = request_slots;
     request_slots = 0;
     for (; slots; slots &= slots - 1) {
@@ -26,6 +60,16 @@ static void done(void *data, struct wl_callback *cb, uint32_t ms)
         if (r.client->fd >= 0)
             send_msg(r.client, MSG_VSYNC, (int32_t[]){ r.id, (int32_t)ms }, 2);
     }
+}
+
+static void done(void *data, struct wl_callback *cb, uint32_t ms)
+{
+    (void)data;
+    wl_callback_destroy(cb);
+    callback = NULL;
+    source = NULL;
+    last_comp_ms = now_ms();
+    answer(ms, 1);
 }
 static const struct wl_callback_listener listener = { .done = done };
 
@@ -65,6 +109,8 @@ void vsync_source_changed(void)
 {
     struct window *chosen = request_slots ? timing_window() : NULL;
     struct wl_surface *next = chosen ? chosen->surface : NULL;
+    source_win = chosen;
+    if (request_slots && !pending_since) pending_since = now_ms();
     if (callback && source == next) return;
     if (callback) wl_callback_destroy(callback);
     callback = NULL;
@@ -77,7 +123,7 @@ void vsync_source_changed(void)
 
 void client_vsync_request(struct client *c, int id)
 {
-    static int dbg = -1; if (dbg < 0) dbg = getenv("APKLAYER_VSYNC_DEBUG") != NULL;
+    int dbg = debug_on();
     if (dbg) fprintf(stderr, "[shell] vsync request (id %d)\n", id);
     uint64_t free_slots = ~request_slots & (UINT64_MAX >> (64 - MAX_WINDOWS));
     if (!free_slots) return;
@@ -89,6 +135,35 @@ void client_vsync_request(struct client *c, int id)
     requests[free_slot] = (struct request){ c, id };
     request_slots |= UINT64_C(1) << free_slot;
     vsync_source_changed();
+}
+
+/* the main loop: ms until unanswered requests are due from the clock (-1: none), and their answer */
+static long long due_ms(void)
+{
+    if (!request_slots || !pending_since) return -1;
+    long long iv = interval_us();
+    long long wait = iv * 3 / 2 / 1000;  /* the compositor's answer is late by half a frame */
+    long long due = pending_since + wait;
+    if (last_answer_ms && last_answer_ms + iv / 1000 > due) due = last_answer_ms + iv / 1000;  /* never faster than the refresh */
+    return due;
+}
+
+int vsync_timeout(void)
+{
+    long long due = due_ms();
+    if (due < 0) return -1;
+    long long left = due - now_ms();
+    return left <= 0 ? 0 : (int)left;
+}
+
+void vsync_due(void)
+{
+    long long due = due_ms();
+    if (due < 0 || now_ms() < due) return;
+    long long iv = interval_us() / 1000;
+    long long t = now_ms();
+    if (last_comp_ms && iv > 0) t = last_comp_ms + (t - last_comp_ms) / iv * iv;  /* the phase of the compositor's last frame */
+    answer((uint32_t)t, 0);  /* the frame callback stays asked: a late compositor answer goes to the next requests */
 }
 
 void client_vsync_forget(struct client *c)
