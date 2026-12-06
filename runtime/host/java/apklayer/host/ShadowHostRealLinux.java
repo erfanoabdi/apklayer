@@ -26,13 +26,41 @@ public class ShadowHostRealLinux extends ShadowLinux {
         GuestEnvironment.unsetenv(name);
     }
 
+    /**
+     * The native bindings as method handles, found once per name (apklayer patch, perf4 paths): ReflectionHelpers.callInstanceMethod looked the method up through
+     * the class hierarchy, copied it, set it accessible and counted a metric on every call: 1.2-1.7 us per Os call (measured, C1), a stat's own cost again.
+     * Each name here has one parameter list.
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.lang.invoke.MethodHandle> BINDINGS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.lang.invoke.MethodHandle binding(Class<?> type, String name, Class<?>[] classes) {
+        String method = "$$robo$$" + name + "$nativeBinding";
+        for (Class<?> at = type; at != null; at = at.getSuperclass()) {
+            try {
+                java.lang.reflect.Method found = at.getDeclaredMethod(method, classes);
+                found.setAccessible(true);
+                java.lang.invoke.MethodHandle handle = java.lang.invoke.MethodHandles.lookup().unreflect(found);
+                return handle.asType(handle.type().generic()).asSpreader(Object[].class, classes.length);
+            } catch (NoSuchMethodException next) {
+                // the superclass
+            } catch (IllegalAccessException e) {
+                throw new IllegalStateException(method, e);
+            }
+        }
+        throw new IllegalStateException(new NoSuchMethodException(method));
+    }
+
     @SuppressWarnings("unchecked")
     private <T> T natively(String name, ClassParameter<?>... parameters) {
+        java.lang.invoke.MethodHandle handle = BINDINGS.computeIfAbsent(name, n -> binding(linux.getClass(), n, ClassParameter.getClasses(parameters)));
         try {
-            return (T) ReflectionHelpers.callInstanceMethod(linux, "$$robo$$" + name + "$nativeBinding", parameters);
-        } catch (RuntimeException wrapped) {  // the ErrnoException as Os callers expect it (ParcelFileDescriptor reads its comm channel until EAGAIN)
-            if (wrapped.getCause() instanceof android.system.ErrnoException errno) throw org.robolectric.util.Util.sneakyThrow(errno);
-            throw wrapped;
+            return (T) (Object) handle.invokeExact(linux, ClassParameter.getValues(parameters));
+        } catch (android.system.ErrnoException errno) {  // as Os callers expect it (ParcelFileDescriptor reads its comm channel until EAGAIN)
+            throw org.robolectric.util.Util.sneakyThrow(errno);
+        } catch (RuntimeException | Error unchecked) {
+            throw unchecked;
+        } catch (Throwable other) {
+            throw new RuntimeException(other);
         }
     }
 
