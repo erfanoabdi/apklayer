@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Sun, 6 Dec 2026 00:00:00 +0000
+Subject: [PATCH 90/90] apklayer: linker-trace-gate
+
+The linker's trace (TRACE/DEBUG/TRACE_TYPE: a SEARCH line for every library searched for every symbol, before the bloom filter, and lines for
+every relocation) called android_log_printf on each step, whose hook (apklayer's __android_log_vprint) dropped it without APKLAYER_LINKER_DEBUG:
+a varargs call plus the arguments (a division for the bucket) on the hottest loop of a library load, 5.3 ns a call against 0.7 ns gated
+(gcc -O2 micro-benchmark). A global read once by a constructor gates priorities below 5; warnings and errors still reach the hook.
+
+apklayer patch: patch 0090 of patches/bionic_translation.
+---
+--- a/linker/linker_debug.h
++++ b/linker/linker_debug.h
+@@ -67,8 +67,14 @@
+ extern int apkenv_debug_verbosity;
+ #if LINKER_DEBUG_TO_LOG
+ extern int android_log_printf(int, const char *, const char *, ...);
++/* apklayer patch: the trace (priorities below 5: every symbol lookup in every library, every relocation) is formatted only with
++ * APKLAYER_LINKER_DEBUG; without it each call cost a varargs call into the log hook that dropped it, and its arguments (a division) */
++extern int apkenv_linker_trace;
+ #define _PRINTVF(v, x...)					 \
+-		android_log_printf((v), "[bionic_linker]", x);
++	do {							 \
++		if ((v) >= 5 || apkenv_linker_trace)		 \
++			android_log_printf((v), "[bionic_linker]", x); \
++	} while (0)
+ #else /* !LINKER_DEBUG_TO_LOG */
+ #define _PRINTVF(v, x...)                      \
+ 	do {                                      \
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -182,6 +182,8 @@
+ 
+ #if LINKER_DEBUG
+ int apkenv_debug_verbosity = 0;
++int apkenv_linker_trace; /* apklayer patch: linker_debug.h */
++__attribute__((constructor)) static void apkenv_linker_trace_init(void) { apkenv_linker_trace = getenv("APKLAYER_LINKER_DEBUG") != NULL; }
+ #endif
+ 
+ static int apkenv_pid;
