@@ -1,6 +1,6 @@
 /* --bench FILE [component]: a timed decode through the real AIDL store, for the copy cost per frame (docs: tests/vm/codec2-bench.py).
  * FILE is the reorder probe's A264 format with any number of access units ("A264", width, height, count; per unit: size, pts, bytes; LE);
- * up to 12 works in flight, every output dropped at once. Prints the wall time and frames; the component prints its own copy times. */
+ * up to 32 works in flight (a decoder with frame threads holds one per thread before its first output), every output dropped at once. Prints the wall time and frames; the component prints its own copy times. */
 #pragma once
 #include "DecodeProbe.h"
 #include <android/binder_manager.h>
@@ -55,7 +55,7 @@ inline int benchProbe(const char *path, const char *component) {
     unsigned queued = 0, pictures = 0;
     bool eos = false;
     while (!eos) {
-        while (queued < count && queued - pictures < 12) {
+        while (queued < count && queued - pictures < 32) {
             uint8_t packet[12];
             if (fread(packet, 1, 12, file.get()) != 12) return 1;
             unsigned bytes = readLE(packet, 4);
@@ -77,7 +77,7 @@ inline int benchProbe(const char *path, const char *component) {
             queued++;
         }
         std::unique_lock lock(listener->mutex);
-        if (!listener->ready.wait_for(lock, std::chrono::seconds(2), [&] { return listener->error || !listener->done.empty(); }) || listener->error) {
+        if (!listener->ready.wait_for(lock, std::chrono::seconds(10), [&] { return listener->error || !listener->done.empty(); }) || listener->error) {
             fprintf(stderr, "codec2: FAIL bench stalled after %u of %u pictures\n", pictures, count); return 1;
         }
         auto work = std::move(listener->done.front()); listener->done.pop_front(); lock.unlock();
