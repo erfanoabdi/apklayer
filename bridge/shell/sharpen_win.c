@@ -80,6 +80,10 @@ static void wake_main(void)
     if (wake_fd >= 0) { uint64_t one = 1; if (write(wake_fd, &one, sizeof one) < 0) { /* full (never in practice): the loop is awake anyway */ } }
 }
 
+/* the environment's debug knobs, read once (this runs per frame) */
+static int debug_on(void) { static int v = -1; if (v < 0) v = getenv("APKLAYER_RUNTIME_DEBUG") != NULL; return v; }
+static int dump_on(void) { static int v = -1; if (v < 0) v = getenv("APKLAYER_SHARPEN_DUMP") && !getenv("APKLAYER_SHARPEN_DUMP_SEQ"); return v; }
+
 static void kept_close(struct kept *k)
 {
     for (int i = 0; i < k->n && i < 4; i++) if (k->fd[i] >= 0) close(k->fd[i]);
@@ -88,7 +92,7 @@ static void kept_close(struct kept *k)
 
 static void give_back(struct window *w, int buf, const char *why)
 {
-    if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] render filter: release buffer %d (%s)\n", buf, why);
+    if (debug_on()) fprintf(stderr, "[shell] render filter: release buffer %d (%s)\n", buf, why);
     send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
 }
 
@@ -108,7 +112,7 @@ static void slot_released(void *data, struct wl_buffer *b)
     struct swin *sw = data;
     static int n_rel;
     for (int i = 0; i < OUT_SLOTS; i++)
-        if (sw->wl[i] == b) { sharpen_slot_release(sw->s, i); if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] %s: render filter: compositor released slot %d (%d)\n", sw->win->title, i, ++n_rel); }
+        if (sw->wl[i] == b) { sharpen_slot_release(sw->s, i); if (debug_on()) fprintf(stderr, "[shell] %s: render filter: compositor released slot %d (%d)\n", sw->win->title, i, ++n_rel); }
     if (sw->snap_wait && sw->wstarted) {  /* a captured frame waits for an output buffer */
         if (sw->wstate == 0) { sw->snap_wait = 0; job_post(sw, -1, 1, sw->swow, sw->swoh, 0); }
         else sw->snap_retry = 1;
@@ -117,7 +121,7 @@ static void slot_released(void *data, struct wl_buffer *b)
         int buf = sw->pending;
         sw->pending = -1;
         static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
-        if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] %s: render filter: the waiting frame (buffer %d) is drawn\n", sw->win->title, buf);
+        if (debug_on()) fprintf(stderr, "[shell] %s: render filter: the waiting frame (buffer %d) is drawn\n", sw->win->title, buf);
         window_dmabuf_show(sw->win, buf, whole);
     }
 }
@@ -226,8 +230,8 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
     wl_surface_commit(w->surface);
     if (sw->pending == buf) sw->pending = -1;
     static int n_commit;
-    if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] %s: render filter: commit %d (buffer %d, slot %d, %s)\n", w->title, ++n_commit, buf, slot, keep ? "kept" : "given back");
-    if (getenv("APKLAYER_SHARPEN_DUMP") && !getenv("APKLAYER_SHARPEN_DUMP_SEQ") && (n_commit <= 3 || n_commit % 25 == 0)) {  /* a test aid: what the compositor was given (PPM) */
+    if (debug_on()) fprintf(stderr, "[shell] %s: render filter: commit %d (buffer %d, slot %d, %s)\n", w->title, ++n_commit, buf, slot, keep ? "kept" : "given back");
+    if (dump_on() && (n_commit <= 3 || n_commit % 25 == 0)) {  /* a test aid: what the compositor was given (PPM) */
         char path[300];
         unsigned char *px = malloc((size_t)ow * oh * 4);
         snprintf(path, sizeof path, "%s/commit-%04d.ppm", getenv("APKLAYER_SHARPEN_DUMP"), n_commit);
@@ -285,7 +289,7 @@ static void job_done(struct window *w, struct swin *sw)
     } else {
         if (!sw->said_ok++) fprintf(stderr, "[shell] %s: render filter: %dx%d -> %dx%d\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
         sw->ok_n++;
-        if (getenv("APKLAYER_RUNTIME_DEBUG") && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
+        if (debug_on() && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
         commit_slot(w, sw, buf, slot, fresh, ow, oh, keep || (captured && gave));
         if (captured && !gave && !keep) { /* given back by commit_slot: keep == 0 here */ }
     }
@@ -354,7 +358,7 @@ void sharpen_win_poll(void)
             static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
             int b = sw->pending;
             sw->pending = -1;
-            if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] %s: render filter: no output buffer for 100 ms, buffer %d shown as it is\n", w->title, b);
+            if (debug_on()) fprintf(stderr, "[shell] %s: render filter: no output buffer for 100 ms, buffer %d shown as it is\n", w->title, b);
             window_dmabuf_attach(w, b, whole);
             continue;
         }
@@ -370,7 +374,7 @@ void sharpen_win_poll(void)
         sw->state = S_READY;
         int ok = 0;
         for (int b = 0; b < DBUF_MAX; b++) if (sw->kept[b].valid && import_kept(sw, b) == 0) ok++;
-        if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[shell] %s: render filter ready: %d buffers imported\n", w->title, ok);
+        if (debug_on()) fprintf(stderr, "[shell] %s: render filter ready: %d buffers imported\n", w->title, ok);
         if (ok && sw->pending >= 0 && w->configured) {  /* the newest frame that waited for the pass */
             static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
             int b = sw->pending;
@@ -474,7 +478,7 @@ int sharpen_win_show(struct window *w, int buf)
     }
     if (!sw->said_ok++) fprintf(stderr, "[shell] %s: render filter: %dx%d -> %dx%d\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
     sw->ok_n++;
-    if (getenv("APKLAYER_RUNTIME_DEBUG") && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
+    if (debug_on() && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
     if (fence >= 0) {  /* submitted: committed by sharpen_win_poll when the GPU is done, the thread goes back to input and the other windows */
         sw->fence_fd = fence; sw->f_buf = buf; sw->f_slot = slot; sw->f_fresh = fresh; sw->f_ow = ow; sw->f_oh = oh; sw->f_keep = sw->keep; sw->f_dead = 0; sw->f_ms = now_ms();
         ep_ctl(EPOLL_CTL_ADD, fence);
