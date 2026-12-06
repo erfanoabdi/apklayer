@@ -39,6 +39,7 @@ final class HostProviders {
         }
         order(conscrypt);
         early = true;
+        StartTrace.mark("security providers (Conscrypt)");
     }
 
     /** The app's network_security_config (AndroidNSSP, first, as handleBindApplication installs it), after the providers (installEarly). */
