@@ -5,7 +5,8 @@
 
 static int on = -1;
 static double t_begin, t_report, busy_sum, busy_max;
-static long turns, slow, motions, motions_in;
+static long turns, slow, motions, motions_in, filt_n;
+static double filt_sum, filt_max;
 
 static double now_us(void)
 {
@@ -35,11 +36,17 @@ void perf_turn_end(void)
     if (d > 4000) slow++;
     if (t_report == 0) t_report = t;
     if (t - t_report < 5e6) return;
-    fprintf(stderr, "[shell] perf: %ld turns in %.1f s, busy avg %.3f ms, max %.2f ms, %ld over 4 ms; pointer motion %ld in, %ld sent (%.0f/s)\n",
-            turns, (t - t_report) / 1e6, turns ? busy_sum / turns / 1000 : 0, busy_max / 1000, slow, motions_in, motions, motions / ((t - t_report) / 1e6));
+    fprintf(stderr, "[shell] perf: %ld turns in %.1f s, busy avg %.3f ms, max %.2f ms, %ld over 4 ms; pointer motion %ld in, %ld sent (%.0f/s); "
+            "render filter on this thread: %ld frames, avg %.3f ms, max %.2f ms\n",
+            turns, (t - t_report) / 1e6, turns ? busy_sum / turns / 1000 : 0, busy_max / 1000, slow, motions_in, motions, motions / ((t - t_report) / 1e6),
+            filt_n, filt_n ? filt_sum / filt_n / 1000 : 0, filt_max / 1000);
     t_report = t;
-    turns = slow = motions = motions_in = 0;
-    busy_sum = busy_max = 0;
+    turns = slow = motions = motions_in = filt_n = 0;
+    busy_sum = busy_max = filt_sum = filt_max = 0;
 }
+
+/* the render filter's time on the main thread for one frame (sharpen_win_show: the passes, and before the async pass the GPU wait) */
+double perf_now(void) { return enabled() ? now_us() : 0; }
+void perf_filter(double t0) { if (enabled() && t0 > 0) { double d = now_us() - t0; filt_n++; filt_sum += d; if (d > filt_max) filt_max = d; } }
 
 void perf_motion(int sent) { if (enabled()) { if (sent) motions++; else motions_in++; } }

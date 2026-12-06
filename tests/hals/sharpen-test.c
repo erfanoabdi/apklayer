@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <gbm.h>
+#include <poll.h>
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -71,9 +72,20 @@ int main(int argc, char **argv)
             struct timespec t0, t1;
             sharpen_slot_release(s, slot);
             clock_gettime(CLOCK_MONOTONIC, &t0);
-            for (int i = 0; i < n; i++) { int sl, f2; if (sharpen_render(s, buf, ow, oh, sharp, &sl, &f2) < 0) { fprintf(stderr, "render failed\n"); return 5; } sharpen_slot_release(s, sl); }
+            double blocked = 0;  /* SHARPEN_ASYNC=1: sharpen_render_async, the calling thread's time (the submit) apart from the fence wait (the shell's loop polls it) */
+            int async = getenv("SHARPEN_ASYNC") && atoi(getenv("SHARPEN_ASYNC"));
+            for (int i = 0; i < n; i++) {
+                int sl, f2, fence = -1;
+                struct timespec b0, b1;
+                clock_gettime(CLOCK_MONOTONIC, &b0);
+                if ((async ? sharpen_render_async(s, buf, ow, oh, sharp, &sl, &f2, &fence) : sharpen_render(s, buf, ow, oh, sharp, &sl, &f2)) < 0) { fprintf(stderr, "render failed\n"); return 5; }
+                clock_gettime(CLOCK_MONOTONIC, &b1);
+                blocked += (b1.tv_sec - b0.tv_sec) * 1e3 + (b1.tv_nsec - b0.tv_nsec) / 1e6;
+                if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
+                sharpen_slot_release(s, sl);
+            }
             clock_gettime(CLOCK_MONOTONIC, &t1);
-            fprintf(stderr, "timing: %.3f ms per frame (%d frames)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n);
+            fprintf(stderr, "timing: %.3f ms per frame (%d frames), the calling thread blocked %.3f ms per frame%s\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, blocked / n, async ? " (async)" : "");
         }
         if (sharpen_readback(s, slot, out + (size_t)fr * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         if (fr + 1 < nseq) sharpen_slot_release(s, slot);

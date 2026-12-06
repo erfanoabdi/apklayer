@@ -463,7 +463,9 @@ int sharpen_win_show(struct window *w, int buf)
     static int async = -1;  /* APKLAYER_SHARPEN_ASYNC=0: wait for the GPU on this thread as before (a test knob) */
     if (async < 0) { const char *e = getenv("APKLAYER_SHARPEN_ASYNC"); async = !(e && !strcmp(e, "0")); }
     int fence = -1;
+    double pt0 = perf_now();
     int rc = async ? sharpen_render_async(sw->s, buf, ow, oh, sh, &slot, &fresh, &fence) : sharpen_render(sw->s, buf, ow, oh, sh, &slot, &fresh);
+    perf_filter(pt0);
     if (rc == -2) { if (sw->pending != buf) sw->pending_ms = now_ms(); sw->pending = buf; return 1; }  /* all output buffers are with the compositor: this frame is drawn at the next release */
     if (rc < 0) {
         sw->fail_n++;
