@@ -1,9 +1,7 @@
 package apklayer.host;
 
-import android.app.Application;
 import android.content.pm.ApplicationInfo;
 import android.graphics.HardwareRenderer;
-import java.io.File;
 
 /**
  * ActivityThread.handleLaunchActivity's HardwareRenderer.preload(): HWUI's RenderThread starts and loads the GPU driver while the first activity is
@@ -13,25 +11,9 @@ import java.io.File;
 final class HostRendererPreload {
     private HostRendererPreload() {}
 
-    static void start(ApplicationInfo info) {
-        setupDiskCache(org.robolectric.RuntimeEnvironment.getApplication());
-        if ((info.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
+    static void start(ApplicationInfo app) {
+        if ((app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
         HardwareRenderer.preload();
         StartTrace.mark("renderer preload asked");
-    }
-
-    /**
-     * ActivityThread.setupGraphicsSupport's HardwareRenderer.setupDiskCache, which Robolectric's setup never runs: HWUI's Skia shader cache and
-     * the EGL blob cache (ANGLE's translated programs and Vulkan pipelines) live in the app's code cache as on a device. Without them every
-     * process compiled each shader again on its RenderThread at its first use (first frame, first scroll of a new view). Before the RenderThread
-     * starts its GPU context (preload), which reads them.
-     */
-    private static void setupDiskCache(Application app) {
-        try {
-            File dir = app.createDeviceProtectedStorageContext().getCodeCacheDir();
-            if (dir != null) HardwareRenderer.setupDiskCache(dir);
-        } catch (RuntimeException e) {
-            System.out.println("[apklayer] no shader disk cache: " + e);
-        }
     }
 }
