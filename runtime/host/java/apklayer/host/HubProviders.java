@@ -73,9 +73,13 @@ final class HubProviders {
     void notifyChange(HubDirectory.Peer caller, android.net.Uri uri, int flags) {
         for (HubDirectory.Peer peer : directory.peersExcept(caller)) {
             Runnable tell = () -> {
+                if (directory.peerByPid(peer.pid()) != peer) return;  // it ended while its changes waited (its death notice came): the rest go nowhere
                 try {
                     HubProtocol.call(peer.endpoint(), HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_NOTIFY, request -> { request.writeTypedObject(uri, 0); request.writeInt(flags); }, reply -> null);
-                } catch (RuntimeException gone) { System.out.println("[apklayer-hub] cannot notify " + peer.name() + ": " + gone); }
+                } catch (RuntimeException gone) {
+                    System.out.println("[apklayer-hub] cannot notify " + peer.name() + ": " + gone);
+                    if (gone.getCause() instanceof android.os.DeadObjectException) directory.endpointDied(peer);  // as find(): gone before its death notice
+                }
             };
             if (!notifications.execute(peer.pid(), tell) && dropped.getAndIncrement() % 1000 == 0)
                 System.out.println("[apklayer-hub] " + peer.name() + " pid=" + peer.pid() + " is 20000 content changes behind: " + uri + " dropped (" + dropped.get() + " so far)");
