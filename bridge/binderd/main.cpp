@@ -36,7 +36,8 @@ constexpr int kNumContexts = 3;
 std::atomic<int> live{0};  // connections open (main thread's and loops')
 bool debug = false;
 
-constexpr long kSpinUs = 60;  // shortcut: fixed window, a spinning loop costs a CPU for this long after each message; tune or drop if idle CPU matters
+// the busy-poll window after a round of work (run()): adaptive, a loop spins only while its last wait for the next message ended within it
+constexpr long kSpinUs = 60;
 timespec now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t; }
 long usSince(const timespec& a) { timespec b = now(); return (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000; }
 
@@ -198,13 +199,17 @@ struct Loop {
     }
 
     void run() {
+        bool warm = true;  // the last wait for a message ended within kSpinUs
         for (;;) {
             epoll_event evs[64];
-            // a short busy-poll window after a round of work before sleeping: the next message of a call/reply chain follows within
-            // microseconds, and the epoll sleep + wakeup is the larger part of each hop
+            // a short busy-poll window after a round of work before sleeping: in a call/reply chain the next message follows within
+            // microseconds, and the epoll sleep + wakeup is the larger part of each hop. Only while messages come that fast: an idle or
+            // sparsely used context (one message now and then) sleeps at once instead of burning the window after every message.
             int n = 0;
-            for (timespec t0 = now(); !(n = epoll_wait(epfd, evs, 64, 0)) && usSince(t0) < kSpinUs;) {}
-            if (!n) n = epoll_wait(epfd, evs, 64, -1);
+            timespec t0 = now();
+            if (warm) while (!(n = epoll_wait(epfd, evs, 64, 0)) && usSince(t0) < kSpinUs) {}
+            while (n <= 0 && (n = epoll_wait(epfd, evs, 64, -1)) < 0 && errno == EINTR) {}
+            warm = usSince(t0) < kSpinUs;
             for (int i = 0; i < n; i++) {
                 int fd = evs[i].data.fd;
                 if (fd == wake) {

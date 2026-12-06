@@ -83,6 +83,7 @@ struct tstate {
     int *fds;      /* a reply's fds */
     uint32_t fcap;
     struct wbuf w; /* the marshalling's fd and command lists */
+    bool warm;     /* the last wait after a write without a two-way call (a reply, oneways, frees) ended within BD_SPIN_US */
 };
 static __thread struct tstate *ts;
 static pthread_key_t thread_key;
@@ -291,17 +292,23 @@ static void drain(struct conn *c, uint32_t n)
     while (n-- && recv(c->fd, &b, 1, MSG_DONTWAIT) > 0) {}  /* one-byte messages */
 }
 
+static long us_since(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000000L + (t.tv_nsec - t0->tv_nsec) / 1000;
+}
+
 /* after a write, the answer (a reply, or the next work) usually comes within microseconds: poll for it before the blocking read sleeps, so the
- * wakeup is skipped (bridge/binderd spins the same way); bounded, so an idle thread costs nothing */
-static void spin_for_reply(int sock)
+ * wakeup is skipped (bridge/binderd spins the same way); bounded. Only where an answer is due soon: after a two-way call (its reply), a write
+ * without a read (the daemon answers at once: libbinder's flushed BC_FREE_BUFFER), else only while this thread's last wait for work ended
+ * within the window (a server's next call in a busy exchange); a looper that replied and waits for the next call idles without the spin. */
+static void spin_for_reply(int sock, const struct timespec *t0)
 {
     struct pollfd p = {.fd = sock, .events = POLLIN};
-    struct timespec t0, t;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     do {
         if (poll(&p, 1, 0) != 0) return;
-        clock_gettime(CLOCK_MONOTONIC, &t);
-    } while ((t.tv_sec - t0.tv_sec) * 1000000L + (t.tv_nsec - t0.tv_nsec) / 1000 < BD_SPIN_US);
+    } while (us_since(t0) < BD_SPIN_US);
 }
 
 static int route_write_read(struct conn *c, struct tstate *t, struct tslot *s, struct binder_write_read *bwr)
@@ -315,10 +322,14 @@ static int route_write_read(struct conn *c, struct tstate *t, struct tslot *s, s
     if (rsize > BD_MAX_READ) rsize = BD_MAX_READ;  /* a reply is one message; the rest stays queued for the next read */
     struct bd_rep h;
     const uint8_t *payload;
+    struct timespec t0;
+    bool timed = w->len && !c->nonblock && !w->call && rsize;  /* a wait for the next work: its length decides the next spin */
+    if (w->len && !c->nonblock) clock_gettime(CLOCK_MONOTONIC, &t0);
     r = request(s->sock, BD_IOCTL, BINDER_WRITE_READ, rsize, flags, w->len, NULL, 0, w->fds, w->nfds);
-    if (!r && w->len && !c->nonblock) spin_for_reply(s->sock);
+    if (!r && w->len && !c->nonblock && (w->call || !rsize || t->warm)) spin_for_reply(s->sock, &t0);
     if (!r) r = reply(t, s->sock, &h, &payload);
     if (r) return r;
+    if (timed) t->warm = us_since(&t0) < BD_SPIN_US;
     drain(c, h.ndrain);
     bwr->write_consumed += unmarshal_consumed(w, h.write_consumed);
     uint64_t n = h.read_consumed <= rsize ? h.read_consumed : rsize;

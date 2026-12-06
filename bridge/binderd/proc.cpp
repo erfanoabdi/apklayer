@@ -104,7 +104,7 @@ bool Driver::ioctl(Thread* t, uint32_t cmd, const std::vector<uint8_t>& arg, uin
                 t->pending.write_consumed = consumed;
                 if (!readWork(t, out)) {
                     t->waiting = true;
-                    if (availableForProcWork(t)) p->waiting_threads.push_back(t);
+                    if (availableForProcWork(t)) p->waiting_threads.push_front(t);  // the kernel's list_add: the latest waiter is picked first (stays hot)
                     dirty.insert(p);
                     return false;
                 }
