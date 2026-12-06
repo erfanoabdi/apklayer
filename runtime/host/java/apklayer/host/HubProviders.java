@@ -67,6 +67,7 @@ final class HubProviders {
     // ContentService calls each observer oneway: the change goes to each process in its own queue (in the order the changes came), so a slow, hung
     // or dead process holds neither the others nor the app that changed the data (the call used to wait for every running app, one after another)
     private final HubSerialQueues notifications = new HubSerialQueues("hub-notify", 1000);
+    private final java.util.concurrent.atomic.AtomicLong dropped = new java.util.concurrent.atomic.AtomicLong();
 
     /** A content change, told to every other app that is running: each has its own observers, registered in its ContentResolver. */
     void notifyChange(HubDirectory.Peer caller, android.net.Uri uri, int flags) {
@@ -76,7 +77,8 @@ final class HubProviders {
                     HubProtocol.call(peer.endpoint(), HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_NOTIFY, request -> { request.writeTypedObject(uri, 0); request.writeInt(flags); }, reply -> null);
                 } catch (RuntimeException gone) { System.out.println("[apklayer-hub] cannot notify " + peer.name() + ": " + gone); }
             };
-            if (!notifications.execute(peer.pid(), tell)) System.out.println("[apklayer-hub] " + peer.name() + " pid=" + peer.pid() + " is behind on content changes: " + uri + " dropped");
+            if (!notifications.execute(peer.pid(), tell) && dropped.getAndIncrement() % 1000 == 0)
+                System.out.println("[apklayer-hub] " + peer.name() + " pid=" + peer.pid() + " is 1000 content changes behind: " + uri + " dropped (" + dropped.get() + " so far)");
         }
     }
 
