@@ -118,13 +118,35 @@ public final class ComponentHost implements Runnable {
     private static final long IDLE_POLL_MS = 250;  // an idle host's check of the hub and of `stop`
 
     private static void step(ShadowPausedLooper looper) {
-        // until the next message is due (a post wakes the queue at once): an 8 ms tick kept each idle host at ~20% of a phone core;
-        // the main thread's native looper (no wake of its own here) keeps the short tick
+        // until the next message is due (a post wakes the queue at once): an 8 ms tick kept each idle host at ~20% of a phone core
         long next = looper.getNextScheduledTaskTime().toMillis();
-        long wait = next == 0 ? IDLE_POLL_MS : Math.max(1, Math.min(IDLE_POLL_MS, next - android.os.SystemClock.uptimeMillis()));
-        looper.poll(NativeLooper.forThread() != 0 ? Math.min(wait, 8) : wait);
-        if (NativeLooper.forThread() != 0) NativeLooper.pollOnce(0);
-        LoopWake.advance();  // serialized with the vsync clock thread's advances
+        if (NativeLooper.forThread() != 0) {
+            // the main thread's native looper (Chromium's pump: a WebView renderer, gms.ui): the window run loop's sleep, which waits on its descriptors
+            // and wakes for another thread's message (ShadowHostMessageQueue); an 8 ms poll tick woke such a host 125 times a second while idle
+            LoopWake.sleep(next == 0 ? Long.MAX_VALUE : next * 1_000_000L, LoopWake.CAP_NS);  // advances the clock
+        } else {
+            long wait = next == 0 ? IDLE_POLL_MS : Math.max(1, Math.min(IDLE_POLL_MS, next - android.os.SystemClock.uptimeMillis()));
+            looper.poll(wait);
+            LoopWake.advance();  // serialized with the vsync clock thread's advances
+        }
         looper.idle();
+        if (PERF) perf();
+    }
+
+    private static final boolean PERF = Boolean.getBoolean("apklayer.perf");
+    private static long perfAt, perfSteps;
+
+    /** -Dapklayer.perf: the loop's passes and its thread's wake-ups per second, every 10 s (an idle host should hardly wake). */
+    private static void perf() {
+        perfSteps++;
+        long now = System.nanoTime();
+        if (perfAt == 0) { perfAt = now; HostPerf.switches(); return; }
+        if (now - perfAt < 10_000_000_000L) return;
+        double s = (now - perfAt) / 1e9;
+        System.out.printf("[apklayer] component-host loop: %.1f passes/s, %.1f wake-ups/s (native looper %s, identifiers %d, their waits %d)%n", perfSteps / s,
+                HostPerf.switches() / s, NativeLooper.forThread() != 0 ? "yes" : "no", LoopWake.identifiers, LoopWake.identifierWaits);
+        LoopWake.identifiers = LoopWake.identifierWaits = 0;
+        perfAt = now;
+        perfSteps = 0;
     }
 }

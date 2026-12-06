@@ -44,6 +44,14 @@ final class LoopWake {
         if (sleeping && looper != 0) NativeLooper.wake(looper);
     }
 
+    /** Before the run loop starts (AppHost's wait for the shell's configure): until a host source wakes it or {@code nanos} pass; takes the wake. */
+    static void awaitWake(long nanos) throws InterruptedException {
+        synchronized (LOCK) {
+            if (!pending && nanos > 0) LOCK.wait(nanos / MS, (int) (nanos % MS));
+            pending = false;
+        }
+    }
+
     /** The run loop is in its sleep: native callbacks on the main thread run now, with a clock that has not been advanced (ShadowHostSystemClock). */
     static boolean sleeping() { return sleeping; }
 
@@ -101,10 +109,19 @@ final class LoopWake {
      * sleep waits on: its file descriptors and ALooper_wake end it. {@code tick}: at most 8 ms (an app's own Looper.loop() runs the follow-ups late).
      */
     static void sleep(long deadline, boolean tick) {
+        sleep(deadline, tick ? TICK_NS : CAP_NS);
+    }
+
+    /** -Dapklayer.perf: native looper results that were a descriptor's identifier (its owner reads it), and the waits they cost. */
+    static volatile int identifiers, identifierWaits;
+    private static int lastIdentifier = -1;  // the previous sleep's result when it was an identifier (the run loop's thread)
+
+    /** The same with another longest sleep (ComponentHost: its idle check of the hub). */
+    static void sleep(long deadline, long capNs) {
         long looper = NativeLooper.forThread();
         nativeLooper = looper;
         target = Long.MAX_VALUE;
-        long now = System.nanoTime(), until = Math.min(deadline, now + (tick ? TICK_NS : CAP_NS));
+        long now = System.nanoTime(), until = Math.min(deadline, now + capNs);
         long clock = org.robolectric.shadows.ShadowSystem.nanoTime();  // the paused clock
         VSYNCS.values().removeIf(at -> at <= clock);
         for (long at : VSYNCS.values()) until = Math.min(until, at);
@@ -127,8 +144,17 @@ final class LoopWake {
                 int result = NativeLooper.pollOnce((int) Math.max(0, (PRECISE ? left : left + MS - 1) / MS));
                 // the rest of the last millisecond; a descriptor that gets ready in it waits for the next pass, a wake() ends it
                 if (PRECISE && left > 0 && result == POLL_TIMEOUT) park(until);
-                // ALOOPER_POLL_* results are negative; an identifier is a descriptor its owner reads itself, ready until then: the old tick, not a spin
-                if (result >= 0 && left > 0) Thread.sleep(Math.min(8, left / MS));
+                // ALOOPER_POLL_* results are negative; an identifier is a descriptor its owner reads itself (ALooper_addFd without a callback): the
+                // pass runs the follow-ups, where its owner may read it, at once. Only when the same one is still ready a pass later (nobody reads it) the
+                // loop waits a tick (or a host wake) instead of spinning on it, as before for every identifier
+                if (result >= 0) {
+                    identifiers++;
+                    if (result == lastIdentifier && left > 0) {
+                        identifierWaits++;
+                        synchronized (LOCK) { if (!pending) LOCK.wait(Math.min(TICK_NS, left) / MS, (int) (Math.min(TICK_NS, left) % MS)); }
+                    }
+                }
+                lastIdentifier = result >= 0 ? result : -1;
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
