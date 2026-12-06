@@ -12,7 +12,8 @@ import org.robolectric.util.ReflectionHelpers;
  * the window's next frame callback (the request the native Choreographer makes through HostVsync, under an id of its own) and is delivered when it
  * comes. The fixed timer of ShadowDisplayEventReceiver (patches/robolectric 0031: a grid of the refresh interval) ran on its own phase beside the
  * compositor's, so a frame now and then came twice in one refresh or not at all. The timer stays as the fallback: a frame that has no callback within
- * {@link #FALLBACK_FRAMES} intervals (a window not mapped yet, hidden or minimized: the compositor sends none) comes from it. Other loopers'
+ * {@link #FALLBACK_FRAMES} intervals comes from it, and while the compositor has not answered for {@link #PACED_NS} (a window not mapped yet, hidden
+ * or minimized, a frame source it does not paint) every frame does, as before. Other loopers'
  * Choreographers keep the timer (LoopWake's vsync clock). -Dapklayer.vsync.frames=false: the timer alone.
  */
 final class HostFrames {
@@ -22,6 +23,8 @@ final class HostFrames {
     static final int REQUEST_ID = 0x4a46;
     private static final boolean ON = !"false".equals(System.getProperty("apklayer.vsync.frames"));
     private static final long FALLBACK_FRAMES = 2;
+    /** A frame waits for the compositor only while it answered within this: otherwise the timer paces it, at the full rate. */
+    private static final long PACED_NS = 250_000_000L;
 
     private static volatile ShellClient shell;
     private static final Map<Long, Object> PENDING = new ConcurrentHashMap<>();  // receiver pointer -> its NativeDisplayEventReceiver
@@ -70,6 +73,12 @@ final class HostFrames {
             return timerAt;
         }
         long interval = ShadowChoreographer.getFrameDelay().toNanos(), now = System.nanoTime();
+        if (now - lastCompositorFrame > PACED_NS) {
+            // no frame callback lately (none yet, a hidden window, a shell whose frame source the compositor does not paint): the timer's frame,
+            // as before; the request goes out, so the frames follow the compositor's as soon as it answers
+            ask(client, now, interval);
+            return timerAt;
+        }
         Object nativeReceiver = registry().getNativeObject(receiver);
         long fallback;
         synchronized (nativeReceiver) {
