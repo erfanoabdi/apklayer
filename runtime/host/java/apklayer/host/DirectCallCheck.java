@@ -3,7 +3,6 @@ package apklayer.host;
 import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
-import java.net.JarURLConnection;
 import java.util.Collections;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -27,8 +26,11 @@ final class DirectCallCheck {
         ClassLoader loader = android.view.View.class.getClassLoader();
         int[] checked = {0}, wrong = {0}, failed = {0};
         try {
-            JarURLConnection jar = (JarURLConnection) loader.getResource("android/view/View.class").openConnection();
-            try (JarFile file = new JarFile(jar.getJarFileURL().getPath())) {
+            java.io.File jarFile = null;  // the framework jar the sandbox loads (cli/env.cpp frameworkDependencyDir)
+            for (java.io.File f : new java.io.File(System.getProperty("robolectric.dependency.dir")).listFiles())
+                if (f.getName().startsWith("android-all-") && f.getName().endsWith(".jar") && !java.nio.file.Files.isSymbolicLink(f.toPath())) jarFile = f;
+            System.out.println("[apklayer] directcheck: " + jarFile);
+            try (JarFile file = new JarFile(jarFile)) {
                 for (JarEntry e : Collections.list(file.entries())) {
                     if (!e.getName().endsWith(".class")) continue;
                     byte[] bytes;

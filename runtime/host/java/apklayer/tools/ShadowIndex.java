@@ -117,7 +117,10 @@ final class ShadowIndex {
         ClassReader reader = new ClassReader(bytes);
         Shadow s = parse(bytes, false);
         if (s == null) return;
-        shadows.put(reader.getClassName(), s);
+        // a class twice on the class path (the overlay's patched shadows, robolectric 0010 and 0011, and Robolectric_all.jar's): the loader takes the
+        // first; both copies' names count (a replaced entry lost the patches' added methods: directcheck found them)
+        Shadow first = shadows.putIfAbsent(reader.getClassName(), s);
+        if (first != null) { first.names.addAll(s.names); return; }
         shadowsOf.computeIfAbsent(s.target, k -> new ArrayList<>()).add(reader.getClassName());
     }
 
