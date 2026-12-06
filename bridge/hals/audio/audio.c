@@ -120,6 +120,12 @@ int apklayer_audio_open(const struct apklayer_audio_config *config, struct apkla
         PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_ROLE, "Music", PW_KEY_APP_NAME, "apklayer",
         PW_KEY_NODE_NAME, "apklayer.playback", NULL);
     if (config->target) pw_properties_set(properties, PW_KEY_TARGET_OBJECT, config->target);
+    /* the graph cycle asked for: AudioFlinger's FastMixer writes a 5 ms period (240 frames at 48 kHz), PipeWire's default cycle is 1024 frames
+     * (21 ms) and the ring keeps two cycles (~43 ms queued, the mixer blocked and then writing in bursts); 256 frames is the cycle nearest the
+     * mixer's period. APKLAYER_AUDIO_LATENCY: frames at the stream's rate (default 256; 0: PipeWire's default cycle). */
+    const char *latency = getenv("APKLAYER_AUDIO_LATENCY");
+    unsigned frames = latency && *latency ? (unsigned)strtoul(latency, NULL, 10) : 256;
+    if (frames) pw_properties_setf(properties, PW_KEY_NODE_LATENCY, "%u/%u", frames, config->rate);
     audio->stream = pw_stream_new_simple(pw_thread_loop_get_loop(audio->loop), "apklayer playback", properties, &events, audio);
     if (!audio->stream) { apklayer_audio_close(audio); return -EIO; }
     int result = pw_thread_loop_start(audio->loop);

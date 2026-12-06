@@ -262,6 +262,13 @@ int displaySliceUs() {
     return v && *v ? std::atoi(v) : 100;
 }
 
+// Audio: audioserver's FastMixer wakes every 5 ms period (and its normal mixer every 20), the HAL's writer and PipeWire's data thread per cycle,
+// each for a short burst; Android runs them SCHED_FIFO (a desktop user may not: the requests fail), so they get the display path's short slice.
+int audioSliceUs() {
+    const char* v = std::getenv("APKLAYER_AUDIO_SLICE_US");
+    return v && *v ? std::atoi(v) : 100;
+}
+
 namespace {
 // The display path's processes wake for every frame and run briefly (SurfaceFlinger's main thread ~0.2 ms, the shell's dispatch less), but at
 // nice 0 a woken one waits out a busy thread's slice (EEVDF base slice, 2.8 ms on a 16-thread Ryzen) before it runs: with the cpus full
@@ -300,6 +307,7 @@ void shortSlice(int us) {
     sigprocmask(SIG_SETMASK, &none, nullptr);
     if (spec.newSession) setsid();
     if (spec.displayPath && displaySliceUs() > 0) shortSlice(displaySliceUs());
+    else if (spec.audioPath && audioSliceUs() > 0) shortSlice(audioSliceUs());
     if (spec.dieWithParent) prctl(PR_SET_PDEATHSIG, SIGTERM);
     if (!spec.cwd.empty() && chdir(spec.cwd.c_str()) != 0) _exit(126);
     if (!spec.logFile.empty()) {
