@@ -18,6 +18,7 @@ static struct window *source_win;
  * at the window's refresh, aligned to the compositor's last answer; at 10 Hz while the window is suspended. */
 static long long pending_since, last_answer_us, last_comp_us;  /* CLOCK_MONOTONIC us */
 static long answers_comp, answers_timer;
+static long long wait_sum, wait_max;  /* request to answer, us (stats) */
 static int last_was_clock;  /* the last answer came from the clock: the compositor is silent, the clock keeps the pace */
 static int dbg = -1;
 
@@ -47,9 +48,9 @@ static void stats(long long now)
     if (!t0) t0 = now;
     if (now - t0 < 5000) return;
     double avg = n ? (double)sum / n : 0, sd = n ? sqrt((double)sum2 / n - avg * avg) : 0;
-    fprintf(stderr, "[shell] vsync: %ld compositor + %ld clock answers in %.1f s, delta avg %.2f ms, sd %.2f, max %lld\n", answers_comp, answers_timer,
-            (now - t0) / 1000.0, avg, sd, mx);
-    t0 = now; n = 0; sum = sum2 = mx = 0; answers_comp = answers_timer = 0;
+    fprintf(stderr, "[shell] vsync: %ld compositor + %ld clock answers in %.1f s, delta avg %.2f ms, sd %.2f, max %lld; request to answer avg %.2f ms, max %.2f\n",
+            answers_comp, answers_timer, (now - t0) / 1000.0, avg, sd, mx, (answers_comp + answers_timer) ? wait_sum / 1000.0 / (answers_comp + answers_timer) : 0, wait_max / 1000.0);
+    t0 = now; n = 0; sum = sum2 = mx = 0; answers_comp = answers_timer = 0; wait_sum = wait_max = 0;
 }
 
 static void answer(uint32_t ms, int from_compositor)
@@ -60,6 +61,7 @@ static void answer(uint32_t ms, int from_compositor)
     last_was_clock = !from_compositor;
     if (debug_on()) fprintf(stderr, "[shell] vsync done (%d requests%s)\n", __builtin_popcountll(request_slots), from_compositor ? "" : ", clock");
     last_answer_us = now;
+    if (pending_since) { long long w = now - pending_since; wait_sum += w; if (w > wait_max) wait_max = w; }
     pending_since = 0;
     stats(now / 1000);
     uint64_t slots = request_slots;
