@@ -6,6 +6,8 @@
 set -e
 cd "$(dirname "$0")/.."
 msg="${1:-sync from apklayer $(git rev-parse --short HEAD)}"
+# SYNC_NO_REMOVE=1 (the build server, CLAUDE.md: never remove anything there): paths are written over, nothing is deleted first; a
+# whole-tree sync is refused. A file deleted under aosp/ then stays on the server: name it in the report.
 # SYNC_RUN / SYNC_DEST: another host (e.g. SYNC_RUN="ssh -p 20018 ubuntu@167.235.95.147" SYNC_DEST=/home/ubuntu/los24/vendor/apklayer)
 run() { if [ -n "$SYNC_RUN" ]; then $SYNC_RUN "$@"; else orb -m ubuntu22-x86 "$@"; fi; }
 runsh() { if [ -n "$SYNC_RUN" ]; then $SYNC_RUN "$1"; else orb -m ubuntu22-x86 sh -c "$1"; fi; }
@@ -15,10 +17,11 @@ shift || true
 if [ $# -gt 0 ]; then
     for p in "$@"; do
         [ -e "aosp/$p" ] || { echo "sync-aosp: no aosp/$p" >&2; exit 1; }
-        run rm -rf "$dest/$p"
+        [ "${SYNC_NO_REMOVE:-}" = 1 ] || run rm -rf "$dest/$p"
         tar cf - -C aosp "$p" | run tar xf - -C "$dest"
     done
 else
+    [ "${SYNC_NO_REMOVE:-}" != 1 ] || { echo "sync-aosp: SYNC_NO_REMOVE=1 needs paths (a whole-tree sync deletes first)" >&2; exit 1; }
     run find "$dest" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
     tar cf - -C aosp . | run tar xf - -C "$dest"
 fi
