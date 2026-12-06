@@ -2,8 +2,8 @@
 
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
-## URGENT (2026-12-05): the build tree is destroyed
-`~/los24` on `aer_erfan_ubuntu` (with `out/`) was deleted by a task's build script. No AOSP or Berberis builds until the owner decides how to restore it; keep writes on that disk low if file recovery is wanted. Cause and evidence: `CHANGELOG.md` 2026-12-05.
+## Build tree (2026-12-06)
+`~/los24` on `aer_erfan_ubuntu` was deleted on 2026-12-05 and rebuilt the same day (both products, `out/` 66 GB, berberis at lite 0289; CHANGELOG 2026-12-05). Builds are allowed again; never remove anything on that server (CLAUDE.md).
 
 ## State (2026-11-17)
 - About 60 real apps draw and run, current F-Droid versions included (`tests/corpus/results.md`); Google apps through microG; GApps account setup remains unresolved: GMS 26.44 locally added the account, but its later setup screen reported a Google server communication error (CHANGELOG 2026-11-15). Full suite on UTM (2026-11-04, after the startup/media/installer/cleanup rounds): 43 of 44 groups pass; vulkan-present cannot pass on either VM; it passes on the owner's x86_64 PC (real GPU), where the x86_64 route runs.
