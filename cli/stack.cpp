@@ -256,10 +256,14 @@ static std::string keystoreDir(const Instance& inst) {
 // What Android's init derives at boot (property_service.cpp): the fingerprint (and the build's display id, flavor, description) of the product the instance presents (bridge/native/apklayer.prop over
 // the tree's build.prop, whose own fingerprint names the GSI's "generic" product) and the ABI lists of this machine's CPU. Set before the files
 // are loaded: ro.* is write-once, so these win and every reader (natives, apklayer.host.HostBuild) sees one device.
-static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std::vector<std::string>& files, const std::string& overrides) {
+// Written as one prop file that `aprop load` takes first (ro.* is write-once: the first value wins, as when each was set before the files):
+// one process for all of them, not ~60 `aprop set` processes in a row on every stack start.
+static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const std::vector<std::string>& files, const std::string& overrides) {
+    std::string out;
+    auto set = [&](const char* name, const char* value) { out += std::string(name) + "=" + value + "\n"; };
     // an instance override (`apklayer prop set`) of a CPU/bridge identity value wins: ro.* is write-once and these are set before the files load
     auto setIdentity = [&](const char* name, const char* value) {
-        if (property(overrides, name).empty()) setProperty(l, ne, name, value);
+        if (property(overrides, name).empty()) set(name, value);
     };
     auto get = [&](const char* key) {
         for (const std::string& f : files)
@@ -270,8 +274,8 @@ static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std
     std::string incremental = get("ro.build.version.incremental");
     if (incremental.empty() || incremental.rfind("eng.", 0) == 0) {
         incremental = get("ro.build.date.utc");
-        setProperty(l, ne, "ro.build.version.incremental", incremental.c_str());
-        setProperty(l, ne, "ro.system.build.version.incremental", incremental.c_str());
+        set("ro.build.version.incremental", incremental.c_str());
+        set("ro.system.build.version.incremental", incremental.c_str());
     }
     std::string fingerprint = get("ro.product.brand") + "/" + get("ro.product.name") + "/" + get("ro.product.device") + ":" + get("ro.build.version.release_or_codename") +
                               "/" + get("ro.build.id") + "/" + incremental + ":" + get("ro.build.type") + "/" + get("ro.build.tags");
@@ -281,36 +285,37 @@ static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std
     std::string abis = abis64 + (*kAbi32 ? std::string(",") + kAbi32 : "");
     if (bridge) {
         setIdentity("ro.dalvik.vm.native.bridge", "libndk_translation.so");  // AOSP's bridge name, what an app sees (the loader takes the real library from -Dapklayer.nativebridge, not this property)
-        setProperty(l, ne, "ro.berberis.flags", "glibc-host-thread-id-handoff");  // bionic_translation's thread slots are glibc's (native_bridge.c)
+        set("ro.berberis.flags", "glibc-host-thread-id-handoff");  // bionic_translation's thread slots are glibc's (native_bridge.c)
     }
-    setProperty(l, ne, "ro.build.fingerprint", fingerprint.c_str());
-    setProperty(l, ne, "ro.system.build.fingerprint", fingerprint.c_str());
+    set("ro.build.fingerprint", fingerprint.c_str());
+    set("ro.system.build.fingerprint", fingerprint.c_str());
     // the other partitions' ro.<part>.build.* (a device has one set per partition image; the GSI tree only writes system's): the same build, so the same values
     for (const char* part : {"bootimage", "odm", "product", "system_ext", "vendor"}) {
         std::string p = std::string("ro.") + part + ".build.";
-        setProperty(l, ne, (p + "fingerprint").c_str(), fingerprint.c_str());
-        setProperty(l, ne, (p + "version.incremental").c_str(), incremental.c_str());
+        set((p + "fingerprint").c_str(), fingerprint.c_str());
+        set((p + "version.incremental").c_str(), incremental.c_str());
         for (const char* k : {"id", "tags", "type", "date", "date.utc", "version.release", "version.release_or_codename", "version.sdk"}) {
             std::string v = get((std::string("ro.build.") + k).c_str());
-            if (!v.empty()) setProperty(l, ne, (p + k).c_str(), v.c_str());
+            if (!v.empty()) set((p + k).c_str(), v.c_str());
         }
     }
     // as the build system writes them for the build type and tags the instance presents (apklayer.prop), not the tree's "userdebug ... test-keys"
     std::string flavor = get("ro.product.name") + "-" + get("ro.build.type");
-    setProperty(l, ne, "ro.build.display.id", (get("ro.build.id") + " " + get("ro.build.tags")).c_str());
-    setProperty(l, ne, "ro.build.flavor", flavor.c_str());
-    setProperty(l, ne, "ro.build.description", (flavor + " " + get("ro.build.version.release_or_codename") + " " + get("ro.build.id") + " " +
-                                                incremental + " " + get("ro.build.tags")).c_str());
+    set("ro.build.display.id", (get("ro.build.id") + " " + get("ro.build.tags")).c_str());
+    set("ro.build.flavor", flavor.c_str());
+    set("ro.build.description", (flavor + " " + get("ro.build.version.release_or_codename") + " " + get("ro.build.id") + " " +
+                                incremental + " " + get("ro.build.tags")).c_str());
     // the GLES version apps read (ActivityManager.getDeviceConfigurationInfo, the unnamed FeatureInfo): major << 16 | minor, from the host's
     // driver as apps' contexts get it (cli/env.cpp); a device prop file's value wins (ro.* is write-once)
     if (auto it = ne.env.find("APKLAYER_GLES_VERSION"); it != ne.env.end()) {
         unsigned major = 0, minor = 0;
-        if (sscanf(it->second.c_str(), "%u.%u", &major, &minor) == 2) setProperty(l, ne, "ro.opengles.version", std::to_string(major << 16 | minor).c_str());
+        if (sscanf(it->second.c_str(), "%u.%u", &major, &minor) == 2) set("ro.opengles.version", std::to_string(major << 16 | minor).c_str());
     }
     setIdentity("ro.product.cpu.abi", kAbi);
     setIdentity("ro.product.cpu.abilist", abis.c_str());
     setIdentity("ro.product.cpu.abilist64", abis64.c_str());
     setIdentity("ro.product.cpu.abilist32", kAbi32);
+    return out;
 }
 
 // graphics = device: the device's properties its vendor libraries read, as a prop file loaded before apklayer.prop (ro.* is write-once, so the
@@ -349,7 +354,7 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
 }
 
 // The instance's property store as a device's init fills it at boot: the prop files (overrides, the device's graphics values, the display's density,
-// apklayer.prop, the tree's build.prop) and what init derives from them (setDerivedProperties). The stack's start, and `exec` without a stack.
+// apklayer.prop, the tree's build.prop) and what init derives from them (derivedProperties). The stack's start, and `exec` without a stack.
 static void loadProperties(const Layout& l, const Instance& inst, const NativeEnv& ne) {
     const std::string& n = l.native;
     std::vector<std::string> propFiles = {join(l.root, "bridge/native/apklayer.prop"), join(l.root, "bridge/native/profiles/pixel8-extra.prop"), join(n, "android-root/props/system_build.prop")};
@@ -379,7 +384,9 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
         writeFile(file, "media.c2.hal.selection=hidl\ndebug.stagefright.c2-poolmask=327680\n");
         propFiles.push_back(file);
     }
-    setDerivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string());
+    std::string derived = join(inst.runtimeDir, "derived.prop");
+    writeFile(derived, derivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string()));
+    propFiles.insert(propFiles.begin(), derived);
     Spawn prop;
     prop.argv = {join(n, "bin/aprop"), "load"};
     prop.argv.insert(prop.argv.end(), propFiles.begin(), propFiles.end());
