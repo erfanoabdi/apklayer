@@ -91,9 +91,9 @@ static int may_be_view(int fd)
     const char *jdk = jdk_root();
     if (strlen(jdk) + 10 > sizeof java) { errno = saved; return 1; }
     memcpy(java, jdk, strlen(jdk)); strcpy(java + strlen(jdk), "/bin/java");
-    int known = file_id(&java_id, java);
+    if (!file_id(&java_id, java)) __atomic_store_n(&java_id.known, 1, __ATOMIC_RELEASE);  /* no bin/java (an embedding launcher): ids 0, never matched, not stat'ed again */
     errno = saved;
-    return !known || (st.st_dev == java_id.dev && st.st_ino == java_id.ino);
+    return java_id.ino && st.st_dev == java_id.dev && st.st_ino == java_id.ino;
 }
 
 static int proc_file_of(int fd, long *tid, long *foreign)
