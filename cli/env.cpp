@@ -557,6 +557,9 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // a JVM defines ~5400 framework classes at start: with the default 32K buckets the symbol lookups of their constant pools
                                   // take about half of the class definition time (perf: SymbolTable::do_lookup), the table grows only later
                                   "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=262144",
+                                  // idle wakeups: HotSpot's monitor deflation thread checks every 250 ms in every JVM (4 wakeups/s each, ~10 JVMs in an always-on
+                                  // instance with Play services); once a second is enough for its threshold check (the 60 s guaranteed pass is unchanged)
+                                  "-XX:+UnlockDiagnosticVMOptions", "-XX:AsyncDeflationInterval=1000",
                                   "@" + join(l.root, "runtime/host/jvm.args"), "-Drobolectric.offline=true",
                                   "-Drobolectric.dependency.dir=" + frameworkDependencyDir(l), "-Dapklayer.native=" + n, "-Dapklayer.androidlibs=" + l.androidLibs,
                                   "-Drobolectric.windowManager.useRequestedSize=true",
