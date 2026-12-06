@@ -40,6 +40,7 @@ struct apklayer_gfx {
     bool amd;        /* amdgpu: GBM's implicit-modifier layout (pitch aligned its own way) is not what RADV or ANGLE derive from "LINEAR" */
     bool intel;      /* i915 / xe: Mesa GBM's implicit tiled layout, same trap as amd */
     bool shadowed;   /* virtio-gpu: a dma-buf's mmap is the guest's shadow copy, not what the host GPU drew (GBM maps through a transfer) */
+    bool tiled_unmappable;  /* GBM imported a tiled buffer but did not map it (NVIDIA): later maps go to the GPU transfer at once */
 };
 
 static int open_node(const char *path)
@@ -113,6 +114,7 @@ struct apklayer_gfx *apklayer_gfx_open(const char *render_node)
 void apklayer_gfx_close(struct apklayer_gfx *gfx)
 {
     if (!gfx) return;
+    apklayer_gfx_shadow_close();
     apklayer_gfx_transfer_close(gfx->gbm);
     gbm_device_destroy(gfx->gbm);
     close(gfx->fd);
@@ -392,6 +394,7 @@ struct apklayer_gfx_mapping {
     int upload_fd;
     uint32_t upload_w, upload_h, upload_fourcc, upload_stride, upload_offset;
     uint64_t upload_modifier;
+    void *shadow;                        /* shadow.c's token: stage is its persistent copy (not freed here) */
 };
 
 /* One diagnostic per graphics-HAL process: Surface lock/unlock may request
@@ -451,6 +454,14 @@ static void *map_linear_dma_buf(int fd, size_t length, bool write,
     return base;
 }
 
+/* A write map of a tiled buffer through stage: its pixels go to the buffer through the GPU at the unmap. */
+static void set_upload(struct apklayer_gfx_mapping *m, struct apklayer_gfx *gfx, const struct gbm_import_fd_data *fd_data,
+                       const struct apklayer_gfx_buffer *buf)
+{
+    m->upload_gbm = gfx->gbm; m->upload_fd = fd_data->fd; m->upload_w = fd_data->width; m->upload_h = fd_data->height;
+    m->upload_fourcc = fd_data->format; m->upload_stride = buf->stride[0]; m->upload_offset = buf->offset[0]; m->upload_modifier = buf->modifier;
+}
+
 void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, int plane, bool write,
                        uint32_t *stride, struct apklayer_gfx_mapping **mapping)
 {
@@ -503,9 +514,14 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
         }
         uint32_t map_stride = 0;
         bool can_transfer = !buf->packed && buf->num_planes == 1 && apklayer_gfx_transfer_supported(fd_data.format);
+        bool tiled = buf->modifier != DRM_FORMAT_MOD_LINEAR && buf->modifier != DRM_FORMAT_MOD_INVALID;
+        /* a CPU-drawn tiled window this process locked for writing before: its persistent copy, no GPU work (shadow.c) */
+        if (can_transfer && tiled)
+            addr = apklayer_gfx_shadow_get(gfx->gbm, fd_data.fd, fd_data.width, fd_data.height, fd_data.format,
+                                           buf->stride[0], buf->offset[0], buf->modifier, false, &m->shadow);
         /* Try GBM when a LINEAR buffer cannot be mapped directly. Tiled buffers in an
-         * ANGLE instance still use its GPU transfer path. */
-        if (!gfx->angle || buf->modifier == DRM_FORMAT_MOD_LINEAR || !can_transfer) {
+         * ANGLE instance still use its GPU transfer path, as do they where GBM mapped none before. */
+        if (!addr && (!gfx->angle || buf->modifier == DRM_FORMAT_MOD_LINEAR || !can_transfer) && !(tiled && can_transfer && gfx->tiled_unmappable)) {
             /* A tiled buffer (e.g. SurfaceFlinger's capture) needs its modifier on import before GBM can map it. */
             if (!buf->packed && buf->num_planes == 1 && buf->modifier != DRM_FORMAT_MOD_INVALID && buf->modifier != DRM_FORMAT_MOD_LINEAR) {
                 struct gbm_import_fd_modifier_data md = { .width = fd_data.width, .height = fd_data.height, .format = fd_data.format, .num_fds = 1,
@@ -521,8 +537,18 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
                 addr = gbm_bo_map(m->bo, 0, 0, fd_data.width, fd_data.height,
                                   write ? GBM_BO_TRANSFER_READ_WRITE : GBM_BO_TRANSFER_READ, &map_stride, &m->map_data);
                 if (!addr && getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[gfx] gbm_bo_map %ux%u: %s\n", fd_data.width, fd_data.height, strerror(errno));
-                if (!addr) { gbm_bo_destroy(m->bo); m->bo = NULL; }
+                if (!addr) { gbm_bo_destroy(m->bo); m->bo = NULL; if (tiled && can_transfer) gfx->tiled_unmappable = true; }
             }
+        }
+        /* the first write lock of a tiled buffer GBM cannot map: one readback into its persistent copy */
+        if (!addr && can_transfer && tiled && write)
+            addr = apklayer_gfx_shadow_get(gfx->gbm, fd_data.fd, fd_data.width, fd_data.height, fd_data.format,
+                                           buf->stride[0], buf->offset[0], buf->modifier, true, &m->shadow);
+        if (m->shadow) {
+            m->stage = addr;
+            offset = 0;
+            map_stride = buf->stride[0];
+            if (write) set_upload(m, gfx, &fd_data, buf);
         }
         if (!addr && can_transfer && (m->stage = malloc((size_t)buf->stride[0] * fd_data.height))) {
             if (gfx->angle)
@@ -534,10 +560,7 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
                 addr = m->stage;
                 offset = 0;
                 map_stride = buf->stride[0];
-                if (write) {
-                    m->upload_gbm = gfx->gbm; m->upload_fd = fd_data.fd; m->upload_w = fd_data.width; m->upload_h = fd_data.height;
-                    m->upload_fourcc = fd_data.format; m->upload_stride = buf->stride[0]; m->upload_offset = buf->offset[0]; m->upload_modifier = buf->modifier;
-                }
+                if (write) set_upload(m, gfx, &fd_data, buf);
             }
         }
         /* Android reads a locked buffer at its own stride: a map with another one (a driver's detiled staging copy) is read and written
@@ -677,10 +700,15 @@ void apklayer_gfx_unmap(struct apklayer_gfx_mapping *m)
     if (m->mapped && m->write)  /* CPU writes go back through the driver's map */
         for (uint32_t y = 0; y < m->rows; y++)
             memcpy((char *)m->mapped + (size_t)y * m->map_stride, (char *)m->stage + (size_t)y * m->stage_stride, m->row_bytes);
+    int upload = 0;
     if (m->upload_gbm) {
-        int r = apklayer_gfx_upload(m->upload_gbm, m->upload_fd, m->upload_w, m->upload_h, m->upload_fourcc, m->upload_stride, m->upload_offset,
-                                    m->upload_modifier, m->stage, m->upload_stride);
-        if (r) fprintf(stderr, "apklayer-gfx: writing a %ux%u tiled buffer through the GPU failed: %s\n", m->upload_w, m->upload_h, strerror(-r));
+        upload = apklayer_gfx_upload(m->upload_gbm, m->upload_fd, m->upload_w, m->upload_h, m->upload_fourcc, m->upload_stride, m->upload_offset,
+                                     m->upload_modifier, m->stage, m->upload_stride);
+        if (upload) fprintf(stderr, "apklayer-gfx: writing a %ux%u tiled buffer through the GPU failed: %s\n", m->upload_w, m->upload_h, strerror(-upload));
+    }
+    if (m->shadow) {  /* the copy stays for the next lock */
+        apklayer_gfx_shadow_put(m->shadow, upload != 0);
+        m->stage = NULL;
     }
     if (m->stage) {
         for (int p = 0; p < m->planes; p++) {

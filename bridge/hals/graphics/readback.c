@@ -242,7 +242,10 @@ struct pixel_upload {
 static void pack_upload_row(uint32_t fourcc, uint32_t width, unsigned bpp, const uint8_t *src, uint8_t *dst)
 {
     if (fourcc == DRM_FORMAT_XBGR8888) {
-        for (uint32_t x = 0; x < width; ++x) memcpy(dst + (size_t)x * 3, src + (size_t)x * 4, 3);
+        /* one 4-byte store a pixel, its X byte overwritten by the next pixel's R (a whole window every frame: twice as fast as 3-byte copies) */
+        uint32_t x = 0;
+        for (; x + 1 < width; ++x) memcpy(dst + (size_t)x * 3, src + (size_t)x * 4, 4);
+        if (width) memcpy(dst + (size_t)x * 3, src + (size_t)x * 4, 3);
     } else if (fourcc == DRM_FORMAT_XRGB8888 && bpp == 3) {  /* RGB texels (bpp: the caller's upload_bpp), see apklayer_gfx_upload */
         for (uint32_t x = 0; x < width; ++x) { dst[(size_t)x * 3] = src[(size_t)x * 4 + 2]; dst[(size_t)x * 3 + 1] = src[(size_t)x * 4 + 1]; dst[(size_t)x * 3 + 2] = src[(size_t)x * 4]; }
     } else {
@@ -270,9 +273,11 @@ struct imported_texture {
     uint64_t modifier, used;
     uint32_t width, height, fourcc, stride, offset;
     unsigned tex;
+    bool big;  /* over SMALL_IMPORT: kept only while shadow.c has a copy of the buffer */
 };
 
-static struct imported_texture imports[4];
+static struct imported_texture imports[8];
+#define SMALL_IMPORT ((off_t)2 * 1024 * 1024)
 static uint64_t import_clock;
 
 static void destroy_context(void)
@@ -392,9 +397,10 @@ static bool bind_copy_target(uint32_t width, uint32_t height)
     return true;
 }
 
-/* Four small tiled imports cover a typical swapchain and keep at most 8 MiB of DMA-BUFs alive.
- * A texture keeps the underlying allocation alive after eglDestroyImage, so its inode cannot be
- * recycled while cached. Use the allocation identity and its full layout, since fd numbers can be reused. */
+/* Small tiled imports (a typical swapchain) are kept, at most 2 MiB each; a larger one only while its buffer has a CPU copy (shadow.c: a
+ * CPU-drawn window, uploaded at every unlock), so freed windows do not stay alive here. A texture keeps the underlying allocation alive
+ * after eglDestroyImage, so its inode cannot be recycled while cached. Use the allocation identity and its full layout, since fd numbers
+ * can be reused. */
 static unsigned import_texture(int fd, uint32_t width, uint32_t height, uint32_t fourcc,
                                uint32_t stride, uint32_t offset, uint64_t modifier,
                                struct imported_texture **retained)
@@ -402,9 +408,15 @@ static unsigned import_texture(int fd, uint32_t width, uint32_t height, uint32_t
     struct imported_texture *slot = NULL;
     struct stat st;
     if (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID &&
-        fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= 2 * 1024 * 1024) {
+        fstat(fd, &st) == 0 && st.st_size > 0 &&
+        (st.st_size <= SMALL_IMPORT || apklayer_gfx_shadow_owns(st.st_dev, st.st_ino))) {
         for (size_t i = 0; i < sizeof imports / sizeof *imports; ++i) {
             struct imported_texture *entry = &imports[i];
+            if (entry->tex && entry->big && !(entry->dev == st.st_dev && entry->ino == st.st_ino) &&
+                !apklayer_gfx_shadow_owns(entry->dev, entry->ino)) {  /* its copy is gone: let the allocation go */
+                gl.deleteTextures(1, &entry->tex);
+                memset(entry, 0, sizeof *entry);
+            }
             if (entry->tex && entry->dev == st.st_dev && entry->ino == st.st_ino &&
                 entry->width == width && entry->height == height && entry->fourcc == fourcc &&
                 entry->stride == stride && entry->offset == offset && entry->modifier == modifier) {
@@ -436,7 +448,7 @@ static unsigned import_texture(int fd, uint32_t width, uint32_t height, uint32_t
     if (slot) {
         gl.deleteTextures(1, &slot->tex);
         *slot = (struct imported_texture){
-            st.st_dev, st.st_ino, modifier, ++import_clock, width, height, fourcc, stride, offset, tex,
+            st.st_dev, st.st_ino, modifier, ++import_clock, width, height, fourcc, stride, offset, tex, st.st_size > SMALL_IMPORT,
         };
         *retained = slot;
     }
@@ -545,6 +557,7 @@ int apklayer_gfx_readback(struct gbm_device *gbm, int fd, uint32_t width, uint32
 
 static bool xrgb_rgb_only;  /* an XRGB8888 BGRA upload failed once: the driver's image has an RGB base format */
 static bool argb_as_abgr;   /* an ARGB8888 BGRA upload failed once and went through an ABGR8888 import: the driver's image is plain RGBA */
+static bool xbgr_repack;    /* an ABGR8888 import of an XBGR8888 buffer refused the upload once: XBGR goes as repacked RGB texels */
 
 int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
                         uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride)
@@ -552,6 +565,14 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     unsigned bpp = pixel_bytes(fourcc);
     if (!bpp || !src || !width || !height || width > src_stride / bpp || height > INT_MAX) return -ENOTSUP;
     if (!load()) return -ENOSYS;
+    /* XBGR8888 is ABGR8888's layout with the alpha byte unused, and every reader imports it as XBGR (the X byte ignored): an ABGR8888
+     * import of the same dma-buf takes the rows as plain RGBA, with no repack to RGB texels and no driver conversion (a whole window
+     * every frame: NVIDIA, 1080p, about 2.5 ms of an unlock). A driver that refuses it gets the RGB texels from then on. */
+    if (fourcc == DRM_FORMAT_XBGR8888 && !xbgr_repack) {
+        int r = apklayer_gfx_upload(gbm, fd, width, height, DRM_FORMAT_ABGR8888, stride, offset, modifier, src, src_stride);
+        if (r != -EIO) return r;
+        xbgr_repack = true;
+    }
     /* NVIDIA's ARGB8888 images have an RGBA base format, so BGRA is GL_INVALID_OPERATION there. An ABGR8888 import of the same dma-buf
      * has the same texels with R and B named the other way round: uploading as RGBA into it stores the source's B,G,R,A bytes unchanged. */
     if (fourcc == DRM_FORMAT_ARGB8888 && argb_as_abgr) fourcc = DRM_FORMAT_ABGR8888;
@@ -588,12 +609,21 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
     bool repack = fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_XRGB8888 ||
                   src_stride % upload_bpp != 0 ||
                   (fourcc == DRM_FORMAT_ABGR8888 && !angle_backend && src_stride != width * 4);
+    /* the repacked rows go through one scratch buffer kept between uploads: a CPU-drawn window repacks every frame, and a fresh
+     * malloc of a whole window cost its page faults each time (the page faults of 6-8 MB a frame) */
+    static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint8_t *scratch;
+    static size_t scratch_size;
     uint8_t *packed = NULL;
     if (repack) {
         size_t row_bytes = (size_t)width * upload_bpp;
         if (row_bytes > SIZE_MAX / height) return -ENOMEM;
-        packed = malloc(row_bytes * height);
-        if (!packed) return -ENOMEM;
+        pthread_mutex_lock(&scratch_lock);
+        if (scratch_size < row_bytes * height) {
+            free(scratch);
+            scratch_size = (scratch = malloc(row_bytes * height)) ? row_bytes * height : 0;
+        }
+        if (!(packed = scratch)) { pthread_mutex_unlock(&scratch_lock); return -ENOMEM; }
         for (uint32_t y = 0; y < height; ++y)
             pack_upload_row(fourcc, width, upload_bpp, (const uint8_t *)src + (size_t)y * src_stride, packed + (size_t)y * row_bytes);
         upload.pixels = packed;
@@ -601,7 +631,7 @@ int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t
         upload.row_length = (int)(src_stride / upload_bpp);
     }
     int r = gpu_copy(gbm, fd, width, height, fourcc, stride, offset, modifier, &upload, NULL, 0);
-    free(packed);
+    if (packed) pthread_mutex_unlock(&scratch_lock);
     if (r && fourcc == DRM_FORMAT_XRGB8888 && !xrgb_rgb_only) {
         xrgb_rgb_only = true;
         return apklayer_gfx_upload(gbm, fd, width, height, fourcc, stride, offset, modifier, src, src_stride);

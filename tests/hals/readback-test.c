@@ -118,6 +118,21 @@ int main(int argc, char **argv)
             p = apklayer_gfx_map(gfx, &b, 0, false, &stride, &m);
             ok = p && same(pattern, w * bpp, p, stride, w, h, bpp, formats[f].x_byte);
             if (p) apklayer_gfx_unmap(m);
+            /* a tiled window keeps a CPU copy between locks (shadow.c): the second frame goes through it, and both frames must be in the
+             * buffer itself, as the GPU reads it (what SurfaceFlinger samples), not only in the copy */
+            uint8_t *gpu = malloc((size_t)b.stride[0] * h);
+            for (int frame = 0; ok && b.modifier != DRM_FORMAT_MOD_LINEAR && frame < 2; frame++) {
+                if (frame) {
+                    for (size_t i = 0; i < (size_t)w * bpp * h; i++) pattern[i] = (uint8_t)(i * 13 + 101);
+                    ok = (p = apklayer_gfx_map(gfx, &b, 0, true, &stride, &m)) != NULL;
+                    if (p) { for (uint32_t y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pattern + (size_t)y * w * bpp, (size_t)w * bpp); apklayer_gfx_unmap(m); }
+                }
+                ok = ok && gpu && !apklayer_gfx_readback(apklayer_gfx_gbm_device(gfx), b.fd[0], w, h, formats[f].fourcc, b.stride[0], b.offset[0],
+                                                         b.modifier, gpu, b.stride[0])
+                     && same(pattern, w * bpp, gpu, b.stride[0], w, h, bpp, formats[f].x_byte);
+                if (!ok) printf("      %s frame %d: the GPU's view of the buffer differs\n", formats[f].name, frame + 1);
+            }
+            free(gpu);
         }
         printf("%s  %s window buffer (modifier 0x%llx%s): CPU write, then CPU read %s\n", ok ? "PASS" : "FAIL", formats[f].name,
                (unsigned long long)b.modifier, b.modifier == DRM_FORMAT_MOD_LINEAR ? ", LINEAR" : ", tiled", ok ? "identical" : "differs");

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <gbm.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 /* Release the transfer context and its imports before destroying its GBM device. */
 void apklayer_gfx_transfer_close(struct gbm_device *gbm);
@@ -29,3 +30,13 @@ int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool s
 /* The single-plane modifiers (sampled, colour attachment) every host Vulkan device of the gbm device's GPU lists for fourcc; -1 when unknown (no
  * Vulkan loader or no device of that GPU: the caller keeps its list); 0 for a format the check does not map; at most max (vkmodifiers.c). */
 int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int max);
+/* shadow.c: the persistent CPU copy of a tiled buffer this process draws with the CPU, at stride (height rows). A copy made before (or,
+ * with create, made now from one readback); NULL when there is none (APKLAYER_GFX_SHADOW=0, no room, the readback failed). token for
+ * apklayer_gfx_shadow_put, which ends this use; stale: the copy's pixels did not reach the buffer, drop it. */
+void *apklayer_gfx_shadow_get(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
+                              uint32_t offset, uint64_t modifier, bool create, void **token);
+void apklayer_gfx_shadow_put(void *token, bool stale);
+/* Whether the allocation (dma-buf inode) has a copy: readback.c then keeps its import however large. */
+bool apklayer_gfx_shadow_owns(dev_t dev, ino_t ino);
+/* Drops the copies not in use (the device is closing). */
+void apklayer_gfx_shadow_close(void);
