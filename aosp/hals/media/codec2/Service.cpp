@@ -5,6 +5,7 @@
 #include "HostDecoder.h"
 #include "DecodeProbe.h"
 #include "ReorderProbe.h"
+#include "BenchProbe.h"
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <codec2/aidl/ComponentStore.h>
@@ -75,6 +76,11 @@ extern "C" int main(int argc, char** argv) {
         ABinderProcess_setThreadPoolMaxThreadCount(2);
         ABinderProcess_startThreadPool();
         return apklayer::reorderProbe(argv[2]);
+    }
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--bench")) {
+        ABinderProcess_setThreadPoolMaxThreadCount(2);
+        ABinderProcess_startThreadPool();
+        return apklayer::benchProbe(argv[2], argc == 4 ? argv[3] : "c2.apklayer.avc.decoder");
     }
     if (argc >= 2 && !strcmp(argv[1], "--remote-probe")) {
         using namespace aidl::android::hardware::media::c2;
