@@ -151,8 +151,18 @@ final class HostBluetooth {
         return session;
     }
 
-    /** The adapter's last state (an absent one when there is no session). */
+    /** The adapter's last state (an absent one when there is no session): this process's session's when it has one, else the hub's own client's
+     *  (no BlueZ helper for an app that only reads the state); a session opens only when the hub cannot tell. */
     static JSONObject adapter() {
+        synchronized (HostBluetooth.class) {
+            if (session != null || failed) return session == null ? new JSONObject() : session.adapter;
+        }
+        try {
+            String state = HubClient.current().bluetoothAdapter();
+            if (state != null) return new JSONObject(state);
+        } catch (SecurityException denied) {
+            return new JSONObject();  // as a refused session: no Bluetooth permission, the adapter is off for this app
+        } catch (JSONException | RuntimeException none) { /* an older hub, no hub: a session of its own */ }
         HostBluetooth s = get();
         return s == null ? new JSONObject() : s.adapter;
     }

@@ -53,6 +53,7 @@ public final class Main extends Activity {
                 + (checkSelfPermission("android.permission.BLUETOOTH_SCAN") == android.content.pm.PackageManager.PERMISSION_GRANTED));
         log("adapter state=" + adapter.getState() + " enabled=" + adapter.isEnabled() + " name=" + adapter.getName() + " address=" + adapter.getAddress());
         for (BluetoothDevice d : adapter.getBondedDevices()) log("bonded " + d.getAddress() + " " + d.getName() + " type=" + d.getType() + " bond=" + d.getBondState());
+        if (System.getProperty("bt.stateonly") != null) return;  // only the state reads: no BlueZ helper of the app's own (the hub's client answers)
         IntentFilter filter = new IntentFilter();
         for (String a : new String[] {BluetoothDevice.ACTION_FOUND, BluetoothAdapter.ACTION_DISCOVERY_STARTED, BluetoothAdapter.ACTION_DISCOVERY_FINISHED,
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED, BluetoothAdapter.ACTION_STATE_CHANGED, BluetoothDevice.ACTION_PAIRING_REQUEST}) filter.addAction(a);

@@ -30,9 +30,7 @@ final class HubBluetooth {
     /** A session (all null), an RFCOMM connection to the device's service or channel, or a listener for one connection to the app's service (no address):
      *  {the helper's stdin, its stdout} for the caller. */
     ParcelFileDescriptor[] open(HubDirectory.Peer caller, String address, String uuid, String name, boolean secure) throws IOException {
-        HubPackages packages = directory.packages();
-        if (!List.of("android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH").stream().anyMatch(p -> packages.holds(caller.name(), p)))
-            throw new SecurityException(caller.name() + " holds no Bluetooth permission");
+        requirePermission(caller);
         boolean server = address == null && uuid != null;
         if (address != null && (uuid == null || !ADDRESS.matcher(address).matches() || !UUID.matcher(uuid).matches() && !CHANNEL.matcher(uuid).matches())
                 || server && !UUID.matcher(uuid).matches())
@@ -51,6 +49,27 @@ final class HubBluetooth {
         } finally { close(in[0]); close(out[1]); }
         return new ParcelFileDescriptor[] {in[1], out[0]};
     }
+
+    private void requirePermission(HubDirectory.Peer caller) {
+        HubPackages packages = directory.packages();
+        if (!List.of("android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH").stream().anyMatch(p -> packages.holds(caller.name(), p)))
+            throw new SecurityException(caller.name() + " holds no Bluetooth permission");
+    }
+
+    /** The adapter's last state from the hub's own client (its first event: the state at its start; null when it gave none within 5 s). An app that only
+     *  reads the state (isEnabled, getState, getName, getBondedDevices: Play services in every process) needs no BlueZ helper of its own (~18 MB each). */
+    String adapter(HubDirectory.Peer caller) throws IOException {
+        requirePermission(caller);
+        watch();
+        synchronized (adapterLock) {
+            long end = System.nanoTime() + 5_000_000_000L;
+            for (long left; adapterState == null && watcher.isAlive() && (left = end - System.nanoTime()) > 0; )
+                try { adapterLock.wait(Math.max(1, left / 1_000_000)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            return adapterState;
+        }
+    }
+    private final Object adapterLock = new Object();
+    private String adapterState;  // guarded by adapterLock
 
     /** The hub's copy of a pipe end, closed for real: ParcelFileDescriptor.close (also PARCELABLE_WRITE_RETURN_VALUE's) forgets the descriptor but leaves it open on the host
      *  JVM, so the helper never saw its stdin end with the app and outlived it (its discovery, agent and subscriptions too); a stream's close does close it. */
@@ -100,7 +119,7 @@ final class HubBluetooth {
                 .forEach(p -> { System.out.println("[apklayer-hub] bluetooth: ended the service record of " + peer.name() + " pid=" + peer.pid()); p.destroy(); });
     }
 
-    /** The adapter's power as ACTION_STATE_CHANGED broadcasts; from the first session on (no Bluetooth user, no BlueZ client). */
+    /** The adapter's power as ACTION_STATE_CHANGED broadcasts, and its state for apps (adapter); from the first session or state read on (no Bluetooth user, no BlueZ client). */
     private synchronized void watch() throws IOException {
         if (watcher != null) return;
         watcher = new ProcessBuilder(HostLocation.helper("bluez.py")).redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -111,6 +130,7 @@ final class HubBluetooth {
                 for (String line; (line = events.readLine()) != null; ) {
                     JSONObject event = new JSONObject(line);
                     if (!"adapter".equals(event.optString("ev"))) continue;
+                    synchronized (adapterLock) { adapterState = line; adapterLock.notifyAll(); }
                     int now = event.optBoolean("powered") ? BluetoothAdapter.STATE_ON : BluetoothAdapter.STATE_OFF;
                     if (state >= 0 && now != state) {
                         System.out.println("[apklayer-hub] bluetooth " + (now == BluetoothAdapter.STATE_ON ? "on" : "off"));
@@ -120,6 +140,7 @@ final class HubBluetooth {
                     state = now;
                 }
             } catch (IOException | JSONException ended) { System.out.println("[apklayer-hub] bluetooth watcher ended: " + ended); }
+            synchronized (adapterLock) { adapterLock.notifyAll(); }  // no more states: askers stop waiting
         }, "hub-bluetooth");
         follower.setDaemon(true);
         follower.start();
