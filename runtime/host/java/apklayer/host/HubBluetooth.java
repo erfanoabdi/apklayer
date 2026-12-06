@@ -43,7 +43,7 @@ final class HubBluetooth {
         String service = name == null ? "" : name.replaceAll("\\p{Cntrl}", "");
         if (server) command.addAll(List.of("listen", uuid, service.substring(0, Math.min(service.length(), 100))));
         if (address != null || server) command.add(secure ? "secure" : "insecure");
-        if (server) command.add(Integer.toString(caller.pid()));  // the app's dispatcher of the service (one registration for all its accepts)
+        if (server) { command.add(Integer.toString(caller.pid())); serving.add(caller.pid()); }  // the app's dispatcher of the service (one registration for all its accepts)
         ParcelFileDescriptor[] in = ParcelFileDescriptor.createPipe(), out = ParcelFileDescriptor.createPipe();
         try {  // the pipes' far ends become the helper's stdin and stdout (a pipe reopens through /proc; ProcessBuilder passes no other descriptor)
             new ProcessBuilder(command).redirectInput(new File("/proc/self/fd/" + in[0].getFd())).redirectOutput(new File("/proc/self/fd/" + out[1].getFd()))
@@ -90,11 +90,13 @@ final class HubBluetooth {
         }
     }
     private record Asking(int pid, Thread thread) {}
+    private final java.util.Set<Integer> serving = java.util.concurrent.ConcurrentHashMap.newKeySet();  // pids of the app processes that opened a listener
     private final java.util.Map<String, Asking> asking = new java.util.concurrent.ConcurrentHashMap<>();  // address -> the app asking and the thread showing its question
 
     /** The app is gone: the dispatchers of its server sockets (bluez.py serve, keyed by its pid) end, which drops their service records at BlueZ; their
      *  own end (the last waiting listener's) misses an app that dies between accepts. */
     void died(HubDirectory.Peer peer) {
+        if (!serving.remove(peer.pid())) return;  // no listener of this process: no dispatcher to find (the scan reads every host process's stat, owner and cmdline)
         String key = "apklayer-bt-" + peer.pid() + "-";
         ProcessHandle.allProcesses().filter(p -> p.info().arguments().map(a -> a.length >= 5 && a[a.length - 5].equals("serve") && a[a.length - 1].startsWith(key)).orElse(false))
                 .forEach(p -> { System.out.println("[apklayer-hub] bluetooth: ended the service record of " + peer.name() + " pid=" + peer.pid()); p.destroy(); });
