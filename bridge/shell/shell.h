@@ -126,7 +126,7 @@ enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop w
  * maximize {on, w, h}: the compositor's (un)maximize to window geometry w x h (0 = the size is the client's); close: the compositor's close
  * (xdg_toplevel.close, Lipstick's qt_extended_surface.close); ime {app px}: the host keyboard's area as maliit.c sets it. x, y: logical content pixels, y < 0 = the title bar. */
 enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT,
-       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */ };
+       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */, TEST_SUSPEND /* {on}: window_inject_suspend */ };
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
@@ -187,6 +187,7 @@ struct window {
     int minimized;              /* set by our Minimize button, cleared when the window is activated again; also while the compositor suspends the window */
     int suspended;              /* xdg_toplevel's suspended state (xdg_wm_base v6): the compositor does not show the window (minimized, another desktop) */
     int suspend_min;            /* minimized was set by the suspended state (not by our button): cleared when the window is shown again */
+    int shown_once;             /* a configure without the suspended state came: only then does a suspend stop the app */
     int wm_caps;                /* xdg_toplevel.wm_capabilities (v5) as bits 1 << XDG_TOPLEVEL_WM_CAPABILITIES_*, -1 unknown (all assumed) */
     struct decor decor;         /* title bar subsurface (desktop style without server-side decorations only) */
     struct zxdg_toplevel_decoration_v1 *deco;  /* decoration.c */
@@ -413,6 +414,7 @@ void tablet_forget_window(struct window *w);
 int tablet_inject(struct window *w, const char *text);  /* "x y pressure tilt_x tilt_y rotation distance buttons", "out" */
 int text_input_inject(struct window *w, const char *text, int preedit);  /* textinput.c */
 void window_inject_configure(struct window *w, int cw, int ch, int activated);  /* geometry.c */
+void window_inject_suspend(struct window *w, int on);  /* geometry.c: the suspended state (xdg-shell v6) */
 void window_inject_maximize(struct window *w, int on, int gw, int gh);  /* geometry.c */
 /* mobile.c: window style (desktop or mobile) and density */
 int display_density(int scale);                  /* the dpi apps get at that scale (percent): physical bucket on a handheld, else 160 * scale */

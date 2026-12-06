@@ -38,6 +38,7 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
     case TEST_IME: if (v[1] < 0) return -3; w->ime_px = v[1]; window_send_configure(w); return 0;  /* as maliit.c's set_area */
     case TEST_OUTPUT: return window_output_inject(w, v[1]);
     case TEST_CLOSE: window_close(w); return 0;
+    case TEST_SUSPEND: window_inject_suspend(w, v[1]); return 0;
     default: return -3;
     }
 }

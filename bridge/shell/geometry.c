@@ -148,17 +148,20 @@ static int injecting;  /* top_configure called by inject() (test input), not by 
 
 /* The compositor suspends a window it does not show (xdg-shell v6: minimized from its task bar or title bar, on another virtual desktop): the app
  * is stopped as a minimized one (STATE bit 1: Android's onStop, no frames drawn, the vsync clock skips it) and restarted when the window is shown
- * again. APKLAYER_SUSPEND=0: the state is only logged (a test knob). */
-static void suspend_state(struct window *w, int suspended)
+ * again. Not while the window is active (a locked screen or switched-off displays suspend every window, the focused one included: tests run so) nor
+ * before the window was once shown unsuspended (a window opened while the displays are off). APKLAYER_SUSPEND=0: the state is only logged. */
+static void suspend_state(struct window *w, int suspended, int activated)
 {
-    if (suspended == w->suspended) return;
-    w->suspended = suspended;
     static int on = -1;
     if (on < 0) { const char *e = getenv("APKLAYER_SUSPEND"); on = !(e && !strcmp(e, "0")); }
-    fprintf(stderr, "[shell] %s: %s by the compositor%s\n", w->title, suspended ? "suspended" : "no longer suspended", on ? "" : " (APKLAYER_SUSPEND=0: the app keeps running)");
+    if (suspended != w->suspended)
+        fprintf(stderr, "[shell] %s: %s by the compositor%s\n", w->title, suspended ? "suspended" : "no longer suspended", on ? "" : " (APKLAYER_SUSPEND=0: the app keeps running)");
+    w->suspended = suspended;
+    if (!suspended) w->shown_once = 1;
     if (!on) return;
-    if (suspended && !w->minimized) w->minimized = w->suspend_min = 1;
-    else if (!suspended && w->suspend_min) w->minimized = w->suspend_min = 0;
+    int stop = suspended && !activated && w->shown_once;
+    if (stop && !w->minimized) w->minimized = w->suspend_min = 1;
+    else if (!stop && w->suspend_min) w->minimized = w->suspend_min = 0;
 }
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t ch, struct wl_array *st)
 {
@@ -209,7 +212,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
     w->activated = activated;
     int was_min = w->minimized;
     if (activated) w->minimized = w->suspend_min = 0;
-    suspend_state(w, suspended);
+    suspend_state(w, suspended, activated);
     if (active_changed && debug_input) fprintf(stderr, "[shell] \"%s\" %s\n", w->title, activated ? "activated" : "deactivated");
     if (w->configured && (active_changed || was_min != w->minimized)) send_state(w);
 }
@@ -315,7 +318,7 @@ void window_request_size(struct window *w, int lw, int lh)
 
 /* Test input: the configures a compositor sends. Focus (cw = 0): the current size, activated or not; resize: an interactive resize to the
  * content size cw x ch; maximize: the maximized state with window geometry gw x gh (unmaximize with 0 x 0: the size is ours). */
-static void inject(struct window *w, int cw, int ch, int maximized, int resizing, int activated)
+static void inject_states(struct window *w, int cw, int ch, int maximized, int resizing, int activated, int suspended)
 {
     struct wl_array states;
     wl_array_init(&states);
@@ -323,11 +326,23 @@ static void inject(struct window *w, int cw, int ch, int maximized, int resizing
     if (maximized && w->fullscreen) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_FULLSCREEN;  /* a focus change keeps it */
     if (resizing) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_RESIZING;
     if (activated) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_ACTIVATED;
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+    if (suspended) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_SUSPENDED;
+#else
+    (void)suspended;
+#endif
     injecting = 1;
     top_configure(w, w->toplevel, cw, ch, &states);
     injecting = 0;
     wl_array_release(&states);
     apply_configure(w);
+}
+static void inject(struct window *w, int cw, int ch, int maximized, int resizing, int activated)
+{ inject_states(w, cw, ch, maximized, resizing, activated, 0); }
+/* test input: the compositor hides the window (on: suspended and not active, as a minimize does) or shows it again (still not active) */
+void window_inject_suspend(struct window *w, int on)
+{
+    inject_states(w, w->cfg_w, w->cfg_h + W_BAR(w), w->maximized, 0, 0, on);
 }
 void window_inject_configure(struct window *w, int cw, int ch, int activated)
 {
