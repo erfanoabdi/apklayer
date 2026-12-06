@@ -329,7 +329,16 @@ bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gf
     if (!gl.getError) return false;
     pthread_mutex_lock(&lock);
     bool ok = false;
-    if (context(gbm)) {
+    struct stat st;
+    /* imported already: no context switch (SurfaceFlinger asks every frame) */
+    if (fstat(src->fd, &st) == 0)
+        for (size_t i = 0; i < sizeof imports / sizeof *imports && !ok; i++) {
+            const struct import *e = &imports[i];
+            ok = e->tex && !e->forgotten && e->dev == st.st_dev && e->ino == st.st_ino && e->width == src->width &&
+                 e->height == src->height && e->fourcc == src->fourcc && e->stride == src->stride && e->offset == src->offset &&
+                 e->modifier == src->modifier;
+        }
+    if (!ok && context(gbm)) {
         EGLp old_dpy = gl.getCurrentDisplay(), old_ctx = gl.getCurrentContext(), old_draw = gl.getCurrentSurface(EGL_DRAW),
              old_read = gl.getCurrentSurface(EGL_READ);
         if (gl.makeCurrent(dpy, NULL, NULL, ctx)) ok = import(src) != NULL;
