@@ -8,6 +8,7 @@
 #include "cds.h"
 #include "halium.h"
 #include "providers.h"
+#include "sandbox.h"
 #include "vkprobe.h"
 
 #include <algorithm>
@@ -305,6 +306,15 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     env["XDG_RUNTIME_DIR"] = layout.runtimeHome;
     if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
     haliumEnvDefaults(env, layout);
+    // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so
+    // shaders were compiled again; apklayer's own, 1 GB, not trimmed by the driver. The user's own setting wins; a sandboxed app keeps its view's cache
+    if (!env.count("__GL_SHADER_DISK_CACHE_PATH") && !sandboxOn()) {
+        std::string glCache = join(getenvOr("XDG_CACHE_HOME", join(homeDir(), ".cache")), "apklayer/nvidia");
+        makeDirs(glCache);
+        env["__GL_SHADER_DISK_CACHE_PATH"] = glCache;
+        if (!env.count("__GL_SHADER_DISK_CACHE_SIZE")) env["__GL_SHADER_DISK_CACHE_SIZE"] = "1073741824";
+        if (!env.count("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP")) env["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"] = "1";
+    }
     env["APKLAYER_INSTANCE"] = instance.id;
     env["APKLAYER_NATIVE"] = n;
     env["APKLAYER_LOGS"] = instance.logs();
@@ -496,6 +506,8 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // (1/64 of RAM: 90 MB on a 6 GB phone, ~45 MB live in the hub), and the Android natives' freed malloc stays in glibc's
                                   // arenas (a trim gave back 3-25 MB a JVM). Measured on the phone: no slower start
                                   "-XX:InitialHeapSize=32m", "-XX:TrimNativeHeapInterval=60000",
+                                  // no /tmp/hsperfdata_<user>/<pid> per JVM (a 32 KB file written while it runs; jstat/jps only, jcmd <pid> needs none)
+                                  "-XX:-UsePerfData",
                                   // a JVM defines ~5400 framework classes at start: with the default 32K buckets the symbol lookups of their constant pools
                                   // take about half of the class definition time (perf: SymbolTable::do_lookup), the table grows only later
                                   "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=262144",
@@ -511,8 +523,20 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
     // free (app JVM 722 -> 573 MB PSS at its first frame). (2) Two C1 compiler threads instead of the default (their arenas: ~15 MB). Start times within
     // noise. APKLAYER_JVM_MEM=default: the JVM's own sizing. shortcut: the same on every device; an app whose live heap passes ~500 MB sees more Full GCs
     // while it grows: measure on the phones (docs/PLAN.md)
-    if (getenvOr("APKLAYER_JVM_MEM", "") != "default")
+    if (getenvOr("APKLAYER_JVM_MEM", "") != "default") {
         a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
+        // (3) a heap limit: the JVM's default is a quarter of the RAM (8 GB a JVM on a 32 GB PC), so a leaking app grew until the machine swapped. Apps
+        // see ART's limits (Runtime.maxMemory: dalvik.vm.heapgrowthlimit 256m, heapsize 512m with largeHeap, GuestLoaders); this heap also holds the framework
+        // and Robolectric's per-object data (hub ~60 MB live, apps 90-260 MB measured): 2 GB, 4x the largeHeap limit, one value for every JVM as a spare
+        // becomes any app. A 32-bit JVM (l.java, the arm32 runtime) keeps its own default: it may not reserve 2 GB at all
+        long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+        long long quarterMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / 4 / (1 << 20) : 2048;
+        if (l.java.empty()) a.insert(a.begin() + 1, "-XX:MaxHeapSize=" + std::to_string(std::min(quarterMb, 2048LL)) + "m");
+        // (4) the Java heap in transparent huge pages by madvise: the instance's processes take THP only where advised (PR_THP_DISABLE_EXCEPT_ADVISED,
+        // cli/main.cpp), which took them from the heap. Only where the kernel offers THP at all (HotSpot warns on every start otherwise)
+        std::string thp = readFile("/sys/kernel/mm/transparent_hugepage/enabled").value_or("");
+        if (thp.find("[always]") != std::string::npos || thp.find("[madvise]") != std::string::npos) a.insert(a.begin() + 1, "-XX:+UseTransparentHugePages");
+    }
     // HotSpot's libjsig: a native library's fault handler (the native bridge's recovery, an app's own) is chained behind the JVM's, which
     // calls it for faults that are not its own (bionic_translation 0042); a spare-born process gets its route only later, so every JVM has it
     std::string image = getenvOr("APKLAYER_CDS", "") == "off" ? "" : jdkImage(l, ne.java);
