@@ -540,7 +540,11 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
         // becomes any app. A 32-bit JVM (l.java, the arm32 runtime) keeps its own default: it may not reserve 2 GB at all
         long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
         long long quarterMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / 4 / (1 << 20) : 2048;
-        if (l.java.empty()) a.insert(a.begin() + 1, "-XX:MaxHeapSize=" + std::to_string(std::min(quarterMb, 2048LL)) + "m");
+        // The heap starts at 4 GiB or above: a heap of 2 GB or less otherwise takes 2-4 GiB (unscaled compressed oops), the range berberis's code window
+        // (binary_translation 0063/0090) reserves for translated code, and every arm64 app died at its first code region ("Unable to reserve executable
+        // code region", Endfield, 2026-12-07). Zero-based compressed oops above 4 GiB cost one shift per decode
+        if (l.java.empty())
+            a.insert(a.begin() + 1, {"-XX:MaxHeapSize=" + std::to_string(std::min(quarterMb, 2048LL)) + "m", "-XX:HeapBaseMinAddress=4g"});
         // (4) the Java heap in transparent huge pages by madvise: the instance's processes take THP only where advised (PR_THP_DISABLE_EXCEPT_ADVISED,
         // cli/main.cpp), which took them from the heap. Only where the kernel offers THP at all (HotSpot warns on every start otherwise)
         std::string thp = readFile("/sys/kernel/mm/transparent_hugepage/enabled").value_or("");
