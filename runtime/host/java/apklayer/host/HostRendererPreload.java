@@ -3,6 +3,8 @@ package apklayer.host;
 import android.content.pm.ApplicationInfo;
 import android.graphics.HardwareRenderer;
 
+import java.io.File;
+
 /**
  * ActivityThread.handleLaunchActivity's HardwareRenderer.preload(): HWUI's RenderThread starts and loads the GPU driver while the first activity is
  * still being set up. Without it the first draw did that, and the UI thread waited for it (first frame about 0.4 s later on an NVIDIA desktop). For app windows only: a
@@ -12,8 +14,27 @@ final class HostRendererPreload {
     private HostRendererPreload() {}
 
     static void start(ApplicationInfo app) {
+        diskCache(app);
         if ((app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
         HardwareRenderer.preload();
         StartTrace.mark("renderer preload asked");
+    }
+
+    /**
+     * ActivityThread.setupGraphicsSupport's HardwareRenderer.setupDiskCache(codeCacheDir): the EGL blob cache (ANGLE's translated shaders, program
+     * binaries and Vulkan pipeline cache) and Skia's shader and pipeline caches persist in the app's code_cache, as on a device. apklayer never ran
+     * handleBindApplication, so every start compiled every shader again. Before the RenderThread's first context (preload): Android's loader and
+     * Skia read the files at the caches' first use. APKLAYER_SHADER_DISK_CACHE=0: off.
+     */
+    private static void diskCache(ApplicationInfo app) {
+        if ("0".equals(System.getenv("APKLAYER_SHADER_DISK_CACHE")) || app.dataDir == null) return;
+        File dir = new File(app.dataDir, "code_cache");
+        if (!dir.isDirectory() && !dir.mkdirs()) return;
+        try {
+            HardwareRenderer.setupDiskCache(dir);
+            StartTrace.mark("shader disk cache set");
+        } catch (Throwable t) {  // UnsatisfiedLinkError: no HWUI in this process
+            System.out.println("[apklayer] shader disk cache: " + t);
+        }
     }
 }
