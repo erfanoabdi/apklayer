@@ -166,7 +166,9 @@ static void registry(void *d, struct wl_registry *r, uint32_t name, const char *
     else if (!strcmp(iface, wl_shm_interface.name))
         shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, xdg_wm_base_interface.name)) {
-        wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, ver < 4 ? ver : 4);  /* v4: configure_bounds */
+        /* v4: configure_bounds; v5: wm_capabilities; v6: the suspended state (a hidden window's app is stopped, geometry.c). The listeners fill every slot. */
+        uint32_t known = xdg_wm_base_interface.version < 6 ? (uint32_t)xdg_wm_base_interface.version : 6;
+        wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, ver < known ? ver : known);
         xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
     } else if (!strcmp(iface, wl_shell_interface.name))
         wl_shell_global = wl_registry_bind(r, name, &wl_shell_interface, 1);

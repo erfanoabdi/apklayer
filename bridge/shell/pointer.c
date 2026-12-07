@@ -1,5 +1,6 @@
 /* Pointer input: title bar clicks, edge resize, wheel, cursors. */
 #include <math.h>
+#include <time.h>
 #include "shell.h"
 
 static void update_cursor(void);
@@ -17,10 +18,62 @@ static int ptr_x, ptr_y, ptr_down;   /* surface-local logical coordinates */
 static struct window *pointer_decor_win; /* window whose title bar the pointer is over, if any */
 static struct window *pointer_nav_win;   /* window whose navigation bar the pointer is over, if any */
 
+/* Pointer motion to the app, coalesced (apklayer patch): a 1000 Hz mouse sent 1000 hover/move events a second, each a message, a wakeup and a
+ * MotionEvent for the app that draws at the display's rate. The first motion after a pause goes at once; the ones within the next display frame
+ * wait and only the newest goes, at the frame's end (main loop: pointer_motion_timeout / pointer_motion_due) or before any other event of the
+ * pointer or the keyboard (buttons, wheel, leave, keys keep their order after the motion). APKLAYER_POINTER_COALESCE=0: every motion as before. */
+static struct { struct window *w; int32_t type; int x, y, pending; long long last_us; } mot;
+
+static long long mono_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static long long motion_interval_us(void)
+{
+    int mhz = output_refresh_mhz > 0 ? output_refresh_mhz : 60000;
+    long long us = 1000000000LL / mhz;
+    return us < 4000 ? 4000 : us;  /* at most 250 a second on a fast display */
+}
+
+void pointer_motion_flush(void)
+{
+    if (!mot.pending) return;
+    mot.pending = 0;
+    mot.last_us = mono_us();
+    perf_motion(1);
+    send_input(mot.w, mot.type, mot.x, mot.y);
+}
+
+static void motion_queue(struct window *w, int32_t type, int x, int y)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("APKLAYER_POINTER_COALESCE"); on = !(e && !strcmp(e, "0")); }
+    if (mot.pending && (mot.w != w || mot.type != type)) pointer_motion_flush();  /* another window, or hover becomes a drag: both go */
+    mot.w = w; mot.type = type; mot.x = x; mot.y = y; mot.pending = 1;
+    if (!on || mono_us() - mot.last_us >= motion_interval_us()) pointer_motion_flush();
+}
+
+/* the main loop's poll timeout for a waiting motion (ms, -1: none), and its send when due */
+int pointer_motion_timeout(void)
+{
+    if (!mot.pending) return -1;
+    long long left = mot.last_us + motion_interval_us() - mono_us();
+    return left <= 0 ? 0 : (int)((left + 999) / 1000);
+}
+
+void pointer_motion_due(void)
+{
+    if (mot.pending && mono_us() - mot.last_us >= motion_interval_us()) pointer_motion_flush();
+}
+
 void pointer_forget_window(struct window *w)
 {
     tablet_forget_window(w);
     pointerlock_forget_window(w);
+    if (mot.w == w) mot.pending = 0, mot.w = NULL;
     if (pointer_focus != w && pointer_decor_win != w && pointer_nav_win != w) return;
     pointer_focus = pointer_decor_win = pointer_nav_win = NULL;
     ptr_down = 0;
@@ -40,6 +93,7 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surfa
                       wl_fixed_t x, wl_fixed_t y)
 {
     (void)d;
+    pointer_motion_flush();
     ptr_enter_serial = s;
     cursor_name_cur = NULL; /* every enter needs the cursor set again */
     the_pointer = p;
@@ -72,6 +126,7 @@ static int in_remote_strip(const struct window *w)
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf)
 {
     (void)d; (void)p; (void)s; (void)sf;
+    pointer_motion_flush();
     if (ptr_down) { ptr_down = 0; send_input(pointer_focus, EV_UP, ptr_x, ptr_y); }
     if (pointer_decor_win) bar_set_hover(pointer_decor_win, DECOR_NONE);
     if (pointer_nav_win) nav_press(pointer_nav_win, NAV_NONE);
@@ -88,8 +143,9 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
         return;
     }
     if (pointer_nav_win || (!ptr_down && in_remote_strip(pointer_focus))) return;
-    if (ptr_down) send_input(pointer_focus, EV_MOVE, ptr_x, ptr_y);
-    else if (pointer_focus) send_input(pointer_focus, EV_HOVER, ptr_x, ptr_y);
+    perf_motion(0);
+    if (ptr_down) motion_queue(pointer_focus, EV_MOVE, ptr_x, ptr_y);
+    else if (pointer_focus) motion_queue(pointer_focus, EV_HOVER, ptr_x, ptr_y);
 }
 
 
@@ -214,6 +270,7 @@ static void bar_button(struct window *w, uint32_t serial, uint32_t time)
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
 {
     (void)d; (void)p;
+    pointer_motion_flush();
     last_input_serial = s;
     int pressed = st == WL_POINTER_BUTTON_STATE_PRESSED;
     if (pointerlock_active(pointer_focus)) {  /* captured: every button is the app's, as a mouse's */
@@ -300,6 +357,7 @@ static void ptr_frame(void *d, struct wl_pointer *p)
         /* Android: AXIS_VSCROLL + = up (Wayland: down), AXIS_HSCROLL + = right; sent *10000, with the meta state (Shift+wheel is the app's) */
         struct window *w = pointer_focus;
         if (debug_input) fprintf(stderr, "[shell] scroll v=%.3f h=%.3f notches at %d,%d\n", nv, nh, ptr_x, ptr_y);
+        pointer_motion_flush();
         int sx = ptr_x, sy = ptr_y;
         window_to_app(w, &sx, &sy);
         int32_t v[6] = { W_ID(w), window_px(w, sx), window_px(w, sy), (int32_t)lround(-nv * 10000), (int32_t)lround(nh * 10000),

@@ -90,6 +90,7 @@ int svk_import(struct svk *s, int buf, uint32_t fourcc, int w, int h, int n, con
 void svk_forget(struct svk *s, int buf)
 {
     if (buf < 0 || buf >= SVK_BUFS || !s->in[buf].used) return;
+    svk_settle(s);  /* the frame in flight may read it */
     svk_img_free(s, &s->in[buf].i);
     memset(&s->in[buf], 0, sizeof s->in[buf]);
 }
@@ -213,6 +214,7 @@ int svk_readback(struct svk *s, int slot, void *rgba)
     if (mt >= 0 && s->vkAllocateMemory(s->dev, &ai, NULL, &m) == VK_SUCCESS) {
         s->vkBindBufferMemory(s->dev, b, m, 0);
         VkCommandBufferBeginInfo bg = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        svk_settle(s);
         s->vkResetCommandBuffer(s->cb, 0);
         s->vkBeginCommandBuffer(s->cb, &bg);
         VkImageMemoryBarrier br = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
@@ -242,6 +244,7 @@ int svk_readback(struct svk *s, int slot, void *rgba)
 static void device_destroy(struct svk *s)
 {
     if (s->dev) {
+        if (s->inflight_fd >= 0) { close(s->inflight_fd); s->inflight_fd = -1; }  /* the queue is waited for just below */
         if (s->q) s->vkQueueWaitIdle(s->q);
         for (int i = 0; i < SVK_BUFS; i++) svk_forget(s, i);
         for (int i = 0; i < SVK_SLOTS; i++) slot_free(s, &s->out[i]);
@@ -326,6 +329,7 @@ int svk_prepare(struct svk **out, uint32_t fourcc, int w, int h, int n, const in
     struct svk *s = calloc(1, sizeof *s);
     if (!s) return -1;
     for (int i = 0; i < SVK_SLOTS; i++) s->out[i].fd = -1;
+    s->inflight_fd = s->out_fd = -1;
     s->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!s->lib) goto fail;
     s->vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(s->lib, "vkGetInstanceProcAddr");

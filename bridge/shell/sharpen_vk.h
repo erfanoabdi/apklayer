@@ -58,6 +58,8 @@ struct svk {
     int accept_n, last;
     uint64_t tick;  /* the render count: the output slot used least recently is drawn into next */
     int nobuf_w, nobuf_h;  /* the output size no buffer could be made for: not tried again each frame (a new modifier list tries again) */
+    int want_fd, out_fd;   /* want_fd: svk_record does not wait, out_fd is the frame's sync fd (-1: done) for the caller (sharpen_render_async) */
+    int inflight_fd;       /* our copy of it: the next record, a forget, a readback or the close wait for it (the command buffer is reused) */
 };
 
 int svk_prepare(struct svk **out, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod);
@@ -74,6 +76,7 @@ int svk_readback(struct svk *s, int slot, void *rgba);
 int svk_pipelines(struct svk *s);
 void svk_pipelines_free(struct svk *s);
 int svk_record(struct svk *s, int buf, int ow, int oh, float sharp, struct svk_slot *o);
+void svk_settle(struct svk *s);  /* the frame in flight is done when this returns */
 void svk_img_free(struct svk *s, struct svk_img *i);
 int svk_mem_type(struct svk *s, uint32_t bits, VkMemoryPropertyFlags want);
 #endif

@@ -38,6 +38,11 @@ void sharpen_forget(struct sharpen *s, int buf);
 /* Draws buffer `buf` into output slot `*slot` (0..7, the least recently used free one) of out_w x out_h; sharpness 0..1, FSR 1's RCAS constant exp2(-stops) (1: 0 stops, the sharpest; 0.87: the reference default 0.2 stops; 0: no sharpening). Returns 0 and the
  * slot, with *fresh set when the slot's dmabuf is new (the caller makes its wl_buffer from sharpen_slot_info), -1 when nothing could be drawn, -2 when all output buffers are held (draw it again after a sharpen_slot_release). */
 int sharpen_render(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh);
+/* The same without waiting for the GPU (the shell's main thread): *fence is a sync_file fd that signals when the slot is drawn (the caller polls and closes it,
+ * then shows the slot and calls sharpen_render_done), or -1 when it is drawn already. The caller keeps one frame in flight (the Vulkan backend's next
+ * frame waits for the previous one). */
+int sharpen_render_async(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh, int *fence);
+void sharpen_render_done(struct sharpen *s);  /* the fence of the last sharpen_render_async signalled: its time counts for the budget guard */
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
 /* 1: the pass gave up for this window (no output buffer at its size, or FSR 1 over its time budget): its frames are shown as they are */

@@ -163,7 +163,18 @@ static void wait_done(struct svk *s, VkFence f)
     s->vkQueueWaitIdle(s->q);
 }
 
-/* Records, submits and waits for one frame: buffer `buf` through FSR 1 (or, for a source larger than the output, the area downscale) into `o`. */
+void svk_settle(struct svk *s)
+{
+    if (s->inflight_fd < 0) return;
+    struct pollfd pf = { s->inflight_fd, POLLIN, 0 };
+    int r = 0;
+    for (int i = 0; i < 5 && r <= 0; i++) do r = poll(&pf, 1, 1000); while (r < 0 && errno == EINTR);
+    close(s->inflight_fd);
+    s->inflight_fd = -1;
+    if (r <= 0) s->vkQueueWaitIdle(s->q);
+}
+
+/* Records, submits and waits for one frame (want_fd: submits only, the frame's sync fd in out_fd): buffer `buf` through FSR 1 (or, for a source larger than the output, the area downscale) into `o`. */
 int svk_record(struct svk *s, int buf, int ow, int oh, float sharp, struct svk_slot *o)
 {
     struct svk_in *in = &s->in[buf];
@@ -173,6 +184,7 @@ int svk_record(struct svk *s, int buf, int ow, int oh, float sharp, struct svk_s
         { 1.0f / (float)in->w, 1.0f / (float)in->h }, sharp < 0 ? 0 : sharp > 1 ? 1 : sharp, in->w > ow ? (float)in->w / (float)ow : 0.0f };
     s->vkResetDescriptorPool(s->dev, s->pool, 0);
     VkCommandBufferBeginInfo bg = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    svk_settle(s);  /* the previous frame still reads the command buffer and the descriptor pool otherwise */
     s->vkResetCommandBuffer(s->cb, 0);
     if (s->vkBeginCommandBuffer(s->cb, &bg) != VK_SUCCESS) return -1;
     if (s->has_foreign || !in->seen) {  /* the app's buffer: acquired from outside (its writes visible), sampled as read-only */
@@ -201,6 +213,17 @@ int svk_record(struct svk *s, int buf, int ow, int oh, float sharp, struct svk_s
     }
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cb };
     if (s->vkQueueSubmit(s->q, 1, &si, s->fence) != VK_SUCCESS) return -1;
+    s->out_fd = -1;
+    if (s->want_fd && s->vkGetFenceFdKHR) {
+        VkFenceGetFdInfoKHR gi = { .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = s->fence, .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        int fd = -1;
+        if (s->vkGetFenceFdKHR(s->dev, &gi, &fd) == VK_SUCCESS) {
+            if (fd >= 0) { s->inflight_fd = dup(fd); if (s->inflight_fd < 0) { close(fd); fd = -1; s->vkQueueWaitIdle(s->q); } }
+            s->out_fd = fd;
+            s->vkResetFences(s->dev, 1, &s->fence);
+            return 0;
+        }
+    }
     wait_done(s, s->fence);
     s->vkResetFences(s->dev, 1, &s->fence);  /* (exporting the sync fd already reset it; harmless then) */
     return 0;

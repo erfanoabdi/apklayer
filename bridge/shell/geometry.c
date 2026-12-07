@@ -145,11 +145,29 @@ static const struct xdg_surface_listener xs_listener = { xs_configure };
  * configure, during an interactive resize and when it leaves maximized/fullscreen/tiled; any other floating configure only repeats the size
  * the compositor last saw, which may predate our own reshape (an orientation request), so it is not a resize (desktop style only). */
 static int injecting;  /* top_configure called by inject() (test input), not by the compositor */
+
+/* The compositor suspends a window it does not show (xdg-shell v6: minimized from its task bar or title bar, on another virtual desktop): the app
+ * is stopped as a minimized one (STATE bit 1: Android's onStop, no frames drawn, the vsync clock skips it) and restarted when the window is shown
+ * again. Not while the window is active (a locked screen or switched-off displays suspend every window, the focused one included: tests run so) nor
+ * before the window was once shown unsuspended (a window opened while the displays are off). APKLAYER_SUSPEND=0: the state is only logged. */
+static void suspend_state(struct window *w, int suspended, int activated)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("APKLAYER_SUSPEND"); on = !(e && !strcmp(e, "0")); }
+    if (suspended != w->suspended)
+        fprintf(stderr, "[shell] %s: %s by the compositor%s\n", w->title, suspended ? "suspended" : "no longer suspended", on ? "" : " (APKLAYER_SUSPEND=0: the app keeps running)");
+    w->suspended = suspended;
+    if (!suspended) w->shown_once = 1;
+    if (!on) return;
+    int stop = suspended && !activated && w->shown_once;
+    if (stop && !w->minimized) w->minimized = w->suspend_min = 1;
+    else if (!stop && w->suspend_min) w->minimized = w->suspend_min = 0;
+}
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t ch, struct wl_array *st)
 {
     (void)t;
     struct window *w = d;
-    int maximized = 0, activated = 0, constrained = 0, resizing = 0, fullscreen = 0;
+    int maximized = 0, activated = 0, constrained = 0, resizing = 0, fullscreen = 0, suspended = 0;
     uint32_t *state;
     wl_array_for_each(state, st) switch (*state) {
         case XDG_TOPLEVEL_STATE_FULLSCREEN: fullscreen = 1; /* fall through */
@@ -158,6 +176,9 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
         case XDG_TOPLEVEL_STATE_TILED_TOP: case XDG_TOPLEVEL_STATE_TILED_BOTTOM: constrained = 1; break;
         case XDG_TOPLEVEL_STATE_RESIZING: resizing = 1; break;
         case XDG_TOPLEVEL_STATE_ACTIVATED: activated = 1; break;
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+        case XDG_TOPLEVEL_STATE_SUSPENDED: suspended = 1; break;
+#endif
     }
     /* a test drives this window's focus: another window opening on the shared desktop (a parallel group) must not deactivate it, which ends
      * a long press as on Android (View.onWindowFocusChanged) */
@@ -189,12 +210,23 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
     w->maximized = maximized;
     w->constrained = constrained;
     w->activated = activated;
-    if (activated) w->minimized = 0;
+    int was_min = w->minimized;
+    if (activated) w->minimized = w->suspend_min = 0;
+    suspend_state(w, suspended, activated);
     if (active_changed && debug_input) fprintf(stderr, "[shell] \"%s\" %s\n", w->title, activated ? "activated" : "deactivated");
-    if (w->configured && active_changed) send_state(w);
+    if (w->configured && (active_changed || was_min != w->minimized)) send_state(w);
 }
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t bw, int32_t bh)
 { (void)t; struct window *w = d; w->bounds_w = bw; w->bounds_h = bh; }
+/* xdg_toplevel v5: what the compositor's window management offers (a minimize it does not have would stop the app of a window that stays on screen) */
+static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *caps)
+{
+    (void)t;
+    struct window *w = d;
+    uint32_t *c;
+    w->wm_caps = 0;
+    wl_array_for_each(c, caps) if (*c < 31) w->wm_caps |= 1 << *c;
+}
 /* The compositor closes a window: the app ends on CLOSE (ShellClient), its window goes now. Lomiri kills a client whose window outlives a
  * close request by a few seconds (qtmir onCloseTimedOut, Mir's force_close): that client is this shell, every app's windows. */
 void window_close(struct window *w)
@@ -204,7 +236,11 @@ void window_close(struct window *w)
     window_destroy(w);
 }
 static void top_close(void *data, struct xdg_toplevel *t) { (void)t; window_close(data); }
-static const struct xdg_toplevel_listener top_listener = { .configure = top_configure, .close = top_close, .configure_bounds = top_bounds };
+static const struct xdg_toplevel_listener top_listener = { .configure = top_configure, .close = top_close, .configure_bounds = top_bounds,
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+    .wm_capabilities = top_caps,
+#endif
+};
 
 /* The surface moved to another output (wl_surface.enter/leave): its size and scale are the app's screen. */
 static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
@@ -282,7 +318,7 @@ void window_request_size(struct window *w, int lw, int lh)
 
 /* Test input: the configures a compositor sends. Focus (cw = 0): the current size, activated or not; resize: an interactive resize to the
  * content size cw x ch; maximize: the maximized state with window geometry gw x gh (unmaximize with 0 x 0: the size is ours). */
-static void inject(struct window *w, int cw, int ch, int maximized, int resizing, int activated)
+static void inject_states(struct window *w, int cw, int ch, int maximized, int resizing, int activated, int suspended)
 {
     struct wl_array states;
     wl_array_init(&states);
@@ -290,11 +326,23 @@ static void inject(struct window *w, int cw, int ch, int maximized, int resizing
     if (maximized && w->fullscreen) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_FULLSCREEN;  /* a focus change keeps it */
     if (resizing) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_RESIZING;
     if (activated) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_ACTIVATED;
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+    if (suspended) *(uint32_t *)wl_array_add(&states, 4) = XDG_TOPLEVEL_STATE_SUSPENDED;
+#else
+    (void)suspended;
+#endif
     injecting = 1;
     top_configure(w, w->toplevel, cw, ch, &states);
     injecting = 0;
     wl_array_release(&states);
     apply_configure(w);
+}
+static void inject(struct window *w, int cw, int ch, int maximized, int resizing, int activated)
+{ inject_states(w, cw, ch, maximized, resizing, activated, 0); }
+/* test input: the compositor hides the window (on: suspended and not active, as a minimize does) or shows it again (still not active) */
+void window_inject_suspend(struct window *w, int on)
+{
+    inject_states(w, w->cfg_w, w->cfg_h + W_BAR(w), w->maximized, 0, 0, on);
 }
 void window_inject_configure(struct window *w, int cw, int ch, int activated)
 {

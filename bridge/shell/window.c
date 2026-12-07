@@ -156,6 +156,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     memset(w, 0, sizeof *w);
     w->client = c; w->id = id; w->scale = 100;
     w->plain_buf = -1;
+    w->wm_caps = -1;  /* until xdg_toplevel.wm_capabilities (v5) tells */
     w->navbar_pref = c->navbar_pref;
     w->surface = wl_compositor_create_surface(compositor);
     if (window_buffers(w, width, height, path) < 0) {
@@ -286,7 +287,14 @@ void window_send_back(struct window *w, int from_navbar)
 /* Minimize (the title bar's button, the navigation bar's Home): the app stops before the window disappears. */
 void window_minimize(struct window *w)
 {
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+    if (w->toplevel && w->wm_caps >= 0 && !(w->wm_caps & (1 << XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE))) {  /* the window would stay on screen with its app stopped */
+        fprintf(stderr, "[shell] %s: the compositor has no minimize\n", w->title);
+        return;
+    }
+#endif
     w->minimized = 1;
+    w->suspend_min = 0;
     send_state(w);
     if (w->toplevel) xdg_toplevel_set_minimized(w->toplevel);
     else wlshell_lower(w);

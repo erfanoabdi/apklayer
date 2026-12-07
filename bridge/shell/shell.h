@@ -126,7 +126,7 @@ enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop w
  * maximize {on, w, h}: the compositor's (un)maximize to window geometry w x h (0 = the size is the client's); close: the compositor's close
  * (xdg_toplevel.close, Lipstick's qt_extended_surface.close); ime {app px}: the host keyboard's area as maliit.c sets it. x, y: logical content pixels, y < 0 = the title bar. */
 enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT,
-       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */ };
+       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */, TEST_SUSPEND /* {on}: window_inject_suspend */ };
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
@@ -184,7 +184,11 @@ struct window {
     int ime_hidden;              /* the app asked to hide the keyboard (hideSoftInputFromWindow): text-input-v3 disabled until a show or a new field */
     int input_type, ime_options; /* the focused field's EditorInfo (MSG_TEXT_INPUT): the keyboard's layout and Enter key */
     int ime_px;                 /* app pixels the host's on-screen keyboard covers at the bottom (maliit.c): the app's IME inset (CONFIGURE) */
-    int minimized;              /* set by our Minimize button, cleared when the window is activated again */
+    int minimized;              /* set by our Minimize button, cleared when the window is activated again; also while the compositor suspends the window */
+    int suspended;              /* xdg_toplevel's suspended state (xdg_wm_base v6): the compositor does not show the window (minimized, another desktop) */
+    int suspend_min;            /* minimized was set by the suspended state (not by our button): cleared when the window is shown again */
+    int shown_once;             /* a configure without the suspended state came: only then does a suspend stop the app */
+    int wm_caps;                /* xdg_toplevel.wm_capabilities (v5) as bits 1 << XDG_TOPLEVEL_WM_CAPABILITIES_*, -1 unknown (all assumed) */
     struct decor decor;         /* title bar subsurface (desktop style without server-side decorations only) */
     struct zxdg_toplevel_decoration_v1 *deco;  /* decoration.c */
     int ssd;                    /* the compositor draws the title bar (decoration.c): no bar of ours */
@@ -300,6 +304,14 @@ void send_input(struct window *w, int32_t type, int32_t a, int32_t b);  /* clien
 void client_read(struct client *c);  /* client.c */
 uint32_t kb_android_meta(void);  /* keyboard.c */
 long long now_ms(void);  /* keyboard.c */
+void perf_turn_begin(void);  /* perf.c: APKLAYER_SHELL_PERF=1 */
+void perf_turn_end(void);
+void perf_motion(int sent);
+void pointer_motion_flush(void);  /* pointer.c: the coalesced pointer motion that waits, sent now */
+int pointer_motion_timeout(void);
+void pointer_motion_due(void);
+double perf_now(void);
+void perf_filter(double t0);  /* the render filter's main-thread time of one frame since perf_now() */  /* a pointer motion arrived (0) / went to an app (1) */
 void key_event(uint32_t evdev, int down);  /* keyboard.c */
 int keyboard_inject_layout(const char *spec);  /* keyboard.c: test input */
 struct window *window_for_surface(struct wl_surface *s);  /* window.c */
@@ -325,6 +337,8 @@ void window_frame(struct window *w, int buf, const int32_t *damage);  /* window.
 void client_vsync_request(struct client *c, int id); /* vsync.c */
 void client_vsync_forget(struct client *c);
 void vsync_source_changed(void);
+int vsync_timeout(void);  /* vsync.c: the main loop's wait for requests the compositor leaves unanswered */
+void vsync_due(void);
 void display_refresh_changed(void);
 void client_display_refresh(struct client *c, int mhz);
 #define DMABUF_LINEAR_MAX 64
@@ -402,6 +416,7 @@ void tablet_forget_window(struct window *w);
 int tablet_inject(struct window *w, const char *text);  /* "x y pressure tilt_x tilt_y rotation distance buttons", "out" */
 int text_input_inject(struct window *w, const char *text, int preedit);  /* textinput.c */
 void window_inject_configure(struct window *w, int cw, int ch, int activated);  /* geometry.c */
+void window_inject_suspend(struct window *w, int on);  /* geometry.c: the suspended state (xdg-shell v6) */
 void window_inject_maximize(struct window *w, int on, int gw, int gh);  /* geometry.c */
 /* mobile.c: window style (desktop or mobile) and density */
 int display_density(int scale);                  /* the dpi apps get at that scale (percent): physical bucket on a handheld, else 160 * scale */
