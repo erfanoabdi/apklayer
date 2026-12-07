@@ -1,7 +1,5 @@
 #include "jit.h"
 
-#include <unistd.h>
-
 #include "util.h"
 
 namespace apklayer {
@@ -10,17 +8,12 @@ namespace apklayer {
 // 2.2-2.8x slower than C2, its own code and the framework's alike (a Java workload's work done in its 30th to 60th second: 345-417k vs 853-915k
 // batches; view trees built and laid out: 3.0-3.6k vs 9.5-9.9k). The tiering costs: level-3 profiled code and C2 compiles, which a light app
 // whose code is only lukewarm keeps paying (uibench's list scroll, its last 45 s: +45-80% JVM CPU with HotSpot's thresholds), and more code
-// cache and metaspace. C2 thresholds 4x HotSpot's (only really hot code reaches C2) without the AOT cache's training replay: the scroll +35-40%
-// (~0.4 s CPU in 45 s, ~1% of a core), +20-35 MB PSS, the hot path's speed kept; start (first frame) unchanged. A JVM cannot raise
-// TieredStopAtLevel later, so the choice is made per launch: auto takes C2 where memory and cores are plentiful (desktops), C1 on phones and
-// small machines.
-std::string jitMode() {
-    std::string mode = getenvOr("APKLAYER_JIT", "auto");
-    if (mode == "c1" || mode == "c2") return mode;
-    long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE), cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    long long ramMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / (1 << 20) : 0;
-    return ramMb >= 12 * 1024 - 512 && cpus >= 6 ? "c2" : "c1";  // a "12 GB" machine reports a little less
-}
+// cache and metaspace. C2 thresholds 4x HotSpot's (only really hot code reaches C2) without the AOT cache's training replay: the scroll +40-55%
+// (~0.4 s CPU in 45 s, ~1% of a core), +35-65 MB PSS, the hot path's speed kept; but the first frame comes later (documentsui 6.0 -> 6.9 s,
+// uibench +0.2-0.3 s): level-3 profiled code runs the start. Neither a later TieredStopAtLevel (fixed at JVM start) nor the AOT cache's training
+// data (a C1 training halves the start's loss and takes most of the gain) gets both, so C1 stays the default and c2 is an app's choice (a
+// long-running app with hot Java: a game's logic, an emulator, a heavy Compose or list UI).
+std::string jitMode() { return getenvOr("APKLAYER_JIT", "c1") == "c2" ? "c2" : "c1"; }
 
 void jitArgs(std::vector<std::string>& jvm) {
     if (jitMode() != "c2") return;

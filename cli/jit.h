@@ -6,7 +6,7 @@
 
 namespace apklayer {
 
-// "c2" or "c1": the setting's value, or for auto (the default) c2 on a host with at least 12 GB of RAM and 6 CPUs, else c1.
+// "c2" or "c1" (the default): the setting's value.
 std::string jitMode();
 // A window JVM's command line (hostJvmArgs' C1-only -XX:TieredStopAtLevel=1) set to jitMode().
 void jitArgs(std::vector<std::string>& jvm);
