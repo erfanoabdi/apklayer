@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-07: arm64 apps died at start since the 2 GB heap limit (Endfield)
+- Endfield exited at once with "berberis: Unable to reserve executable code region: insufficient memory" (blamed at first on frame generation and on overcommit; `vm.overcommit_memory=1` did not change it). Cause: f917d9de (2026-12-06) set `-XX:MaxHeapSize` to at most 2 GB; a heap that small sits at 0x80000000-0x100000000 (unscaled compressed oops), the range berberis's code window (0063/0090) reserves. Fix: `-XX:HeapBaseMinAddress=4g` (cli/env.cpp), heap at 0x100000000, zero-based compressed oops (checked with `-Xlog:gc+heap+coops`). In 0.5.13 and 0.5.14: needs a release. Installed on the owner's PC (CLI built from branch framegen-gles with the fix). Not run yet: Endfield after an instance restart.
+
 ## 2026-12-07: Release v0.5.14 (hotfix of 0.5.13)
 - 0.5.13's `apklayer setup --update` failed at "2/3 instrumenting" (NoClassDefFoundError android.os.IBinder in PreInstrument's ShadowIndex): tools/release/setup-runtime.sh did not put the framework jar on its class path, which the Meson build does; found when installing 0.5.13 on the owner's PC. Fixed; the fixed script set the 0.5.13 runtime up there (5 s; 321,036 direct calls) and DocumentsUI ran on the installed package (test instance). Same runtime bundle 0.5.13 (prebuilts 98805e42, tag `prebuilts-v0.5.14` on the same commit).
 - Lesson: the release path (deb + `apklayer setup`) was not run before tagging 0.5.13; the dev tree's Meson build never runs setup-runtime.sh.
