@@ -14,6 +14,7 @@
 #include <gui/SurfaceComposerClient.h>
 #include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
+#include <binder/Parcel.h>
 #include <binder/ProcessState.h>
 #include <log/log.h>
 #include <ui/GraphicBuffer.h>
@@ -32,6 +33,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <map>
 
 #include "apklayer/display.h"
 #include "gralloc_handle.h"
@@ -48,6 +50,11 @@ const char* hostEnv(const char* name) { return apklayer::hostGetenv(name); }
 const bool kReleaseWakeAll = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_RELEASE_WAKE"); return v && !strcmp(v, "all"); }();
 // APKLAYER_VDISPLAY_TIMES=1: one stderr line per presented frame with the present thread's stages (CLOCK_MONOTONIC; the shell's t= lines
 // use the same clock): where frames that SurfaceFlinger composed on its grid get bunched before the shell (display audit, item C)
+// APKLAYER_VDISPLAY_FULL_DAMAGE=1: every frame damages the whole window (the composer's surface damage is not forwarded)
+const bool kFullDamage = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_FULL_DAMAGE"); return v && !strcmp(v, "1"); }();
+// APKLAYER_VDISPLAY_DUMP=<dir>: every frame shown is written (slow: a check, not for timing) to <dir>/vdisplay-<stack>.rgba (RGBA, rows of width * 4 bytes, the
+// size in <dir>/vdisplay-<stack>.size), as the shell gets it: a check of the pixels the window shows (screenshots compose again)
+const char* const kDump = hostEnv("APKLAYER_VDISPLAY_DUMP");
 const bool kTimes = [] { const char* v = hostEnv("APKLAYER_VDISPLAY_TIMES"); return v && !strcmp(v, "1"); }();
 int64_t nowUs() {
     timespec ts;
@@ -65,7 +72,10 @@ class Sink : public ConsumerBase::FrameAvailableListener {
         mStack = stack;
         mWidth = w;
         mHeight = h;
-        auto [consumer, surface] = BufferItemConsumer::create(GraphicBuffer::USAGE_HW_COMPOSER | GraphicBuffer::USAGE_HW_TEXTURE, kSlots - 2);
+        // HW_RENDER too: with HAL virtual displays the composer's GPU copy writes the output buffers (and SurfaceFlinger's device frames would
+        // otherwise get buffers made for HW_COMPOSER alone, not renderable on NVIDIA, and reallocate them at each switch to RenderEngine)
+        auto [consumer, surface] = BufferItemConsumer::create(
+            GraphicBuffer::USAGE_HW_COMPOSER | GraphicBuffer::USAGE_HW_TEXTURE | GraphicBuffer::USAGE_HW_RENDER, kSlots - 2);
         mConsumer = consumer;
         mSurface = surface;
         mConsumer->setName(String8("apklayer-vdisplay"));
@@ -79,6 +89,7 @@ class Sink : public ConsumerBase::FrameAvailableListener {
         mDisplay = apklayer_display_open(title, w, h, &cb);
         if (mDisplay == nullptr) { ALOGE("cannot open the shell window (is apklayer-shell running?)"); return false; }
 
+        enableHalVirtualDisplays();
         // A zero requested rate follows SurfaceFlinger's pacesetter as the active output changes.
         mToken = SurfaceComposerClient::createVirtualDisplay(std::string(title), /*isSecure=*/false);
         if (mToken == nullptr) { ALOGE("createVirtualDisplay failed"); return false; }
@@ -97,6 +108,33 @@ class Sink : public ConsumerBase::FrameAvailableListener {
     }
 
   private:
+    // SurfaceFlinger composes HAL virtual displays through the composer, which copies a window that is one opaque full-size layer on the
+    // GPU instead of RenderEngine's composition (composer/VirtualDisplays.h). Off by default in SurfaceFlinger: its debug transaction 1021
+    // turns it on (for every virtual display made afterwards; it runs before this process's createVirtualDisplay on SurfaceFlinger's main
+    // thread). APKLAYER_VDS_DEVICE=0: not asked, SurfaceFlinger composes every window with RenderEngine as before.
+    static void enableHalVirtualDisplays() {
+        const char* v = hostEnv("APKLAYER_VDS_DEVICE");
+        if (v && !strcmp(v, "0")) return;
+        sp<IBinder> sf = defaultServiceManager()->checkService(String16("SurfaceFlinger"));
+        if (sf == nullptr) return;
+        Parcel data, reply;
+        data.writeInterfaceToken(String16("android.ui.ISurfaceComposer"));
+        data.writeInt32(1);
+        status_t st = sf->transact(1021, data, &reply);
+        if (st != NO_ERROR) ALOGW("SurfaceFlinger refused HAL virtual displays (%d): RenderEngine composes this window", st);
+    }
+
+    // The composer's note on an output buffer (gralloc_handle.h vds*): the frame's damage, or that it holds no frame. nullptr: none.
+    SharedMetadata* metadataOf(const sp<GraphicBuffer>& gb) {
+        auto it = mMeta.find(gb->getId());
+        if (it != mMeta.end()) return it->second;
+        if (mMeta.size() >= 16) {  // a resize replaced the buffers
+            for (auto& [id, m] : mMeta) if (m) unmapMetadata(m);
+            mMeta.clear();
+        }
+        return mMeta[gb->getId()] = mapMetadata(gb->handle);
+    }
+
     void applyDisplay(bool initial = false) {
         SurfaceComposerClient::Transaction t;
         if (initial) {
@@ -291,8 +329,16 @@ class Sink : public ConsumerBase::FrameAvailableListener {
             mConsumer->releaseBuffer(item);
             return;
         }
+        int32_t damage[4] = {0, 0, 0, 0};
+        if (SharedMetadata* m = metadataOf(item.mGraphicBuffer); m && m->vdsSeq) {
+            const uint32_t seq = m->vdsSeq, flags = m->vdsFlags;
+            if (flags & kVdsSkip) { mConsumer->releaseBuffer(item); return; }
+            // the composer's damage is against the frame before: only when vdisplay showed that one (no frame dropped in between)
+            if ((flags & kVdsDamage) && seq == mLastSeq + 1 && !kFullDamage) memcpy(damage, m->vdsDamage, sizeof damage);
+            mLastSeq = seq;
+        }
         int slot = slotFor(d.id);
-        if (slot < 0) { mConsumer->releaseBuffer(item); return; }  // every slot is still on screen: drop this frame
+        if (slot < 0) { mConsumer->releaseBuffer(item); mLastSeq = 0; return; }  // every slot is still on screen: drop this frame
         const native_handle_t* h = item.mGraphicBuffer->handle;
         apklayer_gfx_buffer b = {};
         b.width = d.width;
@@ -306,11 +352,24 @@ class Sink : public ConsumerBase::FrameAvailableListener {
         b.alloc_height = d.allocHeight;
         for (int i = 0; i < APKLAYER_GFX_MAX_PLANES; i++) b.fd[i] = i < static_cast<int>(d.numPlanes) ? h->data[i] : -1;
         for (uint32_t i = 0; i < d.numPlanes; i++) { b.stride[i] = d.stride[i]; b.offset[i] = d.offset[i]; }
-        int32_t damage[4] = {0, 0, 0, 0};
-        if (apklayer_display_present(mDisplay, slot, &b, damage) != 0) { mConsumer->releaseBuffer(item); return; }
+        if (apklayer_display_present(mDisplay, slot, &b, damage) != 0) { mConsumer->releaseBuffer(item); mLastSeq = 0; return; }
+        if (kDump) dump(item.mGraphicBuffer);
         if (mHeld[slot].mGraphicBuffer != nullptr) mConsumer->releaseBuffer(mHeld[slot]);  // the one it replaces on that slot
         mHeld[slot] = item;
         mBusy[slot] = true;
+    }
+
+    void dump(const sp<GraphicBuffer>& gb) {
+        void* px = nullptr;
+        if (gb->lock(GraphicBuffer::USAGE_SW_READ_OFTEN, &px) != OK) return;
+        const std::string base = std::string(kDump) + "/vdisplay-" + std::to_string(mStack);
+        if (FILE* f = fopen((base + ".tmp").c_str(), "wb")) {
+            for (uint32_t y = 0; y < gb->getHeight(); y++) fwrite(static_cast<uint8_t*>(px) + static_cast<size_t>(y) * gb->getStride() * 4, 4, gb->getWidth(), f);
+            fclose(f);
+            rename((base + ".tmp").c_str(), (base + ".rgba").c_str());
+            if (FILE* s = fopen((base + ".size").c_str(), "w")) { fprintf(s, "%u %u\n", gb->getWidth(), gb->getHeight()); fclose(s); }
+        }
+        gb->unlock();
     }
 
     // A buffer of the device's own gralloc (a Halium device, docs/HALIUM.md: graphics provider "device"): its native_handle goes to the
@@ -411,6 +470,8 @@ class Sink : public ConsumerBase::FrameAvailableListener {
     uint32_t mStack = 0, mWidth = 0, mHeight = 0;
     int32_t mTurn = 0;  // degrees the app's layer stack is turned in the window (onConfigure)
     BufferItem mHeld[kSlots];
+    std::map<uint64_t, SharedMetadata*> mMeta;  // output buffers' metadata pages, by buffer id
+    uint32_t mLastSeq = 0;                       // the composer's frame number of the last frame shown
     bool mUsed[kSlots] = {}, mBusy[kSlots] = {};
     uint64_t mIdOf[kSlots] = {};
     uint64_t mLastUsed[kSlots] = {}, mSlotClock = 0;

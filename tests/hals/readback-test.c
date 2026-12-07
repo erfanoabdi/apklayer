@@ -11,6 +11,7 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <gbm.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,8 +122,17 @@ int main(int argc, char **argv)
             /* a tiled window keeps a CPU copy between locks (shadow.c): the second frame goes through it, and both frames must be in the
              * buffer itself, as the GPU reads it (what SurfaceFlinger samples), not only in the copy */
             uint8_t *gpu = malloc((size_t)b.stride[0] * h);
-            for (int frame = 0; ok && b.modifier != DRM_FORMAT_MOD_LINEAR && frame < 2; frame++) {
-                if (frame) {
+            for (int frame = 0; ok && b.modifier != DRM_FORMAT_MOD_LINEAR && frame < 3; frame++) {
+                if (frame == 2) {  /* a lock of some rows only (the mapper's lock region): only they go back to the buffer, the rest stays */
+                    uint32_t top = h / 3, bottom = h / 3 + h / 4;
+                    for (size_t i = (size_t)top * w * bpp; i < (size_t)bottom * w * bpp; i++) pattern[i] = (uint8_t)(i * 7 + 55);
+                    ok = (p = apklayer_gfx_map(gfx, &b, 0, true, &stride, &m)) != NULL;
+                    if (p) {
+                        apklayer_gfx_mapping_rows(m, top, bottom);
+                        for (uint32_t y = top; y < bottom; y++) memcpy(p + (size_t)y * stride, pattern + (size_t)y * w * bpp, (size_t)w * bpp);
+                        apklayer_gfx_unmap(m);
+                    }
+                } else if (frame) {
                     for (size_t i = 0; i < (size_t)w * bpp * h; i++) pattern[i] = (uint8_t)(i * 13 + 101);
                     ok = (p = apklayer_gfx_map(gfx, &b, 0, true, &stride, &m)) != NULL;
                     if (p) { for (uint32_t y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pattern + (size_t)y * w * bpp, (size_t)w * bpp); apklayer_gfx_unmap(m); }
@@ -135,10 +145,32 @@ int main(int argc, char **argv)
             free(gpu);
         }
         printf("%s  %s window buffer (modifier 0x%llx%s): CPU write, then CPU read %s\n", ok ? "PASS" : "FAIL", formats[f].name,
-               (unsigned long long)b.modifier, b.modifier == DRM_FORMAT_MOD_LINEAR ? ", LINEAR" : ", tiled", ok ? "identical" : "differs");
+               (unsigned long long)b.modifier, b.modifier == DRM_FORMAT_MOD_LINEAR ? ", LINEAR" : ", tiled: whole frames and a rows-only lock", ok ? "identical" : "differs");
         ok ? passes++ : failures++;
         free(pattern);
         apklayer_gfx_buffer_close(&b);
+    }
+    /* a plain mapping kept between locks (the mapper's per-buffer cache): suspended, resumed, written, read again through a new map */
+    struct apklayer_gfx_buffer lin;
+    if (gfx && !apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_SAMPLE | APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE, &lin)) {
+        uint32_t stride = 0;
+        struct apklayer_gfx_mapping *m = NULL, *m2 = NULL;
+        uint8_t *p = apklayer_gfx_map_linear(gfx, &lin, true, &stride, &m);
+        int kept = p && apklayer_gfx_mapping_suspend(m) == 1;
+        int ok = p != NULL;
+        if (kept) {
+            ok = apklayer_gfx_mapping_resume(m) == 0;
+            for (uint32_t y = 0; ok && y < h; y++) memset(p + (size_t)y * stride, (int)(y & 0xff), (size_t)w * 4);
+            ok = ok && apklayer_gfx_mapping_suspend(m) == 1;
+        }
+        if (m) apklayer_gfx_unmap(m);
+        uint8_t *q = ok && kept ? apklayer_gfx_map_linear(gfx, &lin, false, &stride, &m2) : NULL;
+        for (uint32_t y = 0; q && ok && y < h; y++) for (uint32_t x = 0; x < w * 4; x++) if (q[(size_t)y * stride + x] != (uint8_t)y) { ok = 0; break; }
+        if (m2) apklayer_gfx_unmap(m2);
+        printf("%s  LINEAR CPU buffer (modifier 0x%llx): %s\n", !kept ? "SKIP" : ok ? "PASS" : "FAIL", (unsigned long long)lin.modifier,
+               !kept ? "its mapping is not a plain mmap (not kept)" : "a mapping kept between locks (suspend/resume) writes the buffer");
+        if (kept) ok ? passes++ : failures++;
+        apklayer_gfx_buffer_close(&lin);
     }
     const uint32_t capture = APKLAYER_GFX_RENDER | APKLAYER_GFX_SAMPLE | APKLAYER_GFX_SCANOUT |
                              APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE;
@@ -148,6 +180,33 @@ int main(int argc, char **argv)
         printf("%s  RGBA screenshot buffer: allocation returned %d\n", result ? "FAIL" : "PASS", result);
         if (result) failures++;
         else { passes++; apklayer_gfx_buffer_close(&b); }
+    }
+    /* the composer's copy of an app's buffer into a virtual display's output (blit.c): RGBX and RGBA (opaque) app buffers, tiled render
+     * targets as SurfaceFlinger allocates them, through the GPU only (fences: none in, a sync_file out), read back pixel for pixel */
+    for (int f = 0; gfx && f < 2; f++) {
+        uint32_t fourcc = f ? DRM_FORMAT_ABGR8888 : DRM_FORMAT_XBGR8888;
+        struct apklayer_gfx_buffer in, out;
+        if (apklayer_gfx_alloc(gfx, w, h, fourcc, APKLAYER_GFX_RENDER | APKLAYER_GFX_SAMPLE, &in)) continue;
+        if (apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_RENDER | APKLAYER_GFX_SAMPLE, &out)) { apklayer_gfx_buffer_close(&in); continue; }
+        uint8_t *pat = malloc((size_t)w * 4 * h), *got = calloc((size_t)w * 4, h);
+        for (size_t i = 0; i < (size_t)w * 4 * h; i++) pat[i] = (uint8_t)(i * 29 + 3);
+        struct apklayer_gfx_blit_image s = { in.fd[0], w, h, fourcc, in.stride[0], in.offset[0], in.modifier };
+        struct apklayer_gfx_blit_image d = { out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier };
+        int done = -1;
+        int r = apklayer_gfx_upload(gbm, in.fd[0], w, h, fourcc, in.stride[0], in.offset[0], in.modifier, pat, w * 4);
+        if (!r) r = apklayer_gfx_blit(gbm, &s, -1, &d, -1, &done);
+        if (done >= 0) { struct pollfd p = { done, POLLIN, 0 }; poll(&p, 1, 2000); close(done); }
+        if (!r) r = apklayer_gfx_readback(gbm, out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier, got, w * 4);
+        for (size_t i = 3; i < (size_t)w * 4 * h; i += 4) pat[i] = 0xff;  /* opaque */
+        int ok = !r && same(pat, w * 4, got, w * 4, w, h, 4, -1);
+        printf("%s  composer copy of a %s buffer (modifier 0x%llx -> 0x%llx, fence %s): %d\n", ok ? "PASS" : "FAIL",
+               f ? "RGBA" : "RGBX", (unsigned long long)in.modifier, (unsigned long long)out.modifier, done >= 0 ? "sync_file" : "none", r);
+        ok ? passes++ : failures++;
+        apklayer_gfx_blit_forget(in.fd[0]);
+        apklayer_gfx_blit_forget(out.fd[0]);
+        free(pat); free(got);
+        apklayer_gfx_buffer_close(&in);
+        apklayer_gfx_buffer_close(&out);
     }
     if (gfx) apklayer_gfx_close(gfx);
     printf("%d passed, %d failed\n", passes, failures);

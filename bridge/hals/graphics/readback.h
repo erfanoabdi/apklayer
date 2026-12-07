@@ -14,6 +14,9 @@ int apklayer_gfx_readback(struct gbm_device *gbm, int fd, uint32_t width, uint32
 /* The other way: src (at src_stride) into the dmabuf, through the GPU. 0 or -errno. */
 int apklayer_gfx_upload(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
                         uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride);
+/* Only the rows [top, top + rows) of src (src is the whole buffer's copy) into the dmabuf; rows outside the buffer: all of it. */
+int apklayer_gfx_upload_rows(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
+                             uint32_t offset, uint64_t modifier, const void *src, uint32_t src_stride, uint32_t top, uint32_t rows);
 /* Whether readback/upload move this format (8-bit RGB layouts and RGB565, through RGBA8 without loss). */
 bool apklayer_gfx_transfer_supported(uint32_t fourcc);
 /* Whether the GPU cannot use a LINEAR buffer of fourcc as GL_TEXTURE_2D, which SurfaceFlinger binds: external-only (NVIDIA) or not listed. */

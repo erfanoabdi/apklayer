@@ -37,10 +37,27 @@ namespace {
 constexpr const char* kStandardName = "android.hardware.graphics.common.StandardMetadataType";
 // APKLAYER_MAPPER_META_KEEP=0: the metadata page is mapped for each query and unmapped after it, as before
 const bool kKeepMetadata = [] { const char* v = apklayer::hostGetenv("APKLAYER_MAPPER_META_KEEP"); return !(v && !strcmp(v, "0")); }();
+// APKLAYER_MAPPER_MAP_KEEP=0: every lock maps the buffer and every unlock unmaps it, as before
+const bool kKeepMapping = [] { const char* v = apklayer::hostGetenv("APKLAYER_MAPPER_MAP_KEEP"); return !(v && !strcmp(v, "0")); }();
+// APKLAYER_MAPPER_LOCK_REGION=0: an unlock writes the whole buffer back (a tiled buffer's GPU upload), not only the locked rows
+const bool kLockRegion = [] { const char* v = apklayer::hostGetenv("APKLAYER_MAPPER_LOCK_REGION"); return !(v && !strcmp(v, "0")); }();
+
+}  // namespace
+
+// apklayer patch: newer host graphics HAL functions, weak: a host library without them leaves them null (bionic_translation resolves an
+// unsatisfied weak reference to 0) and the mapper maps per lock and writes the whole buffer back, as before
+extern "C" {
+void apklayer_gfx_mapping_rows(struct apklayer_gfx_mapping*, uint32_t, uint32_t) __attribute__((weak));
+int apklayer_gfx_mapping_suspend(struct apklayer_gfx_mapping*) __attribute__((weak));
+int apklayer_gfx_mapping_resume(struct apklayer_gfx_mapping*) __attribute__((weak));
+}
+
+namespace {
 
 struct Locked {
     apklayer_gfx_mapping* mapping;
     void* base;
+    bool write;
 };
 
 PlaneLayoutComponent comp(const ExtendableType& type, int64_t offsetBits, int64_t sizeBits) {
@@ -143,6 +160,8 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
             std::lock_guard<std::mutex> l(mMutex);
             auto it = mLocked.find(buffer);
             if (it != mLocked.end()) { apklayer_gfx_unmap(it->second.mapping); mLocked.erase(it); }
+            auto kept = mKept.find(buffer);
+            if (kept != mKept.end()) { apklayer_gfx_unmap(kept->second.mapping); mKept.erase(kept); }
             auto meta = mMeta.find(buffer);
             if (meta != mMeta.end()) { unmapMetadata(meta->second); mMeta.erase(meta); }
         }
@@ -173,17 +192,33 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
             pollfd p = {fence.get(), POLLIN, 0};
             poll(&p, 1, 3000);
         }
+        bool write = cpuUsage & bit(BufferUsage::CPU_WRITE_MASK);
+        // a plain mmap kept from an earlier lock (unlock): the CPU access starts again, no new mapping
+        if (Locked kept = takeKept(buffer); kept.mapping != nullptr) {
+            if ((!write || kept.write) && apklayer_gfx_mapping_resume(kept.mapping) == 0) {
+                std::lock_guard<std::mutex> l(mMutex);
+                auto old = mLocked.find(buffer);
+                if (old != mLocked.end()) apklayer_gfx_unmap(old->second.mapping);
+                mLocked[buffer] = kept;
+                *outData = kept.base;
+                return AIMAPPER_ERROR_NONE;
+            }
+            apklayer_gfx_unmap(kept.mapping);  // read-only, and this lock writes: map it again
+        }
         apklayer_gfx_buffer b = toBuffer(buffer, d);
         uint32_t stride = 0;
         apklayer_gfx_mapping* mapping = nullptr;
-        bool write = cpuUsage & bit(BufferUsage::CPU_WRITE_MASK);
         void* base = apklayer_gfx_map_linear(mGfx, &b, write, &stride, &mapping);
         if (base == nullptr) return AIMAPPER_ERROR_BAD_VALUE;
+        // the rows the caller writes: a copy-backed mapping (a tiled buffer's GPU upload) writes back only those at the unlock
+        // (Surface::lock locks the bounds of its dirty region and copies the rest from the previous buffer under its own lock)
+        if (write && !whole && kLockRegion && apklayer_gfx_mapping_rows)
+            apklayer_gfx_mapping_rows(mapping, static_cast<uint32_t>(region.top), static_cast<uint32_t>(region.bottom));
         {
             std::lock_guard<std::mutex> l(mMutex);
             auto old = mLocked.find(buffer);
             if (old != mLocked.end()) apklayer_gfx_unmap(old->second.mapping);
-            mLocked[buffer] = {mapping, base};
+            mLocked[buffer] = {mapping, base, write};
         }
         *outData = base;
         return AIMAPPER_ERROR_NONE;
@@ -193,8 +228,15 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
         std::lock_guard<std::mutex> l(mMutex);
         auto it = mLocked.find(buffer);
         if (it == mLocked.end()) return AIMAPPER_ERROR_BAD_BUFFER;
-        apklayer_gfx_unmap(it->second.mapping);  // CPU writes reach the buffer here
+        // CPU writes reach the buffer here. A plain mmap ends its CPU access (DMA_BUF_IOCTL_SYNC end) and stays mapped until the
+        // buffer is freed: an mmap, its page faults and an munmap (a TLB shootdown on every CPU) per lock cost milliseconds a frame
+        // for a whole window or a video frame
+        Locked done = it->second;
         mLocked.erase(it);
+        if (kKeepMapping && apklayer_gfx_mapping_suspend && mKept.size() < kMaxKept && apklayer_gfx_mapping_suspend(done.mapping) == 1)
+            mKept[buffer] = done;
+        else
+            apklayer_gfx_unmap(done.mapping);
         *releaseFence = -1;
         return AIMAPPER_ERROR_NONE;
     }
@@ -273,6 +315,19 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
     }
 
   private:
+    // at most this many buffers keep their mapping (address space of a 32-bit process; an imported buffer frees its own)
+    static constexpr size_t kMaxKept = sizeof(void*) == 4 ? 16 : 64;
+
+    Locked takeKept(buffer_handle_t buffer) {
+        if (!apklayer_gfx_mapping_resume) return {};
+        std::lock_guard<std::mutex> l(mMutex);
+        auto it = mKept.find(buffer);
+        if (it == mKept.end()) return {};
+        Locked kept = it->second;
+        mKept.erase(it);
+        return kept;
+    }
+
     // The buffer's metadata page: the mapping kept since its import, or (a handle not imported here) one mapped for this call.
     struct MetaRef {
         SharedMetadata* meta = nullptr;
@@ -415,6 +470,7 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
     apklayer_gfx* mGfx;
     std::mutex mMutex;
     std::unordered_map<buffer_handle_t, Locked> mLocked;
+    std::unordered_map<buffer_handle_t, Locked> mKept;  // unlocked buffers' plain mmaps, until freeBuffer (apklayer_gfx_mapping_suspend)
     std::unordered_map<buffer_handle_t, SharedMetadata*> mMeta;  // imported buffers' metadata pages, mapped once
 };
 

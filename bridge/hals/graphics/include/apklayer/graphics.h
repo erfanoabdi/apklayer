@@ -73,6 +73,32 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
 void *apklayer_gfx_map_linear(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, bool write,
                              uint32_t *stride, struct apklayer_gfx_mapping **mapping);
 void apklayer_gfx_unmap(struct apklayer_gfx_mapping *mapping);
+/* The rows [top, bottom) the CPU writes during this map (the mapper lock's access region): a mapping whose pixels go to the buffer through a
+ * copy at the unmap (a tiled buffer's GPU upload, a driver map at another stride) copies only those rows. Call before writing; bottom <= top:
+ * the whole buffer (the default). */
+void apklayer_gfx_mapping_rows(struct apklayer_gfx_mapping *mapping, uint32_t top, uint32_t bottom);
+/* Ends the CPU access of a mapping that is a plain mmap of the buffer (DMA_BUF_IOCTL_SYNC end) and keeps it mapped: 1. 0: not such a
+ * mapping (nothing done; unmap it). A kept mapping is used again with apklayer_gfx_mapping_resume and freed with apklayer_gfx_unmap. */
+int apklayer_gfx_mapping_suspend(struct apklayer_gfx_mapping *mapping);
+/* Starts the CPU access of a suspended mapping again (DMA_BUF_IOCTL_SYNC start, the access it was made with): 0 or -errno (then unmap it). */
+int apklayer_gfx_mapping_resume(struct apklayer_gfx_mapping *mapping);
+
+/* One plane of a dmabuf for apklayer_gfx_blit (the fd stays the caller's). */
+struct apklayer_gfx_blit_image {
+    int fd;
+    uint32_t width, height, fourcc, stride, offset;
+    uint64_t modifier;
+};
+struct gbm_device;
+/* GPU copy of src over the whole of dst (scaled if the sizes differ), opaque (alpha 1), after the sync_file fences src_fence and dst_fence
+ * (-1: none; not closed) on the GPU (blit.c). *done: a sync_file that signals when the copy is done (the caller's), -1 when it is done
+ * already. 0, or -errno: -ENOTSUP the GPU cannot read src or write dst, -ENOSYS/-ENODEV no EGL. */
+int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
+                      const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
+/* Whether apklayer_gfx_blit can read src (it imports it now and keeps the import). */
+bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src);
+/* The allocation behind fd is going away: drop its imports. */
+void apklayer_gfx_blit_forget(int fd);
 
 #ifdef __cplusplus
 }
