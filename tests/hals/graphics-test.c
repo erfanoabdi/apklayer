@@ -124,6 +124,36 @@ int main(void)
         apklayer_gfx_buffer_close(&b);
     }
 
+    /* a CPU-drawn window buffer (the mapper's apklayer_gfx_map_cpu_drawn): a write lock of some rows reaches the buffer, the other rows keep
+     * what was there, and a later lock (the cached copy, when the buffer is LINEAR) reads both */
+    r = apklayer_gfx_alloc(gfx, 64, 48, DRM_FORMAT_ABGR8888, APKLAYER_GFX_SAMPLE | APKLAYER_GFX_CPU_WRITE | APKLAYER_GFX_CPU_READ, &b);
+    if (r == 0) {
+        uint32_t st, st2; struct apklayer_gfx_mapping *wm = NULL, *pm = NULL, *rm = NULL;
+        uint32_t *w = apklayer_gfx_map_linear(gfx, &b, true, &st, &wm);  /* the buffer's first content, written directly */
+        for (uint32_t y = 0; w && y < b.height; y++) for (uint32_t x = 0; x < b.width; x++) w[y * (st / 4) + x] = 0xff000000u | y;
+        if (w) apklayer_gfx_unmap(wm);
+        uint32_t *p = apklayer_gfx_map_cpu_drawn(gfx, &b, true, &st, &pm);
+        int ok = p != NULL;
+        for (uint32_t y = 0; ok && y < b.height; y++) ok = p[y * (st / 4) + 5] == (0xff000000u | y);  /* the copy holds the first content */
+        if (p) {
+            apklayer_gfx_mapping_rows(pm, 10, 20);
+            for (uint32_t y = 10; y < 20; y++) for (uint32_t x = 0; x < b.width; x++) p[y * (st / 4) + x] = 0xffabcdefu;
+            apklayer_gfx_unmap(pm);
+        }
+        struct apklayer_gfx_buffer copy = b;
+        copy.fd[0] = dup(b.fd[0]);  /* another process's direct view */
+        uint32_t *rd = apklayer_gfx_map(gfx, &copy, 0, false, &st2, &rm);
+        ok = ok && rd != NULL;
+        for (uint32_t y = 0; ok && y < b.height; y++) ok = rd[y * (st2 / 4) + 7] == (y >= 10 && y < 20 ? 0xffabcdefu : 0xff000000u | y);
+        if (rd) apklayer_gfx_unmap(rm);
+        close(copy.fd[0]);
+        uint32_t *again = apklayer_gfx_map_cpu_drawn(gfx, &b, false, &st, &pm);
+        for (uint32_t y = 0; ok && again && y < b.height; y++) ok = again[y * (st / 4) + 7] == (y >= 10 && y < 20 ? 0xffabcdefu : 0xff000000u | y);
+        if (again) apklayer_gfx_unmap(pm);
+        CHECK(ok && again, "a CPU-drawn buffer's locked rows reach it and the others stay (modifier LINEAR uses a cached copy)");
+        apklayer_gfx_buffer_close(&b);
+    }
+
     r = apklayer_gfx_alloc_blob(gfx, 4096, &b);
     CHECK(r == 0, "BLOB (plain memory) allocates");
     if (r == 0) {

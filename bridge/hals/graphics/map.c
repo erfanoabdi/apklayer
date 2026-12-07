@@ -83,6 +83,12 @@ static int dma_buf_sync(int fd, uint64_t flags)
     return rc;
 }
 
+/* CPU access to a whole dma-buf starts (end false) or ends (end true), for reading or also writing (shadow.c's copies of LINEAR buffers) */
+int apklayer_gfx_dmabuf_access(int fd, bool write, bool end)
+{
+    return dma_buf_sync(fd, (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) | (write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ));
+}
+
 static bool dma_buf_covers(int fd, size_t length)
 {
     struct stat st;
@@ -243,6 +249,26 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
     return addr + offset;
 }
 
+void *apklayer_gfx_map_cpu_drawn(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, bool write,
+                                 uint32_t *stride, struct apklayer_gfx_mapping **mapping)
+{
+    if (buf->fourcc != 0 && !buf->packed && buf->num_planes == 1 && buf->modifier == DRM_FORMAT_MOD_LINEAR && !gfx->shadowed
+        && apklayer_gfx_transfer_supported(buf->fourcc)) {
+        struct apklayer_gfx_mapping *m = calloc(1, sizeof *m);
+        void *addr = m ? apklayer_gfx_shadow_linear(buf->fd[0], buf->width, buf->alloc_height, buf->fourcc, buf->stride[0], buf->offset[0],
+                                                    write, &m->shadow) : NULL;
+        if (addr) {
+            m->stage = addr;  /* the copy: apklayer_gfx_unmap writes the locked rows back (a write map) and keeps it */
+            m->write = write;
+            *stride = buf->stride[0];
+            *mapping = m;
+            return addr;
+        }
+        free(m);
+    }
+    return apklayer_gfx_map_linear(gfx, buf, write, stride, mapping);
+}
+
 /* The mapper describes these planes as consecutive regions of one CPU view. When their
  * boundaries are page-aligned, map the original buffers at those offsets in a reserved
  * address range. MAP_FIXED only replaces pages in this mapping, which we own. */
@@ -400,6 +426,8 @@ void apklayer_gfx_unmap(struct apklayer_gfx_mapping *m)
                                           m->upload_modifier, m->stage, m->upload_stride, m->row_bottom ? m->row_top : 0, rows);
         if (upload) fprintf(stderr, "apklayer-gfx: writing a %ux%u tiled buffer through the GPU failed: %s\n", m->upload_w, m->upload_h, strerror(-upload));
     }
+    if (m->shadow && m->write && !m->upload_gbm)  /* a LINEAR buffer's copy (apklayer_gfx_map_cpu_drawn): the rows written, through its mmap */
+        upload = apklayer_gfx_shadow_flush(m->shadow, m->row_bottom ? m->row_top : 0, m->row_bottom);
     if (m->shadow) {  /* the copy stays for the next lock */
         apklayer_gfx_shadow_put(m->shadow, upload != 0);
         m->stage = NULL;
