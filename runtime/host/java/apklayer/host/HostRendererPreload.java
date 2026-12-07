@@ -13,9 +13,13 @@ import java.io.File;
 final class HostRendererPreload {
     private HostRendererPreload() {}
 
-    static void start(ApplicationInfo app) {
-        diskCache(app);
-        if ((app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
+    private static boolean started, cached;
+
+    /** Once (AppHost asks before Application.onCreate when it can, and after it); the shader disk cache is set up first, also once. */
+    static synchronized void start(ApplicationInfo app) {
+        if (!cached && app.dataDir != null) { cached = true; diskCache(app); }
+        if (started || (app.flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED) == 0) return;
+        started = true;
         HardwareRenderer.preload();
         StartTrace.mark("renderer preload asked");
     }

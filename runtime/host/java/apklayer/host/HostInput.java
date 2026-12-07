@@ -90,7 +90,11 @@ final class HostInput {
         this.main = main;
         this.uiAutomation = uiAutomation;
         this.onConfigure = onConfigure;
+        this.motion = new HostMotionBatch(main, e -> uiAutomation.injectInputEvent(e, true), HostWindows::dispatchHover);
     }
+
+    /** Pointer moves batched per frame; everything for the app goes through it or after its flush, in order. */
+    final HostMotionBatch motion;
 
     final HostGamepad gamepad = new HostGamepad(this);
     final HostMouse mouse = new HostMouse(this);
@@ -100,8 +104,9 @@ final class HostInput {
         long now = SystemClock.uptimeMillis();
         if (ev[0] == 3) { // hover: {3, x, y}
             MotionEvent hover = mouse.event(now, MotionEvent.ACTION_HOVER_MOVE, ev[1], ev[2], 0, android.view.InputDevice.SOURCE_MOUSE);
-            main.post(() -> HostWindows.dispatchHover(hover));
+            motion.send(hover, true);
         } else if (ev[0] == 4) { // right click: {4, x, y}: long press on the view under the pointer
+            motion.flush();
             main.post(() -> HostWindows.longClickAt(ev[1], ev[2]));
         } else if (ev[0] <= 2) {
             if (ev[0] == MotionEvent.ACTION_DOWN) downTime = now;
@@ -120,6 +125,7 @@ final class HostInput {
             MotionEvent scroll = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1,
                     new MotionEvent.PointerProperties[] {pp}, new MotionEvent.PointerCoords[] {pc},
                     ev.length > 5 ? ev[5] : 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0);
+            motion.flush();
             main.post(() -> mouse.scroll(scroll));
         } else if (ev[0] == 20) { // mouse: {20, kind, a, b, x, y} (HostMouse)
             mouse.onEvent(now, ev);
@@ -244,6 +250,7 @@ final class HostInput {
      * UiAutomation's injector only calls decor.dispatchKeyEvent.
      */
     void injectKey(InputEvent event, boolean navigation) {
+        motion.flush();
         main.post(() -> {
             Object wmg = android.view.WindowManagerGlobal.getInstance();
             List<View> views = org.robolectric.util.ReflectionHelpers.getField(wmg, "mViews");
@@ -266,7 +273,7 @@ final class HostInput {
 
     /** Input goes through UiAutomation, which routes it to the right window (like the simulator). */
     void inject(InputEvent event) {
-        main.post(() -> uiAutomation.injectInputEvent(event, true));
+        motion.send(event, false);
     }
 
     /**
@@ -382,12 +389,12 @@ final class HostInput {
             System.out.println("[apklayer] pen action=" + MotionEvent.actionToString(act) + " tool=" + ev[4] + " at " + ev[2] + "," + ev[3]);
         if (hover) {
             penHover = act != MotionEvent.ACTION_HOVER_EXIT;
-            main.post(() -> HostWindows.dispatchHover(e));
+            motion.send(e, true);
         } else {
             if (penHover && action == MotionEvent.ACTION_DOWN) {  // the hover ends where the pen touches
                 MotionEvent exit = MotionEvent.obtain(e);
                 exit.setAction(MotionEvent.ACTION_HOVER_EXIT);
-                main.post(() -> HostWindows.dispatchHover(exit));
+                motion.send(exit, true);
                 penHover = false;
             }
             inject(e);

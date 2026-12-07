@@ -87,13 +87,14 @@ public final class AppHost implements Runnable {
         }
         if (describe == null) AppEnvironment.nameProcessEarly();  // before the app's code, as Android's setArgV0
         HostProviders.installEarly();  // Android's security providers before the app's code (its onCreate may take a default trust manager)
+        ShellClient earlyShell = describe == null ? startBesideOnCreate() : null;
         Application app = RuntimeEnvironment.getApplication(); // created here (lazy), on persistent dirs
         if (describe != null) {
             AppMetadata.describe(app, describe);
             return;
         }
         StartTrace.mark("application created (onCreate done)");
-        HostRendererPreload.start(app.getApplicationInfo());  // the GPU driver loads beside the rest of the start
+        HostRendererPreload.start(app.getApplicationInfo());  // the GPU driver loads beside the rest of the start (when that could not start earlier)
         AppEnvironment.startRuntime(app);
         StartTrace.mark("runtime started");
         HubClient.attach(app);
@@ -163,10 +164,10 @@ public final class AppHost implements Runnable {
                     top.setRequestedOrientation(Integer.parseInt(o));
                 }));
 
-        ShellClient shell = ShellClient.connect(app.getPackageName());
+        ShellClient shell = earlyShell != null ? earlyShell : ShellClient.connect(app.getPackageName());
         if (shell == null) {
             System.out.println("[apklayer] no apklayer-shell: headless");
-        } else {
+        } else if (earlyShell == null) {
             try {
                 shell.createWindow(width, height, AppMetadata.label(app));
             } catch (java.io.IOException e) {
@@ -182,7 +183,7 @@ public final class AppHost implements Runnable {
                 int[] ev = shell.poll();
                 if (ev == null) {
                     try {
-                        Thread.sleep(10);
+                        LoopWake.awaitWake(deadline - System.nanoTime());  // the shell reader wakes it for each message
                     } catch (InterruptedException e) {
                         break;
                     }
@@ -202,6 +203,7 @@ public final class AppHost implements Runnable {
         }
         StartTrace.mark("window configured by the shell");
         this.shell = shell;
+        if (shell != null) HostFrames.attach(shell);  // the main Choreographer's frames from now on follow the compositor's
         input.gamepad.shell = shell;
         HostMouse.shell = shell;
         if (shell != null) org.robolectric.shadows.NavigationBarInset.onVisibility(shell::sendNavigationBar);  // immersive mode: the shell hides its bar
@@ -230,6 +232,7 @@ public final class AppHost implements Runnable {
             HubActivityClient.setStarter(task::startForHub);
             // Like Simulator.postMotionEvent: an off-screen move so the first frame is drawn.
             input.inject(MotionEvent.obtain(0, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, moveX, moveY, 0));
+            input.motion.flush();  // now, not at the next frame
             launched = true;
         };
         synchronized (AppHost.class) {
@@ -237,6 +240,33 @@ public final class AppHost implements Runnable {
             else firstLaunch = launch;
         }
         loop(shell);
+    }
+
+    /**
+     * Before Application.onCreate, as a device has them by then (bindApplication's configuration; HWUI starts its RenderThread at the first
+     * activity): the shell's window is asked for, so its configure is usually there when onCreate returns, and HWUI loads the GPU driver while the
+     * app's code runs. Null without the launch's package or a shell: run() does both after onCreate as before.
+     */
+    private ShellClient startBesideOnCreate() {
+        // the Application (and Robolectric's bound ApplicationInfo with it) is created lazily by onCreate: the launch names the package, the APK its
+        // target SDK; apps from API 14 on are hardware accelerated unless their manifest says otherwise (then the preload is spent for nothing)
+        String pkg = System.getProperty("apklayer.package");
+        if (pkg == null || apk == null) return null;
+        int target = ApkSdk.target(apk.toFile());
+        if (target >= 14) {
+            android.content.pm.ApplicationInfo info = new android.content.pm.ApplicationInfo();
+            info.flags = android.content.pm.ApplicationInfo.FLAG_HARDWARE_ACCELERATED;
+            HostRendererPreload.start(info);
+        }
+        ShellClient shell = ShellClient.connect(pkg);
+        if (shell == null) return null;
+        try {
+            shell.createWindow(0, 0, null);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+        StartTrace.mark("window asked for (before onCreate)");
+        return shell;
     }
 
     /** Simulator.loop(), plus host input, navigation and the verification hooks. */
@@ -335,7 +365,11 @@ public final class AppHost implements Runnable {
             LoopWake.sleep(took ? 0 : deadline(nextTask, ShadowChoreographer.getNextVsyncTimeNanos()), inAppLoop);
             long clockNow = System.nanoTime();
             if (Boolean.getBoolean("apklayer.perf") && clockNow - perfAt > 2_000_000_000L) { // app clock against wall time, and the loop's pace
-                System.out.println("[apklayer] clock: app " + (SystemClock.uptimeMillis() - perfUptime) + " ms, wall " + (clockNow - perfAt) / 1_000_000 + " ms, loops " + perfLoops);
+                System.out.println("[apklayer] clock: app " + (SystemClock.uptimeMillis() - perfUptime) + " ms, wall " + (clockNow - perfAt) / 1_000_000 + " ms, loops " + perfLoops
+                        + ", " + HostFrames.perfLine() + ", switches " + HostPerf.switches()
+                        + ", identifiers " + LoopWake.identifiers + " (" + LoopWake.identifierWaits + " waits), input moves " + HostMotionBatch.moves
+                        + " dispatched " + HostMotionBatch.dispatches);
+                LoopWake.identifiers = LoopWake.identifierWaits = HostMotionBatch.moves = HostMotionBatch.dispatches = 0;
                 perfAt = clockNow; perfUptime = SystemClock.uptimeMillis(); perfLoops = 0;
             }
             perfLoops++;

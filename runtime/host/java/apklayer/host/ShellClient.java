@@ -185,8 +185,13 @@ final class ShellClient {
 
     /** The native Choreographer wants the next frame: the shell answers with the compositor's frame callback. */
     void sendVsyncRequest() {
+        sendVsyncRequest(WINDOW_ID);
+    }
+
+    /** The same under another id, which the answer carries (HostFrames: the Java Choreographer's). */
+    void sendVsyncRequest(int id) {
         try {
-            send(VSYNC_REQUEST, buf(4).putInt(WINDOW_ID));
+            send(VSYNC_REQUEST, buf(4).putInt(id));
         } catch (IOException e) {
             // shell gone: the read loop notices
         }
@@ -272,7 +277,8 @@ final class ShellClient {
                     refreshMhz = body.getInt(0);
                     if (vsync != null) vsync.display(refreshMhz);
                 } else if (type == VSYNC) {
-                    if (vsync != null) vsync.vsync(body.getInt(4));
+                    if (body.getInt(0) == HostFrames.REQUEST_ID) HostFrames.frame();
+                    else if (vsync != null) vsync.vsync(body.getInt(4));
                 } else if (type == CLOSE) {
                     System.out.println("[apklayer] the desktop closed the window");
                     closed = true;
