@@ -76,3 +76,25 @@ Made against the server's `cpu_emulation/lite_translator` (build 37 + 0258-0264 
 |---|---|---|---|
 | 0288 | lite: no fall-through exit behind an unconditional region end; a split region keeps the jmp that ends its hot chunk | `BERBERIS_LITE_DEAD_EXIT=on` (`berberis.lite_dead_exit=on`) emits the exit again; `=trap` emits UD2 | `patch` applies; nothing else |
 | 0289 | a guest's sched_setaffinity is accepted and not applied (Unity pinned ten busy threads to cpus 0-7 = 4 SMT cores on mp100) | `BERBERIS_GUEST_AFFINITY=keep` (`berberis.guest_affinity=keep`) applies it again | built 2026-12-05 for gsi_x86_64 (server 270b5767 on e58bb010; libberberis_arm64 01399324); host suite: the known 66 failures, nothing new; mp100, hello-vulkan-arm64's probe: a guest sched_setaffinity to cpu 0 reads back 16 cpus (stock and `=keep`: 1 cpu); not run in a game |
+
+## 0290 on: perf4 round (2026-12-06/07), items 4, 5, 7 and 6 of `docs/PERF-REVIEW-2026-12-06.md`
+
+Made and built on the build server (`gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`) on 0289 (`270b5767`); `git am` of 0290-0303 onto
+`270b5767` gives the server's tree (tree `6fd63dd6`). Each step built and the host suite run (`tests/binary_translation/run-hosttests.sh`);
+after 0291 the suite has ~60 more tests (the translation-cache and hot-order tests). Final library (0303): `facb45ed`. Not run in any app.
+Micro-benchmarks: `berberis_arm64_host_tests --gtest_also_run_disabled_tests --gtest_filter='Arm64LiteBench.*:Arm64AttachFastPath.*'`.
+
+| Patch | Change | Switch | Checked |
+|---|---|---|---|
+| 0290 | IC IVAU invalidation cancels only the translations in flight whose span meets the range (invalidation log + range-aware cancel; was: every in-flight translation) | `BERBERIS_INVAL_TRANSLATING=all` | new cache tests; suite: known failures only |
+| 0291 | the translation-cache and hot-order tests run in `berberis_arm64_host_tests` (they were in no arm64 binary) | - | they pass, except the hash test fixed by 0292 |
+| 0292 | fix: the guest content hash dropped the top 13 bits of a chunk's 7th word (a rewritten opcode at offset 52 of a 64-byte chunk could revalidate a stale region) | - | 13 of 512 single-bit flips undetected before, 0 after; suite: known only |
+| 0293 | settles and hot-order pulls go to the background gear-up worker, not the game thread | `BERBERIS_BG_SETTLE=off` | new bg_gearup tests; suite: known only |
+| 0294 | lite fuses `ldxr; subs; stlxr` (refcount release) and the try-lock loop; the exclusive-monitor index hashes address bits 10+ | `BERBERIS_LITE_ATOMICS_FLAGS=off`, `BERBERIS_LITE_ATOMICS_TRYLOCK` (off since 0303), `BERBERIS_EXCL_HASH=off` | release sequence 8.7 -> 6.5 ns (one thread); suite: known only |
+| 0295 | lite XMM map: by-element FMLA/FMUL on mapped registers; FMLS/FRECPS/FRSQRTS borrow mapped XMMs instead of dropping the region's whole map | `BERBERIS_LITE_XMM_LEND=off` | by-element FMLA x4 loop 3.44 -> 1.06 ns; FADD/FMLS loop with 8 mapped 6.38 -> 3.98 ns |
+| 0296 | test fix: planner test arrays aligned (a page end cut the scan; layout-dependent failure seen in the 0295 build) | - | passes |
+| 0297 | an attached thread finds its GuestThread in its pthread key (no gettid per host-to-guest call) | `BERBERIS_SYS_CACHE=off` | GetCurrentGuestThread 7.4 ns; the gettid it skips: 530 ns on the server |
+| 0298 | arm64 epoll_pwait converts the returned events only (was maxevents, rewriting the guest array past them); dispatch watchdog logs at powers of two (was every 10000th dispatch) | - | new epoll test |
+| 0299 | the 10 s `berberis-telemetry` line and the exit line only with `BERBERIS_TELEMETRY` set | `BERBERIS_TELEMETRY=on` prints them | builds; suite: known only |
+| 0300-0302 | tests only: micro-benchmarks (disabled by default), the attach test in the arm64 binary | - | - |
+| 0303 | `BERBERIS_LITE_XMM_SCALAR` and `BERBERIS_LITE_FP_FLAGS` default ON (measured, suite with each on: known only); try-lock fusion default OFF (slower uncontended: 4.4 vs 1.9 ns); `NEON_EXTRA` stays off (needs a game A/B) | `=off` / `=on` | scalar FP loop 3.48 -> 2.15 ns, FCMP loop 2.56 -> 1.15 ns; suite: known only |

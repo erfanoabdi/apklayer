@@ -1,0 +1,63 @@
+From e0eba713256d473097439c8097a6c637728fe799 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 18:42:42 +0100
+Subject: [PATCH 291/303] tests: the translation cache and hot-order tests run
+ in berberis_arm64_host_tests
+
+apklayer patch (0291). translation_cache_test.cc was linked only into the riscv64 unit tests and the device-only berberis_code_window_tests, and
+hot_order_test.cc only into the latter, so the host suite of the arm64 build never ran TranslationCacheTest (0290's tests among them) or HotOrder.
+New test library libberberis_runtime_primitives_arm64_cache_unit_tests with both files, linked into berberis_arm64_host_tests.
+RISK: none (tests only). TEST: the suite lists TranslationCacheTest.* and HotOrder.*.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Android.bp                    |  1 +
+ runtime_primitives/Android.bp | 20 ++++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/Android.bp b/Android.bp
+index 83180bc3..b3487879 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -445,6 +445,7 @@ cc_test_host {
+                 "libberberis_decoder_arm64_unit_tests",
+                 "libberberis_interpreter_arm64_unit_tests",
+                 "libberberis_runtime_arm64_unit_tests",
++                "libberberis_runtime_primitives_arm64_cache_unit_tests",  // apklayer patch (0291)
+                 // Guest-ABI argument marshalling and trampoline generation:
+                 // the riscv64 twin has always been in its host suite, the
+                 // arm64 one was defined but linked into nothing, so these
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index 166c5e84..12dfd49e 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -190,6 +190,26 @@ cc_test_library {
+     static_libs: ["libgmock"],
+ }
+ 
++// apklayer patch (0291): the translation cache and hot-order tests were only in the riscv64 suite and in the device-only berberis_code_window_tests;
++// here they run in berberis_arm64_host_tests too.
++cc_test_library {
++    name: "libberberis_runtime_primitives_arm64_cache_unit_tests",
++    defaults: ["berberis_test_library_defaults_64"],
++    host_supported: true,
++    srcs: [
++        "hot_order_test.cc",
++        "translation_cache_test.cc",
++    ],
++    header_libs: [
++        "berberis_test_utils_headers",
++        "libberberis_base_headers",
++        "libberberis_guest_state_arm64_headers",
++        "libberberis_runtime_library_headers",
++        "libberberis_runtime_primitives_headers",
++    ],
++    static_libs: ["libgmock"],
++}
++
+ cc_test_library {
+     name: "libberberis_runtime_primitives_riscv64_unit_tests",
+     defaults: ["berberis_test_library_defaults_64"],
+-- 
+2.34.1
+

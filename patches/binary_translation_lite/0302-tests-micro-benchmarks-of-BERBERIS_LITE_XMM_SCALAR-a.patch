@@ -1,0 +1,84 @@
+From 616bafec5607ef062305ae98d89d3bcd34750379 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 01:21:52 +0100
+Subject: [PATCH 302/303] tests: micro-benchmarks of BERBERIS_LITE_XMM_SCALAR
+ and BERBERIS_LITE_FP_FLAGS (disabled by default)
+
+apklayer patch (0302). lite_bench_tests.cc: DISABLED_ScalarFp (scalar FMADD/FADD/FMUL loop
+with v0-v5 mapped, scalar forms on/off) and DISABLED_FcmpFlags (FCMP + B.cond and FCMP +
+CSET loop, FP flags in EFLAGS on/off), to measure the two default-off switches. Encodings
+checked with llvm-mc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../arm64_to_x86_64/lite_bench_tests.cc       | 33 ++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+index b150a583..9ba8d2b4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+@@ -21,6 +21,7 @@
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ #include "lite_atomics.h"
++#include "lite_translator.h"  // apklayer patch (0302): LiteTranslator::SetFpFlagsOverrideForTesting
+ #include "lite_vex.h"
+ 
+ namespace berberis {
+@@ -36,7 +37,7 @@ uint64_t NowNs() {
+ }
+ 
+ // Translates code (an in-region loop to its start) once and runs it with x3 = kIters; returns ns per iteration.
+-double TimeLoop(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force = 0) {
++double TimeLoop(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force = 0, bool scalar = false) {
+   const GuestAddr start = ToGuestAddr(code.data()), end = start + code.size() * 4;
+   MachineCode machine_code;
+   auto [success, stop] = TryLiteTranslateRegion(start,
+@@ -48,6 +49,7 @@ double TimeLoop(const std::vector<uint32_t>& code, ThreadState* state, uint32_t
+                                                     .enable_xmm_map = xmm_force != 0,
+                                                     .xmm_map_force = xmm_force,
+                                                     .enable_xmm_alu = true,
++                                                    .enable_xmm_scalar = scalar,  // apklayer patch (0302)
+                                                 });
+   EXPECT_TRUE(success);
+   EXPECT_EQ(stop, end);
+@@ -150,6 +152,35 @@ TEST(Arm64LiteBench, DISABLED_FmlsLending) {
+   g_lite_xmm_lend_override.store(-1);
+ }
+ 
++// apklayer patch (0302): scalar FMADD/FADD/FMUL on the mapped XMMs (BERBERIS_LITE_XMM_SCALAR) against the handlers.
++TEST(Arm64LiteBench, DISABLED_ScalarFp) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  // fmadd s0,s1,s2,s0; fmadd s3,s1,s2,s3; fadd s4,s4,s1; fmul s5,s5,s2
++  std::vector<uint32_t> code = {0x1f020020, 0x1f020c23, 0x1e212884, 0x1e2208a5, kSubX3, 0xB5FFFF63};
++  for (bool scalar : {false, true}) {
++    ThreadState state{};
++    const double ns = TimeLoop(code, &state, 0x3Fu, scalar);
++    printf("scalar fmadd/fadd/fmul, v0-v5 mapped, xmm scalar %s: %.2f ns/iter\n", scalar ? "on " : "off", ns);
++  }
++}
++
++// apklayer patch (0302): FCMP + B.cond and FCMP + CSET with the compare kept in EFLAGS (BERBERIS_LITE_FP_FLAGS) against stored NZCV.
++TEST(Arm64LiteBench, DISABLED_FcmpFlags) {
++  // fcmp s0,s1; b.le +8; add x4,x4,#1; fcmp s1,s0; cset x5,gt; add x6,x6,x5
++  std::vector<uint32_t> code = {0x1e212000, 0x5400004d, 0x91000484, 0x1e202020, 0x9a9fd7e5, 0x8b0500c6, kSubX3, 0xB5FFFF23};
++  for (int on : {0, 1}) {
++    LiteTranslator::SetFpFlagsOverrideForTesting(on);
++    ThreadState state{};
++    const float a = 2.0f, b = 1.0f;
++    std::memcpy(&state.cpu.v[0], &a, 4);
++    std::memcpy(&state.cpu.v[1], &b, 4);
++    const double ns = TimeLoop(code, &state);
++    EXPECT_EQ(state.cpu.x[4], kIters);
++    printf("fcmp + b.cond / cset, fp flags %s: %.2f ns/iter\n", on ? "on " : "off", ns);
++  }
++  LiteTranslator::SetFpFlagsOverrideForTesting(-1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

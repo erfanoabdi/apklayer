@@ -1,0 +1,128 @@
+From d172e783e6c04a8a3772a2dd53f6267755008b21 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 22:55:06 +0100
+Subject: [PATCH 298/303] perf: arm64 epoll_pwait converts the returned events
+ only; the dispatch watchdog logs at powers of two
+
+apklayer patch (0298).
+- epoll_emulation.cc: the in-place conversion of the host's 12-byte epoll_event to the
+  guest's 16-byte one ran over maxevents entries, not over the res the kernel wrote: up to
+  thousands of memmoves per wait, and the guest's array past the returned events was
+  rewritten. Now res entries (res > 0).
+- translator_x86_64.cc berberis_GetDispatchAddress: the hang-diagnosis line went to logd
+  every 10000th dispatch of every thread for the whole run; now at 8192, 16384, 32768, ...
+  dispatches of a thread (the same signal for a hang, a log2 number of lines).
+
+Test: Arm64EpollEmulation.PwaitConvertsOnlyTheReturnedEvents (eventfd, maxevents 8, one
+event: converted, the 7 others untouched).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel_api/Android.bp                    |  1 +
+ kernel_api/arm64/epoll_emulation.cc      |  6 ++-
+ kernel_api/arm64/epoll_emulation_test.cc | 48 ++++++++++++++++++++++++
+ runtime/arm64/translator_x86_64.cc       |  4 +-
+ 4 files changed, 56 insertions(+), 3 deletions(-)
+ create mode 100644 kernel_api/arm64/epoll_emulation_test.cc
+
+diff --git a/kernel_api/Android.bp b/kernel_api/Android.bp
+index 616abdcc..d6649655 100644
+--- a/kernel_api/Android.bp
++++ b/kernel_api/Android.bp
+@@ -312,6 +312,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "arm64/futex_eintr_test.cc",
++        "arm64/epoll_emulation_test.cc",  // apklayer patch (0298)
+         "arm64/mmap_bss_zero_test.cc",
+         "arm64/seccomp_neuter_test.cc",
+         "arm64/svc_fast_test.cc",
+diff --git a/kernel_api/arm64/epoll_emulation.cc b/kernel_api/arm64/epoll_emulation.cc
+index 274d07ea..70df9397 100644
+--- a/kernel_api/arm64/epoll_emulation.cc
++++ b/kernel_api/arm64/epoll_emulation.cc
+@@ -77,8 +77,10 @@ long RunGuestSyscall___NR_epoll_pwait(long arg_1,
+                                       long arg_5,
+                                       long arg_6) {
+   long res = syscall(__NR_epoll_pwait, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+-  if (res != -1 && arg_2 != 0) {
+-    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2), arg_3);
++  // apklayer patch (0298): only the res events the kernel wrote (was maxevents: up to thousands of moves per wait, and the guest's array
++  // past them rewritten although the kernel left it alone).
++  if (res > 0 && arg_2 != 0) {
++    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2), static_cast<int>(res));
+   }
+   return res;
+ }
+diff --git a/kernel_api/arm64/epoll_emulation_test.cc b/kernel_api/arm64/epoll_emulation_test.cc
+new file mode 100644
+index 00000000..5a2db7aa
+--- /dev/null
++++ b/kernel_api/arm64/epoll_emulation_test.cc
+@@ -0,0 +1,48 @@
++// apklayer patch (0298): epoll_pwait of an arm64 guest converts exactly the events the kernel returned (the host's packed 12-byte
++// epoll_event to the guest's 16-byte one, in place) and leaves the rest of the guest's array as it was.
++
++#include "gtest/gtest.h"
++
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstring>
++
++#include "epoll_emulation.h"
++
++namespace berberis {
++
++namespace {
++
++struct GuestEvent {  // Guest_epoll_event (guest_types.h): events at 0, data at 8, 16 bytes
++  uint32_t events;
++  uint32_t pad;
++  uint64_t data;
++};
++static_assert(sizeof(GuestEvent) == 16);
++
++TEST(Arm64EpollEmulation, PwaitConvertsOnlyTheReturnedEvents) {
++  int ep = epoll_create1(EPOLL_CLOEXEC);
++  ASSERT_GE(ep, 0);
++  int ev = eventfd(1, EFD_CLOEXEC);  // readable at once
++  ASSERT_GE(ev, 0);
++  GuestEvent reg = {EPOLLIN, 0, 0x1122334455667788ull};
++  ASSERT_EQ(RunGuestSyscall___NR_epoll_ctl(ep, EPOLL_CTL_ADD, ev, reinterpret_cast<long>(&reg)), 0);
++  GuestEvent out[8];
++  std::memset(out, 0xAB, sizeof(out));
++  long res = RunGuestSyscall___NR_epoll_pwait(ep, reinterpret_cast<long>(out), 8, 0, 0, 8);
++  ASSERT_EQ(res, 1);
++  EXPECT_EQ(out[0].events, static_cast<uint32_t>(EPOLLIN));
++  EXPECT_EQ(out[0].data, 0x1122334455667788ull);
++  uint8_t untouched[16 * 7];
++  std::memset(untouched, 0xAB, sizeof(untouched));
++  EXPECT_EQ(std::memcmp(&out[1], untouched, sizeof(untouched)), 0);
++  close(ev);
++  close(ep);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 9cf00261..ba65f20f 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1409,7 +1409,9 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
+   static thread_local uint64_t dispatch_count = 0;
+   dispatch_count++;
+   telemetry::NoteDispatch();  // apklayer patch (0176)
+-  if (dispatch_count % 10000 == 0) {
++  // apklayer patch (0298): at 8192, 16384, 32768, ... dispatches of the thread (was every 10000th: a logd write per 10000 dispatches of
++  // every thread for the whole run).
++  if (dispatch_count >= 8192 && (dispatch_count & (dispatch_count - 1)) == 0) {
+     TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx sp=0x%lx",
+                     (unsigned long)dispatch_count,
+                     (unsigned long)state->cpu.insn_addr,
+-- 
+2.34.1
+

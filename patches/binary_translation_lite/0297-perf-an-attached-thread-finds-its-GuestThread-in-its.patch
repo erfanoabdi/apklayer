@@ -1,0 +1,97 @@
+From 7394bc49ebf3348ce79446940c673683380e4e22 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 22:54:27 +0100
+Subject: [PATCH 297/303] perf: an attached thread finds its GuestThread in its
+ own pthread key, without a gettid per host-to-guest call
+
+apklayer patch (0297). Every host->guest call (RunGuestCall -> GetCurrentGuestThread ->
+AttachCurrentThread) made a gettid syscall for the lock-free slot cache (0169). A thread
+attached with its destructor registered already holds its GuestThread in
+g_guest_thread_key; the fast path now reads that first (pthread_getspecific: a TLS read,
+no lock, no allocation, as signal-safe as the slot cache). DetachCurrentThread clears the
+key when it holds the detached thread (inside GuestThreadDtor pthread has already cleared
+it). Same gate as the slot cache (BERBERIS_SYS_CACHE=off; off for good after a
+memory-sharing process, which may share our TLS too).
+
+Test: GuestThreadTest.AttachedThreadFindsItself (same object on re-attach, a new one after
+a detach).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ guest_os_primitives/guest_thread_manager.cc | 13 ++++++++++
+ guest_os_primitives/guest_thread_test.cc    | 28 +++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 2a7eb4c1..51ccba39 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -277,6 +277,15 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached, bool from_s
+   // getpid, two mutex lock/unlocks and two map searches. No lock and no allocation, so this is safe inside a host signal handler too (a
+   // signal that interrupts it just does the same). A miss (not attached, slot evicted, writer inside) takes the original path below.
+   if (SysCacheUsable()) {
++    // apklayer patch (0297): a thread attached with its destructor registered finds itself in its own pthread key: no gettid at all (every
++    // host->guest call came through here: RunGuestCall -> GetCurrentGuestThread). pthread_getspecific only reads the thread's TLS, so this
++    // is as signal-safe as the slot cache. DetachCurrentThread clears the key; pthread clears it before GuestThreadDtor; a fork child keeps
++    // the same GuestThread (ResetCurrentGuestThreadAfterFork re-registers it). Off with the slot cache: a process sharing our memory may
++    // share our TLS as well.
++    if (GuestThread* own = static_cast<GuestThread*>(pthread_getspecific(g_guest_thread_key))) {
++      *attached = false;
++      return own;
++    }
+     if (GuestThread* cached = GuestThreadMap::GetInstance()->FindThreadLockFree(GettidSyscall())) {
+       *attached = false;
+       return cached;
+@@ -375,6 +384,10 @@ void DetachCurrentThread() {
+   if (kInstrumentGuestThread) {
+     OnRemoveGuestThread(tid, thread);
+   }
++  // apklayer patch (0297): the attach fast path must not find it any more (inside GuestThreadDtor the key is already null).
++  if (thread != nullptr && pthread_getspecific(g_guest_thread_key) == thread) {
++    CHECK_EQ(0, pthread_setspecific(g_guest_thread_key, nullptr));
++  }
+ 
+   TRACE("guest thread detached %d", tid);
+   GuestThread::Destroy(thread);
+diff --git a/guest_os_primitives/guest_thread_test.cc b/guest_os_primitives/guest_thread_test.cc
+index e2d28bd8..bda0bf8a 100644
+--- a/guest_os_primitives/guest_thread_test.cc
++++ b/guest_os_primitives/guest_thread_test.cc
+@@ -69,6 +69,34 @@ TEST(GuestThreadTest, CachedGetpidMatchesKernelOrIsZero) {
+   EXPECT_TRUE(GuestCachedGetpid() == cached);
+ }
+ 
++// apklayer patch (0297): an attached thread answers from its pthread key (or the slot cache) with the same GuestThread every time; a thread
++// attached and detached again attaches a new one (the key does not keep the destroyed object).
++void* AttachTwiceAndDetach(void* arg) {
++  bool attached = false;
++  GuestThread* first = AttachCurrentThread(true, &attached);
++  EXPECT_TRUE(attached);
++  bool again = true;
++  EXPECT_EQ(AttachCurrentThread(true, &again), first);
++  EXPECT_FALSE(again);
++  EXPECT_EQ(GetCurrentGuestThread(), first);
++  DetachCurrentThread();
++  bool third = false;
++  GuestThread* next = AttachCurrentThread(false, &third);
++  EXPECT_TRUE(third);
++  EXPECT_NE(next, nullptr);
++  DetachCurrentThread();
++  *static_cast<bool*>(arg) = true;
++  return nullptr;
++}
++
++TEST(GuestThreadTest, AttachedThreadFindsItself) {
++  bool done = false;
++  pthread_t t;
++  ASSERT_EQ(pthread_create(&t, nullptr, AttachTwiceAndDetach, &done), 0);
++  ASSERT_EQ(pthread_join(t, nullptr), 0);
++  EXPECT_TRUE(done);
++}
++
+ TEST(GuestThreadTest, PthreadExitRunsLocalDtors) {
+   ASSERT_EQ(0, g_count);
+   pthread_t thread;
+-- 
+2.34.1
+
