@@ -1,0 +1,179 @@
+From eb98053e84b1af20efa95e5f5b8a01bc6b8e06f0 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:53:37 +0000
+Subject: [PATCH] perf: a vfork child turns the lock-free thread lookup off
+ only while it runs (was: for the rest of the process)
+
+A CLONE_VM child that is not a thread shares the parent's memory and TLS, so the pthread-key fast path, the lock-free slot lookup and the
+cached pid (SysCacheUsable) must be off while it runs: GuestNoteMemorySharingProcess turned them off for good. posix_spawn and vfork
+(Runtime.exec, ProcessBuilder) make every app with a child process pay the locked gettid lookup on every host-to-guest call afterwards.
+For CLONE_VFORK the parent is suspended until the child has exec'd or exited, and the clone wrapper returns only then:
+- GuestNoteVforkChildBegin() before the clone (counter, seq_cst), GuestNoteVforkChildEnd() after the clone returned in the parent (and on
+  its early-return error paths); SysCacheUsable also needs the counter at 0.
+- A CLONE_VM child without CLONE_VFORK keeps the sticky switch (it may run alongside the parent for ever).
+Switch: BERBERIS_VFORK_FAST=off (berberis.vfork_fast=off): the old sticky behaviour.
+TEST: Arm64AttachFastPath.VforkChildTurnsTheCacheOffOnlyWhileItRuns (the counter: off while one of two children runs, on after both,
+the attach fast path works again). Not run: a real guest posix_spawn under the translator (no guest-process test in the host suite).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ib4602d5f64ba51c0907588d445e0dc83a1cfe826
+---
+ .../arm64/attach_fast_path_test.cc            | 20 +++++++++++++++++
+ guest_os_primitives/guest_thread_clone.cc     | 22 ++++++++++++++++++-
+ guest_os_primitives/guest_thread_manager.cc   | 10 ++++++++-
+ .../guest_thread_manager.h                    |  8 +++++--
+ 4 files changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/guest_os_primitives/arm64/attach_fast_path_test.cc b/guest_os_primitives/arm64/attach_fast_path_test.cc
+index 3cc031e4..91f35ad0 100644
+--- a/guest_os_primitives/arm64/attach_fast_path_test.cc
++++ b/guest_os_primitives/arm64/attach_fast_path_test.cc
+@@ -5,6 +5,7 @@
+ 
+ #include <pthread.h>
+ #include <time.h>
++#include <unistd.h>  // apklayer patch (0306): getpid
+ 
+ #include <cstdint>
+ #include <cstdio>
+@@ -44,6 +45,25 @@ TEST(Arm64AttachFastPath, AttachedThreadFindsItself) {
+   EXPECT_TRUE(done);
+ }
+ 
++// apklayer patch (0306): a CLONE_VFORK child turns the pid cache and the lock-free lookup off only while it runs (CloneGuestThread brackets the
++// clone with Begin/End); a nested or concurrent one keeps it off until the last is done.
++TEST(Arm64AttachFastPath, VforkChildTurnsTheCacheOffOnlyWhileItRuns) {
++  if (GuestCachedGetpid() == 0) GTEST_SKIP() << "sys cache off, or a memory-sharing process was seen in this process";
++  const pid_t pid = getpid();
++  GuestNoteVforkChildBegin();
++  EXPECT_EQ(GuestCachedGetpid(), 0);
++  GuestNoteVforkChildBegin();
++  GuestNoteVforkChildEnd();
++  EXPECT_EQ(GuestCachedGetpid(), 0) << "one child still runs";
++  GuestNoteVforkChildEnd();
++  EXPECT_EQ(GuestCachedGetpid(), pid);
++  bool done = false;
++  pthread_t t;
++  ASSERT_EQ(pthread_create(&t, nullptr, AttachTwiceAndDetach, &done), 0);
++  ASSERT_EQ(pthread_join(t, nullptr), 0);
++  EXPECT_TRUE(done);
++}
++
+ uint64_t NowNs() {
+   timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 7c317215..adc0b2df 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -49,6 +49,16 @@ namespace berberis {
+ 
+ namespace {
+ 
++// apklayer patch (0306): BERBERIS_VFORK_FAST=off (berberis.vfork_fast=off): a CLONE_VFORK child turns the lock-free thread lookup and the pid cache
++// off for good, as any other process sharing our memory (0169).
++bool VforkReenableEnabled() {
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_VFORK_FAST", "berberis.vfork_fast");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ long CloneSyscall(long flags, long child_stack, long parent_tid, long new_tls, long child_tid) {
+ #if defined(__x86_64__)  // sys_clone's last two arguments are flipped on x86-64.
+   return syscall(__NR_clone, flags, child_stack, parent_tid, child_tid, new_tls);
+@@ -200,10 +210,18 @@ pid_t CloneGuestThread(GuestThread* thread,
+ 
+   // apklayer patch (0169): a process of its own that runs in our memory may die without removing its thread-table entry, and its pid is
+   // not ours: the lock-free thread lookup and the cached getpid stay off from here on (set before the clone, so the child sees it).
+-  if (!(flags & CLONE_THREAD)) GuestNoteMemorySharingProcess();
++  // apklayer patch (0306): not for a CLONE_VFORK child (popen, system, posix_spawn): it shares our memory only until it has exec'd or exited, which
++  // is when our clone returns; the fast path is off only that long (End below, after its entry was released, also when the clone failed).
++  const bool vfork_child = !(flags & CLONE_THREAD) && (flags & CLONE_VFORK) && VforkReenableEnabled();
++  if (vfork_child) {
++    GuestNoteVforkChildBegin();
++  } else if (!(flags & CLONE_THREAD)) {
++    GuestNoteMemorySharingProcess();
++  }
+ 
+   info.thread = GuestThread::CreateClone(thread, (flags & CLONE_SIGHAND) != 0);
+   if (info.thread == nullptr) {
++    if (vfork_child) GuestNoteVforkChildEnd();  // apklayer patch (0306)
+     return EAGAIN;
+   }
+ 
+@@ -225,6 +243,7 @@ pid_t CloneGuestThread(GuestThread* thread,
+   } else {
+     if (!(flags & CLONE_VFORK)) {
+       TRACE("CLONE_VM with NULL guest stack and not in CLONE_VFORK mode, returning EINVAL");
++      if (vfork_child) GuestNoteVforkChildEnd();  // apklayer patch (0306) (unreachable: a vfork child gets here only with CLONE_VFORK)
+       return EINVAL;
+     }
+     // See b/323981318 and b/156400255.
+@@ -269,6 +288,7 @@ pid_t CloneGuestThread(GuestThread* thread,
+   if (pid == -1) {
+     GuestThread::Destroy(info.thread);
+   }
++  if (vfork_child) GuestNoteVforkChildEnd();  // apklayer patch (0306): the child has exec'd or exited and its entry is released
+ 
+   sem_destroy(&info.sem);
+   return pid;
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 51ccba39..4438e264 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -52,6 +52,7 @@ GuestThreadExitListenerFn g_guest_thread_exit_listener = nullptr;
+ // handler, where reading the property could allocate).
+ std::atomic<int> g_sys_cache_state{-1};
+ std::atomic<bool> g_memory_sharing_process_seen{false};
++std::atomic<int> g_vfork_children_running{0};  // apklayer patch (0306): CLONE_VFORK children that may still run in our memory
+ std::atomic<pid_t> g_cached_pid{0};
+ 
+ bool SysCacheEnabled() {
+@@ -68,7 +69,12 @@ bool SysCacheEnabled() {
+ // The tids of our own threads are unique and each thread removes its own entry before it ends, so an entry found under the caller's tid is
+ // the caller's. The one exception is a process that runs in our memory and dies without cleaning up (see ReleaseThreadOfGoneProcess): that
+ // needs the pid comparison of the slow path, so the fast path is off for good once such a process was started.
+-inline bool SysCacheUsable() { return SysCacheEnabled() && !g_memory_sharing_process_seen.load(std::memory_order_relaxed); }
++// apklayer patch (0306): a CLONE_VFORK child only while it runs (it may share our TLS and must not see the cached pid); the parent releases its
++// entry (ReleaseVforkChild) before the count drops, so no entry of it is left when the fast path comes back.
++inline bool SysCacheUsable() {
++  return SysCacheEnabled() && !g_memory_sharing_process_seen.load(std::memory_order_relaxed) &&
++         g_vfork_children_running.load(std::memory_order_acquire) == 0;
++}
+ 
+ void ResetCachedPidAfterFork() { g_cached_pid.store(0, std::memory_order_relaxed); }
+ 
+@@ -132,6 +138,8 @@ pid_t GuestCachedGetpid() {
+ }
+ 
+ void GuestNoteMemorySharingProcess() { g_memory_sharing_process_seen.store(true, std::memory_order_relaxed); }
++void GuestNoteVforkChildBegin() { g_vfork_children_running.fetch_add(1, std::memory_order_seq_cst); }  // apklayer patch (0306)
++void GuestNoteVforkChildEnd() { g_vfork_children_running.fetch_sub(1, std::memory_order_release); }   // apklayer patch (0306)
+ 
+ GuestThread* GetCurrentGuestThread() {
+   bool attached;
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
+index 596ac1b2..6c2e3b1a 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread_manager.h
+@@ -31,9 +31,13 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread);
+ // The process id of this process from a cache, or 0 when it must be asked from the kernel (cache off, or a process that shares our memory
+ // has been started: then the cache of the shared memory could be a sibling's). Reset in the child of every fork.
+ pid_t GuestCachedGetpid();
+-// Called before a clone that creates a process sharing our memory without being a thread (CLONE_VM without CLONE_THREAD, vfork/posix_spawn):
+-// from then on neither the pid cache nor the lock-free thread lookup is used in this process.
++// Called before a clone that creates a process sharing our memory without being a thread (CLONE_VM without CLONE_THREAD; since 0306 not for
++// CLONE_VFORK, see below): from then on neither the pid cache nor the lock-free thread lookup is used in this process.
+ void GuestNoteMemorySharingProcess();
++// apklayer patch (0306): a CLONE_VFORK child runs in our memory only until it has called execve or exited (the parent's clone returns then):
++// the lock-free lookup is off while one runs (Begin, before the clone) and on again when the last one is gone and its entry released (End).
++void GuestNoteVforkChildBegin();
++void GuestNoteVforkChildEnd();
+ 
+ bool GetGuestThreadAttr(pid_t tid,
+                         GuestAddr* stack_base,
+-- 
+2.34.1
+
