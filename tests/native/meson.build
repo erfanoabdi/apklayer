@@ -22,7 +22,10 @@ if is_variable('c_bio')
   # a CommonPool-style queue: no lost wakeup, with one-waiter signals and with 0015's broadcast
   cond_signal_test = executable('cond-signal-test', 'cond-signal.c', dependencies: [native_dl, native_threads])
   test('cond-signal', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
-  test('cond-signal-broadcast', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 60)
+  test('cond-signal-broadcast', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=0'], suite: 'bionic', timeout: 60)
+  # the same with HWUI's future churn: per-task heap states with their own mutex and condition, made on first use, destroyed by the last user
+  cond_churn_test = executable('cond-churn-test', 'cond-churn.c', dependencies: [native_dl, native_threads])
+  test('cond-churn', cond_churn_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
   # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
   dlsym_cache_probe = shared_module('dlsym-cache-probe', 'dlsym-cache-probe.c')
   test('dlsym-cache', executable('dlsym-cache-test', 'dlsym-cache.c', dependencies: [native_dl], export_dynamic: true),
