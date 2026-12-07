@@ -12,9 +12,9 @@ struct sflow;
  * program / program_2d). NULL when a shader does not build (frame generation then blends without motion). */
 struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs));
 /* The in-between picture at t (0 = a, 1 = b) of sources a and b (external images when ext, else GL_TEXTURE_2D) into the bound framebuffer
- * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair `pair` (estimated at the
- * first call for it; the last two pairs are kept). ag: the anti-ghost strength where the motion does not explain the pictures. rt_ensure makes the
+ * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair of frames numbered ida, idb (estimated at the
+ * first call for it; the last two pairs and three frames' luma pyramids are kept). ag: the anti-ghost strength where the motion does not explain the pictures. rt_ensure makes the
  * small targets. 0, or -1 (nothing drawn: the caller blends without motion). */
-int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long pair, float t, float ag,
+int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
                int ow, int oh, GLuint fbo);
 #endif

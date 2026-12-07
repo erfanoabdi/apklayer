@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07: framegen switches in the manager (GPU guard, motion), a leaner motion pass
+- `framegen-guard[.<package>] on|off` (manager: "GPU guard on/off"; HAL bit 19; shell-wide `APKLAYER_FRAMEGEN_GUARD=0`): off draws every picture, no budget stride and no pause (logged at the start).
+- `framegen-motion[.<package>] on|off` (manager: "Motion on / off (lightest)"; HAL bit 20): off draws plain blends without the motion pass. sharpen-test at 2236x936 (a new pair every 6) on the owner's NVIDIA: 0.068 ms a picture against 0.115 with motion.
+- Motion pass: each frame's luma pyramid is built once and kept for the next pair (frame numbers instead of a pair number: `framegen_set_pair(s, a, b)`), the 1/8 refinement +-1 instead of +-2 with three propagation passes instead of two, and the fallback reads only where the motion does not explain the pixel: 0.129 -> 0.115 ms a picture, the test scene's errors unchanged (background 11.3, square 30.5, HUD 5.5; +-1 with one pass was 23.1 / 34.6 / 9.9).
+
 ## 2026-12-07: framegen on a GPU-bound game (Endfield on mp100), HUDs, the measured refresh
 - Endfield on mp100 (Vega 8, 3440x1440 at 100 Hz): a picture took 2-14 ms of GPU time behind the game's work, the budget went to every 3rd-5th refresh and the game fell to 12-18 fps: framegen cost more than it gave. Now framegen ends for the window when, for ~60 fences in a row, not even one in-between picture a frame fits (`FG_STARVE`, logged).
 - Motion pass: a pixel the motion explains worse than standing still (a HUD over a moving world) takes the plain blend. sharpen-test scene with a static HUD strip: HUD error 8.0 -> 5.0 (plain blend 25.5); background and moving square unchanged (11.9, 31.5).

@@ -50,9 +50,9 @@ int framegen_render(struct sharpen *s, int a, int b, float t, int out_w, int out
 /* The same without waiting for the GPU (as sharpen_render_async): *fence is a sync_file fd that signals when the slot is drawn (poll and close it, show the slot,
  * then call sharpen_render_done), or -1 when it is drawn already. */
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
-/* The pair (a number the caller gives each pair of pictures; -1 unknown) the next framegen draw belongs to: its motion is estimated once per pair
+/* The frame numbers (the caller's, one per picture; -1 unknown) of the next framegen draw's two pictures: its motion is estimated once per pair, each frame's luma once
  * (sharpen_flow.c) and the in-between picture drawn along it; unknown or APKLAYER_FRAMEGEN_FLOW=0: the plain blend. */
-void framegen_set_pair(struct sharpen *s, long long pair);
+void framegen_set_pair(struct sharpen *s, long long a, long long b);
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
  * so the FSR / neural filter runs once per app frame and frame generation blends its results. GLES backend only. -3: the neural pass holds the instance (not waited for). */
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);

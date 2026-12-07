@@ -302,10 +302,22 @@ static double next_display(struct fgwin *fg, long long now, long long *idx)
 #define FG_GPU_SHARE 0.33
 #define FG_STARVE 60          /* ~ 2-4 s of fences: the game holds the GPU (Endfield on mp100's Vega 8: ~80% busy alone, a picture 10-12 ms behind its work in
                                * heavy scenes, ~2 ms in light ones), so framegen pauses and tries again */
+/* the guard (the budget's stride and the pause) is on unless the app's framegen-guard is off or the shell runs with APKLAYER_FRAMEGEN_GUARD=0/off */
+static int guard_on(const struct fgwin *fg)
+{
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_GUARD"); env = !(e && (!strcmp(e, "0") || !strcmp(e, "off"))); }
+    return env && !fg->w->fg_noguard;
+}
+
 static void gpu_budget(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
     fg->gpu_us = fg->gpu_us <= 0 ? us : 0.9 * fg->gpu_us + 0.1 * us;
+    if (!guard_on(fg)) {  /* measured for the pacing line only: every picture is drawn, the app shares the GPU with them */
+        fg->gpu_stride = 1; fg->starve = 0;
+        return;
+    }
     double per = period_us(fg);
     int want = (int)ceil(fg->gpu_us / (FG_GPU_SHARE * per));  /* refreshes one picture's GPU time needs to stay within the share */
     if (want < 1) want = 1;
@@ -380,7 +392,7 @@ static void step(struct fgwin *fg, long long now)
     if (!s) { abort_to_plain(fg, 1); return; }
     fg->s = s;
     int slot = -1, fresh = 0, fence = -1;
-    framegen_set_pair(s, a != b && a >= 0 && a < 16 && b >= 0 && b < 16 ? fg->seqof[a] * 1000003LL + fg->seqof[b] : -1);
+    if (!w->fg_nomotion && a != b && a >= 0 && a < 16 && b >= 0 && b < 16) framegen_set_pair(s, fg->seqof[a], fg->seqof[b]); else framegen_set_pair(s, -1, -1);
     int rc = fg->slots ? framegen_slots_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence)
                        : framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) {                                        /* the neural pass holds the GPU context: the picture on screen once more, no wait */
@@ -494,6 +506,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots; fg->gpu_stride = fg->gpu_said = 1;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
+        if (!guard_on(fg)) fprintf(stderr, "[shell] %s: framegen: GPU guard off (no budget, no pause: the app shares the GPU with every picture)\n", w->title);
     }
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);

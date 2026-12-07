@@ -22,10 +22,12 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint down[2], half, search, refine, prop, interp[2];  /* [0] 2D sources, [1] external */
-    struct rt l[2][4];                                     /* the luma pyramids of a and b: 1/4, 1/8, 1/16, 1/32 */
+    GLuint down[2], half, search, refine, refine1, prop, interp[2];  /* [0] 2D sources, [1] external */
+    struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
+                                                             * frame is the b of one pair and the a of the next, so each is built once */
+    int tick;
     struct rt mv32, mv16, tmv;                             /* the coarse fields, the propagation's other target */
-    struct { long long pair; struct rt mv; int ok; } c[2];  /* the fields of the last two pairs */
+    struct { long long a, b; struct rt mv; int ok; } c[2];  /* the fields of the last two pairs */
     int next;
 };
 
@@ -65,15 +67,17 @@ static const char *FS_SEARCH =
     "  for (int y = -6; y <= 6; y++) for (int x = -6; x <= 6; x++) { vec2 d = vec2(float(x), float(y)) * px; float c = costf(d) + 0.01 * length(d / px); if (c < bc) { bc = c; best = d; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
-static const char *FS_REFINE =
-    "precision highp float;\n"
-    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D cmv; uniform vec2 px; varying vec2 uv;\n"
-    ENC COST
-    "void main() { vec4 e = texture2D(cmv, uv); vec2 c0 = vec2(dec(e.xy), dec(e.zw));\n"
-    "  c0 = floor(c0 / px + 0.5) * px;\n"  /* onto this level's texel grid */
-    "  vec2 best = vec2(0.0); float bc = cost(best) + 0.01 * length(c0 / px) + 0.02;\n"  /* zero: only where it matches clearly better */
-    "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); vec2 d = c0 + o * px; float c = cost(d) + 0.01 * length(o); if (c < bc) { bc = c; best = d; } }\n"
-    "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
+#define REFINE(R) \
+    "precision highp float;\n" \
+    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D cmv; uniform vec2 px; varying vec2 uv;\n" \
+    ENC COST \
+    "void main() { vec4 e = texture2D(cmv, uv); vec2 c0 = vec2(dec(e.xy), dec(e.zw));\n" \
+    "  c0 = floor(c0 / px + 0.5) * px;\n" \
+    "  vec2 best = vec2(0.0); float bc = cost(best) + 0.01 * length(c0 / px) + 0.02;\n" \
+    "  for (int y = -" R "; y <= " R "; y++) for (int x = -" R "; x <= " R "; x++) { vec2 o = vec2(float(x), float(y)); vec2 d = c0 + o * px; float c = cost(d) + 0.01 * length(o); if (c < bc) { bc = c; best = d; } }\n" \
+    "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n"
+static const char *FS_REFINE1 = REFINE("1");  /* the 1/8 level: +-1 around the 1/16 vector (+-2 cost 3x the reads; the 1/16 step already lands within a texel) */
+static const char *FS_REFINE2 = REFINE("2");  /* the 1/16 level: +-2 around the 1/32 vector */
 
 static const char *FS_PROP =
     "precision highp float;\n"
@@ -96,10 +100,11 @@ static const char *FS_INTERP =
     "  vec4 e = texture2D(mv, uv); vec2 d = vec2(dec(e.xy), dec(e.zw));\n"
     "  vec3 a = texture2D(texA, uv - t * d).rgb, b = texture2D(texB, uv + (1.0 - t) * d).rgb;\n"
     "  vec3 w = mix(a, b, t);\n"
+    "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
+    "  if (dw < 0.01 || dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* explained (or no motion: the same reads): no fallback reads (most pixels) */
     "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"  /* the fallback: FS_MIX's blend with the snap */
     "  float d0 = dot(abs(b0 - a0), vec3(0.299, 0.587, 0.114));\n"
     "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"
-    "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
     "  float miss = max(smoothstep(LO, HI, dw), step(d0 + 0.01, dw));\n"  /* the motion explains it worse than standing still (a HUD over a moving world): the plain blend */
     "  gl_FragColor = vec4(mix(w, p, miss), 1.0);\n"
     "}\n";
@@ -109,10 +114,10 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     struct sflow *f = calloc(1, sizeof *f);
     if (!f) return NULL;
     f->down[1] = prog(FS_DOWN); f->down[0] = prog_2d(FS_DOWN);
-    f->half = prog(FS_HALF); f->search = prog(FS_SEARCH); f->refine = prog(FS_REFINE); f->prop = prog(FS_PROP);
+    f->half = prog(FS_HALF); f->search = prog(FS_SEARCH); f->refine = prog(FS_REFINE2); f->refine1 = prog(FS_REFINE1); f->prop = prog(FS_PROP);
     f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP);
-    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->prop || !f->interp[0] || !f->interp[1]) { free(f); return NULL; }  /* programs stay with the context */
-    f->c[0].pair = f->c[1].pair = -1;
+    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->interp[0] || !f->interp[1]) { free(f); return NULL; }  /* programs stay with the context */
+    for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
 }
 
@@ -133,52 +138,65 @@ static void bind(GLuint prog, const char *name, int unit, GLenum target, GLuint 
 
 static void tri(void) { glDrawArrays(GL_TRIANGLES, 0, 3); }
 
-static void refine(struct sflow *f, struct rt *la, struct rt *lb, struct rt *coarse, struct rt *dst)
+static void refine(GLuint prog, struct rt *la, struct rt *lb, struct rt *coarse, struct rt *dst)
 {
-    pass(f->refine, dst->fbo, dst->w, dst->h);
-    bind(f->refine, "la", 0, GL_TEXTURE_2D, la->tex); bind(f->refine, "lb", 1, GL_TEXTURE_2D, lb->tex); bind(f->refine, "cmv", 2, GL_TEXTURE_2D, coarse->tex);
+    pass(prog, dst->fbo, dst->w, dst->h);
+    bind(prog, "la", 0, GL_TEXTURE_2D, la->tex); bind(prog, "lb", 1, GL_TEXTURE_2D, lb->tex); bind(prog, "cmv", 2, GL_TEXTURE_2D, coarse->tex);
     tri();
 }
 
-/* the motion field of the pair (a, b): its cache entry, or -1 */
-static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long pair, int ow, int oh)
+/* the luma pyramid of frame id (source tex), built now unless kept: its index, or -1; `keep` is not evicted */
+static int pyramid(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint tex, long long id, const int *w, const int *h, int keep)
+{
+    for (int i = 0; i < 3; i++) if (f->py[i].id == id && f->py[i].l[0].w == w[0] && f->py[i].l[0].h == h[0]) { f->py[i].used = ++f->tick; return i; }
+    int k = -1;
+    for (int i = 0; i < 3; i++) if (i != keep && (k < 0 || f->py[i].used < f->py[k].used)) k = i;
+    f->py[k].id = -1;
+    for (int i = 0; i < 4; i++) if (!rt_ensure(&f->py[k].l[i], w[i], h[i])) return -1;
+    GLuint dp = f->down[ext ? 1 : 0];
+    pass(dp, f->py[k].l[0].fbo, w[0], h[0]); bind(dp, "src", 0, ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D, tex); tri();
+    for (int i = 1; i < 4; i++) { pass(f->half, f->py[k].l[i].fbo, w[i], h[i]); bind(f->half, "src", 0, GL_TEXTURE_2D, f->py[k].l[i - 1].tex); tri(); }
+    f->py[k].id = id;
+    f->py[k].used = ++f->tick;
+    return k;
+}
+
+/* the motion field of the pair (a, b) (frame numbers ida, idb): its cache entry, or -1 */
+static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, int ow, int oh)
 {
     int w[4], h[4];
     w[0] = (ow + 3) / 4; h[0] = (oh + 3) / 4;
     for (int i = 1; i < 4; i++) { w[i] = (w[i - 1] + 1) / 2; h[i] = (h[i - 1] + 1) / 2; }
-    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].pair == pair && f->c[i].mv.w == w[1] && f->c[i].mv.h == h[1]) return i;
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb && f->c[i].mv.w == w[1] && f->c[i].mv.h == h[1]) return i;
     int k = f->next;
     f->next ^= 1;
     f->c[k].ok = 0;
-    for (int p = 0; p < 2; p++) for (int i = 0; i < 4; i++) if (!rt_ensure(&f->l[p][i], w[i], h[i])) return -1;
     if (!rt_ensure(&f->mv32, w[3], h[3]) || !rt_ensure(&f->mv16, w[2], h[2]) || !rt_ensure(&f->tmv, w[1], h[1]) || !rt_ensure(&f->c[k].mv, w[1], h[1]))
         return -1;
-    GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
-    GLuint dp = f->down[ext ? 1 : 0];
-    for (int p = 0; p < 2; p++) {
-        pass(dp, f->l[p][0].fbo, w[0], h[0]); bind(dp, "src", 0, target, p ? b : a); tri();
-        for (int i = 1; i < 4; i++) { pass(f->half, f->l[p][i].fbo, w[i], h[i]); bind(f->half, "src", 0, GL_TEXTURE_2D, f->l[p][i - 1].tex); tri(); }
-    }
-    pass(f->search, f->mv32.fbo, w[3], h[3]); bind(f->search, "la", 0, GL_TEXTURE_2D, f->l[0][3].tex); bind(f->search, "lb", 1, GL_TEXTURE_2D, f->l[1][3].tex); tri();
-    refine(f, &f->l[0][2], &f->l[1][2], &f->mv32, &f->mv16);
-    refine(f, &f->l[0][1], &f->l[1][1], &f->mv16, &f->c[k].mv);
-    for (int it = 0; it < 2; it++) {  /* field -> tmv -> field */
-        struct rt *src = it ? &f->tmv : &f->c[k].mv, *dst = it ? &f->c[k].mv : &f->tmv;
+    int pa = pyramid(f, rt_ensure, ext, a, ida, w, h, -1);
+    int pb = pa < 0 ? -1 : pyramid(f, rt_ensure, ext, b, idb, w, h, pa);
+    if (pb < 0) return -1;
+    struct rt *la = f->py[pa].l, *lb = f->py[pb].l;
+    pass(f->search, f->mv32.fbo, w[3], h[3]); bind(f->search, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->search, "lb", 1, GL_TEXTURE_2D, lb[3].tex); tri();
+    refine(f->refine, &la[2], &lb[2], &f->mv32, &f->mv16);
+    refine(f->refine1, &la[1], &lb[1], &f->mv16, &f->tmv);
+    for (int it = 0; it < 3; it++) {  /* propagation: tmv -> field -> tmv -> field */
+        struct rt *src = it % 2 ? &f->c[k].mv : &f->tmv, *dst = it % 2 ? &f->tmv : &f->c[k].mv;
         pass(f->prop, dst->fbo, w[1], h[1]);
-        bind(f->prop, "la", 0, GL_TEXTURE_2D, f->l[0][1].tex); bind(f->prop, "lb", 1, GL_TEXTURE_2D, f->l[1][1].tex); bind(f->prop, "mv", 2, GL_TEXTURE_2D, src->tex);
+        bind(f->prop, "la", 0, GL_TEXTURE_2D, la[1].tex); bind(f->prop, "lb", 1, GL_TEXTURE_2D, lb[1].tex); bind(f->prop, "mv", 2, GL_TEXTURE_2D, src->tex);
         tri();
     }
     glActiveTexture(GL_TEXTURE0);
-    f->c[k].pair = pair;
+    f->c[k].a = ida; f->c[k].b = idb;
     f->c[k].ok = 1;
     return k;
 }
 
-int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long pair, float t, float ag,
+int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
                int ow, int oh, GLuint fbo)
 {
-    if (!f || pair < 0) return -1;
-    int k = field(f, rt_ensure, ext, a, b, pair, ow, oh);
+    if (!f || ida < 0 || idb < 0 || ida == idb) return -1;
+    int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh);
     if (k < 0) return -1;
     GLuint ip = f->interp[ext ? 1 : 0];
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;

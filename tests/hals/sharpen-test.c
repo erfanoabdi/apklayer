@@ -98,6 +98,7 @@ int main(int argc, char **argv)
     }
     const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
     if (fgr && nseq == 2 && !fge) {
+        framegen_set_pair(s, 1, 2);  /* two consecutive frames: the motion pass */
         int sl = -1, f2 = 0, fence = -1, rc = framegen_render_async(s, 0, 1, (float)atof(fgr), ow, oh, &sl, &f2, &fence);
         if (rc != 0) { fprintf(stderr, "framegen raw blend failed (%d)\n", rc); return 8; }
         if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
@@ -112,7 +113,7 @@ int main(int argc, char **argv)
             clock_gettime(CLOCK_MONOTONIC, &t0);
             for (int i = 0; i < n; i++) {
                 int s2, f3, fc = -1;
-                framegen_set_pair(s, 1000 + i / 6);
+                framegen_set_pair(s, 1000 + i / 6, 1001 + i / 6);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
                 if (framegen_render_async(s, 0, 1, (float)(i % 6 + 1) / 7.0f, ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
                 sharpen_slot_release(s, s2);
@@ -124,6 +125,7 @@ int main(int argc, char **argv)
     if (fge) {
         float t = (float)atof(fge);
         fprintf(stderr, "framegen: sources slot %d and slot %d, t %.2f\n", slots[0], slots[1], t);
+        framegen_set_pair(s, 1, 2);
         int sl = -1, f2 = 0, fence = -1, rc = framegen_slots_render_async(s, slots[0], slots[1], t, ow, oh, &sl, &f2, &fence);
         if (rc != 0) { fprintf(stderr, "framegen blend failed (%d)\n", rc); return 8; }
         if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }

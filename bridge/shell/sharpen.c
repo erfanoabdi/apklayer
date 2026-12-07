@@ -68,7 +68,7 @@ struct sharpen {
     struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
-    long long fg_pair;                            /* the pair the next framegen draw belongs to (framegen_set_pair; -1 unknown: no motion) */
+    long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
     struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
@@ -906,7 +906,7 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(program, program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
     if (s->flow && a != b && t > 0.0f && t < 1.0f &&
-        sflow_draw(s->flow, rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_pair, t, ag, ow, oh, o->fbo) == 0) {
+        sflow_draw(s->flow, rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, ow, oh, o->fbo) == 0) {
         gpu_end(s);
         o->busy = 1;
         o->used = ++s->tick;
@@ -1050,7 +1050,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
     return rc;
 }
 
-void framegen_set_pair(struct sharpen *s, long long pair) { if (s) s->fg_pair = pair; }
+void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
 
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
 {
