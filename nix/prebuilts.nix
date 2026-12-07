@@ -9,7 +9,7 @@
   runCommand,
 }: let
   # the prebuilts branch of erfanoabdi/apklayer, matching tools/release/versions (runtime=)
-  rev = "a655b924ee9daac790404a0edee05c0212e9605e";
+  rev = "98805e42fd461aeb4a90bc64cc8e26c044013d53";
 
   cpus = {
     aarch64-linux = "arm64";
@@ -22,8 +22,8 @@
 
   # one per architecture: the sparse checkout differs, so the hash does too
   hashes = {
-    arm64 = "sha256-+bEv+BOdTV/TGkwVroTWBX/UrC7x3gWu+piM/7P3DIg=";
-    x86_64 = "sha256-/inWL/CsWLPxu/zp1yBk32ZQXZ5dJ/Y7ihVdP4CfJ5Y=";
+    arm64 = "sha256-k0LmbMZbGRU9o//eD916OyJuoyzGJB4KRfyC8XCdPY0=";
+    x86_64 = "sha256-6FtUjIKpw4xkZtK5enhjVgtNpobGQl42sHwThzmlG2c=";
   };
 
   source = fetchgit {
