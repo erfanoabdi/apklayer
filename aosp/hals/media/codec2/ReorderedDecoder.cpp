@@ -75,7 +75,7 @@ class ReorderedDecoder final : public SimpleC2Component {
         if (eos && input && (pts < 0 || pts > INT64_MAX / 1000)) pts = 0;
         if (!mCodec) {
             apklayer_codec_config setup = {mParams->info().mime, mParams->width(), mParams->height(), nullptr, 0};
-            if (apklayer_codec_open(&setup, &mCodec) || apklayer_codec_set_notify(mCodec, ready, this)) {
+            if (openHostCodec(&setup, &mCodec) || apklayer_codec_set_notify(mCodec, ready, this)) {
                 work->result = C2_CANNOT_DO; return;
             }
             if (!mConfig.empty() && apklayer_codec_queue(mCodec, mConfig.data(), mConfig.size(), -1)) {
@@ -87,12 +87,17 @@ class ReorderedDecoder final : public SimpleC2Component {
             if (blocks.empty()) { work->result = C2_BAD_VALUE; return; }
             C2ReadView view = blocks[0].map().get();
             if (view.error()) { work->result = view.error(); return; }
-            if (view.capacity() && apklayer_codec_queue(mCodec, view.data(), view.capacity(), config ? -1 : pts * 1000)) {
+            const uint8_t *data = view.data();
+            size_t size = view.capacity();
+            // AV1's codec config is an AV1CodecConfigurationRecord (av1C), not OBUs, and a config OBU put before a temporal unit's delimiter
+            // would split the unit: dropped, the sequence header comes in-band with every key frame (AV1 spec 7.5)
+            if (config && mParams->info().type == DecoderInfo::AV1) size = 0;
+            if (size && apklayer_codec_queue(mCodec, data, size, config ? -1 : pts * 1000)) {
                 work->result = C2_CORRUPTED; return;
             }
-            input = view.capacity() != 0;
+            input = size != 0;
             if (config && input) {
-                mConfig.insert(mConfig.end(), view.data(), view.data() + view.capacity());
+                mConfig.insert(mConfig.end(), data, data + size);
                 mConfigPts = pts;
             }
         }

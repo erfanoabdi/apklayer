@@ -48,12 +48,16 @@ struct Spawn {
     std::string unit;              // non-empty: in a transient systemd user scope of its own, "<unit>-<pid>.scope" (cli/unit.h)
     bool displayPath = false;      // a process every frame passes (shell, binderd, SurfaceFlinger, composer, a launch's window sink): a short
                                    // scheduler slice (displaySliceUs), inherited by all its threads
+    bool audioPath = false;        // a process every audio period passes (the audio HAL with the host backend, audioserver's mixer threads): a short
+                                   // scheduler slice (audioSliceUs), inherited by all its threads
     bool blockSigpipe = false;     // an app JVM: SIGPIPE blocked in all its threads, as ART blocks it (Runtime::BlockSignals): a write to a closed pipe
                                    // fails with EPIPE and never runs an app's handler (HotSpot chains SIGPIPE to it: Unity's then faulted)
 };
 
 // The EEVDF slice of the display path's processes in microseconds (APKLAYER_DISPLAY_SLICE_US, default 100; 0: the kernel's default).
 int displaySliceUs();
+// The same for the audio path's processes (APKLAYER_AUDIO_SLICE_US, default 100; 0: the kernel's default).
+int audioSliceUs();
 // Starts a process; returns its pid. The caller owns waiting for it (not for a detached one: init reaps it).
 int spawn(const Spawn& spec);
 // Replaces this process by the command (no return): the launcher's pid is then the program's.

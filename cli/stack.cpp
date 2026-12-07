@@ -514,6 +514,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         if (!backend.empty()) s.env["APKLAYER_HOST_LIBS"] += (s.env["APKLAYER_HOST_LIBS"].empty() ? "" : ":") + backend;  // a HAL front's backend (bridge/hals/<domain>)
         s.logFile = join(inst.logs(), name + ".log");
         s.displayPath = name == "surfaceflinger" || name == "composer";  // every frame: composition and vsync
+        s.audioPath = name == "audio" || name == "audio-services";  // every audio period: the HAL's host backend, audioserver's mixers
         return s;
     };
     auto start = [&](const std::string& name, const std::string& lib, const std::vector<std::string>& args, const std::string& backend = "") {

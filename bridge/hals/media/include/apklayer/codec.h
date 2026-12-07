@@ -27,7 +27,11 @@ struct apklayer_codec_frame_info {
 };
 /* Availability reflects the installed decoder registry; 0 means unsupported. */
 int apklayer_codec_supports(const char *mime);
-int apklayer_codec_open(const struct apklayer_codec_config *, struct apklayer_codec **);
+int apklayer_codec_open(const struct apklayer_codec_config *, struct apklayer_codec **);  /* frames in I420 */
+/* As open(), with the frame formats the caller copies: APKLAYER_CODEC_OUTPUT_NV12 also takes NV12 as the decoder gives it (no conversion).
+ * Newer than open(): a frontend declares it weak and falls back to open() on an older host library. */
+#define APKLAYER_CODEC_OUTPUT_NV12 1u
+int apklayer_codec_open_output(const struct apklayer_codec_config *, unsigned output, struct apklayer_codec **);
 /* Install once before queueing input. Streaming-thread notifications signal
  * sample/EOS/error availability; schedule work and return promptly, never pull
  * or close from the callback. Passing NULL disables it. close joins callbacks. */

@@ -123,6 +123,25 @@ static void gst_start(void)
     gst_plugin_feature_list_free(all);
 }
 
+/* HEVC and AV1 go to the host only where it decodes them fast: a hardware decoder (nvcodec, va, v4l2: "Hardware" in the class) or, for AV1, dav1d.
+ * Otherwise Android's own software decoders (c2.android.hevc/av1) take them, as before. APKLAYER_CODEC_HOST_SOFTWARE=1 lets any host decoder take
+ * them (tests on hosts without one). */
+static gboolean fast_only(const char *mime)
+{
+    return (!strcmp(mime, "video/hevc") || !strcmp(mime, "video/av01")) && !g_getenv("APKLAYER_CODEC_HOST_SOFTWARE");
+}
+static gboolean fast_decoder(GstElementFactory *factory)
+{
+    const char *klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+    return (klass && strstr(klass, "Hardware")) || !strcmp(GST_OBJECT_NAME(factory), "dav1ddec");
+}
+/* decodebin's autoplug-select (GstAutoplugSelectResult: 0 try, 2 skip): parsers pass, a decoder only when fast_decoder() */
+static int select_fast(GstElement *bin, GstPad *pad, GstCaps *caps, GstElementFactory *factory, gpointer opaque)
+{
+    (void)bin; (void)pad; (void)caps; (void)opaque;
+    return gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER) && !fast_decoder(factory) ? 2 : 0;
+}
+
 int apklayer_codec_supports(const char *mime)
 {
     gst_start();
@@ -130,7 +149,8 @@ int apklayer_codec_supports(const char *mime)
     if (!caps) return 0;
     GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_MARGINAL);
     GList *matches = gst_element_factory_list_filter(all, caps, GST_PAD_SINK, FALSE);
-    int supported = matches != NULL;
+    int supported = 0;
+    for (GList *l = matches; l && !supported; l = l->next) supported = !fast_only(mime) || fast_decoder(l->data);
     gst_plugin_feature_list_free(matches);
     gst_plugin_feature_list_free(all);
     gst_caps_unref(caps);
@@ -149,7 +169,7 @@ static int check_error(struct apklayer_codec *c)
     return -EIO;
 }
 
-static int open_caps(GstCaps *input, const char *pipeline, const char *output, struct apklayer_codec **out)
+static int open_caps(GstCaps *input, const char *pipeline, const char *output, gboolean fast, struct apklayer_codec **out)
 {
     *out = NULL;
     struct apklayer_codec *c = g_new0(struct apklayer_codec, 1);
@@ -161,6 +181,8 @@ static int open_caps(GstCaps *input, const char *pipeline, const char *output, s
         apklayer_codec_close(c);
         return -ENOTSUP;
     }
+    GstElement *decoder = fast ? gst_bin_get_by_name(GST_BIN(c->pipe), "decoder") : NULL;
+    if (decoder) { g_signal_connect(decoder, "autoplug-select", G_CALLBACK(select_fast), NULL); gst_object_unref(decoder); }
     c->src = GST_APP_SRC(gst_bin_get_by_name(GST_BIN(c->pipe), "input"));
     c->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(c->pipe), "output"));
     GstAppSinkCallbacks callbacks = {.eos = eos_ready, .new_sample = sample_ready};
@@ -190,7 +212,7 @@ static void codec_data(GstCaps *caps, const void *bytes, size_t size)
     gst_caps_set_simple(caps, "codec_data", GST_TYPE_BUFFER, data, NULL);
     gst_buffer_unref(data);
 }
-int apklayer_codec_open(const struct apklayer_codec_config *cfg, struct apklayer_codec **out)
+int apklayer_codec_open_output(const struct apklayer_codec_config *cfg, unsigned output, struct apklayer_codec **out)
 {
     if (!cfg || !out || !cfg->mime || strncmp(cfg->mime, "video/", 6) || !cfg->width || !cfg->height ||
         cfg->width > INT_MAX || cfg->height > INT_MAX || (cfg->codec_data_size && !cfg->codec_data)) return -EINVAL;
@@ -201,7 +223,7 @@ int apklayer_codec_open(const struct apklayer_codec_config *cfg, struct apklayer
     codec_data(caps, cfg->codec_data, cfg->codec_data_size);
     // Codec2's VP9 bridge waits for output before submitting another visible
     // frame. Prefer libvpx here because hardware decoders can buffer frames.
-    const char *pipeline = "appsrc name=input format=time ! decodebin ! videoconvert ! appsink name=output sync=false max-buffers=8";
+    const char *pipeline = "appsrc name=input format=time ! decodebin name=decoder ! videoconvert ! appsink name=output sync=false max-buffers=8";
     if (!strcmp(cfg->mime, "video/x-vnd.on2.vp9")) {
         GstElementFactory *vp9 = gst_element_factory_find("vp9dec");
         if (vp9) {
@@ -209,10 +231,17 @@ int apklayer_codec_open(const struct apklayer_codec_config *cfg, struct apklayer
             gst_object_unref(vp9);
         }
     }
+    /* A caller that copies NV12 takes it as the decoder gives it (hardware decoders do; videoconvert passes it through) and I420 as software
+     * decoders give it; anything else is converted to the first. The plain open() keeps I420 only (an older Codec2 frontend copies only that). */
     int result = open_caps(caps, pipeline,
-                           "video/x-raw,format=I420", out);
+                           output & APKLAYER_CODEC_OUTPUT_NV12 ? "video/x-raw,format={NV12,I420}" : "video/x-raw,format=I420",
+                           fast_only(cfg->mime), out);
     gst_caps_unref(caps);
     return result;
+}
+int apklayer_codec_open(const struct apklayer_codec_config *cfg, struct apklayer_codec **out)
+{
+    return apklayer_codec_open_output(cfg, 0, out);
 }
 int apklayer_audio_codec_open(const struct apklayer_audio_codec_config *cfg, struct apklayer_codec **out)
 {
@@ -226,7 +255,7 @@ int apklayer_audio_codec_open(const struct apklayer_audio_codec_config *cfg, str
     codec_data(caps, cfg->codec_data, cfg->codec_data_size);
     int result = open_caps(caps, "appsrc name=input format=time ! decodebin ! audioconvert ! "
                           "appsink name=output sync=false max-buffers=8",
-                          "audio/x-raw,format=S16LE,layout=interleaved", out);
+                          "audio/x-raw,format=S16LE,layout=interleaved", FALSE, out);
     gst_caps_unref(caps);
     return result;
 }
