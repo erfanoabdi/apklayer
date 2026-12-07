@@ -13,7 +13,9 @@ public final class StartTrace {
      * first frame (the window's surface, EGL, the first draw: 4-5 s on a phone) runs before it when the frame is due at visible()'s idle, else after it.
      */
     static void firstFrame(android.app.Activity a) {
-        if (ON) a.getWindow().getDecorView().getViewTreeObserver().registerFrameCommitCallback(() -> mark("first frame " + a.getClass().getName()));
+        if (!ON) return;
+        a.getWindow().getDecorView().getViewTreeObserver().registerFrameCommitCallback(() -> mark("first frame " + a.getClass().getName()));
+        FramePerf.watch(a);
     }
 
     private StartTrace() {}
