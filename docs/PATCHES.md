@@ -47,6 +47,8 @@ and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBo
 | 0086-angle-system-namespace-fallback | search the system library paths for ANGLE's public drivers when EGL requests them from an app namespace |
 | 0087-dlsym-lookup-cache | dlsym/dlopen stop walking the whole soinfo list: handle check by pool slot, per-thread last-hit library, per-generation cache of positive dlsym results (`APKLAYER_DLSYM_CACHE=0` turns the result cache off) |
 | 0089-tls-get-addr-fast-path | `bionic___tls_get_addr` keeps the thread's module table in a `__thread` pointer (6.7 -> 1.4 ns per thread_local access of a bionic library, libberberis has 188 sites); also fixes the table-size race and the unlocked descriptor copy of its slow path (test: tests/bionic_translation/tls_get_addr_test.c) |
+| 0090-dlsym-miss-cache | dlsym misses cached (keyed on glibc's dlpi_adds/dlpi_subs too, so a host dlopen/dlclose invalidates them); a host caller's address memoized as in no bionic library (miss 1818 -> 105 ns, host-caller hit 627 -> 43-67 ns; test tests/native/dlsym-cache) |
+| 0091-linker-trace-gate | the linker's TRACE/DEBUG lines are gated by a global set from `APKLAYER_LINKER_DEBUG` before the varargs call into the log hook that dropped them (5.3 -> 0.7 ns a call, ~21 M calls per stack start plus one launch) |
 | ANGLE 0001-use-host-safe-tls-for-vulkan | Android Vulkan ANGLE uses thread_local context storage because Android's GL TLS slot overlaps glibc's `multiple_threads` field on apklayer's x86_64 host |
 | ANGLE 0002-disable-nvidia-android-deferred-swapchain | avoid passing Android loader-owned swapchain handles to the host NVIDIA Vulkan driver during deferred image creation |
 | ANGLE 0003-disable-nvidia-android-present-fences | avoid NVIDIA Android WSI `vkGetFenceStatus` returning `VK_ERROR_OUT_OF_HOST_MEMORY` while ANGLE cleans up present history; use queue serial tracking |
@@ -77,7 +79,7 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 ## Robolectric (`patches/robolectric/`, external/robolectric)
 | Patch | Purpose |
 |---|---|
-| 0001-native-runtime-loader-arm64 | DefaultNativeRuntimeLoader: arm64 Linux (and arm: the 32-bit app process), real window and media natives |
+| 0001-native-runtime-loader-arm64 | DefaultNativeRuntimeLoader: arm64 Linux (and arm: the 32-bit app process), real window and media natives; the system font map comes from FontMapCache (a serialized map one JVM writes beside the font directory, keyed by fonts.xml/font_fallback.xml/libhwui.so path, size and mtime; later JVMs deserialize it as Typeface.setSystemFontMap does) instead of parsing all fonts in every JVM |
 | 0002-surface-control-real-layers | ShadowSurfaceControl: real SurfaceFlinger layers |
 | 0003-blast-buffer-queue-real | ShadowBlastBufferQueue: the real libgui BLASTBufferQueue |
 | 0004-window-manager-global-layers | ShadowWindowManagerGlobal: relayout2, window layers placed and stacked, frames clamped |
@@ -125,6 +127,10 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 | libnativehelper/0001-file-descriptor-hotspot | file descriptor helpers on HotSpot |
 
 ## Deviations that are not patches
+- PreInstrument links a framework method no shadow can take directly (DirectCallInstrumentor, ShadowIndex: decided from the shadow classes' bytes at build time), not through Robolectric's invokedynamic delegator; the `directcheck` script step verifies it against the running sandbox; `APKLAYER_PREINSTRUMENT_DIRECT=0` at build time turns it off (perf4, 2026-12-06).
+- dex2jvm (apklayer patches, perf4 2026-12-06): `DexCode.positionTable` reads positions only up to the end of the method's code (R8's shared line=pc tables); `Main --store` writes the intermediate raw.jar uncompressed; `DexConverter.Session.forEach` keeps a sliding window of classes in flight (same output order).
+- Codec2 (`aosp/hals/media/codec2`, perf4 2026-12-06): NV12 host frames copied by rows (`apklayer_codec_open_output`, weak); HEVC/AV1 host components only with a hardware decoder or dav1d; lazy media services end after `APKLAYER_LAZY_GRACE_S`.
+- Composer virtual displays (perf4 2026-12-06): SurfaceFlinger's HAL virtual displays (debug transaction 1021) with a GPU copy of one opaque full-size layer (`APKLAYER_VDS_DEVICE=0`: RenderEngine composition as before); no SurfaceFlinger patch.
 Behaviour that differs from Android or from stock Robolectric without editing upstream, where the reason is not obvious from the code:
 - The composer's one display mode follows the host window's refresh rate by a repeated primary hotplug (`aosp/hals/graphics/composer/RefreshHotplug.h`): a faster rate at once; with `APKLAYER_COMPOSER_SLOWER_HOTPLUG=1` (off by default until it has run on Android) also a slower one, once it has held for 2 s and 5 s after the last hotplug. Host test: `RefreshHotplugTest.cpp` beside it. Module libapklayer_composer.
 - Per-app class loader: app classes child-first, boot and host packages parent-first, as through `LoadedApk` (`runtime/host/java/apklayer/host/AppClassLoader.java`, `runtime/patches/org/robolectric/internal/bytecode/ApklayerAppHook.java`).

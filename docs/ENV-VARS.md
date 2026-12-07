@@ -89,6 +89,19 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `-Dapklayer.loop.precise=false` | the window run loop's sleep rounded up to whole milliseconds again (default: the end of the last millisecond is parked, so a Java Choreographer's vsync is not up to 1 ms late) |
 | `-Dapklayer.vsync.frames=false` | the main thread's Java Choreographer on the refresh-interval timer alone again (default: each frame waits for the shell's frame callback of the compositor, the timer only when none comes within two intervals; HostFrames.java). With `-Dapklayer.perf` the clock line counts compositor refreshes with 0/1/2+ Java frames and their phase, in both modes |
 | `-Dapklayer.input.batch=false` | every pointer move goes to the app at once again (default: moves between two frames reach it as one MotionEvent with history at the frame's input callback, as InputEventReceiver batches them; HostMotionBatch.java) |
+| `APKLAYER_SHADER_DISK_CACHE=0` | an app's EGL blob cache (ANGLE's shaders, program binaries, Vulkan pipeline cache) and Skia's shader caches stay in memory (default: kept in the app's code_cache, as Android's setupGraphicsSupport) |
+| `APKLAYER_GFX_EGL_RELEASE=1` | the graphics HAL ends its EGL display after each modifier query (cli/stack.cpp sets it for the allocator only, which then does not keep the GPU driver loaded) |
+| `APKLAYER_THP=system` | the host's transparent huge page policy for an instance's processes (default: huge pages only where a process asks, PR_THP_DISABLE_EXCEPT_ADVISED, kernel 6.18 on) |
+| `APKLAYER_SHARPEN_ASYNC=0` | the shell's render filter waits for the GPU on its thread again (default: the frame is committed when its fence signals) |
+| `APKLAYER_SUSPEND=0` | a window the compositor suspends (xdg_toplevel suspended) keeps its app running (default: an inactive, already shown window is stopped like a minimized one) |
+| `APKLAYER_POINTER_COALESCE=0` | the shell sends every pointer motion (default: at most one per display frame; buttons, axis, keys flush it first) |
+| `APKLAYER_VSYNC_CLOCK=0` | the shell answers vsync requests only from the compositor's frame callbacks (default: its own clock answers after 1.5 silent frames, in phase with the compositor's last frame) |
+| `APKLAYER_SHELL_PERF=1` | the shell logs its thread's busy time and motion counts |
+| `APKLAYER_AUDIO_SLICE_US` | scheduler slice (us) of the audio HAL and audioserver threads, default 100, 0: the kernel's |
+| `APKLAYER_AUDIO_LATENCY` | PipeWire playback node.latency in frames at the stream's rate, default 256, 0: PipeWire's |
+| `APKLAYER_LAZY_GRACE_S` | seconds a lazy media service (codec2, media, extractor) stays up without clients, default 60, 0: ends at once |
+| `APKLAYER_PREINSTRUMENT_DIRECT=0` | (at build time) every instrumented framework method stays on Robolectric's invokedynamic delegator (default: a method no shadow can take calls its original directly) |
+| `BERBERIS_INVAL_TRANSLATING=all`, `BERBERIS_BG_SETTLE=off`, `BERBERIS_LITE_ATOMICS_FLAGS=off`, `BERBERIS_LITE_ATOMICS_TRYLOCK=on`, `BERBERIS_EXCL_HASH=off`, `BERBERIS_LITE_XMM_LEND=off`, `BERBERIS_LITE_XMM_SCALAR=off`, `BERBERIS_LITE_FP_FLAGS=off` | Berberis 0290-0303 back to the previous behaviour, one each (patches/binary_translation_lite/README.md "0290 on") |
 
 ## Test only
 
