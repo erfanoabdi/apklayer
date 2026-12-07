@@ -62,7 +62,10 @@ struct fgwin {
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
-    int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen ends for the window */
+    int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen pauses */
+    long long pause_until_ms, resumed_ms;  /* paused (the app's frames shown plainly) until then; the last resume */
+    int pause_s;              /* the pause's length: 5 s, doubled up to 60 s while it keeps happening, 5 again after a minute without one */
+    int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
     int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
@@ -117,7 +120,7 @@ static double period_us(struct fgwin *fg)
 {
     int mhz = window_refresh_mhz(fg->w);
     double out = 1e9 / (mhz > 0 ? mhz : 60000);
-    if (fg->per_meas > 0 && fabs(fg->per_meas - out) > 0.08 * out) return fg->per_meas;
+    if (fg->per_meas > 0 && fg->per_said) return fg->per_meas;  /* the measured rate only once measure_refresh switched to it (hysteresis, 64 callbacks) */
     return out;
 }
 
@@ -145,7 +148,9 @@ static void measure_refresh(struct fgwin *fg, long long now)
                 int mhz = window_refresh_mhz(fg->w);
                 double out = 1e9 / (mhz > 0 ? mhz : 60000);
                 int differs = fabs(fg->per_meas - out) > (fg->per_said ? 0.08 : 0.15) * out;  /* hysteresis: to the measured rate past 15%, back within 8% */
-                if (differs != fg->per_said) {
+                fg->per_cnt = differs != fg->per_said ? fg->per_cnt + 1 : 0;  /* and only after 64 callbacks in a row (a loaded compositor skips refreshes now and then) */
+                if (differs != fg->per_said && fg->per_cnt >= 64) {
+                    fg->per_cnt = 0;
                     fprintf(stderr, "[shell] %s: framegen: the window is redrawn every %.2f ms (%.1f Hz), its output says %.1f Hz: pacing on the %s\n",
                             fg->w->title, fg->per_meas / 1000.0, 1e6 / fg->per_meas, mhz / 1000.0, differs ? "measured rate" : "output's rate");
                     fg->per_said = differs;
@@ -295,7 +300,8 @@ static double next_display(struct fgwin *fg, long long now, long long *idx)
 /* the GPU budget (a weak GPU: Vega 8 at 3440x1440 moves ~60 MB a picture through shared memory): a picture may take a third of a refresh on
  * average; over that the stride grows (fewer pictures, the game keeps the GPU), under a tenth of a refresh per step it shrinks again */
 #define FG_GPU_SHARE 0.33
-#define FG_STARVE 60          /* ~ 2-4 s of fences: the game holds the GPU (Endfield on mp100's Vega 8 fell to 12-18 fps with framegen on), so framegen ends */
+#define FG_STARVE 60          /* ~ 2-4 s of fences: the game holds the GPU (Endfield on mp100's Vega 8: ~80% busy alone, a picture 10-12 ms behind its work in
+                               * heavy scenes, ~2 ms in light ones), so framegen pauses and tries again */
 static void gpu_budget(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
@@ -476,6 +482,12 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         if (fg) release_all(fg, fg->slots ? -1 : keep);
         return NULL;
     }
+    if (fg && fg->pause_until_ms) {
+        if (now_ms() < fg->pause_until_ms) { release_all(fg, fg->slots ? -1 : keep); return NULL; }  /* paused: the plain present */
+        fg->pause_until_ms = 0; fg->resumed_ms = now_ms();
+        fg->gpu_us = 0; fg->gpu_stride = fg->gpu_said = 1; fg->starve = 0;
+        fprintf(stderr, "[shell] %s: framegen: resumed\n", w->title);
+    }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
@@ -579,9 +591,14 @@ void fgwin_poll(struct window *w)
         if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
         commit_step(fg);
         if (fg->starve >= FG_STARVE) {
-            fprintf(stderr, "[shell] %s: framegen: the GPU has no room for in-between pictures (%.2f ms a picture while the app takes the rest): off for this window, the app keeps the GPU\n",
-                    w->title, fg->gpu_us / 1000.0);
-            latch_off(fg, 0);
+            long long t = now_ms();
+            if (fg->resumed_ms && t - fg->resumed_ms > 60000) fg->pause_s = 0;
+            fg->pause_s = fg->pause_s ? (fg->pause_s * 2 > 60 ? 60 : fg->pause_s * 2) : 5;
+            fprintf(stderr, "[shell] %s: framegen: the GPU has no room for in-between pictures (%.2f ms a picture while the app takes the rest): paused for %d s, the app keeps the GPU\n",
+                    w->title, fg->gpu_us / 1000.0, fg->pause_s);
+            abort_to_plain(fg, 1);
+            fg->pause_until_ms = t + fg->pause_s * 1000LL;
+            fg->starve = 0;
         }
     }
 }
