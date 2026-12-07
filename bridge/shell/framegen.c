@@ -48,8 +48,9 @@ struct fgwin {
     struct window *w;
     struct sharpen *s;        /* the window's sharpen instance (sharpen_win_ready) */
     int n;                    /* the multiplier floor (2..4) */
-    int pp, prev, cur;        /* app buffers retained for the blend, oldest first (-1 none) */
-    int rel[DBUF_MAX], nrel;  /* app buffers to give back once the draw in flight is done (it may still read them) */
+    int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
+    int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
+    int rel[16], nrel;        /* pictures to give back once the draw in flight is done (it may still read them) */
     int ow, oh;
     long long last_us;        /* the app's clock: raw arrival of the last frame */
     long long ia[FG_WIN];
@@ -108,18 +109,26 @@ static void give_back_app(struct window *w, int buf)
     if (buf >= 0) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
 }
 
+/* a picture leaves framegen: an app buffer goes back to the app, an output slot back to the filter's ring */
+static void release_pic(struct fgwin *fg, int id)
+{
+    if (id < 0) return;
+    if (fg->slots) { if (fg->s) sharpen_slot_release(fg->s, id); }
+    else give_back_app(fg->w, id);
+}
+
 static void flush_rel(struct fgwin *fg)
 {
-    for (int i = 0; i < fg->nrel; i++) give_back_app(fg->w, fg->rel[i]);
+    for (int i = 0; i < fg->nrel; i++) release_pic(fg, fg->rel[i]);
     fg->nrel = 0;
 }
 
-/* an app buffer leaves the blend: back to the app now, or after the draw in flight (which may read it) */
+/* a picture leaves the blend: now, or after the draw in flight (which may read it) */
 static void drop_app(struct fgwin *fg, int buf)
 {
     if (buf < 0) return;
-    if (fg->fence_fd >= 0 && fg->nrel < DBUF_MAX) fg->rel[fg->nrel++] = buf;
-    else give_back_app(fg->w, buf);
+    if (fg->fence_fd >= 0 && fg->nrel < (int)(sizeof fg->rel / sizeof fg->rel[0])) fg->rel[fg->nrel++] = buf;
+    else release_pic(fg, buf);
 }
 
 /* cancel the draw in flight (its slot was never shown: back to the ring) and the frame callback; queued app buffers go back after a bounded GPU wait */
@@ -144,16 +153,18 @@ static void abort_to_plain(struct fgwin *fg, int show_cur)
 {
     struct window *w = fg->w;
     cancel_flight(fg);
-    if (fg->pp >= 0) { give_back_app(w, fg->pp); fg->pp = -1; }
-    if (fg->prev >= 0) { give_back_app(w, fg->prev); fg->prev = -1; }
+    if (fg->pp >= 0) { release_pic(fg, fg->pp); fg->pp = -1; }
+    if (fg->prev >= 0) { release_pic(fg, fg->prev); fg->prev = -1; }
     int cur = fg->cur;
     fg->cur = -1;
     fg->shown = 0;
     if (cur >= 0) {
-        if (show_cur && w->configured) {
+        if (show_cur && w->configured && fg->slots) {       /* the filtered picture itself: the compositor's release gives the slot back */
+            if (sharpen_win_commit_blend(w, cur, 0, fg->ow, fg->oh) < 0) release_pic(fg, cur);
+        } else if (show_cur && w->configured) {
             static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
             window_dmabuf_attach(w, cur, whole);
-        } else give_back_app(w, cur);
+        } else release_pic(fg, cur);
     }
 }
 
@@ -253,11 +264,17 @@ static void step(struct fgwin *fg, long long now)
         if (fg_debug()) fg->st_repeat++;
         return;
     }
-    struct sharpen *s = sharpen_win_ready(w, a, b);
+    struct sharpen *s = fg->slots ? sharpen_win_sharpen(w) : sharpen_win_ready(w, a, b);
     if (!s) { abort_to_plain(fg, 1); return; }
     fg->s = s;
     int slot = -1, fresh = 0, fence = -1;
-    int rc = framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
+    int rc = fg->slots ? framegen_slots_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence)
+                       : framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
+    if (rc == -3) {                                        /* the neural pass holds the GPU context: the picture on screen once more, no wait */
+        if (fg->shown) { arm(fg); surface_damage(w->surface, 0, 0, 1, 1); wl_surface_commit(w->surface); if (fg_debug()) fg->st_repeat++; }
+        else fg->cycle_ms = 0;                             /* nothing of ours on screen yet: the next picture starts it */
+        return;
+    }
     if (rc != 0) {
         if (rc == -2) {
             if (++fg->slot_misses >= FG_SLOT_MISS_MAX) latch_off(fg, 0);
@@ -323,32 +340,86 @@ static void track(struct fgwin *fg, long long now)
 static void release_all(struct fgwin *fg, int buf)
 {
     cancel_flight(fg);
-    if (fg->pp >= 0 && fg->pp != buf) give_back_app(fg->w, fg->pp);
-    if (fg->prev >= 0 && fg->prev != buf) give_back_app(fg->w, fg->prev);
-    if (fg->cur >= 0 && fg->cur != buf) give_back_app(fg->w, fg->cur);
+    if (fg->pp >= 0 && fg->pp != buf) release_pic(fg, fg->pp);
+    if (fg->prev >= 0 && fg->prev != buf) release_pic(fg, fg->prev);
+    if (fg->cur >= 0 && fg->cur != buf) release_pic(fg, fg->cur);
     fg->pp = fg->prev = fg->cur = -1;
     fg->shown = 0;
 }
 
-/* window_dmabuf_show calls this first: 1 = framegen owns this frame (the caller presents nothing more), 0 = the plain present */
-int fgwin_frame(struct window *w, int buf)
+static int want_n(const struct window *w)
 {
     int n = framegen_n();
     if (n < 2) n = w->framegen;                             /* the per-app setting (DMABUF_FRAME flags bits 14-16) */
-    if (n < 2) return 0;
-    if (n > 4) n = 4;
+    return n < 2 ? 0 : n > 4 ? 4 : n;
+}
+
+int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
+
+/* the window's scheduler in the given picture kind (made at first use; a change of kind gives the other kind's pictures back first), NULL when off */
+static struct fgwin *get_fg(struct window *w, int slots, int keep)
+{
+    int n = want_n(w);
+    if (n < 2) return NULL;
     struct fgwin *fg = w->fg;
     if (fg_global_off || (fg && fg->dead)) {
-        if (fg) release_all(fg, buf);
-        return 0;
+        if (fg) release_all(fg, fg->slots ? -1 : keep);
+        return NULL;
     }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
-        if (!fg) return 0;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1;
+        if (!fg) return NULL;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots;
         fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
     }
+    if (fg->slots != slots) {
+        release_all(fg, fg->slots ? -1 : keep);
+        fg->slots = slots;
+        fprintf(stderr, "[shell] %s: frame generation blends %s\n", w->title, slots ? "the render filter's pictures" : "the app's frames");
+    }
     fg->n = n;
+    return fg;
+}
+
+/* a new picture: shift the three (pp leaves the blend after the draw in flight, which may read it), and start at once when idle */
+static void arrive(struct fgwin *fg, int id, int pair_ok)
+{
+    long long now = mono_us();
+    track(fg, now);
+    if (fg_debug()) fg->st_app++;
+    if (fg->pp >= 0 && fg->pp != id) drop_app(fg, fg->pp);
+    fg->pp = -1;
+    if (fg->cur >= 0 && fg->cur != id && pair_ok) {
+        if (fg->prev >= 0 && fg->prev != id) fg->pp = fg->prev;
+        fg->prev = fg->cur;
+    } else {
+        if (fg->prev >= 0 && fg->prev != id) drop_app(fg, fg->prev);
+        if (fg->cur >= 0 && fg->cur != id) drop_app(fg, fg->cur);
+        fg->prev = -1;
+    }
+    fg->cur = id;
+    if (!fg->cb && fg->fence_fd < 0) step(fg, now);        /* idle: start now; otherwise the next refresh takes the new pair */
+}
+
+/* the render filter drew a picture into output slot `slot` (sharpen_win.c commit_slot): 1 = framegen keeps it as a blend source and shows it in time */
+int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh)
+{
+    struct fgwin *fg = get_fg(w, 1, -1);
+    if (!fg) return 0;
+    struct sharpen *s = sharpen_win_sharpen(w);
+    if (!s || w->turn || (w->suspended && !w->activated) || ow <= 0 || oh <= 0) { release_all(fg, -1); return 0; }
+    if (ow != fg->ow || oh != fg->oh) { release_all(fg, -1); fg->ow = ow; fg->oh = oh; }
+    fg->s = s;
+    if (fresh) sharpen_win_slot_unbind(w, slot);           /* a new buffer behind the slot: its wl_buffer is made when it is first shown */
+    arrive(fg, slot, 1);
+    return 1;
+}
+
+/* window_dmabuf_show, when the render filter did not take the frame: 1 = framegen owns it (the caller presents nothing more), 0 = the plain present */
+int fgwin_frame(struct window *w, int buf)
+{
+    struct fgwin *fg = get_fg(w, 0, buf);
+    if (!fg) return 0;
 
     struct sharpen *s = sharpen_win_ready(w, buf, buf);
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow = 0, oh = 0;
@@ -359,23 +430,7 @@ int fgwin_frame(struct window *w, int buf)
     }
     if (ow != fg->ow || oh != fg->oh) { release_all(fg, buf); fg->ow = ow; fg->oh = oh; }  /* a new size: no blend across it */
     fg->s = s;
-    long long now = mono_us();
-    track(fg, now);
-    if (fg_debug()) fg->st_app++;
-
-    /* shift the three: pp leaves the blend (after the draw in flight, which may read it), prev becomes pp, cur becomes prev */
-    if (fg->pp >= 0 && fg->pp != buf) drop_app(fg, fg->pp);
-    fg->pp = -1;
-    if (fg->cur >= 0 && fg->cur != buf && sharpen_win_ready(w, fg->cur, buf)) {
-        if (fg->prev >= 0 && fg->prev != buf) fg->pp = fg->prev;
-        fg->prev = fg->cur;
-    } else {
-        if (fg->prev >= 0 && fg->prev != buf) drop_app(fg, fg->prev);
-        if (fg->cur >= 0 && fg->cur != buf) drop_app(fg, fg->cur);
-        fg->prev = -1;
-    }
-    fg->cur = buf;
-    if (!fg->cb && fg->fence_fd < 0) step(fg, now);        /* idle: start now; otherwise the next refresh takes the new pair */
+    arrive(fg, buf, fg->cur >= 0 && sharpen_win_ready(w, fg->cur, buf) != NULL);
     return 1;
 }
 
@@ -383,7 +438,7 @@ int fgwin_frame(struct window *w, int buf)
 void fgwin_forget(struct window *w, int buf)
 {
     struct fgwin *fg = w->fg;
-    if (!fg || buf < 0) return;
+    if (!fg || buf < 0 || fg->slots) return;              /* filtered pictures are slots, not app buffers */
     if (fg->fence_fd >= 0 && (fg->f_a == buf || fg->f_b == buf)) cancel_flight(fg);
     if (fg->pp == buf || fg->prev == buf || fg->cur == buf) fg->shown = 0;
     for (int i = 0; i < fg->nrel; i++) if (fg->rel[i] == buf) fg->rel[i--] = fg->rel[--fg->nrel];
@@ -422,6 +477,8 @@ void fgwin_destroy(struct window *w)
 }
 
 #else  /* built without EGL/GBM/GLES: no frame generation */
+int fgwin_want(const struct window *w) { (void)w; return 0; }
+int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void fgwin_poll(struct window *w) { (void)w; }

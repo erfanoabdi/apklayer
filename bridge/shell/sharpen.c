@@ -30,7 +30,7 @@
 #endif
 
 #define BUFS 8
-#define SLOTS 8
+#define SLOTS 12  /* 8 before frame generation, which holds up to three filtered pictures as blend sources (apklayer patch); slots are made on demand */
 #define DRM_FORMAT_XRGB8888 0x34325258u
 
 struct slot {
@@ -66,6 +66,7 @@ struct sharpen {
     GLuint up2d_prog;                             /* EASU reading a GL_TEXTURE_2D: the anti-aliased source (SMAA / CMAA2 run before the upscale) */
     struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
+    GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
     struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
     struct tmpl *tmpl;                            /* the temporal pass, NULL where it does not build or APKLAYER_SHARPEN_TEMPORAL=off (a test knob) */
@@ -102,20 +103,30 @@ static const char *FS_BLIT =
  * luma magnitude d), the pixel snaps to the nearest REAL frame (near = prev when t<0.5 else cur) so moving edges judder instead of showing a double image. te blends
  * t toward near by snap = smoothstep(LO,HI,d); at t=0 and t=1 te==t regardless of snap, so the two real frames stay untouched. ES2-safe: only core GLSL ES 1.00
  * builtins (smoothstep/step/mix/dot), no GL_OES_standard_derivatives, no extra pass/uniform/slot (LO,HI baked as const), so framegen_impl is unchanged. */
+#define MIX_BODY \
+    "uniform float t; uniform float ag; varying vec2 uv;\n" \
+    "const float LO = 0.06; const float HI = 0.25;\n" \
+    "void main() {\n" \
+    "  vec3 a = texture2D(texA, uv).rgb;\n" \
+    "  vec3 b = texture2D(texB, uv).rgb;\n" \
+    "  float d = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n" \
+    "  float snap = ag * smoothstep(LO, HI, d);\n" \
+    "  float near = step(0.5, t);\n" \
+    "  float te = mix(t, near, snap);\n" \
+    "  gl_FragColor = vec4(mix(a, b, te), 1.0);\n" \
+    "}\n"
+/* ag (apklayer patch): the anti-ghost strength, 1 = as above, 0 = a plain crossfade (no snap: moving edges show a double image but move at the generated rate).
+ * APKLAYER_FRAMEGEN_ANTIGHOST=0..1 in the shell's environment. */
 static const char *FS_MIX =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform float t; varying vec2 uv;\n"
-    "const float LO = 0.06; const float HI = 0.25;\n"
-    "void main() {\n"
-    "  vec3 a = texture2D(texA, uv).rgb;\n"
-    "  vec3 b = texture2D(texB, uv).rgb;\n"
-    "  float d = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
-    "  float snap = smoothstep(LO, HI, d);\n"
-    "  float near = step(0.5, t);\n"
-    "  float te = mix(t, near, snap);\n"
-    "  gl_FragColor = vec4(mix(a, b, te), 1.0);\n"
-    "}\n";
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB;\n"
+    MIX_BODY;
+/* the same blend of two filtered pictures (output slots, GL_TEXTURE_2D, already at the output size) */
+static const char *FS_MIX2D =
+    "precision highp float;\n"
+    "uniform sampler2D texA; uniform sampler2D texB;\n"
+    MIX_BODY;
 static const char *VS = "attribute vec2 p; varying vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
 
 #include "sharpen_fsr.h"
@@ -299,7 +310,8 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         s->cmaa = s->smaa ? cmaa_create(program) : NULL;
         fprintf(stderr, "[sharpen] %s; SMAA %s, CMAA2 %s\n", glGetString(GL_VERSION), s->smaa ? "ready" : "unavailable", s->cmaa ? "ready" : "unavailable (needs OpenGL ES 3.1 compute)");
         s->blit_prog = program(FS_BLIT);
-        s->mix_prog = program(FS_MIX);  /* framegen's blend; 0 if it does not build, framegen_impl just declines then */
+        s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
+        s->mix2d_prog = program(FS_MIX2D);
         s->tmpl = s->tmp_off ? NULL : tmpl_create(program, 0);
         s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program, 1);
         { const char *e = getenv("APKLAYER_SHARPEN_NN"); s->nn_want = s->nn_want_env = e && !strcmp(e, "1"); }  /* a test knob; the setting arrives through sharpen_set_neural */
@@ -666,6 +678,12 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
     static int said_busy;
     int k = -1;
     for (int i = 0; i < SLOTS; i++) if (!s->out[i].busy && (k < 0 || s->out[i].used < s->out[k].used)) k = i;  /* not the slot just released: the compositor may still read it */
+    /* apklayer patch (frame generation): a free slot already made at this size first (least recently used among them), so the larger ring only makes the
+     * buffers a window really holds at once (each is 20 MB at 3440x1440) */
+    int made = -1;
+    for (int i = 0; i < SLOTS; i++)
+        if (!s->out[i].busy && s->out[i].bo && s->out[i].w == ow && s->out[i].h == oh && (made < 0 || s->out[i].used < s->out[made].used)) made = i;
+    if (made >= 0) k = made;
     if (k < 0) {  /* the compositor holds them all: the newest frame waits for a release */
         if (!said_busy++) fprintf(stderr, "[sharpen] all %d output buffers are held by the compositor: the newest frame waits for a release\n", SLOTS);
         return -2;
@@ -854,13 +872,18 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
 /* Frame generation (apklayer patch): a straight blend mix(in[a], in[b], t) into an output slot, t clamped to 0..1 (0 = a, 1 = b). A single fullscreen-triangle
  * pass with FS_MIX, modelled on render_impl's shrink branch (no FSR/AA/temporal/neural/budget). GLES backend only: it declines (-1) under Vulkan. Returns the same
  * 0/-1/-2 contract as render_impl. */
-static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh)
+static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int src_slots)
 {
+    if (src_slots) {  /* a and b are output slots (filtered pictures at the output size), held by the caller */
+        if (!s || !s->ready || !s->mix2d_prog || a < 0 || a >= SLOTS || b < 0 || b >= SLOTS || !s->out[a].fbo || !s->out[b].fbo ||
+            s->out[a].w != ow || s->out[a].h != oh || s->out[b].w != ow || s->out[b].h != oh)
+            return -1;
+    }
 #ifdef HAVE_SHARPEN_VK
     if (s && s->vk) return -1;  /* GLES only: the Vulkan backend offers no framegen */
 #endif
-    if (!s || !s->ready || !s->mix_prog || a < 0 || a >= BUFS || b < 0 || b >= BUFS ||
-        !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0)
+    if (!src_slots && (!s || !s->ready || !s->mix_prog || a < 0 || a >= BUFS || b < 0 || b >= BUFS ||
+        !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0))
         return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     int k = pick_slot(s, ow, oh, fresh);
@@ -872,15 +895,26 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     glDisable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glViewport(0, 0, ow, oh);
-    glUseProgram(s->mix_prog);
+    GLuint prog = src_slots ? s->mix2d_prog : s->mix_prog;
+    GLenum target = src_slots ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES;
+    glUseProgram(prog);
+    for (int u = 0; u < 2; u++) {
+        glActiveTexture(GL_TEXTURE0 + u);
+        glBindTexture(target, src_slots ? s->out[u ? b : a].tex : s->in[u ? b : a].tex);
+        if (src_slots) {  /* slot textures are render targets made without sampling state (the default min filter wants mipmaps: incomplete) */
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+    glUniform1i(glGetUniformLocation(prog, "texA"), 0);
+    glUniform1i(glGetUniformLocation(prog, "texB"), 1);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[a].tex);
-    glUniform1i(glGetUniformLocation(s->mix_prog, "texA"), 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[b].tex);
-    glUniform1i(glGetUniformLocation(s->mix_prog, "texB"), 1);
-    glActiveTexture(GL_TEXTURE0);
-    glUniform1f(glGetUniformLocation(s->mix_prog, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
+    glUniform1f(glGetUniformLocation(prog, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
+    static float ag = -1;
+    if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
+    glUniform1f(glGetUniformLocation(prog, "ag"), ag);
     draw();
     gpu_end(s);  /* waited for, or a native fence in s->fence for the async wrapper */
     o->busy = 1;
@@ -973,25 +1007,42 @@ int framegen_render(struct sharpen *s, int a, int b, float t, int ow, int oh, in
 {
     int rc = -1;
     if (!s) return -1;
-    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh));
+    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, 0));
     return rc;
 }
 
-int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
+static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence, int src_slots)
 {
     int rc = -1;
     *fence = -1;
     if (!s) return -1;
-    pthread_mutex_lock(&s->lock);
+    /* slot blends (apklayer patch): never wait for the neural pass, which holds the lock for its whole run on its own thread: -3, the caller shows the
+     * picture it has once more this refresh */
+    if (src_slots) { if (pthread_mutex_trylock(&s->lock) != 0) return -3; }
+    else pthread_mutex_lock(&s->lock);
     s->async = 1;
     s->fence = -1;
-    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh));
+    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, src_slots));
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);
     s->fence = -1;
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
+{
+    return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 0);
+}
+
+int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
+{
+    *fence = -1;
+#ifdef HAVE_SHARPEN_VK
+    if (s && s->vk) return -1;
+#endif
+    return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 1);
 }
 
 int sharpen_neural_capture(struct sharpen *s, int buf, int ow, int oh, int snap)

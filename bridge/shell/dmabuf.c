@@ -113,8 +113,8 @@ pending:
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
     if (!dmabuf_mgr) { dshm_show(w, buf, damage); return; }
-    if (fgwin_frame(w, buf)) return;  /* frame generation owns this frame (prev is tracked inside fgwin) */
-    if (sharpen_win_show(w, buf)) return;
+    if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures (fgwin_picture) */
+    if (fgwin_frame(w, buf)) return;       /* frame generation over the app's own buffers (no filter on this frame) */
     window_dmabuf_attach(w, buf, damage);
 }
 

@@ -1,6 +1,8 @@
 /* bridge/shell/sharpen.c without a compositor: a raw RGBX picture goes into a dmabuf (a linear gbm buffer on the first render node), through the
  * upscale pass, and back as raw RGBX. tests/vm/sharpen.py compares the result with a bilinear stretch. Usage: sharpen-test in.raw w h out.raw ow oh [sharpness [accepted modifier, hex]]
- * SHARPEN_SEQ=N: in.raw holds N frames of w x h one after the other, out.raw gets N outputs (each frame in its own buffer; the pass keeps no state between frames: tests/vm/shimmer.py). */
+ * SHARPEN_SEQ=N: in.raw holds N frames of w x h one after the other, out.raw gets N outputs (each frame in its own buffer; the pass keeps no state between frames: tests/vm/shimmer.py).
+ * SHARPEN_FRAMEGEN=t (with SHARPEN_SEQ=2): out.raw gets a third picture, framegen_slots_render of the two filtered outputs at t (the frame-generation blend of
+ * filtered pictures); with SHARPEN_LOOPS the blend is timed too. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <gbm.h>
@@ -32,8 +34,10 @@ int main(int argc, char **argv)
         for (char *tok = strtok(argv[8], ","); tok && n < 64; tok = strtok(NULL, ",")) mods[n++] = strtoull(tok, NULL, 16);
         sharpen_accept(s, mods, n);
     }
-    uint8_t *out = malloc((size_t)ow * oh * 4 * nseq);
-    int slot = 0, fresh;
+    int slot = 0, fresh, slots[64];
+    const char *fge = getenv("SHARPEN_FRAMEGEN");
+    if (fge && nseq != 2) { fprintf(stderr, "SHARPEN_FRAMEGEN needs SHARPEN_SEQ=2\n"); return 2; }
+    uint8_t *out = malloc((size_t)ow * oh * 4 * (nseq + (fge ? 1 : 0)));
     for (int fr = 0; fr < nseq; fr++) {
         /* the producer's buffer: every render node in turn until one allocates it */
         struct gbm_bo *bo = NULL;
@@ -88,8 +92,33 @@ int main(int argc, char **argv)
             fprintf(stderr, "timing: %.3f ms per frame (%d frames), the calling thread blocked %.3f ms per frame%s\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, blocked / n, async ? " (async)" : "");
         }
         if (sharpen_readback(s, slot, out + (size_t)fr * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
-        if (fr + 1 < nseq) sharpen_slot_release(s, slot);
+        if (fr < 64) slots[fr] = slot;
+        if (fr + 1 < nseq && !fge) sharpen_slot_release(s, slot);  /* frame generation keeps both filtered pictures as its sources */
         close(dfd);
+    }
+    if (fge) {
+        float t = (float)atof(fge);
+        fprintf(stderr, "framegen: sources slot %d and slot %d, t %.2f\n", slots[0], slots[1], t);
+        int sl = -1, f2 = 0, fence = -1, rc = framegen_slots_render_async(s, slots[0], slots[1], t, ow, oh, &sl, &f2, &fence);
+        if (rc != 0) { fprintf(stderr, "framegen blend failed (%d)\n", rc); return 8; }
+        if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
+        if (sharpen_readback(s, sl, out + (size_t)nseq * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
+        if (getenv("SHARPEN_LOOPS")) {
+            int n = atoi(getenv("SHARPEN_LOOPS"));
+            struct timespec t0, t1;
+            sharpen_slot_release(s, sl);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int i = 0; i < n; i++) {
+                int s2, f3, fc = -1;
+                if (framegen_slots_render_async(s, slots[0], slots[1], (float)(i % 7) / 6.0f, ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+                if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
+                sharpen_slot_release(s, s2);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            fprintf(stderr, "framegen timing: %.3f ms per blend (%d blends, %dx%d)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh);
+            sl = -1;
+        }
+        nseq++;
     }
     struct sharpen_out info;
     if (sharpen_slot_info(s, slot, &info) < 0) { fprintf(stderr, "no slot info\n"); return 7; }
