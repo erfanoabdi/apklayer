@@ -96,6 +96,16 @@ int main(int argc, char **argv)
         if (fr + 1 < nseq && !fge) sharpen_slot_release(s, slot);  /* frame generation keeps both filtered pictures as its sources */
         close(dfd);
     }
+    const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
+    if (fgr && nseq == 2 && !fge) {
+        int sl = -1, f2 = 0, fence = -1, rc = framegen_render_async(s, 0, 1, (float)atof(fgr), ow, oh, &sl, &f2, &fence);
+        if (rc != 0) { fprintf(stderr, "framegen raw blend failed (%d)\n", rc); return 8; }
+        if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
+        uint8_t *o2 = realloc(out, (size_t)ow * oh * 4 * 3);
+        if (!o2 || sharpen_readback(s, sl, o2 + (size_t)2 * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
+        out = o2; nseq = 3;
+        fprintf(stderr, "framegen raw blend ok\n");
+    }
     if (fge) {
         float t = (float)atof(fge);
         fprintf(stderr, "framegen: sources slot %d and slot %d, t %.2f\n", slots[0], slots[1], t);
