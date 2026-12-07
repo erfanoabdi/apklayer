@@ -2,6 +2,7 @@
 #include "sandbox.h"
 
 #include "binder.h"
+#include "cds.h"
 #include "desktop.h"
 #include "fetch.h"
 #include "gapps.h"
@@ -338,6 +339,7 @@ int status(const Layout& l, const Instance& inst) {
     for (const auto& [pkg, records] : launches(l, inst)) pkgs += (pkgs.empty() ? "" : ",") + pkg;
     printf("instance\t%s\nstack\t%s\nbinder\t%s\napps\t%s\nabi\t%s\n", inst.id.c_str(), stackRunning(inst) ? "running" : "stopped",
            binderReady(inst.root, inst.id) ? "ok" : "missing", pkgs.c_str(), kAbi);
+    printf("class data sharing\t%s\n", cdsStatus(l).c_str());  // without it every app JVM starts slower and holds more private memory
     printf("gpu node\t%s\n", ne.env.count("APKLAYER_RENDER_NODE") ? ne.env["APKLAYER_RENDER_NODE"].c_str() : "none");
     Spawn egl;
     egl.argv = {"eglinfo", "-B", "-p", "gbm"};

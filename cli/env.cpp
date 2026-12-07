@@ -5,8 +5,10 @@
 #include "gpu_loaders.h"
 #include "gpus.h"
 #include "binder.h"
+#include "cds.h"
 #include "halium.h"
 #include "providers.h"
+#include "sandbox.h"
 #include "vkprobe.h"
 
 #include <algorithm>
@@ -184,59 +186,6 @@ std::string hostVulkan(const Layout& layout, const Env& env, bool* venus) {
 }
 
 
-// Class data sharing (docs/history/PLAN-2026-11-10.md "app start speed on phones"): the runtime's JDK image (tools/release/jdk-image.sh, java.base with the patch built in)
-// while it was made from this JDK's modules, else "" (the JDK with --patch-module, which turns CDS off)
-std::string jdkImage(const Layout& l, const std::string& java) {
-    std::string img = join(l.native, "jdk"), home = dirName(dirName(realPath(java)));
-    if (!home.empty() && exists(join(home, "apklayer-stamp"))) return java;  // an image itself (the click's own JDK, tools/release/click.sh)
-    struct stat modules{};
-    if (home.empty() || stat(join(home, "lib/modules").c_str(), &modules) != 0 || !isExecutable(join(img, "bin/java"))) return "";
-    return trim(readFile(join(img, "apklayer-stamp")).value_or("")) == std::to_string(modules.st_mtime) ? join(img, "bin/java") : "";
-}
-
-// The instance's archive of the classes a start loads, made by the first launch that finds none (apklayer.host.CdsDump), named by the class path's
-// files: a new runtime gets its own. The JVM checks it itself and runs without it when it does not match (-Xshare:auto).
-void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a) {
-    std::string key = readFile(join(dirName(dirName(realPath(a[0]))), "apklayer-stamp")).value_or("");  // the image a[0] runs
-    for (const std::string& entry : split(hostClasspath(l), ':')) {
-        struct stat st{};
-        if (stat(entry.c_str(), &st) == 0) key += entry + std::to_string(st.st_size) + "." + std::to_string(st.st_mtime) + ":";
-    }
-    char name[32];
-    // JDK 25: the AOT cache (JEP 483) instead of the dynamic archive. The idle spare records (-XX:AOTMode=record: the configuration is written at a normal
-    // JVM exit, which CdsDump makes after its training) and CdsDump starts the create step in a JVM of its own; a missing or mismatched cache is no error
-    // (AOTMode auto: the JVM runs on without it)
-    std::string rel = readFile(join(dirName(dirName(realPath(a[0]))), "release")).value_or("");
-    size_t ver = rel.find("JAVA_VERSION=\"");
-    bool aot = ver != std::string::npos && atoi(rel.c_str() + ver + 14) >= 25 && getenvOr("APKLAYER_AOT", "") != "off";
-    snprintf(name, sizeof name, aot ? "%016zx.aot" : "%016zx.jsa", std::hash<std::string>{}(key));
-    std::string jsa = join(inst.stateDir, std::string("cds/") + name);
-    const bool hasArchive = exists(jsa);
-    bool preferArchiveAddress = !aot && hasArchive;
-#if defined(__x86_64__)
-    // HotSpot can relocate the archive and its 1 GiB class space into Berberis's MAP_32BIT range.
-    // Try the address recorded in the archive first, including for the default archive on cold starts.
-    preferArchiveAddress |= l.java.empty();
-#endif
-    if (preferArchiveAddress) a.insert(a.end(), {"-XX:+UnlockDiagnosticVMOptions", "-XX:ArchiveRelocationMode=0"});
-    if (aot) {
-        if (hasArchive) {
-            a.push_back("-XX:AOTCache=" + jsa);
-            glob_t old{};  // the configurations of the JVMs that recorded and ended after the cache was made
-            if (glob((jsa + "conf.*").c_str(), 0, nullptr, &old) == 0) for (size_t i = 0; i < old.gl_pathc; i++) unlink(old.gl_pathv[i]);
-            globfree(&old);
-        } else {  // no cache yet: only the idle spare records and trains (cli/spare.cpp runAppSpare adds the recording, CdsDump.trainSpare), never a user's launch
-            makeDirs(dirName(jsa));
-            a.push_back("-Dapklayer.cdsdump=" + jsa);
-        }
-        return;
-    }
-    // at the address it was written for, as JDKs before 20 did: relocated (21's default) its pages are each JVM's own, ~25 MB more per JVM than no
-    // archive (instance PSS on UTM: 2237 MB without, 2329 relocated, 2197 here); the JVM relocates it still when that address is taken
-    if (hasArchive) a.push_back("-XX:SharedArchiveFile=" + jsa);
-    else a.insert(a.end(), {"-XX:+RecordDynamicDumpInfo", "-Dapklayer.cdsdump=" + jsa});
-}
-
 }  // namespace
 
 // The classes of jdk-patch are the build JDK's own, rewritten: another major's libjvm dies at VM init ("Invalid layout of well-known class
@@ -357,6 +306,15 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     env["XDG_RUNTIME_DIR"] = layout.runtimeHome;
     if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
     haliumEnvDefaults(env, layout);
+    // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so
+    // shaders were compiled again; apklayer's own, 1 GB, not trimmed by the driver. The user's own setting wins; a sandboxed app keeps its view's cache
+    if (!env.count("__GL_SHADER_DISK_CACHE_PATH") && !sandboxOn()) {
+        std::string glCache = join(getenvOr("XDG_CACHE_HOME", join(homeDir(), ".cache")), "apklayer/nvidia");
+        makeDirs(glCache);
+        env["__GL_SHADER_DISK_CACHE_PATH"] = glCache;
+        if (!env.count("__GL_SHADER_DISK_CACHE_SIZE")) env["__GL_SHADER_DISK_CACHE_SIZE"] = "1073741824";
+        if (!env.count("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP")) env["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"] = "1";
+    }
     env["APKLAYER_INSTANCE"] = instance.id;
     env["APKLAYER_NATIVE"] = n;
     env["APKLAYER_LOGS"] = instance.logs();
@@ -554,6 +512,8 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // (1/64 of RAM: 90 MB on a 6 GB phone, ~45 MB live in the hub), and the Android natives' freed malloc stays in glibc's
                                   // arenas (a trim gave back 3-25 MB a JVM). Measured on the phone: no slower start
                                   "-XX:InitialHeapSize=32m", "-XX:TrimNativeHeapInterval=60000",
+                                  // no /tmp/hsperfdata_<user>/<pid> per JVM (a 32 KB file written while it runs; jstat/jps only, jcmd <pid> needs none)
+                                  "-XX:-UsePerfData",
                                   // a JVM defines ~5400 framework classes at start: with the default 32K buckets the symbol lookups of their constant pools
                                   // take about half of the class definition time (perf: SymbolTable::do_lookup), the table grows only later
                                   "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=262144",
@@ -572,8 +532,20 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
     // free (app JVM 722 -> 573 MB PSS at its first frame). (2) Two C1 compiler threads instead of the default (their arenas: ~15 MB). Start times within
     // noise. APKLAYER_JVM_MEM=default: the JVM's own sizing. shortcut: the same on every device; an app whose live heap passes ~500 MB sees more Full GCs
     // while it grows: measure on the phones (docs/PLAN.md)
-    if (getenvOr("APKLAYER_JVM_MEM", "") != "default")
+    if (getenvOr("APKLAYER_JVM_MEM", "") != "default") {
         a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
+        // (3) a heap limit: the JVM's default is a quarter of the RAM (8 GB a JVM on a 32 GB PC), so a leaking app grew until the machine swapped. Apps
+        // see ART's limits (Runtime.maxMemory: dalvik.vm.heapgrowthlimit 256m, heapsize 512m with largeHeap, GuestLoaders); this heap also holds the framework
+        // and Robolectric's per-object data (hub ~60 MB live, apps 90-260 MB measured): 2 GB, 4x the largeHeap limit, one value for every JVM as a spare
+        // becomes any app. A 32-bit JVM (l.java, the arm32 runtime) keeps its own default: it may not reserve 2 GB at all
+        long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+        long long quarterMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / 4 / (1 << 20) : 2048;
+        if (l.java.empty()) a.insert(a.begin() + 1, "-XX:MaxHeapSize=" + std::to_string(std::min(quarterMb, 2048LL)) + "m");
+        // (4) the Java heap in transparent huge pages by madvise: the instance's processes take THP only where advised (PR_THP_DISABLE_EXCEPT_ADVISED,
+        // cli/main.cpp), which took them from the heap. Only where the kernel offers THP at all (HotSpot warns on every start otherwise)
+        std::string thp = readFile("/sys/kernel/mm/transparent_hugepage/enabled").value_or("");
+        if (thp.find("[always]") != std::string::npos || thp.find("[madvise]") != std::string::npos) a.insert(a.begin() + 1, "-XX:+UseTransparentHugePages");
+    }
     // HotSpot's libjsig: a native library's fault handler (the native bridge's recovery, an app's own) is chained behind the JVM's, which
     // calls it for faults that are not its own (bionic_translation 0042); a spare-born process gets its route only later, so every JVM has it
     std::string image = getenvOr("APKLAYER_CDS", "") == "off" ? "" : jdkImage(l, ne.java);

@@ -24,8 +24,8 @@ import org.robolectric.shadows.ShadowNetworkInfo;
  * The host's real connectivity for ConnectivityManager and WifiManager: the interface of the default route (/proc/net/route) is the active network, Wi-Fi when it
  * has a wireless directory in sysfs and Ethernet otherwise, none (offline) without a default route; its LinkProperties come from HostLinkProperties. It is
  * the active network, the stand-ins of Robolectric (mobile, Wi-Fi) are removed. The other up interfaces with an address (Wi-Fi beside Ethernet, a VPN's tun, wg)
- * are further networks in getAllNetworks (own capabilities and LinkProperties; never the active one). Changes come from `ip monitor route address link`
- * (events, no polling) and reach registered network callbacks as onAvailable / onCapabilitiesChanged / onLinkPropertiesChanged / onLost.
+ * are further networks in getAllNetworks (own capabilities and LinkProperties; never the active one). Changes come from a NETLINK_ROUTE socket (HostNetlink; `ip monitor route address link`
+ * without it) (events, no polling) and reach registered network callbacks as onAvailable / onCapabilitiesChanged / onLinkPropertiesChanged / onLost.
  */
 final class HostNetwork {
     private HostNetwork() {}
@@ -97,11 +97,15 @@ final class HostNetwork {
 
     static synchronized State current() { return current; }
 
-    static void install(Application app) {
+    static void install(Application app) { install(app, null); }
+
+    /** {@code also}: told of each change after the app's state follows it (the hub's job constraints): one watcher for both. */
+    static void install(Application app, java.util.function.Consumer<State> also) {
         apply(app, read());
         watch(next -> {
             if (hubSend != null) apply(app, next);  // the hub's main thread does not loop
             else new Handler(Looper.getMainLooper()).post(() -> apply(app, next));
+            if (also != null) also.accept(next);
         });
     }
 
@@ -115,6 +119,20 @@ final class HostNetwork {
     static void watch(java.util.function.Consumer<State> changed) {
         // the monitor starts on its own thread: a process launch in the app JVM takes ~1.1 s (measured on Parallels), which was on the start-up path
         Thread thread = new Thread(() -> {
+            HostNetlink netlink = HostNetlink.open(HostNetlink.ROUTE, HostNetlink.ROUTE_GROUPS);  // the kernel's events in this JVM: no `ip monitor` child
+            if (netlink != null) {
+                State seen = read();
+                changed.accept(seen);  // a change while the socket was opening
+                try {
+                    while (netlink.next() != null) {
+                        Thread.sleep(SETTLE_MS);
+                        netlink.drain();
+                        State next = read();
+                        if (!java.util.Objects.equals(seen, next)) changed.accept(seen = next);
+                    }
+                } catch (InterruptedException ended) { /* the JVM ends */ }
+                return;
+            }
             Process monitor;
             try { monitor = new ProcessBuilder(HostProcess.dying("ip", "monitor", "route", "address", "link")).redirectErrorStream(true).start(); }
             catch (IOException noIp) { System.out.println("[apklayer] network: no `ip` tool, the state is read once"); return; }

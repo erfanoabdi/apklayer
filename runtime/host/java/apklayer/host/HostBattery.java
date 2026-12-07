@@ -13,7 +13,7 @@ import org.robolectric.Shadows;
 
 /**
  * The host's power supplies for BatteryManager and the sticky ACTION_BATTERY_CHANGED: the battery and mains entries of /sys/class/power_supply, or "no battery,
- * powered" (what a desktop is) without one. Changes arrive from `udevadm monitor` (events, no polling).
+ * powered" (what a desktop is) without one. Changes arrive as the kernel's uevents (HostNetlink; `udevadm monitor` without it) (events, no polling).
  */
 final class HostBattery {
     private HostBattery() {}
@@ -68,6 +68,12 @@ final class HostBattery {
     private static void watch(Runnable changed, String name) {
         // on its own thread: a process launch in the app JVM takes ~1.1 s, which was on the start-up path
         Thread thread = new Thread(() -> {
+            HostNetlink uevents = HostNetlink.open(HostNetlink.KOBJECT_UEVENT, HostNetlink.UEVENT_KERNEL);  // the kernel's uevents in this JVM: no `udevadm monitor` child
+            if (uevents != null) {
+                changed.run();  // a change while the socket was opening
+                for (String event; (event = uevents.next()) != null; ) if (event.isEmpty() || event.contains("SUBSYSTEM=power_supply")) changed.run();
+                return;
+            }
             Process monitor;
             try { monitor = new ProcessBuilder(HostProcess.dying("udevadm", "monitor", "--udev", "--subsystem-match=power_supply")).redirectErrorStream(true).start(); }
             catch (IOException noUdev) { System.out.println("[apklayer] battery: no udevadm, the state is read once"); return; }
