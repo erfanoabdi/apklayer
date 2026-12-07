@@ -19,6 +19,14 @@ if is_variable('c_bio')
   test('plt-hook', executable('plt-hook-test', 'plt-hook.c', dependencies: [native_dl], export_dynamic: true),
     args: [dl_bio, 'libplt-hook-lib.so'], depends: plt_hook_lib, suite: 'bionic', timeout: 30,
     env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+  # a CommonPool-style queue: no lost wakeup, with one-waiter signals and with 0015's broadcast
+  cond_signal_test = executable('cond-signal-test', 'cond-signal.c', dependencies: [native_dl, native_threads])
+  test('cond-signal', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
+  test('cond-signal-broadcast', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 60)
+  # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
+  dlsym_cache_probe = shared_module('dlsym-cache-probe', 'dlsym-cache-probe.c')
+  test('dlsym-cache', executable('dlsym-cache-test', 'dlsym-cache.c', dependencies: [native_dl], export_dynamic: true),
+    args: [dl_bio, dlsym_cache_probe], depends: dlsym_cache_probe, env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   # bionic code's path functions through the path layer (paths.c, as the shim installs it)
   test('etc-files', executable('etc-files-test', ['etc-files.c', '../../bridge/native/paths.c'], dependencies: [native_dl], c_args: ['-U_FILE_OFFSET_BITS']),
     args: [meson.project_source_root() / 'bridge/native/android-root'], suite: 'bionic', timeout: 30)

@@ -10,6 +10,7 @@ struct wbuf {
     uint64_t *mend, *oend; /* per command: where it ends in the marshalled and in the caller's stream */
     size_t ncmd, ccap;
     int err;
+    bool call; /* a two-way BC_TRANSACTION(_SG): its reply follows within microseconds */
 };
 
 static void wbuf_reset(struct wbuf *w, uint8_t *data, size_t cap)
@@ -20,6 +21,7 @@ static void wbuf_reset(struct wbuf *w, uint8_t *data, size_t cap)
     w->nfds = 0;
     w->ncmd = 0;
     w->err = 0;
+    w->call = false;
 }
 
 static void wbuf_free(struct wbuf *w)
@@ -160,6 +162,7 @@ static int marshal(struct conn *c, const uint8_t *buf, size_t size, struct wbuf 
         case BC_TRANSACTION: case BC_REPLY: case BC_TRANSACTION_SG: case BC_REPLY_SG: {
             struct binder_transaction_data tr;
             memcpy(&tr, p, sizeof tr);
+            if ((cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG) && !(tr.flags & TF_ONE_WAY)) w->call = true;
             marshal_transaction(w, buf + pos, psize, &tr);
         } break;
         case BC_FREE_BUFFER: {

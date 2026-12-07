@@ -92,7 +92,7 @@ void Driver::flush() {
         Reply r;
         r.write_consumed = t->pending.write_consumed;
         if (!readWork(t, r)) {
-            if (availableForProcWork(t)) p->waiting_threads.push_back(t);
+            if (availableForProcWork(t)) p->waiting_threads.push_front(t);  // the kernel's list_add: the latest waiter is picked first (stays hot)
             continue;
         }
         t->waiting = false;
