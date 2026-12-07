@@ -254,7 +254,7 @@ public:
     std::map<std::string, std::string> appScales_;  // render-scale.<package>
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
-    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" / "off" off, else "2"/"3"/"4")
+    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" / "off" off, else "2"/"3"/"4"/"max")
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
     std::function<void()> applied;  // the screenshot mode's event: a refresh begun after the scripted input reached the window
     std::function<void()> previewed;  // and --wait-preview's: the install dialog's preview is shown (or failed)

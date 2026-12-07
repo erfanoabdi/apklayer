@@ -158,11 +158,11 @@ component AppDetail {
                     padding: MaterialStyleMetrics.padding_16;
                     spacing: MaterialStyleMetrics.spacing_8;
                     MaterialText { text: "Frame generation (experimental)"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Inserts blended in-between frames so an app that renders below the screen's refresh rate is shown at a multiple of its frame rate. Whole-frame GLES blend, no motion vectors: moving content can show slight judder or doubling. Uses the GPU; where it cannot, or when pacing is too noisy, the app is shown as before. Off by default. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                    MaterialText { text: "Inserts in-between frames so an app that renders below the screen's refresh rate is shown at a multiple of its frame rate (2x-4x at least, Max: every refresh of the screen). Adds about one frame of the app's latency. Uses the GPU within a budget: a weak GPU gets fewer in-between frames, evenly spaced. Off by default. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "Off", value: "off" }, { label: "2x", value: "2" }, { label: "3x", value: "3" }, { label: "4x", value: "4" }] : HorizontalLayout {
+                        for choice in [{ label: "Off", value: "off" }, { label: "2x", value: "2" }, { label: "3x", value: "3" }, { label: "4x", value: "4" }, { label: "Max", value: "max" }] : HorizontalLayout {
                             if Backend.app-framegen-setting == choice.value : FilledButton { text: choice.label; }
                             if Backend.app-framegen-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("framegen." + root.app.package, choice.value); } }
                         }

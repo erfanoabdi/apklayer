@@ -1,10 +1,12 @@
-/* Frame generation (apklayer patch): the present scheduler of the GLES blend pass (sharpen.c's framegen_render). With a multiplier N (2..4; the per-app
- * setting or APKLAYER_FRAMEGEN) every refresh of the window shows mix(prev, cur, t), t being where that refresh's display time falls between the arrival of
+/* Frame generation (apklayer patch): the present scheduler of the GLES pass (sharpen.c's framegen_render; the picture moves the content along the
+ * pair's motion, sharpen_flow.c). With a multiplier N (2..4, or max: every refresh; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
+ * window shows the picture at t between prev and cur, t being where that refresh's display time falls between the arrival of
  * cur and one app frame later. The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
  * (3.6 refreshes a frame) as well, and nothing is held for a leftover refresh or cut off when the next frame comes early (the stutter of the first,
  * step-count scheduler: 30 fps x4 on 180 Hz showed 1, 1, 1, 3 refreshes). Cost: one app frame of latency, as with every interpolating generator.
  *
- * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1), at least
+ * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1) (a divisor of
+ * it where that is whole: pick_stride), at least
  * 1, counted on the refresh grid. 30 fps on 180 Hz: x4 shows 6 pictures a frame (every refresh), x3 3 (every 2nd), x2 2 (every 3rd); an exact x4 (120 of
  * 180 Hz: 1, 2, 1, 2 refreshes) would judder. Refreshes between new pictures re-commit the one on screen (a damage-only commit, no draw), which keeps the
  * compositor's frame callback coming.
@@ -50,6 +52,7 @@ struct fgwin {
     int n;                    /* the multiplier floor (2..4) */
     int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
     int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
+    long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */
     int rel[16], nrel;        /* pictures to give back once the draw in flight is done (it may still read them) */
     int ow, oh;
     long long last_us;        /* the app's clock: raw arrival of the last frame */
@@ -58,6 +61,8 @@ struct fgwin {
     double app_us;            /* median inter-arrival */
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
+    int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
+    int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
     long long cb_last;        /* the last frame callback (us), for the measured refresh */
@@ -74,7 +79,7 @@ struct fgwin {
     long long f_ms, cycle_ms; /* draw submitted / last step (the watchdog; 0 = idle) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
-    long st_app, st_draw, st_repeat;
+    long st_app, st_draw, st_repeat, st_hold;
     double st_sum, st_sum2, st_max;
 };
 
@@ -93,14 +98,16 @@ static long long mono_us(void)
     return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-/* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2); else 2..4 */
+#define FG_MAX 7              /* the multiplier "max": a new picture every refresh (the GPU budget permitting) */
+
+/* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2); else 2..4, or FG_MAX ("max") */
 static int framegen_n(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("APKLAYER_FRAMEGEN");
-        int n = e ? atoi(e) : 0;
-        v = n < 2 ? 0 : n > 4 ? 4 : n;
+        int n = e ? (!strcmp(e, "max") ? FG_MAX : atoi(e)) : 0;
+        v = n < 2 ? 0 : n > 4 ? FG_MAX : n;
     }
     return v;
 }
@@ -221,6 +228,7 @@ static void latch_off(struct fgwin *fg, int global)
 }
 
 /* the time between new pictures on screen (repeats excluded), logged every 10 s */
+static double margin_us(struct fgwin *fg, double per);
 static void stats_picture(struct fgwin *fg, long long now)
 {
     if (!fg_debug()) return;
@@ -235,9 +243,10 @@ static void stats_picture(struct fgwin *fg, long long now)
     if (now - fg->st_t0 < 10000000) return;
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
-    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, GPU %.2f ms a picture, x%d\n",
-            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, avg, sd, fg->st_max, period_us(fg) / 1000.0, fg->gpu_us / 1000.0, fg->n);
-    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
+    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, %s%d\n",
+            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, avg, sd, fg->st_max, period_us(fg) / 1000.0,
+            margin_us(fg, period_us(fg)) / 1000.0, fg->gpu_us / 1000.0, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
+    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t ms);
@@ -262,6 +271,13 @@ static void commit_step(struct fgwin *fg)
     flush_rel(fg);
     fg->shown = 1; fg->shown_a = fg->f_a; fg->shown_b = fg->f_b; fg->shown_t = fg->f_t;
     stats_picture(fg, mono_us());
+}
+
+/* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most one refresh. A percentile of
+ * the lateness (~1-2 ms less latency) was simulated and dropped: with uneven frame times it let a late frame hold the picture (11 ms gaps). */
+static double margin_us(struct fgwin *fg, double per)
+{
+    return fmin(per, fmax(500.0, 4.0 * fg->jit_us + 1000.0));
 }
 
 /* the display time of a commit made now: the next refresh on the grid (1 ms margin for the draw), and its number */
@@ -294,6 +310,29 @@ static void gpu_budget(struct fgwin *fg, double us)
     }
 }
 
+/* refreshes per new picture for r refreshes per app frame: at least the multiplier n of pictures a frame (FG_MAX: every refresh) and within the
+ * GPU budget's stride. Where r is (nearly) whole the stride divides it, so every app frame gets the same number of evenly spaced pictures: 9
+ * refreshes x4 -> stride 1 (9 pictures), not 2 (4.5: 2, 2, 2, 2, 1 refreshes). The median frame time jitters (+-0.3 refreshes at 20 fps), so the
+ * whole number locks with hysteresis and a new stride waits two app frames: simulated at 20-60 fps on 120-180 Hz with +-1.5 ms arrival jitter,
+ * the stride flipped every few frames before, now a few times a minute at most (30 fps on 144 Hz, r = 4.8, the worst case). */
+static int pick_stride(struct fgwin *fg, double r)
+{
+    int R = (int)floor(r + 0.5);
+    if (!(fg->whole_r && fabs(r - fg->whole_r) < 0.3)) fg->whole_r = R >= 1 && fabs(r - R) < 0.1 ? R : 0;
+    int stride = fg->n >= FG_MAX ? 1 : (int)floor(r / fg->n + 0.1);  /* the largest stride that still gives n pictures a frame */
+    if (stride < 1) stride = 1;
+    if (fg->whole_r) while (stride > 1 && fg->whole_r % stride) stride--;  /* down to a divisor: never fewer than n pictures */
+    if (fg->stride_k && stride != fg->stride_k) {
+        if (++fg->stride_new <= 2 * r) stride = fg->stride_k;
+        else { fg->stride_k = stride; fg->stride_new = 0; }
+    } else { fg->stride_k = stride; fg->stride_new = 0; }
+    if (fg->gpu_stride > stride) {                     /* the GPU budget: fewer pictures, up to a divisor (it has its own hysteresis) */
+        stride = fg->gpu_stride;
+        if (fg->whole_r) { while (stride < fg->whole_r && fg->whole_r % stride) stride++; if (stride > fg->whole_r) stride = fg->whole_r; }
+    }
+    return stride;
+}
+
 /* the picture for the next refresh: draw a new blend, re-commit the one on screen, or (cur on screen, nothing newer) go idle */
 static void step(struct fgwin *fg, long long now)
 {
@@ -305,18 +344,11 @@ static void step(struct fgwin *fg, long long now)
     double disp = next_display(fg, now, &idx);
     int stride = 1;
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
-        double margin = fmin(per, fmax(500.0, 4.0 * fg->jit_us + 1000.0));
+        double margin = margin_us(fg, per);
         double u = (disp - margin - fg->arr_us) / fg->app_us;  /* where the refresh falls: 0..1 between prev and cur, < 0 still between pp and prev */
-        if (u >= 0) { a = fg->prev; t = fmin(1.0, u); }
+        if (u >= 0) { a = fg->prev; t = fmin(1.0, u); if (u > 1.0 && fg_debug()) fg->st_hold++; }
         else { a = fg->pp >= 0 ? fg->pp : fg->prev; b = fg->prev; t = fmax(0.0, 1.0 + u); }
-        stride = (int)floor(fg->app_us / per / fg->n + 0.1);  /* refreshes per new picture (the tolerance: a median of 33.2 ms is still 6 refreshes) */
-        if (stride < 1) stride = 1;
-        if (fg->gpu_stride > stride) {                     /* the GPU budget: fewer pictures, still evenly spaced (a divisor of the refreshes per frame where that is whole) */
-            double r = fg->app_us / per;
-            int R = (int)floor(r + 0.5);
-            stride = fg->gpu_stride;
-            if (R >= 1 && fabs(r - R) < 0.1) { while (stride < R && R % stride) stride++; if (stride > R) stride = R; }
-        }
+        stride = pick_stride(fg, fg->app_us / per);
         if (u >= 0 && fg->pp >= 0) { drop_app(fg, fg->pp); fg->pp = -1; }  /* the timeline has passed pp */
     }
     if (t >= 1.0) a = b;                                   /* one picture alone: no blend */
@@ -338,6 +370,7 @@ static void step(struct fgwin *fg, long long now)
     if (!s) { abort_to_plain(fg, 1); return; }
     fg->s = s;
     int slot = -1, fresh = 0, fence = -1;
+    framegen_set_pair(s, a != b && a >= 0 && a < 16 && b >= 0 && b < 16 ? fg->seqof[a] * 1000003LL + fg->seqof[b] : -1);
     int rc = fg->slots ? framegen_slots_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence)
                        : framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) {                                        /* the neural pass holds the GPU context: the picture on screen once more, no wait */
@@ -402,7 +435,9 @@ static void track(struct fgwin *fg, long long now)
     }
     fg->last_us = now;
     double pred = fg->arr_us + fg->app_us, err = (double)now - pred;
-    if (fg->app_us > 0 && fg->arr_us > 0 && fabs(err) < fg->app_us / 2) { fg->arr_us = pred + err / 4; fg->jit_us = 0.9 * fg->jit_us + 0.1 * fabs(err); }
+    if (fg->app_us > 0 && fg->arr_us > 0 && fabs(err) < fg->app_us / 2) {
+        fg->arr_us = pred + err / 4; fg->jit_us = 0.9 * fg->jit_us + 0.1 * fabs(err);
+    }
     else fg->arr_us = (double)now;
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
 }
@@ -422,7 +457,7 @@ static int want_n(const struct window *w)
 {
     int n = framegen_n();
     if (n < 2) n = w->framegen;                             /* the per-app setting (DMABUF_FRAME flags bits 14-16) */
-    return n < 2 ? 0 : n > 4 ? 4 : n;
+    return n < 2 ? 0 : n > 4 ? FG_MAX : n;
 }
 
 int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
@@ -441,7 +476,8 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
         fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots; fg->gpu_stride = fg->gpu_said = 1;
-        fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
+        if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced)\n", w->title);
+        else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
     }
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);
@@ -469,6 +505,7 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
         fg->prev = -1;
     }
     fg->cur = id;
+    if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
     if (!fg->cb && fg->fence_fd < 0) step(fg, now);        /* idle: start now; otherwise the next refresh takes the new pair */
 }
 

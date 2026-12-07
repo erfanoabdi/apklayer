@@ -25,6 +25,7 @@
 #include "sharpen_cmaa.h"  /* CMAA2 (GLES 3.1 compute) */
 #include "sharpen_temporal.h"  /* the temporal stabiliser (apklayer patch) */
 #include "sharpen_nn.h"  /* the neural upscaler, waifu2x on compute (apklayer patch) */
+#include "sharpen_flow.h"  /* motion-compensated frame generation (apklayer patch) */
 #ifdef HAVE_SHARPEN_VK
 #include "sharpen_vk.h"
 #endif
@@ -66,6 +67,8 @@ struct sharpen {
     GLuint up2d_prog;                             /* EASU reading a GL_TEXTURE_2D: the anti-aliased source (SMAA / CMAA2 run before the upscale) */
     struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
+    struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
+    long long fg_pair;                            /* the pair the next framegen draw belongs to (framegen_set_pair; -1 unknown: no motion) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
     struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
@@ -895,6 +898,24 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     glDisable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glViewport(0, 0, ow, oh);
+    static float ag = -1;
+    if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
+    if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
+        const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
+        s->flow_tried = 1;
+        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(program, program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
+    }
+    if (s->flow && a != b && t > 0.0f && t < 1.0f &&
+        sflow_draw(s->flow, rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_pair, t, ag, ow, oh, o->fbo) == 0) {
+        gpu_end(s);
+        o->busy = 1;
+        o->used = ++s->tick;
+        s->last = k;
+        *slot = k;
+        return 0;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
+    glViewport(0, 0, ow, oh);
     GLuint prog = src_slots ? s->mix2d_prog : s->mix_prog;
     GLenum target = src_slots ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES;
     glUseProgram(prog);
@@ -912,8 +933,6 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     glUniform1i(glGetUniformLocation(prog, "texB"), 1);
     glActiveTexture(GL_TEXTURE0);
     glUniform1f(glGetUniformLocation(prog, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
-    static float ag = -1;
-    if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
     glUniform1f(glGetUniformLocation(prog, "ag"), ag);
     draw();
     gpu_end(s);  /* waited for, or a native fence in s->fence for the async wrapper */
@@ -1031,6 +1050,8 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
     return rc;
 }
 
+void framegen_set_pair(struct sharpen *s, long long pair) { if (s) s->fg_pair = pair; }
+
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
 {
     return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 0);
@@ -1086,6 +1107,7 @@ void sharpen_close(struct sharpen *s)
         close(s->drm_fd);
     }
     free(s->smaa);
+    free(s->flow);  /* its GL objects went with the context */
     cmaa_free(s->cmaa);
     nn_free(s->nn);
     tmpl_free(s->tmpl);

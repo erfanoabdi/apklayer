@@ -105,6 +105,21 @@ int main(int argc, char **argv)
         if (!o2 || sharpen_readback(s, sl, o2 + (size_t)2 * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         out = o2; nseq = 3;
         fprintf(stderr, "framegen raw blend ok\n");
+        if (getenv("SHARPEN_LOOPS")) {  /* a new pair every 6 blends (30 fps at 180 Hz): the motion estimate is in the average */
+            int n = atoi(getenv("SHARPEN_LOOPS"));
+            struct timespec t0, t1;
+            sharpen_slot_release(s, sl);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int i = 0; i < n; i++) {
+                int s2, f3, fc = -1;
+                framegen_set_pair(s, 1000 + i / 6);
+                if (framegen_render_async(s, 0, 1, (float)(i % 6 + 1) / 7.0f, ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+                if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
+                sharpen_slot_release(s, s2);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            fprintf(stderr, "framegen raw timing: %.3f ms per picture (%d pictures, %dx%d)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh);
+        }
     }
     if (fge) {
         float t = (float)atof(fge);

@@ -327,8 +327,8 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
          * bits 1-10 and bit 17 are unused (once render-text, render-aa, render-calm: those settings are gone, anti-aliasing is always CMAA2 ultra) and bits 3-6 too (the mode and the phases) */
         const char *sh = getenv("APKLAYER_RENDER_SHARPNESS");  /* bits 11-13: 1 off, 2 low, 3 medium, 4 high (0: medium) */
         if (sh) filter |= (!strcmp(sh, "off") ? 1 : !strcmp(sh, "low") ? 2 : !strcmp(sh, "medium") ? 3 : !strcmp(sh, "high") ? 4 : 0) << 11;
-        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2..4, 0 off; bridge/shell/framegen.c) */
-        if (fg) { int fn = atoi(fg); if (fn >= 2 && fn <= 4) filter |= fn << 14; }
+        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2..4, 7 max: every refresh; 0 off; bridge/shell/framegen.c) */
+        if (fg) { int fn = !strcmp(fg, "max") ? 7 : atoi(fg); if ((fn >= 2 && fn <= 4) || fn == 7) filter |= fn << 14; }
     } m[20] = filter; }
     m[0] = WINDOW_ID;
     m[1] = slot;
