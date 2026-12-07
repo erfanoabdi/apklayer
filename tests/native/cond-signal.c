@@ -1,7 +1,7 @@
 /* HWUI's CommonPool pattern (frameworks/base/libs/hwui/thread/CommonPool.cpp) through bionic_translation's condition variable: two workers
  * wait on a statically initialized (zeroed) condition, the producer notifies one only when both wait or more than one task is queued, and
  * waits for each burst to finish. A lost wakeup leaves a task queued with both workers asleep: the producer's wait for it times out.
- * Run with APKLAYER_COND_SIGNAL=1 (one waiter per signal) and without (patch 0015's broadcast). */
+ * Run with APKLAYER_COND_SIGNAL=1 (one waiter per signal) and =0 (patch 0015's broadcast). */
 #include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>

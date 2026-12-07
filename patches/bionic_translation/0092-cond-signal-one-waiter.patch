@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH 92/92] apklayer: cond-signal-one-waiter
+
+pthread_cond_signal is glibc's own again (one waiter), as bionic's: 0015 made it a broadcast after HWUI's CommonPool hang (2 of 11
+pendingintents runs on the UTM VM, 2026-10-28), whose cause was not found then and is not reproduced now: the wrapper passes signal
+straight to glibc, no condition object is shared, copied or used after destroy (checked with instrumentation over hundreds of app
+starts), and no unwrapped glibc function is called on a condition. glibc before 2.41 has a real lost wakeup in pthread_cond_signal
+(sourceware BZ #25847, the undo of a stolen signal); there the broadcast stays. APKLAYER_COND_SIGNAL=0 wakes every waiter (as before),
+=1 one waiter on any glibc.
+
+apklayer patch: patch 0092 of patches/bionic_translation.
+---
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -10,6 +10,10 @@
+ #include <errno.h>
+ #include <sys/mman.h>
+ #include <setjmp.h>
++#include <stdio.h>
++#ifdef __GLIBC__
++#include <gnu/libc-version.h>
++#endif
+ 
+ // when __GLIBC__ (or some glibc specific symbol) is not defined, we're assuming musl; can't check to be sure because 🤡
+ 
+@@ -793,13 +797,28 @@
+ 	return pthread_cond_broadcast(cond->glibc);
+ }
+ 
++/* apklayer patch (0092): pthread_cond_signal wakes one waiter (glibc's own), as bionic's does. glibc before 2.41 can lose such a wakeup
++ * (sourceware BZ #25847: a waiter that stole a signal could undo it wrongly; fixed in 2.41), so there it wakes every waiter (0015's broadcast,
++ * which POSIX allows: spurious wakeups). APKLAYER_COND_SIGNAL=0 wakes every waiter, =1 one waiter, whatever the glibc. */
++static int apklayer_cond_one_waiter(void)
++{
++	const char *e = getenv("APKLAYER_COND_SIGNAL");
++	if (e && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
++#ifdef __GLIBC__
++	unsigned major = 0, minor = 0;
++	if (sscanf(gnu_get_libc_version(), "%u.%u", &major, &minor) != 2) return 0;
++	return major > 2 || (major == 2 && minor >= 41);
++#else
++	return 0;
++#endif
++}
++
+ int bionic_pthread_cond_signal(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+ 	INIT_IF_NOT_READY(cond, default_pthread_cond_init);
+-	/* apklayer patch (0015): waking every waiter is the default; APKLAYER_COND_SIGNAL=1 wakes one (glibc's own pthread_cond_signal) */
+ 	static int one_waiter = -1;
+-	if (one_waiter < 0) { const char *e = getenv("APKLAYER_COND_SIGNAL"); one_waiter = e && e[0] == '1'; }
++	if (one_waiter < 0) one_waiter = apklayer_cond_one_waiter();
+ 	return one_waiter ? pthread_cond_signal(cond->glibc) : pthread_cond_broadcast(cond->glibc);
+ }
+ 
