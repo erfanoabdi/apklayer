@@ -28,10 +28,11 @@ static long raw(long nr, long a, long b, long c, long d)
     return real(nr, a, b, c, d, 0L, 0L);
 }
 
+static int host_view_env;  /* APKLAYER_PROC_VIEW=host, read once at load (perf4 paths: a getenv per fd readlink) */
+__attribute__((constructor)) static void proc_task_init(void) { const char *v = getenv("APKLAYER_PROC_VIEW"); host_view_env = v && !strcmp(v, "host"); }
 int apklayer_proc_app_view(void)
 {
-    const char *view = getenv("APKLAYER_PROC_VIEW");
-    return apklayer_own_data_env() && (!view || strcmp(view, "host"));
+    return apklayer_own_data_env() && !host_view_env;
 }
 
 static ssize_t read_small(const char *path, char *out, size_t size)
@@ -45,11 +46,15 @@ static ssize_t read_small(const char *path, char *out, size_t size)
 }
 
 /* btload (an Android program the app started) exports the program's Android path: its exe, and its comm is already the program's. */
-static const char *btload_program(void)
-{
-    const char *const *program = dlsym(RTLD_DEFAULT, "apklayer_btload_program");
-    return program ? *program : NULL;
+static const char *const *btload_symbol(void)
+{   /* apklayer patch (perf4 paths): looked up once (btload's executable exports it from the start); a failed dlsym formats an error message, per comm, stat and cmdline read */
+    static const char *const *program;
+    static int looked;
+    if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) { program = dlsym(RTLD_DEFAULT, "apklayer_btload_program"); __atomic_store_n(&looked, 1, __ATOMIC_RELEASE); }
+    return program;
 }
+static const char *btload_program(void) { const char *const *program = btload_symbol(); return program ? *program : NULL; }
+int apklayer_proc_in_btload(void) { return btload_symbol() != NULL; }  /* proc_view.c */
 
 /* The JVM's own threads under ART's names (an Android 13 app: Signal Catcher, HeapTaskDaemon, ReferenceQueueD, FinalizerDaemon,
  * FinalizerWatchd, Jit thread pool, Profile Saver, Runtime worker, binder:<pid>_<n>); the app's own threads keep theirs. */
@@ -64,6 +69,30 @@ static const struct { const char *host; int exact; const char *android; } jvm_th
     {"Java2D", 0, "Runtime worker"},
 };
 
+/* apklayer patch (perf4 paths): the first string of this process's command line, read from its own argument area (what /proc/self/cmdline reads, and what
+ * proc_title.c rewrites in place): the kernel's read of cmdline copies another mm's pages under its lock, the slowest part of every comm and stat view of the
+ * main thread. The area's bounds (stat fields 48 and 49) are read once; the file itself when they are not known. */
+static ssize_t own_cmdline(char *out, size_t size)
+{
+    static unsigned long start, end;
+    static int state;  /* 0 unknown, 1 known, 2 unreadable */
+    int st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (!st) {
+        char stat[1024];
+        const char *p = read_small("/proc/self/stat", stat, sizeof stat) > 0 ? strrchr(stat, ')') : NULL;
+        unsigned long a = 0, b = 0;
+        for (int field = 2; p && field < 48; field++) p = strchr(p + 1, ' ');  /* p at the space before field 48 */
+        st = p && sscanf(p, " %lu %lu", &a, &b) == 2 && a && b > a ? 1 : 2;
+        start = a; end = b;
+        __atomic_store_n(&state, st, __ATOMIC_RELEASE);
+    }
+    if (st != 1) return read_small("/proc/self/cmdline", out, size);
+    size_t n = end - start < size - 1 ? end - start : size - 1;
+    memcpy(out, (const void *)start, n);
+    out[n] = 0;
+    return (ssize_t)n;
+}
+
 /* The comm an app reads for thread `tid` of this process whose kernel comm is `real` (no newline); out holds 16 bytes. */
 const char *apklayer_proc_thread_name(long tid, const char *real, char *out)
 {
@@ -72,7 +101,7 @@ const char *apklayer_proc_thread_name(long tid, const char *real, char *out)
         if (btload_program()) return real;  /* btload named itself after the program (btload.c) */
         /* the JVM's main thread: the process name ActivityThread set (cmdline, proc_title.c), its last 15 bytes as AndroidRuntime::setArgv0 */
         char cmdline[256];
-        if (read_small("/proc/self/cmdline", cmdline, sizeof cmdline) <= 0 || cmdline[0] == '/' || !cmdline[0]) return real;
+        if (own_cmdline(cmdline, sizeof cmdline) <= 0 || cmdline[0] == '/' || !cmdline[0]) return real;
         size_t n = strlen(cmdline);
         snprintf(out, 16, "%s", n > 15 ? cmdline + n - 15 : cmdline);
         return out;

@@ -28,6 +28,8 @@ endif
 # the path layer's LD_PRELOAD library (bridge/native/paths_preload.c): /storage mapped for the functions glibc does not route through open/stat
 if is_variable('apklayer_preload')
   test('path-layer', executable('path-layer-test', 'path-layer.c'), env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
+  # the layer's cost per call, raw and as an app process: tests/native/path-bench.sh b/tests/native/path-bench <preload>
+  executable('path-bench', 'path-bench.c')
   # the sandbox's file broker as the app's uid (tests/vm/sandbox.sh runs it in `apklayer sandbox-exec`)
   executable('broker-test', 'broker.c')
   # needs its own cgroup scope, as proc-leaks: `systemd-run --user --scope meson test proc-host-tools`; skipped (77) where every process shares one

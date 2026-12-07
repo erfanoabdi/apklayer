@@ -66,8 +66,17 @@ static bool hybris_open(const char *p, void *ra)
     static const char *const roots[] = {"/system/", "/vendor/", "/odm/", "/product/", "/apex/", "/android/"};
     Dl_info i;
     if (!p || p[0] != '/') return false;
-    for (size_t k = 0; k < sizeof roots / sizeof *roots; k++)
-        if (!strncmp(p, roots[k], strlen(roots[k]))) return dladdr(ra, &i) && i.dli_fname && strstr(i.dli_fname, "libhybris");
+    /* apklayer patch (perf4 paths): the caller's verdict kept per thread by its return address (a dladdr per /system call took the loader's lock and walked
+     * every loaded object: 2 us of a 3 us stat); a code address keeps its library while it is loaded, and libhybris is never unloaded */
+    static __thread struct { void *ra; bool hybris; } seen[4];
+    static __thread unsigned next;
+    for (size_t k = 0; k < sizeof roots / sizeof *roots; k++) {
+        if (strncmp(p, roots[k], strlen(roots[k]))) continue;
+        for (int j = 0; j < 4; j++) if (seen[j].ra == ra) return seen[j].hybris;
+        bool hybris = dladdr(ra, &i) && i.dli_fname && strstr(i.dli_fname, "libhybris");
+        seen[next & 3].ra = ra; seen[next & 3].hybris = hybris; next++;
+        return hybris;
+    }
     return false;
 }
 #define MAP(var, p) char *var = (char *)(p); bool var##_alloc = (p) && !hybris_open(var, __builtin_return_address(0)) && apklayer_apply_path_overrides(&var)

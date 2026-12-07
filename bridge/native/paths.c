@@ -1071,6 +1071,18 @@ bool apklayer_apply_path_overrides(char **path)
     return (own && own[0] && from_root(own, path)) || from_root(root(), path);
 }
 
+/* apklayer patch (perf4 paths): whether a file of the Android root exists, by the kernel's faccessat: access() is the preload's wrapper (the whole path layer again on
+ * the root's host path, the binder route and the broker), up to four of them per /system, /vendor or /etc call */
+static int root_has(const char *file)
+{
+    static long (*raw)(long, ...);
+    long (*f)(long, ...) = __atomic_load_n(&raw, __ATOMIC_RELAXED);
+    if (!f) { f = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"); if (!f) f = (long (*)(long, ...))syscall; __atomic_store_n(&raw, f, __ATOMIC_RELAXED); }
+    int saved = errno, r = (int)f(SYS_faccessat, AT_FDCWD, file, F_OK, 0);
+    errno = saved;
+    return r == 0;
+}
+
 static bool from_root(const char *r, char **path)
 {
     const char *p = *path;
@@ -1083,11 +1095,11 @@ static bool from_root(const char *r, char **path)
         for (int t = 0; t < 2 && tries[t]; t++) {
             char *mapped;
             if (asprintf(&mapped, "%s%s%s", r, tries[t], p) < 0) return false;
-            if (access(mapped, F_OK) == 0) { *path = mapped; return true; }
+            if (root_has(mapped)) { *path = mapped; return true; }
             if (!strcmp(prefixes[i], "/data/")) {  /* a file that is yet to be created (keystore2's database and its journal): served when its directory is in the root */
                 char *dir = strdup(mapped), *slash = strrchr(dir, '/');
                 if (slash) *slash = 0;
-                int there = slash && access(dir, F_OK) == 0;
+                int there = slash && root_has(dir);
                 free(dir);
                 if (there) { *path = mapped; return true; }
             }
