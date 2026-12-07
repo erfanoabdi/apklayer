@@ -31,9 +31,9 @@ final class HubServiceBindings {
     private record Key(IBinder connection, ComponentName service) {}
     private static Key key(Binding binding) { return new Key(binding.connection.asBinder(), binding.intent.getComponent()); }
     private final Map<Key, Binding> bindings = new HashMap<>();
-    private final java.util.concurrent.ExecutorService commands = java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task, "hub-service-dispatch"); thread.setDaemon(true); return thread;
-    });
+    // the bind and unbind deliveries, in order per service host (binding.key): a host whose binder threads are all busy (a main thread that hangs in
+    // onBind) holds only the bindings of its own services, not every app's (one thread for all of them did)
+    private final HubSerialQueues commands = new HubSerialQueues("hub-service-dispatch", Integer.MAX_VALUE);
     HubServiceBindings(HubDirectory directory, HubPackages packages) { this.directory = directory; this.packages = packages; }
     boolean bind(HubDirectory.Peer caller, Intent intent, IServiceConnection connection, int flags, String instance) {
         return bind(caller, intent, connection, flags, instance, false);
@@ -71,7 +71,7 @@ final class HubServiceBindings {
             List<Binding> bound = bindings.values().stream().filter(binding -> binding.connection.asBinder().equals(connection)).toList();
             if (bound.isEmpty()) throw new IllegalArgumentException("Service connection is not bound");
             if (bound.stream().anyMatch(binding -> binding.caller.pid() != caller.pid())) throw new SecurityException("Connection belongs to another process");
-            for (Binding binding : bound) { bindings.remove(key(binding)); commands.execute(() -> detach(binding)); }  // unbindService ends every binding of the connection
+            for (Binding binding : bound) { bindings.remove(key(binding)); commands.execute(binding.key, () -> detach(binding)); }  // unbindService ends every binding of the connection
         }
     }
     /** The processes bound (or waiting to be) to a service of this one. */
@@ -87,7 +87,7 @@ final class HubServiceBindings {
             for (Binding binding : List.copyOf(bindings.values())) {
                 if (!pids.contains(binding.caller.pid())) continue;
                 bindings.remove(key(binding));
-                if (binding.target != null && !pids.contains(binding.target.pid())) commands.execute(() -> detach(binding));
+                if (binding.target != null && !pids.contains(binding.target.pid())) commands.execute(binding.key, () -> detach(binding));
             }
         }
     }
@@ -121,7 +121,7 @@ final class HubServiceBindings {
         synchronized (bindings) {
             if (bindings.get(key(binding)) != binding || binding.target != null) return;
             binding.target = target;
-            commands.execute(() -> deliver(binding, target));
+            commands.execute(binding.key, () -> deliver(binding, target));
         }
     }
     private void deliver(Binding binding, HubDirectory.Peer target) {
@@ -158,7 +158,7 @@ final class HubServiceBindings {
                 }
             }
         }
-        for (Binding binding : detached) commands.execute(() -> detach(binding));
+        for (Binding binding : detached) commands.execute(binding.key, () -> detach(binding));
         directory.ensureHost(HubDirectory.key(peer));  // its auto-create bindings (one whose delivery to it failed just before too) get a new host
     }
 }

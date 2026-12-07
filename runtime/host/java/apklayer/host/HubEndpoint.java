@@ -90,6 +90,7 @@ final class HubEndpoint extends Binder {
         }
         if (code == HubProtocol.ENDPOINT_PACKAGE_CHANGED) {
             String pkg = request.readString(); boolean removed = request.readBoolean(); request.enforceNoDataAvail();
+            RemoteProvider.packagesChanged();  // here, before the reply: the package broadcasts go out after it
             main.post(() -> HubClient.current().packageChanged(context, pkg, removed));
             reply.writeNoException(); return true;
         }

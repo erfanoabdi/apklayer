@@ -55,11 +55,49 @@ final class RemoteProvider extends ContentProvider {
 
     /**
      * Every app JVM runs as the same Linux uid, so the provider's own check ("the caller has my uid") always passes: the calling app's grants are checked here, as
-     * ContentProvider.Transport would for another uid (through the hub: it knows permissions other apps declare).
+     * ContentProvider.Transport would for another uid (through the hub: it knows permissions other apps declare). In Transport's order: the permission first
+     * (this app's answer kept, see held), then a uri grant (asked each time: grants come and go with intents).
      */
     private void enforce(String permission, boolean write, Uri uri) {
-        if (permission == null || (uri != null && HubClient.current().uriGranted(uri, write ? 2 : 1)) || HubClient.current().checkPermission(android.os.Process.myPid(), android.os.Process.myUid(), permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        if (permission == null || held(permission) || (uri != null && HubClient.current().uriGranted(uri, write ? 2 : 1))) return;
         throw new SecurityException("Permission Denial: " + (write ? "writing " : "reading ") + authority + " requires " + permission + ", or grantUriPermission()");
+    }
+
+    // Whether this app holds a permission, as the hub answered (each answer was a hub call per query). What the answer depends on: the installed packages
+    // (their declarations and requests: packagesChanged, from the hub's ENDPOINT_PACKAGE_CHANGED before the package broadcasts) and the runtime permission
+    // files (the prompt's answers, the manager's grant and revoke, the end of a one-time grant: their stamp); kept until one of them changes.
+    private static final java.util.Map<String, Boolean> HELD = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong();
+    private static volatile String heldStamp;
+
+    static void packagesChanged() { generation.incrementAndGet(); HELD.clear(); }
+
+    private static boolean held(String permission) {
+        String stamp = permissionFiles();
+        long before = generation.get();
+        if (stamp != null && stamp.equals(heldStamp)) { Boolean known = HELD.get(permission); if (known != null) return known; }
+        boolean answer = HubClient.current().checkPermission(android.os.Process.myPid(), android.os.Process.myUid(), permission) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (stamp == null) return answer;
+        synchronized (HELD) {
+            if (!stamp.equals(heldStamp)) { HELD.clear(); heldStamp = stamp; }
+            if (generation.get() == before && stamp.equals(permissionFiles())) HELD.put(permission, answer);  // nothing changed while the hub answered
+        }
+        return answer;
+    }
+
+    /** Modification time, size and inode of the runtime permission files (HostRuntimePermissions writes each anew); null when they cannot be seen. */
+    private static String permissionFiles() {
+        StringBuilder stamp = new StringBuilder();
+        for (String name : new String[] {HostRuntimePermissions.GRANTED_FILE, HostRuntimePermissions.REVOKED_FILE, HostRuntimePermissions.ONCE_FILE}) {
+            java.nio.file.Path file = HostRuntimePermissions.file(name);
+            if (file == null) return null;
+            try {
+                var a = java.nio.file.Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class);
+                stamp.append(a.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS)).append('/').append(a.size()).append('/').append(a.fileKey()).append(';');
+            } catch (java.nio.file.NoSuchFileException none) { stamp.append("-;"); }
+            catch (java.io.IOException | SecurityException unseen) { return null; }
+        }
+        return stamp.toString();
     }
 
     private synchronized IContentProvider provider(boolean fresh) {

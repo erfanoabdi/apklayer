@@ -40,10 +40,16 @@ final class HubBroadcasts {
     private final List<Intent> sticky = new ArrayList<>();
     private final Map<IBinder, CompletableFuture<Result>> pending = new HashMap<>();
     private final Map<String, CompletableFuture<HubDirectory.Peer>> starting = new HashMap<>();
-    // one queue, in send order: an ordered broadcast holds it while its receivers run, like the foreground queue
+    // As BroadcastQueueModernImpl: the broadcasts are matched in send order on one thread that never waits ("hub-broadcast-queue"), and each delivery goes
+    // to its app's own queue (per package; BroadcastProcessQueue is per process), in that order. An ordered broadcast is a chain of deliveries, each in
+    // its receiver's queue waiting for the one before: a receiver that takes its 10 s, or an app's cold start (20 s), holds only its own app's queue
+    // and the rest of its own ordered broadcast, not every other broadcast of the instance (one queue for all of them did). A receiver still gets
+    // its broadcasts in send order, and an ordered broadcast's receivers still run one after another, by priority.
     private final ExecutorService queue = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "hub-broadcast-queue"); thread.setDaemon(true); return thread;
     });
+    private final HubSerialQueues apps = new HubSerialQueues("hub-broadcast", Integer.MAX_VALUE);
+    private static String app(Target target) { return target.dynamic != null ? target.dynamic.peer.name() : target.manifest.packageName; }
 
     HubBroadcasts(HubDirectory directory, HubPackages packages) { this.directory = directory; this.packages = packages; }
 
@@ -64,7 +70,7 @@ final class HubBroadcasts {
             for (Intent intent : sticky) if (filter.match(null, intent, false, "apklayer-hub") >= 0) matching.add(new Intent(intent));
         }
         if (receiver != null && !matching.isEmpty()) {
-            queue.execute(() -> {
+            apps.execute(caller.name(), () -> {  // ahead of the broadcasts sent from now on to this app
                 for (Intent intent : matching) {
                     try { receiver.performReceive(intent, 0, null, null, false, true, 0); } catch (RemoteException gone) { return; }
                 }
@@ -187,23 +193,50 @@ final class HubBroadcasts {
         List<Target> targets = receivers(sender, intent, required);
         System.out.println("[apklayer-hub] broadcast " + intent.getAction() + " from " + sender.name() + (ordered ? " ordered" : "") + (isSticky ? " sticky" : "") + ": " + targets.size() + " receivers");
         if (ordered) targets.sort(Comparator.comparingInt(Target::priority).reversed()); // stable: registered receivers keep their lead at equal priority
-        int resultCode = code;
-        String resultData = data;
-        Bundle resultExtras = extras;
-        for (Target target : targets) {
-            Intent delivery = new Intent(intent);
-            if (target.manifest != null) delivery.setComponent(new ComponentName(target.manifest.packageName, target.manifest.name));
-            if (!ordered) { deliver(target, delivery, resultCode, resultData, resultExtras, false, isSticky, userId, false); continue; }
-            Result result = deliver(target, delivery, resultCode, resultData, resultExtras, true, isSticky, userId, true);
-            if (result != null) {
-                resultCode = result.code; resultData = result.data; resultExtras = result.extras;
-                if (result.abort && (intent.getFlags() & Intent.FLAG_RECEIVER_NO_ABORT) == 0) break;  // BroadcastRecord: NO_ABORT ignores abortBroadcast
+        Result first = new Result(code, data, extras, false);
+        if (!ordered) {
+            List<CompletableFuture<Void>> delivered = new ArrayList<>();
+            for (Target target : targets) {
+                CompletableFuture<Void> done = new CompletableFuture<>();
+                delivered.add(done);
+                apps.execute(app(target), () -> {
+                    try { deliver(target, delivery(target, intent), code, data, extras, false, isSticky, userId, false); }
+                    finally { done.complete(null); }
+                });
             }
+            if (resultTo != null) CompletableFuture.allOf(delivered.toArray(new CompletableFuture[0])).thenRun(() -> result(sender, intent, resultTo, first, userId));
+            return;
         }
-        if (resultTo != null) {
-            try { IIntentReceiver.Stub.asInterface(resultTo).performReceive(new Intent(intent), resultCode, resultData, resultExtras, false, false, userId); }
+        // the chain: each receiver's delivery waits in its app's queue for the answer of the one before, then passes its own on
+        CompletableFuture<Result> previous = CompletableFuture.completedFuture(first);
+        for (Target target : targets) {
+            CompletableFuture<Result> before = previous, answered = new CompletableFuture<>();
+            apps.execute(app(target), () -> {
+                Result in = before.join();
+                try {
+                    if (in.abort) return;  // aborted: the later receivers are skipped, the result goes to resultTo
+                    Result out = deliver(target, delivery(target, intent), in.code, in.data, in.extras, true, isSticky, userId, true);
+                    // BroadcastRecord: NO_ABORT ignores abortBroadcast; a receiver that did not answer leaves the result as it was
+                    if (out != null) in = new Result(out.code, out.data, out.extras, out.abort && (intent.getFlags() & Intent.FLAG_RECEIVER_NO_ABORT) == 0);
+                } finally { answered.complete(in); }
+            });
+            previous = answered;
+        }
+        if (resultTo != null) previous.thenAccept(last -> result(sender, intent, resultTo, last, userId));
+    }
+
+    private static Intent delivery(Target target, Intent intent) {
+        Intent delivery = new Intent(intent);
+        if (target.manifest != null) delivery.setComponent(new ComponentName(target.manifest.packageName, target.manifest.name));
+        return delivery;
+    }
+
+    /** The final result to the sender's resultTo, in the sender's queue. */
+    private void result(HubDirectory.Peer sender, Intent intent, IBinder resultTo, Result last, int userId) {
+        apps.execute(sender.name(), () -> {
+            try { IIntentReceiver.Stub.asInterface(resultTo).performReceive(new Intent(intent), last.code, last.data, last.extras, false, false, userId); }
             catch (RemoteException gone) { System.out.println("[apklayer-hub] the result receiver of " + intent.getAction() + " is gone"); }
-        }
+        });
     }
 
     /** Delivers to one receiver; when waiting (ordered) returns what it answered, or null when it did not answer in time. */
