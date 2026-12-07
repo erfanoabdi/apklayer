@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07: framegen on a GPU-bound game (Endfield on mp100), HUDs, the measured refresh
+- Endfield on mp100 (Vega 8, 3440x1440 at 100 Hz): a picture took 2-14 ms of GPU time behind the game's work, the budget went to every 3rd-5th refresh and the game fell to 12-18 fps: framegen cost more than it gave. Now framegen ends for the window when, for ~60 fences in a row, not even one in-between picture a frame fits (`FG_STARVE`, logged).
+- Motion pass: a pixel the motion explains worse than standing still (a HUD over a moving world) takes the plain blend. sharpen-test scene with a static HUD strip: HUD error 8.0 -> 5.0 (plain blend 25.5); background and moving square unchanged (11.9, 31.5).
+- The measured refresh is the median of 32 callback intervals (the low quartile read 9.2 ms on mp100's loaded 100 Hz desktop and flipped between 109 and 100 Hz), switching to it past 15% and back within 8%.
+
 ## 2026-12-07: framegen moves the content (motion), a Max setting, even spacing at any frame rate
 - Motion: per pair of app frames the GPU estimates block motion (sharpen_flow.c; 1/8-resolution field from a 1/32 search, symmetric refinement, propagation into flat areas), and every in-between picture moves the content partway along it instead of cross-fading; where the motion does not explain the two frames (uncovered areas) the old blend with the anti-ghost snap takes over. tests/hals/sharpen-test on a synthetic scene (textured background panning 24 px, a textured square moving 80 px), error at the midpoint: background 45.6 -> 11.3, moving square 45.1 -> 30.6 (the rest at its uncovered edges). Cost on the owner's NVIDIA at 3440x1440: 0.25 ms a picture with a new pair every 6 (plain blend 0.16). `APKLAYER_FRAMEGEN_FLOW=0`: the plain blend.
 - `framegen` setting `max` (CLI, manager button "Max"): a new picture every refresh, the GPU budget permitting. On the owner's PC x4 already filled every refresh at 30 fps / 180 Hz.

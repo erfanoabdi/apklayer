@@ -62,6 +62,7 @@ struct fgwin {
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
+    int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen ends for the window */
     int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
@@ -140,10 +141,10 @@ static void measure_refresh(struct fgwin *fg, long long now)
                 double tmp[32];
                 memcpy(tmp, fg->cb_iv, sizeof(double) * (size_t)fg->cb_n);
                 qsort(tmp, (size_t)fg->cb_n, sizeof(double), cmp_d);
-                fg->per_meas = tmp[fg->cb_n / 4];
+                fg->per_meas = tmp[fg->cb_n / 2];  /* the median: the low quartile read 9.2 ms on a loaded 100 Hz desktop (mp100, Endfield) */
                 int mhz = window_refresh_mhz(fg->w);
                 double out = 1e9 / (mhz > 0 ? mhz : 60000);
-                int differs = fabs(fg->per_meas - out) > 0.08 * out;
+                int differs = fabs(fg->per_meas - out) > (fg->per_said ? 0.08 : 0.15) * out;  /* hysteresis: to the measured rate past 15%, back within 8% */
                 if (differs != fg->per_said) {
                     fprintf(stderr, "[shell] %s: framegen: the window is redrawn every %.2f ms (%.1f Hz), its output says %.1f Hz: pacing on the %s\n",
                             fg->w->title, fg->per_meas / 1000.0, 1e6 / fg->per_meas, mhz / 1000.0, differs ? "measured rate" : "output's rate");
@@ -294,6 +295,7 @@ static double next_display(struct fgwin *fg, long long now, long long *idx)
 /* the GPU budget (a weak GPU: Vega 8 at 3440x1440 moves ~60 MB a picture through shared memory): a picture may take a third of a refresh on
  * average; over that the stride grows (fewer pictures, the game keeps the GPU), under a tenth of a refresh per step it shrinks again */
 #define FG_GPU_SHARE 0.33
+#define FG_STARVE 60          /* ~ 2-4 s of fences: the game holds the GPU (Endfield on mp100's Vega 8 fell to 12-18 fps with framegen on), so framegen ends */
 static void gpu_budget(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
@@ -303,6 +305,8 @@ static void gpu_budget(struct fgwin *fg, double us)
     if (want < 1) want = 1;
     if (want > 8) want = 8;
     if (want > fg->gpu_stride || (want < fg->gpu_stride && fg->gpu_us < 0.6 * FG_GPU_SHARE * per * (fg->gpu_stride - 1))) fg->gpu_stride = want;
+    double r = fg->app_us > 0 ? fg->app_us / per : 0;
+    if (r > 0 && r / fg->gpu_stride < 1.5) fg->starve++; else fg->starve = 0;  /* not even one in-between picture a frame fits */
     if (fg->gpu_stride != fg->gpu_said) {
         fprintf(stderr, "[shell] %s: framegen: a picture takes %.2f ms of GPU time: a new one every %d refresh%s\n", fg->w->title, fg->gpu_us / 1000.0,
                 fg->gpu_stride, fg->gpu_stride == 1 ? "" : "es");
@@ -571,6 +575,11 @@ void fgwin_poll(struct window *w)
         if (fg->s) sharpen_render_done(fg->s);
         if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
         commit_step(fg);
+        if (fg->starve >= FG_STARVE) {
+            fprintf(stderr, "[shell] %s: framegen: the GPU has no room for in-between pictures (%.2f ms a picture while the app takes the rest): off for this window, the app keeps the GPU\n",
+                    w->title, fg->gpu_us / 1000.0);
+            latch_off(fg, 0);
+        }
     }
 }
 

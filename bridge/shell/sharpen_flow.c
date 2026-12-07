@@ -12,8 +12,8 @@
  *   4. two propagation passes at 1/8: every texel takes the vector of itself or a 4-neighbour that costs least with a smoothness term (the
  *      distance to the neighbours' vectors), so textureless areas take their surroundings' motion instead of noise.
  * The field is kept as 16 bits a component in an RGBA8 target (hi, lo bytes; the decode is linear, so LINEAR sampling interpolates vectors).
- * Per picture at t: a at x - t D and b at x + (1 - t) D, blended at t; where those two disagree (an occlusion, a miss) the plain blend with the
- * anti-ghost snap takes over (FS_MIX's rule). */
+ * Per picture at t: a at x - t D and b at x + (1 - t) D, blended at t; where those two disagree (an occlusion, a miss), or agree less than a and b
+ * do in place (static content over moving content: a HUD), the plain blend with the anti-ghost snap takes over (FS_MIX's rule). */
 #include "sharpen_flow.h"
 #include <GLES2/gl2ext.h>
 #include <stdlib.h>
@@ -99,7 +99,8 @@ static const char *FS_INTERP =
     "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"  /* the fallback: FS_MIX's blend with the snap */
     "  float d0 = dot(abs(b0 - a0), vec3(0.299, 0.587, 0.114));\n"
     "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"
-    "  float miss = smoothstep(LO, HI, dot(abs(b - a), vec3(0.299, 0.587, 0.114)));\n"
+    "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
+    "  float miss = max(smoothstep(LO, HI, dw), step(d0 + 0.01, dw));\n"  /* the motion explains it worse than standing still (a HUD over a moving world): the plain blend */
     "  gl_FragColor = vec4(mix(w, p, miss), 1.0);\n"
     "}\n";
 
