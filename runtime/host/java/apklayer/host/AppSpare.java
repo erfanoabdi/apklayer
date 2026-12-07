@@ -54,9 +54,9 @@ public final class AppSpare {
     static String[] apply(List<String> lines) {
         if (lines.size() < 2) throw new IllegalStateException("no APK and classes jar in the target");
         for (String option : lines.subList(0, lines.size() - 2)) {
-            int eq = option.indexOf('=');
-            if (!option.startsWith("-D") || eq < 0) throw new IllegalStateException("unexpected JVM option " + option);
-            System.setProperty(option.substring(2, eq), option.substring(eq + 1));
+            if (!option.startsWith("-D") || option.length() < 3) throw new IllegalStateException("unexpected JVM option " + option);
+            int eq = option.indexOf('=');  // -Dname alone is the empty value, as the java launcher takes it
+            System.setProperty(option.substring(2, eq < 0 ? option.length() : eq), eq < 0 ? "" : option.substring(eq + 1));
         }
         return new String[] {lines.get(lines.size() - 2), lines.get(lines.size() - 1)};
     }
