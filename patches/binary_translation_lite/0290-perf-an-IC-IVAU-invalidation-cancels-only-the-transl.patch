@@ -1,0 +1,466 @@
+From ce7b1bca63274bd8b2077b34572ee434cd2b7509 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 18:30:01 +0100
+Subject: [PATCH 290/303] perf: an IC IVAU invalidation cancels only the
+ translations in flight whose span meets the range
+
+apklayer patch (0290). InvalidateGuestRange took AllLock and InvalidateEntriesBeingTranslatedUnsafe() whenever any thread was translating,
+before it looked at the code page/line bitmaps: every flush (Unity: ~20k/s, 5.85 M in Endfield's first 40 s) while anything translated took
+mutex_ + 16 shard locks and threw away every translation in flight process-wide, which were then redone (loading serialized on re-translation).
+
+Now an invalidation records its range in a 128-entry log (under mutex_) and cancels at once only the claims whose start pc or known span
+overlaps it. Every claim notes the log position (inval_seq_, seq_cst, after its translating_count_ RMW and before it reads a guest byte); when
+it completes (SetTranslatedAndUnlock, RevalidateAndUnlock, RestoreLiteAfterFailedGearUpAndUnlock, all under mutex_) it checks the ranges logged
+since against its final span [pc, pc + size) and cancels itself if one overlaps, or if the log wrapped since (the old behaviour). With claims
+in flight and no marked page/line in the range, the call takes only mutex_ (log append, marks read again under it: a publication checks the
+log and marks in one hold of mutex_), not AllLock, and walks nothing. The walk of the all-locks path never meets a kEntryTranslating entry: the
+claims it would visit are the ones cancelled at once.
+Same guarantee as for published regions: a region depends on [pc, pc + guest_size) (far leaves are inlined only from read-only pages, as
+before; scans past the end only steer tiering).
+Telemetry: inval_locked= (calls answered under mutex_ only), inval_cancel= (claims cancelled, at once or at completion).
+Switch: BERBERIS_INVAL_TRANSLATING=all (berberis.inval_translating=all) restores the cancel-everything behaviour.
+RISK: medium (concurrency of the cache). TEST: TranslationCacheTest: 4 new tests (span reaching the range, log overflow, published range with
+claims in and out of it under both settings, invalidation before the claim); InvalidateTranslating, InvalidateTranslatingOutOfRange and
+ShardedInvalidateAcrossShards now expect the claim outside the range to survive.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ base/include/berberis/base/telemetry.h        |  2 +
+ runtime_primitives/Android.bp                 |  1 +
+ .../runtime_primitives/translation_cache.h    | 33 ++++++-
+ runtime_primitives/telemetry.cc               |  3 +-
+ runtime_primitives/translation_cache.cc       | 39 ++++++--
+ .../translation_cache_claims.cc               | 91 +++++++++++++++++++
+ runtime_primitives/translation_cache_test.cc  | 84 +++++++++++++++--
+ 7 files changed, 235 insertions(+), 18 deletions(-)
+ create mode 100644 runtime_primitives/translation_cache_claims.cc
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index da40867e..138db3cb 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -48,6 +48,8 @@ enum Counter : unsigned {
+   kTcGlobalHoldNs,   // total ns mutex_ was held by publication/invalidation (PcLock global, AllLock)
+   kTcGlobalHoldMaxNs,// longest single hold
+   kTcGlobalHolds,    // number of such holds
++  kInvalLocked,      // apklayer patch (0290): InvalidateGuestRange calls that took only mutex_ (claims in flight, nothing published in range)
++  kInvalCancel,      // apklayer patch (0290): claims in flight cancelled by an invalidation (at once or when they completed)
+   kNumCounters,
+ };
+ 
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index b34b78c9..166c5e84 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -62,6 +62,7 @@ cc_library_static {
+         "telemetry.cc",  // apklayer patch (0176)
+         "telemetry_perf_map.cc",  // apklayer patch (0210b)
+         "translation_cache.cc",
++        "translation_cache_claims.cc",  // apklayer patch (0290)
+         "virtual_guest_call_frame.cc",
+     ],
+     header_libs: [
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 4810a6c4..cd8ff19b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -31,6 +31,14 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (0290): BERBERIS_INVAL_TRANSLATING=all (berberis.inval_translating=all): every invalidation cancels every translation in flight
++// (the old behaviour); default: only those whose span overlaps the range. The override is for tests (-1: none, 0: range, 1: all).
++inline std::atomic<int>& InvalAllTranslatingTestOverride() {
++  static std::atomic<int> value{-1};
++  return value;
++}
++[[nodiscard]] bool InvalAllTranslatingEnabled();
++
+ // Translated code entry.
+ // ATTENTION: associated guest pc and host code pointer never change!
+ // TODO(b/232598137): consider making TranslationCache-internal!
+@@ -360,6 +368,29 @@ class TranslationCache {
+ 
+   void InvalidateEntriesBeingTranslatedUnsafe();
+ 
++  // apklayer patch (0290): an invalidation no longer cancels every translation in flight. It records its range in a small log (inval_log_, under
++  // mutex_) and cancels at once only the claims whose start or known span overlaps it; every other claim checks the log for its final span when it
++  // completes (publication, revalidation, lite restore: all under mutex_), so a translation that read bytes of a range flushed meanwhile is still
++  // discarded. A claim reads inval_seq_ (seq_cst, after its translating_count_ RMW) before it reads any guest byte: an invalidation it does not see in
++  // the log was ordered before that load, so the bytes it read are the new ones. Log overflow since a claim = treated as overlapping (old behaviour).
++  // BERBERIS_INVAL_TRANSLATING=all (berberis.inval_translating=all): every invalidation cancels every claim again (the old code).
++  struct TranslatingClaim {
++    GuestAddr pc;
++    uint64_t seq;  // inval_seq_ when the claim was made
++  };
++  void LogInvalidationUnsafe(GuestAddr start, GuestAddr end);  // mutex_
++  void CancelTranslatingUnsafe(GuestCodeEntry* entry);  // mutex_ and the entry's shard; the entry is in its shard's translating map
++  void CancelTranslatingInRangeUnsafe(GuestAddr start, GuestAddr end);  // mutex_ and every shard
++  // mutex_ and the shard of pc: cancels the claim of `entry` (still kEntryTranslating) when [pc, pc + size) met an invalidation since the claim.
++  void CancelIfInvalidatedSinceClaimUnsafe(GuestAddr pc, GuestCodeEntry* entry, uint32_t size);
++  static constexpr size_t kInvalLogSize = 128;
++  struct InvalRange {
++    GuestAddr start;
++    GuestAddr end;
++  };
++  InvalRange inval_log_[kInvalLogSize] = {};  // written under mutex_
++  std::atomic<uint64_t> inval_seq_{0};  // number of logged invalidations (written under mutex_, read by claims without it)
++
+   // apklayer patch (0196): marks the (sticky, hashed) pages of [pc, pc + size) as ever covered by an entry; InvalidateGuestRange skips
+   // everything (mutex, map walk) when no page of its range is marked and nothing is being translated. Lock free.
+   void MarkCodePages(GuestAddr pc, size_t size);
+@@ -398,7 +429,7 @@ class TranslationCache {
+   struct alignas(64) Shard {
+     std::mutex mutex;
+     // Entries of this shard that are in Translating state. These will also be in guest_entries.
+-    ForeverSet<GuestCodeEntry*> translating;
++    ForeverMap<GuestCodeEntry*, TranslatingClaim> translating;  // apklayer patch (0290): with the claim's pc and log position
+     // Guest code entries for the guest PCs of this shard ever looked up.
+     ForeverMap<GuestAddr, GuestCodeEntry> guest_entries;
+   };
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index dbbe10dd..4dea3bdd 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -225,7 +225,8 @@ void LogLine(const char* tag = "berberis-telemetry") {
+   //   tc_wait=global/shard  lock acquisitions that found the lock held;  tc_hold=n/total_ms/max_us  holds of TranslationCache::mutex_
+   //   tr_*, pred_*  tiering policy (0147) and heavy predictor (0199), see tiering_policy.cc
+   //   thr=<threads that translated>/main:<pct of regions>%:<ms>/top:<tid>:<pct of regions>%:<ms>  (ms only with berberis.telemetry=detail)
+-  w->Add(" inval_fast=%lu", (unsigned long)C(kInvalFast));
++  //   inval_locked/inval_cancel  (0290) calls that took mutex_ only (claims in flight, nothing published there) / claims cancelled by an invalidation
++  w->Add(" inval_fast=%lu inval_locked=%lu inval_cancel=%lu", (unsigned long)C(kInvalFast), (unsigned long)C(kInvalLocked), (unsigned long)C(kInvalCancel));
+   {
+     // apklayer patch (deadcopies): lite copies replaced by a gear-up (dead code in the default pool): count, KB, KB of whole pages advised MADV_COLD.
+     const DeadCopyStats& dc = GetDeadCopyStats();
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 5beb3639..56461157 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -282,11 +282,13 @@ void TranslationCache::LockForTranslationUnsafe(GuestAddr entry_pc, GuestCodeEnt
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+ 
+-  bool inserted = ShardOf(entry_pc).translating.insert(entry).second;
+-  CHECK(inserted);
++  auto inserted = ShardOf(entry_pc).translating.emplace(entry, TranslatingClaim{entry_pc, 0});
++  CHECK(inserted.second);
+   // apklayer patch (0196): seq_cst RMW before the translating thread reads any guest byte (pairs with the fence in InvalidateGuestRange).
+   // Held: the shard of entry_pc (claim path) or mutex_ + shard; the counter itself is lock free.
+   translating_count_.fetch_add(1, std::memory_order_seq_cst);
++  // apklayer patch (0290): after the count, before any guest byte (see TranslatingClaim). Written under the shard; read under mutex_ + that shard.
++  inserted.first->second.seq = inval_seq_.load(std::memory_order_seq_cst);
+ }
+ 
+ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+@@ -302,6 +304,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   RegionChainsDrainScope chain_drain_scope;  // apklayer patch (publish lock): first = destroyed last, after the cache lock is released
+   DenseGrowKickScope dense_grow_kick_scope{this};  // apklayer patch (publish lock)
+   PcLock lock(this, pc, /* global */ true);  // apklayer patch (0207): mutex_ (mirrors are single writer) and the shard of pc
++  CancelIfInvalidatedSinceClaimUnsafe(pc, entry, guest_size);  // apklayer patch (0290): before anything reads the slot state
+   // apklayer patch (0118): runs on every return below, still under mutex_ (destroyed before `lock`): mirrors the real slot into the low table.
+   LowSlotPublishScope low_slot_scope(
+       pc,
+@@ -377,6 +380,7 @@ void TranslationCache::AbandonTranslationAndUnlock(GuestAddr pc, GuestCodeEntry*
+ // apklayer patch (captests): see the declaration.
+ void TranslationCache::RestoreLiteAfterFailedGearUpAndUnlock(GuestAddr pc, GuestCodeEntry* entry, HostCodeAddr lite_code) {
+   PcLock lock(this, pc, /* global */ true);
++  CancelIfInvalidatedSinceClaimUnsafe(pc, entry, entry->guest_size);  // apklayer patch (0290): the lite copy covers its old span
+   auto current = entry->host_code->load();
+   if (current == kEntryTranslating) {
+     size_t num_erased = ShardOf(pc).translating.erase(entry);
+@@ -560,7 +564,7 @@ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+   // apklayer patch (0207): the caller holds mutex_ and every shard.
+   for (auto& shard : shards_) {
+-    for (GuestCodeEntry* entry : shard.translating) {
++    for (auto& [entry, claim] : shard.translating) {
+       CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+       CHECK_EQ(entry->host_code->load(), kEntryTranslating);
+       entry->host_code->store(kEntryInvalidating);
+@@ -730,6 +734,7 @@ void TranslationCache::DropStale(GuestAddr pc, HostCodeAddr code) {
+ // the shard is held), and fast-path readers never look at the map.
+ bool TranslationCache::RevalidateAndUnlock(GuestAddr pc, GuestCodeEntry* entry, const StaleRegion& stale) {
+   PcLock lock(this, pc, /* global */ true);
++  CancelIfInvalidatedSinceClaimUnsafe(pc, entry, stale.guest_size);  // apklayer patch (0290): the parked code covers the stale span
+   auto& entries = ShardOf(pc).guest_entries;
+   auto sit = entries.find(pc | kStaleTag);
+   if (sit == entries.end() || sit->second.parked_code != stale.host_code || entry->host_code->load() != kEntryTranslating) {
+@@ -770,7 +775,16 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+     // then uncounts). Sharding (0207) does not change it: claims bump the counter under their shard lock before reading bytes, publications mark under
+     // mutex_ + shard before the slot shows code.
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+-    if (translating_count_.load(std::memory_order_seq_cst) == 0 && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
++    const bool in_flight = translating_count_.load(std::memory_order_seq_cst) != 0;
++    // apklayer patch (0290): claims in flight no longer force the all-locks path. The range goes to the log under mutex_, and the marks are read
++    // again under it: a publication checks the log and marks its pages in one hold of mutex_, so either it marked before this lock (seen here: full
++    // path below) or it checks the log after it (and cancels itself if its span overlaps).
++    std::unique_lock<std::mutex> logged;
++    if (in_flight && !InvalAllTranslatingEnabled() && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
++      logged = std::unique_lock<std::mutex>(mutex_);
++      LogInvalidationUnsafe(start, end);
++    }
++    if ((!in_flight || logged.owns_lock()) && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
+       // Nothing ever translated, wrapped or looked up here, nothing in flight: no entry, slot or mirror can overlap. The leaf registries that
+       // are not tied to entries still see the call (they take their own locks only).
+       // apklayer patch (r11 signals): the chain registry and the low slot table only hold objects that marked their pages and lines before they were
+@@ -783,9 +797,12 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+       NegativeCache::GetInstance()->OnInvalidated(start, end);
+       HostCallCache::GetInstance()->OnInvalidated(start, end);
+       telemetry::Add(telemetry::kInvalidations);
+-      telemetry::Add(telemetry::kInvalFast);  // apklayer patch (0210b)
++      telemetry::Add(logged.owns_lock() ? telemetry::kInvalLocked : telemetry::kInvalFast);  // apklayer patch (0210b, 0290)
+       return false;
+     }
++    if (logged.owns_lock()) {
++      logged.unlock();  // a publication marked meanwhile: the full path (AllLock takes mutex_ again; the range is logged once more, harmless)
++    }
+   }
+   // apklayer patch (0207): mutex_ and all shards from the start, so no claim or publication interleaves with the invalidation (as with the single lock).
+   CodeEpochDeferredScope epoch_scope;  // apklayer patch (quiescence): runs after the lock and the chain scope
+@@ -805,7 +822,14 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+   // Translating entries that come after the end of the region being invalidated. But whether this
+   // would be beneficial is unclear and unlikely, and furthermore we may change the "linear" aspect
+   // later e.g. to follow static jumps.
+-  InvalidateEntriesBeingTranslatedUnsafe();
++  // apklayer patch (0290): only the claims that overlap [start, end) by their start or known span now (all of them with
++  // BERBERIS_INVAL_TRANSLATING=all); the others check the log when they complete. The walk below then never meets a kEntryTranslating entry.
++  LogInvalidationUnsafe(start, end);
++  if (InvalAllTranslatingEnabled()) {
++    InvalidateEntriesBeingTranslatedUnsafe();
++  } else {
++    CancelTranslatingInRangeUnsafe(start, end);
++  }
+ 
+   // Tracks whether we invalidated any entry that a running thread might still be
+   // executing (already-translated or being-wrapped). Only then must the caller
+@@ -822,7 +846,8 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end, bool
+   // table), and every placeholder AddUnsafe inserted, marked its pages (sticky bitmap, 0196) before the slot changed: AddUnsafe, SetTranslatedAndUnlock,
+   // PublishGearUp (0171 hot relocation and the 0185 mirror go through it), RevalidateAndUnlock, the wrap path (AddUnsafe), and no other site stores code
+   // into a slot. An entry overlapping [start, end) shares a marked page with it, so no marked page = nothing to visit. Evaluated with every lock held (no
+-  // mark can appear meanwhile). Entries being translated were already switched to kEntryInvalidating above (all that the walk would do to them).
++  // mark can appear meanwhile). Entries being translated that overlap were already switched to kEntryInvalidating above (all that the walk would do to
++  // them); the others are not visited (their span does not reach the range).
+   if (RevalidateEnabled() && (!AnyCodePage(start, end) || !AnyCodeLine(start, end))) {
+     return false;
+   }
+diff --git a/runtime_primitives/translation_cache_claims.cc b/runtime_primitives/translation_cache_claims.cc
+new file mode 100644
+index 00000000..df21efdb
+--- /dev/null
++++ b/runtime_primitives/translation_cache_claims.cc
+@@ -0,0 +1,91 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0290): range-aware cancellation of the translations in flight (see TranslatingClaim in translation_cache.h).
++
++#include <cstring>
++
++#include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/base/telemetry.h"
++#include "berberis/runtime_library/runtime_library.h"  // kEntry*
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++bool InvalAllTranslatingEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_INVAL_TRANSLATING", "berberis.inval_translating");
++    return config.get() != nullptr && strcmp(config.get(), "all") == 0;
++  }();
++  const int override_value = InvalAllTranslatingTestOverride().load(std::memory_order_relaxed);
++  return override_value < 0 ? configured : override_value != 0;
++}
++
++void TranslationCache::LogInvalidationUnsafe(GuestAddr start, GuestAddr end) {
++  const uint64_t seq = inval_seq_.load(std::memory_order_relaxed);  // only written under mutex_, which is held
++  inval_log_[seq % kInvalLogSize] = {start, end};
++  inval_seq_.store(seq + 1, std::memory_order_seq_cst);  // a claim that loads seq + 1 or more reads the bytes stored before this call
++}
++
++void TranslationCache::CancelTranslatingUnsafe(GuestCodeEntry* entry) {
++  // The same transition as InvalidateEntriesBeingTranslatedUnsafe, for one entry; the caller erases it from the translating map.
++  CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++  CHECK_EQ(entry->host_code->load(), kEntryTranslating);
++  entry->host_code->store(kEntryInvalidating);
++  entry->host_size = 0;
++  translating_count_.fetch_sub(1, std::memory_order_seq_cst);
++  telemetry::Add(telemetry::kInvalCancel);
++}
++
++void TranslationCache::CancelTranslatingInRangeUnsafe(GuestAddr start, GuestAddr end) {
++  for (auto& shard : shards_) {
++    for (auto it = shard.translating.begin(); it != shard.translating.end();) {
++      GuestCodeEntry* entry = it->first;
++      const GuestAddr pc = it->second.pc;
++      // The span the walk of InvalidateGuestRange would test (guest_size > 0 always); a fresh claim covers [pc, pc + 1).
++      if (pc < end && pc + entry->guest_size > start) {
++        CancelTranslatingUnsafe(entry);
++        it = shard.translating.erase(it);
++      } else {
++        ++it;
++      }
++    }
++  }
++}
++
++void TranslationCache::CancelIfInvalidatedSinceClaimUnsafe(GuestAddr pc, GuestCodeEntry* entry, uint32_t size) {
++  if (entry->host_code->load() != kEntryTranslating) {
++    return;  // cancelled already (or not a claim)
++  }
++  auto& translating = ShardOf(pc).translating;
++  auto it = translating.find(entry);
++  CHECK(it != translating.end());
++  const uint64_t now = inval_seq_.load(std::memory_order_relaxed);  // mutex_ is held: no writer
++  const uint64_t since = it->second.seq;
++  const GuestAddr end = pc + (size == 0 ? 1 : size);
++  bool overlaps = now - since > kInvalLogSize;  // entries lost: assume the worst
++  for (uint64_t s = since; !overlaps && s < now; s++) {
++    const InvalRange& r = inval_log_[s % kInvalLogSize];
++    overlaps = r.start < end && pc < r.end;
++  }
++  if (overlaps) {
++    CancelTranslatingUnsafe(entry);
++    translating.erase(it);
++  }
++}
++
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 72986ca9..09746322 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -273,7 +273,9 @@ TEST(TranslationCacheTest, InvalidateTranslating) {
+   ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
+ 
+   tc.InvalidateGuestRange(kGuestPC, kGuestPC + 1);
+-  ASSERT_EQ(kEntryInvalidating, tc.GetHostCodePtr(kGuestPC)->load());
++  // apklayer patch (0290): with nothing published in the range only the log sees it; the claim is cancelled when it completes.
++  HostCodeAddr state = tc.GetHostCodePtr(kGuestPC)->load();
++  ASSERT_TRUE(state == kEntryInvalidating || state == kEntryTranslating);
+   entry = tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC);
+   ASSERT_TRUE(entry);
+   ASSERT_EQ(entry->kind, GuestCodeEntry::Kind::kUnderProcessing);
+@@ -292,14 +294,78 @@ TEST(TranslationCacheTest, InvalidateTranslatingOutOfRange) {
+   ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
+ 
+   // Invalidate range that does *not* contain translating address.
+-  // The entry should still be invalidated, as translated region is only known after translation,
+-  // and it might overlap with the invalidated range.
++  // apklayer patch (0290): the translated region is only known after translation, so the claim stays and its final span is checked against the
++  // ranges invalidated meanwhile: a region that ends before the range is published.
+   tc.InvalidateGuestRange(kGuestPC + 100, kGuestPC + 101);
+-  ASSERT_EQ(kEntryInvalidating, tc.GetHostCodePtr(kGuestPC)->load());
++  ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
+ 
+   tc.SetTranslatedAndUnlock(
+       kGuestPC, entry, 1, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 4});
+-  ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC)->load());
++}
++
++bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr host_code);
++
++// apklayer patch (0290): a claim whose final span reaches a range invalidated while it translated is discarded at the publication.
++TEST(TranslationCacheTest, InvalidateTranslatingSpanReachingTheRange) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  tc.InvalidateGuestRange(kGuestPC + 100, kGuestPC + 104);
++  ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 128, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++  EXPECT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
++  EXPECT_FALSE(tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC));
++  EXPECT_TRUE(Translate(&tc, kGuestPC, 128, kHostCodeStub));  // free for a new translation, which the old range does not affect
++  EXPECT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC)->load());
++}
++
++// apklayer patch (0290): more invalidations than the log holds since the claim: the claim is discarded whatever its span (the old behaviour).
++TEST(TranslationCacheTest, InvalidateTranslatingLogOverflowDiscards) {
++  TranslationCache tc;
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  for (GuestAddr i = 0; i < 1000; i++) {
++    tc.InvalidateGuestRange(kGuestPC + 0x10000 + i * 64, kGuestPC + 0x10000 + i * 64 + 64);
++  }
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++  EXPECT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
++}
++
++// apklayer patch (0290): a published region in the range forces the all-locks path; a claim that overlaps by its start pc is cancelled at once there,
++// one that does not stays; BERBERIS_INVAL_TRANSLATING=all cancels both (old behaviour).
++TEST(TranslationCacheTest, InvalidatePublishedRangeCancelsOnlyOverlappingClaims) {
++  for (int all = 0; all <= 1; all++) {
++    InvalAllTranslatingTestOverride().store(all);
++    TranslationCache tc;
++    ASSERT_TRUE(Translate(&tc, kGuestPC, 64, kHostCodeStub));
++    GuestCodeEntry* inside = tc.AddAndLockForTranslation(kGuestPC + 64, 0);
++    GuestCodeEntry* outside = tc.AddAndLockForTranslation(kGuestPC + 0x1000, 0);
++    ASSERT_TRUE(inside && outside);
++    EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 128));
++    EXPECT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
++    EXPECT_EQ(kEntryInvalidating, tc.GetHostCodePtr(kGuestPC + 64)->load());
++    EXPECT_EQ(all ? kEntryInvalidating : kEntryTranslating, tc.GetHostCodePtr(kGuestPC + 0x1000)->load());
++    tc.SetTranslatedAndUnlock(kGuestPC + 64, inside, 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++    tc.SetTranslatedAndUnlock(kGuestPC + 0x1000, outside, 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++    EXPECT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC + 64)->load());
++    EXPECT_EQ(all ? kEntryNotTranslated : kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0x1000)->load());
++  }
++  InvalAllTranslatingTestOverride().store(-1);
++}
++
++// apklayer patch (0290): a range invalidated before the claim does not affect it.
++TEST(TranslationCacheTest, InvalidationBeforeClaimDoesNotCancel) {
++  TranslationCache tc;
++  GuestCodeEntry* other = tc.AddAndLockForTranslation(kGuestPC + 0x2000, 0);  // keeps a claim in flight (the log is written)
++  ASSERT_TRUE(other);
++  tc.InvalidateGuestRange(kGuestPC, kGuestPC + 64);
++  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kGuestPC, 0);
++  ASSERT_TRUE(entry);
++  tc.SetTranslatedAndUnlock(kGuestPC, entry, 64, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++  EXPECT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC)->load());
++  tc.SetTranslatedAndUnlock(kGuestPC + 0x2000, other, 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++  EXPECT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0x2000)->load());
+ }
+ 
+ bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr host_code) {
+@@ -606,7 +672,8 @@ TEST(TranslationCacheTest, ShardedClaimSingleFlight) {
+   EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryTranslating);
+ }
+ 
+-// Entries in different shards, invalidated by one range spanning all of them; a region being translated in another shard is dropped too.
++// Entries in different shards, invalidated by one range spanning all of them; a region being translated in another shard and outside the range
++// survives (apklayer patch 0290: it was dropped too before).
+ TEST(TranslationCacheTest, ShardedInvalidateAcrossShards) {
+   TranslationCache tc;
+   for (GuestAddr pc = kGuestPC; pc < kGuestPC + 4 * 40; pc += 4) {
+@@ -620,10 +687,9 @@ TEST(TranslationCacheTest, ShardedInvalidateAcrossShards) {
+     EXPECT_EQ(tc.GetHostCodePtr(pc)->load(), kEntryNotTranslated);
+     EXPECT_EQ(tc.LookupGuestCodeEntryUnsafeForTesting(pc), nullptr);
+   }
+-  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kEntryInvalidating);
++  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kEntryTranslating);
+   tc.SetTranslatedAndUnlock(translating_pc, entry, 4, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 4});
+-  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kEntryNotTranslated);
+-  EXPECT_EQ(tc.SlowLookupGuestCodeEntryPCByHostPC(AsHostCode(kHostCodeStub)), 0u);
++  EXPECT_EQ(tc.GetHostCodePtr(translating_pc)->load(), kHostCodeStub);
+ }
+ 
+ // apklayer patch (0196)
+-- 
+2.34.1
+

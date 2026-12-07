@@ -1,0 +1,65 @@
+From 152e6c2e4d45dbab760160861580164eda072b3f Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 6 Dec 2026 18:51:17 +0100
+Subject: [PATCH 292/303] fix: the guest content hash folds with rotations; a
+ change in the top 13 bits of a chunk's 7th word left it unchanged
+
+GuestChunkHash combined the four lanes with `(h1 >> 17)` and `(h2 << 13)`. A change in
+w[6] reaches h2 only through a XOR after the rotation and one multiply by an odd constant,
+so a flip in bit k changes bits k..63 of h2 only; for k >= 51 the left shift drops all of
+them. 13 of the 512 single-bit changes of a chunk (bits 19-31 of the instruction at offset
+52: opcode bits) left the hash equal, so RevalidateAndUnlock could republish a stale region
+after such a rewrite. Rotations keep every bit: 0 of 512 undetected.
+
+GuestContentHashTest.ChangesWithEveryByteAndSnapshotDetectsStores caught it (byte 247)
+once 0291 put the test into berberis_arm64_host_tests. New test: every single-bit flip.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../runtime_primitives/guest_content_hash.h         |  5 ++++-
+ runtime_primitives/translation_cache_test.cc        | 13 +++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h b/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
+index bac7f03f..0d56f12d 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/guest_content_hash.h
+@@ -91,7 +91,10 @@ inline uint64_t GuestChunkHash(const uint8_t* p) {
+   h1 *= 0x9fb21c651e98df25ull;
+   h2 *= 0x9fb21c651e98df25ull;
+   h3 *= 0x9fb21c651e98df25ull;
+-  uint64_t h = (h0 ^ (h1 >> 17)) + ((h2 << 13) ^ h3);
++  // apklayer patch (0292): rotations, not shifts: `h2 << 13` dropped the top 13 bits of h2, and a change in the top 13 bits of w[6] (bits 19-31 of
++  // the instruction at offset 52 of every 64-byte chunk: opcode bits) reaches h2 only in those bits, so it left the hash unchanged and a
++  // rewritten instruction there could revalidate a stale region (GuestContentHashTest found it once the test ran in the arm64 binary).
++  uint64_t h = (h0 ^ ((h1 >> 17) | (h1 << 47))) + (((h2 << 13) | (h2 >> 51)) ^ h3);
+   h ^= h >> 32;
+   h *= 0xd6e8feb86659fd93ull;
+   return h ^ (h >> 29);
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 09746322..c7f929d0 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -772,6 +772,19 @@ TEST(GuestContentHashTest, ChangesWithEveryByteAndSnapshotDetectsStores) {
+ }
+ 
+ 
++// apklayer patch (0292): every single-bit change of a 64-byte chunk changes its hash (the shifted fold lost 13 bits of the 7th word).
++TEST(GuestContentHashTest, EverySingleBitFlipOfAChunkChangesTheHash) {
++  alignas(64) uint8_t code[64];
++  for (size_t i = 0; i < sizeof(code); i++) code[i] = static_cast<uint8_t>(i * 7);
++  const uint64_t h = GuestChunkHash(code);
++  for (unsigned bit = 0; bit < 512; bit++) {
++    code[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
++    EXPECT_NE(GuestChunkHash(code), h) << bit;
++    code[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
++  }
++}
++
++
+ // apklayer patch (r11 signals): the 64-byte line map. A range on a marked 4 KB page but on no marked line must neither visit an entry nor ask for a flush;
+ // a range that touches any covered line (first, middle, last) must still invalidate the whole region. Same answers with the map off.
+ TEST(TranslationCacheTest, LineMapSkipsUnmarkedLinesOfMarkedPage) {
+-- 
+2.34.1
+

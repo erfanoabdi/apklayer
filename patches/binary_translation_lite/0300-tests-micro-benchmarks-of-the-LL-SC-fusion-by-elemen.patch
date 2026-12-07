@@ -1,0 +1,168 @@
+From 3a5ac698549f6d6b002800c95c68e494866b8f46 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 22:56:48 +0100
+Subject: [PATCH 300/303] tests: micro-benchmarks of the LL/SC fusion,
+ by-element FMLA mapping and XMM lending (disabled by default)
+
+apklayer patch (0300). lite_bench_tests.cc: DISABLED_ tests that translate one guest loop
+once and run it 20M times with the change on and off, printing ns per iteration
+(--gtest_also_run_disabled_tests --gtest_filter='Arm64LiteBench.*'):
+LlscSubsRelease (0294), LlscTryLock (0294), FmlaByElement (0295), FmlsLending (0295).
+Encodings checked with llvm-mc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_bench_tests.cc       | 128 ++++++++++++++++++
+ 2 files changed, 129 insertions(+)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 62266c5b..721615ca 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -101,6 +101,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc",  // apklayer patch (counterprologue)
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
+         "arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc",  // apklayer patch (0295)
++        "arm64_to_x86_64/lite_bench_tests.cc",  // apklayer patch (0300)
+         "arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc",  // apklayer patch (xmmloop)
+         "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
+         "arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc",  // apklayer patch (r11 fpneon)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+new file mode 100644
+index 00000000..f8e944b3
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+@@ -0,0 +1,128 @@
++// apklayer patch (0300): micro-benchmarks of the perf4 changes (0294 LL/SC fusion, 0295 by-element forms and XMM lending), DISABLED_ so the
++// suite does not run them: --gtest_also_run_disabled_tests --gtest_filter='Arm64LiteBench.*'. Each translates one guest loop once and runs
++// it kIters times with the change on and off; prints ns per iteration. Guest code: an outer counter loop (x3) back to the region start. Encodings checked with llvm-mc.
++
++#include "gtest/gtest.h"
++
++#include <time.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/platform.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_atomics.h"
++#include "lite_vex.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kIters = 20'000'000;
++
++uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + ts.tv_nsec;
++}
++
++// Translates code (an in-region loop to its start) once and runs it with x3 = kIters; returns ns per iteration.
++double TimeLoop(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force = 0) {
++  const GuestAddr start = ToGuestAddr(code.data()), end = start + code.size() * 4;
++  MachineCode machine_code;
++  auto [success, stop] = TryLiteTranslateRegion(start,
++                                                &machine_code,
++                                                LiteTranslateParams{
++                                                    .end_pc = end,
++                                                    .allow_dispatch = false,
++                                                    .allow_in_region_loops = true,
++                                                    .enable_xmm_map = xmm_force != 0,
++                                                    .xmm_map_force = xmm_force,
++                                                    .enable_xmm_alu = true,
++                                                });
++  EXPECT_TRUE(success);
++  EXPECT_EQ(stop, end);
++  if (!success) return 0;
++  HostCodeAddr host = GetDefaultCodePoolInstance()->Add(&machine_code);
++  state->cpu.insn_addr = start;
++  state->cpu.x[3] = kIters;
++  const uint64_t t0 = NowNs();
++  TestingRunGeneratedCode(state, AsHostCode(host), end);
++  const uint64_t t1 = NowNs();
++  EXPECT_EQ(state->cpu.x[3], 0u);
++  return static_cast<double>(t1 - t0) / kIters;
++}
++
++struct AtomicsScope {
++  int saved = LiteAtomicsTestOverride();
++  explicit AtomicsScope(bool on) { LiteAtomicsTestOverride() = on ? 1 : 0; }
++  ~AtomicsScope() { LiteAtomicsTestOverride() = saved; }
++};
++
++constexpr uint32_t kSubX3 = 0xD1000463;  // sub x3, x3, #1
++
++// Refcount release: ldaxr w8,[x0]; subs w9,w8,#1; stlxr w10,w9,[x0]; cbnz w10,-12; sub x3; cbnz x3, start.
++TEST(Arm64LiteBench, DISABLED_LlscSubsRelease) {
++  std::vector<uint32_t> code = {0x885ffc08, 0x71000509, 0x880afc09, 0x35ffffaa, kSubX3, 0xB5FFFF63};
++  for (bool on : {false, true}) {
++    AtomicsScope scope(on);
++    alignas(8) uint32_t mem = 0x7fffffff;
++    ThreadState state{};
++    state.cpu.x[0] = ToGuestAddr(&mem);
++    const double ns = TimeLoop(code, &state);
++    printf("llsc subs release, fusion %s: %.2f ns/iter\n", on ? "on " : "off", ns);
++  }
++}
++
++// Try-lock and unlock: ldaxr w8,[x0]; cbnz w8,+12; stxr w10,w2,[x0]; cbnz w10,-12; stlr wzr,[x0]; sub x3; cbnz x3, start.
++TEST(Arm64LiteBench, DISABLED_LlscTryLock) {
++  std::vector<uint32_t> code = {0x885ffc08, 0x35000068, 0x880a7c02, 0x35ffffaa, 0x889ffc1f, kSubX3, 0xB5FFFF43};
++  for (bool on : {false, true}) {
++    AtomicsScope scope(on);
++    alignas(8) uint32_t mem = 0;
++    ThreadState state{};
++    state.cpu.x[0] = ToGuestAddr(&mem);
++    state.cpu.x[2] = 1;
++    const double ns = TimeLoop(code, &state);
++    printf("llsc try-lock + stlr unlock, fusion %s: %.2f ns/iter\n", on ? "on " : "off", ns);
++  }
++}
++
++// A by-element FMLA kernel (four accumulators v0-v3, inputs v4, v5): mapped (0295 forms) vs not mapped.
++TEST(Arm64LiteBench, DISABLED_FmlaByElement) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  std::vector<uint32_t> code = {0x4F851080, 0x4FA51081, 0x4F851882, 0x4FA51883, kSubX3, 0xB5FFFF63};
++  // fmla v0.4s,v4.4s,v5.s[0]; fmla v1.4s,v4.4s,v5.s[1]; fmla v2.4s,v4.4s,v5.s[2]; fmla v3.4s,v4.4s,v5.s[3]
++  for (uint32_t force : {0u, 0x3Fu}) {
++    ThreadState state{};
++    const double ns = TimeLoop(code, &state, force);
++    printf("fmla by element x4, xmm map %s: %.2f ns/iter\n", force ? "v0-v5" : "off  ", ns);
++  }
++}
++
++// FMLS between mapped FADDs: with 8 mapped registers the region kept no map before 0295 (lending off reproduces that).
++TEST(Arm64LiteBench, DISABLED_FmlsLending) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  // fadd v0.4s,v0.4s,v1.4s; fadd v2.4s,v2.4s,v3.4s; fmls v4.4s,v5.4s,v6.4s; fadd v7.4s,v7.4s,v4.4s; fadd v0.4s,v0.4s,v2.4s
++  std::vector<uint32_t> code = {0x4E21D400, 0x4E23D442, 0x4EA6CCA4, 0x4E24D4E7, 0x4E22D400, kSubX3, 0xB5FFFF43};
++  for (int lend : {0, 1}) {
++    g_lite_xmm_lend_override.store(lend);
++    ThreadState state{};
++    const double ns = TimeLoop(code, &state, 0xFFu);
++    printf("fadd/fmls kernel, 8 mapped, lending %s: %.2f ns/iter\n", lend ? "on " : "off", ns);
++  }
++  g_lite_xmm_lend_override.store(-1);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

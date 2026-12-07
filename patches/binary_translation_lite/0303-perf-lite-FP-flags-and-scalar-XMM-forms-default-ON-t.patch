@@ -1,0 +1,158 @@
+From 5b821110f0afdd7234a4de667e553e60f6b4e773 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 01:27:52 +0100
+Subject: [PATCH 303/303] perf: lite FP flags and scalar XMM forms default ON;
+ the try-lock LL/SC fusion default OFF (measured)
+
+apklayer patch (0303). Item 6 of the perf review: the three default-off lite switches.
+Each was run with the whole host suite on 0300 (BERBERIS_<switch>=on in every test
+process): XMM_SCALAR, FP_FLAGS and NEON_EXTRA each gave only the known baseline failures.
+Why each was off: XMM_SCALAR "default off until measured"; FP_FLAGS (r8) no reason recorded
+beyond being new (its host test runs all 14 conditions x a value grid against the
+interpreter); NEON_EXTRA "until a Hetzner run + game A/B passes".
+
+- BERBERIS_LITE_XMM_SCALAR: now ON unless =off. Measured (lite_bench_tests.cc
+  DISABLED_ScalarFp, v0-v5 mapped): 3.48 -> 2.15 ns per loop of FMADD, FMADD, FADD, FMUL.
+- BERBERIS_LITE_FP_FLAGS: now ON unless =off. Measured (DISABLED_FcmpFlags): 2.56 -> 1.15
+  ns per loop of FCMP + B.cond and FCMP + CSET.
+- BERBERIS_LITE_NEON_EXTRA: stays OFF (its stated reason, a game A/B, is not done; games
+  are not run in this round).
+- BERBERIS_LITE_ATOMICS_TRYLOCK (0294): now OFF unless =on. Measured (DISABLED_LlscTryLock,
+  one thread, uncontended, entry cost subtracted): try-lock + STLR unlock 4.4 ns fused
+  against 1.9 ns for the exclusive-monitor sequence (two locked instructions against one).
+  FusedTryLockMatchesTheLoop and the benchmark turn it on explicitly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lite_translator/arm64_to_x86_64/lite_atomics.h     | 10 ++++++++--
+ .../arm64_to_x86_64/lite_bench_tests.cc                |  2 ++
+ .../lite_translate_region_exec_tests.cc                |  2 ++
+ .../lite_translator/arm64_to_x86_64/lite_translator.cc |  8 +++++---
+ .../arm64_to_x86_64/lite_translator_fp_flags.inc       |  2 +-
+ .../berberis/lite_translator/lite_translate_region.h   |  8 +++++---
+ 6 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 73d95853..87c0fb89 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -183,10 +183,16 @@ inline bool LiteAtomicsFlagsEnabled() {
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_FLAGS", "berberis.lite_atomics_flags", &ready, &value);
+ }
+ inline int& LiteAtomicsTryLockTestOverride() { static int value = -1; return value; }
++// apklayer patch (0303): OFF unless =on. Measured (lite_bench_tests.cc, uncontended, one thread): try-lock + STLR unlock 4.4 ns fused against
++// 1.9 ns for the exclusive-monitor sequence (two locked instructions, the entry lock and the CMPXCHG, against one); a contended gain is not
++// measured.
+ inline bool LiteAtomicsTryLockEnabled() {
+   if (LiteAtomicsTryLockTestOverride() >= 0) return LiteAtomicsTryLockTestOverride() != 0;
+-  static bool ready = false, value = true;
+-  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_TRYLOCK", "berberis.lite_atomics_trylock", &ready, &value);
++  static const bool enabled = []() {
++    ConfigStr config("BERBERIS_LITE_ATOMICS_TRYLOCK", "berberis.lite_atomics_trylock");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return enabled;
+ }
+ 
+ struct LlscIdiom {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+index 9ba8d2b4..99eedcf1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+@@ -110,6 +110,7 @@ TEST(Arm64LiteBench, DISABLED_LlscTryLock) {
+   std::vector<uint32_t> code = {0x885ffc08, 0x35000068, 0x880a7c02, 0x35ffffaa, 0x889ffc1f};
+   for (bool on : {false, true}) {
+     AtomicsScope scope(on);
++    LiteAtomicsTryLockTestOverride() = on ? 1 : -1;  // apklayer patch (0303): default off
+     alignas(8) uint32_t mem = 0;
+     ThreadState state{};
+     state.cpu.x[0] = ToGuestAddr(&mem);
+@@ -117,6 +118,7 @@ TEST(Arm64LiteBench, DISABLED_LlscTryLock) {
+     const double ns = TimeRuns(code, &state, ToGuestAddr(code.data()) + 20);
+     printf("llsc try-lock + stlr unlock, fusion %s: %.2f ns/run\n", on ? "on " : "off", ns);
+   }
++  LiteAtomicsTryLockTestOverride() = -1;
+ }
+ 
+ // The entry/exit cost of TimeRuns alone (one NOP).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 707f0033..e2a3f188 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -982,6 +982,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscFlagsMatchTheLoop) {
+ // apklayer patch (0294): the try-lock loop (ldxr; cbnz Wd, busy; stxr; cbnz) fused: free (0) and busy values, with and without the pre-check;
+ // registers, memory, epoch and flags (never written) as the loop leaves them.
+ TEST_F(Arm64LiteTranslateRegionTest, FusedTryLockMatchesTheLoop) {
++  LiteAtomicsTryLockTestOverride() = 1;  // apklayer patch (0303): default off
+   struct Case {
+     const char* name;
+     std::vector<uint32_t> code;  // the busy cbnz goes to the word after the second cbnz (start + 16)
+@@ -1032,6 +1033,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedTryLockMatchesTheLoop) {
+       }
+     }
+   }
++  LiteAtomicsTryLockTestOverride() = -1;
+ }
+ 
+ TEST(LiteAtomicsRecognizer, TryLockAndFlagsIdioms) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 3a0347a0..a0812eb3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -2179,8 +2179,8 @@ bool LiteTranslator::FlagsTestEnabled() {
+   return enabled;
+ }
+ 
+-// apklayer patch (r8 fpflags): FCMP keeps its UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc). OFF unless
+-// BERBERIS_LITE_FP_FLAGS=on (property berberis.lite_fp_flags=on).
++// apklayer patch (r8 fpflags): FCMP keeps its UCOMIS flags in EFLAGS for the next instruction (lite_translator_fp_flags.inc). ON unless
++// BERBERIS_LITE_FP_FLAGS=off (property berberis.lite_fp_flags=off); OFF before 0303.
+ namespace {
+ std::atomic<int> g_lite_fp_flags_override{-1};
+ }  // namespace
+@@ -2194,7 +2194,9 @@ bool LiteTranslator::FpFlagsEnabled() {
+   if (override_value >= 0) return override_value != 0;
+   static const bool enabled = []() {
+     static const ConfigStr config("BERBERIS_LITE_FP_FLAGS", "berberis.lite_fp_flags");
+-    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++    // apklayer patch (0303): ON unless =off (lite_bench_tests.cc FcmpFlags 2.56 -> 1.15 ns per FCMP + B.cond / FCMP + CSET loop; host suite with
++    // it on: nothing new).
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
+   }();
+   return enabled;
+ }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+index 6f558c29..52863780 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_flags.inc
+@@ -1,4 +1,4 @@
+-// apklayer patch (r8 fpflags): FCMP / FCMPE keep their result in the x86 flags (berberis.lite_fp_flags, env BERBERIS_LITE_FP_FLAGS=on; default OFF).
++// apklayer patch (r8 fpflags): FCMP / FCMPE keep their result in the x86 flags (berberis.lite_fp_flags, env BERBERIS_LITE_FP_FLAGS=on; ON unless =off since 0303).
+ // Included into the body of class LiteTranslator (lite_translator.h), after lite_translator_fp_scalar.inc.
+ //
+ // WHAT. FpCompare used to store the four ARM outcomes (kFlagsFp*) to ThreadState::cpu.flags with a CMOV chain and the consumer (B.cond, CSET, CSEL,
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 581bf5ca..5745ab71 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -148,12 +148,14 @@ inline bool LiteXmmAluEnabled() {
+ }
+ 
+ // apklayer patch (r12 simd): scalar single/double FADD FSUB FMUL FMADD FMSUB FNMADD FNMSUB are emitted on the mapped XMM registers too
+-// (arm64_to_x86_64/lite_translator_simd_map_scalar.inc), only with berberis.lite_xmm_scalar=on (env BERBERIS_LITE_XMM_SCALAR=on; default off
+-// until measured). Needs the ALU path (berberis.lite_xmm_alu).
++// (arm64_to_x86_64/lite_translator_simd_map_scalar.inc), unless berberis.lite_xmm_scalar=off (env BERBERIS_LITE_XMM_SCALAR=off; default on since 0303,
++// measured). Needs the ALU path (berberis.lite_xmm_alu).
+ inline bool LiteXmmScalarEnabled() {
+   static const bool enabled = []() {
+     static const ConfigStr config("BERBERIS_LITE_XMM_SCALAR", "berberis.lite_xmm_scalar");
+-    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++    // apklayer patch (0303): ON unless =off (was off until measured: lite_bench_tests.cc ScalarFp 3.48 -> 2.15 ns per loop of four scalar FP
++    // instructions; host suite with it on: nothing new).
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
+   }();
+   return enabled;
+ }
+-- 
+2.34.1
+

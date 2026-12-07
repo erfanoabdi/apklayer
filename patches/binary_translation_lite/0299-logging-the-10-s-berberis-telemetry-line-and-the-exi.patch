@@ -1,0 +1,67 @@
+From 4f632f5ca3f2f4c2cfec4e7352666a3f5afda7a2 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 22:55:06 +0100
+Subject: [PATCH 299/303] logging: the 10 s berberis-telemetry line and the
+ exit line only with BERBERIS_TELEMETRY set
+
+apklayer patch (0299). Every translated app printed a berberis-telemetry summary to
+logcat every 10 s (and one at exit) unless BERBERIS_TELEMETRY=off. Now those two lines
+are printed only when BERBERIS_TELEMETRY / berberis.telemetry is set to something other
+than "off" (e.g. =on). The counters, the detail mode, on-request dumps (SIGUSR2 with
+berberis.telemetry.signal=on, the berberis.telemetry.dump property, the
+/tmp/berberis-dump-<pid> file) and the stall trace are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ base/include/berberis/base/telemetry.h | 4 ++++
+ runtime_primitives/telemetry.cc        | 5 +++--
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/base/include/berberis/base/telemetry.h b/base/include/berberis/base/telemetry.h
+index 138db3cb..27b124c7 100644
+--- a/base/include/berberis/base/telemetry.h
++++ b/base/include/berberis/base/telemetry.h
+@@ -68,6 +68,10 @@ inline bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
+ // mutex and a 40 byte record) is on only with berberis.lean_bookkeeping=off, or berberis.telemetry=detail. The counters stay on.
+ alignas(64) inline std::atomic<bool> g_detail{false};  // apklayer patch (r11 locks): own line, see g_enabled
+ inline bool Detail() { return g_detail.load(std::memory_order_relaxed); }
++
++// apklayer patch (0299): the 10 s summary line and the exit line go to logcat only when BERBERIS_TELEMETRY / berberis.telemetry is set (and not
++// "off"); they were printed in every translated app. Counters, dumps on request and the SIGUSR2 / property / file triggers are unchanged.
++inline std::atomic<bool> g_periodic_log{false};
+ // apklayer patch (r12 instr): two more costs of the default telemetry, now opt-in (Init() sets them; detail turns both on).
+ //  * BERBERIS_TELEMETRY_INTERP_TIME=on / berberis.telemetry_interp_time=on: two clock_gettime per interpreter entry for the interp_n=<n>/<ms> field
+ //    (the entries are always counted; ms stays 0 without it).
+diff --git a/runtime_primitives/telemetry.cc b/runtime_primitives/telemetry.cc
+index 4dea3bdd..5089a24c 100644
+--- a/runtime_primitives/telemetry.cc
++++ b/runtime_primitives/telemetry.cc
+@@ -411,7 +411,7 @@ void* ReporterMain(void*) {
+       }
+     }
+     if (g_dump_requested.exchange(false)) DumpImpl();
+-    if (now - last_log >= 10000000000ull) {
++    if (g_periodic_log.load(std::memory_order_relaxed) && now - last_log >= 10000000000ull) {
+       last_log = now;
+       LogLine();
+     }
+@@ -424,7 +424,7 @@ void* ReporterMain(void*) {
+ // apklayer patch (0210b): one summary line at normal exit (same fields as the 10 s line, tag berberis-telemetry-exit). Not run on _exit or a crash.
+ void ExitSummary() {
+   static std::atomic<bool> done{false};
+-  if (!Enabled() || done.exchange(true)) return;
++  if (!Enabled() || !g_periodic_log.load(std::memory_order_relaxed) || done.exchange(true)) return;
+   LogLine("berberis-telemetry-exit");
+ }
+ 
+@@ -469,6 +469,7 @@ void Init() {
+   static ConfigStr sig("BERBERIS_TELEMETRY_SIGNAL", "berberis.telemetry.signal");
+   const char* m = mode.get();
+   if (m && strcmp(m, "off") == 0) g_enabled.store(false);
++  g_periodic_log.store(m != nullptr && m[0] != '\0' && strcmp(m, "off") != 0);  // apklayer patch (0299)
+   g_detail.store(DetailRequested());  // apklayer patch (0197, 0210b): detail = wall clock per translation, perf map records
+   {  // apklayer patch (r12 instr): opt-in extras, on with detail
+     static ConfigStr interp_time("BERBERIS_TELEMETRY_INTERP_TIME", "berberis.telemetry_interp_time");
+-- 
+2.34.1
+

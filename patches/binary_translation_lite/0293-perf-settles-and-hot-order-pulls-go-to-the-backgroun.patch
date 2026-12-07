@@ -1,0 +1,363 @@
+From a146ceb9e423816c1bac3a8bce29428c19038500 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 18:37:34 +0100
+Subject: [PATCH 293/303] perf: settles and hot-order pulls go to the
+ background gear-up worker, not the game thread
+
+apklayer patch (0293). The counter-threshold handler runs on the guest thread that tripped it (often UnityMain / the render thread). 0173
+moved the heavy compile to the background worker, but two synchronous paths were left there: a settle (the second gear decided on lite:
+TranslateRegion<kSecond>(pc, skip_heavy) = a lite re-emit into the hot pool plus its publication; ~83k of them, ~2.5 s, in Endfield) and the
+hot-order pull after every synchronous promotion (HotOrderAfterPromote, 0187: up to 8 successors, each a full TranslateRegion<kSecond>
+with the heavy tier, ~4 ms each).
+
+Now a settle is queued as a worker job (Job::settle, Job::no_record) and the worker runs the settled-lite step (GearUpTranslateEx with
+skip_heavy, g_tier_memory_no_record set from the job on the worker) and publishes it with PublishGearUp like a heavy job; a pulled successor
+is Submit()ed (queued, counter re-armed) instead of compiled, and the chain goes on from it (HotOrderAfterPromote's callback now says
+"queued"); after a successful background publication the worker pulls that region's successors the same way (queue only, never a compile
+on the spot), so heavy regions published by the worker get their successors pulled too (before: never). Every path that is not handled (worker
+off, fork child, not a lite region) compiles on the guest thread as before. Under the default queue policy (cold) a queued successor that
+does not run within 20 ms is dropped without a compile: pulls are hints now.
+Not changed: a region the first gear sends straight to the heavy tier (0194 direct heavy) still compiles on its first translation.
+Cost: the guest keeps running the first-gear copy (with its counter prologue, cold pool) until the worker has published; the worker is
+SCHED_IDLE. Background publications carry no content hash (as the heavy ones already did): such a region is dropped, not parked, when
+invalidated.
+Switch: BERBERIS_BG_SETTLE=off (berberis.bg_settle=off): settles and pulls stay on the guest thread (BERBERIS_BG_GEARUP=off also).
+RISK: low-medium (job kinds of an existing queue; the publication path is the one heavy jobs use). TEST: BgGearUp.SettleIsQueuedAndPublished,
+BgGearUp.SettleOffIsNotHandled; HotOrder test adapted to the callback's result.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/arm64/bg_gearup.cc                    | 55 +++++++++++++++++--
+ runtime/arm64/bg_gearup.h                     | 13 +++++
+ runtime/arm64/bg_gearup_test.cc               | 41 ++++++++++++++
+ runtime/arm64/translator_x86_64.cc            | 47 +++++++++++++---
+ runtime_primitives/hot_order_test.cc          |  2 +-
+ .../berberis/runtime_primitives/hot_order.h   |  8 ++-
+ 6 files changed, 150 insertions(+), 16 deletions(-)
+
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index 82c1759f..5f87bd79 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -61,6 +61,8 @@ struct Job {
+   HostCodeAddr lite_code;  // what the slot held when the job was queued: the publish only replaces exactly this
+   uint32_t trips;          // apklayer patch (heavycost): counter trips since queued (the region ran another threshold's worth while it waited)
+   uint64_t queued_ns;
++  bool settle = false;     // apklayer patch (0293): settled-lite compile (g_settle), not the heavy attempt
++  bool no_record = false;  // apklayer patch (0293): with settle: the verdict is not remembered
+ };
+ 
+ struct State {
+@@ -128,6 +130,20 @@ std::atomic<bool> g_dead{false};        // fork child, thread creation failed
+ std::atomic<bool> g_no_thread{false};   // tests
+ std::atomic<size_t> g_max_insns{4096};
+ CompileFn g_compile = nullptr;
++SettleFn g_settle = nullptr;        // apklayer patch (0293)
++PublishedFn g_published = nullptr;  // apklayer patch (0293)
++std::atomic<int> g_settle_override{-1};  // tests
++
++bool SettleConfigOn() {
++  const int forced = g_settle_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_BG_SETTLE", "berberis.bg_settle");
++    const char* s = config.get();
++    return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++  }();
++  return on;
++}
+ 
+ bool ConfigOn() {
+   static const bool on = []() {
+@@ -249,7 +265,9 @@ void Process(const Job& job) {
+   size_t size = 0;
+   GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kInterpreted;
+   bool ok = false;
+-  bool finished = bg_gearup_hooks::RunGuarded([&] { ok = g_compile(job.pc, &piece, &size, &kind); });
++  bool finished = bg_gearup_hooks::RunGuarded([&] {
++    ok = job.settle ? g_settle(job.pc, job.no_record, &piece, &size, &kind) : g_compile(job.pc, &piece, &size, &kind);
++  });
+   if (!finished || !ok || size == 0 || size > UINT32_MAX) {
+     {
+       State* st = GetState();
+@@ -260,8 +278,10 @@ void Process(const Job& job) {
+     return;
+   }
+   // Stale (invalidated or replaced while compiling) -> false: the installed code is dropped on the floor (the pool never frees).
+-  (void)TranslationCache::GetInstance()->PublishGearUp(
+-      job.pc, job.lite_code, static_cast<uint32_t>(size), kind, piece);
++  const bool published = TranslationCache::GetInstance()->PublishGearUp(job.pc, job.lite_code, static_cast<uint32_t>(size), kind, piece);
++  if (published && g_published != nullptr) {
++    g_published(job.pc, piece.size);  // apklayer patch (0293): hot-order pulls of the worker (no lock held)
++  }
+ }
+ 
+ void PinToLittleCores() {
+@@ -351,7 +371,9 @@ void Init(CompileFn compile) {
+   });
+ }
+ 
+-bool Submit(GuestAddr pc) {
++namespace {
++
++bool SubmitJob(GuestAddr pc, bool settle, bool no_record) {
+   if (!Usable()) return false;
+   auto* cache = TranslationCache::GetInstance();
+   HostCodeAddr lite_code;
+@@ -379,7 +401,7 @@ bool Submit(GuestAddr pc) {
+         }
+         st->started = true;
+       }
+-      st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code, 0, telemetry::NowNs()};
++      st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code, 0, telemetry::NowNs(), settle, no_record};
+       st->count++;
+       if (st->count > g_queue_max.load(std::memory_order_relaxed)) g_queue_max.store(st->count, std::memory_order_relaxed);
+       st->cv.notify_all();
+@@ -392,6 +414,29 @@ bool Submit(GuestAddr pc) {
+   return true;
+ }
+ 
++}  // namespace
++
++bool Submit(GuestAddr pc) { return SubmitJob(pc, false, false); }
++
++void InitSettle(SettleFn settle, PublishedFn published) {
++  if (!ConfigOn()) return;
++  g_settle = settle;
++  g_published = published;
++}
++
++bool SettleEnabled() { return g_settle != nullptr && SettleConfigOn() && Usable(); }
++
++bool SubmitSettle(GuestAddr pc, bool no_record) {
++  if (!SettleEnabled()) return false;
++  return SubmitJob(pc, true, no_record);
++}
++
++void SetSettleForTesting(SettleFn settle, PublishedFn published) {
++  g_settle = settle;
++  g_published = published;
++  g_settle_override.store(settle != nullptr ? 1 : 0, std::memory_order_relaxed);
++}
++
+ size_t DrainForTesting() {
+   State* st = GetState();
+   size_t n = 0;
+diff --git a/runtime/arm64/bg_gearup.h b/runtime/arm64/bg_gearup.h
+index adcd7968..23f72fb5 100644
+--- a/runtime/arm64/bg_gearup.h
++++ b/runtime/arm64/bg_gearup.h
+@@ -37,6 +37,18 @@ using CompileFn = bool (*)(GuestAddr pc, HostCodePiece* piece, size_t* size, Gue
+ // Registers the compile step and hooks (fork, exit). No thread is created before the first Submit.
+ void Init(CompileFn compile);
+ 
++// apklayer patch (0293): settles (the second gear decided on lite: a lite re-emit into the hot pool, ~30 us each, 83k in Endfield) go to the
++// worker too, and the worker pulls the hot-order successors of what it published (queued as ordinary jobs) instead of the guest thread compiling
++// up to 8 of them synchronously. `settle` is the settled-lite compile (no_record: the verdict is not remembered, see g_tier_memory_no_record);
++// `published` runs on the worker after a successful publication. BERBERIS_BG_SETTLE=off (berberis.bg_settle=off): settles and pulls stay on
++// the guest thread as before.
++using SettleFn = bool (*)(GuestAddr pc, bool no_record, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);
++using PublishedFn = void (*)(GuestAddr pc, size_t host_size);
++void InitSettle(SettleFn settle, PublishedFn published);
++[[nodiscard]] bool SettleEnabled();
++// Same contract as Submit, for a settle. False also when no settle step is registered or BERBERIS_BG_SETTLE=off.
++bool SubmitSettle(GuestAddr pc, bool no_record);
++
+ // Called by the counter-threshold handler on the guest thread. True: the gear-up is the worker's (queued, in flight, refused for good, or
+ // dropped because the queue is full; the hotness counter is re-armed) and the caller must NOT compile. False: not handled (disabled, no thread,
+ // fork child, not a lite region): the caller compiles synchronously as before.
+@@ -48,6 +60,7 @@ size_t DrainForTesting();
+ std::vector<GuestAddr> DrainOrderForTesting();
+ void SetPrioForTesting(int prio, uint64_t cold_ns);
+ void SetEnabledForTesting(bool enabled, size_t max_guest_insns, CompileFn compile);
++void SetSettleForTesting(SettleFn settle, PublishedFn published);  // apklayer patch (0293): also forces SettleEnabled() on (null settle: off)
+ 
+ // Hotness counter value that means "never again" for the lite code (`cmp counter, threshold; jg` is signed: a negative counter needs 2^31 runs).
+ constexpr uint32_t kCounterNever = 0x80000000u;
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index 34af4d42..f7cc8204 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -239,6 +239,47 @@ TEST(BgGearUp, ColdAndStaleJobsAreDroppedWithoutCompile) {
+   EXPECT_EQ(bg_gearup::DrainOrderForTesting().size(), 1u);
+ }
+ 
++// apklayer patch (0293): a settle is a job too; the worker runs the settle step with the no_record flag and reports the publication.
++constexpr HostCodeAddr kSettledCode = 0x33330000;
++bool g_settle_no_record = false;
++GuestAddr g_published_pc = 0;
++bool FakeSettleOk(GuestAddr, bool no_record, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  g_settle_no_record = no_record;
++  *piece = {kSettledCode, 16};
++  *size = 64;
++  *kind = GuestCodeEntry::Kind::kLiteTranslated;
++  return true;
++}
++void NotePublished(GuestAddr pc, size_t) { g_published_pc = pc; }
++
++TEST(BgGearUp, SettleIsQueuedAndPublished) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  bg_gearup::SetSettleForTesting(FakeSettleOk, NotePublished);
++  constexpr GuestAddr kPc = 0x7100'1000;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);
++  g_published_pc = 0;
++  ASSERT_TRUE(bg_gearup::SubmitSettle(kPc, true));
++  EXPECT_EQ(entry->invocation_counter, 0u);  // re-armed, the first-gear copy keeps running
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kLiteCode);
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_EQ(TranslationCache::GetInstance()->GetHostCodePtr(kPc)->load(), kSettledCode);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_TRUE(g_settle_no_record);
++  EXPECT_EQ(g_published_pc, kPc);
++  bg_gearup::SetSettleForTesting(nullptr, nullptr);
++}
++
++TEST(BgGearUp, SettleOffIsNotHandled) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  bg_gearup::SetSettleForTesting(nullptr, nullptr);
++  constexpr GuestAddr kPc = 0x7100'1100;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);
++  EXPECT_FALSE(bg_gearup::SettleEnabled());
++  EXPECT_FALSE(bg_gearup::SubmitSettle(kPc, false));
++  EXPECT_EQ(entry->invocation_counter, 5000u);  // untouched: the caller settles synchronously
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index eba436b5..9cf00261 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -174,6 +174,10 @@ static uint32_t TierColdProbe(uintptr_t pc) {
+ static thread_local bool g_tier_memory_no_record = false;
+ 
+ static bool DenseReemit(GuestAddr pc);  // apklayer patch (r14 hotdense): defined after GearUpTranslate
++static bool BgSettleTranslate(GuestAddr pc, bool no_record, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);  // apklayer patch (0293)
++static void BgPublished(GuestAddr pc, size_t host_size);  // apklayer patch (0293)
++static bool PullSuccessor(GuestAddr next);  // apklayer patch (0293): defined after TranslateRegion
++static thread_local bool g_pull_queue_only = false;  // apklayer patch (0293): set on the worker while it pulls
+ 
+ void InitTranslatorArch() {
+   tier_memory::SetColdProbe(&TierColdProbe);  // apklayer patch (0194)
+@@ -195,6 +199,7 @@ void InitTranslatorArch() {
+   if (SpeculativeTranslateHint != nullptr) hot_list::SetSink(&SpeculativeTranslateHint);  // apklayer patch (0156)
+   if (g_translation_mode == TranslationMode::kTwoGear) {
+     bg_gearup::Init(GearUpTranslate);  // apklayer patch (0173): no thread before the first gear-up
++    bg_gearup::InitSettle(BgSettleTranslate, BgPublished);  // apklayer patch (0293)
+     hot_dense::Init(DenseReemit);  // apklayer patch (r14 hotdense): a no-op unless BERBERIS_HOT_DENSE=on; after bg_gearup::Init (the fork hook chains to its hook)
+   }
+ }
+@@ -786,6 +791,15 @@ bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCode
+   return GearUpTranslateEx(pc, false, piece, size, kind);
+ }
+ 
++// apklayer patch (0293): the settled-lite step of a gear-up, on the background worker (g_tier_memory_no_record is the worker's own copy).
++static bool BgSettleTranslate(GuestAddr pc, bool no_record, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind) {
++  g_tier_memory_no_record = no_record;
++  const bool ok = GearUpTranslateEx(pc, true, piece, size, kind);
++  g_tier_memory_no_record = false;
++  return ok;
++}
++
++
+ // apklayer patch (r14 hotdense): the hot_dense worker's re-emission. The lite region at pc (its settled hot copy) is translated again, exactly as the
+ // gear-up's settled lite code is (same params, hot copy flag), but installed in the dense pool, and published like a background gear-up: PublishGearUp
+ // swaps the slot under the cache lock and RegionChains re-points every chain site that targeted the old copy (the old copy stays valid for threads inside it).
+@@ -1052,12 +1066,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   // apklayer patch (0187): the region proved hot and is published; the successors that depend on it go right after it (same thread, same pool lane).
+   if constexpr (kGear == TranslationGear::kSecond) {
+     if (success) {
+-      HotOrderAfterPromote(pc, host_code_piece.size, [](GuestAddr next) {
+-        // apklayer patch (0194): a successor that earlier runs found cold (translated speculatively, never entered) is not pulled into the hot pool; the chain ends.
+-        if (tier_memory::Enabled() && tier_memory::Lookup(next, &TierGuestHash) == tier_memory::kCold) return;
+-        if (CodeGrowthBlocked()) return;  // apklayer patch (tier fix): no pulled gear-ups near the code cap (capadaptive: nor at high memory pressure)
+-        TranslateRegion<TranslationGear::kSecond>(next);
+-      });
++      HotOrderAfterPromote(pc, host_code_piece.size, PullSuccessor);  // apklayer patch (0293): queued on the worker when there is one
+     }
+   }
+ 
+@@ -1511,14 +1520,38 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+     }
+   }
+   // apklayer patch (0173): the worker compiles; the guest thread keeps running the lite code (the counter is re-armed by Submit). False when
+-  // off, no worker, or not a lite region: compile here as before. Not for kSettle: that is a cheap lite compile, done inline.
++  // off, no worker, or not a lite region: compile here as before.
+   if (!skip_heavy && bg_gearup::Submit(pc)) {
+     return;
+   }
++  // apklayer patch (0293): a settle (lite re-emit into the hot pool) goes to the worker too (BERBERIS_BG_SETTLE=off: here, as before).
++  if (skip_heavy && bg_gearup::SubmitSettle(pc, g_tier_memory_no_record)) {
++    g_tier_memory_no_record = false;
++    return;
++  }
+   TranslateRegion<TranslationGear::kSecond>(pc, skip_heavy);
+   g_tier_memory_no_record = false;  // apklayer patch (0194)
+ }
+ 
++// apklayer patch (0187, 0293): a hot-order successor of a promoted region. With the background worker it is queued (true: nothing compiled here,
++// the chain goes on); without it (off, fork child, not a lite region) it gears up here as before (false: the bytes it added decide).
++static bool PullSuccessor(GuestAddr next) {
++  // apklayer patch (0194): a successor that earlier runs found cold (translated speculatively, never entered) is not pulled into the hot pool; the chain ends.
++  if (tier_memory::Enabled() && tier_memory::Lookup(next, &TierGuestHash) == tier_memory::kCold) return false;
++  if (CodeGrowthBlocked()) return false;  // apklayer patch (tier fix): no pulled gear-ups near the code cap (capadaptive: nor at high memory pressure)
++  if (bg_gearup::SettleEnabled() && bg_gearup::Submit(next)) return true;
++  if (g_pull_queue_only) return false;  // on the worker: queue or nothing
++  TranslateRegion<TranslationGear::kSecond>(next);
++  return false;
++}
++
++// apklayer patch (0293): the worker published a gear-up: its hot-order successors are queued, never compiled on the spot.
++static void BgPublished(GuestAddr pc, size_t host_size) {
++  g_pull_queue_only = true;
++  HotOrderAfterPromote(pc, host_size, PullSuccessor);
++  g_pull_queue_only = false;
++}
++
+ // apklayer patch (captests): exported for testing only (code_cap_test.cc). The counter-threshold handler as the lite code calls it, and the synchronous
+ // second gear (lock, heavy attempt, settled lite, publish or restore) without the back-off the handler applies near the code cap.
+ void HandleLiteCounterThresholdForTesting(ThreadState* state) { berberis_HandleLiteCounterThresholdReached(state); }
+diff --git a/runtime_primitives/hot_order_test.cc b/runtime_primitives/hot_order_test.cc
+index 593fe68a..f8218de7 100644
+--- a/runtime_primitives/hot_order_test.cc
++++ b/runtime_primitives/hot_order_test.cc
+@@ -72,7 +72,7 @@ TEST(HotOrder, PromoteLoopStopsWithoutCandidates) {
+   static int calls = 0;
+   calls = 0;
+   // 0x777000 has no edges and no cache entry: nothing is pulled, the callback is never run.
+-  HotOrderAfterPromote(0x777000, 100, [](GuestAddr) { calls++; });
++  HotOrderAfterPromote(0x777000, 100, [](GuestAddr) { calls++; return false; });
+   EXPECT_EQ(calls, 0);
+   EXPECT_TRUE(!GetHotOrder().on || HotOrderGraph::GetInstance()->IsPromoted(0x777000));
+   HotOrderGraph::GetInstance()->ClearForTesting();
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/hot_order.h b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+index 74bd5af9..99585227 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/hot_order.h
+@@ -307,7 +307,9 @@ inline GuestAddr HotOrderBestSuccessor(GuestAddr cur, size_t chain_bytes, size_t
+ 
+ // Called by TranslateRegion<kSecond> after region `pc` was promoted (installed with `host_size` bytes of host code). `promote` runs the same
+ // gear-up for another pc. Nested calls (from `promote`) only add their bytes to the chain being built by the outer one.
+-inline void HotOrderAfterPromote(GuestAddr pc, size_t host_size, void (*promote)(GuestAddr)) {
++// apklayer patch (0293): `promote` returns true when it handed the gear-up to the background worker (nothing compiled here, no bytes added): the
++// successor counts as pulled and the chain goes on from it; false: it compiled here (or did nothing) and the bytes decide, as before.
++inline void HotOrderAfterPromote(GuestAddr pc, size_t host_size, bool (*promote)(GuestAddr)) {
+   const HotOrderConfig& cfg = GetHotOrder();
+   if (!cfg.on) {
+     return;
+@@ -333,8 +335,8 @@ inline void HotOrderAfterPromote(GuestAddr pc, size_t host_size, void (*promote)
+       break;
+     }
+     const size_t before = tls.chain_bytes;
+-    promote(next);
+-    if (tls.chain_bytes == before) {
++    const bool queued = promote(next);
++    if (!queued && tls.chain_bytes == before) {
+       break;  // not promoted (another thread has it, the translation failed): the chain ends here
+     }
+     pulled++;
+-- 
+2.34.1
+

@@ -1,0 +1,583 @@
+From 4760dc4da9b99719aa648477d487972a3ecb5886 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 18:46:31 +0100
+Subject: [PATCH 294/303] perf: lite fuses the refcount-release and try-lock
+ LL/SC loops; the monitor index folds in address bits 14-23
+
+apklayer patch (0294). Two common armv8.0 shapes missed the fused path (0126/0153) and ran the ~30-instruction exclusive-monitor emulation with
+two locked instructions per iteration (in arm64 libhwui 34% of the exclusive loads are one of them):
+* `ldxr; adds|subs Wn, Wd, #imm|Wm; stxr; cbnz` (std::atomic fetch_sub(1) == 1 of a refcount release: clang keeps the SUBS flags for the
+  b.eq after the loop). MatchLlscIdiom(allow_flags) now takes ADDS/SUBS as add/sub with `sets_flags`; the lite tier emits the same LOCK XADD and
+  stores the NZCV of the x86 ADD/SUB that recomputes the new value from the old one (that very computation: same operands, same width; ARM C of
+  a subtraction is the inverted borrow, EmitStoreArmNZCV). The heavy tier does not ask for it (unchanged). ANDS stays out.
+* `ldxr Wd; cbnz Wd, busy; stxr Ws, Wt; cbnz Ws, retry` (try-lock, compare-exchange with 0): MatchTryLockIdiom + TryEmitFusedTryLock, the
+  compare-exchange fusion with an expected 0 (pre-check without the lock when the value is not 0, entry lock, LOCK CMPXCHG, counter bump only
+  when it exchanged) ending in the guest's own CBNZ on Wd: no flags written, Ws unchanged when busy, as the loop.
+Both keep 0084's entry lock and counter bump exactly as the existing fusions; memory ordering: every path that stores runs a LOCKed
+instruction (full barrier), which covers acquire/release of LDAXR/STLXR.
+Monitor table: the entry was address bits 4..13 only, so granules 16 KB apart shared a lock and a counter (unrelated STXRs failed and
+retried). The index is now bits 4..13 of addr ^ (addr >> 10) (ExclEpochKey, EmitExclEpochOffset(idx, src): one shift and one xor more), in the
+interpreter (ExclEpochSlot), the lite tier (every caller) and the heavy tier (frontend_llsc.cc) alike; a granule keeps one entry, addresses
+below 16 KB keep theirs.
+Not done: deferring STLR's fence (LOCK NOT after every STLR). On x86-TSO only a later LDAR/LDAXR must not pass the store; deferring the fence to
+it needs a per-thread "store-release pending" check in every LDAR path (lite, heavy, interpreter) or a fence at every exit of the region, and
+the region driver's multi-instruction fusions (switch tables, merged runs) can swallow an exit behind a plain first word. Left for a separate
+change.
+Switches: BERBERIS_LITE_ATOMICS_FLAGS=off, BERBERIS_LITE_ATOMICS_TRYLOCK=off (also off with BERBERIS_LITE_ATOMICS=off; the try-lock also with
+BERBERIS_LITE_ATOMICS_CAS=off), BERBERIS_EXCL_HASH=off (berberis.lite_atomics_flags / lite_atomics_trylock / excl_hash).
+RISK: medium (atomics). TEST: Arm64LiteTranslateRegionTest.FusedLlscFlagsMatchTheLoop (6 shapes x 6 values: registers, memory, epoch,
+flags vs the loop), FusedTryLockMatchesTheLoop (4 shapes x free/busy x pre-check on/off), LiteAtomicsRecognizer.TryLockAndFlagsIdioms,
+ExclEpochHashTest.GranulesFarApartGetDifferentEntries; the existing fused tests check the epoch bump at the same entry in C++ and generated code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/frontend_llsc.cc    |   4 +
+ .../arm64_to_x86_64/lite_atomics.h            |  83 ++++++++-
+ .../lite_translate_region_exec_tests.cc       | 170 +++++++++++++++++-
+ .../lite_translator_int_carry_excl.inc        |  97 +++++++++-
+ .../lite_translator_llsc_cold.inc             |   2 +-
+ .../runtime_primitives/exclusive_epoch.h      |  25 ++-
+ 6 files changed, 367 insertions(+), 14 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+index 11b3a0ae..1c5c59e7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+@@ -152,6 +152,10 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+ 
+   // Entry lock of exclusive_epoch.h ([0] counter, [8] lock word): idx = address & kExclEpochMask, spin on XCHG(lock, 1) until it returns 0.
+   Register idx = Copy(base);
++  if (ExclEpochHash()) {  // apklayer patch (0294): the same index as EmitExclEpochOffset / ExclEpochSlot
++    idx = std::get<0>(GenInPlace<x86_64::ShrqRegImm>(idx, int8_t{10}));
++    idx = std::get<0>(GenInPlace<x86_64::XorqRegReg>(idx, base));
++  }
+   idx = std::get<0>(GenInPlace<x86_64::AndqRegImm>(idx, static_cast<int32_t>(kExclEpochMask)));
+   // The entries are spread one per cache line by default (exclusive_epoch.h: EmitExclEpochOffset): the same shift as the interpreter and the lite tier,
+   // or the fused code locks and bumps another entry than the monitor the others use.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+index 6038dc97..73d95853 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_atomics.h
+@@ -168,6 +168,27 @@ inline bool LiteAtomicsCompactEnabled() {
+   return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_COMPACT", "berberis.lite_atomics_compact", &ready, &value);
+ }
+ 
++// apklayer patch (0294): two more shapes of armv8.0 code, each also off with berberis.lite_atomics=off, each ON unless its value is "off":
++//  * berberis.lite_atomics_flags (env BERBERIS_LITE_ATOMICS_FLAGS): `ldxr; adds|subs Wn, Wd, #imm|Wm; stxr; cbnz` (the refcount release
++//    `if (fetch_sub(1) == 1) delete`: clang keeps the SUBS flags for the b.eq after the loop; 34% of the exclusive loads of arm64 libhwui). Same
++//    LOCK XADD as add/sub; the flags of the last iteration's ADDS/SUBS (old value and operand: the very computation of the new value) are stored.
++//  * berberis.lite_atomics_trylock (env BERBERIS_LITE_ATOMICS_TRYLOCK; also needs lite_atomics_cas): `ldxr Wd; cbnz Wd, busy; stxr Ws, Wt;
++//    cbnz Ws, retry` (a try-lock / compare-exchange with 0, MatchTryLockIdiom). As the compare-exchange idiom with an expected 0 and the CBNZ
++//    on the value instead of cmp + b.ne (no flags written).
++// Tests only: -1 = use the property, 0 = off, 1 = on.
++inline int& LiteAtomicsFlagsTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsFlagsEnabled() {
++  if (LiteAtomicsFlagsTestOverride() >= 0) return LiteAtomicsFlagsTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_FLAGS", "berberis.lite_atomics_flags", &ready, &value);
++}
++inline int& LiteAtomicsTryLockTestOverride() { static int value = -1; return value; }
++inline bool LiteAtomicsTryLockEnabled() {
++  if (LiteAtomicsTryLockTestOverride() >= 0) return LiteAtomicsTryLockTestOverride() != 0;
++  static bool ready = false, value = true;
++  return LiteAtomicsSubEnabled("BERBERIS_LITE_ATOMICS_TRYLOCK", "berberis.lite_atomics_trylock", &ready, &value);
++}
++
+ struct LlscIdiom {
+   enum Op : uint8_t { kAdd, kSub, kAnd, kOrr, kEor, kSwap };
+   Op op;
+@@ -183,6 +204,7 @@ struct LlscIdiom {
+   uint64_t logimm;      // the decoded bitmask (32-bit forms: zero-extended)
+   uint8_t words;        // instructions the idiom spans, the load included: 4 (alu) or 3 (swap)
+   bool ordered;         // apklayer patch (0215): the load is LDAXR or the store STLXR (acquire/release)
++  bool sets_flags;      // apklayer patch (0294): ADDS/SUBS (kAdd/kSub only, only when MatchLlscIdiom is asked for it): NZCV of the ALU
+ };
+ 
+ namespace llsc_idiom_internal {
+@@ -232,7 +254,7 @@ inline bool DecodeLogicalImm(bool is64, unsigned n, unsigned imms, unsigned immr
+ // region and the page). Returns true and fills *out for an idiom whose registers make the fusion exact: the status register differs from every
+ // other register of the sequence, the loaded register is never XZR/the base, and the operand is not the loaded register (its value would be the
+ // pre-load content in the fused code, the loaded value in the loop).
+-inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscIdiom* out, bool allow_logimm = false) {
++inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscIdiom* out, bool allow_logimm = false, bool allow_flags = false) {
+   using namespace llsc_idiom_internal;
+   if (avail < 3) return false;
+   const uint32_t ldx = w[0];
+@@ -269,8 +291,16 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+   const unsigned rn = (a >> 5) & 31u;
+   if (rd == 31 || rd == base) return false;
+ 
+-  const uint32_t shifted = a & 0x7FE0FC00u;  // opcode bits (Rm, Rn, Rd free) with shift = LSL, imm6 = 0, no invert/extend
+-  const uint32_t immform = a & 0x7FC00000u;  // add/sub immediate without the 12-bit shift
++  uint32_t shifted = a & 0x7FE0FC00u;  // opcode bits (Rm, Rn, Rd free) with shift = LSL, imm6 = 0, no invert/extend
++  uint32_t immform = a & 0x7FC00000u;  // add/sub immediate without the 12-bit shift
++  // apklayer patch (0294): ADDS/SUBS (bit 29 = S) are add/sub with the flags noted; ANDS stays out (no single locked instruction keeps them).
++  if (allow_flags && (shifted == 0x2B000000u || shifted == 0x6B000000u)) {
++    shifted &= ~0x20000000u;
++    m.sets_flags = true;
++  } else if (allow_flags && (immform == 0x31000000u || immform == 0x71000000u)) {
++    immform &= ~0x20000000u;
++    m.sets_flags = true;
++  }
+   if (shifted == 0x0B000000u || shifted == 0x4B000000u || shifted == 0x0A000000u || shifted == 0x2A000000u || shifted == 0x4A000000u) {
+     const unsigned rm = (a >> 16) & 31u;
+     const bool is_sub = shifted == 0x4B000000u;
+@@ -321,6 +351,53 @@ inline bool MatchLlscIdiom(const uint32_t* w, unsigned avail, uint64_t pc, LlscI
+   return true;
+ }
+ 
++// apklayer patch (0294): the try-lock loop (pthread/IL2CPP/Unity spin locks, compare-exchange with 0 on armv8.0):
++//   retry: ldxr/ldaxr Wd, [Xn]
++//          cbnz Wd, busy                      (forward, to a target at or after the instruction after the second cbnz)
++//          stxr/stlxr Ws, Wt, [Xn]            (Wt may be WZR)
++//          cbnz Ws, retry
++// Outcome: success (the value is 0 at an iteration whose STXR succeeds): Wd = 0, memory = Wt, Ws = 0, falls through. Busy: Wd = the value loaded
++// (non-zero), memory unchanged, Ws UNCHANGED, branch to `busy`. Flags are never written. One LOCK CMPXCHG (0 -> Wt) is a legal single iteration
++// with these results (see MatchCasIdiom). Wt must not be the loaded or the status register (read before they are written).
++struct TryLockIdiom {
++  bool is64;
++  uint8_t old_reg;     // the load's Rt
++  uint8_t base_reg;    // Rn of the load and the store
++  uint8_t status_reg;  // Rs of the store (never 31)
++  uint8_t new_reg;     // Rt of the store (31 = zero)
++  int32_t branch_offset;  // of the first cbnz, relative to its own address (>= 12)
++};
++
++inline bool MatchTryLockIdiom(const uint32_t* w, unsigned avail, uint64_t pc, TryLockIdiom* out) {
++  using namespace llsc_idiom_internal;
++  if (avail < 4) return false;
++  const uint32_t ldx = w[0];
++  if ((ldx & 0xBFFF7C00u) != 0x885F7C00u) return false;
++  const bool is64 = (ldx >> 30) & 1u;
++  const unsigned old_reg = ldx & 31u;
++  const unsigned base = (ldx >> 5) & 31u;
++  if (old_reg == 31 || old_reg == base) return false;
++  const uint32_t b = w[1];
++  // CBNZ of the same width on the loaded register (a W test of an X value would not be a compare with 0).
++  if ((b & 0x7F000000u) != 0x35000000u || (b & 31u) != old_reg || static_cast<bool>(b >> 31) != is64) return false;
++  int64_t imm19 = (b >> 5) & 0x7FFFFu;
++  if (imm19 & 0x40000) imm19 -= 0x80000;
++  if (imm19 < 3) return false;  // not inside the idiom, not backward
++  unsigned rs, rt;
++  if (!IsStxr(w[2], is64, base, &rs, &rt)) return false;
++  if (rs == 31 || rs == old_reg || rs == base || rs == rt || rt == old_reg) return false;
++  if (!IsCbnzTo(w[3], pc + 12, pc, rs)) return false;
++  TryLockIdiom m{};
++  m.is64 = is64;
++  m.old_reg = static_cast<uint8_t>(old_reg);
++  m.base_reg = static_cast<uint8_t>(base);
++  m.status_reg = static_cast<uint8_t>(rs);
++  m.new_reg = static_cast<uint8_t>(rt);
++  m.branch_offset = static_cast<int32_t>(imm19 * 4);
++  *out = m;
++  return true;
++}
++
+ // apklayer patch (0153): the compare-exchange loop of std::atomic compare_exchange_strong/weak on armv8.0 (clang/gcc, ldaxr/stlxr or ldxr/stxr):
+ //   retry: ldxr/ldaxr Wd, [Xn]
+ //          cmp Wd, Wm | cmp Wd, #imm12        (SUBS WZR, ...; no shift)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 4b67cbe2..707f0033 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -810,7 +810,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedLlscExchangeZeroAndFallbacks) {
+   EXPECT_EQ(mem, 0u);
+   EXPECT_EQ(state_.cpu.x[10], 0u);
+ 
+-  // adds (flag-setting) is not fused; the loop still works and sets nothing wrong.
++  // adds (flag-setting): fused with its flags since 0294 (FusedLlscFlagsMatchTheLoop); the results are the same either way.
+   mem = 41;
+   alignas(16) uint32_t adds[4] = {0x885ffc08, 0x2b010109, 0x880afc09, 0x35ffffaa};  // ldaxr w8; adds w9,w8,w1; stlxr w10,w9; cbnz w10,-12
+   state_.cpu.x[0] = ToGuestAddr(&mem);
+@@ -908,6 +908,174 @@ TEST(LiteAtomicsRecognizer, CasIdiom) {
+   EXPECT_FALSE(match({ldaxr_w8, 0x6b01091f /* cmp w8,w1 with a shifted operand */, bne12, stlxr, cbnz16}));
+ }
+ 
++// apklayer patch (0294): `ldxr; adds|subs; stxr; cbnz` (the refcount release) fused: the same registers, memory, epoch bump AND flags as the loop,
++// at values that set Z (1 - 1), N and a borrow (0 - 1), V (INT_MIN - 1) and a carry (adds of all ones).
++TEST_F(Arm64LiteTranslateRegionTest, FusedLlscFlagsMatchTheLoop) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;
++    bool is64;
++  };
++  const uint32_t kCbnz12 = 0x35ffffaa;  // cbnz w10, -12
++  const std::vector<Case> cases = {
++      {"subs w #1", {0x885ffc08, 0x71000509, 0x880afc09, kCbnz12}, false},         // ldaxr w8; subs w9,w8,#1; stlxr w10,w9,[x0]
++      {"subs x #1", {0xc85ffc08, 0xf1000509, 0xc80afc09, kCbnz12}, true},
++      {"subs w #1 plain", {0x885f7c08, 0x71000509, 0x880a7c09, kCbnz12}, false},  // ldxr/stxr
++      {"subs w w1", {0x885ffc08, 0x6b010109, 0x880afc09, kCbnz12}, false},
++      {"adds w w1", {0x885ffc08, 0x2b010109, 0x880afc09, kCbnz12}, false},
++      {"adds x #5", {0xc85ffc08, 0xb1001509, 0xc80afc09, kCbnz12}, true},
++  };
++  const std::vector<uint64_t> values = {1, 0, 0x80000000ULL, 0x8000000000000000ULL, ~0ULL, 0xFFFFFFFBULL};
++  struct Result {
++    uint64_t x8, x9, x10, mem, resv, epoch;
++    uint16_t flags;
++    size_t code_size;
++  };
++  auto run = [&](const Case& c, bool on, uint64_t value) {
++    LiteAtomicsScope scope(on);
++    alignas(8) uint64_t mem = value;
++    alignas(16) uint32_t code[4];
++    for (size_t i = 0; i < 4; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[1] = 1;
++    state_.cpu.x[10] = 0x5555ULL;
++    state_.cpu.flags = 0;
++    state_.cpu.reservation_address = 0x1234;
++    GuestAddr start = ToGuestAddr(code);
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    Result r{state_.cpu.x[8], state_.cpu.x[9], state_.cpu.x[10], mem, state_.cpu.reservation_address, epoch_after - epoch_before, state_.cpu.flags, 0};
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = start + 16, .allow_dispatch = false});
++    EXPECT_TRUE(ok) << c.name;
++    (void)stop;
++    std::string s;
++    mc.AsString(&s, InstructionSize::OneByte);
++    r.code_size = s.size();
++    return r;
++  };
++  for (const Case& c : cases) {
++    for (uint64_t value : values) {
++      const Result loop = run(c, false, value);
++      const Result fused = run(c, true, value);
++      EXPECT_EQ(loop.x8, fused.x8) << c.name << " " << value;
++      EXPECT_EQ(loop.x9, fused.x9) << c.name << " " << value;
++      EXPECT_EQ(loop.x10, fused.x10) << c.name << " " << value;
++      EXPECT_EQ(loop.mem, fused.mem) << c.name << " " << value;
++      EXPECT_EQ(loop.resv, fused.resv) << c.name << " " << value;
++      EXPECT_EQ(loop.epoch, fused.epoch) << c.name << " " << value;
++      EXPECT_EQ(loop.flags, fused.flags) << c.name << " " << value;
++      EXPECT_LT(fused.code_size, loop.code_size) << c.name << ": fused";
++    }
++  }
++  // berberis.lite_atomics_flags=off: the loop again.
++  LiteAtomicsFlagsTestOverride() = 0;
++  const Result off = run(cases[0], true, 1);
++  const Result loop = run(cases[0], false, 1);
++  LiteAtomicsFlagsTestOverride() = -1;
++  EXPECT_EQ(off.code_size, loop.code_size);
++  EXPECT_EQ(off.flags, loop.flags);
++}
++
++// apklayer patch (0294): the try-lock loop (ldxr; cbnz Wd, busy; stxr; cbnz) fused: free (0) and busy values, with and without the pre-check;
++// registers, memory, epoch and flags (never written) as the loop leaves them.
++TEST_F(Arm64LiteTranslateRegionTest, FusedTryLockMatchesTheLoop) {
++  struct Case {
++    const char* name;
++    std::vector<uint32_t> code;  // the busy cbnz goes to the word after the second cbnz (start + 16)
++    bool is64;
++  };
++  const uint32_t kCbnz12 = 0x35ffffaa;  // cbnz w10, -12
++  const std::vector<Case> cases = {
++      {"trylock w", {0x885ffc08, 0x35000068, 0x880a7c02, kCbnz12}, false},   // ldaxr w8,[x0]; cbnz w8,+12; stxr w10,w2,[x0]
++      {"trylock x", {0xc85ffc08, 0xb5000068, 0xc80afc02, kCbnz12}, true},    // ldaxr x8; cbnz x8; stlxr w10,x2
++      {"trylock w plain", {0x885f7c08, 0x35000068, 0x880a7c02, kCbnz12}, false},
++      {"trylock w wzr", {0x885ffc08, 0x35000068, 0x880a7c1f, kCbnz12}, false},  // stores 0
++  };
++  struct Result {
++    uint64_t x2, x8, x10, mem, epoch;
++    uint16_t flags;
++  };
++  auto run = [&](const Case& c, bool on, uint64_t value) {
++    LiteAtomicsScope scope(on);
++    alignas(8) uint64_t mem = value;
++    alignas(16) uint32_t code[4];
++    for (size_t i = 0; i < 4; i++) code[i] = c.code[i];
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = ToGuestAddr(&mem);
++    state_.cpu.x[2] = 0x1111222233334444ULL;
++    state_.cpu.x[8] = 0x7777ULL;
++    state_.cpu.x[10] = 0x5555ULL;
++    state_.cpu.flags = 0xC101;
++    GuestAddr start = ToGuestAddr(code);
++    const uint32_t epoch_before = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    EXPECT_TRUE(RunN(code, 4, start + 16)) << c.name;
++    const uint32_t epoch_after = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem)));
++    return Result{state_.cpu.x[2], state_.cpu.x[8], state_.cpu.x[10], mem, epoch_after - epoch_before, state_.cpu.flags};
++  };
++  for (const Case& c : cases) {
++    for (uint64_t value : {uint64_t{0}, uint64_t{5}, uint64_t{0xFFFFFFFF00000000ULL}}) {
++      for (int precheck : {1, 0}) {
++        LiteAtomicsPrecheckTestOverride() = precheck;
++        const Result loop = run(c, false, value);
++        const Result fused = run(c, true, value);
++        LiteAtomicsPrecheckTestOverride() = -1;
++        EXPECT_EQ(loop.x2, fused.x2) << c.name << " " << value;
++        EXPECT_EQ(loop.x8, fused.x8) << c.name << " " << value;
++        EXPECT_EQ(loop.x10, fused.x10) << c.name << " " << value << ": status 0 when taken, unchanged when busy";
++        EXPECT_EQ(loop.mem, fused.mem) << c.name << " " << value;
++        EXPECT_EQ(loop.epoch, fused.epoch) << c.name << " " << value;
++        EXPECT_EQ(loop.flags, fused.flags) << c.name << " " << value;
++        EXPECT_EQ(fused.flags, 0xC101) << c.name;
++      }
++    }
++  }
++}
++
++TEST(LiteAtomicsRecognizer, TryLockAndFlagsIdioms) {
++  TryLockIdiom t;
++  auto trylock = [&](std::vector<uint32_t> code) { return MatchTryLockIdiom(code.data(), static_cast<unsigned>(code.size()), 0x1000, &t); };
++  const uint32_t ldaxr_w8 = 0x885ffc08, cbnz_w8 = 0x35000068, stxr = 0x880a7c02, cbnz12 = 0x35ffffaa;
++  EXPECT_TRUE(trylock({ldaxr_w8, cbnz_w8, stxr, cbnz12}));
++  EXPECT_EQ(t.old_reg, 8);
++  EXPECT_EQ(t.new_reg, 2);
++  EXPECT_EQ(t.status_reg, 10);
++  EXPECT_EQ(t.branch_offset, 12);
++  EXPECT_FALSE(trylock({ldaxr_w8, cbnz_w8, stxr})) << "needs all four words";
++  EXPECT_FALSE(trylock({ldaxr_w8, 0x35000048 /* cbnz w8,+8: into the idiom */, stxr, cbnz12}));
++  EXPECT_FALSE(trylock({ldaxr_w8, 0xb5000068 /* cbnz x8 on a W load */, stxr, cbnz12}));
++  EXPECT_FALSE(trylock({ldaxr_w8, 0x35000069 /* cbnz w9 */, stxr, cbnz12}));
++  EXPECT_FALSE(trylock({ldaxr_w8, 0x34000068 /* cbz */, stxr, cbnz12}));
++  EXPECT_FALSE(trylock({ldaxr_w8, cbnz_w8, 0x880a7c08 /* stxr w10,w8: the loaded register */, cbnz12}));
++  EXPECT_FALSE(trylock({ldaxr_w8, cbnz_w8, stxr, 0x35ffff8a /* cbnz w10,-16: not the load */}));
++
++  LlscIdiom m;
++  const uint32_t subs[4] = {0x885ffc08, 0x71000509, 0x880afc09, cbnz12};
++  EXPECT_FALSE(MatchLlscIdiom(subs, 4, 0x1000, &m)) << "flag-setting forms only when asked";
++  ASSERT_TRUE(MatchLlscIdiom(subs, 4, 0x1000, &m, false, true));
++  EXPECT_TRUE(m.sets_flags);
++  EXPECT_EQ(m.op, LlscIdiom::kSub);
++  EXPECT_TRUE(m.has_imm);
++  EXPECT_EQ(m.imm, 1u);
++  const uint32_t ands[4] = {0x885ffc08, 0x6a010109 /* ands w9,w8,w1 */, 0x880afc09, cbnz12};
++  EXPECT_FALSE(MatchLlscIdiom(ands, 4, 0x1000, &m, true, true));
++  const uint32_t plain_sub[4] = {0x885ffc08, 0x51000509, 0x880afc09, cbnz12};
++  ASSERT_TRUE(MatchLlscIdiom(plain_sub, 4, 0x1000, &m, false, true));
++  EXPECT_FALSE(m.sets_flags);
++}
++
++// apklayer patch (0294): the monitor entry folds address bits 14..23 in; a 16-byte granule still has one entry, low addresses keep theirs.
++TEST(ExclEpochHashTest, GranulesFarApartGetDifferentEntries) {
++  if (!ExclEpochTable() || !ExclEpochHash()) GTEST_SKIP();
++  const uint64_t a = 0x7f12'3456'7890ULL & ~uint64_t{15};
++  EXPECT_EQ(ExclEpochSlot(a), ExclEpochSlot(a + 15));
++  EXPECT_NE(ExclEpochSlot(a), ExclEpochSlot(a + 0x4000)) << "16 KB apart";
++  EXPECT_NE(ExclEpochSlot(a), ExclEpochSlot(a + 0x10000)) << "64 KB apart";
++  EXPECT_EQ(ExclEpochSlot(0x10), ExclEpochSlot(0) + (16u << ExclEpochShift()) / 4);
++}
++
+ // STSET/STCLR/STEOR (LDSET/LDCLR/LDEOR with Rt = XZR) as one LOCK OR/AND/XOR.
+ TEST_F(Arm64LiteTranslateRegionTest, StAtomicsWithoutResult) {
+   struct Case {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 62eb3b58..b8220b60 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -372,7 +372,8 @@
+     if (avail > page_words) avail = page_words;
+     if (avail > 4) avail = 4;
+     LlscIdiom m;
+-    if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m, LiteAtomicsLogImmEnabled())) return false;
++    if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m, LiteAtomicsLogImmEnabled(), LiteAtomicsFlagsEnabled())) return false;
++    if (m.sets_flags && pending_nzcv_.valid) return false;  // apklayer patch (0294): the store below would overwrite a pending one (the driver flushed it: never)
+     if (m.is64 != (args.size == 3) || m.old_reg != args.rt || m.base_reg != args.rn) return false;
+ 
+     const bool w64 = m.is64;
+@@ -450,7 +451,7 @@
+     // Entry lock: the spin of STXR (exclusive_epoch.h: [0] counter, [1] lock).
+     if (excl_table) {
+       as_.Movq(idx, base);
+-      EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
++      EmitExclEpochOffset(as_, idx, base);  // apklayer patch (r8 cachemiss)
+       if (!nolock) EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215), (r13 atomicsmajor)
+     }
+ 
+@@ -480,6 +481,10 @@
+           if (w64) { if (sub) as_.Subq(t_new, opr); else as_.Addq(t_new, opr); }
+           else     { if (sub) as_.Subl(t_new, opr); else as_.Addl(t_new, opr); }
+         }
++        // apklayer patch (0294): ADDS/SUBS: the x86 ADD/SUB just above is that very computation (old value and operand, same width), so its
++        // EFLAGS are the NZCV of the loop's last ALU; stored now (RAX is free: the entry lock spin already clobbered it), before the bump and
++        // the unlock clobber EFLAGS.
++        if (m.sets_flags) EmitStoreArmNZCV(sub);
+         break;
+       }
+       case LlscIdiom::kAnd:
+@@ -615,7 +620,7 @@
+     const bool nolock = excl_table && LiteAtomicsNolockEnabled();  // apklayer patch (r13 atomicsmajor): see lite_atomics.h
+     if (excl_table) {  // the entry lock of STXR (exclusive_epoch.h: [0] counter, [1] lock)
+       as_.Movq(idx, base);
+-      EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
++      EmitExclEpochOffset(as_, idx, base);  // apklayer patch (r8 cachemiss)
+       if (!nolock) EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215), (r13 atomicsmajor)
+     }
+     auto unlock = [&]() {
+@@ -665,6 +670,86 @@
+     return true;
+   }
+ 
++  // apklayer patch (0294): fuse the try-lock loop (MatchTryLockIdiom: ldxr; cbnz Wd, busy; stxr; cbnz Ws, retry) into one LOCK CMPXCHG (0 -> Wt).
++  // Same structure as TryEmitFusedCas (pre-check without the lock, entry lock, counter bump only when the exchange happened, fault exit at the
++  // load's pc); the end is the guest's own CBNZ on Wd (CompareAndBranch: no flags written, as the loop writes none). Results: Wd = the value found
++  // (0 when the exchange happened), Ws = 0 when it happened and UNCHANGED when not, the reservation cleared.
++  bool TryEmitFusedTryLock(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
++    if (!LiteAtomicsEnabled() || !LiteAtomicsCasEnabled() || !LiteAtomicsTryLockEnabled() || (args.size != 2 && args.size != 3)) return false;
++    const GuestAddr pc = GetInsnAddr();
++    if (pc + 16 > params_.end_pc || (pc & 0xfff) > 0x1000 - 16) return false;
++    TryLockIdiom m;
++    if (!MatchTryLockIdiom(ToHostAddr<const uint32_t>(pc), 4, pc, &m)) return false;
++    if (m.is64 != (args.size == 3) || m.old_reg != args.rt || m.base_reg != args.rn) return false;
++
++    const bool w64 = m.is64;
++    Assembler::Operand mem{.base = base, .disp = 0};
++    uint32_t* excl_table = ExclEpochTable();
++    const int32_t tbl = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table));
++    if (excl_table) as_.MarkNonPortable();  // the table address is embedded as a disp32 (0160)
++    Register t_old = AllocTempReg();
++    Register t_st = AllocTempReg();
++    Register idx = excl_table ? AllocTempReg() : no_register;
++    Register opr = (m.new_reg < 31) ? no_register : AllocTempReg();
++    if (success() && m.new_reg < 31) opr = GetReg(m.new_reg);
++    if (success()) as_.Movq(t_st, GetReg(m.status_reg));
++    if (!success()) {
++      success_ = true;
++      return false;
++    }
++    if (m.new_reg >= 31) as_.Xorl(opr, opr);
++
++    // A busy lock (the value is not 0) takes no lock and no locked instruction: Wd = the value, Ws unchanged, branch (as 0215's pre-check).
++    AssemblerBase::Label* have_old = nullptr;
++    if (LiteAtomicsPrecheckEnabled()) {
++      have_old = as_.MakeLabel();
++      AssemblerBase::Label* pre_recovery = as_.MakeLabel();
++      as_.SetRecoveryPoint(pre_recovery);
++      if (w64) as_.Movq(t_old, mem); else as_.Movl(t_old, mem);
++      AddRecoveryExit(pre_recovery);  // no lock is held yet: exit at the load's pc, the interpreter re-runs the loop and raises the fault there
++      if (w64) as_.Testq(t_old, t_old); else as_.Testl(t_old, t_old);
++      as_.Jcc(Condition::kNotEqual, *have_old);
++    }
++
++    const bool nolock = excl_table && LiteAtomicsNolockEnabled();
++    if (excl_table) {
++      as_.Movq(idx, base);
++      EmitExclEpochOffset(as_, idx, base);
++      if (!nolock) EmitEntryLockSpin(idx, tbl);
++    }
++    auto unlock = [&]() {
++      if (excl_table && !nolock) as_.Movq({.base = idx, .disp = tbl + 8}, static_cast<int32_t>(0));
++    };
++    as_.Movq(Assembler::rax, static_cast<int64_t>(0));
++    AssemblerBase::Label* recovery = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery);
++    if (w64) as_.LockCmpXchgq(mem, opr); else as_.LockCmpXchgl(mem, opr);
++    AssemblerBase::Label* cont = as_.MakeLabel();
++    as_.Jmp(*cont);  // JMP keeps ZF
++    as_.Bind(recovery);
++    unlock();
++    ExitGeneratedCode(GetInsnAddr());
++    as_.Bind(cont);
++    AssemblerBase::Label* not_exchanged = as_.MakeLabel();
++    as_.Jcc(Condition::kNotEqual, *not_exchanged);
++    if (excl_table) as_.Addl({.base = idx, .disp = tbl}, static_cast<int32_t>(1));  // the bump of a successful STXR, then unlock
++    as_.Xorl(t_st, t_st);                                                            // status 0
++    as_.Bind(not_exchanged);
++    unlock();
++
++    if (w64) as_.Movq(t_old, Assembler::rax); else as_.Movl(t_old, Assembler::rax);  // RAX: 0 after the exchange, else the value found
++    if (have_old) as_.Bind(have_old);
++    SetReg(m.old_reg, t_old);
++    SetReg(m.status_reg, t_st);
++    as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address))}, static_cast<int32_t>(0));
++    IncrementInsnAddr(4);  // at the cbnz Wd
++    CompareAndBranch(/* is_nonzero */ true, w64, t_old, m.branch_offset);
++    IncrementInsnAddr(8);  // at the second cbnz; the driver adds the 4 bytes of the load's own slot
++    // The fall-through (Wd = 0) is reached only after the LOCK CMPXCHG exchanged (a full barrier): a DMB right after it is redundant.
++    fence_clean_ = tso_fence_;
++    return true;
++  }
++
+   static bool LdarLazyEnabled() {
+     const int override_value = g_lite_ldar_lazy_override.load(std::memory_order_relaxed);  // tests: -1 follow the setting, 0 off, 1 on
+     if (override_value >= 0) return override_value != 0;
+@@ -840,7 +925,7 @@
+ 
+       case Decoder::AtomicOp::kLdxr: {
+         // Load-exclusive: load value and set reservation in ThreadState.
+-        if (TryEmitFusedLlsc(args, base) || TryEmitFusedCas(args, base)) {  // apklayer patch (0126/0153): ldxr loops -> one locked instruction
++        if (TryEmitFusedLlsc(args, base) || TryEmitFusedCas(args, base) || TryEmitFusedTryLock(args, base)) {  // apklayer patch (0126/0153/0294): ldxr loops -> one locked instruction
+           telemetry::Add(telemetry::kExclFused);  // apklayer patch (0210b): translate-time count
+           break;
+         }
+@@ -850,7 +935,7 @@
+         if (excl_table) {
+           as_.MarkNonPortable();  // apklayer patch (0160): the table address is embedded as a disp32, not named: never cached
+           as_.Movq(Assembler::rax, base);
+-          EmitExclEpochOffset(as_, Assembler::rax);  // apklayer patch (r8 cachemiss)
++          EmitExclEpochOffset(as_, Assembler::rax, base);  // apklayer patch (r8 cachemiss)
+           as_.Movl(Assembler::rax, {.base = Assembler::rax, .disp = static_cast<int32_t>(reinterpret_cast<uintptr_t>(excl_table))});
+           as_.Movq({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value)) + 8}, Assembler::rax);
+         }
+@@ -909,7 +994,7 @@
+           idx = AllocTempReg();
+           if (!success()) return;
+           as_.Movq(idx, base);
+-          EmitExclEpochOffset(as_, idx);  // apklayer patch (r8 cachemiss)
++          EmitExclEpochOffset(as_, idx, base);  // apklayer patch (r8 cachemiss)
+           EmitEntryLockSpin(idx, tbl);  // apklayer patch (0215)
+           as_.Movl(Assembler::rax, {.base = idx, .disp = tbl});
+           as_.Cmpq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_val_off + 8});
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+index 74f87aa3..88334eb7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_llsc_cold.inc
+@@ -53,7 +53,7 @@
+     as_.Bind(c.changed);
+     if (c.has_table) {
+       as_.Movq(c.idx, c.base);
+-      EmitExclEpochOffset(as_, c.idx);
++      EmitExclEpochOffset(as_, c.idx, c.base);
+       if (!c.nolock) EmitEntryLockSpin(c.idx, c.tbl);
+     }
+     AssemblerBase::Label* load_recovery = as_.MakeLabel();
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h b/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
+index 6623104c..afd7af3e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/exclusive_epoch.h
+@@ -31,9 +31,28 @@ inline unsigned ExclEpochShift() {
+   }();
+   return shift;
+ }
+-// Emits idx = byte offset of the entry of the address in `idx` (the caller adds the table address as a disp32). `Asm` is the x86_64 assembler.
++// apklayer patch (0294): the entry index was address bits 4..13 only, so granules 16 KB apart (the same field of per-thread blocks, slab objects at
++// the same page offset, arrays with a 16 KB stride) shared an entry: their LL/SC took the same lock and bumped the same counter, so unrelated STXRs
++// failed and retried. Now (default) the index is bits 4..13 of addr ^ (addr >> 10): bits 14..23 are folded in (one shift and one xor more per
++// computation; a 16-byte granule still maps to one entry, addresses below 16 KB keep their old entry). berberis.excl_hash=off
++// (BERBERIS_EXCL_HASH=off) restores the plain index. Read once; the interpreter, the lite and the heavy tier all ask ExclEpochHash().
++inline bool ExclEpochHash() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_EXCL_HASH", "berberis.excl_hash");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return on;
++}
++inline uint64_t ExclEpochKey(uint64_t addr) { return ExclEpochHash() ? addr ^ (addr >> 10) : addr; }
++
++// Emits idx = byte offset of the entry of the address in `src` (the caller adds the table address as a disp32). `idx` must already hold a copy of
++// `src` (they may not be the same register). `Asm` is the x86_64 assembler.
+ template <typename Asm, typename Reg>
+-inline void EmitExclEpochOffset(Asm& as, Reg idx) {
++inline void EmitExclEpochOffset(Asm& as, Reg idx, Reg src) {
++  if (ExclEpochHash()) {  // apklayer patch (0294)
++    as.Shrq(idx, static_cast<int8_t>(10));
++    as.Xorq(idx, src);
++  }
+   as.Andq(idx, static_cast<int32_t>(kExclEpochMask));
+   if (ExclEpochShift() != 0) {
+     as.Shlq(idx, static_cast<int8_t>(ExclEpochShift()));
+@@ -55,7 +74,7 @@ inline uint32_t* ExclEpochTable() {
+ }
+ inline uint32_t* ExclEpochSlot(uint64_t addr) {
+   uint32_t* t = ExclEpochTable();
+-  return t ? reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(t) + ((addr & kExclEpochMask) << ExclEpochShift())) : nullptr;
++  return t ? reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(t) + ((ExclEpochKey(addr) & kExclEpochMask) << ExclEpochShift())) : nullptr;
+ }
+ // Entry layout (16 bytes): [0] 32-bit counter, [8] 64-bit lock word. A STXR checks the counter, does its compare-and-swap and bumps the counter under the lock, so no
+ // other STXR to the entry is in between; LDXR reads without it (counter first, then the value).
+-- 
+2.34.1
+

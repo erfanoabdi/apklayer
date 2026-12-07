@@ -1,0 +1,502 @@
+From 539cb0078d5f59685da582e0cc82315082dad215 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 22:54:07 +0100
+Subject: [PATCH 295/303] perf: lite maps by-element FMLA/FMUL on the XMM map;
+ FMLS/FRECPS/FRSQRTS borrow mapped XMMs instead of dropping the region's map
+
+apklayer patch (0295). Two gaps of the lite XMM map of guest vector registers (0125/0137):
+
+1. FMLA / FMUL (vector, by element; FP32 .2S/.4S and FP64 .2D) were no ALU form
+   (simd_map.h had no kFmlaElem / kFmulElem): the planner scored them as plain reads (a
+   by-element-only kernel planned no map at all) and every one went through the fence
+   (dirty sources stored, the destination dropped). DecodeSimdAlu now knows them and
+   TryMappedSimdAlu emits the handler's operations (lite_translator_simd_indexed.inc) on the
+   mapped registers: the lane broadcast with PSHUFD from the mapped copy (or a load), then
+   MULPS/MULPD into a copy of Vn or VFMADD231PS/PD into Vd. The planner counts FMLA's read
+   of Vd like the other accumulating forms.
+
+2. FMLS (vector, 3 + 12 XMM temporaries, EmitArmFpFmls) and FRECPS / FRSQRTS (vector and
+   scalar, 2 + 12, EmitArmFpStepFused) need more temporaries than a mapping of 8 (or 4)
+   registers leaves, so the mapped pass failed and TranslateRegionFastEmit translated the
+   WHOLE region again with 4 and then 0 mapped registers. Now SimdFence lends the XMMs of
+   as many mapped registers as the instruction is short of (invalid ones first, then clean
+   ones, then dirty ones after a store); they are invalid afterwards (the lazy load path
+   brings them back) and FreeTempRegs returns them to the mapping.
+   Allocator::Lend / ReturnLent / TempFree. Switch BERBERIS_LITE_XMM_LEND=off.
+
+Tests (lite_translate_region_xmm_elem_tests.cc, new): decode of every form and of the
+reserved / FMLS / FMULX / integer neighbours (encodings checked with llvm-mc); mapped vs
+unmapped state and memory for all by-element forms with aliasing, all lane indexes, Q=0,
+NaN/inf/zero/denormal inputs; a region with 8 mapped registers and FMLS/FRECPS/FRSQRTS
+keeps its map with lending (and drops it without), same values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/allocator.h               |  25 +++
+ .../lite_translate_region_xmm_elem_tests.cc   | 198 ++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.h         |   1 +
+ .../lite_translator_simd_map.inc              |  26 ++-
+ .../lite_translator_simd_map_alu.inc          |  33 ++-
+ .../arm64_to_x86_64/lite_vex.h                |  14 ++
+ .../arm64_to_x86_64/simd_map.h                |  30 ++-
+ 8 files changed, 324 insertions(+), 4 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 2c0b3df4..62266c5b 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -100,6 +100,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_translate_region_loop_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc",  // apklayer patch (counterprologue)
+         "arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc",  // apklayer patch (0125)
++        "arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc",  // apklayer patch (0295)
+         "arm64_to_x86_64/lite_translate_region_xmm_loop_tests.cc",  // apklayer patch (xmmloop)
+         "arm64_to_x86_64/lite_translate_region_pair_xmm_tests.cc",  // apklayer patch (0132)
+         "arm64_to_x86_64/lite_translate_region_simd_regoff_tests.cc",  // apklayer patch (r11 fpneon)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+index 1a2775d8..53b771a2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/allocator.h
+@@ -220,6 +220,30 @@ class Allocator {
+     temp_mask_ = 0;  // apklayer patch (0182)
+   }
+ 
++  // apklayer patch (0295): temporaries AllocTemp() can still hand out right now.
++  uint32_t TempFree() const { return regs_allocated_ + temp_regs_allocated >= num_registers_ ? 0 : num_registers_ - regs_allocated_ - temp_regs_allocated; }
++
++  // apklayer patch (0295): a permanent register handed to the temporaries of one instruction (the lite XMM map lends the XMM of a guest
++  // register it stored and dropped first). ReturnLent, after FreeTemps, makes it permanent again. False if `reg` is not a permanent one.
++  bool Lend(RegType reg) {
++    for (uint32_t i = 0; i < num_registers_; i++) {
++      if (((mapped_mask_ >> i) & 1u) != 0 && Reg(i) == reg) {
++        mapped_mask_ &= ~(1u << i);
++        lent_mask_ |= 1u << i;
++        regs_allocated_--;
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void ReturnLent() {
++    if (lent_mask_ == 0) return;
++    mapped_mask_ |= lent_mask_;
++    regs_allocated_ += static_cast<uint32_t>(__builtin_popcount(lent_mask_));
++    lent_mask_ = 0;
++  }
++
+   // apklayer patch (0178): how many more permanent registers Alloc() would hand out right now.
+   uint32_t PermanentFree() const {
+     const uint32_t reserve = std::max(temp_regs_allocated, kReservedTempRegs);
+@@ -268,6 +292,7 @@ class Allocator {
+   uint32_t temp_regs_allocated = 0;
+   uint32_t mapped_mask_ = 0;  // apklayer patch (0182): logical pool entries taken by permanent mappings
+   uint32_t temp_mask_ = 0;    // apklayer patch (0182): ... by live temporaries
++  uint32_t lent_mask_ = 0;  // apklayer patch (0295): permanent registers lent to the current instruction's temporaries
+ };
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
+new file mode 100644
+index 00000000..1abc1f95
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
+@@ -0,0 +1,198 @@
++// apklayer patch (0295): the by-element FMLA / FMUL forms on the mapped XMM registers (kFmlaElem / kFmulElem, simd_map.h) and the XMMs a
++// mapped region lends to FMLS / FRECPS / FRSQRTS (SimdLendForInsn). As in lite_translate_region_xmm_map_tests.cc: the same guest code runs with
++// the mapping forced on and off and every guest register and memory byte must match.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/platform.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "lite_vex.h"
++#include "simd_map.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t LdpQ(unsigned rt, unsigned rt2, unsigned rn, int off) {
++  return 0xAD400000u | ((static_cast<uint32_t>(off >> 4) & 0x7Fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++constexpr uint32_t StpQ(unsigned rt, unsigned rt2, unsigned rn, int off) {
++  return 0xAD000000u | ((static_cast<uint32_t>(off >> 4) & 0x7Fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
++}
++// FMLA / FMUL (by element): 0 Q 0 01111 1 sz L M Rm opcode H 0 Rn Rd; sz 0 = single (index H:L), 1 = double (index H).
++constexpr uint32_t ByElem(uint32_t opcode, unsigned q, unsigned dbl, unsigned idx, unsigned rd, unsigned rn, unsigned rm) {
++  const unsigned h = dbl ? idx : (idx >> 1), l = dbl ? 0 : (idx & 1);
++  return 0x0F800000u | (q << 30) | (dbl << 22) | (l << 21) | (rm << 16) | (opcode << 12) | (h << 11) | (rn << 5) | rd;
++}
++constexpr uint32_t FmlaElem(unsigned q, unsigned dbl, unsigned idx, unsigned rd, unsigned rn, unsigned rm) { return ByElem(1, q, dbl, idx, rd, rn, rm); }
++constexpr uint32_t FmulElem(unsigned q, unsigned dbl, unsigned idx, unsigned rd, unsigned rn, unsigned rm) { return ByElem(9, q, dbl, idx, rd, rn, rm); }
++constexpr uint32_t FmlsV4S(unsigned rd, unsigned rn, unsigned rm) { return 0x4EA0CC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FmlsV2D(unsigned rd, unsigned rn, unsigned rm) { return 0x4EE0CC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FrecpsV4S(unsigned rd, unsigned rn, unsigned rm) { return 0x4E20FC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FrsqrtsV2D(unsigned rd, unsigned rn, unsigned rm) { return 0x4EE0FC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FrecpsS(unsigned rd, unsigned rn, unsigned rm) { return 0x5E20FC00u | (rm << 16) | (rn << 5) | rd; }
++constexpr uint32_t FaddV4S(unsigned rd, unsigned rn, unsigned rm) { return 0x4E20D400u | (rm << 16) | (rn << 5) | rd; }
++
++// Encodings checked with llvm-mc.
++static_assert(FmlaElem(1, 0, 3, 0, 1, 2) == 0x4FA21820u);  // fmla v0.4s, v1.4s, v2.s[3]
++static_assert(FmulElem(1, 1, 1, 0, 1, 2) == 0x4FC29820u);  // fmul v0.2d, v1.2d, v2.d[1]
++static_assert(FmlaElem(0, 0, 0, 3, 4, 17) == 0x0F911083u);  // fmla v3.2s, v4.2s, v17.s[0]
++static_assert(FmlsV4S(0, 1, 2) == 0x4EA2CC20u);  // fmls v0.4s, v1.4s, v2.4s
++static_assert(FrecpsV4S(0, 1, 2) == 0x4E22FC20u);  // frecps v0.4s, v1.4s, v2.4s
++static_assert(FrsqrtsV2D(0, 1, 2) == 0x4EE2FC20u);  // frsqrts v0.2d, v1.2d, v2.2d
++static_assert(FrecpsS(0, 1, 2) == 0x5E22FC20u);  // frecps s0, s1, s2
++
++class Arm64LiteXmmElemTest : public ::testing::Test {
++ protected:
++  void TearDown() override { g_lite_xmm_lend_override.store(-1); }
++
++  static bool Translate(const std::vector<uint32_t>& code, uint32_t xmm_force, MachineCode* machine_code, GuestAddr* stop) {
++    GuestAddr start = ToGuestAddr(code.data());
++    auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                     machine_code,
++                                                     LiteTranslateParams{
++                                                         .end_pc = start + code.size() * 4,
++                                                         .allow_dispatch = false,
++                                                         .allow_in_region_loops = false,
++                                                         .enable_xmm_map = xmm_force != 0,
++                                                         .xmm_map_force = xmm_force,
++                                                         .enable_xmm_alu = true,
++                                                     });
++    *stop = stop_pc;
++    return success;
++  }
++
++  static void Run(const std::vector<uint32_t>& code, ThreadState* state, uint32_t xmm_force) {
++    state->cpu.insn_addr = ToGuestAddr(code.data());
++    MachineCode machine_code;
++    GuestAddr stop = 0;
++    ASSERT_TRUE(Translate(code, xmm_force, &machine_code, &stop));
++    ASSERT_EQ(stop, ToGuestAddr(code.data()) + code.size() * 4);
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(state, AsHostCode(host_code), stop);
++  }
++
++  // Inputs with NaNs (quiet and signalling, with payloads), infinities, zeros of both signs, denormals and ordinary values in every lane.
++  static void Fill(uint8_t* p, size_t n, unsigned seed) {
++    static const uint32_t kS[] = {0x7FA00001u, 0x7FC00123u, 0xFFA5A5A5u, 0x00000001u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x3FC00000u,
++                                  0x40490FDBu, 0xC0000000u, 0x00000000u, 0x3F800000u, 0x007FFFFFu, 0xBF000000u, 0x42F60000u, 0x3EAAAAABu};
++    for (size_t i = 0; i < n / 4; i++) {
++      const uint32_t v = kS[(i * 5 + seed) % 16];
++      std::memcpy(p + i * 4, &v, 4);
++    }
++  }
++
++  void Compare(const std::vector<uint32_t>& code, std::initializer_list<uint32_t> sets, const char* what) {
++    for (unsigned seed = 0; seed < 4; seed++) {
++      for (uint32_t set : sets) {
++        alignas(16) uint8_t src[256];
++        Fill(src, sizeof(src), seed);
++        alignas(16) uint8_t dst_off[256], dst_on[256];
++        std::memset(dst_off, 0xEE, sizeof(dst_off));
++        std::memset(dst_on, 0xEE, sizeof(dst_on));
++        ThreadState off{}, on{};
++        for (unsigned v = 0; v < 32; v++) std::memcpy(&off.cpu.v[v], src + ((v * 3 + seed) % 15) * 16, 16);
++        off.cpu.x[0] = ToGuestAddr(src);
++        off.cpu.x[2] = ToGuestAddr(dst_off);
++        on.cpu = off.cpu;
++        on.cpu.x[2] = ToGuestAddr(dst_on);
++        Run(code, &off, 0);
++        Run(code, &on, set);
++        for (unsigned v = 0; v < 32; v++) EXPECT_EQ(std::memcmp(&on.cpu.v[v], &off.cpu.v[v], 16), 0) << what << ": v" << v << " set 0x" << std::hex << set;
++        EXPECT_EQ(std::memcmp(dst_on, dst_off, sizeof(dst_on)), 0) << what << ": memory, set 0x" << std::hex << set;
++        EXPECT_EQ(on.cpu.emulated_fpsr, off.cpu.emulated_fpsr) << what;
++      }
++    }
++  }
++};
++
++TEST(Arm64LiteXmmElemDecode, FormsAndPlan) {
++  SimdAlu a = DecodeSimdAlu(FmlaElem(1, 0, 3, 4, 5, 17));
++  EXPECT_EQ(a.kind, SimdAluKind::kFmlaElem);
++  EXPECT_EQ(a.rd, 4u);
++  EXPECT_EQ(a.rn, 5u);
++  EXPECT_EQ(a.rm, 17u);  // M:Rm
++  EXPECT_EQ(a.imm, 3u);
++  EXPECT_EQ(a.size, 2u);
++  a = DecodeSimdAlu(FmulElem(1, 1, 1, 0, 1, 2));
++  EXPECT_EQ(a.kind, SimdAluKind::kFmulElem);
++  EXPECT_EQ(a.imm, 1u);
++  EXPECT_EQ(a.size, 3u);
++  EXPECT_EQ(DecodeSimdAlu(FmulElem(0, 1, 1, 0, 1, 2)).kind, SimdAluKind::kNone);  // .2D with Q=0: reserved
++  EXPECT_EQ(DecodeSimdAlu(FmulElem(1, 1, 0, 0, 1, 2) | (1u << 21)).kind, SimdAluKind::kNone);  // double with L=1: reserved
++  EXPECT_EQ(DecodeSimdAlu(0x4F825020u).kind, SimdAluKind::kNone);  // fmls v0.4s, v1.4s, v2.s[0]
++  EXPECT_EQ(DecodeSimdAlu(0x6F829020u).kind, SimdAluKind::kNone);  // fmulx v0.4s, v1.4s, v2.s[0]
++  EXPECT_EQ(DecodeSimdAlu(FmulElem(1, 0, 0, 0, 1, 2) & ~0x00800000u).kind, SimdAluKind::kNone);  // size 0x: FP16 / reserved
++  EXPECT_EQ(DecodeSimdAlu(0x4F928020u).kind, SimdAluKind::kNone);  // mul v0.4s, v1.4s, v18.s[0] (integer)
++  EXPECT_TRUE(SimdAluReadsRd(SimdAluKind::kFmlaElem));
++  EXPECT_FALSE(SimdAluReadsRd(SimdAluKind::kFmulElem));
++  // A by-element-only kernel is planned now (it was 0: no mappable form).
++  static const uint32_t code[] = {FmlaElem(1, 0, 0, 0, 4, 8), FmlaElem(1, 0, 1, 1, 4, 8), FmlaElem(1, 0, 2, 0, 5, 8), FmlaElem(1, 0, 3, 1, 5, 8),
++                                  0xD65F03C0u};
++  GuestAddr start = ToGuestAddr(code);
++  EXPECT_NE(PlanXmmMap(start, start + sizeof(code), 8, true), 0u);
++  EXPECT_EQ(SimdInsnTempNeed(FmlsV4S(0, 1, 2)), 15u);
++  EXPECT_EQ(SimdInsnTempNeed(FmlsV2D(0, 1, 2)), 15u);
++  EXPECT_EQ(SimdInsnTempNeed(FrecpsV4S(0, 1, 2)), 14u);
++  EXPECT_EQ(SimdInsnTempNeed(FrsqrtsV2D(0, 1, 2)), 14u);
++  EXPECT_EQ(SimdInsnTempNeed(FrecpsS(0, 1, 2)), 14u);
++  EXPECT_EQ(SimdInsnTempNeed(0x5EE2FC20u), 14u);  // frsqrts d0, d1, d2
++  EXPECT_EQ(SimdInsnTempNeed(FaddV4S(0, 1, 2)), 0u);
++  EXPECT_EQ(SimdInsnTempNeed(0x4E22CC20u), 0u);  // fmla v0.4s, v1.4s, v2.4s
++}
++
++// Every by-element form with mapped and unmapped destination / sources, aliasing (rd == rn, rd == rm, rn == rm), all lane indexes, Q=0.
++TEST_F(Arm64LiteXmmElemTest, ByElementFormsMatchUnmapped) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),              LdpQ(2, 3, 0, 32),             LdpQ(4, 5, 0, 64),             LdpQ(6, 7, 0, 96),
++      FmlaElem(1, 0, 0, 8, 0, 1),    FmlaElem(1, 0, 3, 9, 2, 3),    FmlaElem(0, 0, 1, 10, 4, 5),   FmlaElem(1, 0, 2, 0, 0, 1),
++      FmlaElem(1, 0, 1, 1, 2, 1),    FmlaElem(1, 0, 3, 2, 2, 2),    FmlaElem(1, 1, 0, 11, 6, 7),   FmlaElem(1, 1, 1, 3, 3, 3),
++      FmlaElem(1, 0, 2, 20, 21, 22), FmlaElem(1, 0, 1, 4, 21, 22),  FmulElem(1, 0, 0, 12, 0, 1),   FmulElem(0, 0, 3, 13, 4, 5),
++      FmulElem(1, 1, 1, 14, 6, 7),   FmulElem(1, 1, 0, 5, 5, 6),    FmulElem(1, 0, 2, 6, 7, 6),    FmulElem(1, 0, 3, 23, 24, 25),
++      FmulElem(1, 0, 1, 7, 7, 7),    FmulElem(0, 0, 2, 26, 1, 27),
++      StpQ(0, 1, 2, 0),              StpQ(2, 3, 2, 32),             StpQ(4, 5, 2, 64),             StpQ(6, 7, 2, 96),
++      StpQ(8, 9, 2, 128),            StpQ(10, 11, 2, 160),          StpQ(12, 13, 2, 192),          StpQ(14, 26, 2, 224),
++  };
++  Compare(code, {0xFFu, 0x0Fu, 0xF0u, 0x5555u, 0x1u, 0x7F0000u, 0xFF000Fu}, "by element");
++}
++
++// FMLS / FRECPS / FRSQRTS in a region with 8 mapped registers: the mapped pass succeeds (lending) and computes what the unmapped one does,
++// with dirty, clean and invalid mapped registers around the instruction and reads of the lent registers after it.
++TEST_F(Arm64LiteXmmElemTest, LendingKeepsTheMapAndTheValues) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  std::vector<uint32_t> code = {
++      LdpQ(0, 1, 0, 0),  LdpQ(2, 3, 0, 32),  LdpQ(4, 5, 0, 64),  FaddV4S(6, 0, 1),  FaddV4S(0, 0, 2),  FmlsV4S(7, 0, 1),  FaddV4S(1, 7, 0),
++      FrecpsV4S(2, 3, 4), FaddV4S(3, 2, 6),  FrsqrtsV2D(4, 5, 6), FrecpsS(5, 4, 3), FmlsV2D(6, 5, 4),  FaddV4S(0, 6, 1),
++      StpQ(0, 1, 2, 0),  StpQ(2, 3, 2, 32),  StpQ(4, 5, 2, 64),  StpQ(6, 7, 2, 96),
++  };
++  // Lending on: the region translates with all 8 registers mapped (its code differs from the unmapped translation); off: the mapped pass
++  // fails and the result is the unmapped code (the old whole-region drop).
++  MachineCode none, lend, nolend;
++  GuestAddr stop = 0;
++  ASSERT_TRUE(Translate(code, 0, &none, &stop));
++  g_lite_xmm_lend_override.store(0);
++  ASSERT_TRUE(Translate(code, 0xFFu, &nolend, &stop));
++  EXPECT_EQ(nolend.install_size(), none.install_size());
++  g_lite_xmm_lend_override.store(1);
++  ASSERT_TRUE(Translate(code, 0xFFu, &lend, &stop));
++  EXPECT_NE(lend.install_size(), none.install_size());
++  Compare(code, {0xFFu, 0x7Fu, 0xF0u, 0x0Fu, 0xAAu, 0x3u}, "lending");
++  g_lite_xmm_lend_override.store(0);
++  Compare(code, {0xFFu, 0x0Fu}, "no lending");
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 1be89872..3bdbec25 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -757,6 +757,7 @@ class LiteTranslator {
+     ResetSpillLoads();  // apklayer patch (0110): ... and none holds a spilled x<n> any more
+     gp_allocator_.FreeTemps();
+     simd_allocator_.FreeTemps();
++    simd_allocator_.ReturnLent();  // apklayer patch (0295): XMMs of mapped registers lent to the instruction (SimdLendForInsn)
+   }
+ 
+   // In-region self-loops (LiteTranslateParams::allow_in_region_loops).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+index 28ce1ce3..7e3e928d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map.inc
+@@ -3,7 +3,7 @@
+  *
+  * Model. A region maps up to kMaxMappedSimd guest vector registers (LiteTranslateParams::xmm_map_mask, chosen by PlanXmmMap) to the XMM
+  * registers the allocator hands out from the front of the pool (xmm0..xmm3); the temporaries keep the back of the pool (xmm4..xmm15, 12
+- * of them: the most any handler asks for at once is 12, FRECPS/FRSQRTS). Per mapped register the translator tracks, at translation time and
++ * of them; FMLS asks for 15 and FRECPS/FRSQRTS for 14: SimdLendForInsn, 0295). Per mapped register the translator tracks, at translation time and
+  * only between guest instructions, two bits:
+  *   valid: the XMM holds the architectural 128-bit value (its bytes are right on every path that reaches this point);
+  *   dirty: valid and newer than ThreadState (the value was loaded straight into the XMM, memory was not written).
+@@ -108,6 +108,30 @@
+     uint32_t stale = effect.invalidate_all ? ~0u : effect.invalidate;
+     simd_valid_ &= ~stale;
+     simd_dirty_ &= simd_valid_;
++    SimdLendForInsn(w);
++  }
++
++  // apklayer patch (0295): an instruction whose handler needs more XMM temporaries than the mapping leaves (FMLS: 15, FRECPS/FRSQRTS: 14;
++  // SimdInsnTempNeed) used to fail the mapped pass, and TranslateRegionFastEmit retranslated the WHOLE region with 4 and then 0 mapped
++  // registers. Instead the instruction borrows the XMMs of as many mapped registers as it is short of: invalid ones first (nothing to do),
++  // then clean ones (dropped), then dirty ones (stored first). A borrowed register is invalid afterwards, so every later read loads it from
++  // ThreadState (the usual lazy path) and every exit/stub skips it; FreeTempRegs gives the XMM back to the mapping after the instruction.
++  // Only driver-level state changes, as for the fence. Switch BERBERIS_LITE_XMM_LEND=off: the old behaviour.
++  void SimdLendForInsn(uint32_t w) {
++    const unsigned need = SimdInsnTempNeed(w);
++    if (need == 0 || !LiteXmmLend()) return;
++    unsigned free = simd_allocator_.TempFree();
++    for (unsigned pass = 0; pass < 3 && free < need; pass++) {
++      for (unsigned v = 0; v < 32 && free < need; v++) {
++        if (!SimdMapped(v)) continue;
++        const bool valid = SimdValid(v), dirty = ((simd_dirty_ >> v) & 1u) != 0;
++        if ((pass == 0 && valid) || (pass == 1 && (!valid || dirty)) || (pass == 2 && !dirty)) continue;
++        if (dirty) as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(v)}, SimdMappedReg(v));
++        simd_valid_ &= ~(1u << v);
++        simd_dirty_ &= ~(1u << v);
++        if (simd_allocator_.Lend(SimdMappedReg(v))) free++;
++      }
++    }
+   }
+ 
+   void EmitSimdLoadMem(SimdRegister x, unsigned size_log2, Assembler::Operand mem) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
+index 25562c91..3e039c6c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_map_alu.inc
+@@ -96,9 +96,9 @@
+     if (vec_rn && SimdMapped(a.rn) && SimdValid(a.rn)) profitable = true;
+     if (vec_rm && SimdMapped(a.rm) && SimdValid(a.rm)) profitable = true;
+     if (!profitable) return false;
+-    if (a.kind == SimdAluKind::kFmla && !host_platform::kHasFMA) return false;  // the handler's own failure path
++    if ((a.kind == SimdAluKind::kFmla || a.kind == SimdAluKind::kFmlaElem) && !host_platform::kHasFMA) return false;  // the handler's own failure path
+     if ((a.kind == SimdAluKind::kMovi || a.kind == SimdAluKind::kDupGen) && !SimdMapped(a.rd)) return false;  // nothing to save
+-    const bool fp = a.kind >= SimdAluKind::kFadd && a.kind <= SimdAluKind::kFmla;
++    const bool fp = (a.kind >= SimdAluKind::kFadd && a.kind <= SimdAluKind::kFmla) || a.kind == SimdAluKind::kFmlaElem || a.kind == SimdAluKind::kFmulElem;
+     if (fp) MarkFpDirty();
+     NonRaisingSimdScope non_raising(this, !fp);
+     switch (a.kind) {
+@@ -212,6 +212,35 @@
+         SimdAluFinish(a.rd, t, a.q);
+         return true;
+       }
++      case SimdAluKind::kFmlaElem:
++      case SimdAluKind::kFmulElem: {  // apklayer patch (0295): the by-element handler's operations (lite_translator_simd_indexed.inc)
++        const bool dbl = a.size == 3;
++        const int8_t bc = dbl ? (a.imm == 0 ? int8_t{0x44} : static_cast<int8_t>(0xEEu)) : static_cast<int8_t>(a.imm * 0x55);
++        SimdRegister mb = AllocTempSimdReg();  // Vm[index] in every lane (read before Vd's XMM is written: Vm may be Vd)
++        if (!success()) return true;
++        if (SimdValid(a.rm)) {
++          as_.Pshufd(mb, SimdMappedReg(a.rm), bc);
++        } else {
++          as_.Movdqu(mb, {.base = Assembler::rbp, .disp = VRegOffset(a.rm)});
++          as_.Pshufd(mb, mb, bc);
++        }
++        if (a.kind == SimdAluKind::kFmulElem) {  // Vn * Vm[i]: MULPS/MULPD into a copy of Vn
++          SimdRegister t = SimdAluTarget(a.rd, false);
++          if (!success()) return true;
++          if (!(t == SimdMappedReg_or_none(a.rd) && a.rn == a.rd && SimdValid(a.rd))) SimdAluLoad(t, a.rn);
++          if (dbl) as_.Mulpd(t, mb); else as_.Mulps(t, mb);
++          SimdAluFinish(a.rd, t, a.q);
++          return true;
++        }
++        SimdRegister n = SimdAluSrc(a.rn);  // Vd + Vn * Vm[i], fused: VFMADD231 into a copy of Vd
++        if (!success()) return true;
++        SimdRegister t = SimdAluTarget(a.rd, false);
++        if (!success()) return true;
++        if (!(t == SimdMappedReg_or_none(a.rd) && SimdValid(a.rd))) SimdAluLoad(t, a.rd);
++        if (dbl) as_.Vfmadd231pd(t, n, mb); else as_.Vfmadd231ps(t, n, mb);
++        SimdAluFinish(a.rd, t, a.q);
++        return true;
++      }
+       case SimdAluKind::kShl:
+       case SimdAluKind::kUshr: {
+         const int8_t cnt = static_cast<int8_t>(a.imm);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+index df940685..78d756c2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_vex.h
+@@ -51,6 +51,20 @@ inline bool LiteVexLzcnt() {
+ // with the interpreter). Test override as for VEX: -1 follow the setting, 0 off, 1 on.
+ inline std::atomic<int> g_lite_fp_fast_override{-1};
+ 
++// apklayer patch (0295): mapped XMMs lent to an instruction that needs more temporaries (SimdLendForInsn). ON unless BERBERIS_LITE_XMM_LEND=off /
++// berberis.lite_xmm_lend=off. Test override as above.
++inline std::atomic<int> g_lite_xmm_lend_override{-1};
++
++inline bool LiteXmmLend() {
++  int override_value = g_lite_xmm_lend_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_LITE_XMM_LEND", "berberis.lite_xmm_lend");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ inline bool LiteFpFast() {
+   int override_value = g_lite_fp_fast_override.load(std::memory_order_relaxed);
+   if (override_value >= 0) return override_value != 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+index e3bb6e7f..4e64537f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/simd_map.h
+@@ -63,6 +63,16 @@ inline SimdInsnEffect ClassifySimdInsn(uint32_t w) {
+ }
+ 
+ 
++// apklayer patch (0295): XMM temporaries the handler of an instruction asks for at once when that is more than the 8 a full mapping leaves;
++// 0 for everything else. FMLS vector (FP32/FP64; three same, bit 23 = 1, opcode 11001): 3 + 12 (EmitArmFpFmls). FRECPS / FRSQRTS vector and
++// scalar (FP32/FP64, opcode 11111): 2 + 12 (EmitArmFpStepFused). The FP16 forms (bit 21 clear) go to the interpreter.
++inline unsigned SimdInsnTempNeed(uint32_t w) {
++  if ((w & 0xBFA0FC00u) == 0x0EA0CC00u) return 15;  // FMLS Vd.<T>, Vn.<T>, Vm.<T>
++  if ((w & 0xBF20FC00u) == 0x0E20FC00u) return 14;  // FRECPS (bit 23 = 0) / FRSQRTS (bit 23 = 1), vector
++  if ((w & 0xFF20FC00u) == 0x5E20FC00u) return 14;  // the same, scalar
++  return 0;
++}
++
+ // apklayer patch (0137): the vector ALU instructions the translator emits itself on the mapped XMM registers (TryMappedSimdAlu). Decoded from
+ // the encoding word alone; kNone for everything else, and for every encoding the existing handlers treat as reserved/unsupported (those stay
+ // with the handlers and the fence). The forms are exactly the ones whose handler lowering is reproduced instruction by instruction:
+@@ -73,6 +83,8 @@ enum class SimdAluKind : uint8_t {
+   kNone, kAdd, kSub, kAnd, kBic, kOrr, kOrn, kEor, kBsl, kBit, kBif, kFadd, kFsub, kFmul, kFmla, kShl, kUshr, kMovi, kDupElem, kDupGen,
+   // apklayer patch (r12 simd, BERBERIS_LITE_XMM_SCALAR): scalar S/D FADD FSUB FMUL and FMADD FMSUB FNMADD FNMSUB (DecodeSimdScalarAlu).
+   kSFadd, kSFsub, kSFmul, kSFma,
++  // apklayer patch (0295): vector by element FMLA / FMUL, FP32 (.2S/.4S, index H:L) and FP64 (.2D, index H); not FP16, FMLS or FMULX.
++  kFmlaElem, kFmulElem,
+ };
+ 
+ struct SimdAlu {
+@@ -172,6 +184,22 @@ inline SimdAlu DecodeSimdAlu(uint32_t w) {
+     }
+     return a;
+   }
++  // apklayer patch (0295): AdvSIMD vector x indexed element: 0 Q U 01111 size L M Rm opcode H 0 Rn Rd (bit 10 clear, unlike the shift and
++  // modified-immediate classes above). FMLA opcode 0001, FMUL opcode 1001 with U=0 (U=1 is FMULX). size 10: single, Rm = M:Rm, index H:L;
++  // size 11: double, L = 1 or Q = 0 reserved. imm = the lane index.
++  if ((w & 0x9F000400u) == 0x0F000000u) {
++    const unsigned size = (w >> 22) & 3u, opcode = (w >> 12) & 15u, l = (w >> 21) & 1u, h = (w >> 11) & 1u;
++    if (u || (size != 2 && size != 3)) return a;
++    if (size == 3 && (l || !a.q)) return a;
++    if (opcode == 1) a.kind = SimdAluKind::kFmlaElem;
++    else if (opcode == 9) a.kind = SimdAluKind::kFmulElem;
++    else return a;
++    a.size = size;
++    a.rn = (w >> 5) & 31;
++    a.rm = (w >> 16) & 31;
++    a.imm = size == 3 ? h : ((h << 1) | l);
++    return a;
++  }
+   return a;
+ }
+ 
+@@ -213,7 +241,7 @@ inline SimdScalarAlu DecodeSimdScalarAlu(uint32_t w) {
+ 
+ // Which guest vector registers an ALU form reads (bit v) besides Rd as plain destination.
+ inline bool SimdAluReadsRd(SimdAluKind k) {
+-  return k == SimdAluKind::kBsl || k == SimdAluKind::kBit || k == SimdAluKind::kBif || k == SimdAluKind::kFmla;
++  return k == SimdAluKind::kBsl || k == SimdAluKind::kBit || k == SimdAluKind::kBif || k == SimdAluKind::kFmla || k == SimdAluKind::kFmlaElem;
+ }
+ 
+ // A branch the region cannot follow past: unconditional B/BL/BR/BLR/RET, SVC, and any backward branch (the region ends there or loops).
+-- 
+2.34.1
+

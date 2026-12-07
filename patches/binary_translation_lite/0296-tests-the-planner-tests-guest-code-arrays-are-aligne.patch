@@ -1,0 +1,93 @@
+From 89489dd2ed3c929918709840305cd0b9da48cd8a Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 01:13:17 +0100
+Subject: [PATCH 296/303] tests: the planner tests' guest code arrays are
+ aligned, so a page end cannot cut the scan
+
+apklayer patch (0296). PlanXmmMap stops at the end of the 4 KB page of the region start
+(by design). The static guest code arrays of the planner tests had no alignment, so where
+the linker put them decided the result: with 0295 the array `many` of
+Arm64LiteXmmMapAluPlan.AluOnlyRegionIsMappedOnlyWithAlu landed 16 bytes before a page end
+(0x193ff0), the scan saw 4 loads only and the plan was empty (the test failed in the 0295
+build, passed in 0294 where the array was at 0x192af0). alignas(256) on every array the
+planner scans (lite_translate_region_xmm_map_tests.cc, lite_translate_region_xmm_elem_tests.cc).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lite_translate_region_xmm_elem_tests.cc        |  2 +-
+ .../lite_translate_region_xmm_map_tests.cc         | 14 ++++++++------
+ 2 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
+index 1abc1f95..9b889623 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_elem_tests.cc
+@@ -138,7 +138,7 @@ TEST(Arm64LiteXmmElemDecode, FormsAndPlan) {
+   EXPECT_TRUE(SimdAluReadsRd(SimdAluKind::kFmlaElem));
+   EXPECT_FALSE(SimdAluReadsRd(SimdAluKind::kFmulElem));
+   // A by-element-only kernel is planned now (it was 0: no mappable form).
+-  static const uint32_t code[] = {FmlaElem(1, 0, 0, 0, 4, 8), FmlaElem(1, 0, 1, 1, 4, 8), FmlaElem(1, 0, 2, 0, 5, 8), FmlaElem(1, 0, 3, 1, 5, 8),
++  alignas(256) static const uint32_t code[] = {FmlaElem(1, 0, 0, 0, 4, 8), FmlaElem(1, 0, 1, 1, 4, 8), FmlaElem(1, 0, 2, 0, 5, 8), FmlaElem(1, 0, 3, 1, 5, 8),
+                                   0xD65F03C0u};
+   GuestAddr start = ToGuestAddr(code);
+   EXPECT_NE(PlanXmmMap(start, start + sizeof(code), 8, true), 0u);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+index dfd04d3e..cd49f8e3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_xmm_map_tests.cc
+@@ -192,6 +192,8 @@ class Arm64LiteXmmMapTest : public ::testing::Test {
+   struct sigaction old_sa_ = {};
+ };
+ 
++// apklayer patch (0296): the guest code arrays PlanXmmMap scans are alignas(256): the planner stops at a 4 KB page end (by design), and an array
++// the linker put across one was scanned only in part (0295 moved `many` to 16 bytes before a page end: the plan came out empty).
+ TEST(Arm64LiteXmmMapClassifier, FieldsOfEachGroup) {
+   EXPECT_FALSE(ClassifySimdInsn(0x91000421).touches);  // add x1, x1, #1
+   EXPECT_FALSE(ClassifySimdInsn(0x8B020020).touches);  // add x0, x1, x2
+@@ -246,17 +248,17 @@ TEST(Arm64LiteXmmMapClassifier, MappableAccessesAndRegionScan) {
+ }
+ 
+ TEST(Arm64LiteXmmMapPlan, PicksTheRegistersUsedMost) {
+-  static const uint32_t code[] = {
++  alignas(256) static const uint32_t code[] = {
+       LdpQ(0, 1, 0, 0),    LdrQ(2, 0, 32),     FaddV4S(4, 0, 1), FmulV4S(5, 0, 2),
+       FmulV4S(6, 1, 2),    FaddV4S(7, 2, 0),   StrQ(4, 1, 0),    kRet,
+   };
+   GuestAddr start = ToGuestAddr(code);
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 4), 0x7u);  // v0 5, v1 4, v2 5; the others less than 4
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 2), 0x5u);  // the two highest scores: v0 and v2
+-  static const uint32_t no_access[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
++  alignas(256) static const uint32_t no_access[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
+   GuestAddr start2 = ToGuestAddr(no_access);
+   EXPECT_EQ(PlanXmmMap(start2, start2 + sizeof(no_access), 4), 0u);  // nothing the translator maps itself: no benefit
+-  static const uint32_t after_ret[] = {kRet, LdpQ(0, 1, 0, 0), LdrQ(2, 0, 32), FaddV4S(4, 0, 1), FmulV4S(5, 0, 2),
++  alignas(256) static const uint32_t after_ret[] = {kRet, LdpQ(0, 1, 0, 0), LdrQ(2, 0, 32), FaddV4S(4, 0, 1), FmulV4S(5, 0, 2),
+                                         FmulV4S(6, 1, 2), FaddV4S(7, 2, 0)};
+   GuestAddr start3 = ToGuestAddr(after_ret);
+   EXPECT_EQ(PlanXmmMap(start3, start3 + sizeof(after_ret), 4), 0u);  // the scan ends at the RET
+@@ -440,11 +442,11 @@ TEST(Arm64LiteXmmMapAluDecode, TakenAndLeftForms) {
+ }
+ 
+ TEST(Arm64LiteXmmMapAluPlan, AluOnlyRegionIsMappedOnlyWithAlu) {
+-  static const uint32_t code[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
++  alignas(256) static const uint32_t code[] = {FaddV4S(4, 0, 1), FmulV4S(5, 0, 1), FaddV4S(6, 0, 1), FmulV4S(7, 0, 1), kRet};
+   GuestAddr start = ToGuestAddr(code);
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 4, false), 0u);
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true), 0x3u);
+-  static const uint32_t many[] = {LdpQ(0, 1, 0, 0), LdpQ(2, 3, 0, 32), LdpQ(4, 5, 0, 64), LdpQ(6, 7, 0, 96), LdpQ(8, 9, 0, 128),
++  alignas(256) static const uint32_t many[] = {LdpQ(0, 1, 0, 0), LdpQ(2, 3, 0, 32), LdpQ(4, 5, 0, 64), LdpQ(6, 7, 0, 96), LdpQ(8, 9, 0, 128),
+                                   AddV4S(0, 0, 1), AddV4S(2, 2, 3), AddV4S(4, 4, 5), AddV4S(6, 6, 7), AddV4S(8, 8, 9), kRet};
+   GuestAddr start2 = ToGuestAddr(many);
+   EXPECT_EQ(__builtin_popcount(PlanXmmMap(start2, start2 + sizeof(many), 8, true)), 8);
+@@ -573,7 +575,7 @@ TEST(Arm64LiteXmmMapScalarDecode, FormsAndPlan) {
+   EXPECT_EQ(DecodeSimdScalarAlu(AddV4S(0, 1, 2)).kind, SimdAluKind::kNone);
+   EXPECT_EQ(DecodeSimdScalarAlu(LdrS(0, 1, 0)).kind, SimdAluKind::kNone);
+   // The planner counts them only on request.
+-  static const uint32_t code[] = {SFadd(0, 4, 0, 1), SFmul(0, 5, 0, 1), SFadd(0, 6, 0, 1), SFmul(0, 7, 0, 1), kRet};
++  alignas(256) static const uint32_t code[] = {SFadd(0, 4, 0, 1), SFmul(0, 5, 0, 1), SFadd(0, 6, 0, 1), SFmul(0, 7, 0, 1), kRet};
+   GuestAddr start = ToGuestAddr(code);
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true, false), 0u);
+   EXPECT_EQ(PlanXmmMap(start, start + sizeof(code), 8, true, true), 0x3u);
+-- 
+2.34.1
+

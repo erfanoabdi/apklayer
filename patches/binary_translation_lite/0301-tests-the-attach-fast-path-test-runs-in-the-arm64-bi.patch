@@ -1,0 +1,203 @@
+From dd554332621ef58e9ddee2e7c2b6ca6c952c99d5 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 01:19:35 +0100
+Subject: [PATCH 301/303] tests: the attach fast path test runs in the arm64
+ binary; LL/SC benchmarks time the straight sequence
+
+apklayer patch (0301).
+- guest_os_primitives/arm64/attach_fast_path_test.cc (in
+  libberberis_guest_os_primitives_arm64_unit_tests): GuestThreadTest of 0297 is in
+  guest_thread_test.cc, which only the riscv64 host binary links; the same check here,
+  plus DISABLED_Bench (GetCurrentGuestThread per call against a gettid syscall).
+- lite_bench_tests.cc: with fusion off the LL/SC loop does not translate as an in-region
+  loop (the lite region ends at the exclusive pair), so the 0300 benchmarks failed to
+  translate the "off" case. They now translate one pass of the sequence and enter it 2M
+  times (DISABLED_EmptyRun gives the entry cost to subtract).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../arm64_to_x86_64/lite_bench_tests.cc       | 39 +++++++--
+ guest_os_primitives/Android.bp                |  1 +
+ .../arm64/attach_fast_path_test.cc            | 82 +++++++++++++++++++
+ 3 files changed, 116 insertions(+), 6 deletions(-)
+ create mode 100644 guest_os_primitives/arm64/attach_fast_path_test.cc
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+index f8e944b3..b150a583 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+@@ -62,6 +62,26 @@ double TimeLoop(const std::vector<uint32_t>& code, ThreadState* state, uint32_t
+   return static_cast<double>(t1 - t0) / kIters;
+ }
+ 
++// apklayer patch (0301): the unfused LL/SC loop does not translate as an in-region loop (the lite region ends at the exclusive pair), so
++// the LL/SC benchmarks translate the straight sequence (one pass of the loop) and enter it kRuns times; the entry/exit cost is the same
++// with fusion on and off, the difference is the sequence.
++constexpr uint64_t kRuns = 2'000'000;
++
++double TimeRuns(const std::vector<uint32_t>& code, ThreadState* state, GuestAddr stop_pc) {
++  const GuestAddr start = ToGuestAddr(code.data()), end = start + code.size() * 4;
++  MachineCode machine_code;
++  auto [success, stop] = TryLiteTranslateRegion(start, &machine_code, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  EXPECT_TRUE(success);
++  if (!success) return 0;
++  HostCodeAddr host = GetDefaultCodePoolInstance()->Add(&machine_code);
++  const uint64_t t0 = NowNs();
++  for (uint64_t i = 0; i < kRuns; i++) {
++    state->cpu.insn_addr = start;
++    TestingRunGeneratedCode(state, AsHostCode(host), stop_pc);
++  }
++  return static_cast<double>(NowNs() - t0) / kRuns;
++}
++
+ struct AtomicsScope {
+   int saved = LiteAtomicsTestOverride();
+   explicit AtomicsScope(bool on) { LiteAtomicsTestOverride() = on ? 1 : 0; }
+@@ -72,31 +92,38 @@ constexpr uint32_t kSubX3 = 0xD1000463;  // sub x3, x3, #1
+ 
+ // Refcount release: ldaxr w8,[x0]; subs w9,w8,#1; stlxr w10,w9,[x0]; cbnz w10,-12; sub x3; cbnz x3, start.
+ TEST(Arm64LiteBench, DISABLED_LlscSubsRelease) {
+-  std::vector<uint32_t> code = {0x885ffc08, 0x71000509, 0x880afc09, 0x35ffffaa, kSubX3, 0xB5FFFF63};
++  std::vector<uint32_t> code = {0x885ffc08, 0x71000509, 0x880afc09, 0x35ffffaa};
+   for (bool on : {false, true}) {
+     AtomicsScope scope(on);
+     alignas(8) uint32_t mem = 0x7fffffff;
+     ThreadState state{};
+     state.cpu.x[0] = ToGuestAddr(&mem);
+-    const double ns = TimeLoop(code, &state);
+-    printf("llsc subs release, fusion %s: %.2f ns/iter\n", on ? "on " : "off", ns);
++    const double ns = TimeRuns(code, &state, ToGuestAddr(code.data()) + 16);
++    printf("llsc subs release, fusion %s: %.2f ns/run\n", on ? "on " : "off", ns);
+   }
+ }
+ 
+ // Try-lock and unlock: ldaxr w8,[x0]; cbnz w8,+12; stxr w10,w2,[x0]; cbnz w10,-12; stlr wzr,[x0]; sub x3; cbnz x3, start.
+ TEST(Arm64LiteBench, DISABLED_LlscTryLock) {
+-  std::vector<uint32_t> code = {0x885ffc08, 0x35000068, 0x880a7c02, 0x35ffffaa, 0x889ffc1f, kSubX3, 0xB5FFFF43};
++  std::vector<uint32_t> code = {0x885ffc08, 0x35000068, 0x880a7c02, 0x35ffffaa, 0x889ffc1f};
+   for (bool on : {false, true}) {
+     AtomicsScope scope(on);
+     alignas(8) uint32_t mem = 0;
+     ThreadState state{};
+     state.cpu.x[0] = ToGuestAddr(&mem);
+     state.cpu.x[2] = 1;
+-    const double ns = TimeLoop(code, &state);
+-    printf("llsc try-lock + stlr unlock, fusion %s: %.2f ns/iter\n", on ? "on " : "off", ns);
++    const double ns = TimeRuns(code, &state, ToGuestAddr(code.data()) + 20);
++    printf("llsc try-lock + stlr unlock, fusion %s: %.2f ns/run\n", on ? "on " : "off", ns);
+   }
+ }
+ 
++// The entry/exit cost of TimeRuns alone (one NOP).
++TEST(Arm64LiteBench, DISABLED_EmptyRun) {
++  std::vector<uint32_t> code = {0xd503201f};
++  ThreadState state{};
++  printf("empty region (nop): %.2f ns/run\n", TimeRuns(code, &state, ToGuestAddr(code.data()) + 4));
++}
++
+ // A by-element FMLA kernel (four accumulators v0-v3, inputs v4, v5): mapped (0295 forms) vs not mapped.
+ TEST(Arm64LiteBench, DISABLED_FmlaByElement) {
+   if (!host_platform::kHasFMA) GTEST_SKIP();
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 1b93f4c8..4e59cbb5 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -293,6 +293,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "arm64/guest_signal_action_dual_abi_test.cc",
++        "arm64/attach_fast_path_test.cc",  // apklayer patch (0301)
+         "arm64/guest_var_store_test.cc",  // apklayer patch (var store probe)
+         "arm64/jni_env_cache_test.cc",  // apklayer patch (jni env cache): here to run in berberis_arm64_host_tests
+         "arm64/ucontext_layout_test.cc",
+diff --git a/guest_os_primitives/arm64/attach_fast_path_test.cc b/guest_os_primitives/arm64/attach_fast_path_test.cc
+new file mode 100644
+index 00000000..3cc031e4
+--- /dev/null
++++ b/guest_os_primitives/arm64/attach_fast_path_test.cc
+@@ -0,0 +1,82 @@
++// apklayer patch (0301): the attach fast path of 0297 in berberis_arm64_host_tests (guest_thread_test.cc is only in the riscv64 binary),
++// and a DISABLED_ micro-benchmark: GetCurrentGuestThread per call against the gettid syscall it no longer makes.
++
++#include "gtest/gtest.h"
++
++#include <pthread.h>
++#include <time.h>
++
++#include <cstdint>
++#include <cstdio>
++
++#include "berberis/base/gettid.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "guest_thread_manager_impl.h"
++
++namespace berberis {
++
++namespace {
++
++void* AttachTwiceAndDetach(void* arg) {
++  bool attached = false;
++  GuestThread* first = AttachCurrentThread(true, &attached);
++  EXPECT_TRUE(attached);
++  bool again = true;
++  EXPECT_EQ(AttachCurrentThread(true, &again), first);
++  EXPECT_FALSE(again);
++  EXPECT_EQ(GetCurrentGuestThread(), first);
++  DetachCurrentThread();
++  bool third = false;
++  GuestThread* next = AttachCurrentThread(false, &third);
++  EXPECT_TRUE(third);  // the key did not keep the destroyed object
++  EXPECT_NE(next, nullptr);
++  DetachCurrentThread();
++  *static_cast<bool*>(arg) = true;
++  return nullptr;
++}
++
++TEST(Arm64AttachFastPath, AttachedThreadFindsItself) {
++  bool done = false;
++  pthread_t t;
++  ASSERT_EQ(pthread_create(&t, nullptr, AttachTwiceAndDetach, &done), 0);
++  ASSERT_EQ(pthread_join(t, nullptr), 0);
++  EXPECT_TRUE(done);
++}
++
++uint64_t NowNs() {
++  timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + ts.tv_nsec;
++}
++
++void* Bench(void*) {
++  constexpr int kN = 5'000'000;
++  bool attached;
++  GuestThread* self = AttachCurrentThread(true, &attached);
++  uint64_t t0 = NowNs();
++  for (int i = 0; i < kN; i++) {
++    GuestThread* t = GetCurrentGuestThread();
++    asm volatile("" : : "r"(t) : "memory");
++  }
++  uint64_t t1 = NowNs();
++  for (int i = 0; i < kN; i++) {
++    pid_t tid = GettidSyscall();
++    asm volatile("" : : "r"(tid) : "memory");
++  }
++  uint64_t t2 = NowNs();
++  printf("GetCurrentGuestThread: %.2f ns/call; gettid syscall: %.2f ns/call\n", double(t1 - t0) / kN, double(t2 - t1) / kN);
++  EXPECT_EQ(GetCurrentGuestThread(), self);
++  DetachCurrentThread();
++  return nullptr;
++}
++
++TEST(Arm64AttachFastPath, DISABLED_Bench) {
++  pthread_t t;
++  ASSERT_EQ(pthread_create(&t, nullptr, Bench, nullptr), 0);
++  ASSERT_EQ(pthread_join(t, nullptr), 0);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+
