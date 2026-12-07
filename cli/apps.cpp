@@ -10,6 +10,7 @@
 #include "autostart.h"  // microG Services turns the instance always on
 
 #include <algorithm>
+#include <map>
 #include <iostream>
 #include <cstdlib>
 #include <sys/wait.h>
@@ -28,9 +29,10 @@ int sh(std::vector<std::string> argv, const Env& env = currentEnv(), const std::
 }
 
 // The cache key of a conversion: same APK, same framework, same converter -> same classes.
-std::string cacheKey(const Layout& l, const std::string& apk, const std::vector<std::string>& splits) {
-    std::string text = sha256File(apk);
-    for (const std::string& s : splits) text += " " + sha256File(s);  // a split's code converts with the base (dex2jvm reads split_*.apk beside base.apk)
+// digests: the staged APKs' SHA-256, base.apk first (each file is read once per install: installApp compares them with the installed ones too)
+std::string cacheKey(const Layout& l, const std::vector<std::string>& digests) {
+    std::string text = digests[0];
+    for (size_t i = 1; i < digests.size(); i++) text += " " + digests[i];  // a split's code converts with the base (dex2jvm reads split_*.apk beside base.apk)
     text += "\nconverter-abi " + std::to_string(kConverterAbi);
     text += "\npost-processing v20: direct-buffer position write-back, platform Class.getClassLoader/getResource, guest environment and process launches, per-session postprocessing, parent context metadata, genuine PathClassLoader casts, app-facing ART properties, verified, Android classloader adapter, java.* own classes relocated (no library relocation: apps have their own class loader), static finals written outside clinit, native loader, multidex no-op, in-process services, Unsafe.getUnsafe, Method.invoke\n";
     std::vector<std::string> jars = listDir(l.frameworkDir());
@@ -146,18 +148,23 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     stage.argv = {findJava(l), "-cp", l.hostClasses(), "apklayer.tools.ApkSet", tmp, abis};
     stage.argv.insert(stage.argv.end(), apks.begin(), apks.end());
     stage.env = currentEnv();
+    trace("install: staging");
     if (runAndWait(stage) != 0) die("not an installable package: " + apks[0]);
-    std::vector<std::string> splits;
-    for (const std::string& f : apkFiles(tmp)) if (f != "base.apk") splits.push_back(join(tmp, f));
-    std::string key = cacheKey(l, join(tmp, "base.apk"), splits);
+    trace("install: staged");
+    std::map<std::string, std::string> digest;  // staged file name -> SHA-256
+    std::vector<std::string> digests;
+    for (const std::string& f : apkFiles(tmp)) digests.push_back(digest[f] = sha256File(join(tmp, f)));
+    std::string key = cacheKey(l, digests);
     std::string reuse;
     for (const std::string& app : listDir(l.appsDir)) {
         std::string d = join(l.appsDir, app);
         if (auto k = readFile(join(d, "key")); k && trim(*k) == key && exists(join(d, "classes.jar"))) { reuse = join(d, "classes.jar"); break; }
     }
     std::string name = baseName(apks[0]);
+    trace("install: cache key");
     if (!reuse.empty()) {
-        sh({"cp", reuse, join(tmp, "classes.jar")});
+        // the same classes (same key): a second name for the file, not a copy of it (324 MB for Play services); a copy across file systems
+        if (link(reuse.c_str(), join(tmp, "classes.jar").c_str()) != 0) sh({"cp", reuse, join(tmp, "classes.jar")});
     } else {
         printf("apklayer: converting %s\n", name.c_str());
         // dex2jvm reads the class hierarchy from its classpath (the framework we run on); keep it away from any installed Android SDK
@@ -165,12 +172,13 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
         env["ANDROID_HOME"] = tmp;
         env["ANDROID_SDK_ROOT"] = tmp;
         Spawn conv;
-        conv.argv = {findJava(l), "-Duser.home=" + tmp, "-cp", l.dex2jvmJar() + ":" + l.frameworkDir() + "/*", "io.github.kksimp.dex2jvm.Main", join(tmp, "base.apk"), join(tmp, "raw.jar")};
+        conv.argv = {findJava(l), "-Duser.home=" + tmp, "-cp", l.dex2jvmJar() + ":" + l.frameworkDir() + "/*", "io.github.kksimp.dex2jvm.Main", "--store", join(tmp, "base.apk"), join(tmp, "raw.jar")};
         conv.env = env;
         conv.logFile = join(inst.logs(), "convert.log");
         struct stat logStat{};
         size_t logStart = stat(conv.logFile.c_str(), &logStat) == 0 ? logStat.st_size : 0;  // the log is appended to: only this conversion's lines
         if (runAndWait(conv) != 0) die("conversion failed (see " + conv.logFile + ")");
+        trace("install: dex2jvm");
         // a class dex2jvm could not convert is installed as a stub that throws VerifyError when used (as ART's verifier fails one): say which
         std::vector<std::string> stubbed;
         std::string log = readFile(conv.logFile).value_or("");
@@ -188,16 +196,19 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
         }
         if (sh({findJava(l), "-cp", l.deps + "/libs/*:" + l.hostClasses(), "apklayer.tools.DenyInstrument", join(tmp, "raw.jar"), join(tmp, "classes.jar")}) != 0)
             die("preparing the converted classes failed (a half-written classes.jar is not installed)");
+        trace("install: DenyInstrument");
         // every DEX class in a well-formed class file and the APK's java resources reachable: nothing half-converted is installed or cached
         // ASM's CheckClassAdapter comes from Robolectric_all.jar, which lacks asm-analysis: on the boot class path it is not verified, so the data-flow classes it names are never loaded
         if (sh({findJava(l), "-Xbootclasspath/a:" + l.native + "/aosp/Robolectric_all.jar", "-cp", l.hostClasses() + ":" + l.dex2jvmJar(), "apklayer.tools.VerifyInstall", join(tmp, "base.apk"), join(tmp, "classes.jar")}) != 0)
             die("the converted classes are incomplete or malformed (see above); " + name + " is not installed");
+        trace("install: VerifyInstall");
         unlink(join(tmp, "raw.jar").c_str());
     }
     writeFile(join(tmp, "key"), key + "\n");
     // describe renders the icon with the device natives, so the services must be up
     NativeEnv ne = nativeEnv(l, inst);
     if (!ensureStack(l, inst)) die("the Android services are not available");
+    trace("install: services up");
     std::vector<std::string> argv = hostJvmArgs(l, inst, ne);
     argv.insert(argv.end(), {"-Djava.awt.headless=true", "-Dapklayer.apps=" + l.appsDir, "-cp", hostClasspath(l), "apklayer.host.Main", "--describe", tmp, join(tmp, "base.apk"), join(tmp, "classes.jar")});
     Spawn d;
@@ -206,6 +217,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     for (const std::string& line : split(runCapture(d), '\n'))
         if (!line.empty() && line.rfind("[apklayer] described", 0) != 0) puts(line.c_str());
     if (!exists(join(tmp, "info.properties"))) die("could not read " + name);
+    trace("install: described");
 
     std::string info = join(tmp, "info.properties");
     std::string pkg = property(info, "package");
@@ -246,7 +258,13 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     for (const std::string& f : apkFiles(dir))
         if (f != "base.apk" && std::find(staged.begin(), staged.end(), f) == staged.end()) unlink(join(dir, f).c_str());
     for (const std::string& f : staged) {
-        if (exists(join(dir, f)) && sha256File(join(dir, f)) == sha256File(join(tmp, f))) { unlink(join(tmp, f).c_str()); chmod(join(dir, f).c_str(), 0644); continue; }
+        // the installed copy's digest from the digest cache (its inode and times): a kept APK is not read again on the next reconvert
+        if (exists(join(dir, f)) && cachedSha256File(join(dir, f)) == digest[f]) {
+            unlink(join(tmp, f).c_str());
+            struct stat kept{};
+            if (stat(join(dir, f).c_str(), &kept) == 0 && (kept.st_mode & 07777) != 0644) chmod(join(dir, f).c_str(), 0644);  // a chmod moves the change time: the cached digest would go
+            continue;
+        }
         sh({"mv", "-f", join(tmp, f), join(dir, f)});
         chmod(join(dir, f).c_str(), 0644);  // readable by every app, as Android's /data/app (a sandboxed app's own uid too); a copy keeps its source's 0600
     }
@@ -267,6 +285,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     ensureUid(l, tmp);
     sh({"mv", "-f", info, join(dir, "info.properties")});
     writeDesktop(l, pkg);
+    trace("install: committed");
     removeTree(tmp);  // now, not at exit: reconvert --all-stale installs several in one run
     pending.clear();
     printf("apklayer: installed %s (%s) -> %s\n", pkg.c_str(), label.c_str(), dir.c_str());

@@ -225,9 +225,55 @@ public final class DexCode {
      * immutable. Same contract as {@link #insns()}.
      *
      * <p>See {@link #positions()} for the object view.
+     *
+     * <p>apklayer patch: only the entries up to the end of the code ({@code address <= insnsSize()}, the end itself has a label), read by
+     * a pass of its own that stops there. R8 shares one canonical "line = pc" table among many shorter methods: decoding the whole
+     * table, its locals included, for each of them was ~40% of a large app's conversion. A writer drops the tail anyway (see
+     * {@link #positions()}), so the converted classes are byte-identical; {@link #positions()} still reports the table verbatim.
      */
     int[] positionTable() {
-        return debug().positions;
+        int[] p = positionTable;
+        if (p == null) positionTable = p = debugInfoOff == 0 ? EMPTY_POSITIONS : parsePositions();
+        return p;
+    }
+
+    /** Memo of {@link #positionTable()}; a race computes the same array twice. */
+    private volatile int[] positionTable;
+
+    /** The debug_info_item's positions with an address up to the code's end; locals, parameter names and file changes are skipped. */
+    private int[] parsePositions() {
+        byte[] raw = dex.bytes();
+        DexFile.Reader r = dex.reader(debugInfoOff);
+        int line = r.uleb128();
+        for (int i = r.uleb128(); i > 0; i--) r.uleb128p1();
+        int[] positions = EMPTY_POSITIONS;
+        int positionInts = 0;
+        int address = 0;
+        loop:
+        while (r.pos() < raw.length) {
+            int opcode = r.u1();
+            switch (opcode) {
+                case DBG_END_SEQUENCE: break loop;
+                case DBG_ADVANCE_PC: address += r.uleb128(); break;
+                case DBG_ADVANCE_LINE: line += r.sleb128(); break;
+                case DBG_START_LOCAL: r.uleb128(); r.uleb128p1(); r.uleb128p1(); break;
+                case DBG_START_LOCAL_EXTENDED: r.uleb128(); r.uleb128p1(); r.uleb128p1(); r.uleb128p1(); break;
+                case DBG_END_LOCAL: case DBG_RESTART_LOCAL: r.uleb128(); break;
+                case DBG_SET_PROLOGUE_END: case DBG_SET_EPILOGUE_BEGIN: break;
+                case DBG_SET_FILE: r.uleb128p1(); break;
+                default: {
+                    if (opcode < DBG_FIRST_SPECIAL) break loop;  // desynchronized, as in parseDebugInfo
+                    int adjusted = opcode - DBG_FIRST_SPECIAL;
+                    address += adjusted / DBG_LINE_RANGE;
+                    line += DBG_LINE_BASE + (adjusted % DBG_LINE_RANGE);
+                    if (address > insns.length) break loop;  // addresses never decrease: the rest is past the code
+                    if (positionInts == positions.length) positions = Arrays.copyOf(positions, positions.length == 0 ? 32 : positions.length * 2);
+                    positions[positionInts++] = address;
+                    positions[positionInts++] = line;
+                }
+            }
+        }
+        return positionInts == positions.length ? positions : Arrays.copyOf(positions, positionInts);
     }
 
     /**

@@ -8,14 +8,11 @@ import org.objectweb.asm.Handle;
 import org.objectweb.asm.commons.ClassRemapper;
 import org.objectweb.asm.commons.Remapper;
 
-import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.Collections;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
-import java.util.jar.JarOutputStream;
 
 /**
  * Marks every class in a jar with @org.robolectric.annotation.internal.DoNotInstrument so
@@ -333,20 +330,17 @@ public final class DenyInstrument {
                 try (InputStream input = scan.getInputStream(entry)) { transformer.addClass(input.readAllBytes()); }
             }
         }
+        // the entries are deflated on the pool (ZipWriter): on the writing thread that was half of the run
         try (JarFile in = new JarFile(args[0]);
-             JarOutputStream out = new JarOutputStream(new BufferedOutputStream(new FileOutputStream(args[1])))) {
+             ZipWriter out = new ZipWriter(java.nio.file.Path.of(args[1]))) {
             java.util.List<JarEntry> classes = Collections.list(in.entries()).stream().filter(e -> e.getName().endsWith(".class")).toList();
             OrderedWork.forEach(classes, entry -> {
                 byte[] bytes;
                 try (InputStream input = in.getInputStream(entry)) { bytes = input.readAllBytes(); }
                 String name = entry.getName();
                 name = transformer.mappedName(name.substring(0, name.length() - 6)) + ".class";
-                return java.util.Map.entry(name, transformer.transform(bytes));
-            }, done -> {
-                out.putNextEntry(new JarEntry(done.getKey()));
-                out.write(done.getValue());
-                out.closeEntry();
-            });
+                return ZipWriter.compress(name, transformer.transform(bytes));
+            }, out::write);
             System.out.println("[apklayer] DoNotInstrument stamped on " + classes.size() + " classes"
                     + (transformer.JAVA_OWN.isEmpty() ? "" : " (" + transformer.JAVA_OWN.size() + " java.* classes relocated)"));
         }

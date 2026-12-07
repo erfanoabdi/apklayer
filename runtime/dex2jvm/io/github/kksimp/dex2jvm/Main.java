@@ -47,6 +47,9 @@ public final class Main {
 
     private Main() {}
 
+    /** apklayer patch (--store): no entry is deflated; deflating ran on the one writing thread. */
+    static volatile boolean store;
+
     /** Below this, storing beats deflating; matches enjarify main.py:52. */
     private static final int DEFLATE_THRESHOLD = 10000;
 
@@ -89,6 +92,7 @@ public final class Main {
         "                            the Android Studio location), else the Android API",
         "                            index bundled in dex2jvm.",
         "  --no-library              use no library hierarchy at all (less precise frames)",
+        "  --store                   write every entry uncompressed (a jar that is read once)",
         "  --parsed-marker           create <out.jar>.parsed once the input is parsed",
         "                            (removed on exit), for callers that run the",
         "                            conversion in the background",
@@ -121,6 +125,9 @@ public final class Main {
                         break;
                     case "--no-library":
                         noLibrary = true;
+                        break;
+                    case "--store":  // apklayer patch: an intermediate jar (apklayer install reads it once, then deletes it)
+                        store = true;
                         break;
                     case "--parsed-marker":
                         Options.parsedMarker = true;
@@ -403,7 +410,7 @@ public final class Main {
             throws IOException {
         ZipEntry entry = new ZipEntry(name);
         entry.setTime(FIXED_TIME);
-        if (data.length < DEFLATE_THRESHOLD) {
+        if (store || data.length < DEFLATE_THRESHOLD) {
             // STORED demands the size and CRC up front.
             entry.setMethod(ZipEntry.STORED);
             entry.setSize(data.length);

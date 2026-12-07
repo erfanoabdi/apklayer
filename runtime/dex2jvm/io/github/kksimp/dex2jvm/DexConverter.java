@@ -240,35 +240,35 @@ public final class DexConverter {
                 // is that memory stays flat regardless of app size (materialising
                 // every class at once needed >3 GB on a 17k-class APK), so only a
                 // batch's worth of class files is ever in flight.
-                for (int start = 0; start < all.size(); start += BATCH) {
-                    int end = Math.min(start + BATCH, all.size());
-                    List<java.util.concurrent.Future<byte[]>> pending =
-                        new ArrayList<>(end - start);
-                    for (int i = start; i < end; i++) {
-                        DexClass c = all.get(i).getValue();
+                // apklayer patch: a sliding window of 2 * BATCH classes instead of whole batches, so the pool
+                // is not idle while this thread drains (and writes) the tail of each batch. Memory stays flat.
+                java.util.ArrayDeque<java.util.concurrent.Future<byte[]>> pending =
+                    new java.util.ArrayDeque<>(2 * BATCH);
+                int next = 0;
+                for (int i = 0; i < all.size(); i++) {
+                    while (next < all.size() && next - i < 2 * BATCH) {
+                        DexClass c = all.get(next++).getValue();
                         pending.add(pool.submit(() -> convertOne(c, hierarchy, plan, superIfacePlan, nestIndex)));
                     }
                     // Drained IN ORDER, on this thread. That is what keeps the
                     // output deterministic (dex order, byte-identical to the
                     // sequential path) and what lets `errors` stay a plain
                     // ordered map touched by one thread only.
-                    for (int i = start; i < end; i++) {
-                        String name = all.get(i).getKey();
-                        try {
-                            sink.accept(name, pending.get(i - start).get());
-                        } catch (java.util.concurrent.ExecutionException ex) {
-                            failed(sink, name, all.get(i).getValue(), ex.getCause());
-                        } catch (InterruptedException ex) {
-                            Thread.currentThread().interrupt();
-                            throw new IllegalStateException("conversion interrupted", ex);
-                        }
-                        // After the get(), so the worker that parsed this class
-                        // has certainly finished with it. A later class in the
-                        // batch may still ask this one a metadata question (via
-                        // SuperInterfacePlan), which simply re-parses; the memo
-                        // is a cache and dropping it cannot change any output.
-                        all.get(i).getValue().releaseMembers();
+                    String name = all.get(i).getKey();
+                    try {
+                        sink.accept(name, pending.poll().get());
+                    } catch (java.util.concurrent.ExecutionException ex) {
+                        failed(sink, name, all.get(i).getValue(), ex.getCause());
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("conversion interrupted", ex);
                     }
+                    // After the get(), so the worker that parsed this class
+                    // has certainly finished with it. A later class in the
+                    // window may still ask this one a metadata question (via
+                    // SuperInterfacePlan), which simply re-parses; the memo
+                    // is a cache and dropping it cannot change any output.
+                    all.get(i).getValue().releaseMembers();
                 }
             } finally {
                 pool.shutdownNow();
