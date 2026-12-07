@@ -220,6 +220,10 @@ public final class HubClient {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.BLUETOOTH, request -> { request.writeString(address); request.writeString(uuid); request.writeString(name); request.writeBoolean(secure); },
                 reply -> new android.os.ParcelFileDescriptor[] {reply.readTypedObject(android.os.ParcelFileDescriptor.CREATOR), reply.readTypedObject(android.os.ParcelFileDescriptor.CREATOR)});
     }
+    /** The Bluetooth adapter's last state as the hub's BlueZ client saw it (bluez.py's adapter event, JSON; null before its first). */
+    String bluetoothAdapter() {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.BLUETOOTH_ADAPTER, request -> {}, reply -> reply.readString());
+    }
     /** The answer to a pairing BlueZ asks about (BluetoothDevice.PAIRING_VARIANT_*), from the person in the hub's dialog: the PIN or passkey, "yes" to a
      *  comparison of {@code key}; null when they refused or for a key only shown. */
     String bluetoothPin(String address, String name, int variant, String key) {

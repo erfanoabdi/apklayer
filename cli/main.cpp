@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include "autostart.h"
@@ -94,7 +95,21 @@ int usage() {
 }
 }  // namespace
 
+// Transparent huge pages only where a process asks for them (MADV_HUGEPAGE), for this tool and everything it starts (inherited over fork and
+// exec): with the host's THP "always" (Debian's default, khugepaged's max_ptes_none 511) the instance's sparse native heaps, thread stacks and
+// malloc arenas were backed by whole 2 MB pages (Play services' UI process: 606 of its 723 MB PSS in huge pages, M). APKLAYER_THP=system keeps
+// the host's policy. Linux 6.18+ (PR_THP_DISABLE_EXCEPT_ADVISED); an older kernel refuses it and keeps the host's policy.
+static void limitHugePages() {
+    const char* thp = getenv("APKLAYER_THP");
+    if (thp && !strcmp(thp, "system")) return;
+#ifndef PR_THP_DISABLE_EXCEPT_ADVISED
+#define PR_THP_DISABLE_EXCEPT_ADVISED (1 << 1)
+#endif
+    prctl(PR_SET_THP_DISABLE, 1, PR_THP_DISABLE_EXCEPT_ADVISED, 0, 0);
+}
+
 int main(int argc, char** argv) {
+    limitHugePages();
     // started by an Android process (the hub: the spare, component hosts), the path layer is preloaded here too and spells a realpath below
     // $APKLAYER_STORAGE as /storage: this tool works with host paths (nativeEnv sets the variable again for what it starts)
     unsetenv("APKLAYER_STORAGE");

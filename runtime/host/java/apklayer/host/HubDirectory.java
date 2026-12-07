@@ -632,6 +632,12 @@ final class HubDirectory extends Binder {
                 reply.writeNoException(); for (var pipe : pipes) { reply.writeTypedObject(pipe, 0); HubBluetooth.close(pipe); }  // the parcel holds its own copy
                 return true;
             }
+            case HubProtocol.BLUETOOTH_ADAPTER -> {
+                Peer caller = caller(); request.enforceNoDataAvail();
+                String state;
+                try { state = bluetooth.adapter(caller); } catch (IOException failure) { throw new IllegalStateException("Bluetooth: " + failure, failure); }
+                reply.writeNoException(); reply.writeString(state); return true;
+            }
             case HubProtocol.BLUETOOTH_PIN -> {
                 Peer caller = caller(); String address = request.readString(), name = request.readString(); int variant = request.readInt(); String key = request.readString(); request.enforceNoDataAvail();
                 reply.writeNoException(); reply.writeString(bluetooth.pin(caller, address, name, variant, key)); return true;

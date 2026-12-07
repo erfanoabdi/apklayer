@@ -478,6 +478,8 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
                       "libGLESv3.so libapklayer_hostGLESv2.so\n");
             s.env["XDG_DATA_DIRS"] = hostEglShare + ":" + s.env["XDG_DATA_DIRS"];
         }
+        // the allocator draws nothing: the EGL display of its modifier queries goes again after each (bridge/hals/graphics/readback.c), ~30 MB on NVIDIA
+        if (name == "allocator") s.env["APKLAYER_GFX_EGL_RELEASE"] = "1";
         if (!backend.empty()) s.env["APKLAYER_HOST_LIBS"] += (s.env["APKLAYER_HOST_LIBS"].empty() ? "" : ":") + backend;  // a HAL front's backend (bridge/hals/<domain>)
         s.logFile = join(inst.logs(), name + ".log");
         s.displayPath = name == "surfaceflinger" || name == "composer";  // every frame: composition and vsync
