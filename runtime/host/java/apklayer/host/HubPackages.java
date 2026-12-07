@@ -22,29 +22,73 @@ import org.robolectric.shadows.ShadowPackageParser;
 final class HubPackages {
     private record Cached(long modified, long size, PackageParser.Package parsed) {}
     private final Path root;
-    private final Map<String, Cached> cache = new HashMap<>();
+    private final Map<String, Cached> cache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Object parsing = new Object();  // one parse at a time (Robolectric's parser), a cached package is answered without it
     HubPackages(Path root) { this.root = root.toAbsolutePath().normalize(); }
-    synchronized PackageParser.Package get(String name) {
+    PackageParser.Package get(String name) {
         if (name == null || name.isEmpty() || name.startsWith(".")) return null;
         Path directory = root.resolve(name).normalize();
         if (!root.equals(directory.getParent())) throw new SecurityException("Invalid package name");
         Path apk = directory.resolve("base.apk");
-        if (!Files.isRegularFile(apk) || !Files.isRegularFile(directory.resolve("info.properties"))) return null;  // info.properties comes last: an install in progress is not one yet
+        // two stats: info.properties comes last (an install in progress is not one yet) and is written last by every install, splits included
+        long modified, size;
         try {
-            // info.properties is written last by every install, splits included
-            long modified = Files.getLastModifiedTime(directory.resolve("info.properties")).toMillis(), size = Files.size(apk);
-            Cached old = cache.get(name);
+            var info = Files.readAttributes(directory.resolve("info.properties"), java.nio.file.attribute.BasicFileAttributes.class);
+            var base = Files.readAttributes(apk, java.nio.file.attribute.BasicFileAttributes.class);
+            if (!info.isRegularFile() || !base.isRegularFile()) return null;
+            modified = info.lastModifiedTime().toMillis(); size = base.size();
+        } catch (IOException absent) { return null; }
+        Cached old = cache.get(name);
+        if (old != null && old.modified == modified && old.size == size) return old.parsed;
+        synchronized (parsing) {
+            old = cache.get(name);
             if (old != null && old.modified == modified && old.size == size) return old.parsed;
-            boolean splits;
-            try (var files = Files.list(directory)) { splits = files.anyMatch(f -> f.getFileName().toString().matches("split_.*\\.apk")); }
-            // with splits the directory is parsed as a cluster, as PackageManagerService scans /data/app/<package>: splitNames and the split paths come with it
-            PackageParser.Package parsed = ShadowPackageParser.callParsePackage(splits ? directory : apk);
-            if (!name.equals(parsed.packageName)) throw new SecurityException("Installed APK package mismatch: " + name + " holds " + parsed.packageName);
-            parsed.applicationInfo.uid = uid(name);  // the app id the scanner assigns (PackageManagerService did this at scan time); every component shares this ApplicationInfo and the generators copy it
-            HostProcessName.fill(parsed.applicationInfo);  // fixProcessName of the scan: other apps see the package's process as Android names it
-            if (system(name)) parsed.applicationInfo.flags |= android.content.pm.ApplicationInfo.FLAG_SYSTEM;  // as the scanner marks the system partition's packages
-            cache.put(name, new Cached(modified, size, parsed)); return parsed;
-        } catch (IOException failure) { throw new IllegalStateException("Cannot read installed package " + name, failure); }
+            try {
+                boolean splits;
+                try (var files = Files.list(directory)) { splits = files.anyMatch(f -> f.getFileName().toString().matches("split_.*\\.apk")); }
+                // with splits the directory is parsed as a cluster, as PackageManagerService scans /data/app/<package>: splitNames and the split paths come with it
+                PackageParser.Package parsed = ShadowPackageParser.callParsePackage(splits ? directory : apk);
+                if (!name.equals(parsed.packageName)) throw new SecurityException("Installed APK package mismatch: " + name + " holds " + parsed.packageName);
+                parsed.applicationInfo.uid = uid(name);  // the app id the scanner assigns (PackageManagerService did this at scan time); every component shares this ApplicationInfo and the generators copy it
+                HostProcessName.fill(parsed.applicationInfo);  // fixProcessName of the scan: other apps see the package's process as Android names it
+                if (system(name)) parsed.applicationInfo.flags |= android.content.pm.ApplicationInfo.FLAG_SYSTEM;  // as the scanner marks the system partition's packages
+                cache.put(name, new Cached(modified, size, parsed)); return parsed;
+            } catch (IOException failure) { throw new IllegalStateException("Cannot read installed package " + name, failure); }
+        }
+    }
+
+    /** GET_PACKAGE's answer for a parsed package, as written once (packageReply): every process start of every app asks for every package. */
+    private record Reply(PackageParser.Package parsed, byte[] bytes) {}
+    private final Map<String, Reply> replies = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Writes what GET_PACKAGE answers (the package info or null, then the intent filters of its activities and services) into {@code reply}: built
+     * once per parse of the package (a new parse after an install or update) and appended as bytes after that. Gms' answer is 795 KB.
+     */
+    void writePackage(String name, android.os.Parcel reply) {
+        PackageParser.Package pkg;
+        try { pkg = get(name); } catch (RuntimeException unreadable) { pkg = null; }
+        if (pkg == null) { reply.writeTypedObject(null, 0); return; }
+        Reply known = replies.get(name);
+        if (known == null || known.parsed != pkg) {
+            android.os.Parcel built = android.os.Parcel.obtain();
+            try {
+                android.content.pm.PackageInfo info = packageInfo(name);
+                built.writeTypedObject(info, 0);
+                if (info != null) for (boolean services : new boolean[] {false, true}) {
+                    var filters = filters(name, services);
+                    built.writeInt(filters.size());
+                    for (var component : filters.entrySet()) { built.writeString(component.getKey()); built.writeTypedList(component.getValue()); }
+                }
+                known = new Reply(pkg, built.marshall());
+            } finally { built.recycle(); }
+            if (get(name) == pkg) replies.put(name, known);  // not kept when an install replaced it meanwhile
+        }
+        android.os.Parcel bytes = android.os.Parcel.obtain();
+        try {
+            bytes.unmarshall(known.bytes, 0, known.bytes.length);
+            reply.appendFrom(bytes, 0, known.bytes.length);
+        } finally { bytes.recycle(); }
     }
     record Receiver(ActivityInfo info, IntentFilter filter) {}
 
@@ -93,11 +137,20 @@ final class HubPackages {
         return uid;
     }
 
-    /** A key of the package's info.properties (written by `apklayer install`), "" when absent. */
+    /** A package's info.properties as last read, with the time and size it had (an install or update writes it anew). */
+    private record Info(long modified, long size, List<String> lines) {}
+    private final Map<String, Info> infos = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** A key of the package's info.properties (written by `apklayer install`), "" when absent. Read again only when the file changed (one stat). */
     private String property(String name, String key) {
         try {
-            for (String line : Files.readAllLines(root.resolve(name).resolve("info.properties"))) if (line.startsWith(key + "=")) return line.substring(key.length() + 1).trim();
-        } catch (IOException | RuntimeException none) { /* not an app directory */ }
+            Path file = root.resolve(name).resolve("info.properties");
+            var attributes = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class);
+            long modified = attributes.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS), size = attributes.size();
+            Info known = infos.get(name);
+            if (known == null || known.modified != modified || known.size != size) infos.put(name, known = new Info(modified, size, Files.readAllLines(file)));
+            for (String line : known.lines) if (line.startsWith(key + "=")) return line.substring(key.length() + 1).trim();
+        } catch (IOException | RuntimeException none) { infos.remove(name); /* not an app directory */ }
         return "";
     }
 
