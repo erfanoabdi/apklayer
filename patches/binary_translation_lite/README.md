@@ -98,3 +98,18 @@ Micro-benchmarks: `berberis_arm64_host_tests --gtest_also_run_disabled_tests --g
 | 0299 | the 10 s `berberis-telemetry` line and the exit line only with `BERBERIS_TELEMETRY` set | `BERBERIS_TELEMETRY=on` prints them | builds; suite: known only |
 | 0300-0302 | tests only: micro-benchmarks (disabled by default), the attach test in the arm64 binary | - | - |
 | 0303 | `BERBERIS_LITE_XMM_SCALAR` and `BERBERIS_LITE_FP_FLAGS` default ON (measured, suite with each on: known only); try-lock fusion default OFF (slower uncontended: 4.4 vs 1.9 ns); `NEON_EXTRA` stays off (needs a game A/B) | `=off` / `=on` | scalar FP loop 3.48 -> 2.15 ns, FCMP loop 2.56 -> 1.15 ns; suite: known only |
+
+## 0304 on: perf5 round, agent bt2 (2026-12-07)
+
+Made and built on the build server (`gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`) on 0303 (`5b821110`), one commit per patch;
+`git am` of 0304-0308 onto `5b821110` gives the server's tree (`87e06c07`, tree `434d3ac9`, checked). Final library (0308): `2ae61545`. Each step was built and the host suite run (`tests/binary_translation/run-hosttests.sh`;
+4467-4487 tests, 66 failed = the 65 baseline entries + `Arm64LiteCycleMergeTest.HotCycleIsOneLoop`, which fails the same way on 0303).
+Not run in any app.
+
+| patch | change | switch (old behaviour) | measured |
+|---|---|---|---|
+| 0304 | STLR without a fence: a per-thread `ThreadState::release_pending` byte (ABI padding, offsets unchanged) is set by STLR; LDAR/LDAXR/LDAXP fence and clear it only when set (interpreter, lite, heavy); lite knows the flag on straight-line code and at an in-region loop head | `BERBERIS_STLR_LAZY=off` | stlr loop 1.93 -> 0.53 ns, stlr+ldr 1.79 -> 0.53, stlr+ldar 1.76 -> 2.00 (the fence it needs), ldar loop 0.26 -> 0.53 (same body, loop head lost its alignment pad); SB litmus (STLR/LDAR, lite/heavy/interpreter mixes) never r0=r1=0 in 100k rounds each |
+| 0305 | dense table: a settled lite region (keep-lite, settle in place) and a second-gear/heavy publish go to entry 0 of the pc's line; cap 2^19 -> 2^20 lines (64 MB) | `BERBERIS_DENSE_PROMOTE=off` (promotion only) | 1.28 M pcs: hot pcs first-probe 37.5% -> 94.1%, load 0.60 -> 0.30, overflow 8452 -> 2781 |
+| 0306 | a vfork/posix_spawn child turns the lock-free thread lookup and the cached pid off only until the parent's clone returns (was: for good) | `BERBERIS_VFORK_FAST=off` | counter test; no guest posix_spawn run |
+| 0307 | JNI `Call*MethodV`: va_list args to a 16-entry stack array (was a std::vector per call) | - | builds; suite |
+| 0308 | proxy libraries: name -> index hash map per library for symbol interception (was a strcmp scan of the whole table per symbol) | - | builds; suite |

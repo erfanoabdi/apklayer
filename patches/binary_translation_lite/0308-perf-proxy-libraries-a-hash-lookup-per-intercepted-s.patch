@@ -1,0 +1,115 @@
+From 87e06c07c914aa14fc57bdb3223891c5442c4c3a Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 07:02:01 +0000
+Subject: [PATCH] perf: proxy libraries: a hash lookup per intercepted symbol
+ (was a strcmp scan of the whole table)
+
+ProxyLibraryBuilder::InterceptSymbol scanned functions_ and then variables_ with strcmp for every symbol a guest library imports from a
+proxied library: symbols x table size string compares at every library load. The tables get a
+name -> index unordered_map (string_view keys of the static names), built at the first InterceptSymbol under the proxy mutex; the first
+entry of a name wins, as in the scan.
+TEST: builds; the proxy-loader users in the suite.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Idebacaa0bf98f6868d1a12320cacfb7a1c8b32ab
+---
+ .../proxy_loader/proxy_library_builder.h      | 10 ++++++
+ proxy_loader/proxy_library_builder.cc         | 31 +++++++++++++++----
+ 2 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h b/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
+index 543996ed..81bedbdc 100644
+--- a/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
++++ b/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
+@@ -18,6 +18,8 @@
+ #define BERBERIS_LOADER_PROXY_LIBRARY_BUILDER_H_
+ 
+ #include <cstdint>
++#include <string_view>    // apklayer patch (0308)
++#include <unordered_map>  // apklayer patch (0308)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"  // TrampolineFunc
+ 
+@@ -127,6 +129,14 @@ class ProxyLibraryBuilder {
+   // endregion
+ 
+  private:
++  // apklayer patch (0308): name -> first table index, built at the first InterceptSymbol (under the proxy mutex, like every call).
++  static constexpr size_t kNotFound = ~size_t{0};
++  void BuildIndex();
++  static size_t FindIndex(const std::unordered_map<std::string_view, size_t>& index, const char* name);
++  bool indexed_ = false;
++  std::unordered_map<std::string_view, size_t> function_index_;
++  std::unordered_map<std::string_view, size_t> variable_index_;
++
+   const char* library_name_ = nullptr;
+   size_t num_functions_ = 0;
+   const KnownTrampoline* functions_ = nullptr;
+diff --git a/proxy_loader/proxy_library_builder.cc b/proxy_loader/proxy_library_builder.cc
+index cc0f41e9..7e8f5e16 100644
+--- a/proxy_loader/proxy_library_builder.cc
++++ b/proxy_loader/proxy_library_builder.cc
+@@ -340,10 +340,12 @@ void ProxyLibraryBuilder::RegisterExtraTrampolineOverrides(const char* library_n
+ bool ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name) {
+   CHECK(guest_addr);
+ 
+-  // TODO(b/287342829): functions_ are sorted, use binary search!
+-  for (size_t i = 0; i < num_functions_; ++i) {
++  // apklayer patch (0308): one hash lookup instead of a strcmp scan of the whole table per symbol (every imported symbol of a proxied library is
++  // intercepted at load: symbols x table entries strcmp, quadratic in the library size). First entry of a name wins, as the scan did.
++  BuildIndex();
++  if (const size_t i = FindIndex(function_index_, name); i != kNotFound) {
+     const auto& function = functions_[i];
+-    if (strcmp(name, function.name) == 0) {
++    {
+       void* thunk = function.thunk;
+       if (!thunk) {
+         // Default thunk.
+@@ -444,10 +446,9 @@ bool ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
+ #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
+   // endregion
+ 
+-  // TODO(b/287342829): variables_ are sorted, use binary search!
+-  for (size_t i = 0; i < num_variables_; ++i) {
++  if (const size_t i = FindIndex(variable_index_, name); i != kNotFound) {  // apklayer patch (0308)
+     const auto& variable = variables_[i];
+-    if (strcmp(name, variable.name) == 0) {
++    {
+       if (variable.size != sizeof(GuestAddr)) {
+         // TODO(b/287342829): at the moment, all intercepted variables are assumed to be pointers!
+         TRACE("proxy library \"%s\": size mismatch for variable \"%s\"", library_name_, name);
+@@ -478,6 +479,21 @@ bool ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
+   return false;
+ }
+ 
++// apklayer patch (0308)
++void ProxyLibraryBuilder::BuildIndex() {
++  if (indexed_) return;
++  indexed_ = true;
++  function_index_.reserve(num_functions_);
++  for (size_t i = 0; i < num_functions_; ++i) function_index_.emplace(functions_[i].name, i);  // emplace keeps the first of a name
++  variable_index_.reserve(num_variables_);
++  for (size_t i = 0; i < num_variables_; ++i) variable_index_.emplace(variables_[i].name, i);
++}
++
++size_t ProxyLibraryBuilder::FindIndex(const std::unordered_map<std::string_view, size_t>& index, const char* name) {
++  auto it = index.find(std::string_view(name));
++  return it == index.end() ? kNotFound : it->second;
++}
++
+ void ProxyLibraryBuilder::Build(const char* library_name,
+                                 size_t size_translation,
+                                 const KnownTrampoline* translations,
+@@ -493,6 +509,9 @@ void ProxyLibraryBuilder::Build(const char* library_name,
+   functions_ = translations;
+   num_variables_ = size_data_symbols;
+   variables_ = variables;
++  indexed_ = false;  // apklayer patch (0308): built at the first InterceptSymbol
++  function_index_.clear();
++  variable_index_.clear();
+ }
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+
