@@ -12,7 +12,7 @@
  * compositor's frame callback coming.
  *
  * A frame that comes a little late must not hold the picture for a refresh (and then jump): the timeline runs a margin L behind the arrivals (4 x the
- * measured arrival jitter + 1 ms, at most one refresh), and while the newest frame is not due yet the pair before it (pp, p) goes on. So three app
+ * measured arrival jitter + 1 ms, at most two refreshes, followed smoothly: margin_us), and while the newest frame is not due yet the pair before it (pp, p) goes on. So three app
  * buffers are held at most. Simulated against the first scheduler (30 fps x4 on 180 Hz, +-1.5 ms arrival jitter): picture interval sd 1.59 -> 0.00 ms,
  * longest 33.3 -> 5.6 ms, for ~2 ms more latency.
  *
@@ -61,6 +61,7 @@ struct fgwin {
     double app_us;            /* median inter-arrival */
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
+    double margin_s;          /* the margin in use (margin_us) */
     int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the guard uses the fence time */
     int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen pauses */
@@ -235,7 +236,6 @@ static void latch_off(struct fgwin *fg, int global)
 }
 
 /* the time between new pictures on screen (repeats excluded), logged every 10 s */
-static double margin_us(struct fgwin *fg, double per);
 static void stats_picture(struct fgwin *fg, long long now)
 {
     if (!fg_debug()) return;
@@ -252,7 +252,7 @@ static void stats_picture(struct fgwin *fg, long long now)
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
     fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, %s%d\n",
             fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, avg, sd, fg->st_max, period_us(fg) / 1000.0,
-            margin_us(fg, period_us(fg)) / 1000.0, fg->gpu_us / 1000.0, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
+            fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
     fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 
@@ -280,11 +280,17 @@ static void commit_step(struct fgwin *fg)
     stats_picture(fg, mono_us());
 }
 
-/* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most one refresh. A percentile of
- * the lateness (~1-2 ms less latency) was simulated and dropped: with uneven frame times it let a late frame hold the picture (11 ms gaps). */
+/* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most two refreshes and 0.6 of an app
+ * frame (three pictures are held), followed smoothly (30% of the way a refresh up, 3% down: a margin that moves shifts the timeline). One refresh was
+ * the cap before: Endfield on mp100 (30 fps, CPU-bound, uneven frames) held the picture ~12 times a second. Simulated 30 fps on 100 Hz, +-5 / +-8 ms
+ * jitter: holds 96 -> 18 / 144 -> 20, no 20 ms gaps, ~5-8 ms more latency there; steady sources (PGR) unchanged. A percentile of the lateness and a
+ * peak hold were simulated and dropped (more gaps). Called once a refresh (step); the stats read fg->margin_s. */
 static double margin_us(struct fgwin *fg, double per)
 {
-    return fmin(per, fmax(500.0, 4.0 * fg->jit_us + 1000.0));
+    double cap = fmin(2.0 * per, fg->app_us > 0 ? 0.6 * fg->app_us : per);
+    double tgt = fmin(cap, fmax(500.0, 4.0 * fg->jit_us + 1000.0));
+    fg->margin_s = fg->margin_s <= 0 ? tgt : fg->margin_s + (tgt - fg->margin_s) * (tgt > fg->margin_s ? 0.3 : 0.03);
+    return fg->margin_s;
 }
 
 /* the display time of a commit made now: the next refresh on the grid (1 ms margin for the draw), and its number */

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-07: a wider, steadier jitter margin (Endfield's micro-stutter)
+- Endfield on mp100 with the timer-query guard: 100 pictures/s from 30 fps, no pauses, 0.7-0.8 ms of GPU a picture, but ~12 holds a second (the CPU-bound game's frames come unevenly; the owner saw a slight stutter). The margin may now reach two refreshes (and 0.6 of an app frame) and follows its target smoothly (30% a refresh up, 3% down). Simulated 30 fps on 100 Hz: holds 96 -> 18 at +-5 ms jitter, 144 -> 20 at +-8 ms, for 5-8 ms more latency there; steady sources unchanged.
+
 ## 2026-12-07: the GPU guard measures the pictures' own GPU time (timer queries)
 - Endfield on mp100 (motion off, the game's size): a picture read 0.46-0.58 ms right after a resume, then 4-26 ms: the fence time (submit to signal) counted the wait behind the game's frames in the GPU queue, and the guard paused framegen (10, 20, 40 s) for ~5% of the GPU. The guard now uses GL_EXT_disjoint_timer_query (new `sharpen_gputime.c`: a ring of 4 queries, results collected without waiting, a disjoint period dropped); the fence time only where the driver gives no results. sharpen-test at 2236x936 on the owner's NVIDIA: 0.023 ms of GPU time a plain blend, 0.072 with motion (wall time 0.071 / 0.130).
 
