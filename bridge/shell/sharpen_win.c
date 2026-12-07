@@ -428,6 +428,15 @@ int sharpen_win_timeout(void)
 
 int sharpen_win_fd(void) { return ep; }
 
+/* the size of the app's buffer buf once imported: 0, or -1 */
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || buf < 0 || buf >= DBUF_MAX || sw->w[buf] <= 0) return -1;
+    *bw = sw->w[buf]; *bh = sw->h[buf];
+    return 0;
+}
+
 /* frame generation (framegen.c) rides this same sharpen instance, output-slot ring and epoll */
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b)
 {
@@ -581,6 +590,7 @@ void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; (void)bw; (void)bh; return -1; }
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return -1; }
 struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }

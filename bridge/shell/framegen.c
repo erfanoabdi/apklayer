@@ -536,6 +536,9 @@ int fgwin_frame(struct window *w, int buf)
     struct sharpen *s = sharpen_win_ready(w, buf, buf);
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow = 0, oh = 0;
     if (s) window_output_px(w, lw, lh, &ow, &oh);
+    int bw, bh;  /* an app that renders below the window's pixels (a render scale): the pictures at its size, the compositor stretches them as it does
+                  * the plain present; 2236x936 instead of 3440x1440 is 2.4x fewer pixels to estimate and draw (Endfield at 65% on mp100's Vega 8) */
+    if (s && sharpen_win_buf_size(w, buf, &bw, &bh) == 0 && bw <= ow && bh <= oh) { ow = bw; oh = bh; }
     if (!s || w->turn || (w->suspended && !w->activated) || buf < 0 || buf >= DBUF_MAX || ow <= 0 || oh <= 0) {
         release_all(fg, buf);
         return 0;                                           /* the plain path shows buf */

@@ -3,6 +3,7 @@
 ## 2026-12-07: framegen on a GPU-bound game (Endfield on mp100), HUDs, the measured refresh
 - Endfield on mp100 (Vega 8, 3440x1440 at 100 Hz): a picture took 2-14 ms of GPU time behind the game's work, the budget went to every 3rd-5th refresh and the game fell to 12-18 fps: framegen cost more than it gave. Now framegen ends for the window when, for ~60 fences in a row, not even one in-between picture a frame fits (`FG_STARVE`, logged).
 - Motion pass: a pixel the motion explains worse than standing still (a HUD over a moving world) takes the plain blend. sharpen-test scene with a static HUD strip: HUD error 8.0 -> 5.0 (plain blend 25.5); background and moving square unchanged (11.9, 31.5).
+- Raw path (no render filter): the pictures are drawn at the app's buffer size where it renders below the window's pixels, and the compositor stretches them as it does the plain present (the window's viewport destination is its logical size). Endfield at 65% on mp100: 2236x936 instead of 3440x1440, 2.4x fewer pixels for the motion estimate and the picture. Measured there before: GPU 75% busy, the game's main thread 56% of a core, game 20 fps with framegen (30 without), a picture 2-14 ms behind the game's work.
 - The measured refresh is the median of 32 callback intervals (the low quartile read 9.2 ms on mp100's loaded 100 Hz desktop and flipped between 109 and 100 Hz), switching to it past 15% and back within 8%.
 
 ## 2026-12-07: framegen moves the content (motion), a Max setting, even spacing at any frame rate
