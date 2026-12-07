@@ -60,6 +60,10 @@ struct fgwin {
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
+    long long cb_last;        /* the last frame callback (us), for the measured refresh */
+    double cb_iv[32]; int cb_n, cb_head;
+    double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
+    int per_said;
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     int f_a, f_b; double f_t;                     /* the draw in flight */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
@@ -101,7 +105,44 @@ static int framegen_n(void)
 static double period_us(struct fgwin *fg)
 {
     int mhz = window_refresh_mhz(fg->w);
-    return 1e9 / (mhz > 0 ? mhz : 60000);
+    double out = 1e9 / (mhz > 0 ? mhz : 60000);
+    if (fg->per_meas > 0 && fabs(fg->per_meas - out) > 0.08 * out) return fg->per_meas;
+    return out;
+}
+
+static int cmp_d(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* the compositor's real repaint interval: the low quartile of the last 32 callback intervals (a skipped refresh only makes one longer). A virtual
+ * display (Sunshine's, a dummy plug, a nested compositor) may report another rate than it is redrawn at; the pacing grid needs the real one */
+static void measure_refresh(struct fgwin *fg, long long now)
+{
+    if (fg->cb_last) {
+        double d = (double)(now - fg->cb_last);
+        if (d > 2000 && d < 100000) {
+            fg->cb_iv[fg->cb_head] = d;
+            fg->cb_head = (fg->cb_head + 1) % 32;
+            if (fg->cb_n < 32) fg->cb_n++;
+            if (fg->cb_n >= 16) {
+                double tmp[32];
+                memcpy(tmp, fg->cb_iv, sizeof(double) * (size_t)fg->cb_n);
+                qsort(tmp, (size_t)fg->cb_n, sizeof(double), cmp_d);
+                fg->per_meas = tmp[fg->cb_n / 4];
+                int mhz = window_refresh_mhz(fg->w);
+                double out = 1e9 / (mhz > 0 ? mhz : 60000);
+                int differs = fabs(fg->per_meas - out) > 0.08 * out;
+                if (differs != fg->per_said) {
+                    fprintf(stderr, "[shell] %s: framegen: the window is redrawn every %.2f ms (%.1f Hz), its output says %.1f Hz: pacing on the %s\n",
+                            fg->w->title, fg->per_meas / 1000.0, 1e6 / fg->per_meas, mhz / 1000.0, differs ? "measured rate" : "output's rate");
+                    fg->per_said = differs;
+                }
+            }
+        }
+    }
+    fg->cb_last = now;
 }
 
 static void give_back_app(struct window *w, int buf)
@@ -256,6 +297,7 @@ static void step(struct fgwin *fg, long long now)
     if (fg->shown && ((fg->shown_a == a && fg->shown_b == b && fabs(fg->shown_t - t) < 1e-4) || (stride > 1 && idx % stride != 0))) {
         if (a == b && b == fg->cur && fg->shown_a == a && fg->shown_b == b) {  /* cur is on screen: idle until the next app frame */
             fg->cycle_ms = 0;
+            fg->cb_last = 0;                               /* the idle gap is no refresh interval */
             return;
         }
         arm(fg);                                           /* the same picture this refresh: keep the callback coming without a draw */
@@ -297,6 +339,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     if (fg->dead) return;
     long long now = mono_us();
+    measure_refresh(fg, now);
     double per = period_us(fg);
     if (fg->vs_us > 0) {
         double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
