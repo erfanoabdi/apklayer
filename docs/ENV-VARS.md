@@ -18,6 +18,7 @@ Nothing else is a user option. The rest of this page is for people who work on a
 | `vulkan` | `APKLAYER_VULKAN_PRESENT` | auto | auto: Vulkan where the host can present; off: none; on: also where the probe finds no device | yes |
 | `aot` | `APKLAYER_AOT` | on | JDK 25 AOT cache for the app JVMs; off: the class data cache only | |
 | `jvm-mem` | `APKLAYER_JVM_MEM` | tuned | tuned: apklayer's heap and compiler sizing; default: the JVM's own | yes |
+| `jvm-compiler` | `APKLAYER_JIT` | auto | c2: an app's JVM (window, spare, component host) has HotSpot's full tiering with C2 thresholds 4x the defaults (hot Java ~2.5x faster, ~40 MB more per app); c1: C1 only, as the hub; auto: c2 with 12 GB of RAM and 6 CPUs or more | yes |
 | `jvm-options` | `APKLAYER_JOPTS` | empty | extra JVM options, space separated | yes |
 | `java` | `APKLAYER_NATIVE_JAVA` | the system's Java 25 | the java the apps run on (a phone's small root file system) | |
 | `permissions` | `APKLAYER_PERMISSIONS` | ask | grant: every runtime permission an app requests is granted without the prompt | yes |

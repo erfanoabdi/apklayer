@@ -25,6 +25,9 @@ const Setting kSettings[] = {
      "on: the app JVMs start from an AOT cache (JDK 25); off: the class data cache only", false},
     {"jvm-mem", "APKLAYER_JVM_MEM", "choice", "tuned", "tuned,default", "", "JVM memory",
      "tuned: apklayer's heap and compiler sizing; default: the JVM's own", true},
+    {"jvm-compiler", "APKLAYER_JIT", "choice", "auto", "auto,c1,c2", "", "JVM compiler",
+     "c2: the app's hot Java code is compiled by C2 (about 2.5x faster once warm; ~40 MB more memory and some compiler CPU per app); c1: C1 only "
+     "(lighter, slower code); auto: c2 on hosts with 12 GB of RAM and 6 CPUs or more, else c1. From the app's next start", true},
     {"jvm-options", "APKLAYER_JOPTS", "text", "", "", "", "Extra JVM options", "Options for the app's JVM, separated by spaces", true},
     {"java", "APKLAYER_NATIVE_JAVA", "text", "", "", "", "Java 25 program", "The java the apps run on, when it is not the system's (a phone's small root file system)", false},
     {"permissions", "APKLAYER_PERMISSIONS", "choice", "ask", "ask,grant", "", "Runtime permissions",

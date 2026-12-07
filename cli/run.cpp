@@ -5,6 +5,7 @@
 #include "logs.h"
 #include "manage.h"
 #include "sandbox.h"
+#include "jit.h"
 #include "spare.h"
 #include "stack.h"
 #include "unit.h"
@@ -144,6 +145,7 @@ std::vector<std::string> windowJvmArgs(const Layout& l, const Instance& inst, Na
     if (provider == "none") provider.clear();
     if (!provider.empty()) webviewSandboxOff(inst);
     std::vector<std::string> jvm = hostJvmArgs(l, inst, ne);
+    jitArgs(jvm);  // an app's JVM (and the spare that may become one, a component host): C2 for its hot code where the host has room (cli/jit.cpp)
     ne.env["LD_LIBRARY_PATH"] = l.native + ":" + join(l.native, "glibc") + ":" + ne.env["LD_LIBRARY_PATH"];  // bionic linker + its libs
     jvm.push_back("-Dapklayer.apps=" + l.appsDir);
     jvm.push_back("-Dapklayer.cli=" + l.cliBinary());
