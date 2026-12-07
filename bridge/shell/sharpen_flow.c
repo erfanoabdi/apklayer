@@ -12,7 +12,8 @@
  *   4. two propagation passes at 1/8: every texel takes the vector of itself or a 4-neighbour that costs least with a smoothness term (the
  *      distance to the neighbours' vectors), so textureless areas take their surroundings' motion instead of noise.
  * The field is kept as 16 bits a component in an RGBA8 target (hi, lo bytes; the decode is linear, so LINEAR sampling interpolates vectors).
- * Per picture at t: a at x - t D and b at x + (1 - t) D, blended at t; where those two disagree (an occlusion, a miss), or agree less than a and b
+ * Per picture at t: D from the four field texels round the pixel (bilinear where they agree; where they differ by more than two output pixels, an edge
+ * between motions such as a character over a moving world, the one of the four whose samples match best, not a blend of them), a at x - t D and b at x + (1 - t) D, blended at t; where those two disagree (an occlusion, a miss), or agree less than a and b
  * do in place (static content over moving content: a HUD), the plain blend with the anti-ghost snap takes over (FS_MIX's rule). */
 #include "sharpen_flow.h"
 #include <GLES2/gl2ext.h>
@@ -93,11 +94,22 @@ static const char *FS_PROP =
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform float t; uniform float ag; varying vec2 uv;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; varying vec2 uv;\n"
     ENC
     "const float LO = 0.06; const float HI = 0.25;\n"
+    "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
+    "float miss2(vec2 d) { return dot(abs(texture2D(texB, uv + (1.0 - t) * d).rgb - texture2D(texA, uv - t * d).rgb), vec3(0.299, 0.587, 0.114)); }\n"
     "void main() {\n"
-    "  vec4 e = texture2D(mv, uv); vec2 d = vec2(dec(e.xy), dec(e.zw));\n"
+    "  vec2 tc = uv * msz - 0.5, c = floor(tc), f = tc - c;\n"  /* the four field texels round the pixel */
+    "  vec2 v00 = at(c), v10 = at(c + vec2(1.0, 0.0)), v01 = at(c + vec2(0.0, 1.0)), v11 = at(c + vec2(1.0));\n"
+    "  vec2 d = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);\n"
+    "  vec2 lo = min(min(v00, v10), min(v01, v11)), hi = max(max(v00, v10), max(v01, v11));\n"
+    "  if (max(hi.x - lo.x, hi.y - lo.y) > 2.0 / msz.x) {\n"  /* an edge between motions (a character over a moving world): not a blend of them, the one that fits */
+    "    float m = miss2(v00), k; d = v00;\n"
+    "    k = miss2(v10); if (k < m) { m = k; d = v10; }\n"
+    "    k = miss2(v01); if (k < m) { m = k; d = v01; }\n"
+    "    k = miss2(v11); if (k < m) { m = k; d = v11; }\n"
+    "  }\n"
     "  vec3 a = texture2D(texA, uv - t * d).rgb, b = texture2D(texB, uv + (1.0 - t) * d).rgb;\n"
     "  vec3 w = mix(a, b, t);\n"
     "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
@@ -206,6 +218,7 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     bind(ip, "texA", 0, target, a);
     bind(ip, "texB", 1, target, b);
     bind(ip, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+    glUniform2f(glGetUniformLocation(ip, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     glUniform1f(glGetUniformLocation(ip, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
     glUniform1f(glGetUniformLocation(ip, "ag"), ag);
     tri();
