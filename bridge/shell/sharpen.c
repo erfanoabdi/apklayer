@@ -96,13 +96,26 @@ static const char *FS_BLIT =
     "precision highp float;\n"
     "uniform sampler2D tex; varying vec2 uv;\n"
     "void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n";
-/* frame generation (apklayer patch): a plain blend of two app buffers, out = mix(in[a], in[b], t). Two external-image samplers (the app buffers are
- * GL_TEXTURE_EXTERNAL_OES), so the external-image extension line is kept (unlike FS_BLIT's one 2D sampler). GL_LINEAR on the externals resamples to the output size. */
+/* frame generation (apklayer patch): a per-pixel luma-motion adaptive blend of two app buffers. Two external-image samplers (the app buffers are
+ * GL_TEXTURE_EXTERNAL_OES), so the external-image extension line is kept (unlike FS_BLIT's one 2D sampler). GL_LINEAR on the externals resamples to the output size.
+ * Anti-ghost (apklayer patch): flat/low-motion pixels keep the smooth crossfade mix(a,b,t) (the ghost is invisible there); where the two frames differ a lot (|b-a|
+ * luma magnitude d), the pixel snaps to the nearest REAL frame (near = prev when t<0.5 else cur) so moving edges judder instead of showing a double image. te blends
+ * t toward near by snap = smoothstep(LO,HI,d); at t=0 and t=1 te==t regardless of snap, so the two real frames stay untouched. ES2-safe: only core GLSL ES 1.00
+ * builtins (smoothstep/step/mix/dot), no GL_OES_standard_derivatives, no extra pass/uniform/slot (LO,HI baked as const), so framegen_impl is unchanged. */
 static const char *FS_MIX =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
     "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform float t; varying vec2 uv;\n"
-    "void main() { gl_FragColor = vec4(mix(texture2D(texA, uv).rgb, texture2D(texB, uv).rgb, t), 1.0); }\n";
+    "const float LO = 0.06; const float HI = 0.25;\n"
+    "void main() {\n"
+    "  vec3 a = texture2D(texA, uv).rgb;\n"
+    "  vec3 b = texture2D(texB, uv).rgb;\n"
+    "  float d = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
+    "  float snap = smoothstep(LO, HI, d);\n"
+    "  float near = step(0.5, t);\n"
+    "  float te = mix(t, near, snap);\n"
+    "  gl_FragColor = vec4(mix(a, b, te), 1.0);\n"
+    "}\n";
 static const char *VS = "attribute vec2 p; varying vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
 
 #include "sharpen_fsr.h"

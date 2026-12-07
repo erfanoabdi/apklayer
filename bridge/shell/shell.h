@@ -226,6 +226,7 @@ struct window {
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
     int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
     int neural;                 /* ... as the neural upscaler (bit 18) */
+    int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2..4); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
     int pending_dbuf;           /* dmabuf frame received before the first configure (committing a buffer earlier is an xdg-shell error) */
     int32_t pending_ddamage[4];
@@ -396,7 +397,7 @@ void sharpen_win_ep_del(int fd);
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
-int fgwin_busy(struct window *w);             /* a tween fence is in flight (the hung-GPU watchdog keeps the loop alive) */
+int fgwin_busy(struct window *w);             /* a tween fence is in flight or a cycle is active (the hung-GPU and wedge watchdogs keep the loop alive) */
 void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */
 void dshm_show(struct window *w, int buf, const int32_t *damage);
