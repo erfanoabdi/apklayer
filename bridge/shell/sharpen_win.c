@@ -204,12 +204,13 @@ static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float 
     pthread_mutex_unlock(&sw->wm);
 }
 
-/* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
-static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, int fresh, int ow, int oh, int keep)
+/* attach output slot `slot` to the window surface and commit (no app-buffer give-back): its wl_buffer is built and cached on the first use of the slot.
+ * Returns 0, -1 when the slot has no dmabuf (the slot is released). Shared by the FSR present (commit_slot) and the frame-generation present. */
+static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, int ow, int oh)
 {
     if (fresh || !sw->wl[slot]) {
         struct sharpen_out o;
-        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title); static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX }; if (!keep) window_dmabuf_attach(w, buf, whole); return; }  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
+        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); return -1; }
         if (sw->wl[slot]) wl_buffer_destroy(sw->wl[slot]);
         struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf_mgr);
         uint64_t modifier = o.modifier;
@@ -228,6 +229,18 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);
+    return 0;
+}
+
+/* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
+static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, int fresh, int ow, int oh, int keep)
+{
+    if (attach_slot(w, sw, slot, fresh, ow, oh) < 0) {  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
+        fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title);
+        static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+        if (!keep) window_dmabuf_attach(w, buf, whole);
+        return;
+    }
     if (sw->pending == buf) sw->pending = -1;
     static int n_commit;
     if (debug_on()) fprintf(stderr, "[shell] %s: render filter: commit %d (buffer %d, slot %d, %s)\n", w->title, ++n_commit, buf, slot, keep ? "kept" : "given back");
@@ -347,6 +360,7 @@ void sharpen_win_poll(void)
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &windows[i];
         struct swin *sw = w->client ? w->sharp : NULL;
+        if (w->client) fgwin_poll(w);  /* framegen's tween in flight: commit it when its fence signals */
         if (sw && sw->wstarted && !sw->jgave && !sw->jkeep && __atomic_load_n(&sw->jcaptured, __ATOMIC_ACQUIRE) && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) >= 2 && !sw->jdead) { give_back(w, sw->jbuf, "captured"); sw->jgave = 1; }
         if (sw && sw->wstarted && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) == 3) job_done(w, sw);
         if (sw && sw->fence_fd >= 0) {  /* the frame in flight: drawn (or the GPU hung for a second: shown as it is then) */
@@ -401,13 +415,33 @@ int sharpen_win_timeout(void)
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog */
+        if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_busy(&windows[i]))) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
     return -1;
 }
 
 int sharpen_win_fd(void) { return ep; }
+
+/* frame generation (framegen.c) rides this same sharpen instance, output-slot ring and epoll */
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || sw->state != S_READY || !sw->s) return NULL;
+    if (a < 0 || a >= DBUF_MAX || b < 0 || b >= DBUF_MAX) return NULL;
+    if (sw->w[a] <= 0 || sw->w[b] <= 0) return NULL;  /* both imported into s->in[] */
+    return sw->s;
+}
+
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || !sw->s || slot < 0 || slot >= OUT_SLOTS) return -1;
+    return attach_slot(w, sw, slot, fresh, ow, oh);  /* a framegen blend never gives an app buffer back: framegen owns their lifetime */
+}
+
+void sharpen_win_ep_add(int fd) { ep_ctl(EPOLL_CTL_ADD, fd); }
+void sharpen_win_ep_del(int fd) { ep_ctl(EPOLL_CTL_DEL, fd); }
 
 /* 1: the buffer was shown through the pass (the app's own goes back at once: the compositor never holds it) */
 int sharpen_win_show(struct window *w, int buf)
@@ -525,4 +559,8 @@ int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; 
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return -1; }
+void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_ep_del(int fd) { (void)fd; }
 #endif

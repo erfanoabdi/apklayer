@@ -223,6 +223,7 @@ struct window {
     int pending_buf;            /* frame received before the first configure */
     int32_t pending_damage[4];
     struct swin *sharp;         /* the upscale pass of this window (sharpen_win.c), NULL until a frame asks for it */
+    struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
     int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
     int neural;                 /* ... as the neural upscaler (bit 18) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
@@ -385,6 +386,18 @@ int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);
 void sharpen_win_destroy(struct window *w);
+/* frame generation helpers exposed by sharpen_win.c (framegen.c rides the same sharpen instance, slot ring and epoll) */
+struct sharpen;
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES sharpen instance iff the pass is ready and buffers a and b are imported, else NULL */
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
+void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
+void sharpen_win_ep_del(int fd);
+/* the frame-generation scheduler (framegen.c) */
+int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
+void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
+void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
+int fgwin_busy(struct window *w);             /* a tween fence is in flight (the hung-GPU watchdog keeps the loop alive) */
+void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */
 void dshm_show(struct window *w, int buf, const int32_t *damage);
 void dshm_destroy(struct window *w);
