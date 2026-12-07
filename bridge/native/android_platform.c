@@ -149,16 +149,28 @@ struct android_log_message { size_t size; int32_t buffer_id; int32_t priority; c
 /* the log's own descriptor (logd's socket on Android), a copy of stderr taken when the logger is installed: an app that points fd 2 at a pipe it reads and
  * logs (VLC's "VLC-std") would otherwise read its own log lines back, fill the pipe and block every writer of stderr, the JVM's exit included */
 static int log_fd = 2;
+static bool log_debug;       /* APKLAYER_RUNTIME_DEBUG: every priority */
+static const char *log_dump; /* APKLAYER_DUMP_ON; both read when the logger is installed and at a spare's launch, not per line */
 static void stderr_logger(const struct android_log_message *m)
 {
-    if (m->priority >= 4 || getenv("APKLAYER_RUNTIME_DEBUG")) dprintf(log_fd, "[log %d] %s: %s\n", m->priority, m->tag, m->message);
-    const char *dump = getenv("APKLAYER_DUMP_ON"); /* debug: the first log line containing this text prints the JVM's thread dump and exits */
+    if (m->priority >= 4 || log_debug) dprintf(log_fd, "[log %d] %s: %s\n", m->priority, m->tag, m->message);
+    const char *dump = log_dump; /* debug: the first log line containing this text prints the JVM's thread dump and exits */
     if (dump && strstr(m->message, dump)) {
         if (getenv("APKLAYER_DUMP_ABORT")) abort(); /* with -Dapklayer.runtimetrace=true: the native call chain instead */
         kill(getpid(), SIGQUIT);
         nanosleep(&(struct timespec){ 2, 0 }, NULL);
         _exit(3);
     }
+}
+
+static int (*log_set_min)(int);
+static void log_settings(void)
+{
+    log_debug = getenv("APKLAYER_RUNTIME_DEBUG") != NULL;
+    log_dump = getenv("APKLAYER_DUMP_ON");
+    /* the logger drops debug and verbose lines: liblog drops them before it formats them (__android_log_print's vsnprintf into 4 KB,
+     * after the tag's level properties); a log.tag.<TAG> property still turns a tag's lower levels on, as on Android */
+    if (log_set_min) log_set_min(log_debug || log_dump ? 1 /* ANDROID_LOG_DEFAULT */ : 4 /* ANDROID_LOG_INFO */);
 }
 
 void apklayer_log_to_stderr(void)
@@ -168,13 +180,16 @@ void apklayer_log_to_stderr(void)
     if (!set_logger) return;
     int fd = fcntl(2, F_DUPFD_CLOEXEC, 100);
     if (fd >= 0) log_fd = fd;
+    log_set_min = bionic_dlsym(liblog, "__android_log_set_minimum_priority");
+    log_settings();
     set_logger(stderr_logger);
 }
 
-/* stderr was replaced (an app spare's launch, spare_target.c): the log's copy follows */
+/* stderr was replaced (an app spare's launch, spare_target.c): the log's copy follows, and the settings follow the launch's environment */
 void apklayer_log_follow_stderr(void)
 {
     if (log_fd != 2) dup3(2, log_fd, O_CLOEXEC);
+    log_settings();
 }
 
 /* Debug aid (-Dapklayer.runtimetrace=true, or APKLAYER_CRASH_TRACE=1 in btload): on SIGABRT/SIGSEGV print the frame-pointer chain of the faulting thread and the

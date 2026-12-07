@@ -26,8 +26,15 @@ final class HubAudioPermissions {
      * died and its successor came. */
     static void watch(HubPackages packages) {
         while (true) {
+            long start = System.nanoTime();
             IBinder policy = RealBinder.await(POLICY, 30_000);
-            if (policy == null) continue;  // no audio services (yet): the next wait ends at their registration
+            if (policy == null) {  // no audio services (yet): the next wait ends at their registration
+                // a refused registration returns at once (the service manager gone with its stack: DEAD_OBJECT): the rest of the period passes
+                // before the next try. It spun here 625 times a second, two libbinder error lines each, for minutes (the owner's journal, 2026-12-06)
+                long left = 30_000 - (System.nanoTime() - start) / 1_000_000;
+                if (left > 1000) try { Thread.sleep(left); } catch (InterruptedException interrupted) { return; }
+                continue;
+            }
             var gone = new java.util.concurrent.CountDownLatch(1);
             try { policy.linkToDeath(gone::countDown, 0); }
             catch (android.os.RemoteException dead) { continue; }  // the dead one is still listed: a later wait returns its successor
