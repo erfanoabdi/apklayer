@@ -234,6 +234,10 @@ bool ensureShell(const Layout& l, const Instance& inst, const NativeEnv& env) {
         // DESKTOP_FILE_HINT tied every window to the first app). Not qtmir's Waydroid hint (per-window app ids): Lomiri then kept every
         // closed app's window on screen until the shell ended (2026-11-10, Volla X23). A drawer launch has a shell of its own (startLomiriAppShell)
         for (const char* k : {"APP_ID", "DESKTOP_FILE_HINT", "APP_DESKTOP_FILE_PATH"}) shell.env.erase(k);
+        // the manager turns the runtime's debug lines on for its own launches' log view (manager/src/backend.cpp); the shell one of them starts outlives
+        // it and, with them, wrote a line per frame of every window for its whole life (5 MB in half an hour of a game). A debug run of the user's own
+        // (APKLAYER_RUNTIME_DEBUG without the manager's mark, the tests) keeps them
+        if (shell.env.count("APKLAYER_DEBUG_FROM_MANAGER")) { shell.env.erase("APKLAYER_RUNTIME_DEBUG"); shell.env.erase("APKLAYER_DEBUG_FROM_MANAGER"); }
         shell.logFile = join(inst.logs(), "shell.log");
         shell.newSession = true;  // outlives any instance; instances never stop it
         shell.unit = "apklayer-shell";  // every window's: never frozen with the app or manager that started it (cli/unit.h)

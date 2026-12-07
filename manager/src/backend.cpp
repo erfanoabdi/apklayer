@@ -57,6 +57,7 @@ void streamLines(std::vector<std::string> argv, bool ownSession, std::function<v
             setsid();                  // the app is not the manager's: closing the manager leaves it running
             signal(SIGPIPE, SIG_IGN);  // and its output then goes nowhere instead of ending it
             setenv("APKLAYER_RUNTIME_DEBUG", "1", 1);
+            setenv("APKLAYER_DEBUG_FROM_MANAGER", "1", 1);  // the debug lines are for this app's log view: a shell this launch starts does not keep them (cli/stack.cpp)
         }
         dup2(out[1], 1);
         dup2(out[1], 2);
