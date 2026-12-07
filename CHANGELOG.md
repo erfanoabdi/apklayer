@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-07: Release v0.5.14 (hotfix of 0.5.13)
+- 0.5.13's `apklayer setup --update` failed at "2/3 instrumenting" (NoClassDefFoundError android.os.IBinder in PreInstrument's ShadowIndex): tools/release/setup-runtime.sh did not put the framework jar on its class path, which the Meson build does; found when installing 0.5.13 on the owner's PC. Fixed; the fixed script set the 0.5.13 runtime up there (5 s; 321,036 direct calls) and DocumentsUI ran on the installed package (test instance). Same runtime bundle 0.5.13 (prebuilts 98805e42, tag `prebuilts-v0.5.14` on the same commit).
+- Lesson: the release path (deb + `apklayer setup`) was not run before tagging 0.5.13; the dev tree's Meson build never runs setup-runtime.sh.
+
 ## 2026-12-07: Release v0.5.13 (owner: "do the not done too" after the perf4 push)
 - The perf4 round (entry "2026-12-06/07" below): faster starts (class data sharing, spare key, boot gate, fonts), hub queues, composer GPU copy of one fullscreen layer, mapper, shell frame pacing, memory (THP, EGL release), Berberis lite 0290-0303, the hub's audio_policy journal spin fixed.
 - Runtime bundle 0.5.13 from prebuilts 98805e42 (tag `prebuilts-v0.5.13`): composer, vdisplay, mapper, codec2, mediaserver for x86_64 and arm64, libberberis_arm64 0303 for x86_64. Nix pin with both hashes (NAR computed from the git objects; the method reproduces a655b924's pinned hashes on both cpus).
