@@ -482,7 +482,7 @@ c1772cdf51eeaa200df15a72e71469e792ba9fc069b21a66a80e759b271919ac 2109096 android
 185d1ed7e26fbcc39115c8151b755f867f7fd278128ffab5da1b1227949add3e 134392 android-arm64/lib64/libz.so out/target/product/generic_arm64/system/lib64/libz.so same
 9a7e6bf3811eea2d532ccf5d02fa6d6dcd6a6ca358206f61fb0a175263373546 119528 android-arm64/lib64/libziparchive.so out/target/product/generic_arm64/system/lib64/libziparchive.so same
 b1d96a0d309363a40abcb1496522d6c35e229e523a569be668fd34c2985b0221 51576 android-arm64/lib64/lights_flags_cc_lib.so out/target/product/generic_arm64/system/lib64/lights_flags_cc_lib.so same
-cdda038eeebf7dcb185e41505ca178f4b384a823ec4c218533575f1699200ef0 87120 android-arm64/lib64/mapper.apklayer.so out/soong/.intermediates/vendor/apklayer/hals/graphics/mapper/mapper.apklayer/android_arm64_armv8-a_shared/mapper.apklayer.so apklayer
+2b15bc3f9495c4bcd8a75caab77ab393bfdcd754aec3d87dc7b32a8002cefbc1 87120 android-arm64/lib64/mapper.apklayer.so out/soong/.intermediates/vendor/apklayer/hals/graphics/mapper/mapper.apklayer/android_arm64_armv8-a_shared/mapper.apklayer.so apklayer
 d6910fbf16b5208daa4ee12d9a9b66c8e90c92b03f7be446f66e762b2c9e227b 167912 android-arm64/lib64/media_quality_aidl_interface-cpp.so out/target/product/generic_arm64/system/lib64/media_quality_aidl_interface-cpp.so patched
 295777ad14f02672adc1ec9e299eb9531133f82dd2cf4a17f1d8e77ce648d063 85752 android-arm64/lib64/mediametricsservice-aidl-V1-cpp.so out/target/product/generic_arm64/system/lib64/mediametricsservice-aidl-V1-cpp.so patched
 a8112d99506cc49abd14ecea06698a95519acc810a3a613ebfd918945dc720a6 85432 android-arm64/lib64/packagemanager_aidl-cpp.so out/target/product/generic_arm64/system/lib64/packagemanager_aidl-cpp.so patched
