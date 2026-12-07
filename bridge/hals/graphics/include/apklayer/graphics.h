@@ -72,6 +72,12 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
 /* Whole-buffer CPU view for Android's one-base-pointer mapper lock API. */
 void *apklayer_gfx_map_linear(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, bool write,
                              uint32_t *stride, struct apklayer_gfx_mapping **mapping);
+/* apklayer_gfx_map_linear for a buffer only this process's CPU writes (a CPU-drawn window: the mapper's lock of a buffer whose usage writes
+ * often and renders nothing on the GPU). A LINEAR RGB buffer is then read and written through a cached copy that a write map's unmap writes back
+ * (its rows, apklayer_gfx_mapping_rows): the driver's mmap of the buffer can be uncached (NVIDIA: 30 MB/s reads), and Surface::lock reads the whole
+ * previous frame but its dirty rect. A copy is made at a write map; other buffers and a map with no copy go to apklayer_gfx_map_linear. */
+void *apklayer_gfx_map_cpu_drawn(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *buf, bool write,
+                                 uint32_t *stride, struct apklayer_gfx_mapping **mapping);
 void apklayer_gfx_unmap(struct apklayer_gfx_mapping *mapping);
 /* The rows [top, bottom) the CPU writes during this map (the mapper lock's access region): a mapping whose pixels go to the buffer through a
  * copy at the unmap (a tiled buffer's GPU upload, a driver map at another stride) copies only those rows. Call before writing; bottom <= top:

@@ -50,6 +50,8 @@ extern "C" {
 void apklayer_gfx_mapping_rows(struct apklayer_gfx_mapping*, uint32_t, uint32_t) __attribute__((weak));
 int apklayer_gfx_mapping_suspend(struct apklayer_gfx_mapping*) __attribute__((weak));
 int apklayer_gfx_mapping_resume(struct apklayer_gfx_mapping*) __attribute__((weak));
+void* apklayer_gfx_map_cpu_drawn(struct apklayer_gfx*, const struct apklayer_gfx_buffer*, bool, uint32_t*, struct apklayer_gfx_mapping**)
+        __attribute__((weak));
 }
 
 namespace {
@@ -208,7 +210,13 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
         apklayer_gfx_buffer b = toBuffer(buffer, d);
         uint32_t stride = 0;
         apklayer_gfx_mapping* mapping = nullptr;
-        void* base = apklayer_gfx_map_linear(mGfx, &b, write, &stride, &mapping);
+        // a CPU-drawn buffer (written often by the CPU, never rendered by the GPU: a software window's): only this process writes it, so
+        // the host may keep a cached copy (its mmap can be uncached, and Surface::lock(dirty) reads the previous frame back every frame)
+        const uint64_t gpuWriters = bit(BufferUsage::GPU_RENDER_TARGET) | bit(BufferUsage::GPU_DATA_BUFFER) | bit(BufferUsage::VIDEO_DECODER) |
+                                    bit(BufferUsage::CAMERA_OUTPUT) | bit(BufferUsage::PROTECTED);
+        bool cpuDrawn = (d.usage & bit(BufferUsage::CPU_WRITE_MASK)) == bit(BufferUsage::CPU_WRITE_OFTEN) && !(d.usage & gpuWriters);
+        void* base = cpuDrawn && apklayer_gfx_map_cpu_drawn ? apklayer_gfx_map_cpu_drawn(mGfx, &b, write, &stride, &mapping)
+                                                            : apklayer_gfx_map_linear(mGfx, &b, write, &stride, &mapping);
         if (base == nullptr) return AIMAPPER_ERROR_BAD_VALUE;
         // the rows the caller writes: a copy-backed mapping (a tiled buffer's GPU upload) writes back only those at the unlock
         // (Surface::lock locks the bounds of its dirty region and copies the rest from the previous buffer under its own lock)
