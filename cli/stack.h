@@ -22,7 +22,12 @@ inline constexpr const char* kBridgeLib = "";
 #endif
 
 // Makes sure the instance's stack is up and ready (starts the daemon on demand). Returns false with a message on failure.
-bool ensureStack(const Layout& layout, const Instance& instance);
+// loaded: returns once its property store is complete and its services are starting (apklayer.stack.loaded): a cold start's JVM boots beside
+// them and is let through to its first binder call after awaitStackReady (cli/run.cpp, Main.awaitStack).
+bool ensureStack(const Layout& layout, const Instance& instance, bool loaded = false);
+// The services are up (apklayer.stack.ready=1); awaitStackReady blocks until they are (false, with a message, when the stack ended first).
+bool stackReady(const Layout& layout, const NativeEnv& env);
+bool awaitStackReady(const Layout& layout, const Instance& instance, const NativeEnv& env);
 // The daemon body (`apklayer stack-daemon <id>`): starts the services, signals readiness, ends as soon as one exits.
 // With `tool` (a staged library and its arguments) the daemon also runs that tool, as the test harness does: it ends when the tool does.
 int runStackDaemon(const Layout& layout, const Instance& instance, const std::vector<std::string>& tool = {});

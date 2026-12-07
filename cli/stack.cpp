@@ -100,6 +100,8 @@ void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
 
 // Android's way: readiness is a system property of the instance (apklayer.stack.ready=1), waited on with the property store's own wait.
 const char* kReadyProperty = "apklayer.stack.ready";
+// Its property store is complete and the binder daemon runs, the services are starting (a cold start's JVMs boot meanwhile: ensureStack(loaded))
+const char* kLoadedProperty = "apklayer.stack.loaded";
 
 bool propertyIs(const Layout& l, const NativeEnv& ne, const char* name, const char* value) {
     Spawn get;
@@ -256,10 +258,14 @@ static std::string keystoreDir(const Instance& inst) {
 // What Android's init derives at boot (property_service.cpp): the fingerprint (and the build's display id, flavor, description) of the product the instance presents (bridge/native/apklayer.prop over
 // the tree's build.prop, whose own fingerprint names the GSI's "generic" product) and the ABI lists of this machine's CPU. Set before the files
 // are loaded: ro.* is write-once, so these win and every reader (natives, apklayer.host.HostBuild) sees one device.
-static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std::vector<std::string>& files, const std::string& overrides) {
+// Written as one prop file that `aprop load` takes first (ro.* is write-once: the first value wins, as when each was set before the files):
+// one process for all of them, not ~60 `aprop set` processes in a row on every stack start.
+static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const std::vector<std::string>& files, const std::string& overrides) {
+    std::string out;
+    auto set = [&](const char* name, const char* value) { out += std::string(name) + "=" + value + "\n"; };
     // an instance override (`apklayer prop set`) of a CPU/bridge identity value wins: ro.* is write-once and these are set before the files load
     auto setIdentity = [&](const char* name, const char* value) {
-        if (property(overrides, name).empty()) setProperty(l, ne, name, value);
+        if (property(overrides, name).empty()) set(name, value);
     };
     auto get = [&](const char* key) {
         for (const std::string& f : files)
@@ -270,8 +276,8 @@ static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std
     std::string incremental = get("ro.build.version.incremental");
     if (incremental.empty() || incremental.rfind("eng.", 0) == 0) {
         incremental = get("ro.build.date.utc");
-        setProperty(l, ne, "ro.build.version.incremental", incremental.c_str());
-        setProperty(l, ne, "ro.system.build.version.incremental", incremental.c_str());
+        set("ro.build.version.incremental", incremental.c_str());
+        set("ro.system.build.version.incremental", incremental.c_str());
     }
     std::string fingerprint = get("ro.product.brand") + "/" + get("ro.product.name") + "/" + get("ro.product.device") + ":" + get("ro.build.version.release_or_codename") +
                               "/" + get("ro.build.id") + "/" + incremental + ":" + get("ro.build.type") + "/" + get("ro.build.tags");
@@ -281,36 +287,37 @@ static void setDerivedProperties(const Layout& l, const NativeEnv& ne, const std
     std::string abis = abis64 + (*kAbi32 ? std::string(",") + kAbi32 : "");
     if (bridge) {
         setIdentity("ro.dalvik.vm.native.bridge", "libndk_translation.so");  // AOSP's bridge name, what an app sees (the loader takes the real library from -Dapklayer.nativebridge, not this property)
-        setProperty(l, ne, "ro.berberis.flags", "glibc-host-thread-id-handoff");  // bionic_translation's thread slots are glibc's (native_bridge.c)
+        set("ro.berberis.flags", "glibc-host-thread-id-handoff");  // bionic_translation's thread slots are glibc's (native_bridge.c)
     }
-    setProperty(l, ne, "ro.build.fingerprint", fingerprint.c_str());
-    setProperty(l, ne, "ro.system.build.fingerprint", fingerprint.c_str());
+    set("ro.build.fingerprint", fingerprint.c_str());
+    set("ro.system.build.fingerprint", fingerprint.c_str());
     // the other partitions' ro.<part>.build.* (a device has one set per partition image; the GSI tree only writes system's): the same build, so the same values
     for (const char* part : {"bootimage", "odm", "product", "system_ext", "vendor"}) {
         std::string p = std::string("ro.") + part + ".build.";
-        setProperty(l, ne, (p + "fingerprint").c_str(), fingerprint.c_str());
-        setProperty(l, ne, (p + "version.incremental").c_str(), incremental.c_str());
+        set((p + "fingerprint").c_str(), fingerprint.c_str());
+        set((p + "version.incremental").c_str(), incremental.c_str());
         for (const char* k : {"id", "tags", "type", "date", "date.utc", "version.release", "version.release_or_codename", "version.sdk"}) {
             std::string v = get((std::string("ro.build.") + k).c_str());
-            if (!v.empty()) setProperty(l, ne, (p + k).c_str(), v.c_str());
+            if (!v.empty()) set((p + k).c_str(), v.c_str());
         }
     }
     // as the build system writes them for the build type and tags the instance presents (apklayer.prop), not the tree's "userdebug ... test-keys"
     std::string flavor = get("ro.product.name") + "-" + get("ro.build.type");
-    setProperty(l, ne, "ro.build.display.id", (get("ro.build.id") + " " + get("ro.build.tags")).c_str());
-    setProperty(l, ne, "ro.build.flavor", flavor.c_str());
-    setProperty(l, ne, "ro.build.description", (flavor + " " + get("ro.build.version.release_or_codename") + " " + get("ro.build.id") + " " +
-                                                incremental + " " + get("ro.build.tags")).c_str());
+    set("ro.build.display.id", (get("ro.build.id") + " " + get("ro.build.tags")).c_str());
+    set("ro.build.flavor", flavor.c_str());
+    set("ro.build.description", (flavor + " " + get("ro.build.version.release_or_codename") + " " + get("ro.build.id") + " " +
+                                incremental + " " + get("ro.build.tags")).c_str());
     // the GLES version apps read (ActivityManager.getDeviceConfigurationInfo, the unnamed FeatureInfo): major << 16 | minor, from the host's
     // driver as apps' contexts get it (cli/env.cpp); a device prop file's value wins (ro.* is write-once)
     if (auto it = ne.env.find("APKLAYER_GLES_VERSION"); it != ne.env.end()) {
         unsigned major = 0, minor = 0;
-        if (sscanf(it->second.c_str(), "%u.%u", &major, &minor) == 2) setProperty(l, ne, "ro.opengles.version", std::to_string(major << 16 | minor).c_str());
+        if (sscanf(it->second.c_str(), "%u.%u", &major, &minor) == 2) set("ro.opengles.version", std::to_string(major << 16 | minor).c_str());
     }
     setIdentity("ro.product.cpu.abi", kAbi);
     setIdentity("ro.product.cpu.abilist", abis.c_str());
     setIdentity("ro.product.cpu.abilist64", abis64.c_str());
     setIdentity("ro.product.cpu.abilist32", kAbi32);
+    return out;
 }
 
 // graphics = device: the device's properties its vendor libraries read, as a prop file loaded before apklayer.prop (ro.* is write-once, so the
@@ -349,7 +356,7 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
 }
 
 // The instance's property store as a device's init fills it at boot: the prop files (overrides, the device's graphics values, the display's density,
-// apklayer.prop, the tree's build.prop) and what init derives from them (setDerivedProperties). The stack's start, and `exec` without a stack.
+// apklayer.prop, the tree's build.prop) and what init derives from them (derivedProperties). The stack's start, and `exec` without a stack.
 static void loadProperties(const Layout& l, const Instance& inst, const NativeEnv& ne) {
     const std::string& n = l.native;
     std::vector<std::string> propFiles = {join(l.root, "bridge/native/apklayer.prop"), join(l.root, "bridge/native/profiles/pixel8-extra.prop"), join(n, "android-root/props/system_build.prop")};
@@ -380,7 +387,9 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
         writeFile(file, "media.c2.hal.selection=hidl\ndebug.stagefright.c2-poolmask=327680\n");
         propFiles.push_back(file);
     }
-    setDerivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string());
+    std::string derived = join(inst.runtimeDir, "derived.prop");
+    writeFile(derived, derivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string()));
+    propFiles.insert(propFiles.begin(), derived);
     Spawn prop;
     prop.argv = {join(n, "bin/aprop"), "load"};
     prop.argv.insert(prop.argv.end(), propFiles.begin(), propFiles.end());
@@ -393,7 +402,17 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
 int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std::string>& tool) {
     if (sandboxOn()) enterInstanceUserNs();  // first: everything the stack starts is in the instance's user namespace (cli/sandbox.cpp)
     if (!userspaceBinder(inst.root) && binderDevice(inst.id).empty()) die("instance " + inst.id + ": " + binderDeviceWhy(inst.id));  // cli/binder.cpp: no second instance without binderfs
+    trace("stack: daemon");
+    // SIGTERM/SIGINT/SIGHUP stay pending until the signalfd below reads them: the pid file is written before the services are all spawned
+    // (a `stop` meanwhile ends them all once they are), and a spawned child gets the default mask (execChild)
+    sigset_t sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGTERM);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGHUP);  // `apklayer providers set|unset` changed providers.toml
+    sigprocmask(SIG_BLOCK, &sigs, nullptr);
     NativeEnv ne = nativeEnv(l, inst);
+    trace("stack: native env");
     const std::string& n = l.native;
     for (const std::string& f : listDir(inst.logs()))
         // a log named after its process (vdisplay-<package>-<pid>, shell-<pid>) is never renamed over: the stack before the previous one's go, or
@@ -409,6 +428,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         removeTree(inst.runtimeDir);
         makeDirs(inst.runtimeDir);
     }
+    trace("stack: logs rotated");
     recordStackBinder(inst);  // before the pid file: clients started while this stack runs follow it, not a choice changed since
     stageManifest(inst, l, staged(l, "libapklayer_codec2.so") && !deviceDomain(l, inst, "media"), "apklayer-media.xml", "aosp/hals/media/codec2/manifest.xml");
     stageManifest(inst, l, staged(l, "libapklayer_audio.so"), "apklayer-audio.xml", "aosp/hals/audio/manifest.xml");
@@ -417,8 +437,11 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     stageManifest(inst, l, staged(l, "libapklayer_keystore2.so"), "apklayer-keystore2.xml", "aosp/hals/security/keystore2-manifest.xml", "system");  // a framework HAL: keystore2 may register its service
     stageManifest(inst, l, gatekeeper(l), "apklayer-gatekeeper.xml", "aosp/hals/security/gatekeeper-manifest.xml");
     // the hardware providers of providers.toml: their HALs are declared for this stack's lifetime (servicemanager reads the manifests once)
+    trace("stack: own manifests staged");
     std::vector<ProviderService> providers = providerServices(l, inst);
+    trace("stack: providers probed");
     const bool hostHals = writeHostHals(l, inst);  // domains set to the device: their HALs come from the host binder contexts, no front starts
+    trace("stack: host HALs written");
     // An instance hwservicemanager (docs/HIDL.md) for the HIDL clients of old system apps and the apps' own HALs. libhwbinder takes the real manager
     // when /system/bin/hwservicemanager exists, so the file is made in the instance's own root only: an instance with host HALs keeps libhidl's
     // stand-in, which forwards the listed names to the host (libhidl 0001-0003) and the rest to the manager running beside it (0004, its marker file).
@@ -434,7 +457,9 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     for (const ProviderService& p : providers) stageManifest(inst, l, true, "apklayer-" + p.name + ".xml", p.manifest);
     if (deviceGraphics(l, inst)) undeclareOwnGraphics(inst, l);
     if (deviceDomain(l, inst, "media")) stageDeviceCodecXml(inst);
+    trace("stack: manifests staged");
     loadProperties(l, inst, ne);
+    trace("stack: properties loaded");
     Spawn prop;
     prop.env = ne.env;
     // Android init creates this directory (in the instance's /data) and announces it to RenderEngine.
@@ -444,6 +469,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     prop.argv = {join(n, "bin/aprop"), "set", "service.sf.cache_dir_available", "1"};
     runAndWait(prop);
 
+    trace("stack: cache dir announced");
     ensureShell(l, inst, ne);  // `run` asks again and fails on its own when this did not work
 
     std::vector<Service> running;
@@ -518,6 +544,10 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     };
     const std::string hals = join(l.root, "aosp/hals/audio");
     if (userspaceBinder(inst.root)) ensureBinderDaemon(l.runtimeHome, n, inst.id, join(inst.logs(), "binderd.log"));  // docs/BINDER.md
+    writeFile(inst.pidFile(), std::to_string(getpid()) + "\n");
+    writeFile(join(inst.runtimeDir, "stack.pid"), std::to_string(getpid()) + "\n");  // the session's shell is shared with this stack (endShellUnlessShared)
+    setProperty(l, ne, kLoadedProperty, "1");  // a launch's JVM starts now, beside the services, and waits for kReadyProperty before its first binder call
+    trace("stack: loaded");
     {
         Spawn s = spec("servicemanager", "libapklayer_servicemanager.so", {"/dev/binder"});
         if (lazyFd >= 0) {
@@ -532,6 +562,9 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     start("permission", "libapklayer_permission.so", {});  // libbinder's checkPermission() asks this (no system_server PermissionController)
     if (!deviceGraphics(l, inst)) start("allocator", "libapklayer_allocator.so", {});  // a Halium device's own: the host context
     start("composer", "libapklayer_composer.so", {});
+    // the service the stack's readiness and every window wait for, right after the HALs it opens: its start (the GPU driver, RenderEngine) is
+    // the longest, the others start beside it
+    start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
     if (staged(l, "libapklayer_codec2.so") && !deviceDomain(l, inst, "media")) lazy("codec2", "libapklayer_codec2.so", {});  // media = device: the host's Codec2 store
     if (staged(l, "libapklayer_mediaserver.so")) {
         lazy("media", "libapklayer_mediaserver.so", {});
@@ -568,15 +601,13 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (!sensors && staged(l, "libapklayer_sensorservice.so")) start("sensorservice", "libapklayer_sensorservice.so", {});
     // camera = device: the device's HIDL provider through the host hwbinder context, cameraserver over it (libhidl 0003 lists it)
     if (deviceDomain(l, inst, "camera") && staged(l, "libapklayer_cameraserver.so")) lazy("cameraserver", "libapklayer_cameraserver.so", {});
-    start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
     if (!tool.empty()) {
         // smoke tools draw on stack 0: give them the same virtual-display sink an app uses
         if (staged(l, "libapklayer_vdisplay.so"))
             start("test-display", "libapklayer_vdisplay.so", {"apklayer:test", "0", getenvOr("APKLAYER_DISPLAY_WIDTH", "720"), getenvOr("APKLAYER_DISPLAY_HEIGHT", "1280")});
         start("tool", tool[0], std::vector<std::string>(tool.begin() + 1, tool.end()));
     }
-    writeFile(inst.pidFile(), std::to_string(getpid()) + "\n");
-    writeFile(join(inst.runtimeDir, "stack.pid"), std::to_string(getpid()) + "\n");  // the session's shell is shared with this stack (endShellUnlessShared)
+    trace("stack: services spawned");
 
     // Ready when SurfaceFlinger has registered, and the audio policy when audio services run (an AudioTrack created before it exists gets
     // "server died"). One waiter per service blocks in waitForService; the daemon sets the ready property after all of them returned.
@@ -598,12 +629,6 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     size_t nServices = fds.size();
     std::vector<int> waiterFds;
     for (int pid : waiters) { waiterFds.push_back(pidfdOpen(pid)); fds.push_back({waiterFds.back(), POLLIN, 0}); }
-    sigset_t sigs;
-    sigemptyset(&sigs);
-    sigaddset(&sigs, SIGTERM);
-    sigaddset(&sigs, SIGINT);
-    sigaddset(&sigs, SIGHUP);  // `apklayer providers set|unset` changed providers.toml
-    sigprocmask(SIG_BLOCK, &sigs, nullptr);
     int sfd = signalfd(-1, &sigs, SFD_CLOEXEC);
     fds.push_back({sfd, POLLIN, 0});
     fds.push_back({lazyFd, POLLIN, 0});
@@ -645,6 +670,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
                 fds[i].fd = -1;  // done: poll ignores negative descriptors
                 // btload's exit status is not the tool's: the printed "NAME: found" is the result (as the old script grepped it)
                 auto out = readFile(join(inst.logs(), "ready-" + waitFor[i - nServices] + ".log"));
+                trace("stack: found " + waitFor[i - nServices]);
                 if (out && out->find(": found") != std::string::npos && --pending == 0) {
                     setProperty(l, ne, kReadyProperty, "1");
                 }
@@ -710,13 +736,14 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     return status;
 }
 
-bool ensureStack(const Layout& l, const Instance& inst) {
+bool ensureStack(const Layout& l, const Instance& inst, bool loaded) {
+    const char* wanted = loaded ? kLoadedProperty : kReadyProperty;
     int lock = open(join(inst.stateDir, "start.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     struct Unlock { int fd; ~Unlock() { close(fd); } } unlock{lock};  // closing releases the flock: the hub JVM asks for the stack itself
     flock(lock, LOCK_EX);  // concurrent launches share one start
     auto pid = readFile(inst.pidFile());
     NativeEnv ne = nativeEnv(l, inst);
-    if (pid && alive(atoi(pid->c_str())) && propertyIs(l, ne, kReadyProperty, "1")) return true;
+    if (pid && alive(atoi(pid->c_str())) && propertyIs(l, ne, wanted, "1")) return true;
     if (!(pid && alive(atoi(pid->c_str())))) {
         removeTree(inst.runtimeDir);  // the new stack's property store: made before the waiter opens it, so both see the same file
         makeDirs(inst.runtimeDir);
@@ -728,11 +755,23 @@ bool ensureStack(const Layout& l, const Instance& inst) {
         d.newSession = true;
         int child = spawn(d);
         int death = pidfdOpen(child);
-        bool ok = waitReady(l, ne, death);
+        bool ok = waitForProperty(l, ne, wanted, "1", death);
+        close(death);
         if (!ok) fprintf(stderr, "apklayer: the Android services did not come up; logs in %s\n", inst.logs().c_str());
         return ok;
     }
-    return waitReady(l, ne, -1);
+    return waitForProperty(l, ne, wanted, "1", -1);
+}
+
+bool stackReady(const Layout& l, const NativeEnv& ne) { return propertyIs(l, ne, kReadyProperty, "1"); }
+
+bool awaitStackReady(const Layout& l, const Instance& inst, const NativeEnv& ne) {
+    auto pid = readFile(inst.pidFile());  // written before kLoadedProperty: the daemon's end is a failure, not a wait forever
+    int death = pid ? pidfdOpen(atoi(pid->c_str())) : -1;
+    bool ok = death >= 0 && waitReady(l, ne, death);
+    if (death >= 0) close(death);
+    if (!ok) fprintf(stderr, "apklayer: the Android services did not come up; logs in %s\n", inst.logs().c_str());
+    return ok;
 }
 
 int execTool(const Layout& l, const Instance& inst, const std::vector<std::string>& args) {
