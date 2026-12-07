@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-07: the GPU guard measures the pictures' own GPU time (timer queries)
+- Endfield on mp100 (motion off, the game's size): a picture read 0.46-0.58 ms right after a resume, then 4-26 ms: the fence time (submit to signal) counted the wait behind the game's frames in the GPU queue, and the guard paused framegen (10, 20, 40 s) for ~5% of the GPU. The guard now uses GL_EXT_disjoint_timer_query (new `sharpen_gputime.c`: a ring of 4 queries, results collected without waiting, a disjoint period dropped); the fence time only where the driver gives no results. sharpen-test at 2236x936 on the owner's NVIDIA: 0.023 ms of GPU time a plain blend, 0.072 with motion (wall time 0.071 / 0.130).
+
 ## 2026-12-07: framegen switches in the manager (GPU guard, motion), a leaner motion pass
 - `framegen-guard[.<package>] on|off` (manager: "GPU guard on/off"; HAL bit 19; shell-wide `APKLAYER_FRAMEGEN_GUARD=0`): off draws every picture, no budget stride and no pause (logged at the start).
 - `framegen-motion[.<package>] on|off` (manager: "Motion on / off (lightest)"; HAL bit 20): off draws plain blends without the motion pass. sharpen-test at 2236x936 (a new pair every 6) on the owner's NVIDIA: 0.068 ms a picture against 0.115 with motion.

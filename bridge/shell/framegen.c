@@ -62,6 +62,7 @@ struct fgwin {
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
+    int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the guard uses the fence time */
     int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen pauses */
     long long pause_until_ms, resumed_ms;  /* paused (the app's frames shown plainly) until then; the last resume */
     int pause_s;              /* the pause's length: 5 s, doubled up to 60 s while it keeps happening, 5 again after a minute without one */
@@ -596,7 +597,11 @@ void fgwin_poll(struct window *w)
     if (fg->fence_fd < 0) return;
     struct pollfd pf = { fg->fence_fd, POLLIN, 0 };
     if (poll(&pf, 1, 0) > 0 || now_ms() - fg->f_ms > 1000) {
-        gpu_budget(fg, (double)(mono_us() - fg->f_us));
+        double cost = fg->s ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
+                                                              * 0.5 ms of work read as 4-26 ms, and the guard paused framegen for nothing) */
+        if (cost >= 0) { gpu_budget(fg, cost); fg->gpu_none = 0; }
+        else if (!fg->s || fg->gpu_fence_only) gpu_budget(fg, (double)(mono_us() - fg->f_us));
+        else if (++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
         sharpen_win_ep_del(fg->fence_fd);
         close(fg->fence_fd);
         fg->fence_fd = -1;

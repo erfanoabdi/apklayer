@@ -109,17 +109,20 @@ int main(int argc, char **argv)
         if (getenv("SHARPEN_FG_LOOPS")) {  /* SHARPEN_FG_LOOPS (not SHARPEN_LOOPS: the filter loop above may refuse a slow GPU): a new pair every 6 blends (30 fps at 180 Hz): the motion estimate is in the average */
             int n = atoi(getenv("SHARPEN_FG_LOOPS"));
             struct timespec t0, t1;
+            double gsum = 0; int gn = 0;
             sharpen_slot_release(s, sl);
             clock_gettime(CLOCK_MONOTONIC, &t0);
             for (int i = 0; i < n; i++) {
                 int s2, f3, fc = -1;
+                double g = framegen_gpu_us(s);
+                if (g >= 0) { gsum += g; gn++; }
                 framegen_set_pair(s, 1000 + i / 6, 1001 + i / 6);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
                 if (framegen_render_async(s, 0, 1, (float)(i % 6 + 1) / 7.0f, ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
                 sharpen_slot_release(s, s2);
             }
             clock_gettime(CLOCK_MONOTONIC, &t1);
-            fprintf(stderr, "framegen raw timing: %.3f ms per picture (%d pictures, %dx%d)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh);
+            fprintf(stderr, "framegen raw timing: %.3f ms per picture (%d pictures, %dx%d), GPU time by timer query %.3f ms (%d measured)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh, gn ? gsum / gn / 1000.0 : -1.0, gn);
         }
     }
     if (fge) {

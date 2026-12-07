@@ -26,6 +26,7 @@
 #include "sharpen_temporal.h"  /* the temporal stabiliser (apklayer patch) */
 #include "sharpen_nn.h"  /* the neural upscaler, waifu2x on compute (apklayer patch) */
 #include "sharpen_flow.h"  /* motion-compensated frame generation (apklayer patch) */
+#include "sharpen_gputime.h"  /* what framegen's pictures cost the GPU (apklayer patch) */
 #ifdef HAVE_SHARPEN_VK
 #include "sharpen_vk.h"
 #endif
@@ -68,6 +69,7 @@ struct sharpen {
     struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
+    struct gtimer fg_time;                        /* framegen pictures' GPU execution time (framegen_gpu_us) */
     long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
@@ -891,6 +893,7 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     int k = pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
+    gt_begin(&s->fg_time);  /* ended by the callers (framegen_async, framegen_render) */
     struct slot *o = &s->out[k];
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
@@ -1026,7 +1029,7 @@ int framegen_render(struct sharpen *s, int a, int b, float t, int ow, int oh, in
 {
     int rc = -1;
     if (!s) return -1;
-    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, 0));
+    LOCKED(s, (rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, 0), gt_end(&s->fg_time)));  /* LOCKED releases the context: the end inside it */
     return rc;
 }
 
@@ -1041,7 +1044,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
     else pthread_mutex_lock(&s->lock);
     s->async = 1;
     s->fence = -1;
-    LOCKED(s, rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, src_slots));
+    LOCKED(s, (rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, src_slots), gt_end(&s->fg_time)));
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);
@@ -1049,6 +1052,8 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
     pthread_mutex_unlock(&s->lock);
     return rc;
 }
+
+double framegen_gpu_us(struct sharpen *s) { return s ? gt_take(&s->fg_time) : -1; }
 
 void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
 
