@@ -105,8 +105,8 @@ int main(int argc, char **argv)
         if (!o2 || sharpen_readback(s, sl, o2 + (size_t)2 * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         out = o2; nseq = 3;
         fprintf(stderr, "framegen raw blend ok\n");
-        if (getenv("SHARPEN_LOOPS")) {  /* a new pair every 6 blends (30 fps at 180 Hz): the motion estimate is in the average */
-            int n = atoi(getenv("SHARPEN_LOOPS"));
+        if (getenv("SHARPEN_FG_LOOPS")) {  /* SHARPEN_FG_LOOPS (not SHARPEN_LOOPS: the filter loop above may refuse a slow GPU): a new pair every 6 blends (30 fps at 180 Hz): the motion estimate is in the average */
+            int n = atoi(getenv("SHARPEN_FG_LOOPS"));
             struct timespec t0, t1;
             sharpen_slot_release(s, sl);
             clock_gettime(CLOCK_MONOTONIC, &t0);
