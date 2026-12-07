@@ -64,6 +64,9 @@ struct fgwin {
     double cb_iv[32]; int cb_n, cb_head;
     double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
     int per_said;
+    long long f_us;           /* the draw in flight was submitted (us) */
+    double gpu_us;            /* EWMA of a picture's GPU time (submit to fence; includes queueing behind the game) */
+    int gpu_stride, gpu_said; /* refreshes per new picture the GPU budget asks for (1 = every refresh) */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     int f_a, f_b; double f_t;                     /* the draw in flight */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
@@ -232,8 +235,8 @@ static void stats_picture(struct fgwin *fg, long long now)
     if (now - fg->st_t0 < 10000000) return;
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
-    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, x%d\n",
-            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, avg, sd, fg->st_max, period_us(fg) / 1000.0, fg->n);
+    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, GPU %.2f ms a picture, x%d\n",
+            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, avg, sd, fg->st_max, period_us(fg) / 1000.0, fg->gpu_us / 1000.0, fg->n);
     fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 
@@ -272,6 +275,25 @@ static double next_display(struct fgwin *fg, long long now, long long *idx)
     return fg->vs_us + k * per;
 }
 
+/* the GPU budget (a weak GPU: Vega 8 at 3440x1440 moves ~60 MB a picture through shared memory): a picture may take a third of a refresh on
+ * average; over that the stride grows (fewer pictures, the game keeps the GPU), under a tenth of a refresh per step it shrinks again */
+#define FG_GPU_SHARE 0.33
+static void gpu_budget(struct fgwin *fg, double us)
+{
+    if (us <= 0 || us > 1e6) return;
+    fg->gpu_us = fg->gpu_us <= 0 ? us : 0.9 * fg->gpu_us + 0.1 * us;
+    double per = period_us(fg);
+    int want = (int)ceil(fg->gpu_us / (FG_GPU_SHARE * per));  /* refreshes one picture's GPU time needs to stay within the share */
+    if (want < 1) want = 1;
+    if (want > 8) want = 8;
+    if (want > fg->gpu_stride || (want < fg->gpu_stride && fg->gpu_us < 0.6 * FG_GPU_SHARE * per * (fg->gpu_stride - 1))) fg->gpu_stride = want;
+    if (fg->gpu_stride != fg->gpu_said) {
+        fprintf(stderr, "[shell] %s: framegen: a picture takes %.2f ms of GPU time: a new one every %d refresh%s\n", fg->w->title, fg->gpu_us / 1000.0,
+                fg->gpu_stride, fg->gpu_stride == 1 ? "" : "es");
+        fg->gpu_said = fg->gpu_stride;
+    }
+}
+
 /* the picture for the next refresh: draw a new blend, re-commit the one on screen, or (cur on screen, nothing newer) go idle */
 static void step(struct fgwin *fg, long long now)
 {
@@ -289,6 +311,12 @@ static void step(struct fgwin *fg, long long now)
         else { a = fg->pp >= 0 ? fg->pp : fg->prev; b = fg->prev; t = fmax(0.0, 1.0 + u); }
         stride = (int)floor(fg->app_us / per / fg->n + 0.1);  /* refreshes per new picture (the tolerance: a median of 33.2 ms is still 6 refreshes) */
         if (stride < 1) stride = 1;
+        if (fg->gpu_stride > stride) {                     /* the GPU budget: fewer pictures, still evenly spaced (a divisor of the refreshes per frame where that is whole) */
+            double r = fg->app_us / per;
+            int R = (int)floor(r + 0.5);
+            stride = fg->gpu_stride;
+            if (R >= 1 && fabs(r - R) < 0.1) { while (stride < R && R % stride) stride++; if (stride > R) stride = R; }
+        }
         if (u >= 0 && fg->pp >= 0) { drop_app(fg, fg->pp); fg->pp = -1; }  /* the timeline has passed pp */
     }
     if (t >= 1.0) a = b;                                   /* one picture alone: no blend */
@@ -325,7 +353,7 @@ static void step(struct fgwin *fg, long long now)
         return;
     }
     fg->slot_misses = 0;
-    fg->f_slot = slot; fg->f_fresh = fresh; fg->f_ms = now_ms(); fg->f_a = a; fg->f_b = b; fg->f_t = t;
+    fg->f_slot = slot; fg->f_fresh = fresh; fg->f_ms = now_ms(); fg->f_us = mono_us(); fg->f_a = a; fg->f_b = b; fg->f_t = t;
     if (fence >= 0) { fg->fence_fd = fence; sharpen_win_ep_add(fence); }
     else commit_step(fg);
 }
@@ -412,7 +440,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots; fg->gpu_stride = fg->gpu_said = 1;
         fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
     }
     if (fg->slots != slots) {
@@ -499,6 +527,7 @@ void fgwin_poll(struct window *w)
     if (fg->fence_fd < 0) return;
     struct pollfd pf = { fg->fence_fd, POLLIN, 0 };
     if (poll(&pf, 1, 0) > 0 || now_ms() - fg->f_ms > 1000) {
+        gpu_budget(fg, (double)(mono_us() - fg->f_us));
         sharpen_win_ep_del(fg->fence_fd);
         close(fg->fence_fd);
         fg->fence_fd = -1;

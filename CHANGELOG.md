@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-07: framegen works (PGR, owner's PC) and has a GPU budget for weak GPUs
+- Framegen had never run before this round: PGR renders at the window's own pixels (3440x1440), so the render filter (which the first framegen rode) never started; the shell logged nothing. With the pass prepared for framegen alone it runs: PGR 30.0 fps -> 180.0 pictures/s, picture interval 5.56 ms sd 0.11-0.23 ms, max ~7.5 ms, 0 repeats; the shell used 2.3% CPU.
+- GPU budget (for the Vega 8 on mp100: a 3440x1440 picture moves ~60 MB through shared memory): the GPU time of each picture (submit to fence) is averaged; over a third of a refresh the stride grows (a new picture every 2nd, 3rd... refresh, a divisor of the refreshes per frame where that is whole, so still even), and shrinks again with room. Logged on change; the pacing line shows the GPU ms. Not yet run on the Vega 8.
+
 ## 2026-12-07: framegen on streamed / virtual displays; the shell's per-frame debug log
 - Owner: make framegen work with Sunshine / Moonlight. The owner's stream: KMS capture of a virtual display (sunshine_virt_display, DP-1 at the client's size and rate) with the monitor off. Framegen paced on the output's reported refresh only; a virtual display may report another rate than KWin redraws it at, and the grid then never locks (uneven steps). Now framegen measures the repaint interval (low quartile of 32 callback intervals) and paces on it when it differs from the output's figure by over 8% (logged once). Not run in a stream yet.
 - The shell ran with APKLAYER_RUNTIME_DEBUG=1 inherited from the manager launch that started it: a line per frame for its whole life (shell.log 5 MB in half an hour of PGR). The manager marks its launches, the CLI drops the debug flag for the shell it starts then (main and framegen-gles). Installed: shell, CLI, manager.
