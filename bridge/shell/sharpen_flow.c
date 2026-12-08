@@ -22,8 +22,11 @@
  * between motions such as a character over a moving world, the one of the four whose samples match best, not a blend of them), a at x - t D and
  * b at x + (1 - t) D, blended at t. Where those two disagree clearly, the vectors 6 field texels away (the background or the object beside it) are
  * tried too. Where they still disagree, the result moves halfway toward the nearer frame's warped sample (sharp, not a ghost: most misses are a
- * vector a little off); only where standing still explains the pixel clearly better, or exactly (static content over a moving world: a HUD), does
- * the plain blend with the anti-ghost snap take over (FS_MIX's rule). */
+ * vector a little off); where standing still explains the pixel clearly better, the plain blend with the anti-ghost snap takes over (FS_MIX's rule).
+ * Static content over a moving world (a HUD): once per pair a mask at the output size (GL_R8 where it renders) marks the pixels that are the same in
+ * a and b and that their own motion does not carry, also within a pixel (a gap that moving text crosses is carried, a HUD is not). The picture takes
+ * the plain blend on the mask and its 1-pixel ring (anti-aliased HUD edges), and where a sample lands on it, the other sample alone (no dragged
+ * copies of the HUD). */
 #include "sharpen_flow.h"
 #include <GLES2/gl2ext.h>
 #include <stdlib.h>
@@ -32,13 +35,13 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint down[2], half, search, refine, refine1, prop, propsub, smooth, interp[2], gmode, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
+    GLuint smask[2], down[2], half, search, refine, refine1, prop, propsub, smooth, interp[2], gmode, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
     struct rt mv32, mv16, tmv;                             /* the coarse fields, the propagation's other target */
     struct rt gm, gc[2], gcl[2], gp[2], gmv;               /* the global model: the 1/32 mode, cost grids, column minima, grid minima, the model */
-    struct { long long a, b; struct rt mv; int ok; } c[2];  /* the fields of the last two pairs */
+    struct { long long a, b; struct rt mv, sm; int ok; } c[2];  /* the fields of the last two pairs */
     int next;
 };
 
@@ -220,14 +223,37 @@ static const char *FS_SMOOTH =
     "    if (s < bs) { bs = s; best = v[i]; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
+/* the static mask of a pair, once per pair at the output size: 1 where a pixel is the same in a and b and its own motion does not carry it
+ * (a HUD over a moving world); a gap that moving content crosses is carried. FS_INTERP reads it for the pixel, its 1-pixel ring (anti-aliased
+ * HUD edges) and the two sample positions (no ghost copies of a HUD) */
+static const char *FS_SMASK =
+    "#extension GL_OES_EGL_image_external : require\n"
+    "precision highp float;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; varying vec2 uv;\n"
+    ENC
+    "const float SE0 = 0.06; const float SE1 = 0.15;\n"
+    "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
+    "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+    "float car(vec3 v, vec2 p, bool inb) {\n"  /* how far v is from the frame at p, or 1 pixel round it (a vector a little off still carries it): small = carried */
+    "  vec2 q = vec2(0.125) / msz; float m = 1.0;\n"
+    "  for (int i = 0; i < 5; i++) { vec2 k = i == 0 ? vec2(0.0) : i == 1 ? vec2(q.x, 0.0) : i == 2 ? vec2(-q.x, 0.0) : i == 3 ? vec2(0.0, q.y) : vec2(0.0, -q.y);\n"
+    "    m = min(m, lum(abs(v - (inb ? texture2D(texB, p + k).rgb : texture2D(texA, p + k).rgb)))); if (m < SE0) break; }\n"
+    "  return m; }\n"
+    "float stat(vec2 p) { vec2 d = at(floor(p * msz)); if (dot(d, d) == 0.0) return 0.0;\n"  /* p holds static content: the same in a and b, and not carried by its own vector */
+    "  vec3 x = texture2D(texA, p).rgb, y = texture2D(texB, p).rgb; float e = lum(abs(x - y));\n"
+    "  if (e >= 0.02) return 0.0;\n"  /* not the same in a and b: no carry search (most pixels of a moving world) */
+    "  return (1.0 - smoothstep(0.005, 0.02, e)) * smoothstep(SE0, SE1, max(car(x, p + d, true), car(y, p - d, false))); }\n"
+    "void main() { float v = stat(uv); gl_FragColor = vec4(v, v, v, 1.0); }\n";
+
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; varying vec2 uv;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform vec2 opx; varying vec2 uv;\n"
     ENC
     "const float LO = 0.06; const float HI = 0.25;\n"
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "float miss2(vec2 d) { return dot(abs(texture2D(texB, uv + (1.0 - t) * d).rgb - texture2D(texA, uv - t * d).rgb), vec3(0.299, 0.587, 0.114)); }\n"
+    "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "void main() {\n"
     "  vec2 tc = uv * msz - 0.5, c = floor(tc), f = tc - c;\n"  /* the four field texels round the pixel */
     "  vec2 v00 = at(c), v10 = at(c + vec2(1.0, 0.0)), v01 = at(c + vec2(0.0, 1.0)), v11 = at(c + vec2(1.0));\n"
@@ -242,19 +268,26 @@ static const char *FS_INTERP =
     "  vec3 a = texture2D(texA, uv - t * d).rgb, b = texture2D(texB, uv + (1.0 - t) * d).rgb;\n"
     "  vec3 w = mix(a, b, t);\n"
     "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
+    "  float sa = texture2D(sm, uv - t * d).r, sb = texture2D(sm, uv + (1.0 - t) * d).r, hide = 0.0;\n"  /* a sample on static content (a HUD) the moving world passes under */
+    "  if (sa > 0.5 && sb > 0.5 && dot(d, d) > 0.0) hide = 1.0;\n"  /* both: the plain blend of the pixel itself (no copy of the HUD) */
+    "  else if (sa > 0.5 || sb > 0.5) { w = sa > 0.5 ? b : a; a = w; b = w; dw = 0.0; }\n"  /* one: the other sample alone */
     "  if (dw >= 0.15) {\n"  /* a clear miss: the vectors 6 field texels away (the background beside an object, the object beside it), each by its own miss */
     "    const float R = 6.0; vec2 h[4]; h[0] = at(c + vec2(-R, 0.0)); h[1] = at(c + vec2(R + 1.0, 0.0)); h[2] = at(c + vec2(0.0, -R)); h[3] = at(c + vec2(0.0, R + 1.0));\n"
     "    vec2 bd = d; float bc = dw;\n"
     "    for (int i = 0; i < 4; i++) { float k = miss2(h[i]) + 0.02; if (k < bc) { bc = k; bd = h[i]; } }\n"
     "    if (bd != d) { d = bd; a = texture2D(texA, uv - t * d).rgb; b = texture2D(texB, uv + (1.0 - t) * d).rgb; w = mix(a, b, t); dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114)); }\n"
     "  }\n"
-    "  if (dw < 0.01 || dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* explained (or no motion: the same reads): no fallback reads (most pixels) */
-    "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"  /* the fallback: FS_MIX's blend with the snap */
+    "  if (dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* no motion: the same reads */
+    "  vec2 q = 0.5 * opx; float r = max(max(texture2D(sm, uv + q).r, texture2D(sm, uv - q).r), max(texture2D(sm, uv + vec2(q.x, -q.y)).r, texture2D(sm, uv + vec2(-q.x, q.y)).r));\n"
+    "  float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each bilinear tap covers 2 x 2): the plain blend, also on a HUD's anti-aliased edge */
+    "  if (st == 0.0 && dw < 0.01) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* explained: no fallback reads (most pixels) */
+    "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"
     "  float d0 = dot(abs(b0 - a0), vec3(0.299, 0.587, 0.114));\n"
-    "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"
+    "  if (dw < 0.01) { gl_FragColor = vec4(mix(w, mix(a0, b0, t), st), 1.0); return; }\n"
+    "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"  /* the fallback: FS_MIX's blend with the snap */
     "  vec3 o = mix(w, t < 0.5 ? a : b, 0.5 * smoothstep(0.15, 0.4, dw));\n"  /* a miss: halfway toward the nearer frame, warped (sharp, no ghost) */
-    "  float still = max(smoothstep(0.1, 0.4, dw - d0), (1.0 - smoothstep(0.005, 0.02, d0)) * step(d0 + 0.01, dw));\n"
-    "  gl_FragColor = vec4(mix(o, p, still), 1.0);\n"  /* standing still explains it clearly better, or exactly (a HUD over a moving world): the plain blend */
+    "  float still = max(smoothstep(0.1, 0.4, dw - d0), st);\n"
+    "  gl_FragColor = vec4(mix(o, p, still), 1.0);\n"  /* standing still explains it clearly better, or it is static content the motion does not carry: the plain blend */  /* standing still explains it clearly better, or exactly (a HUD over a moving world): the plain blend */
     "}\n";
 
 struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs))
@@ -266,11 +299,42 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->propsub = prog(FS_PROPSUB); f->smooth = prog(FS_SMOOTH);
     f->gmode = prog(FS_GMODE); f->gcost[0] = prog(FS_GCOST_T); f->gcol[0] = prog(FS_GCOL_T); f->gmin[0] = prog(FS_GMIN_T);
     f->gcost[1] = prog(FS_GCOST_A); f->gcol[1] = prog(FS_GCOL_A); f->gmin[1] = prog(FS_GMIN_A); f->gfin = prog(FS_GFIN);
-    f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP);
-    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->interp[0] || !f->interp[1]
+    f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK);
+    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1]
         || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
+}
+
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+/* the static mask's target: one channel (GL_R8, GLES 3) where it renders, a quarter of RGBA8's bandwidth (the mask is read on every picture);
+ * else RGBA8 */
+static int mask_ensure(struct rt *r, int w, int h)
+{
+    if (r->w == w && r->h == h) return 1;
+    if (r->fbo) glDeleteFramebuffers(1, &r->fbo);
+    if (r->tex) glDeleteTextures(1, &r->tex);
+    r->fbo = r->tex = 0; r->w = r->h = 0;
+    for (int fmt = 0; fmt < 2; fmt++) {
+        glGenTextures(1, &r->tex);
+        glBindTexture(GL_TEXTURE_2D, r->tex);
+        if (fmt == 0) glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+        else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        while (glGetError() != GL_NO_ERROR) {}
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &r->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) { r->w = w; r->h = h; return 1; }
+        glDeleteFramebuffers(1, &r->fbo); glDeleteTextures(1, &r->tex); r->fbo = r->tex = 0;
+    }
+    return 0;
 }
 
 static void pass(GLuint prog, GLuint fbo, int w, int h)
@@ -324,7 +388,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     int w[4], h[4];
     w[0] = (ow + 3) / 4; h[0] = (oh + 3) / 4;
     for (int i = 1; i < 4; i++) { w[i] = (w[i - 1] + 1) / 2; h[i] = (h[i - 1] + 1) / 2; }
-    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb && f->c[i].mv.w == w[1] && f->c[i].mv.h == h[1]) return i;
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb && f->c[i].mv.w == w[1] && f->c[i].mv.h == h[1] && f->c[i].sm.w == ow && f->c[i].sm.h == oh) return i;
     int k = f->next;
     f->next ^= 1;
     f->c[k].ok = 0;
@@ -360,6 +424,13 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
         if (it == 2) { bind(pp, "la0", 3, GL_TEXTURE_2D, la[0].tex); bind(pp, "lb0", 4, GL_TEXTURE_2D, lb[0].tex); }
         tri();
     }
+    if (!mask_ensure(&f->c[k].sm, ow, oh)) return -1;
+    GLuint mp = f->smask[ext ? 1 : 0];
+    GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+    pass(mp, f->c[k].sm.fbo, ow, oh);
+    bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+    glUniform2f(glGetUniformLocation(mp, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
+    tri();
     glActiveTexture(GL_TEXTURE0);
     f->c[k].a = ida; f->c[k].b = idb;
     f->c[k].ok = 1;
@@ -380,6 +451,8 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     bind(ip, "texA", 0, target, a);
     bind(ip, "texB", 1, target, b);
     bind(ip, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+    bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex);
+    glUniform2f(glGetUniformLocation(ip, "opx"), 1.0f / (float)ow, 1.0f / (float)oh);
     glUniform2f(glGetUniformLocation(ip, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     glUniform1f(glGetUniformLocation(ip, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
     glUniform1f(glGetUniformLocation(ip, "ag"), ag);
