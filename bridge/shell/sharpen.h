@@ -53,6 +53,9 @@ int framegen_render_async(struct sharpen *s, int a, int b, float t, int out_w, i
 /* The frame numbers (the caller's, one per picture; -1 unknown) of the next framegen draw's two pictures: its motion is estimated once per pair, each frame's luma once
  * (sharpen_flow.c) and the in-between picture drawn along it; unknown or APKLAYER_FRAMEGEN_FLOW=0: the plain blend. */
 void framegen_set_pair(struct sharpen *s, long long a, long long b);
+/* The motion pass's samples for the next framegen draws: sharp (on, the default; more GPU time a picture) or bilinear (off: framegen.c's GPU budget
+ * turns them off before it draws fewer pictures). */
+void framegen_set_sharp(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
 double framegen_gpu_us(struct sharpen *s);
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),

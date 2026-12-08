@@ -323,6 +323,23 @@ static const char *FS_SMASK =
     "  return max(o, (1.0 - smoothstep(0.03, 0.06, e)) * smoothstep(SE0, SE1, c)); }\n"
     "void main() { kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy); float v = stat(uv); gl_FragColor = vec4(v, v, v, 1.0); }\n";
 
+/* the static mask's holes filled, once per pair at the output size: a pixel about the same in a and b (a flat bar, a glyph's inside, a stroke over
+ * a bright sky the patch test cannot tell from the world) with marked pixels on both sides (left and right, or above and below, within 12 pixels) */
+static const char *FS_SFILL =
+    "#extension GL_OES_EGL_image_external : require\n"
+    "precision highp float;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D sm; uniform sampler2D gk; uniform vec2 px; varying vec2 uv;\n"
+    ENC
+    "const float FE = 0.04;\n"
+    "float side(vec2 o) { float m = 0.0; for (int i = 1; i <= 6; i++) m = max(m, texture2D(sm, uv + float(i) * 2.0 * o).r); return m; }\n"
+    "void main() { float m = texture2D(sm, uv).r;\n"
+    "  if (m < 0.5) { float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
+    "    float e = dot(abs(kg * texture2D(texA, uv).rgb - texture2D(texB, uv).rgb), vec3(0.299, 0.587, 0.114));\n"
+    "    if (e < FE) { vec2 hx = vec2(px.x, 0.0), hy = vec2(0.0, px.y);\n"
+    "      float f = max(min(side(hx), side(-hx)), min(side(hy), side(-hy)));\n"
+    "      m = max(m, smoothstep(0.3, 0.7, f) * (1.0 - smoothstep(0.5 * FE, FE, e))); } }\n"
+    "  gl_FragColor = vec4(m, m, m, 1.0); }\n";
+
 /* occlusion (once per pair, field size): where the texel's own vector does not match (seen in one frame only), each neighbour vector v (3, 6, 10
  * texels away, and the camera's) that matches where it comes from is followed to a and b; a side whose landing shows content another such u carries
  * (the field at u's mid-time position is u, and u matches there) is hidden, so the texel is v seen in the other frame alone. Of those (one side
@@ -354,18 +371,43 @@ static const char *FS_OCC =
     "      float sc = length((v - g) / px) + (i < 4 ? 0.0 : i < 8 ? 0.3 : 0.6); if (sc < bs) { bs = sc; best = v; sd = hb > 0.5 ? 1.0 : 2.0; } } }\n"
     "  vec4 o = vec4(enc(best.x), enc(best.y)); o.y = (floor(o.y * 255.0 / 4.0 + 0.001) * 4.0 + sd) / 255.0; gl_FragColor = o; }\n";
 
+/* FS_INTERP's two samples: bilinear, or (the sharp variant, the GPU budget permitting) Catmull-Rom in 5 bilinear taps, clamped to the 2 x 2 texels
+ * round the sample (no ringing) and bilinear where those span a hard edge (a box-filtered 1-pixel line moves exactly under bilinear; the cubic
+ * overshoots it). Bilinear at a fractional position blurs by up to half a pixel: the in-between pictures were softer than the app's own frames
+ * (a pulse in sharpness while the camera moves). Taken from the source's texel grid (opx: the source is at the output size) */
+#define SAMPLES_BILINEAR "vec3 ca(vec2 p) { return texture2D(texA, p).rgb; }\nvec3 cb(vec2 p) { return texture2D(texB, p).rgb; }\n"
+#define CR(N, S) \
+    "vec3 " N "(vec2 p) { vec2 sp = p / opx, tp = floor(sp - 0.5) + 0.5, f = sp - tp;\n" \
+    "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);\n" \
+    "  vec2 w12 = w1 + w2, t0 = (tp - 1.0) * opx, t3 = (tp + 2.0) * opx, t12 = (tp + w2 / w12) * opx;\n" \
+    "  vec3 r = texture2D(" S ", vec2(t12.x, t0.y)).rgb * (w12.x * w0.y) + texture2D(" S ", vec2(t0.x, t12.y)).rgb * (w0.x * w12.y) + texture2D(" S ", t12).rgb * (w12.x * w12.y)\n" \
+    "    + texture2D(" S ", vec2(t3.x, t12.y)).rgb * (w3.x * w12.y) + texture2D(" S ", vec2(t12.x, t3.y)).rgb * (w12.x * w3.y);\n" \
+    "  vec3 c00 = texture2D(" S ", tp * opx).rgb, c10 = texture2D(" S ", (tp + vec2(1.0, 0.0)) * opx).rgb, c01 = texture2D(" S ", (tp + vec2(0.0, 1.0)) * opx).rgb, c11 = texture2D(" S ", (tp + 1.0) * opx).rgb;\n" \
+    "  vec3 lo = min(min(c00, c10), min(c01, c11)), hi = max(max(c00, c10), max(c01, c11)), bl = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);\n" \
+    "  r = clamp(r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), lo, hi);\n" \
+    "  return mix(r, bl, smoothstep(0.25, 0.5, dot(hi - lo, vec3(0.299, 0.587, 0.114)))); }\n"
+#define SAMPLES_SHARP CR("ca", "texA") CR("cb", "texB")
+
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
     "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform vec2 opx; varying vec2 uv; float kg;\n"
     ENC GLOB
-    "const float LO = 0.06; const float HI = 0.25; const float EM = 20.0; const float SS = 0.3;\n"  /* SS: a sample on the mask (translucent text is marked only partly) */
+    "const float LO = 0.06; const float HI = 0.25; const float EM = 20.0; const float SS = 0.3; const float LQ = 0.0025;\n"  /* SS: a sample on the mask (translucent text is marked only partly) */
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "float miss2(vec2 d) { vec2 pa = uv - t * d, pb = uv + (1.0 - t) * d; if (any(greaterThan(abs(pa - 0.5), vec2(0.5))) != any(greaterThan(abs(pb - 0.5), vec2(0.5)))) return 0.12;\n"  /* one sample outside: not verifiable, below a clear miss */
     "  return dot(abs(texture2D(texB, pb).rgb - kg * texture2D(texA, pa).rgb), vec3(0.299, 0.587, 0.114)); }\n"
     "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "float out1(vec2 p) { vec2 o = max(-p, p - 1.0) / opx; return max(o.x, o.y); }\n"  /* how many pixels p lies outside the picture */
     "vec2 fat(vec2 p) { vec4 e = texture2D(mv, p); return vec2(dec(e.xy), dec(e.zw)); }\n"
+    SAMPLES_BILINEAR  /* sflow_create swaps it for SAMPLES_SHARP in the sharp variant */
+    "vec3 layer(vec3 A, vec3 B, vec3 wt, vec2 d) {\n"  /* a translucent static layer (a HUD's anti-aliased text, a see-through panel) over the moving world:
+                                                       * the world's share (1 - alpha) from how a and b differ against how the world itself changes there (b at
+                                                       * p + d, a at p - d); only that share moves: the plain blend plus it times the world's warp minus the world's
+                                                       * blend. Opaque: the plain blend; no layer: the warp */
+    "  vec3 wa = texture2D(texB, uv + d).rgb / kg, wb = kg * texture2D(texA, uv - d).rgb, dn = wa - wb;\n"
+    "  float q = dot(dn, dn); if (q < LQ) return mix(A, B, t);\n"
+    "  return mix(A, B, t) + clamp(dot(A - B, dn) / q, 0.0, 1.0) * (wt - mix(wa, wb, t)); }\n"
     "void main() {\n"
     "  kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
     "  vec2 tc = uv * msz - 0.5, c = floor(tc), f = tc - c;\n"  /* the four field texels round the pixel */
@@ -381,7 +423,7 @@ static const char *FS_INTERP =
     "  vec2 n = (0.5 * abs(d) / opx + EM) * msz * opx, ci = clamp(tc, n, msz - 1.0 - n);\n"  /* the field's match there reached off the picture (border texels: */
     "  if (ci != tc && dot(d, d) > 0.0) d = fat((ci + 0.5) / msz) + glob() - globat((ci + 0.5) / msz);\n"  /* corrupt): the vector inside plus the camera model's change (zoom, roll); a zero vector (a HUD) stays */
     "  if (dot(d, d) > 0.0) { vec2 g = glob(); d = mix(g, d, smoothstep(0.75, 1.5, length((d - g) / opx))); }\n"  /* within a pixel or so of the camera's model: the model (the field's noise off) */
-    "  vec3 a = texture2D(texA, uv - t * d).rgb, b = texture2D(texB, uv + (1.0 - t) * d).rgb;\n"
+    "  vec3 a = ca(uv - t * d), b = cb(uv + (1.0 - t) * d);\n"
     "  vec3 w = mix(a, b, t);\n"
     "  float dw = dot(abs(b - kg * a), vec3(0.299, 0.587, 0.114));\n"
     "  float sa = texture2D(sm, uv - t * d).r, sb = texture2D(sm, uv + (1.0 - t) * d).r, hide = 0.0;\n"  /* a sample on static content (a HUD) the moving world passes under */
@@ -411,12 +453,14 @@ static const char *FS_INTERP =
     "  }\n"
     "  if (dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* no motion: the same reads */
     "  vec2 q = 0.5 * opx; float r = max(max(texture2D(sm, uv + q).r, texture2D(sm, uv - q).r), max(texture2D(sm, uv + vec2(q.x, -q.y)).r, texture2D(sm, uv + vec2(-q.x, q.y)).r));\n"
-    "  float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each bilinear tap covers 2 x 2): the plain blend, also on a HUD's anti-aliased edge */
+    "  r = max(r, texture2D(sm, uv).r); float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each diagonal tap covers 2 x 2, a 1-pixel
+                                                                                           * stroke reads a quarter in it: the pixel's own tap too): the layer, also on a HUD's anti-aliased edge */
     "  if (st == 0.0 && dw < 0.1) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* below 0.1 every fallback weight below is 0: no fallback reads (most pixels) */
     "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"
     "  float d0 = dot(abs(b0 - kg * a0), vec3(0.299, 0.587, 0.114));\n"
-    "  if (dw < 0.01) { gl_FragColor = vec4(mix(w, mix(a0, b0, t), st), 1.0); return; }\n"
-    "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"  /* the fallback: FS_MIX's blend with the snap */
+    "  vec3 l0 = st > 0.0 ? layer(kg * a0, b0, w, d) : w;\n"
+    "  if (dw < 0.01) { gl_FragColor = vec4(mix(w, l0, st), 1.0); return; }\n"
+    "  vec3 p = mix(mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0))), l0, st);\n"  /* the fallback: FS_MIX's blend with the snap; static: the layer */
     "  vec2 pb = uv + (1.0 - t) * d; vec3 ka = kg * a, b1 = texture2D(texB, pb + vec2(opx.x, 0.0)).rgb, b2 = texture2D(texB, pb - vec2(opx.x, 0.0)).rgb, b3 = texture2D(texB, pb + vec2(0.0, opx.y)).rgb, b4 = texture2D(texB, pb - vec2(0.0, opx.y)).rgb;\n"
     "  vec3 bn = min(min(b, b1), min(min(b2, b3), b4)), bx = max(max(b, b1), max(max(b2, b3), b4)); float ex = lum(max(max(bn - ka, ka - bx), 0.0));\n"
     "  vec3 o = mix(w, t < 0.5 ? a : b, smoothstep(0.15, 0.4, ex));\n"  /* a miss: toward the nearer frame, warped (sharp, no ghost), by the part of the miss

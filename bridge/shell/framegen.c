@@ -78,6 +78,7 @@ struct fgwin {
     long long f_us;           /* the draw in flight was submitted (us) */
     double gpu_us;            /* EWMA of a picture's GPU time (submit to fence; includes queueing behind the game) */
     int gpu_stride, gpu_said; /* refreshes per new picture the GPU budget asks for (1 = every refresh) */
+    int plain;                /* the motion pass samples bilinear: the budget had no room for the sharp samples (until a resume) */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     int f_a, f_b; double f_t;                     /* the draw in flight */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
@@ -329,6 +330,11 @@ static void gpu_budget(struct fgwin *fg, double us)
     int want = (int)ceil(fg->gpu_us / (FG_GPU_SHARE * per));  /* refreshes one picture's GPU time needs to stay within the share */
     if (want < 1) want = 1;
     if (want > 8) want = 8;
+    if (want > 1 && !fg->plain) {  /* over the share: first the cheaper (bilinear) samples, ~0.85x a picture, then fewer pictures */
+        fg->plain = 1; fg->gpu_us *= 0.85;
+        fprintf(stderr, "[shell] %s: framegen: a picture takes %.2f ms of GPU time: bilinear samples\n", fg->w->title, fg->gpu_us / 0.85 / 1000.0);
+        return;
+    }
     if (want > fg->gpu_stride || (want < fg->gpu_stride && fg->gpu_us < 0.6 * FG_GPU_SHARE * per * (fg->gpu_stride - 1))) fg->gpu_stride = want;
     double r = fg->app_us > 0 ? fg->app_us / per : 0;
     if (r > 0 && r / fg->gpu_stride < 1.5) fg->starve++; else fg->starve = 0;  /* not even one in-between picture a frame fits */
@@ -400,6 +406,7 @@ static void step(struct fgwin *fg, long long now)
     fg->s = s;
     int slot = -1, fresh = 0, fence = -1;
     if (!w->fg_nomotion && a != b && a >= 0 && a < 16 && b >= 0 && b < 16) framegen_set_pair(s, fg->seqof[a], fg->seqof[b]); else framegen_set_pair(s, -1, -1);
+    framegen_set_sharp(s, !fg->plain);
     int rc = fg->slots ? framegen_slots_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence)
                        : framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) {                                        /* the neural pass holds the GPU context: the picture on screen once more, no wait */
@@ -504,7 +511,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (fg && fg->pause_until_ms) {
         if (now_ms() < fg->pause_until_ms) { release_all(fg, fg->slots ? -1 : keep); return NULL; }  /* paused: the plain present */
         fg->pause_until_ms = 0; fg->resumed_ms = now_ms();
-        fg->gpu_us = 0; fg->gpu_stride = fg->gpu_said = 1; fg->starve = 0;
+        fg->gpu_us = 0; fg->gpu_stride = fg->gpu_said = 1; fg->starve = 0; fg->plain = 0;
         fprintf(stderr, "[shell] %s: framegen: resumed\n", w->title);
     }
     if (!fg) {

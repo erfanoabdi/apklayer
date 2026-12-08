@@ -20,7 +20,8 @@
  *      in the pyramid, so the field there was a pixel off);
  *   9. the camera model refit to the finished field (FS_GFIT: the grid search misses zoom / roll by pixels at the borders), an occlusion fill
  *      (FS_OCC: where nothing matches both frames, the background vector and the one frame that sees it) and the static (HUD) mask (FS_SMASK, on
- *      the field before step 8: on its sub-pixel vectors the mask's patch tests fail and search on, 2.8 ms a pair on mp100 against 0.4).
+ *      the field before step 8: on its sub-pixel vectors the mask's patch tests fail and search on, 2.8 ms a pair on mp100 against 0.4), its holes
+ *      filled (FS_SFILL: a pixel the same in a and b between marked ones, a bar's flat inside, a glyph over a bright sky).
  * The field is kept as 16 bits a component in an RGBA8 target (hi, lo bytes; the decode is linear, so LINEAR sampling interpolates vectors).
  * Per picture at t: D from the four field texels round the pixel (bilinear where they agree; at an edge between motions, the one whose samples match
  * best); near the border (the match reached off the picture) the vector inside plus the model's change; within a pixel or so of the model, the model.
@@ -30,7 +31,9 @@
  * the nearer frame's warped sample by the part of the miss a one-pixel shift does not explain; where standing still explains the pixel clearly
  * better, the plain blend with the anti-ghost snap takes over (FS_MIX's rule).
  * Static content over a moving world (a HUD): the mask marks pixels about the same in a and b whose patch neither their own motion nor the camera's
- * carries, and translucent text pixels that no motion explains as well as standing still; the picture takes the plain blend there and on its ring.
+ * carries, and translucent text pixels that no motion explains as well as standing still; the picture takes the layer there and on its ring: the
+ * plain blend plus the moving world's share of the pixel (1 - alpha, from a - b against the world's own change) moved along the motion.
+ * The two samples are bilinear, or sharp (sflow_draw's sharp: Catmull-Rom, clamped, bilinear on hard thin edges) where the GPU budget allows.
  * A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, ignored within 2 %): costs, smoothing weights, the
  * mask and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"
@@ -41,17 +44,30 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint gain, verify[2], smask[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], gmode, gfit, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
+    GLuint gain, verify[2], smask[2], sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gmode, gfit, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
     struct rt mv32, mv16, tmv;                             /* the coarse fields, the propagation's other target */
     struct rt gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 mode, cost grids, column minima, grid minima */
-    struct { long long a, b; struct rt mv, sm, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain, global model */
+    struct { long long a, b; struct rt mv, sm, sm0, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask (and before the fill), brightness gain, global model */
     int next;
 };
 
 #include "sharpen_flow_fs.h"
+
+/* FS_INTERP with its bilinear samples swapped for the sharp ones; built by both prog functions */
+static GLuint prog_sharp(GLuint (*prog)(const char *fs))
+{
+    const char *m = strstr(FS_INTERP, SAMPLES_BILINEAR);
+    size_t n = strlen(FS_INTERP), mb = strlen(SAMPLES_BILINEAR), sb = strlen(SAMPLES_SHARP);
+    char *t = m ? malloc(n - mb + sb + 1) : NULL;
+    if (!t) return 0;
+    memcpy(t, FS_INTERP, (size_t)(m - FS_INTERP)); memcpy(t + (m - FS_INTERP), SAMPLES_SHARP, sb); strcpy(t + (m - FS_INTERP) + sb, m + mb);
+    GLuint g = prog(t);
+    free(t);
+    return g;
+}
 
 struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs))
 {
@@ -63,8 +79,9 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->gmode = prog(FS_GMODE); f->gcost[0] = prog(FS_GCOST_T); f->gcol[0] = prog(FS_GCOL_T); f->gmin[0] = prog(FS_GMIN_T);
     f->gcost[1] = prog(FS_GCOST_A); f->gcol[1] = prog(FS_GCOL_A); f->gmin[1] = prog(FS_GMIN_A); f->gfin = prog(FS_GFIN); f->gfit = prog(FS_GFIT);
     f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK); f->gain = prog(FS_GAIN); f->occ = prog(FS_OCC);
-    f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY);
-    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1]
+    f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL);
+    f->interp_cr[1] = prog_sharp(prog); f->interp_cr[0] = prog_sharp(prog_2d);  /* optional: without it the samples stay bilinear */
+    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->sfill[0] || !f->sfill[1]
         || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
@@ -205,11 +222,15 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(f->occ, f->c[k].oc.fbo, w[1], h[1]);  /* the occlusion fill, from the final field */
     bind(f->occ, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
     bind(f->occ, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(f->occ, "gk", 6, GL_TEXTURE_2D, gk); bind(f->occ, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->occ, "lb", 1, GL_TEXTURE_2D, lb[0].tex); tri();
-    if (!mask_ensure(&f->c[k].sm, ow, oh)) return -1;
+    if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->c[k].sm0, ow, oh)) return -1;
     GLuint mp = f->smask[ext ? 1 : 0];
-    pass(mp, f->c[k].sm.fbo, ow, oh);
+    pass(mp, f->c[k].sm0.fbo, ow, oh);
     bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, f->tmv.tex); bind(mp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gf.tex); bind(mp, "gk", 4, GL_TEXTURE_2D, gk);
     glUniform2f(glGetUniformLocation(mp, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
+    tri();
+    GLuint fp = f->sfill[ext ? 1 : 0];  /* the mask's holes filled */
+    pass(fp, f->c[k].sm.fbo, ow, oh);
+    bind(fp, "texA", 0, target, a); bind(fp, "texB", 1, target, b); bind(fp, "sm", 2, GL_TEXTURE_2D, f->c[k].sm0.tex); bind(fp, "gk", 4, GL_TEXTURE_2D, gk);
     tri();
     glActiveTexture(GL_TEXTURE0);
     f->c[k].a = ida; f->c[k].b = idb;
@@ -218,12 +239,12 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
 }
 
 int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
-               int ow, int oh, GLuint fbo)
+               int sharp, int ow, int oh, GLuint fbo)
 {
     if (!f || ida < 0 || idb < 0 || ida == idb) return -1;
     int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh);
     if (k < 0) return -1;
-    GLuint ip = f->interp[ext ? 1 : 0];
+    GLuint ip = sharp && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, ow, oh);

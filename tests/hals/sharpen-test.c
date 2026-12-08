@@ -97,6 +97,7 @@ int main(int argc, char **argv)
         close(dfd);
     }
     const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
+    if (getenv("SHARPEN_FG_SHARP")) framegen_set_sharp(s, atoi(getenv("SHARPEN_FG_SHARP")));  /* SHARPEN_FG_SHARP=0: the motion pass's bilinear samples */
     if (fgr && nseq == 2 && !fge) {
         framegen_set_pair(s, 1, 2);  /* two consecutive frames: the motion pass */
         int sl = -1, f2 = 0, fence = -1, rc = framegen_render_async(s, 0, 1, (float)atof(fgr), ow, oh, &sl, &f2, &fence);

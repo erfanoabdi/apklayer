@@ -71,6 +71,7 @@ struct sharpen {
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
     struct gtimer fg_time;                        /* framegen pictures' GPU execution time (framegen_gpu_us) */
     long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
+    int fg_sharp;                                 /* the motion pass's samples sharp (framegen_set_sharp; on by default) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
     struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
@@ -188,7 +189,7 @@ struct sharpen *sharpen_open(void)
 {
     struct sharpen *s = calloc(1, sizeof *s);
     if (s) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&s->lock, &a); pthread_mutexattr_destroy(&a); }
-    if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); }
+    if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
     if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; }
     return s;
 }
@@ -908,8 +909,9 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
         s->flow_tried = 1;
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(program, program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
+    int sharp = s->fg_sharp && (src_slots || (s->in[a].w == ow && s->in[a].h == oh && s->in[b].w == ow && s->in[b].h == oh));  /* the sharp samples work on the source's texels */
     if (s->flow && a != b && t > 0.0f && t < 1.0f &&
-        sflow_draw(s->flow, rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, ow, oh, o->fbo) == 0) {
+        sflow_draw(s->flow, rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
         gpu_end(s);
         o->busy = 1;
         o->used = ++s->tick;
@@ -1056,6 +1058,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
 double framegen_gpu_us(struct sharpen *s) { return s ? gt_take(&s->fg_time) : -1; }
 
 void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
+void framegen_set_sharp(struct sharpen *s, int on) { if (s) s->fg_sharp = on; }
 
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
 {
