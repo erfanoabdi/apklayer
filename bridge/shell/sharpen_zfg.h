@@ -1,0 +1,30 @@
+/* Frame generation by ZeroFG (apklayer patch; the engine is vendored in zerofg/, Apache-2.0, docs/THIRD_PARTY.md): sharpen.c's framegen hands it the two
+ * pictures and the output slot as dmabufs; it runs on a Vulkan device of its own (libvulkan loaded at run time) beside the GLES context and returns a sync
+ * fd for the output. sharpen.c falls back to its own motion pass (sharpen_flow.c) where this declines. */
+#ifndef APKLAYER_SHARPEN_ZFG_H
+#define APKLAYER_SHARPEN_ZFG_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct zfg;
+struct zfg_buf { int fd; uint32_t fourcc; int w, h; uint32_t stride, offset; uint64_t modifier; };
+
+/* The engine APKLAYER_FRAMEGEN_ENGINE names: zero (ZeroFG's quality engine), reallyzero (its economy engine), apklayer (ours: no ZeroFG); unset: zero on
+ * a dedicated GPU, ours on an integrated one. Returns NULL for ours, or when no device takes the probe buffer (one of the app's). */
+struct zfg *zfg_open(const struct zfg_buf *probe);
+void zfg_close(struct zfg *z);
+/* a dmabuf is gone (a forgotten app buffer, a freed output slot): its images are dropped (by the fd's inode) */
+void zfg_forget(struct zfg *z, int fd);
+/* the picture at t (strictly between 0 and 1) between a and b (sequence: increasing frame numbers, 0 unknown) into out, scaled to its size; wait_fd (-1 none,
+ * consumed): the GL work that wrote a or b. *fence: a sync fd that signals when out is written (-1: already done). 0, or -1 (nothing recorded). */
+int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence);
+/* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
+double zfg_gpu_us(struct zfg *z);
+const char *zfg_name(struct zfg *z);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

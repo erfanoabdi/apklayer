@@ -1,0 +1,455 @@
+// Frame generation by ZeroFG (apklayer patch; sharpen_zfg.h). Written here: the glue between the shell's dmabufs and ZeroFG's Vulkan engine; the dmabuf
+// import follows sharpen_vk.c's (modifiers, explicit plane layout, queue family foreign), the engine is ZeroFG's own (zerofg/, unmodified).
+#define VK_NO_PROTOTYPES
+#include "sharpen_zfg.h"
+
+#include <dlfcn.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <memory>
+
+#include "zerofg/zerofg.h"
+
+#define INST_FNS(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) \
+    X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFeatures2)
+#define DEV_FNS(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
+    X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetMemoryFdPropertiesKHR) X(vkCreateCommandPool) \
+    X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) \
+    X(vkCmdBlitImage) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceFdKHR) \
+    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkImportSemaphoreFdKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
+    X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+
+#define CTXS 4    // frame contexts: x4's three phases plus one (ZeroFG's rule: N + 1)
+#define CACHE 48  // imported dmabufs (app buffers, output slots)
+#define MOD_INVALID 0x00ffffffffffffffull
+
+namespace {
+struct Ent { ino_t ino; int w, h, out; uint32_t stride, offset; uint64_t mod; VkFormat fmt; VkImage img; VkDeviceMemory mem; VkImageView view; int seen; uint64_t used; };
+struct Ctx { VkCommandBuffer cb; VkFence fence; VkSemaphore wait; VkQueryPool qp; int fd, timed, pending, exported_done; };
+}
+
+struct zfg {
+    void *lib;
+    PFN_vkGetInstanceProcAddr gipa;
+#define X(n) PFN_##n n;
+    INST_FNS(X) DEV_FNS(X)
+#undef X
+    VkInstance inst;
+    VkPhysicalDevice pd;
+    VkDevice dev;
+    VkQueue q;
+    uint32_t qf;
+    VkPhysicalDeviceMemoryProperties mp;
+    float ts_period;
+    int foreign, fencefd, semfd;
+    VkCommandPool cp;
+    Ctx c[CTXS];
+    int next;
+    Ent e[CACHE];
+    uint64_t tick;
+    std::unique_ptr<zerofg::Interpolator> zi;
+    int mode;  // 0 Zero, 1 ReallyZero
+    int zw, zh; VkFormat zfmt;
+    VkImage mid; VkDeviceMemory midmem; VkImageView midview; int mid_new;  // ZeroFG's output at the input size, blitted into the slot
+    double gpu_us;
+    char name[300];
+};
+
+static VkFormat vkfmt(uint32_t fourcc)
+{
+    switch (fourcc) {
+    case 0x34325258u: case 0x34325241u: return VK_FORMAT_B8G8R8A8_UNORM;  // XRGB8888, ARGB8888
+    case 0x34324258u: case 0x34324241u: return VK_FORMAT_R8G8B8A8_UNORM;  // XBGR8888, ABGR8888
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+static int mem_type(zfg *z, uint32_t bits, VkMemoryPropertyFlags want)
+{
+    for (uint32_t i = 0; i < z->mp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (z->mp.memoryTypes[i].propertyFlags & want) == want) return (int)i;
+    return -1;
+}
+
+static void ent_free(zfg *z, Ent *e)
+{
+    if (e->view) z->vkDestroyImageView(z->dev, e->view, nullptr);
+    if (e->img) z->vkDestroyImage(z->dev, e->img, nullptr);
+    if (e->mem) z->vkFreeMemory(z->dev, e->mem, nullptr);
+    memset(e, 0, sizeof *e);
+}
+
+// a dmabuf as an image: sampled (a picture) or a blit destination (an output slot)
+static Ent *get(zfg *z, const zfg_buf *b, int out)
+{
+    struct stat st;
+    VkFormat fmt = vkfmt(b->fourcc);
+    if (fmt == VK_FORMAT_UNDEFINED || b->modifier == MOD_INVALID || b->fd < 0 || fstat(b->fd, &st) < 0) return nullptr;
+    Ent *free_e = nullptr, *lru = nullptr;
+    for (Ent &e : z->e) {
+        if (e.img && e.ino == st.st_ino && e.out == out && e.w == b->w && e.h == b->h && e.stride == b->stride && e.offset == b->offset && e.mod == b->modifier && e.fmt == fmt) {
+            e.used = ++z->tick;
+            return &e;
+        }
+        if (!e.img) { if (!free_e) free_e = &e; }
+        else if (!lru || e.used < lru->used) lru = &e;
+    }
+    if (!free_e) { z->vkQueueWaitIdle(z->q); ent_free(z, lru); free_e = lru; }
+    Ent *e = free_e;
+    VkSubresourceLayout pl = {};
+    pl.offset = b->offset; pl.rowPitch = b->stride;
+    VkImageDrmFormatModifierExplicitCreateInfoEXT mi = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, nullptr, b->modifier, 1, &pl };
+    VkExternalMemoryImageCreateInfo ex = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &mi, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ci.pNext = &ex; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = { (uint32_t)b->w, (uint32_t)b->h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    ci.usage = out ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_SAMPLED_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (z->vkCreateImage(z->dev, &ci, nullptr, &e->img) != VK_SUCCESS) { e->img = VK_NULL_HANDLE; return nullptr; }
+    int fd = dup(b->fd);
+    VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+    VkMemoryRequirements rq;
+    z->vkGetImageMemoryRequirements(z->dev, e->img, &rq);
+    int mt = -1;
+    if (fd >= 0 && z->vkGetMemoryFdPropertiesKHR(z->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp) == VK_SUCCESS) mt = mem_type(z, rq.memoryTypeBits & fp.memoryTypeBits, 0);
+    if (mt >= 0) {
+        VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, e->img, VK_NULL_HANDLE };
+        VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd };
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, rq.size, (uint32_t)mt };
+        if (z->vkAllocateMemory(z->dev, &ai, nullptr, &e->mem) == VK_SUCCESS) fd = -1;  // the fd is consumed only on success
+        else e->mem = VK_NULL_HANDLE;
+    }
+    if (fd >= 0) close(fd);
+    if (!e->mem || z->vkBindImageMemory(z->dev, e->img, e->mem, 0) != VK_SUCCESS) { ent_free(z, e); return nullptr; }
+    if (!out) {
+        VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vi.image = e->img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt; vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        if (z->vkCreateImageView(z->dev, &vi, nullptr, &e->view) != VK_SUCCESS) { e->view = VK_NULL_HANDLE; ent_free(z, e); return nullptr; }
+    }
+    e->ino = st.st_ino; e->w = b->w; e->h = b->h; e->out = out; e->stride = b->stride; e->offset = b->offset; e->mod = b->modifier; e->fmt = fmt; e->seen = 0;
+    e->used = ++z->tick;
+    return e;
+}
+
+static int has_ext(const VkExtensionProperties *e, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0; i < n; i++) if (!strcmp(e[i].extensionName, name)) return 1;
+    return 0;
+}
+
+static void ctx_wait(zfg *z, Ctx *c)
+{
+    if (!c->pending) return;
+    if (c->fd >= 0) { struct pollfd p = { c->fd, POLLIN, 0 }; poll(&p, 1, -1); close(c->fd); c->fd = -1; }
+    else if (c->exported_done) c->exported_done = 0;
+    else z->vkWaitForFences(z->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
+    c->pending = 0;
+    if (c->timed) {
+        uint64_t ts[2];
+        if (z->vkGetQueryPoolResults(z->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) z->gpu_us = (double)(ts[1] - ts[0]) * z->ts_period / 1000.0;
+        c->timed = 0;
+    }
+}
+
+static void device_free(zfg *z)
+{
+    if (!z->dev) return;
+    z->vkQueueWaitIdle(z->q);
+    for (Ctx &c : z->c) {
+        if (c.fd >= 0) close(c.fd);
+        if (c.fence) z->vkDestroyFence(z->dev, c.fence, nullptr);
+        if (c.wait) z->vkDestroySemaphore(z->dev, c.wait, nullptr);
+        if (c.qp) z->vkDestroyQueryPool(z->dev, c.qp, nullptr);
+        memset(&c, 0, sizeof c); c.fd = -1;
+    }
+    z->zi.reset();
+    for (Ent &e : z->e) if (e.img) ent_free(z, &e);
+    if (z->midview) z->vkDestroyImageView(z->dev, z->midview, nullptr);
+    if (z->mid) z->vkDestroyImage(z->dev, z->mid, nullptr);
+    if (z->midmem) z->vkFreeMemory(z->dev, z->midmem, nullptr);
+    z->midview = VK_NULL_HANDLE; z->mid = VK_NULL_HANDLE; z->midmem = VK_NULL_HANDLE;
+    if (z->cp) z->vkDestroyCommandPool(z->dev, z->cp, nullptr);
+    z->cp = VK_NULL_HANDLE;
+    z->vkDestroyDevice(z->dev, nullptr);
+    z->dev = VK_NULL_HANDLE;
+}
+
+// a Vulkan 1.3 device on pd that imports the probe buffer, with ZeroFG's required features
+#define NO(why) do { fprintf(stderr, "[sharpen] ZeroFG: not on %s: %s\n", pr.deviceName, why); return -1; } while (0)
+static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
+{
+    VkPhysicalDeviceProperties pr;
+    z->vkGetPhysicalDeviceProperties(pd, &pr);
+    if (pr.apiVersion < VK_API_VERSION_1_3) NO("Vulkan below 1.3");
+    uint32_t ne = 0;
+    z->vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
+    VkExtensionProperties *ext = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ext);
+    if (!ext) return -1;
+    z->vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, ext);
+    const char *want[8];
+    int nw = 0;
+    int ok = has_ext(ext, ne, "VK_KHR_external_memory_fd") && has_ext(ext, ne, "VK_EXT_external_memory_dma_buf") && has_ext(ext, ne, "VK_EXT_image_drm_format_modifier");
+    want[nw++] = "VK_KHR_external_memory_fd"; want[nw++] = "VK_EXT_external_memory_dma_buf"; want[nw++] = "VK_EXT_image_drm_format_modifier";
+    if ((z->foreign = has_ext(ext, ne, "VK_EXT_queue_family_foreign"))) want[nw++] = "VK_EXT_queue_family_foreign";
+    if ((z->fencefd = has_ext(ext, ne, "VK_KHR_external_fence_fd"))) want[nw++] = "VK_KHR_external_fence_fd";
+    if ((z->semfd = has_ext(ext, ne, "VK_KHR_external_semaphore_fd"))) want[nw++] = "VK_KHR_external_semaphore_fd";
+    free(ext);
+    if (!ok) NO("no dmabuf import with modifiers");
+    VkPhysicalDeviceVulkan13Features h13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceVulkan12Features h12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &h13 };
+    VkPhysicalDeviceFeatures2 hf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h12 };
+    z->vkGetPhysicalDeviceFeatures2(pd, &hf);
+    if (!h13.synchronization2 || !hf.features.shaderStorageImageExtendedFormats) NO("no synchronization2 or extended storage formats");
+    uint32_t nq = 0;
+    z->vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
+    VkQueueFamilyProperties qp[16];
+    if (nq > 16) nq = 16;
+    z->vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
+    uint32_t qf = nq;
+    for (uint32_t i = 0; i < nq && qf == nq; i++) if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qp[i].timestampValidBits) qf = i;
+    if (qf == nq) NO("no graphics and compute queue with timestamps");
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf, 1, &prio };
+    VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    f13.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13 };
+    f12.shaderFloat16 = h12.shaderFloat16;
+    VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12 };
+    f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+    VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    di.pNext = &f2; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = (uint32_t)nw; di.ppEnabledExtensionNames = want;
+    if (z->vkCreateDevice(pd, &di, nullptr, &z->dev) != VK_SUCCESS) { z->dev = VK_NULL_HANDLE; NO("vkCreateDevice failed"); }
+    z->pd = pd; z->qf = qf; z->ts_period = pr.limits.timestampPeriod;
+#define X(f) z->f = (PFN_##f)z->vkGetDeviceProcAddr(z->dev, #f);
+    DEV_FNS(X)
+#undef X
+    if (!z->fencefd) z->vkGetFenceFdKHR = nullptr;
+    if (!z->semfd) z->vkImportSemaphoreFdKHR = nullptr;
+    z->vkGetDeviceQueue(z->dev, qf, 0, &z->q);
+    z->vkGetPhysicalDeviceMemoryProperties(pd, &z->mp);
+    VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf };
+    if (!z->vkGetMemoryFdPropertiesKHR || z->vkCreateCommandPool(z->dev, &cpi, nullptr, &z->cp) != VK_SUCCESS) { z->cp = VK_NULL_HANDLE; device_free(z); return -1; }
+    for (Ctx &c : z->c) {
+        c.fd = -1;
+        VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, z->cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+        VkExportFenceCreateInfo xf = { VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, nullptr, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, z->vkGetFenceFdKHR ? &xf : nullptr, 0 };
+        VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 2;
+        if (z->vkAllocateCommandBuffers(z->dev, &cai, &c.cb) != VK_SUCCESS || z->vkCreateFence(z->dev, &fi, nullptr, &c.fence) != VK_SUCCESS ||
+            z->vkCreateSemaphore(z->dev, &si, nullptr, &c.wait) != VK_SUCCESS || z->vkCreateQueryPool(z->dev, &qpi, nullptr, &c.qp) != VK_SUCCESS) { device_free(z); return -1; }
+    }
+    if (!get(z, probe, 0)) {
+        device_free(z);
+        char why[96];
+        snprintf(why, sizeof why, "the app's buffer (%dx%d, modifier 0x%llx) does not import", probe->w, probe->h, (unsigned long long)probe->modifier);
+        NO(why);
+    }  // the GL side's buffers are importable here: the same GPU
+    VkPhysicalDeviceSubgroupProperties sg = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg };
+    z->vkGetPhysicalDeviceProperties2(pd, &p2);
+    zerofg::CreateInfo ci;
+    ci.vulkan.instance = z->inst; ci.vulkan.physical_device = pd; ci.vulkan.device = z->dev; ci.vulkan.get_instance_proc_addr = z->gipa;
+    ci.mode = z->mode ? zerofg::Mode::kReallyZero : zerofg::Mode::kZero;
+    ci.capabilities.effective_api_version = VK_API_VERSION_1_3;
+    ci.capabilities.synchronization2_enabled = true;
+    ci.capabilities.shader_storage_image_extended_formats_enabled = true;
+    ci.capabilities.shader_float16_supported = ci.capabilities.shader_float16_enabled = h12.shaderFloat16 == VK_TRUE;
+    ci.capabilities.subgroup_size = ci.capabilities.subgroup_min_size = ci.capabilities.subgroup_max_size = sg.subgroupSize;
+    ci.capabilities.subgroup_supported_operations = sg.supportedOperations;
+    ci.capabilities.subgroup_supported_stages = sg.supportedStages;
+    ci.frame_context_count = CTXS;
+    zerofg::Status st;
+    z->zi = zerofg::Interpolator::Create(ci, &st);
+    if (!z->zi) { fprintf(stderr, "[sharpen] ZeroFG: no engine on %s (status %d)\n", pr.deviceName, (int)st); device_free(z); return -1; }
+    snprintf(z->name, sizeof z->name, "ZeroFG %s on %s", z->mode ? "ReallyZero" : "Zero", pr.deviceName);
+    return 0;
+}
+
+extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
+{
+    const char *e = getenv("APKLAYER_FRAMEGEN_ENGINE");
+    int mode = -1;  // auto: Zero on a dedicated GPU, ReallyZero (about a third of the cost) on an integrated one
+    if (e && *e) {
+        if (!strcmp(e, "zero") || !strcmp(e, "zerofg")) mode = 0;
+        else if (!strcmp(e, "reallyzero")) mode = 1;
+        else return nullptr;  // apklayer (ours), or a name we do not know
+    }
+    zfg *z = new (std::nothrow) zfg();
+    if (!z) return nullptr;
+    for (Ctx &c : z->c) c.fd = -1;
+    z->gpu_us = -1;
+    z->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    z->gipa = z->lib ? (PFN_vkGetInstanceProcAddr)dlsym(z->lib, "vkGetInstanceProcAddr") : nullptr;
+    PFN_vkCreateInstance create = z->gipa ? (PFN_vkCreateInstance)z->gipa(nullptr, "vkCreateInstance") : nullptr;
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+    app.pApplicationName = "apklayer-shell framegen"; app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ic = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    ic.pApplicationInfo = &app;
+    if (!create || create(&ic, nullptr, &z->inst) != VK_SUCCESS) { z->inst = VK_NULL_HANDLE; zfg_close(z); return nullptr; }
+#define X(f) z->f = (PFN_##f)z->gipa(z->inst, #f);
+    INST_FNS(X)
+#undef X
+    uint32_t np = 0;
+    VkPhysicalDevice pds[8];
+    z->vkEnumeratePhysicalDevices(z->inst, &np, nullptr);
+    if (np > 8) np = 8;
+    if (z->vkEnumeratePhysicalDevices(z->inst, &np, pds) < 0) np = 0;
+    for (int pass = 0; pass < 2 && !z->dev; pass++)  // a dedicated GPU first (the one that takes the app's buffers is the GL side's)
+        for (uint32_t i = 0; i < np && !z->dev; i++) {
+            VkPhysicalDeviceProperties pr;
+            z->vkGetPhysicalDeviceProperties(pds[i], &pr);
+            int discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            if ((pass == 0) != discrete || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+            z->mode = mode >= 0 ? mode : !discrete;
+            device_make(z, pds[i], probe);
+        }
+    if (!z->dev) { fprintf(stderr, "[sharpen] ZeroFG: no Vulkan 1.3 device takes the app's buffers: our motion pass\n"); zfg_close(z); return nullptr; }
+    fprintf(stderr, "[sharpen] frame generation: %s\n", z->name);
+    return z;
+}
+
+extern "C" void zfg_close(struct zfg *z)
+{
+    if (!z) return;
+    device_free(z);
+    if (z->inst) z->vkDestroyInstance(z->inst, nullptr);
+    if (z->lib) dlclose(z->lib);
+    delete z;
+}
+
+extern "C" void zfg_forget(struct zfg *z, int fd)
+{
+    struct stat st;
+    if (!z || fd < 0 || fstat(fd, &st) < 0) return;
+    int waited = 0;
+    for (Ent &e : z->e)
+        if (e.img && e.ino == st.st_ino) {
+            if (!waited) { z->vkQueueWaitIdle(z->q); waited = 1; }
+            ent_free(z, &e);
+        }
+}
+
+extern "C" double zfg_gpu_us(struct zfg *z)
+{
+    if (!z) return -1;
+    double r = z->gpu_us;
+    z->gpu_us = -1;
+    return r;
+}
+
+extern "C" const char *zfg_name(struct zfg *z) { return z ? z->name : ""; }
+
+static int size_engine(zfg *z, int w, int h, VkFormat fmt)
+{
+    if (z->zi && z->zw == w && z->zh == h && z->zfmt == fmt && z->mid) return 0;
+    z->vkQueueWaitIdle(z->q);
+    for (Ctx &c : z->c) ctx_wait(z, &c);
+    if (z->midview) z->vkDestroyImageView(z->dev, z->midview, nullptr);
+    if (z->mid) z->vkDestroyImage(z->dev, z->mid, nullptr);
+    if (z->midmem) z->vkFreeMemory(z->dev, z->midmem, nullptr);
+    z->midview = VK_NULL_HANDLE; z->mid = VK_NULL_HANDLE; z->midmem = VK_NULL_HANDLE; z->zw = z->zh = 0;
+    if (z->zi->Resize((uint32_t)w, (uint32_t)h, fmt, VK_FORMAT_A2B10G10R10_UNORM_PACK32) != zerofg::Status::kSuccess) return -1;
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32; ci.extent = { (uint32_t)w, (uint32_t)h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (z->vkCreateImage(z->dev, &ci, nullptr, &z->mid) != VK_SUCCESS) { z->mid = VK_NULL_HANDLE; return -1; }
+    VkMemoryRequirements rq;
+    z->vkGetImageMemoryRequirements(z->dev, z->mid, &rq);
+    int mt = mem_type(z, rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, rq.size, (uint32_t)mt };
+    if (mt < 0 || z->vkAllocateMemory(z->dev, &ai, nullptr, &z->midmem) != VK_SUCCESS) { z->midmem = VK_NULL_HANDLE; return -1; }
+    z->vkBindImageMemory(z->dev, z->mid, z->midmem, 0);
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = z->mid; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ci.format; vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    if (z->vkCreateImageView(z->dev, &vi, nullptr, &z->midview) != VK_SUCCESS) { z->midview = VK_NULL_HANDLE; return -1; }
+    z->zw = w; z->zh = h; z->zfmt = fmt; z->mid_new = 1;
+    return 0;
+}
+
+static void barrier(zfg *z, VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, uint32_t srcq, uint32_t dstq, VkAccessFlags sa, VkAccessFlags da)
+{
+    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.srcAccessMask = sa; b.dstAccessMask = da; b.oldLayout = from; b.newLayout = to; b.srcQueueFamilyIndex = srcq; b.dstQueueFamilyIndex = dstq; b.image = img;
+    b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    z->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence)
+{
+    *fence = -1;
+    if (!z || !z->zi || !(t > 0.0f && t < 1.0f) || a->w != b->w || a->h != b->h || a->fourcc != b->fourcc) { if (wait_fd >= 0) close(wait_fd); return -1; }
+    Ent *ea = get(z, a, 0), *eb = get(z, b, 0), *eo = get(z, out, 1);
+    if (!ea || !eb || !eo || size_engine(z, a->w, a->h, ea->fmt) < 0) { if (wait_fd >= 0) close(wait_fd); return -1; }
+    int ci = z->next;
+    z->next = (z->next + 1) % CTXS;
+    Ctx *c = &z->c[ci];
+    ctx_wait(z, c);
+    z->vkResetFences(z->dev, 1, &c->fence);
+    z->vkResetCommandBuffer(c->cb, 0);
+    VkCommandBufferBeginInfo bg = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    VkCommandBuffer cb = c->cb;
+    z->vkBeginCommandBuffer(cb, &bg);
+    z->vkCmdResetQueryPool(cb, c->qp, 0, 2);
+    z->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->qp, 0);
+    uint32_t fq = z->foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED, oq = z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED;
+    for (Ent *e : { ea, eb }) {  // the pictures: acquired from their producer (the app, or the GL filter) each time, as sharpen_vk_draw.c does
+        if (e == eb && eb == ea) break;
+        barrier(z, cb, e->img, e->seen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, fq, oq, 0, VK_ACCESS_SHADER_READ_BIT);
+        e->seen = 1;
+    }
+    barrier(z, cb, z->mid, z->mid_new ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    z->mid_new = 0;
+    auto wrap = [&](VkImage im, VkImageView v, VkFormat f, VkImageLayout l, VkImageUsageFlags u, uint64_t seq) {
+        zerofg::Image r; r.image = im; r.view = v; r.layout = l; r.format = f; r.width = (uint32_t)a->w; r.height = (uint32_t)a->h; r.usage = u; r.sequence = seq; return r; };
+    zerofg::Status st = z->zi->Interpolate(cb, (uint32_t)ci, wrap(ea->img, ea->view, ea->fmt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, seqa),
+        wrap(eb->img, eb->view, eb->fmt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, seqb), t,
+        wrap(z->mid, z->midview, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0));
+    if (st != zerofg::Status::kSuccess) {
+        static int said;
+        if (!said++) fprintf(stderr, "[sharpen] ZeroFG: Interpolate failed (status %d)\n", (int)st);
+        z->vkEndCommandBuffer(cb);
+        if (wait_fd >= 0) close(wait_fd);
+        return -1;
+    }
+    // ZeroFG's picture (the input size) into the output slot (the window's size), released to its consumer (the compositor) as sharpen_vk_draw.c does
+    barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit bl = {};
+    bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bl.dstSubresource = bl.srcSubresource;
+    bl.srcOffsets[1] = { a->w, a->h, 1 }; bl.dstOffsets[1] = { out->w, out->h, 1 };
+    z->vkCmdBlitImage(cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+    barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED, fq, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_READ_BIT, 0);
+    z->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 1);
+    z->vkEndCommandBuffer(cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (wait_fd >= 0) {  // the GL filter's pictures: wait for the GL work (a sync fd as a temporary semaphore payload), else for all of it on the CPU
+        VkImportSemaphoreFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, nullptr, c->wait, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, wait_fd };
+        if (z->vkImportSemaphoreFdKHR && z->vkImportSemaphoreFdKHR(z->dev, &imp) == VK_SUCCESS) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &c->wait; si.pWaitDstStageMask = &ws; }
+        else { struct pollfd p = { wait_fd, POLLIN, 0 }; poll(&p, 1, -1); close(wait_fd); }
+    }
+    si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+    if (z->vkQueueSubmit(z->q, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    c->pending = 1; c->timed = 1;
+    if (z->vkGetFenceFdKHR) {
+        VkFenceGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, nullptr, c->fence, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        int fd = -1;
+        if (z->vkGetFenceFdKHR(z->dev, &gi, &fd) == VK_SUCCESS) {  // the export resets the fence: the next use of this context waits for our copy
+            if (fd >= 0) { c->fd = fd; *fence = dup(fd); }
+            else c->exported_done = 1;  // -1: signalled already
+            return 0;
+        }
+    }
+    ctx_wait(z, c);  // no sync fd to hand on: done before the window shows it
+    return 0;
+}
