@@ -98,8 +98,9 @@ int main(int argc, char **argv)
     }
     const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
     if (getenv("SHARPEN_FG_SHARP")) framegen_set_sharp(s, atoi(getenv("SHARPEN_FG_SHARP")));  /* SHARPEN_FG_SHARP=0: the motion pass's bilinear samples */
+    int nomotion = getenv("SHARPEN_FG_MOTION") && !atoi(getenv("SHARPEN_FG_MOTION"));  /* SHARPEN_FG_MOTION=0: no pair, as the shell's framegen-motion off */
     if (fgr && nseq == 2 && !fge) {
-        framegen_set_pair(s, 1, 2);  /* two consecutive frames: the motion pass */
+        framegen_set_pair(s, 1, 2); if (nomotion) framegen_set_pair(s, -1, -1);  /* two consecutive frames: the motion pass */
         int sl = -1, f2 = 0, fence = -1, rc = framegen_render_async(s, 0, 1, (float)atof(fgr), ow, oh, &sl, &f2, &fence);
         if (rc != 0) { fprintf(stderr, "framegen raw blend failed (%d)\n", rc); return 8; }
         if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
@@ -119,7 +120,7 @@ int main(int argc, char **argv)
                 int s2, f3, fc = -1;
                 double g = framegen_gpu_us(s);
                 if (g >= 0) { gsum += g; gn++; }
-                framegen_set_pair(s, 1000 + i / per, 1001 + i / per);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
+                framegen_set_pair(s, 1000 + i / per, 1001 + i / per); if (nomotion) framegen_set_pair(s, -1, -1);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
                 if (framegen_render_async(s, 0, 1, (float)(i % per + 1) / (float)(per + 1), ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
                 sharpen_slot_release(s, s2);
@@ -131,7 +132,7 @@ int main(int argc, char **argv)
     if (fge) {
         float t = (float)atof(fge);
         fprintf(stderr, "framegen: sources slot %d and slot %d, t %.2f\n", slots[0], slots[1], t);
-        framegen_set_pair(s, 1, 2);
+        framegen_set_pair(s, 1, 2); if (nomotion) framegen_set_pair(s, -1, -1);
         int sl = -1, f2 = 0, fence = -1, rc = framegen_slots_render_async(s, slots[0], slots[1], t, ow, oh, &sl, &f2, &fence);
         if (rc != 0) { fprintf(stderr, "framegen blend failed (%d)\n", rc); return 8; }
         if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
