@@ -26,7 +26,8 @@
  * Static content over a moving world (a HUD): once per pair a mask at the output size (GL_R8 where it renders) marks the pixels that are the same in
  * a and b and that their own motion does not carry, also within a pixel (a gap that moving text crosses is carried, a HUD is not). The picture takes
  * the plain blend on the mask and its 1-pixel ring (anti-aliased HUD edges), and where a sample lands on it, the other sample alone (no dragged
- * copies of the HUD). */
+ * copies of the HUD). A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, from the 1/32 lumas, ignored
+ * within 2 %): the match costs and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"
 #include <GLES2/gl2ext.h>
 #include <stdlib.h>
@@ -35,13 +36,13 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint smask[2], down[2], half, search, refine, refine1, prop, propsub, smooth, interp[2], gmode, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
+    GLuint gain, smask[2], down[2], half, search, refine, refine1, prop, propsub, smooth, interp[2], gmode, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
     struct rt mv32, mv16, tmv;                             /* the coarse fields, the propagation's other target */
     struct rt gm, gc[2], gcl[2], gp[2], gmv;               /* the global model: the 1/32 mode, cost grids, column minima, grid minima, the model */
-    struct { long long a, b; struct rt mv, sm; int ok; } c[2];  /* the fields of the last two pairs */
+    struct { long long a, b; struct rt mv, sm, gk; int ok; } c[2];  /* the fields of the last two pairs */
     int next;
 };
 
@@ -69,8 +70,9 @@ static const char *FS_HALF =  /* the [1 3 3 1]/8 tent over 4 x 4 source texels (
 /* the weights of Y, Cb, Cr in the match cost (chroma has the smaller range) */
 #define CWV "const vec3 CW = vec3(1.0, 3.0, 3.0);\n"
 #define PCOST /* SAD (colour) plus a soft census of the luma (each tap against the centre): robust to a brightness change (a flash) */ \
-    "float pcost(vec3 A[9], vec3 B[9]) { float s = 0.0, r = 0.0;\n" \
-    "  for (int i = 0; i < 9; i++) { s += dot(abs(A[i] - B[i]), CW); r += abs(clamp((A[i].x - A[4].x) * 50.0, -1.0, 1.0) - clamp((B[i].x - B[4].x) * 50.0, -1.0, 1.0)); }\n" \
+    "uniform sampler2D gk;\n"  /* the pair's brightness gain (FS_GAIN): the SAD compares a * k with b */ \
+    "float pcost(vec3 A[9], vec3 B[9]) { float s = 0.0, r = 0.0; vec4 ge = texture2D(gk, vec2(0.5)); float k = 1.0 + 8.0 * (((ge.x * 255.0 + ge.y) / 255.0 - 0.5) / 4.0);\n" \
+    "  for (int i = 0; i < 9; i++) { s += dot(abs(vec3(A[i].x * k, (A[i].yz - 0.5) * k + 0.5) - B[i]), CW); r += abs(clamp((A[i].x - A[4].x) * 50.0, -1.0, 1.0) - clamp((B[i].x - B[4].x) * 50.0, -1.0, 1.0)); }\n" \
     "  return 0.3 * s + 0.035 * r; }\n"
 /* the symmetric 3x3 match cost of displacement d (uv) at uv, the taps 2.5 texels apart (a 6x6 window for 9 reads: more texture to match,
  * steadier on fine repeats than a dense 3x3) */
@@ -114,9 +116,11 @@ static const char *FS_GMODE =
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D gm; uniform sampler2D gp; uniform vec2 opx; varying vec2 uv;\n" \
     ENC \
     "vec2 rd(sampler2D s) { vec4 e = texture2D(s, vec2(0.5)); return vec2(dec(e.xy), dec(e.zw)); }\n" \
-    "void main() { vec2 o = floor(uv * " N ".0) - " H ", g = rd(gm); float c = 0.0;\n" \
+    "void main() { vec2 o = floor(uv * " N ".0) - " H ", g = rd(gm); float c = 0.0, sa = 0.0, sb = 0.0;\n" \
+    "  for (int y = 0; y < 6; y++) for (int x = 0; x < 8; x++) { vec2 p = 0.08 + 0.84 * (vec2(float(x), float(y)) + 0.5) / vec2(8.0, 6.0); sa += texture2D(la, p).r; sb += texture2D(lb, p).r; }\n" \
+    "  float k = clamp(sb / max(sa, 0.01), 0.5, 2.0);\n"  /* the brightness gain from a to b (a flash, a fade): compare a * k with b */ \
     "  for (int y = 0; y < 12; y++) for (int x = 0; x < 16; x++) { vec2 p = 0.08 + 0.84 * (vec2(float(x), float(y)) + 0.5) / vec2(16.0, 12.0), q = p - 0.5;\n" \
-    "    c += min(abs(texture2D(la, p).r - texture2D(lb, p + " D ").r), 0.1); }\n" \
+    "    c += min(abs(texture2D(la, p).r * k - texture2D(lb, p + " D ").r), 0.1); }\n" \
     "  float u = c / 19.2 * 255.0; gl_FragColor = vec4(floor(u) / 255.0, fract(u), 0.0, 1.0); }\n"
 static const char *FS_GCOST_T = GCOST("33", "16.0", "g + o * " GS " * opx");
 static const char *FS_GCOST_A = GCOST("17", "8.0", "g + rd(gp) * 128.0 * " GS " * opx + o.x * " AS " * q + o.y * " AS " * vec2(-q.y * opx.x / opx.y, q.x * opx.y / opx.x)");
@@ -226,6 +230,17 @@ static const char *FS_SMOOTH =
 /* the static mask of a pair, once per pair at the output size: 1 where a pixel is the same in a and b and its own motion does not carry it
  * (a HUD over a moving world); a gap that moving content crosses is carried. FS_INTERP reads it for the pixel, its 1-pixel ring (anti-aliased
  * HUD edges) and the two sample positions (no ghost copies of a HUD) */
+/* the brightness gain from a to b (a flash, a fade), 1x1 per pair from the 1/32 lumas, as enc((k - 1) / 8): FS_INTERP measures its misses
+ * against a * k, so a flash does not read as a miss everywhere */
+static const char *FS_GAIN =
+    "precision highp float;\n"
+    "uniform sampler2D la; uniform sampler2D lb; varying vec2 uv;\n"
+    ENC
+    "void main() { float sa = 0.0, sb = 0.0;\n"
+    "  for (int y = 0; y < 12; y++) for (int x = 0; x < 16; x++) { vec2 p = 0.04 + 0.92 * (vec2(float(x), float(y)) + 0.5) / vec2(16.0, 12.0); sa += texture2D(la, p).r; sb += texture2D(lb, p).r; }\n"
+    "  float k = clamp(sb / max(sa, 0.01), 0.5, 1.5); k = 1.0 + sign(k - 1.0) * max(abs(k - 1.0) - 0.02, 0.0);\n"  /* within 2 %: motion changes what the samples see, not a flash */
+    "  gl_FragColor = vec4(enc((k - 1.0) * 0.125), 0.0, 1.0); }\n";
+
 static const char *FS_SMASK =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
@@ -248,13 +263,14 @@ static const char *FS_SMASK =
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform vec2 opx; varying vec2 uv;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform vec2 opx; varying vec2 uv; float kg;\n"
     ENC
     "const float LO = 0.06; const float HI = 0.25;\n"
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
-    "float miss2(vec2 d) { return dot(abs(texture2D(texB, uv + (1.0 - t) * d).rgb - texture2D(texA, uv - t * d).rgb), vec3(0.299, 0.587, 0.114)); }\n"
+    "float miss2(vec2 d) { return dot(abs(texture2D(texB, uv + (1.0 - t) * d).rgb - kg * texture2D(texA, uv - t * d).rgb), vec3(0.299, 0.587, 0.114)); }\n"
     "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "void main() {\n"
+    "  kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
     "  vec2 tc = uv * msz - 0.5, c = floor(tc), f = tc - c;\n"  /* the four field texels round the pixel */
     "  vec2 v00 = at(c), v10 = at(c + vec2(1.0, 0.0)), v01 = at(c + vec2(0.0, 1.0)), v11 = at(c + vec2(1.0));\n"
     "  vec2 d = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);\n"
@@ -267,7 +283,7 @@ static const char *FS_INTERP =
     "  }\n"
     "  vec3 a = texture2D(texA, uv - t * d).rgb, b = texture2D(texB, uv + (1.0 - t) * d).rgb;\n"
     "  vec3 w = mix(a, b, t);\n"
-    "  float dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114));\n"
+    "  float dw = dot(abs(b - kg * a), vec3(0.299, 0.587, 0.114));\n"
     "  float sa = texture2D(sm, uv - t * d).r, sb = texture2D(sm, uv + (1.0 - t) * d).r, hide = 0.0;\n"  /* a sample on static content (a HUD) the moving world passes under */
     "  if (sa > 0.5 && sb > 0.5 && dot(d, d) > 0.0) hide = 1.0;\n"  /* both: the plain blend of the pixel itself (no copy of the HUD) */
     "  else if (sa > 0.5 || sb > 0.5) { w = sa > 0.5 ? b : a; a = w; b = w; dw = 0.0; }\n"  /* one: the other sample alone */
@@ -275,14 +291,14 @@ static const char *FS_INTERP =
     "    const float R = 6.0; vec2 h[4]; h[0] = at(c + vec2(-R, 0.0)); h[1] = at(c + vec2(R + 1.0, 0.0)); h[2] = at(c + vec2(0.0, -R)); h[3] = at(c + vec2(0.0, R + 1.0));\n"
     "    vec2 bd = d; float bc = dw;\n"
     "    for (int i = 0; i < 4; i++) { float k = miss2(h[i]) + 0.02; if (k < bc) { bc = k; bd = h[i]; } }\n"
-    "    if (bd != d) { d = bd; a = texture2D(texA, uv - t * d).rgb; b = texture2D(texB, uv + (1.0 - t) * d).rgb; w = mix(a, b, t); dw = dot(abs(b - a), vec3(0.299, 0.587, 0.114)); }\n"
+    "    if (bd != d) { d = bd; a = texture2D(texA, uv - t * d).rgb; b = texture2D(texB, uv + (1.0 - t) * d).rgb; w = mix(a, b, t); dw = dot(abs(b - kg * a), vec3(0.299, 0.587, 0.114)); }\n"
     "  }\n"
     "  if (dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* no motion: the same reads */
     "  vec2 q = 0.5 * opx; float r = max(max(texture2D(sm, uv + q).r, texture2D(sm, uv - q).r), max(texture2D(sm, uv + vec2(q.x, -q.y)).r, texture2D(sm, uv + vec2(-q.x, q.y)).r));\n"
     "  float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each bilinear tap covers 2 x 2): the plain blend, also on a HUD's anti-aliased edge */
     "  if (st == 0.0 && dw < 0.01) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* explained: no fallback reads (most pixels) */
     "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"
-    "  float d0 = dot(abs(b0 - a0), vec3(0.299, 0.587, 0.114));\n"
+    "  float d0 = dot(abs(b0 - kg * a0), vec3(0.299, 0.587, 0.114));\n"
     "  if (dw < 0.01) { gl_FragColor = vec4(mix(w, mix(a0, b0, t), st), 1.0); return; }\n"
     "  vec3 p = mix(a0, b0, mix(t, step(0.5, t), ag * smoothstep(LO, HI, d0)));\n"  /* the fallback: FS_MIX's blend with the snap */
     "  vec3 o = mix(w, t < 0.5 ? a : b, 0.5 * smoothstep(0.15, 0.4, dw));\n"  /* a miss: halfway toward the nearer frame, warped (sharp, no ghost) */
@@ -299,8 +315,8 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->propsub = prog(FS_PROPSUB); f->smooth = prog(FS_SMOOTH);
     f->gmode = prog(FS_GMODE); f->gcost[0] = prog(FS_GCOST_T); f->gcol[0] = prog(FS_GCOL_T); f->gmin[0] = prog(FS_GMIN_T);
     f->gcost[1] = prog(FS_GCOST_A); f->gcol[1] = prog(FS_GCOL_A); f->gmin[1] = prog(FS_GMIN_A); f->gfin = prog(FS_GFIN);
-    f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK);
-    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1]
+    f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK); f->gain = prog(FS_GAIN);
+    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain
         || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
@@ -354,11 +370,11 @@ static void bind(GLuint prog, const char *name, int unit, GLenum target, GLuint 
 
 static void tri(void) { glDrawArrays(GL_TRIANGLES, 0, 3); }
 
-static void refine(GLuint prog, struct rt *la, struct rt *lb, struct rt *coarse, struct rt *gmv, struct rt *dst)
+static void refine(GLuint prog, struct rt *la, struct rt *lb, struct rt *coarse, struct rt *gmv, struct rt *dst, GLuint gk)
 {
     pass(prog, dst->fbo, dst->w, dst->h);
     bind(prog, "la", 0, GL_TEXTURE_2D, la->tex); bind(prog, "lb", 1, GL_TEXTURE_2D, lb->tex); bind(prog, "cmv", 2, GL_TEXTURE_2D, coarse->tex);
-    bind(prog, "gmv", 3, GL_TEXTURE_2D, gmv->tex);
+    bind(prog, "gmv", 3, GL_TEXTURE_2D, gmv->tex); bind(prog, "gk", 6, GL_TEXTURE_2D, gk);
     tri();
 }
 
@@ -400,7 +416,10 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     int pb = pa < 0 ? -1 : pyramid(f, rt_ensure, ext, b, idb, w, h, pa);
     if (pb < 0) return -1;
     struct rt *la = f->py[pa].l, *lb = f->py[pb].l;
-    pass(f->search, f->mv32.fbo, w[3], h[3]); bind(f->search, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->search, "lb", 1, GL_TEXTURE_2D, lb[3].tex); tri();
+    if (!rt_ensure(&f->c[k].gk, 1, 1)) return -1;
+    pass(f->gain, f->c[k].gk.fbo, 1, 1); bind(f->gain, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->gain, "lb", 1, GL_TEXTURE_2D, lb[3].tex); tri();
+    GLuint gk = f->c[k].gk.tex;
+    pass(f->search, f->mv32.fbo, w[3], h[3]); bind(f->search, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->search, "lb", 1, GL_TEXTURE_2D, lb[3].tex); bind(f->search, "gk", 6, GL_TEXTURE_2D, gk); tri();
     pass(f->gmode, f->gm.fbo, 1, 1); bind(f->gmode, "cmv", 0, GL_TEXTURE_2D, f->mv32.tex);
     glUniform2f(glGetUniformLocation(f->gmode, "cpx"), 1.0f / (float)w[3], 1.0f / (float)h[3]); tri();
     for (int m = 0; m < 2; m++) {  /* the global translation, then zoom / roll on top of it */
@@ -414,13 +433,13 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     }
     pass(f->gfin, f->gmv.fbo, 3, 1); bind(f->gfin, "gm", 0, GL_TEXTURE_2D, f->gm.tex); bind(f->gfin, "gp", 1, GL_TEXTURE_2D, f->gp[0].tex);
     bind(f->gfin, "ga", 2, GL_TEXTURE_2D, f->gp[1].tex); glUniform2f(glGetUniformLocation(f->gfin, "opx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
-    refine(f->refine, &la[2], &lb[2], &f->mv32, &f->gmv, &f->mv16);
-    refine(f->refine1, &la[1], &lb[1], &f->mv16, &f->gmv, &f->tmv);
+    refine(f->refine, &la[2], &lb[2], &f->mv32, &f->gmv, &f->mv16, gk);
+    refine(f->refine1, &la[1], &lb[1], &f->mv16, &f->gmv, &f->tmv, gk);
     for (int it = 0; it < 5; it++) {  /* propagation, then smoothing: ping-pong tmv / field, ending in the field */
         struct rt *src = it % 2 ? &f->c[k].mv : &f->tmv, *dst = it % 2 ? &f->tmv : &f->c[k].mv;
         GLuint pp = it == 2 ? f->propsub : it > 2 ? f->smooth : f->prop;  /* pass 2 (the last propagation) also fits the sub-texel position, 3 and 4 smooth */
         pass(pp, dst->fbo, w[1], h[1]);
-        bind(pp, "la", 0, GL_TEXTURE_2D, la[1].tex); bind(pp, "lb", 1, GL_TEXTURE_2D, lb[1].tex); bind(pp, "mv", 2, GL_TEXTURE_2D, src->tex); bind(pp, "gmv", 5, GL_TEXTURE_2D, f->gmv.tex);
+        bind(pp, "la", 0, GL_TEXTURE_2D, la[1].tex); bind(pp, "lb", 1, GL_TEXTURE_2D, lb[1].tex); bind(pp, "mv", 2, GL_TEXTURE_2D, src->tex); bind(pp, "gmv", 5, GL_TEXTURE_2D, f->gmv.tex); bind(pp, "gk", 6, GL_TEXTURE_2D, gk);
         if (it == 2) { bind(pp, "la0", 3, GL_TEXTURE_2D, la[0].tex); bind(pp, "lb0", 4, GL_TEXTURE_2D, lb[0].tex); }
         tri();
     }
@@ -451,7 +470,7 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     bind(ip, "texA", 0, target, a);
     bind(ip, "texB", 1, target, b);
     bind(ip, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
-    bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex);
+    bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex); bind(ip, "gk", 4, GL_TEXTURE_2D, f->c[k].gk.tex);
     glUniform2f(glGetUniformLocation(ip, "opx"), 1.0f / (float)ow, 1.0f / (float)oh);
     glUniform2f(glGetUniformLocation(ip, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     glUniform1f(glGetUniformLocation(ip, "t"), t < 0 ? 0 : t > 1 ? 1 : t);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-08: motion through a flash or a fade
+- The particles scene (b 15 % brighter) came out with doubled streaks and scrambled text: every match cost and every miss in the picture pass compared plain values, so the brightness change read as a mismatch everywhere (wrong vectors, the fallbacks on everywhere). Now a 1x1 pass per pair (FS_GAIN) measures the gain k from 192 samples of the 1/32 lumas (within 2 % it is 1: motion changes what fixed samples see), and the global search, the field's colour SAD (the census was already brightness-blind) and the picture's misses compare a * k with b.
+- Scores (owner's NVIDIA): particles 7.91 -> 4.62, all scenes 2.88 -> 2.53, the rest within +-0.05 (cross 3.66 -> 3.69, fence 7.96 -> 7.83); HUD box 18.9 -> 19.1. The gain without the dead zone gave particles 4.07 but fence 8.46. Cost on mp100's Vega 8: the same as the HUD build (ratio 1.01-1.03).
+
 ## 2026-12-08: motion keeps HUDs and scrolling text intact
 - The test scenes' HUD (walk, turn: static text, a bar and lines over a moving world) came out garbled with motion on: the world's vector dragged copies of the HUD text and painted the background over it. That is the most visible artifact in a game such as Endfield, and the whole-picture score hid it (the HUD box is 5% of the picture). The rule that took a pixel as still where a and b were exactly equal also erased scrolling text, whose gaps are equal in a and b too.
 - Now, once per pair, a static mask at the output size marks the pixels that are the same in a and b and that their own motion does not carry: neither a's pixel in b at x + d nor b's in a at x - d, nor 1 pixel round those (a vector a little off in a fine grid still carries). The picture takes the plain blend on the mask and its 1-pixel ring (the anti-aliased edges), and where one sample lands on it, the other sample alone. The mask is GL_R8 where it renders (GLES 3), RGBA8 under GLES2.
