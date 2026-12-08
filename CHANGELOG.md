@@ -1,6 +1,7 @@
 # Changelog
 
-## 2026-12-08: motion off: the pure crossfade (evenly smooth)
+## 2026-12-08: motion off: the pure crossfade (evenly smooth), REVERTED the same day
+- Reverted (owner, after trying it: the double image looks too ugly): motion off is again the blend with the anti-ghost snap. The text below is the reverted change.
 - Asked for: motion off as smooth as possible, without motion estimation. Motion off drew FS_MIX's blend with the anti-ghost snap: a pixel that differs a lot between the two frames (anything moving) jumps to the nearer real frame, so for moving content the in-between pictures repeated a real frame (no smoother than no framegen). Now, with motion off (no pair set), the snap is 0: the pure crossfade. `APKLAYER_FRAMEGEN_ANTIGHOST` set in the shell's environment still applies; with motion on (its fallback blend) nothing changes (flowlab 1.476).
 - Measured (flowlab scenes walk turn runner cross particles scroll fence; sharpen-test `SHARPEN_FG_MOTION=0` sets no pair, as the shell does): evenness = largest / mean of the four steps real a -> 1/4 -> 1/2 -> 3/4 -> real b (MAE between successive pictures; 1 = the change spread evenly, 4 = all in one jump): 3.24 -> 1.00; error against the exact in-between pictures (mae + bad %) 34.59 -> 35.01. The cost per picture is the same shader.
 - Installed on the owner's PC (2026-12-08 19:37, both rounds of today: sharp motion samples and HUD layer, motion off crossfade; the 15:00 build kept as installed-backup/apklayer-shell.framegen-157a463f); the shell running then (pid 1601) keeps the old build until it restarts. Not yet run in a game.

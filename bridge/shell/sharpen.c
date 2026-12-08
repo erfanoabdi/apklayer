@@ -108,8 +108,7 @@ static const char *FS_BLIT =
  * Anti-ghost (apklayer patch): flat/low-motion pixels keep the smooth crossfade mix(a,b,t) (the ghost is invisible there); where the two frames differ a lot (|b-a|
  * luma magnitude d), the pixel snaps to the nearest REAL frame (near = prev when t<0.5 else cur) so moving edges judder instead of showing a double image. te blends
  * t toward near by snap = smoothstep(LO,HI,d); at t=0 and t=1 te==t regardless of snap, so the two real frames stay untouched. ES2-safe: only core GLSL ES 1.00
- * builtins (smoothstep/step/mix/dot), no GL_OES_standard_derivatives, no extra pass/uniform/slot (LO,HI baked as const), so framegen_impl is unchanged.
- * With motion off (no pair set) the snap is 0 unless APKLAYER_FRAMEGEN_ANTIGHOST is set (2026-12-08): the pure crossfade, evenly spread change. */
+ * builtins (smoothstep/step/mix/dot), no GL_OES_standard_derivatives, no extra pass/uniform/slot (LO,HI baked as const), so framegen_impl is unchanged. */
 #define MIX_BODY \
     "uniform float t; uniform float ag; varying vec2 uv;\n" \
     "const float LO = 0.06; const float HI = 0.25;\n" \
@@ -904,8 +903,7 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glViewport(0, 0, ow, oh);
     static float ag = -1;
-    static int ag_env;
-    if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag_env = e && *e; ag = ag_env ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
+    if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
         const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
         s->flow_tried = 1;
@@ -940,8 +938,7 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
     glUniform1i(glGetUniformLocation(prog, "texB"), 1);
     glActiveTexture(GL_TEXTURE0);
     glUniform1f(glGetUniformLocation(prog, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
-    glUniform1f(glGetUniformLocation(prog, "ag"), s->fg_ida < 0 && !ag_env ? 0.0f : ag);  /* motion off: the pure crossfade (the snap made a moving pixel
-                                                                                        * repeat the nearer frame: no smoother than no framegen, for ~1 % less error) */
+    glUniform1f(glGetUniformLocation(prog, "ag"), ag);
     draw();
     gpu_end(s);  /* waited for, or a native fence in s->fence for the async wrapper */
     o->busy = 1;
