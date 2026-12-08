@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-08: fewer motion artifacts (Motion on)
+- New motion pass (bridge/shell/sharpen_flow.c), merged from 18 single-idea experiments, of which 9 helped. It adds a global motion model (translation, zoom, roll, to a fraction of a pixel) offered as a candidate at every level. The pyramid holds colour (Y, Cb, Cr) built with a tent filter, the match cost is a colour SAD plus a soft census, and the match windows are wider. The field gets a sub-texel fit and two edge-aware vector-median passes. Where the samples disagree, the picture tries the vectors 6 texels away, then leans halfway toward the nearer frame's warped sample instead of a ghosted blend.
+- Scored against exact in-between pictures (10 synthetic scenes from real photos at t = 0.25/0.5/0.75; mean of MAE + % of pixels off by more than 24), on the owner's NVIDIA: 15.36 -> 3.60 (walk 11.6 -> 3.0, fast turn 12.8 -> 2.9, zoom 10.3 -> 1.3, fence 64.3 -> 7.7, scrolling text 22.6 -> 7.9, particles 17.2 -> 8.0, still 0 -> 0; the plain blend scores 27.9).
+- Cost at 2236x936: NVIDIA 0.073 -> 0.128 ms a picture (a new pair every 6). On mp100's Vega 8, with a new pair every 3 pictures (30 fps at 100 Hz), 1.51 -> 2.12 ms; with a new pair every 6, 1.37 -> 1.81 ms (plain blend 1.26). That is under the budget of a third of a refresh (3.3 ms).
+- sharpen-test: `SHARPEN_FG_PAIR=N` sets a new pair every N pictures in the `SHARPEN_FG_LOOPS` timing (default 6).
+
 ## 2026-12-07: a wider, steadier jitter margin (Endfield's micro-stutter)
 - Endfield on mp100 with the timer-query guard: 100 pictures/s from 30 fps, no pauses, 0.7-0.8 ms of GPU a picture, but ~12 holds a second (the CPU-bound game's frames come unevenly; the owner saw a slight stutter). The margin may now reach two refreshes (and 0.6 of an app frame) and follows its target smoothly (30% a refresh up, 3% down). Simulated 30 fps on 100 Hz: holds 96 -> 18 at +-5 ms jitter, 144 -> 20 at +-8 ms, for 5-8 ms more latency there; steady sources unchanged.
 
