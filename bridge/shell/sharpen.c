@@ -904,8 +904,8 @@ static struct zfg_buf slot_buf(struct sharpen *s, int k)
     return z;
 }
 
-/* app buffer buf (frame number id, -1 unknown) as ZeroFG can import it: copied by FS_MIX at t = 0 (exactly in[buf]) into a buffer of a listed modifier at the
- * output size, once per frame number */
+/* app buffer buf (frame number id, -1 unknown) as ZeroFG can import it: copied by FS_MIX at t = 0 (exactly in[buf]) into a buffer of a listed modifier at
+ * size ow x oh (the caller gives the buffer's own), once per frame number */
 static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, struct zfg_buf *z)
 {
     struct slot *o = &s->zst[buf];
@@ -935,7 +935,7 @@ static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, s
 /* Frame generation by ZeroFG (sharpen_zfg.h) into slot k: the pictures are the app's buffers or (src_slots) the filter's output slots, whose GL work it waits
  * for. Its sync fd becomes s->fence (the async callers hand it on; a plain call waits for it). 0, or -1: our motion pass draws it (ZeroFG declined; three
  * failures in a row switch ZeroFG off for this window) */
-static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slots, int ow, int oh)
+static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slots)
 {
     struct zfg_buf za = src_slots ? slot_buf(s, a) : s->zin[a], zb = src_slots ? slot_buf(s, b) : s->zin[b], zo = slot_buf(s, k);
     int gl = src_slots;
@@ -946,7 +946,8 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
     }
     if (!s->zfg) return -1;
     if (!src_slots && (za.modifier == 0x00ffffffffffffffull || zb.modifier == 0x00ffffffffffffffull)) {
-        if (za.fd < 0 || zb.fd < 0 || zfg_stage(s, a, s->fg_ida, ow, oh, &za) < 0 || zfg_stage(s, b, s->fg_idb, ow, oh, &zb) < 0) return -1;
+        /* at the app's own size: ZeroFG works on the game's pixels, the blit into the slot scales (a render scale below 100 %: fewer pixels) */
+        if (za.fd < 0 || zb.fd < 0 || zfg_stage(s, a, s->fg_ida, s->in[a].w, s->in[a].h, &za) < 0 || zfg_stage(s, b, s->fg_idb, s->in[b].w, s->in[b].h, &zb) < 0) return -1;
         gl = 1;
     }
     if (za.fd < 0 || zb.fd < 0 || zo.fd < 0) return -1;
@@ -1003,7 +1004,7 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(program, program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
 #ifdef HAVE_SHARPEN_ZFG
-    if (a != b && t > 0.0f && t < 1.0f && zfg_impl(s, a, b, t, k, src_slots, ow, oh) == 0) {
+    if (a != b && t > 0.0f && t < 1.0f && zfg_impl(s, a, b, t, k, src_slots) == 0) {
         o->busy = 1;
         o->used = ++s->tick;
         s->last = k;
