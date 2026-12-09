@@ -128,6 +128,18 @@ int main(int argc, char **argv)
             fprintf(stderr, "framegen raw timing: %.3f ms per picture (%d pictures, %dx%d), GPU time by timer query %.3f ms (%d measured)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh, gn ? gsum / gn / 1000.0 : -1.0, gn);
         }
     }
+    const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
+    if (fgs && !fge && !fgr) {
+        for (int i = 0; i + 1 < nseq; i++) {
+            framegen_set_pair(s, 1 + i, 2 + i);
+            int sl = -1, f2 = 0, fence = -1;
+            if (framegen_render_async(s, i % 8, (i + 1) % 8, (float)atof(fgs), ow, oh, &sl, &f2, &fence) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+            if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
+            if (sharpen_readback(s, sl, out + (size_t)i * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
+            sharpen_slot_release(s, sl);
+        }
+        nseq--;
+    }
     if (fge) {
         float t = (float)atof(fge);
         fprintf(stderr, "framegen: sources slot %d and slot %d, t %.2f\n", slots[0], slots[1], t);

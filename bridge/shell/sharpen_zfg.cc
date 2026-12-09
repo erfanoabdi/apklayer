@@ -275,7 +275,7 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
 extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
 {
     const char *e = getenv("APKLAYER_FRAMEGEN_ENGINE");
-    int mode = -1;  // auto: Zero on a dedicated GPU, ReallyZero (about a third of the cost) on an integrated one
+    int mode = 1;  // ReallyZero unless asked: on 1080p60 game recordings (Xiph's, every other frame as the truth) it beats Zero on 5 of 6 games and costs less (CHANGELOG 2026-12-09)
     if (e && *e) {
         if (!strcmp(e, "zero") || !strcmp(e, "zerofg")) mode = 0;
         else if (!strcmp(e, "reallyzero")) mode = 1;
@@ -307,7 +307,7 @@ extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
             z->vkGetPhysicalDeviceProperties(pds[i], &pr);
             int discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
             if ((pass == 0) != discrete || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
-            z->mode = mode >= 0 ? mode : !discrete;
+            z->mode = mode;
             device_make(z, pds[i], probe);
         }
     if (!z->dev) { fprintf(stderr, "[sharpen] ZeroFG: no Vulkan 1.3 device takes the app's buffers: our motion pass\n"); zfg_close(z); return nullptr; }

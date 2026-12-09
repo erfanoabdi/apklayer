@@ -66,6 +66,9 @@ struct sharpen {
 #ifdef HAVE_SHARPEN_ZFG
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
+    struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
+    GLuint zcas_prog;
+    PFNEGLWAITSYNCKHRPROC wait_sync;
     struct slot zst[BUFS]; long long zst_id[BUFS]; /* an app buffer without an explicit modifier (Vulkan cannot import it) copied to one, per frame number */
 #endif
     GLuint up_prog, cas_prog, down_prog, mid_tex, mid_fbo, vbo;
@@ -107,6 +110,23 @@ struct sharpen {
     int pend_timed, pend_fresh, pend_iw, pend_ih, pend_ow, pend_oh;
 };
 
+#ifdef HAVE_SHARPEN_ZFG
+/* ZeroFG's picture sharpened (apklayer patch): AMD FidelityFX CAS at its lightest (peak -1/8, no scaling: px is the picture's own texel, the bilinear tap at the
+ * output's uv scales), mixed back by amt. ZeroFG's pictures keep 0.76-0.78 of the real frames' detail (mean |Laplacian| on 1080p60 game recordings), ours 0.92;
+ * amt 0.6 brings it to 0.94-0.95 (CHANGELOG 2026-12-09) */
+static const char *FS_ZCAS =
+    "precision highp float;\n"
+    "uniform sampler2D tex; uniform vec2 px; uniform float amt; varying vec2 uv;\n"
+    "vec3 T(float x, float y) { return texture2D(tex, uv + vec2(x, y) * px).rgb; }\n"
+    "void main() {\n"
+    "  vec3 a = T(-1.0, -1.0), b = T(0.0, -1.0), c = T(1.0, -1.0), d = T(-1.0, 0.0), e = T(0.0, 0.0), f = T(1.0, 0.0), g = T(-1.0, 1.0), h = T(0.0, 1.0), i = T(1.0, 1.0);\n"
+    "  vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);\n"
+    "  mn += min(mn, min(min(a, c), min(g, i))); mx += max(mx, max(max(a, c), max(g, i)));\n"
+    "  vec3 w = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0)) * -0.125;\n"
+    "  vec3 r = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);\n"
+    "  gl_FragColor = vec4(mix(e, r, amt), 1.0);\n"
+    "}\n";
+#endif
 static const char *FS_BLIT =
     "precision highp float;\n"
     "uniform sampler2D tex; varying vec2 uv;\n"
@@ -200,6 +220,7 @@ struct sharpen *sharpen_open(void)
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
     if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG
+    if (s) s->zmid.fd = -1;
     if (s) for (int i = 0; i < BUFS; i++) { s->zin[i].fd = -1; s->zst[i].fd = -1; s->zst_id[i] = -2; }
 #endif
     return s;
@@ -253,6 +274,7 @@ static int device_open(struct sharpen *s, const char *node)
         s->create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
         s->destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
         s->dup_fence = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+        s->wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
     }
     return 1;
 fail_term:
@@ -327,6 +349,9 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         s->cmaa = s->smaa ? cmaa_create(program) : NULL;
         fprintf(stderr, "[sharpen] %s; SMAA %s, CMAA2 %s\n", glGetString(GL_VERSION), s->smaa ? "ready" : "unavailable", s->cmaa ? "ready" : "unavailable (needs OpenGL ES 3.1 compute)");
         s->blit_prog = program(FS_BLIT);
+#ifdef HAVE_SHARPEN_ZFG
+        s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
+#endif
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
         s->tmpl = s->tmp_off ? NULL : tmpl_create(program, 0);
@@ -950,7 +975,13 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
         if (za.fd < 0 || zb.fd < 0 || zfg_stage(s, a, s->fg_ida, s->in[a].w, s->in[a].h, &za) < 0 || zfg_stage(s, b, s->fg_idb, s->in[b].w, s->in[b].h, &zb) < 0) return -1;
         gl = 1;
     }
-    if (za.fd < 0 || zb.fd < 0 || zo.fd < 0) return -1;
+    static float amt = -1;
+    if (amt < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt = e && *e ? (float)atof(e) : 0.6f; amt = amt < 0 ? 0 : amt > 1 ? 1 : amt; }
+    int cas = amt > 0 && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
+    if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h) && slot_make(s, &s->zmid, za.w, za.h) < 0) { slot_free(s, &s->zmid); cas = 0; }
+    struct zfg_buf zk = zo;  /* where ZeroFG's picture goes: zmid, then FS_ZCAS into slot k */
+    if (cas) zk = (struct zfg_buf){ s->zmid.fd, DRM_FORMAT_XRGB8888, s->zmid.w, s->zmid.h, s->zmid.stride, gbm_bo_get_offset(s->zmid.bo, 0), s->zmid.modifier };
+    if (za.fd < 0 || zb.fd < 0 || zk.fd < 0) return -1;
     int wait = -1;
     if (gl) {  /* the filter drew those slots with GL: a native fence after that work, else all of it finished here */
         EGLSyncKHR sy = s->create_sync && s->dup_fence ? s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL) : EGL_NO_SYNC_KHR;
@@ -958,11 +989,35 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
         if (wait < 0) glFinish();
     }
     int fence = -1;
-    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zo, wait, &fence) < 0) {
+    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, wait, &fence) < 0) {
         if (++s->zfg_fail >= 3) { fprintf(stderr, "[sharpen] ZeroFG failed 3 times in a row: our motion pass from now on\n"); zfg_close(s->zfg); s->zfg = NULL; }
         return -1;
     }
     s->zfg_fail = 0;
+    if (cas) {  /* GL waits for ZeroFG's work on the GPU (its sync fd as an EGL native fence), then sharpens zmid into slot k */
+        if (fence >= 0) {
+            const EGLint at[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence, EGL_NONE };
+            EGLSyncKHR sy = s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, at);  /* owns the fd now */
+            if (sy == EGL_NO_SYNC_KHR) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, -1); close(fence); }
+            else { s->wait_sync(s->dpy, sy, 0); s->destroy_sync(s->dpy, sy); }
+        }
+        struct slot *o = &s->out[k];
+        glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
+        glViewport(0, 0, o->w, o->h);
+        glUseProgram(s->zcas_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s->zmid.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "tex"), 0);
+        glUniform2f(glGetUniformLocation(s->zcas_prog, "px"), 1.0f / (float)s->zmid.w, 1.0f / (float)s->zmid.h);
+        glUniform1f(glGetUniformLocation(s->zcas_prog, "amt"), amt);
+        draw();
+        gpu_end(s);  /* s->fence for the async callers, else waited for */
+        return 0;
+    }
     if (s->async) s->fence = fence;
     else if (fence >= 0) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, -1); close(fence); }
     return 0;
@@ -1223,6 +1278,7 @@ void sharpen_close(struct sharpen *s)
         for (int i = 0; i < SLOTS; i++) slot_free(s, &s->out[i]);
 #ifdef HAVE_SHARPEN_ZFG
         for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) slot_free(s, &s->zst[i]);
+        if (s->zmid.bo) slot_free(s, &s->zmid);
 #endif
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroyContext(s->dpy, s->ctx);
