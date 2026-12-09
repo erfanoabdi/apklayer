@@ -47,6 +47,7 @@ struct zfg {
     uint32_t qf;
     VkPhysicalDeviceMemoryProperties mp;
     float ts_period;
+    int discrete;  // a dedicated GPU (the hybrid's default, sharpen.c)
     int foreign, fencefd, semfd;
     VkCommandPool cp;
     Ctx c[CTXS];
@@ -224,7 +225,7 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &f2; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = (uint32_t)nw; di.ppEnabledExtensionNames = want;
     if (z->vkCreateDevice(pd, &di, nullptr, &z->dev) != VK_SUCCESS) { z->dev = VK_NULL_HANDLE; NO("vkCreateDevice failed"); }
-    z->pd = pd; z->qf = qf; z->ts_period = pr.limits.timestampPeriod;
+    z->pd = pd; z->qf = qf; z->ts_period = pr.limits.timestampPeriod; z->discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 #define X(f) z->f = (PFN_##f)z->vkGetDeviceProcAddr(z->dev, #f);
     DEV_FNS(X)
 #undef X
@@ -345,6 +346,7 @@ extern "C" double zfg_gpu_us(struct zfg *z)
 }
 
 extern "C" const char *zfg_name(struct zfg *z) { return z ? z->name : ""; }
+extern "C" int zfg_discrete(struct zfg *z) { return z ? z->discrete : 0; }
 
 static int size_engine(zfg *z, int w, int h, VkFormat fmt)
 {

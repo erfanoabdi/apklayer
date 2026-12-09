@@ -23,6 +23,7 @@ int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, ui
 /* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
 double zfg_gpu_us(struct zfg *z);
 const char *zfg_name(struct zfg *z);
+int zfg_discrete(struct zfg *z);  /* ZeroFG runs on a dedicated GPU */
 
 #ifdef __cplusplus
 }
