@@ -117,7 +117,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -402,7 +402,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     have_last_ = false;
     if (product_) {
       finest_ = 1;
-      while (finest_ < 3 && (width_ >> finest_) > kFlowMaxWidth) ++finest_;
+      while (finest_ < 3 && (width_ >> finest_) > flow_max_width_) ++finest_;  // apklayer patch: flow_max_width_ (CreateInfo::flow_max_width)
       finest_ = std::min<uint32_t>(finest_, uint32_t(levels_.size()) - 1);
     }
     int32_t pyr = 0, flow = 0;
@@ -829,7 +829,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       Push patch;
       patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
       patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
-      patch.c[0] = kStride; patch.c[1] = product_ ? kProductIterations : kIterations; patch.c[2] = 1;
+      patch.c[0] = kStride; patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
       if (starts_ && l <= int(finest_) + kStartLevels) {
         patch.p[0] = 1.0f;
         patch.p[1] = have_last_ ? 1.0f : 0.0f;
@@ -1004,6 +1004,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   VulkanDispatch dispatch_;
   Capabilities capabilities_;
   Backend backend_;
+  uint32_t flow_max_width_ = kFlowMaxWidth;  // apklayer patch (CreateInfo::flow_max_width)
+  int32_t flow_iterations_ = kProductIterations;  // apklayer patch (CreateInfo::flow_iterations)
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)

@@ -122,6 +122,14 @@ struct CreateInfo {
   // Zero's development switches (Mode::kZero only; ZeroOption bits), fixed
   // for the Interpolator's life: the host makes a new one to change them.
   uint32_t zero_options = 0;
+
+  // apklayer patch: ReallyZero's flow is solved on the first pyramid level no
+  // wider than this (0: kFlowMaxWidth, 400). apklayer sets 640 on dedicated
+  // GPUs (finer motion: Xiph game footage 15.61 -> 15.53, sharper).
+  uint32_t flow_max_width = 0;
+  // apklayer patch: ReallyZero's Gauss-Newton steps per patch (0: 4). apklayer
+  // sets 6 on dedicated GPUs (15.53 -> 15.46 on the same footage, no measured cost).
+  uint32_t flow_iterations = 0;
 };
 
 // CreateInfo::zero_options (slimming, 2026-11-18; lab docs/ZERO_SLIM_2026-11.md).

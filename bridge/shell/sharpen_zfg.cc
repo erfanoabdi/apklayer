@@ -266,6 +266,8 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     ci.capabilities.subgroup_supported_operations = sg.supportedOperations;
     ci.capabilities.subgroup_supported_stages = sg.supportedStages;
     ci.frame_context_count = CTXS;
+    ci.flow_max_width = z->discrete ? 640 : 0;
+    ci.flow_iterations = z->discrete ? 6 : 0;  // six Gauss-Newton steps (upstream 4) on a dedicated GPU: the search stops when it converges, no measured cost on the RTX  // ReallyZero's motion finer on a dedicated GPU (+0.01 ms on the RTX at 2236x936); upstream's 400 elsewhere
     zerofg::Status st;
     z->zi = zerofg::Interpolator::Create(ci, &st);
     if (!z->zi) { fprintf(stderr, "[sharpen] ZeroFG: no engine on %s (status %d)\n", pr.deviceName, (int)st); device_free(z); return -1; }
