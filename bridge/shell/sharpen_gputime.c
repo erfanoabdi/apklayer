@@ -37,7 +37,7 @@ void gt_begin(struct gtimer *g)
             g->get_u64 = (void *)eglGetProcAddress("glGetQueryObjectui64vEXT");
             if (g->gen && g->begin && g->end && g->get_u && g->get_u64) { ((PFNGLGENQUERIESEXTPROC)g->gen)(4, g->q); g->state = 1; }
         }
-        fprintf(stderr, "[sharpen] frame generation: GPU timer queries %s\n", g->state == 1 ? "on" : "unavailable (the fence time is measured)");
+        fprintf(stderr, "[sharpen] GPU timer queries %s\n", g->state == 1 ? "on" : "unavailable (the fence time is measured)");
     }
     if (g->state != 1 || g->active) return;
     collect(g);
