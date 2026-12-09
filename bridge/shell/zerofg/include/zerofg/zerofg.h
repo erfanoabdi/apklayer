@@ -126,11 +126,11 @@ struct CreateInfo {
   uint32_t zero_options = 0;
 
   // apklayer patch: ReallyZero's flow is solved on the first pyramid level no
-  // wider than this (0: kFlowMaxWidth, 400). apklayer sets 640 on dedicated
-  // GPUs (finer motion: Xiph game footage 15.61 -> 15.53, sharper).
+  // wider than this (0: kFlowMaxWidth, 400). apklayer sets 640 (finer motion:
+  // Xiph game footage 15.61 -> 15.53, sharper).
   uint32_t flow_max_width = 0;
   // apklayer patch: ReallyZero's Gauss-Newton steps per patch (0: 4). apklayer
-  // sets 6 on dedicated GPUs (15.53 -> 15.46 on the same footage, no measured cost).
+  // sets 6 (15.53 -> 15.46 on the same footage).
   uint32_t flow_iterations = 0;
 };
 

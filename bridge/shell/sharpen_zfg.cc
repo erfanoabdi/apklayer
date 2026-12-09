@@ -266,8 +266,14 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     ci.capabilities.subgroup_supported_operations = sg.supportedOperations;
     ci.capabilities.subgroup_supported_stages = sg.supportedStages;
     ci.frame_context_count = CTXS;
-    ci.flow_max_width = z->discrete ? 640 : 0;
-    ci.flow_iterations = z->discrete ? 6 : 0;  // six Gauss-Newton steps (upstream 4) on a dedicated GPU: the search stops when it converges, no measured cost on the RTX  // ReallyZero's motion finer on a dedicated GPU (+0.01 ms on the RTX at 2236x936); upstream's 400 elsewhere
+    // ReallyZero's motion finer than upstream's phone budget (flow at most 400 px wide, 4 Gauss-Newton steps): 640 px and 6 steps. Xiph game footage
+    // 15.61 -> 15.46 on the RTX, 15.58 -> 15.47 on mp100's Vega 8; GPU a picture +0.01 ms on the RTX (2236x936), +0.16 ms on the Vega 8 (1280x720: 1.52 -> 1.67)
+    ci.flow_max_width = 640;
+    ci.flow_iterations = 6;
+    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps" (0: upstream's), e.g. 640,6 or 0,0: a test knob
+        unsigned fw = 0, fi = 0;
+        if (sscanf(fe, "%u,%u", &fw, &fi) >= 1) { ci.flow_max_width = fw; ci.flow_iterations = fi; }
+    }
     zerofg::Status st;
     z->zi = zerofg::Interpolator::Create(ci, &st);
     if (!z->zi) { fprintf(stderr, "[sharpen] ZeroFG: no engine on %s (status %d)\n", pr.deviceName, (int)st); device_free(z); return -1; }
