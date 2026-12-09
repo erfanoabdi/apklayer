@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-09: AMD: CPU-drawn buffers carry the explicit LINEAR modifier (branch amdperf/amdlinear)
+- radeonsi's plain `gbm_bo_create(USE_LINEAR)` reports DRM_FORMAT_MOD_INVALID (sharpen.c already allocates its own LINEAR slots by modifier for this reason). Every CPU_READ/WRITE gralloc buffer on AMD therefore missed the mapper's direct mmap and the perf5 shadow copy (map.c: modifier LINEAR only; under ANGLE it fell to a GPU readback per lock), the shell's Vulkan filter (sharpen_vk.c refuses INVALID) and under framegen paid `zfg_stage`, a full-frame GL copy per app frame plus a GL to Vulkan fence.
+- graphics.c `apklayer_gfx_alloc`: on AMD, a LINEAR buffer not meant for another GPU is first made with `gbm_bo_create_with_modifiers2(LINEAR)` (kept only when GBM reports modifier LINEAR), else the plain call as before. The shell needs no change: its copy and Vulkan refusal key on INVALID only. Intel and NVIDIA unchanged. `APKLAYER_GFX_AMD_LINEAR_MOD=0` restores the old call (A/B).
+- Checked here (RTX 5060 Ti, the AMD path cannot run): build, meson test (58 ok, the same 3 known failures), graphics-test 40 PASS with the same P010 failure as main. Not measured on AMD yet.
+
 ## 2026-12-09: framegen: the motion and GPU guard options removed (owner: motion always on, the guard fully removed)
 - Motion is always on: the `framegen-motion[.<package>]` setting, `APKLAYER_FRAMEGEN_MOTION` and DMABUF_FRAME flags bit 20 are gone. Motion off had only withheld the frame numbers of each pair, so ZeroFG ran without reusing its work between pictures and our pass in the hybrid fell back to a plain blend.
 - The GPU guard is gone: the `framegen-guard[.<package>]` setting, `APKLAYER_FRAMEGEN_GUARD`, bit 19, the budget's stride, the bilinear fallback and the pause (framegen.c `gpu_budget`, `guard_on`, FG_STARVE). Every picture is drawn; a picture's GPU time is still measured for the pacing line (`gpu_measure`).
