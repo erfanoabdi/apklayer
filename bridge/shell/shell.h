@@ -223,8 +223,13 @@ struct window {
     int pending_buf;            /* frame received before the first configure */
     int32_t pending_damage[4];
     struct swin *sharp;         /* the upscale pass of this window (sharpen_win.c), NULL until a frame asks for it */
+    struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
     int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
     int neural;                 /* ... as the neural upscaler (bit 18) */
+    int fg_nomotion;            /* the app's framegen-motion off (DMABUF_FRAME flags bit 20): plain blends, no motion pass (the lightest) */
+    int fg_noguard;             /* the app's framegen-guard off (DMABUF_FRAME flags bit 19): no GPU budget, no pause; APKLAYER_FRAMEGEN_GUARD=0 for every window */
+    int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
+    int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2..4); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
     int pending_dbuf;           /* dmabuf frame received before the first configure (committing a buffer earlier is an xdg-shell error) */
     int32_t pending_ddamage[4];
@@ -261,6 +266,7 @@ extern struct wp_viewporter *viewporter;                     /* registry.c */
 extern struct wp_fractional_scale_manager_v1 *fscale_mgr;
 extern int output_refresh_mhz;       /* largest output's refresh rate, 60000 until known */
 int window_refresh_mhz(const struct window *w);
+int window_app_refresh_mhz(const struct window *w);  /* vsync.c: the rate the app is told and paced at (uncapped under framegen) */
 extern int output_tf;  /* the largest output's wl_output transform (Lipstick: its screen orientation) */
 extern int output_mode_w, output_mode_h;  /* logical size of the largest output, 0 until known (fallback without configure_bounds) */
 extern int output_scale;                  /* percent: the largest integer wl_output scale (fallback without wp_fractional_scale_v1) */
@@ -385,6 +391,24 @@ int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);
 void sharpen_win_destroy(struct window *w);
+/* frame generation helpers exposed by sharpen_win.c (framegen.c rides the same sharpen instance, slot ring and epoll) */
+struct sharpen;
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES sharpen instance iff the pass is ready and buffers a and b are imported, else NULL */
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
+struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES sharpen instance while the pass is ready, else NULL */
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
+void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
+void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
+void sharpen_win_ep_del(int fd);
+/* the frame-generation scheduler (framegen.c) */
+int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
+int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
+int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
+int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
+void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
+void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
+int fgwin_busy(struct window *w);             /* a tween fence is in flight or a cycle is active (the hung-GPU and wedge watchdogs keep the loop alive) */
+void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */
 void dshm_show(struct window *w, int buf, const int32_t *damage);
 void dshm_destroy(struct window *w);

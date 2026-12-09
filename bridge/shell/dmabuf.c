@@ -20,6 +20,7 @@ static const struct wl_buffer_listener dbuf_listener = { dbuf_release };
 
 void window_dmabuf_destroy(struct window *w)
 {
+    fgwin_destroy(w);  /* releases framegen's in-flight slot before the sharpen instance is closed */
     sharpen_win_destroy(w);
     dshm_destroy(w);
     for (int i = 0; i < DBUF_MAX; i++) {
@@ -64,6 +65,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
             if (w->dbufs[buf]) {
                 if (w->plain_buf == buf) w->plain_buf = -1;
                 sharpen_win_forget(w, buf);
+                fgwin_forget(w, buf);
                 wl_buffer_destroy(w->dbufs[buf]);
                 w->dbufs[buf] = NULL;
             }
@@ -80,6 +82,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 if (i == buf || !w->dbufs[i]) continue;
                 if (w->plain_buf == i) w->plain_buf = -1;
                 sharpen_win_forget(w, i);  /* the render filter's copy of it too */
+                fgwin_forget(w, i);
                 wl_buffer_destroy(w->dbufs[i]);
                 w->dbufs[i] = NULL;
                 send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
@@ -110,7 +113,8 @@ pending:
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
     if (!dmabuf_mgr) { dshm_show(w, buf, damage); return; }
-    if (sharpen_win_show(w, buf)) return;
+    if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures (fgwin_picture) */
+    if (fgwin_frame(w, buf)) return;       /* frame generation over the app's own buffers (no filter on this frame) */
     window_dmabuf_attach(w, buf, damage);
 }
 

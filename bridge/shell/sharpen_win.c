@@ -21,7 +21,7 @@
 #ifdef HAVE_SHARPEN
 #include "sharpen.h"
 
-#define OUT_SLOTS 8
+#define OUT_SLOTS 12  /* SLOTS in sharpen.c (apklayer patch: 8 before frame generation) */
 #define DRM_FORMAT_XRGB8888 0x34325258u
 enum { S_NONE, S_PREPARING, S_READY, S_OFF };
 
@@ -204,12 +204,13 @@ static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float 
     pthread_mutex_unlock(&sw->wm);
 }
 
-/* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
-static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, int fresh, int ow, int oh, int keep)
+/* attach output slot `slot` to the window surface and commit (no app-buffer give-back): its wl_buffer is built and cached on the first use of the slot.
+ * Returns 0, -1 when the slot has no dmabuf (the slot is released). Shared by the FSR present (commit_slot) and the frame-generation present. */
+static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, int ow, int oh)
 {
     if (fresh || !sw->wl[slot]) {
         struct sharpen_out o;
-        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title); static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX }; if (!keep) window_dmabuf_attach(w, buf, whole); return; }  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
+        if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); return -1; }
         if (sw->wl[slot]) wl_buffer_destroy(sw->wl[slot]);
         struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf_mgr);
         uint64_t modifier = o.modifier;
@@ -228,6 +229,23 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);
+    return 0;
+}
+
+/* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
+static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, int fresh, int ow, int oh, int keep)
+{
+    if (fgwin_picture(w, slot, fresh, ow, oh)) {  /* frame generation takes the filtered picture (it blends filtered pictures): the app's buffer goes back as usual */
+        if (sw->pending == buf) sw->pending = -1;
+        if (!keep) give_back(w, buf, "drawn (frame generation)");
+        return;
+    }
+    if (attach_slot(w, sw, slot, fresh, ow, oh) < 0) {  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
+        fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title);
+        static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+        if (!keep) window_dmabuf_attach(w, buf, whole);
+        return;
+    }
     if (sw->pending == buf) sw->pending = -1;
     static int n_commit;
     if (debug_on()) fprintf(stderr, "[shell] %s: render filter: commit %d (buffer %d, slot %d, %s)\n", w->title, ++n_commit, buf, slot, keep ? "kept" : "given back");
@@ -302,7 +320,7 @@ static void job_done(struct window *w, struct swin *sw)
 
 void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds)
 {
-    if (!w->filter || !dmabuf_mgr || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;
+    if (!(w->filter || fgwin_want(w)) || !dmabuf_mgr || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;  /* frame generation needs the import too (apklayer patch) */
     struct swin *sw = w->sharp;
     if (!sw) {
         sw = w->sharp = calloc(1, sizeof *sw);
@@ -347,6 +365,7 @@ void sharpen_win_poll(void)
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &windows[i];
         struct swin *sw = w->client ? w->sharp : NULL;
+        if (w->client) fgwin_poll(w);  /* framegen's tween in flight: commit it when its fence signals */
         if (sw && sw->wstarted && !sw->jgave && !sw->jkeep && __atomic_load_n(&sw->jcaptured, __ATOMIC_ACQUIRE) && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) >= 2 && !sw->jdead) { give_back(w, sw->jbuf, "captured"); sw->jgave = 1; }
         if (sw && sw->wstarted && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) == 3) job_done(w, sw);
         if (sw && sw->fence_fd >= 0) {  /* the frame in flight: drawn (or the GPU hung for a second: shown as it is then) */
@@ -401,13 +420,57 @@ int sharpen_win_timeout(void)
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog */
+        if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_busy(&windows[i]))) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
     return -1;
 }
 
 int sharpen_win_fd(void) { return ep; }
+
+/* the size of the app's buffer buf once imported: 0, or -1 */
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || buf < 0 || buf >= DBUF_MAX || sw->w[buf] <= 0) return -1;
+    *bw = sw->w[buf]; *bh = sw->h[buf];
+    return 0;
+}
+
+/* frame generation (framegen.c) rides this same sharpen instance, output-slot ring and epoll */
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || sw->state != S_READY || !sw->s) return NULL;
+    if (a < 0 || a >= DBUF_MAX || b < 0 || b >= DBUF_MAX) return NULL;
+    if (sw->w[a] <= 0 || sw->w[b] <= 0) return NULL;  /* both imported into s->in[] */
+    return sw->s;
+}
+
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || !sw->s || slot < 0 || slot >= OUT_SLOTS) return -1;
+    return attach_slot(w, sw, slot, fresh, ow, oh);  /* a framegen blend never gives an app buffer back: framegen owns their lifetime */
+}
+
+/* the window's GLES sharpen instance while the pass is ready (frame generation over filtered pictures), else NULL */
+struct sharpen *sharpen_win_sharpen(struct window *w)
+{
+    struct swin *sw = w->sharp;
+    return sw && sw->state == S_READY ? sw->s : NULL;
+}
+
+/* output slot `slot` has a new buffer that was never attached: drop the wl_buffer of the old one, so the next attach makes it anew (frame generation keeps
+ * fresh slots as blend sources instead of showing them) */
+void sharpen_win_slot_unbind(struct window *w, int slot)
+{
+    struct swin *sw = w->sharp;
+    if (sw && slot >= 0 && slot < OUT_SLOTS && sw->wl[slot]) { wl_buffer_destroy(sw->wl[slot]); sw->wl[slot] = NULL; }
+}
+
+void sharpen_win_ep_add(int fd) { ep_ctl(EPOLL_CTL_ADD, fd); }
+void sharpen_win_ep_del(int fd) { ep_ctl(EPOLL_CTL_DEL, fd); }
 
 /* 1: the buffer was shown through the pass (the app's own goes back at once: the compositor never holds it) */
 int sharpen_win_show(struct window *w, int buf)
@@ -422,10 +485,11 @@ int sharpen_win_show(struct window *w, int buf)
         sw->queued = buf;
         return 1;
     }
-    if (w->filter && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if ((w->filter || fgwin_want(w)) && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
-        if (ow > 0 && oh > 0 && !own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) prepare_start(sw, buf);
+        /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
+        if (ow > 0 && oh > 0 && (!own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
     }
     if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
@@ -525,4 +589,11 @@ int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; 
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; (void)bw; (void)bh; return -1; }
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return -1; }
+struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
+void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
+void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_ep_del(int fd) { (void)fd; }
 #endif

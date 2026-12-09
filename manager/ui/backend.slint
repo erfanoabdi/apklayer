@@ -124,6 +124,9 @@ export global Backend {
     in property <string> app-resolution-text;  // the selected app's window pixels and the fullscreen render resolution at its scale
     in property <string> app-render-sharpness-setting;  // the selected app's sharpness (render-sharpness.<package>): "" medium, "off", "low", "medium", "high"
     in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>): "sharp" FSR 1 (also what an empty stored value reads as), "off" the compositor's plain stretch
+    in property <string> app-framegen-motion-setting;  // the selected app's framegen-motion.<package>: "on" (also unset) or "off"
+    in property <string> app-framegen-guard-setting;  // the selected app's framegen-guard.<package>: "on" (also unset) or "off"
+    in property <string> app-framegen-setting;  // the selected app's frame generation (framegen.<package>): "" / "off" off, else the multiplier "2" / "3" / "4"
     in property <string> app-render-scale-setting;  // the selected app's render scale (render-scale.<package>, percent): "" full size; a fullscreen game renders at that share of the window
     in property <float> render-scale-min: 65;  // the slider's minimum: 65 for FSR 1, 40 with the neural filter
     in-out property <float> app-render-scale-pct: 100;  // the render scale as a number for the slider

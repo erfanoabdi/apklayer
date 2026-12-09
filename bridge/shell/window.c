@@ -204,7 +204,7 @@ void window_attach_input(struct client *c, int own_id, const char *title)
         if (!w->client || w->client == c || strcmp(w->title, title) != 0) continue;
         w->proxy = c;
         w->proxy_id = own_id;
-        client_display_refresh(c, window_refresh_mhz(w));
+        client_display_refresh(c, window_app_refresh_mhz(w));
         clipboard_push(w);
         fprintf(stderr, "[shell] %s takes the input of window \"%s\" (as its window %d)\n", c->pkg, title, own_id);
         if (c->dark) window_set_dark(w, c->dark == 2);

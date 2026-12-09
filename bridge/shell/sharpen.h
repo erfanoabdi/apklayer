@@ -50,6 +50,17 @@ int framegen_render(struct sharpen *s, int a, int b, float t, int out_w, int out
 /* The same without waiting for the GPU (as sharpen_render_async): *fence is a sync_file fd that signals when the slot is drawn (poll and close it, show the slot,
  * then call sharpen_render_done), or -1 when it is drawn already. */
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
+/* The frame numbers (the caller's, one per picture; -1 unknown) of the next framegen draw's two pictures: its motion is estimated once per pair, each frame's luma once
+ * (sharpen_flow.c) and the in-between picture drawn along it; unknown or APKLAYER_FRAMEGEN_FLOW=0: the plain blend. */
+void framegen_set_pair(struct sharpen *s, long long a, long long b);
+/* The motion pass's samples for the next framegen draws: sharp (on, the default; more GPU time a picture) or bilinear (off: framegen.c's GPU budget
+ * turns them off before it draws fewer pictures). */
+void framegen_set_sharp(struct sharpen *s, int on);
+/* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
+double framegen_gpu_us(struct sharpen *s);
+/* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
+ * so the FSR / neural filter runs once per app frame and frame generation blends its results. GLES backend only. -3: the neural pass holds the instance (not waited for). */
+int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
 /* 1: the pass gave up for this window (no output buffer at its size, or FSR 1 over its time budget): its frames are shown as they are */

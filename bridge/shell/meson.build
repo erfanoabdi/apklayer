@@ -43,7 +43,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
   sharpen_deps = []
   sharpen_args = []
   if egl_dep.found() and gbm_dep.found() and gles_dep.found()
-    sharpen_src = ['sharpen.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c']
+    sharpen_src = ['sharpen.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_gputime.c']
     sharpen_deps = [egl_dep, gbm_dep, gles_dep]
     sharpen_args = ['-DHAVE_SHARPEN']
   endif
@@ -59,13 +59,18 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_src += ['sharpen_vk.c', 'sharpen_vk_draw.c']
     sharpen_deps += vk_inc + [meson.get_compiler('c').find_library('dl', required: false)]
     sharpen_args += ['-DHAVE_SHARPEN_VK']
+    # frame generation by ZeroFG (sharpen_zfg.cc; the engine vendored in zerofg/, Apache-2.0, its shaders prebuilt as SPIR-V headers)
+    sharpen_src += ['sharpen_zfg.cc', 'zerofg/src/zerofg.cc', 'zerofg/src/df/df_context.cc', 'zerofg/src/rc7/rc7_context.cc', 'zerofg/src/hud/hud_layer.cc']
+    sharpen_deps += [declare_dependency(include_directories: include_directories('zerofg/include', 'zerofg/src', 'zerofg/shaders/prebuilt/rc3'))]
+    sharpen_args += ['-DHAVE_SHARPEN_ZFG']
   endif
   if sharpen_src.length() > 0  # the pass alone, for tests/vm/sharpen.py (not installed)
-    executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args)
+    executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, override_options: ['cpp_std=c++20'])
   endif
   executable('apklayer-shell',
-    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'perf.c', 'sharpen_win.c', sharpen_src, generated],
+    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'perf.c', 'sharpen_win.c', 'framegen.c', sharpen_src, generated],
     dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
     c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args],
+    override_options: ['cpp_std=c++20'],
     install: true, install_dir: pkg_lib / 'bridge/shell')
 endif

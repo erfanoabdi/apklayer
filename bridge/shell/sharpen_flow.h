@@ -1,0 +1,21 @@
+/* Motion-compensated frame generation (apklayer patch): block motion between two pictures, estimated once per pair on the GPU (GLSL ES 1.00
+ * fragment passes, so the GLES 2 fallback context runs it too), and the in-between picture drawn along it. sharpen_flow.c; used by sharpen.c's
+ * framegen_impl. */
+#ifndef APKLAYER_SHARPEN_FLOW_H
+#define APKLAYER_SHARPEN_FLOW_H
+#include <GLES2/gl2.h>
+#include "sharpen_smaa.h"  /* struct rt */
+
+struct sflow;
+
+/* Needs the context current. prog builds a fragment shader written for samplerExternalOES sources, prog_2d the same with sampler2D (sharpen.c's
+ * program / program_2d). NULL when a shader does not build (frame generation then blends without motion). */
+struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs));
+/* The in-between picture at t (0 = a, 1 = b) of sources a and b (external images when ext, else GL_TEXTURE_2D) into the bound framebuffer
+ * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair of frames numbered ida, idb (estimated at the
+ * first call for it; the last two pairs and three frames' luma pyramids are kept). ag: the anti-ghost strength where the motion does not explain the pictures. sharp: the
+ * samples sharper than bilinear (more GPU time a picture; the sources must be ow x oh). rt_ensure makes the small targets. 0, or -1 (nothing drawn: the caller blends
+ * without motion). */
+int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
+               int sharp, int ow, int oh, GLuint fbo);
+#endif
