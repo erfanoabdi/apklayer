@@ -227,7 +227,16 @@ int apklayer_gfx_alloc(struct apklayer_gfx *gfx, uint32_t width, uint32_t height
     flags = alloc_flags(gfx, fourcc, usage, flags, &supported);
     if (supported) {
         struct gbm_bo *bo = NULL;
-        if (flags & GBM_BO_USE_LINEAR) bo = gbm_bo_create(gfx->gbm, width, height, fourcc, flags);
+        /* AMD: LINEAR asked for by its modifier. radeonsi's plain USE_LINEAR buffer reports DRM_FORMAT_MOD_INVALID, so its CPU-drawn windows missed the
+         * mapper's direct mmap and shadow paths (map.c: modifier LINEAR), the shell's Vulkan filter, and under framegen paid zfg_stage's copy (sharpen.c).
+         * Another GPU's buffer keeps the plain call (its importer's pitch); APKLAYER_GFX_AMD_LINEAR_MOD=0 too (A/B). Intel already reports LINEAR. */
+        if ((flags & GBM_BO_USE_LINEAR) && gfx->amd && !gfx->other_gpu) {
+            static int mod_off = -1;
+            if (mod_off < 0) { const char *e = getenv("APKLAYER_GFX_AMD_LINEAR_MOD"); mod_off = e && strcmp(e, "0") == 0; }
+            if (!mod_off) bo = gbm_bo_create_with_modifiers2(gfx->gbm, width, height, fourcc, &(uint64_t){ DRM_FORMAT_MOD_LINEAR }, 1, flags & ~GBM_BO_USE_LINEAR);
+            if (bo && gbm_bo_get_modifier(bo) != DRM_FORMAT_MOD_LINEAR) { gbm_bo_destroy(bo); bo = NULL; }
+        }
+        if ((flags & GBM_BO_USE_LINEAR) && !bo) bo = gbm_bo_create(gfx->gbm, width, height, fourcc, flags);
         /* apklayer patch: NVIDIA GBM rejects LINEAR render targets such as SurfaceFlinger's screenshot buffer.
          * ANGLE can render to the shared tiled modifiers and the mapper can read them back through EGL. */
         bool cpu_render = gfx->angle && !bo && (flags & GBM_BO_USE_LINEAR) && (flags & GBM_BO_USE_RENDERING)
