@@ -1,0 +1,410 @@
+From 548e188e702f55a1a1cf0b59ee7118cf2462c2b1 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:49:23 +0000
+Subject: [PATCH] perf: dense table: a settled region is promoted to its pc's
+ first probe entry; cap 2^20 lines (load stayed 0.5)
+
+The dense table (the inline lookup of lite code: one compare at entry 0 of the pc's line, then the slow probe) only placed a pc at entry 0
+when it was published. A region that settles in place (keep-lite after a failed gear-up, the settle-in-place path) or is replaced by a
+second-gear translation stayed where it was inserted: in a full table, behind entries of colder pcs, 60% of the hottest pcs missed the
+first probe.
+- TranslationCache::SetTranslatedAndUnlock(..., hot): a translation published by the second gear, a first-settled one, or a heavy one goes
+  to entry 0 of its line (it was put at the end).
+- PromoteDenseHot(pc) (translator_x86_64.cc, after RearmGearUp(kCounterNever) on both settle paths): moves a lite pc already in the table
+  to entry 0 (in the current and the next table during a growth).
+- The growth cap was 2^19 lines (32 MB), at which ~1.28 M regions sat at load 0.61 (above the 0.5 the growth keeps): 2^20 (64 MB, reached only
+  by a process with more than 1 M regions; growth stays on demand).
+Both promotions follow the existing switch BERBERIS_DENSE_PROMOTE=off.
+translation_dense_table_test.cc (only in the device-only berberis_code_window_tests until now) is linked into the host tests too; its
+uint64_t{i} initializers became static_cast (clang's -Wc++11-narrowing on the host).
+Probe counts (DISABLED_ProbeCounts, 1.28 M pcs, a tenth of them "hot" = settled): first-probe hits of the hot pcs 37.5% (old: cap 2^19, no
+promotion, load 0.60) -> 88.5% (promotion) -> 94.1% (promotion + cap 2^20, load 0.30); overflow to the sparse walk 8452 -> 2781 pcs;
+400 k pcs: 51.5% -> 92.5%.
+TEST: TranslationDenseProbe.* (PromoteIfPresent, growth past the old cap); DISABLED_ProbeCounts prints load and first-probe hits for 400k and
+1.28M pcs (old cap without promotion, old cap with, new cap with).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I581b77af03eef2785ab67bd16b528f50ad900017
+---
+ runtime/arm64/translator_x86_64.cc            |   7 +-
+ runtime_primitives/Android.bp                 |   2 +
+ .../runtime_primitives/translation_cache.h    |   8 +-
+ .../translation_dense_table.h                 |  46 +++++++-
+ runtime_primitives/translation_cache.cc       |  23 +++-
+ .../translation_dense_probe_test.cc           | 107 ++++++++++++++++++
+ .../translation_dense_table_test.cc           |  10 +-
+ 7 files changed, 189 insertions(+), 14 deletions(-)
+ create mode 100644 runtime_primitives/translation_dense_probe_test.cc
+
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index ba65f20f..6d178f4c 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1040,7 +1040,7 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+   if constexpr (kGear == TranslationGear::kSecond) {
+     if (!success && old_lite_code != kNullHostCodeAddr && GearUpKeepLiteEnabled()) {
+       cache->RestoreLiteAfterFailedGearUpAndUnlock(pc, entry, old_lite_code);
+-      (void)cache->RearmGearUp(pc, bg_gearup::kCounterNever);
++      if (cache->RearmGearUp(pc, bg_gearup::kCounterNever)) cache->PromoteDenseHot(pc);  // apklayer patch (0305): hot, stays lite
+       g_translation_stats.jit_failures++;
+       g_translation_stats.total_translations++;
+       return;
+@@ -1052,7 +1052,9 @@ void TranslateRegion(GuestAddr pc, bool skip_heavy = false) {
+     kind = kInterpreted;
+   }
+   const uint64_t content_hash = success && kind != kInterpreted ? content_snapshot.Finish(pc, size) : 0;  // apklayer patch (0196): before the publish
+-  cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
++  // apklayer patch (0305): a gear-up, or first-gear code of a region known hot (settled / direct heavy), is a hot dispatch target: dense-table promotion.
++  const bool publish_hot = success && (kGear == TranslationGear::kSecond || first_settled || kind == GuestCodeEntry::Kind::kHeavyOptimized);
++  cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece, publish_hot);
+   if (content_hash != 0) {
+     cache->NoteContentHash(pc, host_code_piece.code, content_hash);  // apklayer patch (0196)
+   }
+@@ -1513,6 +1515,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   }
+   if (TranslationPoolsAtPercentOfCap(GearUpBackoffPercent()) || (skip_heavy && SettleInPlaceEnabled())) {  // apklayer patch (settleinplace)
+     if (TranslationCache::GetInstance()->RearmGearUp(pc, bg_gearup::kCounterNever)) {
++      TranslationCache::GetInstance()->PromoteDenseHot(pc);  // apklayer patch (0305): settled in place (hot, not republished): dense-table promotion
+       if (skip_heavy && !g_tier_memory_no_record && tier_memory::Enabled()) {
+         tier_memory::Note(pc, tier_memory::kSettleLite, TierGuestHash(pc));
+       }
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index 12dfd49e..a41bd095 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -199,6 +199,8 @@ cc_test_library {
+     srcs: [
+         "hot_order_test.cc",
+         "translation_cache_test.cc",
++        "translation_dense_table_test.cc",  // apklayer patch (0305): was only in the device-only berberis_code_window_tests
++        "translation_dense_probe_test.cc",  // apklayer patch (0305)
+     ],
+     header_libs: [
+         "berberis_test_utils_headers",
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index cd8ff19b..6b663ad1 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -235,11 +235,14 @@ class TranslationCache {
+ 
+   // Transitions the entry for the given guest address from Translating to Translated, making it
+   // available to other threads.
++  // apklayer patch (0305): hot = the region is known hot (a synchronous gear-up, or first-gear code of a region an earlier run found hot): its dense
++  // table entry moves to the first entry of its home line, as PublishGearUp does.
+   void SetTranslatedAndUnlock(GuestAddr pc,
+                               GuestCodeEntry* entry,
+                               uint32_t guest_size,
+                               GuestCodeEntry::Kind kind,
+-                              HostCodePiece code);
++                              HostCodePiece code,
++                              bool hot = false);
+ 
+   // apklayer patch (0140): gives up a translation locked by AddAndLockForTranslation without publishing anything (speculative translation that
+   // failed or faulted): the entry is erased, the slot goes back to NotTranslated, so the first real execution translates (or interprets) normally.
+@@ -322,6 +325,9 @@ class TranslationCache {
+   };
+   [[nodiscard]] bool GetGearUpInfo(GuestAddr pc, GearUpInfo* info);
+   bool RearmGearUp(GuestAddr pc, uint32_t counter);
++  // apklayer patch (0305): a region settled in place (RearmGearUp to "never": hot, but not republished) gets the dense-table promotion a gear-up
++  // publication gives (TranslationDenseTable::PromoteIfPresent, under mutex_).
++  void PromoteDenseHot(GuestAddr pc);
+ 
+   [[nodiscard]] const std::atomic<std::atomic<HostCodeAddr>*>* main_table_ptr() const {
+     return address_map_.main_table();
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+index a31f5dbd..1a68607e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_dense_table.h
+@@ -171,7 +171,10 @@ class TranslationDenseTable {
+   // miss stub (11 probes + the sparse walk) on top of the inline probe. The last growth (16 -> 32 MB) copies ~524k entries in two sequential streams
+   // (the new home line is the old one or old + lines) and zero/empty-fills 32 MB: ~10-30 ms under the cache lock, once, while the game loads. RSS: 32 MB
+   // table + ~32 MB of emptied retired tables. Not presized: every process (zygote children, small apps) would pay 32 MB.
+-  static constexpr uint32_t kMaxLines = 1u << 19;
++  // apklayer patch (0305): 1 << 20 lines (64 MB). At 1 << 19 Endfield's ~1.28 M regions filled the table to load 0.61 (the cap stops the growth, the
++  // limit of 0.5 is then exceeded): longer probe chains and ~0.2-1% overflow. One more doubling keeps it at <= 0.5 up to 2 M entries. Only a process that
++  // publishes more than 1 M regions reaches it (the growth is on demand); the retired 32 MB table is released 10 s later (dense_release).
++  static constexpr uint32_t kMaxLines = 1u << 20;
+   static constexpr size_t kMaxRetired = 16;
+   // Hash: (pc * kHashMul) >> 32 selects the line. The generated code multiplies with the sign-extended imm32 kHashMulImm.
+   static constexpr int32_t kHashMulImm = static_cast<int32_t>(0x9E3779B1u);
+@@ -305,6 +308,39 @@ class TranslationDenseTable {
+     RequestIncrementalGrow(table);
+   }
+ 
++  // apklayer patch (0305): a region that turned hot without a republication (settled in place: the lite code stays, its counter is disarmed) moves to
++  // the first entry of its home line like a gear-up republication does. Writer lock held. No-op when the pc is not mirrored.
++  void PromoteIfPresent(GuestAddr pc) {
++    if (desc_ == nullptr || pc == kEmpty) {
++      return;
++    }
++    if (Entry* e = Find(Current(), pc)) {
++      Promote(Current(), pc, e);
++    }
++    if (next_ != nullptr) {
++      if (Entry* d = Find(next_, pc)) {
++        Promote(next_, pc, d);
++      }
++    }
++  }
++
++  // apklayer patch (0305): tests and the probe benchmark: where the entry of pc sits, 0 = the first entry of its home line (the inline probe of the
++  // generated code), k = k-th entry in probe order (the shared stub), -1 = not mirrored.
++  int ProbeIndexForTesting(GuestAddr pc) const {
++    const Table* table = Current();
++    const Line* line = LinesOf(table) + HomeLine(table, pc);
++    int index = 0;
++    for (uint32_t l = 0; l < kProbeLines; ++l, ++line) {
++      for (const Entry& e : line->entry) {
++        if (e.pc.load(std::memory_order_relaxed) == pc) {
++          return index;
++        }
++        ++index;
++      }
++    }
++    return -1;
++  }
++
+   void Clear(GuestAddr pc) {
+     if (desc_ == nullptr || pc == kEmpty) {
+       return;
+@@ -341,7 +377,7 @@ class TranslationDenseTable {
+     switch (phase_.load(std::memory_order_acquire)) {
+       case kPhaseWanted: {
+         Table* current = Current();
+-        if (wanted_lines_.load(std::memory_order_relaxed) != current->lines || current->lines >= kMaxLines) {
++        if (wanted_lines_.load(std::memory_order_relaxed) != current->lines || current->lines >= max_lines_) {
+           phase_.store(kPhaseIdle, std::memory_order_release);  // a single step growth already did it
+           break;
+         }
+@@ -407,6 +443,7 @@ class TranslationDenseTable {
+     incremental_ = enabled;
+     incremental_min_lines_ = min_lines;
+   }
++  void SetMaxLinesForTesting(uint32_t max_lines) { max_lines_ = max_lines; }  // apklayer patch (0305): the probe benchmark compares the old cap
+   size_t NextTableCountForTesting() const { return next_ != nullptr ? next_count_ : 0; }
+   bool GrowingForTesting() const { return next_ != nullptr; }
+ 
+@@ -576,7 +613,7 @@ class TranslationDenseTable {
+ 
+   // Writer lock held, after an insert: asks for the incremental growth when the load reached 3/4 of the limit.
+   void RequestIncrementalGrow(const Table* table) {
+-    if (!incremental_ || table->lines < incremental_min_lines_ || table->lines >= kMaxLines || retired_count_ >= kMaxRetired || next_ != nullptr ||
++    if (!incremental_ || table->lines < incremental_min_lines_ || table->lines >= max_lines_ || retired_count_ >= kMaxRetired || next_ != nullptr ||
+         count_ * 8 < static_cast<size_t>(table->lines) * 12) {
+       return;
+     }
+@@ -680,7 +717,7 @@ class TranslationDenseTable {
+   // pcs are served by the slow path).
+   bool Grow() {
+     Table* old_table = Current();
+-    if (old_table->lines >= kMaxLines || retired_count_ >= kMaxRetired) {
++    if (old_table->lines >= max_lines_ || retired_count_ >= kMaxRetired) {
+       return false;
+     }
+     if (next_ != nullptr) {
+@@ -752,6 +789,7 @@ class TranslationDenseTable {
+   size_t next_count_ = 0;
+   bool incremental_ = TranslationDenseAsyncGrowEnabled();
+   uint32_t incremental_min_lines_ = kIncrementalMinLines;
++  uint32_t max_lines_ = kMaxLines;  // apklayer patch (0305): kMaxLines except in tests
+   // Kick state: phase_ and wanted_lines_ are atomics (Publish raises the request under the writer lock, kickers read it); the rest belongs to the
+   // thread that holds kick_busy_.
+   std::atomic<int> phase_{kPhaseIdle};
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 56461157..2b2bdf91 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -295,7 +295,8 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+                                               GuestCodeEntry* entry,
+                                               uint32_t guest_size,
+                                               GuestCodeEntry::Kind kind,
+-                                              HostCodePiece code) {
++                                              HostCodePiece code,
++                                              bool hot) {
+   CHECK(kind != GuestCodeEntry::Kind::kUnderProcessing);
+   CHECK(kind != GuestCodeEntry::Kind::kGuestWrapped);
+   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
+@@ -317,7 +318,8 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+       pc,
+       kind == GuestCodeEntry::Kind::kLiteTranslated || kind == GuestCodeEntry::Kind::kHeavyOptimized,
+       code.code,
+-      entry->host_code);
++      entry->host_code,
++      hot);  // apklayer patch (0305)
+   // apklayer patch (0103): declared after the lock and after the 0118 scope, so its destructor runs while the lock is still held. Publishes the region in RegionChains
+   // when MarkPublished() was reached (the slot of pc holds `code`), else (entry invalidated while translating) drops what this install left.
+   RegionChainsPublishScope chain_scope(pc,
+@@ -1001,4 +1003,21 @@ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+   return true;
+ }
+ 
++// apklayer patch (0305): see the header. Global lock: the dense table's writers are serialized by mutex_.
++void TranslationCache::PromoteDenseHot(GuestAddr pc) {
++  if (this != GetInstance() || !TranslationDensePromoteEnabled()) {
++    return;
++  }
++  TranslationDenseTable* table = TranslationDenseTable::GetInstanceForHooks();
++  if (table == nullptr) {
++    return;
++  }
++  PcLock lock(this, pc, /* global */ true);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    return;
++  }
++  table->PromoteIfPresent(pc);
++}
++
+ }  // namespace berberis
+diff --git a/runtime_primitives/translation_dense_probe_test.cc b/runtime_primitives/translation_dense_probe_test.cc
+new file mode 100644
+index 00000000..69f0e3de
+--- /dev/null
++++ b/runtime_primitives/translation_dense_probe_test.cc
+@@ -0,0 +1,107 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0305): the dense table's promotion of regions settled in place (PromoteIfPresent) and the probe-count benchmark of the cap and
++// the promotion: --gtest_also_run_disabled_tests --gtest_filter='TranslationDenseProbe.*'.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include <vector>
++
++#include "berberis/runtime_primitives/translation_dense_table.h"
++
++namespace berberis {
++
++namespace {
++
++#if defined(__x86_64__)
++
++constexpr HostCodeAddr kExit = 0x1000;
++
++TEST(TranslationDenseProbe, PromoteIfPresentMovesASettledPcToTheFirstEntry) {
++  TranslationDenseTable table(kExit, 16);
++  const auto* t = table.Current();
++  std::vector<uint64_t> same;
++  for (uint64_t pc = 0x400000; same.size() < 6; pc += 4) {
++    if (TranslationDenseTable::HomeLine(t, pc) == 7) same.push_back(pc);
++  }
++  for (size_t i = 0; i < same.size(); ++i) table.Publish(same[i], 0x8000 + i);
++  EXPECT_EQ(table.ProbeIndexForTesting(same[5]), 5);  // second line
++  table.PromoteIfPresent(same[5]);
++  EXPECT_EQ(table.ProbeIndexForTesting(same[5]), 0);
++  for (size_t i = 0; i < same.size(); ++i) EXPECT_EQ(table.Lookup(same[i]), 0x8000 + i) << i;  // same hosts, nothing lost
++  EXPECT_EQ(table.count(), same.size());
++  table.PromoteIfPresent(0x123450);  // not mirrored: nothing happens
++  EXPECT_EQ(table.count(), same.size());
++  EXPECT_EQ(table.ProbeIndexForTesting(0x123450), -1);
++}
++
++TEST(TranslationDenseProbe, GrowthGoesPastTheOldCap) {
++  EXPECT_EQ(TranslationDenseTable::kMaxLines, 1u << 20);
++}
++
++// Endfield-like: n region starts spread over a 471 MB library, a tenth of them hot (settled in place after they were published). Prints the load,
++// the overflow and where the entries sit in probe order: index 0 is the inline probe of the generated code, 1..3 the rest of the home line (shared
++// stub, same line), 4.. the next lines.
++void ProbeStats(const char* name, size_t n, uint32_t max_lines, bool promote) {
++  TranslationDenseTable table(kExit);
++  table.SetIncrementalGrowForTesting(false, 0);
++  table.SetMaxLinesForTesting(max_lines);
++  std::mt19937_64 rng(1234);
++  std::vector<uint64_t> pcs(n);
++  for (auto& pc : pcs) pc = 0x7000'0000'0000ull + (rng() % (471ull << 20)) / 4 * 4;
++  for (size_t i = 0; i < n; ++i) table.Publish(pcs[i], 0x10000 + (i & 0xffff));
++  const size_t hot = n / 10;
++  if (promote) {
++    for (size_t i = 0; i < hot; ++i) table.PromoteIfPresent(pcs[i * 10]);
++  }
++  size_t first = 0, same_line = 0, missing = 0, sum = 0, all_first = 0, all_missing = 0;
++  for (size_t i = 0; i < n; ++i) {
++    const int idx = table.ProbeIndexForTesting(pcs[i]);
++    if (idx == 0) all_first++;
++    if (idx < 0) all_missing++;
++    if (i % 10 != 0) continue;
++    if (idx < 0) {
++      missing++;
++      continue;
++    }
++    sum += idx;
++    if (idx == 0) first++;
++    if (idx < 4) same_line++;
++  }
++  const double entries = static_cast<double>(table.lines()) * TranslationDenseTable::kEntriesPerLine;
++  printf("%s: n=%zu lines=%u load=%.2f overflow=%zu | hot: first probe %.1f%%, home line %.1f%%, mean index %.2f, not mirrored %.2f%% | all: first %.1f%%, "
++         "not mirrored %.2f%%\n",
++         name, n, table.lines(), table.count() / entries, table.overflow(), 100.0 * first / hot, 100.0 * same_line / hot,
++         static_cast<double>(sum) / (hot - missing), 100.0 * missing / hot, 100.0 * all_first / n, 100.0 * all_missing / n);
++}
++
++TEST(TranslationDenseProbe, DISABLED_ProbeCounts) {
++  for (size_t n : {size_t{400'000}, size_t{1'280'000}}) {
++    ProbeStats("old: cap 2^19, settled not promoted", n, 1u << 19, false);
++    ProbeStats("cap 2^19, settled promoted         ", n, 1u << 19, true);
++    ProbeStats("new: cap 2^20, settled promoted    ", n, 1u << 20, true);
++  }
++}
++
++#endif  // defined(__x86_64__)
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_dense_table_test.cc b/runtime_primitives/translation_dense_table_test.cc
+index 59285d9e..c6d03a06 100644
+--- a/runtime_primitives/translation_dense_table_test.cc
++++ b/runtime_primitives/translation_dense_table_test.cc
+@@ -76,13 +76,13 @@ TEST(TranslationDenseTable, GrowsAndKeepsEverything) {
+   // Spread like hot regions of a huge library: 4-byte aligned pcs hundreds of MB apart.
+   constexpr int kN = 5000;
+   for (int i = 0; i < kN; ++i) {
+-    table.Publish(0x7a00'0000'0000 + uint64_t{i} * 0x1d4 * 4, 0x10000 + i * 16);
++    table.Publish(0x7a00'0000'0000 + static_cast<uint64_t>(i) * 0x1d4 * 4, 0x10000 + i * 16);
+   }
+   EXPECT_GT(table.lines(), lines0);
+   EXPECT_GT(table.growths(), 0u);
+   size_t found = 0;
+   for (int i = 0; i < kN; ++i) {
+-    HostCodeAddr h = table.Lookup(0x7a00'0000'0000 + uint64_t{i} * 0x1d4 * 4);
++    HostCodeAddr h = table.Lookup(0x7a00'0000'0000 + static_cast<uint64_t>(i) * 0x1d4 * 4);
+     if (h != 0) {
+       EXPECT_EQ(h, uint32_t(0x10000 + i * 16));
+       ++found;
+@@ -102,12 +102,12 @@ TEST(TranslationDenseTable, GrowsAndKeepsEverything) {
+ TEST(TranslationDenseTable, ClearAfterGrowthClearsTheLiveTable) {
+   TranslationDenseTable table(kExit, 16);
+   for (int i = 0; i < 300; ++i) {
+-    table.Publish(0x5500'0000'0000 + uint64_t{i} * 8, 0x4000 + i);
++    table.Publish(0x5500'0000'0000 + static_cast<uint64_t>(i) * 8, 0x4000 + i);
+   }
+   ASSERT_GT(table.growths(), 0u);
+   for (int i = 0; i < 300; ++i) {
+-    table.Clear(0x5500'0000'0000 + uint64_t{i} * 8);
+-    EXPECT_EQ(table.Lookup(0x5500'0000'0000 + uint64_t{i} * 8), 0u);
++    table.Clear(0x5500'0000'0000 + static_cast<uint64_t>(i) * 8);
++    EXPECT_EQ(table.Lookup(0x5500'0000'0000 + static_cast<uint64_t>(i) * 8), 0u);
+   }
+   EXPECT_EQ(table.count(), 0u);
+ }
+-- 
+2.34.1
+

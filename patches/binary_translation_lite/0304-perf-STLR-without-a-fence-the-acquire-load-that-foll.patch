@@ -1,0 +1,1216 @@
+From 957cfb21e00810a8dc10ce7b3be223524da0eb20 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:40:01 +0000
+Subject: [PATCH] perf: STLR without a fence; the acquire load that follows
+ fences only when a release store of its thread is pending
+
+arm64 STLR is a release store and, with a later LDAR/LDAXR/LDAXP (acquire loads, RCsc), ordered store -> load. On x86-TSO a plain store
+already has release semantics and a plain load acquire semantics; only store -> later load is missing, so every STLR paid a full fence
+(LOCK NOT, int_carry_excl.inc). The fence moves to the acquire load that needs it, and only while a release store may still be in the
+store buffer (runtime_primitives/release_pending.h):
+- ThreadState::release_pending (one byte in the padding behind barrier_scratch: sizeof and every other offset unchanged, so it is not in
+  ThreadStateAbiHash and proxies built before stay compatible).
+- STLR (all tiers): set the flag, then the plain store (an interruption between the two finds the flag set).
+- LDAR, LDAXR, LDAXP (all tiers, also the first word of a fused LL/SC sequence): if the flag is set: full fence, clear the flag; then
+  the load. The flag is cleared only right after a fence, so "clear" always means "no unfenced release store of this thread".
+- lite: the translator knows the flag on a straight-line stretch (release_state_: unknown at the region start, at joins and after calls,
+  where fence_clean_ is reset too): an acquire load emits nothing when it is known clear, the plain fence when an STLR of the same stretch
+  set it, else `cmp byte [rbp+release_pending],0; je; lock not; mov byte [..],0`. A full DMB clears it too. Repeated STLRs set it once.
+- lite in-region loops: when every back edge of the first pass leaves the flag clear, the loop head checks once per entry (before the
+  loop label) and the body starts with the flag known clear (an LDAR loop has no check per iteration); a back edge of the looping pass that is
+  not clear checks before it jumps.
+- heavy: always the runtime check (two basic blocks); interpreter: the same check in C++.
+Because the flag lives in the guest thread's state and every tier checks it, no exit (region end, dispatch, syscall, signal, host call)
+needs a fence. Not covered, as before for plain stores: host code reading guest memory with its own seq_cst loads.
+Switch: BERBERIS_STLR_LAZY=off (berberis.stlr_lazy=off) restores the fence after every STLR and plain acquire loads (read once per process).
+TEST: LiteStlrLazy.* (fence counts, the flag, the store-buffering litmus test SB with STLR/LDAR in one region, across two regions, with
+LDAXR, lite store/interpreter load and back, all interpreter, switch off: 100k rounds each, r0=r1=0 never seen; plain STR/LDR shows it),
+HeavyStlrLazy.* (the flag, SB in one and two heavy regions and against the interpreter); StoreLoadBarrierEmitsMfence and
+FusedAtomicsElideTheFollowingDmb pin the old lowering (switch off). Benchmarks: Arm64LiteBench.DISABLED_StlrLazyLoops / _StlrLazyAtomics
+(server, ns per iteration off -> on): stlr loop 1.93 -> 0.53, stlr + ldr 1.79 -> 0.53, stlr + ldar (needs the fence) 1.76 -> 2.00, ldar loop
+0.26 -> 0.53 (same loop body; the check in front of the loop head leaves no room for the head's alignment padding), stlr unlock region entry
+61.8 -> 60.0 ns.
+LiteStlrLazy.InRegionLoops / InRegionLdarLoopChecksAtTheHeadOnly pin the loop head.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Iad1e174000bfb1a84d32fd312c1d1570a2f2fac0
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         |  32 ++
+ .../heavy_optimizer/arm64/frontend.h          |   2 +
+ .../arm64/heavy_stlr_lazy_tests.cc            | 171 +++++++++
+ cpu_emulation/interpreter/arm64/interpreter.h |  19 +
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/lite_bench_tests.cc       |  57 +++
+ .../arm64_to_x86_64/lite_stlr_lazy_tests.cc   | 351 ++++++++++++++++++
+ .../lite_translate_region_exec_tests.cc       |  10 +
+ .../arm64_to_x86_64/lite_translator.cc        |  10 +
+ .../arm64_to_x86_64/lite_translator.h         |   3 +
+ .../lite_translator_inline_cont.inc           |   1 +
+ .../lite_translator_int_carry_excl.inc        |  11 +
+ .../lite_translator_integer_ctrl.inc          |  51 ++-
+ .../arm64_to_x86_64/lite_translator_join.inc  |   1 +
+ .../berberis/guest_state/guest_state_arch.h   |   8 +
+ .../runtime_primitives/release_pending.h      |  45 +++
+ .../include/berberis/test_utils/sb_litmus.h   |  79 ++++
+ 18 files changed, 852 insertions(+), 1 deletion(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_stlr_lazy_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/lite_stlr_lazy_tests.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/release_pending.h
+ create mode 100644 test_utils/include/berberis/test_utils/sb_litmus.h
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index d1e01b97..a37be2f8 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -94,6 +94,7 @@ cc_test_library {
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
++        "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+         "heavy_cost_calibration_tests.cc",  // apklayer patch (predictor2)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index a9397c4b..dd6ee642 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -36,6 +36,7 @@
+ #include "berberis/base/yield_pause.h"  // apklayer patch (r14 yieldpause)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ 
+ namespace berberis {
+ 
+@@ -1859,6 +1860,12 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+     return;
+   }
+ 
++  // apklayer patch (0304): an acquire load (LDAR, LDAXR, LDAXP) orders a pending release store of this thread first (any tier set it).
++  if (args.acquire && StlrLazyEnabled() &&
++      (args.op == Decoder::AtomicOp::kLdar || args.op == Decoder::AtomicOp::kLdxr || args.op == Decoder::AtomicOp::kLdxp)) {
++    EmitAcquireCheck();
++  }
++
+   // Apply the TBI mask before using base as a memory operand or reservation key.
+   base = ApplyTbi(base);
+   auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+@@ -1896,6 +1903,12 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       if (!success()) {
+         return;
+       }
++      if (StlrLazyEnabled()) {  // apklayer patch (0304): mark the release pending (before the store); the next acquire load fences
++        GenRaw<x86_64::MovbOpImm>(
++            {.base = x86_64::kMachineRegRBP, .disp = static_cast<int32_t>(offsetof(ThreadState, release_pending))}, int8_t{1});
++        StoreUntagged(lss, base, 0, data);
++        return;
++      }
+       StoreUntagged(lss, base, 0, data);
+       EmitFullFence();  // apklayer patch (0075)
+       return;
+@@ -2688,6 +2701,25 @@ void HeavyOptimizerFrontend::EmitFullFence() {
+   }
+ }
+ 
++// apklayer patch (0304): cmp byte [rbp + release_pending], 0 ; jne fence ; done: ...   fence: <full fence> ; mov byte [..], 0 ; jmp done.
++// Always the runtime check (the heavy IR has no straight-line knowledge of the flag: blocks may be split by later branch targets).
++void HeavyOptimizerFrontend::EmitAcquireCheck() {
++  auto* ir = builder_.ir();
++  const int32_t off = static_cast<int32_t>(offsetof(ThreadState, release_pending));
++  auto* fence_bb = ir->NewBasicBlock();
++  auto* done_bb = ir->NewBasicBlock();
++  GenRaw<x86_64::CmpbOpImm>({.base = x86_64::kMachineRegRBP, .disp = off}, int8_t{0}, GetFlagsRegister());
++  ir->AddEdge(builder_.bb(), fence_bb);
++  ir->AddEdge(builder_.bb(), done_bb);
++  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotEqual, fence_bb, done_bb, GetFlagsRegister());
++  builder_.StartBasicBlock(fence_bb);
++  EmitFullFence();
++  GenRaw<x86_64::MovbOpImm>({.base = x86_64::kMachineRegRBP, .disp = off}, int8_t{0});
++  ir->AddEdge(fence_bb, done_bb);
++  builder_.Gen<berberis::Branch>(done_bb);
++  builder_.StartBasicBlock(done_bb);
++}
++
+ void HeavyOptimizerFrontend::RecordBail(BailReason reason) {
+   const GuestAddr pc = GetInsnAddr();
+   // The frontend doesn't retain the 32-bit word; read it back from guest memory
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 9e356a00..94ff090c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -204,6 +204,8 @@ class HeavyOptimizerFrontend {
+   // The store-only/load-only barrier variants are NOPed in the decoder.
+   void DataMemoryBarrier(bool inner_shareable_dmb);  // apklayer patch (0075): true for DMB ISH
+   void EmitFullFence();  // apklayer patch (0075)
++  // apklayer patch (0304): an acquire load first fences a release store of this thread that is still pending (release_pending.h).
++  void EmitAcquireCheck();
+ 
+   //
+   // Immediate-form data processing.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_stlr_lazy_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_stlr_lazy_tests.cc
+new file mode 100644
+index 00000000..ea8f61fa
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_stlr_lazy_tests.cc
+@@ -0,0 +1,171 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0304): STLR without a fence in the heavy tier (runtime_primitives/release_pending.h): the flag, and the store-buffering
++// litmus test in one heavy region, across two heavy regions and against the interpreter (lite: lite_stlr_lazy_tests.cc).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <functional>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/release_pending.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/sb_litmus.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kStlr = 0xc89ffc01;  // stlr x1, [x0]
++constexpr uint32_t kLdar = 0xc8dffc62;  // ldar x2, [x3]
++constexpr uint32_t kLdr = 0xf9400062;   // ldr x2, [x3]
++
++struct LazyScope {
++  int saved = StlrLazyTestOverride();
++  explicit LazyScope(bool on) { StlrLazyTestOverride() = on ? 1 : 0; }
++  ~LazyScope() { StlrLazyTestOverride() = saved; }
++};
++
++HostCode TranslateHeavy(const uint32_t* from, const uint32_t* to) {
++  const GuestAddr start = ToGuestAddr(from), end = ToGuestAddr(to);
++  MachineCode mc;
++  auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++  EXPECT_TRUE(ok);
++  EXPECT_EQ(stop, end);
++  EXPECT_EQ(count, static_cast<size_t>(to - from));
++  return AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++}
++
++struct alignas(64) Vars {
++  uint64_t mine = 0;
++  uint64_t other = 0;
++};
++
++void SetUpRegs(ThreadState* state, Vars* v, uint64_t value, const uint32_t* pc) {
++  state->cpu.x[0] = ToGuestAddr(&v->mine);
++  state->cpu.x[1] = value;
++  state->cpu.x[2] = 0;
++  state->cpu.x[3] = ToGuestAddr(&v->other);
++  state->cpu.insn_addr = ToGuestAddr(pc);
++}
++
++TEST(HeavyStlrLazy, FlagIsSetByTheStoreAndClearedByTheAcquireLoad) {
++  LazyScope on(true);
++  static uint32_t stlr[] = {kStlr};
++  static uint32_t ldar[] = {kLdar};
++  static uint32_t plain[] = {kStlr, kLdr};
++  static uint32_t both[] = {kStlr, kLdar};
++  const HostCode c_stlr = TranslateHeavy(stlr, stlr + 1), c_ldar = TranslateHeavy(ldar, ldar + 1);
++  const HostCode c_plain = TranslateHeavy(plain, plain + 2), c_both = TranslateHeavy(both, both + 2);
++  Vars v;
++  v.other = 41;
++  ThreadState state{};
++
++  SetUpRegs(&state, &v, 8, stlr);
++  TestingRunGeneratedCode(&state, c_stlr, ToGuestAddr(stlr + 1));
++  EXPECT_EQ(v.mine, 8u);
++  EXPECT_EQ(state.release_pending, 1u);
++  SetUpRegs(&state, &v, 0, ldar);
++  TestingRunGeneratedCode(&state, c_ldar, ToGuestAddr(ldar + 1));
++  EXPECT_EQ(state.cpu.x[2], 41u);
++  EXPECT_EQ(state.release_pending, 0u);
++  TestingRunGeneratedCode(&state, c_ldar, ToGuestAddr(ldar + 1));
++  EXPECT_EQ(state.release_pending, 0u) << "clear stays clear";
++
++  SetUpRegs(&state, &v, 9, plain);
++  TestingRunGeneratedCode(&state, c_plain, ToGuestAddr(plain + 2));
++  EXPECT_EQ(state.cpu.x[2], 41u);
++  EXPECT_EQ(state.release_pending, 1u) << "a plain LDR leaves the release pending";
++  SetUpRegs(&state, &v, 10, both);
++  TestingRunGeneratedCode(&state, c_both, ToGuestAddr(both + 2));
++  EXPECT_EQ(v.mine, 10u);
++  EXPECT_EQ(state.cpu.x[2], 41u);
++  EXPECT_EQ(state.release_pending, 0u);
++
++  // A lite or interpreted STLR before a heavy LDAR: the flag is the same field.
++  static uint32_t code[] = {kStlr};
++  SetUpRegs(&state, &v, 11, code);
++  InterpretInsn(&state);
++  EXPECT_EQ(state.release_pending, 1u);
++  SetUpRegs(&state, &v, 0, ldar);
++  TestingRunGeneratedCode(&state, c_ldar, ToGuestAddr(ldar + 1));
++  EXPECT_EQ(state.release_pending, 0u);
++}
++
++constexpr uint64_t kRounds = 100'000;
++
++// head: [from, split), tail: [split, to) (split == to: one part); each heavy or interpreted.
++uint64_t Litmus(const uint32_t* from, const uint32_t* split, const uint32_t* to, bool head_interp, bool tail_interp) {
++  TranslationCache* cache = TranslationCache::GetInstance();
++  const bool two = split != to;
++  const HostCode head = head_interp ? nullptr : TranslateHeavy(from, split);
++  const HostCode tail = (!two || tail_interp) ? nullptr : TranslateHeavy(split, to);
++  cache->SetStop(ToGuestAddr(split));
++  if (two) cache->SetStop(ToGuestAddr(to));
++  auto part = [](ThreadState* state, HostCode c, const uint32_t* end) {
++    if (c == nullptr) {
++      while (state->cpu.insn_addr != ToGuestAddr(end)) InterpretInsn(state);
++    } else {
++      berberis_RunGeneratedCode(state, c);
++    }
++  };
++  auto run = [&](ThreadState* state) {
++    state->cpu.insn_addr = ToGuestAddr(from);
++    part(state, head, split);
++    if (two) part(state, tail, to);
++  };
++  const uint64_t n = RunStoreBufferingLitmus(kRounds, run, run);
++  cache->TestingClearStop(ToGuestAddr(split));
++  if (two) cache->TestingClearStop(ToGuestAddr(to));
++  return n;
++}
++
++TEST(HeavyStlrLazy, StoreBufferingLitmusForbiddenInOneRegion) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus(code, code + 2, code + 2, false, false), 0u);
++}
++
++TEST(HeavyStlrLazy, StoreBufferingLitmusForbiddenAcrossTwoRegions) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus(code, code + 1, code + 2, false, false), 0u);
++}
++
++TEST(HeavyStlrLazy, StoreBufferingLitmusForbiddenInterpreterStoreHeavyLoad) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus(code, code + 1, code + 2, true, false), 0u);
++}
++
++TEST(HeavyStlrLazy, StoreBufferingLitmusForbiddenHeavyStoreInterpreterLoad) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus(code, code + 1, code + 2, false, true), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 00db6720..f51a5b8f 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -43,6 +43,7 @@
+ #include "berberis/kernel_api/run_guest_syscall.h"
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0084)
+ #include "berberis/runtime_primitives/interpret_helpers.h"
++#include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "berberis/runtime_library/runtime_library.h"
+ 
+ namespace berberis {
+@@ -4135,6 +4136,13 @@ class Interpreter {
+     // Atomic ops use __atomic builtins which handle their own faults via
+     // the registered FaultyLoad/FaultyStore recovery code addresses.
+ 
++    // apklayer patch (0304): an acquire load after a release store of this thread (any tier) that is not fenced yet: fence first.
++    if (args.acquire && (args.op == Decoder::AtomicOp::kLdar || args.op == Decoder::AtomicOp::kLdxr || args.op == Decoder::AtomicOp::kLdxp) &&
++        StlrLazyEnabled() && __atomic_load_n(&state_->release_pending, __ATOMIC_RELAXED) != 0) {
++      std::atomic_thread_fence(std::memory_order_seq_cst);
++      __atomic_store_n(&state_->release_pending, uint8_t{0}, __ATOMIC_RELAXED);
++    }
++
+     switch (args.op) {
+       case Decoder::AtomicOp::kLdxr:
+       case Decoder::AtomicOp::kLdar: {
+@@ -4194,6 +4202,17 @@ class Interpreter {
+ 
+       case Decoder::AtomicOp::kStlr: {
+         uint64_t val = (args.rt < 31) ? state_->cpu.x[args.rt] : 0;
++        // apklayer patch (0304): mark the release pending (before the store) and store with release order only; the next acquire load fences.
++        if (StlrLazyEnabled()) {
++          __atomic_store_n(&state_->release_pending, uint8_t{1}, __ATOMIC_RELAXED);
++          switch (args.size) {
++            case 0: __atomic_store_n(static_cast<uint8_t*>(host_addr), static_cast<uint8_t>(val), __ATOMIC_RELEASE); break;
++            case 1: __atomic_store_n(static_cast<uint16_t*>(host_addr), static_cast<uint16_t>(val), __ATOMIC_RELEASE); break;
++            case 2: __atomic_store_n(static_cast<uint32_t*>(host_addr), static_cast<uint32_t>(val), __ATOMIC_RELEASE); break;
++            case 3: __atomic_store_n(static_cast<uint64_t*>(host_addr), val, __ATOMIC_RELEASE); break;
++          }
++          break;
++        }
+         switch (args.size) {
+           case 0: AtomicStore<uint8_t>(host_addr, val); break;
+           case 1: AtomicStore<uint16_t>(host_addr, val); break;
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 721615ca..629a3568 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -122,6 +122,7 @@ cc_test_library {
+         "arm64_to_x86_64/lite_stub_dedup_tests.cc",  // apklayer patch (0167)
+         "arm64_to_x86_64/lite_mem_hints_tests.cc",  // apklayer patch (0175)
+         "arm64_to_x86_64/lite_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
++        "arm64_to_x86_64/lite_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "arm64_to_x86_64/lite_translate_region_coalesce_tests.cc",  // apklayer patch (0177)
+         "arm64_to_x86_64/lite_translate_region_gp_plan_tests.cc",  // apklayer patch (0178)
+         "arm64_to_x86_64/lite_translate_region_compact_exit_tests.cc",  // apklayer patch (0181)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+index 99eedcf1..d81ee429 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_bench_tests.cc
+@@ -18,6 +18,7 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ #include "lite_atomics.h"
+@@ -186,3 +187,59 @@ TEST(Arm64LiteBench, DISABLED_FcmpFlags) {
+ }  // namespace
+ 
+ }  // namespace berberis
++
++namespace berberis {
++
++namespace {
++
++// apklayer patch (0304): STLR without a fence. Each loop with the lazy scheme on and off (BERBERIS_STLR_LAZY); ns per iteration.
++// stlr w1,[x0] = 889ffc01, ldar w2,[x4] = 88dffc82, ldr w2,[x4] = b9400082 (x3 is the loop counter); cbnz x3 back 2/3 words = b5ffffc3 / b5ffffa3.
++void TimeLazy(const char* name, const std::vector<uint32_t>& code) {
++  for (bool on : {false, true}) {
++    const int saved = StlrLazyTestOverride();
++    StlrLazyTestOverride() = on ? 1 : 0;
++    alignas(64) static uint32_t mine[16], other[16];
++    ThreadState state{};
++    state.cpu.x[0] = ToGuestAddr(mine);
++    state.cpu.x[1] = 1;
++    state.cpu.x[4] = ToGuestAddr(other);
++    const double ns = TimeLoop(code, &state);
++    StlrLazyTestOverride() = saved;
++    printf("%s, stlr lazy %s: %.2f ns/iter\n", name, on ? "on " : "off", ns);
++  }
++}
++
++TEST(Arm64LiteBench, DISABLED_StlrLazyLoops) {
++  TimeLazy("stlr loop", {0x889ffc01, kSubX3, 0xb5ffffc3});
++  TimeLazy("stlr + ldr loop", {0x889ffc01, 0xb9400082, kSubX3, 0xb5ffffa3});
++  TimeLazy("stlr + ldar loop (fence needed)", {0x889ffc01, 0x88dffc82, kSubX3, 0xb5ffffa3});
++  TimeLazy("ldar loop", {0x88dffc82, kSubX3, 0xb5ffffc3});
++}
++
++// The refcount release and try-lock/unlock sequences of the LL/SC benchmarks (fusion as default), lazy on and off; then the unlock alone
++// (stlr wzr) and a spin-lock pair (ldaxr/cbnz/stxr/cbnz + stlr) entered kRuns times.
++TEST(Arm64LiteBench, DISABLED_StlrLazyAtomics) {
++  const std::vector<std::pair<const char*, std::vector<uint32_t>>> cases = {
++      {"llsc subs release (ldaxr;subs;stlxr;cbnz)", {0x885ffc08, 0x71000509, 0x880afc09, 0x35ffffaa}},
++      {"try-lock + stlr unlock", {0x885ffc08, 0x35000068, 0x880a7c02, 0x35ffffaa, 0x889ffc1f}},
++      {"stlr unlock alone", {0x889ffc1f}},
++  };
++  for (const auto& [name, code] : cases) {
++    for (bool on : {false, true}) {
++      const int saved = StlrLazyTestOverride();
++      StlrLazyTestOverride() = on ? 1 : 0;
++      alignas(8) static uint32_t mem;
++      mem = (code.size() == 4) ? 0x7fffffff : 0;
++      ThreadState state{};
++      state.cpu.x[0] = ToGuestAddr(&mem);
++      state.cpu.x[2] = 1;
++      const double ns = TimeRuns(code, &state, ToGuestAddr(code.data()) + 4 * code.size());
++      StlrLazyTestOverride() = saved;
++      printf("%s, stlr lazy %s: %.2f ns/run\n", name, on ? "on " : "off", ns);
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stlr_lazy_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stlr_lazy_tests.cc
+new file mode 100644
+index 00000000..59f41ae4
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_stlr_lazy_tests.cc
+@@ -0,0 +1,351 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0304): STLR without a fence (runtime_primitives/release_pending.h) in the lite tier and the interpreter: the emitted
++// fences, the flag in ThreadState, and the store-buffering litmus test across tiers and region boundaries (the heavy tier: frontend_tests.cc).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/release_pending.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/sb_litmus.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++// Encodings (llvm-mc): x0 = own variable, x1 = value, x3 = other variable, x2 = loaded value.
++constexpr uint32_t kStlr = 0xc89ffc01;   // stlr x1, [x0]
++constexpr uint32_t kLdar = 0xc8dffc62;   // ldar x2, [x3]
++constexpr uint32_t kLdaxr = 0xc85ffc62;  // ldaxr x2, [x3]
++constexpr uint32_t kLdxr = 0xc85f7c62;   // ldxr x2, [x3]
++constexpr uint32_t kStr = 0xf9000001;    // str x1, [x0]
++constexpr uint32_t kLdr = 0xf9400062;    // ldr x2, [x3]
++constexpr uint32_t kDmbIsh = 0xd5033bbf;
++
++struct LazyScope {
++  int saved = StlrLazyTestOverride();
++  explicit LazyScope(bool on) { StlrLazyTestOverride() = on ? 1 : 0; }
++  ~LazyScope() { StlrLazyTestOverride() = saved; }
++};
++
++// Translates code[from, to) as one lite region (the code array must outlive the result).
++HostCode TranslateLite(const uint32_t* from, const uint32_t* to, std::string* text = nullptr) {
++  const GuestAddr start = ToGuestAddr(from), end = ToGuestAddr(to);
++  MachineCode mc;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  EXPECT_TRUE(ok);
++  EXPECT_EQ(stop, end);
++  if (text != nullptr) mc.AsString(text, InstructionSize::OneByte);
++  return AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++}
++
++size_t Count(const std::string& s, const char* lower, const char* upper) {
++  size_t n = 0;
++  for (const char* pat : {lower, upper}) {
++    for (size_t pos = 0; (pos = s.find(pat, pos)) != std::string::npos; pos += 3) n++;
++  }
++  return n;
++}
++
++// Locked fences (LOCK NOTL [rbp + disp32] = f0 f7 95) in the region of `insns`.
++size_t Fences(std::vector<uint32_t> insns) {
++  static uint32_t code[8];
++  for (size_t i = 0; i < insns.size(); i++) code[i] = insns[i];
++  std::string text;
++  TranslateLite(code, code + insns.size(), &text);
++  return Count(text, "f0 f7 95", "F0 F7 95");
++}
++
++TEST(LiteStlrLazy, FencesMoveFromTheStoreToTheAcquireLoad) {
++  if (!LiteTsoFenceEnabled()) GTEST_SKIP() << "counts locked fences";
++  {
++    LazyScope on(true);
++    EXPECT_EQ(Fences({kStlr}), 0u) << "STLR alone: flag and plain store";
++    EXPECT_EQ(Fences({kStlr, kStlr}), 0u);
++    EXPECT_EQ(Fences({kLdar}), 1u) << "LDAR at the region start: the conditional fence";
++    EXPECT_EQ(Fences({kLdar, kLdar}), 1u) << "the second LDAR knows the flag is clear";
++    EXPECT_EQ(Fences({kStlr, kLdar}), 1u) << "STLR then LDAR in one region: one unconditional fence";
++    EXPECT_EQ(Fences({kStlr, kLdar, kLdar}), 1u);
++    EXPECT_EQ(Fences({kLdar, kStlr, kLdar}), 2u);
++    EXPECT_EQ(Fences({kStlr, kDmbIsh, kLdar}), 1u) << "the DMB fences and clears; the LDAR after it needs nothing";
++    EXPECT_EQ(Fences({kStlr, kLdr}), 0u) << "a plain load is not ordered after STLR on arm64 either";
++    EXPECT_EQ(Fences({kLdxr}), 0u) << "LDXR is not an acquire load";
++    EXPECT_EQ(Fences({kLdaxr}), 1u) << "LDAXR is";
++  }
++  {
++    LazyScope off(false);
++    EXPECT_EQ(Fences({kStlr}), 1u) << "off: the fence after every STLR";
++    EXPECT_EQ(Fences({kStlr, kStlr}), 2u);
++    EXPECT_EQ(Fences({kLdar}), 0u) << "off: LDAR is a plain load";
++  }
++}
++
++struct alignas(64) Vars {
++  uint64_t mine = 0;
++  uint64_t other = 0;
++};
++
++void SetUpRegs(ThreadState* state, Vars* v, uint64_t value, GuestAddr pc) {
++  state->cpu.x[0] = ToGuestAddr(&v->mine);
++  state->cpu.x[1] = value;
++  state->cpu.x[2] = 0;
++  state->cpu.x[3] = ToGuestAddr(&v->other);
++  state->cpu.insn_addr = pc;
++}
++
++TEST(LiteStlrLazy, FlagIsSetByTheStoreAndClearedByTheAcquireLoad) {
++  LazyScope on(true);
++  static uint32_t stlr[] = {kStlr};
++  static uint32_t ldar[] = {kLdar};
++  static uint32_t both[] = {kStlr, kLdar};
++  static uint32_t plain[] = {kStlr, kLdr};
++  const HostCode c_stlr = TranslateLite(stlr, stlr + 1), c_ldar = TranslateLite(ldar, ldar + 1);
++  const HostCode c_both = TranslateLite(both, both + 2), c_plain = TranslateLite(plain, plain + 2);
++  Vars v;
++  v.other = 77;
++  ThreadState state{};
++
++  SetUpRegs(&state, &v, 5, ToGuestAddr(stlr));
++  TestingRunGeneratedCode(&state, c_stlr, ToGuestAddr(stlr + 1));
++  EXPECT_EQ(v.mine, 5u);
++  EXPECT_EQ(state.release_pending, 1u);
++
++  SetUpRegs(&state, &v, 0, ToGuestAddr(ldar));
++  TestingRunGeneratedCode(&state, c_ldar, ToGuestAddr(ldar + 1));
++  EXPECT_EQ(state.cpu.x[2], 77u);
++  EXPECT_EQ(state.release_pending, 0u) << "the LDAR in the next region fenced and cleared";
++  TestingRunGeneratedCode(&state, c_ldar, ToGuestAddr(ldar + 1));
++  EXPECT_EQ(state.release_pending, 0u);
++
++  SetUpRegs(&state, &v, 6, ToGuestAddr(both));
++  TestingRunGeneratedCode(&state, c_both, ToGuestAddr(both + 2));
++  EXPECT_EQ(v.mine, 6u);
++  EXPECT_EQ(state.cpu.x[2], 77u);
++  EXPECT_EQ(state.release_pending, 0u);
++
++  SetUpRegs(&state, &v, 7, ToGuestAddr(plain));
++  TestingRunGeneratedCode(&state, c_plain, ToGuestAddr(plain + 2));
++  EXPECT_EQ(state.cpu.x[2], 77u);
++  EXPECT_EQ(state.release_pending, 1u) << "a plain LDR leaves the release pending";
++}
++
++TEST(LiteStlrLazy, InterpreterSetsAndChecksTheSameFlag) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdr, kLdxr, kLdaxr, kStlr, kLdar};
++  Vars v;
++  v.other = 9;
++  ThreadState state{};
++  SetUpRegs(&state, &v, 3, ToGuestAddr(code));
++  InterpretInsn(&state);  // stlr
++  EXPECT_EQ(v.mine, 3u);
++  EXPECT_EQ(state.release_pending, 1u);
++  InterpretInsn(&state);  // ldr
++  EXPECT_EQ(state.release_pending, 1u);
++  InterpretInsn(&state);  // ldxr
++  EXPECT_EQ(state.release_pending, 1u) << "LDXR is not an acquire load";
++  InterpretInsn(&state);  // ldaxr
++  EXPECT_EQ(state.cpu.x[2], 9u);
++  EXPECT_EQ(state.release_pending, 0u);
++  InterpretInsn(&state);  // stlr
++  EXPECT_EQ(state.release_pending, 1u);
++  InterpretInsn(&state);  // ldar
++  EXPECT_EQ(state.release_pending, 0u);
++  {
++    LazyScope off(false);
++    SetUpRegs(&state, &v, 4, ToGuestAddr(code));
++    InterpretInsn(&state);
++    EXPECT_EQ(state.release_pending, 0u) << "off: STLR fences itself, no flag";
++  }
++}
++
++// In-region loops (x5 counts down): the loop head knows the flag only when the back edge leaves it clear (EmitLoopHead / ExitRegionOrLoop).
++TEST(LiteStlrLazy, InRegionLoops) {
++  LazyScope on(true);
++  constexpr uint32_t kSubX5 = 0xd10004a5;            // sub x5, x5, #1
++  constexpr uint32_t kCbnzX5Back2 = 0xb5ffffc5;      // cbnz x5, .-8
++  constexpr uint32_t kCbnzX5Back3 = 0xb5ffffa5;      // cbnz x5, .-12
++  static uint32_t ldar_loop[] = {kLdar, kSubX5, kCbnzX5Back2};
++  static uint32_t stlr_loop[] = {kStlr, kSubX5, kCbnzX5Back2};
++  static uint32_t ldar_stlr_loop[] = {kLdar, kStlr, kSubX5, kCbnzX5Back3};
++  auto translate = [](const uint32_t* from, size_t n) {
++    const GuestAddr start = ToGuestAddr(from), end = start + 4 * n;
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &mc, LiteTranslateParams{.end_pc = end, .allow_dispatch = false, .allow_in_region_loops = true});
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(stop, end);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  };
++  Vars v;
++  v.other = 5;
++  ThreadState state{};
++  const HostCode c1 = translate(ldar_loop, 3), c2 = translate(stlr_loop, 3), c3 = translate(ldar_stlr_loop, 4);
++
++  SetUpRegs(&state, &v, 1, ToGuestAddr(ldar_loop));
++  state.cpu.x[5] = 1000;
++  state.release_pending = 1;
++  TestingRunGeneratedCode(&state, c1, ToGuestAddr(ldar_loop + 3));
++  EXPECT_EQ(state.cpu.x[5], 0u);
++  EXPECT_EQ(state.cpu.x[2], 5u);
++  EXPECT_EQ(state.release_pending, 0u) << "the check at the loop entry";
++
++  SetUpRegs(&state, &v, 2, ToGuestAddr(stlr_loop));
++  state.cpu.x[5] = 1000;
++  TestingRunGeneratedCode(&state, c2, ToGuestAddr(stlr_loop + 3));
++  EXPECT_EQ(v.mine, 2u);
++  EXPECT_EQ(state.release_pending, 1u);
++
++  SetUpRegs(&state, &v, 3, ToGuestAddr(ldar_stlr_loop));
++  state.cpu.x[5] = 1000;
++  state.release_pending = 0;
++  TestingRunGeneratedCode(&state, c3, ToGuestAddr(ldar_stlr_loop + 4));
++  EXPECT_EQ(state.cpu.x[5], 0u);
++  EXPECT_EQ(v.mine, 3u);
++  EXPECT_EQ(state.release_pending, 1u) << "the last STLR is pending; the LDAR of every later iteration checked";
++}
++
++// The flag's references (cmp / mov byte [rbp + disp32]) in an in-region loop: the LDAR loop checks once, at the loop head, not per iteration.
++TEST(LiteStlrLazy, InRegionLdarLoopChecksAtTheHeadOnly) {
++  LazyScope on(true);
++  static uint32_t ldar_loop[] = {kLdar, 0xd10004a5 /* sub x5, x5, #1 */, 0xb5ffffc5 /* cbnz x5, .-8 */};
++  static uint32_t ldar_stlr_loop[] = {kLdar, kStlr, 0xd10004a5, 0xb5ffffa5 /* cbnz x5, .-12 */};
++  const uint32_t off = static_cast<uint32_t>(offsetof(ThreadState, release_pending));
++  char pat[1][16];
++  snprintf(pat[0], sizeof(pat[0]), "%02x %02x %02x %02x", off & 0xff, (off >> 8) & 0xff, (off >> 16) & 0xff, off >> 24);  // AsString: lower case
++  std::string last;
++  auto refs = [&](const uint32_t* from, size_t n) {
++    MachineCode mc;
++    auto [ok, stop] = TryLiteTranslateRegion(
++        ToGuestAddr(from), &mc, LiteTranslateParams{.end_pc = ToGuestAddr(from + n), .allow_dispatch = false, .allow_in_region_loops = true});
++    EXPECT_TRUE(ok);
++    std::string text;
++    mc.AsString(&text, InstructionSize::OneByte);
++    last = text;
++    size_t count = 0;
++    for (const char* p : pat) {
++      for (size_t pos = 0; (pos = text.find(p, pos)) != std::string::npos; pos += 3) count++;
++    }
++    return count;
++  };
++  EXPECT_EQ(refs(ldar_loop, 3), 2u) << "cmp + mov at the loop head\n" << last;
++  EXPECT_GE(refs(ldar_stlr_loop, 4), 3u) << "the STLR's mark and the LDAR's check in the body";
++}
++
++constexpr uint64_t kRounds = 100'000;
++
++// Runs guest code [from, to) split at `split` (split == to: one part): each part as one lite region or in the interpreter. Both threads run
++// the same host code with their own ThreadState.
++struct Side {
++  const uint32_t* from;
++  const uint32_t* split;
++  const uint32_t* to;
++  bool head_interp = false;
++  bool tail_interp = false;
++};
++
++uint64_t Litmus(const Side& side) {
++  TranslationCache* cache = TranslationCache::GetInstance();
++  const bool two = side.split != side.to;
++  const HostCode head = side.head_interp ? nullptr : TranslateLite(side.from, side.split);
++  const HostCode tail = (!two || side.tail_interp) ? nullptr : TranslateLite(side.split, side.to);
++  cache->SetStop(ToGuestAddr(side.split));
++  if (two) cache->SetStop(ToGuestAddr(side.to));
++  auto part = [](ThreadState* state, HostCode code, const uint32_t* end) {
++    if (code == nullptr) {
++      while (state->cpu.insn_addr != ToGuestAddr(end)) InterpretInsn(state);
++    } else {
++      berberis_RunGeneratedCode(state, code);
++    }
++  };
++  auto run = [&](ThreadState* state) {
++    state->cpu.insn_addr = ToGuestAddr(side.from);
++    part(state, head, side.split);
++    if (two) part(state, tail, side.to);
++  };
++  const uint64_t both_missed = RunStoreBufferingLitmus(kRounds, run, run);
++  cache->TestingClearStop(ToGuestAddr(side.split));
++  if (two) cache->TestingClearStop(ToGuestAddr(side.to));
++  return both_missed;
++}
++
++// The harness sees store buffering at all: plain STR/LDR (allowed to reorder) usually shows the forbidden-for-STLR outcome. Not asserted
++// (it needs both threads on two cores at the same time); printed so a run on an idle host shows the test is sensitive.
++TEST(LiteStlrLazy, StoreBufferingLitmusPlainAccessesShowTheReordering) {
++  static uint32_t code[] = {kStr, kLdr};
++  const uint64_t n = Litmus({code, code + 2, code + 2});
++  printf("SB litmus, plain STR/LDR (allowed): %llu of %llu rounds both missed\n", static_cast<unsigned long long>(n),
++         static_cast<unsigned long long>(kRounds));
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenInOneRegion) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 2, code + 2}), 0u);
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenAcrossTwoRegions) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 1, code + 2}), 0u) << "STLR region exits, the LDAR region checks the flag";
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenWithLdaxr) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdaxr};
++  EXPECT_EQ(Litmus({code, code + 1, code + 2}), 0u);
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenLiteStoreInterpreterLoad) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 1, code + 2, /*head_interp=*/false, /*tail_interp=*/true}), 0u);
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenInterpreterStoreLiteLoad) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 1, code + 2, /*head_interp=*/true, /*tail_interp=*/false}), 0u);
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenInTheInterpreter) {
++  LazyScope on(true);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 2, code + 2, /*head_interp=*/true}), 0u);
++}
++
++TEST(LiteStlrLazy, StoreBufferingLitmusForbiddenWithTheSwitchOff) {
++  LazyScope off(false);
++  static uint32_t code[] = {kStlr, kLdar};
++  EXPECT_EQ(Litmus({code, code + 1, code + 2}), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index e2a3f188..64bc2ab6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -42,6 +42,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "arm64_to_x86_64/lite_translator.h"  // apklayer patch (0131): SetNzcvFuseOverrideForTesting (UNVERIFIED include path)
+ #include "arm64_to_x86_64/allocator.h"  // apklayer patch (0115): Allocator, LiteTbiRegMode (UNVERIFIED include path)
+@@ -614,6 +615,10 @@ TEST_F(Arm64LiteTranslateRegionTest, StructuredLoadStoreInterpreterVsExpected) {
+ // store-only DMB (ISHST) needs none (x86 gives StoreStore for free). Dropping the
+ // fence caused flaky, timing/GPU-dependent lock-free corruption (Helium glyphs).
+ TEST_F(Arm64LiteTranslateRegionTest, StoreLoadBarrierEmitsMfence) {
++  // apklayer patch (0304): these are the fences of the old STLR lowering (a fence after every STLR, plain LDAR); the lazy scheme has its own
++  // tests (lite_stlr_lazy_tests.cc).
++  const int saved_lazy = StlrLazyTestOverride();
++  StlrLazyTestOverride() = 0;
+   auto region_bytes = [&](uint32_t insn) -> std::string {
+     static uint32_t code[1];
+     code[0] = insn;
+@@ -680,6 +685,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StoreLoadBarrierEmitsMfence) {
+   EXPECT_FALSE(has_lock_notl(region_bytes(0xd5033abf))) << "DMB ISHST (store-only) needs no fence";
+   EXPECT_FALSE(has_mfence(region_bytes(0xd5033abf)));
+   EXPECT_FALSE(has_lock_notl(region_bytes(0x88dffc01))) << "LDAR needs no fence (x86 acquire is free)";
++  StlrLazyTestOverride() = saved_lazy;
+ }
+ 
+ // apklayer patch (0126): LL/SC read-modify-write loops (ldxr; alu; stxr; cbnz and ldxr; stxr; cbnz) are fused into one locked instruction
+@@ -1335,6 +1341,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsNolockMatchesAndShrinks) {
+ // apklayer patch (0215): a DMB right after a fused atomic that ran a locked instruction is redundant (no store in between); after the silent
+ // path (no locked instruction) and after the unfused emulation it is kept.
+ TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsElideTheFollowingDmb) {
++  // apklayer patch (0304): counts the fences of the fused sequences only, not the acquire check of the LDAXR at the region start.
++  const int saved_lazy = StlrLazyTestOverride();
++  StlrLazyTestOverride() = 0;
+   auto count_fences = [&](std::vector<uint32_t> insns) {
+     static uint32_t code[8];
+     for (size_t i = 0; i < insns.size(); i++) code[i] = insns[i];
+@@ -1375,6 +1384,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FusedAtomicsElideTheFollowingDmb) {
+     const std::vector<uint32_t> add_no_branch(add_loop.begin(), add_loop.end() - 1);
+     EXPECT_EQ(count_fences(with_dmb(add_no_branch)), 1u) << "unfused emulation keeps the fence";
+   }
++  StlrLazyTestOverride() = saved_lazy;
+ }
+ 
+ // The recognizer: exactly the shapes whose fused outcome equals the loop's.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index a0812eb3..7b4ebadf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -856,6 +856,13 @@ bool LiteTranslator::EmitChainableExit(GuestAddr target, uint16_t facts, bool ch
+ 
+ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+   CHECK(loop_head_ == nullptr);
++  // apklayer patch (0304): the first pass ended (= left its back edge) with no release store pending: check the flag once per entry, here, and
++  // start the loop body knowing it clear, so an acquire load in the body needs no check per iteration (a back edge that is not clear in this pass
++  // checks before it jumps, ExitRegionOrLoop). A loop that ends with an STLR pending keeps the per-load check instead of a fence per iteration.
++  if (state.release_clear && stlr_lazy_) {
++    EmitAcquireCheck();
++    loop_head_release_clear_ = true;
++  }
+   for (unsigned i = 0; i < kNumSlots; i++) {
+     if (!state.mapped[i]) {
+       continue;
+@@ -888,6 +895,7 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+   if (params_.allow_in_region_loops && target == start_pc_ && !crossed_call_) {  // apklayer patch (r9 blcont): no loop across an inlined call
+     saw_self_back_edge_ = true;
+     NoteSimdBackEdge();  // apklayer patch (xmmloop)
++    if (release_state_ != kReleaseClear) back_edge_release_clear_ = false;  // apklayer patch (0304): read by CaptureLoopEntryState
+     if (loop_head_ != nullptr && !mapped_after_loop_head_) {
+       // apklayer patch (0125, xmmloop): the mapped SIMD registers get the state the loop head assumes. This changes no translation state;
+       // the exit below stores the dirty ones on the signal path.
+@@ -914,6 +922,8 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+           as_.Jcc(Condition::kGreater, *leave);
+         }
+       }
++      // apklayer patch (0304): the loop head assumes the flag clear: this back edge makes it so first (EFLAGS are clobbered below anyway).
++      if (loop_head_release_clear_ && release_state_ != kReleaseClear) EmitReleaseCheckCode(release_state_ == kReleasePending);
+       const int32_t offset = offsetof(ThreadState, pending_signals_status);
+       as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+       as_.Jcc(Condition::kNotEqual, *loop_head_);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 3bdbec25..4ec9810f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -51,6 +51,7 @@
+ #include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (0164, perf): generation of the PLT probe memo
+ #include "berberis/runtime_library/runtime_library.h"  // apklayer patch (0211): InvalidateGuestCodeRange
+ #include "berberis/runtime_primitives/exclusive_epoch.h"  // apklayer patch (0084)
++#include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "lite_atomics.h"  // apklayer patch (0126)
+ #include "lite_stub_dedup.h"  // apklayer patch (0167)
+ #include "berberis/runtime_primitives/platform.h"
+@@ -780,6 +781,7 @@ class LiteTranslator {
+     bool fp_dirty = false;
+     uint32_t simd_valid = 0;  // apklayer patch (xmmloop): the mapped vector registers the back edge keeps in their XMM registers
+     uint32_t simd_dirty = 0;  // apklayer patch (xmmloop): those among them that ThreadState may lag behind at the loop head
++    bool release_clear = false;  // apklayer patch (0304): the back edge leaves no release store pending (see EmitLoopHead)
+   };
+ 
+   [[nodiscard]] bool saw_self_back_edge() const { return saw_self_back_edge_; }
+@@ -793,6 +795,7 @@ class LiteTranslator {
+     state.fp_dirty = fp_dirty_;
+     state.simd_valid = back_edge_simd_valid_;  // apklayer patch (xmmloop)
+     state.simd_dirty = back_edge_simd_dirty_;
++    state.release_clear = stlr_lazy_ && saw_self_back_edge_ && back_edge_release_clear_;  // apklayer patch (0304): every back edge left it clear
+     return state;
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
+index 286c66f8..d984c7e8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_inline_cont.inc
+@@ -63,6 +63,7 @@ void LiteTranslator::ResetStateAfterCall() {
+   for (unsigned i = 0; i < kNumSlots; i++) KillConst(i);  // constants, lazy constants, known bits, provenance, TBI copy, memory facts of the slot
+   for (MemFact& f : mem_facts_) f = MemFact();
+   fence_clean_ = false;
++  release_state_ = kReleaseUnknown;  // apklayer patch (0304): the callee may have left a release store pending (or cleared the flag)
+   known_const_ = KnownConst();
+   pending_const_ = KnownConst();
+   nzcv_known_pc_ = ~GuestAddr{0};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index b8220b60..bc7c7f6b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -767,6 +767,12 @@
+     // lazy TBI scheme like LDR/STR (ApplyTbiUnlessSp: no mov + and for a base that is SP-derived, provably untagged or never seen tagged at this pc;
+     // LiteTbiInsnUsesTaggedBase accepts their encodings, so a tagged pointer still gets the fix-up and a masked retranslation). The read-modify-write
+     // and exclusive operations keep the mask (ApplyTbi: a fresh temporary they may clobber). Off: BERBERIS_LITE_LDAR_LAZY=off (berberis.lite_ldar_lazy=off).
++    // apklayer patch (0304): an acquire load (LDAR, LDAXR, LDAXP, also as the first word of a fused LL/SC sequence, whose pre-check and
++    // busy paths load without a locked instruction) first orders a pending release store of this thread (EmitAcquireCheck).
++    if (stlr_lazy_ && args.acquire &&
++        (args.op == Decoder::AtomicOp::kLdar || args.op == Decoder::AtomicOp::kLdxr || args.op == Decoder::AtomicOp::kLdxp)) {
++      EmitAcquireCheck();
++    }
+     base = (LdarLazyEnabled() && (args.op == Decoder::AtomicOp::kLdar || args.op == Decoder::AtomicOp::kStlr)) ? ApplyTbiUnlessSp(base) : ApplyTbi(base);
+     auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+     Assembler::Operand mem{.base = base, .disp = 0};
+@@ -789,6 +795,11 @@
+         Register data = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
+         if (!success()) return;
+         if (args.rt >= 31) as_.Xorl(data, data);
++        if (stlr_lazy_) {  // apklayer patch (0304): flag first, then the plain store; the next acquire load fences
++          EmitStoreReleaseMark();
++          StoreUntagged(lss, base, 0, data);
++          break;
++        }
+         StoreUntagged(lss, base, 0, data);
+         EmitFullFence(/* store_just_emitted */ true);  // apklayer patch (0075), (0136)
+         break;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index b4b14a88..7d7ca72a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -2520,12 +2520,56 @@
+   // already given. store_just_emitted (STLR) always fences: its own store is not noted yet as dirty-then-fenced.
+   void EmitFullFence(bool store_just_emitted) {
+     if (tso_fence_ && fence_clean_ && !store_just_emitted) return;
++    EmitFenceInsn();
++    fence_clean_ = tso_fence_;
++    // apklayer patch (0304): a fence orders every earlier release store: clear the flag (once per straight-line stretch).
++    if (stlr_lazy_ && release_state_ != kReleaseClear) {
++      as_.Movb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, release_pending))}, int8_t{0});
++      release_state_ = kReleaseClear;
++    }
++  }
++
++  void EmitFenceInsn() {
+     if (tso_fence_ || host_platform::kIsAuthenticAMD) {
+       as_.LockNotl({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, barrier_scratch))});
+     } else {
+       as_.Mfence();
+     }
+-    fence_clean_ = tso_fence_;
++  }
++
++  // apklayer patch (0304): STLR without a fence (runtime_primitives/release_pending.h). release_state_ is what the code emitted so far knows
++  // about ThreadState::release_pending on this straight-line path: kReleaseUnknown at the region start, at a join (JoinAtInsn) and after a
++  // call (ResetStateAfterCall), the same points where fence_clean_ is reset; kReleasePending after an STLR (the flag is set, the store not
++  // fenced); kReleaseClear after a fence that cleared the flag or a check. An acquire load emits nothing when clear, the fence when pending,
++  // and when unknown:  cmp byte [rbp + release_pending], 0 ; je 1f ; <fence> ; mov byte [rbp + release_pending], 0 ; 1:
++  // (EFLAGS are free here: the driver flushed pending NZCV before the instruction, an acquire load does not consume flags).
++  void EmitStoreReleaseMark() {
++    if (release_state_ == kReleasePending) return;  // set by an earlier STLR of this stretch, no fence since
++    as_.Movb({.base = Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, release_pending))}, int8_t{1});
++    release_state_ = kReleasePending;
++  }
++
++  void EmitAcquireCheck() {
++    if (release_state_ == kReleaseClear) return;
++    if (release_state_ == kReleasePending) {
++      EmitFullFence(/* store_just_emitted */ true);  // clears the flag, release_state_ = kReleaseClear
++      return;
++    }
++    EmitReleaseCheckCode(/* pending */ false);
++    release_state_ = kReleaseClear;
++  }
++
++  // The code of the check alone (no state change: also for one path only, the loop back edge). pending: the flag is known set, fence at once.
++  void EmitReleaseCheckCode(bool pending) {
++    const int32_t off = static_cast<int32_t>(offsetof(ThreadState, release_pending));
++    AssemblerBase::Label* done = pending ? nullptr : as_.MakeLabel();
++    if (!pending) {
++      as_.Cmpb({.base = Assembler::rbp, .disp = off}, int8_t{0});
++      as_.Jcc(Condition::kEqual, *done);
++    }
++    EmitFenceInsn();
++    as_.Movb({.base = Assembler::rbp, .disp = off}, int8_t{0});
++    if (!pending) as_.Bind(done);
+   }
+ 
+   // apklayer patch (0136): called by the region loop with every guest instruction word before it is translated. Everything that is not
+@@ -2541,6 +2585,11 @@
+ 
+   bool tso_fence_ = LiteTsoFenceEnabled();  // apklayer patch (0136)
+   bool fence_clean_ = false;                // apklayer patch (0136): no memory write translated since the last emitted fence
++  enum ReleaseState : uint8_t { kReleaseUnknown, kReleaseClear, kReleasePending };  // apklayer patch (0304)
++  bool stlr_lazy_ = StlrLazyEnabled();
++  ReleaseState release_state_ = kReleaseUnknown;
++  bool loop_head_release_clear_ = false;  // the in-region loop head was emitted knowing the flag clear (EmitLoopHead)
++  bool back_edge_release_clear_ = true;    // every back edge to the region start so far knew the flag clear (ExitRegionOrLoop)
+ 
+   // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
+   // address is only known at run time, so end the region here and let the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+index 7b4479ad..1ca7a2e0 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_join.inc
+@@ -128,6 +128,7 @@
+     // apklayer patch (0136 x 0135 fix): the edges arrive without the fence state of the path in between (a store before the branch, a DMB
+     // between the branch and the join that the edge skipped): a DMB at the join must not be elided as redundant.
+     fence_clean_ = false;
++    release_state_ = kReleaseUnknown;  // apklayer patch (0304): the edges may carry a pending release store
+     // apklayer patch (0144 x 0135 fix): the edges reach this instruction without the redundant-access facts of the path in between (the
+     // table is applied at every instruction boundary, so nothing is queued here): the join starts with an empty table.
+     for (MemFact& f : mem_facts_) f = MemFact();
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 98f84be5..c967b1ea 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -62,6 +62,11 @@ struct alignas(64) ThreadState {
+   // Private host word for the locked instruction used as a full memory fence.
+   alignas(8) uint32_t barrier_scratch = 0;
+ 
++  // apklayer patch (0304): 1 while a release store (STLR) of this thread may not be ordered before its later loads yet (no fence since it);
++  // every tier's acquire load fences and clears it (runtime_primitives/release_pending.h). It occupies the padding behind barrier_scratch:
++  // sizeof and every other offset are unchanged, so it is deliberately NOT in ThreadStateAbiHash (proxies built before it stay compatible).
++  uint8_t release_pending = 0;
++
+   // apklayer patch (0129): the lite tier's call/return shadow stack (see LiteTranslator::EmitNativeCallPrefix). It grows down from the end of
+   // lite_shadow; frames are 16 bytes {host continuation address, guest return pc}; lite_sdepth counts the bytes in use (0 = empty, multiple of 16).
+   // The kLiteShadowHeadroom bytes below the frames are never used by frames: a host signal arriving while rsp points into the stack lands there.
+@@ -112,6 +117,9 @@ static_assert(offsetof(ThreadState, residence) % 8 == 0 &&
+                   offsetof(ThreadState, barrier_scratch) >= offsetof(ThreadState, residence) + 8 &&
+                   offsetof(ThreadState, lite_sdepth) >= offsetof(ThreadState, barrier_scratch) + 8,
+               "the 8-byte stores to residence (Movq) stay inside the slot of residence: they must not reach lite_sdepth/lite_hsp");
++static_assert(offsetof(ThreadState, release_pending) >= offsetof(ThreadState, barrier_scratch) + sizeof(uint32_t) &&
++                  offsetof(ThreadState, release_pending) < offsetof(ThreadState, lite_sdepth),
++              "apklayer patch (0304): release_pending lives in the padding of barrier_scratch's slot (no other offset moves)");
+ static_assert(offsetof(ThreadState, lite_shadow) % 64 == 0 && sizeof(ThreadState::lite_shadow) % 64 == 0,
+               "shadow-stack frames never straddle a cache line");
+ static_assert(offsetof(ThreadState, lite_shadow) + sizeof(ThreadState::lite_shadow) + 63 >= sizeof(ThreadState) &&
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/release_pending.h b/runtime_primitives/include/berberis/runtime_primitives/release_pending.h
+new file mode 100644
+index 00000000..e3bbdd42
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/release_pending.h
+@@ -0,0 +1,45 @@
++// apklayer patch (0304): STLR without a fence ("store-release pending").
++//
++// arm64 STLR is a release store, and a release store followed in program order by an acquire load (LDAR, LDAXR, LDAXP; LDAPR is decoded as
++// LDAR) is ordered (RCsc). On x86-TSO a plain store already has release semantics and a plain load acquire semantics; the only order TSO
++// lacks is store -> later load, so the old lowering paid a full fence (LOCK NOT / MFENCE) after every STLR. Now the fence moves to the load
++// that needs it, and only when a release store may still sit in the store buffer:
++//   STLR:                      mov byte [state + release_pending], 1 ; plain store
++//   LDAR / LDAXR / LDAXP:      if (release_pending) { full fence ; release_pending = 0 } ; plain load
++// The flag lives in the guest thread's ThreadState, so a check in ANY tier (interpreter, lite, heavy) sees a pending STLR of ANY tier on the
++// same thread, also across region exits, dispatches, syscalls and signal handlers: none of them has to fence. The flag is set BEFORE the
++// store (an interruption between the two finds it already set) and cleared only right AFTER a fence, so "flag clear" always implies "no
++// unfenced release store of this thread". A stale set flag costs one fence at the next acquire load, nothing else.
++// Not covered (as before for the plain stores): host code reading guest memory with its own seq_cst loads, which on x86 are plain loads (the
++// C++ mapping puts the fence on the store side). Host code reached from the guest takes locks or locked instructions for shared state.
++// Other ordered instructions need nothing: STLXR/STLXP/CAS*/SWP*/LD<op>* are locked instructions (full barriers) in every tier, and a full
++// DMB/DSB fences (the lite tier also clears the flag there).
++// berberis.stlr_lazy=off (env BERBERIS_STLR_LAZY=off) restores the fence after every STLR and the plain acquire loads in all tiers. Read once
++// per process: code translated under one setting must never meet code of the other. Tests: StlrLazyTestOverride().
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_RELEASE_PENDING_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_RELEASE_PENDING_H_
++
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++inline int& StlrLazyTestOverride() {  // -1: follow the setting, 0: off, 1: on
++  static int value = -1;
++  return value;
++}
++
++inline bool StlrLazyEnabled() {
++  const int forced = StlrLazyTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_STLR_LAZY", "berberis.stlr_lazy");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_RELEASE_PENDING_H_
+diff --git a/test_utils/include/berberis/test_utils/sb_litmus.h b/test_utils/include/berberis/test_utils/sb_litmus.h
+new file mode 100644
+index 00000000..d92ca413
+--- /dev/null
++++ b/test_utils/include/berberis/test_utils/sb_litmus.h
+@@ -0,0 +1,79 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (0304): the store-buffering (SB, "Dekker") litmus test on two host threads running guest code.
++//   round i:  thread A: [x] = i ; r0 = [y]        thread B: [y] = i ; r1 = [x]
++// With STLR for the stores and LDAR for the loads arm64 forbids r0 < i && r1 < i (each load must see the other thread's store of this round
++// or the store comes later, never both missed); with plain STR/LDR (and on x86 with plain MOVs) the outcome is allowed and shows up often,
++// which tells that the harness can see it at all. The guest side gets x0 = its own variable, x1 = i, x3 = the other variable and must leave
++// the loaded value in x2. The rounds start together (a two-thread spin barrier with locked increments, which also orders the previous round).
++#ifndef BERBERIS_TEST_UTILS_SB_LITMUS_H_
++#define BERBERIS_TEST_UTILS_SB_LITMUS_H_
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <thread>
++#include <vector>
++
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++
++namespace berberis {
++
++// Returns the number of rounds in which both loads missed the other thread's store of the round (forbidden for STLR/LDAR).
++// run(state) executes the guest side once on `state` (insn_addr is the caller's business).
++inline uint64_t RunStoreBufferingLitmus(uint64_t rounds,
++                                        const std::function<void(ThreadState*)>& run_a,
++                                        const std::function<void(ThreadState*)>& run_b) {
++  struct alignas(64) Line {
++    uint64_t value = 0;
++  };
++  static Line vars[2];
++  vars[0].value = 0;
++  vars[1].value = 0;
++  alignas(64) static std::atomic<uint64_t> arrived{0};
++  arrived.store(0);
++  std::vector<uint64_t> seen[2];
++  seen[0].assign(rounds + 1, 0);
++  seen[1].assign(rounds + 1, 0);
++  auto side = [&](int k, const std::function<void(ThreadState*)>& run) {
++    ThreadState state{};
++    for (uint64_t i = 1; i <= rounds; i++) {
++      arrived.fetch_add(1);
++      while (arrived.load(std::memory_order_acquire) < 2 * i) {
++      }
++      state.cpu.x[0] = ToGuestAddr(&vars[k].value);
++      state.cpu.x[1] = i;
++      state.cpu.x[3] = ToGuestAddr(&vars[1 - k].value);
++      run(&state);
++      seen[k][i] = state.cpu.x[2];
++    }
++  };
++  std::thread a(side, 0, std::cref(run_a));
++  std::thread b(side, 1, std::cref(run_b));
++  a.join();
++  b.join();
++  uint64_t both_missed = 0;
++  for (uint64_t i = 1; i <= rounds; i++) {
++    if (seen[0][i] < i && seen[1][i] < i) both_missed++;
++  }
++  return both_missed;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_TEST_UTILS_SB_LITMUS_H_
+-- 
+2.34.1
+

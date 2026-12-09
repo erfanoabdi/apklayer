@@ -39,6 +39,14 @@ int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t 
 void *apklayer_gfx_shadow_get(struct gbm_device *gbm, int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride,
                               uint32_t offset, uint64_t modifier, bool create, void **token);
 void apklayer_gfx_shadow_put(void *token, bool stale);
+/* The same for a LINEAR buffer (apklayer_gfx_map_cpu_drawn): made from the buffer's own mmap, which it keeps; NULL as above (also when the
+ * mmap fails). An unmap of a write map then calls apklayer_gfx_shadow_flush: rows [top, bottom) of the copy into the buffer (bottom <= top:
+ * all); 0 or -errno. No-op (0) for a tiled buffer's copy. */
+void *apklayer_gfx_shadow_linear(int fd, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t stride, uint32_t offset, bool create,
+                                 void **token);
+int apklayer_gfx_shadow_flush(void *token, uint32_t top, uint32_t bottom);
+/* map.c: DMA_BUF_IOCTL_SYNC start (end false) or end of a CPU read (write false) or read+write access to the dma-buf; 0 or -1 (errno). */
+int apklayer_gfx_dmabuf_access(int fd, bool write, bool end);
 /* Whether the allocation (dma-buf inode) has a copy: readback.c then keeps its import however large. */
 bool apklayer_gfx_shadow_owns(dev_t dev, ino_t ino);
 /* Drops the copies not in use (the device is closing). */

@@ -1,0 +1,108 @@
+From 0c5b7f38d3b7b9972392f907235c27fef969074f Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:57:49 +0000
+Subject: [PATCH] perf: JNI Call*MethodV: the va_list arguments go to a
+ 16-entry stack array (was a std::vector per call)
+
+ConvertVAList built a std::vector<jvalue> on every Call<Type>MethodV/CallStatic/CallNonvirtual trampoline (a malloc and a free, i.e. the
+allocator's lock, per JNI call from guest code). JValueArgs converts into an inline array of 16 jvalues and falls back to the heap only for
+more arguments. jni_trampolines.cc and its generator gen_jni_trampolines.py changed the same way. The method shorty still comes from ART per
+call: a cache by jmethodID is not safe (IDs are reused after class unloading).
+TEST: builds (the generated jni_trampolines-inl.h has 61 JValueArgs uses, no ConvertVAList); the host suite. The guest JNI tests
+(tests/jni_tests) run on a device only: not run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I5c848ef65a33bf1094df03f90466266d5ea89176
+---
+ jni/gen_jni_trampolines.py |  8 ++++----
+ jni/jni_trampolines.cc     | 31 +++++++++++++++++++++++--------
+ 2 files changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/jni/gen_jni_trampolines.py b/jni/gen_jni_trampolines.py
+index 2cbb4284..0886dd5f 100644
+--- a/jni/gen_jni_trampolines.py
++++ b/jni/gen_jni_trampolines.py
+@@ -43,17 +43,17 @@ _ARG_JNI = {
+     },
+     '...': {
+         'init': """\
+-  std::vector<jvalue> arg_vector = ConvertVAList(
++  JValueArgs arg_vector(  // apklayer patch (0307)
+     arg_0, arg_{arg_va_method_id}, GuestParamsValues<PFN_callee>(state));
+-  jvalue* arg_{arg_index} = &arg_vector[0];""",
++  jvalue* arg_{arg_index} = arg_vector.data();""",
+     },
+   # Note: we couldn't teach GuestParams class to distinguish Va_list because on
+   # ARM it's simply a char*, not a distint type.
+     'va_list': {
+         'init': """\
+-  std::vector<jvalue> arg_vector = ConvertVAList(
++  JValueArgs arg_vector(  // apklayer patch (0307)
+     arg_0, arg_{arg_va_method_id}, ToGuestAddr(arg_va));
+-  jvalue* arg_{arg_index} = &arg_vector[0];""",
++  jvalue* arg_{arg_index} = arg_vector.data();""",
+     },
+ }
+ 
+diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
+index 688223d4..3b0d9299 100644
+--- a/jni/jni_trampolines.cc
++++ b/jni/jni_trampolines.cc
+@@ -177,14 +177,30 @@ HostCode WrapGuestAgentOnUnload(GuestAddr pc) {
+ 
+ namespace {
+ 
+-std::vector<jvalue> ConvertVAList(JNIEnv* env, jmethodID methodID, GuestVAListParams&& params) {
+-  std::vector<jvalue> result;
++// apklayer patch (0307): the jvalue array of a CallXMethodV / NewObjectV argument list lives on the stack (up to kInline arguments; more are
++// rare and take one heap array). It was a std::vector: a malloc and a free (allocator lock) on every guest JNI call with a va_list.
++class JValueArgs {
++ public:
++  static constexpr size_t kInline = 16;
++  JValueArgs(JNIEnv* env, jmethodID methodID, GuestVAListParams&& params);
++  ~JValueArgs() { delete[] heap_; }
++  JValueArgs(const JValueArgs&) = delete;
++  JValueArgs& operator=(const JValueArgs&) = delete;
++  jvalue* data() { return heap_ != nullptr ? heap_ : inline_; }
++
++ private:
++  jvalue inline_[kInline];
++  jvalue* heap_ = nullptr;
++};
++
++JValueArgs::JValueArgs(JNIEnv* env, jmethodID methodID, GuestVAListParams&& params) {
+   const char* short_signature = GetJMethodShorty(env, methodID);
+   CHECK(short_signature);
+   short_signature++;  // skip return value
+-  int len = strlen(short_signature);
+-  result.resize(len);
+-  for (int i = 0; i < len; i++) {
++  const size_t len = strlen(short_signature);
++  if (len > kInline) heap_ = new jvalue[len];
++  jvalue* result = data();
++  for (size_t i = 0; i < len; i++) {
+     jvalue& arg = result[i];
+     char c = short_signature[i];
+     switch (c) {
+@@ -220,7 +236,6 @@ std::vector<jvalue> ConvertVAList(JNIEnv* env, jmethodID methodID, GuestVAListPa
+         break;
+     }
+   }
+-  return result;
+ }
+ 
+ // jint RegisterNatives(
+@@ -254,8 +269,8 @@ void DoTrampoline_JNIEnv_CallStaticVoidMethodV(HostCode /* callee */, ProcessSta
+   using PFN_callee = decltype(std::declval<JNIEnv>().functions->CallStaticVoidMethodV);
+   auto [arg_env, arg_1, arg_2, arg_va] = GuestParamsValues<PFN_callee>(state);
+   JNIEnv* arg_0 = ToHostJNIEnv(arg_env);
+-  std::vector<jvalue> arg_vector = ConvertVAList(arg_0, arg_2, ToGuestAddr(arg_va));
+-  jvalue* arg_3 = &arg_vector[0];
++  JValueArgs arg_vector(arg_0, arg_2, ToGuestAddr(arg_va));  // apklayer patch (0307)
++  jvalue* arg_3 = arg_vector.data();
+ 
+   // Note, this call is the only difference from the auto-generated trampoline.
+   JNIEnv_CallStaticVoidMethodV_ForGuest(arg_0, arg_1, arg_2, arg_3);
+-- 
+2.34.1
+
