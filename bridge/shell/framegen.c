@@ -63,10 +63,7 @@ struct fgwin {
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double margin_s;          /* the margin in use (margin_us) */
     int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
-    int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the guard uses the fence time */
-    int starve;               /* fences in a row whose GPU time left no room for an in-between picture: at FG_STARVE framegen pauses */
-    long long pause_until_ms, resumed_ms;  /* paused (the app's frames shown plainly) until then; the last resume */
-    int pause_s;              /* the pause's length: 5 s, doubled up to 60 s while it keeps happening, 5 again after a minute without one */
+    int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
     int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
     int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
@@ -76,9 +73,7 @@ struct fgwin {
     double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
     int per_said;
     long long f_us;           /* the draw in flight was submitted (us) */
-    double gpu_us;            /* EWMA of a picture's GPU time (submit to fence; includes queueing behind the game) */
-    int gpu_stride, gpu_said; /* refreshes per new picture the GPU budget asks for (1 = every refresh) */
-    int plain;                /* the motion pass samples bilinear: the budget had no room for the sharp samples (until a resume) */
+    double gpu_us;            /* EWMA of a picture's GPU time, for the pacing line */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     int f_a, f_b; double f_t;                     /* the draw in flight */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
@@ -105,7 +100,7 @@ static long long mono_us(void)
     return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-#define FG_MAX 7              /* the multiplier "max": a new picture every refresh (the GPU budget permitting) */
+#define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
 
 /* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2); else 2..4, or FG_MAX ("max") */
 static int framegen_n(void)
@@ -305,48 +300,15 @@ static double next_display(struct fgwin *fg, long long now, long long *idx)
     return fg->vs_us + k * per;
 }
 
-/* the GPU budget (a weak GPU: Vega 8 at 3440x1440 moves ~60 MB a picture through shared memory): a picture may take a third of a refresh on
- * average; over that the stride grows (fewer pictures, the game keeps the GPU), under a tenth of a refresh per step it shrinks again */
-#define FG_GPU_SHARE 0.33
-#define FG_STARVE 60          /* ~ 2-4 s of fences: the game holds the GPU (Endfield on mp100's Vega 8: ~80% busy alone, a picture 10-12 ms behind its work in
-                               * heavy scenes, ~2 ms in light ones), so framegen pauses and tries again */
-/* the guard (the budget's stride and the pause) is on unless the app's framegen-guard is off or the shell runs with APKLAYER_FRAMEGEN_GUARD=0/off */
-static int guard_on(const struct fgwin *fg)
-{
-    static int env = -1;
-    if (env < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_GUARD"); env = !(e && (!strcmp(e, "0") || !strcmp(e, "off"))); }
-    return env && !fg->w->fg_noguard;
-}
-
-static void gpu_budget(struct fgwin *fg, double us)
+/* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */
+static void gpu_measure(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
     fg->gpu_us = fg->gpu_us <= 0 ? us : 0.9 * fg->gpu_us + 0.1 * us;
-    if (!guard_on(fg)) {  /* measured for the pacing line only: every picture is drawn, the app shares the GPU with them */
-        fg->gpu_stride = 1; fg->starve = 0;
-        return;
-    }
-    double per = period_us(fg);
-    int want = (int)ceil(fg->gpu_us / (FG_GPU_SHARE * per));  /* refreshes one picture's GPU time needs to stay within the share */
-    if (want < 1) want = 1;
-    if (want > 8) want = 8;
-    if (want > 1 && !fg->plain) {  /* over the share: first the cheaper (bilinear) samples, ~0.85x a picture, then fewer pictures */
-        fg->plain = 1; fg->gpu_us *= 0.85;
-        fprintf(stderr, "[shell] %s: framegen: a picture takes %.2f ms of GPU time: bilinear samples\n", fg->w->title, fg->gpu_us / 0.85 / 1000.0);
-        return;
-    }
-    if (want > fg->gpu_stride || (want < fg->gpu_stride && fg->gpu_us < 0.6 * FG_GPU_SHARE * per * (fg->gpu_stride - 1))) fg->gpu_stride = want;
-    double r = fg->app_us > 0 ? fg->app_us / per : 0;
-    if (r > 0 && r / fg->gpu_stride < 1.5) fg->starve++; else fg->starve = 0;  /* not even one in-between picture a frame fits */
-    if (fg->gpu_stride != fg->gpu_said) {
-        fprintf(stderr, "[shell] %s: framegen: a picture takes %.2f ms of GPU time: a new one every %d refresh%s\n", fg->w->title, fg->gpu_us / 1000.0,
-                fg->gpu_stride, fg->gpu_stride == 1 ? "" : "es");
-        fg->gpu_said = fg->gpu_stride;
-    }
 }
 
-/* refreshes per new picture for r refreshes per app frame: at least the multiplier n of pictures a frame (FG_MAX: every refresh) and within the
- * GPU budget's stride. Where r is (nearly) whole the stride divides it, so every app frame gets the same number of evenly spaced pictures: 9
+/* refreshes per new picture for r refreshes per app frame: at least the multiplier n of pictures a frame (FG_MAX: every refresh).
+ * Where r is (nearly) whole the stride divides it, so every app frame gets the same number of evenly spaced pictures: 9
  * refreshes x4 -> stride 1 (9 pictures), not 2 (4.5: 2, 2, 2, 2, 1 refreshes). The median frame time jitters (+-0.3 refreshes at 20 fps), so the
  * whole number locks with hysteresis and a new stride waits two app frames: simulated at 20-60 fps on 120-180 Hz with +-1.5 ms arrival jitter,
  * the stride flipped every few frames before, now a few times a minute at most (30 fps on 144 Hz, r = 4.8, the worst case). */
@@ -361,10 +323,6 @@ static int pick_stride(struct fgwin *fg, double r)
         if (++fg->stride_new <= 2 * r) stride = fg->stride_k;
         else { fg->stride_k = stride; fg->stride_new = 0; }
     } else { fg->stride_k = stride; fg->stride_new = 0; }
-    if (fg->gpu_stride > stride) {                     /* the GPU budget: fewer pictures, up to a divisor (it has its own hysteresis) */
-        stride = fg->gpu_stride;
-        if (fg->whole_r) { while (stride < fg->whole_r && fg->whole_r % stride) stride++; if (stride > fg->whole_r) stride = fg->whole_r; }
-    }
     return stride;
 }
 
@@ -405,8 +363,7 @@ static void step(struct fgwin *fg, long long now)
     if (!s) { abort_to_plain(fg, 1); return; }
     fg->s = s;
     int slot = -1, fresh = 0, fence = -1;
-    if (!w->fg_nomotion && a != b && a >= 0 && a < 16 && b >= 0 && b < 16) framegen_set_pair(s, fg->seqof[a], fg->seqof[b]); else framegen_set_pair(s, -1, -1);
-    framegen_set_sharp(s, !fg->plain);
+    if (a != b && a >= 0 && a < 16 && b >= 0 && b < 16) framegen_set_pair(s, fg->seqof[a], fg->seqof[b]); else framegen_set_pair(s, -1, -1);
     int rc = fg->slots ? framegen_slots_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence)
                        : framegen_render_async(s, a, b, a == b ? 1.0f : (float)t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) {                                        /* the neural pass holds the GPU context: the picture on screen once more, no wait */
@@ -509,19 +466,12 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         if (fg) release_all(fg, fg->slots ? -1 : keep);
         return NULL;
     }
-    if (fg && fg->pause_until_ms) {
-        if (now_ms() < fg->pause_until_ms) { release_all(fg, fg->slots ? -1 : keep); return NULL; }  /* paused: the plain present */
-        fg->pause_until_ms = 0; fg->resumed_ms = now_ms();
-        fg->gpu_us = 0; fg->gpu_stride = fg->gpu_said = 1; fg->starve = 0; fg->plain = 0;
-        fprintf(stderr, "[shell] %s: framegen: resumed\n", w->title);
-    }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots; fg->gpu_stride = fg->gpu_said = 1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->fence_fd = -1; fg->f_slot = -1; fg->slots = slots;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced)\n", w->title, n);
-        if (!guard_on(fg)) fprintf(stderr, "[shell] %s: framegen: GPU guard off (no budget, no pause: the app shares the GPU with every picture)\n", w->title);
     }
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);
@@ -612,9 +562,9 @@ void fgwin_poll(struct window *w)
     struct pollfd pf = { fg->fence_fd, POLLIN, 0 };
     if (poll(&pf, 1, 0) > 0 || now_ms() - fg->f_ms > 1000) {
         double cost = fg->s ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
-                                                              * 0.5 ms of work read as 4-26 ms, and the guard paused framegen for nothing) */
-        if (cost >= 0) { gpu_budget(fg, cost); fg->gpu_none = 0; }
-        else if (!fg->s || fg->gpu_fence_only) gpu_budget(fg, (double)(mono_us() - fg->f_us));
+                                                              * 0.5 ms of work read as 4-26 ms) */
+        if (cost >= 0) { gpu_measure(fg, cost); fg->gpu_none = 0; }
+        else if (!fg->s || fg->gpu_fence_only) gpu_measure(fg, (double)(mono_us() - fg->f_us));
         else if (++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
         sharpen_win_ep_del(fg->fence_fd);
         close(fg->fence_fd);
@@ -622,16 +572,6 @@ void fgwin_poll(struct window *w)
         if (fg->s) sharpen_render_done(fg->s);
         if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
         commit_step(fg);
-        if (fg->starve >= FG_STARVE) {
-            long long t = now_ms();
-            if (fg->resumed_ms && t - fg->resumed_ms > 60000) fg->pause_s = 0;
-            fg->pause_s = fg->pause_s ? (fg->pause_s * 2 > 60 ? 60 : fg->pause_s * 2) : 5;
-            fprintf(stderr, "[shell] %s: framegen: the GPU has no room for in-between pictures (%.2f ms a picture while the app takes the rest): paused for %d s, the app keeps the GPU\n",
-                    w->title, fg->gpu_us / 1000.0, fg->pause_s);
-            abort_to_plain(fg, 1);
-            fg->pause_until_ms = t + fg->pause_s * 1000LL;
-            fg->starve = 0;
-        }
     }
 }
 

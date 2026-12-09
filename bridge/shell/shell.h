@@ -226,8 +226,6 @@ struct window {
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
     int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
     int neural;                 /* ... as the neural upscaler (bit 18) */
-    int fg_nomotion;            /* the app's framegen-motion off (DMABUF_FRAME flags bit 20): plain blends, no motion pass (the lightest) */
-    int fg_noguard;             /* the app's framegen-guard off (DMABUF_FRAME flags bit 19): no GPU budget, no pause; APKLAYER_FRAMEGEN_GUARD=0 for every window */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
     int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2..4); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */

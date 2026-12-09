@@ -167,24 +167,6 @@ component AppDetail {
                             if Backend.app-framegen-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("framegen." + root.app.package, choice.value); } }
                         }
                     }
-                    MaterialText { text: "Motion: the in-between frames move the content along the motion between the app's frames (sharper moving edges). Off: a plain blend of the two frames, the lightest on the GPU (about 40% less), with ghosting on fast movement. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "Motion on", value: "on" }, { label: "Motion off (lightest)", value: "off" }] : HorizontalLayout {
-                            if Backend.app-framegen-motion-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-framegen-motion-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("framegen-motion." + root.app.package, choice.value == "on" ? "" : "off"); } }
-                        }
-                    }
-                    MaterialText { text: "GPU guard: on a GPU the app already keeps busy, in-between frames come late and slow the app down; the guard then draws fewer, and pauses frame generation (the app's own frames) while not even one a frame fits. Off: every in-between frame is drawn, the app shares the GPU with them. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "GPU guard on", value: "on" }, { label: "GPU guard off", value: "off" }] : HorizontalLayout {
-                            if Backend.app-framegen-guard-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-framegen-guard-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("framegen-guard." + root.app.package, choice.value == "on" ? "" : "off"); } }
-                        }
-                    }
                 }
             }
             if Backend.app-config.length > 0 : Heading { text: "Settings of this app"; }

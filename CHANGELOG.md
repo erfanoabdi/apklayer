@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-09: framegen: the motion and GPU guard options removed (owner: motion always on, the guard fully removed)
+- Motion is always on: the `framegen-motion[.<package>]` setting, `APKLAYER_FRAMEGEN_MOTION` and DMABUF_FRAME flags bit 20 are gone. Motion off had only withheld the frame numbers of each pair, so ZeroFG ran without reusing its work between pictures and our pass in the hybrid fell back to a plain blend.
+- The GPU guard is gone: the `framegen-guard[.<package>]` setting, `APKLAYER_FRAMEGEN_GUARD`, bit 19, the budget's stride, the bilinear fallback and the pause (framegen.c `gpu_budget`, `guard_on`, FG_STARVE). Every picture is drawn; a picture's GPU time is still measured for the pacing line (`gpu_measure`).
+- The manager's Motion and GPU guard rows are removed (apps.slint, backend.slint, main.cpp); old settings lines are ignored.
+- Checked: main build, the manager's own build, meson test (58 ok, the same 3 known failures). Not run: the VM groups (no test VM from this PC).
+
 ## 2026-12-09: LINEAR window buffers after an early start (mp100)
 - mp100 (Vega 8): Endfield's frames reached the shell LINEAR (modifier 0), the slow layout for the game's own passes there (1.4-3.4x a pass, modifiers.c). Cause: `$XDG_RUNTIME_DIR/apklayer-compositor-gpu` held "-" from 9 s after boot (the always-on instance asked before KWin was up), and the CLI cached that failure for the whole session: no compositor GPU, so no `APKLAYER_COMPOSITOR_MODIFIERS`, so the graphics HAL kept window buffers LINEAR. Asked again, the shell named the GPU and listed 5 tiled modifiers.
 - Fix (cli/gpus.cpp `compositorDevice`): cached per compositor socket (its identity on the first line, as the modifier cache) and only an answer; no compositor yet or a failed query is asked again at the next launch. Checked with a private runtime dir: no cache without a compositor, a stale "-" ignored once the compositor is up, the installed CLI reproduces the bug with the same file.

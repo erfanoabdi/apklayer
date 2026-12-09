@@ -42,7 +42,7 @@ int sharpen_render(struct sharpen *s, int buf, int out_w, int out_h, float sharp
  * then shows the slot and calls sharpen_render_done), or -1 when it is drawn already. The caller keeps one frame in flight (the Vulkan backend's next
  * frame waits for the previous one). */
 int sharpen_render_async(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh, int *fence);
-void sharpen_render_done(struct sharpen *s);  /* the fence of the last sharpen_render_async signalled: its time counts for the budget guard */
+void sharpen_render_done(struct sharpen *s);  /* the fence of the last sharpen_render_async signalled: its time counts for the render filter's budget */
 /* Frame generation (apklayer patch): a plain blend mix(in[a], in[b], t) of two imported app buffers into output slot *slot of out_w x out_h, t clamped to 0..1
  * (0 = a, 1 = b). Same 0/-1/-2 contract as sharpen_render (0 with the slot and fresh flag set, -1 nothing drawn, -2 all output buffers held — retry after sharpen_slot_release).
  * GLES backend only: returns -1 under the Vulkan backend. Reuses sharpen_slot_info / sharpen_slot_release / sharpen_render_done unchanged. */

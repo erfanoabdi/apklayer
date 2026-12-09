@@ -197,12 +197,6 @@ public:
         appFramegen_.clear();  // framegen.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("framegen.", 0) == 0) appFramegen_[field(r, 0).substr(9)] = field(r, 1);
         b.set_app_framegen_setting(slint::SharedString(appFramegen_[current_].empty() ? "off" : appFramegen_[current_]));
-        appFgMotion_.clear();  // framegen-motion.<package>
-        for (const auto& r : s.settings) if (field(r, 0).rfind("framegen-motion.", 0) == 0) appFgMotion_[field(r, 0).substr(16)] = field(r, 1);
-        b.set_app_framegen_motion_setting(slint::SharedString(appFgMotion_[current_] == "off" ? "off" : "on"));
-        appFgGuard_.clear();  // framegen-guard.<package>
-        for (const auto& r : s.settings) if (field(r, 0).rfind("framegen-guard.", 0) == 0) appFgGuard_[field(r, 0).substr(15)] = field(r, 1);
-        b.set_app_framegen_guard_setting(slint::SharedString(appFgGuard_[current_] == "off" ? "off" : "on"));
         b.set_status(info(s.status));
         auto gpus = std::make_shared<slint::VectorModel<MenuItem>>();
         gpuIds_.clear();
@@ -261,8 +255,6 @@ public:
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
     std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" / "off" off, else "2"/"3"/"4"/"max")
-    std::map<std::string, std::string> appFgMotion_; // framegen-motion.<package> ("" / "on" the motion pass, "off" plain blends)
-    std::map<std::string, std::string> appFgGuard_;  // framegen-guard.<package> ("" / "on" the GPU guard, "off" none)
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
     std::function<void()> applied;  // the screenshot mode's event: a refresh begun after the scripted input reached the window
     std::function<void()> previewed;  // and --wait-preview's: the install dialog's preview is shown (or failed)
@@ -526,8 +518,6 @@ private:
             b.set_app_render_filter_setting(slint::SharedString(filterName(appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
             b.set_app_framegen_setting(slint::SharedString(appFramegen_[current_].empty() ? "off" : appFramegen_[current_]));
-            b.set_app_framegen_guard_setting(slint::SharedString(appFgGuard_[current_] == "off" ? "off" : "on"));
-            b.set_app_framegen_motion_setting(slint::SharedString(appFgMotion_[current_] == "off" ? "off" : "on"));
             showDetail({});
             later([cli = cli_, p = current_] { return loadDetail(cli, p); }, [this, p = current_](const Detail& d) {
                 if (p != current_) return;
@@ -605,8 +595,6 @@ private:
             if (std::string(k).rfind("window-mode.", 0) == 0) ui_->global<Backend>().set_app_window_mode_setting(v);
             if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = filterName(std::string(v)); ui_->global<Backend>().set_app_render_filter_setting(slint::SharedString(filterName(std::string(v)))); showResolution(); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
-            if (std::string(k).rfind("framegen-motion.", 0) == 0) { appFgMotion_[std::string(k).substr(16)] = std::string(v); ui_->global<Backend>().set_app_framegen_motion_setting(slint::SharedString(std::string(v) == "off" ? "off" : "on")); }
-            if (std::string(k).rfind("framegen-guard.", 0) == 0) { appFgGuard_[std::string(k).substr(15)] = std::string(v); ui_->global<Backend>().set_app_framegen_guard_setting(slint::SharedString(std::string(v) == "off" ? "off" : "on")); }
             if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(slint::SharedString(std::string(v).empty() ? "off" : std::string(v))); }
             if (std::string(k).rfind("render-scale.", 0) == 0) { appScales_[std::string(k).substr(13)] = std::string(v); ui_->global<Backend>().set_app_render_scale_setting(v); showResolution(); }
             if (v.empty()) action("Saving", {"settings", "unset", std::string(k)});
