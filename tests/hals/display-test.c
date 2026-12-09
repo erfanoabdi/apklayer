@@ -38,6 +38,8 @@ int main(void)
     while (!refresh) pthread_cond_wait(&cv, &mu); /* the shell sends the output's refresh rate right after HELLO */
     pthread_mutex_unlock(&mu);
     printf("  output refresh: %u mHz\n", refresh);
+    const uint32_t output_mhz = refresh;
+    const int fg = getenv("APKLAYER_FRAMEGEN") != NULL;  /* framegen on: the shell uncaps the app's vsync (bridge/shell/vsync.c), at APKLAYER_FRAMEGEN_VSYNC Hz (500) */
     CHECK(refresh >= 24000 && refresh <= 400000, "the output's refresh rate arrives");
 
     const int FRAMES = getenv("APKLAYER_TEST_FRAMES") ? atoi(getenv("APKLAYER_TEST_FRAMES")) : 90; /* a longer run lets a screenshot catch the window */
@@ -63,7 +65,11 @@ int main(void)
     CHECK(vsyncs >= FRAMES, "one real vsync per presented frame");
     /* The reported mode can be wrong (a virtual display may say 60 Hz while the host runs 120 Hz): the compositor's frame
      * callbacks are the truth, so only sanity is asserted and both numbers are shown. */
-    CHECK(fps > 20 && fps < 500, "pacing comes from the compositor's frame callbacks (a sane rate)");
+    if (fg) {
+        printf("  app refresh under framegen: %u mHz\n", refresh);
+        CHECK(refresh > output_mhz, "framegen: the app is told a rate above the output's (vsync off)");
+        CHECK(fps > output_mhz / 1000.0 * 1.5, "framegen: vsync answers come faster than the output refreshes (no frame cap)");
+    } else CHECK(fps > 20 && fps < 500, "pacing comes from the compositor's frame callbacks (a sane rate)");
     int rel = released[0] + released[1] + released[2];
     printf("  buffers released by the compositor: %d\n", rel);
     CHECK(rel > 0, "the compositor releases presented buffers back");

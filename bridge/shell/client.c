@@ -173,6 +173,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         if (nplanes < 0 || nplanes > 4 || nplanes > c->nfds) nplanes = 0;
         if (w) { w->filter = len >= 84 && (v[20] & 1); w->neural = len >= 84 && ((v[20] >> 18) & 1);  /* FSR 1; bits 1-10 and bit 17 are unused (once render-text, render-aa and render-calm: ignored) */ w->sharpl = len >= 84 ? (v[20] >> 11) & 7 : 0; w->framegen = len >= 84 ? (v[20] >> 14) & 7 : 0;  /* bits 14-16: frame-generation multiplier (framegen.c) */ w->fg_noguard = len >= 84 && ((v[20] >> 19) & 1);  /* bit 19: framegen without its GPU guard */ w->fg_nomotion = len >= 84 && ((v[20] >> 20) & 1);  /* bit 20: plain blends */
             { const char *fge = getenv("APKLAYER_FRAMEGEN"); if (fge && *fge) { int n = !strcmp(fge, "max") ? 7 : atoi(fge); if ((n >= 1 && n <= 4) || n == 7) w->framegen = n; } }  /* apklayer patch: shell-side override, lets a build run framegen against a HAL that does not pack bits 14-16 (local test) */
+            if (w->framegen != w->fg_said) { w->fg_said = w->framegen; display_refresh_changed(); vsync_source_changed(); }  /* framegen on: the app's vsync uncapped (vsync.c) */
             window_dmabuf_frame(w, v, c->fds, nplanes); }
         for (int i = 0; i < nplanes; i++) close(c->fds[i]); /* the shell kept its own dup, if it needed one */
         memmove(c->fds, c->fds + nplanes, (size_t)(c->nfds - nplanes) * sizeof(int));

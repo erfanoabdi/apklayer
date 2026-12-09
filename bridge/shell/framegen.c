@@ -497,6 +497,7 @@ static int want_n(const struct window *w)
 }
 
 int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
+int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
 
 /* the window's scheduler in the given picture kind (made at first use; a change of kind gives the other kind's pictures back first), NULL when off */
 static struct fgwin *get_fg(struct window *w, int slots, int keep)
@@ -647,6 +648,7 @@ void fgwin_destroy(struct window *w)
 
 #else  /* built without EGL/GBM/GLES: no frame generation */
 int fgwin_want(const struct window *w) { (void)w; return 0; }
+int fgwin_set(const struct window *w) { (void)w; return 0; }
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }

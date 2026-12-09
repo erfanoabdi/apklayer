@@ -31,9 +31,29 @@ static long long mono_us(void)
 
 static int debug_on(void) { if (dbg < 0) dbg = getenv("APKLAYER_VSYNC_DEBUG") != NULL; return dbg; }
 
+/* Frame generation without a frame cap (apklayer patch): with framegen on (the app's setting), the app is told a refresh of APKLAYER_FRAMEGEN_VSYNC Hz
+ * (default 500; "on" or 0: the output's own, the cap as before) and its vsync requests are answered from the clock at that rate, never from the
+ * compositor's frame callbacks: vsync off for the app, which renders as fast as it can; framegen.c paces the pictures on the output's real refresh
+ * and takes the newest frame. On the setting, not on framegen's state (a pause, a latch-off): SurfaceFlinger takes a faster mode at once but a
+ * slower one only after a restart (aosp/hals/graphics/composer/RefreshHotplug.h), so the rate holds for the app's run. */
+static int uncap_mhz(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("APKLAYER_FRAMEGEN_VSYNC");
+        int hz = !e || !*e ? 500 : !strcmp(e, "on") ? 0 : atoi(e);
+        v = hz > 0 ? (hz > 2000 ? 2000 : hz) * 1000 : 0;
+    }
+    return v;
+}
+
+static int uncapped(const struct window *w) { return w && uncap_mhz() && fgwin_set(w) && uncap_mhz() > window_refresh_mhz(w); }
+
+int window_app_refresh_mhz(const struct window *w) { return uncapped(w) ? uncap_mhz() : window_refresh_mhz(w); }
+
 static long long interval_us(void)
 {
-    int mhz = source_win ? window_refresh_mhz(source_win) : output_refresh_mhz;
+    int mhz = source_win ? window_app_refresh_mhz(source_win) : output_refresh_mhz;
     if (mhz <= 0) mhz = 60000;
     return source_win && source_win->suspended && !source_win->activated ? 100000 : 1000000000LL / mhz;  /* a hidden inactive window: 10 Hz */
 }
@@ -109,11 +129,11 @@ void display_refresh_changed(void)
     for (int i = 0; i < MAX_WINDOWS; i++) {
         const struct window *w = &windows[i];
         if (!w->client) continue;
-        int mhz = window_refresh_mhz(w);
+        int mhz = window_app_refresh_mhz(w);
         window_rates[w->client - clients] = mhz;
         if (w->proxy) window_rates[w->proxy - clients] = mhz;
     }
-    int active_rate = window_refresh_mhz(timing_window());
+    int active_rate = window_app_refresh_mhz(timing_window());
     for (int i = 0; i < MAX_CLIENTS; i++)
         client_display_refresh(&clients[i], window_rates[i] ? window_rates[i] : active_rate);
 }
@@ -124,11 +144,12 @@ void vsync_source_changed(void)
     struct wl_surface *next = chosen ? chosen->surface : NULL;
     source_win = chosen;
     if (request_slots && !pending_since) pending_since = mono_us();
+    if (uncapped(chosen)) next = NULL;  /* vsync off: the clock answers (due_us), no frame callback */
     if (callback && source == next) return;
     if (callback) wl_callback_destroy(callback);
     callback = NULL;
     source = next;
-    if (!next) return; /* pending requests follow the next mapped window */
+    if (!next) return; /* pending requests follow the next mapped window (an uncapped one: the clock) */
     callback = wl_surface_frame(next);
     wl_callback_add_listener(callback, &listener, NULL);
     wl_surface_commit(next);
@@ -155,8 +176,10 @@ static long long due_us(void)
 {
     static int on = -1;  /* APKLAYER_VSYNC_CLOCK=0: only the compositor answers, as before (a test knob) */
     if (on < 0) { const char *e = getenv("APKLAYER_VSYNC_CLOCK"); on = !(e && !strcmp(e, "0")); }
-    if (!on || !request_slots || !pending_since) return -1;
+    if (!request_slots || !pending_since) return -1;
     long long iv = interval_us();
+    if (uncapped(source_win)) return last_answer_us && last_answer_us + iv > pending_since ? last_answer_us + iv : pending_since;  /* at once, at most the uncapped rate */
+    if (!on) return -1;
     if (last_was_clock && last_answer_us) return last_answer_us + iv;  /* the compositor is silent: the clock's next frame */
     long long due = pending_since + iv * 3 / 2;  /* the compositor's answer is late by half a frame */
     if (last_answer_us && last_answer_us + iv > due) due = last_answer_us + iv;  /* never faster than the refresh */
@@ -176,6 +199,7 @@ void vsync_due(void)
     long long due = due_us(), now = mono_us();
     if (due < 0 || now < due) return;
     long long t = now, iv = interval_us();
+    if (uncapped(source_win)) { answer((uint32_t)(t / 1000), 0); return; }
     if (last_comp_us && iv > 0) t = last_comp_us + (t - last_comp_us) / iv * iv;  /* the phase of the compositor's last frame */
     answer((uint32_t)(t / 1000), 0);  /* the frame callback stays asked: a late compositor answer goes to the next requests */
 }
