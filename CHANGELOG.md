@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-09: LINEAR window buffers after an early start (mp100)
+- mp100 (Vega 8): Endfield's frames reached the shell LINEAR (modifier 0), the slow layout for the game's own passes there (1.4-3.4x a pass, modifiers.c). Cause: `$XDG_RUNTIME_DIR/apklayer-compositor-gpu` held "-" from 9 s after boot (the always-on instance asked before KWin was up), and the CLI cached that failure for the whole session: no compositor GPU, so no `APKLAYER_COMPOSITOR_MODIFIERS`, so the graphics HAL kept window buffers LINEAR. Asked again, the shell named the GPU and listed 5 tiled modifiers.
+- Fix (cli/gpus.cpp `compositorDevice`): cached per compositor socket (its identity on the first line, as the modifier cache) and only an answer; no compositor yet or a failed query is asked again at the next launch. Checked with a private runtime dir: no cache without a compositor, a stale "-" ignored once the compositor is up, the installed CLI reproduces the bug with the same file.
+- mp100 until it has a CLI with this: `APKLAYER_COMPOSITOR_GPU` in ~/.config/apklayer/env (read before the cache).
+
 ## 2026-12-07: arm64 apps died at start since the 2 GB heap limit (Endfield)
 - Endfield exited at once with "berberis: Unable to reserve executable code region: insufficient memory" (blamed at first on frame generation and on overcommit; `vm.overcommit_memory=1` did not change it). Cause: f917d9de (2026-12-06) set `-XX:MaxHeapSize` to at most 2 GB; a heap that small sits at 0x80000000-0x100000000 (unscaled compressed oops), the range berberis's code window (0063/0090) reserves. Fix: `-XX:HeapBaseMinAddress=4g` (cli/env.cpp), heap at 0x100000000, zero-based compressed oops (checked with `-Xlog:gc+heap+coops`). In 0.5.13 and 0.5.14: needs a release. Installed on the owner's PC (CLI built from branch framegen-gles with the fix). Not run yet: Endfield after an instance restart.
 
