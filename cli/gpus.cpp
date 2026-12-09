@@ -7,14 +7,24 @@
 
 namespace apklayer {
 
+static std::string compositorKey(const Layout& l);  // below: the compositor socket's identity
+
 namespace {
-// The compositor's GPU as a sysfs device path: the shell asks linux-dmabuf v4 for its main device (bridge/shell/feedback.c). Once per session.
+// The compositor's GPU as a sysfs device path: the shell asks linux-dmabuf v4 for its main device (bridge/shell/feedback.c). Cached per compositor
+// (its socket's identity on the first line, compositorKey), and only an answer: a failed query is asked again at the next launch. Before, the first
+// answer held for the whole session, a failure ("-") too: mp100's always-on instance asked 9 s after boot, before KWin was up, and every app of that
+// session got LINEAR window buffers (no compositor GPU, so no compositor modifiers: graphics.c), 1.4-3.4x a pass on its Vega (CHANGELOG 2026-12-09).
 std::string compositorDevice(const Layout& l) {
     // APKLAYER_COMPOSITOR_GPU=<id|node>: for a compositor that names no device (a nested or virtual KWin reports 0:0), and for tests
     if (std::string want = getenvOr("APKLAYER_COMPOSITOR_GPU", ""); !want.empty())
         return realPath("/sys/class/drm/" + baseName(want[0] == '/' ? want : realPath("/dev/dri/by-path/" + want + "-render")) + "/device");
+    std::string key = compositorKey(l);
+    if (key.empty()) return "";  // no compositor to ask (yet): nothing cached
     std::string cache = join(l.runtimeHome, "apklayer-compositor-gpu");
-    if (auto cached = readFile(cache)) return trim(*cached) == "-" ? "" : trim(*cached);
+    if (auto cached = readFile(cache)) {
+        std::vector<std::string> lines = split(*cached, '\n');
+        if (lines.size() >= 2 && lines[0] == key && !trim(lines[1]).empty() && trim(lines[1]) != "-") return trim(lines[1]);
+    }
     std::string device;
     if (isExecutable(l.shellBinary())) {
         Spawn q;
@@ -24,7 +34,7 @@ std::string compositorDevice(const Layout& l) {
         device = trim(runCapture(q, &status));
         if (status != 0) device.clear();
     }
-    writeFile(cache, (device.empty() ? "-" : device) + "\n");  // "-": no Wayland or no dmabuf feedback (v3 compositor)
+    if (!device.empty()) writeFile(cache, key + "\n" + device + "\n");  // no Wayland yet, or no dmabuf feedback (v3 compositor): asked again next time
     return device;
 }
 
