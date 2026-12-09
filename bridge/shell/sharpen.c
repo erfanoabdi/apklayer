@@ -97,6 +97,12 @@ struct sharpen {
     double fsr_ms;                                /* the same for an FSR 1 frame (passes and the GPU wait); fsr_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
     int fsr_slow;
     int fsr_ow, fsr_oh, fsr_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
+    struct gtimer fsr_time;                       /* the FSR passes' GPU execution time: the budget's measure where timer queries work (the fence's wall time
+                                                   * also holds the wait behind the game's own work in the queue: a busy AMD iGPU tripped the guard on it) */
+    double fsr_gms;                               /* its moving average, ms (fsr_ms: the wall time's) */
+    int fsr_nogpu;                                /* frames in a row without a GPU time (still in flight): at 8 the wall time decides */
+    int fsr_notmp, fsr_good, fsr_back;            /* the guard's first step, the temporal pass dropped (1: its pictures still to free, 2: freed); fsr_good: frames
+                                                   * in a row under half the budget since, at 120 it comes back (twice that after each return, fsr_back) */
     double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
@@ -755,16 +761,19 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
 }
 
 /* FSR 1's budget (apklayer patch): a pass that takes over FSR_BUDGET ms a frame (a weak GPU at a large output: Vega 8 iGPU, 1720x720 -> 3440x1440 under a game,
- * ~45 ms) holds the shell's main thread that long each frame and takes the GPU from the game; after 12 such frames in a row the window is shown unfiltered */
+ * ~45 ms) holds the shell's main thread that long each frame and takes the GPU from the game. The cost is the passes' GPU time (timer queries), the fence's
+ * wall time where they do not work; after 12 frames in a row over it the temporal pass is dropped (back after 120 frames under half the budget), after 12 more
+ * the window is shown unfiltered */
 #define FSR_BUDGET 16.0  /* APKLAYER_SHARPEN_BUDGET_MS sets it, 0 turns the guard off */
 #define FSR_WARMUP 4      /* frames not counted at a new output size: output buffers, the intermediate texture and first-use shader work */
 static void fsr_size(struct sharpen *s, int ow, int oh)
 {
     if (ow == s->fsr_ow && oh == s->fsr_oh) return;
     s->fsr_ow = ow; s->fsr_oh = oh;  /* a new size (a resize, another render scale): measured from scratch, a window that gave up tries again */
-    s->fsr_ms = 0;
+    s->fsr_ms = 0; s->fsr_gms = 0; s->fsr_nogpu = 0;
     s->fsr_slow = 0;
     s->fsr_skip = FSR_WARMUP;
+    s->fsr_notmp = 0; s->fsr_good = 0; s->fsr_back = 0;  /* the temporal pass comes back (tmpl_run makes its pictures again) */
 }
 
 static void fsr_timed(struct sharpen *s, const struct timespec *t0, int fresh, int iw, int ih, int ow, int oh)
@@ -772,13 +781,32 @@ static void fsr_timed(struct sharpen *s, const struct timespec *t0, int fresh, i
     static double budget = -1;
     if (budget < 0) { const char *e = getenv("APKLAYER_SHARPEN_BUDGET_MS"); budget = e && *e ? atof(e) : FSR_BUDGET; }
     if (budget <= 0) return;
+    double gus = gt_take(&s->fsr_time);  /* a frame or two old: the queries are collected without waiting */
     if (s->fsr_skip > 0 || fresh) { if (s->fsr_skip > 0) s->fsr_skip--; return; }  /* warm-up or a newly made output buffer: not the filter's steady cost */
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0->tv_sec) * 1000 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
     s->fsr_ms = s->fsr_ms ? s->fsr_ms * 0.8 + ms * 0.2 : ms;
-    s->fsr_slow = s->fsr_ms > budget ? s->fsr_slow + 1 : 0;
-    if (s->fsr_slow == 12) fprintf(stderr, "[sharpen] the filter takes %.0f ms per frame at %dx%d -> %dx%d: the window is shown unfiltered\n", s->fsr_ms, iw, ih, ow, oh);
+    if (gus >= 0) { s->fsr_gms = s->fsr_gms ? s->fsr_gms * 0.8 + gus / 1000 * 0.2 : gus / 1000; s->fsr_nogpu = 0; }
+    else if (s->fsr_time.state == 1 && ++s->fsr_nogpu < 8) return;  /* the GPU time is still in flight: no decision on the wall time alone */
+    double cost = gus >= 0 ? s->fsr_gms : s->fsr_ms;  /* the GPU time where timer queries work, the fence's wall time as the fallback */
+    s->fsr_slow = cost > budget ? s->fsr_slow + 1 : 0;
+    if (s->fsr_notmp) {  /* the temporal pass is off: it comes back after 120 frames in a row under half the budget (240, 480, 960 after each return) */
+        s->fsr_good = cost < budget / 2 ? s->fsr_good + 1 : 0;
+        if (s->fsr_good >= 120 << (s->fsr_back < 3 ? s->fsr_back : 3)) {
+            static int said_back;
+            if (said_back++ < 4) fprintf(stderr, "[sharpen] the filter takes %.1f ms per frame (GPU %.1f, wall %.1f) at %dx%d -> %dx%d: the temporal pass is on again\n", cost, s->fsr_gms, s->fsr_ms, iw, ih, ow, oh);
+            s->fsr_notmp = 0; s->fsr_good = 0; s->fsr_slow = 0; s->fsr_back++;
+        }
+    }
+    if (s->fsr_slow < 12) return;
+    int tmp = s->tmpl && !s->fsr_notmp && iw <= ow && ih <= oh;  /* the temporal pass ran on these frames (render_impl) */
+    fprintf(stderr, "[sharpen] the filter takes %.1f ms per frame at %dx%d -> %dx%d (GPU %.1f ms%s, wall %.1f ms, budget %.1f): %s\n", cost, iw, ih, ow, oh, s->fsr_gms,
+            s->fsr_time.state == 1 ? "" : ": no timer queries", s->fsr_ms, budget, tmp ? "the temporal pass is dropped" : "the window is shown unfiltered");
+    if (!tmp) return;  /* fsr_slow stays at 12: render_impl and sharpen_gave_up stop the filter for this size */
+    s->fsr_notmp = 1;  /* render_impl frees its pictures (the context current there) */
+    s->fsr_slow = 0; s->fsr_good = 0; s->fsr_nogpu = 0;
+    s->fsr_ms = 0; s->fsr_gms = 0; s->fsr_skip = FSR_WARMUP;  /* measured afresh without it */
 }
 
 int sharpen_gave_up(struct sharpen *s, int ow, int oh)
@@ -809,6 +837,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     fsr_size(s, ow, oh);
     if (s->fsr_slow >= 12) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+    if (s->fsr_notmp == 1) { tmpl_drop(s->tmpl); s->fsr_notmp = 2; }  /* the budget guard's first step (fsr_timed) */
     int k = pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
     struct slot *o = &s->out[k];
@@ -870,6 +899,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     }
     /* CMAA2 / SMAA before FSR 1 (AMD: anti-alias the source, then upscale): on the app's buffer when it is smaller than the output (EASU then reads the result),
      * else on the shrunk picture before RCAS */
+    gt_begin(&s->fsr_time);  /* the GPU time of the FSR passes, for the budget guard (fsr_timed) */
     int inl = aa, aa4 = aa, pre = 0;
     GLuint e_tex = s->in[buf].tex, e_prog = s->up_prog;
     GLenum e_tgt = GL_TEXTURE_EXTERNAL_OES;
@@ -913,8 +943,9 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     glUniform1f(glGetUniformLocation(s->cas_prog, "sharp"), sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness);
     draw();
     if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)s->in[buf].w, aa);
-    if (s->in[buf].w <= ow && s->in[buf].h <= oh)  /* no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
+    if (!s->fsr_notmp && s->in[buf].w <= ow && s->in[buf].h <= oh)  /* off under the budget guard's first step; no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
         tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness);
+    gt_end(&s->fsr_time);
     gpu_end(s);  /* the compositor reads the dmabuf next: no explicit sync here (async: the window commits when the fence signals) */
     if (s->fence >= 0) { s->pend_timed = 1; s->pend_t0 = ft0; s->pend_fresh = *fresh; s->pend_iw = s->in[buf].w; s->pend_ih = s->in[buf].h; s->pend_ow = ow; s->pend_oh = oh; }
     else fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
