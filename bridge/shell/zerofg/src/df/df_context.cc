@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width and flow_iterations (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width and flow_iterations (docs/PATCHES.md).
 #pragma once
 
 #include <cstdint>
