@@ -145,7 +145,7 @@ component AppDetail {
                     HorizontalLayout {
                         alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
-                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; vertical-alignment: center; }
+                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; vertical-alignment: center; }
                         for choice in [{ label: "Medium", value: "" }, { label: "Off", value: "off" }, { label: "Low", value: "low" }, { label: "High", value: "high" }] : HorizontalLayout {
                             if Backend.app-render-sharpness-setting == choice.value : FilledButton { text: choice.label; }
                             if Backend.app-render-sharpness-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("render-sharpness." + root.app.package, choice.value); } }
