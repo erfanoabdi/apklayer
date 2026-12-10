@@ -5,6 +5,7 @@
  * and HWUI's EGLImage failed (YouTube's thumbnails under ANGLE). The shared list is EGL's NVIDIA block-linear modifiers without the
  * compressed ones (in an ANGLE instance EGL is Linux ANGLE, whose list is already Vulkan's: GBM still picks a compressed kind by itself);
  * on other GPUs there are none, and GBM keeps choosing. */
+#include "gfx_private.h"
 #include "readback.h"
 
 #include <drm_fourcc.h>
@@ -127,4 +128,29 @@ int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool s
         if (!scanout || compositor_lists(fourcc, seen[found].mods[i])) out[copied++] = seen[found].mods[i];
     pthread_mutex_unlock(&lock);
     return copied;
+}
+
+int apklayer_gfx_window_modifiers(struct apklayer_gfx *gfx, uint32_t width, uint32_t height, uint32_t fourcc, uint64_t *out, int max)
+{
+    if (!gfx || max < 1 || !(gfx->amd || gfx->intel) || gfx->angle || gfx->other_gpu || getenv("APKLAYER_GFX_LINEAR")) return 0;
+    const char *off = getenv("APKLAYER_GFX_WINDOW_MODIFIERS");
+    if (off && !strcmp(off, "0")) return 0;
+    /* the EGL query of apklayer_gfx_tiled_modifiers runs in the app's process, on the app's own display: APKLAYER_GFX_EGL_RELEASE's eglTerminate would end it */
+    const char *release = getenv("APKLAYER_GFX_EGL_RELEASE");
+    if (release && *release && strcmp(release, "0")) return 0;
+    uint64_t mods[64];
+    int n = apklayer_gfx_tiled_modifiers(gfx->gbm, fourcc, true, mods, 64);
+    if (n <= 0) return 0;
+    struct gbm_bo *probe = gbm_bo_create_with_modifiers2(gfx->gbm, width, height, fourcc, mods, (unsigned)n, GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+    uint64_t chosen = probe ? gbm_bo_get_modifier(probe) : DRM_FORMAT_MOD_INVALID;
+    int planes = probe ? gbm_bo_get_plane_count(probe) : 0;
+    if (probe) gbm_bo_destroy(probe);
+    bool listed = false;
+    for (int i = 0; i < n; i++) listed |= mods[i] == chosen;
+    if (getenv("APKLAYER_GFX_DEBUG"))
+        fprintf(stderr, "apklayer-gfx: window %ux%u fourcc 0x%x: %d tiled modifiers -> %s 0x%llx (%d planes)\n", width, height, fourcc, n,
+                listed && planes == 1 ? "explicit" : "implicit", (unsigned long long)chosen, planes);
+    if (!listed || planes != 1) return 0;
+    out[0] = chosen;
+    return 1;
 }
