@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-10: Build log: AMD/Intel round 2 modules (owner: "sure" to round 2)
+- Server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64` (as the earlier x86_64 builds), script `~/los24-build-amdperf2.sh` (new file; nothing removed on the server).
+- Sync: `SYNC_NO_REMOVE=1 tools/sync-aosp.sh ... hals/graphics hals/media` from branch amdperf2/merge (the server's sources were checked equal to main first, except its older host-include/graphics.h).
+- `m libapklayer_egl vulkan.apklayer libapklayer_composer libapklayer_codec2`. Why: the round 2 changes are Android-side (GPU priority in Egl.cpp/Driver.cpp, tiled GLES window surfaces in EglWindow.cpp, the wider single-layer copy in VirtualDisplays.h, VP8/VP9 through the ReorderedDecoder) and must be measured on mp100 (x86_64).
+- Result: (filled in after the build)
+
 ## 2026-12-10: app GPU work at LOW priority (AMD/Intel round 2, branch amdperf2/gpuprio; unbuilt)
 - On a GPU-bound iGPU the game's frames shared one queue and one priority with SurfaceFlinger's copy, the shell's filter and framegen and KWin (framegen pictures waited 10-12 ms behind Endfield on mp100). The EGL HAL dropped every `EGL_CONTEXT_PRIORITY_LEVEL_IMG`, the Vulkan HAL asked no queue priority.
 - `aosp/hals/graphics/GpuPriority.h` (new): an app or isolated uid (bionic getuid, also without the sandbox) gets LOW; `APKLAYER_GPU_PRIORITY=default` turns it off. `egl/Egl.cpp` eglCreateContext: an app's context at `EGL_CONTEXT_PRIORITY_LOW_IMG` where the host EGL lists EGL_IMG_context_priority, made again without it if refused; system processes unchanged (SurfaceFlinger's HIGH still dropped: it would need CAP_SYS_NICE). `vulkan/QueuePriority.h` (new, header only) + `Driver.cpp` createDevice: VK_KHR_global_priority (else EXT) enabled, `VkDeviceQueueGlobalPriorityCreateInfoKHR` LOW chained into copies of the app's queue infos (own priority requests kept, KHR's per-family query honoured), the device made again without it on NOT_PERMITTED / INITIALIZATION_FAILED. One "GPU priority: ..." logcat line per process says what the driver gave. Lowering needs no privilege on amdgpu (radeonsi, RADV) or i915/xe.
