@@ -4,7 +4,7 @@
 - Server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64` (as the earlier x86_64 builds), script `~/los24-build-amdperf2.sh` (new file; nothing removed on the server).
 - Sync: `SYNC_NO_REMOVE=1 tools/sync-aosp.sh ... hals/graphics hals/media` from branch amdperf2/merge (the server's sources were checked equal to main first, except its older host-include/graphics.h).
 - `m libapklayer_egl vulkan.apklayer libapklayer_composer libapklayer_codec2`. Why: the round 2 changes are Android-side (GPU priority in Egl.cpp/Driver.cpp, tiled GLES window surfaces in EglWindow.cpp, the wider single-layer copy in VirtualDisplays.h, VP8/VP9 through the ReorderedDecoder) and must be measured on mp100 (x86_64).
-- Result: (filled in after the build)
+- Result: build completed successfully (05:22), BUILDEXIT=0 (log `~/los24-build-amdperf2-1.log`). Outputs taken from `out/soong/.intermediates/vendor/apklayer/hals/.../android_x86_64_shared/`: libapklayer_egl.so 118408 B, vulkan.apklayer.so 1120504 B, libapklayer_composer.so 103704 B, libapklayer_codec2.so 205040 B. Not yet installed on mp100.
 
 ## 2026-12-10: app GPU work at LOW priority (AMD/Intel round 2, branch amdperf2/gpuprio; unbuilt)
 - On a GPU-bound iGPU the game's frames shared one queue and one priority with SurfaceFlinger's copy, the shell's filter and framegen and KWin (framegen pictures waited 10-12 ms behind Endfield on mp100). The EGL HAL dropped every `EGL_CONTEXT_PRIORITY_LEVEL_IMG`, the Vulkan HAL asked no queue priority.
