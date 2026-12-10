@@ -51,6 +51,7 @@ int main(int argc, char **argv)
             }
             if (gbm) bo = gbm_bo_create(gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
             if (gbm && !bo) bo = gbm_bo_create(gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_WRITE);  /* NVIDIA's gbm has no linear render target */
+            if (gbm && !bo) bo = gbm_bo_create(gbm, (uint32_t)w, (uint32_t)h, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);  /* Mesa's zink (GBM_BACKEND=dri MESA_LOADER_DRIVER_OVERRIDE=zink): no linear buffers; gbm_bo_map copies */
             if (!bo) { if (gbm) gbm_device_destroy(gbm); gbm = NULL; close(fd); }
         }
         if (!bo) { fprintf(stderr, "no gbm buffer\n"); return 3; }

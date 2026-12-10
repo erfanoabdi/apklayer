@@ -43,7 +43,9 @@ def sources():
 
 
 def convert(name, s):
-    s = s.replace('#extension GL_OES_EGL_image_external : require\n', '').replace('precision highp float;\n', '')
+    s = s.replace('#extension GL_OES_EGL_image_external : require\n', '')
+    s = re.sub(r'precision (?:highp|mediump) float;\n', '', s)
+    s = re.sub(r'\b(?:highp|mediump|lowp) ', '', s)  # 32 bit math in Vulkan (the GLES shaders' 16 bit math is APKLAYER_SHARPEN_FP16)
     decl = ''
     for m in re.finditer(r'uniform (?:samplerExternalOES|sampler2D) (\w+);', s):
         decl += 'layout(set = 0, binding = %d) uniform sampler2D %s;\n' % (SAMPLERS[m.group(1)], m.group(1))

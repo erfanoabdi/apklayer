@@ -78,22 +78,29 @@ static const char *FS_TMP =
 /* GLSL ES 3.00: FS_RAW and FS_OSC in one pass (location 0 the counter, 1 the filtered picture), FS_TMP writing the history beside the output; the same math as above */
 #define EXT3 "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\n"
 static const char *VS3 = "#version 300 es\nin vec2 p; out vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
+/* the counter pass without its source of c, this frame's filtered colour: FS_OSC3 reads it, the fused pass (tmpl_fuse) computes it with RCAS */
+#define OSC3_DECL \
+    "uniform sampler2D rawp, oscp, prv; uniform samplerExternalOES src; uniform vec2 sz;\n" \
+    "layout(location = 0) out vec4 o_cnt; layout(location = 1) out vec4 o_raw;\n" \
+    "float Y(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n" K_OSC
+#define OSC3_MAIN \
+    "  vec4 rp = texture(rawp, uv);\n" \
+    "  float d = Y(c) - Y(rp.rgb), dp = (rp.a - 0.5) * 2.0;\n" \
+    "  float flip = (abs(d) > FLIP_EPS && abs(dp) > FLIP_EPS && d * dp < 0.0) ? 1.0 : 0.0;\n" \
+    "  if (flip > 0.0) {\n" \
+    TEXELS_("texture") \
+    "    flip *= smoothstep(JUMP0, JUMP1, ds / max(rg, 0.04));\n" \
+    "  }\n" \
+    "  o_cnt = vec4(min(texture(oscp, uv).r * DECAY + flip * FLIP_ADD, 1.0), 0.0, 0.0, 1.0);\n" \
+    "  if (abs(d) > FLIP_EPS) dp = d;\n" \
+    "  o_raw = vec4(cw, clamp(0.5 + 0.5 * dp, 0.0, 1.0));\n" \
+    "}\n"
 static const char *FS_OSC3 =
     EXT3 "precision highp float;\n"
-    "uniform sampler2D cur, rawp, oscp, prv; uniform samplerExternalOES src; uniform vec2 sz; in vec2 uv;\n"
-    "layout(location = 0) out vec4 o_cnt; layout(location = 1) out vec4 o_raw;\n" LUMA K_OSC
+    "uniform sampler2D cur; in vec2 uv;\n" OSC3_DECL
     "void main() {\n"
-    "  vec3 c = texture(cur, uv).rgb; vec4 rp = texture(rawp, uv);\n"
-    "  float d = L(c) - L(rp.rgb), dp = (rp.a - 0.5) * 2.0;\n"
-    "  float flip = (abs(d) > FLIP_EPS && abs(dp) > FLIP_EPS && d * dp < 0.0) ? 1.0 : 0.0;\n"
-    "  if (flip > 0.0) {\n"
-    TEXELS_("texture")
-    "    flip *= smoothstep(JUMP0, JUMP1, ds / max(rg, 0.04));\n"
-    "  }\n"
-    "  o_cnt = vec4(min(texture(oscp, uv).r * DECAY + flip * FLIP_ADD, 1.0), 0.0, 0.0, 1.0);\n"
-    "  if (abs(d) > FLIP_EPS) dp = d;\n"
-    "  o_raw = vec4(c, clamp(0.5 + 0.5 * dp, 0.0, 1.0));\n"
-    "}\n";
+    "  vec3 c = texture(cur, uv).rgb, cw = c;\n"
+    OSC3_MAIN;
 static const char *FS_TMP3 =
     EXT3 "precision highp float;\n"
     "uniform sampler2D cur, hist, prv, osc; uniform samplerExternalOES src; uniform vec2 px, sz; in vec2 uv;\n"
@@ -112,6 +119,7 @@ struct tmpl {
     GLenum tgt;  /* the source's target: GL_TEXTURE_EXTERNAL_OES (the app's buffer) or GL_TEXTURE_2D (the neural pass's snapshot) */
     GLuint tmp, copyx, blit, raw, osc;
     GLuint osc3, tmp3, mrt[2];  /* the ES 3 passes (0: the four-pass path) and their two-target framebuffers (made on first use) */
+    GLuint osc3r;               /* the counter pass with RCAS in it (tmpl_fuse; 0: none) */
     struct rt cur[2], cnt[2], hist[2], prev;  /* the filtered pictures (this frame's, the last), the oscillation counters and the last outputs (ES 3; else hist[0]), alternating; the last source */
     int ok, flip, sw, sh;
     float sharp;
@@ -185,6 +193,38 @@ struct tmpl *tmpl_create(GLuint (*prog)(const char *fs), int src2d)
     return t;
 }
 
+/* s with every `from` replaced by `to` (malloc'd; s freed) */
+static char *subst(char *s, const char *from, const char *to)
+{
+    if (!s) return NULL;
+    size_t n = 0, lf = strlen(from), lt = strlen(to);
+    for (const char *p = s; (p = strstr(p, from)); p += lf) n++;
+    char *o = malloc(strlen(s) + n * (lt > lf ? lt - lf : 0) + 1), *w = o;
+    if (o) {
+        for (const char *p = s, *q; ; p = q + lf) {
+            if (!(q = strstr(p, from))) { strcpy(w, p); break; }
+            memcpy(w, p, (size_t)(q - p)); w += q - p;
+            memcpy(w, to, lt); w += lt;
+        }
+    }
+    free(s);
+    return o;
+}
+
+void tmpl_fuse(struct tmpl *t, const char *fs_cas)
+{
+    const char *e = getenv("APKLAYER_SHARPEN_FUSE");
+    if (!t || !t->osc3 || (e && !strcmp(e, "0"))) return;
+    char *c = subst(strdup(fs_cas), "varying highp vec2 uv;", "in highp vec2 uv;");
+    c = subst(subst(subst(c, "texture2D(", "texture("), "gl_FragColor", "rcas_c"), "void main()", "void rcas_main()");
+    static const char head[] = EXT3 "highp vec4 rcas_c;\n",
+        tail[] = "precision highp float;\n" OSC3_DECL "void main() {\n  rcas_main();\n  vec3 c = floor(rcas_c.rgb * 255.0 + 0.5) / 255.0, cw = rcas_c.rgb;\n" OSC3_MAIN;  /* c: as the 8 bit output slot held it (exact rounding; NVIDIA rounds a little differently), cw: the RGBA8 target rounds it as the slot did */
+    char *f = c ? malloc(sizeof head + strlen(c) + sizeof tail) : NULL;
+    if (f) { strcpy(f, head); strcat(f, c); strcat(f, tail); t->osc3r = mk(prog3, f, t->tgt == GL_TEXTURE_2D); }
+    free(c); free(f);
+    if (!t->osc3r) fprintf(stderr, "[sharpen] temporal pass: RCAS in the counter pass did not build: separate passes\n");
+}
+
 void tmpl_drop(struct tmpl *t)
 {
     if (!t) return;
@@ -255,16 +295,20 @@ static GLuint mrt(struct tmpl *t, int k, GLuint a0, GLuint a1)
 }
 
 /* the ES 3 frame ([a] the last, [b] this one): the counter and the filtered picture in one pass, then the blend into the output and the next history. 0: a framebuffer is
- * incomplete, nothing drawn */
-static int run3(struct tmpl *t, GLuint vbo, GLuint out_tex, int ow, int oh, GLuint src, int sw, int sh, int a, int b)
+ * incomplete, nothing drawn. cas: RCAS's input (the EASU picture), RCAS then runs in the counter pass (osc3r) and the output slot holds nothing before */
+static int run3(struct tmpl *t, GLuint vbo, GLuint out_tex, int ow, int oh, GLuint src, int sw, int sh, int a, int b, GLuint cas, float cas_sharp)
 {
     GLuint f1 = mrt(t, 0, t->cnt[b].tex, t->cur[b].tex), f2 = f1 ? mrt(t, 1, out_tex, t->hist[b].tex) : 0;
     if (!f2) return 0;
     bind(1, GL_TEXTURE_2D, t->cur[a].tex); bind(2, GL_TEXTURE_2D, t->cnt[a].tex); bind(3, GL_TEXTURE_2D, t->prev.tex); bind(4, t->tgt, src);
-    glUseProgram(t->osc3);
-    uni1i(t->osc3, "cur", 0); uni1i(t->osc3, "rawp", 1); uni1i(t->osc3, "oscp", 2); uni1i(t->osc3, "prv", 3); uni1i(t->osc3, "src", 4);
-    glUniform2f(glGetUniformLocation(t->osc3, "sz"), (float)sw, (float)sh);
-    draw(t->osc3, vbo, f1, ow, oh);
+    GLuint p = cas ? t->osc3r : t->osc3;
+    if (cas) bind(5, GL_TEXTURE_2D, cas);
+    glUseProgram(p);
+    uni1i(p, "cur", 0); uni1i(p, "rawp", 1); uni1i(p, "oscp", 2); uni1i(p, "prv", 3); uni1i(p, "src", 4); uni1i(p, "tex", 5);
+    glUniform2f(glGetUniformLocation(p, "sz"), (float)sw, (float)sh);
+    glUniform2f(glGetUniformLocation(p, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
+    glUniform1f(glGetUniformLocation(p, "sharp"), cas_sharp);
+    draw(p, vbo, f1, ow, oh);
     bind(0, GL_TEXTURE_2D, t->cur[b].tex); bind(1, GL_TEXTURE_2D, t->hist[a].tex); bind(2, GL_TEXTURE_2D, t->prev.tex); bind(3, GL_TEXTURE_2D, t->cnt[b].tex);
     glUseProgram(t->tmp3);
     uni1i(t->tmp3, "cur", 0); uni1i(t->tmp3, "hist", 1); uni1i(t->tmp3, "prv", 2); uni1i(t->tmp3, "osc", 3); uni1i(t->tmp3, "src", 4);
@@ -275,14 +319,16 @@ static int run3(struct tmpl *t, GLuint vbo, GLuint out_tex, int ow, int oh, GLui
     return 1;
 }
 
-void tmpl_run(struct tmpl *t, GLuint (*rt_ensure)(struct rt *, int, int), GLuint vbo, GLuint out_tex, GLuint out_fbo, int ow, int oh, GLuint src, int sw, int sh, float sharp)
+int tmpl_run(struct tmpl *t, GLuint (*rt_ensure)(struct rt *, int, int), GLuint vbo, GLuint out_tex, GLuint out_fbo, int ow, int oh, GLuint src, int sw, int sh, float sharp,
+             GLuint cas, float cas_sharp)
 {
-    if (!t) return;
+    if (!t) return cas ? -1 : 0;
     int es3 = t->osc3 != 0;
     if (t->hist[0].w != ow || t->hist[0].h != oh || t->sw != sw || t->sh != sh || t->sharp != sharp) t->ok = 0;
+    if (cas && !(t->ok && es3 && t->osc3r)) return -1;  /* a restart reads the finished output: RCAS first */
     GLuint (*cnt_ensure)(struct rt *, int, int) = es3 ? r8_ensure : rt_ensure;
     if (!rt_ensure(&t->cur[0], ow, oh) || !rt_ensure(&t->cur[1], ow, oh) || !cnt_ensure(&t->cnt[0], ow, oh) || !cnt_ensure(&t->cnt[1], ow, oh) || !rt_ensure(&t->hist[0], ow, oh)
-        || (es3 && !rt_ensure(&t->hist[1], ow, oh)) || !rt_ensure(&t->prev, sw, sh)) { t->ok = 0; return; }
+        || (es3 && !rt_ensure(&t->hist[1], ow, oh)) || !rt_ensure(&t->prev, sw, sh)) { t->ok = 0; return cas ? -1 : 0; }
     int a = t->flip, b = !a;  /* [a]: last frame's filtered picture, counter (and ES 3: output), [b]: this frame's */
     glDisable(GL_BLEND);
     bind(0, GL_TEXTURE_2D, out_tex);  /* the output as a texture: it is read below, so its filter must not use mipmaps */
@@ -290,10 +336,11 @@ void tmpl_run(struct tmpl *t, GLuint (*rt_ensure)(struct rt *, int, int), GLuint
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     int hist_done = 0;  /* ES 3: the blend wrote the history */
     if (t->ok && es3) {
-        if (run3(t, vbo, out_tex, ow, oh, src, sw, sh, a, b)) { t->flip = b; hist_done = 1; }
+        if (run3(t, vbo, out_tex, ow, oh, src, sw, sh, a, b, cas, cas_sharp)) { t->flip = b; hist_done = 1; }
         else {  /* a framebuffer with two targets is incomplete: the four passes from now on (they take the R8 counters too), this frame a restart */
             fprintf(stderr, "[sharpen] temporal pass: two-target framebuffer incomplete, four passes\n");
             t->osc3 = 0; es3 = 0; t->ok = 0;
+            if (cas) return -1;  /* the caller draws RCAS and calls again */
         }
     }
     if (!hist_done && t->ok) {
@@ -327,4 +374,5 @@ void tmpl_run(struct tmpl *t, GLuint (*rt_ensure)(struct rt *, int, int), GLuint
     draw(t->copyx, vbo, t->prev.fbo, sw, sh);
     glActiveTexture(GL_TEXTURE0);
     t->ok = 1; t->sw = sw; t->sh = sh; t->sharp = sharp;
+    return 0;
 }

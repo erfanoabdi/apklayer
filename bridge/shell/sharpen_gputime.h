@@ -18,4 +18,20 @@ void gt_begin(struct gtimer *g);
 void gt_end(struct gtimer *g);
 /* The newest finished measurement in us, then forgets it; -1: none (not finished yet, or no extension). */
 double gt_take(struct gtimer *g);
+
+/* The render filter's passes one by one (a test knob, APKLAYER_SHARPEN_PASSTIME=N): GPU timestamps between the passes, the mean of each pass printed every N frames.
+ * It waits for the results at the end of each frame, so it slows a frame down: for measurements only. */
+#define GM_MAX 8
+struct gmarks {
+    int state;            /* 0 untried, 1 on, -1 off */
+    int n, frames, every;
+    unsigned q[GM_MAX];
+    const char *name[GM_MAX];
+    double sum[GM_MAX];   /* us since the previous mark, summed over frames */
+    void *counter, *get_u64;
+};
+/* With the context current: a timestamp after the pass `name` ("start" first in a frame). */
+void gm_mark(struct gmarks *m, const char *name);
+/* The frame's marks read (blocking) and summed; printed every N frames. */
+void gm_frame(struct gmarks *m);
 #endif

@@ -3,6 +3,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2ext.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void collect(struct gtimer *g)
@@ -62,4 +63,41 @@ double gt_take(struct gtimer *g)
     double v = g->last_us;
     g->last_us = -1;
     return v;
+}
+
+void gm_mark(struct gmarks *m, const char *name)
+{
+    if (m->state == 0) {
+        const char *e = getenv("APKLAYER_SHARPEN_PASSTIME"), *ext = (const char *)glGetString(GL_EXTENSIONS);
+        m->state = -1;
+        if (e && atoi(e) > 0 && ext && strstr(ext, "GL_EXT_disjoint_timer_query")) {
+            PFNGLGENQUERIESEXTPROC gen = (PFNGLGENQUERIESEXTPROC)eglGetProcAddress("glGenQueriesEXT");
+            m->counter = (void *)eglGetProcAddress("glQueryCounterEXT");
+            m->get_u64 = (void *)eglGetProcAddress("glGetQueryObjectui64vEXT");
+            if (gen && m->counter && m->get_u64) { gen(GM_MAX, m->q); m->state = 1; m->every = atoi(e); }
+        }
+    }
+    if (m->state != 1) return;
+    if (!strcmp(name, "start")) m->n = 0;
+    if (m->n >= GM_MAX) return;
+    m->name[m->n] = name;
+    ((PFNGLQUERYCOUNTEREXTPROC)m->counter)(m->q[m->n++], GL_TIMESTAMP_EXT);
+}
+
+void gm_frame(struct gmarks *m)
+{
+    if (m->state != 1 || m->n < 2) return;
+    GLuint64 t[GM_MAX];
+    for (int i = 0; i < m->n; i++) ((PFNGLGETQUERYOBJECTUI64VEXTPROC)m->get_u64)(m->q[i], GL_QUERY_RESULT_EXT, &t[i]);
+    for (int i = 1; i < m->n; i++) m->sum[i] += (double)(t[i] - t[i - 1]) / 1000.0;
+    m->sum[0] += (double)(t[m->n - 1] - t[0]) / 1000.0;
+    int n = m->n;
+    m->n = 0;
+    if (++m->frames < m->every) return;
+    char line[512];
+    int o = snprintf(line, sizeof line, "[sharpen] passes, GPU us a frame over %d frames: all %.0f", m->frames, m->sum[0] / m->frames);
+    for (int i = 1; i < n && o < (int)sizeof line; i++) o += snprintf(line + o, sizeof line - o, ", %s %.0f", m->name[i], m->sum[i] / m->frames);
+    fprintf(stderr, "%s\n", line);
+    memset(m->sum, 0, sizeof m->sum);
+    m->frames = 0;
 }
