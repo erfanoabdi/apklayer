@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-10: Build log: libapklayer_codec2 again (VP9 PTS fix)
+- Server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64`, script `~/los24-build-amdperf2b.sh` (new file; nothing removed). Sync: `SYNC_NO_REMOVE=1 tools/sync-aosp.sh ... hals/media` from amdperf2/merge 6a9732cf. `m libapklayer_codec2`. Why: hello-native-codec's VP9 superframe clip failed on mp100 with vavp9dec (ReorderedDecoder.cpp fix).
+- Result: (filled in after the build)
+
 ## 2026-12-10: Build log: AMD/Intel round 2 modules (owner: "sure" to round 2)
 - Server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64` (as the earlier x86_64 builds), script `~/los24-build-amdperf2.sh` (new file; nothing removed on the server).
 - Sync: `SYNC_NO_REMOVE=1 tools/sync-aosp.sh ... hals/graphics hals/media` from branch amdperf2/merge (the server's sources were checked equal to main first, except its older host-include/graphics.h).
