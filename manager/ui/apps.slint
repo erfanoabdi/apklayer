@@ -132,8 +132,8 @@ component AppDetail {
                 VerticalLayout {
                     padding: MaterialStyleMetrics.padding_16;
                     spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Sharper picture at a lower render scale"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "When the app renders at another size than its window, the shell upscales and sharpens it with FSR 1 (AMD's FidelityFX Super Resolution 1: edge-adaptive upscale plus sharpening; it runs on any GPU) instead of the compositor's soft stretch. Uses the GPU; where it cannot, the picture is shown as before. FSR 1 is the default; Off keeps the plain stretch. Anti-aliasing (CMAA2 ultra, before the upscale) always runs with it. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                    MaterialText { text: "Upscaling"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
+                    MaterialText { text: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
@@ -142,11 +142,11 @@ component AppDetail {
                             if Backend.app-render-filter-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("render-filter." + root.app.package, choice.value); } }
                         }
                     }
-                    MaterialText { text: "Sharpness of the upscale (FSR 1's RCAS): Medium is the reference default (0.2 stops), High the sharpest, Low one stop weaker, Off no sharpening."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "Default (medium)", value: "" }, { label: "Off", value: "off" }, { label: "Low", value: "low" }, { label: "High", value: "high" }] : HorizontalLayout {
+                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; vertical-alignment: center; }
+                        for choice in [{ label: "Medium", value: "" }, { label: "Off", value: "off" }, { label: "Low", value: "low" }, { label: "High", value: "high" }] : HorizontalLayout {
                             if Backend.app-render-sharpness-setting == choice.value : FilledButton { text: choice.label; }
                             if Backend.app-render-sharpness-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("render-sharpness." + root.app.package, choice.value); } }
                         }
@@ -157,8 +157,8 @@ component AppDetail {
                 VerticalLayout {
                     padding: MaterialStyleMetrics.padding_16;
                     spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Frame generation (experimental)"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Inserts in-between frames so an app that renders below the screen's refresh rate is shown at a multiple of its frame rate (2x-4x at least, Max: every refresh of the screen). Adds about one frame of the app's latency. Off by default. Takes effect when the app is started again."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                    MaterialText { text: "Frame generation (beta)"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
+                    MaterialText { text: "Adds in-between frames (Max: every screen refresh). About one frame more latency. On the next start."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
