@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../../HostEnvironment.h"
+#include "../GpuPriority.h"
 #include "EglHost.h"
 #include "gralloc_handle.h"
 #include "Gles1.h"
@@ -37,6 +38,9 @@ ANativeWindowBuffer* AHardwareBuffer_to_ANativeWindowBuffer(AHardwareBuffer*);
 #define EGL_NATIVE_BUFFER_ANDROID 0x3140
 #define EGL_PLATFORM_ANDROID_KHR 0x3141
 #define EGL_CONTEXT_PRIORITY_LEVEL_IMG 0x3100
+#ifndef EGL_CONTEXT_PRIORITY_LOW_IMG
+#define EGL_CONTEXT_PRIORITY_LOW_IMG 0x3103
+#endif
 #define EGL_RECORDABLE_ANDROID 0x3142
 #define EGL_PROTECTED_CONTENT_EXT 0x32C0
 #ifndef EGL_TELEMETRY_HINT_ANDROID
@@ -311,12 +315,47 @@ EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClien
     return host<PFNEGLCREATEIMAGEPROC>("eglCreateImage")(dpy, ctx, target, buffer, attribs);
 }
 
+// apklayer patch: an app's contexts at LOW priority where the host EGL has EGL_IMG_context_priority (../GpuPriority.h); a system process's
+// request (SurfaceFlinger asks HIGH, which needs CAP_SYS_NICE on amdgpu) is still dropped, as before. Logged once per process.
+static bool lowPriorityContext(EGLDisplay dpy) {
+    if (!apklayer::gpu::lowPriority()) return false;
+    static const bool hostHas = [dpy] {
+        const char* list = host<const char* (*)(EGLDisplay, EGLint)>("eglQueryString")(dpy, EGL_EXTENSIONS);
+        const char* hit = list ? strstr(list, "EGL_IMG_context_priority") : nullptr;
+        bool has = hit && (hit == list || hit[-1] == ' ') && (hit[24] == ' ' || hit[24] == 0);
+        if (!has) ALOGI("GPU priority: the host EGL has no EGL_IMG_context_priority, app contexts at the default");
+        return has;
+    }();
+    return hostHas;
+}
+
+static void logContextPriority(EGLDisplay dpy, EGLContext ctx) {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true)) return;
+    EGLint level = 0;
+    host<PFNEGLQUERYCONTEXTPROC>("eglQueryContext")(dpy, ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &level);
+    ALOGI("GPU priority: app context asked LOW, the host gave 0x%x (0x3103 LOW, 0x3102 MEDIUM; APKLAYER_GPU_PRIORITY=default: none asked)", level);
+}
+
 EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share, const EGLint* attribs) {
     // priority, protected content and the telemetry hint are Android-only context attributes
     auto a = filtered(attribs, {EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_PROTECTED_CONTENT_EXT, EGL_TELEMETRY_HINT_ANDROID});
     auto create = host<PFNEGLCREATECONTEXTPROC>("eglCreateContext");
     // no client version (or 1) is OpenGL ES 1: the host's own, or the translator over a host GLES 3 context (Gles1.cpp)
-    EGLContext ctx = apklayer::egl::wantsGles1(a) ? apklayer::egl::gles1CreateContext(dpy, cfg, share, a, create) : create(dpy, cfg, share, a.data());
+    auto make = [&](const std::vector<EGLint>& list) {
+        return apklayer::egl::wantsGles1(list) ? apklayer::egl::gles1CreateContext(dpy, cfg, share, list, create) : create(dpy, cfg, share, list.data());
+    };
+    EGLContext ctx = EGL_NO_CONTEXT;
+    bool lowFailed = false;
+    if (lowPriorityContext(dpy)) {
+        std::vector<EGLint> low(a.begin(), a.end() - 1);  // without the EGL_NONE
+        low.insert(low.end(), {EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG, EGL_NONE});
+        ctx = make(low);
+        if (ctx != EGL_NO_CONTEXT) logContextPriority(dpy, ctx);
+        lowFailed = ctx == EGL_NO_CONTEXT;
+    }
+    if (ctx == EGL_NO_CONTEXT) ctx = make(a);  // also when only the priority was refused
+    if (lowFailed && ctx != EGL_NO_CONTEXT) ALOGW("GPU priority: the host refused an app context at LOW, made it at the default");
     if (ctx == EGL_NO_CONTEXT) {  // diagnosis: engines (bgfx) probe several versions, the last failure is the one they report
         EGLint err = host<EGLint (*)()>("eglGetError")();
         std::string list;
