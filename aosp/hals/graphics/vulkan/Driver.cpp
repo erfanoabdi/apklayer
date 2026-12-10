@@ -27,6 +27,7 @@
 #include "DeviceSelect.h"
 #include "HostSymbols.h"
 #include "HardwareBuffer.h"
+#include "QueuePriority.h"
 #include "TextureEmulation.h"
 #include "gralloc_handle.h"
 
@@ -612,12 +613,27 @@ VkResult createDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
     if (hardwareBuffer) for (const char* name : kHardwareBufferNeeds) add(name);
     if (native || hardwareBuffer)
         for (const char* name : kNativeBufferOptional) if (hasExtension(physical, name)) add(name);
+    // apklayer patch: an app's queues at LOW global priority (QueuePriority.h); the extension is appended last, so dropping it is a shorter count
+    apklayer::vulkan::priority::Request priority;
+    const size_t namesWithoutPriority = names.size();
+    const bool lowered = apklayer::vulkan::priority::prepare(physical, *info, hasExtension,
+            ::host<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>("vkGetPhysicalDeviceQueueFamilyProperties2"), &priority);
+    if (lowered) add(priority.extension);
     VkDeviceCreateInfo host = *info;
     host.enabledExtensionCount = names.size();
     host.ppEnabledExtensionNames = names.data();
+    if (lowered) host.pQueueCreateInfos = priority.queues.data();
     apklayer::vulkan::textures::DeviceRequest textures;
     apklayer::vulkan::textures::prepare(physical, &host, &textures);  // emulated ASTC/ETC2 are not asked of the host
     VkResult result = fn(physical, &host, allocator, device);
+    if (lowered && (result == VK_ERROR_NOT_PERMITTED_KHR || result == VK_ERROR_INITIALIZATION_FAILED)) {
+        ALOGW("GPU priority: the host refused app queues at LOW (%d), the device is made at the default", result);
+        host.pQueueCreateInfos = info->pQueueCreateInfos;
+        host.enabledExtensionCount = namesWithoutPriority;
+        result = fn(physical, &host, allocator, device);
+    } else if (lowered && result == VK_SUCCESS) {
+        apklayer::vulkan::priority::logOnce("app queues at LOW (host Vulkan, global priority)");
+    }
     apklayer::vulkan::textures::created(physical, result == VK_SUCCESS ? *device : VK_NULL_HANDLE, &textures, result);
     if (result == VK_SUCCESS && hardwareBuffer) apklayer::vulkan::hardware_buffer::created(physical, *device);
     if (result == VK_SUCCESS && native) {
