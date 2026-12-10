@@ -28,6 +28,7 @@
 #include "HostSymbols.h"
 #include "HardwareBuffer.h"
 #include "QueuePriority.h"
+#include "SharedQueue.h"
 #include "TextureEmulation.h"
 #include "gralloc_handle.h"
 
@@ -193,6 +194,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquireImageANDROID(VkDevice device, VkImage imag
         VkSubmitInfo signal = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
         signal.signalSemaphoreCount = semaphore != VK_NULL_HANDLE ? 1 : 0;
         signal.pSignalSemaphores = &semaphore;
+        apklayer::vulkan::shared_queue::Guard guard(dispatch.acquireQueue);
         return dispatch.submit(dispatch.acquireQueue, 1, &signal, fence);
     }
     if (!dispatch.importSemaphore) { if (nativeFenceFd >= 0) close(nativeFenceFd); return VK_ERROR_INITIALIZATION_FAILED; }
@@ -204,7 +206,11 @@ VKAPI_ATTR VkResult VKAPI_CALL acquireImageANDROID(VkDevice device, VkImage imag
             while (poll(&wait, 1, -1) < 0 && errno == EINTR) {}
         }
         VkSubmitInfo signal = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        VkResult result = dispatch.submit(dispatch.acquireQueue, 1, &signal, fence);
+        VkResult result;
+        {
+            apklayer::vulkan::shared_queue::Guard guard(dispatch.acquireQueue);
+            result = dispatch.submit(dispatch.acquireQueue, 1, &signal, fence);
+        }
         if (result != VK_SUCCESS) { if (nativeFenceFd >= 0) close(nativeFenceFd); return result; }
         fence = VK_NULL_HANDLE;  // done: only the semaphore (if any) takes the fd now
     }
@@ -270,7 +276,11 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSignalReleaseImageANDROID(VkQueue queue, uin
         stages = extraStages.data();
     }
     VkSubmitInfo batch = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, waitCount, waits, stages, 0, nullptr, 1, &signal};
-    VkResult result = dispatch.submit(queue, 1, &batch, VK_NULL_HANDLE);
+    VkResult result;
+    {
+        apklayer::vulkan::shared_queue::Guard guard(queue);
+        result = dispatch.submit(queue, 1, &batch, VK_NULL_HANDLE);
+    }
     if (result != VK_SUCCESS) return result;
     VkSemaphoreGetFdInfoKHR get = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, signal, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
     return dispatch.exportSemaphore(device, &get, fenceFd);
@@ -537,13 +547,26 @@ void registerQueue(VkDevice device, VkQueue queue) {
     if (!acquireQueue || std::less<VkQueue>{}(queue, acquireQueue)) acquireQueue = queue;
 }
 
+// a device entry point past this file's own and the shared-queue wrappers (SharedQueue.h): hardware buffers, texture emulation, the host
+PFN_vkVoidFunction nextDeviceProc(VkDevice device, const char* name) {
+    if (PFN_vkVoidFunction imported = apklayer::vulkan::hardware_buffer::deviceProc(device, name)) return imported;
+    if (PFN_vkVoidFunction emulated = apklayer::vulkan::textures::deviceProc(device, name)) return emulated;
+    auto fn = host<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+    return fn ? fn(device, name) : nullptr;
+}
+
 VKAPI_ATTR void VKAPI_CALL getDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue) {
+    index = apklayer::vulkan::shared_queue::hostIndex(device, family, index);
     if (auto fn = hostDevice<PFN_vkGetDeviceQueue>(device, "vkGetDeviceQueue")) fn(device, family, index, queue);
+    apklayer::vulkan::shared_queue::registerQueue(device, *queue, nextDeviceProc);
     registerQueue(device, *queue);
 }
 
 VKAPI_ATTR void VKAPI_CALL getDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* queue) {
-    if (auto fn = hostDevice<PFN_vkGetDeviceQueue2>(device, "vkGetDeviceQueue2")) fn(device, info, queue);
+    VkDeviceQueueInfo2 hostInfo = *info;
+    hostInfo.queueIndex = apklayer::vulkan::shared_queue::hostIndex(device, info->queueFamilyIndex, info->queueIndex);
+    if (auto fn = hostDevice<PFN_vkGetDeviceQueue2>(device, "vkGetDeviceQueue2")) fn(device, &hostInfo, queue);
+    apklayer::vulkan::shared_queue::registerQueue(device, *queue, nextDeviceProc);
     registerQueue(device, *queue);
 }
 
@@ -565,6 +588,7 @@ VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCall
     if (destroySemaphore) for (VkSemaphore semaphore : semaphores) destroySemaphore(device, semaphore, allocator);
     apklayer::vulkan::textures::destroyed(device);
     apklayer::vulkan::hardware_buffer::destroyed(device);
+    apklayer::vulkan::shared_queue::destroyed(device);
     if (destroy) destroy(device, allocator);
 }
 
@@ -588,10 +612,8 @@ PFN_vkVoidFunction getDeviceProcAddr(VkDevice device, const char* name) {
     };
     for (auto& o : ours)
         if (!strcmp(name, o.name)) return o.needsNative && !native ? nullptr : o.function;
-    if (PFN_vkVoidFunction imported = apklayer::vulkan::hardware_buffer::deviceProc(device, name)) return imported;
-    if (PFN_vkVoidFunction emulated = apklayer::vulkan::textures::deviceProc(device, name)) return emulated;
-    auto fn = host<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
-    return fn ? fn(device, name) : nullptr;
+    if (PFN_vkVoidFunction shared = apklayer::vulkan::shared_queue::deviceProc(device, name, nextDeviceProc)) return shared;
+    return nextDeviceProc(device, name);
 }
 
 // The loader asks for VK_ANDROID_native_buffer by name; the host driver gets the extensions that carry it instead.
@@ -623,18 +645,31 @@ VkResult createDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
     host.enabledExtensionCount = names.size();
     host.ppEnabledExtensionNames = names.data();
     if (lowered) host.pQueueCreateInfos = priority.queues.data();
+    // apklayer patch: a family reported with more queues than the host has (SharedQueue.h) gets the host's count
+    auto familyProperties = ::host<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+    std::vector<VkDeviceQueueCreateInfo> clamped, clampedPlain;
+    std::vector<uint32_t> hostCounts;
+    const bool cut = apklayer::vulkan::shared_queue::clamp(physical, host.pQueueCreateInfos, host.queueCreateInfoCount, familyProperties, &clamped, &hostCounts);
+    if (cut) host.pQueueCreateInfos = clamped.data();
     apklayer::vulkan::textures::DeviceRequest textures;
     apklayer::vulkan::textures::prepare(physical, &host, &textures);  // emulated ASTC/ETC2 are not asked of the host
     VkResult result = fn(physical, &host, allocator, device);
     if (lowered && (result == VK_ERROR_NOT_PERMITTED_KHR || result == VK_ERROR_INITIALIZATION_FAILED)) {
         ALOGW("GPU priority: the host refused app queues at LOW (%d), the device is made at the default", result);
         host.pQueueCreateInfos = info->pQueueCreateInfos;
+        std::vector<uint32_t> unused;
+        if (cut && apklayer::vulkan::shared_queue::clamp(physical, info->pQueueCreateInfos, info->queueCreateInfoCount, familyProperties, &clampedPlain, &unused))
+            host.pQueueCreateInfos = clampedPlain.data();
         host.enabledExtensionCount = namesWithoutPriority;
         result = fn(physical, &host, allocator, device);
     } else if (lowered && result == VK_SUCCESS) {
         apklayer::vulkan::priority::logOnce("app queues at LOW (host Vulkan, global priority)");
     }
     apklayer::vulkan::textures::created(physical, result == VK_SUCCESS ? *device : VK_NULL_HANDLE, &textures, result);
+    if (result == VK_SUCCESS && cut) {
+        apklayer::vulkan::shared_queue::created(*device, std::move(hostCounts), nextDeviceProc);
+        ALOGI("a graphics queue family has 1 host queue: the app's extra queues share it (HWUI asks 2)");
+    }
     if (result == VK_SUCCESS && hardwareBuffer) apklayer::vulkan::hardware_buffer::created(physical, *device);
     if (result == VK_SUCCESS && native) {
         // Resolve once while the device is being created. Extension functions may be driver-specific.
@@ -688,6 +723,16 @@ VKAPI_ATTR void VKAPI_CALL externalFenceProperties(VkPhysicalDevice physical, co
         out->externalFenceFeatures = 0;
 }
 
+// apklayer patch: graphics families with one host queue are reported with two (SharedQueue.h)
+VKAPI_ATTR void VKAPI_CALL queueFamilyProperties(VkPhysicalDevice physical, uint32_t* count, VkQueueFamilyProperties* out) {
+    if (auto fn = ::host<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties")) fn(physical, count, out);
+    for (uint32_t i = 0; out && i < *count; i++) apklayer::vulkan::shared_queue::widen(&out[i]);
+}
+VKAPI_ATTR void VKAPI_CALL queueFamilyProperties2(VkPhysicalDevice physical, uint32_t* count, VkQueueFamilyProperties2* out) {
+    if (auto fn = ::host<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>("vkGetPhysicalDeviceQueueFamilyProperties2")) fn(physical, count, out);
+    for (uint32_t i = 0; out && i < *count; i++) apklayer::vulkan::shared_queue::widen(&out[i].queueFamilyProperties);
+}
+
 PFN_vkVoidFunction getInstanceProcAddr(VkInstance instance, const char* name) {
     // the instance's GPU only (DeviceSelect.cpp)
     if (!strcmp(name, "vkEnumeratePhysicalDevices")) return reinterpret_cast<PFN_vkVoidFunction>(enumeratePhysicalDevices);
@@ -699,6 +744,9 @@ PFN_vkVoidFunction getInstanceProcAddr(VkInstance instance, const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(externalFenceProperties);
     if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(createDevice);
     if (!strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(getDeviceProcAddr);
+    if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) return reinterpret_cast<PFN_vkVoidFunction>(queueFamilyProperties);
+    if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties2") || !strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties2KHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(queueFamilyProperties2);
     auto fn = host<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
     PFN_vkVoidFunction emulated = apklayer::vulkan::textures::instanceProc(name);  // ASTC/ETC2 reported
     // the AHardwareBuffer handle type in image-format queries, in front of the emulation's (or the host's) entry point
