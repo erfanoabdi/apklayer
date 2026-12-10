@@ -1,6 +1,6 @@
 /* apklayer graphics HAL, host side: the composer's GPU copy of an app's buffer into a virtual display's output buffer (the "device"
- * composition of a window that is one opaque full-size layer, aosp/hals/graphics/composer/VirtualDisplays.h). SurfaceFlinger then skips
- * RenderEngine for that frame. The copy waits for the app's acquire fence and the output buffer's fence on the GPU (EGL_KHR_wait_sync on
+ * composition of a window that is one layer, aosp/hals/graphics/composer/VirtualDisplays.h): its source crop into its display frame,
+ * scaled bilinear when the sizes differ, the rest of the output cleared. SurfaceFlinger then skips RenderEngine for that frame. The copy waits for the app's acquire fence and the output buffer's fence on the GPU (EGL_KHR_wait_sync on
  * imported sync_files) and returns a sync_file of its own completion: no CPU wait anywhere. Own EGL context (the host driver's EGL on GBM,
  * also in ANGLE instances), surfaceless; imports are kept per allocation (dma-buf inode) until forgotten. */
 #define _GNU_SOURCE
@@ -44,6 +44,8 @@ typedef intptr_t EGLAttrib;
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
+#define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
@@ -80,6 +82,8 @@ static struct {
     void (*getShaderiv)(unsigned, unsigned, int *), (*deleteShader)(unsigned);
     void (*attachShader)(unsigned, unsigned), (*linkProgram)(unsigned), (*getProgramiv)(unsigned, unsigned, int *);
     void (*useProgram)(unsigned), (*activeTexture)(unsigned), (*uniform1i)(int, int);
+    void (*uniform4f)(int, float, float, float, float), (*uniform1f)(int, float);
+    void (*clearColor)(float, float, float, float), (*clear)(unsigned);
     int (*getUniformLocation)(unsigned, const char *);
     void (*viewport)(int, int, int, int), (*drawArrays)(unsigned, int, int), (*flush)(void), (*finish)(void), (*disable)(unsigned);
     unsigned (*getError)(void);
@@ -91,6 +95,7 @@ static void *egl_handle;
 static struct gbm_device *ctx_gbm;
 static EGLp dpy, ctx;
 static unsigned program;
+static int u_uv, u_alpha;  /* the program's uniforms: the crop in uv (offset, size); 1 keeps src's alpha */
 static bool told_fence;
 static int last_egl;  /* the EGL error of the last refused import */
 
@@ -133,6 +138,7 @@ static void load_symbols(void)
         F(getProgramiv, "glGetProgramiv"), F(useProgram, "glUseProgram"), F(getUniformLocation, "glGetUniformLocation"),
         F(activeTexture, "glActiveTexture"), F(uniform1i, "glUniform1i"), F(viewport, "glViewport"), F(drawArrays, "glDrawArrays"),
         F(flush, "glFlush"), F(finish, "glFinish"), F(disable, "glDisable"), F(getError, "glGetError"),
+        F(uniform4f, "glUniform4f"), F(uniform1f, "glUniform1f"), F(clearColor, "glClearColor"), F(clear, "glClear"),
 #undef F
     };
     for (size_t i = 0; i < sizeof fns / sizeof *fns; i++)
@@ -158,12 +164,12 @@ static bool ensure_program(void)
     if (program) return true;
     static const char *vertex =
         "#version 300 es\n"
-        "out vec2 uv;\n"
-        "void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
-    static const char *fragment =  /* opaque: the alpha a composition of an opaque layer writes */
+        "out vec2 uv;uniform vec4 crop;\n"
+        "void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=crop.xy+p*crop.zw;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
+    static const char *fragment =  /* keep 0: opaque, the alpha a composition of an opaque layer writes; 1: a premultiplied layer's own */
         "#version 300 es\n"
-        "precision highp float;in vec2 uv;uniform sampler2D src;out vec4 color;"
-        "void main(){color=vec4(texture(src,uv).rgb,1.0);}\n";
+        "precision highp float;in vec2 uv;uniform sampler2D src;uniform float keep;out vec4 color;"
+        "void main(){vec4 t=texture(src,uv);color=vec4(t.rgb,max(t.a,1.0-keep));}\n";
     unsigned vs = gl.createShader(GL_VERTEX_SHADER), fs = gl.createShader(GL_FRAGMENT_SHADER), p = 0;
     int ok = 0;
     gl.shaderSource(vs, 1, &vertex, NULL); gl.compileShader(vs); gl.getShaderiv(vs, GL_COMPILE_STATUS, &ok);
@@ -177,6 +183,8 @@ static bool ensure_program(void)
     program = p;
     gl.useProgram(program);
     gl.uniform1i(gl.getUniformLocation(program, "src"), 0);
+    u_uv = gl.getUniformLocation(program, "crop");
+    u_alpha = gl.getUniformLocation(program, "keep");
     return true;
 }
 
@@ -264,10 +272,47 @@ static int done_fence(void)
     return fd;
 }
 
+/* Draws the bound src texture's rect->crop into rect->frame of the bound framebuffer (dst), clearing the rest of it first. */
+static void draw(const struct apklayer_gfx_blit_image *src, const struct apklayer_gfx_blit_rect *rect,
+                 const struct apklayer_gfx_blit_image *dst)
+{
+    const float *c = rect->crop;
+    const int32_t *f = rect->frame;
+    const int fw = f[2] - f[0], fh = f[3] - f[1];
+    if (f[0] > 0 || f[1] > 0 || f[2] < (int32_t)dst->width || f[3] < (int32_t)dst->height) {
+        gl.clearColor(0.f, 0.f, 0.f, 0.f);  /* what RenderEngine leaves where no layer is */
+        gl.clear(GL_COLOR_BUFFER_BIT);
+    }
+    /* the filter is the texture's state, set on every copy: one import may be drawn scaled now and 1:1 the next frame */
+    const bool exact = c[2] - c[0] == (float)fw && c[3] - c[1] == (float)fh && c[0] == (float)(int32_t)c[0] && c[1] == (float)(int32_t)c[1];
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, exact ? GL_NEAREST : GL_LINEAR);
+    gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, exact ? GL_NEAREST : GL_LINEAR);
+    /* GL y is the buffer's row on both sides (dmabuf imports, an FBO target): no flip */
+    gl.uniform4f(u_uv, c[0] / (float)src->width, c[1] / (float)src->height, (c[2] - c[0]) / (float)src->width,
+                 (c[3] - c[1]) / (float)src->height);
+    gl.uniform1f(u_alpha, rect->alpha ? 1.f : 0.f);
+    gl.viewport(f[0], f[1], fw, fh);
+    gl.drawArrays(GL_TRIANGLES, 0, 3);
+}
+
 int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
                       const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done)
 {
+    return apklayer_gfx_blit_region(gbm, src, src_fence, NULL, dst, dst_fence, done);
+}
+
+int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
+                             const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done)
+{
     *done = -1;
+    const struct apklayer_gfx_blit_rect whole = {
+        { 0.f, 0.f, (float)src->width, (float)src->height }, { 0, 0, (int32_t)dst->width, (int32_t)dst->height }, false };
+    if (!rect) rect = &whole;
+    const float *c = rect->crop;
+    const int32_t *f = rect->frame;
+    if (!(c[0] >= 0.f && c[1] >= 0.f && c[2] > c[0] && c[3] > c[1] && c[2] <= (float)src->width && c[3] <= (float)src->height) ||
+        f[0] < 0 || f[1] < 0 || f[2] <= f[0] || f[3] <= f[1] || f[2] > (int32_t)dst->width || f[3] > (int32_t)dst->height)
+        return -EINVAL;
     pthread_once(&load_once, load_symbols);
     if (!gl.getError) return -ENOSYS;
     pthread_mutex_lock(&lock);
@@ -298,11 +343,10 @@ int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_ima
             wait_fence(dst_fence);
             gl.disable(GL_BLEND);
             gl.disable(GL_SCISSOR_TEST);
-            gl.viewport(0, 0, (int)dst->width, (int)dst->height);
             gl.activeTexture(GL_TEXTURE0);
             gl.bindTexture(GL_TEXTURE_2D, in->tex);
             gl.useProgram(program);
-            gl.drawArrays(GL_TRIANGLES, 0, 3);
+            draw(src, rect, dst);
             err = gl.getError();
             r = err == GL_NO_ERROR ? 0 : -EIO;
             why = "a GL error";

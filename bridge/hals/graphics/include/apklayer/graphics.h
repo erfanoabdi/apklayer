@@ -109,6 +109,16 @@ struct gbm_device;
  * already. 0, or -errno: -ENOTSUP the GPU cannot read src or write dst, -ENOSYS/-ENODEV no EGL. */
 int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
                       const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
+/* Which part of src goes where in dst (a SurfaceFlinger layer's sourceCrop and displayFrame). */
+struct apklayer_gfx_blit_rect {
+    float crop[4];     /* left, top, right, bottom in src pixels (fractions kept); inside src */
+    int32_t frame[4];  /* left, top, right, bottom in dst pixels; inside dst. The rest of dst is cleared to (0,0,0,0) */
+    bool alpha;        /* write src's alpha (a premultiplied layer); false: alpha 1 (opaque) */
+};
+/* apklayer_gfx_blit of rect->crop of src into rect->frame of dst: bilinear when it scales or the crop is fractional, else nearest
+ * (pixel for pixel). rect NULL: the whole of src over the whole of dst, opaque (apklayer_gfx_blit). Same fences and results. */
+int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
+                             const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
 /* Whether apklayer_gfx_blit can read src (it imports it now and keeps the import). */
 bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src);
 /* The allocation behind fd is going away: drop its imports. */

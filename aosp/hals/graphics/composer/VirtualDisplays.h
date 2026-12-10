@@ -1,9 +1,10 @@
 // The composer's virtual displays: each apklayer window is a SurfaceFlinger virtual display (libapklayer_vdisplay). With HAL virtual
 // displays enabled (vdisplay asks SurfaceFlinger, transaction 1021) SurfaceFlinger composes them through this HWC: a frame that is ONE
-// opaque layer covering the whole output (an app's window, nothing over it) is "device" composition: the GPU copies that layer's buffer
-// into the output buffer (bridge/hals/graphics/blit.c) after the app's acquire fence, on the GPU, and SurfaceFlinger skips RenderEngine
-// (Skia's whole draw setup on its main thread). Anything else (two layers: a dialog, a dim layer, the navigation bar; scaling, a transform,
-// alpha, other dataspaces, a colour transform) is client composition: RenderEngine renders into the output buffer as before.
+// opaque or premultiplied layer (an app's window, nothing over it) is "device" composition: the GPU copies that layer's source crop into
+// its display frame in the output buffer, scaled bilinear when the sizes differ, the rest of the output cleared to transparent black as
+// RenderEngine leaves it (bridge/hals/graphics/blit.c), after the app's acquire fence, on the GPU, and SurfaceFlinger skips RenderEngine
+// (Skia's whole draw setup on its main thread). Anything else (two layers: a dialog, a dim layer, the navigation bar; a transform,
+// alpha, coverage blending, other dataspaces, a colour transform) is client composition: RenderEngine renders into the output buffer.
 // SurfaceFlinger's legacy virtual display surface queues the output buffer with the present fence as its acquire fence, so the present
 // fence is the copy's sync_file (device) or the client target's fence (client); a layer's release fence is the copy's sync_file.
 // The output buffer's shared metadata page (gralloc_handle.h) carries a frame number and the layer's surface damage for vdisplay, which
@@ -36,6 +37,9 @@ __attribute__((weak)) int apklayer_gfx_blit(struct gbm_device*, const struct apk
                                             int, int*);
 __attribute__((weak)) bool apklayer_gfx_blit_can_read(struct gbm_device*, const struct apklayer_gfx_blit_image*);
 __attribute__((weak)) void apklayer_gfx_blit_forget(int);
+// weak: an older host library without it copies only a full-size, uncropped, opaque layer
+__attribute__((weak)) int apklayer_gfx_blit_region(struct gbm_device*, const struct apklayer_gfx_blit_image*, int, const struct apklayer_gfx_blit_rect*,
+                                                   const struct apklayer_gfx_blit_image*, int, int*);
 }
 
 namespace apklayer::composer {
@@ -245,6 +249,19 @@ class VirtualDisplays {
         return it == l.buffers.end() ? nullptr : it->second.get();
     }
 
+    // the output buffer's size (the display's until the first output buffer)
+    void outputSize(const Disp& v, int32_t* w, int32_t* h) const {
+        *w = v.width, *h = v.height;
+        auto o = v.outputs.find(v.current);
+        gralloc::HandleData od;
+        if (o != v.outputs.end() && gralloc::decode(o->second.handle.get(), &od)) *w = static_cast<int32_t>(od.width), *h = static_cast<int32_t>(od.height);
+    }
+    // whether l is its whole buffer over the whole output, pixel for pixel (the damage is then the output's)
+    static bool fullSize(const Layer& l, int32_t bw, int32_t bh, int32_t ow, int32_t oh) {
+        return l.frame.left == 0 && l.frame.top == 0 && l.frame.right == ow && l.frame.bottom == oh && bw == ow && bh == oh && l.crop.left == 0.f &&
+               l.crop.top == 0.f && l.crop.right == static_cast<float>(bw) && l.crop.bottom == static_cast<float>(bh);
+    }
+
     // nullptr: the layer can be copied; else why not (logged when it changes)
     const char* ineligible(const Disp& v, const Layer& l) {
         if (l.requested != c3::Composition::DEVICE) return "not a device layer";
@@ -257,14 +274,19 @@ class VirtualDisplays {
         if (!image(layerBuffer(l), &src, &fourcc)) return "no single-plane buffer";
         const bool opaqueFormat = fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_XRGB8888;
         if (!opaqueFormat && fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_ARGB8888) return "not an 8-bit RGB buffer";
-        if (l.blend != gc::BlendMode::NONE && !opaqueFormat) return "blended (not opaque)";
+        // apklayer patch (amdperf2/sflayer): PREMULTIPLIED over RenderEngine's transparent-black clear is the layer's own rgba, which the
+        // copy writes; COVERAGE (rgb times alpha) stays with RenderEngine
+        if (l.blend == gc::BlendMode::COVERAGE && !opaqueFormat) return "coverage blending";
+        const bool region = apklayer_gfx_blit_region != nullptr;
+        if (l.blend != gc::BlendMode::NONE && !opaqueFormat && !region) return "blended (not opaque)";
         const int32_t w = static_cast<int32_t>(src.width), h = static_cast<int32_t>(src.height);
-        int32_t ow = v.width, oh = v.height;
-        auto o = v.outputs.find(v.current);
-        gralloc::HandleData od;
-        if (o != v.outputs.end() && gralloc::decode(o->second.handle.get(), &od)) ow = static_cast<int32_t>(od.width), oh = static_cast<int32_t>(od.height);
-        if (l.frame.left != 0 || l.frame.top != 0 || l.frame.right != ow || l.frame.bottom != oh || w != ow || h != oh) return "not the output's size";
-        if (l.crop.left != 0.f || l.crop.top != 0.f || l.crop.right != static_cast<float>(w) || l.crop.bottom != static_cast<float>(h)) return "cropped";
+        int32_t ow, oh;
+        outputSize(v, &ow, &oh);
+        if (!region && !fullSize(l, w, h, ow, oh)) return "not the output's size";
+        if (l.frame.left < 0 || l.frame.top < 0 || l.frame.right > ow || l.frame.bottom > oh || l.frame.right <= l.frame.left ||
+            l.frame.bottom <= l.frame.top) return "a display frame outside the output";
+        if (!(l.crop.left >= 0.f && l.crop.top >= 0.f && l.crop.right > l.crop.left && l.crop.bottom > l.crop.top &&
+              l.crop.right <= static_cast<float>(w) && l.crop.bottom <= static_cast<float>(h))) return "a source crop outside the buffer";
         if (mRefused.count({fourcc, src.modifier})) return "a copy of this layout failed before";
         return apklayer_gfx_blit_can_read(mGbm(), &src) ? nullptr : "the GPU cannot import it";
     }
@@ -275,10 +297,11 @@ class VirtualDisplays {
         v.bypass = -1;
         const char* why = v.layers.size() != 1 ? "layers != 1" : ineligible(v, v.layers.begin()->second);
         if (!why) v.bypass = v.layers.begin()->first;
-        if (why != v.why) {
-            ALOGI("virtual display %lld: %s%s (%zu layers)", static_cast<long long>(d), why ? "client composition: " : "device composition (GPU copy)",
-                  why ? why : "", v.layers.size());
-            v.why = why;
+        const char* how = why ? why : copyKind(v, v.layers.begin()->second);  // the kind of copy is logged too: the measurement tells them apart
+        if (how != v.why) {
+            ALOGI("virtual display %lld: %s%s%s (%zu layers)", static_cast<long long>(d), why ? "client composition: " : "device composition (GPU copy, ",
+                  how, why ? "" : ")", v.layers.size());
+            v.why = how;
         }
         c3::ChangedCompositionTypes changed;
         changed.display = d;
@@ -296,6 +319,21 @@ class VirtualDisplays {
             p.brightness = 1.f;
             out->push_back(c3::CommandResultPayload::make<c3::CommandResultPayload::Tag::clientTargetProperty>(p));
         }
+    }
+
+    // the kind of copy validate took (one literal per kind: logged when it changes)
+    const char* copyKind(const Disp& v, const Layer& l) const {
+        static const char* const kKinds[3][2] = {{"full size", "full size, premultiplied"},
+                                                 {"scaled", "scaled, premultiplied"},
+                                                 {"cropped or placed 1:1", "cropped or placed 1:1, premultiplied"}};
+        apklayer_gfx_blit_image src{};
+        int32_t ow, oh;
+        outputSize(v, &ow, &oh);
+        image(layerBuffer(l), &src);  // validate found it
+        const bool scaled = l.crop.right - l.crop.left != static_cast<float>(l.frame.right - l.frame.left) ||
+                            l.crop.bottom - l.crop.top != static_cast<float>(l.frame.bottom - l.frame.top);
+        const int kind = fullSize(l, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), ow, oh) ? 0 : scaled ? 1 : 2;
+        return kKinds[kind][l.blend == gc::BlendMode::PREMULTIPLIED ? 1 : 0];
     }
 
     // the damage of this frame for the shell, against the frame before: x, y, w, h; false: the whole buffer
@@ -326,7 +364,18 @@ class VirtualDisplays {
         if (l != v.layers.end() && l->second.chosen == c3::Composition::DEVICE) {
             apklayer_gfx_blit_image src{};
             int done = -1, r = -EINVAL;
-            if (haveDst && image(layerBuffer(l->second), &src)) r = apklayer_gfx_blit(mGbm(), &src, l->second.fence, &dst, v.outputFence, &done);
+            bool full = false;
+            if (haveDst && image(layerBuffer(l->second), &src)) {
+                const Layer& ly = l->second;
+                full = fullSize(ly, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), static_cast<int32_t>(dst.width),
+                                static_cast<int32_t>(dst.height));
+                // a premultiplied layer keeps its alpha (what RenderEngine writes); X formats sample alpha 1 anyway
+                const apklayer_gfx_blit_rect rect{{ly.crop.left, ly.crop.top, ly.crop.right, ly.crop.bottom},
+                                                  {ly.frame.left, ly.frame.top, ly.frame.right, ly.frame.bottom},
+                                                  ly.blend == gc::BlendMode::PREMULTIPLIED};
+                r = apklayer_gfx_blit_region ? apklayer_gfx_blit_region(mGbm(), &src, ly.fence, &rect, &dst, v.outputFence, &done)
+                                             : apklayer_gfx_blit(mGbm(), &src, ly.fence, &dst, v.outputFence, &done);
+            }
             if (r != 0) {
                 ALOGW("virtual display %lld: copy of a %ux%u buffer (fourcc 0x%x, modifier 0x%llx) failed (%d): client composition from now on",
                       static_cast<long long>(d), src.width, src.height, src.fourcc, static_cast<unsigned long long>(src.modifier), r);
@@ -336,7 +385,8 @@ class VirtualDisplays {
             } else {
                 presentFd = done >= 0 ? dup(done) : -1;
                 if (done >= 0) rf.layers.push_back({v.bypass, ndk::ScopedFileDescriptor(dup(done))});
-                if (v.lastBypass == v.bypass && damageOf(l->second, dst.width, dst.height, damage)) flags = gralloc::kVdsDamage;
+                // damage is in buffer coordinates: forwarded only when the buffer is the output pixel for pixel (else the whole frame)
+                if (full && v.lastBypass == v.bypass && damageOf(l->second, dst.width, dst.height, damage)) flags = gralloc::kVdsDamage;
                 closeFd(v.lastDone);
                 v.lastDone = done;
                 v.lastBypass = v.bypass;
