@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xf86drm.h>
 
 #define MOD_VENDOR_NVIDIA 0x03ull
 /* drm_fourcc.h DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(c, s, g, k, h): bit 4 marks the 2D block-linear layout, c (bits 23-25) its compression */
@@ -83,11 +84,19 @@ static bool compositor_lists(uint32_t fourcc, uint64_t mod)
     return false;
 }
 
+/* AMD DCC is on by default (amdperf3/dcc, mp100's Vega 8: the composer's copy 0.78 -> 0.29 ms at 2560x1440, an app's write+blend 0.31 -> 0.24 ms,
+ * sampling 0.70 -> 0.26 ms); Intel CCS only with APKLAYER_GFX_DCC=1 (not checked on an Intel host). APKLAYER_GFX_DCC=0: single-plane modifiers only. */
 bool apklayer_gfx_metadata_planes(struct gbm_device *gbm)
 {
-    (void)gbm;
     const char *dcc = getenv("APKLAYER_GFX_DCC");
-    return dcc && strcmp(dcc, "0") != 0;
+    if (dcc) return strcmp(dcc, "0") != 0;
+    static int amd = -1;  /* one GPU per process */
+    if (amd < 0) {
+        drmVersionPtr v = gbm ? drmGetVersion(gbm_device_get_fd(gbm)) : NULL;
+        amd = v && v->name && !strcmp(v->name, "amdgpu");
+        drmFreeVersion(v);
+    }
+    return amd == 1;
 }
 
 int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *out, int max)
