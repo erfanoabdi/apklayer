@@ -47,6 +47,14 @@ void apklayer_gfx_close(struct apklayer_gfx *gfx);
 /* The driver's GBM device: the native display for EGL_PLATFORM_GBM_KHR, so rendering and allocation use the same GPU. */
 struct gbm_device *apklayer_gfx_gbm_device(struct apklayer_gfx *gfx);
 
+/* The explicit modifier an EGL window surface of fourcc, width x height, is drawn with (the Android-side libEGL's gbm_surface, EglWindow.cpp: its
+ * buffers go to SurfaceFlinger, the shell and the compositor as they are, EglAttach.cpp). Without one Mesa makes them implicit: radeonsi's tiled
+ * layout exported as DRM_FORMAT_MOD_INVALID, iris LINEAR on Arc, Meteor Lake and later (no tiling uapi there). AMD and Intel only, not under ANGLE,
+ * not for another GPU than the compositor's, not with APKLAYER_GFX_LINEAR set or APKLAYER_GFX_WINDOW_MODIFIERS=0: the tiled modifiers of a scanout
+ * GPU-render buffer (modifiers.c), narrowed to the one GBM picks for a buffer of this size (a gbm_surface allocates at the first draw, where a
+ * failure could not fall back). The count (0: none, the caller keeps a plain gbm_surface), at most max. */
+int apklayer_gfx_window_modifiers(struct apklayer_gfx *gfx, uint32_t width, uint32_t height, uint32_t fourcc, uint64_t *out, int max);
+
 /* Can buffers of this format be allocated for these usages on this device? */
 bool apklayer_gfx_supports(struct apklayer_gfx *gfx, uint32_t fourcc, uint32_t usage);
 
@@ -101,6 +109,16 @@ struct gbm_device;
  * already. 0, or -errno: -ENOTSUP the GPU cannot read src or write dst, -ENOSYS/-ENODEV no EGL. */
 int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
                       const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
+/* Which part of src goes where in dst (a SurfaceFlinger layer's sourceCrop and displayFrame). */
+struct apklayer_gfx_blit_rect {
+    float crop[4];     /* left, top, right, bottom in src pixels (fractions kept); inside src */
+    int32_t frame[4];  /* left, top, right, bottom in dst pixels; inside dst. The rest of dst is cleared to (0,0,0,0) */
+    bool alpha;        /* write src's alpha (a premultiplied layer); false: alpha 1 (opaque) */
+};
+/* apklayer_gfx_blit of rect->crop of src into rect->frame of dst: bilinear when it scales or the crop is fractional, else nearest
+ * (pixel for pixel). rect NULL: the whole of src over the whole of dst, opaque (apklayer_gfx_blit). Same fences and results. */
+int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
+                             const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
 /* Whether apklayer_gfx_blit can read src (it imports it now and keeps the import). */
 bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src);
 /* The allocation behind fd is going away: drop its imports. */

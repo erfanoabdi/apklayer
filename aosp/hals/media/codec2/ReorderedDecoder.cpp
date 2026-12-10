@@ -2,7 +2,9 @@
  * Streaming notifications enqueue drain work; no worker races pending insertion. */
 #include "DecoderParams.h"
 #include "GraphicOutput.h"
+#include "VpxHeaders.h"
 #include <SimpleC2Component.h>
+#include <algorithm>
 #include <cerrno>
 #include <deque>
 #include <map>
@@ -60,6 +62,12 @@ class ReorderedDecoder final : public SimpleC2Component {
             });
         }
     }
+    // apklayer patch: VP8/VP9 access units and the pictures they show (libvpx uncompressed headers, VpxHeaders.h; VP8 frame tag show_frame bit)
+    int vpxPackets(const uint8_t *data, size_t size, VpxPacket packets[8], unsigned *count) const {
+        if (mParams->info().type == DecoderInfo::VP9) return vp9Packets(data, size, packets, count);
+        *count = 1; packets[0] = {0, size};
+        return size < 3 ? -1 : (data[0] & 0x10) != 0;
+    }
     void process(const std::unique_ptr<C2Work>& work, const std::shared_ptr<C2BlockPool>&) override {
         work->result = C2_OK; work->workletsProcessed = 1;
         auto& out = work->worklets.front()->output;
@@ -82,6 +90,11 @@ class ReorderedDecoder final : public SimpleC2Component {
                 work->result = C2_CORRUPTED; return;
             }
         }
+        // pictures this work shows: one, but VP8/VP9 hidden frames none and VP9 superframes up to 8 (show_existing_frame included)
+        unsigned visible = 1, packetCount = 1;
+        VpxPacket packets[8];
+        const auto type = mParams->info().type;
+        const bool vpx = type == DecoderInfo::VP8 || type == DecoderInfo::VP9;
         if (input) {
             const auto& blocks = work->input.buffers[0]->data().linearBlocks();
             if (blocks.empty()) { work->result = C2_BAD_VALUE; return; }
@@ -90,10 +103,19 @@ class ReorderedDecoder final : public SimpleC2Component {
             const uint8_t *data = view.data();
             size_t size = view.capacity();
             // AV1's codec config is an AV1CodecConfigurationRecord (av1C), not OBUs, and a config OBU put before a temporal unit's delimiter
-            // would split the unit: dropped, the sequence header comes in-band with every key frame (AV1 spec 7.5)
-            if (config && mParams->info().type == DecoderInfo::AV1) size = 0;
-            if (size && apklayer_codec_queue(mCodec, data, size, config ? -1 : pts * 1000)) {
-                work->result = C2_CORRUPTED; return;
+            // would split the unit: dropped, the sequence header comes in-band with every key frame (AV1 spec 7.5). VP8/VP9 config
+            // (vpcC, WebM CodecPrivate) is no bitstream either: dropped, as the synchronous HostDecoder does.
+            if (config && type != DecoderInfo::AVC && type != DecoderInfo::HEVC) size = 0;
+            if (size && !config && vpx) {
+                int shown = vpxPackets(data, size, packets, &packetCount);
+                if (shown < 0) { work->result = C2_BAD_VALUE; return; }
+                visible = shown;
+            }
+            for (unsigned p = 0; size && p < packetCount; p++) {
+                // VP9 superframes go in frame by frame, so the host decoder keeps every displayed picture (HostDecoder does the same)
+                const uint8_t *at = packetCount > 1 ? data + packets[p].offset : data;
+                size_t length = packetCount > 1 ? packets[p].size : size;
+                if (apklayer_codec_queue(mCodec, at, length, config ? -1 : pts * 1000)) { work->result = C2_CORRUPTED; return; }
             }
             input = size != 0;
             if (config && input) {
@@ -101,10 +123,11 @@ class ReorderedDecoder final : public SimpleC2Component {
                 mConfigPts = pts;
             }
         }
-        if ((!config && input) || eos) {
+        // a work showing nothing (a hidden VP8/VP9 frame) is done here, with no buffer, unless it ends the stream
+        if ((!config && input && visible) || eos) {
             uint64_t index = work->input.ordinal.frameIndex.peekull();
             mPending[index] = {work->input.ordinal, work->input.flags};
-            if (!config && input) mByPts[pts].push_back(index);
+            if (!config && input) for (unsigned n = 0; n < visible; n++) mByPts[pts].push_back(index);
             work->workletsProcessed = 0;
             if (eos) { mEosIndex = index; mEosQueued = true; }
         }
@@ -130,14 +153,20 @@ class ReorderedDecoder final : public SimpleC2Component {
             std::unique_ptr<apklayer_codec_frame, decltype(&apklayer_codec_frame_release)> frame(raw, apklayer_codec_frame_release);
             apklayer_codec_frame_info info;
             apklayer_codec_frame_describe(raw, &info);
-            auto found = mByPts.find(info.pts_ns / 1000);
-            if (info.pts_ns < 0 || found == mByPts.end() || found->second.empty()) {
+            auto found = info.pts_ns < 0 ? mByPts.end() : mByPts.find(info.pts_ns / 1000);
+            // VP8/VP9 show pictures in decode order, so a picture without a known time is the oldest pending one: decodebin's vp9parse in
+            // front of a hardware decoder (vavp9dec) gives the shown frame of a superframe no PTS (mp100, red-vp9-multi.ivf), libvpx keeps it
+            const auto type = mParams->info().type;
+            if (found == mByPts.end() && (type == DecoderInfo::VP8 || type == DecoderInfo::VP9)) found = mByPts.begin();
+            if (found == mByPts.end() || found->second.empty()) {
                 fprintf(stderr, "codec2: unmatched reordered output PTS %lld (%zu pending pts, first %lld)\n", (long long)info.pts_ns, mByPts.size(),
                         mByPts.empty() ? -1LL : (long long)mByPts.begin()->first);
                 finishRemaining(C2_CORRUPTED); return C2_CORRUPTED;
             }
             uint64_t index = found->second.front();
             found->second.pop_front();
+            // a VP9 superframe's work shows more than one picture: all but its last go out as clones (as HostDecoder::emitFrame)
+            bool more = std::find(found->second.begin(), found->second.end(), index) != found->second.end();
             if (found->second.empty()) mByPts.erase(found);
             DecodedGraphic graphic;
             auto t0 = std::chrono::steady_clock::now();
@@ -150,7 +179,7 @@ class ReorderedDecoder final : public SimpleC2Component {
                 mCopyUs = mFetchUs = 0; mWindow = t0;
             }
             if (result != C2_OK) { finishRemaining(result); return result; }
-            bool intermediate = mEosIndex && index == *mEosIndex;
+            bool intermediate = more || (mEosIndex && index == *mEosIndex);
             auto buffer = createGraphicBuffer(graphic.block, C2Rect(graphic.width, graphic.height));
             auto fill = [buffer, graphic, intermediate](const std::unique_ptr<C2Work>& work) {
                 work->result = C2_OK; work->workletsProcessed = 1;

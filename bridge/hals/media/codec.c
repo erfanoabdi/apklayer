@@ -142,19 +142,47 @@ static int select_fast(GstElement *bin, GstPad *pad, GstCaps *caps, GstElementFa
     return gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER) && !fast_decoder(factory) ? 2 : 0;
 }
 
+/* Whether a ranked decoder takes caps (any, or only a fast_decoder()); gst_start() has already ranked other GPUs' VA decoders out. */
+static gboolean has_decoder(GstCaps *caps, gboolean fast)
+{
+    GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_MARGINAL);
+    GList *matches = gst_element_factory_list_filter(all, caps, GST_PAD_SINK, FALSE);
+    gboolean found = FALSE;
+    for (GList *l = matches; l && !found; l = l->next) found = !fast || fast_decoder(l->data);
+    gst_plugin_feature_list_free(matches);
+    gst_plugin_feature_list_free(all);
+    return found;
+}
 int apklayer_codec_supports(const char *mime)
 {
     gst_start();
     GstCaps *caps = input_caps(mime);
     if (!caps) return 0;
-    GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_MARGINAL);
-    GList *matches = gst_element_factory_list_filter(all, caps, GST_PAD_SINK, FALSE);
-    int supported = 0;
-    for (GList *l = matches; l && !supported; l = l->next) supported = !fast_only(mime) || fast_decoder(l->data);
-    gst_plugin_feature_list_free(matches);
-    gst_plugin_feature_list_free(all);
+    int supported = has_decoder(caps, fast_only(mime));
     gst_caps_unref(caps);
     return supported;
+}
+
+/* The appsink honours GstVideoMeta (apklayer_codec_pull takes strides and offsets from it, gst_video_frame_map maps by it), so it says so in
+ * the ALLOCATION query. Without it a VA decoder copies every frame once more into a system-memory pool of the default layout (its surfaces
+ * are padded: aligned pitch, 1088 rows for 1080p), and avdec/vp9dec copy out of their padded buffers. videoconvert in passthrough forwards
+ * the query. Added before the sink answers (PUSH), so the meta is there even when appsink's own answer is "no hints".
+ * APKLAYER_CODEC_VIDEO_META=0 leaves it out (A/B). */
+static GstPadProbeReturn offer_video_meta(GstPad *pad, GstPadProbeInfo *info, gpointer opaque)
+{
+    (void)pad; (void)opaque;
+    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
+    if (GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION && !gst_query_find_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL))
+        gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
+    return GST_PAD_PROBE_OK;
+}
+static void add_video_meta_probe(GstAppSink *sink)
+{
+    if (!g_strcmp0(g_getenv("APKLAYER_CODEC_VIDEO_META"), "0")) return;
+    GstPad *pad = gst_element_get_static_pad(GST_ELEMENT(sink), "sink");
+    if (!pad) return;
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM | GST_PAD_PROBE_TYPE_PUSH, offer_video_meta, NULL, NULL);
+    gst_object_unref(pad);
 }
 
 static int check_error(struct apklayer_codec *c)
@@ -187,6 +215,7 @@ static int open_caps(GstCaps *input, const char *pipeline, const char *output, g
     c->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(c->pipe), "output"));
     GstAppSinkCallbacks callbacks = {.eos = eos_ready, .new_sample = sample_ready};
     gst_app_sink_set_callbacks(c->sink, &callbacks, c, NULL);
+    if (g_str_has_prefix(output, "video/")) add_video_meta_probe(c->sink);
     GstBus *bus = gst_element_get_bus(c->pipe);
     gst_bus_set_sync_handler(bus, message_ready, c, NULL);
     gst_object_unref(bus);
@@ -221,21 +250,22 @@ int apklayer_codec_open_output(const struct apklayer_codec_config *cfg, unsigned
     GstCaps *caps = input_caps(cfg->mime);
     gst_caps_set_simple(caps, "width", G_TYPE_INT, (int)cfg->width, "height", G_TYPE_INT, (int)cfg->height, NULL);
     codec_data(caps, cfg->codec_data, cfg->codec_data_size);
-    // Codec2's VP9 bridge waits for output before submitting another visible
-    // frame. Prefer libvpx here because hardware decoders can buffer frames.
+    /* VP9: libvpx (vp9dec, low delay) unless a fast (hardware) decoder takes it; then decodebin limited to those, as for HEVC. Codec2 feeds
+     * VP8/VP9 through the asynchronous ReorderedDecoder, which does not wait for each picture, so a decoder that holds frames is fine.
+     * Skylake (iHD without VP9) and hosts without VA keep vp9dec. APKLAYER_CODEC_VP9_SOFTWARE=1 keeps vp9dec everywhere (A/B). */
     const char *pipeline = "appsrc name=input format=time ! decodebin name=decoder ! videoconvert ! appsink name=output sync=false max-buffers=8";
+    gboolean fast = fast_only(cfg->mime);
     if (!strcmp(cfg->mime, "video/x-vnd.on2.vp9")) {
         GstElementFactory *vp9 = gst_element_factory_find("vp9dec");
-        if (vp9) {
-            pipeline = "appsrc name=input format=time ! vp9dec ! videoconvert ! appsink name=output sync=false max-buffers=8";
-            gst_object_unref(vp9);
-        }
+        fast = !g_getenv("APKLAYER_CODEC_VP9_SOFTWARE") && has_decoder(caps, TRUE);
+        if (vp9 && !fast) pipeline = "appsrc name=input format=time ! vp9dec ! videoconvert ! appsink name=output sync=false max-buffers=8";
+        if (vp9) gst_object_unref(vp9);
     }
     /* A caller that copies NV12 takes it as the decoder gives it (hardware decoders do; videoconvert passes it through) and I420 as software
      * decoders give it; anything else is converted to the first. The plain open() keeps I420 only (an older Codec2 frontend copies only that). */
     int result = open_caps(caps, pipeline,
                            output & APKLAYER_CODEC_OUTPUT_NV12 ? "video/x-raw,format={NV12,I420}" : "video/x-raw,format=I420",
-                           fast_only(cfg->mime), out);
+                           fast, out);
     gst_caps_unref(caps);
     return result;
 }
