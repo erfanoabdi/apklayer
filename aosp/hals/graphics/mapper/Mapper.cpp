@@ -397,7 +397,11 @@ class ApklayerMapper final : public vendor::mapper::IMapperV5Impl {
         if constexpr (T == StandardMetadataType::STRIDE) return provide(static_cast<uint32_t>(d.stride[0] / bytesPerPixel(d.fourcc)));
         if constexpr (T == StandardMetadataType::PLANE_LAYOUTS) {
             std::vector<PlaneLayout> layouts = componentsFor(d);
-            if (layouts.size() != d.numPlanes) return -AIMAPPER_ERROR_UNSUPPORTED;
+            // apklayer patch: an RGB buffer of a tiled modifier with metadata planes (AMD DCC, Intel CCS) has one plane of pixels; the CPU
+            // lock gives plane 0 decompressed (bridge/hals/graphics/map.c)
+            const bool metadata = layouts.size() == 1 && d.numPlanes > 1 && d.packed == 0 && d.modifier != DRM_FORMAT_MOD_LINEAR &&
+                                  d.modifier != DRM_FORMAT_MOD_INVALID;
+            if (layouts.size() != d.numPlanes && !metadata) return -AIMAPPER_ERROR_UNSUPPORTED;
             for (size_t i = 0; i < layouts.size(); i++) {
                 // apklayer patch: CPU lock stages separate GPU planes contiguously.
                 layouts[i].offsetInBytes = d.packed == 2 && i ?

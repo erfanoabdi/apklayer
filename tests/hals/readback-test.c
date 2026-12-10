@@ -38,6 +38,33 @@ static int same(const uint8_t *a, uint32_t a_stride, const uint8_t *b, uint32_t 
     return 1;
 }
 
+/* A buffer's rows to or from the CPU (tight rows of w * 4 bytes): the GPU transfer for one plane; the HAL's own map for a tiled modifier with
+ * metadata planes (AMD DCC, Intel CCS: APKLAYER_GFX_DCC), which no one-plane import reads right */
+static int transfer(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffer *b, uint32_t fourcc, uint8_t *rows, bool write)
+{
+    struct gbm_device *gbm = apklayer_gfx_gbm_device(gfx);
+    if (b->num_planes == 1)
+        return write ? apklayer_gfx_upload(gbm, b->fd[0], b->width, b->height, fourcc, b->stride[0], b->offset[0], b->modifier, rows, b->width * 4)
+                     : apklayer_gfx_readback(gbm, b->fd[0], b->width, b->height, fourcc, b->stride[0], b->offset[0], b->modifier, rows, b->width * 4);
+    uint32_t stride = 0;
+    struct apklayer_gfx_mapping *m = NULL;
+    uint8_t *p = apklayer_gfx_map(gfx, b, 0, write, &stride, &m);
+    if (!p) return -errno;
+    for (uint32_t y = 0; y < b->height; y++)
+        if (write) memcpy(p + (size_t)y * stride, rows + (size_t)y * b->width * 4, (size_t)b->width * 4);
+        else memcpy(rows + (size_t)y * b->width * 4, p + (size_t)y * stride, (size_t)b->width * 4);
+    apklayer_gfx_unmap(m);
+    return 0;
+}
+
+/* the composer's view of a buffer: every plane */
+static struct apklayer_gfx_blit_planes planes_of(const struct apklayer_gfx_buffer *b, uint32_t fourcc)
+{
+    struct apklayer_gfx_blit_planes p = { { b->fd[0], b->width, b->height, fourcc, b->stride[0], b->offset[0], b->modifier }, b->num_planes, { 0 }, { 0 }, { 0 } };
+    for (int i = 0; i < b->num_planes; i++) p.fd[i] = b->fd[i], p.stride[i] = b->stride[i], p.offset[i] = b->offset[i];
+    return p;
+}
+
 int main(int argc, char **argv)
 {
     const char *node = argc > 1 ? argv[1] : "/dev/dri/renderD128";
@@ -192,15 +219,19 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < (size_t)w * 4 * h; i++) pat[i] = (uint8_t)(i * 29 + 3);
         struct apklayer_gfx_blit_image s = { in.fd[0], w, h, fourcc, in.stride[0], in.offset[0], in.modifier };
         struct apklayer_gfx_blit_image d = { out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier };
+        const struct apklayer_gfx_blit_planes sp = planes_of(&in, fourcc), dp = planes_of(&out, DRM_FORMAT_ABGR8888);
         int done = -1;
-        int r = apklayer_gfx_upload(gbm, in.fd[0], w, h, fourcc, in.stride[0], in.offset[0], in.modifier, pat, w * 4);
-        if (!r) r = apklayer_gfx_blit(gbm, &s, -1, &d, -1, &done);
+        int r = transfer(gfx, &in, fourcc, pat, true);
+        /* one-plane buffers through the old call (an older composer's), buffers with metadata planes through the planes call */
+        if (!r) r = in.num_planes == 1 && out.num_planes == 1 ? apklayer_gfx_blit(gbm, &s, -1, &d, -1, &done)
+                                                             : apklayer_gfx_blit_planes_region(gbm, &sp, -1, NULL, &dp, -1, &done);
         if (done >= 0) { struct pollfd p = { done, POLLIN, 0 }; poll(&p, 1, 2000); close(done); }
-        if (!r) r = apklayer_gfx_readback(gbm, out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier, got, w * 4);
+        if (!r) r = transfer(gfx, &out, DRM_FORMAT_ABGR8888, got, false);
         for (size_t i = 3; i < (size_t)w * 4 * h; i += 4) pat[i] = 0xff;  /* opaque */
         int ok = !r && same(pat, w * 4, got, w * 4, w, h, 4, -1);
-        printf("%s  composer copy of a %s buffer (modifier 0x%llx -> 0x%llx, fence %s): %d\n", ok ? "PASS" : "FAIL",
-               f ? "RGBA" : "RGBX", (unsigned long long)in.modifier, (unsigned long long)out.modifier, done >= 0 ? "sync_file" : "none", r);
+        printf("%s  composer copy of a %s buffer (modifier 0x%llx -> 0x%llx, %d/%d planes, fence %s): %d\n", ok ? "PASS" : "FAIL",
+               f ? "RGBA" : "RGBX", (unsigned long long)in.modifier, (unsigned long long)out.modifier, in.num_planes, out.num_planes,
+               done >= 0 ? "sync_file" : "none", r);
         ok ? passes++ : failures++;
         apklayer_gfx_blit_forget(in.fd[0]);
         apklayer_gfx_blit_forget(out.fd[0]);
@@ -219,13 +250,15 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < (size_t)w * 4 * h; i++) pat[i] = scaled ? one[i % 4] : (uint8_t)(i * 29 + 3);
         struct apklayer_gfx_blit_image s = { in.fd[0], w, h, DRM_FORMAT_ABGR8888, in.stride[0], in.offset[0], in.modifier };
         struct apklayer_gfx_blit_image d = { out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier };
+        const struct apklayer_gfx_blit_planes sp = planes_of(&in, DRM_FORMAT_ABGR8888), dp = planes_of(&out, DRM_FORMAT_ABGR8888);
         const struct apklayer_gfx_blit_rect rect = scaled ? (struct apklayer_gfx_blit_rect){ { 0.5f, 0.5f, 20.5f, 10.5f }, { 2, 3, 60, 30 }, false }
                                                           : (struct apklayer_gfx_blit_rect){ { 5.f, 3.f, 45.f, 23.f }, { 10, 4, 50, 24 }, true };
         int done = -1;
-        int r = apklayer_gfx_upload(gbm, in.fd[0], w, h, DRM_FORMAT_ABGR8888, in.stride[0], in.offset[0], in.modifier, pat, w * 4);
-        if (!r) r = apklayer_gfx_blit_region(gbm, &s, -1, &rect, &d, -1, &done);
+        int r = transfer(gfx, &in, DRM_FORMAT_ABGR8888, pat, true);
+        if (!r) r = in.num_planes == 1 && out.num_planes == 1 ? apklayer_gfx_blit_region(gbm, &s, -1, &rect, &d, -1, &done)
+                                                             : apklayer_gfx_blit_planes_region(gbm, &sp, -1, &rect, &dp, -1, &done);
         if (done >= 0) { struct pollfd p = { done, POLLIN, 0 }; poll(&p, 1, 2000); close(done); }
-        if (!r) r = apklayer_gfx_readback(gbm, out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier, got, w * 4);
+        if (!r) r = transfer(gfx, &out, DRM_FORMAT_ABGR8888, got, false);
         int ok = !r;
         for (uint32_t y = 0; ok && y < h; y++)
             for (uint32_t x = 0; ok && x < w; x++) {
@@ -239,8 +272,9 @@ int main(int argc, char **argv)
                     ok = 0;
                 }
             }
-        printf("%s  composer copy of a cropped layer into part of the output, %s (modifier 0x%llx -> 0x%llx): %d\n", ok ? "PASS" : "FAIL",
-               scaled ? "scaled, opaque" : "1:1 at an offset, alpha kept", (unsigned long long)in.modifier, (unsigned long long)out.modifier, r);
+        printf("%s  composer copy of a cropped layer into part of the output, %s (modifier 0x%llx -> 0x%llx, %d/%d planes): %d\n", ok ? "PASS" : "FAIL",
+               scaled ? "scaled, opaque" : "1:1 at an offset, alpha kept", (unsigned long long)in.modifier, (unsigned long long)out.modifier,
+               in.num_planes, out.num_planes, r);
         ok ? passes++ : failures++;
         apklayer_gfx_blit_forget(in.fd[0]);
         apklayer_gfx_blit_forget(out.fd[0]);

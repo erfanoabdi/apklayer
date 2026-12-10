@@ -52,7 +52,7 @@ struct gbm_device *apklayer_gfx_gbm_device(struct apklayer_gfx *gfx);
  * layout exported as DRM_FORMAT_MOD_INVALID, iris LINEAR on Arc, Meteor Lake and later (no tiling uapi there). AMD and Intel only, not under ANGLE,
  * not for another GPU than the compositor's, not with APKLAYER_GFX_LINEAR set or APKLAYER_GFX_WINDOW_MODIFIERS=0: the tiled modifiers of a scanout
  * GPU-render buffer (modifiers.c), narrowed to the one GBM picks for a buffer of this size (a gbm_surface allocates at the first draw, where a
- * failure could not fall back). The count (0: none, the caller keeps a plain gbm_surface), at most max. */
+ * failure could not fall back), one-plane unless APKLAYER_GFX_DCC allows metadata planes. The count (0: none, the caller keeps a plain gbm_surface), at most max. */
 int apklayer_gfx_window_modifiers(struct apklayer_gfx *gfx, uint32_t width, uint32_t height, uint32_t fourcc, uint64_t *out, int max);
 
 /* Can buffers of this format be allocated for these usages on this device? */
@@ -121,6 +121,19 @@ int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_b
                              const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done);
 /* Whether apklayer_gfx_blit can read src (it imports it now and keeps the import). */
 bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src);
+/* A buffer with every plane: modifiers with metadata planes (AMD DCC, Intel CCS) do not import as plane 0 alone. image names plane 0, the size,
+ * format and modifier; planes 1.. in the arrays (fd[0], stride[0], offset[0] are image's). Newer than the calls above: the composer looks for the
+ * two below as weak symbols and keeps the one-plane calls where the host library has none. */
+struct apklayer_gfx_blit_planes {
+    struct apklayer_gfx_blit_image image;
+    int num_planes;                               /* 1..APKLAYER_GFX_MAX_PLANES */
+    int fd[APKLAYER_GFX_MAX_PLANES];              /* the caller's; may repeat the same dmabuf */
+    uint32_t stride[APKLAYER_GFX_MAX_PLANES], offset[APKLAYER_GFX_MAX_PLANES];
+};
+/* apklayer_gfx_blit_region and apklayer_gfx_blit_can_read of buffers with any number of planes */
+int apklayer_gfx_blit_planes_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_planes *src, int src_fence,
+                                    const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_planes *dst, int dst_fence, int *done);
+bool apklayer_gfx_blit_planes_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_planes *src);
 /* The allocation behind fd is going away: drop its imports. */
 void apklayer_gfx_blit_forget(int fd);
 

@@ -62,8 +62,8 @@ int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint6
  * gbm_bo_create alone gives an implicit tiled layout exported as DRM_FORMAT_MOD_INVALID, which the Vulkan HAL, the shell and SurfaceFlinger
  * read as LINEAR (Endfield's scrambled tiles, CHANGELOG 2026-11-23); an explicit LINEAR buffer costs the GPU 1.4-3.4x per pass on Vega
  * (mp100: a 3440x1440 composite 0.63 ms LINEAR, 0.19 ms 64KB_D_X). Kept: what EGL lists as texture-importable (SurfaceFlinger's EGL; the
- * Vulkan HAL's drivers too: vkmodifiers.c), single-plane (DCC/CCS have metadata planes: APKLAYER_GFX_DCC=1 allows
- * them, unverified through the gralloc handle) and, for a buffer that may reach the compositor (scanout), what the compositor lists
+ * Vulkan HAL's drivers too, with the same plane count: vkmodifiers.c), single-plane unless apklayer_gfx_metadata_planes allows DCC/CCS (their
+ * metadata planes travel in the gralloc handle; every importer passes them all) and, for a buffer that may reach the compositor (scanout), what the compositor lists
  * (APKLAYER_COMPOSITOR_MODIFIERS: "fourcc:modifier" hex pairs from the shell, cli/gpus.cpp): an explicit modifier it did not list is a
  * fatal protocol error in the shell. 0: none (the caller keeps LINEAR). */
 static bool compositor_lists(uint32_t fourcc, uint64_t mod)
@@ -83,6 +83,13 @@ static bool compositor_lists(uint32_t fourcc, uint64_t mod)
     return false;
 }
 
+bool apklayer_gfx_metadata_planes(struct gbm_device *gbm)
+{
+    (void)gbm;
+    const char *dcc = getenv("APKLAYER_GFX_DCC");
+    return dcc && strcmp(dcc, "0") != 0;
+}
+
 int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *out, int max)
 {
     enum { kMax = 64 };
@@ -96,8 +103,7 @@ int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool s
         uint64_t mods[256];
         unsigned ext[256];
         int n = apklayer_gfx_egl_modifiers(gbm, fourcc, mods, ext, 256), count = 0;
-        const char *dcc = getenv("APKLAYER_GFX_DCC");
-        bool multi = dcc && strcmp(dcc, "0") != 0;
+        const bool multi = apklayer_gfx_metadata_planes(gbm);
         for (int i = 0; i < n && count < kMax; i++) {
             if (ext[i] || mods[i] == DRM_FORMAT_MOD_LINEAR || mods[i] == DRM_FORMAT_MOD_INVALID) continue;
             if (!multi) {  /* the plane count of a modifier is the driver's: a small buffer of it alone tells */
@@ -112,9 +118,13 @@ int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool s
         const char *vkc = getenv("APKLAYER_GFX_VK_CHECK");
         if (count && !(vkc && !strcmp(vkc, "0"))) {
             uint64_t vk[kMax];
-            int nvk = apklayer_gfx_vk_modifiers(gbm, fourcc, vk, kMax), kept = 0;
-            for (int i = 0; nvk >= 0 && i < count; i++)
-                for (int j = 0; j < nvk; j++) if (seen[nseen].mods[i] == vk[j]) { seen[nseen].mods[kept++] = seen[nseen].mods[i]; break; }
+            int vk_planes[kMax];
+            int nvk = apklayer_gfx_vk_modifiers(gbm, fourcc, vk, vk_planes, kMax), kept = 0;
+            for (int i = 0; nvk >= 0 && i < count; i++) {
+                const int gp = gbm_device_get_format_modifier_plane_count(gbm, fourcc, seen[nseen].mods[i]);  /* -1: GBM cannot tell */
+                for (int j = 0; j < nvk; j++)
+                    if (seen[nseen].mods[i] == vk[j] && (gp < 0 || gp == vk_planes[j])) { seen[nseen].mods[kept++] = seen[nseen].mods[i]; break; }
+            }
             if (getenv("APKLAYER_GFX_DEBUG")) fprintf(stderr, "apklayer-gfx: fourcc 0x%x: Vulkan lists %d, %d of %d EGL modifiers kept\n", fourcc, nvk, nvk >= 0 ? kept : count, count);
             if (nvk >= 0) count = kept;
         }
@@ -150,7 +160,7 @@ int apklayer_gfx_window_modifiers(struct apklayer_gfx *gfx, uint32_t width, uint
     if (getenv("APKLAYER_GFX_DEBUG"))
         fprintf(stderr, "apklayer-gfx: window %ux%u fourcc 0x%x: %d tiled modifiers -> %s 0x%llx (%d planes)\n", width, height, fourcc, n,
                 listed && planes == 1 ? "explicit" : "implicit", (unsigned long long)chosen, planes);
-    if (!listed || planes != 1) return 0;
+    if (!listed || (planes != 1 && !apklayer_gfx_metadata_planes(gfx->gbm))) return 0;
     out[0] = chosen;
     return 1;
 }

@@ -27,12 +27,15 @@ int apklayer_gfx_egl_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t
  * block-linear kinds, which its Vulkan driver does not list (an AHardwareBuffer that ANGLE imports through Vulkan). The count, 0 when
  * GBM's own choice is fine (no NVIDIA block-linear modifiers listed); at most max (modifiers.c). */
 int apklayer_gfx_shared_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int max);
-/* Mesa: the explicit single-plane tiled modifiers EGL imports for fourcc, for a GPU-render buffer; with scanout only those the compositor
+/* Mesa: the explicit tiled modifiers EGL imports for fourcc (single-plane, or also with metadata planes: apklayer_gfx_metadata_planes), for a GPU-render buffer; with scanout only those the compositor
  * lists too (APKLAYER_COMPOSITOR_MODIFIERS). The count, 0 when none (the buffer stays LINEAR); at most max (modifiers.c). */
 int apklayer_gfx_tiled_modifiers(struct gbm_device *gbm, uint32_t fourcc, bool scanout, uint64_t *mods, int max);
-/* The single-plane modifiers (sampled, colour attachment) every host Vulkan device of the gbm device's GPU lists for fourcc; -1 when unknown (no
- * Vulkan loader or no device of that GPU: the caller keeps its list); 0 for a format the check does not map; at most max (vkmodifiers.c). */
-int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int max);
+/* The modifiers (sampled, colour attachment) every host Vulkan device of the gbm device's GPU lists for fourcc, and their plane counts (planes may be
+ * NULL); -1 when unknown (no Vulkan loader or no device of that GPU: the caller keeps its list); 0 for a format the check does not map; at most max
+ * (vkmodifiers.c). */
+int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *mods, int *planes, int max);
+/* Whether GPU-render buffers may take tiled modifiers with metadata planes (AMD DCC, Intel CCS): APKLAYER_GFX_DCC (modifiers.c). */
+bool apklayer_gfx_metadata_planes(struct gbm_device *gbm);
 /* shadow.c: the persistent CPU copy of a tiled buffer this process draws with the CPU, at stride (height rows). A copy made before (or,
  * with create, made now from one readback); NULL when there is none (APKLAYER_GFX_SHADOW=0, no room, the readback failed). token for
  * apklayer_gfx_shadow_put, which ends this use; stale: the copy's pixels did not reach the buffer, drop it. */
