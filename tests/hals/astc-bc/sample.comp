@@ -1,0 +1,15 @@
+#version 450
+// vulkan-astc-bc-test bench: a screen-sized pass that samples the texture `taps` times per pixel (filtered, at a fixed level of detail), each tap
+// at its own offset so that every tap covers the texture anew; the average goes into a buffer (kept live)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2DArray tex;
+layout(binding = 1, std430) writeonly buffer Out { uint texels[]; };
+layout(push_constant) uniform P { int width, height, taps; float lod, scale; } p;
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= p.width || xy.y >= p.height) return;
+    vec2 uv = (vec2(xy) + 0.5) / vec2(p.width, p.height) * p.scale;
+    vec4 sum = vec4(0);
+    for (int i = 0; i < p.taps; i++) sum += textureLod(tex, vec3(uv + vec2(fract(float(i) * 0.618034), fract(float(i) * 0.381966)), 0), p.lod);
+    texels[uint(xy.y * p.width + xy.x)] = packUnorm4x8(sum / float(p.taps));
+}

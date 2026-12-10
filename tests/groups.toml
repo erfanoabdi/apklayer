@@ -456,7 +456,10 @@ run = ["b/bridge/hals/graphics/vulkan-textures-test",
        # round 14: pipelines made by a worker thread at device creation, per-stage timing on (same asserts; "texperf" lines in the log)
        "APKLAYER_VULKAN_TEXTURE_PRECREATE=all APKLAYER_VULKAN_TEXTURE_PERF=1 b/bridge/hals/graphics/vulkan-textures-test",
        # real encoded blocks (astcenc), every ASTC block size, UNORM/sRGB, mips, layers, partial blocks against astcenc's decode (needs astcenc, python3-numpy, python3-pil)
-       "if command -v astcenc >/dev/null && python3 -c 'import numpy, PIL' 2>/dev/null; then APKLAYER_VULKAN_TEXTURE_EMULATION=force python3 -u tests/vm/astc-probe.py b/bridge/hals/graphics/vulkan-astc-probe; else echo 'SKIP astc-probe: needs astcenc, python3-numpy, python3-pil'; fi"]
+       "if command -v astcenc >/dev/null && python3 -c 'import numpy, PIL' 2>/dev/null; then APKLAYER_VULKAN_TEXTURE_EMULATION=force APKLAYER_VULKAN_TEXTURE_BC=0 python3 -u tests/vm/astc-probe.py b/bridge/hals/graphics/vulkan-astc-probe; else echo 'SKIP astc-probe: needs astcenc, python3-numpy, python3-pil'; fi",
+       # BC3 output of ASTC (APKLAYER_VULKAN_TEXTURE_BC, the default where the device can) and RGBA8 output, real content against astcenc's decode
+       # and a CPU BC1 encoder (tests/hals/astc-bc; built from the prebuilts' astc-encoder and Vulkan headers)
+       "P=${APKLAYER_PREBUILTS:-}/common/gfxstream/third_party; if [ -f $P/astc-encoder/Source/astcenc.h ]; then tests/hals/astc-bc/build.sh $P/astc-encoder/Source $P/vulkan/include b/astc-bc >/dev/null && b/astc-bc/vulkan-astc-bc-test check quick && APKLAYER_VULKAN_TEXTURE_BC=0 b/astc-bc/vulkan-astc-bc-test check quick; else echo 'SKIP astc-bc: needs APKLAYER_PREBUILTS'; fi"]
 
 [gpu-select]
 # apklayer gpus / gpu set|unset and the node the instance's processes get (no app: rendering on a choice is gpu/gpu-window with APKLAYER_GPU)

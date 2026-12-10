@@ -36,7 +36,7 @@ inline constexpr uint32_t ceil_div(uint32_t x, uint32_t y) { return (x + y - 1) 
 
 VkImageView createDefaultImageView(VulkanDispatch* vk, VkDevice device, VkImage image,
                                    VkFormat format, VkImageType imageType, uint32_t mipLevel,
-                                   uint32_t layerCount) {
+                                   uint32_t layerCount, uint32_t baseLayer = 0) {  // apklayer patch: baseLayer
     VkImageViewCreateInfo imageViewInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = image,
@@ -48,7 +48,7 @@ VkImageView createDefaultImageView(VulkanDispatch* vk, VkDevice device, VkImage 
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                 .baseMipLevel = mipLevel,
                 .levelCount = 1,
-                .baseArrayLayer = 0,
+                .baseArrayLayer = baseLayer,
                 .layerCount = layerCount,
             },
     };
@@ -370,6 +370,19 @@ bool CompressedImageInfo::needEmulatedAlpha(VkFormat format) {
         default:
             return false;
     }
+}
+
+// apklayer patch (docs/PATCHES.md): BC3 output of 2D ASTC images
+bool CompressedImageInfo::useBc3Output() {
+    if (!isAstc() || mImageType != VK_IMAGE_TYPE_2D) return false;
+    mOutputFormat = isSrgbFormat(mCompressedFormat) ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    mBc3 = true;
+    return true;
+}
+
+VkFormat CompressedImageInfo::viewFormat(VkFormat format) const {
+    if (!mBc3) return getOutputFormat(format);
+    return isSrgbFormat(format) ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
 }
 
 bool CompressedImageInfo::isEtc2() const {
@@ -705,20 +718,23 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
     }
     apklayer::vulkan::perf::Scope timing(apklayer::vulkan::perf::kImageSetup, mMipLevels);
 
-    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType);
+    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType, mBc3);
     if (mDecompPipeline == nullptr) {
         GFXSTREAM_ERROR("Failed to initialize GPU decompression pipeline");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    // apklayer patch: BC3 output has a set per level and layer (its block-texel views hold one layer each)
+    const uint32_t setsPerLevel = mBc3 ? mLayerCount : 1;
+    const uint32_t sets = mMipLevels * setsPerLevel;
     VkDescriptorPoolSize poolSize = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        .descriptorCount = 2 * mMipLevels,
+        .descriptorCount = 2 * sets,
     };
     VkDescriptorPoolCreateInfo dsPoolInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets = mMipLevels,
+        .maxSets = sets,
         .poolSizeCount = 1,
         .pPoolSizes = &poolSize,
     };
@@ -729,15 +745,15 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
         return result;
     }
 
-    std::vector<VkDescriptorSetLayout> layouts(mMipLevels, mDecompPipeline->descriptorSetLayout());
+    std::vector<VkDescriptorSetLayout> layouts(sets, mDecompPipeline->descriptorSetLayout());
 
     VkDescriptorSetAllocateInfo dsInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = mDecompDescriptorPool,
-        .descriptorSetCount = mMipLevels,
+        .descriptorSetCount = sets,
         .pSetLayouts = layouts.data(),
     };
-    mDecompDescriptorSets.resize(mMipLevels);
+    mDecompDescriptorSets.resize(sets);
     result = vk->vkAllocateDescriptorSets(device, &dsInfo, mDecompDescriptorSets.data());
     if (result != VK_SUCCESS) {
         GFXSTREAM_ERROR("GPU decompression error. vkAllocateDescriptorSets failed: %d", result);
@@ -746,7 +762,7 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
 
     VkFormat shaderFormat = getShaderFormat(mOutputFormat);
     mCompressedMipmapsImageViews.resize(mMipLevels);
-    mOutputImageViews.resize(mMipLevels);
+    mOutputImageViews.resize(sets);
 
     VkDescriptorImageInfo compressedMipmapsDescriptorImageInfo = {.imageLayout =
                                                                       VK_IMAGE_LAYOUT_GENERAL};
@@ -771,13 +787,16 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
         mCompressedMipmapsImageViews[i] =
             createDefaultImageView(vk, device, mCompressedMipmaps[i], mCompressedMipmapsFormat,
                                    mImageType, 0, mLayerCount);
-        mOutputImageViews[i] = createDefaultImageView(vk, device, mOutputImage, shaderFormat,
-                                                      mImageType, i, mLayerCount);
         compressedMipmapsDescriptorImageInfo.imageView = mCompressedMipmapsImageViews[i];
-        mDecompDescriptorImageInfo.imageView = mOutputImageViews[i];
-        writeDescriptorSets[0].dstSet = mDecompDescriptorSets[i];
-        writeDescriptorSets[1].dstSet = mDecompDescriptorSets[i];
-        vk->vkUpdateDescriptorSets(device, 2, writeDescriptorSets, 0, nullptr);
+        for (uint32_t l = 0; l < setsPerLevel; l++) {  // apklayer patch: BC3 output, a view and set per layer
+            const uint32_t set = i * setsPerLevel + l;
+            mOutputImageViews[set] = mBc3 ? createDefaultImageView(vk, device, mOutputImage, shaderFormat, mImageType, i, 1, l)
+                                          : createDefaultImageView(vk, device, mOutputImage, shaderFormat, mImageType, i, mLayerCount);
+            mDecompDescriptorImageInfo.imageView = mOutputImageViews[set];
+            writeDescriptorSets[0].dstSet = mDecompDescriptorSets[set];
+            writeDescriptorSets[1].dstSet = mDecompDescriptorSets[set];
+            vk->vkUpdateDescriptorSets(device, 2, writeDescriptorSets, 0, nullptr);
+        }
     }
 
     mDecompPipelineInitialized = true;
@@ -840,9 +859,10 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
         perPixel = GpuDecompressionPipelineManager::astcDecoder() != AstcDecoder::Old;
     }
     for (uint32_t i = range.baseMipLevel; i < range.baseMipLevel + range.levelCount; i++) {
-        vk->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                    mDecompPipeline->pipelineLayout(), 0, 1,
-                                    mDecompDescriptorSets.data() + i, 0, nullptr);
+        if (!mBc3)  // apklayer patch: BC3 output binds a set per layer below
+            vk->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        mDecompPipeline->pipelineLayout(), 0, 1,
+                                        mDecompDescriptorSets.data() + i, 0, nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
         // apklayer patch: a level with a known written region dispatches the 8x8 groups that cover it (in pixels, or in blocks for the per-block
         // shaders); the shaders' gl_GlobalInvocationID carries vkCmdDispatchBase's offset
@@ -857,6 +877,20 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
         }
         if (gx1 <= gx0 || gy1 <= gy0) continue;
         apklayer::vulkan::perf::addPixels(commandBuffer, uint64_t(std::min(gx1 * 8, extent.width) - gx0 * 8) * (std::min(gy1 * 8, extent.height) - gy0 * 8) * dispatchZ);
+        if (mBc3) {  // apklayer patch: a dispatch per layer, each with the level's size (the transcoder clamps to it) and its one-layer view
+            for (uint32_t l = range.baseArrayLayer; l < range.baseArrayLayer + range.layerCount && l < mLayerCount; l++) {
+                const AstcPushConstant push = {.blockSize = {mBlock.width, mBlock.height}, .baseLayer = l,
+                                               .smallBlock = std::min<uint32_t>(extent.width, 0xffff) | std::min<uint32_t>(extent.height, 0xffff) << 16};
+                vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+                vk->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, mDecompPipeline->pipelineLayout(), 0, 1,
+                                            mDecompDescriptorSets.data() + i * mLayerCount + l, 0, nullptr);
+                if (gx0 || gy0)
+                    vk->vkCmdDispatchBase(commandBuffer, gx0, gy0, 0, gx1 - gx0, gy1 - gy0, 1);
+                else
+                    vk->vkCmdDispatch(commandBuffer, gx1, gy1, 1);
+            }
+            continue;
+        }
         if (gx0 || gy0)
             vk->vkCmdDispatchBase(commandBuffer, gx0, gy0, 0, gx1 - gx0, gy1 - gy0, dispatchZ);
         else

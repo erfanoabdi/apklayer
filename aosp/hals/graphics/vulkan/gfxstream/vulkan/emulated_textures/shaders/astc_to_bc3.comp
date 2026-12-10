@@ -79,7 +79,8 @@ layout(binding = 1, rgba32ui) writeonly uniform WITH_TYPE(uimage) dstImage;
 layout(push_constant) uniform imagInfo {
     uvec2 blockSize;
     uint baseLayer;
-    uint smallBlock;  // TODO(gregschlom) Remove this once we remove the old decoder.
+    // apklayer patch: the level's size in texels (width | height << 16) in place of the old decoder's smallBlock (CompressedImageInfo::decompress)
+    uint levelExtent;
 }
 u_pushConstant;
 
@@ -162,16 +163,16 @@ void computeEndpoints(uvec3 rgbColor, out uvec3 minEndpoint, out uvec3 maxEndpoi
                        vec3(cov1.z, cov2.yz));  // rb, gb, bb
 
     // Find the principal axis via power iteration. (https://en.wikipedia.org/wiki/Power_iteration)
-    // 3 to 8 iterations are sufficient for a good approximation.
-    // Note: in theory, we're supposed to normalize the vector on each iteration, however we get
-    // significantly higher quality (and obviously faster performance) when not doing it.
-    // TODO(gregschlom): Investigate why that is the case.
-    vec3 principalAxis = covMat * (covMat * (covMat * (covMat * (maxColor - minColor))));
-
-    // Ensure all components are in the [-1,1] range.
-    // TODO(gregschlom): Investigate if we really need this. It doesn't make a lot of sense.
-    float magn = max(max(abs(principalAxis.r), abs(principalAxis.g)), abs(principalAxis.b));
-    principalAxis = (magn < 4.0)  // If the magnitude is too small, default to luminance
+    // apklayer patch: the iteration starts from the matrix's column of the largest variance, not from maxColor - minColor: that vector can be
+    // orthogonal to the principal axis (colours that swap red and green while blue varies: (153, 153, x) against (1, -1, 0)), and the iteration
+    // then never leaves it (the block came out in the wrong colours); the vector is normalized each step (no overflow, scale-free threshold)
+    vec3 principalAxis = cov1.x >= cov2.x && cov1.x >= cov2.z ? covMat[0] : cov2.x >= cov2.z ? covMat[1] : covMat[2];
+    for (int i = 0; i < 4; i++) {
+        float len = length(principalAxis);
+        principalAxis = len > 1e-3 ? covMat * (principalAxis / len) : principalAxis;
+    }
+    float magn = length(principalAxis);
+    principalAxis = (magn < 1e-3)  // If the magnitude is too small, default to luminance
                         ? vec3(0.299f, 0.587f, 0.114f)  // Coefficients to convert RGB to luminance
                         : principalAxis / magn;
 
@@ -213,6 +214,57 @@ uint packColorToRGB565(uvec3 color) {
     return (quant.r << 11) | (quant.g << 5) | quant.b;
 }
 
+// apklayer patch: the colour indices are chosen against the palette the endpoints decode to (RGB565 expanded as the hardware does), and the
+// endpoints are then refined by least squares over those indices (stb_dxt's RefineBlock, the "top priority" idea above), kept where the block's
+// error goes down. All of it per 4x4 block in its 16 invocations (clustered operations, uniform in each cluster).
+vec3 unpackRGB565(uint c) {
+    uvec3 q = uvec3(c >> 11, (c >> 5) & 63u, c & 31u);
+    return vec3((q.r << 3) | (q.r >> 2), (q.g << 2) | (q.g >> 4), (q.b << 3) | (q.b >> 2));
+}
+
+// the BC1 index (0: c0, 1: c1, 2: 2/3 c0 + 1/3 c1, 3: 1/3 c0 + 2/3 c1) of the palette colour nearest to `color`, for c0 >= c1 (c0 == c1: 0);
+// error: its squared distance
+uint nearestIndex(vec3 color, uint c0, uint c1, out float error) {
+    vec3 p0 = unpackRGB565(c0), p1 = unpackRGB565(c1);
+    vec3 d = color - p0;
+    error = dot(d, d);
+    if (c0 == c1) return 0;
+    uint index = 0;
+    vec3 palette[3] = vec3[3](p1, (2.0 * p0 + p1) / 3.0, (p0 + 2.0 * p1) / 3.0);
+    for (uint i = 0; i < 3; i++) {
+        d = color - palette[i];
+        float e = dot(d, d);
+        if (e < error) { error = e; index = i + 1; }
+    }
+    return index;
+}
+
+// endpoints (c0 >= c1, packed RGB565) and this texel's index for the block, from the principal-axis endpoints
+uint fitColors(vec3 color, uvec3 minEndpoint, uvec3 maxEndpoint, out uint c0, out uint c1) {
+    c0 = packColorToRGB565(maxEndpoint);
+    c1 = packColorToRGB565(minEndpoint);
+    if (c0 < c1) { uint t = c0; c0 = c1; c1 = t; }
+    float error;
+    uint index = nearestIndex(color, c0, c1, error);
+    float total = subgroupClusteredAdd(error, 16);
+    for (int pass = 0; pass < 2; pass++) {
+        // least squares: color ~ w * p0 + (1 - w) * p1 over the block, w by index
+        float w = index == 0 ? 1.0 : index == 1 ? 0.0 : index == 2 ? 2.0 / 3.0 : 1.0 / 3.0;
+        vec3 ww = subgroupClusteredAdd(vec3(w * w, (1.0 - w) * (1.0 - w), w * (1.0 - w)), 16);
+        vec3 x0 = subgroupClusteredAdd(w * color, 16), x1 = subgroupClusteredAdd((1.0 - w) * color, 16);
+        float det = ww.x * ww.y - ww.z * ww.z;
+        bool solvable = abs(det) > 1e-4;
+        float inv = solvable ? 1.0 / det : 0.0;
+        uint n0 = packColorToRGB565(uvec3(clamp((ww.y * x0 - ww.z * x1) * inv, 0.0, 255.0)));
+        uint n1 = packColorToRGB565(uvec3(clamp((ww.x * x1 - ww.z * x0) * inv, 0.0, 255.0)));
+        if (n0 < n1) { uint t = n0; n0 = n1; n1 = t; }
+        uint refined = nearestIndex(color, n0, n1, error);
+        float refinedTotal = subgroupClusteredAdd(error, 16);
+        if (solvable && refinedTotal < total) { c0 = n0; c1 = n1; index = refined; total = refinedTotal; }
+    }
+    return index;
+}
+
 void main() {
     // We can't use gl_LocalInvocationID here because the spec doesn't make any guarantees as to how
     // it will be mapped to gl_SubgroupInvocationID (See: https://stackoverflow.com/q/72451338/).
@@ -231,22 +283,20 @@ void main() {
     // Layer, for array textures.
     uint layer = u_pushConstant.baseLayer + gl_WorkGroupID.z;
 
-    uvec4 currentTexel = decodeRGBA(texelCoord, layer);
+    // apklayer patch: a texel past the level's edge (a 4x4 block that the edge cuts) repeats the last one: it decoded an ASTC block outside the image
+    // (an all-zero block: the error colour) or the block's padding, and the endpoints of the whole 4x4 block followed it
+    uvec2 levelExtent = uvec2(u_pushConstant.levelExtent & 0xffffu, u_pushConstant.levelExtent >> 16);
+    uvec4 currentTexel = decodeRGBA(min(texelCoord, levelExtent - 1u), layer);
 
     // Compute the color endpoints
     uvec3 minEndpoint, maxEndpoint;
     computeEndpoints(currentTexel.rgb, minEndpoint, maxEndpoint);
-    uvec2 endpoints = uvec2(packColorToRGB565(minEndpoint), packColorToRGB565(maxEndpoint));
 
     // Find which of the 4 colors best matches the color of the current texel
-    uint index = 0;
-    if (endpoints.x != endpoints.y) {
-        index = getColorIndex(vec3(currentTexel.rgb), vec3(minEndpoint), vec3(maxEndpoint));
-    }
-    if (endpoints.x > endpoints.y) {
-        index ^= 1;
-        endpoints = endpoints.yx;
-    }
+    // (apklayer patch: against the decoded palette, endpoints refined: fitColors; endpoints.y is c0)
+    uint c0, c1;
+    uint index = fitColors(vec3(currentTexel.rgb), minEndpoint, maxEndpoint, c0, c1);
+    uvec2 endpoints = uvec2(c1, c0);
 
     // Pack everything together.
     uvec4 result;
@@ -255,6 +305,8 @@ void main() {
     result.a = subgroupClusteredOr(index << (2 * texelId), 16);
 
     if (texelId == 0) {
-        imageStore(dstImage, WITH_TYPE(getPos)(ivec3(texelCoord / 4, layer)), result);
+        // apklayer patch: the destination is a view of one layer (a block-texel view of a BC3 image may not span several layers before
+        // VK_KHR_maintenance6), dispatched per layer with baseLayer = that layer: its index in the view is 0
+        imageStore(dstImage, WITH_TYPE(getPos)(ivec3(texelCoord / 4, gl_WorkGroupID.z)), result);
     }
 }
