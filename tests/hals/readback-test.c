@@ -208,6 +208,46 @@ int main(int argc, char **argv)
         apklayer_gfx_buffer_close(&in);
         apklayer_gfx_buffer_close(&out);
     }
+    /* the composer's copy of a cropped layer into part of the output (apklayer_gfx_blit_region): 1:1 at an offset, premultiplied alpha
+     * kept, pixel for pixel; then scaled (bilinear, a fractional crop) from a one-colour buffer, opaque. Outside the frame: (0,0,0,0). */
+    for (int scaled = 0; gfx && scaled < 2; scaled++) {
+        struct apklayer_gfx_buffer in, out;
+        if (apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_RENDER | APKLAYER_GFX_SAMPLE, &in)) continue;
+        if (apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_RENDER | APKLAYER_GFX_SAMPLE, &out)) { apklayer_gfx_buffer_close(&in); continue; }
+        uint8_t *pat = malloc((size_t)w * 4 * h), *got = calloc((size_t)w * 4, h);
+        static const uint8_t one[4] = { 0x40, 0x80, 0xc0, 0x60 };
+        for (size_t i = 0; i < (size_t)w * 4 * h; i++) pat[i] = scaled ? one[i % 4] : (uint8_t)(i * 29 + 3);
+        struct apklayer_gfx_blit_image s = { in.fd[0], w, h, DRM_FORMAT_ABGR8888, in.stride[0], in.offset[0], in.modifier };
+        struct apklayer_gfx_blit_image d = { out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier };
+        const struct apklayer_gfx_blit_rect rect = scaled ? (struct apklayer_gfx_blit_rect){ { 0.5f, 0.5f, 20.5f, 10.5f }, { 2, 3, 60, 30 }, false }
+                                                          : (struct apklayer_gfx_blit_rect){ { 5.f, 3.f, 45.f, 23.f }, { 10, 4, 50, 24 }, true };
+        int done = -1;
+        int r = apklayer_gfx_upload(gbm, in.fd[0], w, h, DRM_FORMAT_ABGR8888, in.stride[0], in.offset[0], in.modifier, pat, w * 4);
+        if (!r) r = apklayer_gfx_blit_region(gbm, &s, -1, &rect, &d, -1, &done);
+        if (done >= 0) { struct pollfd p = { done, POLLIN, 0 }; poll(&p, 1, 2000); close(done); }
+        if (!r) r = apklayer_gfx_readback(gbm, out.fd[0], w, h, DRM_FORMAT_ABGR8888, out.stride[0], out.offset[0], out.modifier, got, w * 4);
+        int ok = !r;
+        for (uint32_t y = 0; ok && y < h; y++)
+            for (uint32_t x = 0; ok && x < w; x++) {
+                const bool in_frame = (int32_t)x >= rect.frame[0] && (int32_t)x < rect.frame[2] && (int32_t)y >= rect.frame[1] && (int32_t)y < rect.frame[3];
+                const uint8_t *g = got + ((size_t)y * w + x) * 4;
+                uint8_t want[4] = { 0, 0, 0, 0 };
+                if (in_frame && scaled) memcpy(want, one, 3), want[3] = 0xff;
+                else if (in_frame) memcpy(want, pat + ((size_t)(y - rect.frame[1] + 3) * w + (x - rect.frame[0] + 5)) * 4, 4);
+                if (memcmp(g, want, 4)) {
+                    fprintf(stderr, "    differs at pixel %u,%u: %02x%02x%02x%02x vs %02x%02x%02x%02x\n", x, y, g[0], g[1], g[2], g[3], want[0], want[1], want[2], want[3]);
+                    ok = 0;
+                }
+            }
+        printf("%s  composer copy of a cropped layer into part of the output, %s (modifier 0x%llx -> 0x%llx): %d\n", ok ? "PASS" : "FAIL",
+               scaled ? "scaled, opaque" : "1:1 at an offset, alpha kept", (unsigned long long)in.modifier, (unsigned long long)out.modifier, r);
+        ok ? passes++ : failures++;
+        apklayer_gfx_blit_forget(in.fd[0]);
+        apklayer_gfx_blit_forget(out.fd[0]);
+        free(pat); free(got);
+        apklayer_gfx_buffer_close(&in);
+        apklayer_gfx_buffer_close(&out);
+    }
     if (gfx) apklayer_gfx_close(gfx);
     printf("%d passed, %d failed\n", passes, failures);
     gbm_device_destroy(gbm);
