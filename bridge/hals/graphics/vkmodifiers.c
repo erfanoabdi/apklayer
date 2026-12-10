@@ -98,8 +98,11 @@ int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t 
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
             uint64_t these[kMax];
             int nthese = 0;
+            /* APKLAYER_GFX_DCC: modifiers with metadata planes too (AMD DCC, Intel CCS), as modifiers.c allows them (the HAL passes every plane) */
+            const char *dcc = getenv("APKLAYER_GFX_DCC");
+            const bool multi = dcc && strcmp(dcc, "0") != 0;
             for (uint32_t i = 0; i < list.drmFormatModifierCount; i++)
-                if (mods[i].drmFormatModifierPlaneCount == 1 && (mods[i].drmFormatModifierTilingFeatures & need) == need) these[nthese++] = mods[i].drmFormatModifier;
+                if ((multi || mods[i].drmFormatModifierPlaneCount == 1) && (mods[i].drmFormatModifierTilingFeatures & need) == need) these[nthese++] = mods[i].drmFormatModifier;
             if (result < 0) {  /* the first device of this GPU: its list */
                 memcpy(keep, these, sizeof(uint64_t) * (size_t)nthese);
                 nkeep = nthese;
