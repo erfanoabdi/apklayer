@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 namespace apklayer {
 using namespace android;
@@ -123,7 +124,10 @@ private:
     }
 };
 std::shared_ptr<C2Component> makeDecoder(c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper, const DecoderInfo& info) {
-    if (info.type == DecoderInfo::AVC || info.type == DecoderInfo::HEVC || info.type == DecoderInfo::AV1) return makeReorderedDecoder(id, helper, info);
+    // apklayer patch: every host decoder runs asynchronously (VP8/VP9 too, so hardware VP9 that holds frames back is fine);
+    // APKLAYER_CODEC_SYNC_VPX=1 keeps VP8/VP9 on the synchronous HostDecoder below (A/B, fallback)
+    if (!getenv("APKLAYER_CODEC_SYNC_VPX") || (info.type != DecoderInfo::VP8 && info.type != DecoderInfo::VP9))
+        return makeReorderedDecoder(id, helper, info);
     return std::make_shared<HostDecoder>(id, std::make_shared<DecoderParams>(helper, info));
 }
 std::shared_ptr<C2ComponentInterface> makeDecoderInterface(c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper, const DecoderInfo& info) {

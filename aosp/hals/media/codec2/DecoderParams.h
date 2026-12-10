@@ -41,8 +41,6 @@ public:
                         C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2, C2Config::LEVEL_AVC_5,
                         C2Config::LEVEL_AVC_5_1, C2Config::LEVEL_AVC_5_2})})
                 .withSetter(ProfileSetter).build());
-            addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
-                .withConstValue(new C2PortActualDelayTuning::output(16)).build());
         } else if (info.type == DecoderInfo::HEVC) {
             // AOSP C2SoftHevcDec's 8-bit vocabulary (the host copies 8-bit 4:2:0 only)
             addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
@@ -54,8 +52,6 @@ public:
                         C2Config::LEVEL_HEVC_HIGH_4, C2Config::LEVEL_HEVC_HIGH_4_1, C2Config::LEVEL_HEVC_HIGH_5,
                         C2Config::LEVEL_HEVC_HIGH_5_1, C2Config::LEVEL_HEVC_HIGH_5_2})})
                 .withSetter(ProfileSetter).build());
-            addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
-                .withConstValue(new C2PortActualDelayTuning::output(16)).build());
         } else if (info.type == DecoderInfo::AV1) {
             // AOSP C2SoftGav1Dec's vocabulary, profile 0 (8-bit 4:2:0) only
             addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
@@ -67,8 +63,6 @@ public:
                         C2Config::LEVEL_AV1_4_3, C2Config::LEVEL_AV1_5, C2Config::LEVEL_AV1_5_1, C2Config::LEVEL_AV1_5_2,
                         C2Config::LEVEL_AV1_5_3})})
                 .withSetter(ProfileSetter).build());
-            addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
-                .withConstValue(new C2PortActualDelayTuning::output(16)).build());
         } else {
             addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
                 .withDefault(new C2StreamProfileLevelInfo::input(0u, C2Config::PROFILE_VP8_0, C2Config::LEVEL_UNUSED))
@@ -76,6 +70,10 @@ public:
                              C2F(mProfile, level).equalTo(C2Config::LEVEL_UNUSED)})
                 .withSetter(ProfileSetter).build());
         }
+        // apklayer patch: every host decoder is asynchronous (ReorderedDecoder): the host decoder may hold pictures back, so the framework
+        // keeps up to 16 works in flight (VP8/VP9 too since hardware VP9; the synchronous HostDecoder just does not use them)
+        addParameter(DefineParam(mDelay, C2_PARAMKEY_OUTPUT_DELAY)
+            .withConstValue(new C2PortActualDelayTuning::output(16)).build());
         addParameter(DefineParam(mMaxInput, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)
             .withConstValue(new C2StreamMaxBufferSizeInfo::input(0u, 8 * 1024 * 1024)).build());
         addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
