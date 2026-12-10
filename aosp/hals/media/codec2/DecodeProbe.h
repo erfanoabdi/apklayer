@@ -109,7 +109,11 @@ inline int decodeProbe(const char *path, bool remote = false, bool hideFirst = f
         queue.push_back(std::move(work));
         if ((remote ? remoteCodec->queue(&queue) : codec->queue_nb(&queue)) != C2_OK) return 1;
         unsigned expected = index == unsigned(multiIndex) ? 2 : 1;
-        for (unsigned part = 0; part < expected; part++) {
+        // The last work ends the stream: the synchronous HostDecoder puts EOS on its last picture; the asynchronous ReorderedDecoder sends
+        // that picture as FLAG_INCOMPLETE and then the work itself, empty, with EOS once the host decoder has drained.
+        const bool last = index + 1 == count;
+        bool ended = !last;
+        for (unsigned part = 0; part < expected || !ended; part++) {
             std::unique_lock lock(listener->mutex);
             if (!listener->ready.wait_for(lock, std::chrono::seconds(2), [&] { return listener->error || !listener->done.empty(); })) return 1;
             if (listener->error) return 1;
@@ -118,11 +122,18 @@ inline int decodeProbe(const char *path, bool remote = false, bool hideFirst = f
                 fprintf(stderr, "codec2: work %u result %d processed %u\n", index, output->result, output->workletsProcessed); return 1;
             }
             const auto& result = output->worklets.front()->output;
+            const bool eos = result.flags & C2FrameData::FLAG_END_OF_STREAM;
             if (result.ordinal.frameIndex.peeku() != index ||
                 result.ordinal.timestamp.peekll() != int64_t(readLE(packet + 4, 8) * scale * 1000000 / rate) ||
-                bool(result.flags & C2FrameData::FLAG_END_OF_STREAM) != (index + 1 == count && part + 1 == expected) ||
-                bool(result.flags & C2FrameData::FLAG_INCOMPLETE) != (part + 1 < expected)) return 1;
+                (eos && (!last || part + 1 < expected))) return 1;
+            ended = ended || eos;
             const auto& buffers = result.buffers;
+            if (part >= expected) {
+                if (!eos || !buffers.empty() || (result.flags & C2FrameData::FLAG_INCOMPLETE)) return 1;
+                fprintf(stderr, "codec2: PASS %send of stream after work %u\n", remote ? "AIDL " : "", index);
+                continue;
+            }
+            if (bool(result.flags & C2FrameData::FLAG_INCOMPLETE) != (part + 1 < expected || (last && !eos))) return 1;
             if (hideFirst && index == 0) {
                 if (!buffers.empty()) return 1;
                 fprintf(stderr, "codec2: PASS %shidden work 0 completed without output\n", remote ? "AIDL " : "");

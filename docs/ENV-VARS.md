@@ -55,6 +55,9 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `APKLAYER_PRESENT_FENCE` | `gpu`: no sync object for presents (HAL tests) |
 | `APKLAYER_CDS` | `off`: no class data sharing archive (a corrupt archive) |
 | `APKLAYER_GST_AMC` | keep the Android-MediaCodec GStreamer elements on Halium |
+| `APKLAYER_CODEC_VP9_SOFTWARE` | `1`: host VP9 always through libvpx (vp9dec), also where a hardware (VA, nvcodec) VP9 decoder exists (A/B, 2026-12-10) |
+| `APKLAYER_CODEC_VIDEO_META` | `0`: the host decoder's appsink does not offer GstVideoMeta (decoders copy into the default layout again; A/B) |
+| `APKLAYER_CODEC_SYNC_VPX` | `1`: Codec2 VP8/VP9 on the old synchronous HostDecoder (waits for each picture); for the full old path add `APKLAYER_CODEC_VP9_SOFTWARE=1` |
 | `APKLAYER_COMPOSITOR_GPU` | the compositor's GPU (id or render node), where its dmabuf feedback names none (a nested or virtual KWin) |
 | `APKLAYER_GPU` | the instance's GPU for one command (the persistent choice is `apklayer gpu set`) |
 | `APKLAYER_VULKAN_TEXTURE_EMULATION` | ASTC/ETC2 emulation of the Vulkan HAL on a device without them (TextureEmulation.cpp): `0` off, `force` on every device (group `vulkan-textures`) |

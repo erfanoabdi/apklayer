@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-10: hardware VP9 (and Intel VP8) through the asynchronous Codec2 decoder; GstVideoMeta at the host appsink (branch amdperf2/vp9hw)
+- `bridge/hals/media/codec.c`: VP9 stays on libvpx (vp9dec) only where no Hardware-class VP9 decoder is listed (Skylake, no VA); else decodebin limited to fast decoders, as HEVC (VA on Renoir VCN 2.2 and Kaby Lake+; nvvp9dec on NVIDIA). `APKLAYER_CODEC_VP9_SOFTWARE=1` keeps libvpx (A/B).
+- The appsink offers GstVideoMeta in the ALLOCATION query (a pad probe), so VA decoders hand over their padded surfaces' layout instead of copying each frame into a default-layout pool; the frame reader already takes strides and offsets from the meta. `APKLAYER_CODEC_VIDEO_META=0` (A/B). Checked here: the query reaches vp8dec/vp9dec with 1 meta (0 with the switch), codec-test/codec-reorder-test/codec-audio-test pass (NVIDIA host: no hardware VP9 listed, libvpx used).
+- Codec2 (`aosp/hals/media/codec2`): VP8/VP9 go to ReorderedDecoder (VP9 superframes queued frame by frame, one PTS entry per shown picture, hidden frames done at once, the pictures of a superframe as clones), output delay 16 for every host decoder, the decode probe accepts the asynchronous end of stream. `APKLAYER_CODEC_SYNC_VPX=1`: the old HostDecoder. Not built yet (module libapklayer_codec2); gains not measured (mp100 steps in the branch report).
+
 ## 2026-12-09: AMD/Intel round 1 (owner: "20 agents", "fix major performance problems"), measured on mp100 (Vega 8)
 - 20 research agents (one area each, a skeptic each): 67 proposals, 31 kept. Six were built (branches amdperf/*) and timed on mp100 with standalone tests (sharpen-test, readback-test, graphics-test, native glbench; no instance, no account). Three are merged:
   - Temporal pass in two passes (amdperf/temporal): render filter 1280x720 -> 2560x1080 8.39 -> 7.80 ms a frame (-7%), -> 3440x1440 12.92 -> 11.80 ms (-9%); the output is bit-identical (cmp, AA off).
