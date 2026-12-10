@@ -188,17 +188,37 @@ EGLBoolean presentToWindow(EGLDisplay dpy, Window& w) {
         struct stat st = {};
         if (fd >= 0 && fstat(fd, &st) == 0) {
             saved.emplace();
+            // apklayer patch: every plane of the gbm buffer, as imageFromNativeBuffer (Egl.cpp) does: a modifier with a metadata plane (AMD DCC,
+            // Intel CCS) imported as plane 0 alone fails or reads wrong. Plane 0 is fd (the cache key); the others are dup'd for the import only.
             src = cachedImage(w, *saved, w.srcCache, (uint64_t)st.st_ino, nullptr, [&]() -> EGLImage {
-                uint32_t stride = gbmFn<uint32_t (*)(void*)>("gbm_bo_get_stride")(bo);
-                uint32_t offset = gbmFn<uint32_t (*)(void*, int)>("gbm_bo_get_offset")(bo, 0);
+                static const EGLint planeFd[] = {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT};
+                static const EGLint planeOff[] = {EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT};
+                static const EGLint planePitch[] = {EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT};
+                static const EGLint modLo[] = {EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT};
+                static const EGLint modHi[] = {EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT};
                 uint32_t format = gbmFn<uint32_t (*)(void*)>("gbm_bo_get_format")(bo);
                 uint64_t modifier = gbmFn<uint64_t (*)(void*)>("gbm_bo_get_modifier")(bo);
-                std::vector<EGLint> a = {EGL_WIDTH, (EGLint)w.width, EGL_HEIGHT, (EGLint)w.height, EGL_LINUX_DRM_FOURCC_EXT, (EGLint)format,
-                                         EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)offset, EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride};
-                if (modifier != DRM_FORMAT_MOD_INVALID)
-                    a.insert(a.end(), {EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(modifier & 0xffffffff), EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(modifier >> 32)});
+                auto count = gbmFn<int (*)(void*)>("gbm_bo_get_plane_count");
+                auto fdFor = gbmFn<int (*)(void*, int)>("gbm_bo_get_fd_for_plane");
+                auto strideFor = gbmFn<uint32_t (*)(void*, int)>("gbm_bo_get_stride_for_plane");
+                int planes = count ? count(bo) : 1;
+                if (planes < 1 || planes > 4 || (planes > 1 && (!fdFor || !strideFor))) return EGL_NO_IMAGE;
+                std::vector<EGLint> a = {EGL_WIDTH, (EGLint)w.width, EGL_HEIGHT, (EGLint)w.height, EGL_LINUX_DRM_FOURCC_EXT, (EGLint)format};
+                std::vector<int> extraFds;
+                for (int i = 0; i < planes; i++) {
+                    int planeFdValue = i == 0 ? fd : fdFor(bo, i);
+                    if (planeFdValue < 0) { for (int f : extraFds) close(f); return EGL_NO_IMAGE; }
+                    if (i) extraFds.push_back(planeFdValue);
+                    uint32_t stride = i == 0 ? gbmFn<uint32_t (*)(void*)>("gbm_bo_get_stride")(bo) : strideFor(bo, i);
+                    a.insert(a.end(), {planeFd[i], planeFdValue, planeOff[i], (EGLint)gbmFn<uint32_t (*)(void*, int)>("gbm_bo_get_offset")(bo, i),
+                                       planePitch[i], (EGLint)stride});
+                    if (modifier != DRM_FORMAT_MOD_INVALID)
+                        a.insert(a.end(), {modLo[i], (EGLint)(modifier & 0xffffffff), modHi[i], (EGLint)(modifier >> 32)});
+                }
                 a.push_back(EGL_NONE);
-                return host<PFNEGLCREATEIMAGEKHRPROC>("eglCreateImageKHR")(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, a.data());
+                EGLImage image = host<PFNEGLCREATEIMAGEKHRPROC>("eglCreateImageKHR")(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, a.data());
+                for (int f : extraFds) close(f);  // the image holds its own references
+                return image;
             });
             if (src) out = cachedImage(w, *saved, w.dstCache, (uint64_t)(uintptr_t)dst, dst, [&]() { return imageFromNativeBuffer(dpy, dst); });
         }
@@ -242,14 +262,32 @@ bool windowSize(ANativeWindow* nw, uint32_t* w, uint32_t* h) {
 // (EGL_BAD_ALLOC) unless SCANOUT is asked as well, so that is the second try. A 10-bit config without alpha gets the alpha variant's buffer
 // first: the present cannot read an XR30/XB30 image back (virgl: an incomplete read framebuffer, RGB10 is not colour-renderable in GLES), and
 // Mesa takes an A format for an X config (its GBM config check compares the RGB channels only).
+// apklayer patch: on AMD and Intel (Mesa) the surface first gets the explicit tiled modifier the graphics HAL picks for a window of this size
+// (apklayer_gfx_window_modifiers, probe-tested there: Mesa allocates the surface's buffers at the first draw, too late to fall back). A plain
+// gbm_surface is implicit: iris makes it LINEAR on Arc, Meteor Lake and later, radeonsi tiled but exported as DRM_FORMAT_MOD_INVALID. No modifier,
+// no gbm_surface_create_with_modifiers2 (Mesa < 21.3) or a refused surface: the plain calls below, as before. The first call is made by
+// eglCreateWindowSurface outside windowsLock; a resize (under it) finds the HAL's list cached and only allocates the probe.
 EGLSurface hostSurfaceOnGbm(EGLDisplay dpy, EGLConfig cfg, EGLint visual, uint32_t w, uint32_t h, void** gbmOut) {
     auto create = gbmFn<void* (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>("gbm_surface_create");
+    auto createWithModifiers = gbmFn<void* (*)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*, unsigned, uint32_t)>("gbm_surface_create_with_modifiers2");
     auto destroy = gbmFn<void (*)(void*)>("gbm_surface_destroy");
     auto platformSurface = host<PFNEGLCREATEPLATFORMWINDOWSURFACEPROC>("eglCreatePlatformWindowSurface");
     std::vector<uint32_t> formats = {(uint32_t)visual};
     if (visual == DRM_FORMAT_XRGB2101010) formats.insert(formats.begin(), DRM_FORMAT_ARGB2101010);
     if (visual == DRM_FORMAT_XBGR2101010) formats.insert(formats.begin(), DRM_FORMAT_ABGR2101010);
-    for (uint32_t format : formats)
+    for (uint32_t format : formats) {
+        uint64_t modifier = 0;
+        if (createWithModifiers && apklayer_gfx_window_modifiers(gfx(), w, h, format, &modifier, 1) == 1) {
+            void* gs = createWithModifiers(apklayer_gfx_gbm_device(gfx()), w, h, format, &modifier, 1, (1u << 2) | 1u /* RENDERING | SCANOUT */);
+            EGLSurface surface = gs ? platformSurface(dpy, cfg, gs, nullptr) : EGL_NO_SURFACE;
+            if (surface != EGL_NO_SURFACE) {
+                ALOGI("host window surface %ux%u format 0x%x: modifier 0x%llx", w, h, format, (unsigned long long)modifier);
+                *gbmOut = gs;
+                return surface;
+            }
+            if (gs) destroy(gs);
+            ALOGW("host window surface %ux%u format 0x%x with modifier 0x%llx refused: implicit layout", w, h, format, (unsigned long long)modifier);
+        }
         for (uint32_t usage : {1u << 2 /* GBM_BO_USE_RENDERING */, (1u << 2) | 1u /* | GBM_BO_USE_SCANOUT */}) {
             void* gs = create(apklayer_gfx_gbm_device(gfx()), w, h, format, usage);
             if (!gs) continue;
@@ -257,6 +295,7 @@ EGLSurface hostSurfaceOnGbm(EGLDisplay dpy, EGLConfig cfg, EGLint visual, uint32
             if (surface != EGL_NO_SURFACE) { *gbmOut = gs; return surface; }
             destroy(gs);
         }
+    }
     ALOGE("host window surface %ux%u format 0x%x failed: 0x%x", w, h, visual, host<EGLint (*)()>("eglGetError")());
     return EGL_NO_SURFACE;
 }

@@ -200,7 +200,7 @@ static constexpr const char* kHostNames[] = {
     "eglSwapBuffers", "eglSwapInterval",
     "gbm_bo_get_fd", "gbm_bo_get_fd_for_plane", "gbm_bo_get_format", "gbm_bo_get_modifier", "gbm_bo_get_offset",
     "gbm_bo_get_plane_count", "gbm_bo_get_stride", "gbm_bo_get_stride_for_plane", "gbm_surface_create",
-    "gbm_surface_destroy", "gbm_surface_has_free_buffers", "gbm_surface_lock_front_buffer", "gbm_surface_release_buffer",
+    "gbm_surface_create_with_modifiers2", "gbm_surface_destroy", "gbm_surface_has_free_buffers", "gbm_surface_lock_front_buffer", "gbm_surface_release_buffer",
     "glBindFramebuffer", "glBindTexture", "glBlitFramebuffer", "glCheckFramebufferStatus", "glDeleteFramebuffers", "glDeleteTextures",
     "glDisable", "glEGLImageTargetTexture2DOES", "glEnable", "glFinish", "glFlush", "glFramebufferTexture2D", "glGenFramebuffers",
     "glGenTextures", "glGetIntegerv", "glGetString", "glIsEnabled",
