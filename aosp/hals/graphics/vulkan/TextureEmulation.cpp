@@ -4,6 +4,7 @@
 #include "TextureState.h"
 
 #include "HostSymbols.h"
+#include "TextureBc.h"
 #include "TexturePerf.h"
 
 #include <dlfcn.h>
@@ -460,7 +461,7 @@ bool createImage(VkDevice device, const VkImageCreateInfo* create, VkImage* imag
     if (!d || !emulated({d->astc, d->etc2}, create->format)) return false;
     perf::Scope timing(perf::kImageCreate, create->mipLevels);
     auto info = std::make_unique<CompressedImageInfo>(device, *create, d->pipelines.get());
-    if (d->bc) info->useBc3Output();  // 2D ASTC: a BC3 output image (TextureBc.cpp)
+    if (d->bc) info->useBc3Output();  // 2D ASTC: a BC3 output image (TextureBc.h)
     VkImageCreateInfo output = info->getOutputCreateInfo(*create);
     // a format list naming the compressed format does not fit the decoded image: dropped (MUTABLE_FORMAT allows the views made here)
     Unlink chain(create->pNext, {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO});

@@ -8,7 +8,6 @@ cc_library_shared {
         "TextureEmulation.cpp",
         "TextureCommands.cpp",
         "TextureDump.cpp",
-        "TextureBc.cpp",  // BC3 output of 2D ASTC images (APKLAYER_VULKAN_TEXTURE_BC)
         "gfxstream/vulkan/emulated_textures/compressed_image_info.cpp",
         "gfxstream/vulkan/emulated_textures/gpu_decompression_pipeline.cpp",
     ],

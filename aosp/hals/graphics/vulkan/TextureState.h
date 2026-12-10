@@ -30,7 +30,7 @@ struct Device {
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     bool astc = false, etc2 = false;
-    bool bc = false;  // 2D ASTC images get a BC3 output image (bcOutput)
+    bool bc = false;  // 2D ASTC images get a BC3 output image (TextureBc.h)
     VulkanDispatch vk;  // what gfxstream's code calls
     PFN_vkGetImageMemoryRequirements2 getImageMemoryRequirements2 = nullptr;
     PFN_vkGetDeviceImageMemoryRequirements getDeviceImageMemoryRequirements = nullptr;
@@ -72,8 +72,6 @@ struct Unlink {
 };
 
 PFN_vkVoidFunction commandProc(VkDevice device, const char* name);
-// TextureBc.cpp: whether the physical device can take BC3 output images of the ASTC emulation (and APKLAYER_VULKAN_TEXTURE_BC is not 0); logged
-bool bcOutput(VkPhysicalDevice physical);
 bool tracing();  // APKLAYER_VULKAN_TEXTURE_TRACE (TextureEmulation.cpp)
 bool skipDecode();  // APKLAYER_VULKAN_TEXTURE_TRACE=nodecode
 #define TRACE(...) do { if (::apklayer::vulkan::textures::tracing()) GFXSTREAM_INFO("texture trace: " __VA_ARGS__); } while (0)  // TextureCommands.cpp

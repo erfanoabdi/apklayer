@@ -19,7 +19,7 @@ done
 hal=$top/aosp/hals/graphics/vulkan
 c++ -std=c++20 -O2 -g -Wall -Wno-missing-field-initializers -Wno-unused-parameter -Wno-implicit-fallthrough -DAPKLAYER_BC_TEST_LINKED \
     -I"$vkinc" -I"$hal/gfxstream" -I"$astc" \
-    "$here/main.cpp" "$hal/TextureEmulation.cpp" "$hal/TextureCommands.cpp" "$hal/TextureDump.cpp" "$hal/TextureBc.cpp" \
+    "$here/main.cpp" "$hal/TextureEmulation.cpp" "$hal/TextureCommands.cpp" "$hal/TextureDump.cpp" \
     "$hal/gfxstream/vulkan/emulated_textures/compressed_image_info.cpp" "$hal/gfxstream/vulkan/emulated_textures/gpu_decompression_pipeline.cpp" \
     "$out"/astcenc/*.o -ldl -lpthread -static-libstdc++ -static-libgcc -o "$out/vulkan-astc-bc-test"
 echo "$out/vulkan-astc-bc-test"

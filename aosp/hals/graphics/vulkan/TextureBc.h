@@ -1,7 +1,9 @@
-// BC3 output of the ASTC emulation (TextureState.h bcOutput): a 2D ASTC image is transcoded into a BC3 image (8 bits per texel) instead of
+// header only (included by TextureEmulation.cpp): vulkan.apklayer's build graph stays as it is (a new source file needs its regeneration, DeviceSelect.h).
+// BC3 output of the ASTC emulation (bcOutput, asked once per physical device): a 2D ASTC image is transcoded into a BC3 image (8 bits per texel) instead of
 // being decoded into RGBA8 (32): a quarter of the memory and of the sampling bandwidth, at BC3's quality. The transcoder is gfxstream's
 // astc_to_bc3.comp (CompressedImageInfo::useBc3Output, apklayer patch); it writes the BC3 image through a block-texel RGBA32UI storage view and
 // reduces each 4x4 block with clustered subgroup operations, so the device needs all of that. APKLAYER_VULKAN_TEXTURE_BC=0 turns it off.
+#pragma once
 #include "TextureState.h"
 
 #include <cstdlib>
@@ -12,9 +14,9 @@
 #endif
 
 namespace apklayer::vulkan::textures {
-namespace {
+namespace bc {
 
-const char* environment(const char* name) {
+inline const char* environment(const char* name) {
 #ifdef __ANDROID__
     return apklayer::hostGetenv(name);
 #else
@@ -23,7 +25,7 @@ const char* environment(const char* name) {
 }
 
 // what the BC3 output image is made with (CompressedImageInfo::getOutputCreateInfo) and the app's usages an emulated image may have
-bool imageSupported(VkPhysicalDevice physical, VkFormat format) {
+inline bool imageSupported(VkPhysicalDevice physical, VkFormat format) {
     auto fn = host<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
     VkImageFormatProperties p;
     return fn && fn(physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -32,9 +34,11 @@ bool imageSupported(VkPhysicalDevice physical, VkFormat format) {
                     &p) == VK_SUCCESS;
 }
 
-}  // namespace
+}  // namespace bc
 
-bool bcOutput(VkPhysicalDevice physical) {
+// whether the physical device can take BC3 output images of the ASTC emulation (and APKLAYER_VULKAN_TEXTURE_BC is not 0); logged
+inline bool bcOutput(VkPhysicalDevice physical) {
+    using bc::environment;
     const char* v = environment("APKLAYER_VULKAN_TEXTURE_BC");
     if (v && (!strcmp(v, "0") || !strcmp(v, "off"))) return false;
     const char* decoder = environment("APKLAYER_VULKAN_ASTC_DECODER");
@@ -66,7 +70,7 @@ bool bcOutput(VkPhysicalDevice physical) {
         : !(storage.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? "RGBA32UI storage"
         : !(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (subgroup.supportedOperations & kOps) != kOps ? "clustered/shuffle subgroup operations"
         : smallest < 16 || subgroup.subgroupSize < 16 ? "compute subgroups of at least 16"
-        : !imageSupported(physical, VK_FORMAT_BC3_UNORM_BLOCK) || !imageSupported(physical, VK_FORMAT_BC3_SRGB_BLOCK) ? "BC3 storage-compatible images"
+        : !bc::imageSupported(physical, VK_FORMAT_BC3_UNORM_BLOCK) || !bc::imageSupported(physical, VK_FORMAT_BC3_SRGB_BLOCK) ? "BC3 storage-compatible images"
         : nullptr;
     if (missing) GFXSTREAM_INFO("ASTC is decoded to RGBA8, not transcoded to BC3: the device lacks %s", missing);
     else GFXSTREAM_INFO("ASTC is transcoded to BC3 (APKLAYER_VULKAN_TEXTURE_BC=0: RGBA8)");
