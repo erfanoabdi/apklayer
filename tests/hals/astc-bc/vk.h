@@ -1,6 +1,5 @@
 // vulkan-astc-bc-test: the Vulkan side. The texture emulation is called as Android's loader calls the HAL (instanceProc/deviceProc first, the
-// host loader's entry otherwise; images through createImage/destroyImage), either compiled in (tests/hals/astc-bc/build.sh) or taken from a
-// built vulkan.apklayer.so loaded with bionic_translation (--hal, hal-so.h).
+// host loader's entry otherwise; images through createImage/destroyImage), compiled in (tests/hals/astc-bc/build.sh).
 #pragma once
 #include "../../../aosp/hals/graphics/vulkan/TextureEmulation.h"
 #include <dlfcn.h>
