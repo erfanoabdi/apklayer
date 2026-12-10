@@ -2,43 +2,51 @@
 // global on the Settings page, one app's in its detail. A choice is a row of buttons, a text a field (Enter saves, empty goes back to the default).
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, TextButton, TextField, FilledCard } from "@material";
 import { Backend, ConfigEntry } from "backend.slint";
-import { Row, Tag } from "widgets.slint";
+import { Tag } from "widgets.slint";
 
-export component ConfigRows {
+export component ConfigRows inherits VerticalLayout {  // itself the layout: a wrapping element left its parent card too short for the last row
     in property <[ConfigEntry]> entries;
     in property <string> app;      // "": the global settings
 
-    VerticalLayout {
-        for e in root.entries : VerticalLayout {
-            Row {
-                text: e.title;
-                supporting-text: e.help;
-                clickable: false;
-                if e.own : Tag { text: root.app == "" ? "Set" : "This app"; strong: true; }
-            }
-            HorizontalLayout {
-                padding-left: MaterialStyleMetrics.padding_16;
-                padding-right: MaterialStyleMetrics.padding_16;
-                padding-bottom: MaterialStyleMetrics.padding_8;
+    for e in root.entries : VerticalLayout {
+        // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
+        // layout. min-height: a wrapped text counts one line in its minimum, and the scroll view sizes from minimums: the card lost its last row
+        HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            padding-top: MaterialStyleMetrics.padding_8;
+            spacing: MaterialStyleMetrics.spacing_16;
+            MaterialText { text: e.title; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; wrap: word-wrap; min-height: self.preferred-height; horizontal-stretch: 1; vertical-alignment: center; }
+            if e.own : Tag { text: root.app == "" ? "Set" : "This app"; strong: true; }
+        }
+        if e.help != "" : HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            MaterialText { text: e.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; min-height: self.preferred-height; }
+        }
+        Rectangle { height: MaterialStyleMetrics.padding_8; }
+        HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            padding-bottom: MaterialStyleMetrics.padding_8;
+            spacing: MaterialStyleMetrics.spacing_8;
+            alignment: start;
+            if e.kind == "choice" : HorizontalLayout {
                 spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
-                if e.kind == "choice" : HorizontalLayout {
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    for c in e.choices : HorizontalLayout {
-                        if e.value == c : FilledButton { text: c; }
-                        if e.value != c : TonalButton { text: c; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, c); } }
-                    }
+                for c in e.choices : HorizontalLayout {
+                    if e.value == c : FilledButton { text: c; }
+                    if e.value != c : TonalButton { text: c; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, c); } }
                 }
-                if e.kind == "text" : TextField {
-                    horizontal-stretch: 1;
-                    min-width: 240px;
-                    label: e.title;
-                    accessible-label: e.title;
-                    text: e.value;
-                    accepted(t) => { Backend.set-config(root.app, e.key, t); }
-                }
-                if e.own : TextButton { text: "Reset"; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, ""); } }
             }
+            if e.kind == "text" : TextField {
+                horizontal-stretch: 1;
+                min-width: 240px;
+                label: e.title;
+                accessible-label: e.title;
+                text: e.value;
+                accepted(t) => { Backend.set-config(root.app, e.key, t); }
+            }
+            if e.own : TextButton { text: "Reset"; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, ""); } }
         }
     }
 }
