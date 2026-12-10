@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "sharpen_vk.h"
 
@@ -42,12 +43,16 @@ static int view_of(struct svk *s, struct svk_img *i, VkFormat fmt)
     return s->vkCreateImageView(s->dev, &vi, NULL, &i->view) == VK_SUCCESS ? 0 : -1;
 }
 
-/* an app buffer as a sampled image: the dmabuf's planes with their layout and modifier (a single fd: RGBA formats have one plane) */
+/* an app buffer as a sampled image: the dmabuf's planes with their layout and modifier. One memory import: every plane must be the same dmabuf (RGBA
+ * formats have one plane, or a DCC/CCS metadata plane in the same allocation: its own fd number, the same inode) */
 static int import_image(struct svk *s, struct svk_img *img, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
 {
     VkFormat fmt = vkfmt(fourcc);
     if (fmt == VK_FORMAT_UNDEFINED || mod == MOD_INVALID || n < 1 || n > 4) return -1;
-    for (int i = 1; i < n; i++) if (fds[i] != fds[0]) return -1;
+    struct stat st0, st;
+    if (n > 1 && fstat(fds[0], &st0) != 0) return -1;
+    for (int i = 1; i < n; i++)
+        if (fds[i] != fds[0] && (fstat(fds[i], &st) != 0 || st.st_dev != st0.st_dev || st.st_ino != st0.st_ino)) return -1;
     VkSubresourceLayout pl[4] = {{ 0 }};
     for (int i = 0; i < n; i++) { pl[i].offset = offsets[i]; pl[i].rowPitch = strides[i]; }
     VkImageDrmFormatModifierExplicitCreateInfoEXT mi = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = mod, .drmFormatModifierPlaneCount = (uint32_t)n, .pPlaneLayouts = pl };

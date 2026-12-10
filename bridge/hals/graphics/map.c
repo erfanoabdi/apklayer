@@ -130,7 +130,11 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
                        uint32_t *stride, struct apklayer_gfx_mapping **mapping)
 {
     if (plane < 0 || plane >= buf->num_planes) { errno = EINVAL; return NULL; }
-    if (!buf->packed && buf->num_planes > 1) {
+    /* a tiled modifier with metadata planes (AMD DCC, Intel CCS): plane 0 is the picture, read and written through GBM's map of an import of
+     * every plane (the driver decompresses into its staging copy); never as plane 0 alone, which would read the compressed bytes */
+    const bool metadata = !buf->packed && buf->num_planes > 1 && buf->modifier != DRM_FORMAT_MOD_LINEAR && buf->modifier != DRM_FORMAT_MOD_INVALID;
+    if (metadata && plane != 0) { errno = ENOTSUP; return NULL; }
+    if (!buf->packed && buf->num_planes > 1 && !metadata) {
         if (buf->modifier != DRM_FORMAT_MOD_LINEAR) { errno = ENOTSUP; return NULL; }
         uint8_t *base = apklayer_gfx_map_linear(gfx, buf, write, stride, mapping);
         if (!base) return NULL;
@@ -187,14 +191,15 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
          * ANGLE instance still use its GPU transfer path, as do they where GBM mapped none before. */
         if (!addr && (!gfx->angle || buf->modifier == DRM_FORMAT_MOD_LINEAR || !can_transfer) && !(tiled && can_transfer && gfx->tiled_unmappable)) {
             /* A tiled buffer (e.g. SurfaceFlinger's capture) needs its modifier on import before GBM can map it. */
-            if (!buf->packed && buf->num_planes == 1 && buf->modifier != DRM_FORMAT_MOD_INVALID && buf->modifier != DRM_FORMAT_MOD_LINEAR) {
-                struct gbm_import_fd_modifier_data md = { .width = fd_data.width, .height = fd_data.height, .format = fd_data.format, .num_fds = 1,
-                    .fds = { fd_data.fd }, .strides = { (int)fd_data.stride }, .offsets = { (int)buf->offset[0] }, .modifier = buf->modifier };
+            if (!buf->packed && (buf->num_planes == 1 || metadata) && buf->modifier != DRM_FORMAT_MOD_INVALID && buf->modifier != DRM_FORMAT_MOD_LINEAR) {
+                struct gbm_import_fd_modifier_data md = { .width = fd_data.width, .height = fd_data.height, .format = fd_data.format,
+                    .num_fds = (unsigned)buf->num_planes, .modifier = buf->modifier };
+                for (int p = 0; p < buf->num_planes; p++) md.fds[p] = buf->fd[p], md.strides[p] = (int)buf->stride[p], md.offsets[p] = (int)buf->offset[p];
                 if ((m->bo = gbm_bo_import(gfx->gbm, GBM_BO_IMPORT_FD_MODIFIER, &md, GBM_BO_USE_RENDERING))) offset = 0;
             }
-            /* A rendering buffer may refuse linear usage on import; try the usage it was allocated with too. */
+            /* A rendering buffer may refuse linear usage on import; try the usage it was allocated with too (not plane 0 of a buffer with metadata planes). */
             static const uint32_t import_usage[] = { GBM_BO_USE_LINEAR, GBM_BO_USE_RENDERING, GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT, 0 };
-            for (size_t u = 0; u < sizeof import_usage / sizeof *import_usage && !m->bo; u++)
+            for (size_t u = 0; !metadata && u < sizeof import_usage / sizeof *import_usage && !m->bo; u++)
                 m->bo = gbm_bo_import(gfx->gbm, GBM_BO_IMPORT_FD, &fd_data, import_usage[u]);
             if (!m->bo && getenv("APKLAYER_RUNTIME_DEBUG")) { char link[64] = "?", path[40]; snprintf(path, sizeof path, "/proc/self/fd/%d", fd_data.fd); ssize_t n = readlink(path, link, sizeof link - 1); if (n > 0) link[n] = 0; fprintf(stderr, "[gfx] gbm_bo_import fd %d (%s) %ux%u stride %u format 0x%x: %s\n", fd_data.fd, link, fd_data.width, fd_data.height, fd_data.stride, fd_data.format, strerror(errno)); }
             if (m->bo) {

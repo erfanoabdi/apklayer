@@ -35,6 +35,21 @@ typedef intptr_t EGLAttrib;
 #define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
 #define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
 #define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
+#define EGL_DMA_BUF_PLANE1_FD_EXT 0x3275
+#define EGL_DMA_BUF_PLANE1_OFFSET_EXT 0x3276
+#define EGL_DMA_BUF_PLANE1_PITCH_EXT 0x3277
+#define EGL_DMA_BUF_PLANE2_FD_EXT 0x3278
+#define EGL_DMA_BUF_PLANE2_OFFSET_EXT 0x3279
+#define EGL_DMA_BUF_PLANE2_PITCH_EXT 0x327A
+#define EGL_DMA_BUF_PLANE3_FD_EXT 0x3440
+#define EGL_DMA_BUF_PLANE3_OFFSET_EXT 0x3441
+#define EGL_DMA_BUF_PLANE3_PITCH_EXT 0x3442
+#define EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT 0x3445
+#define EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT 0x3446
+#define EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT 0x3447
+#define EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT 0x3448
+#define EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT 0x3449
+#define EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT 0x344A
 #define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
 #define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
 #define EGL_DRAW 0x3059
@@ -103,7 +118,9 @@ struct import {
     dev_t dev;
     ino_t ino;
     uint64_t modifier, used;
-    uint32_t width, height, fourcc, stride, offset;
+    uint32_t width, height, fourcc;
+    int planes;
+    uint32_t stride[APKLAYER_GFX_MAX_PLANES], offset[APKLAYER_GFX_MAX_PLANES];
     unsigned tex, fb;  /* fb: 0 until the import is a copy's target */
     bool forgotten;    /* its buffer is gone: deleted at the next copy (the context is current then) */
 };
@@ -195,28 +212,61 @@ static void drop(struct import *e)
     memset(e, 0, sizeof *e);
 }
 
-/* The import of img (kept), its texture bound; NULL when EGL refuses it. */
-static struct import *import(const struct apklayer_gfx_blit_image *img)
+/* plane 0 of a one-plane image as a buffer of planes */
+static struct apklayer_gfx_blit_planes one_plane(const struct apklayer_gfx_blit_image *img)
 {
+    struct apklayer_gfx_blit_planes p = { *img, 1, { img->fd, -1, -1, -1 }, { img->stride }, { img->offset } };
+    return p;
+}
+
+/* Whether e is the import of img's allocation (st) with img's layout. */
+static bool same_import(const struct import *e, const struct stat *st, const struct apklayer_gfx_blit_planes *img)
+{
+    const struct apklayer_gfx_blit_image *i = &img->image;
+    if (!e->tex || e->dev != st->st_dev || e->ino != st->st_ino || e->width != i->width || e->height != i->height || e->fourcc != i->fourcc ||
+        e->modifier != i->modifier || e->planes != img->num_planes) return false;
+    for (int p = 0; p < img->num_planes; p++)
+        if (e->stride[p] != (p ? img->stride[p] : i->stride) || e->offset[p] != (p ? img->offset[p] : i->offset)) return false;
+    return true;
+}
+
+/* The import of img (kept), its texture bound; NULL when EGL refuses it. Every plane goes to EGL: a DCC/CCS modifier's metadata plane too. */
+static struct import *import(const struct apklayer_gfx_blit_planes *img)
+{
+    const struct apklayer_gfx_blit_image *i0 = &img->image;
     struct stat st;
-    if (fstat(img->fd, &st) != 0) { last_egl = -errno; return NULL; }
+    if (img->num_planes < 1 || img->num_planes > APKLAYER_GFX_MAX_PLANES) { last_egl = -EINVAL; return NULL; }
+    if (fstat(i0->fd, &st) != 0) { last_egl = -errno; return NULL; }
     struct import *slot = &imports[0];
     for (size_t i = 0; i < sizeof imports / sizeof *imports; i++) {
         struct import *e = &imports[i];
         if (e->forgotten) drop(e);
-        if (e->tex && e->dev == st.st_dev && e->ino == st.st_ino && e->width == img->width && e->height == img->height &&
-            e->fourcc == img->fourcc && e->stride == img->stride && e->offset == img->offset && e->modifier == img->modifier) {
+        if (same_import(e, &st, img)) {
             e->used = ++clock_;
             gl.bindTexture(GL_TEXTURE_2D, e->tex);
             return e;
         }
         if (e->used < slot->used) slot = e;
     }
-    EGLAttrib attrs[] = { EGL_WIDTH, img->width, EGL_HEIGHT, img->height, EGL_LINUX_DRM_FOURCC_EXT, img->fourcc,
-        EGL_DMA_BUF_PLANE0_FD_EXT, img->fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, img->offset, EGL_DMA_BUF_PLANE0_PITCH_EXT, img->stride,
-        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLAttrib)(img->modifier & 0xffffffff), EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-        (EGLAttrib)(img->modifier >> 32), EGL_NONE };
-    if (img->modifier == DRM_FORMAT_MOD_INVALID) attrs[12] = EGL_NONE;
+    static const EGLAttrib fd_a[] = { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT };
+    static const EGLAttrib off_a[] = { EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT };
+    static const EGLAttrib pitch_a[] = { EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT };
+    static const EGLAttrib lo_a[] = { EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT };
+    static const EGLAttrib hi_a[] = { EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT };
+    EGLAttrib attrs[7 + 10 * APKLAYER_GFX_MAX_PLANES];
+    int n = 0;
+    attrs[n++] = EGL_WIDTH; attrs[n++] = i0->width; attrs[n++] = EGL_HEIGHT; attrs[n++] = i0->height;
+    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT; attrs[n++] = i0->fourcc;
+    for (int p = 0; p < img->num_planes; p++) {
+        attrs[n++] = fd_a[p]; attrs[n++] = p ? img->fd[p] : i0->fd;
+        attrs[n++] = off_a[p]; attrs[n++] = p ? img->offset[p] : i0->offset;
+        attrs[n++] = pitch_a[p]; attrs[n++] = p ? img->stride[p] : i0->stride;
+        if (i0->modifier != DRM_FORMAT_MOD_INVALID) {
+            attrs[n++] = lo_a[p]; attrs[n++] = (EGLAttrib)(i0->modifier & 0xffffffff);
+            attrs[n++] = hi_a[p]; attrs[n++] = (EGLAttrib)(i0->modifier >> 32);
+        }
+    }
+    attrs[n] = EGL_NONE;
     EGLp image = gl.createImage(dpy, NULL, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
     if (!image) { last_egl = gl.eglError ? gl.eglError() : 0; return NULL; }
     drop(slot);
@@ -227,8 +277,10 @@ static struct import *import(const struct apklayer_gfx_blit_image *img)
     gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     if (gl.getError() != GL_NO_ERROR) { drop(slot); return NULL; }
-    slot->dev = st.st_dev, slot->ino = st.st_ino, slot->modifier = img->modifier, slot->used = ++clock_;
-    slot->width = img->width, slot->height = img->height, slot->fourcc = img->fourcc, slot->stride = img->stride, slot->offset = img->offset;
+    slot->dev = st.st_dev, slot->ino = st.st_ino, slot->modifier = i0->modifier, slot->used = ++clock_;
+    slot->width = i0->width, slot->height = i0->height, slot->fourcc = i0->fourcc, slot->planes = img->num_planes;
+    for (int p = 0; p < img->num_planes; p++)
+        slot->stride[p] = p ? img->stride[p] : i0->stride, slot->offset[p] = p ? img->offset[p] : i0->offset;
     return slot;
 }
 
@@ -304,7 +356,15 @@ int apklayer_gfx_blit(struct gbm_device *gbm, const struct apklayer_gfx_blit_ima
 int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src, int src_fence,
                              const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_image *dst, int dst_fence, int *done)
 {
+    const struct apklayer_gfx_blit_planes s = one_plane(src), d = one_plane(dst);
+    return apklayer_gfx_blit_planes_region(gbm, &s, src_fence, rect, &d, dst_fence, done);
+}
+
+int apklayer_gfx_blit_planes_region(struct gbm_device *gbm, const struct apklayer_gfx_blit_planes *srcp, int src_fence,
+                                    const struct apklayer_gfx_blit_rect *rect, const struct apklayer_gfx_blit_planes *dstp, int dst_fence, int *done)
+{
     *done = -1;
+    const struct apklayer_gfx_blit_image *src = &srcp->image, *dst = &dstp->image;
     const struct apklayer_gfx_blit_rect whole = {
         { 0.f, 0.f, (float)src->width, (float)src->height }, { 0, 0, (int32_t)dst->width, (int32_t)dst->height }, false };
     if (!rect) rect = &whole;
@@ -325,7 +385,7 @@ int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_b
     if (gl.makeCurrent(dpy, NULL, NULL, ctx)) {
         why = "the output buffer does not import or is not renderable";
         while (gl.getError() != GL_NO_ERROR) {}
-        struct import *out = import(dst), *in = NULL;
+        struct import *out = import(dstp), *in = NULL;
         if (out && !out->fb) {
             gl.genFramebuffers(1, &out->fb);
             gl.bindFramebuffer(GL_FRAMEBUFFER, out->fb);
@@ -338,7 +398,7 @@ int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_b
         if (out) out->used = ++clock_;  /* not the slot the source's import takes */
         if (out) why = "the layer's buffer does not import, or no program";
         else if (r != -ENOTSUP) why = "the output buffer does not import (EGL error, or -errno of its fd)";
-        if (out && (in = import(src)) != NULL && ensure_program()) {
+        if (out && (in = import(srcp)) != NULL && ensure_program()) {
             wait_fence(src_fence);
             wait_fence(dst_fence);
             gl.disable(GL_BLEND);
@@ -359,9 +419,9 @@ int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_b
     if (old_ctx) gl.makeCurrent(old_dpy, old_draw, old_read, old_ctx);
     else gl.makeCurrent(dpy, NULL, NULL, NULL);
     pthread_mutex_unlock(&lock);
-    if (r) fprintf(stderr, "apklayer-gfx: composer copy %ux%u (0x%llx, stride %u) -> %ux%u (0x%llx, stride %u offset %u) failed: %s (GL 0x%x, EGL 0x%x)\n",
-                   src->width, src->height, (unsigned long long)src->modifier, src->stride, dst->width, dst->height,
-                   (unsigned long long)dst->modifier, dst->stride, dst->offset, why, err, last_egl);
+    if (r) fprintf(stderr, "apklayer-gfx: composer copy %ux%u (0x%llx, stride %u, %d planes) -> %ux%u (0x%llx, stride %u offset %u, %d planes) failed: %s (GL 0x%x, EGL 0x%x)\n",
+                   src->width, src->height, (unsigned long long)src->modifier, src->stride, srcp->num_planes, dst->width, dst->height,
+                   (unsigned long long)dst->modifier, dst->stride, dst->offset, dstp->num_planes, why, err, last_egl);
     if (r && *done >= 0) { close(*done); *done = -1; }
     return r;
 }
@@ -369,19 +429,20 @@ int apklayer_gfx_blit_region(struct gbm_device *gbm, const struct apklayer_gfx_b
 /* Whether the GPU can sample src (imported and kept): the composer asks at validate, before it takes the frame. */
 bool apklayer_gfx_blit_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_image *src)
 {
+    const struct apklayer_gfx_blit_planes s = one_plane(src);
+    return apklayer_gfx_blit_planes_can_read(gbm, &s);
+}
+
+bool apklayer_gfx_blit_planes_can_read(struct gbm_device *gbm, const struct apklayer_gfx_blit_planes *src)
+{
     pthread_once(&load_once, load_symbols);
     if (!gl.getError) return false;
     pthread_mutex_lock(&lock);
     bool ok = false;
     struct stat st;
     /* imported already: no context switch (SurfaceFlinger asks every frame) */
-    if (fstat(src->fd, &st) == 0)
-        for (size_t i = 0; i < sizeof imports / sizeof *imports && !ok; i++) {
-            const struct import *e = &imports[i];
-            ok = e->tex && !e->forgotten && e->dev == st.st_dev && e->ino == st.st_ino && e->width == src->width &&
-                 e->height == src->height && e->fourcc == src->fourcc && e->stride == src->stride && e->offset == src->offset &&
-                 e->modifier == src->modifier;
-        }
+    if (fstat(src->image.fd, &st) == 0)
+        for (size_t i = 0; i < sizeof imports / sizeof *imports && !ok; i++) ok = !imports[i].forgotten && same_import(&imports[i], &st, src);
     if (!ok && context(gbm)) {
         EGLp old_dpy = gl.getCurrentDisplay(), old_ctx = gl.getCurrentContext(), old_draw = gl.getCurrentSurface(EGL_DRAW),
              old_read = gl.getCurrentSurface(EGL_READ);

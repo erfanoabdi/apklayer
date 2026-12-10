@@ -40,6 +40,10 @@ __attribute__((weak)) void apklayer_gfx_blit_forget(int);
 // weak: an older host library without it copies only a full-size, uncropped, opaque layer
 __attribute__((weak)) int apklayer_gfx_blit_region(struct gbm_device*, const struct apklayer_gfx_blit_image*, int, const struct apklayer_gfx_blit_rect*,
                                                    const struct apklayer_gfx_blit_image*, int, int*);
+// apklayer patch (amdperf3/dcc), weak: an older host library without them copies only one-plane buffers (no DCC/CCS metadata plane)
+__attribute__((weak)) int apklayer_gfx_blit_planes_region(struct gbm_device*, const struct apklayer_gfx_blit_planes*, int, const struct apklayer_gfx_blit_rect*,
+                                                          const struct apklayer_gfx_blit_planes*, int, int*);
+__attribute__((weak)) bool apklayer_gfx_blit_planes_can_read(struct gbm_device*, const struct apklayer_gfx_blit_planes*);
 }
 
 namespace apklayer::composer {
@@ -179,12 +183,27 @@ class VirtualDisplays {
         for (int i = 0; i < 16; i++) if (std::fabs(m[i] - (i % 5 == 0 ? 1.f : 0.f)) > 1e-4f) return false;
         return true;
     }
-    static bool image(const native_handle_t* h, apklayer_gfx_blit_image* img, uint32_t* fourcc = nullptr) {
+    // the buffer as the copy takes it: every plane (a DCC/CCS modifier's metadata plane too) where the host library has the planes calls
+    static bool image(const native_handle_t* h, apklayer_gfx_blit_planes* img, uint32_t* fourcc = nullptr) {
         gralloc::HandleData d;
-        if (!h || !gralloc::decode(h, &d) || d.numPlanes != 1 || d.packed != 0) return false;
-        *img = {h->data[0], d.width, d.height, d.fourcc, d.stride[0], d.offset[0], d.modifier};
+        const bool planes = apklayer_gfx_blit_planes_region != nullptr && apklayer_gfx_blit_planes_can_read != nullptr;
+        if (!h || !gralloc::decode(h, &d) || d.numPlanes < 1 || d.numPlanes > APKLAYER_GFX_MAX_PLANES || (d.numPlanes != 1 && !planes) ||
+            d.packed != 0) return false;
+        *img = {};
+        img->image = {h->data[0], d.width, d.height, d.fourcc, d.stride[0], d.offset[0], d.modifier};
+        img->num_planes = static_cast<int>(d.numPlanes);
+        for (uint32_t i = 0; i < d.numPlanes; i++) img->fd[i] = h->data[i], img->stride[i] = d.stride[i], img->offset[i] = d.offset[i];
         if (fourcc) *fourcc = d.fourcc;
         return true;
+    }
+    bool canRead(const apklayer_gfx_blit_planes& img) {
+        return apklayer_gfx_blit_planes_can_read ? apklayer_gfx_blit_planes_can_read(mGbm(), &img) : apklayer_gfx_blit_can_read(mGbm(), &img.image);
+    }
+    int copy(const apklayer_gfx_blit_planes& src, int srcFence, const apklayer_gfx_blit_rect& rect, const apklayer_gfx_blit_planes& dst, int dstFence,
+             int* done) {
+        if (apklayer_gfx_blit_planes_region) return apklayer_gfx_blit_planes_region(mGbm(), &src, srcFence, &rect, &dst, dstFence, done);
+        return apklayer_gfx_blit_region ? apklayer_gfx_blit_region(mGbm(), &src.image, srcFence, &rect, &dst.image, dstFence, done)
+                                        : apklayer_gfx_blit(mGbm(), &src.image, srcFence, &dst.image, dstFence, done);
     }
 
     void apply(Layer& l, const c3::LayerCommand& lc) {
@@ -269,9 +288,10 @@ class VirtualDisplays {
         if (l.transform != gc::Transform::NONE) return "a transform";
         if (!l.colorIdentity || !v.colorIdentity) return "a colour transform";
         if (l.dataspace != gc::Dataspace::UNKNOWN && l.dataspace != gc::Dataspace::SRGB) return "a dataspace other than sRGB";
-        apklayer_gfx_blit_image src;
+        apklayer_gfx_blit_planes srcp;
         uint32_t fourcc = 0;
-        if (!image(layerBuffer(l), &src, &fourcc)) return "no single-plane buffer";
+        if (!image(layerBuffer(l), &srcp, &fourcc)) return "no buffer the copy takes (packed, or planes the host library cannot pass)";
+        const apklayer_gfx_blit_image& src = srcp.image;
         const bool opaqueFormat = fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_XRGB8888;
         if (!opaqueFormat && fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_ARGB8888) return "not an 8-bit RGB buffer";
         // apklayer patch (amdperf2/sflayer): PREMULTIPLIED over RenderEngine's transparent-black clear is the layer's own rgba, which the
@@ -288,7 +308,15 @@ class VirtualDisplays {
         if (!(l.crop.left >= 0.f && l.crop.top >= 0.f && l.crop.right > l.crop.left && l.crop.bottom > l.crop.top &&
               l.crop.right <= static_cast<float>(w) && l.crop.bottom <= static_cast<float>(h))) return "a source crop outside the buffer";
         if (mRefused.count({fourcc, src.modifier})) return "a copy of this layout failed before";
-        return apklayer_gfx_blit_can_read(mGbm(), &src) ? nullptr : "the GPU cannot import it";
+        // apklayer patch (amdperf3/dcc): the output buffer too. A DCC output the composer could not pass whole failed every present with no
+        // client composition to fall back on (kVdsSkip each frame: the shell got no frames at all)
+        auto o = v.outputs.find(v.current);
+        apklayer_gfx_blit_planes dst;
+        if (o != v.outputs.end()) {
+            if (!image(o->second.handle.get(), &dst)) return "an output buffer the copy cannot take";
+            if (mRefused.count({dst.image.fourcc, dst.image.modifier})) return "a copy into this output layout failed before";
+        }
+        return canRead(srcp) ? nullptr : "the GPU cannot import it";
     }
 
     struct gbm_device* mGbm() { return apklayer_gfx_gbm_device(mGfx); }
@@ -326,10 +354,11 @@ class VirtualDisplays {
         static const char* const kKinds[3][2] = {{"full size", "full size, premultiplied"},
                                                  {"scaled", "scaled, premultiplied"},
                                                  {"cropped or placed 1:1", "cropped or placed 1:1, premultiplied"}};
-        apklayer_gfx_blit_image src{};
+        apklayer_gfx_blit_planes srcp{};
         int32_t ow, oh;
         outputSize(v, &ow, &oh);
-        image(layerBuffer(l), &src);  // validate found it
+        image(layerBuffer(l), &srcp);  // validate found it
+        const apklayer_gfx_blit_image& src = srcp.image;
         const bool scaled = l.crop.right - l.crop.left != static_cast<float>(l.frame.right - l.frame.left) ||
                             l.crop.bottom - l.crop.top != static_cast<float>(l.frame.bottom - l.frame.top);
         const int kind = fullSize(l, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), ow, oh) ? 0 : scaled ? 1 : 2;
@@ -353,8 +382,9 @@ class VirtualDisplays {
     void present(int64_t d, Disp& v, std::vector<c3::CommandResultPayload>* out) {
         auto o = v.outputs.find(v.current);
         gralloc::SharedMetadata* meta = o != v.outputs.end() ? o->second.meta : nullptr;
-        apklayer_gfx_blit_image dst{};
-        const bool haveDst = o != v.outputs.end() && image(o->second.handle.get(), &dst);
+        apklayer_gfx_blit_planes dstp{};
+        const bool haveDst = o != v.outputs.end() && image(o->second.handle.get(), &dstp);
+        const apklayer_gfx_blit_image& dst = dstp.image;
         c3::ReleaseFences rf;
         rf.display = d;
         int presentFd = -1;
@@ -362,10 +392,11 @@ class VirtualDisplays {
         int32_t damage[4] = {0, 0, 0, 0};
         auto l = v.bypass >= 0 ? v.layers.find(v.bypass) : v.layers.end();
         if (l != v.layers.end() && l->second.chosen == c3::Composition::DEVICE) {
-            apklayer_gfx_blit_image src{};
+            apklayer_gfx_blit_planes srcp{};
+            const apklayer_gfx_blit_image& src = srcp.image;
             int done = -1, r = -EINVAL;
             bool full = false;
-            if (haveDst && image(layerBuffer(l->second), &src)) {
+            if (haveDst && image(layerBuffer(l->second), &srcp)) {
                 const Layer& ly = l->second;
                 full = fullSize(ly, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), static_cast<int32_t>(dst.width),
                                 static_cast<int32_t>(dst.height));
@@ -373,13 +404,17 @@ class VirtualDisplays {
                 const apklayer_gfx_blit_rect rect{{ly.crop.left, ly.crop.top, ly.crop.right, ly.crop.bottom},
                                                   {ly.frame.left, ly.frame.top, ly.frame.right, ly.frame.bottom},
                                                   ly.blend == gc::BlendMode::PREMULTIPLIED};
-                r = apklayer_gfx_blit_region ? apklayer_gfx_blit_region(mGbm(), &src, ly.fence, &rect, &dst, v.outputFence, &done)
-                                             : apklayer_gfx_blit(mGbm(), &src, ly.fence, &dst, v.outputFence, &done);
+                r = copy(srcp, ly.fence, rect, dstp, v.outputFence, &done);
             }
             if (r != 0) {
-                ALOGW("virtual display %lld: copy of a %ux%u buffer (fourcc 0x%x, modifier 0x%llx) failed (%d): client composition from now on",
-                      static_cast<long long>(d), src.width, src.height, src.fourcc, static_cast<unsigned long long>(src.modifier), r);
+                ALOGW("virtual display %lld: copy of a %ux%u buffer (fourcc 0x%x, modifier 0x%llx, %d planes) into 0x%llx (%d planes) failed (%d): "
+                      "client composition from now on", static_cast<long long>(d), src.width, src.height, src.fourcc,
+                      static_cast<unsigned long long>(src.modifier), srcp.num_planes, static_cast<unsigned long long>(dst.modifier), dstp.num_planes, r);
                 if (src.fourcc) mRefused.insert({src.fourcc, src.modifier});
+                if (!haveDst && o != v.outputs.end()) {  // an output the copy cannot take: its layout is refused (validate then asks for client composition)
+                    gralloc::HandleData od;
+                    if (gralloc::decode(o->second.handle.get(), &od) && od.fourcc) mRefused.insert({od.fourcc, od.modifier});
+                }
                 flags = gralloc::kVdsSkip;  // the output holds no frame: vdisplay drops it
                 v.lastBypass = -1;
             } else {

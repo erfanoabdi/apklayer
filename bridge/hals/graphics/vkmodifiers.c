@@ -2,7 +2,8 @@
  * A GPU-render buffer with a tiled modifier (modifiers.c) is also imported by the Vulkan HAL (swapchain images and AHardwareBuffers, Driver.cpp and
  * HardwareBuffer.cpp: VkImageDrmFormatModifierExplicitCreateInfoEXT). EGL's list is Mesa's GL driver's; the Vulkan driver may be another one (AMDVLK
  * beside radeonsi) or list fewer (NVIDIA's EGL listed kinds its Vulkan did not: vkCreateImage failed). Every Vulkan device of the buffer's GPU is
- * asked, as the HAL may end up on any of them; a modifier is kept only when each lists it with one plane, sampled and colour-attachment. Written here
+ * asked, as the HAL may end up on any of them; a modifier is kept only when each lists it sampled and colour-attachment, with the same plane count
+ * (planes: for the caller to compare with GBM's; modifiers.c keeps the multi-plane ones, AMD DCC and Intel CCS, only when they are allowed). Written here
  * because the HAL's own query (HardwareBuffer.cpp) is Android-side and runs per image, after the buffer exists. */
 #include "readback.h"
 
@@ -35,7 +36,7 @@ static int has_ext(const VkExtensionProperties *e, uint32_t n, const char *name)
     return 0;
 }
 
-int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *out, int max)
+int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *out, int *planes, int max)
 {
     VkFormat format = vk_format(fourcc);
     if (format == VK_FORMAT_UNDEFINED) return 0;  /* a format the check does not know: no tiled modifier */
@@ -65,7 +66,7 @@ int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t 
     int result = -1;  /* no Vulkan device of this GPU: the Vulkan HAL cannot use it either, EGL's list stands */
     enum { kMax = 64 };
     uint64_t keep[kMax];
-    int nkeep = 0;
+    int keep_planes[kMax], nkeep = 0;
     VkPhysicalDevice pds[8];
     uint32_t np = 8;
     if (vkDestroyInstance && vkEnumeratePhysicalDevices && vkEnumerateDeviceExtensionProperties && vkGetPhysicalDeviceProperties2 &&
@@ -97,16 +98,21 @@ int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t 
             }
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
             uint64_t these[kMax];
-            int nthese = 0;
+            int these_planes[kMax], nthese = 0;
             for (uint32_t i = 0; i < list.drmFormatModifierCount; i++)
-                if (mods[i].drmFormatModifierPlaneCount == 1 && (mods[i].drmFormatModifierTilingFeatures & need) == need) these[nthese++] = mods[i].drmFormatModifier;
+                if ((mods[i].drmFormatModifierTilingFeatures & need) == need) {
+                    these_planes[nthese] = (int)mods[i].drmFormatModifierPlaneCount;
+                    these[nthese++] = mods[i].drmFormatModifier;
+                }
             if (result < 0) {  /* the first device of this GPU: its list */
                 memcpy(keep, these, sizeof(uint64_t) * (size_t)nthese);
+                memcpy(keep_planes, these_planes, sizeof(int) * (size_t)nthese);
                 nkeep = nthese;
-            } else {  /* another driver of the same GPU: what both list */
+            } else {  /* another driver of the same GPU: what both list, with the same planes */
                 int k = 0;
                 for (int i = 0; i < nkeep; i++)
-                    for (int j = 0; j < nthese; j++) if (keep[i] == these[j]) { keep[k++] = keep[i]; break; }
+                    for (int j = 0; j < nthese; j++)
+                        if (keep[i] == these[j] && keep_planes[i] == these_planes[j]) { keep_planes[k] = keep_planes[i]; keep[k++] = keep[i]; break; }
                 nkeep = k;
             }
             result = 0;
@@ -116,12 +122,13 @@ int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t 
     if (result < 0) return -1;
     int copied = nkeep < max ? nkeep : max;
     memcpy(out, keep, sizeof(uint64_t) * (size_t)copied);
+    if (planes) memcpy(planes, keep_planes, sizeof(int) * (size_t)copied);
     return copied;
 }
 #else
-int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *out, int max)
+int apklayer_gfx_vk_modifiers(struct gbm_device *gbm, uint32_t fourcc, uint64_t *out, int *planes, int max)
 {
-    (void)gbm; (void)fourcc; (void)out; (void)max;
+    (void)gbm; (void)fourcc; (void)out; (void)planes; (void)max;
     return 0;  /* built without the Vulkan headers: unchecked, so no tiled modifier (LINEAR) */
 }
 #endif
