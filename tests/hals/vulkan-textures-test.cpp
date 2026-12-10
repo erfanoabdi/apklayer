@@ -41,6 +41,9 @@ int main() {
     lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { printf("SKIP no host Vulkan loader\n"); return 77; }
     if (!getenv("APKLAYER_VULKAN_TEXTURE_EMULATION")) setenv("APKLAYER_VULKAN_TEXTURE_EMULATION", "force", 1);
+    // the exact texels below are the RGBA8 output's (the host copy reads the output image as RGBA8): BC3 output (lossy, the default where the
+    // device can) is checked by tests/hals/astc-bc
+    setenv("APKLAYER_VULKAN_TEXTURE_BC", "0", 0);
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "vulkan-textures-test", 1, nullptr, 0, VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app};
     VkInstance instance;

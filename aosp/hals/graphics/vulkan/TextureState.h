@@ -30,6 +30,7 @@ struct Device {
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     bool astc = false, etc2 = false;
+    bool bc = false;  // 2D ASTC images get a BC3 output image (TextureBc.h)
     VulkanDispatch vk;  // what gfxstream's code calls
     PFN_vkGetImageMemoryRequirements2 getImageMemoryRequirements2 = nullptr;
     PFN_vkGetDeviceImageMemoryRequirements getDeviceImageMemoryRequirements = nullptr;

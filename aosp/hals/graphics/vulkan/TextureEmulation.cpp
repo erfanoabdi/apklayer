@@ -4,6 +4,7 @@
 #include "TextureState.h"
 
 #include "HostSymbols.h"
+#include "TextureBc.h"
 #include "TexturePerf.h"
 
 #include <dlfcn.h>
@@ -80,7 +81,7 @@ const char* environment(const char* name) {
 #endif
 }
 
-struct Emulation { bool astc = false, etc2 = false; };
+struct Emulation { bool astc = false, etc2 = false, bc = false; };
 
 // APKLAYER_VULKAN_TEXTURE_TRACE=1: every emulated image's creation, memory requirements, bind and decode, and any image whose
 // memory requirements come back with size 0 (NVIDIA's ICD reports 0 for an ASTC image it lacks: a leak of the host's answer)
@@ -122,11 +123,18 @@ Emulation emulation(VkPhysicalDevice physical) {
         e.astc = force || !f.textureCompressionASTC_LDR;
         e.etc2 = force || !f.textureCompressionETC2;
         if (e.astc || e.etc2) GFXSTREAM_INFO("the device lacks%s%s: emulated", e.astc ? " ASTC" : "", e.etc2 ? " ETC2" : "");
+        e.bc = e.astc && bcOutput(physical);
     }
     return known[physical] = e;
 }
 
 bool emulated(const Emulation& e, VkFormat format) { return (e.astc && isAstc(format)) || (e.etc2 && isEtc2(format)); }
+
+// the format whose features an emulated format reports: its output image's (BC3 for ASTC with bc: the features of 2D images, what apps sample)
+VkFormat outputFormat(const Emulation& e, VkFormat format) {
+    if (e.bc && isAstc(format)) return gfxstream::host::vk::isSrgbFormat(format) ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    return CompressedImageInfo::getOutputFormat(format);
+}
 
 // gfxstream's kEmulatedTexture*Mask: what a decoded compressed format offers
 constexpr VkFormatFeatureFlags kBufferMask = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
@@ -161,15 +169,17 @@ VKAPI_ATTR void VKAPI_CALL getFeatures2(VkPhysicalDevice physical, VkPhysicalDev
 
 VKAPI_ATTR void VKAPI_CALL getFormatProperties(VkPhysicalDevice physical, VkFormat format, VkFormatProperties* properties) {
     auto fn = host<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
-    if (!emulated(emulation(physical), format)) return fn(physical, format, properties);
-    fn(physical, CompressedImageInfo::getOutputFormat(format), properties);
+    Emulation e = emulation(physical);
+    if (!emulated(e, format)) return fn(physical, format, properties);
+    fn(physical, outputFormat(e, format), properties);
     mask(properties);
 }
 
 VKAPI_ATTR void VKAPI_CALL getFormatProperties2(VkPhysicalDevice physical, VkFormat format, VkFormatProperties2* properties) {
     auto fn = host<PFN_vkGetPhysicalDeviceFormatProperties2>("vkGetPhysicalDeviceFormatProperties2");
-    if (!emulated(emulation(physical), format)) return fn(physical, format, properties);
-    fn(physical, CompressedImageInfo::getOutputFormat(format), properties);
+    Emulation e = emulation(physical);
+    if (!emulated(e, format)) return fn(physical, format, properties);
+    fn(physical, outputFormat(e, format), properties);
     mask(&properties->formatProperties);
     for (auto* link = static_cast<VkBaseOutStructure*>(properties->pNext); link; link = link->pNext) {
         if (link->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
@@ -258,6 +268,7 @@ VKAPI_ATTR void VKAPI_CALL getDeviceImageMemoryRequirements(VkDevice device, con
         return;
     }
     CompressedImageInfo info(device, *query->pCreateInfo, d->pipelines.get());
+    if (d->bc) info.useBc3Output();
     VkImageCreateInfo output = info.getOutputCreateInfo(*query->pCreateInfo);
     Unlink chain(output.pNext, {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO});
     output.pNext = chain.head;
@@ -323,7 +334,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice device, const VkImageVie
           create->viewType, create->subresourceRange.baseMipLevel, create->subresourceRange.levelCount, create->subresourceRange.baseArrayLayer,
           create->subresourceRange.layerCount, create->pNext);
     if (emulated({d->astc, d->etc2}, create->format)) {
-        ours.format = CompressedImageInfo::getOutputFormat(create->format);
+        ours.format = info->viewFormat(create->format);  // the output image's format (RGBA8 or BC3) in the view's colour space
     } else {
         ours.image = info->compressedMipmap(create->subresourceRange.baseMipLevel);
         ours.subresourceRange.baseMipLevel = 0;
@@ -389,6 +400,7 @@ void created(VkPhysicalDevice physical, VkDevice device, DeviceRequest* request,
     d->physical = physical;
     d->astc = e.astc;
     d->etc2 = e.etc2;
+    d->bc = e.bc;
     auto get = [&](const char* name, const char* alias = nullptr) {
         PFN_vkVoidFunction fn = proc(device, name);
         return fn || !alias ? fn : proc(device, alias);
@@ -409,7 +421,7 @@ void created(VkPhysicalDevice physical, VkDevice device, DeviceRequest* request,
         Device* raw = d.get();
         d->precreate = std::thread([raw] {
             perf::Scope timing(perf::kImageSetup, 0);  // reported as image.setup items=0: the pre-creation's own time
-            if (raw->astc) raw->pipelines->get(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_2D);  // all 2D ASTC formats share this pipeline
+            if (raw->astc) raw->pipelines->get(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_2D, raw->bc);  // all 2D ASTC formats share this pipeline
             if (raw->etc2 && precreateMode() == 2) {
                 raw->pipelines->get(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_TYPE_2D);
                 raw->pipelines->get(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_TYPE_2D);
@@ -449,6 +461,7 @@ bool createImage(VkDevice device, const VkImageCreateInfo* create, VkImage* imag
     if (!d || !emulated({d->astc, d->etc2}, create->format)) return false;
     perf::Scope timing(perf::kImageCreate, create->mipLevels);
     auto info = std::make_unique<CompressedImageInfo>(device, *create, d->pipelines.get());
+    if (d->bc) info->useBc3Output();  // 2D ASTC: a BC3 output image (TextureBc.h)
     VkImageCreateInfo output = info->getOutputCreateInfo(*create);
     // a format list naming the compressed format does not fit the decoded image: dropped (MUTABLE_FORMAT allows the views made here)
     Unlink chain(create->pNext, {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO});

@@ -142,7 +142,9 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
 }
 
 // Returns the shader that can decompress a given image format and type
-const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType) {
+// (apklayer patch: bc3, 2D ASTC images whose output image is BC3: the transcoder, CompressedImageInfo::useBc3Output)
+const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType, bool bc3 = false) {
+    if (bc3 && isAstc(format) && imageType == VK_IMAGE_TYPE_2D) return &kShaderAstcToBc3.shader2D;
     const ShaderGroup* group = getShaderGroup(format);
     if (!group) return nullptr;
 
@@ -176,9 +178,9 @@ const char* string_AstcDecoder(AstcDecoder decoder) {
 std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
     VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
     VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
-    VkPipelineLayout pipelineLayout) {
+    VkPipelineLayout pipelineLayout, const ShaderData* shader) {
     auto pipeline = std::unique_ptr<GpuDecompressionPipeline>(new GpuDecompressionPipeline(
-        vk, device, compressedFormat, imageType, descriptorSetLayout, pipelineLayout));
+        vk, device, compressedFormat, imageType, descriptorSetLayout, pipelineLayout, shader));
     if (!pipeline->initialize()) {
         return nullptr;
     }
@@ -188,20 +190,22 @@ std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
 GpuDecompressionPipeline::GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
                                                    VkFormat compressedFormat, VkImageType imageType,
                                                    VkDescriptorSetLayout descriptorSetLayout,
-                                                   VkPipelineLayout pipelineLayout)
+                                                   VkPipelineLayout pipelineLayout,
+                                                   const ShaderData* shader)
     : mVk(vk),
       mDevice(device),
       mCompressedFormat(compressedFormat),
       mImageType(imageType),
       mDescriptorSetLayout(descriptorSetLayout),
-      mPipelineLayout(pipelineLayout) {
+      mPipelineLayout(pipelineLayout),
+      mShader(shader) {
     GFXSTREAM_INFO("Created GPU decompression pipeline for format %s %s. ASTC decoder: %s",
                    string_VkFormat(mCompressedFormat), string_VkImageType(imageType),
-                   string_AstcDecoder(activeAstcDecoder));
+                   shader == &kShaderAstcToBc3.shader2D ? "NewBc3" : string_AstcDecoder(activeAstcDecoder));
 }
 
 bool GpuDecompressionPipeline::initialize() {
-    const ShaderData* shaderData = getDecompressionShader(mCompressedFormat, mImageType);
+    const ShaderData* shaderData = mShader;
     if (!shaderData) {
         GFXSTREAM_WARNING("No decompression shader found for format %s and img type %s",
                           string_VkFormat(mCompressedFormat), string_VkImageType(mImageType));
@@ -265,9 +269,10 @@ GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch*
 // (TextureEmulation.cpp, APKLAYER_VULKAN_TEXTURE_PRECREATE): mMutex serializes them; a decode that needs a pipeline still being made waits for it, as
 // it would have made it itself. The two set/pipeline layouts are made once (they were made again, and the old ones leaked, for every new pipeline).
 GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compressedFormat,
-                                                               VkImageType imageType) {
+                                                               VkImageType imageType, bool bc3) {
     std::lock_guard<std::mutex> lock(mMutex);
-    auto& pipeline = mPipelines[getDecompressionShader(compressedFormat, imageType)];
+    const ShaderData* shader = getDecompressionShader(compressedFormat, imageType, bc3);
+    auto& pipeline = mPipelines[shader];
     if (!pipeline) {
         VkDescriptorSetLayout descriptorSetLayout = getDescriptorSetLayout();
         if (descriptorSetLayout == VK_NULL_HANDLE) return nullptr;
@@ -276,7 +281,7 @@ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compress
         if (pipelineLayout == VK_NULL_HANDLE) return nullptr;
 
         pipeline = GpuDecompressionPipeline::create(mVk, mDevice, compressedFormat, imageType,
-                                                    descriptorSetLayout, pipelineLayout);
+                                                    descriptorSetLayout, pipelineLayout, shader);
     }
     return pipeline.get();
 }

@@ -50,7 +50,7 @@ class GpuDecompressionPipeline {
     static std::unique_ptr<GpuDecompressionPipeline> create(
         VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
         VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
-        VkPipelineLayout pipelineLayout);
+        VkPipelineLayout pipelineLayout, const ShaderData* shader);  // apklayer patch: the shader chosen by the manager
 
     // GpuDecompressionPipeline is neither copyable nor movable.
     // This allows us to safely release Vulkan resources in the destructor
@@ -69,7 +69,7 @@ class GpuDecompressionPipeline {
     GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
                              VkFormat compressedFormat, VkImageType imageType,
                              VkDescriptorSetLayout descriptorSetLayout,
-                             VkPipelineLayout pipelineLayout);
+                             VkPipelineLayout pipelineLayout, const ShaderData* shader);
 
     // Initializes the compute shader pipeline
     bool initialize();
@@ -81,6 +81,7 @@ class GpuDecompressionPipeline {
     VkImageType mImageType;
     VkDescriptorSetLayout mDescriptorSetLayout;
     VkPipelineLayout mPipelineLayout;
+    const ShaderData* mShader;
 
     // Member variables set by initialize()
     VkPipeline mPipeline = VK_NULL_HANDLE;
@@ -103,7 +104,8 @@ class GpuDecompressionPipelineManager {
     // Returns the cached pipeline for the decompression of a given image format and type.
     // If the pipeline doesn't exist yet, it will be created and initialized.
     // Returns null if initialization of the pipeline failed.
-    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType);
+    // apklayer patch: bc3 (2D ASTC only): the ASTC->BC3 transcoder, whatever astcDecoder() says (the output format is chosen per image)
+    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType, bool bc3 = false);
 
     // Erases everything from the cache
     void clear();

@@ -109,6 +109,14 @@ class CompressedImageInfo {
     void markWritten(VkCommandBuffer commandBuffer, uint32_t level, VkOffset3D offset, VkExtent3D extent, bool whole);
     VkExtent2D blockSize() const { return mBlock; }
 
+    // apklayer patch: a 2D ASTC image whose output image is BC3 (8 bits per texel, sampled natively) in place of RGBA8: the transcoder
+    // (astc_to_bc3.comp) decodes and encodes per 4x4 block, one layer per dispatch. Called before getOutputCreateInfo; false: not ASTC or not 2D.
+    bool useBc3Output();
+    bool bc3Output() const { return mBc3; }
+    VkFormat outputFormat() const { return mOutputFormat; }
+    // the format of a view of the output image that an app's view of `format` (the compressed format or its sRGB/UNORM twin) becomes
+    VkFormat viewFormat(VkFormat format) const;
+
     // Releases all the resources used by this class. It may no longer be used after calling this.
     void destroy(VulkanDispatch* vk);
 
@@ -173,6 +181,7 @@ class CompressedImageInfo {
     VkExtent3D mExtent = {};     // Size of the image
     VkExtent2D mBlock = {1, 1};  // Size of the compressed blocks
     uint32_t mLayerCount = 1;
+    bool mBc3 = false;  // apklayer patch: useBc3Output()
 
     VkDevice mDevice = VK_NULL_HANDLE;
     VkImage mOutputImage = VK_NULL_HANDLE;

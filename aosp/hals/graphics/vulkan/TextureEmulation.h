@@ -1,5 +1,6 @@
 // ASTC and ETC2/EAC images on a host device without them (NVIDIA and AMD desktop drivers): gfxstream's emulation
-// (gfxstream/vulkan/emulated_textures, unmodified). The app's image is an uncompressed image of the decoded format; the
+// (gfxstream/vulkan/emulated_textures, apklayer patches in docs/PATCHES.md). The app's image is an uncompressed image of the decoded format
+// (2D ASTC: BC3, transcoded, where the device can, TextureBc.h; APKLAYER_VULKAN_TEXTURE_BC=0 RGBA8); the
 // compressed blocks live in one block-per-texel image per mip level beside it, in the same memory; copies go to those, and a
 // barrier that makes the image readable runs gfxstream's compute decoder into the app's image (as gfxstream's own host does).
 // Only a device whose physical device lacks the feature is touched; APKLAYER_VULKAN_TEXTURE_EMULATION=0 turns it off, =force emulates on every device (tests).

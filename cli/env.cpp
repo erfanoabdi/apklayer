@@ -494,6 +494,10 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         // eglinfo probes a device of its own choosing: with several GPUs the claim is made anyway (a no-op on a 3.2 driver)
         if (gles.rfind("2.", 0) == 0 || gles == "3.0" || gpus.size() > 1) env["MESA_GLES_VERSION_OVERRIDE"] = "3.2";
     }
+    // radeonsi has no ASTC: Mesa decodes an app's ASTC textures to RGBA8; its driconf transcode_astc (Mesa 23.1+, off by default; Debian 13's
+    // 25.0 has it) transcodes them to BC3 on the GPU instead: a quarter of the memory and sampling bandwidth. AMD only; APKLAYER_GLES_ASTC_BC=0 keeps RGBA8
+    if (!useAngle && gpu && gpu->vendorDevice.rfind("1002:", 0) == 0 && !getenv("transcode_astc") && getenvOr("APKLAYER_GLES_ASTC_BC", "1") != "0")
+        env["transcode_astc"] = "true";
     if (!useAngle && env.count("MESA_GLES_VERSION_OVERRIDE")) gles = env["MESA_GLES_VERSION_OVERRIDE"];
     if (!gles.empty()) env["APKLAYER_GLES_VERSION"] = gles;  // the stack's ro.opengles.version (cli/stack.cpp)
     limitGpuLoaders(gpus, env);  // after the probes

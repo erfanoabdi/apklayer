@@ -1,0 +1,15 @@
+#version 450
+// vulkan-astc-bc-test: every texel of one level and layer of the app's view (texelFetch: what a shader of the app reads), sRGB views encoded back
+// to their 8-bit codes, packed RGBA8 into a buffer
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2DArray tex;
+layout(binding = 1, std430) writeonly buffer Out { uint texels[]; };
+layout(push_constant) uniform P { int lod, layer, width, height, srgb; uint offset; } p;
+float encode(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= p.width || xy.y >= p.height) return;
+    vec4 c = texelFetch(tex, ivec3(xy, p.layer), p.lod);
+    if (p.srgb != 0) c.rgb = vec3(encode(c.r), encode(c.g), encode(c.b));
+    texels[p.offset + uint(xy.y * p.width + xy.x)] = packUnorm4x8(c);
+}
