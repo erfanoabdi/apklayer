@@ -16,7 +16,8 @@
 ## 2026-12-10: Build log: arm64 modules of round 2 and DCC (for the prebuilts; owner: "push everything and include the new composer")
 - Server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, incremental, `flock -n ~/los24-build.lock`, script `~/los24-build-arm64-amd2.sh` (new file; nothing removed; the first script `~/los24-build-arm64-amd.sh` without vulkan.apklayer was written and never run). Sources: vendor/apklayer as it stands (round 2 b376626, codec2 fix 98b6555, DCC 339bc28; the ASTC work in progress 0fcddb6 touches only hals/graphics/vulkan, which is not built here).
 - `m libapklayer_composer mapper.apklayer libapklayer_egl libapklayer_codec2 vulkan.apklayer`. Why: the DCC host library (default on AMD) needs the new composer on both CPUs; round 2's EGL/codec2/Vulkan changes and the ASTC to BC3 change had only an x86_64 build. The server's vulkan sources are 0fcddb6 (amdperf3/astcbc without its last comment-only edit).
-- Result: (filled in after the build)
+- Result: build completed successfully (04:52), BUILDEXIT=0 (log `~/los24-build-arm64-amd2-1.log`). The server's sources of the five modules equal main be1aa301 except TextureEmulation.h's comment.
+- Then the same five for `gsi_x86_64` (`APKLAYER_NATIVE_BRIDGE=arm64`, script `~/los24-build-x86-amd.sh`, new), so both CPUs' prebuilts come from these sources: result below.
 
 ## 2026-12-10: AMD DCC end to end, on by default on AMD (branch amdperf3/dcc)
 - Lost frames with `APKLAYER_GFX_DCC=1` (DocumentsUI on mp100: no `dmabuf frame` at all): SurfaceFlinger's output buffer for the window's virtual display was DCC (2 planes). Validate looked only at the layer's buffer and chose the composer's GPU copy; present then could not take the output (`image()` refused anything but one plane), logged `copy of a 0x0 buffer ... failed (-22)`, refused nothing (the fourcc it recorded was 0) and marked the frame `kVdsSkip`, so vdisplay dropped every frame and validate chose the copy again next frame.
