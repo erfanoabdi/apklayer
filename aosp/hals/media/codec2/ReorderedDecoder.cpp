@@ -153,8 +153,12 @@ class ReorderedDecoder final : public SimpleC2Component {
             std::unique_ptr<apklayer_codec_frame, decltype(&apklayer_codec_frame_release)> frame(raw, apklayer_codec_frame_release);
             apklayer_codec_frame_info info;
             apklayer_codec_frame_describe(raw, &info);
-            auto found = mByPts.find(info.pts_ns / 1000);
-            if (info.pts_ns < 0 || found == mByPts.end() || found->second.empty()) {
+            auto found = info.pts_ns < 0 ? mByPts.end() : mByPts.find(info.pts_ns / 1000);
+            // VP8/VP9 show pictures in decode order, so a picture without a known time is the oldest pending one: decodebin's vp9parse in
+            // front of a hardware decoder (vavp9dec) gives the shown frame of a superframe no PTS (mp100, red-vp9-multi.ivf), libvpx keeps it
+            const auto type = mParams->info().type;
+            if (found == mByPts.end() && (type == DecoderInfo::VP8 || type == DecoderInfo::VP9)) found = mByPts.begin();
+            if (found == mByPts.end() || found->second.empty()) {
                 fprintf(stderr, "codec2: unmatched reordered output PTS %lld (%zu pending pts, first %lld)\n", (long long)info.pts_ns, mByPts.size(),
                         mByPts.empty() ? -1LL : (long long)mByPts.begin()->first);
                 finishRemaining(C2_CORRUPTED); return C2_CORRUPTED;
