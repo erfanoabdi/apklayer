@@ -47,7 +47,8 @@ void sharpen_render_done(struct sharpen *s);  /* the fence of the last sharpen_r
  * Reuses sharpen_slot_info / sharpen_slot_release / sharpen_render_done unchanged. */
 int framegen_render(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh);
 /* The same without waiting for the GPU (as sharpen_render_async): *fence is a sync_file fd that signals when the slot is drawn (poll and close it, show the slot,
- * then call sharpen_render_done), or -1 when it is drawn already. */
+ * then call sharpen_render_done), or -1 when it is drawn already. Several may be in flight (framegen.c draws a pair's pictures ahead, each with its fence);
+ * -3: ZeroFG's frame contexts all hold pictures still drawing, draw this one later. */
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
 /* The frame numbers (the caller's, one per picture; -1 unknown) of the next framegen draw's two pictures: its motion is estimated once per pair, each frame's luma once
  * (sharpen_flow.c) and the in-between picture drawn along it; unknown or APKLAYER_FRAMEGEN_FLOW=0: the plain blend. */
@@ -70,6 +71,7 @@ int sharpen_neural_capture(struct sharpen *s, int buf, int out_w, int out_h, int
 int sharpen_render_snapshot(struct sharpen *s, int snap, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out);
 void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is done with it */
+int sharpen_slots_free(struct sharpen *s);                 /* output slots not held (made or not yet): framegen leaves the filter some */
 /* test aid: the pixels of the last rendered slot (out_w * out_h * 4, XRGB little endian) */
 int sharpen_readback(struct sharpen *s, int slot, void *rgba);
 #endif

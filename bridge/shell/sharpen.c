@@ -32,7 +32,7 @@
 #endif
 
 #define BUFS 8
-#define SLOTS 12  /* 8 before frame generation, which holds up to three filtered pictures as blend sources (apklayer patch); slots are made on demand */
+#define SLOTS 16  /* 8 before frame generation, which holds up to three filtered pictures as blend sources and draws up to 9 ahead (apklayer patch); slots are made on demand */
 #define DRM_FORMAT_XRGB8888 0x34325258u
 
 struct slot {
@@ -1008,6 +1008,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
         if (probe.fd >= 0) s->zfg = zfg_open(&probe);
     }
     if (!s->zfg) return -1;
+    if (s->async && zfg_busy(s->zfg)) return -3;  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
     /* an app buffer of no explicit modifier, or with metadata planes (fd -1: ZeroFG takes one plane), goes through a copy of ours */
     if (!src_slots && (za.modifier == 0x00ffffffffffffffull || zb.modifier == 0x00ffffffffffffffull || za.fd < 0 || zb.fd < 0)) {
         /* at the app's own size: ZeroFG works on the game's pixels, the blit into the slot scales (a render scale below 100 %: fewer pixels) */
@@ -1027,7 +1028,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
     if (cas) zk = (struct zfg_buf){ s->zmid.fd, DRM_FORMAT_XRGB8888, s->zmid.w, s->zmid.h, s->zmid.stride, gbm_bo_get_offset(s->zmid.bo, 0), s->zmid.modifier };
     if (za.fd < 0 || zb.fd < 0 || zk.fd < 0) return -1;
     int wait = -1;
-    if (gl) {  /* the filter drew those slots with GL: a native fence after that work, else all of it finished here */
+    if (gl || cas) {  /* the filter drew those slots with GL, or GL still reads zmid for a picture drawn ahead: a native fence after that work, else all of it finished here */
         EGLSyncKHR sy = s->create_sync && s->dup_fence ? s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL) : EGL_NO_SYNC_KHR;
         if (sy != EGL_NO_SYNC_KHR) { glFlush(); wait = s->dup_fence(s->dpy, sy); s->destroy_sync(s->dpy, sy); }
         if (wait < 0) glFinish();
@@ -1123,7 +1124,9 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(program, program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
 #ifdef HAVE_SHARPEN_ZFG
-    if (a != b && t > 0.0f && t < 1.0f && zfg_impl(s, a, b, t, k, src_slots) == 0) {
+    int zr = a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, k, src_slots) : -1;
+    if (zr == -3) return -3;  /* ZeroFG busy with pictures drawn ahead: the caller draws this one later */
+    if (zr == 0) {
         o->busy = 1;
         o->used = ++s->tick;
         s->last = k;
@@ -1178,6 +1181,14 @@ int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out)
     out->w = o->w; out->h = o->h;
     out->fourcc = DRM_FORMAT_XRGB8888; out->stride = o->stride; out->offset = gbm_bo_get_offset(o->bo, 0); out->modifier = o->modifier;
     return out->fd < 0 ? -1 : 0;
+}
+
+int sharpen_slots_free(struct sharpen *s)
+{
+    int n = 0;
+    if (!s) return 0;
+    for (int i = 0; i < SLOTS; i++) n += !s->out[i].busy;  /* no lock, as sharpen_slot_release: the neural thread holds it for a whole run */
+    return n;
 }
 
 void sharpen_slot_release(struct sharpen *s, int slot)

@@ -138,8 +138,14 @@ static void run_scene(const struct bench_target *t, const struct gl_state *g, co
         draw(g, scene, warm);
         if (t->offscreen) glFinish(); else eglSwapBuffers(t->dpy, t->surface);
     }
+    const char *fp = strstr(t->mode, "fps");  /* a window mode with "fpsN" (window-fps30): frames paced to N a second, a game's own cap (frame generation's checks) */
+    double pace = fp && atof(fp + 3) > 0 ? 1000.0 / atof(fp + 3) : 0;
     double start = now_ms(), last = start;
     while (n < cap && last - start < seconds * 1000) {
+        if (pace > 0 && n > 0) {
+            double due = start + n * pace, w = due - now_ms();
+            if (w > 0) { struct timespec ts = { (time_t)(w / 1000), (long)(((long long)(w * 1e6)) % 1000000000LL) }; nanosleep(&ts, NULL); }
+        }
         double a = now_ms();
         draw(g, scene, n);
         double b = now_ms();

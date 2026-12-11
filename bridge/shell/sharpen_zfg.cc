@@ -25,7 +25,7 @@
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkImportSemaphoreFdKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
     X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 
-#define CTXS 4    // frame contexts: x4's three phases plus one (ZeroFG's rule: N + 1)
+#define CTXS 8    // frame contexts: pictures drawn ahead (framegen.c, up to 9 a pair; zfg_busy defers the rest) within ZeroFG's limit of 8
 #define CACHE 48  // imported dmabufs (app buffers, output slots)
 #define MOD_INVALID 0x00ffffffffffffffull
 
@@ -390,6 +390,16 @@ static void barrier(zfg *z, VkCommandBuffer cb, VkImage img, VkImageLayout from,
     b.srcAccessMask = sa; b.dstAccessMask = da; b.oldLayout = from; b.newLayout = to; b.srcQueueFamilyIndex = srcq; b.dstQueueFamilyIndex = dstq; b.image = img;
     b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     z->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// the next context still runs (a picture drawn ahead is on the GPU): 1, and the caller draws later instead of blocking here (apklayer patch)
+extern "C" int zfg_busy(struct zfg *z)
+{
+    if (!z) return 0;
+    Ctx *c = &z->c[z->next];
+    if (!c->pending || c->fd < 0) return 0;
+    struct pollfd p = { c->fd, POLLIN, 0 };
+    return poll(&p, 1, 0) == 0;
 }
 
 extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence)

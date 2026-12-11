@@ -19,6 +19,8 @@ void zfg_close(struct zfg *z);
 void zfg_forget(struct zfg *z, int fd);
 /* the picture at t (strictly between 0 and 1) between a and b (sequence: increasing frame numbers, 0 unknown) into out, scaled to its size; wait_fd (-1 none,
  * consumed): the GL work that wrote a or b. *fence: a sync fd that signals when out is written (-1: already done). 0, or -1 (nothing recorded). */
+/* 1: the next frame context is still on the GPU (zfg_draw would wait for it on the CPU) */
+int zfg_busy(struct zfg *z);
 int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence);
 /* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
 double zfg_gpu_us(struct zfg *z);

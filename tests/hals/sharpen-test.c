@@ -129,6 +129,42 @@ int main(int argc, char **argv)
             fprintf(stderr, "framegen raw timing: %.3f ms per picture (%d pictures, %dx%d), GPU time by timer query %.3f ms (%d measured)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh, gn ? gsum / gn / 1000.0 : -1.0, gn);
         }
     }
+    if (getenv("SHARPEN_FG_AHEAD") && nseq >= 2) {  /* SHARPEN_FG_AHEAD=N (<= 9): the N pictures of pair (0, 1) one at a time, then all in flight as framegen.c
+                                                     * draws ahead (-3, ZeroFG's contexts full: wait for the oldest): the same pixels, and the time of each way */
+        int n = atoi(getenv("SHARPEN_FG_AHEAD")), sl[9], fc[9], f2;
+        if (n < 1) n = 1;
+        if (n > 9) n = 9;
+        size_t px = (size_t)ow * oh * 4;
+        unsigned char *ref = malloc(px * n), *got = malloc(px * n);
+        double ms[2];
+        for (int way = 0; way < 2; way++) {
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int k0 = 0;  /* the oldest picture still in flight */
+            for (int i = 0; i < n; i++) {
+                framegen_set_pair(s, 500 + way * 2, 501 + way * 2);  /* a new pair for each way: the motion is estimated in both */
+                int rc;
+                while ((rc = framegen_render_async(s, 0, 1, (float)(i + 1) / (float)(n + 1), ow, oh, &sl[i], &f2, &fc[i])) == -3 && k0 < i) {
+                    if (fc[k0] >= 0) { struct pollfd pf = { fc[k0], POLLIN, 0 }; poll(&pf, 1, 1000); close(fc[k0]); fc[k0] = -1; }
+                    k0++;
+                }
+                if (rc != 0) { fprintf(stderr, "framegen ahead: draw %d failed (%d)\n", i, rc); return 8; }
+                if (!way && fc[i] >= 0) { struct pollfd pf = { fc[i], POLLIN, 0 }; poll(&pf, 1, 1000); close(fc[i]); fc[i] = -1; k0 = i + 1; }
+            }
+            for (int i = k0; i < n; i++) if (fc[i] >= 0) { struct pollfd pf = { fc[i], POLLIN, 0 }; poll(&pf, 1, 1000); close(fc[i]); }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            ms[way] = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            for (int i = 0; i < n; i++) {
+                if (sharpen_readback(s, sl[i], (way ? got : ref) + px * i) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
+                sharpen_slot_release(s, sl[i]);
+            }
+        }
+        int maxd = 0; size_t diff = 0;
+        for (size_t i = 0; i < px * n; i++) { int d = abs((int)ref[i] - (int)got[i]); if (d > maxd) maxd = d; diff += d > 2; }
+        fprintf(stderr, "framegen ahead: %d pictures, one at a time %.2f ms, in flight %.2f ms, max difference %d, %zu values off by more than 2\n", n, ms[0], ms[1], maxd, diff);
+        free(ref); free(got);
+        if (maxd > 2) return 9;
+    }
     const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
     if (fgs && !fge && !fgr) {
         for (int i = 0; i + 1 < nseq; i++) {

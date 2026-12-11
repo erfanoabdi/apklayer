@@ -1,0 +1,80 @@
+/* Frame generation's scheduler state, shared by framegen.c (the queue of pictures drawn ahead, commits, buffer lifetimes) and framegen_clock.c (the app's
+ * and the display's clocks, the stride, the pacing statistics). Not a public header: shell.h has the window's interface. Apklayer patch. */
+#ifndef APKLAYER_FRAMEGEN_INT_H
+#define APKLAYER_FRAMEGEN_INT_H
+#ifdef HAVE_SHARPEN
+#include "shell.h"
+#include "sharpen.h"
+
+#define FG_WIN 9              /* median window of app inter-arrival samples (odd) */
+#define FG_MIN_SAMPLES 3      /* before that: cur is shown as it is */
+#define FG_SLOT_MISS_MAX 3    /* consecutive all-slots-held draws (none of ours queued) before the window gives up for good */
+#define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
+#define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
+#define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
+#define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
+#define FG_Q (FG_AHEAD_MAX + 1)
+#define FG_FILTER_SLOTS 3     /* output slots drawing ahead leaves free for the render filter (its next picture and one the compositor still holds) */
+
+/* a picture drawn ahead for refresh idx (the refresh grid's number), or one dropped whose draw has not finished (a zombie: its slot goes back then) */
+struct fgpic {
+    int slot, fresh, fence, a, b, ready;
+    double t;
+    long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
+};
+
+struct fgwin {
+    struct window *w;
+    struct sharpen *s;        /* the window's sharpen instance (sharpen_win_ready) */
+    int n;                    /* the multiplier floor (2..4, FG_MAX) */
+    int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
+    int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
+    long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */
+    int rel[16], nrel;        /* pictures to give back once no draw in flight reads them */
+    int ow, oh;
+    long long last_us;        /* the app's clock: raw arrival of the last frame */
+    long long ia[FG_WIN];
+    int ia_n, ia_head;
+    double app_us;            /* median inter-arrival */
+    double arr_us;            /* smoothed arrival of cur */
+    double jit_us;            /* mean |arrival - prediction| (the margin) */
+    double margin_s;          /* the margin in use (margin_us) */
+    int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
+    int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
+    int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
+    int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
+    double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
+    long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
+    long long cb_last;        /* the last frame callback (us), for the measured refresh */
+    double cb_iv[32]; int cb_n, cb_head;
+    double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
+    int per_said;
+    double gpu_us;            /* EWMA of a picture's GPU time, for the pacing line */
+    int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
+    struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
+    int nq;
+    struct fgpic zq[FG_Q];    /* dropped while still drawing */
+    int nz;
+    int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
+    int depth;                /* pictures drawn ahead in use (the pacing line) */
+    struct wl_callback *cb;   /* our frame callback (NULL = idle) */
+    long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
+    int dead, slot_misses;
+    long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
+    long st_app, st_draw, st_repeat, st_hold, st_miss;
+    double st_sum, st_sum2, st_max;
+};
+
+/* framegen_clock.c */
+int fgc_debug(void);                                         /* the pacing line: on unless APKLAYER_FRAMEGEN_DEBUG=0 */
+long long fgc_mono_us(void);
+double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */
+void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
+void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
+double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
+int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
+double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
+void fgc_gpu_measure(struct fgwin *fg, double us);
+void fgc_stats_picture(struct fgwin *fg, long long now);     /* a new picture went on screen */
+#endif
+#endif
