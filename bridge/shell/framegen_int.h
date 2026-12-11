@@ -54,6 +54,8 @@ struct fgwin {
     double lat_us, lat_dev;   /* a pair's first picture, submit to done (the wait behind the app's GPU work included): mean and mean deviation */
     int dpa, dpb;             /* the pair of the last picture drawn */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
+    double arr_of[16];        /* the smoothed arrival of the picture in buffer/slot id (a pair spans its own two arrivals) */
+    long long c_idx;          /* the refresh the last commit shows at (-1: none, or the grid restarted): pictures are drawn for later ones only */
     struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
     int nq;
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
@@ -64,7 +66,8 @@ struct fgwin {
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
-    long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw;
+    long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
+    double st_pos; long long st_idx;  /* the last commit's place on the app's clock and its refresh (motion stills and skips) */
     double st_sum, st_sum2, st_max;
 };
 
@@ -78,6 +81,7 @@ double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh *
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
 double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
 void fgc_gpu_measure(struct fgwin *fg, double us);
+void fgc_stats_motion(struct fgwin *fg, double pos, long long idx);  /* a commit: its picture's place on the app's clock, its refresh */
 void fgc_lat_measure(struct fgwin *fg, double us);            /* a pair's first picture, submit to done */
 void fgc_stats_picture(struct fgwin *fg, long long now);     /* a new picture went on screen */
 #endif

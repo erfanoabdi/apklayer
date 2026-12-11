@@ -1,7 +1,7 @@
 /* Frame generation (apklayer patch): the present scheduler of the GLES pass (sharpen.c's framegen_render; the picture moves the content along the
  * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2..4, or max: every refresh; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
- * window shows the picture at t between prev and cur, t being where that refresh's display time falls between the arrival of
- * cur and one app frame later. The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
+ * window shows the picture at t between prev and cur, t being where that refresh's display time, one app frame and the margin back, falls between
+ * prev's and cur's arrivals (each pair spans its own frames' arrivals: a long frame's motion is shown over its own length). The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
  * (3.6 refreshes a frame) as well, and nothing is held for a leftover refresh or cut off when the next frame comes early (the stutter of the first,
  * step-count scheduler: 30 fps x4 on 180 Hz showed 1, 1, 1, 3 refreshes). Cost: one app frame of latency, as with every interpolating generator.
  *
@@ -15,6 +15,9 @@
  * a picture that waited behind the game's GPU work (Vega has no mid-job preemption) missed its refresh: Endfield on mp100 (30 fps, 120 Hz, max) got
  * 90 pictures a second, one refresh in four lost at each new pair. The display times do not move, so no latency is added. A new frame checks the
  * queue: a picture whose pair or t no longer fits the timeline is dropped (its slot goes back when its draw is done) and drawn again.
+ * Pictures are drawn only for refreshes after the one the last commit shows at (c_idx): a frame that came between two callbacks drew a picture for
+ * the refresh the last callback had committed already, and the next callback showed that stale picture whenever the new pair's first one was not
+ * done (a still, then a skip, at every app frame: fgsim 200 / 110 per 10 s at 30 fps on 120 Hz -> 0; Crossy Road on 60 Hz 60-76 -> 33-48).
  *
  * A frame that comes a little late must not hold the picture for a refresh (and then jump): the timeline runs a margin L behind the arrivals (4 x the
  * measured arrival jitter + 1 ms, at most two refreshes, followed smoothly: fgc_margin_us), and while the newest frame is not due yet the pair before it (pp,
@@ -188,9 +191,15 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
 {
     struct pick p = { fg->cur, fg->cur, 0, 1.0 };
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
-        double u = (disp - margin - fg->arr_us) / fg->app_us;  /* where the refresh falls: 0..1 between prev and cur, < 0 still between pp and prev */
-        if (u >= 0) { p.a = fg->prev; p.t = fmin(1.0, u); p.over = u > 1.0; }
-        else { p.a = fg->pp >= 0 ? fg->pp : fg->prev; p.b = fg->prev; p.t = fmax(0.0, 1.0 + u); }
+        /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
+         * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
+         * on 120 Hz, judder 0.30 -> 0.19, jumps 36 -> 13 / 10 s; even frames unchanged) */
+        double T = disp - margin - fg->app_us, ac = fg->arr_of[fg->cur & 15], ap = fg->arr_of[fg->prev & 15];
+        double aq = fg->pp >= 0 ? fg->arr_of[fg->pp & 15] : 0;
+        if (T >= ac) p.over = T > ac;
+        else if (T >= ap) { p.a = fg->prev; p.t = (T - ap) / fmax(1.0, ac - ap); }
+        else if (fg->pp >= 0 && T >= aq) { p.a = fg->pp; p.b = fg->prev; p.t = (T - aq) / fmax(1.0, ap - aq); }
+        else p.a = p.b = fg->pp >= 0 ? fg->pp : fg->prev;
     }
     if (p.t >= 1.0) p.a = p.b;
     else if (p.t <= 0.0) { p.b = p.a; p.t = 1.0; }
@@ -251,6 +260,7 @@ static void plan(struct fgwin *fg, long long now)
     int depth = ahead_depth(fg, per), stride = fg->n >= FG_MAX || fg->stride_k < 1 ? 1 : fg->stride_k;
     long long i = fg->nq ? fg->q[fg->nq - 1].idx + 1 : idx0;
     if (i < idx0) i = idx0;
+    if (i <= fg->c_idx) i = fg->c_idx + 1;                 /* that refresh has its commit already (made at its callback): the first new one after it */
     int la = fg->nq ? fg->q[fg->nq - 1].a : fg->shown ? fg->shown_a : -2, lb = fg->nq ? fg->q[fg->nq - 1].b : fg->shown ? fg->shown_b : -2;
     double lt = fg->nq ? fg->q[fg->nq - 1].t : fg->shown_t;
     for (int guard = 0; fg->nq < depth && guard < 4 * FG_AHEAD_MAX * stride; guard++, i++) {
@@ -285,6 +295,8 @@ static int commit_due(struct fgwin *fg, long long T)
     fg->late = 0;
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
+    fg->c_idx = T;
+    fgc_stats_motion(fg, fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]), T);
     fgc_stats_picture(fg, fgc_mono_us());
     return 1;
 }
@@ -315,6 +327,7 @@ static void step(struct fgwin *fg, long long now)
     }
     arm(fg);                                               /* the same picture this refresh: keep the callback coming without a draw */
     surface_damage(w->surface, 0, 0, 1, 1);
+    fg->c_idx = T;
     wl_surface_commit(w->surface);
     if (fgc_debug()) fg->st_repeat++;
 }
@@ -334,8 +347,8 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
         double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
         double err = (double)now - (fg->vs_us + k * per);
         if (k >= 1 && fabs(err) < per / 3) { fg->vs_us += k * per + err / 8; fg->vs_n += (long long)k; }
-        else { fg->vs_us = (double)now; fg->vs_n = 0; }
-    } else { fg->vs_us = (double)now; fg->vs_n = 0; }
+        else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
+    } else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
     if (fg->late) return;                                  /* a picture is still being drawn: its commit arms the next callback */
     step(fg, now);
 }
@@ -391,7 +404,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced, drawn ahead)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
@@ -423,6 +436,7 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     }
     fg->cur = id;
     if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
+    fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
     revalidate(fg, now);
     if (!fg->cb && !fg->late) step(fg, now);               /* idle: start now */
     else plan(fg, now);                                    /* running: the new pair's pictures are drawn now, not a refresh at a time */

@@ -1,0 +1,14 @@
+#!/bin/sh
+# fgsim: frame generation's scheduler (bridge/shell/framegen.c + framegen_clock.c, the real files) on a simulated clock: a display, a GPU and a game.
+#   tests/bench/fgsim/run.sh <meson build dir> [VAR=value...]   e.g. run.sh b SIM_MODE=combat SIM_HZ=100
+# The build dir supplies the generated Wayland protocol headers. Knobs: SIM_MODE steady|combat (uneven 18-30 fps with stalls), SIM_FPS (steady),
+# SIM_HZ, SIM_SECS, SIM_SEED, SIM_FIRST / SIM_OTHER (a pair's first / other picture's GPU ms), SIM_RENDER / SIM_RJ (frame arrival after its content
+# time, ms, and its jitter), SIM_SIG (combat's frame-time spread); APKLAYER_FRAMEGEN (default max). Prints stills and skips of the motion on screen.
+set -e
+B=$1; shift
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+OUT=${TMPDIR:-/tmp}/fgsim.$$
+cc -O1 -DHAVE_SHARPEN -I"$D/bridge/shell" -I"$B/bridge/shell" $(pkg-config --cflags wayland-client) -o "$OUT" "$D/tests/bench/fgsim/fgsim.c" \
+   "$D/bridge/shell/framegen.c" "$D/bridge/shell/framegen_clock.c" -lm
+env APKLAYER_FRAMEGEN=${APKLAYER_FRAMEGEN:-max} APKLAYER_FRAMEGEN_DEBUG=0 "$@" "$OUT"
+rm -f "$OUT"

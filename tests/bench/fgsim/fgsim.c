@@ -1,0 +1,166 @@
+/* fgsim (tests/bench/fgsim/run.sh): the real framegen.c + framegen_clock.c on a simulated clock. A display (SIM_HZ, a commit shows at the next refresh, then its frame callback),
+ * a GPU (a pair's first picture SIM_FIRST ms, others SIM_OTHER ms), a game (SIM_MODE steady|combat) whose content moves with its own clock.
+ * Per refresh: the content time on screen. Prints holds (stills: no motion), jumps (skips: more than 2 refreshes of motion), judder (mean |step - period| / period),
+ * the latency (display - content), all outside the game's own hitches. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <stdarg.h>
+#include "framegen_int.h"
+
+static double vt;  /* us */
+int clock_gettime(clockid_t c, struct timespec *ts) { (void)c; long long u = (long long)vt; ts->tv_sec = u / 1000000; ts->tv_nsec = (u % 1000000) * 1000; return 0; }
+long long now_ms(void) { return (long long)(vt / 1000); }
+
+/* fences: fd 1000 + n, done at fdone[n] */
+#define NF 100000
+static double fdone[NF]; static int nfence;
+int poll(struct pollfd *p, nfds_t n, int to)
+{
+    int r = 0;
+    for (nfds_t i = 0; i < n; i++) {
+        p[i].revents = 0;
+        if (p[i].fd >= 1000 && p[i].fd - 1000 < NF) { if (vt >= fdone[p[i].fd - 1000] || to > 0) { p[i].revents = POLLIN; r++; } }
+    }
+    return r;
+}
+int close(int fd) { if (fd >= 1000) return 0; return (int)syscall(SYS_close, fd); }
+
+/* Wayland */
+struct cbk { const struct wl_callback_listener *l; void *data; int live, committed; };
+static struct cbk cbs[4096]; static int ncb;
+static int commit_pending; static double pend_ct;
+static int surf_dummy;
+uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 6; }
+int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data)
+{
+    long i = (long)p - 1; cbs[i].l = (const void *)impl; cbs[i].data = data; return 0;
+}
+void wl_proxy_destroy(struct wl_proxy *p) { long i = (long)p - 1; if (i >= 0 && i < 4096) cbs[i].live = 0; }
+struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *p, uint32_t op, const struct wl_interface *iface, uint32_t ver, uint32_t flags, ...)
+{
+    (void)p; (void)ver; (void)flags;
+    if (iface == &wl_callback_interface) {  /* wl_surface.frame */
+        int i = ncb++ % 4096; cbs[i] = (struct cbk){ 0, 0, 1, 0 }; return (struct wl_proxy *)(long)(i + 1);
+    }
+    if (op == 6) commit_pending = 1;  /* wl_surface.commit: the picture on screen again */
+    return NULL;
+}
+const struct wl_interface wl_callback_interface;
+
+/* the GPU and the slots */
+static double slot_ct[64]; static int slot_used[64];
+static double buf_ct[16];
+static double gpu_free, first_ms, other_ms;
+static int last_a = -9, last_b = -9;
+static double shown_slot = -1;
+static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
+{
+    int s = 0; while (s < 16 && slot_used[s]) s++;
+    if (s == 16) return -2;
+    slot_used[s] = 1; *slot = s; *fresh = 0;
+    slot_ct[s] = a == b ? buf_ct[b] : buf_ct[a] + t * (buf_ct[b] - buf_ct[a]);
+    int first = !(a == last_a && b == last_b); last_a = a; last_b = b;
+    double start = fmax(vt, gpu_free); gpu_free = start + 1000 * (first ? first_ms : other_ms);
+    fdone[nfence] = gpu_free; *fence = 1000 + nfence++;
+    return 0;
+}
+int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; return draw(a, b, t, slot, fresh, fence); }
+int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; return draw(a, b, t, slot, fresh, fence); }
+void framegen_set_pair(struct sharpen *s, long long a, long long b) { (void)s; (void)a; (void)b; }
+double framegen_gpu_us(struct sharpen *s) { (void)s; return 500; }
+void sharpen_render_done(struct sharpen *s) { (void)s; }
+void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) slot_used[slot] = 0; }
+int sharpen_slots_free(struct sharpen *s) { (void)s; int n = 0; for (int i = 0; i < 16; i++) n += !slot_used[i]; return n; }
+static int fake;
+struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return (struct sharpen *)&fake; }
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return (struct sharpen *)&fake; }
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; *bw = 1280; *bh = 720; return 0; }
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh)
+{
+    (void)w; (void)fresh; (void)ow; (void)oh;
+    if (shown_slot >= 0 && shown_slot != slot) slot_used[(int)shown_slot] = 0;
+    shown_slot = slot; commit_pending = 1; pend_ct = slot_ct[slot];
+    return 0;
+}
+void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_ep_del(int fd) { (void)fd; }
+void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
+void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w; (void)d; commit_pending = 1; pend_ct = buf_ct[buf]; }
+void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = 1280; *oh = 720; }
+static int hz_mhz;
+int window_refresh_mhz(const struct window *w) { (void)w; return hz_mhz; }
+static int app_free[16];
+int send_msg(struct client *c, uint32_t type, const int32_t *a, int n) { (void)c; (void)type; (void)n; app_free[a[1]] = 1; return 0; }
+
+static double rnd(void) { return (rand() + 0.5) / ((double)RAND_MAX + 1); }
+static double gauss(void) { return sqrt(-2 * log(rnd())) * cos(2 * M_PI * rnd()); }
+static double env(const char *n, double d) { const char *e = getenv(n); return e ? atof(e) : d; }
+
+int main(void)
+{
+    srand((unsigned)env("SIM_SEED", 1));
+    double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
+    hz_mhz = (int)(hz * 1000);
+    first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8);
+    const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
+    static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720;
+    for (int i = 0; i < 16; i++) app_free[i] = 1;
+    /* the game: content time c advances by its frame time; the frame arrives render ms after its content time */
+    double c = 1e6, fps = 25, next_arr = 0, next_c = 0, next_vs = 1e6 + per;
+    int buf = 0;
+    vt = 1e6;
+    #define NEWFRAME() do { double dt; \
+        if (!strcmp(mode, "steady")) dt = 1e6 / env("SIM_FPS", 30) * (1 + 0.02 * gauss()); \
+        else { fps += 0.3 * gauss(); fps = fmin(30, fmax(18, fps)); dt = 1e6 / fps * exp(env("SIM_SIG", 0.18) * gauss()); \
+               double u = rnd(); if (u < 0.03) dt += 30000 + 50000 * rnd(); else if (u < 0.033) dt += 300000; } \
+        next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", 2) * fabs(gauss())); } while (0)
+    NEWFRAME();
+    double shown_ct = 0, last_ct = -1, last_hitch = 0;
+    long refreshes = 0, holds = 0, jumps = 0, nstep = 0; double jud = 0; double lats[200000]; int nl = 0;
+    while (vt < 1e6 + secs * 1e6) {
+        double fence_t = 1e18;
+        for (int i = 0; i < nfence; i++) if (fdone[i] > vt && fdone[i] < fence_t) fence_t = fdone[i];
+        double t = fmin(next_vs, fmin(next_arr, fence_t));
+        vt = t;
+        if (t == next_arr) {
+            if (next_c - c > 150000) last_hitch = next_arr;
+            c = next_c;
+            int b = -1; for (int k = 0; k < 8; k++) { int j = (buf + k) % 8; if (app_free[j]) { b = j; break; } }
+            if (b < 0) { fprintf(stderr, "no free app buffer\n"); b = buf; }
+            buf = (b + 1) % 8; app_free[b] = 0; buf_ct[b] = c;
+            if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; pend_ct = c; }
+            NEWFRAME();
+        } else if (t == next_vs) {
+            next_vs += per;
+            if (commit_pending) { shown_ct = pend_ct; commit_pending = 0;
+                int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i;
+                for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); }
+            }
+            if (vt > 3e6 && last_ct >= 0) {
+                refreshes++;
+                double step = shown_ct - last_ct;
+                int hitch = vt - last_hitch < 600000;
+                if (!hitch) {
+                    if (step < 0.2 * per) holds++;
+                    else if (step > 2.0 * per) jumps++;
+                    jud += fabs(step - per) / per; nstep++;
+                    if (nl < 200000) lats[nl++] = vt - shown_ct;
+                }
+            }
+            last_ct = shown_ct;
+        }
+        fgwin_poll(&win);
+    }
+    int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+    qsort(lats, nl, sizeof(double), cmpd);
+    printf("%s %.0f Hz: refreshes %ld, holds %.1f/10s, jumps %.1f/10s, judder %.3f, latency p50 %.1f ms p95 %.1f ms\n", mode, hz, refreshes,
+           holds * 10.0 / secs, jumps * 10.0 / secs, jud / nstep, lats[nl / 2] / 1000, lats[nl * 95 / 100] / 1000);
+    return 0;
+}

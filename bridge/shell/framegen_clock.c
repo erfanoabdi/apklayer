@@ -98,14 +98,15 @@ void fgc_track(struct fgwin *fg, long long now)
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
 }
 
-/* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most two refreshes and 0.6 of an app
+/* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most three refreshes and 0.6 of an app
  * frame (three pictures are held), followed smoothly (30% of the way a refresh up, 3% down: a margin that moves shifts the timeline). One refresh was
  * the cap before: Endfield on mp100 (30 fps, CPU-bound, uneven frames) held the picture ~12 times a second. Simulated 30 fps on 100 Hz, +-5 / +-8 ms
  * jitter: holds 96 -> 18 / 144 -> 20, no 20 ms gaps, ~5-8 ms more latency there; steady sources (PGR) unchanged. A percentile of the lateness and a
- * peak hold were simulated and dropped (more gaps). Called once a refresh; the stats and the planning read fg->margin_s. */
+ * peak hold were simulated and dropped (more gaps). Three refreshes since 2026-12-11 (fgsim, uneven 18-30 fps on 120 Hz: holds 61 -> 48, jumps 13 -> 8
+ * / 10 s, ~7 ms more latency only while the jitter is that large). Called once a refresh; the stats and the planning read fg->margin_s. */
 double fgc_margin_us(struct fgwin *fg, double per)
 {
-    double cap = fmin(2.0 * per, fg->app_us > 0 ? 0.6 * fg->app_us : per);
+    double cap = fmin(3.0 * per, fg->app_us > 0 ? 0.6 * fg->app_us : per);
     double tgt = fmax(500.0, 4.0 * fg->jit_us + 1000.0);
     /* and long enough for a new pair's first picture to be drawn before its refresh (drawn when the frame arrives; it waits behind the app's GPU work:
      * Endfield on mp100 missed ~4 refreshes a second with the arrival margin alone). APKLAYER_FRAMEGEN_LATMARGIN=0: the arrivals alone */
@@ -162,6 +163,19 @@ int fgc_pick_stride(struct fgwin *fg, double r)
     return stride;
 }
 
+/* where the committed picture sits on the app's clock (its pair's arrivals), against where it should (one refresh further a refresh): a still moved
+ * less than a quarter of that (a frame not here yet, a picture shown twice), a skip more than 1.75 (a refresh lost) */
+void fgc_stats_motion(struct fgwin *fg, double pos, long long idx)
+{
+    if (!fgc_debug()) return;
+    if (fg->st_pos > 0 && idx > fg->st_idx && idx - fg->st_idx < 8) {
+        double r = (pos - fg->st_pos) / ((double)(idx - fg->st_idx) * fgc_period_us(fg));
+        if (r < 0.25) fg->st_still++;
+        else if (r > 1.75) fg->st_skip++;
+    }
+    fg->st_pos = pos; fg->st_idx = idx;
+}
+
 /* the time between new pictures on screen (repeats excluded), logged every 10 s; misses: refreshes whose picture was not drawn in time */
 void fgc_stats_picture(struct fgwin *fg, long long now)
 {
@@ -177,10 +191,10 @@ void fgc_stats_picture(struct fgwin *fg, long long now)
     if (now - fg->st_t0 < 10000000) return;
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
-    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, "
+    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, motion %ld stills %ld skips, "
             "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %s%d\n",
-            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, avg, sd, fg->st_max,
+            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, fg->st_still, fg->st_skip, avg, sd, fg->st_max,
             fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
-    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
+    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 #endif
