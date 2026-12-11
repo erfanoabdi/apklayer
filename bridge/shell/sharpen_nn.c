@@ -1,12 +1,15 @@
 /* The neural upscale pass: see sharpen_nn.h. Feature maps are RGBA16F texture arrays (four channels per layer) kept at the size the valid 3x3 convolutions
  * leave (the input is replicate padded by 7: the first layer clamps its reads), so the result equals the reference's. One thread computes one pixel of
  * one four-channel output layer; the weights are mat4s in a storage buffer. The network is a distilled student of waifu2x upconv_7 (tools/nnup/distill.py,
- * export_student.py): n valid 3x3 convolutions, the last with 12 channels, pixel shuffle, added to a bilinear 2x of the input. No half-precision maths yet. */
+ * export_student.py): n valid 3x3 convolutions, the last with 12 channels, pixel shuffle, added to a bilinear 2x of the input. The convolutions compute in
+ * mediump (16 bit where the driver lowers it: Mesa radeonsi/zink, NVIDIA, the mobile GPUs) with the weights stored as packed halves (apklayer patch, 2026-12-11);
+ * APKLAYER_NN_FP16=0 keeps them in highp with float weights (A/B). */
 #include "sharpen_nn.h"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl31.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +20,7 @@ struct nn {
     GLuint wbuf, tex[2], out2x;
     struct { GLuint tex, fbo, aatex, aafbo; int w, h, aaon, aaw, aah; } snap[2];  /* RGBA8 copies of the app's frame (nn_capture): the app's buffer is free as soon as the copy is done */
     int w, h;                       /* the source size the textures were made for */
+    int fp16;                       /* the convolutions in mediump, the weights as packed halves (APKLAYER_NN_FP16=0: highp, floats) */
     int n, in4[MAXL], out4[MAXL], moff[MAXL], boff[MAXL], maxout4;  /* layers; offsets in vec4s: matrices and biases of each layer */
     void (*dispatch)(GLuint, GLuint, GLuint);
     void (*bind_image)(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum);
@@ -26,10 +30,18 @@ struct nn {
     void (*bind_base)(GLenum, GLuint, GLuint);
 };
 
+static const char *CS_HEAD16 =  /* the weights as packed halves, read with W4(i); the convolutions' math, tiles and sums in mediump */
+    "#version 310 es\nprecision mediump float; precision highp int; precision highp image2DArray; precision mediump sampler2DArray;\n"
+    "layout(local_size_x = 8, local_size_y = 8) in;\n"
+    "layout(std430, binding = 0) readonly buffer W { uvec2 w[]; };\n"
+    "vec4 W4(int i) { uvec2 u = w[i]; return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); }\n"
+    "layout(rgba16f, binding = 1) writeonly uniform image2DArray dst;\n"
+    "uniform int mbase, bbase, nin4, ow, oh; uniform float slope;\n";
 static const char *CS_HEAD =
     "#version 310 es\nprecision highp float; precision highp int; precision highp image2DArray; precision highp sampler2DArray;\n"
     "layout(local_size_x = 8, local_size_y = 8) in;\n"
     "layout(std430, binding = 0) readonly buffer W { vec4 w[]; };\n"
+    "#define W4(i) w[i]\n"
     "layout(rgba16f, binding = 1) writeonly uniform image2DArray dst;\n"
     "uniform int mbase, bbase, nin4, ow, oh; uniform float slope;\n";
 static const char *CS_CONV =  /* 8x8 threads, each 2x2 pixels x OB output layers (a define: 4, 2 or 1); the input tile (16x16 + a 1 pixel border) of one input layer is staged in shared memory */
@@ -39,7 +51,7 @@ static const char *CS_CONV =  /* 8x8 threads, each 2x2 pixels x OB output layers
     "  ivec2 org = ivec2(gl_WorkGroupID.xy) * 16; ivec2 lt = ivec2(gl_LocalInvocationID.xy); int lid = int(gl_LocalInvocationIndex);\n"
     "  int o0 = int(gl_WorkGroupID.z) * OB; ivec2 tsz = textureSize(src, 0).xy;\n"
     "  vec4 acc[OB * 4];\n"
-    "  for (int ob = 0; ob < OB; ob++) { vec4 b = w[bbase + o0 + ob]; for (int p = 0; p < 4; p++) acc[ob * 4 + p] = b; }\n"
+    "  for (int ob = 0; ob < OB; ob++) { vec4 b = W4(bbase + o0 + ob); for (int p = 0; p < 4; p++) acc[ob * 4 + p] = b; }\n"
     "  for (int i = 0; i < nin4; i++) {\n"
     "    barrier();\n"
     "    for (int k = lid; k < 324; k += 64) tile[k] = texelFetch(src, ivec3(min(org + ivec2(k % 18, k / 18), tsz - 1), i), 0);\n"
@@ -48,7 +60,7 @@ static const char *CS_CONV =  /* 8x8 threads, each 2x2 pixels x OB output layers
     "      int tx = t % 3, ty = t / 3; vec4 v0 = tile[(lt.y * 2 + ty) * 18 + lt.x * 2 + tx], v1 = tile[(lt.y * 2 + ty) * 18 + lt.x * 2 + tx + 1];\n"
     "      vec4 v2 = tile[(lt.y * 2 + ty + 1) * 18 + lt.x * 2 + tx], v3 = tile[(lt.y * 2 + ty + 1) * 18 + lt.x * 2 + tx + 1];\n"
     "      for (int ob = 0; ob < OB; ob++) {\n"
-    "        int idx = mbase + (((o0 + ob) * 9 + t) * nin4 + i) * 4; mat4 m = mat4(w[idx], w[idx + 1], w[idx + 2], w[idx + 3]);\n"
+    "        int idx = mbase + (((o0 + ob) * 9 + t) * nin4 + i) * 4; mat4 m = mat4(W4(idx), W4(idx + 1), W4(idx + 2), W4(idx + 3));\n"
     "        acc[ob * 4] += m * v0; acc[ob * 4 + 1] += m * v1; acc[ob * 4 + 2] += m * v2; acc[ob * 4 + 3] += m * v3;\n"
     "      }\n"
     "    }\n"
@@ -62,10 +74,10 @@ static const char *CS_CONV0 =  /* the picture itself: RGBA8, reads clamped (repl
     "uniform sampler2D src0; uniform int pad;\n"
     "void main() {\n"
     "  ivec2 p = ivec2(gl_GlobalInvocationID.xy); int o = int(gl_GlobalInvocationID.z); if (p.x >= ow || p.y >= oh) return;\n"
-    "  ivec2 sz = textureSize(src0, 0) - 1; vec4 acc = w[bbase + o];\n"
+    "  ivec2 sz = textureSize(src0, 0) - 1; vec4 acc = W4(bbase + o);\n"
     "  for (int t = 0; t < 9; t++) {\n"
     "    ivec2 q = clamp(p + ivec2(t % 3, t / 3) - pad, ivec2(0), sz); int idx = mbase + (o * 9 + t) * 4; vec4 v = vec4(texelFetch(src0, q, 0).rgb, 0.0);\n"
-    "    acc += mat4(w[idx], w[idx + 1], w[idx + 2], w[idx + 3]) * v;\n"
+    "    acc += mat4(W4(idx), W4(idx + 1), W4(idx + 2), W4(idx + 3)) * v;\n"
     "  }\n"
     "  imageStore(dst, ivec3(p, o), max(acc, acc * slope));\n"
     "}\n";
@@ -98,12 +110,13 @@ static const char *FS_RESAMPLE =  /* Catmull-Rom, widened by the shrink factor f
     "  gl_FragColor = vec4(clamp(acc / ws, 0.0, 1.0), 1.0);\n"
     "}\n";
 
-static GLuint compute(const char *body, const char *name, int ob)
+static GLuint compute(const char *body, const char *name, int ob, int fp16)
 {
-    size_t n = strlen(CS_HEAD) + strlen(body) + 64;
+    const char *head = fp16 ? CS_HEAD16 : CS_HEAD;
+    size_t n = strlen(head) + strlen(body) + 64;
     char *t = malloc(n);
     if (!t) return 0;
-    snprintf(t, n, "%s#define OB %d\n%s", CS_HEAD, ob, body);
+    snprintf(t, n, "%s#define OB %d\n%s", head, ob, body);
     GLuint s = glCreateShader(GL_COMPUTE_SHADER), p = 0;
     const char *src = t;
     glShaderSource(s, 1, &src, NULL);
@@ -124,6 +137,23 @@ static GLuint compute(const char *body, const char *name, int ob)
     glDeleteShader(s);
     free(t);
     return p;
+}
+
+/* IEEE half from float, round to nearest even (the weights: no NaN or infinity in them; overflow saturates to the largest half) */
+static uint16_t f2h(float v)
+{
+    uint32_t x; memcpy(&x, &v, 4);
+    uint32_t sg = (x >> 16) & 0x8000u, m = x & 0x7fffffu; int e = (int)((x >> 23) & 0xff) - 127 + 15;
+    if (e >= 31) return (uint16_t)(sg | 0x7bffu);
+    if (e <= 0) {  /* subnormal half or zero */
+        if (e < -10) return (uint16_t)sg;
+        m |= 0x800000u; int sh = 14 - e; uint32_t h = m >> sh, r = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (r > half || (r == half && (h & 1))) h++;
+        return (uint16_t)(sg | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13), r = m & 0x1fffu;
+    if (r > 0x1000u || (r == 0x1000u && (h & 1))) h++;  /* a carry into the exponent is still right; past 0x7bff saturate */
+    return (uint16_t)(sg | (h > 0x7bffu ? 0x7bffu : h));
 }
 
 struct nn *nn_create(GLuint (*prog)(const char *fs), const char *dflt)
@@ -160,14 +190,19 @@ struct nn *nn_create(GLuint (*prog)(const char *fs), const char *dflt)
     c->tex_storage3 = (void *)eglGetProcAddress("glTexStorage3D");
     c->tex_storage2 = (void *)eglGetProcAddress("glTexStorage2D");
     c->bind_base = (void *)eglGetProcAddress("glBindBufferBase");
-    c->conv0 = compute(CS_CONV0, "conv0", 1);
-    for (int k = 0; k < 3; k++) c->conv[k] = compute(CS_CONV, "conv", 4 >> k);
-    c->shuffle = compute(CS_SHUFFLE, "shuffle", 1);
+    { const char *e = getenv("APKLAYER_NN_FP16"); c->fp16 = !(e && !strcmp(e, "0")); }
+    c->conv0 = compute(CS_CONV0, "conv0", 1, c->fp16);
+    for (int k = 0; k < 3; k++) c->conv[k] = compute(CS_CONV, "conv", 4 >> k, c->fp16);
+    c->shuffle = compute(CS_SHUFFLE, "shuffle", 1, 0);
     c->resample = prog(FS_RESAMPLE);
     c->blit_ext = prog("#extension GL_OES_EGL_image_external : require\nprecision highp float; uniform samplerExternalOES tex; varying vec2 uv; void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }");
     glGenBuffers(1, &c->wbuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, c->wbuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)off * 16, wt, GL_STATIC_DRAW);
+    if (c->fp16) {  /* in place: half i of the packed copy never overtakes float i */
+        uint16_t *hw = (uint16_t *)wt;
+        for (long i = 0; i < (long)off * 4; i++) hw[i] = f2h(wt[i]);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)off * 8, wt, GL_STATIC_DRAW);
+    } else glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)off * 16, wt, GL_STATIC_DRAW);
     free(wt);
     if (!c->dispatch || !c->bind_image || !c->barrier || !c->tex_storage3 || !c->tex_storage2 || !c->bind_base || !c->conv0 || !c->conv[0] || !c->conv[1] || !c->conv[2] || !c->shuffle || !c->resample || !c->blit_ext || glGetError() != GL_NO_ERROR) {
         free(c);

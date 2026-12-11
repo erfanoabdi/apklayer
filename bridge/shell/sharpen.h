@@ -33,19 +33,18 @@ int sharpen_import(struct sharpen *s, int buf, uint32_t fourcc, int w, int h, in
 void sharpen_forget(struct sharpen *s, int buf);
 
 /* Anti-aliasing is not a setting: on the GLES backend CMAA2 (ultra) runs on the app's picture before the upscale, SMAA (ultra) where OpenGL ES 3.1 compute is missing, none where SMAA is
- * unavailable too; the Vulkan backend has none. APKLAYER_SHARPEN_AA=off (FSR 1 alone, tests/vm/sharpen.py) and =smaa (the SMAA ultra fallback) are test knobs, not settings. */
+ * unavailable too. APKLAYER_SHARPEN_AA=off (FSR 1 alone, tests/vm/sharpen.py) and =smaa (the SMAA ultra fallback) are test knobs, not settings. */
 
 /* Draws buffer `buf` into output slot `*slot` (0..7, the least recently used free one) of out_w x out_h; sharpness 0..1, FSR 1's RCAS constant exp2(-stops) (1: 0 stops, the sharpest; 0.87: the reference default 0.2 stops; 0: no sharpening). Returns 0 and the
  * slot, with *fresh set when the slot's dmabuf is new (the caller makes its wl_buffer from sharpen_slot_info), -1 when nothing could be drawn, -2 when all output buffers are held (draw it again after a sharpen_slot_release). */
 int sharpen_render(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 /* The same without waiting for the GPU (the shell's main thread): *fence is a sync_file fd that signals when the slot is drawn (the caller polls and closes it,
- * then shows the slot and calls sharpen_render_done), or -1 when it is drawn already. The caller keeps one frame in flight (the Vulkan backend's next
- * frame waits for the previous one). */
+ * then shows the slot and calls sharpen_render_done), or -1 when it is drawn already. The caller keeps one frame in flight. */
 int sharpen_render_async(struct sharpen *s, int buf, int out_w, int out_h, float sharpness, int *slot, int *fresh, int *fence);
 void sharpen_render_done(struct sharpen *s);  /* the fence of the last sharpen_render_async signalled: its time counts for the render filter's budget */
 /* Frame generation (apklayer patch): a plain blend mix(in[a], in[b], t) of two imported app buffers into output slot *slot of out_w x out_h, t clamped to 0..1
  * (0 = a, 1 = b). Same 0/-1/-2 contract as sharpen_render (0 with the slot and fresh flag set, -1 nothing drawn, -2 all output buffers held — retry after sharpen_slot_release).
- * GLES backend only: returns -1 under the Vulkan backend. Reuses sharpen_slot_info / sharpen_slot_release / sharpen_render_done unchanged. */
+ * Reuses sharpen_slot_info / sharpen_slot_release / sharpen_render_done unchanged. */
 int framegen_render(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh);
 /* The same without waiting for the GPU (as sharpen_render_async): *fence is a sync_file fd that signals when the slot is drawn (poll and close it, show the slot,
  * then call sharpen_render_done), or -1 when it is drawn already. */
@@ -59,16 +58,16 @@ void framegen_set_sharp(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
 double framegen_gpu_us(struct sharpen *s);
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
- * so the FSR / neural filter runs once per app frame and frame generation blends its results. GLES backend only. -3: the neural pass holds the instance (not waited for). */
+ * so the FSR / neural filter runs once per app frame and frame generation blends its results. -3: the neural pass holds the instance (not waited for). */
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
 /* 1: the pass gave up for this window (no output buffer at its size, or FSR 1 over its time budget): its frames are shown as they are */
 int sharpen_gave_up(struct sharpen *s, int out_w, int out_h);
 /* The neural pass without holding the app's buffer: snapshot `snap` (0 or 1) takes a copy of app buffer `buf` (0: the GPU has made it, `buf` may go back at once; -1: the neural pass cannot
- * take this frame, draw it with sharpen_render), sharpen_render_snapshot draws a snapshot into output slot *slot (0, -1 nothing drawn, -2 all output buffers held). */
+ * take this frame, draw it with sharpen_render), sharpen_render_snapshot draws a snapshot into output slot *slot, then RCAS at `sharpness` as sharpen_render (0, -1 nothing drawn, -2 all output buffers held). */
 int sharpen_neural_capture(struct sharpen *s, int buf, int out_w, int out_h, int snap);
-int sharpen_render_snapshot(struct sharpen *s, int snap, int out_w, int out_h, int *slot, int *fresh);
+int sharpen_render_snapshot(struct sharpen *s, int snap, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out);
 void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is done with it */
 /* test aid: the pixels of the last rendered slot (out_w * out_h * 4, XRGB little endian) */

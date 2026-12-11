@@ -9,7 +9,7 @@ Metrics per configuration (bilinear stretch, FSR 1 alone = APKLAYER_SHARPEN_AA=o
   flick  RMS of the frame-to-frame change of the error (the true motion cancels out: what is left is the filter's own crawl)
   pulse  relative std over the frames of the mean edge strength (a filter that blurs on some phases and sharpens on others pulses)
   noise  still scene, +-2 LSB uniform input noise redrawn every frame: the mean per-pixel std over the frames of the output (bilinear shows what the noise itself does)
-SHARPEN_MODIFIER (hex) is the accepted dmabuf modifier (NVIDIA: 0x300000000606010); SHARPEN_BACKEND=vulkan runs the Vulkan backend."""
+SHARPEN_MODIFIER (hex) is the accepted dmabuf modifier (NVIDIA: 0x300000000606010)."""
 import argparse, glob, json, os, subprocess, sys, tempfile
 from pathlib import Path
 import numpy as np
@@ -130,7 +130,6 @@ def main():
     a = ap.parse_args()
     aliased = not a.box
     extra = dict(e.split('=', 1) for e in a.env)
-    if os.environ.get('SHARPEN_BACKEND'): extra['APKLAYER_SHARPEN_BACKEND'] = os.environ['SHARPEN_BACKEND']
     rng = np.random.default_rng(7)
     wd = world(rng)
     res = {}

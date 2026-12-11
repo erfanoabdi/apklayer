@@ -158,11 +158,11 @@ static void *render_thread(void *arg)
         float sh = sw->jsh;
         pthread_mutex_unlock(&sw->wm);
         int slot = -1, fresh = 0, rc;
-        if (nocap) rc = sharpen_render_snapshot(sw->s, 0, ow, oh, &slot, &fresh);
+        if (nocap) rc = sharpen_render_snapshot(sw->s, 0, ow, oh, sh, &slot, &fresh);
         else if (sharpen_neural_capture(sw->s, buf, ow, oh, 0) == 0) {  /* the app's buffer is copied: the main loop gives it back before the network runs */
             __atomic_store_n(&sw->jcaptured, 1, __ATOMIC_RELEASE);
             wake_main();  /* the main loop gives the app's buffer back now */
-            rc = sharpen_render_snapshot(sw->s, 0, ow, oh, &slot, &fresh);
+            rc = sharpen_render_snapshot(sw->s, 0, ow, oh, sh, &slot, &fresh);
         } else rc = sharpen_render(sw->s, buf, ow, oh, sh, &slot, &fresh);  /* the neural pass cannot take this frame: the usual pass, with the buffer held */
         pthread_mutex_lock(&sw->wm);
         sw->jrc = rc; sw->jslot = slot; sw->jfresh = fresh;

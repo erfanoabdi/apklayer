@@ -1,5 +1,5 @@
 // Frame generation by ZeroFG (apklayer patch; sharpen_zfg.h). Written here: the glue between the shell's dmabufs and ZeroFG's Vulkan engine; the dmabuf
-// import follows sharpen_vk.c's (modifiers, explicit plane layout, queue family foreign), the engine is ZeroFG's own (zerofg/, unmodified).
+// import follows the render filter's removed Vulkan backend (modifiers, explicit plane layout, queue family foreign), the engine is ZeroFG's own (zerofg/, unmodified).
 #define VK_NO_PROTOTYPES
 #include "sharpen_zfg.h"
 
@@ -410,7 +410,7 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
     z->vkCmdResetQueryPool(cb, c->qp, 0, 2);
     z->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->qp, 0);
     uint32_t fq = z->foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED, oq = z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED;
-    for (Ent *e : { ea, eb }) {  // the pictures: acquired from their producer (the app, or the GL filter) each time, as sharpen_vk_draw.c does
+    for (Ent *e : { ea, eb }) {  // the pictures: acquired from their producer (the app, or the GL filter) each time
         if (e == eb && eb == ea) break;
         barrier(z, cb, e->img, e->seen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, fq, oq, 0, VK_ACCESS_SHADER_READ_BIT);
         e->seen = 1;
@@ -430,7 +430,7 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         if (wait_fd >= 0) close(wait_fd);
         return -1;
     }
-    // ZeroFG's picture (the input size) into the output slot (the window's size), released to its consumer (the compositor) as sharpen_vk_draw.c does
+    // ZeroFG's picture (the input size) into the output slot (the window's size), released to its consumer (the compositor)
     barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageBlit bl = {};

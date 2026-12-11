@@ -47,7 +47,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_deps = [egl_dep, gbm_dep, gles_dep]
     sharpen_args = ['-DHAVE_SHARPEN']
   endif
-  # the Vulkan backend of the render filter (sharpen_vk.c): the Vulkan headers (libvulkan itself is loaded at run time), from the system or the prebuilts
+  # frame generation by ZeroFG needs the Vulkan headers (libvulkan itself is loaded at run time), from the system or the prebuilts
   vk_inc = []
   vk_dep = dependency('vulkan', required: false)
   if vk_dep.found()
@@ -56,9 +56,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     vk_inc = [declare_dependency(include_directories: include_directories(prebuilts / 'common/gfxstream/third_party/vulkan/include', is_system: true))]
   endif
   if sharpen_src.length() > 0 and vk_inc.length() > 0
-    sharpen_src += ['sharpen_vk.c', 'sharpen_vk_draw.c']
     sharpen_deps += vk_inc + [meson.get_compiler('c').find_library('dl', required: false)]
-    sharpen_args += ['-DHAVE_SHARPEN_VK']
     # frame generation by ZeroFG (sharpen_zfg.cc; the engine vendored in zerofg/, Apache-2.0, its shaders prebuilt as SPIR-V headers)
     sharpen_src += ['sharpen_zfg.cc', 'zerofg/src/zerofg.cc', 'zerofg/src/df/df_context.cc', 'zerofg/src/rc7/rc7_context.cc', 'zerofg/src/hud/hud_layer.cc']
     sharpen_deps += [declare_dependency(include_directories: include_directories('zerofg/include', 'zerofg/src', 'zerofg/shaders/prebuilt/rc3'))]

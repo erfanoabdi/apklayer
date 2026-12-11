@@ -19,8 +19,7 @@
  * Clocks (us, CLOCK_MONOTONIC): the refresh grid is locked to the compositor's frame callbacks (a skipped refresh is recognised; an error moves the grid by
  * an eighth), cur's arrival is smoothed onto the app's median frame interval (an error moves it by a quarter), so jitter in either barely moves t.
  *
- * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready); the
- * Vulkan backend declines (framegen_render returns -1). The blend reads the app buffers directly: the FSR / neural filter does not run while it is on.
+ * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready). The blend reads the app buffers directly: the FSR / neural filter does not run while it is on.
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: each picture is drawn with the async native fence
  * and committed from fgwin_poll when the fence signals; app buffers it no longer blends go back once the draw that read them is done. It falls back to the
  * plain present on every edge: off, not ready, resize, suspended/turned window, all output slots held (-2), a draw failure (-1, off everywhere), a

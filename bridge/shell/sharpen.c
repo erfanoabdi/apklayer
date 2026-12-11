@@ -30,9 +30,6 @@
 #ifdef HAVE_SHARPEN_ZFG
 #include "sharpen_zfg.h"  /* frame generation by ZeroFG (apklayer patch) */
 #endif
-#ifdef HAVE_SHARPEN_VK
-#include "sharpen_vk.h"
-#endif
 
 #define BUFS 8
 #define SLOTS 12  /* 8 before frame generation, which holds up to three filtered pictures as blend sources (apklayer patch); slots are made on demand */
@@ -108,9 +105,6 @@ struct sharpen {
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
     int fp32;                                     /* the passes in highp, bit 0 EASU, bit 1 RCAS: APKLAYER_SHARPEN_FP16=0 both, =easu / =rcas only that one in 16 bit (A/B) */
-#ifdef HAVE_SHARPEN_VK
-    struct svk *vk;  /* the Vulkan backend, when it took over (sharpen_vk.h) */
-#endif
     struct slot out[SLOTS];
     int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
     int last;
@@ -250,23 +244,6 @@ struct sharpen *sharpen_open(void)
     return s;
 }
 
-#ifdef HAVE_SHARPEN_VK
-#define VK_OR(call) if (s && s->vk) return call
-#define SHARPEN_HAS_VK(s) ((s)->vk != NULL)
-#else
-#define VK_OR(call)
-#define SHARPEN_HAS_VK(s) 0
-#endif
-
-#ifdef HAVE_SHARPEN_VK
-static int vk_start(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
-{
-    if (svk_prepare(&s->vk, fourcc, w, h, n, fds, strides, offsets, mod) < 0) { s->vk = NULL; return -1; }
-    svk_accept(s->vk, s->accept, s->accept_n);
-    return 0;
-}
-#endif
-
 static const EGLint kCtx[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
 static const EGLint kCtx31[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE };  /* tried first: CMAA2 needs compute; the GLES2 shaders run in it unchanged (APKLAYER_SHARPEN_ES2 skips it) */
 
@@ -344,12 +321,6 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
 {
     if (!s) return -1;
     if (s->ready) return 0;
-#ifdef HAVE_SHARPEN_VK
-    if (s->vk) return 0;
-    const char *backend = getenv("APKLAYER_SHARPEN_BACKEND");  /* gles, vulkan; else GLES first and Vulkan where no EGL device takes the buffers (Vulkan flickered in PGR on KWin/NVIDIA, the owner's test 2026-11-22: GLES does not) */
-    int only_gl = backend && !strcmp(backend, "gles"), only_vk = backend && !strcmp(backend, "vulkan");
-    if (only_vk) return vk_start(s, fourcc, w, h, n, fds, strides, offsets, mod);
-#endif
     DIR *d = opendir("/dev/dri");
     struct dirent *e;
     while (d && (e = readdir(d)) && !s->ready) {
@@ -393,9 +364,6 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         fprintf(stderr, "[sharpen] using %s\n", path);
     }
     if (d) closedir(d);
-#ifdef HAVE_SHARPEN_VK
-    if (!s->ready && !only_gl) return vk_start(s, fourcc, w, h, n, fds, strides, offsets, mod);
-#endif
     return s->ready ? 0 : -1;
 }
 
@@ -403,8 +371,7 @@ static void forget_impl(struct sharpen *s, int buf);
 static int import_impl(struct sharpen *s, int buf, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
 {
     if (!s || buf < 0 || buf >= BUFS || n < 1) return -1;
-    if (!s->ready && !SHARPEN_HAS_VK(s) && sharpen_prepare(s, fourcc, w, h, n, fds, strides, offsets, mod) < 0) return -1;
-    VK_OR(svk_import(s->vk, buf, fourcc, w, h, n, fds, strides, offsets, mod));
+    if (!s->ready && sharpen_prepare(s, fourcc, w, h, n, fds, strides, offsets, mod) < 0) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     forget_impl(s, buf);
     EGLImage image = make_image(s, fourcc, w, h, n, fds, strides, offsets, mod);
@@ -420,9 +387,6 @@ static int import_impl(struct sharpen *s, int buf, uint32_t fourcc, int w, int h
 
 static void forget_impl(struct sharpen *s, int buf)
 {
-#ifdef HAVE_SHARPEN_VK
-    if (s && s->vk) { svk_forget(s->vk, buf); return; }
-#endif
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image) return;
 #ifdef HAVE_SHARPEN_ZFG
     if (s->zin[buf].fd >= 0) { zfg_forget(s->zfg, s->zin[buf].fd); close(s->zin[buf].fd); s->zin[buf].fd = -1; }
@@ -480,7 +444,7 @@ static int slot_make(struct sharpen *s, struct slot *o, int w, int h)
 {
     /* a modifier the compositor listed (the driver picks one of them), else LINEAR: the shell knows it takes those. Only single-plane modifiers: the output
      * is imported and handed on as one plane (slot_finish, sharpen_out), and AMD's DCC modifiers carry 2-3 (the metadata), which made every import fail
-     * with KWin on AMD (EGL_BAD_MATCH: "no output buffer" each frame, the filter never ran); the Vulkan backend filters the same way (apklayer patch) */
+     * with KWin on AMD (EGL_BAD_MATCH: "no output buffer" each frame, the filter never ran) (apklayer patch) */
     slot_free(s, o);
     uint64_t one[64];
     unsigned n1 = 0;
@@ -644,8 +608,45 @@ static void nn_aa(struct sharpen *s, int snap, int ow)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+/* the intermediate (upscaled, unsharpened) picture at ow x oh, which RCAS reads: EASU's output, or the neural pass's (apklayer patch) */
+static GLuint mid_ensure(struct sharpen *s, int ow, int oh)
+{
+    if (s->mid_w == ow && s->mid_h == oh) return s->mid_fbo;
+    if (s->mid_fbo) glDeleteFramebuffers(1, &s->mid_fbo);
+    if (s->mid_tex) glDeleteTextures(1, &s->mid_tex);
+    glGenTextures(1, &s->mid_tex);
+    glBindTexture(GL_TEXTURE_2D, s->mid_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &s->mid_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->mid_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->mid_tex, 0);
+    s->mid_w = ow; s->mid_h = oh;
+    return s->mid_fbo;
+}
+
+/* RCAS from texture `tex` (ow x oh) into framebuffer dst; sharp 0..1 */
+static void cas_draw(struct sharpen *s, GLuint tex, GLuint dst, int ow, int oh, float sharp)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, dst);
+    glViewport(0, 0, ow, oh);
+    glUseProgram(s->cas_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(glGetUniformLocation(s->cas_prog, "tex"), 0);
+    glUniform2f(glGetUniformLocation(s->cas_prog, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
+    glUniform1f(glGetUniformLocation(s->cas_prog, "sharp"), sharp < 0 ? 0 : sharp > 1 ? 1 : sharp);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 /* the neural pass from snapshot `snap` into output slot k: timed, and ended for this window when it is too slow (the guard) */
-static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int ow, int oh, int *slot)
+static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int ow, int oh, float sharp, int *slot)
 {
     static int said_nn_on;
     int iw = 0, ih = 0;
@@ -653,7 +654,9 @@ static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int 
     if (!said_nn_on++) fprintf(stderr, "[sharpen] neural pass: %dx%d -> %dx%d\n", iw, ih, ow, oh);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (nn_run(s->nn, snap, o->fbo, ow, oh, s->vbo) != 0) return -1;
+    GLuint mid = sharp > 0 ? mid_ensure(s, ow, oh) : 0;  /* RCAS after the network, as after EASU (the app's render-sharpness; off: none) */
+    if (nn_run(s->nn, snap, mid ? mid : o->fbo, ow, oh, s->vbo) != 0) return -1;
+    if (mid) cas_draw(s, s->mid_tex, o->fbo, ow, oh, sharp);
     tmpl_run(s->tmpl_nn, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, nn_snap_tex(s->nn, snap), iw, ih, 0.0f, 0, 0.0f);  /* the shimmer calming, from the raw snapshot */
     gpu_wait(s);
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -736,7 +739,7 @@ static int capture_impl(struct sharpen *s, int buf, int ow, int oh, int snap)
 }
 
 /* a frame from snapshot `snap` into an output slot */
-static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, int *slot, int *fresh)
+static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, float sharp, int *slot, int *fresh)
 {
     if (!s || !s->ready || !s->nn || ow <= 0 || oh <= 0) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
@@ -746,7 +749,7 @@ static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, int *sl
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    return neural_frame(s, snap, &s->out[k], k, ow, oh, slot);
+    return neural_frame(s, snap, &s->out[k], k, ow, oh, sharp, slot);
 }
 
 /* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor, -1: no buffer could be made */
@@ -833,18 +836,6 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
 {
     static int said_in, said_busy;
     (void)said_busy;
-#ifdef HAVE_SHARPEN_VK
-    if (s && s->vk) {
-        static int said_vkaa;
-        if (!s->aa_off && !said_vkaa++) fprintf(stderr, "[sharpen] the Vulkan backend has no anti-aliasing (SMAA and CMAA2 are GLES only): none is applied\n");
-        s->vk->want_fd = s->async;
-        int rc = svk_render(s->vk, buf, ow, oh, sharpness, slot, fresh);
-        s->vk->want_fd = 0;
-        if (s->async) { s->fence = s->vk->out_fd; s->vk->out_fd = -1; }
-        if (rc == -2 && !said_busy++) fprintf(stderr, "[sharpen] all %d output buffers are held by the compositor: the newest frame waits for a release\n", SVK_SLOTS);
-        return rc;
-    }
-#endif
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) {
         if (!said_in++) fprintf(stderr, "[sharpen] nothing to draw: buffer %d %s\n", buf, s && buf >= 0 && buf < BUFS && s->in[buf].image ? "ok" : "not imported");
         return -1;
@@ -857,21 +848,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     if (k < 0) return k;
     struct slot *o = &s->out[k];
     int shrink = s->down_prog && (s->in[buf].w > ow || s->in[buf].h > oh);  /* render scale above 100: one pass, no EASU */
-    if (!shrink && (s->mid_w != ow || s->mid_h != oh)) {  /* the intermediate (upscaled, unsharpened) picture */
-        if (s->mid_fbo) glDeleteFramebuffers(1, &s->mid_fbo);
-        if (s->mid_tex) glDeleteTextures(1, &s->mid_tex);
-        glGenTextures(1, &s->mid_tex);
-        glBindTexture(GL_TEXTURE_2D, s->mid_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glGenFramebuffers(1, &s->mid_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, s->mid_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->mid_tex, 0);
-        s->mid_w = ow; s->mid_h = oh;
-    }
+    if (!shrink) mid_ensure(s, ow, oh);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
@@ -881,7 +858,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     clock_gettime(CLOCK_MONOTONIC, &ft0);
     nn_available(s);
     if (s->nn && s->nn_want && up && s->nn_slow < 12) {
-        if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, slot) == 0) return 0;
+        if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, sharpness, slot) == 0) return 0;
         static int said_nn;
         if (!said_nn++) fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x): FSR 1 runs\n", glGetError());
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1115,7 +1092,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, int k, int src_slo
 #endif
 
 /* Frame generation (apklayer patch): a straight blend mix(in[a], in[b], t) into an output slot, t clamped to 0..1 (0 = a, 1 = b). A single fullscreen-triangle
- * pass with FS_MIX, modelled on render_impl's shrink branch (no FSR/AA/temporal/neural/budget). GLES backend only: it declines (-1) under Vulkan. Returns the same
+ * pass with FS_MIX, modelled on render_impl's shrink branch (no FSR/AA/temporal/neural/budget).  Returns the same
  * 0/-1/-2 contract as render_impl. */
 static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int src_slots)
 {
@@ -1124,9 +1101,6 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
             s->out[a].w != ow || s->out[a].h != oh || s->out[b].w != ow || s->out[b].h != oh)
             return -1;
     }
-#ifdef HAVE_SHARPEN_VK
-    if (s && s->vk) return -1;  /* GLES only: the Vulkan backend offers no framegen */
-#endif
     if (!src_slots && (!s || !s->ready || !s->mix_prog || a < 0 || a >= BUFS || b < 0 || b >= BUFS ||
         !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0))
         return -1;
@@ -1198,7 +1172,6 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
 
 int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out)
 {
-    VK_OR(svk_slot_info(s->vk, slot, out));
     if (!s || slot < 0 || slot >= SLOTS || !s->out[slot].bo) return -1;
     struct slot *o = &s->out[slot];
     out->fd = dup(o->fd);
@@ -1209,15 +1182,11 @@ int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out)
 
 void sharpen_slot_release(struct sharpen *s, int slot)
 {
-#ifdef HAVE_SHARPEN_VK
-    if (s && s->vk) { svk_slot_release(s->vk, slot); return; }
-#endif
     if (s && slot >= 0 && slot < SLOTS) s->out[slot].busy = 0;
 }
 
 static int readback_impl(struct sharpen *s, int slot, void *rgba)
 {
-    VK_OR(svk_readback(s->vk, slot, rgba));
     if (!s || !s->ready || slot < 0 || slot >= SLOTS || !s->out[slot].fbo) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     glBindFramebuffer(GL_FRAMEBUFFER, s->out[slot].fbo);
@@ -1226,7 +1195,7 @@ static int readback_impl(struct sharpen *s, int slot, void *rgba)
 }
 
 /* the public calls: one at a time, the context released at the end so another thread can bind it */
-#define LOCKED(s, call) do { pthread_mutex_lock(&(s)->lock); call; if ((s)->ready && !SHARPEN_HAS_VK(s)) eglMakeCurrent((s)->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); pthread_mutex_unlock(&(s)->lock); } while (0)
+#define LOCKED(s, call) do { pthread_mutex_lock(&(s)->lock); call; if ((s)->ready) eglMakeCurrent((s)->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); pthread_mutex_unlock(&(s)->lock); } while (0)
 
 int sharpen_import(struct sharpen *s, int buf, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
 {
@@ -1325,9 +1294,6 @@ int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int 
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
 {
     *fence = -1;
-#ifdef HAVE_SHARPEN_VK
-    if (s && s->vk) return -1;
-#endif
     return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 1);
 }
 
@@ -1339,11 +1305,11 @@ int sharpen_neural_capture(struct sharpen *s, int buf, int ow, int oh, int snap)
     return rc;
 }
 
-int sharpen_render_snapshot(struct sharpen *s, int snap, int ow, int oh, int *slot, int *fresh)
+int sharpen_render_snapshot(struct sharpen *s, int snap, int ow, int oh, float sharpness, int *slot, int *fresh)
 {
     int rc = -1;
     if (!s) return -1;
-    LOCKED(s, rc = render_snap_impl(s, snap, ow, oh, slot, fresh));
+    LOCKED(s, rc = render_snap_impl(s, snap, ow, oh, sharpness, slot, fresh));
     return rc;
 }
 
@@ -1358,9 +1324,6 @@ int sharpen_readback(struct sharpen *s, int slot, void *rgba)
 void sharpen_close(struct sharpen *s)
 {
     if (!s) return;
-#ifdef HAVE_SHARPEN_VK
-    svk_close(s->vk);
-#endif
 #ifdef HAVE_SHARPEN_ZFG
     zfg_close(s->zfg);
     s->zfg = NULL;

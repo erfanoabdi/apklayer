@@ -1,4 +1,4 @@
-/* FSR 1 (AMD FidelityFX Super Resolution 1, MIT, ffx_fsr1.h) as GLES2 fragment shaders: FS_UP (EASU) and FS_CAS (RCAS). sharpen.c includes it; tools/gen/sharpen-spv.py turns it into sharpen_vk_spv.h.
+/* FSR 1 (AMD FidelityFX Super Resolution 1, MIT, ffx_fsr1.h) as GLES2 fragment shaders: FS_UP (EASU) and FS_CAS (RCAS). sharpen.c includes it.
  * EASU and RCAS follow the reference line by line (same constants, same 12 taps, same min/max clamps); what differs is listed in docs/THIRD_PARTY.md: the gather4 loads are
  * twelve texel-centre fetches (the same texels), the approximate rcp/rsq are exact divisions, the zero-division guards RCAS needs without the reference's rcp(0)=inf, the 2% halo cap of RCAS and EASU's calm-area lobe (CALM_D, docs/PATCHES.md). The picture is
  * used as it is stored: the apps' buffers are gamma encoded, which is the perceptual space the reference asks for (no transfer function: FsrRcasInput is the identity).

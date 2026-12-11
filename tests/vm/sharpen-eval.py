@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sharpen-eval.py <sharpen-test> [--backend gles|vulkan] [--env K=V ...] [--sharp 0.8706] [--scales 0.75,0.6] [--json out.json]: measures the render filter
+"""sharpen-eval.py <sharpen-test> [--env K=V ...] [--sharp 0.8706] [--scales 0.75,0.6] [--json out.json]: measures the render filter
 (bridge/shell/sharpen.c through tests/hals/sharpen-test.c) against the reference on synthetic pictures at 1280x720:
   text   UI text (four sizes, light on dark and dark on light), thin lines, icons (outlines, circles), a button row
   photo  a wallpaper picture (the 3D stand-in: gradients, soft edges), 1280x720 crop of /usr/share/wallpapers/EveningGlow
@@ -89,13 +89,12 @@ def crop(a, box_):
     return a[y0:y1, x0:x1]
 
 
-def run(exe, backend, env, sharp, small):
+def run(exe, env, sharp, small):
     with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-eval-') as tmp:
         ri, ro = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(ri).write_bytes(small.convert('RGBA').tobytes())
         e = dict(os.environ, APKLAYER_SHARPEN_AA='off')  # FSR 1 alone unless --env APKLAYER_SHARPEN_AA= (empty: the anti-aliasing the shell always runs, CMAA2 ultra)
         e.update(env)
-        if backend == 'vulkan': e['APKLAYER_SHARPEN_BACKEND'] = 'vulkan'
         r = subprocess.run([exe, ri, str(small.width), str(small.height), ro, str(W), str(H), str(sharp)] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []), capture_output=True, text=True, timeout=60, env=e)
         if r.returncode: sys.exit('%s failed (rc %d): %s' % (exe, r.returncode, r.stderr))
         return Image.frombytes('RGBA', (W, H), Path(ro).read_bytes()).convert('RGB')
@@ -103,7 +102,7 @@ def run(exe, backend, env, sharp, small):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('exe'); ap.add_argument('--backend', default='gles'); ap.add_argument('--env', action='append', default=[])
+    ap.add_argument('exe'); ap.add_argument('--env', action='append', default=[])
     ap.add_argument('--sharp', type=float, default=0.8706); ap.add_argument('--scales', default='0.75,0.6'); ap.add_argument('--json'); ap.add_argument('--keep')
     a = ap.parse_args()
     env = dict(x.split('=', 1) for x in a.env)
@@ -113,7 +112,7 @@ def main():
         refa = np.asarray(ref, dtype=np.float64)
         for sc in [float(x) for x in a.scales.split(',')]:
             small = ref.resize((round(W * sc), round(H * sc)), Image.BOX)
-            for label, img in (('bilinear', small.resize((W, H), Image.BILINEAR)), ('filter', run(a.exe, a.backend, env, a.sharp, small))):
+            for label, img in (('bilinear', small.resize((W, H), Image.BILINEAR)), ('filter', run(a.exe, env, a.sharp, small))):
                 o = np.asarray(img, dtype=np.float64)
                 if a.keep: img.save('%s-%s-%d-%s.png' % (a.keep, name, round(sc * 100), label))
                 res.setdefault('%s reference' % name, dict(psnr=99.0, ssim=1.0, edge=edge(crop(refa, region)), steep=steep(crop(refa, region)), halo=0.0))

@@ -4,8 +4,7 @@
 A synthetic 1280x720 corpus (tests/vm/evalcorpus.py: text at several sizes and fonts, icons, thin lines, calibrated stems and edges, a UI panel, shaded
 3D, foliage noise, gradients, anime flats, a perspective checker; no game data) is box-reduced to each scale (65/75% of 1280x720, the render scale's range starts at 65) and brought back
 to 1280x720 by a bilinear stretch and by every --filter (the shell pass bridge/shell/sharpen.c through sharpen-test: dmabuf in, EGL/GLES, readback;
-default filter 'fsr1' = the current default pipeline; a filter takes environment variables, e.g. --filter 'fsr1-noaa:APKLAYER_SHARPEN_AA=off' (a test knob: the shell always runs cmaa2-ultra) or 'fsr1-smaa:APKLAYER_SHARPEN_AA=smaa' (the SMAA ultra fallback)
---filter 'vk:APKLAYER_SHARPEN_BACKEND=vulkan'). Per tile: PSNR, SSIM and edge ratio (out/original; 1.0 = as sharp as the
+default filter 'fsr1' = the current default pipeline; a filter takes environment variables, e.g. --filter 'fsr1-noaa:APKLAYER_SHARPEN_AA=off' (a test knob: the shell always runs cmaa2-ultra) or 'fsr1-smaa:APKLAYER_SHARPEN_AA=smaa' (the SMAA ultra fallback)). Per tile: PSNR, SSIM and edge ratio (out/original; 1.0 = as sharp as the
 original) against the original, halo (percent of pixels outside the original's local range by more than 3 levels). Text: stem contrast and width
 ratio (1, 2, 3 px stems, both polarities; 1.0 = like the original) and edge acuity (10-90% rise in px, 1.0 = hard edge) with overshoot. The 'score'
 rows average the tiles (text = the three text tiles, 3d = shaded_3d, foliage, checker_persp). Reads the sharpen-test binary from SHARPEN_TEST or the

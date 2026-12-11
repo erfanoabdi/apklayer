@@ -3,7 +3,7 @@
 1280x720 reference) goes through the pass to 1280x720 (tests/hals/sharpen-test.c: dmabuf in, EGL, FSR 1's EASU and RCAS, readback). Checked: the
 result is sharper than a bilinear stretch (the mean edge strength in the text region at least 15% higher), no further from the reference
 (PSNR within 0.5 dB of bilinear's, usually above it); then the same with the anti-aliasing the shell always runs before the upscale (CMAA2 ultra, SMAA ultra
-without OpenGL ES 3.1 compute; none on Vulkan): still a sane picture. APKLAYER_SHARPEN_AA=off is the test knob that leaves it out, to measure FSR 1 alone. SHARPEN_TEST is the sharpen-test binary to use (else the first one found in a build dir), SHARPEN_BACKEND=vulkan runs the Vulkan backend. The GPU needs EGL with dma-buf import: skipped without a render node. The accepted modifier
+without OpenGL ES 3.1 compute): still a sane picture. APKLAYER_SHARPEN_AA=off is the test knob that leaves it out, to measure FSR 1 alone. SHARPEN_TEST is the sharpen-test binary to use (else the first one found in a build dir). The GPU needs EGL with dma-buf import: skipped without a render node. The accepted modifier
 can be given in SHARPEN_MODIFIER (hex; NVIDIA's gbm has no linear render target)."""
 import glob
 import math
@@ -37,7 +37,6 @@ def render():
         Path(raw_in).write_bytes(small.convert('RGBA').tobytes())
         args = [exe, raw_in, str(W // 2), str(H // 2), raw_out, str(W), str(H), '0.8706'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else [])
         env = dict(os.environ, APKLAYER_SHARPEN_AA='off')  # FSR 1 alone: the anti-aliasing (always on, CMAA2 ultra) would change the edges this test measures
-        if os.environ.get('SHARPEN_BACKEND'): env['APKLAYER_SHARPEN_BACKEND'] = os.environ['SHARPEN_BACKEND']
         run = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
         print(run.stderr.strip())
         if run.returncode in (3, 4): sys.exit('SKIP the GPU cannot take the picture as a dma-buf (rc %d)' % run.returncode)
@@ -75,7 +74,6 @@ for aa in (None, 'cmaa2-high', 'smaa-low', 'smaa'):  # the default, two removed 
         Path(raw_in).write_bytes(small.convert('RGBA').tobytes())
         env = {k: v for k, v in os.environ.items() if k != 'APKLAYER_SHARPEN_AA'}
         if aa: env['APKLAYER_SHARPEN_AA'] = aa
-        if os.environ.get('SHARPEN_BACKEND'): env['APKLAYER_SHARPEN_BACKEND'] = os.environ['SHARPEN_BACKEND']
         run = subprocess.run([exe, raw_in, str(W // 2), str(H // 2), raw_out, str(W), str(H), '0.6'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []),
                              capture_output=True, text=True, timeout=60, env=env)
         assert run.returncode == 0, '%s: sharpen-test failed (rc %d): %s' % (aa, run.returncode, run.stderr)
@@ -86,33 +84,33 @@ for aa in (None, 'cmaa2-high', 'smaa-low', 'smaa'):  # the default, two removed 
 
 # Render scale 200 (a 2x source per axis, shown downscaled): the frame budget (7680x4320 px, display.c / AppHost.hostResize) lets sources up to 33 Mpx
 # through, so the pass must take them: 1080p x2, a maximized 3440x1384 window x2 (6880x2768) and 8K (7680x4320 -> 3840x2160), every anti-aliasing level
-# (the Vulkan backend has none). Checked: the pass ends 0 and the output has the asked size (4 bytes per pixel).
+# Checked: the pass ends 0 and the output has the asked size (4 bytes per pixel).
 for (iw, ih, ow, oh) in ((3840, 2160, 1920, 1080), (6880, 2768, 3440, 1384), (7680, 4320, 3840, 2160)):
     with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
         raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(raw_in).write_bytes(Image.frombytes('RGB', (256, 256), os.urandom(256 * 256 * 3)).resize((iw, ih), Image.NEAREST).convert('RGBA').tobytes())
         for aa in ('off', 'smaa-ultra', 'cmaa2-ultra'):
             run = subprocess.run([exe, raw_in, str(iw), str(ih), raw_out, str(ow), str(oh), '0.6'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []),
-                                 capture_output=True, text=True, timeout=120, env=dict(os.environ, APKLAYER_SHARPEN_AA=aa, **({'APKLAYER_SHARPEN_BACKEND': os.environ['SHARPEN_BACKEND']} if os.environ.get('SHARPEN_BACKEND') else {})))
+                                 capture_output=True, text=True, timeout=120, env=dict(os.environ, APKLAYER_SHARPEN_AA=aa))
             assert run.returncode == 0, '%dx%d -> %dx%d %s: sharpen-test failed (rc %d): %s' % (iw, ih, ow, oh, aa, run.returncode, run.stderr)
             assert os.path.getsize(raw_out) == ow * oh * 4, '%dx%d -> %dx%d %s: output of %d bytes' % (iw, ih, ow, oh, aa, os.path.getsize(raw_out))
     print('PASS %dx%d -> %dx%d (render scale 200): every level' % (iw, ih, ow, oh))
 
-# The neural upscaler (sharpen_nn.c, APKLAYER_SHARPEN_NN=1; the network is bridge/native/nn/student.bin): skipped where the GLES backend or ES 3.1 compute is missing (the pass then
-# runs FSR 1 and says "neural upscaler unavailable"). At the render scales 75, 60, 50 and 40 % it must give a picture at least as close to the original as FSR 1's (0.3 dB slack) and
+# The neural upscaler (sharpen_nn.c, APKLAYER_SHARPEN_NN=1; the network is bridge/native/nn/student.bin): skipped where ES 3.1 compute is missing (the pass then
+# runs FSR 1 and says "neural upscaler unavailable"). At the render scales 75, 60, 50, 40 and 30 % it must give a picture at least as close to the original as FSR 1's (0.3 dB slack) and
 # at least as sharp as bilinear.
 weights = ROOT / 'bridge/native/nn/student.bin'
-if os.environ.get('SHARPEN_BACKEND') == 'vulkan' or not weights.exists():
-    print('SKIP neural: %s' % ('Vulkan backend' if os.environ.get('SHARPEN_BACKEND') == 'vulkan' else 'no weights file'))
+if not weights.exists():
+    print('SKIP neural: no weights file')
 else:
-    for pct in (75, 60, 50, 40):
+    for pct in (75, 60, 50, 40, 30):
         sm = ref.resize((round(W * pct / 100), round(H * pct / 100)), Image.BOX); res = {}
         for name, extra in (('fsr1', {}), ('neural', {'APKLAYER_SHARPEN_NN': '1', 'APKLAYER_NN_WEIGHTS': str(weights)})):
             with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
                 raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
                 Path(raw_in).write_bytes(sm.convert('RGBA').tobytes())
                 run = subprocess.run([exe, raw_in, str(sm.width), str(sm.height), raw_out, str(W), str(H), '0.8706'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []),
-                                     capture_output=True, text=True, timeout=120, env=dict(os.environ, APKLAYER_SHARPEN_AA='off', APKLAYER_SHARPEN_BACKEND='gles', **extra))
+                                     capture_output=True, text=True, timeout=120, env=dict(os.environ, APKLAYER_SHARPEN_AA='off', **extra))
                 assert run.returncode == 0, 'neural %d%%: sharpen-test failed (rc %d): %s' % (pct, run.returncode, run.stderr)
                 if name == 'neural' and 'neural upscaler unavailable' in run.stderr:
                     print('SKIP neural: unavailable here (%s)' % run.stderr.strip().splitlines()[-1]); break

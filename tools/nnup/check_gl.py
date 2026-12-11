@@ -12,7 +12,7 @@ f = [x for x in f if min(Image.open(x).size) >= 400][-1]; im = Image.open(f).con
 small = hr.resize((round(W * s), round(H * s)), Image.BOX)
 with tempfile.TemporaryDirectory() as t:
     Path(t + '/i.raw').write_bytes(small.convert('RGBA').tobytes())
-    e = dict(os.environ, APKLAYER_SHARPEN_NN='1', APKLAYER_NN_WEIGHTS=wbin, APKLAYER_SHARPEN_BACKEND='gles')
+    e = dict(os.environ, APKLAYER_SHARPEN_NN='1', APKLAYER_NN_WEIGHTS=wbin)
     args = [exe, t + '/i.raw', str(small.width), str(small.height), t + '/o.raw', str(W), str(H), '0.8706'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else [])
     t0 = time.time(); r = subprocess.run(args, capture_output=True, text=True, env=e, timeout=120); dt = time.time() - t0
     print(r.stderr.strip()[-400:])

@@ -11,7 +11,7 @@ filter change (EASU/RCAS, AA, shader edits) is judged with it: run before, run a
     python3 tests/vm/evalfilter.py --filter 'fsr1-noaa:APKLAYER_SHARPEN_AA=off' --scales 60 --only text_small,text_large
     python3 tests/vm/evalfilter.py --save /tmp/x          # ref.png and every output as PNG, to look at
 
-Options: `--filter label[:ENV=VAL,...]` (repeatable; the environment of the pass: `APKLAYER_SHARPEN_AA=off` (a test knob: the shell always runs CMAA2 ultra; `APKLAYER_SHARPEN_AA=smaa` forces the SMAA ultra fallback), `APKLAYER_SHARPEN_BACKEND` gles|vulkan), `--sharp` (the RCAS constant exp2(-stops): 0.8706 = the default 0.2 stops), `--scales`, `--only`, `--check` (exit 1 if the first
+Options: `--filter label[:ENV=VAL,...]` (repeatable; the environment of the pass: `APKLAYER_SHARPEN_AA=off` (a test knob: the shell always runs CMAA2 ultra; `APKLAYER_SHARPEN_AA=smaa` forces the SMAA ultra fallback)), `--sharp` (the RCAS constant exp2(-stops): 0.8706 = the default 0.2 stops), `--scales`, `--only`, `--check` (exit 1 if the first
 filter is below bilinear on PSNR/SSIM of the smooth and 3D scores; group `evalfilter`). It skips (exit 0) without a render node or the binary; on NVIDIA
 it retries with the block-linear modifier (`SHARPEN_MODIFIER` overrides). `tests/vm/sharpen.py` stays the quick pass/fail smoke test.
 
