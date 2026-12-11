@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-11: Render scale down to 30 % for every filter; PLAN cleaned (owner)
+- The render scale's minimum is 30 % for every render filter (FSR 1, neural, off); it was 65 for FSR 1 and 40 for neural. Changed together: `apklayer settings` validation (cli/manage.cpp), the launch clamp (cli/run.cpp reads a lower value as 30), the display sink (display.c) and the Java host (AppHost.readRenderScale), the manager's slider minimum (manager/src/main.cpp, backend.slint), help texts and docs/PATCHES.md. The neural path's final resample already handles enlargement (f < 1) and FSR 1's EASU takes any ratio, so no filter code changed.
+- NOT tested: no build (the local `b/` fails to regenerate on clock skew, unrelated) beyond a syntax check of cli/run.cpp, no VM run (render-scale, sharpen groups), no look at 30 % in a real window (in docs/PLAN.md as a human check).
+- docs/PLAN.md: finished parts removed (round 3 release, YouTube Litho fix, PGR download stall fix, Endfield tile findings condensed), the render-filter items gathered from "Notifications on the phones" into a new "Render filter and render scale" section with the stale minimums (60/65/40) dropped, the trailing berberis items moved to "Native bridge".
+
 ## 2026-12-11: Release v0.5.16 (owner: "sure do those things" after the release prep plan)
 - AMD/Intel rounds 2-3 (CHANGELOG 2026-12-10: GPU priority, tiled GLES windows, wider single-layer copy, hardware VP9, AMD DCC buffers end to end, ASTC into BC3) and the shared second graphics queue (HWUI skiavk on RADV and other one-queue families; cost measured as none, 2026-12-11).
 - Runtime bundle 0.5.16 from prebuilts 61a2072b (tag `prebuilts-v0.5.16`; on 86ff5fa: vulkan.apklayer of main 7f501187 for both CPUs). The bundle must be 0.5.16 or later: the host library turns DCC on by default on AMD, and an older composer shows no frames then. Lock rows updated by hand (tree-files-lock.py reads the VM and OrbStack, both gone); Nix pin set with NAR hashes computed from the git checkout (the method gives c0edabd6's pinned hashes exactly). No install-path file changed since 0.5.15 (tools/release, debian, instrumented meson, cli/layout).

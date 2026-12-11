@@ -322,7 +322,7 @@ private:
     void showResolution(int preview = -1) {
         auto [w, h] = windowPx_[current_];
         int pct = preview > 0 ? preview : appScales_[current_].empty() ? 100 : std::atoi(appScales_[current_].c_str());
-        int minPct = appFilters_[current_] == "neural" ? 40 : 65;  // the minimum: 65 (FSR 1; the run reads a lower value as 65), 40 with the neural filter
+        int minPct = 30;  // the minimum for every filter (the run reads a lower value as 30)
         ui_->global<Backend>().set_render_scale_min((float)minPct);
         pct = std::max(pct, minPct);
         if (preview <= 0) ui_->global<Backend>().set_app_render_scale_pct(pct);

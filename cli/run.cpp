@@ -298,11 +298,10 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
             if (chosen != "off" && chosen != "neural") chosen = "sharp";  // FSR 1 or off: an empty value and the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
-            {  // the render scale below 65 is for the neural filter only (the minimum is 40, the network upscales exactly 2x at 50): FSR 1 reads it as 65
+            {  // the render scale's minimum is 30 for every filter (FSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;
                 int pct = rs.empty() ? 100 : std::atoi(rs.c_str());
-                if (chosen != "neural" && pct < 65) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = "65";
-                else if (pct < 40) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = "40";
+                if (pct > 0 && pct < 30) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = "30";
             }
         }
         sink.argv = {l.btload(), l.androidLibs, "libapklayer_vdisplay.so", "--main", title, std::to_string(self), getenvOr("APKLAYER_DISPLAY_WIDTH", "720"), getenvOr("APKLAYER_DISPLAY_HEIGHT", "1280")};
