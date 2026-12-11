@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-11: Frame generation drawn ahead: fewer late pictures (mp100)
+- Measured on mp100 (Endfield 30 fps, framegen max, the 120 Hz streaming display, this shell over 0.5.16): drawn ahead gave 115-117 pictures/s in steady stretches (before: ~90 one at a time), but 40-90 pictures a 10 s were late. An `APKLAYER_FRAMEGEN_AHEAD=1` comparison did not take: the shell is the session's and keeps the environment it started with (restart it first).
+- `framegen.c` `revalidate`: the pictures of the next two refreshes stay queued while their pair holds (only their t moved). Every small shift of the timeline redrew the queue, the dropped draws still ran on the GPU and the redrawn picture waited behind them: 286 late pictures / 10 s with the margin below, 56 with this, largest gap 33.1 -> 16.6 ms, 117.5 pictures/s, interval sd 1.30 ms. The pacing line counts "redrawn" pictures (~270 / 10 s further out: GPU spent, no late pictures).
+- `framegen_clock.c` margin: at least a pair's first picture's time from submit to done plus two mean deviations (3.8-4.4 ms, dev 0.6-1.9 on mp100: margin ~8.6 ms instead of ~4.5, ~4 ms more latency); `APKLAYER_FRAMEGEN_LATMARGIN=0` turns it off. Whether it is needed beside the revalidate fix is unmeasured: the A/B run found the session locked (no frame callbacks, 1 picture/s).
+
 ## 2026-12-11: Release v0.5.17 (owner: "push it, make a release")
 - Package only: frame generation draws a pair's pictures ahead (8dc37e9e), the render filter's Vulkan backend removed and the neural upscaler in fp16 with RCAS, fine-tuned on game frames (3bdd217b), the render scale down to 30 % for every filter (2a48bf05).
 - Runtime unchanged: `tools/release/versions` keeps runtime=0.5.16; `prebuilts-v0.5.17` tags the same prebuilts commit 61a2072b (check-runtime.py accepts a runtime released again from its own commit). Nothing in the runtime bundle, setup-runtime.sh or the instrumentation changed, so the release path check of 0.5.16 (mp100) still holds.

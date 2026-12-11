@@ -95,6 +95,7 @@ static void pic_done(struct fgwin *fg, struct fgpic *p)
 {
     if (p->fence >= 0) { sharpen_win_ep_del(p->fence); close(p->fence); p->fence = -1; }
     p->ready = 1;
+    if (p->first) fgc_lat_measure(fg, (double)(fgc_mono_us() - p->us));
     double cost = fg->s ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
                                                           * 0.5 ms of work read as 4-26 ms) */
     if (cost >= 0) { fgc_gpu_measure(fg, cost); fg->gpu_none = 0; }
@@ -221,7 +222,8 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     }
     fg->slot_misses = 0;
     struct fgpic *q = &fg->q[fg->nq++];
-    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us() };
+    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb) };
+    fg->dpa = p->a; fg->dpb = p->b;
     if (fence >= 0) sharpen_win_ep_add(fence);
     return 0;
 }
@@ -348,7 +350,10 @@ static void revalidate(struct fgwin *fg, long long now)
         struct fgpic *q = &fg->q[i];
         if (q->idx < idx0) continue;                       /* due already: commit_due decides */
         struct pick p = pick_at(fg, disp0 + (double)(q->idx - idx0) * per, fg->margin_s);
-        if (p.a != q->a || p.b != q->b || fabs(p.t - q->t) > 0.0625) { drop_from(fg, i); return; }
+        /* the next two refreshes keep their pictures while the pair holds: a dropped draw still runs on the GPU, and the new one would wait behind it
+         * and miss its refresh (mp100, Endfield: late pictures 40 -> 286 / 10 s when every small shift of the timeline redrew the queue) */
+        int near = q->idx < idx0 + 2;
+        if (p.a != q->a || p.b != q->b || (!near && fabs(p.t - q->t) > 0.0625)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
     }
 }
 
@@ -386,7 +391,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced, drawn ahead)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }

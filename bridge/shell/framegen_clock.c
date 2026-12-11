@@ -106,7 +106,13 @@ void fgc_track(struct fgwin *fg, long long now)
 double fgc_margin_us(struct fgwin *fg, double per)
 {
     double cap = fmin(2.0 * per, fg->app_us > 0 ? 0.6 * fg->app_us : per);
-    double tgt = fmin(cap, fmax(500.0, 4.0 * fg->jit_us + 1000.0));
+    double tgt = fmax(500.0, 4.0 * fg->jit_us + 1000.0);
+    /* and long enough for a new pair's first picture to be drawn before its refresh (drawn when the frame arrives; it waits behind the app's GPU work:
+     * Endfield on mp100 missed ~4 refreshes a second with the arrival margin alone). APKLAYER_FRAMEGEN_LATMARGIN=0: the arrivals alone */
+    static int latm = -1;
+    if (latm < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_LATMARGIN"); latm = !(e && !strcmp(e, "0")); }
+    if (latm && fg->lat_us > 0) tgt = fmax(tgt, fg->lat_us + 2.0 * fg->lat_dev + 500.0);
+    tgt = fmin(cap, tgt);
     fg->margin_s = fg->margin_s <= 0 ? tgt : fg->margin_s + (tgt - fg->margin_s) * (tgt > fg->margin_s ? 0.3 : 0.03);
     return fg->margin_s;
 }
@@ -123,6 +129,14 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx)
 }
 
 /* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */
+void fgc_lat_measure(struct fgwin *fg, double us)
+{
+    if (us <= 0 || us > 50000) return;  /* a hung GPU's second is no sample */
+    if (fg->lat_us <= 0) { fg->lat_us = us; fg->lat_dev = us / 4; return; }
+    fg->lat_dev = 0.9 * fg->lat_dev + 0.1 * fabs(us - fg->lat_us);
+    fg->lat_us = 0.9 * fg->lat_us + 0.1 * us;
+}
+
 void fgc_gpu_measure(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
@@ -163,10 +177,10 @@ void fgc_stats_picture(struct fgwin *fg, long long now)
     if (now - fg->st_t0 < 10000000) return;
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
-    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, "
-            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, drawn %d ahead, %s%d\n",
-            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, avg, sd, fg->st_max,
-            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->depth, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
-    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
+    fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, "
+            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %s%d\n",
+            fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, avg, sd, fg->st_max,
+            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
+    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 #endif

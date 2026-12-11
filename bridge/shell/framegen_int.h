@@ -21,6 +21,7 @@ struct fgpic {
     int slot, fresh, fence, a, b, ready;
     double t;
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
+    int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
 };
 
 struct fgwin {
@@ -50,6 +51,8 @@ struct fgwin {
     double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
     int per_said;
     double gpu_us;            /* EWMA of a picture's GPU time, for the pacing line */
+    double lat_us, lat_dev;   /* a pair's first picture, submit to done (the wait behind the app's GPU work included): mean and mean deviation */
+    int dpa, dpb;             /* the pair of the last picture drawn */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
     int nq;
@@ -61,7 +64,7 @@ struct fgwin {
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
-    long st_app, st_draw, st_repeat, st_hold, st_miss;
+    long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw;
     double st_sum, st_sum2, st_max;
 };
 
@@ -75,6 +78,7 @@ double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh *
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
 double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
 void fgc_gpu_measure(struct fgwin *fg, double us);
+void fgc_lat_measure(struct fgwin *fg, double us);            /* a pair's first picture, submit to done */
 void fgc_stats_picture(struct fgwin *fg, long long now);     /* a new picture went on screen */
 #endif
 #endif
