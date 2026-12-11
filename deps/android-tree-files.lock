@@ -492,7 +492,7 @@ a8112d99506cc49abd14ecea06698a95519acc810a3a613ebfd918945dc720a6 85432 android-a
 eb4063fce9b7978113485387f3c8bc760e339a17775dc6e45edafcf1ba7cf9a5 35656 android-arm64/lib64/shared-file-region-aidl-cpp.so out/target/product/generic_arm64/system/lib64/shared-file-region-aidl-cpp.so same
 cd893ebca26bcc1ea833fefcd4fe71701f8003b2aaa8217ee84873dedb08e01b 101896 android-arm64/lib64/spatializer-aidl-cpp.so out/target/product/generic_arm64/system/lib64/spatializer-aidl-cpp.so patched
 12d8ab9631d7d0d958c21ba8cfa000142e8f06d34b40ee88aa5446d2f96f201a 51872 android-arm64/lib64/volumegroupcallback-aidl-cpp.so out/target/product/generic_arm64/system/lib64/volumegroupcallback-aidl-cpp.so same
-546d0ef6ce4f54d58fe76ded26cca0e9d33f2601fff7944f9a6db0a9a066327d 1120648 android-arm64/lib64/vulkan.apklayer.so out/soong/.intermediates/vendor/apklayer/hals/graphics/vulkan/vulkan.apklayer/android_arm64_armv8-a_shared/vulkan.apklayer.so apklayer
+152101587a29f8a71d45d054a74f48dec1716e28c55728f3622372a97a04f18b 1137416 android-arm64/lib64/vulkan.apklayer.so out/soong/.intermediates/vendor/apklayer/hals/graphics/vulkan/vulkan.apklayer/android_arm64_armv8-a_shared/vulkan.apklayer.so apklayer
 462cc40ec0aebe6433e1654fb171c8843df6f9bde0d420c5d16ea94765b34dec 6148 arm64-native/android-root/.DS_Store bridge/native/android-root/.DS_Store apklayer
 2f380f4a3d05a8d90c2106f50da75064e9ce57a598599dc5404f8f69a0223aa9 120 arm64-native/android-root/._.DS_Store (staged from the tree's build outputs, see CHANGELOG.md) same
 41a711319e141ef185031258e1757ebdf250bb5803fc60ad50e966ebfd35df1e 1619 arm64-native/android-root/apex/com.android.i18n/etc/aconfig_flags.pb (staged from the tree's build outputs, see CHANGELOG.md) same
