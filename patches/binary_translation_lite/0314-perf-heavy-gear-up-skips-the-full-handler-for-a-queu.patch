@@ -1,0 +1,428 @@
+From 597143a53220ceb242d73be3b19ec4532fd3d151 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:17:08 +0100
+Subject: [PATCH 314/317] perf: heavy: gear-up skips the full handler for a
+ queued region; keep a longer lite candidate
+
+A region queued or compiling on the gear-up worker trips its counter
+again every threshold's worth of runs (Submit re-arms it to 0). Each trip
+ran the whole threshold handler (tiering policy, predictors, tier memory,
+hot list, Submit's queue scan) under several mutexes only to find the job
+queued. bg_gearup now keeps a lock-free pending set (256 atomic slots,
+8-slot probe window, written under the queue lock: set at enqueue,
+cleared when Process ends and when TakeNext drops a job as cold or
+stale). The handler checks it first: a pending pc only re-arms its
+counter and counts the re-trip (merged into the job's queue score).
+Advisory: a pc missing from the set takes the old path. Not trusted when
+the worker is unusable (fork child, off).
+Switch: BERBERIS_BG_PENDING_FAST=off (berberis.bg_pending_fast=off).
+
+The cost-model gear-up compared heavy and lite only when both candidates
+ended at the same pc. When lite spanned further (it follows a forward B,
+0113, where the heavy frontend ends the region) and the region had >= 20
+insns, the length rule installed the shorter heavy region, adding a
+region boundary on a hot non-loop path. The complete lite candidate that
+covers the heavy range is now kept (settled lite, HeavyKind kCostLite,
+new GEARUP_COST lite_longer counter).
+Switch: BERBERIS_GEARUP_LITE_LONGER=off (berberis.gearup_lite_longer=off).
+
+Tests: bg_gearup_test (pending set while queued, cleared after compile,
+failed compile, stale and cold drops; NoteRetrip raises the place; not
+pending while disabled); translator_x86_64_test (forward B over a cold
+nop: lite kept with the switch on, heavy with it off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/arm64/bg_gearup.cc              | 87 ++++++++++++++++++++++++-
+ runtime/arm64/bg_gearup.h               |  9 +++
+ runtime/arm64/bg_gearup_test.cc         | 66 +++++++++++++++++++
+ runtime/arm64/translator_x86_64.cc      | 44 ++++++++++++-
+ runtime/arm64/translator_x86_64_test.cc | 33 ++++++++++
+ 5 files changed, 234 insertions(+), 5 deletions(-)
+
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index 5f87bd79..b5c3a5b1 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -34,6 +34,7 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstdio>
+@@ -162,6 +163,53 @@ bool PinOn() {
+ 
+ bool Usable() { return g_enabled.load(std::memory_order_relaxed) && !g_dead.load(std::memory_order_relaxed); }
+ 
++// Pending set: the pcs queued or in flight, readable without st->mu (IsPending, NoteRetrip on the guest thread). Advisory only: a pc missing
++// from it (window full) takes the old path through Submit. Written under st->mu only: set at enqueue, cleared when the job ends (Process done,
++// or dropped by TakeNext as cold or stale). Each pc lives in one of kPendingProbe slots after its hash; lookups scan the whole window (a clear
++// leaves a hole, so they cannot stop at an empty slot). `trips` counts the re-trips NoteRetrip saw (merged into the job's score in TakeNext).
++constexpr size_t kPendingSlots = 256;
++constexpr size_t kPendingProbe = 8;
++struct PendingSlot {
++  std::atomic<GuestAddr> pc{0};
++  std::atomic<uint32_t> trips{0};
++};
++PendingSlot g_pending[kPendingSlots];
++std::atomic<int> g_pending_fast_override{-1};  // tests
++
++size_t PendingHash(GuestAddr pc) { return static_cast<size_t>((pc >> 2) * 0x9E3779B97F4A7C15ull >> 56) % kPendingSlots; }
++
++PendingSlot* FindPending(GuestAddr pc) {
++  if (pc == 0) return nullptr;
++  const size_t h = PendingHash(pc);
++  for (size_t i = 0; i < kPendingProbe; i++) {
++    PendingSlot& slot = g_pending[(h + i) % kPendingSlots];
++    if (slot.pc.load(std::memory_order_acquire) == pc) return &slot;
++  }
++  return nullptr;
++}
++
++void SetPendingLocked(GuestAddr pc) {  // st->mu held
++  if (pc == 0 || FindPending(pc) != nullptr) return;
++  const size_t h = PendingHash(pc);
++  for (size_t i = 0; i < kPendingProbe; i++) {
++    PendingSlot& slot = g_pending[(h + i) % kPendingSlots];
++    if (slot.pc.load(std::memory_order_relaxed) == 0) {
++      slot.trips.store(0, std::memory_order_relaxed);
++      slot.pc.store(pc, std::memory_order_release);
++      return;
++    }
++  }
++}
++
++void ClearPendingLocked(GuestAddr pc) {  // st->mu held
++  if (PendingSlot* slot = FindPending(pc)) slot->pc.store(0, std::memory_order_release);
++}
++
++uint32_t PendingTrips(GuestAddr pc) {
++  PendingSlot* slot = FindPending(pc);
++  return slot != nullptr ? slot->trips.load(std::memory_order_relaxed) : 0;
++}
++
+ bool Contains(State* st, GuestAddr pc) {
+   if (st->running_pc == pc) return true;
+   for (size_t i = 0; i < st->count; i++) {
+@@ -242,7 +290,8 @@ bool TakeNext(State* st, std::unique_lock<std::mutex>& lock, Job* out) {
+       best_drop = best_stale = true;
+       break;
+     }
+-    const uint64_t score = (static_cast<uint64_t>(snapshot[i].trips) << 32) | info.counter;
++    const uint64_t trips = std::min<uint64_t>(uint64_t{snapshot[i].trips} + PendingTrips(snapshot[i].pc), UINT32_MAX);  // + the fast-path re-trips
++    const uint64_t score = (trips << 32) | info.counter;
+     if (best == n || score > best_score) {  // ties keep the older job
+       best = i;
+       best_score = score;
+@@ -255,6 +304,7 @@ bool TakeNext(State* st, std::unique_lock<std::mutex>& lock, Job* out) {
+   remove_at(best);
+   if (best_drop) {
+     (best_stale ? g_stale_dropped : g_cold_dropped).fetch_add(1, std::memory_order_relaxed);
++    ClearPendingLocked(out->pc);  // dropped without a compile: no longer pending
+     return false;
+   }
+   return true;
+@@ -327,6 +377,7 @@ void* WorkerMain(void*) {
+     lock.unlock();
+     Process(job);
+     lock.lock();
++    ClearPendingLocked(job.pc);
+     st->running_pc = 0;
+     st->busy = false;
+     st->cv.notify_all();
+@@ -403,6 +454,7 @@ bool SubmitJob(GuestAddr pc, bool settle, bool no_record) {
+       }
+       st->queue[(st->head + st->count) % kQueueCap] = {pc, lite_code, 0, telemetry::NowNs(), settle, no_record};
+       st->count++;
++      SetPendingLocked(pc);
+       if (st->count > g_queue_max.load(std::memory_order_relaxed)) g_queue_max.store(st->count, std::memory_order_relaxed);
+       st->cv.notify_all();
+       return true;
+@@ -418,6 +470,27 @@ bool SubmitJob(GuestAddr pc, bool settle, bool no_record) {
+ 
+ bool Submit(GuestAddr pc) { return SubmitJob(pc, false, false); }
+ 
++bool PendingFastEnabled() {
++  const int forced = g_pending_fast_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_BG_PENDING_FAST", "berberis.bg_pending_fast");
++    const char* s = config.get();
++    return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++  }();
++  return on;
++}
++
++bool IsPending(GuestAddr pc) { return Usable() && FindPending(pc) != nullptr; }
++
++void NoteRetrip(GuestAddr pc) {
++  if (PendingSlot* slot = FindPending(pc)) {
++    if (slot->trips.load(std::memory_order_relaxed) < UINT32_MAX) slot->trips.fetch_add(1, std::memory_order_relaxed);
++  }
++}
++
++void SetPendingFastForTesting(int on) { g_pending_fast_override.store(on, std::memory_order_relaxed); }
++
+ void InitSettle(SettleFn settle, PublishedFn published) {
+   if (!ConfigOn()) return;
+   g_settle = settle;
+@@ -448,7 +521,11 @@ size_t DrainForTesting() {
+       if (st->count == 0) return n;
+       compile = TakeNext(st, lock, &job);
+     }
+-    if (compile) Process(job);
++    if (compile) {
++      Process(job);
++      std::lock_guard<std::mutex> lock(st->mu);
++      ClearPendingLocked(job.pc);
++    }
+     n++;
+   }
+ }
+@@ -465,7 +542,11 @@ std::vector<GuestAddr> DrainOrderForTesting() {  // apklayer patch (heavycost):
+       compile = TakeNext(st, lock, &job);
+     }
+     order.push_back(compile ? job.pc : (job.pc | 1));
+-    if (compile) Process(job);
++    if (compile) {
++      Process(job);
++      std::lock_guard<std::mutex> lock(st->mu);
++      ClearPendingLocked(job.pc);
++    }
+   }
+ }
+ 
+diff --git a/runtime/arm64/bg_gearup.h b/runtime/arm64/bg_gearup.h
+index 23f72fb5..aa62076d 100644
+--- a/runtime/arm64/bg_gearup.h
++++ b/runtime/arm64/bg_gearup.h
+@@ -54,6 +54,15 @@ bool SubmitSettle(GuestAddr pc, bool no_record);
+ // fork child, not a lite region): the caller compiles synchronously as before.
+ bool Submit(GuestAddr pc);
+ 
++// Lock-free pending check (the counter-threshold handler's fast path): true while pc is queued or in flight (advisory: a full probe window
++// gives false, the caller then takes the full path). A queued region that trips again only re-arms its counter and calls NoteRetrip (counts
++// the trip for the queue order, see Prio::kHot) instead of running the tiering policy, the predictors and Submit under their mutexes.
++// BERBERIS_BG_PENDING_FAST=off (berberis.bg_pending_fast=off): the handler runs in full on every trip as before.
++[[nodiscard]] bool PendingFastEnabled();
++[[nodiscard]] bool IsPending(GuestAddr pc);
++void NoteRetrip(GuestAddr pc);
++void SetPendingFastForTesting(int on);  // -1 = config, 0 = off, 1 = on
++
+ // Tests: process the queue on the calling thread, without a worker thread.
+ size_t DrainForTesting();
+ // apklayer patch (heavycost): the pcs in the order the queued jobs are taken (a job dropped as stale/cold is listed with bit 0 set and not compiled); prio 0 = off (FIFO), 1 = hot, 2 = cold.
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index f7cc8204..943c603c 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -239,6 +239,72 @@ TEST(BgGearUp, ColdAndStaleJobsAreDroppedWithoutCompile) {
+   EXPECT_EQ(bg_gearup::DrainOrderForTesting().size(), 1u);
+ }
+ 
++// Pending set (BERBERIS_BG_PENDING_FAST): a queued or in-flight pc is visible without the queue lock, and every way a job ends clears it.
++TEST(BgGearUp, PendingWhileQueuedClearedWhenDone) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7100'1200;
++  MakeLite(kPc, 64);
++  EXPECT_FALSE(bg_gearup::IsPending(kPc));
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  EXPECT_TRUE(bg_gearup::IsPending(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);  // compiled and published
++  EXPECT_FALSE(bg_gearup::IsPending(kPc));
++}
++
++TEST(BgGearUp, PendingClearedOnFailedCompileAndDrops) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileFail);
++  constexpr GuestAddr kFail = 0x7100'1300, kGone = 0x7100'1400, kCold = 0x7100'1500;
++  MakeLite(kFail, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kFail));
++  EXPECT_TRUE(bg_gearup::IsPending(kFail));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);  // refused
++  EXPECT_FALSE(bg_gearup::IsPending(kFail));
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  MakeLite(kGone, 64);
++  MakeLite(kCold, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kGone));
++  ASSERT_TRUE(bg_gearup::Submit(kCold));
++  TranslationCache::GetInstance()->InvalidateGuestRange(kGone, kGone + 4);
++  bg_gearup::SetPrioForTesting(2, 1);
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 2u);
++  EXPECT_EQ(order[0], kGone | 1);  // stale drop
++  EXPECT_EQ(order[1], kCold | 1);  // cold drop
++  EXPECT_FALSE(bg_gearup::IsPending(kGone));
++  EXPECT_FALSE(bg_gearup::IsPending(kCold));
++  bg_gearup::SetPrioForTesting(1, 1);
++}
++
++TEST(BgGearUp, NoteRetripRaisesThePlace) {  // the fast path's re-trip counts like a second Submit
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kA = 0x7100'1600, kB = 0x7100'1700;
++  GuestCodeEntry* ea = MakeLite(kA, 64);
++  GuestCodeEntry* eb = MakeLite(kB, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kA));
++  ASSERT_TRUE(bg_gearup::Submit(kB));
++  ea->invocation_counter = 3;
++  eb->invocation_counter = 900;
++  bg_gearup::NoteRetrip(kA);
++  bg_gearup::NoteRetrip(0x7100'1800);  // not pending: ignored
++  const auto order = bg_gearup::DrainOrderForTesting();
++  ASSERT_EQ(order.size(), 2u);
++  EXPECT_EQ(order[0], kA);
++  EXPECT_EQ(order[1], kB);
++}
++
++TEST(BgGearUp, NotPendingWhenOff) {
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  constexpr GuestAddr kPc = 0x7100'1900;
++  MakeLite(kPc, 64);
++  ASSERT_TRUE(bg_gearup::Submit(kPc));
++  bg_gearup::SetEnabledForTesting(false, 4096, FakeCompileOk);  // fork child / disabled: the set is not trusted
++  EXPECT_FALSE(bg_gearup::IsPending(kPc));
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  EXPECT_TRUE(bg_gearup::IsPending(kPc));
++  EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++  EXPECT_FALSE(bg_gearup::IsPending(kPc));
++}
++
+ // apklayer patch (0293): a settle is a job too; the worker runs the settle step with the no_record flag and reports the publication.
+ constexpr HostCodeAddr kSettledCode = 0x33330000;
+ bool g_settle_no_record = false;
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 6d178f4c..f620922b 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -405,10 +405,28 @@ struct GearUpCostStats {
+   std::atomic<uint64_t> selected_lite{0};
+   std::atomic<uint64_t> promoted_short{0};
+   std::atomic<uint64_t> declined_long{0};
++  std::atomic<uint64_t> lite_longer{0};  // the lite candidate spanned further than the heavy region: lite kept (BERBERIS_GEARUP_LITE_LONGER)
+ };
+ // Keep debugger-readable counters in production builds where TRACE is disabled.
+ [[gnu::used, gnu::retain]] GearUpCostStats g_gearup_cost_stats;
+ 
++// The cost-model gear-up keeps a complete lite candidate that spans further than the heavy region (lite followed a forward B, 0113, where the
++// heavy frontend ends the region) instead of installing the shorter heavy region, which would add a region boundary on a hot path.
++// BERBERIS_GEARUP_LITE_LONGER=off (berberis.gearup_lite_longer=off): the length rule installs heavy as before.
++static std::atomic<int> g_gearup_lite_longer_override{-1};  // tests
++static bool GearUpLiteLongerEnabled() {
++  const int forced = g_gearup_lite_longer_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_GEARUP_LITE_LONGER", "berberis.gearup_lite_longer");
++    const char* v = config.get();
++    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++  }();
++  return on;
++}
++// Exported for testing only (translator_x86_64_test.cc): -1 = config, 0 = off, 1 = on.
++void SetGearUpLiteLongerForTesting(int on) { g_gearup_lite_longer_override.store(on, std::memory_order_relaxed); }
++
+ bool UseGearUpCostModel() {
+   static const bool enabled = []() {
+     static ConfigStr config("BERBERIS_GEARUP_POLICY", "berberis.gearup_policy");
+@@ -592,6 +610,20 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+         settle_lite(size);  // apklayer patch (0162)
+         return {true, piece, lite_size, kLiteTranslated};
+       }
++      // The lite candidate covers the heavy region and more (heavy stopped where lite went on): keep it, settled, rather than install
++      // a shorter heavy region that ends the hot path early. BERBERIS_GEARUP_LITE_LONGER=off: the length rule below decides as before.
++      if (lite_success && lite_cost.valid && lite_stop > stop_pc && GearUpLiteLongerEnabled()) {
++        size_t lite_size = lite_stop - pc;
++        auto piece = InstallTimed(&lite_code, pc, lite_size, "lite_hot");
++        g_heavy_kind = heavy_predict::HeavyKind::kCostLite;
++        if (piece.code == kNullHostCodeAddr) {
++          g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
++          return {false, {}, 0, {}};
++        }
++        g_gearup_cost_stats.lite_longer.fetch_add(1, std::memory_order_relaxed);
++        settle_lite(lite_size);
++        return {true, piece, lite_size, kLiteTranslated};
++      }
+     }
+   }
+   // Apply the length fallback only to regions without a captured loop. Loop
+@@ -694,9 +726,10 @@ static bool GearUpTranslateEx(GuestAddr pc, bool skip_heavy, HostCodePiece* piec
+     if (tiering::StatsEnabled()) {
+       atexit([]() {
+         auto ld = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+-        fprintf(stderr, "GEARUP_COST: attempts=%llu comparable=%llu selected_heavy=%llu selected_lite=%llu promoted_short=%llu declined_long=%llu\n",
++        fprintf(stderr, "GEARUP_COST: attempts=%llu comparable=%llu selected_heavy=%llu selected_lite=%llu promoted_short=%llu declined_long=%llu lite_longer=%llu\n",
+                 ld(g_gearup_cost_stats.attempts), ld(g_gearup_cost_stats.comparable), ld(g_gearup_cost_stats.selected_heavy),
+-                ld(g_gearup_cost_stats.selected_lite), ld(g_gearup_cost_stats.promoted_short), ld(g_gearup_cost_stats.declined_long));
++                ld(g_gearup_cost_stats.selected_lite), ld(g_gearup_cost_stats.promoted_short), ld(g_gearup_cost_stats.declined_long),
++                ld(g_gearup_cost_stats.lite_longer));
+       });
+     }
+     return true;
+@@ -1449,6 +1482,13 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+   GuestAddr pc = state->cpu.insn_addr;
++  // The region is already queued or being compiled on the gear-up worker: re-arm and go on (lock-free), instead of running the tiering
++  // policy, the predictors, tier memory and Submit (which would only find it queued) every threshold's worth of runs while it waits.
++  // BERBERIS_BG_PENDING_FAST=off: the full handler as before.
++  if (bg_gearup::PendingFastEnabled() && bg_gearup::IsPending(pc) && TranslationCache::GetInstance()->RearmGearUp(pc, 0)) {
++    bg_gearup::NoteRetrip(pc);
++    return;
++  }
+   bool skip_heavy = false;
+   bool predictor_skip = false;  // apklayer patch (0199)+(0194): a guess, never recorded as a settle verdict
+   if (tiering::Enabled()) {
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 0f2866c7..14dd8b68 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -51,6 +51,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     LiteTranslateParams params = LiteTranslateParams());
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+     GuestAddr pc);
++void SetGearUpLiteLongerForTesting(int on);
+ 
+ namespace {
+ 
+@@ -212,6 +213,38 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLargeSupportedRegion) {
+   EXPECT_EQ(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
++// BERBERIS_GEARUP_LITE_LONGER: the heavy frontend ends the region at an unconditional B, the lite tier follows a forward B (0113) and spans
++// the whole code. Above the length threshold and without a loop, gear-up keeps the longer lite candidate (on) or installs the shorter heavy
++// region (off, the old length rule).
++TEST_F(Arm64RuntimeTranslator, HeavyGearUpKeepsLongerLiteCandidate) {
++  static const uint32_t code[] = {
++      0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,  // add x0, x0, #1
++      0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,  // (x24)
++      0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,
++      0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,
++      0x91000400, 0x91000400, 0x91000400, 0x91000400,
++      0x14000002,  // b .+8 (over the cold nop: heavy ends here)
++      0xd503201f,  // nop (skipped)
++      0x91000400,  // add x0, x0, #1
++      0xd65f03c0,  // ret
++  };
++  ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
++  constexpr size_t kHeavySize = 25 * 4;  // up to and including the B
++
++  SetGearUpLiteLongerForTesting(1);
++  auto [success, piece, guest_size, kind] = HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
++  EXPECT_TRUE(success);
++  EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_GT(guest_size, kHeavySize);
++
++  SetGearUpLiteLongerForTesting(0);
++  auto [success_off, piece_off, guest_size_off, kind_off] = HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
++  EXPECT_TRUE(success_off);
++  EXPECT_EQ(kind_off, GuestCodeEntry::Kind::kHeavyOptimized);
++  EXPECT_EQ(guest_size_off, kHeavySize);
++  SetGearUpLiteLongerForTesting(-1);
++}
++
+ // Runs the installed region at `code` until it dispatches to `stop_pc`. The
+ // caller supplies a ThreadState with a guest thread attached: RunGuestSyscall
+ // disables pending signals on it around the host syscall.
+-- 
+2.34.1
+

@@ -1,0 +1,302 @@
+From d3cead7cbdc918b436bcf0d4d0b199d26ade4d93 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:16:49 +0100
+Subject: [PATCH 311/317] perf: heavy: direct exits are RegionChains chain
+ sites (heavychain)
+
+Heavy Jump::Emit (kJumpWith/WithoutPendingSignalsCheck) and the heavyshadow
+BL exits (call target and continuation) went through EmitDirectDispatch:
+movabs rax,pc; [cmpb/je]; movabs rcx,slot; mov ecx,[rcx]; jmp rcx. Only lite
+exits were chain sites, so lite->heavy was chained but heavy->anything paid
+the slot load and an indirect jump at every exit.
+
+New code_gen_lib EmitChainableDirectDispatch emits lite's chainable exit
+(EmitChainableExit without the fall-through and facts parts):
+movabs rax,pc; [cmpb; je32 exit]; StraddlePad(63,60,1); jmp32 exit;
+MarkChainSite(pc). RegionChains patches the rel32 to the target once it is
+published (PublishGearUp / SetTranslatedAndUnlock already publish heavy code
+as chainable, the install and the publish run on the same thread in both
+the synchronous and the background gear-up, and the code pool's
+ChainSitesFitAt placement applies to any MachineCode). Falls back to the slot
+dispatch when the switch is off, kDisableLinkJumpsBetweenRegions, chaining
+inactive, relocatable/twin code, a high pc, or a target published as
+non-chainable (wrapper). EmitSyscall and kExitGeneratedCode unchanged.
+
+Switch: BERBERIS_HEAVY_CHAIN=off (berberis.heavy_chain=off) restores the
+slot dispatch. Test: heavy_chain_exit_tests.cc (one chain site per exit,
+rel32 inside one line, none with the switch off, smaller code).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/backend/x86_64/code_emit.cc     |  8 +-
+ .../all_to_x86_64/code_gen_lib.cc             | 42 ++++++++
+ .../arm64_to_x86_64/code_gen_lib.cc           | 12 ++-
+ .../berberis/code_gen_lib/code_gen_lib.h      |  8 ++
+ .../heavy_optimizer/arm64/Android.bp          |  2 +
+ .../arm64/heavy_chain_exit_tests.cc           | 95 +++++++++++++++++++
+ 6 files changed, 162 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 40ebd635..621ace3a 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -277,10 +277,14 @@ void Jump::Emit(CodeEmitter* as) const {
+ 
+   switch (kind_) {
+     case Kind::kJumpWithPendingSignalsCheck:
+-      EmitDirectDispatch(as, target_, true);
++      if (!EmitChainableDirectDispatch(as, target_, true)) {  // apklayer patch (heavychain)
++        EmitDirectDispatch(as, target_, true);
++      }
+       break;
+     case Kind::kJumpWithoutPendingSignalsCheck:
+-      EmitDirectDispatch(as, target_, false);
++      if (!EmitChainableDirectDispatch(as, target_, false)) {  // apklayer patch (heavychain)
++        EmitDirectDispatch(as, target_, false);
++      }
+       break;
+     case Kind::kSyscall:
+       EmitSyscall(as, target_);
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 54be97e9..586ca67e 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ 
++#include <atomic>  // apklayer patch (heavychain)
+ #include <bit>
+ #include <cstdint>
+ #include <cstring>  // apklayer patch (r12 hostcall)
+@@ -36,6 +37,7 @@
+ #include "berberis/kernel_api/run_guest_syscall.h"
+ #include "berberis/runtime_primitives/code_pool.h"  // apklayer patch (0185)
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/region_chain.h"  // apklayer patch (heavychain)
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/translation_dense_table.h"  // apklayer patch (0185)
+ #include "berberis/runtime_primitives/wrapper_fast.h"  // apklayer patch (0206)
+@@ -233,6 +235,46 @@ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc) {
+   EmitDirectDispatch(as, pc + 4, /*check_pending_signals=*/true);
+ }
+ 
++// apklayer patch (heavychain): see code_gen_lib.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++namespace {
++std::atomic<int> g_heavy_chain_override{-1};
++}  // namespace
++
++bool HeavyChainEnabled() {
++  const int override_value = g_heavy_chain_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_CHAIN", "berberis.heavy_chain");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyChainOverrideForTesting(int value) {
++  g_heavy_chain_override.store(value, std::memory_order_relaxed);
++}
++
++bool EmitChainableDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals) {
++  // Same conditions as LiteTranslator::EmitChainableExit, plus: the registry is on (else the jmp32 would stay the dispatcher exit for good, slower
++  // than the slot dispatch), and no code-cache / twin translation (their chain sites are lite_reloc_cache's business).
++  if (!HeavyChainEnabled() || IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) || !RegionChains::IsActive() || as->relocatable() ||
++      as->twin() || (pc & 0xffff'0000'0000'0000) != 0 || RegionChains::GetInstance()->IsOtherTarget(pc)) {
++    return false;
++  }
++  // insn_addr is passed between regions in rax (also on the unchained path: the jmp32 starts as the dispatcher exit).
++  as->Movq(as->rax, pc);
++  if (check_pending_signals) {
++    as->Cmpb({.base = x86_64::Assembler::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))},
++             kPendingSignalsPresent);
++    as->Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
++  }
++  // the rel32 (after the 0xe9 opcode) must not cross a 64-byte line (ExecRegion::PatchU32)
++  as->StraddlePad(63, 60, 1);
++  as->Jmp32(kEntryExitGeneratedCode);
++  as->MarkChainSite(pc);
++  return true;
++}
++
+ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals) {
+   // insn_addr is passed between regions in rax.
+   as->Movq(as->rax, pc);
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index 3721d35f..5d0c43c0 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -112,7 +112,9 @@ void EmitShadowCallImpl(x86_64::Assembler* as, GuestAddr return_pc, ExitFn emit_
+   as->Movq({.base = as->rsp}, as->rax);
+   as->Call(*body);
+   as->Movq(as->rsp, {.base = A::rbp, .disp = hsp});
+-  EmitDirectDispatch(as, return_pc, /* check_pending_signals */ false);
++  if (!EmitChainableDirectDispatch(as, return_pc, /* check_pending_signals */ false)) {  // apklayer patch (heavychain)
++    EmitDirectDispatch(as, return_pc, /* check_pending_signals */ false);
++  }
+   as->Bind(body);
+   as->Movq(as->rsp, {.base = A::rbp, .disp = hsp});
+   as->Bind(plain);
+@@ -152,10 +154,14 @@ void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ 
+ void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr return_pc, bool check_pending_signals) {
+   if (!ShadowUsable(as)) {
+-    EmitDirectDispatch(as, target, check_pending_signals);
++    EmitDirectDispatch(as, target, check_pending_signals);  // relocatable / twin: never a chain site
+     return;
+   }
+-  EmitShadowCallImpl(as, return_pc, [&]() { EmitDirectDispatch(as, target, check_pending_signals); });
++  EmitShadowCallImpl(as, return_pc, [&]() {
++    if (!EmitChainableDirectDispatch(as, target, check_pending_signals)) {  // apklayer patch (heavychain)
++      EmitDirectDispatch(as, target, check_pending_signals);
++    }
++  });
+ }
+ 
+ // `target` may be any register but is moved to rdx first: the prefix uses rax, and the cont path (rax = return pc) never touches rdx.
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index c9daa3ef..58891219 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -49,6 +49,14 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as);
+ 
+ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
+ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
++// apklayer patch (heavychain): the direct exit as a RegionChains chain site (lite's EmitChainableExit without its fall-through and facts parts):
++//     movabs rax,pc ; [cmpb pending_signals_status ; je32 exit] ; jmp32 exit          the rel32 is patched to the target region once it is published
++// Returns false and emits nothing when the exit must keep EmitDirectDispatch: switch off, kDisableLinkJumpsBetweenRegions, chaining inactive,
++// relocatable or twin code, a target published as non-chainable (wrapper). The code must be installed and published by the same thread
++// (PendingChainSites). ON unless BERBERIS_HEAVY_CHAIN=off (berberis.heavy_chain=off). SetHeavyChainOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++bool HeavyChainEnabled();
++void SetHeavyChainOverrideForTesting(int value);
++bool EmitChainableDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
+ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index a37be2f8..0b1575cf 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -81,6 +81,7 @@ cc_test_library {
+         "berberis_test_utils_headers",
+         "libberberis_backend_headers_arm64_to_x86_64",
+         "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",  // apklayer patch (heavychain)
+         "libberberis_lite_atomics_headers",  // apklayer patch (heavy atomics)
+         "libberberis_decoder_arm64_headers",
+         "libberberis_guest_state_arm64_headers",
+@@ -100,6 +101,7 @@ cc_test_library {
+         "heavy_cost_calibration_tests.cc",  // apklayer patch (predictor2)
+         "heavy_ctx_slots_tests.cc",  // apklayer patch (ctxslots)
+         "heavy_region_replay_tests.cc",
++        "heavy_chain_exit_tests.cc",  // apklayer patch (heavychain)
+         "loop_context_tests.cc",
+         "tier_coverage_test.cc",
+     ],
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+new file mode 100644
+index 00000000..05ac9694
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+@@ -0,0 +1,95 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavychain): the direct exits of a heavy region are RegionChains chain sites (EmitChainableDirectDispatch), one per exit, each
++// rel32 inside one 64-byte line; BERBERIS_HEAVY_CHAIN=off (SetHeavyChainOverrideForTesting(0)) keeps the slot dispatch (no site).
++
++#include "gtest/gtest.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <set>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/region_chain.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kCbzX0Plus64 = 0xb4000200;  // cbz x0, #+0x40 (out of the region)
++constexpr uint32_t kAddX1X1Imm1 = 0x91000421;  // add x1, x1, #1
++constexpr uint32_t kNop = 0xd503201f;
++
++struct Sites {
++  bool ok = false;
++  std::set<uint64_t> targets;
++  size_t count = 0;
++  bool all_in_one_line = true;
++  uint32_t install_size = 0;
++};
++
++// [cbz x0, +0x40; add x1,x1,#1] bounded at +8: two direct exits (start + 0x40, start + 8).
++Sites Compile(int heavy_chain) {
++  alignas(64) static uint32_t code[4] = {kCbzX0Plus64, kAddX1X1Imm1, kNop, kNop};
++  const GuestAddr start = ToGuestAddr(code);
++  SetHeavyChainOverrideForTesting(heavy_chain);
++  const bool was_active = RegionChains::IsActive();
++  RegionChains::SetActiveForTesting(true);
++  MachineCode mc;
++  auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + 8});
++  (void)count;
++  Sites s;
++  s.ok = ok && stop == start + 8;
++  s.install_size = mc.install_size();
++  PendingChainSites().clear();
++  (void)GetDefaultCodePoolInstance()->Add(&mc);
++  for (const PendingChainSite& site : PendingChainSites()) {
++    s.targets.insert(site.target_pc - start);
++    const uintptr_t at = reinterpret_cast<uintptr_t>(site.disp);
++    s.all_in_one_line = s.all_in_one_line && (at & 63) <= 60;
++  }
++  s.count = PendingChainSites().size();
++  PendingChainSites().clear();
++  SetHeavyChainOverrideForTesting(-1);
++  RegionChains::SetActiveForTesting(was_active);
++  return s;
++}
++
++TEST(HeavyChainExit, OneSitePerDirectExit) {
++  const Sites on = Compile(1);
++  ASSERT_TRUE(on.ok);
++  EXPECT_GE(on.count, 2u);  // one per exit (an exit the backend duplicates is one more)
++  EXPECT_EQ(on.targets, (std::set<uint64_t>{8, 0x40}));
++  EXPECT_TRUE(on.all_in_one_line);
++}
++
++TEST(HeavyChainExit, OffKeepsSlotDispatch) {
++  const Sites off = Compile(0);
++  ASSERT_TRUE(off.ok);
++  EXPECT_EQ(off.count, 0u);
++  // the chainable exit is the shorter one (no slot load + indirect jmp)
++  EXPECT_LT(Compile(1).install_size, off.install_size);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

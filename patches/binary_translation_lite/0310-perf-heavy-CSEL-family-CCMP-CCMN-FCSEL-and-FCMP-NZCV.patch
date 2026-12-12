@@ -1,0 +1,516 @@
+From d6fc477c07dda9bcc55292bf52865b2b959f3f3e Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:19:01 +0100
+Subject: [PATCH 310/317] perf: heavy: CSEL family, CCMP/CCMN, FCSEL and FCMP
+ NZCV are branchless (CMOV)
+
+ConditionalSelect and ConditionalCompare built then/merge blocks around an
+EmitCondBranch, and EmitStoreArmFpNZCV was a 7-block tree with three
+data-dependent branches (FCMP, FCMPE, FCCMP). Each join made the local pass
+drop every guest-register mapping and cost a mispredict on mixed data.
+
+EmitCondFlags is EmitCondBranch without the branch: it loads the NZCV word,
+emits the TEST/CMP and returns the host flags and the host condition. Then:
+- CSEL/CSINC/CSINV/CSNEG compute both operands first (W forms are already
+  zero-extended, so a 64-bit CMOV is exact) and CMOV on those flags.
+- CCMP/CCMN compute the compare's NZCV word (EmitMaterializeNZCV without the
+  store) and the immediate's, CMOV, one 16-bit store.
+- FCSEL builds its 0/-1 mask with one CMOV in place of the 0/1 predicate and
+  SUB.
+- FCMP/FCMPE map the UCOMIS flags with three CMOVs (greater by default, CF less,
+  ZF equal, PF unordered last), as lite does since 0227; FCCMP combines that
+  with the CCMP CMOV. This tier keeps no FPSR, so running the UCOMIS when the
+  condition fails changes nothing else.
+No flag-writing instruction sits between the TEST/UCOMIS and its CMOV; the
+immediates are MOVs.
+
+Switches: BERBERIS_HEAVY_CMOV=off (berberis.heavy_cmov) restores the branches
+of CSEL/CCMP/FCSEL/FCCMP; BERBERIS_HEAVY_FCMP_CMOV=off
+(berberis.heavy_fcmp_cmov) restores the FCMP tree.
+
+Tests (heavy_differential_fuzz_tests): all 16 conditions over CSEL/CSINC/CSINV/
+CSNEG W and X, CCMP/CCMN register and immediate and FCSEL S/D from random NZCV,
+with B.cond/CSET consumers; FCMP/FCMPE/FCCMP(E) S/D over +-0, +-inf, qNaN, sNaN,
+equal operands, then B.cond, CSET or FCSEL; an IR test that these instructions
+add no basic blocks with the switches on. Run with the switches on and off.
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 160 ++++++++++++++++-
+ .../heavy_optimizer/arm64/frontend.h          |  19 ++
+ .../arm64/heavy_differential_fuzz_tests.cc    | 167 ++++++++++++++++++
+ 3 files changed, 340 insertions(+), 6 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index dd6ee642..13a64ed5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -319,6 +319,44 @@ void HeavyOptimizerFrontend::BranchRegister(Register target) {
+   ExitRegionIndirect(target);
+ }
+ 
++namespace {
++
++// The 4-bit CCMP/FCCMP nzcv immediate packed as cpu.flags (N@15, Z@14, C@8, V@0).
++uint16_t PackNzcvImm(uint8_t nzcv) {
++  uint16_t flags_val = 0;
++  if (nzcv & 0x8) {
++    flags_val |= CPUState::kFlagNegative;
++  }
++  if (nzcv & 0x4) {
++    flags_val |= CPUState::kFlagZero;
++  }
++  if (nzcv & 0x2) {
++    flags_val |= CPUState::kFlagCarry;
++  }
++  if (nzcv & 0x1) {
++    flags_val |= CPUState::kFlagOverflow;
++  }
++  return flags_val;
++}
++
++}  // namespace
++
++bool HeavyCmovEnabled() {
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_CMOV", "berberis.heavy_cmov");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++bool HeavyFcmpCmovEnabled() {
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_FCMP_CMOV", "berberis.heavy_fcmp_cmov");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Materialize a 0/1 predicate for ARM64 condition `cond` from the NZCV bits in
+ // ThreadState.cpu.flags. Bit positions and boolean algebra mirror
+ // lite_translator.h::EmitJumpIfCondNotMet exactly:
+@@ -424,9 +462,19 @@ Register HeavyOptimizerFrontend::EmitArmCondPredicate(Decoder::Condition cond) {
+ // loaded with MovwRegOp for the same loop-optimizer reason as in
+ // EmitArmCondPredicate; its upper bits are stale, but no mask used here reaches
+ // above bit 15, so they need no clearing.
++//
++// EmitCondFlags emits the load and the TEST/CMP and returns the host flags and
++// the host condition that holds iff `cond` does; EmitCondBranch branches on
++// them, and the CMOV lowerings (HeavyCmovEnabled) select on them.
+ void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+                                             MachineBasicBlock* then_bb,
+                                             MachineBasicBlock* else_bb) {
++  auto [host_flags, taken] = EmitCondFlags(cond);
++  builder_.Gen<CondBranch>(taken, then_bb, else_bb, host_flags);
++}
++
++std::pair<HeavyOptimizerFrontend::Register, x86_64::Assembler::Condition>
++HeavyOptimizerFrontend::EmitCondFlags(Decoder::Condition cond) {
+   using HostCond = x86_64::Assembler::Condition;
+   const int32_t flags_disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
+   Register flags =
+@@ -490,9 +538,9 @@ void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+     case Decoder::Condition::kNv:
+       // Unconditional: handled by the caller; never reached.
+       CHECK(false);
+-      return;
++      return {flags, HostCond::kZero};
+   }
+-  builder_.Gen<CondBranch>(taken, then_bb, else_bb, host_flags);
++  return {host_flags, taken};
+ }
+ 
+ // B.cond (conditional). AL/NV are unconditional. Otherwise split into a taken
+@@ -938,6 +986,17 @@ Register HeavyOptimizerFrontend::ConditionalSelect(Decoder::ConditionalSelectOpc
+     }
+   }
+ 
++  // Branchless: both operands are computed (and zero-extended for W forms, so
++  // the 64-bit CMOV is exact) before the TEST of the NZCV word, and nothing
++  // between that TEST and the CMOV writes the host flags. false_val is a fresh
++  // vreg on every path above, so it takes the CMOV in place.
++  if (HeavyCmovEnabled() && cond != Decoder::Condition::kAl && cond != Decoder::Condition::kNv) {
++    Register true_val = width_adjust(src1);
++    auto [host_flags, taken] = EmitCondFlags(cond);
++    GenRaw<x86_64::CmovqRegReg>(taken, false_val, true_val, host_flags);
++    return false_val;
++  }
++
+   Register result = AllocTempReg();
+   builder_.Gen<berberis::Copy>(result, false_val, kMeta<&x86_64::kGeneralReg64>);
+ 
+@@ -1147,6 +1206,40 @@ void HeavyOptimizerFrontend::ConditionalCompare(bool is_neg,
+     return;
+   }
+ 
++  // Branchless: the compare's NZCV word (EmitMaterializeNZCV without the
++  // store), then the immediate's, then the TEST of the old NZCV word and a
++  // CMOV that keeps the compare's word when the condition holds; one store.
++  if (HeavyCmovEnabled()) {
++    Register flags;
++    if (is_64bit) {
++      if (is_neg) {
++        Register tmp = Copy(rn);
++        flags = std::get<1>(GenInPlace<x86_64::AddqRegReg>(tmp, rm));
++      } else {
++        flags = std::get<0>(Gen<x86_64::CmpqRegReg>(rn, rm));
++      }
++    } else {
++      if (is_neg) {
++        Register tmp = std::get<0>(Gen<x86_64::MovlRegReg>(rn));
++        flags = std::get<1>(GenInPlace<x86_64::AddlRegReg>(tmp, rm));
++      } else {
++        flags = std::get<0>(Gen<x86_64::CmplRegReg>(rn, rm));
++      }
++    }
++    Register raw = AllocTempReg();
++    GenRaw<x86_64::ReadFlagsWithOverflow>(raw, flags);
++    raw = std::get<0>(GenInPlace<x86_64::AndlRegImm>(raw, static_cast<int32_t>(kFlagsNZCVMask)));
++    if (!is_neg) {
++      raw = std::get<0>(
++          GenInPlace<x86_64::XorlRegImm>(raw, static_cast<int32_t>(CPUState::kFlagCarry)));
++    }
++    Register word = GetImm(PackNzcvImm(nzcv));
++    auto [host_flags, taken] = EmitCondFlags(cond);
++    GenRaw<x86_64::CmovqRegReg>(taken, word, raw, host_flags);
++    GenRaw<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, word);
++    return;
++  }
++
+   auto* ir = builder_.ir();
+   auto* cur_bb = builder_.bb();
+   MachineBasicBlock* cmp_bb = ir->NewBasicBlock();   // condition met -> real compare
+@@ -1181,11 +1274,19 @@ void HeavyOptimizerFrontend::ConditionalCompare(bool is_neg,
+ //   ZF set   -> equal     -> NZCV Z,C   (0x4100)
+ //   CF set   -> less      -> NZCV N     (0x8000)
+ //   else     -> greater   -> NZCV C     (0x0100)
++//
++// With HeavyFcmpCmovEnabled the word is built without blocks instead
++// (EmitArmFpNZCVWord) and stored once.
+ void HeavyOptimizerFrontend::EmitStoreArmFpNZCV(Register flags_vreg) {
+   if (!success()) {
+     return;
+   }
+   const int32_t flags_disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
++  if (HeavyFcmpCmovEnabled()) {
++    Register word = EmitArmFpNZCVWord(flags_vreg);
++    GenRaw<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, word);
++    return;
++  }
+ 
+   Register raw = AllocTempReg();
+   GenRaw<x86_64::ReadFlagsWithOverflow>(raw, flags_vreg);
+@@ -1237,6 +1338,23 @@ void HeavyOptimizerFrontend::EmitStoreArmFpNZCV(Register flags_vreg) {
+   builder_.StartBasicBlock(merge_bb);
+ }
+ 
++// UCOMIS leaves ZF PF CF = 000 (greater), 001 (less), 100 (equal) or 111
++// (unordered). Start from greater and CMOV in less on CF, equal on ZF and
++// unordered on PF, in that order: an unordered pair also sets ZF and CF, and
++// the last CMOV wins. Same as lite_translator.h::EmitStoreArmFpNZCV (0227).
++// The immediates are MOVs, which keep the host flags.
++HeavyOptimizerFrontend::Register HeavyOptimizerFrontend::EmitArmFpNZCVWord(Register flags_vreg) {
++  using HostCond = x86_64::Assembler::Condition;
++  Register word = GetImm(kFlagsFpGreater);
++  Register less = GetImm(kFlagsFpLess);
++  Register equal = GetImm(kFlagsFpEqual);
++  Register unordered = GetImm(kFlagsFpUnordered);
++  GenRaw<x86_64::CmovqRegReg>(HostCond::kBelow, word, less, flags_vreg);
++  GenRaw<x86_64::CmovqRegReg>(HostCond::kEqual, word, equal, flags_vreg);
++  GenRaw<x86_64::CmovqRegReg>(HostCond::kParityEven, word, unordered, flags_vreg);
++  return word;
++}
++
+ // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0). Mirrors lite_translator.h::FpCompare:
+ // load lane 0 of the operands, UCOMIS{S,D}, then EmitStoreArmFpNZCV. S/D only;
+ // FP16 (ftype 0b11) and the reserved ftype 0b10 bail to the lite tier.
+@@ -1331,6 +1449,27 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+     return;
+   }
+ 
++  // Branchless: the compare's NZCV word (EmitArmFpNZCVWord), the immediate's,
++  // then the TEST of the old NZCV word and a CMOV that keeps the compare's word
++  // when the condition holds; one store. The compare now also runs when the
++  // condition fails: UCOMIS has no effect besides the flags (this tier keeps
++  // no FPSR), and the scalar reads cannot fault.
++  if (HeavyCmovEnabled() && HeavyFcmpCmovEnabled()) {
++    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
++    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
++    Register flags = is_double
++                         ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
++                                                                    xmm_m.machine_reg()))
++                         : std::get<0>(Gen<x86_64::UcomissXRegXReg>(xmm_n.machine_reg(),
++                                                                    xmm_m.machine_reg()));
++    Register raw = EmitArmFpNZCVWord(flags);
++    Register word = GetImm(PackNzcvImm(args.nzcv));
++    auto [host_flags, taken] = EmitCondFlags(args.cond);
++    GenRaw<x86_64::CmovqRegReg>(taken, word, raw, host_flags);
++    GenRaw<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, word);
++    return;
++  }
++
+   auto* ir = builder_.ir();
+   auto* cur_bb = builder_.bb();
+   MachineBasicBlock* cmp_bb = ir->NewBasicBlock();
+@@ -4456,10 +4595,19 @@ void HeavyOptimizerFrontend::FpCondSelect(uint8_t rd, uint8_t rn, uint8_t rm, ui
+     return;
+   }
+ 
+-  Register pred = EmitArmCondPredicate(cond);  // 0/1
+-  // mask_gp = 0 - pred (no Neg op in the heavy IR; mirrors CSNEG's negate).
+-  Register zero = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0}));
+-  Register mask_gp = std::get<0>(GenInPlace<x86_64::SubqRegReg>(zero, pred));
++  Register mask_gp;
++  if (HeavyCmovEnabled()) {
++    // mask_gp = cond ? -1 : 0 with one CMOV on the TEST of the NZCV word.
++    mask_gp = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0}));
++    Register ones = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{-1}));
++    auto [host_flags, taken] = EmitCondFlags(cond);
++    GenRaw<x86_64::CmovqRegReg>(taken, mask_gp, ones, host_flags);
++  } else {
++    Register pred = EmitArmCondPredicate(cond);  // 0/1
++    // mask_gp = 0 - pred (no Neg op in the heavy IR; mirrors CSNEG's negate).
++    Register zero = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0}));
++    mask_gp = std::get<0>(GenInPlace<x86_64::SubqRegReg>(zero, pred));
++  }
+   FpRegister mask = AllocTempSimdReg();
+   GenRaw<x86_64::MovqXRegReg>(mask.machine_reg(), mask_gp);
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 784b5066..fe6a0ae6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -103,6 +103,15 @@ enum class BailReason {
+   return "?";
+ }
+ 
++// CSEL/CSINC/CSINV/CSNEG, CCMP/CCMN and FCSEL select with a CMOV on the TEST of
++// the NZCV word instead of branching into new basic blocks. BERBERIS_HEAVY_CMOV=off
++// (property berberis.heavy_cmov) restores the branches.
++[[nodiscard]] bool HeavyCmovEnabled();
++// FCMP/FCMPE/FCCMP map the UCOMIS flags to NZCV with three CMOVs instead of a
++// branch tree. BERBERIS_HEAVY_FCMP_CMOV=off (property berberis.heavy_fcmp_cmov)
++// restores the tree.
++[[nodiscard]] bool HeavyFcmpCmovEnabled();
++
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+ // region machinery (StartRegion / GenJump / ExitGeneratedCode / ResolveJumps /
+@@ -1095,6 +1104,13 @@ class HeavyOptimizerFrontend {
+                       MachineBasicBlock* then_bb,
+                       MachineBasicBlock* else_bb);
+ 
++  // The flags part of EmitCondBranch: loads the NZCV word, emits the TEST/CMP
++  // and returns its host flags and the host condition that holds iff `cond`
++  // does. A CMOV on them must follow with no flag-writing instruction between,
++  // so compute every operand first.
++  [[nodiscard]] std::pair<Register, x86_64::Assembler::Condition> EmitCondFlags(
++      Decoder::Condition cond);
++
+   // The AND, optional XOR and store of an EmitMaterializeNZCV sequence that
+   // ends the current block, or is followed only by gap instructions, taken out
+   // so that a B.cond can test the host flags its ReadFlags still sees.
+@@ -1134,6 +1150,9 @@ class HeavyOptimizerFrontend {
+   // Flags), then a PF>ZF>CF branch tree selects the leaf that writes cpu.flags.
+   // Leaves the builder positioned at the tree's merge block.
+   void EmitStoreArmFpNZCV(Register flags_vreg);
++  // The NZCV word EmitStoreArmFpNZCV stores, without the store and without
++  // blocks: three CMOVs on the UCOMIS flags (HeavyFcmpCmovEnabled).
++  [[nodiscard]] Register EmitArmFpNZCVWord(Register flags_vreg);
+ 
+   [[nodiscard]] Register AllocTempReg() { return builder_.ir()->AllocVReg(); }
+   [[nodiscard]] SimdReg AllocTempSimdReg() { return SimdReg{builder_.ir()->AllocVReg()}; }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 610daa35..d0c6b8f1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -60,6 +60,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <iterator>
+ 
+ #include <fcntl.h>
+ #include <sys/wait.h>
+@@ -71,6 +72,11 @@
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/code_gen.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/decoder/arm64/decoder.h"
++#include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+@@ -2065,6 +2071,167 @@ TEST_F(Arm64HeavyDifferentialFuzz, FcselMixedRegion) {
+   EXPECT_GT(compared, 100) << "heavy accepted too few mixed FCSEL regions";
+ }
+ 
++// CSEL/CSINC/CSINV/CSNEG (W and X), CCMP/CCMN (register and immediate) and
++// FCSEL S/D over all 16 conditions, from random NZCV, alone or after a setter
++// and before a consumer of the NZCV they leave. Covers the CMOV lowerings
++// (BERBERIS_HEAVY_CMOV) and, run with the switch off, the branching ones.
++TEST_F(Arm64HeavyDifferentialFuzz, CondSelectCompareAllConds) {
++  auto gen = [&]() -> uint32_t {
++    uint32_t rd = Rnd() % 8, rn = Rnd() % 8, rm = Rnd() % 8;
++    uint32_t sf31 = static_cast<uint32_t>(Rnd() & 1) << 31;
++    uint32_t cond = Rnd() % 16;
++    switch (Rnd() % 9) {
++      case 0: return sf31 | 0x1A800000U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csel
++      case 1: return sf31 | 0x1A800400U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csinc
++      case 2: return sf31 | 0x5A800000U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csinv
++      case 3: return sf31 | 0x5A800400U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csneg
++      case 4: return sf31 | 0x7A400000U | (rm << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmp reg
++      case 5: return sf31 | 0x3A400000U | (rm << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmn reg
++      case 6: return sf31 | 0x7A400800U | ((Rnd() % 32) << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmp imm
++      case 7: return sf31 | 0x3A400800U | ((Rnd() % 32) << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmn imm
++      default: return GenFcsel(8);
++    }
++  };
++  Seed(0xC5E1CC3F0A11C0DEULL);
++  const int kIters = 8000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[8];
++    int n = 0;
++    if (Rnd() % 2) code[n++] = 0xEB00001FU | ((Rnd() % 8) << 16) | ((Rnd() % 8) << 5);  // cmp x, x
++    int k = 1 + static_cast<int>(Rnd() % 4);
++    for (int i = 0; i < k; i++) code[n++] = gen();
++    uint32_t cond = Rnd() % 14;
++    switch (Rnd() % 3) {
++      case 0:  // b.cond over a movz
++        code[n++] = 0x54000040U | cond;
++        code[n++] = 0xD2800025U;  // movz x5, #1
++        break;
++      case 1:  // cset x6, cond
++        code[n++] = 0x9A9F07E6U | ((cond ^ 1) << 12);
++        break;
++      default:
++        break;
++    }
++    InitState in = RandomInit();
++    if (Rnd() % 4 == 0) in.x[Rnd() % 8] = in.x[Rnd() % 8];  // equal operands
++    std::string desc;
++    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      break;
++    }
++  }
++  EXPECT_GT(compared, 4000) << "heavy accepted too few select/compare regions";
++}
++
++// FCMP/FCMPE (register and #0.0) and FCCMP/FCCMPE, S and D, over less, equal,
++// greater, unordered, +-0, +-inf and signalling/quiet NaNs, followed by a
++// B.cond, CSET or FCSEL on the NZCV they leave. NZCV is compared bit-exact.
++// Covers BERBERIS_HEAVY_FCMP_CMOV on and off.
++TEST_F(Arm64HeavyDifferentialFuzz, FcmpNzcvSpecials) {
++  static const uint64_t kD[] = {
++      0x0000000000000000ULL, 0x8000000000000000ULL, 0x7FF0000000000000ULL,
++      0xFFF0000000000000ULL, 0x7FF8000000000000ULL, 0x7FF0000000000001ULL,
++      0x3FF0000000000000ULL, 0xBFF0000000000000ULL, 0x4000000000000000ULL,
++      0x0000000000000001ULL,
++  };
++  static const uint32_t kS[] = {
++      0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
++      0x7F800001u, 0x3F800000u, 0xBF800000u, 0x40000000u, 0x00000001u,
++  };
++  Seed(0xFC3B7A5E5DEC1A15ULL);
++  const int kIters = 8000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    const uint32_t ftype = Rnd() & 1;  // 0 = S, 1 = D
++    const uint32_t rn = Rnd() % 4, rm = Rnd() % 4;
++    const uint32_t cond = Rnd() % 16;
++    uint32_t code[4];
++    int n = 0;
++    if (Rnd() % 3) {
++      // fcmp/fcmpe: opc bits 4:3 = E, with-zero.
++      code[n++] = 0x1E202000U | (ftype << 22) | (rm << 16) | (rn << 5) | ((Rnd() % 4) << 3);
++    } else {
++      // fccmp/fccmpe: bit 4 = E.
++      code[n++] = 0x1E200400U | (ftype << 22) | (rm << 16) | (cond << 12) | (rn << 5) |
++                  ((Rnd() & 1) << 4) | (Rnd() % 16);
++    }
++    const uint32_t use_cond = Rnd() % 14;
++    switch (Rnd() % 4) {
++      case 0:
++        code[n++] = 0x54000040U | use_cond;  // b.cond over a movz
++        code[n++] = 0xD2800025U;
++        break;
++      case 1:
++        code[n++] = 0x9A9F07E6U | ((use_cond ^ 1) << 12);  // cset x6, use_cond
++        break;
++      case 2:
++        code[n++] = 0x1E200C00U | (ftype << 22) | (5u << 16) | (use_cond << 12) | (4u << 5) | 6u;  // fcsel
++        break;
++      default:
++        break;
++    }
++    InitState in = RandomInit();
++    for (int v = 0; v < 4; v++) {
++      uint64_t bits = ftype ? kD[Rnd() % 10] : kS[Rnd() % 10];
++      if (Rnd() % 4 == 0) bits = ftype ? Rnd64() : (Rnd() & 0xffffffffULL);
++      in.v[v] = (in.v[v] >> 64 << 64) | bits;
++    }
++    if (Rnd() % 4 == 0) in.v[rm] = in.v[rn];  // equal
++    std::string desc;
++    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      break;
++    }
++  }
++  EXPECT_GT(compared, 4000) << "heavy accepted too few FCMP regions";
++}
++
++// With the switches on, CSEL, CCMP, FCSEL and FCMP add no basic blocks (off,
++// each adds its branches), and the region still compiles.
++TEST_F(Arm64HeavyDifferentialFuzz, CondSelectCompareAddNoBlocks) {
++  static const uint32_t code[] = {
++      0xEB01001FU,  // cmp x0, x1
++      0x9A84B062U,  // csel x2, x3, x4, lt
++      0xFA411000U,  // ccmp x0, x1, #0, ne
++      0x1E62CC20U,  // fcsel d0, d1, d2, gt
++      0x1E612000U,  // fcmp d0, d1
++      0x7A41D002U,  // ccmp w0, w1, #2, le
++  };
++  // Which switch keeps each instruction flat (CMP never branches).
++  enum Switch { kNone, kCmov, kFcmpCmov };
++  const Switch kSwitch[] = {kNone, kCmov, kCmov, kCmov, kFcmpCmov, kCmov};
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  HeavyOptimizerFrontend frontend(&machine_ir, ToGuestAddr(code));
++  SemanticsPlayer sem_player(&frontend);
++  Decoder decoder(&sem_player);
++  for (size_t i = 0; i < std::size(code); i++) {
++    size_t before = machine_ir.NumBasicBlocks();
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    ASSERT_TRUE(frontend.success()) << "insn " << i;
++    frontend.IncrementInsnAddr(size);
++    size_t added = machine_ir.NumBasicBlocks() - before;
++    bool flat = kSwitch[i] == kNone || (kSwitch[i] == kCmov && HeavyCmovEnabled()) ||
++                (kSwitch[i] == kFcmpCmov && HeavyFcmpCmovEnabled());
++    if (flat) {
++      EXPECT_EQ(added, 0u) << "insn " << i;
++    } else {
++      EXPECT_GT(added, 0u) << "insn " << i;
++    }
++  }
++  frontend.Finalize(frontend.GetInsnAddr());
++  MachineCode mc;
++  x86_64::GenCode(&machine_ir, &mc);
++}
++
+ // Replay of a real Blowfish (bcrypt) round chain: the unrolled
+ //   lsr/ubfiz -> and #0x3fc -> ldr [base, index] -> add/eor
+ // pattern an ARM64 bcrypt implementation emits. Every S-box index is masked to
+-- 
+2.34.1
+

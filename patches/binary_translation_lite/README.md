@@ -113,3 +113,32 @@ Not run in any app.
 | 0306 | a vfork/posix_spawn child turns the lock-free thread lookup and the cached pid off only until the parent's clone returns (was: for good) | `BERBERIS_VFORK_FAST=off` | counter test; no guest posix_spawn run |
 | 0307 | JNI `Call*MethodV`: va_list args to a 16-entry stack array (was a std::vector per call) | - | builds; suite |
 | 0308 | proxy libraries: name -> index hash map per library for symbol interception (was a strcmp scan of the whole table per symbol) | - | builds; suite |
+
+## 0309 on: heavy tier round (2026-12-12)
+
+Six heavy-tier (two-gear) patches written in parallel against 0308 (`87e06c07`), applied with `git am` on the build server in order 0309-0314
+(0310 needed a one-line include conflict in `heavy_differential_fuzz_tests.cc` resolved), plus three follow-ups made while testing (0315-0317).
+Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `m libberberis_arm64 berberis_arm64_host_tests`: built at the first attempt; final
+tree `f6ee5827` (tree `b423aa1d`), library `773c8858`, test binary `a1a932e3`. Host suite (`tests/binary_translation/run-hosttests.sh`, 4504 tests):
+66 failed = the 65 baseline entries + `Arm64LiteCycleMergeTest.HotCycleIsOneLoop` (as on 0308). The new tests of 0309-0314 also pass with each
+switch off (heavy, bg_gearup, precheck, translator and differential-fuzz suites; only the known baseline entries fail). Not run in any app.
+
+Measured on the server (one core, `setarch -R`). Compile: `HeavyCostCalibration.DISABLED_CompileTime` (0317) over the `.text` of the arm64
+`libicui18n.so`, 5692 regions (5683 translated), best of 5 rounds of thread CPU time. Run time: `DigitalisBench` in two-gear mode (cores 8-15, so
+the gear-up worker runs; Mips, 3 runs). All seven switches off together: compile 543 -> 486 ms (-10.5 %), heavy host bytes 1853027 -> 1766050
+(-4.7 %); Digitalis int 9560 -> 9790, branch 5465 -> 5745, call 9157 -> 9358, fp 936 -> 1989, mem 4511 -> 4831 Mips.
+
+| patch | change | switch (old behaviour) | checked / measured |
+|---|---|---|---|
+| 0309 | heavy scalar FP reads of V registers are a 16-byte context get + MOVQ (was an 8-byte MOVSD load): the loop pass keeps a scalar FP accumulator in an XMM, the local pass forwards a V write to the next scalar read | `BERBERIS_HEAVY_SCALAR_GET16=off` (`berberis.heavy_scalar_get16`) | Digitalis fp 937 -> 1988 Mips (two-gear was below lite's 1677, now above); compile same (492 ms), +458 host bytes; new loop/forwarding/fuzz tests pass |
+| 0310 | heavy CSEL/CSINC/CSINV/CSNEG, CCMP/CCMN, FCSEL, FCMP/FCMPE/FCCMP without basic blocks or branches (CMOV; FCMP NZCV word built with three CMOVs, lite 0227) | `BERBERIS_HEAVY_CMOV=off`, `BERBERIS_HEAVY_FCMP_CMOV=off` | compile 507 -> 493 ms (CMOV), host bytes -6389 (CMOV) and -4222 (FCMP); Digitalis unchanged (no CSEL in its kernels); fuzz vs interpreter, all 16 conditions, FCMP specials: pass |
+| 0311 | heavy direct exits are RegionChains chain sites (lite's chainable exit, patched to a jump once the target is published) | `BERBERIS_HEAVY_CHAIN=off` (`berberis.heavy_chain`) | host bytes -76997 (-4.2 %), compile 502 -> 493 ms (emit); Digitalis unchanged (loop kernels); HeavyChainExit tests pass |
+| 0312 | heavy backend: RegLifetimeCounter, DefMap and ContextAccessInfo reset only the entries a block set (were vreg-sized clears per block); CheckMachineIR finds blocks by id | `BERBERIS_HEAVY_SPARSE_TABLES=off` | same bytes (hash equal); compile 525 -> 493 ms (-6 %: check1+check2 63 -> 21, local 221 -> 167, fold 145 -> 88 ms) |
+| 0313 | heavy LL/SC idiom fusion on by default; the pre-check no longer sends fusable LDXR/STXR regions to lite; bitmask-immediate and ADDS/SUBS forms | `BERBERIS_HEAVY_ATOMICS=off` (`berberis.heavy_atomics`); sub-forms follow `BERBERIS_LITE_ATOMICS_LOGIMM`/`_FLAGS` | heavy_llsc tests (NZCV vs interpreter) and precheck test pass; not measured (no LL/SC in the bench corpus as compiled here); compile cost on Unity titles needs a game A/B |
+| 0314 | gear-up: a region already queued on the worker re-arms its counter and leaves (lock-free pending set) instead of running the whole threshold handler | `BERBERIS_BG_PENDING_FAST=off` (`berberis.bg_pending_fast`) | Digitalis two-gear branch 5460 -> 5750, mem 4515 -> 4820, int 9540 -> 9730, call 9110 -> 9345 Mips; with the worker starved (bench pinned to one core) 1600 -> 9400 Mips branch |
+| 0315 | test fix: FCSEL never branched, so it stays flat with `BERBERIS_HEAVY_CMOV=off` | - | the test passes with the switch off |
+| 0316 | the "keep the longer lite candidate" rule of 0314 required a scorable lite candidate, which a region ending in RET/BL/BR never is: it never fired and its test failed. Condition dropped; the rule is opt-in now (moves regions from heavy to lite, unmeasured in games) | `BERBERIS_GEARUP_LITE_LONGER=on` enables it | test passes |
+| 0317 | test: `HeavyCostCalibration.DISABLED_CompileTime` (heavy compile time, host bytes and their hash over a raw code corpus) | - | used for the numbers above |
+
+Seen on the way, not fixed: in two-gear the heavy code of Digitalis branch and mem loops runs at 5750 and 4830 Mips, against 14700 and 12560 in
+lite-only mode (`BERBERIS_MODE=lite-translate-or-interpret`); heavy wins on neon (7270 vs 2880) and now fp (1988 vs 1677).

@@ -1,0 +1,415 @@
+From 9ae95037ca16581028a8363f35e83d5eb7f8ed00 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:18:09 +0100
+Subject: [PATCH 309/317] perf: heavy: scalar FP V reads become a 16-byte
+ context get plus MOVQ
+
+GetVRegScalar was the only 8-byte (MOVSD) context get of a V slot; every V
+write is a 16-byte MOVDQA put. The loop guest-context pass marks a slot read
+at two widths unmappable, and the local pass re-maps without forwarding when
+the SIMD widths differ (patch 0091), so scalar FP accumulators and dependent
+scalar chains went through ThreadState: a store plus a forwarded reload per
+dependent op.
+
+Now GetVRegScalar does the 16-byte MOVDQA get (GenGetSimd<16>) and a MOVQ
+xmm,xmm into a fresh register, which zeroes bits 64-127 exactly like the MOVSD
+load did, so every caller sees the same bits. With one width per V slot the
+loop pass maps scalar accumulators to XMMs and the local pass forwards a V
+write to the next scalar read. The backend passes are unchanged.
+
+Switch: BERBERIS_HEAVY_SCALAR_GET16=off (berberis.heavy_scalar_get16=off)
+restores the MOVSD get. Default on.
+
+Tests: loop_context_tests: the scalar accumulator is left with no context
+access in the loop body (on) / stays in memory (off); a straight-line
+fadd/fmul chain has its V0 get forwarded (on) / reloaded (off); the scalar
+chain across guest memory accesses runs with both settings.
+heavy_differential_fuzz_tests: ScalarFpChainGet16OnAndOff, interpreter vs
+heavy with garbage upper lanes, both settings.
+---
+ .../heavy_optimizer/arm64/frontend.h          |  55 ++++--
+ .../arm64/heavy_differential_fuzz_tests.cc    |  35 ++++
+ .../arm64/loop_context_tests.cc               | 162 +++++++++++++++++-
+ 3 files changed, 236 insertions(+), 16 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 94ff090c..784b5066 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -20,6 +20,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <optional>
+ #include <tuple>
+ #include <utility>
+@@ -29,6 +30,7 @@
+ #include "berberis/base/arena_map.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/float.h"
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -44,6 +46,26 @@
+ 
+ namespace berberis {
+ 
++// Tests only: -1 = use the property, 0 = off, 1 = on. Set before translating (read while a region is translated).
++inline int& HeavyScalarGet16TestOverride() {
++  static int value = -1;
++  return value;
++}
++
++// Scalar FP reads of a guest V register load the whole 16-byte slot (the MOVDQA get every vector read and every V write
++// uses) and MOVQ the low 64 bits into a fresh XMM, instead of an 8-byte MOVSD get. One width per slot lets the loop
++// guest-context pass map a scalar accumulator to an XMM and the local pass forward a V write to the next scalar read.
++// Default ON; BERBERIS_HEAVY_SCALAR_GET16=off (berberis.heavy_scalar_get16=off) restores the MOVSD get.
++inline bool HeavyScalarGet16Enabled() {
++  const int forced = HeavyScalarGet16TestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_SCALAR_GET16", "berberis.heavy_scalar_get16");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Why a heavy-optimizer region bailed to the lite tier. A bail is correct (lite
+ // re-translates the region) but slower; silent bails on common instructions have
+ // previously required a manual multi-app sweep to localize. Threaded through the
+@@ -848,31 +870,42 @@ class HeavyOptimizerFrontend {
+   // Scalar floating-point helpers.
+   //
+ 
+-  // Load the low scalar of guest V[reg] into a fresh SimdReg. MOVSS loads the
+-  // low 4 bytes (S) and MOVSD the low 8 bytes (D), each zeroing the rest of the
+-  // host XMM, so the value sits in lane 0 ready for an SSE op.
++  // Load the low 64 bits of guest V[reg] into lane 0 of a fresh SimdReg, bits
++  // 64-127 zero, ready for a scalar SSE op. For S the extra 4 bytes are
++  // harmless: the scalar op (ADDSS/MULSS/...) works on lane 0 only.
++  //
++  // HeavyScalarGet16Enabled(): a 16-byte MOVDQA get of the slot (the get every
++  // vector read uses; every V write is a 16-byte MOVDQA put) followed by MOVQ
++  // xmm,xmm, which zeroes bits 64-127 exactly like the MOVSD load did. With one
++  // access width per V slot the loop pass maps a scalar accumulator to an XMM
++  // and the local pass forwards a V write to the next scalar read of it.
+   //
+-  // A MOVSD (8-byte) load is used for BOTH S and D: it is one of the SIMD
+-  // opcodes RemoveLocalGuestContextAccesses recognizes as a guest-context GET
+-  // (MOVSS is not), so a prior 16-byte MOVDQA store to the same v[reg] forwards
+-  // correctly through the local optimizer instead of being dead-eliminated and
+-  // leaving a stale memory read. For S the extra 4 bytes loaded are harmless:
+-  // the scalar SSE op (ADDSS/MULSS/...) operates on lane 0 only.
++  // Off: an 8-byte MOVSD get. Either form is a guest-context GET that
++  // RemoveLocalGuestContextAccesses recognizes (MOVSS is not), so a prior
++  // MOVDQA store to the same v[reg] is never dead-eliminated under a stale
++  // memory read.
+   [[nodiscard]] FpRegister GetVRegScalar(uint8_t reg, bool /*is_double*/) {
+     const int32_t off = GetVRegOffset(reg);
++    if (HeavyScalarGet16Enabled()) {
++      FpRegister full = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(full.machine_reg(), off);
++      FpRegister low = AllocTempSimdReg();
++      GenRaw<x86_64::MovqXRegXReg>(low.machine_reg(), full.machine_reg());
++      return low;
++    }
+     return FpRegister{
+         std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = x86_64::kMachineRegRBP, .disp = off}))};
+   }
+ 
+   // Widen a scalar FP16 in V[reg] bits[15:0] to an FP32 in lane 0 of a fresh XMM,
+-  // forcing lanes 1..3 to +0.0. GetVRegScalar's 64-bit MOVSD may leave garbage in
++  // forcing lanes 1..3 to +0.0. GetVRegScalar's 64-bit load may leave garbage in
+   // bits[63:16], so PAND with [0x0000FFFF,0,0,0] isolates the half BEFORE
+   // VCVTPH2PS (which reads each 16-bit lane independently). Keeping lanes 1..3 at
+   // +0.0 makes the later VCVTPS2PH narrow yield [half,0,0,0] so SetVRegScalar's
+   // MOVSS lane-0 copy is clean. Bit-exact with the lite tier's Pxor+Pinsrw widen.
+   // Caller must have already checked host_platform::kHasF16C.
+   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
+-    FpRegister raw = GetVRegScalar(reg, /*is_double=*/false);  // MOVSD: [half,junk,0,0]
++    FpRegister raw = GetVRegScalar(reg, /*is_double=*/false);  // [half,junk,0,0]
+     FpRegister mask = AllocTempSimdReg();
+     GenRaw<x86_64::MovdXRegReg>(mask.machine_reg(), GetImm(uint64_t{0x0000FFFF}));
+     GenRaw<x86_64::PandXRegXReg>(raw.machine_reg(), mask.machine_reg());      // [half,0,0,0]
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index b95b5a44..610daa35 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -79,6 +79,8 @@
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#include "frontend.h"  // HeavyScalarGet16TestOverride
++
+ namespace berberis {
+ 
+ namespace {
+@@ -2331,6 +2333,39 @@ TEST_F(Arm64HeavyDifferentialFuzz, VectorRegReadAtTwoWidths) {
+   EXPECT_GT(compared, 0) << "heavy declined the mixed-width vector region";
+ }
+ 
++// A scalar FP chain whose values pass through V registers, with both forms of
++// the scalar V read (BERBERIS_HEAVY_SCALAR_GET16): the 16-byte get plus MOVQ
++// (on) and the 8-byte MOVSD get (off). Every lane above the scalars is a
++// nonzero finite float, so a scalar result that kept a stale upper lane (a
++// MOVQ that did not zero bits 64-127, or a forwarded 128-bit register used
++// as is) shows up in V0/V3/V5 and in the EOR's read of all of V3.
++TEST_F(Arm64HeavyDifferentialFuzz, ScalarFpChainGet16OnAndOff) {
++  static const uint32_t code[] = {
++      0x1e222820,  // fadd s0, s1, s2
++      0x1e240803,  // fmul s3, s0, s4
++      0x1e26006f,  // fmov w15, s3
++      0x1e2328a5,  // fadd s5, s5, s3
++      0x6e231c21,  // eor  v1.16b, v1.16b, v3.16b
++      0x1e26002e,  // fmov w14, s1      (scalar read of the V1 the EOR wrote)
++  };
++  for (int setting : {1, 0}) {
++    HeavyScalarGet16TestOverride() = setting;
++    Seed(0x5CA1A26E716ULL + setting);
++    int compared = 0;
++    for (int iter = 0; iter < 300; iter++) {
++      InitState in = RandomInit();
++      for (int i = 0; i < 6; i++) in.v[i] = RandomFiniteFpVReg(/*is_double=*/false);
++      std::string desc;
++      Result r = RunDifferential(code, 6, in, /*compare_fpsr=*/false, &desc);
++      if (r == kDeclined) continue;
++      compared++;
++      if (r == kDiverge) ADD_FAILURE() << "get16=" << setting << " iter " << iter << " " << desc;
++    }
++    EXPECT_GT(compared, 0) << "heavy declined the scalar FP chain, get16=" << setting;
++  }
++  HeavyScalarGet16TestOverride() = -1;
++}
++
+ }  // namespace
+ 
+ // FRECPS / FRSQRTS (vector) against the interpreter.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
+index 1ceb4b0b..e1a6ca34 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
+@@ -1,7 +1,9 @@
+ // In-region loops through the whole heavy pipeline, for guest registers the
+ // loop guest context optimizer must leave in memory across a loop: vector
+ // registers accessed at 64 and 128 bits, and the upper half of a vector
+-// register accessed at its own offset.
++// register accessed at its own offset. Also the scalar FP V read
++// (BERBERIS_HEAVY_SCALAR_GET16): with one access width per V slot, a scalar
++// accumulator is mapped to a register in a loop and forwarded in a block.
+ 
+ #include "gtest/gtest.h"
+ 
+@@ -9,13 +11,27 @@
+ #include <cstring>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/local_guest_context_optimizer.h"
++#include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
++#include "berberis/backend/x86_64/lower_ssa_instructions.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_analysis.h"
++#include "berberis/backend/x86_64/machine_ir_opt.h"
++#include "berberis/backend/x86_64/merge_basic_blocks.h"
++#include "berberis/backend/x86_64/rename_vregs.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/decoder/arm64/decoder.h"
++#include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#include "frontend.h"
++
+ namespace berberis {
+ 
+ namespace {
+@@ -41,6 +57,8 @@ constexpr uint32_t kLd1V1D1X0 = 0x4d408401;        // ld1 {v1.d}[1], [x0]
+ constexpr uint32_t kAddV3V1V2_16B = 0x4e228423;    // add v3.16b, v1.16b, v2.16b
+ constexpr uint32_t kLdrX9X0 = 0xf9400009;          // ldr x9, [x0]
+ constexpr uint32_t kAddX6X6X9 = 0x8b0900c6;        // add x6, x6, x9
++constexpr uint32_t kFaddS0S1S2 = 0x1e222820;       // fadd s0, s1, s2
++constexpr uint32_t kFmulS3S0S4 = 0x1e240803;       // fmul s3, s0, s4
+ 
+ // MOVZ Xd, #imm16.
+ constexpr uint32_t MovzX(uint8_t rd, uint16_t imm16) {
+@@ -52,8 +70,52 @@ constexpr uint32_t BneBy(int32_t offset) {
+   return 0x54000001 | ((static_cast<uint32_t>(offset / 4) & 0x7FFFF) << 5);
+ }
+ 
++// Sets HeavyScalarGet16TestOverride for one test and restores the property.
++class ScopedScalarGet16 {
++ public:
++  explicit ScopedScalarGet16(int value) { HeavyScalarGet16TestOverride() = value; }
++  ~ScopedScalarGet16() { HeavyScalarGet16TestOverride() = -1; }
++};
++
++// Runs the heavy frontend over code[0..N) into machine_ir (no passes).
++template <size_t N>
++void BuildRegionIR(const uint32_t (&code)[N], x86_64::MachineIR* machine_ir) {
++  GuestAddr start = ToGuestAddr(code);
++  GuestAddr end_pc = start + N * 4;
++  HeavyOptimizerFrontend frontend(machine_ir, start);
++  frontend.set_region_end_pc(end_pc);
++  SemanticsPlayer sem_player(&frontend);
++  Decoder decoder(&sem_player);
++  while (frontend.GetInsnAddr() < end_pc && !frontend.IsRegionEndReached()) {
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    ASSERT_TRUE(frontend.success());
++    frontend.IncrementInsnAddr(size);
++  }
++  ASSERT_EQ(frontend.GetInsnAddr(), end_pc);
++  frontend.Finalize(end_pc);
++}
++
++size_t VRegDisp(int reg) {
++  return GetThreadStateSimdRegOffset(reg);
++}
++
++// Context gets and puts of the slot at disp in bb.
++int CountSlotAccesses(const x86_64::MachineIR& ir, const MachineBasicBlock* bb, size_t disp) {
++  int count = 0;
++  for (auto* insn : bb->insn_list()) {
++    if ((ir.IsCPUStateGet(insn) || ir.IsCPUStatePut(insn)) &&
++        x86_64::AsMachineInsnX86_64(insn)->disp() == disp) {
++      count++;
++    }
++  }
++  return count;
++}
++
+ class Arm64HeavyLoopContextTest : public ::testing::Test {
+- protected:
++ public:
++  ThreadState& state() { return state_; }
++
+   template <size_t N>
+   void Run(const uint32_t (&code)[N]) {
+     GuestAddr start = ToGuestAddr(code);
+@@ -203,9 +265,23 @@ TEST_F(Arm64HeavyLoopContextTest, WideningMultiplyLeavesSourcesIntact) {
+ // Guest loads and stores end their host basic block (the fault recovery
+ // split), and guest-register reads are forwarded across those splits: the
+ // scalar accumulator s3 is written, stored to memory and read again between
+-// guest loads. v3 is accessed at 64 and 128 bits, so the loop pass leaves it
+-// in memory and only the forwarding carries it.
++// guest loads. With BERBERIS_HEAVY_SCALAR_GET16=off v3 is accessed at 64 and
++// 128 bits, so the loop pass leaves it in memory and only the forwarding
++// carries it; on, every access of v3 is 128 bits wide and the loop pass may map
++// it. Both are run.
++void ScalarChainAcrossGuestMemoryAccesses(Arm64HeavyLoopContextTest* test);
++
+ TEST_F(Arm64HeavyLoopContextTest, ScalarChainAcrossGuestMemoryAccesses) {
++  ScalarChainAcrossGuestMemoryAccesses(this);
++}
++
++TEST_F(Arm64HeavyLoopContextTest, ScalarChainAcrossGuestMemoryAccessesGet16Off) {
++  ScopedScalarGet16 get16(0);
++  ScalarChainAcrossGuestMemoryAccesses(this);
++}
++
++void ScalarChainAcrossGuestMemoryAccesses(Arm64HeavyLoopContextTest* test) {
++  ThreadState& state_ = test->state();
+   static const uint32_t code[] = {
+       kLdrS1X0,       // [0] loop top
+       kFaddS3S3S1,    // [1]
+@@ -228,7 +304,7 @@ TEST_F(Arm64HeavyLoopContextTest, ScalarChainAcrossGuestMemoryAccesses) {
+   memcpy(&s3_bits, &s3, sizeof(s3_bits));
+   // Garbage above the scalar: the first FADD's write must zero it.
+   state_.cpu.v[3] = (static_cast<__uint128_t>(~uint64_t{0}) << 64) | s3_bits;
+-  Run(code);
++  test->Run(code);
+ 
+   float expected_out[8];
+   for (int i = 0; i < 8; i++) {
+@@ -310,6 +386,82 @@ TEST_F(Arm64HeavyLoopContextTest, VectorWriteThenScalarReadAcrossSplit) {
+   EXPECT_EQ(state_.cpu.x[6], 35u);
+ }
+ 
++// fadd s3, s3, s1 in a loop: the scalar accumulator v3 is read by a scalar
++// get and written by a 128-bit put. With BERBERIS_HEAVY_SCALAR_GET16 on both
++// are 128 bits wide, so the loop pass maps v3 (and v1) to registers and no
++// access of either is left in the loop body. Off, v3 is read at 64 bits and
++// stays in memory.
++void ScalarAccumulatorLoopIR(int get16, bool expect_mapped) {
++  ScopedScalarGet16 scoped(get16);
++  static const uint32_t code[] = {
++      kFaddS3S3S1,    // [0] loop top
++      kSubsX5X5Imm1,  // [1]
++      BneBy(-8),      // [2] -> [0]
++  };
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  BuildRegionIR(code, &machine_ir);
++  x86_64::LowerSSAInstructions(&machine_ir);
++  x86_64::MergeBasicBlocks(&machine_ir);
++  x86_64::RemoveCriticalEdges(&machine_ir);
++  x86_64::RemoveLoopGuestContextAccesses(&machine_ir);
++
++  auto loops = x86_64::FindLoops(&machine_ir);
++  ASSERT_EQ(loops.size(), 1u);
++  int v1_in_loop = 0;
++  int v3_in_loop = 0;
++  for (auto* bb : *loops[0]) {
++    v1_in_loop += CountSlotAccesses(machine_ir, bb, VRegDisp(1));
++    v3_in_loop += CountSlotAccesses(machine_ir, bb, VRegDisp(3));
++  }
++  if (expect_mapped) {
++    EXPECT_EQ(v3_in_loop, 0);
++    EXPECT_EQ(v1_in_loop, 0);
++  } else {
++    EXPECT_GT(v3_in_loop, 0);
++  }
++}
++
++TEST(Arm64HeavyScalarGet16, ScalarAccumulatorMappedInLoop) {
++  ScalarAccumulatorLoopIR(/*get16=*/1, /*expect_mapped=*/true);
++}
++
++TEST(Arm64HeavyScalarGet16, ScalarAccumulatorInMemoryWithGet16Off) {
++  ScalarAccumulatorLoopIR(/*get16=*/0, /*expect_mapped=*/false);
++}
++
++// fadd s0, s1, s2; fmul s3, s0, s4 in one block: the FMUL's read of v0 is the
++// value the FADD's 128-bit put wrote. On, the local pass forwards it (no get
++// of v0 is left); off, the 64-bit get is not forwarded from the 128-bit put
++// (patch 0091) and v0 is read back from memory.
++int CountV0GetsAfterLocalPass(int get16) {
++  ScopedScalarGet16 scoped(get16);
++  static const uint32_t code[] = {kFaddS0S1S2, kFmulS3S0S4};
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  BuildRegionIR(code, &machine_ir);
++  x86_64::LowerSSAInstructions(&machine_ir);
++  x86_64::MergeBasicBlocks(&machine_ir);
++  x86_64::RemoveCriticalEdges(&machine_ir);
++  x86_64::RenameVRegs(&machine_ir);
++  x86_64::RemoveLocalGuestContextAccesses(&machine_ir);
++  int gets = 0;
++  for (auto* bb : machine_ir.bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      if (machine_ir.IsCPUStateGet(insn) &&
++          x86_64::AsMachineInsnX86_64(insn)->disp() == VRegDisp(0)) {
++        gets++;
++      }
++    }
++  }
++  return gets;
++}
++
++TEST(Arm64HeavyScalarGet16, ScalarChainForwardedInBlock) {
++  EXPECT_EQ(CountV0GetsAfterLocalPass(1), 0);
++  EXPECT_EQ(CountV0GetsAfterLocalPass(0), 1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

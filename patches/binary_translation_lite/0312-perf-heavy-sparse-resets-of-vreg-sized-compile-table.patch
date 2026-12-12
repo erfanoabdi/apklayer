@@ -1,0 +1,618 @@
+From 0f9a1189c5bc0810469597688f060cfd34592a64 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:16:20 +0100
+Subject: [PATCH 312/317] perf: heavy: sparse resets of vreg-sized compile
+ tables, O(1) block lookup in CheckMachineIR
+
+The heavy backend refilled tables sized by NumVReg for every basic block:
+RegLifetimeCounter (std::fill of lifetime_map_ and a full scan of it in
+CountRegLifetimes, per block in RemoveLocalGuestContextAccesses), and in
+FoldInsns DefMap::Initialize and ContextAccessInfo::Initialize (def_map_,
+reg_to_offset_map_ and the sizeof(CPUState) usage counts). RenameVRegs
+roughly doubles NumVReg, so long regions with two blocks per memory access
+cost O(blocks x vregs). CheckMachineIR looked each edge's block up with a
+walk of bb_list, O(blocks^2) per check, run twice per compile.
+
+Now each table records the indexes it set (only when an entry goes from
+unset to set, so each index once) and the reset clears just those;
+CountRegLifetimes sums only the recorded lifetimes (order does not change
+the sums). DefMap is sized once at NumVReg()+64, keeping the resize as a
+fallback. CheckCFG builds a block-by-id table (pointer-compared, so a
+foreign block with a colliding id still counts as dangling) and falls back
+to the walk if an id is out of range. Output is identical by construction.
+
+Writers checked: lifetime_map_ (AddLiveInLifetime, live-ins, operands;
+live-out and UpdateLastUse modify set entries), def_map_ (Set, SetLiveIn),
+reg_to_offset_map_ (MapRegToOffset; UnmapReg only clears),
+context_read_usage_map_ (IncrementContextReadUsageCount).
+
+Switch: BERBERIS_HEAVY_SPARSE_TABLES=off (berberis.heavy_sparse_tables=off)
+restores the full fills and the bb_list walk; read once per table object
+(HeavySparseTables() in reg_lifetime.h). Tests: reg_lifetime_test
+SparseResetMatchesFullFill (two blocks with disjoint vregs, maps and counts
+equal in both modes), insn_folding_test ReinitializeClearsPreviousBlock,
+machine_ir_check_test DanglingBasicBlockBothLookups.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../berberis/backend/x86_64/insn_folding.h    | 43 ++++++++++--
+ .../berberis/backend/x86_64/reg_lifetime.h    | 39 ++++++++++-
+ cpu_emulation/backend/x86_64/insn_folding.cc  | 24 ++++++-
+ .../backend/x86_64/insn_folding_test.cc       | 44 ++++++++++++
+ .../backend/x86_64/machine_ir_check.cc        | 38 +++++++++--
+ .../backend/x86_64/machine_ir_check_test.cc   | 15 ++++
+ cpu_emulation/backend/x86_64/reg_lifetime.cc  | 45 ++++++++----
+ .../backend/x86_64/reg_lifetime_test.cc       | 68 ++++++++++++++++++-
+ 8 files changed, 287 insertions(+), 29 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+index 1ebed659..4d2c7f0b 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+@@ -20,6 +20,7 @@
+ #include <tuple>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/page_size.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -60,7 +61,12 @@ struct DefMapEntry {
+ class DefMap {
+  public:
+   DefMap(MachineIR* machine_ir)
+-      : def_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
++      : sparse_(HeavySparseTables()),
++        // Sparse mode sizes the map once with slack for vregs allocated while folding.
++        def_map_(machine_ir->NumVReg() + (sparse_ ? kDefMapSlack : 0),
++                 std::nullopt,
++                 machine_ir->arena()),
++        touched_(machine_ir->arena()),
+         machine_ir_(machine_ir),
+         flags_reg_(kInvalidMachineReg),
+         index_(0),
+@@ -126,6 +132,7 @@ class DefMap {
+       // Resize with a buffer to avoid frequent resizes.
+       def_map_.resize(reg_index + 256, std::nullopt);
+     }
++    RecordTouched(reg_index);
+     def_map_.at(reg_index) = {insn_it, index_, reg_pos, false};
+   }
+   void SetLiveIn(MachineReg reg, const MachineInsnList::iterator insn_it, int reg_pos) {
+@@ -137,11 +144,21 @@ class DefMap {
+       // Resize with a buffer to avoid frequent resizes.
+       def_map_.resize(reg_index + 256, std::nullopt);
+     }
++    RecordTouched(reg_index);
+     def_map_.at(reg_index) = {insn_it, index_, reg_pos, true};
+   }
++  // Sparse mode: remember an entry that goes from unset to set, so Initialize resets only those.
++  void RecordTouched(uint32_t reg_index) {
++    if (sparse_ && !def_map_[reg_index].has_value()) {
++      touched_.push_back(reg_index);
++    }
++  }
+   void MapDefRegs(MachineInsnList::iterator insn_it);
+ 
++  static constexpr size_t kDefMapSlack = 64;
++  bool sparse_;
+   ArenaVector<std::optional<DefMapEntry>> def_map_;
++  ArenaVector<uint32_t> touched_;
+   MachineIR* machine_ir_;
+   MachineReg flags_reg_;
+   int index_;
+@@ -156,7 +173,10 @@ class ContextAccessInfo {
+   ContextAccessInfo(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         reg_to_offset_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
+-        context_read_usage_map_(sizeof(CPUState), {0}, machine_ir->arena()) {}
++        context_read_usage_map_(sizeof(CPUState), {0}, machine_ir->arena()),
++        touched_regs_(machine_ir->arena()),
++        touched_offsets_(machine_ir->arena()),
++        sparse_(HeavySparseTables()) {}
+ 
+   [[nodiscard]] uint32_t GetContextReadUsageCount(uint32_t disp) const {
+     return context_read_usage_map_.at(disp);
+@@ -177,7 +197,11 @@ class ContextAccessInfo {
+     if (!reg.IsVReg()) {
+       return;
+     }
+-    reg_to_offset_map_.at(reg.GetVRegIndex()) = offset;
++    auto& entry = reg_to_offset_map_.at(reg.GetVRegIndex());
++    if (sparse_ && !entry.has_value()) {
++      touched_regs_.push_back(reg.GetVRegIndex());
++    }
++    entry = offset;
+   }
+ 
+   void UnmapReg(MachineReg reg) {
+@@ -187,7 +211,13 @@ class ContextAccessInfo {
+     reg_to_offset_map_.at(reg.GetVRegIndex()) = std::nullopt;
+   }
+ 
+-  void IncrementContextReadUsageCount(uint32_t disp) { context_read_usage_map_.at(disp)++; }
++  void IncrementContextReadUsageCount(uint32_t disp) {
++    auto& count = context_read_usage_map_.at(disp);
++    if (sparse_ && count == 0) {
++      touched_offsets_.push_back(disp);
++    }
++    count++;
++  }
+ 
+   void HandleRegisterUse(const berberis::MachineInsn* insn, MachineReg reg);
+ 
+@@ -202,6 +232,11 @@ class ContextAccessInfo {
+   // context_read_usage_map_[i] stores the number of times the value loaded from
+   // kCPUStatePointer + (8 * i) was used in an instruction.
+   ArenaVector<uint32_t> context_read_usage_map_;
++
++  // Sparse mode: entries of the two maps set since the last Initialize (UnmapReg only clears).
++  ArenaVector<uint32_t> touched_regs_;
++  ArenaVector<uint32_t> touched_offsets_;
++  bool sparse_;
+ };
+ 
+ class InsnFolding {
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+index 0e3d5980..cfc6b779 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+@@ -17,6 +17,9 @@
+ #ifndef BERBERIS_BACKEND_X86_64_REG_LIFETIME_H_
+ #define BERBERIS_BACKEND_X86_64_REG_LIFETIME_H_
+ 
++#include <atomic>
++#include <cstdint>
++#include <cstring>
+ #include <optional>
+ #include <variant>
+ 
+@@ -24,9 +27,30 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_map.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
++// Heavy compile time: per-block passes over vreg-sized tables (RegLifetimeCounter, FoldInsns'
++// DefMap and ContextAccessInfo) reset and scan only the entries the block wrote, and
++// CheckMachineIR looks blocks up by id instead of walking bb_list. Output is identical.
++// BERBERIS_HEAVY_SPARSE_TABLES=off (berberis.heavy_sparse_tables=off) restores the full fills.
++// Tests set g_heavy_sparse_tables_for_testing to 0/1 (-1 = use the config).
++inline std::atomic<int> g_heavy_sparse_tables_for_testing{-1};
++
++inline bool HeavySparseTables() {
++  int forced = g_heavy_sparse_tables_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_SPARSE_TABLES", "berberis.heavy_sparse_tables");
++    const char* v = config.get();
++    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++  }();
++  return on;
++}
++
+ enum class RegType {
+   kUnknown,
+   kGeneral,
+@@ -62,7 +86,9 @@ class RegLifetimeCounter {
+   RegLifetimeCounter(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         lifetime_map_(machine_ir->NumVReg(), machine_ir->arena()),
+-        lifetime_counts_(machine_ir->arena()) {}
++        lifetime_counts_(machine_ir->arena()),
++        touched_(machine_ir->arena()),
++        sparse_(HeavySparseTables()) {}
+ 
+   void AddLiveInLifetime(const MachineReg& reg, RegType reg_type);
+   void Count(MachineBasicBlock* bb);
+@@ -84,10 +110,21 @@ class RegLifetimeCounter {
+  private:
+   void CountRegLifetimeMap(MachineBasicBlock* bb);
+   void CountRegLifetimes(MachineBasicBlock* bb);
++  // Sets lifetime_map_[index], recording index in touched_ when it was unset (sparse mode).
++  void SetLifetime(uint32_t index, const RegLifetime& lifetime) {
++    auto& entry = lifetime_map_.at(index);
++    if (sparse_ && !entry.has_value()) {
++      touched_.push_back(index);
++    }
++    entry = lifetime;
++  }
+ 
+   MachineIR* machine_ir_;
+   RegLifetimeMap lifetime_map_;
+   RegLifetimeCounts lifetime_counts_;
++  // Sparse mode: indexes of lifetime_map_ entries set since the last reset, each once.
++  ArenaVector<uint32_t> touched_;
++  bool sparse_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index a8ee3ba3..c9b6c867 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -62,7 +62,14 @@ void DefMap::ProcessInsn(MachineInsnList::iterator insn_it) {
+ }
+ 
+ void DefMap::Initialize() {
+-  std::fill(def_map_.begin(), def_map_.end(), std::nullopt);
++  if (sparse_) {
++    for (uint32_t reg_index : touched_) {
++      def_map_[reg_index] = std::nullopt;
++    }
++    touched_.clear();
++  } else {
++    std::fill(def_map_.begin(), def_map_.end(), std::nullopt);
++  }
+   flags_reg_ = kInvalidMachineReg;
+   index_ = 0;
+   last_context_write_insn_ = 0;
+@@ -133,8 +140,19 @@ void ContextAccessInfo::ProcessInsn(const berberis::MachineInsn* insn) {
+ }
+ 
+ void ContextAccessInfo::Initialize(const MachineInsnList& insn_list) {
+-  std::fill(context_read_usage_map_.begin(), context_read_usage_map_.end(), 0);
+-  std::fill(reg_to_offset_map_.begin(), reg_to_offset_map_.end(), std::nullopt);
++  if (sparse_) {
++    for (uint32_t disp : touched_offsets_) {
++      context_read_usage_map_[disp] = 0;
++    }
++    for (uint32_t reg_index : touched_regs_) {
++      reg_to_offset_map_[reg_index] = std::nullopt;
++    }
++    touched_offsets_.clear();
++    touched_regs_.clear();
++  } else {
++    std::fill(context_read_usage_map_.begin(), context_read_usage_map_.end(), 0);
++    std::fill(reg_to_offset_map_.begin(), reg_to_offset_map_.end(), std::nullopt);
++  }
+   for (const auto* insn : insn_list) {
+     ProcessInsn(insn);
+   }
+diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+index f500dfbc..bdf1e1cb 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -1437,6 +1437,50 @@ TEST(InsnFoldingTest, ContextAccessInfoGetsCorrectContextReadUsageValue) {
+   EXPECT_EQ(context_access_info.GetContextReadUsageCount(6), uint32_t{0});
+ }
+ 
++// BERBERIS_HEAVY_SPARSE_TABLES: Initialize on a second block clears what the first block set, with
++// the sparse reset and with the full fill.
++TEST(InsnFoldingTest, ReinitializeClearsPreviousBlock) {
++  for (int sparse : {0, 1}) {
++    g_heavy_sparse_tables_for_testing.store(sparse);
++    Arena arena;
++    MachineIR machine_ir(&arena);
++    MachineIRBuilder builder(&machine_ir);
++
++    MachineReg vreg1 = machine_ir.AllocVReg();
++    MachineReg vreg2 = machine_ir.AllocVReg();
++    MachineReg vreg3 = machine_ir.AllocVReg();
++    MachineReg flags = machine_ir.AllocVReg();
++
++    auto* bb1 = machine_ir.NewBasicBlock();
++    builder.StartBasicBlock(bb1);
++    builder.Gen<MovqRegOp>(vreg1, {.base = kCPUStatePointer, .disp = 4});
++    builder.Gen<AddqRegReg, kNoSSA>(vreg2, vreg1, flags);
++
++    auto* bb2 = machine_ir.NewBasicBlock();
++    builder.StartBasicBlock(bb2);
++    builder.Gen<MovqRegImm>(vreg3, 5);
++    builder.Gen<AddqRegReg, kNoSSA>(vreg2, vreg1, flags);
++
++    ContextAccessInfo context_access_info(&machine_ir);
++    context_access_info.Initialize(bb1->insn_list());
++    EXPECT_EQ(context_access_info.GetContextReadUsageCount(4), uint32_t{1}) << sparse;
++    // In bb2 vreg1 no longer holds the context read: its use must not count.
++    context_access_info.Initialize(bb2->insn_list());
++    EXPECT_EQ(context_access_info.GetContextReadUsageCount(4), uint32_t{0}) << sparse;
++
++    DefMap def_map(&machine_ir);
++    def_map.Initialize();
++    for (auto it = bb1->insn_list().begin(); it != bb1->insn_list().end(); ++it) {
++      def_map.ProcessInsn(it);
++    }
++    EXPECT_TRUE(def_map.GetForTesting(vreg1).has_value()) << sparse;
++    def_map.Initialize();
++    EXPECT_FALSE(def_map.GetForTesting(vreg1).has_value()) << sparse;
++    EXPECT_FALSE(def_map.GetForTesting(vreg2).has_value()) << sparse;
++  }
++  g_heavy_sparse_tables_for_testing.store(-1);
++}
++
+ TEST(InsnFoldingTest, FoldContextRead) {
+   TryFoldContextReadIntoRegMemArithmetic<AddqRegReg, kMachineOpAddqRegMemBaseDisp, false>();
+   TryFoldContextReadIntoRegMemArithmetic<AddlRegReg, kMachineOpAddlRegMemBaseDisp, false>();
+diff --git a/cpu_emulation/backend/x86_64/machine_ir_check.cc b/cpu_emulation/backend/x86_64/machine_ir_check.cc
+index ef95948b..00d5bfc4 100644
+--- a/cpu_emulation/backend/x86_64/machine_ir_check.cc
++++ b/cpu_emulation/backend/x86_64/machine_ir_check.cc
+@@ -18,7 +18,9 @@
+ 
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/algorithm.h"
++#include "berberis/base/arena_vector.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -28,13 +30,23 @@ bool CheckEdgeInVector(const MachineEdge* target_edge, const MachineEdgeVector&
+   return Contains(edge_vector, target_edge);
+ }
+ 
+-bool CheckBasicBlockInIR(const MachineBasicBlock* bb, const MachineIR& machine_ir) {
+-  auto& bb_list = machine_ir.bb_list();
+-  return Contains(bb_list, bb);
++// bb_by_id[id] is the block of bb_list with that id (empty when the full walk of bb_list is used).
++using BasicBlockById = ArenaVector<const MachineBasicBlock*>;
++
++bool CheckBasicBlockInIR(const MachineBasicBlock* bb,
++                         const MachineIR& machine_ir,
++                         const BasicBlockById& bb_by_id) {
++  if (bb_by_id.empty()) {
++    auto& bb_list = machine_ir.bb_list();
++    return Contains(bb_list, bb);
++  }
++  // Comparing the pointer keeps a foreign block with a colliding id out.
++  return bb->id() < bb_by_id.size() && bb_by_id[bb->id()] == bb;
+ }
+ 
+ MachineIRCheckStatus CheckNoDanglingEdgesOrBasicBlocks(const MachineIR& machine_ir,
+-                                                       const MachineBasicBlock* bb) {
++                                                       const MachineBasicBlock* bb,
++                                                       const BasicBlockById& bb_by_id) {
+   if (bb->out_edges().size() == 0 && bb->in_edges().size() == 0) {
+     if (machine_ir.bb_list().size() != 1) {
+       return kMachineIRCheckDanglingBasicBlock;
+@@ -46,7 +58,7 @@ MachineIRCheckStatus CheckNoDanglingEdgesOrBasicBlocks(const MachineIR& machine_
+     if (!CheckEdgeInVector(edge, edge->dst()->in_edges())) {
+       return kMachineIRCheckDanglingEdge;
+     }
+-    if (!CheckBasicBlockInIR(edge->dst(), machine_ir)) {
++    if (!CheckBasicBlockInIR(edge->dst(), machine_ir, bb_by_id)) {
+       return kMachineIRCheckDanglingBasicBlock;
+     }
+   }
+@@ -54,7 +66,7 @@ MachineIRCheckStatus CheckNoDanglingEdgesOrBasicBlocks(const MachineIR& machine_
+     if (!CheckEdgeInVector(edge, edge->src()->out_edges())) {
+       return kMachineIRCheckDanglingEdge;
+     }
+-    if (!CheckBasicBlockInIR(edge->src(), machine_ir)) {
++    if (!CheckBasicBlockInIR(edge->src(), machine_ir, bb_by_id)) {
+       return kMachineIRCheckDanglingBasicBlock;
+     }
+   }
+@@ -149,6 +161,18 @@ MachineIRCheckStatus CheckInsnListIntegrity(const MachineIR* ir, const MachineBa
+ }
+ 
+ MachineIRCheckStatus CheckCFG(const MachineIR& machine_ir) {
++  BasicBlockById bb_by_id(machine_ir.arena());
++  if (HeavySparseTables()) {
++    bb_by_id.resize(machine_ir.NumBasicBlocks(), nullptr);
++    for (auto* bb : machine_ir.bb_list()) {
++      if (bb->id() >= bb_by_id.size()) {
++        // Not expected (ids come from NumBasicBlocks); fall back to the walk of bb_list.
++        bb_by_id.clear();
++        break;
++      }
++      bb_by_id[bb->id()] = bb;
++    }
++  }
+   for (auto* bb : machine_ir.bb_list()) {
+     if (!CheckEdgesAndInterLiveVRegsConsistency(bb)) {
+       return kMachineIRInconsistentEdgesAndInterLiveVRegs;
+@@ -156,7 +180,7 @@ MachineIRCheckStatus CheckCFG(const MachineIR& machine_ir) {
+     if (!CheckInOutEdgesLinksToBasicBlock(bb)) {
+       return kMachineIRMislinkedEdge;
+     }
+-    auto status = CheckNoDanglingEdgesOrBasicBlocks(machine_ir, bb);
++    auto status = CheckNoDanglingEdgesOrBasicBlocks(machine_ir, bb, bb_by_id);
+     if (status != kMachineIRCheckSuccess) {
+       return status;
+     }
+diff --git a/cpu_emulation/backend/x86_64/machine_ir_check_test.cc b/cpu_emulation/backend/x86_64/machine_ir_check_test.cc
+index 43bb2630..ee7f8a75 100644
+--- a/cpu_emulation/backend/x86_64/machine_ir_check_test.cc
++++ b/cpu_emulation/backend/x86_64/machine_ir_check_test.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ #include "berberis/backend/x86_64/machine_ir_test_corpus.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // g_heavy_sparse_tables_for_testing
+ 
+ namespace berberis {
+ 
+@@ -147,6 +148,20 @@ TEST(MachineIRCheckTest, DanglingBasicBlock) {
+   EXPECT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckDanglingBasicBlock);
+ }
+ 
++// BERBERIS_HEAVY_SPARSE_TABLES: the block lookup by id and the walk of bb_list agree.
++TEST(MachineIRCheckTest, DanglingBasicBlockBothLookups) {
++  for (int sparse : {0, 1}) {
++    x86_64::g_heavy_sparse_tables_for_testing.store(sparse);
++    Arena arena;
++    x86_64::MachineIR machine_ir(&arena);
++    auto [bb1, bb2] = MakeTwoConsecutiveBlocks(&machine_ir);
++    std::erase(machine_ir.bb_list(), bb2);
++    EXPECT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckDanglingBasicBlock)
++        << sparse;
++  }
++  x86_64::g_heavy_sparse_tables_for_testing.store(-1);
++}
++
+ TEST(MachineIRCheckTest, SimpleWellFormedMachineIR) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/backend/x86_64/reg_lifetime.cc b/cpu_emulation/backend/x86_64/reg_lifetime.cc
+index fff9d0ae..7697dea5 100644
+--- a/cpu_emulation/backend/x86_64/reg_lifetime.cc
++++ b/cpu_emulation/backend/x86_64/reg_lifetime.cc
+@@ -28,8 +28,7 @@
+ namespace berberis::x86_64 {
+ 
+ void RegLifetimeCounter::AddLiveInLifetime(const MachineReg& reg, RegType reg_type) {
+-  lifetime_map_.at(reg.GetVRegIndex()) =
+-      RegLifetime{.start_pos = 0, .end_pos = 0, .reg_type = reg_type};
++  SetLifetime(reg.GetVRegIndex(), RegLifetime{.start_pos = 0, .end_pos = 0, .reg_type = reg_type});
+ }
+ 
+ void RegLifetimeCounter::Count(MachineBasicBlock* bb) {
+@@ -71,15 +70,23 @@ std::optional<size_t> RegLifetimeCounter::UpdateLastUse(MachineReg reg,
+ 
+ void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
+   CHECK(!bb->insn_list().empty());
+-  std::fill(lifetime_map_.begin(), lifetime_map_.end(), std::nullopt);
++  if (sparse_) {
++    for (uint32_t index : touched_) {
++      lifetime_map_[index] = std::nullopt;
++    }
++    touched_.clear();
++  } else {
++    std::fill(lifetime_map_.begin(), lifetime_map_.end(), std::nullopt);
++  }
+   // First get all live_ins.
+   for (auto reg : bb->live_in()) {
+     if (reg.IsVReg()) {
+-      lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
+-          .start_pos = 0,
+-          .end_pos = 0,
+-          .reg_type = RegType::kUnknown,
+-      };
++      SetLifetime(reg.GetVRegIndex(),
++                  RegLifetime{
++                      .start_pos = 0,
++                      .end_pos = 0,
++                      .reg_type = RegType::kUnknown,
++                  });
+     }
+   }
+ 
+@@ -105,10 +112,12 @@ void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
+         continue;
+       }
+       if (!LifetimeAt(reg).has_value()) {
+-        lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
+-            .start_pos = pos,
+-            .reg_type = RegType::kUnknown,
+-        };
++        SetLifetime(reg.GetVRegIndex(),
++                    RegLifetime{
++                        .start_pos = pos,
++                        .end_pos = 0,
++                        .reg_type = RegType::kUnknown,
++                    });
+       }
+       auto& lifetime = lifetime_map_.at(reg.GetVRegIndex()).value();
+       lifetime.end_pos = pos + 1;
+@@ -181,12 +190,22 @@ void RegLifetimeCounter::CountRegLifetimes(MachineBasicBlock* bb) {
+   // This is more complicated than just going through insn_list and checking for
+   // start/ends but that would require O(insns * regs) time to loop over regs while
+   // this is O(insns) + O(regs) at the expense of using more memory.
+-  for (const auto& lifetime_opt : lifetime_map_) {
++  auto add_lifetime = [&increment_map](const std::optional<RegLifetime>& lifetime_opt) {
+     if (lifetime_opt.has_value()) {
+       auto lifetime = lifetime_opt.value();
+       increment_map[lifetime.start_pos].Increment(lifetime.reg_type);
+       increment_map[lifetime.end_pos].Decrement(lifetime.reg_type);
+     }
++  };
++  if (sparse_) {
++    // Only touched_ entries can be set; the sums do not depend on the order.
++    for (uint32_t index : touched_) {
++      add_lifetime(lifetime_map_[index]);
++    }
++  } else {
++    for (const auto& lifetime_opt : lifetime_map_) {
++      add_lifetime(lifetime_opt);
++    }
+   }
+ 
+   RegLifetimeCount current_count = {
+diff --git a/cpu_emulation/backend/x86_64/reg_lifetime_test.cc b/cpu_emulation/backend/x86_64/reg_lifetime_test.cc
+index d66ef1b6..3f63b704 100644
+--- a/cpu_emulation/backend/x86_64/reg_lifetime_test.cc
++++ b/cpu_emulation/backend/x86_64/reg_lifetime_test.cc
+@@ -184,6 +184,72 @@ TEST(MachineIRReadFlagsOptimizer, UpdateLastUse) {
+   EXPECT_EQ(counts[5].general, 0UL);
+ }
+ 
++// BERBERIS_HEAVY_SPARSE_TABLES: counting a second block whose vregs are disjoint from the first one
++// gives the same map and counts with the sparse reset as with the full fill.
++TEST(MachineIRReadFlagsOptimizer, SparseResetMatchesFullFill) {
++  struct Result {
++    RegLifetimeCounts counts;
++    ArenaVector<std::optional<RegLifetime>> map;
++  };
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  x86_64::MachineIRBuilder builder(&machine_ir);
++
++  MachineReg a0 = machine_ir.AllocVReg();
++  MachineReg a1 = machine_ir.AllocVReg();
++  MachineReg ax = machine_ir.AllocVReg();
++  MachineReg b0 = machine_ir.AllocVReg();
++  MachineReg b1 = machine_ir.AllocVReg();
++  MachineReg bx = machine_ir.AllocVReg();
++  MachineReg b2 = machine_ir.AllocVReg();
++
++  auto* bb1 = machine_ir.NewBasicBlock();
++  bb1->live_in().push_back(a0);
++  bb1->live_out().push_back(a1);
++  builder.StartBasicBlock(bb1);
++  builder.Gen<AddqRegImm, kNoSSA>(a0, 1, machine_ir.AllocVReg());
++  builder.Gen<MovqRegReg>(a1, a0);
++  builder.Gen<PxorXRegXReg, kNoSSA>(ax, ax);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  auto* bb2 = machine_ir.NewBasicBlock();
++  bb2->live_in().push_back(b0);
++  bb2->live_out().push_back(b2);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<MovqRegImm>(b1, 1);
++  builder.Gen<PxorXRegXReg, kNoSSA>(bx, bx);
++  builder.Gen<AddqRegReg, kNoSSA>(b0, b1, machine_ir.AllocVReg());
++  builder.Gen<MovqRegReg>(b2, b0);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  auto run = [&](int sparse) {
++    g_heavy_sparse_tables_for_testing.store(sparse);
++    RegLifetimeCounter counter(&machine_ir);
++    counter.Count(bb1);
++    counter.AddLiveInLifetime(b0, RegType::kGeneral);  // as the local optimizer does mid-block
++    counter.Count(bb2);
++    return Result{counter.GetCounts(), counter.GetMap()};
++  };
++  Result full = run(0);
++  Result sparse = run(1);
++  g_heavy_sparse_tables_for_testing.store(-1);
++
++  EXPECT_EQ(full.counts, sparse.counts);
++  ASSERT_EQ(full.map.size(), sparse.map.size());
++  for (size_t i = 0; i < full.map.size(); i++) {
++    ASSERT_EQ(full.map[i].has_value(), sparse.map[i].has_value()) << "vreg " << i;
++    if (full.map[i].has_value()) {
++      EXPECT_EQ(full.map[i]->start_pos, sparse.map[i]->start_pos) << "vreg " << i;
++      EXPECT_EQ(full.map[i]->end_pos, sparse.map[i]->end_pos) << "vreg " << i;
++      EXPECT_EQ(full.map[i]->reg_type, sparse.map[i]->reg_type) << "vreg " << i;
++    }
++  }
++  // The first block's vregs are reset.
++  EXPECT_FALSE(sparse.map[a1.GetVRegIndex()].has_value());
++  EXPECT_FALSE(sparse.map[ax.GetVRegIndex()].has_value());
++  EXPECT_TRUE(sparse.map[b2.GetVRegIndex()].has_value());
++}
++
+ }  // namespace
+ 
+-}  // namespace berberis::x86_64
++}  // namespace berberis::x86_64
+\ No newline at end of file
+-- 
+2.34.1
+

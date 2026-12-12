@@ -1,0 +1,538 @@
+From 0f41d802465a37a1f93c10e7ef3fbc83a147cd27 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:18:31 +0100
+Subject: [PATCH 313/317] perf: heavy: fuse the LL/SC write-barrier idioms by
+ default; pre-check no longer skips them; logimm and ADDS/SUBS forms
+
+The heavy tier's fused LL/SC code (frontend_llsc.cc) was dead in practice: berberis.heavy_atomics was off by default, and the runtime's
+heavy pre-check (heavy_predict.cc PrecheckSkips) counted every LDXR/STXR before a back edge as a certain bail, so a region with IL2CPP's
+inlined GC write barrier (`ldxr; orr; stxr; cbnz`, 330k sites in libil2cpp) never reached the heavy frontend, also with the switch on.
+
+* heavy_atomics.h: default ON (=off restores the bail of patch 0084). Moved to the exported heavy_optimizer headers (the old path forwards)
+  so the runtime reads the same switch.
+* heavy_predict: ScanForBailAt takes a per-index step; an exclusive word that starts an idiom the frontend fuses (FusableLlscWords: the same
+  MatchLlscIdiom call, switches, epoch table and 4 KB page limit; the code pointer is the guest pc) is stepped over as one unit, any other
+  exclusive word is still a bail. No call-site change in translator_x86_64.cc.
+* frontend_llsc.cc: MatchLlscIdiom is asked for the and/orr/eor #bitmask forms (berberis.lite_atomics_logimm) and ADDS/SUBS
+  (berberis.lite_atomics_flags), as the lite tier. The bitmask is the operand constant (no longer read as register 31); ADDS/SUBS store
+  NZCV from the ADD/SUB that recomputes the new value (EmitMaterializeNZCV), as lite's EmitStoreArmNZCV. The silent path covers the
+  bitmask ORR/AND. Compare-exchange and try-lock idioms still bail.
+* runtime/arm64/Android.bp: libberberis_lite_atomics_headers for heavy_predict.cc.
+
+Tests: heavy_llsc_tests compares NZCV with the interpreter loop and adds the bitmask (and/orr/eor, #1 and a wide mask) and ADDS/SUBS
+(imm, reg) cases; the switch test is on-by-default and checks the sub-switches. heavy_predict_test: a fusable barrier and fetch_or
+region is not skipped; a lone LDXR (also behind a fused idiom), an idiom with a wrong CBNZ, an idiom cut by the region end, and
+heavy_atomics=off are.
+
+Switch: BERBERIS_HEAVY_ATOMICS=off (berberis.heavy_atomics=off) restores the old behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/frontend_llsc.cc    | 33 +++++++++---
+ .../heavy_optimizer/arm64/heavy_atomics.h     | 33 ++----------
+ .../heavy_optimizer/arm64/heavy_llsc_tests.cc | 51 ++++++++++++++++++-
+ .../heavy_optimizer/arm64/heavy_atomics.h     | 48 +++++++++++++++++
+ runtime/arm64/Android.bp                      |  2 +
+ runtime/arm64/heavy_predict.cc                | 31 ++++++++++-
+ runtime/arm64/heavy_predict.h                 | 27 ++++++++--
+ runtime/arm64/heavy_predict_test.cc           | 42 +++++++++++++++
+ 8 files changed, 225 insertions(+), 42 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_atomics.h
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+index 1c5c59e7..302f3cb1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+@@ -36,9 +36,10 @@
+ //     in LoadStoreExclusive) and the lock-releasing recovery would need the lock address in a register the allocator keeps live there.
+ //   * The entry lock spins with plain XCHGs (lite_atomics_spin=off form): one self-loop block, no PAUSE.
+ //   * No MarkNonPortable (the heavy tier's code is never relocated by the lite reloc cache).
+-//   * The compare-exchange idiom (MatchCasIdiom) is not fused here: a region with it still bails to lite.
+-// Switch: berberis.heavy_atomics=on (env BERBERIS_HEAVY_ATOMICS=on), default OFF (heavy_atomics.h). Sub-switch: the lite
+-// berberis.lite_atomics_silent (BERBERIS_LITE_ATOMICS_SILENT) also controls the silent path here.
++//   * The compare-exchange idiom (MatchCasIdiom) and the try-lock idiom are not fused here: a region with them still bails to lite.
++// Switch: berberis.heavy_atomics (env BERBERIS_HEAVY_ATOMICS), apklayer patch (heavy-llsc-on): default ON, =off restores the bail
++// (heavy_atomics.h). Sub-switches: the lite berberis.lite_atomics_silent (BERBERIS_LITE_ATOMICS_SILENT) also controls the silent path here,
++// and (heavy-llsc-on) berberis.lite_atomics_logimm / berberis.lite_atomics_flags the and/orr/eor #bitmask and ADDS/SUBS forms, as in lite.
+ 
+ #include "frontend.h"
+ 
+@@ -80,7 +81,9 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+   if (avail > page_words) avail = page_words;
+   if (avail > 4) avail = 4;
+   LlscIdiom m;
+-  if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m)) {
++  // apklayer patch (heavy-llsc-on): the logical-immediate (r12 atomics) and ADDS/SUBS (0294) forms too, under the lite tier's switches.
++  if (!MatchLlscIdiom(ToHostAddr<const uint32_t>(pc), static_cast<unsigned>(avail), pc, &m, LiteAtomicsLogImmEnabled(),
++                      LiteAtomicsFlagsEnabled())) {
+     return false;
+   }
+   if (m.is64 != (args.size == 3) || m.old_reg != args.rt || m.base_reg != args.rn) {
+@@ -95,8 +98,9 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+   auto* ir = builder_.ir();
+ 
+   // The operand is read before anything is written (GetReg is a snapshot): old/new/status writes cannot change it.
+-  const bool has_reg_operand = m.op == Op::kSwap ? m.operand_reg < 31 : !m.has_imm;
+-  Register opr = has_reg_operand ? GetReg(m.operand_reg) : GetImm(0);
++  // apklayer patch (heavy-llsc-on): a bitmask immediate (has_logimm, operand_reg 31) is the constant, never a register read.
++  const bool has_reg_operand = m.op == Op::kSwap ? m.operand_reg < 31 : !m.has_imm && !m.has_logimm;
++  Register opr = has_reg_operand ? GetReg(m.operand_reg) : GetImm(m.has_logimm ? m.logimm : 0);
+ 
+   // dst = dst OP opr in place on a fresh copy; 32-bit forms zero-extend the result (Wn2 semantics).
+   auto alu = [&](Op op, Register dst, Register src) -> Register {
+@@ -202,7 +206,22 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+       } else {
+         old = std::get<0>(Gen<x86_64::LockXaddlOpReg>({.base = base}, addend, GetFlagsRegister()));
+       }
+-      if (m.has_imm) {
++      if (m.sets_flags) {
++        // apklayer patch (heavy-llsc-on): ADDS/SUBS. The ADD/SUB that recomputes the new value from the old one and the operand (same width)
++        // is the loop's last ALU op: its EFLAGS give NZCV (as the lite EmitStoreArmNZCV, 0294). Defined and consumed in this block.
++        Register src = m.has_imm ? GetImm(uint64_t{m.imm}) : opr;
++        auto addsub = [&](auto result) {
++          nw = std::get<0>(result);
++          EmitMaterializeNZCV(std::get<1>(result), sub);
++        };
++        if (w64) {
++          if (sub) addsub(GenInPlace<x86_64::SubqRegReg>(Copy(old), src));
++          else addsub(GenInPlace<x86_64::AddqRegReg>(Copy(old), src));
++        } else {
++          if (sub) addsub(GenInPlace<x86_64::SublRegReg>(Copy(old), src));
++          else addsub(GenInPlace<x86_64::AddlRegReg>(Copy(old), src));
++        }
++      } else if (m.has_imm) {
+         const int32_t imm = static_cast<int32_t>(m.imm);
+         nw = Copy(old);
+         if (w64) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_atomics.h b/cpu_emulation/heavy_optimizer/arm64/heavy_atomics.h
+index f59414b5..12909711 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_atomics.h
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_atomics.h
+@@ -14,33 +14,10 @@
+  * limitations under the License.
+  */
+ 
+-// apklayer patch (heavy atomics): switch of the heavy tier's fused LL/SC read-modify-write idioms (frontend_llsc.cc). Default OFF:
+-// berberis.heavy_atomics=on (env BERBERIS_HEAVY_ATOMICS=on). Off, a region with LDXR/STXR bails to the lite tier as before (patch 0084).
+-#ifndef BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
+-#define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
++// apklayer patch (heavy-llsc-on): the switch moved to the exported headers (the runtime's heavy pre-check reads it too).
++#ifndef BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_LOCAL_H_
++#define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_LOCAL_H_
+ 
+-#include <cstring>
++#include "berberis/heavy_optimizer/arm64/heavy_atomics.h"
+ 
+-#include "berberis/base/config_globals.h"
+-
+-namespace berberis {
+-
+-// Tests only: -1 = use the property, 0 = off, 1 = on. Set before translating (the value is read while a region is translated).
+-inline int& HeavyAtomicsTestOverride() {
+-  static int value = -1;
+-  return value;
+-}
+-
+-inline bool HeavyAtomicsEnabled() {
+-  const int forced = HeavyAtomicsTestOverride();
+-  if (forced >= 0) return forced != 0;
+-  static const bool enabled = []() {
+-    static const ConfigStr config("BERBERIS_HEAVY_ATOMICS", "berberis.heavy_atomics");
+-    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
+-  }();
+-  return enabled;
+-}
+-
+-}  // namespace berberis
+-
+-#endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
++#endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_LOCAL_H_
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_llsc_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_llsc_tests.cc
+index 3f9ee423..12128f2e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_llsc_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_llsc_tests.cc
+@@ -22,6 +22,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <string>
+ #include <thread>
+@@ -64,6 +65,12 @@ constexpr uint32_t AluReg(uint32_t opcode, bool is64, uint32_t rd, uint32_t rn,
+ constexpr uint32_t AddSubImm(bool sub, bool is64, uint32_t rd, uint32_t rn, uint32_t imm12) {
+   return (sub ? 0x51000000u : 0x11000000u) | (is64 ? 0x80000000u : 0u) | (imm12 << 10) | (rn << 5) | rd;
+ }
++// apklayer patch (heavy-llsc-on): AND 0 / ORR 1 / EOR 2 with a bitmask immediate (N:immr:imms as the ARM encoding).
++constexpr uint32_t LogImm(uint32_t opc, bool is64, uint32_t n, uint32_t immr, uint32_t imms, uint32_t rd, uint32_t rn) {
++  return 0x12000000u | (is64 ? 0x80000000u : 0u) | (opc << 29) | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++}
++// ADDS / SUBS (immediate and shifted register): the add/sub encodings with S (bit 29).
++constexpr uint32_t kSetFlags = 0x20000000u;
+ constexpr uint32_t kAdd = 0x0B, kSub = 0x4B, kAnd = 0x0A, kOrr = 0x2A, kEor = 0x4A;
+ constexpr uint32_t kDmbIsh = 0xd5033bbf;
+ 
+@@ -99,6 +106,22 @@ std::vector<Case> MakeCases() {
+                          {Ldxr(is64, ordered, 8, 0), AddSubImm(sub, is64, 9, 8, 0x123), Stxr(is64, ordered, 10, 9, 0), Cbnz(10, 3)},
+                          is64, false, false});
+       }
++      // apklayer patch (heavy-llsc-on): the bitmask-immediate forms (#1 and a wide mask) and ADDS/SUBS (the refcount release).
++      for (uint32_t opc : {0u, 1u, 2u}) {
++        const char* opn = opc == 0 ? "and" : opc == 1 ? "orr" : "eor";
++        cases.push_back({w + opn + " #1", {Ldxr(is64, ordered, 8, 0), LogImm(opc, is64, is64 ? 1 : 0, 0, 0, 9, 8), Stxr(is64, ordered, 10, 9, 0),
++                                          Cbnz(10, 3)}, is64, opc != 2 && !ordered, opc == 1});
++        cases.push_back({w + opn + " #mask", {Ldxr(is64, ordered, 8, 0), LogImm(opc, is64, is64 ? 1 : 0, 1, is64 ? 62 : 30, 9, 8),
++                                             Stxr(is64, ordered, 10, 9, 0), Cbnz(10, 3)}, is64, opc != 2 && !ordered, opc == 1});
++      }
++      for (bool sub : {false, true}) {
++        cases.push_back({w + (sub ? "subs imm" : "adds imm"),
++                         {Ldxr(is64, ordered, 8, 0), AddSubImm(sub, is64, 9, 8, 1) | kSetFlags, Stxr(is64, ordered, 10, 9, 0), Cbnz(10, 3)},
++                         is64, false, false});
++        cases.push_back({w + (sub ? "subs reg" : "adds reg"),
++                         {Ldxr(is64, ordered, 8, 0), AluReg(sub ? kSub : kAdd, is64, 9, 8, 1) | kSetFlags, Stxr(is64, ordered, 10, 9, 0),
++                          Cbnz(10, 3)}, is64, false, false});
++      }
+       cases.push_back({w + "swap",
+                        {Ldxr(is64, ordered, 8, 0), Stxr(is64, ordered, 10, 1, 0), Cbnz(10, 2)}, is64, false, false});
+       cases.push_back({w + "swap xzr",
+@@ -114,6 +137,8 @@ class Arm64HeavyLlsc : public ::testing::Test {
+   void TearDown() override {
+     HeavyAtomicsTestOverride() = -1;
+     LiteAtomicsSilentTestOverride() = -1;
++    LiteAtomicsLogImmTestOverride() = -1;
++    LiteAtomicsFlagsTestOverride() = -1;
+   }
+ 
+   struct Result {
+@@ -121,6 +146,7 @@ class Arm64HeavyLlsc : public ::testing::Test {
+     uint64_t mem;
+     uint64_t resv;
+     uint32_t epoch;  // the counter's change over the run
++    uint16_t flags;  // apklayer patch (heavy-llsc-on): NZCV (ADDS/SUBS write it, the other forms leave the initial value)
+     bool ok;         // the heavy tier translated the whole region
+   };
+ 
+@@ -129,6 +155,7 @@ class Arm64HeavyLlsc : public ::testing::Test {
+     st->cpu.x[0] = ToGuestAddr(mem);
+     st->cpu.x[1] = operand;
+     st->cpu.reservation_address = 0x1234;
++    st->cpu.flags = static_cast<uint16_t>(kFlagsNZCVMask);  // all four set: a form that must not write them shows a change
+   }
+ 
+   Result Run(const std::vector<uint32_t>& words, uint64_t init_mem, uint64_t operand, bool heavy) {
+@@ -164,6 +191,7 @@ class Arm64HeavyLlsc : public ::testing::Test {
+     for (int i = 0; i < 31; i++) r.x[i] = st.cpu.x[i];
+     r.mem = mem;
+     r.resv = st.cpu.reservation_address;
++    r.flags = st.cpu.flags;
+     r.epoch = static_cast<uint32_t>(ExclEpochLoad(ToGuestAddr(&mem))) - before;
+     return r;
+   }
+@@ -172,6 +200,8 @@ class Arm64HeavyLlsc : public ::testing::Test {
+ TEST_F(Arm64HeavyLlsc, FusedIdiomsMatchTheInterpreterLoop) {
+   const uint64_t kMems[] = {0x0123456789abcdefULL, 0xffffffffffffffffULL, 0, 0x00000000000f0f00ULL, 0x8000000000000001ULL};
+   const uint64_t kOperands[] = {0x00f0000000000f0fULL, 0x0000000000000001ULL, 0xffffffff00000000ULL, 0x00000000000f0f00ULL};
++  LiteAtomicsLogImmTestOverride() = 1;  // apklayer patch (heavy-llsc-on): the bitmask-immediate and ADDS/SUBS cases are fused
++  LiteAtomicsFlagsTestOverride() = 1;
+   for (const Case& c : MakeCases()) {
+     for (uint64_t init : kMems) {
+       for (uint64_t operand : kOperands) {
+@@ -184,6 +214,7 @@ TEST_F(Arm64HeavyLlsc, FusedIdiomsMatchTheInterpreterLoop) {
+           for (int i = 0; i < 31; i++) EXPECT_EQ(itp.x[i], hv.x[i]) << tag << " x" << i;
+           EXPECT_EQ(itp.mem, hv.mem) << tag;
+           EXPECT_EQ(itp.resv, hv.resv) << tag;
++          EXPECT_EQ(itp.flags & kFlagsNZCVMask, hv.flags & kFlagsNZCVMask) << tag << ": nzcv";
+           EXPECT_EQ(hv.x[10] & 0xffffffffu, 0u) << tag << ": status";
+           // The interpreter bumps the entry's counter once (a successful STXR). The heavy code does the same, except the silent path (a plain
+           // ORR/AND that leaves the value alone: no locked access, no bump).
+@@ -198,12 +229,30 @@ TEST_F(Arm64HeavyLlsc, FusedIdiomsMatchTheInterpreterLoop) {
+   LiteAtomicsSilentTestOverride() = -1;
+ }
+ 
+-TEST_F(Arm64HeavyLlsc, OffByDefaultAndOnlyTheIdiomsAreFused) {
++// apklayer patch (heavy-llsc-on): on by default; =off restores the bail of patch 0084.
++TEST_F(Arm64HeavyLlsc, OnByDefaultAndOnlyTheIdiomsAreFused) {
+   const std::vector<uint32_t> orr = {Ldxr(true, false, 8, 0), AluReg(kOrr, true, 9, 8, 1), Stxr(true, false, 10, 9, 0), Cbnz(10, 3)};
++  HeavyAtomicsTestOverride() = -1;
++  if (const char* env = getenv("BERBERIS_HEAVY_ATOMICS"); env == nullptr || strcmp(env, "off") != 0) {
++    EXPECT_TRUE(HeavyAtomicsEnabled()) << "default on";
++  }
+   HeavyAtomicsTestOverride() = 0;
+   EXPECT_FALSE(Run(orr, 1, 2, true).ok) << "switch off: the region bails as before (patch 0084)";
+   HeavyAtomicsTestOverride() = 1;
+   EXPECT_TRUE(Run(orr, 1, 2, true).ok);
++  // The sub-forms follow the lite switches: off, their regions bail.
++  const std::vector<uint32_t> orr_imm = {Ldxr(true, false, 8, 0), LogImm(1, true, 1, 0, 0, 9, 8), Stxr(true, false, 10, 9, 0), Cbnz(10, 3)};
++  const std::vector<uint32_t> subs = {Ldxr(false, true, 8, 0), AddSubImm(true, false, 9, 8, 1) | kSetFlags, Stxr(false, true, 10, 9, 0), Cbnz(10, 3)};
++  LiteAtomicsLogImmTestOverride() = 1;
++  LiteAtomicsFlagsTestOverride() = 1;
++  EXPECT_TRUE(Run(orr_imm, 1, 2, true).ok);
++  EXPECT_TRUE(Run(subs, 1, 2, true).ok);
++  LiteAtomicsLogImmTestOverride() = 0;
++  LiteAtomicsFlagsTestOverride() = 0;
++  EXPECT_FALSE(Run(orr_imm, 1, 2, true).ok) << "berberis.lite_atomics_logimm=off";
++  EXPECT_FALSE(Run(subs, 1, 2, true).ok) << "berberis.lite_atomics_flags=off";
++  LiteAtomicsLogImmTestOverride() = -1;
++  LiteAtomicsFlagsTestOverride() = -1;
+   // Shapes the recognizer refuses stay lite: a lone LDXR, a flag-setting ALU op, a status register that is the operand, a CBNZ elsewhere.
+   EXPECT_FALSE(Run({Ldxr(true, false, 8, 0)}, 1, 2, true).ok) << "a lone ldxr";
+   EXPECT_FALSE(Run({Ldxr(true, false, 8, 0), AluReg(0x6A /* ands */, true, 9, 8, 1),
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_atomics.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_atomics.h
+new file mode 100644
+index 00000000..e96c27df
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_atomics.h
+@@ -0,0 +1,48 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy atomics): switch of the heavy tier's fused LL/SC read-modify-write idioms (frontend_llsc.cc).
++// apklayer patch (heavy-llsc-on): default ON; berberis.heavy_atomics=off (env BERBERIS_HEAVY_ATOMICS=off) restores the old behaviour: a region
++// with LDXR/STXR bails to the lite tier as before (patch 0084), and the runtime's heavy pre-check (heavy_predict.cc) counts every exclusive word
++// as a bail again. Shared by the heavy frontend and the runtime's pre-check, so the two always agree on what is fused.
++#ifndef BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
++#define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
++
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++// Tests only: -1 = use the property, 0 = off, 1 = on. Set before translating (the value is read while a region is translated).
++inline int& HeavyAtomicsTestOverride() {
++  static int value = -1;
++  return value;
++}
++
++inline bool HeavyAtomicsEnabled() {
++  const int forced = HeavyAtomicsTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_ATOMICS", "berberis.heavy_atomics");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_ATOMICS_H_
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index d0f1c132..f3b322a3 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -41,6 +41,7 @@ cc_library_static {
+             ],
+             header_libs: [
+                 "libberberis_heavy_optimizer_arm64_headers",
++                "libberberis_lite_atomics_headers",  // apklayer patch (heavy-llsc-on): heavy_predict.cc
+                 "libberberis_lite_translator_headers",
+             ],
+         },
+@@ -97,6 +98,7 @@ cc_test_library {
+                 "berberis_test_utils_headers",
+                 "libberberis_heavy_optimizer_arm64_headers",  // apklayer patch (r9): translator_x86_64_test.cc
+                 "libberberis_interpreter_arm64_headers",
++                "libberberis_lite_atomics_headers",  // apklayer patch (heavy-llsc-on): heavy_predict.cc
+                 "libberberis_lite_translator_headers",
+             ],
+         },
+diff --git a/runtime/arm64/heavy_predict.cc b/runtime/arm64/heavy_predict.cc
+index 9030ff68..e5355fc3 100644
+--- a/runtime/arm64/heavy_predict.cc
++++ b/runtime/arm64/heavy_predict.cc
+@@ -8,6 +8,9 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "berberis/base/telemetry.h"  // apklayer patch (0210b)
++#include "berberis/heavy_optimizer/arm64/heavy_atomics.h"  // apklayer patch (heavy-llsc-on)
++#include "berberis/runtime_primitives/exclusive_epoch.h"   // apklayer patch (heavy-llsc-on)
++#include "lite_atomics.h"                                   // apklayer patch (heavy-llsc-on): MatchLlscIdiom
+ 
+ namespace berberis::heavy_predict {
+ 
+@@ -300,18 +303,42 @@ namespace {
+ PrecheckMode Mode() { return g_mode_for_testing_set ? g_mode_for_testing_value : GetPrecheckMode(); }
+ }  // namespace
+ 
++uint32_t FusableLlscWords(const uint32_t* code, uint32_t i, uint32_t n) {
++  // The frontend's conditions (TryEmitFusedLlsc): the switch, an epoch table, at least 3 words in the region and in the load's page.
++  if (i >= n || !HeavyAtomicsEnabled() || ExclEpochTable() == nullptr) return 0;
++  const uint64_t pc = reinterpret_cast<uintptr_t>(code + i);
++  uint64_t avail = n - i;
++  const uint64_t page_words = (0x1000 - (pc & 0xfff)) / 4;
++  if (avail > page_words) avail = page_words;
++  if (avail > 4) avail = 4;
++  if (avail < 3) return 0;
++  LlscIdiom m;
++  if (!MatchLlscIdiom(code + i, static_cast<unsigned>(avail), pc, &m, LiteAtomicsLogImmEnabled(), LiteAtomicsFlagsEnabled())) return 0;
++  return m.words;
++}
++
+ bool PrecheckSkips(const uint32_t* code, uint32_t max_insns, uint32_t* bail_index) {
+   const PrecheckMode mode = Mode();
+   t_shadow_would = false;
+   if (mode == PrecheckMode::kOff) return false;
+   RegisterExitStats();
+-  PrecheckResult r = ScanForBail(code, max_insns, IsExclusiveWord);
++  // apklayer patch (heavy-llsc-on): an exclusive word is a bail unless it starts an idiom the frontend fuses; the idiom's words are stepped over.
++  const uint32_t n = std::min(max_insns, kHeavyMaxInsns);
++  auto exclusive_step = [&](uint32_t i) -> int32_t {
++    if (!IsExclusiveWord(code[i])) return 0;
++    const uint32_t k = FusableLlscWords(code, i, n);
++    return k != 0 ? static_cast<int32_t>(k) : -1;
++  };
++  PrecheckResult r = ScanForBailAt(code, max_insns, exclusive_step);
+   if (r.bails && !r.backedge_before) {
+     if (bail_index != nullptr) *bail_index = r.index;
+     return true;
+   }
+   if (mode == PrecheckMode::kStatic) return false;
+-  r = ScanForBail(code, max_insns, [](uint32_t w) { return IsExclusiveWord(w) || Learned(w); });
++  r = ScanForBailAt(code, max_insns, [&](uint32_t i) -> int32_t {
++    const int32_t s = exclusive_step(i);
++    return s != 0 ? s : (Learned(code[i]) ? -1 : 0);
++  });
+   if (!r.bails || r.backedge_before) return false;
+   if (mode == PrecheckMode::kLearn) {
+     CT().pre_learn.fetch_add(1, std::memory_order_relaxed);
+diff --git a/runtime/arm64/heavy_predict.h b/runtime/arm64/heavy_predict.h
+index 84d8686e..b9ad172f 100644
+--- a/runtime/arm64/heavy_predict.h
++++ b/runtime/arm64/heavy_predict.h
+@@ -84,6 +84,8 @@ inline bool BucketSaysSkip(uint32_t tries, uint32_t paid) { return tries >= kMin
+ // contain such a word and no back-edge before it is a certain failure: the frontend + register allocation of the prefix, and the lite
+ // re-translation after it, are spent for nothing. PrecheckRegion finds that case before the compile.
+ //   * static: LDXR/LDAXR/STXR/STLXR (frontend.cc LoadStoreExclusive, apklayer patch 0084: the heavy tier has no exclusive-monitor epochs),
++//     apklayer patch (heavy-llsc-on): except the first word of an LL/SC idiom the frontend fuses (frontend_llsc.cc, FusableLlscWords), whose
++//     words are stepped over; berberis.heavy_atomics=off counts every exclusive word again,
+ //   * learned (BERBERIS_HEAVY_PRECHECK=learn): words (Rd/Rn/Rm masked) that bailed twice before in this process; "shadow" (default) only counts
+ //     what learn would have skipped and whether the compile then really bailed (hc_sh_hit / hc_sh_miss), nothing is acted on.
+ // Region extent follows HeavyOptimizeRegion: linear from pc, at most 200 insns / end_pc, ends after B, BL, BR/BLR/RET/ERET, SVC/BRK/HLT, B.cond AL/NV
+@@ -100,8 +102,10 @@ struct PrecheckResult {
+   uint32_t index = 0;        // insn index of the bail word
+ };
+ 
+-template <typename IsBad>
+-inline PrecheckResult ScanForBail(const uint32_t* code, uint32_t max_insns, IsBad is_bad) {
++// apklayer patch (heavy-llsc-on): the scan with a per-index step: step(i) < 0 = word i bails, 0 = an ordinary word, k > 0 = words i..i+k-1 are
++// translated as one unit (a fused LL/SC idiom: no bail, its own CBNZ back to the load is consumed, not a region branch).
++template <typename Step>
++inline PrecheckResult ScanForBailAt(const uint32_t* code, uint32_t max_insns, Step step) {
+   PrecheckResult r;
+   const uint32_t n = std::min(max_insns, kHeavyMaxInsns);
+   constexpr uint32_t kMaxTargets = 48;
+@@ -115,12 +119,17 @@ inline PrecheckResult ScanForBail(const uint32_t* code, uint32_t max_insns, IsBa
+       if (!is_target || overflow) return r;
+       prev_uncond = false;
+     }
+-    const uint32_t w = code[i];
+-    if (is_bad(w)) {
++    const int32_t s = step(i);
++    if (s < 0) {
+       r.bails = true;
+       r.index = i;
+       return r;
+     }
++    if (s > 0) {
++      i += static_cast<uint32_t>(s) - 1;
++      continue;
++    }
++    const uint32_t w = code[i];
+     int64_t imm = 0;
+     bool has_target = false, uncond = false;
+     if ((w & 0x7C000000u) == 0x14000000u) {  // B, BL
+@@ -156,6 +165,16 @@ inline PrecheckResult ScanForBail(const uint32_t* code, uint32_t max_insns, IsBa
+   return r;
+ }
+ 
++template <typename IsBad>
++inline PrecheckResult ScanForBail(const uint32_t* code, uint32_t max_insns, IsBad is_bad) {
++  return ScanForBailAt(code, max_insns, [&](uint32_t i) { return is_bad(code[i]) ? -1 : 0; });
++}
++
++// apklayer patch (heavy-llsc-on): words of the LL/SC idiom starting at code[i] (of n words) that the heavy frontend fuses (frontend_llsc.cc:
++// the same MatchLlscIdiom call, the same switches, the same 4 KB page limit), 0 if code[i] is not such an idiom's exclusive load or
++// berberis.heavy_atomics=off. The address of `code` is the guest pc (guest and host addresses are the same).
++uint32_t FusableLlscWords(const uint32_t* code, uint32_t i, uint32_t n);
++
+ // Where a heavy compile ended (apklayer patch heavycost): one kind per attempt, for the counters and (BERBERIS_HEAVY_PREDICT_FEEDBACK=cost) the
+ // predictor's idea of "paid".
+ enum class HeavyKind : uint8_t {
+diff --git a/runtime/arm64/heavy_predict_test.cc b/runtime/arm64/heavy_predict_test.cc
+index 676a1494..cc71aa23 100644
+--- a/runtime/arm64/heavy_predict_test.cc
++++ b/runtime/arm64/heavy_predict_test.cc
+@@ -6,6 +6,10 @@
+ 
+ #include "heavy_predict.h"
+ 
++#include "berberis/heavy_optimizer/arm64/heavy_atomics.h"  // apklayer patch (heavy-llsc-on)
++#include "berberis/runtime_primitives/exclusive_epoch.h"
++#include "lite_atomics.h"
++
+ namespace berberis::heavy_predict {
+ namespace {
+ 
+@@ -148,6 +152,44 @@ TEST(HeavyPredictPrecheck, StaticSkipAndModes) {
+   ResetForTesting();
+ }
+ 
++// apklayer patch (heavy-llsc-on): the LL/SC idioms the heavy frontend fuses (the IL2CPP write barrier, the bitmask-immediate fetch_or) are no
++// bail: such a region is compiled; a lone exclusive load is still skipped, also behind a fused idiom; berberis.heavy_atomics=off skips again.
++TEST(HeavyPredictPrecheck, FusableLlscIsNotABail) {
++  if (berberis::ExclEpochTable() == nullptr) GTEST_SKIP() << "no epoch table: the frontend does not fuse";
++  ResetForTesting();
++  constexpr uint32_t kLdxrX10 = 0xc85f7d0a;   // ldxr x10, [x8]
++  constexpr uint32_t kOrrReg = 0xaa09014a;    // orr x10, x10, x9
++  constexpr uint32_t kOrrImm = 0xb240014a;    // orr x10, x10, #1
++  constexpr uint32_t kStxrW11 = 0xc80b7d0a;   // stxr w11, x10, [x8]
++  constexpr uint32_t kCbnzW11 = 0x35ffffab;   // cbnz w11, .-12 (the load)
++  alignas(64) static uint32_t barrier[] = {kNop, kLdxrX10, kOrrReg, kStxrW11, kCbnzW11, kRet};
++  alignas(64) static uint32_t fetch_or[] = {kLdxrX10, kOrrImm, kStxrW11, kCbnzW11, kRet};
++  alignas(64) static uint32_t then_lone[] = {kLdxrX10, kOrrReg, kStxrW11, kCbnzW11, kNop, kLdxrX10, kRet};
++  alignas(64) static uint32_t wrong_branch[] = {kLdxrX10, kOrrReg, kStxrW11, 0x35ffffcb /* cbnz w11, .-8 */, kRet};
++  berberis::HeavyAtomicsTestOverride() = 1;
++  berberis::LiteAtomicsLogImmTestOverride() = 1;
++  uint32_t index = 99;
++  for (PrecheckMode mode : {PrecheckMode::kStatic, PrecheckMode::kShadow, PrecheckMode::kLearn}) {
++    SetPrecheckModeForTesting(mode);
++    EXPECT_FALSE(PrecheckSkips(barrier, 6, &index));
++    EXPECT_FALSE(PrecheckSkips(fetch_or, 5, &index));
++    EXPECT_TRUE(PrecheckSkips(then_lone, 7, &index));
++    EXPECT_EQ(index, 5u) << "the idiom's own back-edge is not a region loop";
++    EXPECT_TRUE(PrecheckSkips(wrong_branch, 5, &index));
++    EXPECT_EQ(index, 0u);
++    EXPECT_TRUE(PrecheckSkips(barrier, 3, &index)) << "the idiom does not fit the region";
++  }
++  berberis::LiteAtomicsLogImmTestOverride() = 0;
++  SetPrecheckModeForTesting(PrecheckMode::kStatic);
++  EXPECT_TRUE(PrecheckSkips(fetch_or, 5, &index)) << "berberis.lite_atomics_logimm=off: the frontend bails";
++  berberis::LiteAtomicsLogImmTestOverride() = -1;
++  berberis::HeavyAtomicsTestOverride() = 0;
++  EXPECT_TRUE(PrecheckSkips(barrier, 6, &index)) << "berberis.heavy_atomics=off: as before";
++  EXPECT_EQ(index, 1u);
++  berberis::HeavyAtomicsTestOverride() = -1;
++  ResetForTesting();
++}
++
+ TEST(HeavyPredictPrecheck, LearnedWordsNeedTwoBailsAndIgnoreRegisters) {
+   ResetForTesting();
+   const uint32_t bad_a = 0x5e20fc41;  // frecps s1, s2, s0   (heavy bails on all frecps)
+-- 
+2.34.1
+

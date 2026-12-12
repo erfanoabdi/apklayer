@@ -1,0 +1,103 @@
+From f6ee5827046225912927de2f0548dd488ed71a2c Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:54:31 +0000
+Subject: [PATCH 317/317] tests: heavy compile-time benchmark over a raw code
+ corpus (disabled)
+
+HeavyCostCalibration.DISABLED_CompileTime compiles every region of
+BERBERIS_CALIB_BIN (cut as in Corpus: after RET/BR, at most 200 words)
+with HeavyOptimizeRegion, BERBERIS_CALIB_ROUNDS times, and prints the
+thread CPU time of the best round, the regions translated, the host bytes
+and an FNV hash of them (run under setarch -R: equal hashes mean a switch
+changed no emitted byte), plus the per-phase sums with
+BERBERIS_HEAVY_PHASES=1. Used to measure the heavy-tier round on the
+.text of the arm64 libicui18n.so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I32630631c8a43a33b33ba04d0abae2e0be3c8548
+---
+ .../arm64/heavy_cost_calibration_tests.cc     | 54 +++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index df298354..bba8d208 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -38,6 +38,7 @@
+ 
+ #include <sys/mman.h>
+ #include <sys/wait.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -49,6 +50,7 @@
+ #include <tuple>
+ #include <vector>
+ 
++#include "berberis/base/heavy_phase_stats.h"
+ #include "berberis/assembler/code_cost.h"
+ #include "berberis/assembler/cycle_model.h"
+ #include "berberis/assembler/machine_code.h"
+@@ -554,6 +556,58 @@ TEST(HeavyCostCalibration, SummaryInvariants) {
+   }
+ }
+ 
++// Heavy compile time of a corpus (disabled: a benchmark, not a check). BERBERIS_CALIB_BIN (raw guest words, e.g. the .text of the arm64
++// libicui18n.so) cut into regions as in Corpus, BERBERIS_CALIB_MAX regions (default 2000), BERBERIS_CALIB_ROUNDS rounds (default 3).
++// Prints the thread CPU time of HeavyOptimizeRegion over all regions (best round), the regions it translated, the total host bytes and an
++// FNV hash of them (the same hash with a switch on and off = the switch changes no emitted byte), and the per-phase sums when
++// BERBERIS_HEAVY_PHASES=1. Run with each heavy switch on and =off to compare compile time.
++TEST(HeavyCostCalibration, DISABLED_CompileTime) {
++  (void)g_env_init;
++  std::vector<Region> regions;
++  if (const char* bin = getenv("BERBERIS_CALIB_BIN")) LoadBin(bin, 0x10000, &regions);
++  if (regions.empty()) regions = Synthetic();
++  const size_t max_regions = static_cast<size_t>(EnvInt("BERBERIS_CALIB_MAX", 2000));
++  if (regions.size() > max_regions) regions.resize(max_regions);
++  const int rounds = EnvInt("BERBERIS_CALIB_ROUNDS", 3);
++  auto thread_ns = [] {
++    timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
++  };
++  uint64_t best_ns = UINT64_MAX, hash = 0, bytes = 0;
++  int translated = 0;
++  for (int round = 0; round < rounds; round++) {
++    uint64_t ns = 0, h = 1469598103934665603ull, b = 0;
++    int ok_count = 0;
++    for (const Region& r : regions) {
++      const size_t n = std::min(r.words.size(), kMaxWords);
++      memset(g_code, 0, sizeof(g_code));
++      memcpy(g_code, r.words.data(), n * 4);
++      const GuestAddr start = ToGuestAddr(g_code);
++      const GuestAddr end = start + static_cast<GuestAddr>(n) * 4;
++      MachineCode mc;
++      const uint64_t t0 = thread_ns();
++      auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++      ns += thread_ns() - t0;
++      (void)num;
++      if (!ok) continue;
++      ok_count++;
++      b += mc.install_size();
++      const uint8_t* code = mc.AddrAs<uint8_t>(0);  // before relocation; run under `setarch -R` for a hash comparable across runs
++      for (uint32_t i = 0; i < mc.install_size(); i++) h = (h ^ code[i]) * 1099511628211ull;
++      h = (h ^ (stop - start)) * 1099511628211ull;
++    }
++    best_ns = std::min(best_ns, ns);
++    hash = h;
++    bytes = b;
++    translated = ok_count;
++  }
++  fprintf(stderr, "HEAVY_COMPILE: regions=%zu translated=%d host_bytes=%llu hash=%016llx best_ms=%.1f rounds=%d\n", regions.size(), translated,
++          static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(hash), best_ns / 1e6, rounds);
++  if (heavy_phase::On()) heavy_phase::Print("compile bench");
++  EXPECT_GT(translated, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

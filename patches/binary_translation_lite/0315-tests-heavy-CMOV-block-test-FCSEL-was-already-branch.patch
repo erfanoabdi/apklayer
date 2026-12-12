@@ -1,0 +1,37 @@
+From 217a3786d7953aa634f14794955ad93f99f335a3 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:54:31 +0000
+Subject: [PATCH 315/317] tests: heavy CMOV block test: FCSEL was already
+ branchless
+
+Arm64HeavyDifferentialFuzz.CondSelectCompareAddNoBlocks expected FCSEL to
+add basic blocks with BERBERIS_HEAVY_CMOV=off. The old FCSEL builds its
+mask with a SETcc predicate and never branched, so it stays flat either
+way; the test failed only when run with the switch off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ieefd9720433cccac23136799752a7389fd4d6012
+---
+ .../heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc   | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index d0c6b8f1..c872d153 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -2204,9 +2204,10 @@ TEST_F(Arm64HeavyDifferentialFuzz, CondSelectCompareAddNoBlocks) {
+       0x1E612000U,  // fcmp d0, d1
+       0x7A41D002U,  // ccmp w0, w1, #2, le
+   };
+-  // Which switch keeps each instruction flat (CMP never branches).
++  // Which switch keeps each instruction flat (CMP never branches; FCSEL was already branchless, a SETcc predicate mask, and stays flat
++  // with BERBERIS_HEAVY_CMOV=off).
+   enum Switch { kNone, kCmov, kFcmpCmov };
+-  const Switch kSwitch[] = {kNone, kCmov, kCmov, kCmov, kFcmpCmov, kCmov};
++  const Switch kSwitch[] = {kNone, kCmov, kCmov, kNone, kFcmpCmov, kCmov};
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+   HeavyOptimizerFrontend frontend(&machine_ir, ToGuestAddr(code));
+-- 
+2.34.1
+

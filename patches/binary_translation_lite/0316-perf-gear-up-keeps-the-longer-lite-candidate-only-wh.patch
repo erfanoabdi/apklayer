@@ -1,0 +1,78 @@
+From 7ce37622d9697227da3132ce29a8529d61dc6801 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 14:54:31 +0000
+Subject: [PATCH 316/317] perf: gear-up keeps the longer lite candidate only
+ when asked (default off); no scorable-candidate condition
+
+The rule added with the gear-up re-trip fast path (keep a complete lite
+candidate that spans further than the heavy region) also required
+lite_cost.valid. A lite region that ends in RET, BL or BR is never
+scorable (AnalyzeCodeCost), so the rule almost never fired, and its own
+test (a forward B over a nop, then RET) failed: heavy was installed. The
+condition is dropped. The rule moves non-loop regions from heavy to lite,
+which no game run has measured, so it is now opt-in:
+BERBERIS_GEARUP_LITE_LONGER=on (berberis.gearup_lite_longer=on); unset or
+anything else keeps the length rule as before this series.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I79c34067941d2e35bc1b6bd4f4e6382a638c3ef2
+---
+ runtime/arm64/translator_x86_64.cc      | 10 ++++++----
+ runtime/arm64/translator_x86_64_test.cc |  6 +++---
+ 2 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index f620922b..d53b92b9 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -412,7 +412,9 @@ struct GearUpCostStats {
+ 
+ // The cost-model gear-up keeps a complete lite candidate that spans further than the heavy region (lite followed a forward B, 0113, where the
+ // heavy frontend ends the region) instead of installing the shorter heavy region, which would add a region boundary on a hot path.
+-// BERBERIS_GEARUP_LITE_LONGER=off (berberis.gearup_lite_longer=off): the length rule installs heavy as before.
++// Default OFF (opt-in, BERBERIS_GEARUP_LITE_LONGER=on / berberis.gearup_lite_longer=on): it moves non-loop regions from heavy to lite and
++// needs a game A/B first. Off: the length rule installs heavy as before. (The first version also required a scorable lite candidate,
++// lite_cost.valid; a lite region that ends in RET, BL or BR is never scorable, so the rule almost never fired.)
+ static std::atomic<int> g_gearup_lite_longer_override{-1};  // tests
+ static bool GearUpLiteLongerEnabled() {
+   const int forced = g_gearup_lite_longer_override.load(std::memory_order_relaxed);
+@@ -420,7 +422,7 @@ static bool GearUpLiteLongerEnabled() {
+   static const bool on = []() {
+     static const ConfigStr config("BERBERIS_GEARUP_LITE_LONGER", "berberis.gearup_lite_longer");
+     const char* v = config.get();
+-    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++    return v != nullptr && (strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
+   }();
+   return on;
+ }
+@@ -611,8 +613,8 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+         return {true, piece, lite_size, kLiteTranslated};
+       }
+       // The lite candidate covers the heavy region and more (heavy stopped where lite went on): keep it, settled, rather than install
+-      // a shorter heavy region that ends the hot path early. BERBERIS_GEARUP_LITE_LONGER=off: the length rule below decides as before.
+-      if (lite_success && lite_cost.valid && lite_stop > stop_pc && GearUpLiteLongerEnabled()) {
++      // a shorter heavy region that ends the hot path early. Opt-in (BERBERIS_GEARUP_LITE_LONGER=on); off: the length rule below decides.
++      if (lite_success && lite_stop > stop_pc && GearUpLiteLongerEnabled()) {
+         size_t lite_size = lite_stop - pc;
+         auto piece = InstallTimed(&lite_code, pc, lite_size, "lite_hot");
+         g_heavy_kind = heavy_predict::HeavyKind::kCostLite;
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 14dd8b68..31465c7b 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -213,9 +213,9 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLargeSupportedRegion) {
+   EXPECT_EQ(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
+-// BERBERIS_GEARUP_LITE_LONGER: the heavy frontend ends the region at an unconditional B, the lite tier follows a forward B (0113) and spans
+-// the whole code. Above the length threshold and without a loop, gear-up keeps the longer lite candidate (on) or installs the shorter heavy
+-// region (off, the old length rule).
++// BERBERIS_GEARUP_LITE_LONGER (default off, opt-in): the heavy frontend ends the region at an unconditional B, the lite tier follows a
++// forward B (0113) and spans the whole code. Above the length threshold and without a loop, gear-up keeps the longer lite candidate (on) or
++// installs the shorter heavy region (off, the old length rule).
+ TEST_F(Arm64RuntimeTranslator, HeavyGearUpKeepsLongerLiteCandidate) {
+   static const uint32_t code[] = {
+       0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,  // add x0, x0, #1
+-- 
+2.34.1
+
