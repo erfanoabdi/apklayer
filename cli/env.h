@@ -1,6 +1,7 @@
 // The environment of every process that runs Android's own libraries (services, app JVMs, helpers).
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,10 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance);
 // The JVM apps run on: APKLAYER_NATIVE_JAVA, else the system's JDK 25, else `java` from PATH.
 std::string findJava(const Layout& layout);
 std::string patchMajor(const Layout& layout);  // the JDK major jdk-patch was cut from, "" without the record
+
+// A probe's cached answer (until the next login: the file lives in $XDG_RUNTIME_DIR), dropped once the CLI is newer than it: a package update may
+// change what the probe finds. nullopt: no file, or a stale one.
+std::optional<std::string> freshCache(const std::string& path);
 
 // A property of the machine's own Android (a Halium device's, through /usr/bin/getprop); "" when there is none.
 std::string deviceProperty(const std::string& key);

@@ -2,6 +2,7 @@
 #include "apps.h"
 
 #include "config.h"
+#include "gpus.h"
 #include "logs.h"
 #include "manage.h"
 #include "sandbox.h"
@@ -280,7 +281,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (line.compare(0, eq, "window-mode." + package) == 0) specific = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
-            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|3|4, the app's own framegen.<package> first): the shell's frame generation
+            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|fast|neural|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|3|4, the app's own framegen.<package> first): the shell's frame generation
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
                 if (line.compare(0, 13, "render-scale=") == 0) scale = line.substr(13);
@@ -296,7 +297,12 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
             { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
-            if (chosen != "off" && chosen != "neural" && chosen != "fast") chosen = "sharp";  // FSR 1 or off: an empty value and the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
+            if (chosen != "off" && chosen != "neural" && chosen != "fast" && chosen != "sharp") {  // unset, empty or a removed filter (nis, sgsr, lanczos, anime4k, auto): the default
+                chosen = "sharp";  // FSR 1 on a dedicated GPU; on an integrated one (the instance's, by its render node) the fast single pass
+                std::vector<Gpu> gpus = listGpus(l);
+                for (const Gpu& g : gpus)
+                    if (ne.env.count("APKLAYER_RENDER_NODE") && g.node == ne.env.at("APKLAYER_RENDER_NODE") && gpuIntegrated(l, g)) chosen = "fast";
+            }
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
             {  // the render scale's minimum is 30 for every filter (FSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;

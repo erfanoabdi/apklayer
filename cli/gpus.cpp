@@ -1,8 +1,11 @@
 #include "gpus.h"
 
+#include "env.h"
+
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 
 namespace apklayer {
@@ -144,6 +147,46 @@ std::vector<Gpu> listGpus(const Layout& l) {
     return gpus;
 }
 
+// Vulkan's deviceType of every device as "vendor:device type" lines (vulkaninfo --summary), cached for the session like hostVulkan's probe ("-": no answer)
+static std::string vulkanDeviceTypes(const Layout& l) {
+    std::string cache = join(l.runtimeHome, "apklayer-gpu-types");
+    if (auto cached = freshCache(cache); cached && !trim(*cached).empty()) return trim(*cached) == "-" ? "" : *cached;
+    std::string types;
+    if (exists("/usr/bin/vulkaninfo")) {
+        Spawn probe;
+        probe.argv = {"vulkaninfo", "--summary"};
+        probe.env = hostToolEnv();
+        probe.dieWithParent = true;
+        int status = 0;
+        std::string out = runCapture(probe, &status), vendor, device;
+        auto hex4 = [](std::string v) {  // "0x10de" -> "10de"; "" past 4 digits (Mesa's own vendor ids, 0x10005)
+            if (v.rfind("0x", 0) == 0) v = v.substr(2);
+            for (char& c : v) c = static_cast<char>(tolower(c));
+            return v.size() > 4 ? std::string() : std::string(4 - v.size(), '0') + v;
+        };
+        for (const std::string& line : split(out, '\n')) {
+            size_t eq = line.find("= ");
+            if (eq == std::string::npos) continue;
+            std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 2));
+            if (key == "vendorID") vendor = hex4(value);
+            else if (key == "deviceID") device = hex4(value);
+            else if (key == "deviceType" && !vendor.empty() && !device.empty()) types += vendor + ":" + device + " " + value + "\n";
+        }
+    }
+    writeFile(cache, types.empty() ? "-\n" : types);
+    return types;
+}
+
+bool gpuIntegrated(const Layout& l, const Gpu& g) {
+    if (!g.vendorDevice.empty())
+        for (const std::string& line : split(vulkanDeviceTypes(l), '\n'))
+            if (line.rfind(g.vendorDevice + " ", 0) == 0) return line.substr(g.vendorDevice.size() + 1) == "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU";
+    // no Vulkan answer: off PCI a SoC's GPU (or vkms, the CPU); Intel's integrated graphics are always 00:02.0 on bus 0, its Arc cards sit behind a bridge
+    if (g.vendorDevice.empty()) return true;
+    std::string pci = baseName(g.device);  // 0000:00:02.0
+    return g.vendorDevice.rfind("8086:", 0) == 0 && pci.size() == 12 && pci.compare(5, 3, "00:") == 0;
+}
+
 std::string gpuChoiceFile(const Instance& inst) { return join(inst.root, "gpu"); }
 
 const Gpu* instanceGpu(const std::vector<Gpu>& gpus, const Instance& inst) {
@@ -165,12 +208,12 @@ int gpusCommand(const Layout& l, const Instance& inst) {
     std::vector<Gpu> gpus = listGpus(l);
     const Gpu* chosen = instanceGpu(gpus, inst);
     bool chosenByUser = exists(gpuChoiceFile(inst)) || !getenvOr("APKLAYER_GPU", "").empty();  // else the default: the manager offers "Automatic"
-    printf("id\tnode\tdriver\tvendor:device\tcompositor\tinstance\tname\tchoice\n");
+    printf("id\tnode\tdriver\tvendor:device\tcompositor\tinstance\tname\tchoice\tintegrated\n");
     for (const Gpu& g : gpus) {
         std::string name = pciName(g.vendorDevice);
-        printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", g.id.c_str(), g.node.c_str(), g.driver.c_str(), g.vendorDevice.empty() ? "-" : g.vendorDevice.c_str(),
+        printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", g.id.c_str(), g.node.c_str(), g.driver.c_str(), g.vendorDevice.empty() ? "-" : g.vendorDevice.c_str(),
                g.compositor ? "yes" : "no", &g == chosen ? "yes" : "no", (!name.empty() ? name : g.vendorDevice.empty() ? baseName(g.device) : g.driver).c_str(),
-               &g == chosen && chosenByUser ? "yes" : "no");
+               &g == chosen && chosenByUser ? "yes" : "no", gpuIntegrated(l, g) ? "yes" : "no");
     }
     return 0;
 }
