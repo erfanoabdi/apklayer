@@ -1,0 +1,448 @@
+From c3a7ed911687a0d7926430dfb45a5b5ad920d24f Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 16:31:04 +0100
+Subject: [PATCH 338/341] perf: heavy: non-loop join blocks inherit context
+ mappings that all predecessors agree on, via edge copies
+
+RemoveLocalGuestContextAccesses gave a block with more than one in-edge no
+mapping (TODO b/449996703), so every guest register read after an if/else
+join reloaded the slot its predecessors had just stored or loaded.
+
+A join whose in-edges all come from blocks earlier in reverse post order
+(no back edge: loop headers stay with the loop pass) and whose predecessors
+each end in a Branch to it alone now starts with the slots every
+predecessor holds at its end in a vreg of the same width (or as the same
+constant). The mapping is a placeholder until a GET uses it; then a fresh
+vreg is copied from each predecessor's register before its final Branch,
+put in each predecessor's live_out and the join's live_in: the form
+RenameVRegs builds for a join. A predecessor that is only a Branch (a
+critical-edge split) hands on its own predecessor's register, so if-without-
+else joins work too. Pressure: the predecessors' registers are extended to
+the block end through UpdateRegLastUse as for the single-predecessor case;
+RegLifetimeCounter grows for the new vregs.
+
+Switch: BERBERIS_HEAVY_JOIN_CTX=off (berberis.heavy_join_ctx=off) keeps the
+old rule. Tests: a diamond whose join GET becomes a copy with the switch on
+and stays a load with it off; predecessors of different widths are refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../x86_64/local_guest_context_optimizer.h    |  30 ++++
+ .../berberis/backend/x86_64/reg_lifetime.h    |   5 +
+ .../x86_64/local_guest_context_optimizer.cc   | 137 +++++++++++++++++-
+ .../local_guest_context_optimizer_test.cc     | 123 ++++++++++++++++
+ 4 files changed, 294 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+index 5fa1c035..0591e576 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+@@ -60,15 +60,36 @@ inline bool HeavyGlobalCtxLoopsEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (heavy-join-ctx): a join block (several in-edges, all from blocks earlier in reverse post order, each with that
++// single out-edge) takes a guest-register mapping that every predecessor holds at its end in a vreg of the same width, or as the
++// same constant: on its first use a fresh vreg is copied from each predecessor's register before its final Branch (the form
++// RenameVRegs builds for a join). A predecessor that is only a Branch (a critical-edge split) passes on its own predecessor's
++// register. Before, a block with more than one in-edge started with no mapping. BERBERIS_HEAVY_JOIN_CTX=off
++// (berberis.heavy_join_ctx=off) keeps the old rule.
++inline std::atomic<int> g_heavy_join_ctx_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyJoinCtxEnabled() {
++  const int override_value = g_heavy_join_ctx_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_JOIN_CTX", "berberis.heavy_join_ctx");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct OptimizeLocalParams {
+   size_t general_reg_limit = 13;
+   size_t simd_reg_limit = 13;
+   bool use_slot_list = HeavyCtxSlotsEnabled();  // apklayer patch (ctxslots)
+   bool forward_in_loops = HeavyGlobalCtxLoopsEnabled();  // apklayer patch (heavy-global-ctx-loops)
++  bool join_ctx = HeavyJoinCtxEnabled();  // apklayer patch (heavy-join-ctx)
+ };
+ 
+ struct PredecessorReg {
+   MachineReg reg;
++  // apklayer patch (heavy-join-ctx): the slot is held by every predecessor of a join; reg is unset until the first use
++  // allocates it and copies into it at the end of each predecessor.
++  bool join = false;
+ };
+ 
+ using MappedValue = std::variant<MachineReg, uint64_t, PredecessorReg>;
+@@ -138,9 +159,18 @@ class LocalGuestContextOptimizer {
+     // size check in ReplaceGetAndUpdateMap and would defeat global forwarding.
+     ContextAccess access;
+     // endregion
++    // apklayer patch (heavy-join-ctx): value is the register of this block's single predecessor, passed through a block that
++    // is only a Branch; it is not yet in this block's live_in.
++    bool from_pred = false;
+   };
+ 
+   bool EligibleForGlobalOpt(MachineBasicBlock* bb) const;
++  // apklayer patch (heavy-join-ctx)
++  bool IsJoinForGlobalOpt(MachineBasicBlock* bb) const;
++  static bool IsPassThrough(const MachineBasicBlock* bb);
++  const DispRegMapping* FindGlobalMapping(const MachineBasicBlock* bb, uint32_t disp) const;
++  void InitMemRegMapFromJoinPreds(MachineBasicBlock* bb);
++  MachineReg MaterializeJoinMapping(MachineBasicBlock* bb, uint32_t disp, const MachineRegClass* reg_class);
+   void InitMemRegMapFromPreds(MachineBasicBlock* bb);
+   void PopulateOffsetsUsed(MachineBasicBlock* bb, ArenaVector<uint32_t>& offsets);
+   std::optional<MachineReg> ReplaceGetAndUpdateMap(MachineBasicBlock* bb,
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+index cfc6b779..3537f0a4 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+@@ -91,6 +91,11 @@ class RegLifetimeCounter {
+         sparse_(HeavySparseTables()) {}
+ 
+   void AddLiveInLifetime(const MachineReg& reg, RegType reg_type);
++  // apklayer patch (heavy-join-ctx): makes room for vregs allocated after construction.
++  void GrowToNumVReg() {
++    const size_t num_vreg = static_cast<size_t>(machine_ir_->NumVReg());
++    if (lifetime_map_.size() < num_vreg) lifetime_map_.resize(num_vreg);
++  }
+   void Count(MachineBasicBlock* bb);
+   const RegLifetime& GetLifetimeAt(const MachineReg& reg) const {
+     CHECK(LifetimeAt(reg).has_value());
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index 27fa78ad..050d072e 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <bitset>
+ #include <cstddef>
++#include <iterator>
+ #include <optional>
+ #include <variant>
+ 
+@@ -203,7 +204,33 @@ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+   }
+ }
+ 
++// apklayer patch (heavy-join-ctx): a block whose only instruction is its Branch (RemoveCriticalEdges makes one on every
++// critical edge).
++bool LocalGuestContextOptimizer::IsPassThrough(const MachineBasicBlock* bb) {
++  return bb->in_edges().size() == 1 && bb->out_edges().size() == 1 && bb->insn_list().size() == 1 &&
++         bb->insn_list().back()->opcode() == kMachineOpBranch;
++}
++
++// apklayer patch (heavy-join-ctx): no in-edge is a back edge (a loop header stays with the loop pass), and every predecessor
++// ends in a Branch to bb alone, so a copy before that Branch runs exactly on the way into bb.
++bool LocalGuestContextOptimizer::IsJoinForGlobalOpt(MachineBasicBlock* bb) const {
++  if (!params_.join_ctx || bb->in_edges().size() < 2) {
++    return false;
++  }
++  for (auto* in_edge : bb->in_edges()) {
++    MachineBasicBlock* pred = in_edge->src();
++    if (rpo_pos_.at(pred->id()) >= rpo_pos_.at(bb->id()) || pred->out_edges().size() != 1 ||
++        pred->insn_list().empty() || pred->insn_list().back()->opcode() != kMachineOpBranch) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ bool LocalGuestContextOptimizer::EligibleForGlobalOpt(MachineBasicBlock* bb) const {
++  if (IsJoinForGlobalOpt(bb)) {  // apklayer patch (heavy-join-ctx)
++    return true;
++  }
+   // apklayer patch (heavy-global-ctx-loops): one in-edge from a block earlier in reverse post order is not a back edge,
+   // so its source dominates bb and is optimized first: its end-of-block mappings hold on entry to bb on every iteration.
+   // InitMemRegMapFromPreds takes only single-predecessor blocks; joins stay under the old rule.
+@@ -233,7 +260,7 @@ void LocalGuestContextOptimizer::InitMemRegMapFromPreds(MachineBasicBlock* bb) {
+         SetMapping(m.disp, MappedRegUsage{.value = std::get<uint64_t>(m.value),
+                                           .last_store = std::nullopt,
+                                           .access = m.access});
+-      } else if (std::holds_alternative<MachineReg>(m.value)) {
++      } else if (std::holds_alternative<MachineReg>(m.value) && !m.from_pred) {
+         // We convert it to a predecessor reg here so we know that we need to
+         // add it to live_in/out later if we use it.
+         SetMapping(m.disp,
+@@ -245,6 +272,89 @@ void LocalGuestContextOptimizer::InitMemRegMapFromPreds(MachineBasicBlock* bb) {
+     }
+   }
+   // TODO(b/449996703): handle multiple in_edges.
++  if (bb->in_edges().size() > 1 && IsJoinForGlobalOpt(bb)) {
++    InitMemRegMapFromJoinPreds(bb);  // apklayer patch (heavy-join-ctx)
++  }
++}
++
++// apklayer patch (heavy-join-ctx)
++const LocalGuestContextOptimizer::DispRegMapping* LocalGuestContextOptimizer::FindGlobalMapping(
++    const MachineBasicBlock* bb,
++    uint32_t disp) const {
++  for (const auto& m : global_mappings_.at(bb->id())) {
++    if (m.disp == disp) {
++      return &m;
++    }
++  }
++  return nullptr;
++}
++
++// apklayer patch (heavy-join-ctx): maps each slot every predecessor agrees on. A register stays a placeholder until a GET
++// uses it (MaterializeJoinMapping), so an unused one costs no copy and no live range.
++void LocalGuestContextOptimizer::InitMemRegMapFromJoinPreds(MachineBasicBlock* bb) {
++  MachineBasicBlock* first_pred = bb->in_edges().front()->src();
++  for (const auto& first : global_mappings_.at(first_pred->id())) {
++    if (context_map_.mem_reg_map.at(first.disp).has_value()) {
++      continue;  // Listed twice.
++    }
++    bool is_imm = std::holds_alternative<uint64_t>(first.value);
++    if (!is_imm && !std::get<MachineReg>(first.value).IsVReg()) {
++      continue;
++    }
++    bool agree = true;
++    for (size_t i = 1; agree && i < bb->in_edges().size(); i++) {
++      const DispRegMapping* other = FindGlobalMapping(bb->in_edges()[i]->src(), first.disp);
++      agree = other != nullptr && other->access.size == first.access.size &&
++              other->access.is_simd == first.access.is_simd &&
++              std::holds_alternative<uint64_t>(other->value) == is_imm &&
++              (is_imm ? std::get<uint64_t>(other->value) == std::get<uint64_t>(first.value)
++                      : std::get<MachineReg>(other->value).IsVReg());
++    }
++    if (!agree) {
++      continue;
++    }
++    if (is_imm) {
++      SetMapping(first.disp, MappedRegUsage{.value = std::get<uint64_t>(first.value),
++                                            .last_store = std::nullopt,
++                                            .access = first.access});
++    } else {
++      SetMapping(first.disp, MappedRegUsage{.value = PredecessorReg{kInvalidMachineReg, true},
++                                            .last_store = std::nullopt,
++                                            .access = first.access});
++    }
++  }
++}
++
++// apklayer patch (heavy-join-ctx): the first use of a join mapping: a fresh vreg, copied from each predecessor's register
++// before its final Branch, live out of every predecessor and live into bb.
++MachineReg LocalGuestContextOptimizer::MaterializeJoinMapping(MachineBasicBlock* bb,
++                                                               uint32_t disp,
++                                                               const MachineRegClass* reg_class) {
++  MachineReg join_reg = machine_ir_->AllocVReg();
++  context_map_.reg_counter.GrowToNumVReg();
++  for (auto* in_edge : bb->in_edges()) {
++    MachineBasicBlock* pred = in_edge->src();
++    const DispRegMapping* mapping = FindGlobalMapping(pred, disp);
++    CHECK(mapping != nullptr && std::holds_alternative<MachineReg>(mapping->value));
++    MachineReg src = std::get<MachineReg>(mapping->value);
++    if (mapping->from_pred) {
++      // pred is only a Branch: carry src through it from its own predecessor.
++      MachineBasicBlock* pred_pred = pred->in_edges().front()->src();
++      if (!Contains(pred->live_in(), src)) {
++        pred->live_in().push_back(src);
++      }
++      if (!Contains(pred_pred->live_out(), src)) {
++        pred_pred->live_out().push_back(src);
++      }
++    }
++    auto& pred_insns = pred->insn_list();
++    pred_insns.insert(std::prev(pred_insns.end()), machine_ir_->NewInsn<Copy>(join_reg, src, reg_class));
++    pred->live_out().push_back(join_reg);
++  }
++  bb->live_in().push_back(join_reg);
++  context_map_.reg_counter.AddLiveInLifetime(join_reg,
++                                             IsSimdOffset(disp) ? RegType::kXmm : RegType::kGeneral);
++  return join_reg;
+ }
+ 
+ void LocalGuestContextOptimizer::PopulateOffsetsUsed(MachineBasicBlock* bb,
+@@ -294,6 +404,16 @@ std::optional<MachineReg> LocalGuestContextOptimizer::ReplaceGetAndUpdateMap(
+     return std::nullopt;
+   }
+ 
++  // apklayer patch (heavy-join-ctx): a join mapping is copied in at the same width only, so its register class is the GET's.
++  if (std::holds_alternative<PredecessorReg>(mem_reg_map[disp].value().value) &&
++      std::get<PredecessorReg>(mem_reg_map[disp].value().value).join) {
++    if (mem_reg_map[disp].value().access.size != access.size) {
++      SetMapping(disp, {dst, {}, access});
++      return std::nullopt;
++    }
++    mem_reg_map[disp].value().value = MaterializeJoinMapping(bb, disp, insn->RegKindAt(0).RegClass());
++  }
++
+   // If it's a predecessor reg, replace with MachineReg and update live_in/outs.
+   if (std::holds_alternative<PredecessorReg>(mem_reg_map[disp].value().value)) {
+     // TODO(b/449996703): handle two in_edges.
+@@ -364,8 +484,17 @@ void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(MachineBasic
+     // TODO(449996703): we should probably coalesce when there are two successors.
+     if (EligibleForGlobalOpt(edge->dst())) {
+       PopulateOffsetsUsed(edge->dst(), offsets_used);
++      // apklayer patch (heavy-join-ctx): look through a critical-edge split into the join behind it.
++      MachineBasicBlock* next = edge->dst()->out_edges().empty() ? nullptr : edge->dst()->out_edges().front()->dst();
++      if (params_.join_ctx && IsPassThrough(edge->dst()) && IsJoinForGlobalOpt(next)) {
++        PopulateOffsetsUsed(next, offsets_used);
++      }
+     }
+   }
++  // apklayer patch (heavy-join-ctx): a block that is only a Branch hands its predecessor's registers on to a join. It has no
++  // instruction to count pressure at; the predecessor counted them to its end.
++  bool pass_through = params_.join_ctx && IsPassThrough(bb) &&
++                      IsJoinForGlobalOpt(bb->out_edges().front()->dst());
+ 
+   for (uint32_t offset : offsets_used) {
+     if (!mem_reg_map.at(offset).has_value()) {
+@@ -378,6 +507,12 @@ void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(MachineBasic
+     if (std::holds_alternative<uint64_t>(mapped_val)) {
+       global_mappings.push_back(DispRegMapping{
+           .disp = offset, .value = std::get<uint64_t>(mapped_val), .access = mapped_access});
++    } else if (pass_through && std::holds_alternative<PredecessorReg>(mapped_val) &&
++               !std::get<PredecessorReg>(mapped_val).join) {
++      global_mappings.push_back(DispRegMapping{.disp = offset,
++                                               .value = std::get<PredecessorReg>(mapped_val).reg,
++                                               .access = mapped_access,
++                                               .from_pred = true});
+     } else if (std::holds_alternative<MachineReg>(mapped_val)) {
+       global_mappings.push_back(DispRegMapping{
+           .disp = offset, .value = std::get<MachineReg>(mapped_val), .access = mapped_access});
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+index 28aa7b49..7144cd6c 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+@@ -17,6 +17,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <cstddef>
++#include <iterator>
+ #include <utility>
+ #include <variant>
+ 
+@@ -429,6 +430,128 @@ TEST(MachineIRLocalGuestContextOptimizer, ForwardsIntoSinglePredecessorLoopBody)
+   EXPECT_EQ(off2, kMachineOpMovqRegMemBaseDisp);
+ }
+ 
++// apklayer patch (heavy-join-ctx): bb0 reads slot 0 and branches to bb1 and bb2; bb1 stores another register to slot 0,
++// bb2 is only a Branch; both go to bb3, which reads slot 0.
++struct JoinDiamond {
++  Arena arena;
++  x86_64::MachineIR machine_ir{&arena};
++  MachineBasicBlock* bb[4];
++  MachineReg reg0;
++  MachineReg reg1;
++};
++
++void BuildJoinDiamond(JoinDiamond* d) {
++  x86_64::MachineIR& machine_ir = d->machine_ir;
++  x86_64::MachineIRBuilder builder(&machine_ir);
++  for (auto*& bb : d->bb) {
++    bb = machine_ir.NewBasicBlock();
++  }
++  auto [bb0, bb1, bb2, bb3] = d->bb;
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb0, bb2);
++  machine_ir.AddEdge(bb1, bb3);
++  machine_ir.AddEdge(bb2, bb3);
++  d->reg0 = machine_ir.AllocVReg();
++  d->reg1 = machine_ir.AllocVReg();
++
++  builder.StartBasicBlock(bb0);
++  builder.GenGet(d->reg0, GetThreadStateRegOffset(0));
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb2, x86_64::kMachineRegFLAGS);
++
++  builder.StartBasicBlock(bb1);
++  builder.GenGet(d->reg1, GetThreadStateRegOffset(1));
++  builder.GenPut(GetThreadStateRegOffset(0), d->reg1);
++  builder.Gen<Branch>(bb3);
++
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Branch>(bb3);
++
++  builder.StartBasicBlock(bb3);
++  builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(0));
++  builder.Gen<Jump>(kNullGuestAddr);
++}
++
++TEST(MachineIRLocalGuestContextOptimizer, JoinTakesMappingAllPredecessorsHold) {
++  for (bool join_ctx : {true, false}) {
++    JoinDiamond d;
++    BuildJoinDiamond(&d);
++    auto [bb0, bb1, bb2, bb3] = d.bb;
++    ASSERT_EQ(x86_64::CheckMachineIR(d.machine_ir), x86_64::kMachineIRCheckSuccess);
++    x86_64::OptimizeLocalParams params{};
++    params.join_ctx = join_ctx;
++    x86_64::RemoveLocalGuestContextAccesses(&d.machine_ir, params);
++    ASSERT_EQ(x86_64::CheckMachineIR(d.machine_ir), x86_64::kMachineIRCheckSuccess);
++
++    MachineInsn* get = bb3->insn_list().front();
++    if (!join_ctx) {
++      EXPECT_EQ(get->opcode(), kMachineOpMovqRegMemBaseDisp);
++      EXPECT_TRUE(bb3->live_in().empty());
++      EXPECT_EQ(bb2->insn_list().size(), 1UL);
++      continue;
++    }
++    ASSERT_EQ(get->opcode(), kMachineOpCopy);
++    MachineReg join_reg = get->RegAt(1);
++    EXPECT_TRUE(Contains(bb3->live_in(), join_reg));
++    // bb1 copies its stored register in before its Branch.
++    MachineInsn* copy1 = *std::prev(bb1->insn_list().end(), 2);
++    ASSERT_EQ(copy1->opcode(), kMachineOpCopy);
++    EXPECT_EQ(copy1->RegAt(0), join_reg);
++    EXPECT_EQ(copy1->RegAt(1), d.reg1);
++    EXPECT_TRUE(Contains(bb1->live_out(), join_reg));
++    // bb2 is only a Branch: bb0's register is carried through it.
++    ASSERT_EQ(bb2->insn_list().size(), 2UL);
++    MachineInsn* copy2 = bb2->insn_list().front();
++    ASSERT_EQ(copy2->opcode(), kMachineOpCopy);
++    EXPECT_EQ(copy2->RegAt(0), join_reg);
++    EXPECT_EQ(copy2->RegAt(1), d.reg0);
++    EXPECT_TRUE(Contains(bb2->live_in(), d.reg0));
++    EXPECT_TRUE(Contains(bb2->live_out(), join_reg));
++    EXPECT_TRUE(Contains(bb0->live_out(), d.reg0));
++  }
++}
++
++// apklayer patch (heavy-join-ctx): predecessors that hold the slot at different widths give the join no mapping.
++TEST(MachineIRLocalGuestContextOptimizer, JoinRefusesWidthMismatch) {
++  if (!DoesCpuStateHaveDedicatedSimdRegs()) {
++    GTEST_SKIP() << "guest has no dedicated SIMD registers";
++  }
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  x86_64::MachineIRBuilder builder(&machine_ir);
++  auto bb0 = machine_ir.NewBasicBlock();
++  auto bb1 = machine_ir.NewBasicBlock();
++  auto bb2 = machine_ir.NewBasicBlock();
++  auto bb3 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb0, bb2);
++  machine_ir.AddEdge(bb1, bb3);
++  machine_ir.AddEdge(bb2, bb3);
++
++  builder.StartBasicBlock(bb0);
++  builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(0));
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb2, x86_64::kMachineRegFLAGS);
++  builder.StartBasicBlock(bb1);
++  auto narrow = machine_ir.AllocVReg();
++  builder.GenGetSimd<8>(narrow, GetThreadStateSimdRegOffset(1));
++  builder.GenSetSimd<8>(GetThreadStateSimdRegOffset(0), narrow);
++  builder.Gen<Branch>(bb3);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Branch>(bb3);
++  builder.StartBasicBlock(bb3);
++  builder.GenGetSimd<8>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(0));
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
++  x86_64::OptimizeLocalParams params{};
++  params.join_ctx = true;
++  x86_64::RemoveLocalGuestContextAccesses(&machine_ir, params);
++  ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
++
++  EXPECT_EQ(bb3->insn_list().front()->opcode(), kMachineOpMovsdXRegMemBaseDisp);
++  EXPECT_TRUE(bb3->live_in().empty());
++  EXPECT_EQ(bb2->insn_list().size(), 1UL);
++}
++
+ TEST(MachineIRLocalGuestContextOptimizer, GlobalGuestContextOptimization) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+-- 
+2.34.1
+

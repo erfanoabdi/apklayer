@@ -1,0 +1,45 @@
+From df21848d4fa7760507043eece6928396ff73d365 Mon Sep 17 00:00:00 2001
+From: r3int <r3int@local>
+Date: Sat, 12 Dec 2026 17:56:27 +0000
+Subject: [PATCH 340/341] fix: heavy fp-nomerge: read the second operand of
+ scalar FP binops upper-zero too
+
+The assembler encodes VADDSS/VMULSS/VADDSD/VMULSD with the two sources
+swapped when that gives the 2-byte VEX prefix (insn_def_x86.json type
+"optimizable_using_commutation"), so the result can carry the upper lanes of
+the second operand, not the first. With BERBERIS_HEAVY_FP_NOMERGE the
+result is stored without the merge, so for S the junk in bits 32-63 of the
+second operand (the MOVQ/MOVSD get keeps them) reached Vd:
+Arm64HeavyLoopContextTest.ScalarFpDirtyUpperLanesNoMerge(Get16Off) failed on
+fadd s3, s1, s16 (host code: vaddss %xmm7,%xmm8,%xmm7 with xmm8 = s16).
+The second operand is now read with GetVRegScalar(..., upper_zero) as well:
+nothing changes for D (both gets zero bits 64-127), PXOR+MOVSS instead of
+MOVQ for S.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I8e961a1f8ac87e326f457e786dfa11e82526abf7
+---
+ cpu_emulation/heavy_optimizer/arm64/frontend.cc | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 3c39fcd3..9cad9921 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -5698,7 +5698,12 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+   // them zero), so with src1 read upper-zero the result is stored unmerged.
+   const bool nomerge = !is_min_max && HeavyFpNoMergeEnabled();
+   FpRegister src1 = GetVRegScalar(args.rn, is_double, /*upper_zero=*/nomerge);
+-  FpRegister src2 = GetVRegScalar(args.rm, is_double);
++  // src2 upper-zero too: the assembler encodes VADDSS/VMULSS (and the SD forms)
++  // with the two sources swapped when that gives the short VEX prefix
++  // ("optimizable_using_commutation"), so the result may carry src2's upper
++  // lanes. Free for D (both gets zero 64-127); for S a PXOR+MOVSS instead of the
++  // MOVQ.
++  FpRegister src2 = GetVRegScalar(args.rm, is_double, /*upper_zero=*/nomerge);
+ 
+   // FMAX/FMIN/FMAXNM/FMINNM (0b0100..0b0111) run the packed sequence of
+   // EmitArmFpMinMax on the scalar-loaded registers; only lane 0 is written
+-- 
+2.34.1
+

@@ -1,0 +1,412 @@
+From 531ff28351ff68b4a597fe11096060db457b065c Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 16:30:46 +0100
+Subject: [PATCH 337/341] perf: heavy: scalar FP results skip the
+ PXOR+MOVSS/MOVSD merge when the upper lanes are known zero; FMA accumulates
+ into the get16 temp
+
+SetVRegScalar merged every scalar result into a PXOR-zeroed XMM (MOVSS/MOVSD
+reg-reg) before the 16-byte MOVDQA put: one uop and one cycle of latency on
+every dependent scalar FP op. For FADD/FSUB/FMUL/FDIV/FNMUL (S, D) and
+FMADD/FMSUB/FNMADD/FNMSUB (S, D) the result's upper lanes are those of the
+first operand (ADDSD/VADDSD keep src1's, VFMADD231 the accumulator's; the FDIV
+NaN fix writes with a zero-extending MOVQ/MOVD, the FNMUL sign XOR has a zero
+upper mask), so reading that operand with its upper lanes zero lets
+SetVRegScalar store the result as is (new upper_zero parameter):
+- D: both gets (16-byte get + MOVQ, 8-byte MOVSD) already zero bits 64-127;
+- S: GetVRegScalar(..., upper_zero) MOVSSes lane 0 of the slot into a
+  zeroed XMM instead of the MOVQ (same cost as the MOVQ), zeroing lanes 1-3.
+The FMA accumulates into the fresh read temp of Ra and drops the MOVDQA copy.
+FMIN/FMAX(NM), FP16, CVT, FABS/FNEG and every other SetVRegScalar caller keep
+the merge.
+
+Switch: BERBERIS_HEAVY_FP_NOMERGE=off (berberis.heavy_fp_nomerge=off)
+restores the merge and the accumulator copy. Default on.
+
+Tests (loop_context_tests): the ten ops in a loop on operands a vector ADD left
+with non-zero lanes 1-3 and on registers with junk above the scalar, values
+bit-exact and Vd zero above the scalar, with the switch on and off and the
+16-byte get on and off; an IR count that the FMA copy and the D merge are gone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/frontend.cc         |  35 +++-
+ .../heavy_optimizer/arm64/frontend.h          |  46 ++++-
+ .../arm64/loop_context_tests.cc               | 162 ++++++++++++++++++
+ 3 files changed, 232 insertions(+), 11 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 05d520e3..3c39fcd3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -5050,6 +5050,8 @@ void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uin
+   // the interpreter's ftype==0b11 fma() branch. Widen each operand fp16->FP32
+   // (F16C) -> FP64; lane 1 carries FP64 +0.0 through the SD FMA so the FP64->FP32
+   // narrow yields +0.0 upper lanes for the clean fp16 store.
++  // Not FP16: its result is narrowed and stored by EmitNarrowF32ToHalfAndStore.
++  const bool nomerge = !is_half && HeavyFpNoMergeEnabled();
+   FpRegister xmm_n, xmm_m, xmm_a;
+   if (is_half) {
+     xmm_n = EmitWidenHalfToF32(rn);
+@@ -5061,12 +5063,18 @@ void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uin
+   } else {
+     xmm_n = GetVRegScalar(rn, is_double);
+     xmm_m = GetVRegScalar(rm, is_double);
+-    xmm_a = GetVRegScalar(ra, is_double);
++    xmm_a = GetVRegScalar(ra, is_double, /*upper_zero=*/nomerge);
+   }
+   // FP16 fuses in the SD (FP64) form, exactly as the lite tier does.
+   const bool use_double_fma = is_double || is_half;
+-  FpRegister acc = AllocTempSimdReg();
+-  GenRaw<x86_64::MovdqaXRegXReg>(acc.machine_reg(), xmm_a.machine_reg());
++  // nomerge: xmm_a is a fresh temp of this instruction (never a guest
++  // register's mapping), so the FMA accumulates into it; VFMADD231SS/SD keep
++  // its upper lanes, which the upper_zero get cleared.
++  FpRegister acc = xmm_a;
++  if (!nomerge) {
++    acc = AllocTempSimdReg();
++    GenRaw<x86_64::MovdqaXRegXReg>(acc.machine_reg(), xmm_a.machine_reg());
++  }
+   if (!o1 && !o0) {  // FMADD
+     if (use_double_fma) {
+       GenRaw<x86_64::Vfmadd231sdXRegXRegXReg>(
+@@ -5106,7 +5114,7 @@ void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uin
+     EmitNarrowF32ToHalfAndStore(rd, acc);
+     return;
+   }
+-  SetVRegScalar(rd, acc, is_double);
++  SetVRegScalar(rd, acc, is_double, /*upper_zero=*/nomerge);
+ }
+ 
+ // FMOV (scalar, immediate): the FP constant is fully known at translation
+@@ -5684,13 +5692,18 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+     return;
+   }
+   const bool is_double = (args.ftype == 0b01);
+-  FpRegister src1 = GetVRegScalar(args.rn, is_double);
++  const bool is_min_max = args.opcode >= 0b0100 && args.opcode <= 0b0111;
++  // FMUL/FDIV/FADD/FSUB/FNMUL keep src1's upper lanes in the result (ADDSD and
++  // VADDSD alike; the FDIV NaN fix's MOVQ/MOVD and the FNMUL sign XOR keep
++  // them zero), so with src1 read upper-zero the result is stored unmerged.
++  const bool nomerge = !is_min_max && HeavyFpNoMergeEnabled();
++  FpRegister src1 = GetVRegScalar(args.rn, is_double, /*upper_zero=*/nomerge);
+   FpRegister src2 = GetVRegScalar(args.rm, is_double);
+ 
+   // FMAX/FMIN/FMAXNM/FMINNM (0b0100..0b0111) run the packed sequence of
+   // EmitArmFpMinMax on the scalar-loaded registers; only lane 0 is written
+   // back by SetVRegScalar, so the upper lanes are irrelevant.
+-  if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {
++  if (is_min_max) {
+     const bool is_max = (args.opcode == 0b0100 || args.opcode == 0b0110);
+     const bool is_nm = (args.opcode == 0b0110 || args.opcode == 0b0111);
+     SetVRegScalar(args.rd, EmitArmFpMinMax(src1, src2, is_max, is_nm, is_double), is_double);
+@@ -5751,7 +5764,7 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+     }
+     GenRaw<x86_64::XorpdXRegXReg>(result.machine_reg(), sign.machine_reg());
+   }
+-  SetVRegScalar(args.rd, result, is_double);
++  SetVRegScalar(args.rd, result, is_double, /*upper_zero=*/nomerge);
+ }
+ 
+ // FCADD / FCMLA (complex vector arithmetic), FP32 (.2s/.4s) only. FP16 (size=01)
+@@ -17204,11 +17217,17 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
+ // offset would otherwise erase a preceding 16-byte zero-store and leave the
+ // upper 8 bytes stale. We merge `value`'s lane 0 into a zeroed XMM (MOVSS/
+ // MOVSD reg-reg preserve the dest's upper lanes), then store it once.
+-void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool is_double) {
++// upper_zero (HeavyFpNoMergeEnabled() callers only): the bits of `value` above
++// the scalar are zero already, so it is stored without the merge.
++void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool is_double, bool upper_zero) {
+   if (!success()) {
+     return;
+   }
+   const int32_t off = GetVRegOffset(reg);
++  if (upper_zero) {
++    GenRaw<x86_64::MovdqaOpXReg>({.base = x86_64::kMachineRegRBP, .disp = off}, value.machine_reg());
++    return;
++  }
+   FpRegister merged = AllocZeroedSimdReg();
+   if (is_double) {
+     GenRaw<x86_64::MovsdXRegXReg>(merged.machine_reg(), value.machine_reg());
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index a845166a..39051b94 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -66,6 +66,27 @@ inline bool HeavyScalarGet16Enabled() {
+   return enabled;
+ }
+ 
++// Tests only: -1 = use the property, 0 = off, 1 = on. Set before translating.
++inline int& HeavyFpNoMergeTestOverride() {
++  static int value = -1;
++  return value;
++}
++
++// Scalar FADD/FSUB/FMUL/FDIV/FNMUL and the FMADD family write their result to the V slot with one MOVDQA, without the
++// PXOR+MOVSS/MOVSD merge into a zeroed register: the result's upper lanes come from the first operand (ADDSD keeps the
++// destination's upper lanes; VFMADD231 the accumulator's), and that operand is read with them zero (the D get already
++// zeroes bits 64-127; the S get then zeroes lanes 1-3). The FMA accumulates into the read temp without a copy.
++// Default ON; BERBERIS_HEAVY_FP_NOMERGE=off (berberis.heavy_fp_nomerge=off) restores the merge.
++inline bool HeavyFpNoMergeEnabled() {
++  const int forced = HeavyFpNoMergeTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_FP_NOMERGE", "berberis.heavy_fp_nomerge");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Why a heavy-optimizer region bailed to the lite tier. A bail is correct (lite
+ // re-translates the region) but slower; silent bails on common instructions have
+ // previously required a manual multi-app sweep to localize. Threaded through the
+@@ -934,17 +955,34 @@ class HeavyOptimizerFrontend {
+   // RemoveLocalGuestContextAccesses recognizes (MOVSS is not), so a prior
+   // MOVDQA store to the same v[reg] is never dead-eliminated under a stale
+   // memory read.
+-  [[nodiscard]] FpRegister GetVRegScalar(uint8_t reg, bool /*is_double*/) {
++  //
++  // upper_zero (HeavyFpNoMergeEnabled()): every bit above the scalar is zero,
++  // also bits 32-63 for S (lane 0 is MOVSS-merged into a zeroed XMM), so an op
++  // that keeps its first operand's upper lanes yields a result SetVRegScalar
++  // can store without a merge. D needs nothing more: both gets zero 64-127.
++  [[nodiscard]] FpRegister GetVRegScalar(uint8_t reg, bool is_double, bool upper_zero = false) {
+     const int32_t off = GetVRegOffset(reg);
++    const bool zero_s_lanes = upper_zero && !is_double;
+     if (HeavyScalarGet16Enabled()) {
+       FpRegister full = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(full.machine_reg(), off);
++      if (zero_s_lanes) {
++        FpRegister low = AllocZeroedSimdReg();
++        GenRaw<x86_64::MovssXRegXReg>(low.machine_reg(), full.machine_reg());
++        return low;
++      }
+       FpRegister low = AllocTempSimdReg();
+       GenRaw<x86_64::MovqXRegXReg>(low.machine_reg(), full.machine_reg());
+       return low;
+     }
+-    return FpRegister{
++    FpRegister low{
+         std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = x86_64::kMachineRegRBP, .disp = off}))};
++    if (zero_s_lanes) {
++      FpRegister clean = AllocZeroedSimdReg();
++      GenRaw<x86_64::MovssXRegXReg>(clean.machine_reg(), low.machine_reg());
++      return clean;
++    }
++    return low;
+   }
+ 
+   // Widen a scalar FP16 in V[reg] bits[15:0] to an FP32 in lane 0 of a fresh XMM,
+@@ -1058,7 +1096,9 @@ class HeavyOptimizerFrontend {
+   [[nodiscard]] FpRegister EmitFpPairwiseMinMaxF32Packed(FpRegister xa, FpRegister xb,
+                                                          bool is_max, bool is_nm);
+ 
+-  void SetVRegScalar(uint8_t reg, FpRegister value, bool is_double);
++  // upper_zero: every bit of `value` above the scalar is already zero (see
++  // HeavyFpNoMergeEnabled()), so it is stored as is.
++  void SetVRegScalar(uint8_t reg, FpRegister value, bool is_double, bool upper_zero = false);
+ 
+   void SetVRegScalarFromGp(uint8_t reg, Register value, bool is_double);
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
+index e1a6ca34..c2a27fa0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
+@@ -4,11 +4,15 @@
+ // register accessed at its own offset. Also the scalar FP V read
+ // (BERBERIS_HEAVY_SCALAR_GET16): with one access width per V slot, a scalar
+ // accumulator is mapped to a register in a loop and forwarded in a block.
++// And the unmerged scalar FP write (BERBERIS_HEAVY_FP_NOMERGE): operands left
++// with non-zero upper lanes by a vector op, results zero above the scalar.
+ 
+ #include "gtest/gtest.h"
+ 
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <utility>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/backend/x86_64/local_guest_context_optimizer.h"
+@@ -59,6 +63,17 @@ constexpr uint32_t kLdrX9X0 = 0xf9400009;          // ldr x9, [x0]
+ constexpr uint32_t kAddX6X6X9 = 0x8b0900c6;        // add x6, x6, x9
+ constexpr uint32_t kFaddS0S1S2 = 0x1e222820;       // fadd s0, s1, s2
+ constexpr uint32_t kFmulS3S0S4 = 0x1e240803;       // fmul s3, s0, s4
++constexpr uint32_t kFaddS3S1S16 = 0x1e302823;      // fadd s3, s1, s16
++constexpr uint32_t kFmulD4D1D17 = 0x1e710824;      // fmul d4, d1, d17
++constexpr uint32_t kFsubS6S1S16 = 0x1e303826;      // fsub s6, s1, s16
++constexpr uint32_t kFdivD7D1D17 = 0x1e711827;      // fdiv d7, d1, d17
++constexpr uint32_t kFnmulS8S1S16 = 0x1e308828;     // fnmul s8, s1, s16
++constexpr uint32_t kFmaddS9S1S16S10 = 0x1f102829;  // fmadd s9, s1, s16, s10
++constexpr uint32_t kFmsubD11D1D17D12 = 0x1f51b02b; // fmsub d11, d1, d17, d12
++constexpr uint32_t kFnmaddS13S1S16S14 = 0x1f30382d; // fnmadd s13, s1, s16, s14
++constexpr uint32_t kFnmsubD18D1D17D19 = 0x1f71cc32; // fnmsub d18, d1, d17, d19
++constexpr uint32_t kFaddD15D15D17 = 0x1e7129ef;    // fadd d15, d15, d17
++constexpr uint32_t kFaddS20S20S1 = 0x1e212a94;     // fadd s20, s20, s1
+ 
+ // MOVZ Xd, #imm16.
+ constexpr uint32_t MovzX(uint8_t rd, uint16_t imm16) {
+@@ -77,6 +92,13 @@ class ScopedScalarGet16 {
+   ~ScopedScalarGet16() { HeavyScalarGet16TestOverride() = -1; }
+ };
+ 
++// Sets HeavyFpNoMergeTestOverride for one test and restores the property.
++class ScopedFpNoMerge {
++ public:
++  explicit ScopedFpNoMerge(int value) { HeavyFpNoMergeTestOverride() = value; }
++  ~ScopedFpNoMerge() { HeavyFpNoMergeTestOverride() = -1; }
++};
++
+ // Runs the heavy frontend over code[0..N) into machine_ir (no passes).
+ template <size_t N>
+ void BuildRegionIR(const uint32_t (&code)[N], x86_64::MachineIR* machine_ir) {
+@@ -462,6 +484,146 @@ TEST(Arm64HeavyScalarGet16, ScalarChainForwardedInBlock) {
+   EXPECT_EQ(CountV0GetsAfterLocalPass(0), 1);
+ }
+ 
++// Scalar FP arithmetic whose operands were last written by a vector op (v1,
++// lanes 1-3 non-zero) or carry junk above the scalar (v10..v20): every result
++// is exact and zero above the scalar (ARM scalar writes zero the rest of Vd),
++// with the merge and without it, with the 16-byte get and the 8-byte one.
++template <typename T>
++__uint128_t ScalarBits(T value) {
++  if constexpr (sizeof(T) == 4) {
++    uint32_t bits;
++    memcpy(&bits, &value, sizeof(bits));
++    return bits;
++  } else {
++    uint64_t bits;
++    memcpy(&bits, &value, sizeof(bits));
++    return bits;
++  }
++}
++
++__uint128_t WithJunkAbove(__uint128_t scalar_bits, int scalar_bytes) {
++  const __uint128_t junk = (static_cast<__uint128_t>(0xdeadbeef12345678ULL) << 64) | 0x9abcdef0cafef00dULL;
++  return scalar_bits | ((junk >> (scalar_bytes * 8)) << (scalar_bytes * 8));
++}
++
++void ScalarFpDirtyUpperLanes(Arm64HeavyLoopContextTest* test, int get16, int nomerge) {
++  ScopedScalarGet16 scoped_get16(get16);
++  ScopedFpNoMerge scoped_nomerge(nomerge);
++  ThreadState& state_ = test->state();
++  static const uint32_t code[] = {
++      kAddV1V1V2_4S,        // [0] loop top: v1.4s += v2.4s, all four lanes non-zero
++      kFaddS3S1S16,         // [1]
++      kFmulD4D1D17,         // [2]
++      kFsubS6S1S16,         // [3]
++      kFdivD7D1D17,         // [4]
++      kFnmulS8S1S16,        // [5]
++      kFmaddS9S1S16S10,     // [6]
++      kFmsubD11D1D17D12,    // [7]
++      kFnmaddS13S1S16S14,   // [8]
++      kFnmsubD18D1D17D19,   // [9]
++      kFaddD15D15D17,       // [10] accumulators: read their own last write
++      kFaddS20S20S1,        // [11]
++      kSubsX5X5Imm1,        // [12]
++      BneBy(-52),           // [13] -> [0]
++  };
++  const uint32_t v1_lanes[4] = {0x3f800000, 0x3fc00000, 0x40000000, 0x40400000};  // 1, 1.5, 2, 3
++  memcpy(&state_.cpu.v[1], v1_lanes, sizeof(v1_lanes));
++  state_.cpu.v[2] = Arm64HeavyLoopContextTest::SplatU32(0x00100000);
++  state_.cpu.v[16] = WithJunkAbove(ScalarBits(1.25f), 4);
++  state_.cpu.v[17] = WithJunkAbove(ScalarBits(1.25), 8);
++  state_.cpu.v[10] = WithJunkAbove(ScalarBits(0.75f), 4);
++  state_.cpu.v[12] = WithJunkAbove(ScalarBits(2.5), 8);
++  state_.cpu.v[14] = WithJunkAbove(ScalarBits(-3.5f), 4);
++  state_.cpu.v[19] = WithJunkAbove(ScalarBits(0.5), 8);
++  state_.cpu.v[15] = WithJunkAbove(ScalarBits(0.5), 8);
++  state_.cpu.v[20] = WithJunkAbove(ScalarBits(0.25f), 4);
++  for (int reg : {3, 4, 6, 7, 8, 9, 11, 13, 18}) {
++    state_.cpu.v[reg] = WithJunkAbove(0, 0);
++  }
++  state_.cpu.x[5] = 3;
++  test->Run(code);
++
++  __uint128_t v1 = state_.cpu.v[1];
++  __uint128_t expected_v1 = 0;
++  memcpy(&expected_v1, v1_lanes, sizeof(v1_lanes));
++  double d15 = 0.5;
++  float s20 = 0.25f;
++  for (int i = 0; i < 3; i++) {
++    expected_v1 += Arm64HeavyLoopContextTest::SplatU32(0x00100000);
++    float f1;
++    uint32_t low32 = static_cast<uint32_t>(expected_v1);
++    memcpy(&f1, &low32, sizeof(f1));
++    d15 += 1.25;
++    s20 += f1;
++  }
++  EXPECT_TRUE(v1 == expected_v1);
++  float f1;
++  double d1;
++  uint32_t low32 = static_cast<uint32_t>(v1);
++  uint64_t low64 = static_cast<uint64_t>(v1);
++  memcpy(&f1, &low32, sizeof(f1));
++  memcpy(&d1, &low64, sizeof(d1));
++  EXPECT_TRUE(state_.cpu.v[3] == ScalarBits(f1 + 1.25f));
++  EXPECT_TRUE(state_.cpu.v[4] == ScalarBits(d1 * 1.25));
++  EXPECT_TRUE(state_.cpu.v[6] == ScalarBits(f1 - 1.25f));
++  EXPECT_TRUE(state_.cpu.v[7] == ScalarBits(d1 / 1.25));
++  EXPECT_TRUE(state_.cpu.v[8] == ScalarBits(-(f1 * 1.25f)));
++  EXPECT_TRUE(state_.cpu.v[9] == ScalarBits(std::fmaf(f1, 1.25f, 0.75f)));
++  EXPECT_TRUE(state_.cpu.v[11] == ScalarBits(std::fma(-d1, 1.25, 2.5)));
++  EXPECT_TRUE(state_.cpu.v[13] == ScalarBits(-std::fmaf(f1, 1.25f, -3.5f)));
++  EXPECT_TRUE(state_.cpu.v[18] == ScalarBits(std::fma(d1, 1.25, -0.5)));
++  EXPECT_TRUE(state_.cpu.v[15] == ScalarBits(d15));
++  EXPECT_TRUE(state_.cpu.v[20] == ScalarBits(s20));
++}
++
++TEST_F(Arm64HeavyLoopContextTest, ScalarFpDirtyUpperLanesNoMerge) {
++  ScalarFpDirtyUpperLanes(this, /*get16=*/1, /*nomerge=*/1);
++}
++
++TEST_F(Arm64HeavyLoopContextTest, ScalarFpDirtyUpperLanesNoMergeGet16Off) {
++  ScalarFpDirtyUpperLanes(this, /*get16=*/0, /*nomerge=*/1);
++}
++
++TEST_F(Arm64HeavyLoopContextTest, ScalarFpDirtyUpperLanesMerge) {
++  ScalarFpDirtyUpperLanes(this, /*get16=*/1, /*nomerge=*/0);
++}
++
++TEST_F(Arm64HeavyLoopContextTest, ScalarFpDirtyUpperLanesMergeGet16Off) {
++  ScalarFpDirtyUpperLanes(this, /*get16=*/0, /*nomerge=*/0);
++}
++
++// FMADD S and FMSUB D in the frontend's IR: with BERBERIS_HEAVY_FP_NOMERGE on
++// neither copies the accumulator (MOVDQA xmm,xmm) nor merges the result
++// (MOVSD xmm,xmm for D); off, both do.
++int CountOpcode(const x86_64::MachineIR& ir, MachineOpcode opcode) {
++  int count = 0;
++  for (auto* bb : ir.bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      // Without the SSA-form bit (the frontend may emit either form).
++      count += (static_cast<int>(insn->opcode()) & ~(1 << kSSAOpcodeBit)) == opcode;
++    }
++  }
++  return count;
++}
++
++std::pair<int, int> FmaCopiesAndDMerges(int nomerge) {
++  ScopedFpNoMerge scoped(nomerge);
++  static const uint32_t code[] = {kFmaddS9S1S16S10, kFmsubD11D1D17D12};
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  BuildRegionIR(code, &machine_ir);
++  return {CountOpcode(machine_ir, kMachineOpMovdqaXRegXReg),
++          CountOpcode(machine_ir, kMachineOpMovsdXRegXReg)};
++}
++
++TEST(Arm64HeavyFpNoMerge, FmaAccumulatesIntoReadTempAndStoresUnmerged) {
++  auto [on_copies, on_merges] = FmaCopiesAndDMerges(1);
++  auto [off_copies, off_merges] = FmaCopiesAndDMerges(0);
++  EXPECT_EQ(on_merges, 0);
++  EXPECT_EQ(off_copies, on_copies + 2);
++  EXPECT_EQ(off_merges, on_merges + 1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

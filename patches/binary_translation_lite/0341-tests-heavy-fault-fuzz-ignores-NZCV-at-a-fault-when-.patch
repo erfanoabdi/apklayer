@@ -1,0 +1,67 @@
+From c11c5246c29bb553c319522bc673306e81fafec4 Mon Sep 17 00:00:00 2001
+From: r3int <r3int@local>
+Date: Sat, 12 Dec 2026 17:56:27 +0000
+Subject: [PATCH 341/341] tests: heavy fault fuzz ignores NZCV at a fault when
+ nzcv-dead is on
+
+With BERBERIS_HEAVY_NZCV_DEAD a plain load/store between a flag setter and
+the next setter is not an NZCV reader (lite 0131's rule, nzcv_scan.h), so a
+fault there leaves the stale NZCV in the context by design. All b6
+divergences of Arm64HeavyFaultDifferentialFuzz were NZCV at a fault (0 with
+the switch off). The compare now skips NZCV only for runs that faulted with
+the switch on; registers, v0-v31, memory and pc are still compared, and NZCV
+at region exits still is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I58b7591dd69e5cf762f388aca91044b6a006d24e
+---
+ .../arm64/heavy_fault_differential_fuzz_tests.cc     | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index eb9cb9d1..13b4318a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -33,6 +33,8 @@
+ #include "berberis/test_utils/recovery_for_test.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
++#include "frontend.h"
++
+ namespace berberis {
+ 
+ namespace {
+@@ -155,8 +157,10 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+     return s;
+   }
+ 
+-  // Compares the heavy CPU state (and g_heavy_mem) with state_ (and g_mem); "" when equal.
+-  std::string Diff(const CPUState& heavy) {
++  // Compares the heavy CPU state (and g_heavy_mem) with state_ (and g_mem); "" when equal. NZCV only when check_nzcv: with
++  // BERBERIS_HEAVY_NZCV_DEAD a plain load/store between a flag setter and the next setter does not count as a reader (lite 0131's rule),
++  // so a fault there leaves the stale NZCV in the context, by design.
++  std::string Diff(const CPUState& heavy, bool check_nzcv) {
+     char b[160];
+     if (heavy.insn_addr != state_.cpu.insn_addr) {
+       snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
+@@ -169,7 +173,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+       }
+     }
+     if (heavy.sp != state_.cpu.sp) return "sp";
+-    if ((heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
++    if (check_nzcv && (heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
+       snprintf(b, sizeof(b), "NZCV HEAVY=%x INTERP=%x", heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask);
+       return b;
+     }
+@@ -226,7 +230,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+       if (pc == fault_pc && state_.cpu.x[0] == kFaultAddr) break;
+       InterpretInsn(&state_);
+     }
+-    std::string d = Diff(heavy);
++    std::string d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()));  // apklayer patch (heavy nzcv-dead)
+     const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
+     if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
+     if (d.empty()) return kMatch;
+-- 
+2.34.1
+

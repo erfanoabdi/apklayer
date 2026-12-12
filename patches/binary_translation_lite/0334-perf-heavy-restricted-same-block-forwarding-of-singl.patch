@@ -1,0 +1,498 @@
+From 38dddf32d600fc0e82a0e3397678cd561a7f6bf1 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 16:29:44 +0100
+Subject: [PATCH 334/341] perf: heavy: restricted same-block forwarding of
+ single-def copies
+
+RenameCopyUses is compiled out for the arm64 guest (its IR is not SSA and
+the pass aborts on it), so the copies the loop and local context passes
+leave for each GET of a mapped guest register stay: per LDR/STR pair a
+COPY for the base and one for the store data. ForwardSingleDefCopies runs
+in its slot (after FoldInsns, before RemoveDeadCode) and forwards only
+COPY d <- s of class GeneralReg64 or XmmReg, both vregs, where d has no
+other def, is in no live set, and every use of d is a pure use later in
+the same block (no use-def, no early clobber in the instruction, operand
+class not narrower than the copy's, so never a fixed register), with no
+def of s up to the last use. The uses are renamed to s and the copy goes.
+A second round takes chains. No multi-def vregs and no cross-block rename
+map, the two things that made RenameCopyUses abort. PUT-side def renaming
+is left out (it crosses the recovery split).
+
+New code: RenameCopyUses cannot be reused (its global renamer and
+duplicate-live-out handling are what abort on this IR).
+
+Switch: BERBERIS_HEAVY_COPY_FWD=off (berberis.heavy_copy_fwd=off), or
+BERBERIS_HEAVY_SKIP=cfwd, keeps the copies.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/backend/Android.bp              |   3 +
+ .../x86_64/forward_single_def_copies.h        |  52 +++++
+ cpu_emulation/backend/x86_64/code_gen.cc      |   3 +
+ .../x86_64/forward_single_def_copies.cc       | 146 +++++++++++++
+ .../x86_64/forward_single_def_copies_test.cc  | 192 ++++++++++++++++++
+ 5 files changed, 396 insertions(+)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+ create mode 100644 cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+ create mode 100644 cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index 2b0ffecc..3a56411e 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -206,6 +206,7 @@ filegroup {
+         "x86_64/rename_copy_uses.cc",
+         "x86_64/rename_vregs.cc",
+         // region digitalis
++        "x86_64/forward_single_def_copies.cc",
+         "x86_64/place_blocks_before_branch_targets.cc",
+         "x86_64/sink_puts_into_recovery.cc",
+         "x86_64/prune_live_sets.cc",
+@@ -301,6 +302,7 @@ filegroup {
+         "x86_64/rename_copy_uses_test.cc",
+         // region digitalis
+         "x86_64/cond_branch_emit_test.cc",
++        "x86_64/forward_single_def_copies_test.cc",
+         "x86_64/rename_copy_uses_order_test.cc",
+         "x86_64/place_blocks_before_branch_targets_test.cc",
+         "x86_64/remove_nop_reg_moves_test.cc",
+@@ -342,6 +344,7 @@ cc_test_library {
+         "common/lifetime_test.cc",
+         "common/reg_alloc_test.cc",
+         "x86_64/cond_branch_emit_test.cc",
++        "x86_64/forward_single_def_copies_test.cc",
+         "x86_64/insn_folding_test.cc",
+         "x86_64/local_guest_context_optimizer_test.cc",
+         "x86_64/machine_ir_check_test.cc",
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+new file mode 100644
+index 00000000..e61249a4
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_FORWARD_SINGLE_DEF_COPIES_H_
++#define BERBERIS_BACKEND_X86_64_FORWARD_SINGLE_DEF_COPIES_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (heavy-copy-fwd): RenameCopyUses does not run for the arm64 guest (its IR is not SSA), so the copies the loop
++// and local context passes leave for every GET of a mapped guest register (COPY d <- mapped, then a load through d) stay in
++// the code. This pass forwards a restricted subset: COPY d <- s of class GeneralReg64 or XmmReg, both vregs, where d has no
++// other def in the IR, is in no live_in/live_out set, and every use of d is a pure use (not use-def, the instruction defines
++// no early-clobber register, the operand class does not narrow the copy's class) later in the same block, with no def of s
++// from the copy up to and including the last use. Those uses are renamed to s and the copy is deleted. A second round
++// catches chains. BERBERIS_HEAVY_COPY_FWD=off (berberis.heavy_copy_fwd=off) keeps the copies, as before; so does
++// BERBERIS_HEAVY_SKIP=cfwd.
++inline std::atomic<int> g_heavy_copy_fwd_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyCopyFwdEnabled() {
++  const int override_value = g_heavy_copy_fwd_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_COPY_FWD", "berberis.heavy_copy_fwd");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// Runs after RenameVRegs (it reads the live_in/live_out sets) and before register allocation. Returns the copies removed.
++int ForwardSingleDefCopies(MachineIR* machine_ir);
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_FORWARD_SINGLE_DEF_COPIES_H_
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 7a9656f6..b72d3bdb 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -32,6 +32,7 @@
+ #include "berberis/backend/x86_64/merge_basic_blocks.h"
+ #include "berberis/backend/x86_64/read_flags_optimizer.h"
+ // region digitalis
++#include "berberis/backend/x86_64/forward_single_def_copies.h"
+ #include "berberis/backend/x86_64/place_blocks_before_branch_targets.h"
+ #include "berberis/backend/x86_64/remove_nop_reg_moves.h"
+ #include "berberis/backend/x86_64/use_lea_for_copied_adds.h"
+@@ -145,6 +146,8 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     // endregion
+     { heavy_phase::Scope phase(heavy_phase::kRenameCopy); RenameCopyUses(machine_ir); }
+     // region digitalis
++#else
++    { heavy_phase::Scope phase(heavy_phase::kRenameCopy); if (!Skip(params, "cfwd") && HeavyCopyFwdEnabled()) ForwardSingleDefCopies(machine_ir); }  // apklayer patch (heavy-copy-fwd)
+ #endif
+     // endregion
+     { heavy_phase::Scope phase(heavy_phase::kDce); if (!Skip(params, "dce")) RemoveDeadCode(machine_ir); }
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+new file mode 100644
+index 00000000..daabafc3
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+@@ -0,0 +1,146 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-copy-fwd)
++
++#include "berberis/backend/x86_64/forward_single_def_copies.h"
++
++#include <iterator>
++#include <utility>
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_vector.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++struct VRegInfo {
++  uint32_t defs = 0;
++  uint32_t uses = 0;
++  bool in_live_set = false;
++};
++
++bool IsForwardableCopy(const berberis::MachineInsn* insn) {
++  if (insn->opcode() != kMachineOpCopy) return false;
++  const MachineRegClass* reg_class = insn->RegKindAt(0).RegClass();
++  if (reg_class != &kGeneralReg64 && reg_class != &kXmmReg) return false;
++  MachineReg dst = insn->RegAt(0);
++  MachineReg src = insn->RegAt(1);
++  return dst.IsVReg() && src.IsVReg() && dst != src;
++}
++
++void CountAccesses(const MachineIR* machine_ir, ArenaVector<VRegInfo>* info) {
++  for (auto* bb : machine_ir->bb_list()) {
++    for (auto reg : bb->live_in()) {
++      if (reg.IsVReg()) info->at(reg.GetVRegIndex()).in_live_set = true;
++    }
++    for (auto reg : bb->live_out()) {
++      if (reg.IsVReg()) info->at(reg.GetVRegIndex()).in_live_set = true;
++    }
++    for (auto* insn : bb->insn_list()) {
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        MachineReg reg = insn->RegAt(i);
++        if (!reg.IsVReg()) continue;
++        auto& data = info->at(reg.GetVRegIndex());
++        if (insn->RegKindAt(i).IsDef()) data.defs++;
++        if (insn->RegKindAt(i).IsInput()) data.uses++;
++      }
++    }
++  }
++}
++
++using UseList = ArenaVector<std::pair<berberis::MachineInsn*, int>>;
++
++// Collects the uses of `dst` after `copy_it` in `bb` into `uses`. False when one of them may not be renamed to `src`, when
++// `src` is defined before the last of them (or by the instruction holding it), or when not all `expected_uses` are there.
++bool CollectRenamableUses(MachineBasicBlock* bb,
++                          MachineInsnList::iterator copy_it,
++                          MachineReg dst,
++                          MachineReg src,
++                          uint32_t expected_uses,
++                          UseList* uses) {
++  const MachineRegClass* copy_class = (*copy_it)->RegKindAt(0).RegClass();
++  uint32_t remaining = expected_uses;
++  for (auto it = std::next(copy_it); it != bb->insn_list().end() && remaining > 0; ++it) {
++    berberis::MachineInsn* insn = *it;
++    bool uses_dst = false;
++    bool defines_src = false;
++    bool has_early_clobber = false;
++    for (int i = 0; i < insn->NumRegOperands(); ++i) {
++      const MachineRegKind& kind = insn->RegKindAt(i);
++      MachineReg reg = insn->RegAt(i);
++      has_early_clobber |= kind.IsDefEarlyClobber();
++      if (kind.IsDef() && reg == src) defines_src = true;
++      if (reg != dst) continue;
++      // Pure use only, and an operand class that takes any register the copy's class takes (never a fixed register).
++      if (kind.IsDef() || !kind.IsInput() || !copy_class->IsSubsetOf(kind.RegClass())) return false;
++      uses_dst = true;
++      uses->push_back({insn, i});
++      remaining--;
++    }
++    if (uses_dst && (defines_src || has_early_clobber)) return false;
++    if (!uses_dst && defines_src) return false;  // remaining > 0 here: a use of dst comes after this def of src.
++  }
++  return remaining == 0;
++}
++
++int ForwardRound(MachineIR* machine_ir) {
++  ArenaVector<VRegInfo> info(machine_ir->NumVReg(), VRegInfo{}, machine_ir->arena());
++  CountAccesses(machine_ir, &info);
++  UseList uses(machine_ir->arena());
++  int removed = 0;
++  for (auto* bb : machine_ir->bb_list()) {
++    auto& insns = bb->insn_list();
++    for (auto it = insns.begin(); it != insns.end();) {
++      berberis::MachineInsn* copy = *it;
++      if (!IsForwardableCopy(copy)) {
++        ++it;
++        continue;
++      }
++      MachineReg dst = copy->RegAt(0);
++      MachineReg src = copy->RegAt(1);
++      auto& dst_info = info.at(dst.GetVRegIndex());
++      uses.clear();
++      if (dst_info.defs != 1 || dst_info.uses == 0 || dst_info.in_live_set ||
++          !CollectRenamableUses(bb, it, dst, src, dst_info.uses, &uses)) {
++        ++it;
++        continue;
++      }
++      for (auto [insn, index] : uses) {
++        insn->SetRegAt(index, src);
++      }
++      auto& src_info = info.at(src.GetVRegIndex());
++      src_info.uses += dst_info.uses - 1;  // the uses moved over, minus the copy's own read
++      dst_info = VRegInfo{};
++      it = insns.erase(it);
++      removed++;
++    }
++  }
++  return removed;
++}
++
++}  // namespace
++
++int ForwardSingleDefCopies(MachineIR* machine_ir) {
++  // A second round catches chains (COPY v3 <- v2 <- mapped) the first round left behind.
++  int removed = ForwardRound(machine_ir);
++  if (removed > 0) removed += ForwardRound(machine_ir);
++  return removed;
++}
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+new file mode 100644
+index 00000000..9630ddfb
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+@@ -0,0 +1,192 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-copy-fwd)
++
++#include "gtest/gtest.h"
++
++#include "berberis/backend/x86_64/forward_single_def_copies.h"
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/machine_ir_check.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++size_t CountCopies(const MachineBasicBlock* bb) {
++  size_t count = 0;
++  for (auto* insn : bb->insn_list()) {
++    count += insn->opcode() == kMachineOpCopy ? 1 : 0;
++  }
++  return count;
++}
++
++// bb0: mapped = 1; d = COPY mapped; <between>; v = [d]; [d] = v | bb1: exit. `mapped` is live across the edge, as the loop
++// pass's mapped guest register is.
++struct GetCopy {
++  explicit GetCopy(Arena* arena) : ir(arena), builder(&ir) {
++    bb0 = ir.NewBasicBlock();
++    bb1 = ir.NewBasicBlock();
++    ir.AddEdge(bb0, bb1);
++    mapped = ir.AllocVReg();
++    d = ir.AllocVReg();
++    v = ir.AllocVReg();
++    builder.StartBasicBlock(bb0);
++    builder.Gen<MovqRegImm>(mapped, 1);
++    copy = builder.Gen<Copy>(d, mapped, kMeta<&kGeneralReg64>);
++  }
++  void Finish() {
++    load = builder.Gen<MovqRegOp>(v, {.base = d});
++    store = builder.Gen<MovqOpReg>({.base = d}, v);
++    builder.Gen<Branch>(bb1);
++    builder.StartBasicBlock(bb1);
++    builder.Gen<Jump>(kNullGuestAddr);
++    bb0->live_out().push_back(mapped);
++    bb1->live_in().push_back(mapped);
++  }
++  MachineIR ir;
++  MachineIRBuilder builder;
++  MachineBasicBlock* bb0;
++  MachineBasicBlock* bb1;
++  MachineReg mapped;
++  MachineReg d;
++  MachineReg v;
++  berberis::MachineInsn* copy;
++  berberis::MachineInsn* load = nullptr;
++  berberis::MachineInsn* store = nullptr;
++};
++
++TEST(ForwardSingleDefCopies, ForwardsGetCopyIntoLoadAndStoreBase) {
++  Arena arena;
++  GetCopy t(&arena);
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 1);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(CountCopies(t.bb0), 0u);
++  EXPECT_EQ(t.load->RegAt(1), t.mapped);
++  EXPECT_EQ(t.store->RegAt(0), t.mapped);
++}
++
++TEST(ForwardSingleDefCopies, ForwardsChain) {
++  Arena arena;
++  GetCopy t(&arena);
++  MachineReg d2 = t.ir.AllocVReg();
++  t.builder.Gen<Copy>(d2, t.d, kMeta<&kGeneralReg64>);
++  auto* load2 = t.builder.Gen<MovqRegOp>(t.ir.AllocVReg(), {.base = d2});
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 2);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(CountCopies(t.bb0), 0u);
++  EXPECT_EQ(load2->RegAt(1), t.mapped);
++  EXPECT_EQ(t.load->RegAt(1), t.mapped);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyWhenSourceIsRedefinedBeforeUse) {
++  Arena arena;
++  GetCopy t(&arena);
++  // A PUT to the mapped register: the loop pass turns it into a copy into `mapped`.
++  t.builder.Gen<Copy>(t.mapped, t.ir.AllocVReg(), kMeta<&kGeneralReg64>);
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(t.load->RegAt(1), t.d);
++  EXPECT_EQ(t.store->RegAt(0), t.d);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyWhenUsedInPlace) {
++  Arena arena;
++  GetCopy t(&arena);
++  // ADD d, other: d is use-def (and so has a second def), renaming it would add to `mapped`.
++  auto* add = t.builder.Gen<AddqRegReg, kNoSSA>(t.d, t.ir.AllocVReg(), kMachineRegFLAGS);
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(add->RegAt(0), t.d);
++  EXPECT_EQ(t.load->RegAt(1), t.d);
++  EXPECT_EQ(CountCopies(t.bb0), 1u);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyWhenUseInstructionDefinesSource) {
++  Arena arena;
++  GetCopy t(&arena);
++  MachineReg d2 = t.ir.AllocVReg();
++  t.builder.Gen<Copy>(d2, t.mapped, kMeta<&kGeneralReg64>);
++  auto* sub = t.builder.Gen<SubqRegReg, kNoSSA>(t.mapped, d2, kMachineRegFLAGS);
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  // d's copy: `mapped` is redefined by the SUB before the load reads d. d2's copy: its use is in the SUB, which defines
++  // `mapped`.
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(sub->RegAt(1), d2);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyWhenLiveOut) {
++  Arena arena;
++  GetCopy t(&arena);
++  t.Finish();
++  t.bb0->live_out().push_back(t.d);
++  t.bb1->live_in().push_back(t.d);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(t.load->RegAt(1), t.d);
++  EXPECT_EQ(CountCopies(t.bb0), 1u);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyWhenUsedInAnotherBlock) {
++  Arena arena;
++  GetCopy t(&arena);
++  t.Finish();
++  // A use of d in bb1 that the live sets do not show: the use count does not match, so nothing is renamed.
++  t.bb1->insn_list().push_front(t.ir.NewInsn<MovqRegOp>(t.ir.AllocVReg(), {.base = t.d}));
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(t.load->RegAt(1), t.d);
++}
++
++TEST(ForwardSingleDefCopies, KeepsCopyIntoFixedRegisterClassUse) {
++  Arena arena;
++  GetCopy t(&arena);
++  // SHL v, CL: the count operand has the one-register class CL.
++  MachineReg shifted = t.ir.AllocVReg();
++  t.builder.Gen<MovqRegImm>(shifted, 3);
++  auto* shl = t.builder.Gen<ShlqRegReg, kNoSSA>(shifted, t.d, kMachineRegFLAGS);
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(shl->RegAt(1), t.d);
++}
++
++}  // namespace
++
++}  // namespace berberis::x86_64
+-- 
+2.34.1
+

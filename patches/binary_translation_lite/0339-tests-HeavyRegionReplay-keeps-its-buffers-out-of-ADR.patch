@@ -1,0 +1,56 @@
+From 378311b303dd1dea63c7bec2e7db36349d847adf Mon Sep 17 00:00:00 2001
+From: replay-fix <replay-fix@localhost>
+Date: Sat, 12 Dec 2026 16:40:05 +0100
+Subject: [PATCH 339/341] tests: HeavyRegionReplay keeps its buffers out of
+ ADRP reach of the replayed code
+
+Region 0x5555568ff030 of the libicui18n dump (adrp x1; mov x0,x19;
+add x21,sp,#0x10; ldr x1,[x1,#0x1d8]; bl) diverged in x1, heavy = window
+data, interpreter = 0. Not a translator bug: the words run from g_code in
+the test binary's .bss, so the ADRP page is g_code's page + 27 pages and the
+load read g_itp_mem+0xa1d8 (b5: g_code 0x13c9030, g_itp_mem 0x13da000).
+ChildRun fills g_itp_mem with the interpreter's window between the legs, so
+the heavy leg read different bytes. Both legs computed the same address and
+loaded what was there; both are right per the ARM ARM.
+
+g_seed_mem and g_itp_mem are now mmap'd (far from the image, beyond the
++-4 GB of an ADRP). Test-only change.
+---
+ .../arm64/heavy_region_replay_tests.cc             | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index 1c7db395..ebb71fd4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -32,6 +32,7 @@
+ // Environment: BERBERIS_REPLAY_DUMP (file), BERBERIS_REPLAY_STATES (default 6), BERBERIS_REPLAY_SEED, BERBERIS_REPLAY_STEPS,
+ // BERBERIS_REPLAY_MAX (regions, default all), BERBERIS_REPLAY_VERBOSE=1 (one line per region), BERBERIS_REPLAY_FINITE=1 (finite floats
+ // in every state: random bits give NaNs, whose payload x86 and Arm choose differently; those are known noise, not the bug).
++// Memory outside the window is not compared; the harness keeps its own mutable buffers out of ADRP reach of the code (see MapBuffer).
+ // Run: BERBERIS_REPLAY_DUMP=/path/dump <test binary> --gtest_filter='Arm64HeavyRegionReplay.*'
+ // The tests of this file are self-contained apart from that file; Arm64HeavyRegionReplay.SelfTest needs no dump.
+ 
+@@ -83,8 +84,17 @@ uint8_t* const g_mem = [] {
+   mprotect(base, kMemBytes, PROT_READ | PROT_WRITE);
+   return base;
+ }();
+-alignas(4096) uint8_t g_seed_mem[kMemBytes];
+-alignas(4096) uint8_t g_itp_mem[kMemBytes];
++// The harness's own buffers live in mmap memory, outside the test binary's image: the replayed words run from g_code (.bss), so an
++// ADRP in them points into this image (+-4 GB), and a literal load from there must read the same bytes in both legs. As .bss arrays,
++// g_itp_mem was such a target (region 0x5555568ff030 of the libicui18n dump: adrp x1 + ldr x1,[x1,#0x1d8] read g_itp_mem+0xa1d8, zero
++// in the interpreter leg and the window copy in the heavy leg, since ChildRun fills g_itp_mem between the two), and a store to
++// g_seed_mem would change the heavy leg's start state.
++uint8_t* MapBuffer() {
++  void* p = mmap(nullptr, kMemBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
++}
++uint8_t* const g_seed_mem = MapBuffer();
++uint8_t* const g_itp_mem = MapBuffer();
+ alignas(16) uint32_t g_code[kMaxWords + 16];
+ 
+ struct Region {
+-- 
+2.34.1
+

@@ -1,0 +1,958 @@
+From a2d9020002069f347a200fe3556881bdf4d1ed79 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sat, 12 Dec 2026 16:35:22 +0100
+Subject: [PATCH 336/341] perf: heavy: guest NZCV liveness in the frontend
+ (dead store tails and ReadFlags, back edge included)
+
+The lite tier's NZCV liveness scan (ClassifyNzcvUse / NzcvDeadScan, 0131/0179/0193) moves into
+lite_translator/arm64_to_x86_64/nzcv_scan.h, a template on the switches plus the high-water mark as a
+parameter and an optional [lo, hi) window; the lite wrappers pass their own switches and LiteTls, so the
+lite behaviour is unchanged.
+
+The heavy frontend asks it with its region start and end as the window:
+ * EmitMaterializeNZCV emits nothing when NZCV is overwritten from pc + 4 before any reader (faults,
+   exits, calls, SVC count as readers, as in lite). Not for the fused LL/SC ADDS (pc is the LDXR).
+ * A fused B.cond re-emits its AND/XOR/MOVW tail only on the live side; with both sides dead the
+   ReadFlags goes too (branch targets that pointed at it move to the instruction before it). The
+   Digitalis back edge (target starts with a CMP) loses its per-iteration store and LAHF+SETO.
+ * The bytes the dead decisions read may lie past stop_pc: HeavyLastNzcvScanHi() reports their end and
+   HeavyOptimizeAndInstallRegion installs heavy code over max(stop_pc, scan_hi).
+ * Only with a real end_pc (not the default whole-address-space bound of one-instruction tests).
+
+Switch: BERBERIS_HEAVY_NZCV_DEAD=off / berberis.heavy_nzcv_dead=off restores the stores.
+Trade-off as in lite: a fault or signal after a dead setter sees the stale NZCV in the context.
+Test: heavy_nzcv_dead_tests.cc (IR counts on/off, run results on vs off, target below region start,
+scan past stop pc).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         | 100 ++++++-
+ .../heavy_optimizer/arm64/frontend.h          |  32 +-
+ .../heavy_optimizer/arm64/frontend_llsc.cc    |   2 +-
+ .../arm64/heavy_nzcv_dead_tests.cc            | 273 ++++++++++++++++++
+ .../arm64/heavy_optimize_region.cc            |  11 +
+ .../arm64/heavy_optimize_region.h             |   5 +
+ .../arm64_to_x86_64/lite_translator.cc        | 106 +------
+ .../arm64_to_x86_64/nzcv_scan.h               | 136 +++++++++
+ runtime/arm64/translator_x86_64.cc            |  17 +-
+ 10 files changed, 579 insertions(+), 104 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/nzcv_scan.h
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 39f1317f..5bbce27e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -97,6 +97,7 @@ cc_test_library {
+         "heavy_dump_tests.cc",  // apklayer patch (0330)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
++        "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index c3dae542..05d520e3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -39,6 +39,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "berberis/runtime_primitives/host_call_site.h"  // apklayer patch (heavy-host-call)
++#include "nzcv_scan.h"  // apklayer patch (heavy nzcv-dead)
+ 
+ namespace berberis {
+ 
+@@ -443,6 +444,32 @@ bool FlagOnlyDestIsZr(GuestAddr pc) {
+ }
+ }  // namespace
+ 
++// apklayer patch (heavy nzcv-dead)
++namespace {
++std::atomic<int> g_heavy_nzcv_dead_override{-1};
++
++// The lite tier's classification with its 0179 default (AdvSIMD / scalar FP data processing are neutral) and without r8 fpflags (FCMP stays a
++// reader, as in the lite tier by default).
++struct HeavyNzcvScanPolicy {
++  static bool MinOn() { return true; }
++  static bool FpFlags() { return false; }
++};
++}  // namespace
++
++bool HeavyNzcvDeadEnabled() {
++  const int override_value = g_heavy_nzcv_dead_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_NZCV_DEAD", "berberis.heavy_nzcv_dead");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyNzcvDeadOverrideForTesting(int value) {
++  g_heavy_nzcv_dead_override.store(value, std::memory_order_relaxed);
++}
++
+ bool HeavyFcmpCmovEnabled() {
+   static const bool enabled = [] {
+     ConfigStr config("BERBERIS_HEAVY_FCMP_CMOV", "berberis.heavy_fcmp_cmov");
+@@ -661,7 +688,16 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+   ir->AddEdge(cur_bb, else_bb);
+ 
+   std::optional<NZCVStoreTail> tail = TakeNZCVStoreTail(cond);
++  // apklayer patch (heavy nzcv-dead): a side whose NZCV is dead gets no store (the taken side: e.g. a loop back-edge to a CMP); with both
++  // dead the ReadFlags goes too. In-region entries to this B.cond (AddFusedCondBranchEntries) reach the same successors.
++  bool then_dead = false;
++  bool else_dead = false;
+   if (tail) {
++    then_dead = NzcvTargetDead(GetInsnAddr(), target);
++    else_dead = NzcvDeadFrom(GetInsnAddr() + 4);
++    if (then_dead && else_dead) {
++      EraseNZCVReadFlags(*tail);
++    }
+     // StartInsn recorded this B.cond's position as the store just removed;
+     // point it at the ReadFlags so the iterator stays valid. A jump to
+     // this B.cond never uses it: AddFusedCondBranchEntries gives it an entry.
+@@ -673,7 +709,7 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+   }
+ 
+   builder_.StartBasicBlock(then_bb);
+-  if (tail) {
++  if (tail && !then_dead) {
+     EmitNZCVStoreTail(*tail);
+   }
+   GenJump(target);
+@@ -682,11 +718,71 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+   // in-region back-edge by GenJump+ResolveJumps (with the pending-signal
+   // check), so do NOT set is_uncond_branch_/region-end here.
+   builder_.StartBasicBlock(else_bb);
+-  if (tail) {
++  if (tail && !else_dead) {
+     EmitNZCVStoreTail(*tail);
+   }
+ }
+ 
++// apklayer patch (heavy nzcv-dead)
++bool HeavyOptimizerFrontend::NzcvDeadFrom(GuestAddr addr) {
++  if (!nzcv_dead_ || !success() || region_end_pc_ == 0) {
++    return false;
++  }
++  int budget = 24;
++  GuestAddr hi = 0;
++  if (!nzcv_scan::NzcvDeadScan<HeavyNzcvScanPolicy>(
++          addr, region_end_pc_, region_end_pc_, &budget, 1, &hi, region_start_pc_, region_end_pc_)) {
++    return false;
++  }
++  nzcv_scan_hi_ = std::max(nzcv_scan_hi_, hi);
++  return true;
++}
++
++bool HeavyOptimizerFrontend::NzcvTargetDead(GuestAddr br, GuestAddr target) {
++  if (!nzcv_dead_ || !success() || region_end_pc_ == 0) {
++    return false;
++  }
++  // Readable as in the lite tier: the branch's page, or forward inside the region.
++  if ((target & ~GuestAddr{0xfff}) != (br & ~GuestAddr{0xfff}) && !(target > br && target < region_end_pc_)) {
++    return false;
++  }
++  int budget = 12;
++  GuestAddr hi = 0;
++  if (!nzcv_scan::NzcvDeadScan<HeavyNzcvScanPolicy>(
++          target, ~GuestAddr{0}, region_end_pc_, &budget, 1, &hi, region_start_pc_, region_end_pc_)) {
++    return false;
++  }
++  nzcv_scan_hi_ = std::max(nzcv_scan_hi_, hi);
++  return true;
++}
++
++void HeavyOptimizerFrontend::EraseNZCVReadFlags(const NZCVStoreTail& tail) {
++  auto* bb = builder_.bb();
++  auto& insns = bb->insn_list();
++  auto read_it = insns.end();
++  for (auto it = insns.end(); it != insns.begin();) {
++    --it;
++    if ((*it)->opcode() == kMachineOpReadFlagsWithOverflow && (*it)->RegAt(0) == tail.raw) {
++      read_it = it;
++      break;
++    }
++  }
++  if (read_it == insns.end()) {
++    return;
++  }
++  std::optional<MachineInsnList::iterator> before;
++  if (read_it != insns.begin()) {
++    before = std::prev(read_it);
++  }
++  // TakeNZCVStoreTail pointed the gap's guest instructions that started at the erased store at the ReadFlags.
++  for (auto& [unused_addr, pos] : branch_targets_) {
++    if (pos.first == bb && pos.second.has_value() && pos.second.value() == read_it) {
++      pos.second = before;
++    }
++  }
++  insns.erase(read_it);
++}
++
+ // A B.cond right after a flag-setting instruction finds the current block
+ // ending with that instruction's EmitMaterializeNZCV sequence:
+ //   ReadFlags raw, flags   (LAHF + SETO: reads the host flags only)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index a7697b64..a845166a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -122,6 +122,12 @@ void HeavyAddrFoldSetEnabledForTest(int forced);  // -1: back to the knob
+ // SetHeavyBailChainOverrideForTesting: -1 = setting, 0 = off, 1 = on.
+ [[nodiscard]] bool HeavyBailChainEnabled();
+ void SetHeavyBailChainOverrideForTesting(int value);
++// apklayer patch (heavy nzcv-dead): guest NZCV liveness (the lite tier's scan, nzcv_scan.h). A flag setter whose NZCV is overwritten before any
++// reader from pc + 4 stores nothing (EmitMaterializeNZCV), and a fused B.cond re-emits the store only on the side where NZCV is still live.
++// Faults, exits, calls and SVC count as readers, as in the lite tier. BERBERIS_HEAVY_NZCV_DEAD=off (property berberis.heavy_nzcv_dead)
++// restores the stores. SetHeavyNzcvDeadOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyNzcvDeadEnabled();
++void SetHeavyNzcvDeadOverrideForTesting(int value);
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -155,6 +161,7 @@ class HeavyOptimizerFrontend {
+         is_uncond_branch_(false),
+         branch_targets_(machine_ir->arena()),
+         fused_cond_branches_(machine_ir->arena()) {
++    region_start_pc_ = pc;  // apklayer patch (heavy nzcv-dead)
+     StartRegion();
+   }
+ 
+@@ -364,6 +371,12 @@ class HeavyOptimizerFrontend {
+   // apklayer patch (heavy atomics): the end of the guest range this region may use (HeavyOptimizeParams::end_pc). TryEmitFusedLlsc reads the
+   // instructions behind an exclusive load only inside it (and inside the load's page). 0 (the default) = unknown: no idiom is fused.
+   void set_region_end_pc(GuestAddr end_pc) { region_end_pc_ = end_pc; }
++  // apklayer patch (heavy nzcv-dead): the end (exclusive) of the guest bytes the NZCV liveness decisions read, 0 when none was dead. Past
++  // the stop pc the installed region must cover them (a code write there must invalidate it).
++  [[nodiscard]] GuestAddr nzcv_scan_hi() const { return nzcv_scan_hi_; }
++  // apklayer patch (heavy nzcv-dead): the liveness scans run only when set (HeavyOptimizeRegion: the switch is on and end_pc is a real bound,
++  // not the default "whole address space" of a test that translates one instruction from a static array).
++  void set_nzcv_dead(bool on) { nzcv_dead_ = on; }
+ 
+   //
+   // System.
+@@ -804,7 +817,12 @@ class HeavyOptimizerFrontend {
+   // cpu.flags is a uint16_t and the 2 bytes after it are alignment padding
+   // before cpu.cached_fpcr, but the 16-bit store mirrors lite exactly and never
+   // touches a neighbouring field.
+-  void EmitMaterializeNZCV(Register flags_vreg, bool is_sub) {
++  // apklayer patch (heavy nzcv-dead): nothing at all when the NZCV is dead from the next guest instruction (NzcvDeadFrom). `may_skip` = false
++  // for a setter that is not the instruction at GetInsnAddr() (a fused idiom: the scan would start inside it).
++  void EmitMaterializeNZCV(Register flags_vreg, bool is_sub, bool may_skip = true) {
++    if (may_skip && NzcvDeadFrom(GetInsnAddr() + 4)) {
++      return;
++    }
+     Register raw = AllocTempReg();
+     GenRaw<x86_64::ReadFlagsWithOverflow>(raw, flags_vreg);
+     raw = std::get<0>(GenInPlace<x86_64::AndlRegImm>(raw, static_cast<int32_t>(kFlagsNZCVMask)));
+@@ -1152,6 +1170,15 @@ class HeavyOptimizerFrontend {
+   [[nodiscard]] static bool IsNZCVStore(const MachineInsn* insn);
+   [[nodiscard]] static bool IsNZCVGapInsn(const MachineInsn* insn);
+   void EmitNZCVStoreTail(const NZCVStoreTail& tail);
++  // apklayer patch (heavy nzcv-dead): erase the ReadFlags of a taken tail (both successors found the NZCV dead); the branch targets that
++  // pointed at it move to the instruction before it.
++  void EraseNZCVReadFlags(const NZCVStoreTail& tail);
++
++  // apklayer patch (heavy nzcv-dead): true when the guest NZCV is overwritten before any reader on every path from `addr` (the lite tier's
++  // NzcvDeadFrom; nzcv_scan.h), reading only [region start, region_end_pc_). NzcvTargetDead: the same for the taken target of the branch at
++  // `br` (lite: BranchTargetFlagsDead). A "dead" answer raises nzcv_scan_hi_ to the end of the bytes it rests on.
++  [[nodiscard]] bool NzcvDeadFrom(GuestAddr addr);
++  [[nodiscard]] bool NzcvTargetDead(GuestAddr br, GuestAddr target);
+ 
+   // A B.cond that branches on its setter's host flags. Only the fall-through
+   // path from the setter has those flags, so a B.cond that an in-region jump
+@@ -1237,6 +1264,9 @@ class HeavyOptimizerFrontend {
+   // loops (e.g. integrity-check / CRC loops in real apps).
+   bool has_in_region_backedge_ = false;
+   GuestAddr region_end_pc_ = 0;  // apklayer patch (heavy atomics), see set_region_end_pc
++  GuestAddr region_start_pc_ = 0;  // apklayer patch (heavy nzcv-dead): the scans read nothing below it
++  GuestAddr nzcv_scan_hi_ = 0;  // apklayer patch (heavy nzcv-dead), see nzcv_scan_hi
++  bool nzcv_dead_ = false;  // apklayer patch (heavy nzcv-dead), see set_nzcv_dead
+   const MachineInsn* exit_to_jump_ = nullptr;  // apklayer patch (heavybailchain): the GenExitTo jump, skipped by ResolveJumps
+   // The last few virtual registers known to hold SP or SP plus a small immediate (apklayer patch 0095, see ApplyTbiUnlessSp). Virtual
+   // register numbers are unique in a region, a stale entry only costs a missed or never-wrong skip of the mask.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+index 302f3cb1..a2622a28 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_llsc.cc
+@@ -212,7 +212,7 @@ bool HeavyOptimizerFrontend::TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveA
+         Register src = m.has_imm ? GetImm(uint64_t{m.imm}) : opr;
+         auto addsub = [&](auto result) {
+           nw = std::get<0>(result);
+-          EmitMaterializeNZCV(std::get<1>(result), sub);
++          EmitMaterializeNZCV(std::get<1>(result), sub, /*may_skip=*/false);  // apklayer patch (heavy nzcv-dead): GetInsnAddr() is the LDXR
+         };
+         if (w64) {
+           if (sub) addsub(GenInPlace<x86_64::SubqRegReg>(Copy(old), src));
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
+new file mode 100644
+index 00000000..906c0b95
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
+@@ -0,0 +1,273 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy nzcv-dead): guest NZCV liveness in the heavy frontend. A flag setter whose NZCV is overwritten before any reader
++// stores nothing, a fused B.cond keeps the store only on its live side (none and no ReadFlags when both are dead), and the results match
++// the switch off.
++
++#include "gtest/gtest.h"
++
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/decoder/arm64/decoder.h"
++#include "berberis/decoder/arm64/semantics_player.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kMovzX0_0 = 0xd2800000;     // movz x0, #0
++constexpr uint32_t kCmpX0X1 = 0xeb01001f;      // cmp x0, x1
++constexpr uint32_t kCmpX0X2 = 0xeb02001f;      // cmp x0, x2
++constexpr uint32_t kCmpX2X3 = 0xeb03005f;      // cmp x2, x3
++constexpr uint32_t kCmpX3Imm0 = 0xf100007f;    // cmp x3, #0
++constexpr uint32_t kAddX0X0Imm1 = 0x91000400;  // add x0, x0, #1
++constexpr uint32_t kAddX2X2Imm1 = 0x91000442;  // add x2, x2, #1
++constexpr uint32_t kBgeBy16 = 0x5400008a;      // b.ge .+16
++constexpr uint32_t kBltByM16 = 0x54ffff8b;     // b.lt .-16
++constexpr uint32_t kBltByM8 = 0x54ffffcb;      // b.lt .-8
++constexpr uint32_t kBltBy8 = 0x5400004b;       // b.lt .+8
++constexpr uint32_t kBeqBy4 = 0x54000020;       // b.eq .+4
++constexpr uint32_t kCselX4EqX5X6 = 0x9a8600a4;  // csel x4, x5, x6, eq
++constexpr uint32_t kAdcX4X5X6 = 0x9a0600a4;    // adc x4, x5, x6
++
++class ScopedNzcvDead {
++ public:
++  explicit ScopedNzcvDead(int value) { SetHeavyNzcvDeadOverrideForTesting(value); }
++  ~ScopedNzcvDead() { SetHeavyNzcvDeadOverrideForTesting(-1); }
++};
++
++struct Counts {
++  int nzcv_stores = 0;
++  int read_flags = 0;
++};
++
++// The heavy frontend over [code + first, code + N) (no passes), with the liveness scans on or off; counts the stores of cpu.flags and the
++// ReadFlags in the IR.
++template <size_t N>
++Counts BuildAndCount(const uint32_t (&code)[N], bool nzcv_dead, size_t first = 0) {
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  GuestAddr start = ToGuestAddr(code) + first * 4;
++  GuestAddr end_pc = ToGuestAddr(code) + N * 4;
++  HeavyOptimizerFrontend frontend(&machine_ir, start);
++  frontend.set_region_end_pc(end_pc);
++  frontend.set_nzcv_dead(nzcv_dead);
++  SemanticsPlayer sem_player(&frontend);
++  Decoder decoder(&sem_player);
++  while (frontend.GetInsnAddr() < end_pc && !frontend.IsRegionEndReached()) {
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    EXPECT_TRUE(frontend.success());
++    if (!frontend.success()) {
++      return {};
++    }
++    frontend.IncrementInsnAddr(size);
++  }
++  frontend.Finalize(frontend.GetInsnAddr());
++  Counts counts;
++  const int32_t flags_disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
++  for (auto* bb : machine_ir.bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      if (insn->opcode() == kMachineOpReadFlagsWithOverflow) {
++        counts.read_flags++;
++      } else if (insn->opcode() == kMachineOpMovwMemBaseDispReg && insn->RegAt(0) == x86_64::kMachineRegRBP &&
++                 x86_64::AsMachineInsnX86_64(insn)->disp() == flags_disp) {
++        counts.nzcv_stores++;
++      }
++    }
++  }
++  return counts;
++}
++
++struct Result {
++  uint64_t x[8];
++  uint16_t flags;
++};
++
++class Arm64HeavyNzcvDeadTest : public ::testing::Test {
++ protected:
++  // Heavy-translates and runs code with the switch at `on`, from a fixed state; returns x0..x7 and NZCV at the end.
++  template <size_t N>
++  Result Run(const uint32_t (&code)[N], int on, bool expect_backedge) {
++    ScopedNzcvDead scoped(on);
++    ThreadState state{};
++    state.cpu.x[1] = 10;
++    state.cpu.x[2] = 5;
++    state.cpu.x[3] = 7;
++    state.cpu.x[5] = 0x55;
++    state.cpu.x[6] = 0x66;
++    state.cpu.flags = 0;
++    GuestAddr start = ToGuestAddr(code);
++    GuestAddr end_pc = start + N * 4;
++    state.cpu.insn_addr = start;
++    MachineCode machine_code;
++    bool has_backedge = false;
++    auto [stop, ok, n] = HeavyOptimizeRegion(start, &machine_code, HeavyOptimizeParams{.end_pc = end_pc}, &has_backedge);
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(stop, end_pc);
++    EXPECT_EQ(has_backedge, expect_backedge);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end_pc + 4);
++    ScopedExecRegion exec(&machine_code);
++    TestingRunGeneratedCode(&state, exec.get(), end_pc);
++    EXPECT_EQ(state.cpu.insn_addr, end_pc);
++    Result result{};
++    for (int i = 0; i < 8; i++) {
++      result.x[i] = state.cpu.x[i];
++    }
++    result.flags = static_cast<uint16_t>(state.cpu.flags & 0xc101);
++    return result;
++  }
++
++  template <size_t N>
++  void ExpectSameResults(const uint32_t (&code)[N], bool expect_backedge) {
++    Result on = Run(code, 1, expect_backedge);
++    Result off = Run(code, 0, expect_backedge);
++    for (int i = 0; i < 8; i++) {
++      EXPECT_EQ(on.x[i], off.x[i]) << "x" << i;
++    }
++    EXPECT_EQ(on.flags, off.flags);
++  }
++};
++
++// cmp; b.ge; add; cmp; b.lt (back edge to the first cmp); an exit block that starts with a cmp. Every B.cond has both sides dead: no
++// store and no ReadFlags left but those of the last cmp, the back-edge store included.
++TEST_F(Arm64HeavyNzcvDeadTest, CompareLoopKeepsNoDeadStore) {
++  static const uint32_t code[] = {
++      kMovzX0_0,     // [0]
++      kCmpX0X1,      // [1] loop top
++      kBgeBy16,      // [2] -> [6]
++      kAddX0X0Imm1,  // [3]
++      kCmpX0X2,      // [4]
++      kBltByM16,     // [5] -> [1]
++      kCmpX3Imm0,    // [6] exit: overwrites NZCV
++  };
++  Counts off = BuildAndCount(code, false);
++  Counts on = BuildAndCount(code, true);
++  EXPECT_EQ(off.nzcv_stores, 5);
++  EXPECT_EQ(off.read_flags, 3);
++  EXPECT_EQ(on.nzcv_stores, 1);
++  EXPECT_EQ(on.read_flags, 1);
++  ExpectSameResults(code, true);
++  Result result = Run(code, 1, true);
++  EXPECT_EQ(result.x[0], 5u);
++  EXPECT_EQ(result.flags, CPUState::kFlagCarry);  // 7 - 0: C=1 (no borrow), N=Z=V=0
++}
++
++// The exit at the region end keeps NZCV live: only the in-region side of each B.cond drops its store.
++TEST_F(Arm64HeavyNzcvDeadTest, RegionEndKeepsStore) {
++  static const uint32_t code[] = {
++      kMovzX0_0,     // [0]
++      kCmpX0X1,      // [1] loop top
++      kBgeBy16,      // [2] -> [6] = region end
++      kAddX0X0Imm1,  // [3]
++      kCmpX0X2,      // [4]
++      kBltByM16,     // [5] -> [1]
++  };
++  Counts off = BuildAndCount(code, false);
++  Counts on = BuildAndCount(code, true);
++  EXPECT_EQ(off.nzcv_stores, 4);
++  EXPECT_EQ(on.nzcv_stores, 2);
++  EXPECT_EQ(on.read_flags, 2);
++  ExpectSameResults(code, true);
++}
++
++// A flag setter followed (without a reader) by another one stores nothing.
++TEST_F(Arm64HeavyNzcvDeadTest, OverwrittenSetterStoresNothing) {
++  static const uint32_t code[] = {kCmpX0X1, kAddX2X2Imm1, kCmpX3Imm0};
++  Counts off = BuildAndCount(code, false);
++  Counts on = BuildAndCount(code, true);
++  EXPECT_EQ(off.nzcv_stores, 2);
++  EXPECT_EQ(on.nzcv_stores, 1);
++  ExpectSameResults(code, false);
++}
++
++// The taken target reads NZCV (CSEL, B.cond, ADC): the taken side keeps its store; the fall-through (a cmp) drops it. The B.EQ is fused
++// with the cmp before it and, since both of its sides start with a cmp, drops its two stores and its ReadFlags too; the jump to it from
++// the B.LT enters it through the block that reads cpu.flags, which is why the B.LT's taken side must keep its store.
++TEST_F(Arm64HeavyNzcvDeadTest, TakenTargetReaderKeepsStore) {
++  struct Case {
++    uint32_t reader;
++    int store_delta;
++    int read_flags_delta;
++  };
++  for (const Case& c : {Case{kCselX4EqX5X6, 1, 0}, Case{kBeqBy4, 3, 1}, Case{kAdcX4X5X6, 1, 0}}) {
++    static uint32_t buf[5];
++    buf[0] = kCmpX0X1;    // [0]
++    buf[1] = kBltBy8;     // [1] -> [3]
++    buf[2] = kCmpX2X3;    // [2]
++    buf[3] = c.reader;    // [3]
++    buf[4] = kCmpX3Imm0;  // [4]
++    Counts off = BuildAndCount(buf, false);
++    Counts on = BuildAndCount(buf, true);
++    EXPECT_EQ(off.nzcv_stores - on.nzcv_stores, c.store_delta) << std::hex << c.reader;
++    EXPECT_EQ(off.read_flags - on.read_flags, c.read_flags_delta) << std::hex << c.reader;
++    ExpectSameResults(buf, false);
++  }
++}
++
++// A backward target below the region start is not read (the installed range would not cover it): the store stays.
++TEST_F(Arm64HeavyNzcvDeadTest, TargetBelowRegionStartIsLive) {
++  static const uint32_t code[] = {
++      kCmpX0X1,  // [0] outside the region
++      kCmpX2X3,  // [1] region start
++      kBltByM8,  // [2] -> [0]
++  };
++  Counts off = BuildAndCount(code, false, 1);
++  Counts on = BuildAndCount(code, true, 1);
++  EXPECT_EQ(on.nzcv_stores, off.nzcv_stores);
++  EXPECT_EQ(on.read_flags, off.read_flags);
++}
++
++// A region cut short (max_number_of_instructions) reads past its stop pc: HeavyLastNzcvScanHi reports the end of the bytes read, so the
++// installed range covers them (a code write there invalidates the region).
++TEST_F(Arm64HeavyNzcvDeadTest, ScanPastStopPcIsReported) {
++  static const uint32_t code[] = {kCmpX0X1, kAddX2X2Imm1, kCmpX3Imm0};
++  GuestAddr start = ToGuestAddr(code);
++  {
++    ScopedNzcvDead scoped(1);
++    MachineCode machine_code;
++    auto [stop, ok, n] = HeavyOptimizeRegion(
++        start, &machine_code, HeavyOptimizeParams{.max_number_of_instructions = 1, .end_pc = start + sizeof(code)});
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(stop, start + 4);
++    EXPECT_EQ(HeavyLastNzcvScanHi(), start + 12);
++  }
++  {
++    ScopedNzcvDead scoped(0);
++    MachineCode machine_code;
++    auto [stop, ok, n] = HeavyOptimizeRegion(
++        start, &machine_code, HeavyOptimizeParams{.max_number_of_instructions = 1, .end_pc = start + sizeof(code)});
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(HeavyLastNzcvScanHi(), 0u);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index f0c09a76..82d0b58a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -126,6 +126,15 @@ void DumpHeavyRegion(GuestAddr pc, size_t count) {
+ 
+ }  // namespace
+ 
++// apklayer patch (heavy nzcv-dead): see HeavyLastNzcvScanHi.
++namespace {
++thread_local GuestAddr g_last_nzcv_scan_hi = 0;
++}  // namespace
++
++GuestAddr HeavyLastNzcvScanHi() {
++  return g_last_nzcv_scan_hi;
++}
++
+ // Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
+ // ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
+ // then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
+@@ -143,6 +152,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   HeavyOptimizerFrontend frontend(&machine_ir, pc);
+   frontend.set_shadow_calls(params.shadow_calls);  // apklayer patch (heavyshadow)
+   frontend.set_region_end_pc(params.end_pc);  // apklayer patch (heavy atomics)
++  frontend.set_nzcv_dead(HeavyNzcvDeadEnabled() && params.end_pc != GetGuestAddrRangeEnd());  // apklayer patch (heavy nzcv-dead)
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+@@ -167,6 +177,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+ 
+   auto stop_pc = frontend.GetInsnAddr();
+   frontend.Finalize(stop_pc);
++  g_last_nzcv_scan_hi = frontend.nzcv_scan_hi();  // apklayer patch (heavy nzcv-dead)
+ 
+   if (IsConfigFlagSet(kVerboseTranslation) || IsConfigFlagSet(kPrintTranslatedAddrs)) {
+     // Trace only after all the potential failure points.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index d70bbc43..6d81d102 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -63,6 +63,11 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(
+     const HeavyOptimizeParams& params = HeavyOptimizeParams(),
+     bool* out_has_in_region_backedge = nullptr);
+ 
++// apklayer patch (heavy nzcv-dead): the end (exclusive) of the guest bytes the NZCV liveness decisions of this thread's last
++// HeavyOptimizeRegion read (0 = no decision dropped a store). It may lie past the stop pc: the installed guest range must cover it, so that a
++// code write there invalidates the region.
++GuestAddr HeavyLastNzcvScanHi();
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_OPTIMIZE_REGION_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index cf24a50a..f5d6c55d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -46,6 +46,7 @@
+ #include "berberis/runtime_primitives/host_code.h"  // apklayer patch (0129)
+ #include "berberis/runtime_primitives/translation_cache.h"  // apklayer patch (0100)
+ #include "lite_stub_dedup.h"  // apklayer patch (0167)
++#include "nzcv_scan.h"  // apklayer patch (heavy nzcv-dead)
+ 
+ namespace berberis {
+ 
+@@ -2006,104 +2007,21 @@ bool LiteTranslator::TryFusedCset(uint32_t w) {
+ 
+ namespace {
+ 
+-enum class NzcvUse { kNeutral, kOverwrites, kReads };
+-
+-// What an instruction does to NZCV, for the instructions the lite translator handles without any fault, exit or flag read. Everything not
+-// listed is kReads (the conservative answer: loads/stores can fault and a signal handler may look at NZCV, branches/SVC leave the region,
+-// CSEL/ADC/CCMP read, FP compares and MSR/MRS touch NZCV in other ways, SIMD/FP are simply not worth classifying).
+-bool NzcvMinOn() { return LiteTranslator::NzcvMinEnabledForScan(); }
++// apklayer patch (heavy nzcv-dead): the classification and the scan live in nzcv_scan.h (shared with the heavy frontend); the lite tier
++// asks them with its own switches and its TLS high-water mark (r14 tlshoist: LiteTls().nzcv_scan_hi), unchanged.
++struct LiteNzcvScanPolicy {
++  static bool MinOn() { return LiteTranslator::NzcvMinEnabledForScan(); }
++  static bool FpFlags() { return LiteTranslator::FpFlagsEnabled(); }
++};
+ 
+-NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
+-  if ((w & 0x1c000000u) == 0x10000000u) {  // data processing, immediate
+-    if ((w & 0x1f000000u) == 0x11000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ADDS/SUBS/CMP/CMN imm
+-    if ((w & 0x1f800000u) == 0x12000000u) return ((w >> 29) & 3) == 3 ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ANDS/TST imm
+-    return NzcvUse::kNeutral;  // PC-relative, move wide, bitfield, extract
+-  }
+-  if ((w & 0x0e000000u) == 0x0a000000u) {  // data processing, register
+-    if ((w & 0x1f000000u) == 0x0a000000u) {  // logical, shifted register
+-      if (((w >> 29) & 3) != 3) return NzcvUse::kNeutral;
+-      return (w & 0x00200000u) ? NzcvUse::kReads /* BICS: not one of the deferred setters */ : NzcvUse::kOverwrites;  // ANDS/TST
+-    }
+-    if ((w & 0x1f000000u) == 0x0b000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // add/sub shifted/extended
+-    if ((w & 0x5fe00000u) == 0x1ac00000u) return NzcvUse::kNeutral;  // UDIV/SDIV/LSLV/LSRV/ASRV/RORV (2 source)
+-    if ((w & 0x5fe00000u) == 0x5ac00000u) return NzcvUse::kNeutral;  // RBIT/REV/CLZ/CLS (1 source)
+-    if ((w & 0x1f000000u) == 0x1b000000u) return NzcvUse::kNeutral;  // MADD/MSUB/SMULH/UMULH...
+-  }
+-  // apklayer patch (0179): AdvSIMD data processing and scalar FP arithmetic/conversion/move neither read nor write NZCV (only FCMP/FCMPE, FCCMP/
+-  // FCCMPE and FCSEL of the scalar FP group do, and they stay kReads; the interpreter and the translator keep NZCV in ThreadState, which
+-  // these instructions do not touch). SIMD/FP loads and stores are covered by the 0131 patterns below (bit 26 is not part of their masks).
+-  if (fuse && NzcvMinOn()) {
+-    if ((w & 0x9e000000u) == 0x0e000000u) return NzcvUse::kNeutral;  // AdvSIMD vector (three same, two-reg misc, copy, permute, by element...)
+-    if ((w & 0xdf000000u) == 0x5e000000u) return NzcvUse::kNeutral;  // AdvSIMD scalar
+-    if ((w & 0x5f000000u) == 0x1f000000u) return NzcvUse::kNeutral;  // FP data processing, 3 source (FMADD...)
+-    if ((w & 0x5f000000u) == 0x1e000000u) {                           // scalar FP / FP<->integer / fixed-point conversion
+-      if ((w & 0x00200000u) == 0) return NzcvUse::kNeutral;          // fixed-point conversion (SCVTF/FCVTZS #fbits)
+-      switch ((w >> 10) & 3) {
+-        case 2: return NzcvUse::kNeutral;                            // 2 source (FADD FMUL FDIV FSUB FMAX FMIN FNMUL ..)
+-        case 0:
+-          if (((w >> 10) & 15) == 8) {                               // FCMP/FCMPE
+-            // apklayer patch (r8 fpflags): FCMP / FCMPE of S / D write all four flags and read none (ftype 11 bails in the translator)
+-            if (LiteTranslator::FpFlagsEnabled() && ((w >> 14) & 3) == 0 && (w & 0x00800000u) == 0) return NzcvUse::kOverwrites;
+-            return NzcvUse::kReads;
+-          }
+-          return NzcvUse::kNeutral;                                  // 1 source, conversions, FMOV (register/immediate)
+-        default: return NzcvUse::kReads;                             // FCCMP/FCCMPE (1), FCSEL (3)
+-      }
+-    }
+-  }
+-  // apklayer patch (0131): plain loads/stores (no exclusives, no atomics) neither read nor write NZCV. A fault or a signal in between only
+-  // leaves the stale NZCV in memory, and the scan has shown that it is overwritten before anybody reads it.
+-  if (fuse && (w & 0x0a000000u) == 0x08000000u) {
+-    if ((w & 0x3b000000u) == 0x39000000u) return NzcvUse::kNeutral;                                  // unsigned offset
+-    if ((w & 0x3a000000u) == 0x28000000u) return NzcvUse::kNeutral;                                  // pair (all index modes)
+-    if ((w & 0x3b200000u) == 0x38000000u) return NzcvUse::kNeutral;                                  // unscaled/pre/post/unprivileged
+-    if ((w & 0x3b200c00u) == 0x38200800u) return NzcvUse::kNeutral;                                  // register offset
+-  }
+-  return NzcvUse::kReads;
+-}
++using nzcv_scan::NzcvUse;
+ 
+-// apklayer patch (0131): the scan of NzcvDeadFrom, which also looks through branches: an unconditional B is followed (depth), and a CBZ/CBNZ/
+-// TBZ/TBNZ needs both its target and its fall-through dead (the target scan itself follows nothing). `limit`: the scan ends (live) at that
+-// address; budget: instructions left, shared over all paths. The start address must be readable, a page border is not crossed.
+-// apklayer patch (0193): the highest address (exclusive) the current scan read; the callers note it (NoteLiteLookahead) when the answer is "dead".
+-// (r14 tlshoist: the scan's high mark lives in LiteTls().nzcv_scan_hi.)
++NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) { return nzcv_scan::ClassifyNzcvUse<LiteNzcvScanPolicy>(w, fuse); }
+ 
++// apklayer patch (0193): the scan raises LiteTls().nzcv_scan_hi to the highest address (exclusive) it read; the callers note it
++// (NoteLiteLookahead) when the answer is "dead".
+ bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget, int depth) {
+-  const GuestAddr page = addr & ~GuestAddr{0xfff};
+-  GuestAddr& scan_hi = LiteTls().nzcv_scan_hi;
+-  for (;;) {
+-    if (*budget <= 0 || addr >= limit || (addr & ~GuestAddr{0xfff}) != page) return false;
+-    (*budget)--;
+-    if (addr + 4 > scan_hi) scan_hi = addr + 4;
+-    const uint32_t w = *ToHostAddr<const uint32_t>(addr);
+-    switch (ClassifyNzcvUse(w, true)) {
+-      case NzcvUse::kOverwrites: return true;
+-      case NzcvUse::kNeutral: addr += 4; continue;
+-      case NzcvUse::kReads: break;
+-    }
+-    GuestAddr target;
+-    if ((w & 0xfc000000u) == 0x14000000u) {  // B imm26
+-      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4);
+-    } else if ((w & 0x7e000000u) == 0x34000000u) {  // CBZ/CBNZ imm19
+-      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 8) >> 13) * 4);
+-    } else if ((w & 0x7e000000u) == 0x36000000u) {  // TBZ/TBNZ imm14
+-      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 13) >> 18) * 4);
+-    } else {
+-      return false;  // reads NZCV, or leaves the scan some other way (BL, RET, BR, SVC, B.cond, FP/SIMD, ...)
+-    }
+-    if (depth <= 0) return false;
+-    // The target must be readable now: same page, or inside the region (forward) whose code the translator reads anyway.
+-    if ((target & ~GuestAddr{0xfff}) != page && !(target > addr && target < end_pc)) return false;
+-    if ((w & 0xfc000000u) == 0x14000000u) {
+-      // B: only the target is executed next.
+-      if ((target & ~GuestAddr{0xfff}) != page) return NzcvDeadScan(target, ~GuestAddr{0}, end_pc, budget, depth - 1);
+-      addr = target;
+-      depth--;
+-      continue;
+-    }
+-    if (!NzcvDeadScan(target, ~GuestAddr{0}, end_pc, budget, 0)) return false;
+-    addr += 4;  // not taken: the scan goes on
+-  }
++  return nzcv_scan::NzcvDeadScan<LiteNzcvScanPolicy>(addr, limit, end_pc, budget, depth, &LiteTls().nzcv_scan_hi);
+ }
+ 
+ }  // namespace
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/nzcv_scan.h b/cpu_emulation/lite_translator/arm64_to_x86_64/nzcv_scan.h
+new file mode 100644
+index 00000000..d4f11cb7
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/nzcv_scan.h
+@@ -0,0 +1,136 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy nzcv-dead): the guest NZCV liveness scan of the lite translator (0119/0131/0179, r8 fpflags), moved out of
++// lite_translator.cc so the heavy frontend uses the same answer. The lite translator's behaviour is unchanged: it passes its own switches
++// (Policy) and its TLS high-water mark. Policy: static bool MinOn() (0179: AdvSIMD / scalar FP data processing are neutral) and
++// static bool FpFlags() (r8 fpflags: FCMP/FCMPE of S/D overwrite NZCV); both are asked only when an instruction needs them.
++
++#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_NZCV_SCAN_H_
++#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_NZCV_SCAN_H_
++
++#include <cstdint>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::nzcv_scan {
++
++enum class NzcvUse { kNeutral, kOverwrites, kReads };
++
++// What an instruction does to NZCV, for the instructions the lite translator handles without any fault, exit or flag read. Everything not
++// listed is kReads (the conservative answer: loads/stores can fault and a signal handler may look at NZCV, branches/SVC leave the region,
++// CSEL/ADC/CCMP read, FP compares and MSR/MRS touch NZCV in other ways, SIMD/FP are simply not worth classifying).
++template <typename Policy>
++NzcvUse ClassifyNzcvUse(uint32_t w, bool fuse) {
++  if ((w & 0x1c000000u) == 0x10000000u) {  // data processing, immediate
++    if ((w & 0x1f000000u) == 0x11000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ADDS/SUBS/CMP/CMN imm
++    if ((w & 0x1f800000u) == 0x12000000u) return ((w >> 29) & 3) == 3 ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // ANDS/TST imm
++    return NzcvUse::kNeutral;  // PC-relative, move wide, bitfield, extract
++  }
++  if ((w & 0x0e000000u) == 0x0a000000u) {  // data processing, register
++    if ((w & 0x1f000000u) == 0x0a000000u) {  // logical, shifted register
++      if (((w >> 29) & 3) != 3) return NzcvUse::kNeutral;
++      return (w & 0x00200000u) ? NzcvUse::kReads /* BICS: not one of the deferred setters */ : NzcvUse::kOverwrites;  // ANDS/TST
++    }
++    if ((w & 0x1f000000u) == 0x0b000000u) return (w & 0x20000000u) ? NzcvUse::kOverwrites : NzcvUse::kNeutral;  // add/sub shifted/extended
++    if ((w & 0x5fe00000u) == 0x1ac00000u) return NzcvUse::kNeutral;  // UDIV/SDIV/LSLV/LSRV/ASRV/RORV (2 source)
++    if ((w & 0x5fe00000u) == 0x5ac00000u) return NzcvUse::kNeutral;  // RBIT/REV/CLZ/CLS (1 source)
++    if ((w & 0x1f000000u) == 0x1b000000u) return NzcvUse::kNeutral;  // MADD/MSUB/SMULH/UMULH...
++  }
++  // apklayer patch (0179): AdvSIMD data processing and scalar FP arithmetic/conversion/move neither read nor write NZCV (only FCMP/FCMPE, FCCMP/
++  // FCCMPE and FCSEL of the scalar FP group do, and they stay kReads; the interpreter and the translator keep NZCV in ThreadState, which
++  // these instructions do not touch). SIMD/FP loads and stores are covered by the 0131 patterns below (bit 26 is not part of their masks).
++  if (fuse && Policy::MinOn()) {
++    if ((w & 0x9e000000u) == 0x0e000000u) return NzcvUse::kNeutral;  // AdvSIMD vector (three same, two-reg misc, copy, permute, by element...)
++    if ((w & 0xdf000000u) == 0x5e000000u) return NzcvUse::kNeutral;  // AdvSIMD scalar
++    if ((w & 0x5f000000u) == 0x1f000000u) return NzcvUse::kNeutral;  // FP data processing, 3 source (FMADD...)
++    if ((w & 0x5f000000u) == 0x1e000000u) {                           // scalar FP / FP<->integer / fixed-point conversion
++      if ((w & 0x00200000u) == 0) return NzcvUse::kNeutral;          // fixed-point conversion (SCVTF/FCVTZS #fbits)
++      switch ((w >> 10) & 3) {
++        case 2: return NzcvUse::kNeutral;                            // 2 source (FADD FMUL FDIV FSUB FMAX FMIN FNMUL ..)
++        case 0:
++          if (((w >> 10) & 15) == 8) {                               // FCMP/FCMPE
++            // apklayer patch (r8 fpflags): FCMP / FCMPE of S / D write all four flags and read none (ftype 11 bails in the translator)
++            if (Policy::FpFlags() && ((w >> 14) & 3) == 0 && (w & 0x00800000u) == 0) return NzcvUse::kOverwrites;
++            return NzcvUse::kReads;
++          }
++          return NzcvUse::kNeutral;                                  // 1 source, conversions, FMOV (register/immediate)
++        default: return NzcvUse::kReads;                             // FCCMP/FCCMPE (1), FCSEL (3)
++      }
++    }
++  }
++  // apklayer patch (0131): plain loads/stores (no exclusives, no atomics) neither read nor write NZCV. A fault or a signal in between only
++  // leaves the stale NZCV in memory, and the scan has shown that it is overwritten before anybody reads it.
++  if (fuse && (w & 0x0a000000u) == 0x08000000u) {
++    if ((w & 0x3b000000u) == 0x39000000u) return NzcvUse::kNeutral;                                  // unsigned offset
++    if ((w & 0x3a000000u) == 0x28000000u) return NzcvUse::kNeutral;                                  // pair (all index modes)
++    if ((w & 0x3b200000u) == 0x38000000u) return NzcvUse::kNeutral;                                  // unscaled/pre/post/unprivileged
++    if ((w & 0x3b200c00u) == 0x38200800u) return NzcvUse::kNeutral;                                  // register offset
++  }
++  return NzcvUse::kReads;
++}
++
++// apklayer patch (0131): the scan of NzcvDeadFrom, which also looks through branches: an unconditional B is followed (depth), and a CBZ/CBNZ/
++// TBZ/TBNZ needs both its target and its fall-through dead (the target scan itself follows nothing). `limit`: the scan ends (live) at that
++// address; budget: instructions left, shared over all paths. The start address must be readable, a page border is not crossed.
++// apklayer patch (0193): *scan_hi is raised to the highest address (exclusive) the scan read; the callers note it when the answer is "dead".
++// apklayer patch (heavy nzcv-dead): [lo, hi): an address outside it ends the scan (live), on every path (`limit` is not passed to the
++// branch-target scans). The heavy tier passes its region start and end, so every byte a "dead" answer rests on lies in [region start,
++// *scan_hi), the range it invalidates on a code write. The lite tier passes no bound.
++template <typename Policy>
++bool NzcvDeadScan(GuestAddr addr, GuestAddr limit, GuestAddr end_pc, int* budget, int depth, GuestAddr* scan_hi, GuestAddr lo = 0,
++                  GuestAddr hi = ~GuestAddr{0}) {
++  const GuestAddr page = addr & ~GuestAddr{0xfff};
++  for (;;) {
++    if (*budget <= 0 || addr >= limit || addr < lo || addr >= hi || (addr & ~GuestAddr{0xfff}) != page) return false;
++    (*budget)--;
++    if (addr + 4 > *scan_hi) *scan_hi = addr + 4;
++    const uint32_t w = *ToHostAddr<const uint32_t>(addr);
++    switch (ClassifyNzcvUse<Policy>(w, true)) {
++      case NzcvUse::kOverwrites: return true;
++      case NzcvUse::kNeutral: addr += 4; continue;
++      case NzcvUse::kReads: break;
++    }
++    GuestAddr target;
++    if ((w & 0xfc000000u) == 0x14000000u) {  // B imm26
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4);
++    } else if ((w & 0x7e000000u) == 0x34000000u) {  // CBZ/CBNZ imm19
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 8) >> 13) * 4);
++    } else if ((w & 0x7e000000u) == 0x36000000u) {  // TBZ/TBNZ imm14
++      target = addr + static_cast<GuestAddr>(static_cast<int64_t>(static_cast<int32_t>(w << 13) >> 18) * 4);
++    } else {
++      return false;  // reads NZCV, or leaves the scan some other way (BL, RET, BR, SVC, B.cond, FP/SIMD, ...)
++    }
++    if (depth <= 0) return false;
++    // The target must be readable now: same page, or inside the region (forward) whose code the translator reads anyway.
++    if ((target & ~GuestAddr{0xfff}) != page && !(target > addr && target < end_pc)) return false;
++    if ((w & 0xfc000000u) == 0x14000000u) {
++      // B: only the target is executed next.
++      if ((target & ~GuestAddr{0xfff}) != page) {
++        return NzcvDeadScan<Policy>(target, ~GuestAddr{0}, end_pc, budget, depth - 1, scan_hi, lo, hi);
++      }
++      addr = target;
++      depth--;
++      continue;
++    }
++    if (!NzcvDeadScan<Policy>(target, ~GuestAddr{0}, end_pc, budget, 0, scan_hi, lo, hi)) return false;
++    addr += 4;  // not taken: the scan goes on
++  }
++}
++
++}  // namespace berberis::nzcv_scan
++
++#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_NZCV_SCAN_H_
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index d53b92b9..baad5268 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -502,6 +502,10 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   auto [stop_pc, success, number_of_instructions] =
+       HeavyOptimizeRegion(pc, &machine_code, MakeHeavyParams(pc), &has_in_region_backedge);  // apklayer patch (0166, heavycost)
+   size_t size = stop_pc - pc;
++  // apklayer patch (heavy nzcv-dead): the heavy code rests on the guest bytes its NZCV liveness decisions read, which may lie past stop_pc
++  // (a fall-through scan from the last instruction): the installed heavy range covers them, so a code write there invalidates it.
++  const GuestAddr nzcv_scan_hi = HeavyLastNzcvScanHi();
++  const size_t heavy_size = (nzcv_scan_hi > stop_pc ? nzcv_scan_hi : stop_pc) - pc;
+   // When the heavy frontend bails partway through, the prefix it did translate is
+   // still a valid region ending in an exit to the bailing PC. Install that prefix
+   // ONLY when it captured an in-region loop back-edge — i.e. the hot loop is
+@@ -514,13 +518,13 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   if (!success) {
+     if (has_in_region_backedge && size > 0) {
+       // region digitalis
+-      HostCodePiece heavy_piece = InstallTimed(&machine_code, pc, size, "heavy");
++      HostCodePiece heavy_piece = InstallTimed(&machine_code, pc, heavy_size, "heavy");
+       if (heavy_piece.code == kNullHostCodeAddr) {
+         g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+         return {false, {}, 0, {}};
+       }
+       g_heavy_kind = heavy_predict::HeavyKind::kLoopHeavy;
+-      return {true, heavy_piece, size, kHeavyOptimized};
++      return {true, heavy_piece, heavy_size, kHeavyOptimized};
+       // endregion
+     }
+     // apklayer patch (heavycost): the bail word (the frontend did not advance past it) and how far the frontend got.
+@@ -590,14 +594,15 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+               g_gearup_cost_stats.promoted_short.load(std::memory_order_relaxed),
+               g_gearup_cost_stats.declined_long.load(std::memory_order_relaxed));
+         auto* chosen = prefer_heavy ? &machine_code : &lite_code;
+-        auto piece = InstallTimed(chosen, pc, size, prefer_heavy ? "heavy" : "lite_hot");  // apklayer patch (0171)
++        const size_t chosen_size = prefer_heavy ? heavy_size : size;  // apklayer patch (heavy nzcv-dead)
++        auto piece = InstallTimed(chosen, pc, chosen_size, prefer_heavy ? "heavy" : "lite_hot");  // apklayer patch (0171)
+         g_heavy_kind = prefer_heavy ? heavy_predict::HeavyKind::kCostHeavy : heavy_predict::HeavyKind::kCostLite;
+         if (piece.code == kNullHostCodeAddr) {
+           g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+           return {false, {}, 0, {}};
+         }
+         if (!prefer_heavy) settle_lite(size);  // apklayer patch (0162)
+-        return {true, piece, size, prefer_heavy ? kHeavyOptimized : kLiteTranslated};
++        return {true, piece, chosen_size, prefer_heavy ? kHeavyOptimized : kLiteTranslated};
+       }
+       // The legacy decision would settle on lite. Reuse a complete candidate
+       // even if its natural boundary differs, instead of translating it again.
+@@ -638,13 +643,13 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     return {false, {}, 0, {}};
+   }
+   // region digitalis
+-  HostCodePiece heavy_piece2 = InstallTimed(&machine_code, pc, size, "heavy");
++  HostCodePiece heavy_piece2 = InstallTimed(&machine_code, pc, heavy_size, "heavy");
+   if (heavy_piece2.code == kNullHostCodeAddr) {
+     g_heavy_kind = heavy_predict::HeavyKind::kInstallFail;
+     return {false, {}, 0, {}};
+   }
+   g_heavy_kind = has_in_region_backedge ? heavy_predict::HeavyKind::kLoopHeavy : heavy_predict::HeavyKind::kLenHeavy;
+-  return {true, heavy_piece2, size, kHeavyOptimized};
++  return {true, heavy_piece2, heavy_size, kHeavyOptimized};
+   // endregion
+ }
+ 
+-- 
+2.34.1
+

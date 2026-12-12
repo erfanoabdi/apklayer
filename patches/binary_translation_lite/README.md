@@ -186,3 +186,53 @@ for the arm64 frontend's non-SSA IR and the allocator does not coalesce them), a
 an out-of-line block (a second taken jump per iteration), because the loop context pass never keeps the flags slot in a register (an older
 comment there ties that to blank frames in Unity titles). The rest of the bench gap (mem 6700 two-gear vs about 6670 for the heavy code alone,
 branch 9718 vs 11350) is gear-up timing: the bench invalidates the range on each of its 5 runs.
+
+## 0333 on: heavy tier round 3 (2026-12-12)
+
+Round 3's series (7 patches made on the round-2 tree with its test wiring, never built by its authors) plus the region-replay test fix, applied
+with `git am -3` after 0332 on the build server; two fixes made while testing (0340, 0341). Round 3's first patch, a global DCE with pruned
+live sets, is not applied: it is the same pass as 0332 (same function name, same algorithm), so there is nothing left for it to remove.
+0334's code_gen.cc and Android.bp hunks were applied by hand (its base had that DCE next to them); its test is in both test lists.
+Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`; final tree `c11c5246`, library `e84e4db6`. Host suite in place (4824 tests):
+66 failed = the 65 baseline entries + `HotCycleIsOneLoop` (as 0308). Fault matrix (as in "0318 on", region replay of 5602 regions dumped
+from `libicui18n.so`) with all switches on and with each round-3 switch off (7 configurations): only the baseline entries fail (2 SIMD memory
+fuzz, 2 FP differential fuzz); replay 0 divergent of 5076 replayed in all 7 (the replay fix 0339; before it one region diverged in every
+build); fault fuzz 0 of 12000 in all 7. Not run in any app.
+
+Measured as in "0318 on" (test binary b7, `measure.sh`, median of 3 rounds; `DigitalisBench` two-gear on cpus 8-15, Mips; compile on cpu 7).
+All round-3 switches off together give round 2's code (1783161 host bytes, same as "0318 on"): int 9702, branch 10156, call 9334, neon 7798,
+fp 1983, mem 6705; compile 934 ms. All on: int 9530, branch 10691, call 9355, neon 7849, fp **2524** (+27 %), mem **11403** (+70 %); compile
+**835 ms** (-11 %), 1714263 host bytes (-3.9 %). Lite only: branch 13038, mem 12565, fp 1678, neon 2883. Each switch off alone (vs all on):
+`PLACE_KEEP_COLD` branch 8939; `COPY_FWD` mem 7460, compile 906 ms, +24421 bytes; `CMP_NODEF` mem 11075, +6928 bytes; `NZCV_DEAD` mem 9712,
++38311 bytes; `FP_NOMERGE` fp 1984; `JOIN_CTX` no bench change; `LIVE_PRUNE` (0332) no bench change and compile 790 ms (-45 ms): with 0336 the
+flags stores that 0332 removed are no longer emitted, so 0332 now only costs compile time here (left on; not checked on game code).
+
+| patch | change | switch (old behaviour) | checked / measured |
+|---|---|---|---|
+| 0333 | PlaceBlocksBeforeBranchTargets keeps the cold tail of 0322 apart (no moves of or into cold blocks) and sinks a loop-exit block that falls out of a latch to the end, so the back edge falls through | `BERBERIS_HEAVY_PLACE_KEEP_COLD=off` | 2 layout tests; P_KEEP_COLD |
+| 0334 | same-block forwarding of single-def GReg64/XMM copies (not in any live set, pure uses, source not redefined before the last use), in the arm64 (non-SSA) branch where `RenameCopyUses` is compiled out | `BERBERIS_HEAVY_COPY_FWD=off` (`BERBERIS_HEAVY_SKIP=cfwd`) | 8 tests; P_COPY_FWD |
+| 0335 | CMP/TST (Rd = XZR) as flag-only CMPQ/CMPL/TESTQ/TESTL on the sources, without the copy+copy+SUB | `BERBERIS_HEAVY_CMP_NODEF=off` | 4 frontend tests; P_CMP_NODEF |
+| 0336 | guest NZCV liveness in the heavy frontend (lite's scan moved to the shared `nzcv_scan.h`, lite unchanged): no NZCV store for a setter whose flags are overwritten before any reader, the store tail of a fused B.cond only on the side where NZCV is live, the ReadFlags gone when both sides are dead (back edge included). The installed guest size grows to max(stop_pc, scan end) - pc | `BERBERIS_HEAVY_NZCV_DEAD=off` | 6 tests; P_NZCV_DEAD |
+| 0337 | scalar FADD/FSUB/FMUL/FDIV/FNMUL and the FMADD family (S, D) read the first operand (Ra) with zero upper lanes and store the result with one MOVDQA, without the PXOR+MOVSS/MOVSD merge; the FMA accumulates into the Ra temp | `BERBERIS_HEAVY_FP_NOMERGE=off` | 5 loop-context tests (failed before 0340); P_FP_NOMERGE |
+| 0338 | non-loop join blocks inherit the context mappings all predecessors agree on, through copies on the incoming edges | `BERBERIS_HEAVY_JOIN_CTX=off` | 2 tests; fault fuzz, memory fuzz and replay clean on and off; P_JOIN_CTX |
+| 0339 | test: `HeavyRegionReplay` keeps its buffers out of ADRP reach of the replayed code | - | replay 0 divergent (was 1 region) |
+| 0340 | fix of 0337: the second operand is read upper-zero too. The assembler encodes VADDSS/VMULSS/VADDSD/VMULSD with the sources swapped when that gives the 2-byte VEX prefix (`insn_def_x86.json` "optimizable_using_commutation"), so the result can carry the second operand's upper lanes; for S, bits 32-63 of the second operand reached Vd (host code `vaddss %xmm7,%xmm8,%xmm7`, xmm8 = s16). D unchanged (both gets zero 64-127), S: PXOR+MOVSS instead of MOVQ | (with 0337) | `ScalarFpDirtyUpperLanesNoMerge(Get16Off)` pass |
+| 0341 | test: the fault fuzz does not compare NZCV for a run that faulted with 0336 on | - | see below |
+
+Checked for 0336 (the round's loud risk): every user of a translation-cache entry's `guest_size` is a range check (invalidation, the low-slot
+table, RegionChains sources and published ranges, the content hash) or a gear-up feature; lookup is by exact entry pc, so a wider span only
+makes invalidation more conservative (code written into the scanned bytes after stop_pc drops the region too). Lite 0193 keeps its own span.
+The fault fuzz diverged with 0336 on (268 / 3000 straight, 702 / 3000 loop), 0 with it off; every first divergence was NZCV only: 0336 counts
+plain loads and stores as non-readers (lite 0131's rule), so a fault between two setters leaves the stale NZCV in the context, by design and
+as in lite. 0341 skips only that compare (registers, v0-v31, memory, pc and NZCV at exits still compared): 0 divergences.
+
+DUMP_RUN of the heavy code alone (b6, ms per 3M iterations, `HeavyDump.FromEnv` with `BERBERIS_DUMP_RUN=3000000`; lite: mem 2.63, branch 3.17):
+all on mem 2.64, branch 3.17; `NZCV_DEAD` off mem 3.03, branch 2.38; `COPY_FWD` off mem 3.97, branch 2.64; `PLACE_KEEP_COLD` off branch 3.98;
+`CMP_NODEF` off as all on; `LIVE_PRUNE` off branch 2.49. Mem now equals lite. Branch: with everything on, the heavy loop is the same code as
+lite's, and both run slower than the more spread-out variants with a switch off: 5 branches in 64 bytes on this EPYC 9454P.
+
+Leads for a later patch (not applied):
+- A separate agent found that making the in-loop successor of the exiting B.cond the fall-through is worth about 0.3 ns per iteration on
+  k-branch (1.33-1.59 -> 1.06 ns).
+- A default-off patch that keeps NZCV in a register across loops (the loop pass never maps the flags slot) is in the lead's scratchpad
+  (`nzcv-loop-patch`), not applied.

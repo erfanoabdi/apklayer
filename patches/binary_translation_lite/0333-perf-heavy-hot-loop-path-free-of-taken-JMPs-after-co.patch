@@ -1,0 +1,305 @@
+From 270b9c3810275f7d6106039a2a20cb4debf6ae10 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 16:30:02 +0100
+Subject: [PATCH 333/341] perf: heavy: hot loop path free of taken JMPs after
+ cold2 (PlaceBlocksBeforeBranchTargets keeps the cold tail, sinks loop exits)
+
+Verified r2 0005 (cold2) on the r2 test binary, DigitalisBench.Mem two-gear,
+BERBERIS_BG_GEARUP=off, print-irs: with BERBERIS_HEAVY_COLD_LAST on, the
+recovery blocks of the 4 LDR/STR pairs are all after the hot body, every
+BRANCH falls through (5945 Mips; off: 3900 Mips, block 3 etc. between the
+hot blocks). PlaceBlocksBeforeBranchTargets did not re-interleave them.
+
+One taken jump per iteration was left: the latch (SUBS/B.NE) falls through
+to the stop exit (JUMP_SIG_CHECK, not marked cold by the frontend) and takes
+a JNZ over it to the pending-signal check block. This change:
+- after MoveColdBlocksToEnd, never pulls a cold block in front of a hot one
+  nor moves a hot block in front of a cold target (defensive; recovery
+  blocks were already skipped);
+- moves a region exit (Jump) that a loop's CondBranch falls through to, with
+  the loop path right after it, to the end, so the loop path falls through.
+
+Switch: BERBERIS_HEAVY_PLACE_KEEP_COLD=off (berberis.heavy_place_keep_cold)
+restores the old layout. Unit tests: KeepsColdTailApart,
+MovesLoopExitOutOfTheLoopPath (both switch states).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../place_blocks_before_branch_targets.h      |  11 ++
+ .../place_blocks_before_branch_targets.cc     |  60 +++++++++
+ ...place_blocks_before_branch_targets_test.cc | 125 ++++++++++++++++++
+ 3 files changed, 196 insertions(+)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+index 52423774..0b47eb5d 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+@@ -1,6 +1,8 @@
+ #ifndef BERBERIS_BACKEND_X86_64_PLACE_BLOCKS_BEFORE_BRANCH_TARGETS_H_
+ #define BERBERIS_BACKEND_X86_64_PLACE_BLOCKS_BEFORE_BRANCH_TARGETS_H_
+ 
++#include <atomic>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
+ 
+ namespace berberis::x86_64 {
+@@ -11,6 +13,15 @@ namespace berberis::x86_64 {
+ // depth of the block that runs it. Only the layout changes: every block keeps
+ // its explicit terminator, the entry block stays first and recovery blocks
+ // stay where they are.
++//
++// apklayer patch (heavy-place-keep-cold): it runs after MoveColdBlocksToEnd (cold2), so it never
++// moves a cold block in front of a hot one or a hot block in front of a cold target, and a region
++// exit that a loop's conditional branch falls through to, with the loop path right after it, goes
++// to the end (the loop path falls through instead of jumping over the exit each iteration).
++// BERBERIS_HEAVY_PLACE_KEEP_COLD=off (berberis.heavy_place_keep_cold=off) restores the old layout.
++// Tests set g_heavy_place_keep_cold_for_testing to 0/1 (-1 = use the config).
++inline std::atomic<int> g_heavy_place_keep_cold_for_testing{-1};
++
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir);
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+index 5a92f6ae..0fb5a440 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+@@ -2,12 +2,14 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstring>
+ #include <iterator>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_analysis.h"
+ #include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -44,6 +46,43 @@ bool BranchesTo(const MachineBasicBlock* from, const MachineBasicBlock* to) {
+   return false;
+ }
+ 
++// apklayer patch (heavy-place-keep-cold): see the header.
++bool HeavyPlaceKeepCold() {
++  int forced = g_heavy_place_keep_cold_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_PLACE_KEEP_COLD", "berberis.heavy_place_keep_cold");
++    const char* v = config.get();
++    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++  }();
++  return on;
++}
++
++// A region exit (the block ends in a Jump) that `cond` falls through to although it lies outside a
++// loop `cond` is in, while `cond`'s other arm comes right after the exit: the loop path then jumps
++// over the exit on every iteration (DigitalisBench.Mem: SUBS/B.NE falls through to the stop exit and
++// takes a JNZ to the pending-signal check block). Moved to the end, the loop path falls through.
++bool IsLoopExitInTheWay(const MachineBasicBlock* cond,
++                        const MachineBasicBlock* exit,
++                        const MachineBasicBlock* after_exit,
++                        const ArenaVector<uint32_t>& depth) {
++  if (cond->insn_list().empty() || cond->insn_list().back()->opcode() != kMachineOpCondBranch ||
++      exit->insn_list().empty() || exit->insn_list().back()->opcode() != kMachineOpJump ||
++      after_exit == nullptr || exit == after_exit) {
++    return false;
++  }
++  const auto* branch = static_cast<const CondBranch*>(cond->insn_list().back());
++  const MachineBasicBlock* other = nullptr;
++  if (branch->then_bb() == exit) {
++    other = branch->else_bb();
++  } else if (branch->else_bb() == exit) {
++    other = branch->then_bb();
++  }
++  return other == after_exit && depth[exit->id()] < depth[cond->id()];
++}
++
+ }  // namespace
+ 
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+@@ -84,6 +123,7 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+   };
+ 
+   const MachineBasicBlock* entry = bb_list.front();
++  const bool keep_cold = HeavyPlaceKeepCold();
+   MachineBasicBlockList candidates(bb_list);
+   for (auto* bb : candidates) {
+     const MachineBasicBlock* target = UncondBranchTarget(bb);
+@@ -91,6 +131,11 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+         target == entry || target->is_recovery()) {
+       continue;
+     }
++    // MoveColdBlocksToEnd put the cold blocks after the hot ones: a cold block is not pulled in
++    // front of a hot one, nor a hot block into the cold tail.
++    if (keep_cold && (bb->IsCold() || target->IsCold())) {
++      continue;
++    }
+     auto bb_it = find(bb);
+     auto target_it = find(target);
+     if (bb_it == bb_list.end() || target_it == bb_list.end()) {
+@@ -126,6 +171,21 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+     }
+     bb_list.splice(target_it, bb_list, bb_it);
+   }
++
++  if (!keep_cold) {
++    return;
++  }
++  for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
++    auto exit_it = std::next(it);
++    if (exit_it == bb_list.end()) {
++      break;
++    }
++    auto after_it = std::next(exit_it);
++    const MachineBasicBlock* after = after_it == bb_list.end() ? nullptr : *after_it;
++    if (*exit_it != entry && IsLoopExitInTheWay(*it, *exit_it, after, depth)) {
++      bb_list.splice(bb_list.end(), bb_list, exit_it);
++    }
++  }
+ }
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+index 855c7941..ac906102 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+@@ -161,6 +161,131 @@ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, SparseLookupMatchesFind) {
+   EXPECT_NE(layouts[1], (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+ }
+ 
++// BERBERIS_HEAVY_PLACE_KEEP_COLD: after MoveColdBlocksToEnd a cold block that branches to a hot one
++// stays in the cold tail (old: pulled in front of its target), and a hot block that branches to a
++// cold one stays with the hot blocks (old: moved into the cold tail).
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, KeepsColdTailApart) {
++  std::vector<std::vector<uint32_t>> cold_to_hot;
++  std::vector<std::vector<uint32_t>> hot_to_cold;
++  for (int keep : {0, 1}) {
++    g_heavy_place_keep_cold_for_testing.store(keep);
++    {
++      Arena arena;
++      MachineIR machine_ir(&arena);
++      auto* bb0 = machine_ir.NewBasicBlock();
++      auto* bb1 = machine_ir.NewBasicBlock();
++      auto* bb2 = machine_ir.NewBasicBlock();
++      auto* bb3 = machine_ir.NewBasicBlock();
++      machine_ir.AddEdge(bb0, bb1);
++      machine_ir.AddEdge(bb0, bb3);
++      machine_ir.AddEdge(bb3, bb2);
++      MachineIRBuilder builder(&machine_ir);
++      builder.StartBasicBlock(bb0);
++      builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb3, kMachineRegFLAGS);
++      builder.StartBasicBlock(bb1);
++      builder.Gen<Jump>(kNullGuestAddr);
++      builder.StartBasicBlock(bb2);
++      builder.Gen<Jump>(kNullGuestAddr);
++      builder.StartBasicBlock(bb3);
++      builder.Gen<Branch>(bb2);
++      bb3->MarkAsCold();
++      ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++      PlaceBlocksBeforeBranchTargets(&machine_ir);
++      EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++      std::vector<uint32_t> ids;
++      for (const auto* bb : machine_ir.bb_list()) {
++        ids.push_back(bb->id());
++      }
++      cold_to_hot.push_back(ids);
++    }
++    {
++      Arena arena;
++      MachineIR machine_ir(&arena);
++      auto* bb0 = machine_ir.NewBasicBlock();
++      auto* bb1 = machine_ir.NewBasicBlock();
++      auto* bb2 = machine_ir.NewBasicBlock();
++      auto* bb3 = machine_ir.NewBasicBlock();
++      machine_ir.AddEdge(bb0, bb1);
++      machine_ir.AddEdge(bb0, bb2);
++      machine_ir.AddEdge(bb1, bb3);
++      MachineIRBuilder builder(&machine_ir);
++      builder.StartBasicBlock(bb0);
++      builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb2, kMachineRegFLAGS);
++      builder.StartBasicBlock(bb1);
++      builder.Gen<Branch>(bb3);
++      builder.StartBasicBlock(bb2);
++      builder.Gen<Jump>(kNullGuestAddr);
++      builder.StartBasicBlock(bb3);
++      builder.Gen<Jump>(kNullGuestAddr);
++      bb3->MarkAsCold();
++      ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++      PlaceBlocksBeforeBranchTargets(&machine_ir);
++      EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++      std::vector<uint32_t> ids;
++      for (const auto* bb : machine_ir.bb_list()) {
++        ids.push_back(bb->id());
++      }
++      hot_to_cold.push_back(ids);
++    }
++  }
++  g_heavy_place_keep_cold_for_testing.store(-1);
++  EXPECT_EQ(cold_to_hot[0], (std::vector<uint32_t>{0, 1, 3, 2}));
++  EXPECT_EQ(cold_to_hot[1], (std::vector<uint32_t>{0, 1, 2, 3}));
++  EXPECT_EQ(hot_to_cold[0], (std::vector<uint32_t>{0, 2, 1, 3}));
++  EXPECT_EQ(hot_to_cold[1], (std::vector<uint32_t>{0, 1, 2, 3}));
++}
++
++// DigitalisBench.Mem's tail: the latch bb2 (SUBS/B.NE) falls through to the stop exit bb3 and jumps
++// over it to bb4 (pending-signal check, back edge to bb1) on every iteration. With
++// BERBERIS_HEAVY_PLACE_KEEP_COLD the exit goes to the end and bb2 falls through to bb4.
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, MovesLoopExitOutOfTheLoopPath) {
++  std::vector<std::vector<uint32_t>> layouts;
++  for (int keep : {0, 1}) {
++    g_heavy_place_keep_cold_for_testing.store(keep);
++    Arena arena;
++    MachineIR machine_ir(&arena);
++    auto* bb0 = machine_ir.NewBasicBlock();
++    auto* bb1 = machine_ir.NewBasicBlock();
++    auto* bb2 = machine_ir.NewBasicBlock();
++    auto* bb3 = machine_ir.NewBasicBlock();
++    auto* bb4 = machine_ir.NewBasicBlock();
++    auto* bb5 = machine_ir.NewBasicBlock();
++    machine_ir.AddEdge(bb0, bb1);
++    machine_ir.AddEdge(bb1, bb2);
++    machine_ir.AddEdge(bb2, bb4);
++    machine_ir.AddEdge(bb2, bb3);
++    machine_ir.AddEdge(bb4, bb5);
++    machine_ir.AddEdge(bb4, bb1);
++
++    MachineIRBuilder builder(&machine_ir);
++    builder.StartBasicBlock(bb0);
++    builder.Gen<Branch>(bb1);
++    builder.StartBasicBlock(bb1);
++    builder.Gen<Branch>(bb2);
++    builder.StartBasicBlock(bb2);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kNotZero, bb4, bb3, kMachineRegFLAGS);
++    builder.StartBasicBlock(bb3);
++    builder.Gen<Jump>(kNullGuestAddr);
++    builder.StartBasicBlock(bb4);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb5, bb1, kMachineRegFLAGS);
++    builder.StartBasicBlock(bb5);
++    builder.Gen<Jump>(kNullGuestAddr);
++    ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++    PlaceBlocksBeforeBranchTargets(&machine_ir);
++
++    EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++    std::vector<uint32_t> ids;
++    for (const auto* bb : machine_ir.bb_list()) {
++      ids.push_back(bb->id());
++    }
++    layouts.push_back(ids);
++  }
++  g_heavy_place_keep_cold_for_testing.store(-1);
++  EXPECT_EQ(layouts[0], (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
++  EXPECT_EQ(layouts[1], (std::vector<uint32_t>{0, 1, 2, 4, 5, 3}));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+
