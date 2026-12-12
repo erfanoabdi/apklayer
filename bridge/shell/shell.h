@@ -396,6 +396,7 @@ struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES 
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
 struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES sharpen instance while the pass is ready, else NULL */
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
+float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
 void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
 void sharpen_win_ep_del(int fd);
@@ -403,6 +404,7 @@ void sharpen_win_ep_del(int fd);
 int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
 int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
+int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1 fast, 2 FSR 1's EASU + RCAS), 0 before it */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */

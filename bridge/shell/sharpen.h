@@ -61,6 +61,11 @@ double framegen_gpu_us(struct sharpen *s);
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
  * so the FSR / neural filter runs once per app frame and frame generation blends its results. -3: the neural pass holds the instance (not waited for). */
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
+/* Frame generation at the game's size (sharpen_fg.c, apklayer patch): the picture of app buffers a and b at t drawn at their own size, then upscaled by the render
+ * filter into output slot *slot of out_w x out_h: kind 1 render-filter fast's pass, kind 2 FSR 1's EASU + RCAS (no CMAA2 / temporal pass); a == b or t at 0 or 1 (a
+ * real frame): the filter on that app buffer alone. sharpness as sharpen_render. Same 0/-1/-2/-3 contract and fence as framegen_render_async; framegen_gpu_us
+ * counts the upscale too. */
+int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int kind, float sharpness, int *slot, int *fresh, int *fence);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
 /* render-filter fast (sharpen_fast.h, apklayer patch): one SGSR 1 pass instead of FSR 1's chain (no anti-aliasing, no temporal pass) on an upscale; FSR 1 where it does not build. Before sharpen_render. */

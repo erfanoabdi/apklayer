@@ -219,7 +219,8 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     if (p->a != p->b && p->a >= 0 && p->a < 16 && p->b >= 0 && p->b < 16) framegen_set_pair(s, fg->seqof[p->a], fg->seqof[p->b]); else framegen_set_pair(s, -1, -1);
     float t = p->a == p->b ? 1.0f : (float)p->t;
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
-                       : framegen_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence);
+           : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up, fg->up_sharp, &slot, &fresh, &fence)
+                    : framegen_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) return 1;                                /* the neural pass holds the GPU context: drawn at a later refresh */
     if (rc == -2 && (fg->nq || fg->nz)) return 1;          /* the ring is with our own queue: enough drawn ahead for now */
     if (rc != 0) {
@@ -285,7 +286,7 @@ static int commit_due(struct fgwin *fg, long long T)
     struct fgpic p = fg->q[0];
     if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
     arm(fg);
-    if (sharpen_win_commit_blend(fg->w, p.slot, p.fresh, fg->ow, fg->oh) < 0) {  /* the slot lost its dmabuf: latch this window off */
+    if (sharpen_win_commit_blend(fg->w, p.slot, p.fresh, fg->up ? fg->uw : fg->ow, fg->up ? fg->uh : fg->oh) < 0) {  /* the slot lost its dmabuf: latch this window off */
         wl_callback_destroy(fg->cb); fg->cb = NULL;
         latch_off(fg, 0);
         return 1;
@@ -389,6 +390,22 @@ static int want_n(const struct window *w)
 }
 
 int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
+
+/* Frame generation at the game's size (2026-12-12): with a render filter on, the pictures are drawn at the app's buffer size (the raw path) and the filter
+ * upscales each one after (framegen_up_render_async), instead of framegen working on the filter's window-sized pictures (mp100, Endfield 1376x576 in
+ * 3440x1440: GPU 99 %, the game 43 -> 17 fps). render-filter fast (the setting or APKLAYER_SHARPEN_FAST=1) by default; FSR 1 keeps its chain (CMAA2,
+ * temporal pass) before framegen unless APKLAYER_FRAMEGEN_AT_GAME_SIZE=2 (EASU + RCAS on each picture), neural keeps it too. =0: as before for all. */
+int fgwin_upscales(const struct window *w)
+{
+    static int mode = -1, env_fast;
+    if (mode < 0) {
+        const char *e = getenv("APKLAYER_FRAMEGEN_AT_GAME_SIZE"), *f = getenv("APKLAYER_SHARPEN_FAST");
+        mode = e && *e ? atoi(e) : 1;
+        env_fast = f && !strcmp(f, "1");
+    }
+    if (mode <= 0 || !w->filter || w->neural || !fgwin_want(w)) return 0;
+    return w->fast || env_fast ? 1 : mode >= 2 ? 2 : 0;
+}
 int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
 
 /* the window's scheduler in the given picture kind (made at first use; a change of kind gives the other kind's pictures back first), NULL when off */
@@ -467,12 +484,21 @@ int fgwin_frame(struct window *w, int buf)
     if (s) window_output_px(w, lw, lh, &ow, &oh);
     int bw, bh;  /* an app that renders below the window's pixels (a render scale): the pictures at its size, the compositor stretches them as it does
                   * the plain present; 2236x936 instead of 3440x1440 is 2.4x fewer pixels to estimate and draw (Endfield at 65% on mp100's Vega 8) */
-    if (s && sharpen_win_buf_size(w, buf, &bw, &bh) == 0 && bw <= ow && bh <= oh) { ow = bw; oh = bh; }
+    int up = 0, uw = ow, uh = oh;  /* a render filter after framegen: each picture upscaled to the window's pixels (fgwin_upscales; not when it gave up there) */
+    if (s && sharpen_win_buf_size(w, buf, &bw, &bh) == 0 && bw <= ow && bh <= oh) {
+        if ((bw < ow || bh < oh) && (up = fgwin_upscales(w)) && sharpen_gave_up(s, ow, oh)) up = 0;
+        ow = bw; oh = bh;
+    }
     if (!s || w->turn || (w->suspended && !w->activated) || buf < 0 || buf >= DBUF_MAX || ow <= 0 || oh <= 0) {
         release_all(fg, buf);
         return 0;                                           /* the plain path shows buf */
     }
-    if (ow != fg->ow || oh != fg->oh) { release_all(fg, buf); fg->ow = ow; fg->oh = oh; }  /* a new size: no blend across it */
+    if (ow != fg->ow || oh != fg->oh || up != fg->up || (up && (uw != fg->uw || uh != fg->uh))) {  /* a new size: no blend across it */
+        release_all(fg, buf); fg->ow = ow; fg->oh = oh;
+        if (up != fg->up) fprintf(stderr, "[shell] %s: frame generation at %dx%d%s\n", w->title, ow, oh, up == 1 ? ", the fast upscaler after it" : up == 2 ? ", FSR 1 (EASU + RCAS) after it" : "");
+        fg->up = up; fg->uw = uw; fg->uh = uh;
+    }
+    fg->up_sharp = sharpen_win_sharpness(w);
     fg->s = s;
     arrive(fg, buf, fg->cur >= 0 && sharpen_win_ready(w, fg->cur, buf) != NULL);
     return 1;
@@ -537,6 +563,7 @@ int fgwin_want(const struct window *w) { (void)w; return 0; }
 int fgwin_set(const struct window *w) { (void)w; return 0; }
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
+int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_busy(struct window *w) { (void)w; return 0; }

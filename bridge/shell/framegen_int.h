@@ -32,7 +32,9 @@ struct fgwin {
     int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
     long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */
     int rel[16], nrel;        /* pictures to give back once no draw in flight reads them */
-    int ow, oh;
+    int ow, oh;               /* the pictures' size: the window's pixels, the filter's output (slots) or the app's buffer (the raw path) */
+    int up, uw, uh;           /* the raw path with the render filter after it (fgwin_upscales: 1 fast, 2 EASU + RCAS): each picture upscaled to uw x uh */
+    float up_sharp;
     long long last_us;        /* the app's clock: raw arrival of the last frame */
     long long ia[FG_WIN];
     int ia_n, ia_head;

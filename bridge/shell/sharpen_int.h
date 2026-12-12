@@ -1,0 +1,124 @@
+/* The render filter's state, shared by sharpen.c (the upscale passes, slots, EGL) and sharpen_fg.c (frame generation). Not a public header: sharpen.h
+ * has the interface. Apklayer patch (split out of sharpen.c). */
+#ifndef APKLAYER_SHARPEN_INT_H
+#define APKLAYER_SHARPEN_INT_H
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <gbm.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <time.h>
+#include "sharpen.h"
+#include "sharpen_smaa.h"     /* struct rt */
+#include "sharpen_gputime.h"
+#ifdef HAVE_SHARPEN_ZFG
+#include "sharpen_zfg.h"
+#endif
+
+#define BUFS 8
+#define SLOTS 16  /* 8 before frame generation, which holds up to three filtered pictures as blend sources and draws up to 9 ahead (apklayer patch); slots are made on demand */
+#define DRM_FORMAT_XRGB8888 0x34325258u
+
+struct slot {
+    struct gbm_bo *bo;
+    EGLImage image;
+    GLuint tex, fbo;
+    int fd, w, h, busy;
+    uint64_t used;  /* the render count of its last use (the least recently used free slot is drawn into next) */
+    uint32_t stride;
+    uint64_t modifier;
+};
+
+
+struct sharpen {
+    pthread_mutex_t lock;                         /* recursive: the neural window renders on its own thread (sharpen_win.c) while the main thread imports and forgets buffers; the context is bound only inside a locked call */
+    int drm_fd;
+    struct gbm_device *gbm;
+    EGLDisplay dpy;
+    EGLContext ctx;
+    int ready;
+    PFNEGLCREATEIMAGEKHRPROC create_image;
+    PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target;
+    PFNEGLCREATESYNCKHRPROC create_sync;      /* native fences: wait for the GPU asleep in poll(), glFinish spins a CPU core on NVIDIA */
+    PFNEGLDESTROYSYNCKHRPROC destroy_sync;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence;
+    struct { EGLImage image; GLuint tex; int w, h; uint32_t fourcc; } in[BUFS];
+#ifdef HAVE_SHARPEN_ZFG
+    struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
+    struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
+    struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
+    struct slot omid;                             /* the hybrid's other half: our motion pass's picture at the output size (APKLAYER_FRAMEGEN_HYBRID) */
+    int zfg_hyb;                                  /* the hybrid ran: fg_time holds our pass's GL time (framegen_gpu_us adds it) */
+    float zfg_hybw;                               /* the hybrid's weight (-1: not read yet; zfg_impl) */
+    GLuint zcas_prog;
+    PFNEGLWAITSYNCKHRPROC wait_sync;
+    struct slot zst[BUFS]; long long zst_id[BUFS]; /* an app buffer without an explicit modifier (Vulkan cannot import it) copied to one, per frame number */
+#endif
+    GLuint up_prog, cas_prog, down_prog, mid_tex, mid_fbo, vbo;
+    int mid_w, mid_h;
+    uint64_t tick;
+    struct cmaa *cmaa;                            /* CMAA2 (ultra), NULL without an ES 3.1 context (then SMAA ultra runs) */
+    struct smaa *smaa;                            /* SMAA 1x (sharpen_smaa.c), NULL when its tables or shaders failed */
+    GLuint up2d_prog;                             /* EASU reading a GL_TEXTURE_2D: the anti-aliased source (SMAA / CMAA2 run before the upscale) */
+    struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
+    GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
+    struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
+    struct gtimer fg_time;                        /* framegen pictures' GPU execution time (framegen_gpu_us) */
+    long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
+    int fg_sharp;                                 /* the motion pass's samples sharp (framegen_set_sharp; on by default) */
+    GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
+    GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
+    struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
+    struct tmpl *tmpl;                            /* the temporal pass, NULL where it does not build or APKLAYER_SHARPEN_TEMPORAL=off (a test knob) */
+    struct rt t0;                                 /* the filter's output before SMAA / CMAA2 on it */
+    int tmp_off;
+    int nn_want, nn_want_env, nn_tried, nn_slow;  /* nn_slow: frames in a row over the budget; at 12 the pass is switched off for this window */
+    double nn_ms;                                 /* moving average of a neural frame, ms */
+    double fsr_ms;                                /* the same for an FSR 1 frame (passes and the GPU wait); fsr_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
+    int fsr_slow;
+    int fsr_ow, fsr_oh, fsr_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
+    struct gmarks passes;                         /* APKLAYER_SHARPEN_PASSTIME=N: each pass's GPU time, printed every N frames (a test knob) */
+    struct gtimer fsr_time;                       /* the FSR passes' GPU execution time: the budget's measure where timer queries work (the fence's wall time
+                                                   * also holds the wait behind the game's own work in the queue: a busy AMD iGPU tripped the guard on it) */
+    double fsr_gms;                               /* its moving average, ms (fsr_ms: the wall time's) */
+    int fsr_nogpu;                                /* frames in a row without a GPU time (still in flight): at 8 the wall time decides */
+    int fsr_notmp, fsr_good, fsr_back;            /* the guard's first step, the temporal pass dropped (1: its pictures still to free, 2: freed); fsr_good: frames
+                                                   * in a row under half the budget since, at 120 it comes back (twice that after each return, fsr_back) */
+    double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
+    struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
+    GLuint fast_prog;                             /* FS_FAST (sharpen_fast.h): render-filter fast, one pass, no AA / temporal (apklayer patch) */
+    int fast, fast_env;                           /* sharpen_set_fast; APKLAYER_SHARPEN_FAST=1 is a test knob */
+    int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
+    int fp32;                                     /* the passes in highp, bit 0 EASU, bit 1 RCAS: APKLAYER_SHARPEN_FP16=0 both, =easu / =rcas only that one in 16 bit (A/B) */
+    struct slot out[SLOTS];
+    int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
+    int last;
+    uint64_t accept[64];
+    int accept_n;
+    int async, fence;                             /* sharpen_render_async: the pass is submitted, not waited for; fence: its native fence fd (-1: done already) */
+    struct timespec pend_t0;                      /* the submitted frame's start and sizes, for the budget guard when its fence signals (sharpen_render_done) */
+    int pend_timed, pend_fresh, pend_iw, pend_ih, pend_ow, pend_oh;
+    /* frame generation at the game's size (sharpen_fg.c, framegen_up_render_async; apklayer patch) */
+    struct slot gmid;                             /* the picture at the app buffers' size, before the filter upscales it into the output slot */
+    GLuint fast2d_prog;                           /* FS_FAST reading a GL_TEXTURE_2D (gmid) */
+    struct gtimer up_time;                        /* the upscale pass's GPU time (framegen_gpu_us adds it to the picture's) */
+    int fg_chain;                                 /* a framegen draw into gmid is upscaled after it: ZeroFG waits for GL's work on gmid before it writes it */
+};
+
+/* sharpen.c's helpers, for sharpen_fg.c (the context current) */
+GLuint sh_program(const char *fs);                                 /* a fragment shader on the fullscreen triangle; 0 if it does not build */
+GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
+GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
+GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's output picture (s->mid_tex) */
+int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */
+int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf of a modifier the compositor takes, imported as a GL target */
+void sh_slot_free(struct sharpen *s, struct slot *o);
+void sh_gpu_end(struct sharpen *s);                                /* waited for, or (s->async) a native fence in s->fence */
+void sh_draw(void);                                                /* the fullscreen triangle */
+
+/* the public calls: one at a time, the context released at the end so another thread can bind it */
+#define LOCKED(s, call) do { pthread_mutex_lock(&(s)->lock); call; if ((s)->ready) eglMakeCurrent((s)->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); pthread_mutex_unlock(&(s)->lock); } while (0)
+#endif

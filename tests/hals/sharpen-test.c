@@ -2,7 +2,11 @@
  * upscale pass, and back as raw RGBX. tests/vm/sharpen.py compares the result with a bilinear stretch. Usage: sharpen-test in.raw w h out.raw ow oh [sharpness [accepted modifier, hex]]
  * SHARPEN_SEQ=N: in.raw holds N frames of w x h one after the other, out.raw gets N outputs (each frame in its own buffer; the pass keeps no state between frames: tests/vm/shimmer.py).
  * SHARPEN_FRAMEGEN=t (with SHARPEN_SEQ=2): out.raw gets a third picture, framegen_slots_render of the two filtered outputs at t (the frame-generation blend of
- * filtered pictures); with SHARPEN_LOOPS the blend is timed too. */
+ * filtered pictures); with SHARPEN_LOOPS the blend is timed too.
+ * SHARPEN_FG_UP=kind (1 fast, 2 EASU + RCAS; with SHARPEN_SEQ=2): frame generation at the game's size with the filter after it (framegen_up_render_async), checked
+ * against the picture drawn at w x h, imported back and filtered as an app frame (kind 2: run with APKLAYER_SHARPEN_AA=off APKLAYER_SHARPEN_TEMPORAL=off), and
+ * a real frame against the filter alone; out.raw gets both new pictures. SHARPEN_FG_UP_LOOPS=n: n app frames each way, old (the filter on each frame at the
+ * window size, framegen over its pictures) and new, interleaved over SHARPEN_FG_UP_ROUNDS rounds (3), SHARPEN_FG_PAIR pictures a frame (2), each waited for. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <gbm.h>
@@ -13,6 +17,102 @@
 #include <string.h>
 #include <unistd.h>
 #include "../../bridge/shell/sharpen.h"
+
+static void wait_fd(int fd) { if (fd >= 0) { struct pollfd pf = { fd, POLLIN, 0 }; poll(&pf, 1, 1000); close(fd); } }
+static double ms_since(const struct timespec *t0) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6; }
+
+static int cmp_px(const char *what, const uint8_t *x, const uint8_t *y, size_t n, int tol)
+{
+    int maxd = 0; size_t off = 0;
+    for (size_t i = 0; i < n; i++) { if ((i & 3) == 3) continue; int d = abs((int)x[i] - (int)y[i]); if (d > maxd) maxd = d; off += d > 2; }
+    fprintf(stderr, "framegen up: %s: max difference %d, %zu values off by more than 2\n", what, maxd, off);
+    return maxd > tol;
+}
+
+/* SHARPEN_FG_UP (see the top): 0 passed, else the exit code */
+static int fg_up(struct sharpen *s, int w, int h, int ow, int oh, float sharp, uint8_t **out, int *nseq)
+{
+    int kind = atoi(getenv("SHARPEN_FG_UP")), sl, f2, fence, ref, gsl, tol = getenv("SHARPEN_FG_UP_TOL") ? atoi(getenv("SHARPEN_FG_UP_TOL")) : 2;
+    float t = getenv("SHARPEN_FG_UP_T") ? (float)atof(getenv("SHARPEN_FG_UP_T")) : 0.5f;
+    size_t px = (size_t)ow * oh * 4;
+    uint8_t *o2 = realloc(*out, px * (*nseq + 2)), *a = malloc(px), *b = malloc(px);
+    if (!o2 || !a || !b) return 2;
+    *out = o2;
+    sharpen_set_fast(s, kind == 1);
+    framegen_set_pair(s, 1, 2);  /* the new way: the picture at w x h, upscaled after */
+    int rc = framegen_up_render_async(s, 0, 1, t, ow, oh, kind, sharp, &sl, &f2, &fence);
+    if (rc != 0) { fprintf(stderr, "framegen up failed (%d)\n", rc); return 8; }
+    wait_fd(fence);
+    if (sharpen_readback(s, sl, a) < 0) return 6;
+    sharpen_slot_release(s, sl);
+    framegen_set_pair(s, 1, 2);  /* the reference: the same picture at w x h into an output slot, imported back as app buffer 2 and filtered */
+    if (framegen_render_async(s, 0, 1, t, w, h, &gsl, &f2, &fence) != 0) { fprintf(stderr, "framegen at the game's size failed\n"); return 8; }
+    wait_fd(fence);
+    struct sharpen_out g;
+    if (sharpen_slot_info(s, gsl, &g) < 0 || sharpen_import(s, 2, g.fourcc, g.w, g.h, 1, &g.fd, &g.stride, &g.offset, g.modifier) < 0) { fprintf(stderr, "reimport failed\n"); return 4; }
+    close(g.fd);
+    if (sharpen_render(s, 2, ow, oh, sharp, &ref, &f2) < 0 || sharpen_readback(s, ref, b) < 0) { fprintf(stderr, "reference render failed\n"); return 5; }
+    sharpen_slot_release(s, ref);
+    int bad = cmp_px("generated picture vs generated at the game's size then filtered", a, b, px, tol);
+    memcpy(o2 + px * *nseq, a, px);
+    if (framegen_up_render_async(s, 1, 1, 1.0f, ow, oh, kind, sharp, &sl, &f2, &fence) != 0) return 8;  /* a real frame: the filter alone */
+    wait_fd(fence);
+    if (sharpen_readback(s, sl, a) < 0) return 6;
+    sharpen_slot_release(s, sl);
+    if (sharpen_render(s, 1, ow, oh, sharp, &ref, &f2) < 0 || sharpen_readback(s, ref, b) < 0) return 5;
+    sharpen_slot_release(s, ref);
+    bad |= cmp_px("real frame vs the filter alone", a, b, px, tol);
+    memcpy(o2 + px * (*nseq + 1), a, px);
+    *nseq += 2;
+    sharpen_slot_release(s, gsl);
+    sharpen_forget(s, 2);
+    free(a); free(b);
+    if (getenv("SHARPEN_FG_UP_LOOPS")) {
+        int n = atoi(getenv("SHARPEN_FG_UP_LOOPS")), per = getenv("SHARPEN_FG_PAIR") ? atoi(getenv("SHARPEN_FG_PAIR")) : 2;
+        int rounds = getenv("SHARPEN_FG_UP_ROUNDS") ? atoi(getenv("SHARPEN_FG_UP_ROUNDS")) : 3;
+        if (per < 1) per = 1;
+        double ms[2] = { 0, 0 }, gpu[2] = { 0, 0 }; int gn[2] = { 0, 0 };
+        long long id = 100;
+        for (int r = 0; r < rounds; r++)
+            for (int way = 0; way < 2; way++) {  /* 0: old, 1: new */
+                int fs[2] = { -1, -1 };
+                if (!way) {  /* the previous frame, filtered (untimed) */
+                    if (sharpen_render_async(s, 1, ow, oh, sharp, &fs[1], &f2, &fence) < 0) return 5;
+                    wait_fd(fence); sharpen_render_done(s);
+                }
+                struct timespec t0;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                for (int i = 0; i < n; i++, id++) {
+                    if (!way) {  /* the filter on the new frame at the window's size (it stays a blend source for the next frame's pictures) */
+                        int k;
+                        if (sharpen_render_async(s, i & 1, ow, oh, sharp, &k, &f2, &fence) < 0) { fprintf(stderr, "render failed\n"); return 5; }
+                        wait_fd(fence); sharpen_render_done(s);
+                        if (fs[0] >= 0) sharpen_slot_release(s, fs[0]);
+                        fs[0] = fs[1]; fs[1] = k;
+                    }
+                    framegen_set_pair(s, id, id + 1);
+                    for (int j = 0; j < per; j++) {
+                        float tt = (float)(j + 1) / (float)(per + 1);
+                        rc = way ? framegen_up_render_async(s, (i + 1) & 1, i & 1, tt, ow, oh, kind, sharp, &sl, &f2, &fence)
+                                 : framegen_slots_render_async(s, fs[0], fs[1], tt, ow, oh, &sl, &f2, &fence);
+                        if (rc != 0) { fprintf(stderr, "framegen loop failed (%d)\n", rc); return 8; }
+                        wait_fd(fence);
+                        sharpen_render_done(s);
+                        sharpen_slot_release(s, sl);
+                        double g = framegen_gpu_us(s);
+                        if (g >= 0) { gpu[way] += g; gn[way]++; }
+                    }
+                }
+                ms[way] += ms_since(&t0);
+                for (int k = 0; k < 2; k++) if (fs[k] >= 0) sharpen_slot_release(s, fs[k]);
+            }
+        for (int way = 0; way < 2; way++)
+            fprintf(stderr, "framegen up timing %s: %.3f ms per app frame, %.3f ms per shown picture (%d frames x %d pictures x %d rounds, %dx%d -> %dx%d), picture GPU by timer %.3f ms (%d)\n",
+                    way ? "new (framegen at the game's size, filter after)" : "old (filter first, framegen at the window's size)", ms[way] / (n * rounds), ms[way] / (n * rounds * per), n, per, rounds, w, h, ow, oh,
+                    gn[way] ? gpu[way] / gn[way] / 1000 : -1.0, gn[way]);
+    }
+    return bad ? 9 : 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -131,7 +231,7 @@ int main(int argc, char **argv)
     }
     if (getenv("SHARPEN_FG_AHEAD") && nseq >= 2) {  /* SHARPEN_FG_AHEAD=N (<= 9): the N pictures of pair (0, 1) one at a time, then all in flight as framegen.c
                                                      * draws ahead (-3, ZeroFG's contexts full: wait for the oldest): the same pixels, and the time of each way */
-        int n = atoi(getenv("SHARPEN_FG_AHEAD")), sl[9], fc[9], f2;
+        int n = atoi(getenv("SHARPEN_FG_AHEAD")), sl[9], fc[9], f2, up = getenv("SHARPEN_FG_UP") ? atoi(getenv("SHARPEN_FG_UP")) : 0;  /* with SHARPEN_FG_UP: at the game's size, the filter after */
         if (n < 1) n = 1;
         if (n > 9) n = 9;
         size_t px = (size_t)ow * oh * 4;
@@ -144,7 +244,8 @@ int main(int argc, char **argv)
             for (int i = 0; i < n; i++) {
                 framegen_set_pair(s, 500 + way * 2, 501 + way * 2);  /* a new pair for each way: the motion is estimated in both */
                 int rc;
-                while ((rc = framegen_render_async(s, 0, 1, (float)(i + 1) / (float)(n + 1), ow, oh, &sl[i], &f2, &fc[i])) == -3 && k0 < i) {
+                float tt = (float)(i + 1) / (float)(n + 1);
+                while ((rc = up ? framegen_up_render_async(s, 0, 1, tt, ow, oh, up, sharp, &sl[i], &f2, &fc[i]) : framegen_render_async(s, 0, 1, tt, ow, oh, &sl[i], &f2, &fc[i])) == -3 && k0 < i) {
                     if (fc[k0] >= 0) { struct pollfd pf = { fc[k0], POLLIN, 0 }; poll(&pf, 1, 1000); close(fc[k0]); fc[k0] = -1; }
                     k0++;
                 }
@@ -165,6 +266,7 @@ int main(int argc, char **argv)
         free(ref); free(got);
         if (maxd > 2) return 9;
     }
+    if (getenv("SHARPEN_FG_UP") && nseq == 2 && !fge && !fgr) { int rc = fg_up(s, w, h, ow, oh, sharp, &out, &nseq); if (rc) return rc; }
     const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
     if (fgs && !fge && !fgr) {
         for (int i = 0; i + 1 < nseq; i++) {

@@ -437,6 +437,13 @@ int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh)
     return 0;
 }
 
+/* the sharpness: FSR 1's RCAS constant exp2(-stops) of the app's render-sharpness: off 0 (no sharpening), low 1 stop (0.5), medium 0.2 stops (0.87, the reference's default), high 0 stops (1, the sharpest the reference allows) */
+float sharpen_win_sharpness(const struct window *w)
+{
+    static const float lvl[5] = { 0.8706f, 0.0f, 0.5f, 0.8706f, 1.0f };
+    return lvl[w->sharpl >= 0 && w->sharpl <= 4 ? w->sharpl : 0];
+}
+
 /* frame generation (framegen.c) rides this same sharpen instance, output-slot ring and epoll */
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b)
 {
@@ -510,15 +517,14 @@ int sharpen_win_show(struct window *w, int buf)
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
     window_output_px(w, lw, lh, &ow, &oh);
     if (ow <= 0 || oh <= 0 || own_pixels(w, sw->w[buf], sw->h[buf], ow, oh)) return 0;  /* the window's own pixels: nothing to resample */
+    if (fgwin_upscales(w) && sw->w[buf] <= ow && sw->h[buf] <= oh) return 0;  /* frame generation at the game's size, the filter after it on each picture (framegen.c) */
     if (sharpen_gave_up(sw->s, ow, oh) && !(sw->wstarted && sw->wstate != 0)) return 0;  /* no output buffer at this size or over the time budget: shown as it is, no job, no capture */
     int slot = -1, fresh = 0;
     if (sw->pending >= 0 && sw->pending != buf) {  /* a newer frame replaces the waiting one */
         give_back(w, sw->pending, "replaced before it was drawn");
         sw->pending = -1;
     }
-    /* the sharpness: FSR 1's RCAS constant exp2(-stops) of the app's render-sharpness: off 0 (no sharpening), low 1 stop (0.5), medium 0.2 stops (0.87, the reference's default), high 0 stops (1, the sharpest the reference allows) */
-    static const float lvl[5] = { 0.8706f, 0.0f, 0.5f, 0.8706f, 1.0f };
-    float sh = lvl[w->sharpl >= 0 && w->sharpl <= 4 ? w->sharpl : 0];
+    float sh = sharpen_win_sharpness(w);
     if (w->neural && worker_start(sw) == 0) {  /* the neural pass: off the main thread. The pass itself falls back to FSR 1 where the network is unavailable. */
         sharpen_set_neural(sw->s, 1);
         if (sw->wstate != 0) {  /* a job is running: only the newest frame waits */
@@ -594,6 +600,7 @@ struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (vo
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; (void)bw; (void)bh; return -1; }
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return -1; }
 struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
+float sharpen_win_sharpness(const struct window *w) { (void)w; return 0; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
 void sharpen_win_ep_add(int fd) { (void)fd; }
 void sharpen_win_ep_del(int fd) { (void)fd; }
