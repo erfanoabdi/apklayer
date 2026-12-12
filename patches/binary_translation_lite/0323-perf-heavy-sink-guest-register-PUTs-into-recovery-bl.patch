@@ -1,0 +1,676 @@
+From 72888d63ba11400d7da148bd648e8824abbdccfd Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sat, 12 Dec 2026 07:42:13 +0100
+Subject: [PATCH 323/332] perf: heavy: sink guest-register PUTs into recovery
+ blocks when a later PUT overwrites the slot before any read
+
+Every guest memory access ends its block with a recovery successor that exits
+the region, and ContextLivenessAnalyzer counts every byte live in an exit, so
+RemoveRedundantPut keeps each PUT that comes before a memory access: a guest
+temp written k times across k accesses cost k stores.
+
+New pass SinkPutsIntoRecoveryBlocks, after RemoveRedundantPut and before
+FoldInsns. For each PUT it walks the recovery-split chain (Branch to a
+single-predecessor continuation plus a recovery block). When a later PUT
+covers every byte of the slot first, a clone of the PUT goes to the head of
+each recovery block passed, the original is deleted and its source register is
+made live along the chain and into those recovery blocks. The walk stops at a
+read or partial write of the slot, a call, a redefinition of the source
+register (non-SSA frontend), any other block end, a recovery pc, more than 6
+splits or 32 instructions. Values carried across a block end are capped per
+block and register class. All decisions are taken on the unmodified IR, so
+chains of sunk PUTs to one slot stay exact. Covers 8-byte GPR, 2-byte
+cpu.flags and 8/16-byte vector PUTs.
+
+The chain walk is reimplemented here so local_guest_context_optimizer.cc
+stays untouched.
+
+Switch: BERBERIS_HEAVY_PUT_SINK=off (berberis.heavy_put_sink=off) or
+BERBERIS_HEAVY_SKIP=sink keeps the old code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/backend/Android.bp              |   2 +
+ .../backend/x86_64/sink_puts_into_recovery.h  |  59 ++++
+ cpu_emulation/backend/x86_64/code_gen.cc      |   2 +
+ .../backend/x86_64/sink_puts_into_recovery.cc | 230 ++++++++++++++
+ .../x86_64/sink_puts_into_recovery_test.cc    | 284 ++++++++++++++++++
+ 5 files changed, 577 insertions(+)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/sink_puts_into_recovery.h
+ create mode 100644 cpu_emulation/backend/x86_64/sink_puts_into_recovery.cc
+ create mode 100644 cpu_emulation/backend/x86_64/sink_puts_into_recovery_test.cc
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index 71d0abcd..d7a4a6c2 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -207,6 +207,7 @@ filegroup {
+         "x86_64/rename_vregs.cc",
+         // region digitalis
+         "x86_64/place_blocks_before_branch_targets.cc",
++        "x86_64/sink_puts_into_recovery.cc",
+         "x86_64/remove_nop_reg_moves.cc",
+         "x86_64/use_lea_for_copied_adds.cc",
+         "x86_64/use_vex_three_operand_forms.cc",
+@@ -302,6 +303,7 @@ filegroup {
+         "x86_64/rename_copy_uses_order_test.cc",
+         "x86_64/place_blocks_before_branch_targets_test.cc",
+         "x86_64/remove_nop_reg_moves_test.cc",
++        "x86_64/sink_puts_into_recovery_test.cc",
+         "x86_64/use_lea_for_copied_adds_test.cc",
+         "x86_64/use_vex_three_operand_forms_test.cc",
+         // endregion
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/sink_puts_into_recovery.h b/cpu_emulation/backend/include/berberis/backend/x86_64/sink_puts_into_recovery.h
+new file mode 100644
+index 00000000..748165aa
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/sink_puts_into_recovery.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_SINK_PUTS_INTO_RECOVERY_H_
++#define BERBERIS_BACKEND_X86_64_SINK_PUTS_INTO_RECOVERY_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstring>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (heavy-put-sink): every guest memory access ends its block with a recovery successor that exits the region,
++// and an exit reads all of CPUState, so RemoveRedundantPut keeps every PUT that comes before a memory access even when a later
++// PUT overwrites the slot before any read. This pass moves such a PUT off the hot path: a clone goes to the head of each
++// recovery block passed before the overwriting PUT, the original is deleted. BERBERIS_HEAVY_PUT_SINK=off
++// (berberis.heavy_put_sink=off) keeps the PUTs where they are, as before; so does BERBERIS_HEAVY_SKIP=sink.
++inline std::atomic<int> g_heavy_put_sink_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyPutSinkEnabled() {
++  const int override_value = g_heavy_put_sink_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_PUT_SINK", "berberis.heavy_put_sink");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++struct SinkPutsParams {
++  // Values a sink keeps live across a block end, per block and register class, on top of what was live already.
++  size_t general_reg_limit = 6;
++  size_t simd_reg_limit = 6;
++  // How far a PUT may be sunk: recovery splits passed and instructions walked.
++  size_t max_splits = 6;
++  size_t max_insns = 32;
++};
++
++// Must run before FoldInsns (it relies on IsCPUStatePut) and after RemoveRedundantPut.
++void SinkPutsIntoRecoveryBlocks(MachineIR* machine_ir, const SinkPutsParams& params = {});
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_SINK_PUTS_INTO_RECOVERY_H_
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 9f57b144..d972ade5 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -39,6 +39,7 @@
+ // endregion
+ #include "berberis/backend/x86_64/rename_copy_uses.h"
+ #include "berberis/backend/x86_64/rename_vregs.h"
++#include "berberis/backend/x86_64/sink_puts_into_recovery.h"  // apklayer patch (heavy-put-sink)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+@@ -120,6 +121,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+     { heavy_phase::Scope phase(heavy_phase::kLocal); if (!Skip(params, "local")) RemoveLocalGuestContextAccesses(machine_ir); }
+     { heavy_phase::Scope phase(heavy_phase::kPut); if (!Skip(params, "put")) RemoveRedundantPut(machine_ir); }
++    { heavy_phase::Scope phase(heavy_phase::kPut); if (!Skip(params, "sink") && HeavyPutSinkEnabled()) SinkPutsIntoRecoveryBlocks(machine_ir); }  // apklayer patch (heavy-put-sink)
+     { heavy_phase::Scope phase(heavy_phase::kFold); if (!Skip(params, "fold")) FoldInsns(machine_ir); }
+     // Call this after all phases that create copy instructions.
+     // region digitalis
+diff --git a/cpu_emulation/backend/x86_64/sink_puts_into_recovery.cc b/cpu_emulation/backend/x86_64/sink_puts_into_recovery.cc
+new file mode 100644
+index 00000000..1b25bc0e
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/sink_puts_into_recovery.cc
+@@ -0,0 +1,230 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-put-sink): see sink_puts_into_recovery.h.
++//
++// For each PUT of slot s in block B the pass walks the recovery-split chain that follows it: B ends in Branch(continue) and
++// its other successor is a recovery block; continue has a single in-edge; and so on. The walk succeeds when a later PUT
++// covers every byte of s before anything reads one of them. It fails at a read or a partial write of s, a call, a
++// redefinition of the PUT's source register, any block end other than a recovery split, an instruction with a recovery pc,
++// more than max_splits splits or more than max_insns instructions. On success the state is only observable at the faulting
++// accesses passed on the way, and each of those exits through its recovery block: a clone of the PUT at the head of those
++// blocks gives them the exact guest state, and the original PUT is deleted. The source register is made live out of every
++// chain block up to the last fault passed and live into the blocks in between and into the recovery blocks, as
++// ReplaceGetAndUpdateMap does for a forwarded value.
++//
++// All decisions are taken on the unmodified IR, then applied. Two clones in one recovery block never touch the same bytes:
++// a PUT overlapping s stops the walk of s before the next fault.
++
++#include "berberis/backend/x86_64/sink_puts_into_recovery.h"
++
++#include <array>
++
++#include "berberis/backend/x86_64/context_liveness_analyzer.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/algorithm.h"
++#include "berberis/base/arena_vector.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++constexpr size_t kMaxChain = 8;  // > any max_splits worth using; the walk also stops here
++
++struct SplitSuccessors {
++  MachineBasicBlock* next = nullptr;
++  MachineBasicBlock* recovery = nullptr;
++};
++
++// The continuation and the recovery block of a block ended by a faulting guest memory access, or nulls.
++SplitSuccessors GetRecoverySplit(const MachineBasicBlock* bb) {
++  if (bb->is_recovery() || bb->insn_list().empty() ||
++      bb->insn_list().back()->opcode() != kMachineOpBranch || bb->out_edges().size() != 2) {
++    return {};
++  }
++  const auto* target = static_cast<const Branch*>(bb->insn_list().back())->then_bb();
++  SplitSuccessors result;
++  for (auto* edge : bb->out_edges()) {
++    if (edge->dst() == target) {
++      result.next = edge->dst();
++    } else if (edge->dst()->is_recovery()) {
++      result.recovery = edge->dst();
++    }
++  }
++  if (!result.next || !result.recovery || result.next->is_recovery() ||
++      result.next->in_edges().size() != 1 || result.recovery->in_edges().size() != 1 ||
++      result.recovery->insn_list().empty()) {
++    return {};
++  }
++  return result;
++}
++
++bool IsSimdPut(const berberis::MachineInsn* insn) {
++  return insn->opcode() == kMachineOpMovsdMemBaseDispXReg ||
++         insn->opcode() == kMachineOpMovdqaMemBaseDispXReg;
++}
++
++struct Sink {
++  MachineBasicBlock* bb;
++  MachineInsnList::iterator put_it;
++  MachineReg src;  // kInvalidMachineReg for an immediate PUT
++  std::array<MachineBasicBlock*, kMaxChain> chain;
++  size_t live_blocks;  // chain[0, live_blocks) carry src to their end
++  std::array<MachineBasicBlock*, kMaxChain> recovery;
++  size_t num_recovery;
++};
++
++class PutSinker {
++ public:
++  PutSinker(MachineIR* ir, const SinkPutsParams& params)
++      : ir_(ir),
++        params_(params),
++        extra_general_(ir->NumBasicBlocks(), 0, ir->arena()),
++        extra_simd_(ir->NumBasicBlocks(), 0, ir->arena()),
++        sinks_(ir->arena()) {
++    if (ir->abi() == MachineIR::ABI::kOptimizedEnabled) {
++      params_.general_reg_limit = params_.general_reg_limit >= 3 ? params_.general_reg_limit - 3 : 0;
++    }
++    if (params_.max_splits >= kMaxChain) params_.max_splits = kMaxChain - 1;
++  }
++
++  void Run() {
++    for (auto* bb : ir_->bb_list()) {
++      if (bb->is_recovery()) continue;
++      for (auto it = bb->insn_list().begin(); it != bb->insn_list().end(); ++it) {
++        if (ir_->IsCPUStatePut(*it)) TryPlan(bb, it);
++      }
++    }
++    for (auto& sink : sinks_) Apply(sink);
++  }
++
++ private:
++  void TryPlan(MachineBasicBlock* bb, MachineInsnList::iterator put_it);
++  bool ReserveRegs(const Sink& sink);
++  void Apply(const Sink& sink);
++
++  MachineIR* ir_;
++  SinkPutsParams params_;
++  ArenaVector<uint8_t> extra_general_;
++  ArenaVector<uint8_t> extra_simd_;
++  ArenaVector<Sink> sinks_;
++};
++
++void PutSinker::TryPlan(MachineBasicBlock* bb, MachineInsnList::iterator put_it) {
++  const berberis::MachineInsn* put = *put_it;
++  const ContextByteAccess slot = ClassifyContextAccess(ir_, put);
++  Sink sink{};
++  sink.bb = bb;
++  sink.put_it = put_it;
++  sink.src = kInvalidMachineReg;
++  if (put->opcode() != kMachineOpMovqMemBaseDispImm) {
++    sink.src = put->RegAt(1);
++    if (!sink.src.IsVReg()) return;
++  }
++  sink.chain[0] = bb;
++  size_t chain_len = 1;
++  size_t insns = 0;
++  MachineBasicBlock* cur = bb;
++  auto it = std::next(put_it);
++  for (;;) {
++    for (; it != cur->insn_list().end(); ++it) {
++      const berberis::MachineInsn* insn = *it;
++      if (++insns > params_.max_insns) return;
++      if (insn->opcode() == kMachineOpCallImm || insn->recovery_pc() != kNullGuestAddr) return;
++      if (const MachineBasicBlock* rec = insn->recovery_bb()) {
++        SplitSuccessors split = GetRecoverySplit(cur);
++        if (rec != split.recovery) return;
++        if (sink.num_recovery == 0 || sink.recovery[sink.num_recovery - 1] != split.recovery) {
++          // A fault before the PUT that exits through the same block would see the clone too.
++          if (cur == bb) {
++            for (auto pre = bb->insn_list().begin(); pre != put_it; ++pre) {
++              if ((*pre)->recovery_bb() == rec) return;
++            }
++          }
++          sink.recovery[sink.num_recovery++] = split.recovery;
++          sink.live_blocks = chain_len;
++        }
++      }
++      if (sink.src.IsVReg()) {
++        for (int i = 0; i < insn->NumRegOperands(); i++) {
++          if (insn->RegKindAt(i).IsDef() && insn->RegAt(i) == sink.src) return;
++        }
++      }
++      const ContextByteAccess access = ClassifyContextAccess(ir_, insn);
++      if (access.kind == ContextByteAccess::kNone || access.end <= slot.begin ||
++          slot.end <= access.begin) {
++        continue;
++      }
++      if (access.kind == ContextByteAccess::kPut && access.begin <= slot.begin &&
++          slot.end <= access.end) {
++        // Overwritten before any read: sink it.
++        if (sink.num_recovery > 0 && sink.src.IsVReg() && !ReserveRegs(sink)) return;
++        sinks_.push_back(sink);
++        return;
++      }
++      return;  // a read or a partial write
++    }
++    SplitSuccessors split = GetRecoverySplit(cur);
++    if (split.next == nullptr || chain_len > params_.max_splits) return;
++    cur = split.next;
++    sink.chain[chain_len++] = cur;
++    it = cur->insn_list().begin();
++  }
++}
++
++// Registers are counted per block end they are carried across, and only where the value was not live there already.
++bool PutSinker::ReserveRegs(const Sink& sink) {
++  const bool simd = IsSimdPut(*sink.put_it);
++  ArenaVector<uint8_t>& extra = simd ? extra_simd_ : extra_general_;
++  const size_t limit = simd ? params_.simd_reg_limit : params_.general_reg_limit;
++  for (size_t i = 0; i < sink.live_blocks; i++) {
++    MachineBasicBlock* bb = sink.chain[i];
++    if (!Contains(bb->live_out(), sink.src) && extra[bb->id()] >= limit) return false;
++  }
++  for (size_t i = 0; i < sink.live_blocks; i++) {
++    MachineBasicBlock* bb = sink.chain[i];
++    if (!Contains(bb->live_out(), sink.src)) extra[bb->id()]++;
++  }
++  return true;
++}
++
++void PutSinker::Apply(const Sink& sink) {
++  berberis::MachineInsn* put = *sink.put_it;
++  for (size_t i = 0; i < sink.num_recovery; i++) {
++    MachineBasicBlock* rec = sink.recovery[i];
++    rec->insn_list().push_front(ir_->CloneInsn(put));
++    if (sink.src.IsVReg() && !Contains(rec->live_in(), sink.src)) {
++      rec->live_in().push_back(sink.src);
++    }
++  }
++  if (sink.src.IsVReg()) {
++    for (size_t i = 0; i < sink.live_blocks; i++) {
++      MachineBasicBlock* bb = sink.chain[i];
++      if (!Contains(bb->live_out(), sink.src)) bb->live_out().push_back(sink.src);
++      if (i > 0 && !Contains(bb->live_in(), sink.src)) bb->live_in().push_back(sink.src);
++    }
++  }
++  sink.bb->insn_list().erase(sink.put_it);
++}
++
++}  // namespace
++
++void SinkPutsIntoRecoveryBlocks(MachineIR* machine_ir, const SinkPutsParams& params) {
++  PutSinker sinker(machine_ir, params);
++  sinker.Run();
++}
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/sink_puts_into_recovery_test.cc b/cpu_emulation/backend/x86_64/sink_puts_into_recovery_test.cc
+new file mode 100644
+index 00000000..33d9533c
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/sink_puts_into_recovery_test.cc
+@@ -0,0 +1,284 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-put-sink)
++
++#include "gtest/gtest.h"
++
++#include "berberis/backend/x86_64/sink_puts_into_recovery.h"
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/machine_ir_check.h"
++#include "berberis/base/algorithm.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state_opaque.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++// A guest memory load split off the way the heavy frontend does it: the load faults into `recovery`, which exits the region,
++// and execution goes on in `next`.
++void GenLoadWithRecovery(MachineIR* ir,
++                         MachineIRBuilder* builder,
++                         MachineBasicBlock* recovery,
++                         MachineBasicBlock* next) {
++  builder->Gen<MovqRegOp>(ir->AllocVReg(), {.base = ir->AllocVReg()});
++  builder->SetRecoveryPointAtLastInsn(recovery);
++  builder->Gen<Branch>(next);
++}
++
++void GenRecovery(MachineBasicBlock* recovery, MachineIRBuilder* builder) {
++  builder->StartBasicBlock(recovery);
++  builder->Gen<Jump>(kNullGuestAddr);
++}
++
++bool IsPutAt(const MachineIR& ir, const berberis::MachineInsn* insn, int32_t disp) {
++  return ir.IsCPUStatePut(insn) && AsMachineInsnX86_64(insn)->disp() == static_cast<uint32_t>(disp);
++}
++
++size_t CountPutsAt(const MachineIR& ir, const MachineBasicBlock* bb, int32_t disp) {
++  size_t count = 0;
++  for (auto* insn : bb->insn_list()) {
++    count += IsPutAt(ir, insn, disp) ? 1 : 0;
++  }
++  return count;
++}
++
++// bb0: PUT x <- v0; load (recovery r0) | bb1: <between>; PUT x <- v1; exit.
++struct OneSplit {
++  explicit OneSplit(Arena* arena) : ir(arena), builder(&ir) {
++    bb0 = ir.NewBasicBlock();
++    bb1 = ir.NewBasicBlock();
++    r0 = ir.NewBasicBlock();
++    ir.AddEdge(bb0, bb1);
++    ir.AddEdge(bb0, r0);
++    v0 = ir.AllocVReg();
++    v1 = ir.AllocVReg();
++  }
++  MachineIR ir;
++  MachineIRBuilder builder;
++  MachineBasicBlock* bb0;
++  MachineBasicBlock* bb1;
++  MachineBasicBlock* r0;
++  MachineReg v0;
++  MachineReg v1;
++};
++
++TEST(SinkPutsIntoRecovery, SinksPutOverwrittenAfterSplit) {
++  Arena arena;
++  OneSplit t(&arena);
++  const int32_t x = GetThreadStateRegOffset(8);
++  t.builder.StartBasicBlock(t.bb0);
++  t.builder.Gen<MovqRegImm>(t.v0, 1);
++  t.builder.GenPut(x, t.v0);
++  GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++  t.builder.StartBasicBlock(t.bb1);
++  t.builder.Gen<MovqRegImm>(t.v1, 2);
++  t.builder.GenPut(x, t.v1);
++  t.builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(t.r0, &t.builder);
++
++  SinkPutsIntoRecoveryBlocks(&t.ir);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb0, x), 0u);
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb1, x), 1u);
++  ASSERT_EQ(t.r0->insn_list().size(), 2u);
++  EXPECT_TRUE(IsPutAt(t.ir, t.r0->insn_list().front(), x));
++  EXPECT_EQ(t.r0->insn_list().front()->RegAt(1), t.v0);
++  EXPECT_TRUE(Contains(t.r0->live_in(), t.v0));
++  EXPECT_TRUE(Contains(t.bb0->live_out(), t.v0));
++  EXPECT_FALSE(Contains(t.bb1->live_in(), t.v0));
++}
++
++TEST(SinkPutsIntoRecovery, ReadBetweenKeepsPut) {
++  Arena arena;
++  OneSplit t(&arena);
++  const int32_t x = GetThreadStateRegOffset(8);
++  t.builder.StartBasicBlock(t.bb0);
++  t.builder.Gen<MovqRegImm>(t.v0, 1);
++  t.builder.GenPut(x, t.v0);
++  GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++  t.builder.StartBasicBlock(t.bb1);
++  t.builder.GenGet(t.ir.AllocVReg(), x);
++  t.builder.Gen<MovqRegImm>(t.v1, 2);
++  t.builder.GenPut(x, t.v1);
++  t.builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(t.r0, &t.builder);
++
++  SinkPutsIntoRecoveryBlocks(&t.ir);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb0, x), 1u);
++  EXPECT_EQ(t.r0->insn_list().size(), 1u);
++  EXPECT_TRUE(t.r0->live_in().empty());
++}
++
++TEST(SinkPutsIntoRecovery, RedefinedSourceKeepsPut) {
++  Arena arena;
++  OneSplit t(&arena);
++  const int32_t x = GetThreadStateRegOffset(8);
++  t.builder.StartBasicBlock(t.bb0);
++  t.builder.Gen<MovqRegImm>(t.v0, 1);
++  t.builder.GenPut(x, t.v0);
++  t.builder.Gen<MovqRegImm>(t.v0, 3);  // the non-SSA frontend reuses registers
++  GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++  t.builder.StartBasicBlock(t.bb1);
++  t.builder.Gen<MovqRegImm>(t.v1, 2);
++  t.builder.GenPut(x, t.v1);
++  t.builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(t.r0, &t.builder);
++
++  SinkPutsIntoRecoveryBlocks(&t.ir);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb0, x), 1u);
++  EXPECT_EQ(t.r0->insn_list().size(), 1u);
++}
++
++// The 2-byte NZCV store (cpu.flags on ARM64; riscv64 has no flags slot, so a 2-byte store into a register slot stands in).
++TEST(SinkPutsIntoRecovery, SinksTwoByteFlagsPut) {
++  Arena arena;
++  OneSplit t(&arena);
++  const int32_t flags = DoesCpuStateHaveFlags() ? static_cast<int32_t>(GetThreadStateFlagOffset())
++                                                : static_cast<int32_t>(GetThreadStateRegOffset(9));
++  t.builder.StartBasicBlock(t.bb0);
++  t.builder.Gen<MovqRegImm>(t.v0, 1);
++  t.builder.Gen<MovwOpReg>({.base = kMachineRegRBP, .disp = flags}, t.v0);
++  GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++  t.builder.StartBasicBlock(t.bb1);
++  t.builder.Gen<MovqRegImm>(t.v1, 2);
++  t.builder.Gen<MovwOpReg>({.base = kMachineRegRBP, .disp = flags}, t.v1);
++  t.builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(t.r0, &t.builder);
++
++  SinkPutsIntoRecoveryBlocks(&t.ir);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb0, flags), 0u);
++  ASSERT_EQ(t.r0->insn_list().size(), 2u);
++  EXPECT_EQ(t.r0->insn_list().front()->opcode(), kMachineOpMovwMemBaseDispReg);
++}
++
++// An 8-byte PUT is covered by a later 16-byte one, but not the other way round.
++TEST(SinkPutsIntoRecovery, PartialOverwriteKeepsPut) {
++  for (bool narrow_first : {true, false}) {
++    Arena arena;
++    OneSplit t(&arena);
++    const int32_t v = static_cast<int32_t>(GetThreadStateRegOffset(4) & ~size_t{15});
++    t.builder.StartBasicBlock(t.bb0);
++    t.builder.Gen<PseudoDefReg>(t.v0, kMeta<&kXmmReg>);
++    if (narrow_first) {
++      t.builder.GenSetSimd<8>(v, t.v0);
++    } else {
++      t.builder.GenSetSimd<16>(v, t.v0);
++    }
++    GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++    t.builder.StartBasicBlock(t.bb1);
++    t.builder.Gen<PseudoDefReg>(t.v1, kMeta<&kXmmReg>);
++    if (narrow_first) {
++      t.builder.GenSetSimd<16>(v, t.v1);
++    } else {
++      t.builder.GenSetSimd<8>(v, t.v1);
++    }
++    t.builder.Gen<Jump>(kNullGuestAddr);
++    GenRecovery(t.r0, &t.builder);
++
++    SinkPutsIntoRecoveryBlocks(&t.ir);
++    ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++    EXPECT_EQ(CountPutsAt(t.ir, t.bb0, v), narrow_first ? 0u : 1u);
++    EXPECT_EQ(t.r0->insn_list().size(), narrow_first ? 2u : 1u);
++  }
++}
++
++// bb0: PUT; load (r0) | bb1: load (r1) | bb2: PUT; exit. Both recovery blocks get the value, bb1 carries it through.
++TEST(SinkPutsIntoRecovery, SinksAcrossTwoSplits) {
++  Arena arena;
++  MachineIR ir(&arena);
++  MachineIRBuilder builder(&ir);
++  auto* bb0 = ir.NewBasicBlock();
++  auto* bb1 = ir.NewBasicBlock();
++  auto* bb2 = ir.NewBasicBlock();
++  auto* r0 = ir.NewBasicBlock();
++  auto* r1 = ir.NewBasicBlock();
++  ir.AddEdge(bb0, bb1);
++  ir.AddEdge(bb0, r0);
++  ir.AddEdge(bb1, bb2);
++  ir.AddEdge(bb1, r1);
++  const int32_t x = GetThreadStateRegOffset(8);
++  MachineReg v0 = ir.AllocVReg();
++
++  builder.StartBasicBlock(bb0);
++  builder.Gen<MovqRegImm>(v0, 1);
++  builder.GenPut(x, v0);
++  GenLoadWithRecovery(&ir, &builder, r0, bb1);
++  builder.StartBasicBlock(bb1);
++  GenLoadWithRecovery(&ir, &builder, r1, bb2);
++  builder.StartBasicBlock(bb2);
++  builder.GenPutImm(x, 7);
++  builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(r0, &builder);
++  GenRecovery(r1, &builder);
++
++  SinkPutsIntoRecoveryBlocks(&ir);
++  ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(ir, bb0, x), 0u);
++  EXPECT_EQ(CountPutsAt(ir, r0, x), 1u);
++  EXPECT_EQ(CountPutsAt(ir, r1, x), 1u);
++  EXPECT_TRUE(Contains(bb0->live_out(), v0));
++  EXPECT_TRUE(Contains(bb1->live_in(), v0));
++  EXPECT_TRUE(Contains(bb1->live_out(), v0));
++  EXPECT_TRUE(Contains(r1->live_in(), v0));
++  EXPECT_FALSE(Contains(bb2->live_in(), v0));
++}
++
++// A region exit before the overwrite reads the slot: nothing moves.
++TEST(SinkPutsIntoRecovery, ExitBeforeOverwriteKeepsPut) {
++  Arena arena;
++  OneSplit t(&arena);
++  const int32_t x = GetThreadStateRegOffset(8);
++  t.builder.StartBasicBlock(t.bb0);
++  t.builder.Gen<MovqRegImm>(t.v0, 1);
++  t.builder.GenPut(x, t.v0);
++  GenLoadWithRecovery(&t.ir, &t.builder, t.r0, t.bb1);
++  t.builder.StartBasicBlock(t.bb1);
++  t.builder.Gen<Jump>(kNullGuestAddr);
++  GenRecovery(t.r0, &t.builder);
++
++  SinkPutsIntoRecoveryBlocks(&t.ir);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(CountPutsAt(t.ir, t.bb0, x), 1u);
++  EXPECT_EQ(t.r0->insn_list().size(), 1u);
++}
++
++TEST(SinkPutsIntoRecovery, SwitchOverride) {
++  g_heavy_put_sink_override.store(0);
++  EXPECT_FALSE(HeavyPutSinkEnabled());
++  g_heavy_put_sink_override.store(1);
++  EXPECT_TRUE(HeavyPutSinkEnabled());
++  g_heavy_put_sink_override.store(-1);
++}
++
++}  // namespace
++
++}  // namespace berberis::x86_64
+-- 
+2.34.1
+

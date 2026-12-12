@@ -1,0 +1,273 @@
+From 39da3d42ad9d4a249e1d0a0c689e6120dc8a2920 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sat, 12 Dec 2026 07:38:52 +0100
+Subject: [PATCH 318/332] perf: heavy: O(1) worklist membership in
+ ContextLivenessAnalyzer, id lookup in PlaceBlocksBeforeBranchTargets; init
+ CheckSuccessorNode edges
+
+ContextLivenessAnalyzer::Init walked the worklist list (Contains) for every
+predecessor push; it now keeps an in_worklist flag per block id. The worklist
+order and the result are unchanged.
+
+PlaceBlocksBeforeBranchTargets did two std::find over bb_list for each
+candidate; it now builds a block-id to list-iterator table once. splice keeps
+std::list iterators valid, so the table stays right after each move. Same
+layout.
+
+Both are gated by the existing BERBERIS_HEAVY_SPARSE_TABLES
+(berberis.heavy_sparse_tables); =off restores the old walks.
+
+read_flags_optimizer.cc CheckSuccessorNode: postloop_edge and loop_edge were
+uninitialized, and CHECK_EQ(postloop_edge, nullptr) read one (UB, possible
+CHECK abort). Both start as nullptr now (no switch, pure UB fix).
+
+Tests: read_flags_optimizer_test CheckSuccessorNodeFailsIfAllOutEdgesInLoop
+(successor with two in-loop out-edges, exit-node false path);
+place_blocks_before_branch_targets_test SparseLookupMatchesFind (two moves,
+same layout with the switch on and off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../x86_64/context_liveness_analyzer.cc       | 25 +++++++++
+ .../place_blocks_before_branch_targets.cc     | 23 +++++++-
+ ...place_blocks_before_branch_targets_test.cc | 53 +++++++++++++++++++
+ .../backend/x86_64/read_flags_optimizer.cc    |  5 +-
+ .../x86_64/read_flags_optimizer_test.cc       | 42 +++++++++++++++
+ 5 files changed, 144 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+index 66f52518..6c34545c 100644
+--- a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+@@ -17,8 +17,10 @@
+ #include "berberis/backend/x86_64/context_liveness_analyzer.h"
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/base/arena_vector.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -28,6 +30,29 @@ void ContextLivenessAnalyzer::Init() {
+   MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
+                                  machine_ir_->bb_list().rend(),
+                                  ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  // Membership by block id instead of a walk of the list for each push (same order and result).
++  // BERBERIS_HEAVY_SPARSE_TABLES=off restores the walk.
++  if (HeavySparseTables()) {
++    ArenaVector<bool> in_worklist(machine_ir_->NumBasicBlocks(), false, machine_ir_->arena());
++    for (const auto* bb : worklist) {
++      in_worklist[bb->id()] = true;
++    }
++    while (!worklist.empty()) {
++      auto* bb = worklist.back();
++      worklist.pop_back();
++      in_worklist[bb->id()] = false;
++      if (VisitBasicBlock(bb)) {
++        for (auto edge : bb->in_edges()) {
++          auto* pred_bb = edge->src();
++          if (!in_worklist[pred_bb->id()]) {
++            in_worklist[pred_bb->id()] = true;
++            worklist.push_back(pred_bb);
++          }
++        }
++      }
++    }
++    return;
++  }
+   while (!worklist.empty()) {
+     auto* bb = worklist.back();
+     worklist.pop_back();
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+index 22cd42ee..5a92f6ae 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_analysis.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/arena_vector.h"
+ 
+ namespace berberis::x86_64 {
+@@ -64,6 +65,24 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+     return uint64_t{1} << (3 * std::min(depth[bb->id()], kMaxWeightedDepth));
+   };
+ 
++  // Block id to its position in bb_list, built once: splice keeps list iterators valid, so the
++  // lookups stay right after each move (same result as std::find, without the O(n) walks).
++  // BERBERIS_HEAVY_SPARSE_TABLES=off restores the std::find lookups.
++  const bool by_id = HeavySparseTables();
++  ArenaVector<MachineBasicBlockList::iterator> position(
++      by_id ? machine_ir->NumBasicBlocks() : 0, bb_list.end(), machine_ir->arena());
++  if (by_id) {
++    for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
++      position[(*it)->id()] = it;
++    }
++  }
++  auto find = [&](const MachineBasicBlock* bb) {
++    if (by_id) {
++      return bb->id() < position.size() ? position[bb->id()] : bb_list.end();
++    }
++    return std::find(bb_list.begin(), bb_list.end(), bb);
++  };
++
+   const MachineBasicBlock* entry = bb_list.front();
+   MachineBasicBlockList candidates(bb_list);
+   for (auto* bb : candidates) {
+@@ -72,8 +91,8 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+         target == entry || target->is_recovery()) {
+       continue;
+     }
+-    auto bb_it = std::find(bb_list.begin(), bb_list.end(), bb);
+-    auto target_it = std::find(bb_list.begin(), bb_list.end(), target);
++    auto bb_it = find(bb);
++    auto target_it = find(target);
+     if (bb_it == bb_list.end() || target_it == bb_list.end()) {
+       continue;
+     }
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+index a4e1ca04..855c7941 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+@@ -7,6 +7,7 @@
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/backend/x86_64/machine_ir_check.h"
+ #include "berberis/backend/x86_64/place_blocks_before_branch_targets.h"
++#include "berberis/backend/x86_64/reg_lifetime.h"  // g_heavy_sparse_tables_for_testing
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
+@@ -108,6 +109,58 @@ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, KeepsEntryAndRecoveryBlocksInP
+   EXPECT_EQ(Layout(machine_ir), (std::vector<const MachineBasicBlock*>{bb0, bb1, bb2, bb3}));
+ }
+ 
++// BERBERIS_HEAVY_SPARSE_TABLES: the block-id lookup and std::find give the same layout, also when
++// two blocks move (bb1 before bb4, then bb2 before bb5, both found again after a splice).
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, SparseLookupMatchesFind) {
++  std::vector<std::vector<uint32_t>> layouts;
++  for (int sparse : {0, 1}) {
++    g_heavy_sparse_tables_for_testing.store(sparse);
++    Arena arena;
++    MachineIR machine_ir(&arena);
++    auto* bb0 = machine_ir.NewBasicBlock();
++    auto* bb1 = machine_ir.NewBasicBlock();
++    auto* bb2 = machine_ir.NewBasicBlock();
++    auto* bb3 = machine_ir.NewBasicBlock();
++    auto* bb4 = machine_ir.NewBasicBlock();
++    auto* bb5 = machine_ir.NewBasicBlock();
++    machine_ir.AddEdge(bb0, bb4);
++    machine_ir.AddEdge(bb4, bb1);
++    machine_ir.AddEdge(bb1, bb4);
++    machine_ir.AddEdge(bb1, bb5);
++    machine_ir.AddEdge(bb5, bb2);
++    machine_ir.AddEdge(bb2, bb5);
++    machine_ir.AddEdge(bb2, bb3);
++
++    MachineIRBuilder builder(&machine_ir);
++    builder.StartBasicBlock(bb0);
++    builder.Gen<Branch>(bb4);
++    builder.StartBasicBlock(bb1);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb4, bb5, kMachineRegFLAGS);
++    builder.StartBasicBlock(bb2);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb5, bb3, kMachineRegFLAGS);
++    builder.StartBasicBlock(bb3);
++    builder.Gen<Jump>(kNullGuestAddr);
++    builder.StartBasicBlock(bb4);
++    builder.Gen<Branch>(bb1);
++    builder.StartBasicBlock(bb5);
++    builder.Gen<Branch>(bb2);
++    ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++    PlaceBlocksBeforeBranchTargets(&machine_ir);
++
++    EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++    std::vector<uint32_t> ids;
++    for (const auto* bb : machine_ir.bb_list()) {
++      ids.push_back(bb->id());
++    }
++    layouts.push_back(ids);
++  }
++  g_heavy_sparse_tables_for_testing.store(-1);
++  EXPECT_EQ(layouts[0], layouts[1]);
++  // Something moved, so the lookups after a splice were exercised.
++  EXPECT_NE(layouts[1], (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+index c637a232..be0f3bf6 100644
+--- a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+@@ -66,8 +66,9 @@ bool CheckSuccessorNode(Loop* loop, MachineBasicBlock* bb, MachineRegVector& reg
+     return false;
+   }
+ 
+-  MachineEdge* postloop_edge;
+-  MachineEdge* loop_edge;
++  // apklayer patch: both start as nullptr (the CHECK_EQ below read an uninitialized pointer).
++  MachineEdge* postloop_edge = nullptr;
++  MachineEdge* loop_edge = nullptr;
+   // Nodes have at most 2 out_edges so if this is a successor node there can be
+   // at most one postloop edge.
+   for (auto edge : bb->out_edges()) {
+diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer_test.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer_test.cc
+index df8c0b3b..f6ca2f6b 100644
+--- a/cpu_emulation/backend/x86_64/read_flags_optimizer_test.cc
++++ b/cpu_emulation/backend/x86_64/read_flags_optimizer_test.cc
+@@ -352,6 +352,48 @@ TEST(MachineIRReadFlagsOptimizer, CheckSuccessorNodeFailsIfNotExit) {
+   ASSERT_FALSE(CheckSuccessorNode(loop, bb2, regs));
+ }
+ 
++// A successor whose two out-edges both stay in the loop is not an exit node: CheckSuccessorNode
++// returns false (postloop_edge starts as nullptr and stays so).
++TEST(MachineIRReadFlagsOptimizer, CheckSuccessorNodeFailsIfAllOutEdgesInLoop) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++
++  MachineReg flags = machine_ir.AllocVReg();
++  MachineRegVector regs({flags}, machine_ir.arena());
++
++  // bb0 -> bb1 -> bb2 -> bb1
++  //                 |
++  //                bb3 -> bb1
++  auto bb0 = machine_ir.NewBasicBlock();
++  auto bb1 = machine_ir.NewBasicBlock();
++  auto bb2 = machine_ir.NewBasicBlock();
++  auto bb3 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb2);
++  machine_ir.AddEdge(bb2, bb1);
++  machine_ir.AddEdge(bb2, bb3);
++  machine_ir.AddEdge(bb3, bb1);
++  bb2->live_in().push_back(flags);
++
++  builder.StartBasicBlock(bb0);
++  builder.Gen<Branch>(bb1);
++  builder.StartBasicBlock(bb1);
++  builder.Gen<Branch>(bb2);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb3, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb3);
++  builder.Gen<Branch>(bb1);
++
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++  auto loop_tree = BuildLoopTree(&machine_ir);
++  auto loop = loop_tree.root()->GetInnerloopNode(0)->loop();
++  ASSERT_TRUE(Contains(*loop, bb3));
++
++  ASSERT_FALSE(CheckSuccessorNode(loop, bb2, regs));
++}
++
+ // Check that we test for only one in_edge.
+ TEST_P(ReadFlagsVariantsTest, CheckSuccessorNodeInEdges) {
+   Arena arena;
+-- 
+2.34.1
+

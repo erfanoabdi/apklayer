@@ -1,0 +1,655 @@
+From 1675bba38786b2bf0429b84d27867804a8ff74be Mon Sep 17 00:00:00 2001
+From: r2 <r2@localhost>
+Date: Sat, 12 Dec 2026 07:40:56 +0100
+Subject: [PATCH 326/332] perf: heavy: BL and tail B to wrapped libc leaves
+ take the lite 0164 direct host call
+
+A heavy `bl target` / tail `b target` whose target is a wrapper registered in HostCallCache (memcpy, memset, strlen, pthread_getspecific, ...),
+directly or through an AArch64 PLT stub whose GOT slot holds one, is a Jump carrying a HostCallSite (new runtime_primitives/host_call_site.h:
+the translation-time lookup, a copy of the lite PLT decode; lite_translator_host_call.inc untouched). Its exit (new EmitHostCallExit,
+code_gen_lib/all_to_x86_64/host_call_emit.cc) is lite's sequence: epoch compare, GOT compare for the PLT form, insn_addr and residence,
+x0..x3 into rdi/rsi/rdx/rcx on a 16-byte aligned stack, call, x0, residence back, then the chainable exit to pc + 4 (BL) or the RET of x30
+(tail B, shadow RET stub when the heavy shadow stack is on). The slow path is the old exit (EmitShadowCall for a BL with the shadow stack).
+The jump has link_pc = pc + 4, so ResolveJumps and AddFusedCondBranchEntries skip it as they skip calls; no branch target is registered.
+Not emitted under kOptimizedInterRegionABI, with berberis.host_call_cache=off, or in relocatable / twin code (slow path only).
+
+Switch: BERBERIS_HEAVY_HOST_CALL=off / berberis.heavy_host_call=off restores the old exits.
+Tests: HeavyHostCall.* in heavy_chain_exit_tests.cc (memcpy through a BL, PLT form with int result and a rebound slot, epoch bump, tail B, off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../berberis/backend/common/machine_ir.h      |   9 +-
+ cpu_emulation/backend/x86_64/code.cc          |   5 +-
+ cpu_emulation/backend/x86_64/code_emit.cc     |   6 +
+ cpu_emulation/code_gen_lib/Android.bp         |   5 +-
+ .../all_to_x86_64/host_call_emit.cc           | 109 +++++++++++++
+ .../berberis/code_gen_lib/host_call_emit.h    |  44 +++++
+ .../heavy_optimizer/arm64/frontend.cc         |  21 ++-
+ .../arm64/heavy_chain_exit_tests.cc           | 152 ++++++++++++++++++
+ .../runtime_primitives/host_call_site.h       | 124 ++++++++++++++
+ 9 files changed, 469 insertions(+), 6 deletions(-)
+ create mode 100644 cpu_emulation/code_gen_lib/all_to_x86_64/host_call_emit.cc
+ create mode 100644 cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/host_call_emit.h
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+index ce686804..bc31c296 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+@@ -548,6 +548,8 @@ class CondBranch final : public MachineInsn {
+   MachineReg eflags_;
+ };
+ 
++struct HostCallSite;  // apklayer patch (heavy-host-call): runtime_primitives/host_call_site.h
++
+ class Jump final : public MachineInsn {
+  public:
+   enum class Kind {
+@@ -565,7 +567,10 @@ class Jump final : public MachineInsn {
+              Kind kind = Kind::kJumpWithPendingSignalsCheck);
+   // apklayer patch (heavyshadow): a call exit (guest BL): pushes a lite shadow-stack frame {continuation, link_pc} and leaves to `target`; the
+   // continuation (reached by the callee's RET through the lite RET stub) dispatches to link_pc. link_pc != 0 marks the call form.
+-  Jump(GuestAddr target, Kind kind, GuestAddr link_pc);
++  // apklayer patch (heavy-host-call): with `host_call` (arena-owned, outlives the IR) the exit is EmitHostCallExit: the direct host call of a
++  // wrapped libc leaf, then the exit to host_call->return_pc (or the RET of x30); `target`/`kind` are its slow path. link_pc must be != 0 (the
++  // instruction's pc + 4, also for a tail B): it keeps the jump out of the in-region branch resolution, as for a call.
++  Jump(GuestAddr target, Kind kind, GuestAddr link_pc, const HostCallSite* host_call = nullptr);
+ 
+   std::string GetDebugString() const override;
+   void Emit(CodeEmitter* as) const override;
+@@ -573,6 +578,7 @@ class Jump final : public MachineInsn {
+   GuestAddr target() const { return target_; }
+   Kind kind() const { return kind_; }
+   GuestAddr link_pc() const { return link_pc_; }
++  const HostCallSite* host_call() const { return host_call_; }  // apklayer patch (heavy-host-call)
+ 
+  private:
+   friend Jump* NewInArena<Jump, const Jump&>(Arena*, const Jump&);
+@@ -582,6 +588,7 @@ class Jump final : public MachineInsn {
+   GuestAddr target_;
+   Kind kind_;
+   GuestAddr link_pc_ = 0;  // apklayer patch (heavyshadow)
++  const HostCallSite* host_call_ = nullptr;  // apklayer patch (heavy-host-call)
+   // ABI outputs.
+   MachineReg args_[6];
+ };
+diff --git a/cpu_emulation/backend/x86_64/code.cc b/cpu_emulation/backend/x86_64/code.cc
+index 40c72557..768c815d 100644
+--- a/cpu_emulation/backend/x86_64/code.cc
++++ b/cpu_emulation/backend/x86_64/code.cc
+@@ -136,11 +136,12 @@ Jump::Jump(GuestAddr target, WithOptimizedABI, Kind kind)
+       target_(target),
+       kind_(kind) {}
+ 
+-Jump::Jump(GuestAddr target, Kind kind, GuestAddr link_pc)
++Jump::Jump(GuestAddr target, Kind kind, GuestAddr link_pc, const HostCallSite* host_call)
+     : MachineInsn(kMachineOpJump, 0, nullptr, nullptr, kMachineInsnSideEffects),
+       target_(target),
+       kind_(kind),
+-      link_pc_(link_pc) {}
++      link_pc_(link_pc),
++      host_call_(host_call) {}
+ 
+ MachineInsn* Jump::Clone(Arena* arena) const {
+   return NewInArena<Jump, const Jump&>(arena, *this);
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 7103ab0e..991493e1 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -27,6 +27,7 @@
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/logging.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
++#include "berberis/code_gen_lib/host_call_emit.h"  // apklayer patch (heavy-host-call)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (heavy-loop-align): kPlacementLoopHeadAlign
+ #include "berberis/runtime_primitives/host_code.h"  // AsHostCode
+@@ -273,6 +274,11 @@ void Jump::Emit(CodeEmitter* as) const {
+     return;
+   }
+ 
++  if (host_call_ != nullptr) {  // apklayer patch (heavy-host-call): BL / tail B to a wrapped libc leaf
++    EmitHostCallExit(as, *host_call_);
++    return;
++  }
++
+   if (link_pc_ != 0) {  // apklayer patch (heavyshadow): a guest BL with a lite shadow-stack frame
+     EmitShadowCall(as, target_, link_pc_, kind_ == Kind::kJumpWithPendingSignalsCheck);
+     return;
+diff --git a/cpu_emulation/code_gen_lib/Android.bp b/cpu_emulation/code_gen_lib/Android.bp
+index c57080d3..c71f3abf 100644
+--- a/cpu_emulation/code_gen_lib/Android.bp
++++ b/cpu_emulation/code_gen_lib/Android.bp
+@@ -57,7 +57,10 @@ filegroup {
+ 
+ filegroup {
+     name: "berberis_code_gen_lib_all_to_x86_64_files",
+-    srcs: ["all_to_x86_64/code_gen_lib.cc"],
++    srcs: [
++        "all_to_x86_64/code_gen_lib.cc",
++        "all_to_x86_64/host_call_emit.cc",  // apklayer patch (heavy-host-call)
++    ],
+ }
+ 
+ filegroup {
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/host_call_emit.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/host_call_emit.cc
+new file mode 100644
+index 00000000..4d2f27b6
+--- /dev/null
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/host_call_emit.cc
+@@ -0,0 +1,109 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-host-call): see host_call_emit.h. Guest-agnostic like the rest of all_to_x86_64 (only the arm64 heavy frontend makes
++// host call sites; the riscv64 build compiles it unused).
++
++#include "berberis/code_gen_lib/host_call_emit.h"
++
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/assembler/x86_64.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/host_call_site.h"
++
++namespace berberis {
++
++namespace {
++
++using A = x86_64::Assembler;
++
++int32_t XOff(unsigned reg) { return static_cast<int32_t>(offsetof(ThreadState, cpu.x) + reg * sizeof(uint64_t)); }
++
++void EmitPlainExit(A* as, GuestAddr pc, bool check_pending_signals) {
++  if (!EmitChainableDirectDispatch(as, pc, check_pending_signals)) {
++    EmitDirectDispatch(as, pc, check_pending_signals);
++  }
++}
++
++void EmitSlowExit(A* as, const HostCallSite& site) {
++  if (site.shadow && site.return_pc != 0) {
++    EmitShadowCall(as, site.target, site.return_pc, site.check_pending_signals);
++  } else {
++    EmitPlainExit(as, site.target, site.check_pending_signals);
++  }
++}
++
++}  // namespace
++
++void EmitHostCallExit(A* as, const HostCallSite& site) {
++  if (as->relocatable() || as->twin() || site.func == nullptr || site.epoch_ptr == nullptr || site.argc > 4) {
++    EmitSlowExit(as, site);
++    return;
++  }
++  // The epoch address and the host function are unnamed process-specific immediates (as LiteTranslator::TryEmitHostCall).
++  as->MarkNonPortable();
++  A::Label* slow = as->MakeLabel();
++  as->Movq(as->rax, reinterpret_cast<uint64_t>(site.epoch_ptr));
++  as->Movl(as->rdx, {.base = A::rax});
++  as->Cmpl(as->rdx, static_cast<int32_t>(site.epoch));
++  as->Jcc(A::Condition::kNotEqual, *slow);
++  if (site.got_slot != 0) {
++    as->Movq(as->rax, static_cast<uint64_t>(site.got_slot));
++    as->Movq(as->rdx, static_cast<uint64_t>(site.wrapper_pc));
++    as->Cmpq(as->rdx, {.base = A::rax});
++    as->Jcc(A::Condition::kNotEqual, *slow);
++  }
++  // As GenTrampolineAdaptor: the pc of the wrapped entry is the guest's position while the host function runs.
++  as->Movq(as->rdx, static_cast<uint64_t>(site.wrapper_pc));
++  as->Movq({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))}, as->rdx);
++  as->Movq({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kOutsideGeneratedCode);
++  // The host stack need not be 16-byte aligned here (a region below a shadow-stack call): align it as TryEmitIcIvau does, old rsp at [rsp].
++  as->Movq(as->rax, as->rsp);
++  as->Andq(as->rsp, int32_t{-16});
++  as->Subq(as->rsp, int32_t{16});
++  as->Movq({.base = A::rsp}, as->rax);
++  const A::Register arg_regs[4] = {as->rdi, as->rsi, as->rdx, as->rcx};
++  for (unsigned i = 0; i < site.argc; i++) {
++    as->Movq(arg_regs[i], {.base = A::rbp, .disp = XOff(i)});
++  }
++  as->Movq(as->rax, reinterpret_cast<uint64_t>(site.func));
++  as->Call(as->rax);
++  as->Movq(as->rsp, {.base = A::rsp});
++  if (site.ret_int32) {
++    as->Movl(as->rax, as->rax);
++  }
++  as->Movq({.base = A::rbp, .disp = XOff(0)}, as->rax);
++  as->Movq({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, residence))}, kInsideGeneratedCode);
++  if (site.return_pc != 0) {
++    EmitPlainExit(as, site.return_pc, /* check_pending_signals */ true);
++  } else {
++    // Tail B: the callee's RET (x30 is the caller's return address; with the shadow stack the caller's BL frame is popped here).
++    as->Movq(as->rax, {.base = A::rbp, .disp = XOff(30)});
++    if (site.shadow) {
++      EmitShadowRet(as, as->rax);
++    } else {
++      EmitIndirectDispatch(as, as->rax);
++    }
++  }
++  as->Bind(slow);
++  EmitSlowExit(as, site);
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/host_call_emit.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/host_call_emit.h
+new file mode 100644
+index 00000000..90061008
+--- /dev/null
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/host_call_emit.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-host-call): the exit of a heavy Jump that carries a HostCallSite (runtime_primitives/host_call_site.h).
++
++#ifndef BERBERIS_CODE_GEN_LIB_HOST_CALL_EMIT_H_
++#define BERBERIS_CODE_GEN_LIB_HOST_CALL_EMIT_H_
++
++#if defined(__x86_64__)
++
++#include "berberis/assembler/x86_64.h"
++#include "berberis/runtime_primitives/host_call_site.h"
++
++namespace berberis {
++
++// Used where EmitDirectDispatch would be (host stack frame freed, all guest registers stored, rax/rcx/rdx/rsi/rdi scratch). The sequence of
++// LiteTranslator::TryEmitHostCall:
++//     cmp [epoch], E ; jne slow                       (the registry changed since translation)
++//     [PLT form] cmp [got], wrapper_pc ; jne slow     (the slot no longer holds the wrapper)
++//     insn_addr = wrapper_pc ; residence = outside
++//     (rsp aligned to 16, old rsp kept) ; rdi, rsi, rdx, rcx = x0..x3 (argc of them) ; call func ; x0 = rax (eax zero-extended for int results)
++//     residence = inside ; BL: chainable exit to return_pc ; tail B: the RET of x30 (shadow RET stub when site.shadow)
++//   slow: the ordinary exit to target (shadow-stack call when site.shadow and BL).
++// Relocatable or twin code (the code cache) gets only the slow path: the epoch, GOT and function addresses are process-specific immediates.
++void EmitHostCallExit(x86_64::Assembler* as, const HostCallSite& site);
++
++}  // namespace berberis
++
++#endif  // defined(__x86_64__)
++
++#endif  // BERBERIS_CODE_GEN_LIB_HOST_CALL_EMIT_H_
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index b7c8ba59..d26b2340 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_alloc.h"  // apklayer patch (heavy-host-call)
+ #include "berberis/base/arena_set.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+@@ -37,6 +38,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
++#include "berberis/runtime_primitives/host_call_site.h"  // apklayer patch (heavy-host-call)
+ 
+ namespace berberis {
+ 
+@@ -300,8 +302,23 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
+   }
+   is_uncond_branch_ = true;
+   // apklayer patch (heavyshadow): BL (0x94000000 | imm26), not B (0x14000000 | imm26)
+-  const bool is_bl = shadow_calls_ && (*ToHostAddr<const uint32_t>(GetInsnAddr()) & 0xfc000000u) == 0x94000000u;
+-  GenJump(GetInsnAddr() + offset, is_bl ? GetInsnAddr() + 4 : 0);
++  const bool is_bl_insn = (*ToHostAddr<const uint32_t>(GetInsnAddr()) & 0xfc000000u) == 0x94000000u;
++  const bool is_bl = shadow_calls_ && is_bl_insn;
++  // apklayer patch (heavy-host-call): BL / tail B to a wrapped libc leaf (directly or through a PLT stub) is the lite 0164 direct host call.
++  // X30 is already written for BL; the exit stores all guest state. Not a branch target: the jump always leaves the region.
++  const GuestAddr target = GetInsnAddr() + offset;
++  HostCallSite site;
++  if (target != GetInsnAddr() && HeavyHostCallEnabled() && LookupHostCallSite(target, &site)) {
++    site.target = target;
++    site.return_pc = is_bl_insn ? GetInsnAddr() + 4 : 0;
++    site.shadow = shadow_calls_;
++    site.check_pending_signals = target <= GetInsnAddr();
++    const auto kind = site.check_pending_signals ? Jump::Kind::kJumpWithPendingSignalsCheck
++                                                 : Jump::Kind::kJumpWithoutPendingSignalsCheck;
++    builder_.Gen<Jump>(target, kind, GetInsnAddr() + 4, NewInArena<HostCallSite>(builder_.ir()->arena(), site));
++    return;
++  }
++  GenJump(target, is_bl ? GetInsnAddr() + 4 : 0);
+ }
+ 
+ // BR / RET / BLR (indirect). SemanticsPlayer has already written X30 for BLR.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+index 293aa432..62523a11 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+@@ -21,6 +21,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>  // apklayer patch (heavy-host-call)
+ #include <set>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -30,6 +31,12 @@
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/region_chain.h"
++#include "berberis/guest_state/guest_state.h"                    // apklayer patch (heavy-host-call)
++#include "berberis/runtime_primitives/host_call_cache.h"         // apklayer patch (heavy-host-call)
++#include "berberis/runtime_primitives/host_call_site.h"          // apklayer patch (heavy-host-call)
++#include "berberis/runtime_primitives/host_code.h"               // apklayer patch (heavy-host-call)
++#include "berberis/runtime_primitives/translation_cache.h"       // apklayer patch (heavy-host-call)
++#include "berberis/test_utils/testing_run_generated_code.h"      // apklayer patch (heavy-host-call)
+ 
+ #include "frontend.h"  // apklayer patch (heavybailchain): SetHeavyBailChainOverrideForTesting
+ 
+@@ -147,6 +154,151 @@ TEST(HeavyChainExit, BailAtInRegionTargetStillExits) {
+   EXPECT_EQ(off.count, 0u);
+ }
+ 
++// apklayer patch (heavy-host-call): a heavy BL / tail B to a wrapper registered in HostCallCache (directly or through a PLT stub) calls the host
++// function from the region and continues at pc + 4 (BL) or x30 (tail B); an epoch bump, a rebound GOT slot or BERBERIS_HEAVY_HOST_CALL=off
++// (HeavyHostCallTestOverride 0) take the ordinary exit to the callee. Ported from lite_translate_region_host_call_tests.cc.
++int g_hc_calls = 0;
++
++extern "C" uint64_t HeavyHostCallTestFn(uint64_t a, uint64_t b, uint64_t c) {
++  g_hc_calls++;
++  return a + b * 10 + c * 100;
++}
++
++extern "C" uint64_t HeavyHostCallTestFnInt(uint64_t a, uint64_t b) {
++  g_hc_calls++;
++  return 0xdeadbeef00000000ull | static_cast<uint32_t>(a - b);  // upper half must not reach x0
++}
++
++extern "C" void* HeavyHostCallTestMemcpy(void* dst, const void* src, size_t n) {
++  g_hc_calls++;
++  return memcpy(dst, src, n);
++}
++
++constexpr uint32_t kBlPlus16 = 0x94000004u;  // bl +16
++constexpr uint32_t kBPlus16 = 0x14000004u;   // b +16
++
++alignas(4096) uint32_t g_hc_code[16];
++alignas(64) uint64_t g_hc_got[8];
++
++class HeavyHostCall : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    g_hc_calls = 0;
++    for (uint32_t& w : g_hc_code) w = kNop;
++    // Stale translations of other tests at these pcs (also drops registry entries there: before AddForTesting).
++    TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(g_hc_code), ToGuestAddr(g_hc_code + 16));
++    HostCallCacheTestOverride().store(1);
++    HostCallCache::GetInstance()->ClearForTesting();
++    HeavyHostCallTestOverride().store(1);
++    SetHeavyChainOverrideForTesting(0);  // plain dispatch exits: the test stops at the exit pc
++  }
++  void TearDown() override {
++    HostCallCache::GetInstance()->ClearForTesting();
++    HostCallCacheTestOverride().store(-1);
++    HeavyHostCallTestOverride().store(-1);
++    SetHeavyChainOverrideForTesting(-1);
++  }
++
++  HostCode Translate(size_t n) {
++    const GuestAddr start = ToGuestAddr(g_hc_code);
++    MachineCode mc;
++    auto [stop, ok, count] =
++        HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + n * 4, .shadow_calls = false});
++    (void)stop;
++    (void)count;
++    EXPECT_TRUE(ok);
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++  }
++
++  void Run(HostCode host_code, GuestAddr expected_exit) {
++    TestingRunGeneratedCode(&state_, host_code, expected_exit);
++    EXPECT_EQ(state_.cpu.insn_addr, expected_exit);
++  }
++
++  ThreadState state_{};
++};
++
++TEST_F(HeavyHostCall, BlCopiesBytesAndContinuesAtPcPlus4) {
++  g_hc_code[0] = kBlPlus16;
++  const GuestAddr wrapper = ToGuestAddr(&g_hc_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(HeavyHostCallTestMemcpy), 3, false});
++  HostCode host_code = Translate(2);
++  char src[16] = "heavy host call";
++  char dst[16] = {};
++  state_.cpu.x[0] = reinterpret_cast<uint64_t>(dst);
++  state_.cpu.x[1] = reinterpret_cast<uint64_t>(src);
++  state_.cpu.x[2] = sizeof(src);
++  Run(host_code, ToGuestAddr(&g_hc_code[1]));
++  EXPECT_EQ(g_hc_calls, 1);
++  EXPECT_EQ(memcmp(dst, src, sizeof(src)), 0);
++  EXPECT_EQ(state_.cpu.x[0], reinterpret_cast<uint64_t>(dst));
++  EXPECT_EQ(state_.cpu.x[30], ToGuestAddr(&g_hc_code[1]));
++}
++
++TEST_F(HeavyHostCall, PltStubWithMatchingGotSlot) {
++  // bl +16 -> stub at code + 16: adrp x16 ; ldr x17,[x16,#o] ; add x16,x16,#o ; br x17 (through g_hc_got[3]).
++  const GuestAddr stub = ToGuestAddr(&g_hc_code[4]);
++  const GuestAddr got = ToGuestAddr(&g_hc_got[3]);
++  const int64_t page = (static_cast<int64_t>(got & ~uint64_t{0xfff}) - static_cast<int64_t>(stub & ~uint64_t{0xfff})) >> 12;
++  g_hc_code[0] = kBlPlus16;
++  g_hc_code[4] = 0x90000010u | static_cast<uint32_t>((page & 3) << 29) | static_cast<uint32_t>(((page >> 2) & 0x7ffff) << 5);
++  g_hc_code[5] = 0xf9400211u | static_cast<uint32_t>(((got & 0xfff) / 8) << 10);
++  g_hc_code[6] = 0x91000210u | static_cast<uint32_t>((got & 0xfff) << 10);
++  g_hc_code[7] = 0xd61f0220u;
++  ASSERT_EQ(HostCallSitePltGotSlot(stub), got);
++  const GuestAddr wrapper = ToGuestAddr(&g_hc_code[12]);
++  g_hc_got[3] = wrapper;
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(HeavyHostCallTestFnInt), 2, true});
++  HostCode host_code = Translate(2);
++  state_.cpu.x[0] = 50;
++  state_.cpu.x[1] = 8;
++  Run(host_code, ToGuestAddr(&g_hc_code[1]));
++  EXPECT_EQ(g_hc_calls, 1);
++  EXPECT_EQ(state_.cpu.x[0], 42u);  // zero-extended int result
++
++  g_hc_calls = 0;
++  g_hc_got[3] = ToGuestAddr(&g_hc_code[13]);  // rebound after translation: the ordinary BL to the stub
++  Run(host_code, stub);
++  EXPECT_EQ(g_hc_calls, 0);
++}
++
++TEST_F(HeavyHostCall, EpochBumpTakesTheOrdinaryBl) {
++  g_hc_code[0] = kBlPlus16;
++  const GuestAddr wrapper = ToGuestAddr(&g_hc_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(HeavyHostCallTestFn), 3, false});
++  HostCode host_code = Translate(2);
++  HostCallCache::GetInstance()->BumpEpochForTesting();
++  state_.cpu.x[0] = 1;
++  Run(host_code, wrapper);
++  EXPECT_EQ(g_hc_calls, 0);
++  EXPECT_EQ(state_.cpu.x[0], 1u);
++  EXPECT_EQ(state_.cpu.x[30], ToGuestAddr(&g_hc_code[1]));
++}
++
++TEST_F(HeavyHostCall, TailBCallsHostFunctionAndReturnsToX30) {
++  g_hc_code[0] = kBPlus16;
++  const GuestAddr wrapper = ToGuestAddr(&g_hc_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(HeavyHostCallTestFn), 3, false});
++  HostCode host_code = Translate(1);
++  state_.cpu.x[0] = 1;
++  state_.cpu.x[1] = 2;
++  state_.cpu.x[2] = 3;
++  state_.cpu.x[30] = ToGuestAddr(&g_hc_code[10]);
++  Run(host_code, ToGuestAddr(&g_hc_code[10]));
++  EXPECT_EQ(g_hc_calls, 1);
++  EXPECT_EQ(state_.cpu.x[0], 321u);
++}
++
++TEST_F(HeavyHostCall, OffSwitchKeepsTheOrdinaryBl) {
++  HeavyHostCallTestOverride().store(0);
++  g_hc_code[0] = kBlPlus16;
++  const GuestAddr wrapper = ToGuestAddr(&g_hc_code[4]);
++  HostCallCache::GetInstance()->AddForTesting({wrapper, reinterpret_cast<const void*>(HeavyHostCallTestFn), 3, false});
++  HostCode host_code = Translate(2);
++  Run(host_code, wrapper);
++  EXPECT_EQ(g_hc_calls, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h b/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
+new file mode 100644
+index 00000000..a40c16c0
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
+@@ -0,0 +1,124 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-host-call): the heavy tier's form of the lite 0164 direct host call. A heavy `bl target` (or tail `b target`) whose
++// target is a wrapper registered in HostCallCache, directly or through an AArch64 PLT stub whose GOT slot holds one, becomes a Jump that carries
++// a HostCallSite; its exit (EmitHostCallExit, code_gen_lib/host_call_emit.h) calls the host function and continues at return_pc (BL) or at x30
++// (tail B). Same checks as lite: the registry epoch and, for the PLT form, the GOT slot, at every call; on a mismatch the ordinary exit.
++// The translation-time lookup is a copy of LiteTranslator::HostCallSafeRead / HostCallPltGotSlot (lite_translator_host_call.inc stays untouched;
++// the heavy frontend cannot see the lite translator's headers) without the lite per-thread memo (heavy translates far fewer regions).
++//
++// ON unless BERBERIS_HEAVY_HOST_CALL=off (property berberis.heavy_host_call=off). Also off with BERBERIS_HOST_CALL_CACHE=off and under
++// kOptimizedInterRegionABI (the call would clobber r8..r13).
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_SITE_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_SITE_H_
++
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_call_cache.h"
++
++namespace berberis {
++
++struct HostCallSite {
++  const void* func = nullptr;       // the host function (SysV: x0..x3 in rdi, rsi, rdx, rcx; result in rax)
++  const void* epoch_ptr = nullptr;  // HostCallCache::epoch_ptr(): a 32-bit value compared with `epoch` at every call
++  uint32_t epoch = 0;
++  uint8_t argc = 0;
++  bool ret_int32 = false;           // the result is an int: zero-extended into x0
++  GuestAddr wrapper_pc = 0;         // the wrapper's guest address (insn_addr during the call; what the GOT slot must hold)
++  GuestAddr got_slot = 0;           // != 0: the PLT form, the slot is compared with wrapper_pc at every call
++  GuestAddr target = 0;             // the BL / B target (the slow path leaves there)
++  GuestAddr return_pc = 0;          // BL: pc + 4 (where the fast path continues); 0: tail B (the fast path returns to x30)
++  bool shadow = false;              // the heavy tier keeps the lite shadow stack (slow BL pushes a frame, the tail return pops one)
++  bool check_pending_signals = false;  // of the slow path's exit (a backward target)
++};
++
++inline std::atomic<int>& HeavyHostCallTestOverride() {  // -1: setting, 0: off, 1: on (tests)
++  static std::atomic<int> value{-1};
++  return value;
++}
++
++inline bool HeavyHostCallEnabled() {
++  static const bool configured = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_HOST_CALL", "berberis.heavy_host_call");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  const int override_value = HeavyHostCallTestOverride().load(std::memory_order_relaxed);
++  const bool on = override_value < 0 ? configured : override_value != 0;
++  return on && HostCallCacheEnabled() && !IsConfigFlagSet(kOptimizedInterRegionABI);
++}
++
++// process_vm_readv on ourselves: false if any byte of [addr, addr + size) is unreadable (never a fault at translation time).
++inline bool HostCallSiteSafeRead(GuestAddr addr, void* buf, size_t size) {
++  iovec local = {buf, size};
++  iovec remote = {ToHostAddr<void>(addr), size};
++  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
++}
++
++// The GOT slot an AArch64 PLT stub at `stub` jumps through ([bti c] adrp x16; ldr x17,[x16,#o]; [add x16,x16,#o]; br x17), 0 if none.
++inline GuestAddr HostCallSitePltGotSlot(GuestAddr stub) {
++  uint32_t w[5];
++  if ((stub & 3) != 0 || !HostCallSiteSafeRead(stub, w, sizeof(w))) return 0;
++  size_t i = (w[0] == 0xd503245fu) ? 1 : 0;                // bti c
++  const uint32_t adrp = w[i++];
++  const uint32_t ldr = w[i++];
++  if ((adrp & 0x9f00001fu) != 0x90000010u) return 0;      // adrp x16, page
++  if ((ldr & 0xffc003ffu) != 0xf9400211u) return 0;       // ldr x17, [x16, #imm12 * 8]
++  if (i < 5 && (w[i] & 0xffc003ffu) == 0x91000210u) i++;  // add x16, x16, #imm12 (optional)
++  if (i >= 5 || w[i] != 0xd61f0220u) return 0;            // br x17
++  const GuestAddr adrp_pc = stub + (w[0] == 0xd503245fu ? 4 : 0);
++  int64_t imm = static_cast<int64_t>(((adrp >> 5) & 0x7ffffu) << 2 | ((adrp >> 29) & 3u));
++  imm = (imm << 43) >> 43;  // sign-extend 21 bits
++  return (adrp_pc & ~GuestAddr{0xfff}) + static_cast<GuestAddr>(imm << 12) + ((ldr >> 10) & 0xfffu) * 8;
++}
++
++// Fills the registry part of `site` (func, epoch, argc, ret_int32, wrapper_pc, got_slot) for a call to `target`; false: no host call.
++inline bool LookupHostCallSite(GuestAddr target, HostCallSite* site) {
++  if ((target & 3) != 0) return false;
++  HostCallCache* cache = HostCallCache::GetInstance();
++  HostCallDesc desc;
++  uint32_t epoch = 0;
++  GuestAddr got = 0;
++  if (!cache->Lookup(target, &desc, &epoch)) {
++    got = HostCallSitePltGotSlot(target);
++    uint64_t slot_value = 0;
++    if (got == 0 || (got & 7) != 0 || !HostCallSiteSafeRead(got, &slot_value, sizeof(slot_value)) ||
++        !cache->Lookup(static_cast<GuestAddr>(slot_value), &desc, &epoch)) {
++      return false;
++    }
++  }
++  if (desc.func == nullptr || desc.argc > 4) return false;
++  site->func = desc.func;
++  site->epoch_ptr = cache->epoch_ptr();
++  site->epoch = epoch;
++  site->argc = desc.argc;
++  site->ret_int32 = desc.ret_int32;
++  site->wrapper_pc = desc.pc;
++  site->got_slot = got;
++  return true;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOST_CALL_SITE_H_
+-- 
+2.34.1
+

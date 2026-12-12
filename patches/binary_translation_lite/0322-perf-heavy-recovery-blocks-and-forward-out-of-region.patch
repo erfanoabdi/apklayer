@@ -1,0 +1,285 @@
+From 3f2289972c2cabebf4c8d705e066d3d68cb12088 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 12 Dec 2026 07:39:38 +0100
+Subject: [PATCH 322/332] perf: heavy: recovery blocks and forward
+ out-of-region B.cond exits laid out after the hot body
+
+MoveColdBlocksToEnd ran before RemoveLocalGuestContextAccesses, whose reverse
+post-order puts each recovery block back between its block and the continuation
+(the DFS visits the continuation first). So every guest memory access paid a
+taken JMP over its recovery block on the hot path.
+
+- code_gen.cc: after AllocRegs (after RemoveForwarderBlocks, before
+  PlaceBlocksBeforeBranchTargets) MoveColdBlocksToEnd runs once more. Layout
+  only: every block ends in a control transfer and Branch/CondBranch emit an
+  explicit jump when the next block is not their target. HeavySkip name "cold2".
+- frontend.cc Finalize, after ResolveJumps: the taken arm of a CondBranch that
+  is its only way in and ends in a forward direct exit (Jump
+  kJumpWithoutPendingSignalsCheck, no link_pc) is marked cold (MarkAsCold had no
+  caller). Backward exits, the back-edge pending-signal exit, syscalls, calls and
+  generated-code exits stay where they are; the entry block is never marked.
+  Only MoveColdBlocksToEnd reads IsCold().
+
+Switch: BERBERIS_HEAVY_COLD_LAST=off (berberis.heavy_cold_last=off) disables
+both parts (GetHeavyColdLast in config_globals, with a test override).
+
+Tests (frontend_tests.cc): three loads in a row put all recovery blocks after
+the hot blocks (and interleave them with the switch off); a forward B.NE out of
+the region is marked cold and laid out after the hot blocks (not marked off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ base/config_globals.cc                        | 21 ++++
+ base/include/berberis/base/config_globals.h   |  5 +
+ cpu_emulation/backend/x86_64/code_gen.cc      |  5 +
+ .../heavy_optimizer/arm64/frontend.cc         | 33 +++++++
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 99 +++++++++++++++++++
+ 5 files changed, 163 insertions(+)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index ae967128..80fe2e69 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -21,6 +21,7 @@
+ #include <sys/system_properties.h>
+ #endif
+ 
++#include <atomic>
+ #include <bit>
+ #include <bitset>
+ #include <cerrno>
+@@ -349,6 +350,26 @@ bool GetHeavyShadow() {
+   return value;
+ }
+ 
++// apklayer patch (heavy-cold-layout): cold heavy blocks after the hot body; on unless berberis.heavy_cold_last=off.
++namespace {
++std::atomic<int> g_heavy_cold_last_for_testing{-1};
++}  // namespace
++
++bool GetHeavyColdLast() {
++  int forced = g_heavy_cold_last_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool value = []() -> bool {
++    static ConfigStr var("BERBERIS_HEAVY_COLD_LAST", "berberis.heavy_cold_last");
++    const char* str = var.get();
++    return str == nullptr || (strcmp(str, "off") != 0 && strcmp(str, "0") != 0);
++  }();
++  return value;
++}
++
++void SetHeavyColdLastForTesting(int forced) {
++  g_heavy_cold_last_for_testing.store(forced, std::memory_order_relaxed);
++}
++
+ // apklayer patch (0129): the lite tier's native call/ret on a shadow stack; on unless berberis.lite_native_call=off.
+ bool GetLiteNativeCall() {
+   static const bool value = []() -> bool {
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 990c199d..7a9c8311 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -58,6 +58,11 @@ bool GetLiteHotCold();
+ bool GetThreadLight();
+ // apklayer patch (heavyshadow): BERBERIS_HEAVY_SHADOW / berberis.heavy_shadow, OFF unless "on": heavy-tier BL/BLR/RET maintain the lite shadow stack.
+ bool GetHeavyShadow();
++// apklayer patch (heavy-cold-layout): BERBERIS_HEAVY_COLD_LAST / berberis.heavy_cold_last, on unless "off"/"0": heavy regions mark
++// out-of-region conditional exit blocks cold and lay cold (recovery and exit) blocks out after the hot body once more after AllocRegs.
++bool GetHeavyColdLast();
++// Tests: 0/1 forces the switch, -1 goes back to the config.
++void SetHeavyColdLastForTesting(int forced);
+ // apklayer patch (0129): the lite tier's native call/ret (BERBERIS_LITE_NATIVE_CALL / berberis.lite_native_call), on unless "off"
+ bool GetLiteNativeCall();
+ // apklayer patch (0170): BERBERIS_LITE_OUTLINE / berberis.lite_outline, on unless "off".
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 736c6250..9f57b144 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -164,6 +164,11 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     if (!Skip(params, "nop")) RemoveNopRegMoves(machine_ir);
+     // endregion
+     if (!Skip(params, "fwdblk")) x86_64::RemoveForwarderBlocks(machine_ir);
++    // apklayer patch (heavy-cold-layout): RemoveLocalGuestContextAccesses reorders the blocks in reverse post-order, which puts every
++    // recovery block between its block and the continuation again (and each cold exit before the code after its B.cond). Laying the
++    // cold blocks out after the hot body once more, after allocation, only changes the layout: every block ends in a control transfer
++    // and Branch/CondBranch emit an explicit jump when the next block is not their target.
++    if (GetHeavyColdLast() && !Skip(params, "cold2")) MoveColdBlocksToEnd(machine_ir);
+     // region digitalis
+     if (!Skip(params, "place")) PlaceBlocksBeforeBranchTargets(machine_ir);
+     // endregion
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 13a64ed5..16b6b0b1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3082,6 +3082,39 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+   }
+ 
+   ResolveJumps();
++
++  // apklayer patch (heavy-cold-layout): a B.cond/CBZ/TBZ whose target lies outside the region leaves a block that only exits; mark it
++  // cold so MoveColdBlocksToEnd lays it out after the hot body and the not-taken path falls through. Only forward direct exits
++  // (a backward target is usually a loop and taken; not the pending-signal exit of a back-edge either, which benchmarks want as a
++  // fall-through, nor syscalls, generated-code exits or calls), only the taken arm
++  // of a CondBranch that is its one way in, never the entry block (MoveColdBlocksToEnd CHECKs it is not cold).
++  if (GetHeavyColdLast()) {
++    const MachineBasicBlock* entry = builder_.ir()->bb_list().front();
++    for (auto* bb : builder_.ir()->bb_list()) {
++      if (bb == entry || bb->is_recovery() || bb->insn_list().empty() || bb->in_edges().size() != 1) {
++        continue;
++      }
++      const MachineInsn* last_insn = bb->insn_list().back();
++      if (last_insn->opcode() != kMachineOpJump) {
++        continue;
++      }
++      const auto* jump = static_cast<const Jump*>(last_insn);
++      if (jump->kind() != Jump::Kind::kJumpWithoutPendingSignalsCheck || jump->link_pc() != 0) {
++        continue;
++      }
++      const MachineBasicBlock* pred = bb->in_edges()[0]->src();
++      if (pred->insn_list().empty() || pred->insn_list().back()->opcode() != kMachineOpCondBranch) {
++        continue;
++      }
++      // The taken arm only: the else arm is the code after the branch (when the region ends there it exits too, and moving both
++      // arms away would cost a JMP).
++      const auto* cond_branch = static_cast<const CondBranch*>(pred->insn_list().back());
++      if (cond_branch->then_bb() != bb || cond_branch->else_bb() == bb) {
++        continue;
++      }
++      bb->MarkAsCold();
++    }
++  }
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 32e7f656..7f6fce17 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -16,11 +16,13 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+ #include <limits>
++#include <utility>
+ 
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -29,6 +31,7 @@
+ #include "berberis/backend/x86_64/code_gen.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (heavy-cold-layout)
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (0227)
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+@@ -732,6 +735,102 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, MoveWideThenMultiCallbackBail) {
+   x86_64::GenCode(&machine_ir, &mc);
+ }
+ 
++// apklayer patch (heavy-cold-layout): recovery blocks and forward out-of-region B.cond exits are laid out after the hot body
++// (BERBERIS_HEAVY_COLD_LAST, on by default). The region is decoded whole, finalized after its last instruction and run through
++// GenCode without emitting, then the final block order is inspected.
++void ColdLayoutGenCode(x86_64::MachineIR* machine_ir, const uint32_t* code, size_t count) {
++  HeavyOptimizerFrontend frontend(machine_ir, ToGuestAddr(code));
++  SemanticsPlayer sem_player(&frontend);
++  Decoder decoder(&sem_player);
++  for (size_t i = 0; i < count; i++) {
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    ASSERT_TRUE(frontend.success());
++    frontend.IncrementInsnAddr(size);
++  }
++  frontend.Finalize(frontend.GetInsnAddr());
++  MachineCode mc;
++  x86_64::GenCode(machine_ir, &mc, x86_64::GenCodeParams{.skip_emit = true});
++}
++
++// Index in bb_list of the last block that is not cold, and of the first that is.
++std::pair<size_t, size_t> ColdLayoutBounds(const x86_64::MachineIR& machine_ir) {
++  size_t last_hot = 0;
++  size_t first_cold = machine_ir.bb_list().size();
++  size_t i = 0;
++  for (const auto* bb : machine_ir.bb_list()) {
++    if (bb->IsCold()) {
++      first_cold = std::min(first_cold, i);
++    } else {
++      last_hot = i;
++    }
++    i++;
++  }
++  return {last_hot, first_cold};
++}
++
++// The block that ends in the direct exit to `target`, or nullptr; its index in bb_list goes to *index.
++const MachineBasicBlock* ColdLayoutExitTo(const x86_64::MachineIR& machine_ir, GuestAddr target, size_t* index) {
++  size_t i = 0;
++  for (const auto* bb : machine_ir.bb_list()) {
++    const auto* last = bb->insn_list().back();
++    if (last->opcode() == kMachineOpJump && static_cast<const Jump*>(last)->target() == target) {
++      *index = i;
++      return bb;
++    }
++    i++;
++  }
++  return nullptr;
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, ColdLayoutRecoveryBlocksAfterHotBody) {
++  static const uint32_t code[] = {LdrXuoff(1, 0, 0), LdrXuoff(2, 0, 1), LdrXuoff(3, 0, 2), AddRegX(4, 1, 2)};
++  for (int on = 1; on >= 0; on--) {
++    SetHeavyColdLastForTesting(on);
++    Arena arena;
++    x86_64::MachineIR machine_ir(&arena);
++    ColdLayoutGenCode(&machine_ir, code, std::size(code));
++    size_t recovery_blocks = 0;
++    for (const auto* bb : machine_ir.bb_list()) {
++      recovery_blocks += bb->is_recovery() ? 1 : 0;
++    }
++    EXPECT_EQ(recovery_blocks, 3u);
++    auto [last_hot, first_cold] = ColdLayoutBounds(machine_ir);
++    if (on) {
++      EXPECT_LT(last_hot, first_cold);
++    } else {
++      // The reverse post-order of the local context pass puts the first recovery block right after the entry block.
++      EXPECT_GT(last_hot, first_cold);
++    }
++  }
++  SetHeavyColdLastForTesting(-1);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, ColdLayoutForwardCondExitAfterHotBody) {
++  // CMP X0, #1; B.NE +0x100 (out of the region); straight-line code after it, with a load (and its recovery block).
++  static const uint32_t code[] = {CmpImmX(0, 1), Bcond(kCondNE, 0x100), AddImmX(1, 1, 1), LdrXuoff(2, 0, 0),
++                                  AddRegX(3, 1, 2)};
++  const GuestAddr exit_target = ToGuestAddr(&code[1]) + 0x100;
++  for (int on = 1; on >= 0; on--) {
++    SetHeavyColdLastForTesting(on);
++    Arena arena;
++    x86_64::MachineIR machine_ir(&arena);
++    ColdLayoutGenCode(&machine_ir, code, std::size(code));
++    size_t exit_index = 0;
++    const MachineBasicBlock* exit_bb = ColdLayoutExitTo(machine_ir, exit_target, &exit_index);
++    ASSERT_NE(exit_bb, nullptr);
++    size_t last_hot = ColdLayoutBounds(machine_ir).first;
++    if (on) {
++      EXPECT_TRUE(exit_bb->IsCold());
++      EXPECT_GT(exit_index, last_hot);
++    } else {
++      // Off: the exit is not marked; only the recovery block is cold.
++      EXPECT_FALSE(exit_bb->IsCold());
++    }
++  }
++  SetHeavyColdLastForTesting(-1);
++}
++
+ //
+ // Non-flag integer ALU value checks (full pipeline via RunOneInstruction).
+ //
+-- 
+2.34.1
+

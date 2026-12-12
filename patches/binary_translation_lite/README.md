@@ -142,3 +142,47 @@ the gear-up worker runs; Mips, 3 runs). All seven switches off together: compile
 
 Seen on the way, not fixed: in two-gear the heavy code of Digitalis branch and mem loops runs at 5750 and 4830 Mips, against 14700 and 12560 in
 lite-only mode (`BERBERIS_MODE=lite-translate-or-interpret`); heavy wins on neon (7270 vs 2880) and now fp (1988 vs 1677).
+
+## 0318 on: heavy tier round 2 (2026-12-12)
+
+Ten heavy-tier (two-gear) patches written as one stack against round 1 (0318-0327), applied with `git am -3` onto `f6ee5827` (0317) on the
+build server without conflicts (the stack's scalar-get16 rebase was dropped: 0309 is that patch), plus five made while testing (0328-0332).
+Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `m libberberis_arm64 berberis_arm64_host_tests`; final tree `cac6e509`, library
+`f7ae255c`. Host suite in place (`out/`, the corpora sit next to the binary; 4797 tests): 66 failed = the 65 baseline entries + `HotCycleIsOneLoop`
+(as 0308). Fault matrix (memory fuzz, region replay of 5602 heavy regions dumped from `libicui18n.so`, differential fuzz, loop-context,
+chain, IC, host-call, LL/SC, scalar-get16, the new fault fuzz, sink, regalloc and local-context tests) with all switches on, `PUT_SINK`
+off, `SPILL_WEIGHT` off, both off, `GLOBAL_CTX_LOOPS` off, `LIVE_PRUNE` off: only baseline entries fail, plus one replay region
+(`adrp; mov; add; ldr x1,[x1,#0x1d8]; bl`) that round 1's binary reports the same way. Not run in any app.
+
+Measured on the server (AMD EPYC 9454P). Run time: `DigitalisBench` two-gear on cpus 8-15, median of 3 runs, Mips; compile: `DISABLED_CompileTime`
+over the `.text` of the arm64 `libicui18n.so` (5692 regions) on cpu 7, best of 5 rounds. Other jobs ran on other cores during the compile runs,
+so the ms are comparable only within this table. Round 1 (its test binary): int 9782, branch 5735, call 9355, neon 7270, fp 1989, mem 4825.
+All round-2 switches on: int 9703, branch **9718**, call 9349, neon **7770**, fp 1981, mem **6700**; compile 939 ms, 1783161 host bytes. All round-2
+switches off: branch 5760, mem 4945, neon 7092; compile 850 ms, 1766050 bytes (the same bytes as round 1). Lite only
+(`BERBERIS_MODE=lite-translate-or-interpret`): branch 11743, mem 12538, neon 2880, fp 1678.
+
+| patch | change | switch (old behaviour) | checked / measured (that switch off, vs all on) |
+|---|---|---|---|
+| 0318 | backend hygiene: O(1) worklist membership in ContextLivenessAnalyzer, id lookup in PlaceBlocksBeforeBranchTargets, CheckSuccessorNode edges initialised (UB fix) | `BERBERIS_HEAVY_SPARSE_TABLES=off` (shared with 0312) | new tests pass; compile only |
+| 0319 | loop-depth and use-count aware spill weights (8^min(depth,3) per access), spill slot allocated lazily and reused | `BERBERIS_HEAVY_SPILL_WEIGHT=off` | no Digitalis change (936 ms, -16 bytes); fault fuzz and replay pass on and off |
+| 0320 | the local context pass forwards register mappings into single-predecessor blocks inside loops | `BERBERIS_HEAVY_GLOBAL_CTX_LOOPS=off` | no Digitalis change; fuzz/replay pass on and off |
+| 0321 | in-region loop heads aligned to 32 bytes | `BERBERIS_HEAVY_LOOP_ALIGN=off` | branch 8396 off (+16 % with it), +1895 bytes |
+| 0322 | recovery blocks and forward out-of-region B.cond exits laid out after the hot body (second MoveColdBlocksToEnd after allocation) | `BERBERIS_HEAVY_COLD_LAST=off` | mem 4468 off (+50 % with it), 83870 bytes fewer |
+| 0323 | a guest-register PUT overwritten later before any read is sunk into the recovery blocks of the faulting accesses in between | `BERBERIS_HEAVY_PUT_SINK=off` | Digitalis unchanged; +13161 bytes, +16 ms compile; fault fuzz (0329) and replay pass on and off, also with 0319 off |
+| 0324 | register-offset LDR/STR as one `[base+index*scale]` access (lazy TBI unmasked, shift <= 3); ADD (extended register) as extend + LEA | `BERBERIS_HEAVY_ADDR_FOLD=off` | -1399 bytes; fault fuzz passes on and off |
+| 0325 | a bail exits through a chainable direct exit at the bail pc | `BERBERIS_HEAVY_BAIL_CHAIN=off` | branch 8390 off (the bench region ends in a bail): +16 % |
+| 0326 | BL and tail B to a wrapped libc leaf take lite's direct host call (0164) | `BERBERIS_HEAVY_HOST_CALL=off` | HeavyHostCall tests pass; not in the bench corpus |
+| 0327 | heavy BR/BLR/RET exits use lite's 2-way patched inline cache (0150) | `BERBERIS_HEAVY_IC=off` | +86654 host bytes (+5.1 %) for the IC sites; Digitalis unchanged (no BR in its loops) |
+| 0328 | test wiring: the backend unit tests of both heavy rounds (and the MachineIR corpus they link) run in `berberis_arm64_host_tests` | - | 10 backend test files now run in the arm64 suite |
+| 0329 | test: `Arm64HeavyFaultDifferentialFuzz`: regions with one access off an unmapped base run heavy with a SIGSEGV handler that continues at the recovery code, state compared with the interpreter stopped at that access; straight and loop shapes, lazy TBI off and on | - | 12000 cases per configuration, 0 divergences with every switch above on or off |
+| 0330 | diagnostic test: `HeavyDump.FromEnv` writes the heavy host code of a region; `BERBERIS_DUMP_RUN=<x0>` times it against the lite code of the same region | - | used for the gap diagnosis below |
+| 0331 | test fixes: `Arm64HeavyCtxSlots` compares two compiles with the IC off (IC entry addresses differ per compile); `LimitRegisters` checks its riscv64-only SIMD half only in the riscv64 build | - | both pass |
+| 0332 | after RemoveDeadCode, a fresh liveness analysis shrinks the blocks' live_in/live_out lists (RenameVRegs wrote them before the context passes deleted PUTs) and RemoveDeadCode runs again: the LAHF+SETO of every fused compare-and-branch whose NZCV store was deleted goes | `BERBERIS_HEAVY_LIVE_PRUNE=off` (`BERBERIS_HEAVY_SKIP=prune`) | branch 5777 off -> 9718 on (+68 %); heavy branch code alone 6.35 -> 3.17 ms per 3M iterations (lite: 3.17); compile +52 ms (+6 %) |
+
+The heavy-vs-lite gap of round 1 (branch, mem), timed with `HeavyDump.FromEnv` and `BERBERIS_DUMP_RUN=3000000` (the code alone, no gear-up):
+branch heavy 6.35 ms vs lite 3.17 ms before 0332, equal after it; mem heavy 4.50 ms vs lite 2.64 ms. What remains in mem, from the objdump of
+both: about three register copies per load/store pair (34 x86 instructions per iteration against lite's 14; `RenameCopyUses` is compiled out
+for the arm64 frontend's non-SSA IR and the allocator does not coalesce them), and the NZCV word packed and stored on every back edge through
+an out-of-line block (a second taken jump per iteration), because the loop context pass never keeps the flags slot in a register (an older
+comment there ties that to blank frames in Unity titles). The rest of the bench gap (mem 6700 two-gear vs about 6670 for the heavy code alone,
+branch 9718 vs 11350) is gear-up timing: the bench invalidates the range on each of its 5 runs.

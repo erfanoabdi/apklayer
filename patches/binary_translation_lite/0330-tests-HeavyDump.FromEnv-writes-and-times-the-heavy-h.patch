@@ -1,0 +1,170 @@
+From af787d598e620e6c76046e3e99b12eef2e54f907 Mon Sep 17 00:00:00 2001
+From: r2int <r2int@localhost>
+Date: Sat, 12 Dec 2026 15:13:43 +0000
+Subject: [PATCH 330/332] tests: HeavyDump.FromEnv writes and times the heavy
+ host code of a guest region (diagnostic)
+
+apklayer patch (0330). The heavy twin of DigitalisDump.FromEnv: with
+BERBERIS_DUMP_PC, BERBERIS_DUMP_FILE and BERBERIS_DUMP_OUT set it maps the
+guest bytes at the pc, compiles them with HeavyOptimizeRegion, installs
+the code in the default pool and writes the host bytes to
+<prefix>.heavy.bin, printing the stop pc, the back-edge flag, the size
+and the host address for objdump --adjust-vma. BERBERIS_DUMP_RUN=<x0>
+also runs that code and the lite code of the same region (in-region
+loops, as a gear-up candidate) from the same state until the stop pc,
+best of 5: the speed of the code itself, without the gear-up's timing.
+Passes (skips) when BERBERIS_DUMP_PC is unset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I90abcb531b2a1b5807b342e596b3047e681a3fbd
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/heavy_dump_tests.cc | 124 ++++++++++++++++++
+ 2 files changed, 125 insertions(+)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_dump_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 5adbbbe1..39f1317f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -94,6 +94,7 @@ cc_test_library {
+     srcs: [
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
++        "heavy_dump_tests.cc",  // apklayer patch (0330)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_dump_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_dump_tests.cc
+new file mode 100644
+index 00000000..e9dd4a81
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_dump_tests.cc
+@@ -0,0 +1,124 @@
++// apklayer patch (0330, diagnostic): HeavyDump.FromEnv, the heavy twin of DigitalisDump.FromEnv (lite_translate_region_dump_tests.cc).
++// Not a correctness test: it does nothing (passes) unless BERBERIS_DUMP_PC is set. It compiles guest code taken from a file with the heavy
++// tier (HeavyOptimizeRegion, end_pc = the end of the file, as the gear-up does for a region that ends there) and writes the host code:
++//   BERBERIS_DUMP_PC=<hex guest pc> BERBERIS_DUMP_FILE=<raw guest code bytes, the first byte is at the pc> BERBERIS_DUMP_OUT=<prefix> \
++//   berberis_arm64_host_tests --gtest_also_run_disabled_tests --gtest_filter='HeavyDump.FromEnv'
++// Output: <prefix>.heavy.bin (the installed host bytes) and one line on stdout:
++//   HEAVYDUMP guest <pc> stop <stop pc> ok <0|1> insns <n> host_size <bytes> host_addr <hex>
++// Disassemble with: objdump -D -b binary -m i386:x86-64 --adjust-vma=<host_addr> <prefix>.heavy.bin
++// BERBERIS_DUMP_RUN=<x0> also runs the heavy code and the lite code of the same region (lite with in-region loops, as
++// a gear-up candidate) from the same state, x0 = <x0>, x1 and x2 pointing at two 4 KB buffers, until the region's stop pc, best of 5, and
++// prints "HEAVYRUN heavy_ns <ns> lite_ns <ns>": the speed of the code itself, without the gear-up's timing (DigitalisBench measures both).
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <time.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <algorithm>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000
++#endif
++
++namespace berberis {
++
++namespace {
++
++TEST(HeavyDump, FromEnv) {
++  const char* pc_str = getenv("BERBERIS_DUMP_PC");
++  const char* file = getenv("BERBERIS_DUMP_FILE");
++  const char* out = getenv("BERBERIS_DUMP_OUT");
++  if (pc_str == nullptr) {
++    GTEST_SKIP() << "BERBERIS_DUMP_PC not set";
++  }
++  ASSERT_NE(file, nullptr);
++  ASSERT_NE(out, nullptr);
++  const uintptr_t pc = strtoull(pc_str, nullptr, 16);
++  ASSERT_EQ(pc & 3, 0u);
++  std::vector<uint8_t> bytes;
++  {
++    FILE* f = fopen(file, "rb");
++    ASSERT_NE(f, nullptr);
++    uint8_t buf[4096];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + n);
++    fclose(f);
++  }
++  ASSERT_GE(bytes.size(), 4u);
++  bytes.resize(bytes.size() & ~size_t{3});
++  const uintptr_t base = pc & ~uintptr_t{4095};
++  const size_t len = ((pc - base) + bytes.size() + 4095) & ~size_t{4095};
++  void* p = mmap(reinterpret_cast<void*>(base), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++  ASSERT_EQ(p, reinterpret_cast<void*>(base)) << "cannot map the guest page at " << std::hex << base << " (choose another pc)";
++  memcpy(reinterpret_cast<void*>(pc), bytes.data(), bytes.size());
++  const uintptr_t end = pc + bytes.size();
++
++  MachineCode machine_code;
++  bool backedge = false;
++  auto [stop_pc, ok, num] = HeavyOptimizeRegion(pc, &machine_code, HeavyOptimizeParams{.end_pc = end}, &backedge);
++  const uint32_t size = machine_code.install_size();
++  PendingChainSites().clear();
++  HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  PendingChainSites().clear();
++  std::string name = std::string(out) + ".heavy.bin";
++  FILE* f = fopen(name.c_str(), "wb");
++  ASSERT_NE(f, nullptr);
++  fwrite(host, 1, size, f);
++  fclose(f);
++  printf("HEAVYDUMP guest %lx stop %lx ok %d backedge %d insns %zu host_size %u host_addr %lx\n", static_cast<unsigned long>(pc),
++         static_cast<unsigned long>(stop_pc), ok ? 1 : 0, backedge ? 1 : 0, num, size,
++         static_cast<unsigned long>(reinterpret_cast<uintptr_t>(host)));
++  const char* run = getenv("BERBERIS_DUMP_RUN");
++  if (run == nullptr || stop_pc == pc) return;
++  MachineCode lite_code;
++  LiteTranslateParams lite_params;
++  lite_params.end_pc = end;
++  lite_params.allow_in_region_loops = true;
++  auto [lite_ok, lite_stop] = TryLiteTranslateRegion(pc, &lite_code, lite_params);
++  PendingChainSites().clear();
++  HostCode lite = lite_ok ? AsHostCode(GetDefaultCodePoolInstance()->Add(&lite_code)) : nullptr;
++  PendingChainSites().clear();
++  static uint64_t buf1[512], buf2[512];
++  auto time_it = [&](HostCode code, GuestAddr stop) -> double {
++    double best = 1e30;
++    for (int i = 0; i < 5; i++) {
++      ThreadState state{};
++      state.cpu.insn_addr = pc;
++      state.cpu.x[0] = strtoull(run, nullptr, 0);
++      state.cpu.x[1] = ToGuestAddr(buf1);
++      state.cpu.x[2] = ToGuestAddr(buf2);
++      timespec t0, t1;
++      clock_gettime(CLOCK_MONOTONIC, &t0);
++      TestingRunGeneratedCode(&state, code, stop);
++      clock_gettime(CLOCK_MONOTONIC, &t1);
++      EXPECT_EQ(state.cpu.insn_addr, stop);
++      best = std::min(best, (t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec));
++    }
++    return best;
++  };
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc, end);
++  const double heavy_ns = time_it(host, stop_pc);
++  const double lite_ns = lite != nullptr ? time_it(lite, lite_stop) : 0;
++  printf("HEAVYRUN heavy_ns %.0f lite_ns %.0f lite_stop %lx\n", heavy_ns, lite_ns, static_cast<unsigned long>(lite_stop));
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

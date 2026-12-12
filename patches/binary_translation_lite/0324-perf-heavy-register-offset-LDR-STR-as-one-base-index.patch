@@ -1,0 +1,535 @@
+From 232e09a565535e6ae5e0e47e3669b9fabce56550 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sat, 12 Dec 2026 07:39:49 +0100
+Subject: [PATCH 324/332] perf: heavy: register-offset LDR/STR as one [base +
+ index * scale] access; ADD (extended register) as extend + LEA
+
+LoadReg/StoreReg computed the address with a LEA into a fresh register and then
+accessed [addr]. When that address needs no TBI mask (lazy TBI unmasked for
+this pc, the only case Load/Store skip ApplyTbi for a fresh register) and the
+shift is 0-3, the access now uses [base + extend(index) * (1 << shift)]
+directly (TryFoldRegOffsetOperand), through LoadUntaggedMem/StoreUntaggedMem
+(the bodies of LoadUntagged/StoreUntagged, now taking any memory operand), with
+the same recovery block. A masked access and a 128-bit one keep the old path.
+
+ADD (extended register) without flags and with a shift of 0-3 is now the
+extension (none for UXTX/SXTX, and none for UXTW/SXTW on a W target) and one
+LEAQ, or LEAL for a W target (it keeps the low 32 bits and zero-extends),
+instead of extend + shl + copy + add.
+
+Saves one instruction and one register per register-offset access and per
+extended-register add (IL2CPP array indexing).
+
+Switch: BERBERIS_HEAVY_ADDR_FOLD=off (property berberis.heavy_addr_fold=off)
+restores the old sequences. Tests: frontend_tests.cc AddrFold* (IR shape with
+the switch on/off and lazy TBI off; values of every extend, shift and size,
+sign-extending loads, W targets, stores, fold on and off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 144 ++++++++++--
+ .../heavy_optimizer/arm64/frontend.h          |  18 ++
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 217 ++++++++++++++++++
+ 3 files changed, 366 insertions(+), 13 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 16b6b0b1..d92e083c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -349,6 +349,26 @@ bool HeavyCmovEnabled() {
+   return enabled;
+ }
+ 
++namespace {
++std::atomic<int> g_heavy_addr_fold_override{-1};  // -1: knob, 0: off, 1: on (tests)
++}  // namespace
++
++bool HeavyAddrFoldEnabled() {
++  int forced = g_heavy_addr_fold_override.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_ADDR_FOLD", "berberis.heavy_addr_fold");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void HeavyAddrFoldSetEnabledForTest(int forced) {
++  g_heavy_addr_fold_override.store(forced, std::memory_order_relaxed);
++}
++
+ bool HeavyFcmpCmovEnabled() {
+   static const bool enabled = [] {
+     ConfigStr config("BERBERIS_HEAVY_FCMP_CMOV", "berberis.heavy_fcmp_cmov");
+@@ -3572,43 +3592,51 @@ Register HeavyOptimizerFrontend::LoadUntagged(Decoder::LoadStoreSize size,
+                                               bool is_64bit_target,
+                                               Register masked,
+                                               int32_t offset) {
++  return LoadUntaggedMem(size, is_signed, is_64bit_target, {.base = masked, .disp = offset});
++}
++
++// The access of LoadUntagged at any memory operand (also [base + index * scale]).
++Register HeavyOptimizerFrontend::LoadUntaggedMem(Decoder::LoadStoreSize size,
++                                                 bool is_signed,
++                                                 bool is_64bit_target,
++                                                 const x86_64::MemoryOperand& mem) {
+   if (!success()) {
+     return AllocTempReg();
+   }
+   Register res;
+   switch (size) {
+     case Decoder::LoadStoreSize::k64bit:
+-      res = std::get<0>(Gen<x86_64::MovqRegOp>({.base = masked, .disp = offset}));
++      res = std::get<0>(Gen<x86_64::MovqRegOp>(mem));
+       break;
+     case Decoder::LoadStoreSize::k32bit:
+       if (is_signed && is_64bit_target) {
+         // LDRSW: 32 -> sign-extend to 64.
+-        res = std::get<0>(Gen<x86_64::MovsxlqRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovsxlqRegOp>(mem));
+       } else {
+         // 32-bit unsigned: zero-extends to 64.
+-        res = std::get<0>(Gen<x86_64::MovlRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovlRegOp>(mem));
+       }
+       break;
+     case Decoder::LoadStoreSize::k16bit:
+       if (is_signed) {
+         if (is_64bit_target) {
+-          res = std::get<0>(Gen<x86_64::MovsxwqRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxwqRegOp>(mem));
+         } else {
+-          res = std::get<0>(Gen<x86_64::MovsxwlRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxwlRegOp>(mem));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovzxwlRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovzxwlRegOp>(mem));
+       }
+       break;
+     case Decoder::LoadStoreSize::k8bit:
+       if (is_signed) {
+         if (is_64bit_target) {
+-          res = std::get<0>(Gen<x86_64::MovsxbqRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxbqRegOp>(mem));
+         } else {
+-          res = std::get<0>(Gen<x86_64::MovsxblRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxblRegOp>(mem));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovzxblRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovzxblRegOp>(mem));
+       }
+       break;
+     default:
+@@ -3633,21 +3661,28 @@ void HeavyOptimizerFrontend::StoreUntagged(Decoder::LoadStoreSize size,
+                                            Register masked,
+                                            int32_t offset,
+                                            Register data) {
++  StoreUntaggedMem(size, {.base = masked, .disp = offset}, data);
++}
++
++// The access of StoreUntagged at any memory operand (also [base + index * scale]).
++void HeavyOptimizerFrontend::StoreUntaggedMem(Decoder::LoadStoreSize size,
++                                              const x86_64::MemoryOperand& mem,
++                                              Register data) {
+   if (!success()) {
+     return;
+   }
+   switch (size) {
+     case Decoder::LoadStoreSize::k64bit:
+-      Gen<x86_64::MovqOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovqOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k32bit:
+-      Gen<x86_64::MovlOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovlOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k16bit:
+-      Gen<x86_64::MovwOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovwOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k8bit:
+-      Gen<x86_64::MovbOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovbOpReg>(mem, data);
+       break;
+     default:
+       UndefinedReturningVoid();
+@@ -3749,6 +3784,10 @@ Register HeavyOptimizerFrontend::LoadReg(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return AllocTempReg();
+   }
++  // apklayer patch (heavy-addr-fold): no address register when the access needs no mask.
++  if (auto mem = TryFoldRegOffsetOperand(base, offset_reg, extend_type, shift_amount)) {
++    return LoadUntaggedMem(size, is_signed, is_64bit_target, *mem);
++  }
+   Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+   return Load(size, is_signed, is_64bit_target, addr, 0);
+ }
+@@ -3764,6 +3803,11 @@ void HeavyOptimizerFrontend::StoreReg(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
++  // apklayer patch (heavy-addr-fold): no address register when the access needs no mask.
++  if (auto mem = TryFoldRegOffsetOperand(base, offset_reg, extend_type, shift_amount)) {
++    StoreUntaggedMem(size, *mem, data);
++    return;
++  }
+   Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+   Store(size, addr, 0, data);
+ }
+@@ -3977,6 +4021,48 @@ Register HeavyOptimizerFrontend::AddSubExtendedReg(bool is_sub,
+     return AllocTempReg();
+   }
+ 
++  // apklayer patch (heavy-addr-fold): ADD without flags and a shift of 0-3 is
++  // one LEA [src1 + ext * (1 << shift)] (LEAL for a W target: it keeps the low
++  // 32 bits of the sum and zero-extends, so only the low 32 bits of src1 and of
++  // ext matter, and UXTW/SXTW/UXTX/SXTX need no extension there). Writes a
++  // fresh register and leaves the flags alone.
++  if (!is_sub && !set_flags && shift_amount <= 3 && HeavyAddrFoldEnabled()) {
++    Register index;
++    switch (extend_type) {
++      case 0b000:  // UXTB
++        index = std::get<0>(Gen<x86_64::MovzxblRegReg>(src2));
++        break;
++      case 0b001:  // UXTH
++        index = std::get<0>(Gen<x86_64::MovzxwlRegReg>(src2));
++        break;
++      case 0b010:  // UXTW
++        index = is_64bit ? std::get<0>(Gen<x86_64::MovlRegReg>(src2)) : src2;
++        break;
++      case 0b100:  // SXTB
++        index = is_64bit ? std::get<0>(Gen<x86_64::MovsxbqRegReg>(src2))
++                         : std::get<0>(Gen<x86_64::MovsxblRegReg>(src2));
++        break;
++      case 0b101:  // SXTH
++        index = is_64bit ? std::get<0>(Gen<x86_64::MovsxwqRegReg>(src2))
++                         : std::get<0>(Gen<x86_64::MovsxwlRegReg>(src2));
++        break;
++      case 0b110:  // SXTW
++        index = is_64bit ? std::get<0>(Gen<x86_64::MovsxlqRegReg>(src2)) : src2;
++        break;
++      default:  // 0b011 UXTX, 0b111 SXTX: the full register.
++        index = src2;
++        break;
++    }
++    const x86_64::MemoryOperand sum{
++        .base = src1,
++        .index = index,
++        .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)};
++    if (is_64bit) {
++      return std::get<0>(Gen<x86_64::LeaqRegOp>(sum));
++    }
++    return std::get<0>(Gen<x86_64::LealRegOp>(sum));
++  }
++
+   // Apply extension to src2.
+   // extend_type: 000=UXTB 001=UXTH 010=UXTW 011=UXTX 100=SXTB 101=SXTH
+   //              110=SXTW 111=SXTX.
+@@ -16803,6 +16889,38 @@ Register HeavyOptimizerFrontend::EmitRegOffsetAddr(Register base,
+   return std::get<0>(GenInPlace<x86_64::AddqRegReg>(addr, base));
+ }
+ 
++// apklayer patch (heavy-addr-fold): the register-offset LDR/STR operand
++// without an address register. Only when Load/Store would not mask the address
++// EmitRegOffsetAddr makes: that address is a fresh register (never SP-derived),
++// so ApplyTbiUnlessSp skips the mask exactly when HeavyTbiLazyUnmasked() holds,
++// and the access then reads the same [base + index * scale] the LEA computed.
++// A 128-bit access (shift 4) has no x86 scale and keeps the old path.
++std::optional<x86_64::MemoryOperand> HeavyOptimizerFrontend::TryFoldRegOffsetOperand(
++    Register base,
++    Register offset_reg,
++    uint8_t extend_type,
++    uint8_t shift_amount) {
++  if (shift_amount > 3 || !HeavyAddrFoldEnabled() || !HeavyTbiLazyUnmasked()) {
++    return std::nullopt;
++  }
++  Register index;
++  switch (extend_type) {
++    case 0b010:  // UXTW: zero-extend the low 32 bits.
++      index = std::get<0>(Gen<x86_64::MovlRegReg>(offset_reg));
++      break;
++    case 0b110:  // SXTW: sign-extend the low 32 bits to 64.
++      index = std::get<0>(Gen<x86_64::MovsxlqRegReg>(offset_reg));
++      break;
++    default:  // LSL / UXTX / SXTX: the full 64-bit value.
++      index = offset_reg;
++      break;
++  }
++  return x86_64::MemoryOperand{
++      .base = base,
++      .index = index,
++      .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)};
++}
++
+ Register HeavyOptimizerFrontend::EmitLeaBaseIndex(Register base,
+                                                   Register index,
+                                                   uint8_t shift_amount) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index fe6a0ae6..151d0b2e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -111,6 +111,12 @@ enum class BailReason {
+ // branch tree. BERBERIS_HEAVY_FCMP_CMOV=off (property berberis.heavy_fcmp_cmov)
+ // restores the tree.
+ [[nodiscard]] bool HeavyFcmpCmovEnabled();
++// Register-offset LDR/STR with no TBI mask to apply use one [base + index *
++// scale] access, and ADD (extended register) without flags one LEA, instead
++// of an address LEA / shl + add first. BERBERIS_HEAVY_ADDR_FOLD=off (property
++// berberis.heavy_addr_fold) restores the old sequences.
++[[nodiscard]] bool HeavyAddrFoldEnabled();
++void HeavyAddrFoldSetEnabledForTest(int forced);  // -1: back to the knob
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -869,6 +875,18 @@ class HeavyOptimizerFrontend {
+                                            Register offset_reg,
+                                            uint8_t extend_type,
+                                            uint8_t shift_amount);
++  // The [base + extend(offset_reg) * (1 << shift)] operand of a register-offset access when it needs no TBI mask (the
++  // cases Load/Store skip ApplyTbi for) and shift_amount <= 3; emits only the UXTW/SXTW extension. nullopt (and nothing
++  // emitted) otherwise, or with HeavyAddrFoldEnabled() off.
++  [[nodiscard]] std::optional<x86_64::MemoryOperand> TryFoldRegOffsetOperand(Register base,
++                                                                             Register offset_reg,
++                                                                             uint8_t extend_type,
++                                                                             uint8_t shift_amount);
++  [[nodiscard]] Register LoadUntaggedMem(Decoder::LoadStoreSize size,
++                                         bool is_signed,
++                                         bool is_64bit_target,
++                                         const x86_64::MemoryOperand& mem);
++  void StoreUntaggedMem(Decoder::LoadStoreSize size, const x86_64::MemoryOperand& mem, Register data);
+ 
+   [[nodiscard]] Register EmitShiftImm(Register src,
+                                       Decoder::ShiftType shift_type,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 7f6fce17..c10c592a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18529,4 +18529,221 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
+   EXPECT_FALSE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+ }
+ 
++// apklayer patch (heavy-addr-fold): register-offset LDR/STR as one [base + index * scale] access, ADD (extended register) as
++// extend + LEA. BERBERIS_HEAVY_ADDR_FOLD=off restores the old sequences.
++namespace {
++
++constexpr uint32_t AddExtW(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t option, uint8_t shift) {
++  return 0x0B200000 | (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(option) << 13) |
++         (static_cast<uint32_t>(shift) << 10) | (rn << 5) | rd;
++}
++// Register-offset LDR/STR: `base` holds size, V=0 and opc (e.g. 0xF8600800 = LDR X, 0xB8A00800 = LDRSW); S=1 scales by the size.
++constexpr uint32_t LdStReg(uint32_t base, uint8_t rt, uint8_t rn, uint8_t rm, uint8_t option, bool s) {
++  return base | (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(option) << 13) |
++         (static_cast<uint32_t>(s) << 12) | (rn << 5) | rt;
++}
++
++// Frontend IR of one instruction (no backend passes) with lazy TBI and the fold forced on or off.
++struct AddrFoldIr {
++  Arena arena;
++  x86_64::MachineIR machine_ir{&arena};
++  bool success = false;
++
++  AddrFoldIr(const uint32_t* code, int fold, int lazy_tbi) {
++    HeavyAddrFoldSetEnabledForTest(fold);
++    HeavyTbiLazySetEnabledForTest(lazy_tbi);
++    HeavyOptimizerFrontend frontend(&machine_ir, ToGuestAddr(code));
++    SemanticsPlayer sem_player(&frontend);
++    Decoder decoder(&sem_player);
++    frontend.StartInsn();
++    decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    success = frontend.success();
++    HeavyTbiLazySetEnabledForTest(-1);
++    HeavyAddrFoldSetEnabledForTest(-1);
++  }
++
++  [[nodiscard]] int Count(MachineOpcode opcode) const {
++    int n = 0;
++    for (const auto* bb : machine_ir.bb_list()) {
++      for (const auto* insn : bb->insn_list()) {
++        n += insn->opcode() == opcode ? 1 : 0;
++      }
++    }
++    return n;
++  }
++};
++
++// Runs `code` (one instruction) through the full heavy pipeline with the fold and lazy TBI forced.
++void RunAddrFold(ThreadState* state, const uint32_t* code, size_t code_size, int fold, int lazy_tbi) {
++  MachineCode machine_code;
++  HeavyAddrFoldSetEnabledForTest(fold);
++  HeavyTbiLazySetEnabledForTest(lazy_tbi);
++  auto result = HeavyOptimizeRegion(
++      ToGuestAddr(code), &machine_code, HeavyOptimizeParams{.max_number_of_instructions = 1});
++  HeavyTbiLazySetEnabledForTest(-1);
++  HeavyAddrFoldSetEnabledForTest(-1);
++  ASSERT_TRUE(std::get<1>(result));
++  state->cpu.insn_addr = ToGuestAddr(code);
++  TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + code_size + 4);
++  ScopedExecRegion exec(&machine_code);
++  TestingRunGeneratedCode(state, exec.get(), ToGuestAddr(code) + code_size);
++}
++
++}  // namespace
++
++// ldr x0, [x8, x9, lsl #3]: no LEA, one BaseIndexDisp load when the access is unmasked; the old LEA + BaseDisp load when
++// the switch is off, and also with the fold on when the address must be masked (lazy TBI off).
++TEST_F(Arm64HeavyOptimizerFrontendTest, AddrFoldLdrRegOffsetNoLea) {
++  static const uint32_t code[] = {LdrXregLsl3(0, 8, 9)};
++  AddrFoldIr on(code, 1, 1);
++  ASSERT_TRUE(on.success);
++  EXPECT_EQ(on.Count(kMachineOpLeaqRegMemBaseIndexDisp), 0);
++  EXPECT_EQ(on.Count(kMachineOpMovqRegMemBaseIndexDisp), 1);
++  EXPECT_EQ(on.Count(kMachineOpMovqRegMemBaseDisp) - AddrFoldIr(code, 0, 1).Count(kMachineOpMovqRegMemBaseDisp), -1);
++  AddrFoldIr off(code, 0, 1);
++  ASSERT_TRUE(off.success);
++  EXPECT_EQ(off.Count(kMachineOpLeaqRegMemBaseIndexDisp), 1);
++  EXPECT_EQ(off.Count(kMachineOpMovqRegMemBaseIndexDisp), 0);
++  AddrFoldIr masked(code, 1, 0);
++  ASSERT_TRUE(masked.success);
++  EXPECT_EQ(masked.Count(kMachineOpLeaqRegMemBaseIndexDisp), 1);
++  EXPECT_EQ(masked.Count(kMachineOpMovqRegMemBaseIndexDisp), 0);
++}
++
++// str x0, [x8, x9, lsl #3]: one BaseIndexDisp store, no LEA.
++TEST_F(Arm64HeavyOptimizerFrontendTest, AddrFoldStrRegOffsetNoLea) {
++  static const uint32_t code[] = {StrXregLsl3(0, 8, 9)};
++  AddrFoldIr on(code, 1, 1);
++  ASSERT_TRUE(on.success);
++  EXPECT_EQ(on.Count(kMachineOpLeaqRegMemBaseIndexDisp), 0);
++  EXPECT_EQ(on.Count(kMachineOpMovqMemBaseIndexDispReg), 1);
++}
++
++// add x8, x0, w1, sxtw #2: MOVSXD plus one LEA, no shift and no add.
++TEST_F(Arm64HeavyOptimizerFrontendTest, AddrFoldAddExtendedIsLea) {
++  static const uint32_t code[] = {AddExtX(8, 0, 1, /*SXTW=*/0b110, 2)};
++  AddrFoldIr on(code, 1, 1);
++  ASSERT_TRUE(on.success);
++  EXPECT_EQ(on.Count(kMachineOpMovsxlqRegReg), 1);
++  EXPECT_EQ(on.Count(kMachineOpLeaqRegMemBaseIndexDisp), 1);
++  EXPECT_EQ(on.Count(kMachineOpShlqRegImm), 0);
++  EXPECT_EQ(on.Count(kMachineOpAddqRegReg), 0);
++  AddrFoldIr off(code, 0, 1);
++  ASSERT_TRUE(off.success);
++  EXPECT_EQ(off.Count(kMachineOpLeaqRegMemBaseIndexDisp), 0);
++  EXPECT_EQ(off.Count(kMachineOpAddqRegReg), 1);
++}
++
++// Values: every extend of ADD (extended register), X and W targets, fold on and off, against a reference.
++TEST_F(Arm64HeavyOptimizerFrontendTest, AddrFoldAddExtendedValues) {
++  const uint64_t src1 = 0x8123456789ABCDEFULL;
++  const uint64_t src2 = 0xFEDCBA9876F4F388ULL;
++  for (bool is_64bit : {true, false}) {
++    for (uint8_t option = 0; option < 8; ++option) {
++      for (uint8_t shift = 0; shift <= 4; ++shift) {
++        uint64_t ext;
++        switch (option & 3) {
++          case 0:
++            ext = (option & 4) ? static_cast<uint64_t>(static_cast<int8_t>(src2)) : (src2 & 0xFF);
++            break;
++          case 1:
++            ext = (option & 4) ? static_cast<uint64_t>(static_cast<int16_t>(src2)) : (src2 & 0xFFFF);
++            break;
++          case 2:
++            ext = (option & 4) ? static_cast<uint64_t>(static_cast<int32_t>(src2)) : (src2 & 0xFFFFFFFFULL);
++            break;
++          default:
++            ext = src2;
++            break;
++        }
++        uint64_t expected = src1 + (ext << shift);
++        if (!is_64bit) {
++          expected &= 0xFFFFFFFFULL;
++        }
++        for (int fold : {0, 1}) {
++          SCOPED_TRACE(testing::Message() << "is_64bit=" << is_64bit << " option=" << int{option}
++                                          << " shift=" << int{shift} << " fold=" << fold);
++          static uint32_t code[1];
++          code[0] = is_64bit ? AddExtX(0, 1, 2, option, shift) : AddExtW(0, 1, 2, option, shift);
++          state_.cpu.x[0] = 0x5555555555555555ULL;
++          state_.cpu.x[1] = src1;
++          state_.cpu.x[2] = src2;
++          RunAddrFold(&state_, code, sizeof(code), fold, 1);
++          EXPECT_EQ(state_.cpu.x[0], expected);
++          EXPECT_EQ(state_.cpu.x[2], src2);
++        }
++      }
++    }
++  }
++}
++
++// Values: register-offset loads of every size and sign (X and W targets) and stores, all four extends, with the fold on.
++TEST_F(Arm64HeavyOptimizerFrontendTest, AddrFoldRegOffsetAccessValues) {
++  alignas(16) static uint8_t buf[256];
++  struct Form {
++    uint32_t base;
++    unsigned log2_size;
++    bool is_store;
++    int sign_bits;  // 0: zero-extend to 64; 32/64: sign-extend into a W/X target
++  };
++  const Form forms[] = {
++      {0xF8600800, 3, false, 0},  {0xB8600800, 2, false, 0},  {0xB8A00800, 2, false, 64},
++      {0x78600800, 1, false, 0},  {0x78A00800, 1, false, 64}, {0x78E00800, 1, false, 32},
++      {0x38600800, 0, false, 0},  {0x38A00800, 0, false, 64}, {0x38E00800, 0, false, 32},
++      {0xF8200800, 3, true, 0},   {0xB8200800, 2, true, 0},   {0x78200800, 1, true, 0},
++      {0x38200800, 0, true, 0},
++  };
++  for (const Form& form : forms) {
++    for (uint8_t option : {uint8_t{0b010}, uint8_t{0b011}, uint8_t{0b110}, uint8_t{0b111}}) {
++      for (bool s : {false, true}) {
++        for (int fold : {0, 1}) {
++          SCOPED_TRACE(testing::Message() << std::hex << "form=" << form.base << " option=" << int{option}
++                                          << " s=" << s << " fold=" << fold);
++          for (size_t i = 0; i < sizeof(buf); ++i) {
++            buf[i] = static_cast<uint8_t>(0x80 + i * 7);
++          }
++          const unsigned shift = s ? form.log2_size : 0;
++          // Index -2 elements from the middle of buf; for UXTW/LSL-forms use +3 (the W index of UXTW must stay positive).
++          const bool negative = option == 0b110 || option == 0b111;
++          const int64_t index = negative ? -2 : 3;
++          uint64_t index_reg = static_cast<uint64_t>(index);
++          if (option == 0b010 || option == 0b110) {
++            index_reg = (index_reg & 0xFFFFFFFFULL) | 0xABCD000000000000ULL;  // upper half ignored
++          }
++          uint8_t* const base = &buf[128];
++          uint8_t* const at = base + (index << shift);
++          static uint32_t code[1];
++          code[0] = LdStReg(form.base, 0, 1, 2, option, s);
++          state_.cpu.x[0] = form.is_store ? 0x0123456789ABCDEFULL : 0x5555555555555555ULL;
++          state_.cpu.x[1] = ToGuestAddr(base);
++          state_.cpu.x[2] = index_reg;
++          const size_t size = size_t{1} << form.log2_size;
++          uint64_t old = 0;
++          std::memcpy(&old, at, size);
++          RunAddrFold(&state_, code, sizeof(code), fold, 1);
++          if (form.is_store) {
++            uint64_t stored = 0;
++            std::memcpy(&stored, at, size);
++            const uint64_t mask = size == 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * size)) - 1;
++            EXPECT_EQ(stored, 0x0123456789ABCDEFULL & mask);
++            EXPECT_EQ(at[size], static_cast<uint8_t>(0x80 + (at + size - buf) * 7));
++          } else {
++            uint64_t expected = old;
++            if (form.sign_bits != 0 && size < 8) {
++              const unsigned bits = 8 * size;
++              expected = static_cast<uint64_t>(static_cast<int64_t>(old << (64 - bits)) >> (64 - bits));
++              if (form.sign_bits == 32) {
++                expected &= 0xFFFFFFFFULL;
++              }
++            }
++            EXPECT_EQ(state_.cpu.x[0], expected);
++          }
++          EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(base));
++          EXPECT_EQ(state_.cpu.x[2], index_reg);
++        }
++      }
++    }
++  }
++}
++
+ }  // namespace berberis
+-- 
+2.34.1
+

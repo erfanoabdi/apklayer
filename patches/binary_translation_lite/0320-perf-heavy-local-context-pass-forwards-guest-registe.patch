@@ -1,0 +1,307 @@
+From b63480281d85682a4beab55c8cb32d3c965e7da7 Mon Sep 17 00:00:00 2001
+From: r2 <r2@localhost>
+Date: Sat, 12 Dec 2026 07:37:54 +0100
+Subject: [PATCH 320/332] perf: heavy: local context pass forwards
+ guest-register mappings into single-predecessor blocks inside loops
+
+EligibleForGlobalOpt rejected every block in a loop or with a predecessor in
+one, so a loop body re-read the same guest slots block after block whenever
+the loop pass skipped the loop (calls, the flags slot, more than 12 offsets).
+A block with exactly one in-edge whose source comes before it in the RPO
+bb_list (not a back edge) is dominated by that source and optimized after it,
+so its end-of-block mappings hold on entry on every iteration: such a block
+now takes them, whatever its loop membership. Joins stay under the old rule;
+the reg-pressure gate (UpdateRegLastUse) and InvalidateMappingsForDefs are
+unchanged.
+
+Loop membership is now a bitmap by bb id (FindNonloopBitmap, the vector
+FindNonloopNodes already built) instead of a list walk per lookup; the
+output is the same.
+
+BERBERIS_HEAVY_GLOBAL_CTX_LOOPS=off (berberis.heavy_global_ctx_loops=off)
+keeps the old eligibility rule.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../x86_64/local_guest_context_optimizer.h    | 27 ++++++--
+ .../backend/x86_64/machine_ir_analysis.h      |  2 +
+ .../x86_64/local_guest_context_optimizer.cc   | 33 ++++++----
+ .../local_guest_context_optimizer_test.cc     | 66 +++++++++++++++++++
+ .../backend/x86_64/machine_ir_analysis.cc     | 15 +++--
+ 5 files changed, 123 insertions(+), 20 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+index 6ed95e67..5fa1c035 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+@@ -46,10 +46,25 @@ inline bool HeavyCtxSlotsEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (heavy-global-ctx-loops): a block with one in-edge whose source comes before it in reverse post order
++// (not a back edge) takes its predecessor's guest-register mappings also inside a loop; before, a block in a loop or with a
++// predecessor in one never did. BERBERIS_HEAVY_GLOBAL_CTX_LOOPS=off (berberis.heavy_global_ctx_loops=off) keeps the old rule.
++inline std::atomic<int> g_heavy_global_ctx_loops_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyGlobalCtxLoopsEnabled() {
++  const int override_value = g_heavy_global_ctx_loops_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_GLOBAL_CTX_LOOPS", "berberis.heavy_global_ctx_loops");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct OptimizeLocalParams {
+   size_t general_reg_limit = 13;
+   size_t simd_reg_limit = 13;
+   bool use_slot_list = HeavyCtxSlotsEnabled();  // apklayer patch (ctxslots)
++  bool forward_in_loops = HeavyGlobalCtxLoopsEnabled();  // apklayer patch (heavy-global-ctx-loops)
+ };
+ 
+ struct PredecessorReg {
+@@ -88,7 +103,9 @@ class LocalGuestContextOptimizer {
+         params_(params),
+         global_mappings_(machine_ir->arena()),
+         offsets_used_reservation_(machine_ir->arena()),
+-        slots_(machine_ir->arena()) {
++        slots_(machine_ir->arena()),
++        nonloop_(machine_ir->arena()),
++        rpo_pos_(machine_ir->arena()) {
+     params_.general_reg_limit =
+         machine_ir_->abi() == MachineIR::ABI::kOptimizedEnabled
+             ? (params_.general_reg_limit >= 6 ? params_.general_reg_limit - 6 : 0UL)
+@@ -123,14 +140,13 @@ class LocalGuestContextOptimizer {
+     // endregion
+   };
+ 
+-  bool EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes, MachineBasicBlock* bb);
++  bool EligibleForGlobalOpt(MachineBasicBlock* bb) const;
+   void InitMemRegMapFromPreds(MachineBasicBlock* bb);
+   void PopulateOffsetsUsed(MachineBasicBlock* bb, ArenaVector<uint32_t>& offsets);
+   std::optional<MachineReg> ReplaceGetAndUpdateMap(MachineBasicBlock* bb,
+                                                    const MachineInsnList::iterator insn_it);
+   void ReplacePutAndUpdateMap(MachineBasicBlock* bb, const MachineInsnList::iterator insn_it);
+-  void PrepareGlobalMappingsForSuccessors(MachineBasicBlock* bb,
+-                                          const MachineBasicBlockList& nonloop_nodes);
++  void PrepareGlobalMappingsForSuccessors(MachineBasicBlock* bb);
+   // Updates register lifetimes and mem_reg_map when a register's lifetime is extended.
+   void UpdateRegLastUse(MachineReg reg, size_t new_pos, uint32_t offset);
+   // region digitalis
+@@ -176,6 +192,9 @@ class LocalGuestContextOptimizer {
+   ArenaVector<uint32_t> offsets_used_reservation_;
+   ArenaVector<uint32_t> slots_;  // apklayer patch (ctxslots)
+   std::bitset<sizeof(CPUState)> listed_;
++  // apklayer patch (heavy-global-ctx-loops): by bb id, whether the block is in no loop, and its index in the RPO bb_list.
++  ArenaVector<bool> nonloop_;
++  ArenaVector<uint32_t> rpo_pos_;
+ };
+ 
+ void RemoveLocalGuestContextAccesses(x86_64::MachineIR* machine_ir,
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_analysis.h b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_analysis.h
+index 74e11ca9..2c501952 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_analysis.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_analysis.h
+@@ -106,6 +106,8 @@ LoopVector FindLoops(MachineIR* ir);
+ LoopTree BuildLoopTree(MachineIR* ir);
+ 
+ MachineBasicBlockList FindNonloopNodes(MachineIR* ir);
++// apklayer patch (heavy-global-ctx-loops): indexed by bb id, true for a block in no loop.
++ArenaVector<bool> FindNonloopBitmap(MachineIR* ir);
+ MachineBasicBlockList GetReversePostOrderBBList(MachineIR* ir);
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index 2b2cdf1b..27fa78ad 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -136,10 +136,15 @@ void LocalGuestContextOptimizer::InvalidateOverlappingSlots(const berberis::Mach
+ }
+ 
+ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+-  MachineBasicBlockList nonloop_nodes(machine_ir_->arena());
+   // We need reverse post order for global guest context optimization.
+   ReorderBasicBlocksInReversePostOrder(machine_ir_);
+-  nonloop_nodes = FindNonloopNodes(machine_ir_);
++  // apklayer patch (heavy-global-ctx-loops): a bitmap, not a list walked per lookup.
++  nonloop_ = FindNonloopBitmap(machine_ir_);
++  rpo_pos_.assign(machine_ir_->NumBasicBlocks(), UINT32_MAX);
++  uint32_t rpo_index = 0;
++  for (auto* bb : machine_ir_->bb_list()) {
++    rpo_pos_.at(bb->id()) = rpo_index++;
++  }
+ 
+   for (auto* bb : machine_ir_->bb_list()) {
+     ClearMappings();  // apklayer patch (ctxslots)
+@@ -194,18 +199,26 @@ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+       }
+     }
+ 
+-    PrepareGlobalMappingsForSuccessors(bb, nonloop_nodes);
++    PrepareGlobalMappingsForSuccessors(bb);
+   }
+ }
+ 
+-bool LocalGuestContextOptimizer::EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes,
+-                                                      MachineBasicBlock* bb) {
+-  if (!Contains(nonloop_nodes, bb)) {
++bool LocalGuestContextOptimizer::EligibleForGlobalOpt(MachineBasicBlock* bb) const {
++  // apklayer patch (heavy-global-ctx-loops): one in-edge from a block earlier in reverse post order is not a back edge,
++  // so its source dominates bb and is optimized first: its end-of-block mappings hold on entry to bb on every iteration.
++  // InitMemRegMapFromPreds takes only single-predecessor blocks; joins stay under the old rule.
++  if (params_.forward_in_loops && bb->in_edges().size() == 1) {
++    MachineBasicBlock* pred = bb->in_edges().front()->src();
++    if (rpo_pos_.at(pred->id()) < rpo_pos_.at(bb->id())) {
++      return true;
++    }
++  }
++  if (!nonloop_.at(bb->id())) {
+     return false;
+   }
+   for (auto in_edge : bb->in_edges()) {
+     MachineBasicBlock* pred = in_edge->src();
+-    if (!Contains(nonloop_nodes, pred)) {
++    if (!nonloop_.at(pred->id())) {
+       return false;
+     }
+   }
+@@ -341,9 +354,7 @@ void LocalGuestContextOptimizer::ReplacePutAndUpdateMap(MachineBasicBlock* bb,
+   // endregion
+ }
+ 
+-void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(
+-    MachineBasicBlock* bb,
+-    const MachineBasicBlockList& nonloop_nodes) {
++void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(MachineBasicBlock* bb) {
+   auto& offsets_used = offsets_used_reservation_;
+   auto& mem_reg_map = context_map_.mem_reg_map;
+   auto& reg_counter = context_map_.reg_counter;
+@@ -351,7 +362,7 @@ void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(
+   offsets_used.clear();
+   for (auto* edge : bb->out_edges()) {
+     // TODO(449996703): we should probably coalesce when there are two successors.
+-    if (EligibleForGlobalOpt(nonloop_nodes, edge->dst())) {
++    if (EligibleForGlobalOpt(edge->dst())) {
+       PopulateOffsetsUsed(edge->dst(), offsets_used);
+     }
+   }
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+index 6f1fc530..78f4a18f 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+@@ -17,6 +17,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <cstddef>
++#include <utility>
+ #include <variant>
+ 
+ #include "berberis/backend/x86_64/local_guest_context_optimizer.h"
+@@ -363,6 +364,71 @@ TEST(MachineIRLocalGuestContextOptimizer, EligibleForGlobalOpt) {
+   ASSERT_FALSE(mem_reg_map3.at(GetThreadStateRegOffset(1)).has_value());
+ }
+ 
++// apklayer patch (heavy-global-ctx-loops): bb0 -> bb1 (loop header) -> bb2 -> bb1, bb2 -> bb3. bb1 and bb2 read slot 0,
++// bb2 jumps back to bb1. Returns the opcodes of the first insns of bb1 and bb2 after the pass.
++std::pair<MachineOpcode, MachineOpcode> RunLoopBodyForwarding(bool forward_in_loops,
++                                                              MachineReg* bb1_reg,
++                                                              MachineReg* bb2_src) {
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  x86_64::MachineIRBuilder builder(&machine_ir);
++
++  auto bb0 = machine_ir.NewBasicBlock();
++  auto bb1 = machine_ir.NewBasicBlock();
++  auto bb2 = machine_ir.NewBasicBlock();
++  auto bb3 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb2);
++  machine_ir.AddEdge(bb2, bb1);
++  machine_ir.AddEdge(bb2, bb3);
++  auto reg1 = machine_ir.AllocVReg();
++  *bb1_reg = reg1;
++
++  builder.StartBasicBlock(bb0);
++  builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(0));
++  builder.Gen<Branch>(bb1);
++
++  builder.StartBasicBlock(bb1);
++  builder.GenGet(reg1, GetThreadStateRegOffset(0));
++  builder.Gen<Branch>(bb2);
++
++  builder.StartBasicBlock(bb2);
++  builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(0));
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb3, x86_64::kMachineRegFLAGS);
++
++  builder.StartBasicBlock(bb3);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  EXPECT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
++  x86_64::OptimizeLocalParams params{};
++  params.forward_in_loops = forward_in_loops;
++  x86_64::RemoveLocalGuestContextAccesses(&machine_ir, params);
++  EXPECT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
++
++  MachineInsn* first2 = bb2->insn_list().front();
++  *bb2_src = first2->NumRegOperands() > 1 ? first2->RegAt(1) : MachineReg();
++  if (forward_in_loops) {
++    EXPECT_TRUE(Contains(bb1->live_out(), reg1));
++    EXPECT_TRUE(Contains(bb2->live_in(), reg1));
++  }
++  return {bb1->insn_list().front()->opcode(), first2->opcode()};
++}
++
++TEST(MachineIRLocalGuestContextOptimizer, ForwardsIntoSinglePredecessorLoopBody) {
++  MachineReg bb1_reg;
++  MachineReg bb2_src;
++  auto [on1, on2] = RunLoopBodyForwarding(true, &bb1_reg, &bb2_src);
++  // The header has a back edge: its GET stays a load.
++  EXPECT_EQ(on1, kMachineOpMovqRegMemBaseDisp);
++  // bb2's only in-edge comes from the header: one GET for the two blocks.
++  EXPECT_EQ(on2, kMachineOpCopy);
++  EXPECT_EQ(bb2_src, bb1_reg);
++
++  auto [off1, off2] = RunLoopBodyForwarding(false, &bb1_reg, &bb2_src);
++  EXPECT_EQ(off1, kMachineOpMovqRegMemBaseDisp);
++  EXPECT_EQ(off2, kMachineOpMovqRegMemBaseDisp);
++}
++
+ TEST(MachineIRLocalGuestContextOptimizer, GlobalGuestContextOptimization) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/backend/x86_64/machine_ir_analysis.cc b/cpu_emulation/backend/x86_64/machine_ir_analysis.cc
+index 044b3e7c..bfd9062e 100644
+--- a/cpu_emulation/backend/x86_64/machine_ir_analysis.cc
++++ b/cpu_emulation/backend/x86_64/machine_ir_analysis.cc
+@@ -205,18 +205,23 @@ std::optional<EdgeRange> GetFirstRange(const ArenaVector<MachineEdge*>& back_edg
+ 
+ }  // namespace
+ 
+-MachineBasicBlockList FindNonloopNodes(MachineIR* ir) {
+-  MachineBasicBlockList ret(ir->arena());
++// apklayer patch (heavy-global-ctx-loops): the bitmap FindNonloopNodes builds, for O(1) membership tests.
++ArenaVector<bool> FindNonloopBitmap(MachineIR* ir) {
+   LoopVector loops = FindLoops(ir);
+-  ArenaVector<bool> is_in_loop(ir->NumBasicBlocks(), false, ir->arena());
++  ArenaVector<bool> is_nonloop(ir->NumBasicBlocks(), true, ir->arena());
+   for (auto* loop : loops) {
+     for (MachineBasicBlock* bb : *loop) {
+-      is_in_loop.at(bb->id()) = true;
++      is_nonloop.at(bb->id()) = false;
+     }
+   }
++  return is_nonloop;
++}
+ 
++MachineBasicBlockList FindNonloopNodes(MachineIR* ir) {
++  MachineBasicBlockList ret(ir->arena());
++  ArenaVector<bool> is_nonloop = FindNonloopBitmap(ir);
+   for (MachineBasicBlock* bb : ir->bb_list()) {
+-    if (!is_in_loop.at(bb->id())) {
++    if (is_nonloop.at(bb->id())) {
+       ret.push_back(bb);
+     }
+   }
+-- 
+2.34.1
+

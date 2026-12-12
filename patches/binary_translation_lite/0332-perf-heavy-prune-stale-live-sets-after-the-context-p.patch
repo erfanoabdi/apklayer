@@ -1,0 +1,309 @@
+From cac6e509af4a3c3b125eedaa6992ab18a0eab04f Mon Sep 17 00:00:00 2001
+From: r2int <r2int@localhost>
+Date: Sat, 12 Dec 2026 15:27:15 +0000
+Subject: [PATCH 332/332] perf: heavy: prune stale live sets after the context
+ passes, then remove the code they kept
+
+apklayer patch (heavy-live-prune). RenameVRegs writes each block's
+live_in/live_out once, before the guest-context passes. Those passes
+delete PUTs: the NZCV store a fused B.cond re-emits in both successors is
+overwritten by the next flag setter, a register PUT by the next write. The
+inter-block copy that fed a deleted PUT dies, but its source stays in the
+predecessor's live_out, and RemoveDeadCode trusts live_out, so it keeps the
+code that computes it: a LAHF+SETO per fused compare-and-branch (four per
+iteration of Digitalis branch, where lite has one), and the value held in
+a register across the edge. After the existing RemoveDeadCode,
+PruneLiveSetsAndRemoveDeadCode runs a fresh liveness analysis, drops the
+vregs no longer live from live_in/live_out (only shrinks them), and runs
+RemoveDeadCode again until nothing changes (at most 4 rounds).
+
+Switch: BERBERIS_HEAVY_LIVE_PRUNE=off (berberis.heavy_live_prune=off),
+also BERBERIS_HEAVY_SKIP=prune: the single RemoveDeadCode as before.
+Tests: prune_live_sets_test (a dead edge value and its def go, a used one
+stays), in the riscv64 and arm64 backend unit tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I539613d195374f0847de354755b0eecc0161ee8a
+---
+ cpu_emulation/backend/Android.bp              |  3 +
+ .../berberis/backend/x86_64/prune_live_sets.h | 55 +++++++++++++
+ cpu_emulation/backend/x86_64/code_gen.cc      |  3 +
+ .../backend/x86_64/prune_live_sets.cc         | 79 +++++++++++++++++++
+ .../backend/x86_64/prune_live_sets_test.cc    | 68 ++++++++++++++++
+ 5 files changed, 208 insertions(+)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/prune_live_sets.h
+ create mode 100644 cpu_emulation/backend/x86_64/prune_live_sets.cc
+ create mode 100644 cpu_emulation/backend/x86_64/prune_live_sets_test.cc
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index b0e95ee4..2b0ffecc 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -208,6 +208,7 @@ filegroup {
+         // region digitalis
+         "x86_64/place_blocks_before_branch_targets.cc",
+         "x86_64/sink_puts_into_recovery.cc",
++        "x86_64/prune_live_sets.cc",
+         "x86_64/remove_nop_reg_moves.cc",
+         "x86_64/use_lea_for_copied_adds.cc",
+         "x86_64/use_vex_three_operand_forms.cc",
+@@ -304,6 +305,7 @@ filegroup {
+         "x86_64/place_blocks_before_branch_targets_test.cc",
+         "x86_64/remove_nop_reg_moves_test.cc",
+         "x86_64/sink_puts_into_recovery_test.cc",
++        "x86_64/prune_live_sets_test.cc",
+         "x86_64/use_lea_for_copied_adds_test.cc",
+         "x86_64/use_vex_three_operand_forms_test.cc",
+         // endregion
+@@ -348,6 +350,7 @@ cc_test_library {
+         "x86_64/read_flags_optimizer_test.cc",
+         "x86_64/reg_lifetime_test.cc",
+         "x86_64/sink_puts_into_recovery_test.cc",
++        "x86_64/prune_live_sets_test.cc",
+     ],
+     cflags: [
+         "-DBERBERIS_GUEST_FRONTEND_EMITS_NON_SSA",
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/prune_live_sets.h b/cpu_emulation/backend/include/berberis/backend/x86_64/prune_live_sets.h
+new file mode 100644
+index 00000000..c535ab74
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/prune_live_sets.h
+@@ -0,0 +1,55 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_PRUNE_LIVE_SETS_H_
++#define BERBERIS_BACKEND_X86_64_PRUNE_LIVE_SETS_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstring>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (heavy-live-prune): RenameVRegs writes each block's live_in/live_out once, before the guest-context passes. Those
++// passes delete PUTs (the NZCV store a fused B.cond re-emits in both successors is overwritten by the next flag setter, a register
++// PUT by the next write), so the inter-block copy that fed the deleted PUT dies, but its source stays in the predecessor's live_out
++// and RemoveDeadCode, which trusts live_out, keeps what computes it: a LAHF+SETO per fused compare and branch, the value held in a
++// register across the edge. PruneLiveSetsAndRemoveDeadCode drops from live_in/live_out the vregs that are no longer live (only
++// shrinks them) and runs RemoveDeadCode again, until nothing changes. BERBERIS_HEAVY_LIVE_PRUNE=off (berberis.heavy_live_prune=off)
++// keeps the single RemoveDeadCode as before; so does BERBERIS_HEAVY_SKIP=prune.
++inline std::atomic<int> g_heavy_live_prune_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyLivePruneEnabled() {
++  const int override_value = g_heavy_live_prune_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_LIVE_PRUNE", "berberis.heavy_live_prune");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// Removes from every block's live_in and live_out the vregs a fresh liveness analysis finds dead there. Returns the number removed.
++size_t PruneLiveSets(MachineIR* machine_ir);
++
++// PruneLiveSets and RemoveDeadCode, repeated while instructions go (at most `max_rounds` rounds). Call after a RemoveDeadCode.
++void PruneLiveSetsAndRemoveDeadCode(MachineIR* machine_ir, int max_rounds = 4);
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_PRUNE_LIVE_SETS_H_
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index d972ade5..7a9656f6 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -40,6 +40,7 @@
+ #include "berberis/backend/x86_64/rename_copy_uses.h"
+ #include "berberis/backend/x86_64/rename_vregs.h"
+ #include "berberis/backend/x86_64/sink_puts_into_recovery.h"  // apklayer patch (heavy-put-sink)
++#include "berberis/backend/x86_64/prune_live_sets.h"  // apklayer patch (heavy-live-prune)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+@@ -147,6 +148,8 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+ #endif
+     // endregion
+     { heavy_phase::Scope phase(heavy_phase::kDce); if (!Skip(params, "dce")) RemoveDeadCode(machine_ir); }
++    // apklayer patch (heavy-live-prune): the passes above left live_in/live_out of deleted PUTs behind; drop them and their defs.
++    { heavy_phase::Scope phase(heavy_phase::kDce); if (!Skip(params, "dce") && !Skip(params, "prune") && HeavyLivePruneEnabled()) PruneLiveSetsAndRemoveDeadCode(machine_ir); }
+     { heavy_phase::Scope phase(heavy_phase::kFlags); if (!Skip(params, "flags")) OptimizeReadFlags(machine_ir); }
+     // region digitalis
+     if (host_platform::kHasAVX) {
+diff --git a/cpu_emulation/backend/x86_64/prune_live_sets.cc b/cpu_emulation/backend/x86_64/prune_live_sets.cc
+new file mode 100644
+index 00000000..9b5d958f
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/prune_live_sets.cc
+@@ -0,0 +1,79 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (heavy-live-prune): see prune_live_sets.h.
++
++#include "berberis/backend/x86_64/prune_live_sets.h"
++
++#include "berberis/backend/x86_64/liveness_analyzer.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_opt.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++size_t CountInsns(const MachineIR* machine_ir) {
++  size_t n = 0;
++  for (const auto* bb : machine_ir->bb_list()) n += bb->insn_list().size();
++  return n;
++}
++
++// Keeps the entries of `regs` for which `live` holds, in their order.
++template <typename Pred>
++size_t Filter(MachineRegVector* regs, Pred live) {
++  size_t kept = 0;
++  for (size_t i = 0; i < regs->size(); i++) {
++    const MachineReg reg = (*regs)[i];
++    if (!reg.IsVReg() || live(reg)) (*regs)[kept++] = reg;
++  }
++  const size_t removed = regs->size() - kept;
++  regs->resize(kept);
++  return removed;
++}
++
++}  // namespace
++
++size_t PruneLiveSets(MachineIR* machine_ir) {
++  LivenessAnalyzer liveness(machine_ir);
++  liveness.Run();
++  const auto num_vregs = static_cast<uint32_t>(machine_ir->NumVReg());
++  size_t removed = 0;
++  for (auto* bb : machine_ir->bb_list()) {
++    removed += Filter(&bb->live_in(), [&](MachineReg reg) {
++      return reg.GetVRegIndex() >= num_vregs || liveness.IsLiveIn(bb, reg);
++    });
++    removed += Filter(&bb->live_out(), [&](MachineReg reg) {
++      if (reg.GetVRegIndex() >= num_vregs) return true;
++      for (const auto* edge : bb->out_edges()) {
++        if (liveness.IsLiveIn(edge->dst(), reg)) return true;
++      }
++      return false;
++    });
++  }
++  return removed;
++}
++
++void PruneLiveSetsAndRemoveDeadCode(MachineIR* machine_ir, int max_rounds) {
++  for (int round = 0; round < max_rounds; round++) {
++    if (PruneLiveSets(machine_ir) == 0) return;
++    const size_t before = CountInsns(machine_ir);
++    RemoveDeadCode(machine_ir);
++    if (CountInsns(machine_ir) == before) return;
++  }
++}
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/prune_live_sets_test.cc b/cpu_emulation/backend/x86_64/prune_live_sets_test.cc
+new file mode 100644
+index 00000000..776dcd6d
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/prune_live_sets_test.cc
+@@ -0,0 +1,68 @@
++// apklayer patch (heavy-live-prune): tests of PruneLiveSets / PruneLiveSetsAndRemoveDeadCode.
++
++#include "gtest/gtest.h"
++
++#include "berberis/backend/x86_64/prune_live_sets.h"
++
++#include "berberis/backend/code_emitter.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/machine_ir_opt.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++namespace {
++
++// bb1 defines v and lists it live-out, bb2 lists it live-in. `use` makes bb2 store v.
++struct TwoBlocks {
++  explicit TwoBlocks(bool use) : ir(&arena), builder(&ir) {
++    bb1 = ir.NewBasicBlock();
++    bb2 = ir.NewBasicBlock();
++    ir.AddEdge(bb1, bb2);
++    v = ir.AllocVReg();
++    base = ir.AllocVReg();
++    builder.StartBasicBlock(bb1);
++    builder.Gen<x86_64::MovqRegImm>(v, 1);
++    builder.Gen<Branch>(bb2);
++    builder.StartBasicBlock(bb2);
++    if (use) builder.Gen<x86_64::MovqOpReg>({.base = base}, v);
++    builder.Gen<Jump>(kNullGuestAddr);
++    bb1->live_out().push_back(v);
++    bb2->live_in().push_back(v);
++    if (use) {
++      bb1->live_out().push_back(base);
++      bb2->live_in().push_back(base);
++    }
++  }
++  Arena arena;
++  x86_64::MachineIR ir;
++  x86_64::MachineIRBuilder builder;
++  MachineBasicBlock* bb1;
++  MachineBasicBlock* bb2;
++  MachineReg v;
++  MachineReg base;
++};
++
++TEST(MachineIRPruneLiveSets, DeadEdgeValueAndItsDefGo) {
++  TwoBlocks t(false);
++  x86_64::RemoveDeadCode(&t.ir);
++  EXPECT_EQ(t.bb1->insn_list().size(), 2u);  // the stale live_out keeps the def
++  x86_64::PruneLiveSetsAndRemoveDeadCode(&t.ir);
++  EXPECT_EQ(t.bb1->insn_list().size(), 1u);
++  EXPECT_TRUE(t.bb1->live_out().empty());
++  EXPECT_TRUE(t.bb2->live_in().empty());
++}
++
++TEST(MachineIRPruneLiveSets, UsedEdgeValueStays) {
++  TwoBlocks t(true);
++  x86_64::PruneLiveSetsAndRemoveDeadCode(&t.ir);
++  EXPECT_EQ(t.bb1->insn_list().size(), 2u);
++  EXPECT_EQ(t.bb1->live_out().size(), 2u);
++  EXPECT_EQ(t.bb2->live_in().size(), 2u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

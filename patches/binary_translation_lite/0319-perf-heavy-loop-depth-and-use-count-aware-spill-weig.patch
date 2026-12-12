@@ -1,0 +1,712 @@
+From fb4037b1c682b7ffa826965734aff71ba1617b86 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 07:43:33 +0100
+Subject: [PATCH 319/332] perf: heavy: loop-depth and use-count aware spill
+ weights, lazily allocated spill slot
+
+ComputeWeight counted one per range (input at the start, a def), so a lifetime
+with many accesses, or one used in a hot loop, weighed the same as a value that
+is only carried through, and loop-carried guest registers were the cheapest to
+evict. Each access now also adds 8^min(loop depth, 3) of its block, per reload
+(input) and per store (def), on top of the old terms. Loop depth comes from the
+natural loops of the DFS back edges, computed once per AllocRegs in the common
+allocator (ComputeLoopDepth): x86_64::FindLoops needs the x86_64 MachineIR and
+the allocator is architecture neutral. VRegLifetimeAnalysis tags each access
+with the weight of its block.
+
+SpillAndAssignHardReg allocated a new spill slot on every spill, also when it
+only evicted lifetimes split by an earlier spill, which keep their slot. It now
+allocates one only when an evicted lifetime has none (smaller frames, fewer
+disp32 rsp offsets).
+
+BERBERIS_HEAVY_SPILL_WEIGHT=off (berberis.heavy_spill_weight=off) restores the
+old weights and the slot per spill; tests use g_heavy_spill_weight_for_testing.
+
+Tests (reg_alloc_test, lifetime_test): the loop lifetime keeps its register
+(off: it is evicted), re-evicting a spilled lifetime adds no slot (frame 16 vs
+32 bytes), nested loop depths, and a register-hungry loop microbench: stack
+accesses left in the loop body 0 with the switch, 5 without. The old weight
+tests run with the switch off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/backend/common/lifetime.cc      |  15 +-
+ .../backend/common/lifetime_analysis.cc       |   5 +-
+ cpu_emulation/backend/common/lifetime_test.cc |  23 ++
+ cpu_emulation/backend/common/reg_alloc.cc     | 104 +++++++-
+ .../backend/common/reg_alloc_internal.h       |   8 +
+ .../backend/common/reg_alloc_test.cc          | 247 ++++++++++++++++++
+ .../berberis/backend/common/lifetime.h        |  31 ++-
+ .../backend/common/lifetime_analysis.h        |   5 +
+ 8 files changed, 431 insertions(+), 7 deletions(-)
+
+diff --git a/cpu_emulation/backend/common/lifetime.cc b/cpu_emulation/backend/common/lifetime.cc
+index 87dd645a..3a3bc936 100644
+--- a/cpu_emulation/backend/common/lifetime.cc
++++ b/cpu_emulation/backend/common/lifetime.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/backend/common/lifetime.h"
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <iterator>
+ #include <optional>
+ #include <string>
+@@ -130,7 +131,8 @@ void VRegLifetime::AppendAccess(const VRegAccess& access) {
+ }
+ 
+ int VRegLifetime::ComputeWeight() const {
+-  int weight = 0;
++  const bool count_accesses = HeavySpillWeight();
++  int64_t weight = 0;
+   for (const auto& range : range_list_) {
+     const auto& accesses = range.access_list();
+     if (accesses.empty()) {
+@@ -142,8 +144,17 @@ int VRegLifetime::ComputeWeight() const {
+     if (range.has_def()) {
+       ++weight;
+     }
++    if (count_accesses) {
++      // A spilled lifetime is split into one tiny lifetime per access: each input gets a reload,
++      // each def a store, executed as often as the access's block (weight = 8^loop depth).
++      for (const auto& access : accesses) {
++        weight += access.weight() * ((access.IsInput() ? 1 : 0) + (access.IsDef() ? 1 : 0));
++      }
++    }
+   }
+-  return weight;
++  // Keep the sum over all lifetimes of a hard register far below kInfiniteSpillWeight.
++  constexpr int64_t kMaxWeight = int64_t{1} << 24;
++  return static_cast<int>(std::min(weight, kMaxWeight));
+ }
+ 
+ std::string VRegLifetime::GetDebugString() const {
+diff --git a/cpu_emulation/backend/common/lifetime_analysis.cc b/cpu_emulation/backend/common/lifetime_analysis.cc
+index cc176f37..a129c7e2 100644
+--- a/cpu_emulation/backend/common/lifetime_analysis.cc
++++ b/cpu_emulation/backend/common/lifetime_analysis.cc
+@@ -94,7 +94,8 @@ void VRegLifetimeAnalysis::AddInsn(const MachineInsnListPosition& pos) {
+     if (!reg_kind.IsInput() && !reg_kind.IsDefEarlyClobber()) {
+       continue;
+     }
+-    AppendAccess(VRegAccess(pos, i, tick_, tick_ + (reg_kind.IsDef() ? 2 : 1)));
++    AppendAccess(
++        VRegAccess(pos, i, tick_, tick_ + (reg_kind.IsDef() ? 2 : 1), access_weight_));
+   }
+ 
+   // Walk def-only register operands.
+@@ -109,7 +110,7 @@ void VRegLifetimeAnalysis::AddInsn(const MachineInsnListPosition& pos) {
+       continue;
+     }
+ 
+-    AppendAccess(VRegAccess(pos, i, tick_ + 1, tick_ + 2));
++    AppendAccess(VRegAccess(pos, i, tick_ + 1, tick_ + 2, access_weight_));
+   }
+ 
+   TryLinkCoalescingCandidate(insn);
+diff --git a/cpu_emulation/backend/common/lifetime_test.cc b/cpu_emulation/backend/common/lifetime_test.cc
+index 59e49b3c..565926c5 100644
+--- a/cpu_emulation/backend/common/lifetime_test.cc
++++ b/cpu_emulation/backend/common/lifetime_test.cc
+@@ -263,7 +263,12 @@ TEST_F(VRegLifetimeTest, Merge) {
+               ElementsAre(MatchesLiveRange(0, 10), MatchesLiveRange(20, 30)));
+ 
+   // Check spill weight merged (1 from lifetime_ + 1 from other).
++  g_heavy_spill_weight_for_testing = 0;
+   EXPECT_EQ(lifetime_.ComputeWeight(), 2);
++  // heavy-spill-weight: plus one per def access.
++  g_heavy_spill_weight_for_testing = 1;
++  EXPECT_EQ(lifetime_.ComputeWeight(), 4);
++  g_heavy_spill_weight_for_testing = -1;
+ 
+   // Check coalescing candidates merged.
+   EXPECT_THAT(lifetime_.coalescing_candidates(), ElementsAre(&others_candidate));
+@@ -294,6 +299,8 @@ TEST_F(VRegLifetimeTest, Merge_InterleavedRanges) {
+ }
+ 
+ TEST_F(VRegLifetimeTest, ComputeWeight) {
++  // The old weights (heavy-spill-weight off); ComputeWeight_CountsAccesses has the new ones.
++  g_heavy_spill_weight_for_testing = 0;
+   // Empty lifetime
+   EXPECT_EQ(lifetime_.ComputeWeight(), 0);
+ 
+@@ -327,6 +334,22 @@ TEST_F(VRegLifetimeTest, ComputeWeight) {
+   // Weight contribution: 1.
+   // Lifetime total: 4 + 1 = 5.
+   EXPECT_EQ(lifetime_.ComputeWeight(), 5);
++  g_heavy_spill_weight_for_testing = -1;
++}
++
++TEST_F(VRegLifetimeTest, ComputeWeight_CountsAccesses) {
++  g_heavy_spill_weight_for_testing = 1;
++  EXPECT_EQ(lifetime_.ComputeWeight(), 0);
++  StartLiveRange(0);
++  lifetime_.AppendAccess(CreateAccess(0, 10));  // Def
++  // Old term 1 + one def.
++  EXPECT_EQ(lifetime_.ComputeWeight(), 2);
++  StartLiveRange(20);
++  lifetime_.AppendAccess(CreateAccess<true>(20, 30));  // Use
++  lifetime_.AppendAccess(CreateAccess<true>(30, 40));  // Use
++  // Old terms 1 + 1, plus def + two uses.
++  EXPECT_EQ(lifetime_.ComputeWeight(), 5);
++  g_heavy_spill_weight_for_testing = -1;
+ }
+ 
+ } // namespace
+diff --git a/cpu_emulation/backend/common/reg_alloc.cc b/cpu_emulation/backend/common/reg_alloc.cc
+index 95f3802e..bff3dcf6 100644
+--- a/cpu_emulation/backend/common/reg_alloc.cc
++++ b/cpu_emulation/backend/common/reg_alloc.cc
+@@ -63,12 +63,16 @@
+ 
+ #include "berberis/backend/common/reg_alloc.h"
+ 
++#include <algorithm>
++#include <cstdint>
+ #include <iterator>  // std::next()
++#include <utility>
+ 
+ #include "berberis/backend/common/lifetime.h"
+ #include "berberis/backend/common/lifetime_analysis.h"
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/base/arena_vector.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/tracing.h"
+ 
+@@ -209,6 +213,7 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
+     // If we only evict tiny lifetimes, we might not need new spill_slot!
+     // Allocate spill slot here when needed.
+     if (spill_lifetime->GetSpill() == -1) {
++      CHECK_NE(spill_slot, -1);
+       spill_lifetime->SetSpill(spill_slot);
+     }
+ 
+@@ -225,6 +230,15 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
+   lifetimes_.push_back(new_lifetime);
+ }
+ 
++bool HardRegAllocation::SpillsNeedSlot() const {
++  for (const auto& spill : spills_) {
++    if ((*spill.lifetime)->GetSpill() == -1) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ VRegLifetimeAllocator::VRegLifetimeAllocator(MachineIR* machine_ir, VRegLifetimeList* lifetimes)
+     : machine_ir_(machine_ir),
+       lifetimes_(lifetimes),
+@@ -247,7 +261,14 @@ bool VRegLifetimeAllocator::TryAssignHardReg(VRegLifetime* curr_lifetime, Machin
+ void VRegLifetimeAllocator::SpillAndAssignHardReg(MachineReg hard_reg,
+                                                   VRegLifetimeList::iterator curr) {
+   auto next = std::next(curr);
+-  allocations_[hard_reg.reg()].SpillAndAssign(&*curr, machine_ir_->AllocSpill(), lifetimes_, next);
++  HardRegAllocation& allocation = allocations_[hard_reg.reg()];
++  // apklayer patch (heavy-spill-weight): evicting only lifetimes that are already spilled needs no
++  // new slot (=off: a slot per spill, as before).
++  int spill_slot = -1;
++  if (!HeavySpillWeight() || allocation.SpillsNeedSlot()) {
++    spill_slot = machine_ir_->AllocSpill();
++  }
++  allocation.SpillAndAssign(&*curr, spill_slot, lifetimes_, next);
+   curr->set_hard_reg(hard_reg);
+   LOG_REG_ALLOC(".. to %s (after spill)\n", GetMachineHardRegDebugName(hard_reg));
+ }
+@@ -326,11 +347,92 @@ void CoalesceLifetimes(VRegLifetimeList* lifetimes) {
+   lifetimes->remove_if([](const VRegLifetime& lifetime) { return lifetime.IsEmpty(); });
+ }
+ 
++// Written here rather than taken from x86_64::FindLoops (machine_ir_analysis.cc), which needs the
++// x86_64 MachineIR: this allocator is architecture neutral. Same loops for reducible CFGs; an
++// irreducible one only gets less exact weights.
++ArenaVector<uint32_t> ComputeLoopDepth(const MachineIR* machine_ir) {
++  Arena* arena = machine_ir->arena();
++  const size_t num_bb = machine_ir->NumBasicBlocks();
++  ArenaVector<uint32_t> depth(num_bb, 0, arena);
++  if (machine_ir->bb_list().empty()) {
++    return depth;
++  }
++
++  // Iterative DFS from the entry; an edge to a block on the DFS stack is a back edge.
++  enum : uint8_t { kUnvisited, kOnStack, kDone };
++  ArenaVector<uint8_t> state(num_bb, kUnvisited, arena);
++  ArenaVector<std::pair<const MachineBasicBlock*, size_t>> stack(arena);
++  ArenaVector<const MachineEdge*> back_edges(arena);
++  const MachineBasicBlock* entry = machine_ir->bb_list().front();
++  state.at(entry->id()) = kOnStack;
++  stack.emplace_back(entry, 0);
++  while (!stack.empty()) {
++    const MachineBasicBlock* bb = stack.back().first;
++    size_t next = stack.back().second;
++    if (next < bb->out_edges().size()) {
++      stack.back().second = next + 1;
++      const MachineEdge* edge = bb->out_edges()[next];
++      const MachineBasicBlock* dst = edge->dst();
++      if (state.at(dst->id()) == kUnvisited) {
++        state.at(dst->id()) = kOnStack;
++        stack.emplace_back(dst, 0);
++      } else if (state.at(dst->id()) == kOnStack) {
++        back_edges.push_back(edge);
++      }
++    } else {
++      state.at(bb->id()) = kDone;
++      stack.pop_back();
++    }
++  }
++
++  // Natural loop of each header: the header plus every block reaching a back edge source
++  // backwards without passing the header. stamp[] marks the blocks of the current header.
++  std::sort(back_edges.begin(), back_edges.end(), [](const MachineEdge* a, const MachineEdge* b) {
++    return a->dst()->id() < b->dst()->id();
++  });
++  ArenaVector<size_t> stamp(num_bb, 0, arena);
++  ArenaVector<const MachineBasicBlock*> worklist(arena);
++  size_t loop_index = 0;
++  for (size_t i = 0; i < back_edges.size();) {
++    const MachineBasicBlock* header = back_edges[i]->dst();
++    ++loop_index;
++    stamp.at(header->id()) = loop_index;
++    ++depth.at(header->id());
++    for (; i < back_edges.size() && back_edges[i]->dst() == header; ++i) {
++      worklist.push_back(back_edges[i]->src());
++    }
++    while (!worklist.empty()) {
++      const MachineBasicBlock* bb = worklist.back();
++      worklist.pop_back();
++      if (stamp.at(bb->id()) == loop_index) {
++        continue;
++      }
++      stamp.at(bb->id()) = loop_index;
++      ++depth.at(bb->id());
++      for (const MachineEdge* in : bb->in_edges()) {
++        worklist.push_back(in->src());
++      }
++    }
++  }
++  return depth;
++}
++
+ void CollectLifetimes(const MachineIR* machine_ir, VRegLifetimeList* lifetimes) {
+   VRegLifetimeAnalysis lifetime_analysis(machine_ir->arena(), machine_ir->NumVReg(), lifetimes);
+ 
++  // apklayer patch (heavy-spill-weight): accesses in loops weigh 8^min(depth, 3).
++  const bool weigh_loops = HeavySpillWeight();
++  ArenaVector<uint32_t> depth(machine_ir->arena());
++  if (weigh_loops) {
++    depth = ComputeLoopDepth(machine_ir);
++  }
++
+   // Not 'const' because we need pointer to modifiable bb->insn_list().
+   for (auto* bb : machine_ir->bb_list()) {
++    if (weigh_loops) {
++      constexpr uint32_t kMaxWeightedDepth = 3;
++      lifetime_analysis.SetAccessWeight(1 << (3 * std::min(depth.at(bb->id()), kMaxWeightedDepth)));
++    }
+     for (const auto reg : bb->live_in()) {
+       lifetime_analysis.SetLiveIn(reg);
+     }
+diff --git a/cpu_emulation/backend/common/reg_alloc_internal.h b/cpu_emulation/backend/common/reg_alloc_internal.h
+index 8781e7e4..84525053 100644
+--- a/cpu_emulation/backend/common/reg_alloc_internal.h
++++ b/cpu_emulation/backend/common/reg_alloc_internal.h
+@@ -70,6 +70,10 @@ class HardRegAllocation {
+                       VRegLifetimeList* lifetimes,
+                       VRegLifetimeList::iterator pos);
+ 
++  // After ConsiderSpill: true if some lifetime to evict has no spill slot yet, so SpillAndAssign
++  // needs a new one (lifetimes split by an earlier spill keep theirs).
++  bool SpillsNeedSlot() const;
++
+  private:
+   // Arena for allocations.
+   Arena* arena_;
+@@ -91,6 +95,10 @@ class HardRegAllocation {
+   ArenaVector<VRegLifetimeSpill> spills_;
+ };
+ 
++// Loop depth of every basic block, indexed by bb id: the number of natural loops (one per DFS back
++// edge target, bodies of the back edges to the same header merged) containing the block.
++ArenaVector<uint32_t> ComputeLoopDepth(const MachineIR* machine_ir);
++
+ // Simple register allocator.
+ // Walk list of lifetimes sorted by begin and allocates in order.
+ // Modifies lifetimes that have been spilled and adds tiny lifetimes split
+diff --git a/cpu_emulation/backend/common/reg_alloc_test.cc b/cpu_emulation/backend/common/reg_alloc_test.cc
+index d22600e2..4d7f3b76 100644
+--- a/cpu_emulation/backend/common/reg_alloc_test.cc
++++ b/cpu_emulation/backend/common/reg_alloc_test.cc
+@@ -142,6 +142,38 @@ class MockMachineOneUse : public MachineInsn {
+   MachineRegKind reg_kinds_[1];
+ };
+ 
++class MockMachineOneDef : public MachineInsn {
++ public:
++  MockMachineOneDef(MachineReg reg, const MachineRegClass* rc)
++      : MachineInsn(static_cast<MachineOpcode>(0), 1, reg_kinds_, regs_, kMachineInsnDefault),
++        regs_{reg},
++        reg_kinds_{{rc, MachineRegKind::kDef}} {}
++
++  std::string GetDebugString() const override { return "mock_one_def"; }
++  void Emit(CodeEmitter*) const override {}
++
++ private:
++  friend MockMachineOneDef* NewInArena<MockMachineOneDef, const MockMachineOneDef&>(
++      Arena*, const MockMachineOneDef&);
++  MachineInsn* Clone(Arena* arena) const override {
++    return NewInArena<MockMachineOneDef>(arena, *this);
++  }
++  MachineInsnList Lower(Arena* arena) const override {
++    FATAL("Should not be called");
++    return MachineInsnList(arena);
++  }
++
++  MachineReg regs_[1];
++  MachineRegKind reg_kinds_[1];
++};
++
++// Sets the heavy-spill-weight switch for one test, restores the config afterwards.
++class ScopedSpillWeight {
++ public:
++  explicit ScopedSpillWeight(bool on) { g_heavy_spill_weight_for_testing = on ? 1 : 0; }
++  ~ScopedSpillWeight() { g_heavy_spill_weight_for_testing = -1; }
++};
++
+ class RegAllocTest : public ::testing::Test {
+  protected:
+   RegAllocTest() : machine_ir_(&arena_, 0, 0), bb_(machine_ir_.NewBasicBlock()) {}
+@@ -160,6 +192,32 @@ class RegAllocTest : public ::testing::Test {
+     return CreateLifetimeImpl(vreg_index, reg_class, begin, begin + 2, end - 2, end);
+   }
+ 
++  // Appends one access of 'vreg' as a new copy insn: index 0 (def) or 1 (use).
++  void AppendCopyAccess(VRegLifetime* lifetime,
++                        int vreg_index,
++                        bool is_def,
++                        int begin,
++                        int weight = 1,
++                        const MachineRegClass* reg_class = &kGPRRegClass) {
++    MachineReg vreg = MachineReg::CreateVRegFromIndex(vreg_index);
++    auto* insn = machine_ir_.NewInsn<MockMachineInsn>(vreg, reg_class);
++    bb_->insn_list().push_back(insn);
++    MachineInsnListPosition pos(&bb_->insn_list(), std::prev(bb_->insn_list().end()));
++    lifetime->AppendAccess(VRegAccess(pos, is_def ? 0 : 1, begin, begin + 1, weight));
++  }
++
++  // Def at 'begin', use at 'end - 1', both with 'weight'.
++  VRegLifetime* CreateWeightedLifetime(int vreg_index,
++                                       int begin,
++                                       int end,
++                                       int weight,
++                                       const MachineRegClass* reg_class = &kGPRRegClass) {
++    auto* lifetime = NewInArena<VRegLifetime>(&arena_, &arena_, begin);
++    AppendCopyAccess(lifetime, vreg_index, true, begin, weight, reg_class);
++    AppendCopyAccess(lifetime, vreg_index, false, end - 1, weight, reg_class);
++    return lifetime;
++  }
++
+   VRegLifetime* CreateLifetimeWithAccess(int vreg_index,
+                                          int access_begin,
+                                          int access_end,
+@@ -677,6 +735,195 @@ TEST_F(RegAllocTest, CoalesceLifetimes_SameRegsDifferentClasses) {
+   EXPECT_THAT(lifetime_list, ElementsAre(MatchesLifetime(10, 30)));
+ }
+ 
++TEST_F(RegAllocTest, ComputeWeight_CountsAccessesByLoopWeight) {
++  VRegLifetime* loop = CreateWeightedLifetime(0, 10, 20, 64);
++  VRegLifetime* straight = CreateWeightedLifetime(1, 10, 20, 1);
++  {
++    ScopedSpillWeight on(true);
++    // Old term (one def range) + def + use.
++    EXPECT_EQ(loop->ComputeWeight(), 1 + 64 + 64);
++    EXPECT_EQ(straight->ComputeWeight(), 1 + 1 + 1);
++  }
++  {
++    ScopedSpillWeight off(false);
++    EXPECT_EQ(loop->ComputeWeight(), 1);
++    EXPECT_EQ(straight->ComputeWeight(), 1);
++  }
++}
++
++// Two lifetimes hold both registers, a third needs one. The one used in a loop keeps its register;
++// with the switch off both weigh the same and the first register (the loop lifetime's) is taken.
++TEST_F(RegAllocTest, VRegLifetimeAllocator_LoopLifetimeKeepsRegister) {
++  for (bool on : {true, false}) {
++    ScopedSpillWeight scoped(on);
++    // In loop, gets R1.
++    VRegLifetimeList lifetime_list({*CreateWeightedLifetime(0, 10, 40, 64),
++                                    // Outside loops, gets R2.
++                                    *CreateWeightedLifetime(1, 12, 40, 1),
++                                    // Needs a register while both are live.
++                                    *CreateWeightedLifetime(2, 20, 30, 1)},
++                                   &arena_);
++    VRegLifetimeAllocator allocator(&machine_ir_, &lifetime_list);
++    allocator.Allocate();
++
++    auto it = lifetime_list.begin();
++    const VRegLifetime& loop = *it++;
++    const VRegLifetime& straight = *it++;
++    EXPECT_EQ(loop.hard_reg(), MachineReg{1}) << on;
++    if (on) {
++      EXPECT_EQ(loop.GetSpill(), -1);
++      EXPECT_NE(straight.GetSpill(), -1);
++    } else {
++      EXPECT_NE(loop.GetSpill(), -1);
++      EXPECT_EQ(straight.GetSpill(), -1);
++    }
++  }
++}
++
++// X (two live ranges) is evicted by a narrow lifetime N1; its second range becomes Y, already
++// spilled. Y gets R1 and is evicted again by N2: that needs no new spill slot.
++TEST_F(RegAllocTest, VRegLifetimeAllocator_ReevictingSpilledLifetimeKeepsSlots) {
++  for (bool on : {true, false}) {
++    ScopedSpillWeight scoped(on);
++    Arena arena;
++    MachineIR machine_ir(&arena, 0, 0);
++    // Use this test's IR for the insns.
++    MachineBasicBlock* bb = machine_ir.NewBasicBlock();
++    auto access = [&](VRegLifetime* lifetime, int vreg_index, bool is_def, int begin,
++                      const MachineRegClass* reg_class) {
++      MachineReg vreg = MachineReg::CreateVRegFromIndex(vreg_index);
++      bb->insn_list().push_back(machine_ir.NewInsn<MockMachineInsn>(vreg, reg_class));
++      MachineInsnListPosition pos(&bb->insn_list(), std::prev(bb->insn_list().end()));
++      lifetime->AppendAccess(VRegAccess(pos, is_def ? 0 : 1, begin, begin + 1));
++    };
++
++    VRegLifetime x(&arena, 10);
++    access(&x, 0, true, 10, &kGPRRegClass);
++    access(&x, 0, false, 27, &kGPRRegClass);
++    access(&x, 0, true, 30, &kGPRRegClass);  // Write-only after a gap: second range.
++    access(&x, 0, false, 49, &kGPRRegClass);
++    ASSERT_EQ(x.GetLiveRangesForTesting().size(), 2u);
++    VRegLifetime n1(&arena, 20);
++    access(&n1, 1, true, 20, &kNarrowRegClass);
++    access(&n1, 1, false, 28, &kNarrowRegClass);
++    VRegLifetime n2(&arena, 40);
++    access(&n2, 2, true, 40, &kNarrowRegClass);
++    access(&n2, 2, false, 44, &kNarrowRegClass);
++
++    VRegLifetimeList lifetime_list({x, n1, n2}, &arena);
++    VRegLifetimeAllocator allocator(&machine_ir, &lifetime_list);
++    allocator.Allocate();
++
++    // Both evictions happened.
++    int spilled = 0;
++    for (const auto& lifetime : lifetime_list) {
++      if (lifetime.GetSpill() != -1) {
++        ++spilled;
++      }
++    }
++    EXPECT_GE(spilled, 3) << on;
++    // One slot with the switch, one per spill without.
++    EXPECT_EQ(machine_ir.FrameSize(), on ? 16u : 32u);
++  }
++}
++
++TEST(RegAllocLoopDepth, NestedLoops) {
++  Arena arena;
++  MachineIR machine_ir(&arena, 0, 0);
++  // bb0 -> bb1 -> bb2 -> bb3 -> bb4; bb2 -> bb2 (inner), bb3 -> bb1 (outer).
++  MachineBasicBlock* bbs[5];
++  for (auto*& bb : bbs) {
++    bb = machine_ir.NewBasicBlock();
++    machine_ir.bb_list().push_back(bb);
++  }
++  auto edge = [&](int src, int dst) {
++    auto* e = NewInArena<MachineEdge>(&arena, &arena, bbs[src], bbs[dst]);
++    bbs[src]->out_edges().push_back(e);
++    bbs[dst]->in_edges().push_back(e);
++  };
++  edge(0, 1);
++  edge(1, 2);
++  edge(2, 2);
++  edge(2, 3);
++  edge(3, 1);
++  edge(3, 4);
++
++  auto depth = ComputeLoopDepth(&machine_ir);
++  EXPECT_THAT(depth, ElementsAre(0u, 1u, 2u, 1u, 0u));
++}
++
++// Microbench of a register-hungry loop: more live values than registers (2 here, the mock class),
++// one of them used only after the loop. Counts the stack accesses (spill/reload copies) the
++// allocator leaves in the loop body, with the switch on and off.
++int StackAccessesInLoopBody(bool on) {
++  ScopedSpillWeight scoped(on);
++  Arena arena;
++  MachineIR machine_ir(&arena, 0, 0);
++  MachineBasicBlock* entry = machine_ir.NewBasicBlock();
++  MachineBasicBlock* loop = machine_ir.NewBasicBlock();
++  MachineBasicBlock* exit = machine_ir.NewBasicBlock();
++  for (auto* bb : {entry, loop, exit}) {
++    machine_ir.bb_list().push_back(bb);
++  }
++  auto edge = [&](MachineBasicBlock* src, MachineBasicBlock* dst) {
++    auto* e = NewInArena<MachineEdge>(&arena, &arena, src, dst);
++    src->out_edges().push_back(e);
++    dst->in_edges().push_back(e);
++  };
++  edge(entry, loop);
++  edge(loop, loop);
++  edge(loop, exit);
++
++  MachineReg in_loop = machine_ir.AllocVReg();
++  MachineReg after_loop = machine_ir.AllocVReg();
++  MachineReg temp = machine_ir.AllocVReg();
++  auto def = [&](MachineBasicBlock* bb, MachineReg reg) {
++    bb->insn_list().push_back(machine_ir.NewInsn<MockMachineOneDef>(reg, &kGPRRegClass));
++  };
++  auto use = [&](MachineBasicBlock* bb, MachineReg reg) {
++    bb->insn_list().push_back(machine_ir.NewInsn<MockMachineOneUse>(reg, &kGPRRegClass));
++  };
++  // Defined first, so it gets the first register: without the switch the tie evicts it.
++  def(entry, in_loop);
++  def(entry, after_loop);
++  entry->live_out().push_back(in_loop);
++  entry->live_out().push_back(after_loop);
++
++  loop->live_in().push_back(in_loop);
++  loop->live_in().push_back(after_loop);
++  use(loop, in_loop);
++  def(loop, temp);
++  use(loop, in_loop);
++  use(loop, temp);
++  use(loop, in_loop);
++  loop->live_out().push_back(in_loop);
++  loop->live_out().push_back(after_loop);
++
++  exit->live_in().push_back(after_loop);
++  use(exit, after_loop);
++
++  AllocRegs(&machine_ir);
++
++  int stack_accesses = 0;
++  for (const MachineInsn* insn : loop->insn_list()) {
++    for (int i = 0; i < insn->NumRegOperands(); ++i) {
++      if (insn->RegAt(i).IsSpilledReg()) {
++        ++stack_accesses;
++      }
++    }
++  }
++  return stack_accesses;
++}
++
++TEST(RegAllocMicrobench, RegisterHungryLoop) {
++  int on = StackAccessesInLoopBody(true);
++  int off = StackAccessesInLoopBody(false);
++  RecordProperty("stack_accesses_in_loop_on", on);
++  RecordProperty("stack_accesses_in_loop_off", off);
++  EXPECT_EQ(on, 0);
++  EXPECT_GT(off, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+index d7ec81f0..ccba3ba1 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+@@ -17,24 +17,47 @@
+ #ifndef BERBERIS_BACKEND_COMMON_LIFETIME_H_
+ #define BERBERIS_BACKEND_COMMON_LIFETIME_H_
+ 
++#include <atomic>
++#include <cstring>
+ #include <string>
+ 
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_list.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/stringprintf.h"
+ 
+ #include "berberis/backend/common/machine_ir.h"
+ 
+ namespace berberis {
+ 
++// apklayer patch (heavy-spill-weight): spill weights count every access, scaled by 8^min(loop
++// depth, 3) of its basic block, on top of the old per-range terms, and a spill slot is allocated
++// only when an evicted lifetime has none yet. BERBERIS_HEAVY_SPILL_WEIGHT=off
++// (berberis.heavy_spill_weight=off) restores the old weights and the slot per spill.
++// Tests set g_heavy_spill_weight_for_testing to 0/1 (-1 = use the config).
++inline std::atomic<int> g_heavy_spill_weight_for_testing{-1};
++
++inline bool HeavySpillWeight() {
++  int forced = g_heavy_spill_weight_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_SPILL_WEIGHT", "berberis.heavy_spill_weight");
++    const char* v = config.get();
++    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++  }();
++  return on;
++}
++
+ // One use of virtual register.
+ // TODO(b/232598137): should probably go inside machine IR?
+ // Or make it internal in VRegLifetime?
+ class VRegAccess {
+  public:
+-  VRegAccess(const MachineInsnListPosition& pos, int index, int begin, int end)
+-      : pos_(pos), index_(index), begin_(begin), end_(end) {}
++  VRegAccess(const MachineInsnListPosition& pos, int index, int begin, int end, int weight = 1)
++      : pos_(pos), index_(index), begin_(begin), end_(end), weight_(weight) {}
+ 
+   MachineReg GetVReg() const { return pos_.insn()->RegAt(index_); }
+ 
+@@ -65,6 +88,9 @@ class VRegAccess {
+ 
+   bool IsDef() const { return pos_.insn()->RegKindAt(index_).IsDef(); }
+ 
++  // Cost of one reload or spill at this access: 8^min(loop depth, 3) of its basic block.
++  int weight() const { return weight_; }
++
+  private:
+   // Insn to rewrite and spill/reload insert position.
+   MachineInsnListPosition pos_;
+@@ -73,6 +99,7 @@ class VRegAccess {
+   // Range for interference test.
+   int begin_;
+   int end_;
++  int weight_;
+ };
+ 
+ using VRegAccessList = ArenaList<VRegAccess>;
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/lifetime_analysis.h b/cpu_emulation/backend/include/berberis/backend/common/lifetime_analysis.h
+index b4665d69..3b798273 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/lifetime_analysis.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/lifetime_analysis.h
+@@ -33,6 +33,7 @@ class VRegLifetimeAnalysis {
+         lifetimes_(lifetimes),
+         tick_(0),
+         bb_tick_(0),
++        access_weight_(1),
+         vreg_lifetimes_(num_vreg, nullptr, arena) {}
+ 
+   void AddInsn(const MachineInsnListPosition& pos);
+@@ -62,6 +63,9 @@ class VRegLifetimeAnalysis {
+     return GetVRegLifetime(r, begin, is_input);
+   }
+ 
++  // Weight given to the accesses of the following insns (the loop-depth factor of their block).
++  void SetAccessWeight(int weight) { access_weight_ = weight; }
++
+   void SetClockForTesting(int time) { tick_ = time; }
+   void TickForTesting() { tick_++; }
+ 
+@@ -79,6 +83,7 @@ class VRegLifetimeAnalysis {
+   VRegLifetimeList* lifetimes_;
+   int tick_;
+   int bb_tick_;
++  int access_weight_;
+   // Map vreg index -> lifetime.
+   ArenaVector<VRegLifetime*> vreg_lifetimes_;
+ };
+-- 
+2.34.1
+

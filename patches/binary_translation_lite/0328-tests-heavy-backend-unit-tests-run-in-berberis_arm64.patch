@@ -1,0 +1,89 @@
+From 82647577e9c81f1724da04b74382e9305d0cf31f Mon Sep 17 00:00:00 2001
+From: r2int <r2int@localhost>
+Date: Sat, 12 Dec 2026 15:02:43 +0000
+Subject: [PATCH 328/332] tests: heavy backend unit tests run in
+ berberis_arm64_host_tests
+
+apklayer patch (0328). The backend unit tests touched by the heavy-tier
+rounds (sparse tables 0312, round 2 backend hygiene, spill weights,
+context forwarding into loop bodies, loop alignment, PUT sinking) were
+compiled only into libberberis_backend_riscv64_to_x86_64_unit_tests,
+which the arm64 host suite never runs. New test library
+libberberis_backend_arm64_to_x86_64_unit_tests with that subset (and the
+shared MachineIR test corpus it needs), compiled with the arm64 backend
+flags, linked into berberis_arm64_host_tests (as 0291 did for the
+translation cache). RISK: none (tests only).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I8d089c615de967b9a231702214b61884c9b4e683
+---
+ Android.bp                       |  1 +
+ cpu_emulation/backend/Android.bp | 40 ++++++++++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/Android.bp b/Android.bp
+index b3487879..812b61e7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -446,6 +446,7 @@ cc_test_host {
+                 "libberberis_interpreter_arm64_unit_tests",
+                 "libberberis_runtime_arm64_unit_tests",
+                 "libberberis_runtime_primitives_arm64_cache_unit_tests",  // apklayer patch (0291)
++                "libberberis_backend_arm64_to_x86_64_unit_tests",  // apklayer patch (0328)
+                 // Guest-ABI argument marshalling and trampoline generation:
+                 // the riscv64 twin has always been in its host suite, the
+                 // arm64 one was defined but linked into nothing, so these
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index d7a4a6c2..b0e95ee4 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -328,6 +328,46 @@ cc_defaults {
+     // ],
+ }
+ 
++// region digitalis
++// apklayer patch (0328): the backend unit tests of the heavy-tier rounds (sparse tables, spill weights, context forwarding into loop
++// bodies, loop alignment, PUT sinking) were only in the riscv64 backend unit tests; this subset also runs in berberis_arm64_host_tests,
++// compiled with the arm64 backend's flags.
++cc_test_library {
++    name: "libberberis_backend_arm64_to_x86_64_unit_tests",
++    defaults: ["berberis_guest_agnostic_defaults_64"],
++    host_supported: true,
++    srcs: [
++        "common/lifetime_test.cc",
++        "common/reg_alloc_test.cc",
++        "x86_64/cond_branch_emit_test.cc",
++        "x86_64/insn_folding_test.cc",
++        "x86_64/local_guest_context_optimizer_test.cc",
++        "x86_64/machine_ir_check_test.cc",
++        "x86_64/machine_ir_test_corpus.cc",
++        "x86_64/place_blocks_before_branch_targets_test.cc",
++        "x86_64/read_flags_optimizer_test.cc",
++        "x86_64/reg_lifetime_test.cc",
++        "x86_64/sink_puts_into_recovery_test.cc",
++    ],
++    cflags: [
++        "-DBERBERIS_GUEST_FRONTEND_EMITS_NON_SSA",
++        "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
++    ],
++    header_libs: [
++        "berberis_test_utils_headers",
++        "libberberis_backend_headers_arm64_to_x86_64",
++        "libberberis_backend_testing_x86_64_headers",
++        "libberberis_code_gen_lib_headers",
++        "libberberis_guest_state_arm64_headers",
++        "libberberis_guest_state_headers",
++    ],
++    static_libs: ["libgmock"],
++    shared: {
++        enabled: false,
++    },
++}
++// endregion
++
+ cc_test_library {
+     name: "libberberis_backend_riscv64_to_x86_64_unit_tests",
+     defaults: [
+-- 
+2.34.1
+

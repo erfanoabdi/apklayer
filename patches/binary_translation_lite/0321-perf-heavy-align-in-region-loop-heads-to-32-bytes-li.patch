@@ -1,0 +1,289 @@
+From 26a00f47301f6afe1d9c9211afe3cb8522d26e4b Mon Sep 17 00:00:00 2001
+From: r2 <r2@localhost>
+Date: Sat, 12 Dec 2026 07:38:55 +0100
+Subject: [PATCH 321/332] perf: heavy: align in-region loop heads to 32 bytes
+ like lite 0124
+
+MachineIR::Emit marks every block that a Branch/CondBranch of a block at
+or after it in bb_list order targets (an in-region back edge) and pads in
+front of it to a 32 byte boundary with AlignPad: at most
+kPlacementMaxLoopHeadPad bytes when the previous block can run into the
+pad, up to 31 when it always jumps away (the pad is never executed). The
+MachineCode gets RequireAlign32, so CodePool::Add (the heavy install
+path, hot pool) keeps the 32 byte offset when it packs. Heavy code does
+not use the jump relaxation, so the offsets are final.
+
+Switch: BERBERIS_HEAVY_LOOP_ALIGN=off (berberis.heavy_loop_align=off), or
+code_placement noalign, restores the old layout.
+Test: HeavyLoopAlignTest in cond_branch_emit_test.cc.
+---
+ .../backend/x86_64/heavy_loop_align.h         | 50 ++++++++++++
+ cpu_emulation/backend/x86_64/code_emit.cc     | 76 +++++++++++++++++++
+ .../backend/x86_64/cond_branch_emit_test.cc   | 74 ++++++++++++++++++
+ 3 files changed, 200 insertions(+)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/heavy_loop_align.h
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_loop_align.h b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_loop_align.h
+new file mode 100644
+index 00000000..b5193281
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_loop_align.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_HEAVY_LOOP_ALIGN_H_
++#define BERBERIS_BACKEND_X86_64_HEAVY_LOOP_ALIGN_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/runtime_primitives/code_placement.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (heavy-loop-align): MachineIR::Emit starts every in-region loop head (the target of
++// a back edge in bb_list order) on a 32 byte boundary, as lite does since 0124. Padding only.
++// BERBERIS_HEAVY_LOOP_ALIGN=off (berberis.heavy_loop_align=off) or code_placement `noalign` restore
++// the old layout. Tests set g_heavy_loop_align_for_testing to 0/1 (-1 = use the config).
++inline std::atomic<int> g_heavy_loop_align_for_testing{-1};
++
++inline bool HeavyLoopAlign() {
++  int forced = g_heavy_loop_align_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_LOOP_ALIGN", "berberis.heavy_loop_align");
++    const char* v = config.get();
++    const bool knob = v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++    return knob && GetCodePlacement().align;
++  }();
++  return on;
++}
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_HEAVY_LOOP_ALIGN_H_
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 621ace3a..7103ab0e 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -16,16 +16,19 @@
+ 
+ #include "berberis/backend/x86_64/code_emit.h"
+ 
++#include <cstdint>
+ #include <iterator>  // std::next
+ #include <utility>
+ 
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/backend/code_emitter.h"
++#include "berberis/backend/x86_64/heavy_loop_align.h"  // apklayer patch (heavy-loop-align)
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/logging.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/code_placement.h"  // apklayer patch (heavy-loop-align): kPlacementLoopHeadAlign
+ #include "berberis/runtime_primitives/host_code.h"  // AsHostCode
+ 
+ namespace berberis {
+@@ -330,13 +333,86 @@ void Copy::Emit(CodeEmitter* as) const {
+   x86_64::EmitCopy(as, dst, src, size);
+ }
+ 
++namespace {
++
++// apklayer patch (heavy-loop-align): marks the loop heads of the layout: blocks that a Branch or
++// CondBranch of a block at or after them in bb_list order targets (an in-region back edge).
++// Returns whether there is one.
++bool FindLoopHeads(const MachineIR* ir, ArenaVector<uint8_t>* loop_head) {
++  ArenaVector<uint32_t> pos(ir->NumBasicBlocks(), UINT32_MAX, ir->arena());
++  uint32_t i = 0;
++  for (const auto* bb : ir->bb_list()) {
++    pos[bb->id()] = i++;
++  }
++  bool any = false;
++  for (const auto* bb : ir->bb_list()) {
++    if (bb->insn_list().empty()) {
++      continue;
++    }
++    auto note = [&](const MachineBasicBlock* target) {
++      if (target != nullptr && pos[target->id()] <= pos[bb->id()]) {
++        (*loop_head)[target->id()] = 1;
++        any = true;
++      }
++    };
++    const MachineInsn* last = bb->insn_list().back();
++    if (last->opcode() == kMachineOpBranch) {
++      note(static_cast<const Branch*>(last)->then_bb());
++    } else if (last->opcode() == kMachineOpCondBranch) {
++      note(static_cast<const CondBranch*>(last)->then_bb());
++      note(static_cast<const CondBranch*>(last)->else_bb());
++    }
++  }
++  return any;
++}
++
++// apklayer patch (heavy-loop-align): whether `prev`, laid out right before `bb`, may run into it
++// (so a pad in front of `bb` is executed). Branch and CondBranch emit no jump only to the next block.
++bool MayFallInto(const MachineBasicBlock* prev, const MachineBasicBlock* bb) {
++  if (prev == nullptr || prev->insn_list().empty()) {
++    return true;
++  }
++  const MachineInsn* last = prev->insn_list().back();
++  switch (last->opcode()) {
++    case kMachineOpJump:
++    case kMachineOpIndirectJump:
++      return false;
++    case kMachineOpBranch:
++      return static_cast<const Branch*>(last)->then_bb() == bb;
++    case kMachineOpCondBranch:
++      return static_cast<const CondBranch*>(last)->then_bb() == bb ||
++             static_cast<const CondBranch*>(last)->else_bb() == bb;
++    default:
++      return true;
++  }
++}
++
++}  // namespace
++
+ bool MachineIR::Emit(CodeEmitter* as) const {
+   EmitAllocStackFrame(as, as->frame_size());
+   ArenaVector<std::pair<CodeEmitter::Label*, GuestAddr>> recovery_labels(arena());
+   bool contains_calls = false;
+ 
++  // apklayer patch (heavy-loop-align): loop heads start on a 32 byte boundary (as lite's EmitLoopHead
++  // since 0124). A pad that the previous block runs through is at most kPlacementMaxLoopHeadPad bytes;
++  // one that nothing executes (the previous block always jumps away) may take up to 31. CodePool::Add
++  // installs heavy code 64 byte aligned and keeps RequireAlign32 code 32 byte aligned when it packs.
++  const bool loop_align = x86_64::HeavyLoopAlign();
++  ArenaVector<uint8_t> loop_head(loop_align ? NumBasicBlocks() : 0, 0, arena());
++  const bool has_loop_heads = loop_align && FindLoopHeads(this, &loop_head);
++  if (has_loop_heads) {
++    as->RequireAlign32();
++  }
++  const MachineBasicBlock* prev_bb = nullptr;
++
+   for (auto bb_it = bb_list().begin(); bb_it != bb_list().end(); ++bb_it) {
+     const MachineBasicBlock* bb = *bb_it;
++    if (has_loop_heads && loop_head[bb->id()]) {
++      const uint32_t max_pad = MayFallInto(prev_bb, bb) ? kPlacementMaxLoopHeadPad : kPlacementLoopHeadAlign - 1;
++      as->AlignPad(kPlacementLoopHeadAlign - 1, max_pad);
++    }
++    prev_bb = bb;
+     as->Bind(as->GetLabelAt(bb->id()));
+ 
+     // Let CodeEmitter know the label of the next basic block, if any.
+diff --git a/cpu_emulation/backend/x86_64/cond_branch_emit_test.cc b/cpu_emulation/backend/x86_64/cond_branch_emit_test.cc
+index 3ec4f89c..0a28e3e5 100644
+--- a/cpu_emulation/backend/x86_64/cond_branch_emit_test.cc
++++ b/cpu_emulation/backend/x86_64/cond_branch_emit_test.cc
+@@ -5,8 +5,11 @@
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/backend/code_emitter.h"
++#include "berberis/backend/x86_64/heavy_loop_align.h"  // apklayer patch (heavy-loop-align)
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -127,6 +130,77 @@ TEST(PseudoCondBranchEmitTest, ThenFallsThroughWhileElseIsBackward) {
+             EmitExpected(Condition::kEqual, layout, {Jump::kJccNotElse}));
+ }
+ 
++
++// apklayer patch (heavy-loop-align): MachineIR::Emit puts a loop head (bb1, the target of its own
++// back edge) on a 32 byte boundary. `jump_over`: bb0 jumps to bb2 instead of falling into bb1, so
++// the pad is never executed and may be longer than kPlacementMaxLoopHeadPad.
++struct LoopLayout {
++  uint32_t head;
++  uint32_t size;
++  bool align32;
++};
++
++LoopLayout EmitLoop(bool align, bool jump_over) {
++  g_heavy_loop_align_for_testing.store(align ? 1 : 0);
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++  auto* bb0 = machine_ir.NewBasicBlock();
++  auto* bb1 = machine_ir.NewBasicBlock();
++  auto* bb2 = machine_ir.NewBasicBlock();
++  auto* bb3 = machine_ir.NewBasicBlock();
++  builder.StartBasicBlock(bb0);
++  if (jump_over) {
++    builder.Gen<Branch>(bb2);  // a 5 byte JMP
++  } else {
++    builder.Gen<MovlRegImm>(MachineRegs::kRAX, 23);  // 5 bytes, then falls into bb1
++    builder.Gen<Branch>(bb1);
++  }
++  builder.StartBasicBlock(bb1);
++  builder.Gen<MovlRegImm>(MachineRegs::kRAX, 1);
++  builder.Gen<CondBranch>(Condition::kZero, bb1, bb3, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Branch>(bb1);
++  builder.StartBasicBlock(bb3);
++  builder.Gen<::berberis::Jump>(kNullGuestAddr);
++
++  MachineCode machine_code;
++  CodeEmitter as(&machine_code, 0, machine_ir.NumBasicBlocks(), machine_ir.arena());
++  auto* exit_label = as.MakeLabel();
++  as.set_exit_label_for_testing(exit_label);
++  machine_ir.Emit(&as);
++  as.Bind(exit_label);
++  g_heavy_loop_align_for_testing.store(-1);
++  return {as.GetLabelAt(bb1->id())->position(),
++          machine_code.code_offset(),
++          machine_code.requires_align32()};
++}
++
++TEST(HeavyLoopAlignTest, JumpedOverPadAlignsLoopHead) {
++  LoopLayout off = EmitLoop(false, true);
++  LoopLayout on = EmitLoop(true, true);
++  ASSERT_NE(off.head % 32, 0u);
++  EXPECT_FALSE(off.align32);
++  EXPECT_TRUE(on.align32);
++  EXPECT_EQ(on.head % 32, 0u);
++  EXPECT_EQ(on.size - off.size, on.head - off.head);
++}
++
++TEST(HeavyLoopAlignTest, FallThroughPadIsCapped) {
++  LoopLayout off = EmitLoop(false, false);
++  LoopLayout on = EmitLoop(true, false);
++  EXPECT_TRUE(on.align32);
++  const uint32_t pad = (32 - off.head % 32) % 32;
++  if (pad <= 24) {
++    EXPECT_EQ(on.head % 32, 0u);
++    EXPECT_EQ(on.size - off.size, pad);
++  } else {
++    // An executed pad longer than kPlacementMaxLoopHeadPad is not worth it: layout unchanged.
++    EXPECT_EQ(on.head, off.head);
++    EXPECT_EQ(on.size, off.size);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+

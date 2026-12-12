@@ -1,0 +1,381 @@
+From 6a5a260fe617c24ee5f0fd3a722eb3ad72555005 Mon Sep 17 00:00:00 2001
+From: r2int <r2int@localhost>
+Date: Sat, 12 Dec 2026 15:13:43 +0000
+Subject: [PATCH 329/332] tests: heavy fault differential fuzz (recovery state
+ vs the interpreter)
+
+apklayer patch (0329). The heavy differential fuzzers never fault, so the
+state a heavy memory access leaves through its recovery block was checked
+only by hand-written cases. Arm64HeavyFaultDifferentialFuzz generates
+regions of ALU, flag-setting, CSEL, FP and memory instructions with one
+access off a base in the unmapped first page, runs them heavy with a
+SIGSEGV handler that continues at the recovery code, and compares x0-x30,
+sp, NZCV, v0-v31, the scratch memory, the exit pc and the fault count with
+the interpreter stopped before that access. Straight-line and loop shapes
+(the base comes from a table per iteration, so the fault can come in a
+later one), each with lazy TBI off and on. The gate for PUT sinking
+(BERBERIS_HEAVY_PUT_SINK), spill weights and loop-body forwarding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I4a97a65f7184c58e167651cb6c90eebe22ff4d64
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_fault_differential_fuzz_tests.cc    | 334 ++++++++++++++++++
+ 2 files changed, 335 insertions(+)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 0b1575cf..5adbbbe1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -94,6 +94,7 @@ cc_test_library {
+     srcs: [
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
++        "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+new file mode 100644
+index 00000000..eb9cb9d1
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -0,0 +1,334 @@
++// apklayer patch (0329): fault differential fuzz of the heavy tier.
++//
++// The heavy differential fuzzers compare runs that never fault. The recovery path of a heavy memory access (the out-of-line block that
++// stores every guest register modified before the access and exits at its pc) is only checked by hand-written cases. Passes that move
++// context stores (PUT sinking into recovery blocks, BERBERIS_HEAVY_PUT_SINK), change what is spilled (BERBERIS_HEAVY_SPILL_WEIGHT) or keep
++// guest registers in host registers across loop bodies (BERBERIS_HEAVY_GLOBAL_CTX_LOOPS) change exactly that state. This fuzzer generates
++// regions of ALU, flag-setting, CSEL, FP and memory instructions with one access off a base that points at the unmapped first page,
++// runs the region heavy with a SIGSEGV handler that continues at the access's recovery code (what the runtime's handler does), and
++// compares x0-x30, sp, NZCV, v0-v31, the scratch memory and the exit pc with the interpreter stopped just before the faulting access.
++// Two shapes: straight-line, and a loop whose base is loaded from a table each iteration, so the fault comes in a later iteration.
++// BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE scales the iterations by 25.
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <ucontext.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/recovery_for_test.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kFaultAddr = 0x10;  // the first page is never mapped
++constexpr size_t kScratchBytes = 4096;
++constexpr size_t kWindow = 2048;  // x1 points here; unsigned offsets reach at most +1020 / +2040 / +8*63
++
++alignas(16) uint8_t g_mem[kScratchBytes];
++alignas(16) uint8_t g_seed[kScratchBytes];
++alignas(16) uint8_t g_heavy_mem[kScratchBytes];
++alignas(8) uint64_t g_table[8];
++
++uintptr_t g_recovery_rip;
++int g_faults;
++
++void FaultHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  const uintptr_t rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = FindRecoveryCodeForTest(context, rip);
++  g_faults++;
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++int Scale() {
++  const char* e = getenv("BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE");
++  return (e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0')) ? 25 : 1;
++}
++
++class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = FaultHandler;
++    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    HeavyTbiLazySetEnabledForTest(-1);
++  }
++
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++
++  // Destinations: x2..x7 mostly (so a register is often written again after the faulting access), x8..x13 sometimes.
++  uint32_t Dst() { return (Rnd() % 4 != 0) ? 2 + Rnd() % 6 : 8 + Rnd() % 6; }
++  uint32_t Src() { return 2 + Rnd() % 12; }
++  uint32_t VDst() { return 2 + Rnd() % 6; }
++
++  // One random non-faulting instruction. x0 (fault base), x1 (scratch base), x14 (index), x15 (counter), x16 (table) are never written.
++  uint32_t RandomInsn() {
++    const uint32_t d = Dst(), n = Src(), m = Src();
++    switch (Rnd() % 15) {
++      case 0: return 0x91000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // add xd, xn, #imm
++      case 1: return 0xD1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // sub xd, xn, #imm
++      case 2: return 0x8B000000u | (m << 16) | (n << 5) | d;                // add xd, xn, xm
++      case 3: return 0xCA000000u | (m << 16) | (n << 5) | d;                // eor xd, xn, xm
++      case 4: return 0xD2800000u | ((Rnd() & 0xffff) << 5) | d;             // movz xd, #imm
++      case 5: return 0xB1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // adds xd, xn, #imm
++      case 6: return 0xEB000000u | (m << 16) | (n << 5) | d;                // subs xd, xn, xm
++      case 7: return 0x9A800000u | (m << 16) | ((Rnd() % 14) << 12) | (n << 5) | d;  // csel xd, xn, xm, cond
++      case 8: return 0xF9400000u | ((Rnd() % 128) << 10) | (1u << 5) | d;  // ldr xd, [x1, #8*k]
++      case 9: return 0xF9000000u | ((Rnd() % 128) << 10) | (1u << 5) | n;  // str xn, [x1, #8*k]
++      case 10: return 0xB9400000u | ((Rnd() % 256) << 10) | (1u << 5) | d;  // ldr wd, [x1, #4*k]
++      case 11: return 0xF8607800u | (14u << 16) | (1u << 5) | d;            // ldr xd, [x1, x14, lsl #3]
++      case 12: return 0xF8207800u | (14u << 16) | (1u << 5) | n;            // str xn, [x1, x14, lsl #3]
++      case 13: return 0x1E602800u | (VDst() << 16) | (VDst() << 5) | VDst();  // fadd dd, dn, dm
++      default: return (Rnd() & 1) ? (0xFD400000u | ((Rnd() % 128) << 10) | (1u << 5) | VDst())   // ldr dd, [x1, #8*k]
++                                  : (0xFD000000u | ((Rnd() % 128) << 10) | (1u << 5) | VDst());  // str dd, [x1, #8*k]
++    }
++  }
++
++  // The access off x0: faults when x0 is kFaultAddr, else stays in the window (x0 then points into it too).
++  uint32_t BaseAccess() {
++    const uint32_t d = Dst(), n = Src();
++    switch (Rnd() % 6) {
++      case 0: return 0xF9400000u | ((Rnd() % 64) << 10) | d;           // ldr xd, [x0, #8*k]
++      case 1: return 0xF9000000u | ((Rnd() % 64) << 10) | n;           // str xn, [x0, #8*k]
++      case 2: return 0xB9000000u | ((Rnd() % 128) << 10) | n;          // str wn, [x0, #4*k]
++      case 3: return 0xF8607800u | (14u << 16) | d;                    // ldr xd, [x0, x14, lsl #3]
++      case 4: return 0xFD000000u | ((Rnd() % 64) << 10) | VDst();      // str dd, [x0, #8*k]
++      default: return 0xFD400000u | ((Rnd() % 64) << 10) | VDst();     // ldr dd, [x0, #8*k]
++    }
++  }
++
++  void RandomState(uint64_t x0) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = (Rnd() & 1) ? Rnd64() : Rnd() % 1000;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = ToGuestAddr(g_mem + kWindow);
++    state_.cpu.x[14] = Rnd() % 64;
++    state_.cpu.x[16] = ToGuestAddr(g_table);
++    state_.cpu.sp = ToGuestAddr(g_mem) & ~uint64_t{15};
++    state_.cpu.flags = static_cast<uint16_t>(Rnd() & kFlagsNZCVMask);
++    state_.cpu.emulated_fpsr = 0;
++    for (int i = 0; i < 32; i++) {
++      // Finite doubles only: NaN payloads differ between x86 and Arm and are not what this test is about.
++      double lo = static_cast<double>(static_cast<int64_t>(Rnd64() % 2000001) - 1000000) / 7.0;
++      uint64_t hi = Rnd64();
++      memcpy(&state_.cpu.v[i], &lo, 8);
++      memcpy(reinterpret_cast<uint8_t*>(&state_.cpu.v[i]) + 8, &hi, 8);
++    }
++  }
++
++  static std::string Words(const uint32_t* code, int n) {
++    std::string s;
++    char b[16];
++    for (int i = 0; i < n; i++) {
++      snprintf(b, sizeof(b), " %08x", code[i]);
++      s += b;
++    }
++    return s;
++  }
++
++  // Compares the heavy CPU state (and g_heavy_mem) with state_ (and g_mem); "" when equal.
++  std::string Diff(const CPUState& heavy) {
++    char b[160];
++    if (heavy.insn_addr != state_.cpu.insn_addr) {
++      snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
++      return b;
++    }
++    for (int i = 0; i < 31; i++) {
++      if (heavy.x[i] != state_.cpu.x[i]) {
++        snprintf(b, sizeof(b), "x%d HEAVY=%llx INTERP=%llx", i, (unsigned long long)heavy.x[i], (unsigned long long)state_.cpu.x[i]);
++        return b;
++      }
++    }
++    if (heavy.sp != state_.cpu.sp) return "sp";
++    if ((heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
++      snprintf(b, sizeof(b), "NZCV HEAVY=%x INTERP=%x", heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask);
++      return b;
++    }
++    for (int i = 0; i < 32; i++) {
++      if (memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
++        snprintf(b, sizeof(b), "v%d", i);
++        return b;
++      }
++    }
++    for (size_t i = 0; i < kScratchBytes; i++) {
++      if (g_heavy_mem[i] != g_mem[i]) {
++        snprintf(b, sizeof(b), "memory[%+d]", static_cast<int>(i) - static_cast<int>(kWindow));
++        return b;
++      }
++    }
++    return "";
++  }
++
++  enum Result { kDeclined, kMatch, kDiverge };
++
++  // Runs code[0..n) heavy and in the interpreter from the current state_ and g_seed. The interpreter stops at `fault_pc` when x0 is the
++  // fault address there, else at the end. Fills *desc on a divergence.
++  Result Run(const uint32_t* code, int n, GuestAddr fault_pc, std::string* desc) {
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + 4 * n;
++    state_.cpu.insn_addr = start;
++    const CPUState init = state_.cpu;  // ThreadState holds atomics: copy the CPU state only
++
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++    if (!ok || stop != end || num != static_cast<size_t>(n)) return kDeclined;
++    auto* cache = TranslationCache::GetInstance();
++    cache->InvalidateGuestRange(start, end + 4);
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++    PendingChainSites().clear();
++
++    memcpy(g_mem, g_seed, kScratchBytes);
++    g_recovery_rip = 0;
++    g_faults = 0;
++    cache->SetStop(end);
++    if (fault_pc != end) cache->SetStop(fault_pc);
++    berberis_RunGeneratedCode(&state_, host);
++    if (fault_pc != end) cache->TestingClearStop(fault_pc);
++    cache->TestingClearStop(end);
++    const CPUState heavy = state_.cpu;
++    const int faults = g_faults;
++    memcpy(g_heavy_mem, g_mem, kScratchBytes);
++
++    state_.cpu = init;
++    memcpy(g_mem, g_seed, kScratchBytes);
++    for (int guard = 0; guard < 100000; guard++) {
++      const GuestAddr pc = state_.cpu.insn_addr;
++      if (pc < start || pc >= end) break;
++      if (pc == fault_pc && state_.cpu.x[0] == kFaultAddr) break;
++      InterpretInsn(&state_);
++    }
++    std::string d = Diff(heavy);
++    const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
++    if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
++    if (d.empty()) return kMatch;
++    *desc = d + " region:" + Words(code, n);
++    return kDiverge;
++  }
++
++  void SeedMemory() {
++    for (size_t i = 0; i < kScratchBytes; i += 8) {
++      uint64_t v = Rnd64();
++      memcpy(g_seed + i, &v, 8);
++    }
++  }
++
++  void Straight(int iters) {
++    static uint32_t code[40];
++    int matched = 0, diverged = 0;
++    std::string first;
++    for (int it = 0; it < iters; it++) {
++      const int n = 4 + Rnd() % 24;
++      const int at = Rnd() % n;
++      for (int i = 0; i < n; i++) code[i] = (i == at) ? BaseAccess() : RandomInsn();
++      SeedMemory();
++      RandomState(kFaultAddr);
++      std::string desc;
++      Result r = Run(code, n, ToGuestAddr(&code[at]), &desc);
++      if (r == kMatch) matched++;
++      if (r == kDiverge && diverged++ == 0) first = desc;
++    }
++    fprintf(stderr, "heavy fault fuzz (straight): %d compared, %d diverged\n", matched + diverged, diverged);
++    EXPECT_EQ(diverged, 0) << first;
++    EXPECT_GT(matched, iters / 2);
++  }
++
++  // A loop of `body` random instructions with `ldr x0, [x16, x15, lsl #3]` and an access off x0 inside; x15 counts down. The table entry of
++  // one iteration (or none) is the fault address, the others point into the window.
++  void Loop(int iters) {
++    static uint32_t code[48];
++    int matched = 0, diverged = 0, faulted = 0;
++    std::string first;
++    for (int it = 0; it < iters; it++) {
++      const int body = 2 + Rnd() % 16;
++      const int at = Rnd() % (body + 1);
++      int n = 0;
++      for (int i = 0; i < body; i++) {
++        if (i == at) {
++          code[n++] = 0xF8607800u | (15u << 16) | (16u << 5) | 0;  // ldr x0, [x16, x15, lsl #3]
++          code[n++] = BaseAccess();
++        }
++        code[n++] = RandomInsn();
++      }
++      if (at == body) {
++        code[n++] = 0xF8607800u | (15u << 16) | (16u << 5) | 0;
++        code[n++] = BaseAccess();
++      }
++      const int access = (at == body) ? n - 1 : at + 1;
++      code[n++] = 0xF10005EFu;                                          // subs x15, x15, #1
++      code[n] = 0x54000001u | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);  // b.ne start
++      n++;
++      const uint64_t trips = 1 + Rnd() % 5;
++      const uint64_t fault_trip = Rnd() % 6;  // x15 value at the faulting iteration; 0 (or > trips) = no fault
++      for (int i = 0; i < 8; i++) g_table[i] = (static_cast<uint64_t>(i) == fault_trip) ? kFaultAddr : ToGuestAddr(g_mem + kWindow - 512);
++      SeedMemory();
++      RandomState(0);
++      state_.cpu.x[15] = trips;
++      std::string desc;
++      const GuestAddr fault_pc = (fault_trip >= 1 && fault_trip <= trips) ? ToGuestAddr(&code[access]) : ToGuestAddr(&code[n]);
++      Result r = Run(code, n, fault_pc, &desc);
++      if (r == kMatch) matched++;
++      if (r == kMatch && fault_pc != ToGuestAddr(&code[n])) faulted++;
++      if (r == kDiverge && diverged++ == 0) first = desc;
++    }
++    fprintf(stderr, "heavy fault fuzz (loop): %d compared (%d faulted), %d diverged\n", matched + diverged, faulted, diverged);
++    EXPECT_EQ(diverged, 0) << first;
++    EXPECT_GT(matched, iters / 2);
++  }
++
++  ThreadState state_{};
++  uint64_t seed_ = 0x5eed'f417'0319ULL;
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLine) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Straight(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLineLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);  // unmasked accesses (the register-offset folding of BERBERIS_HEAVY_ADDR_FOLD needs this)
++  Straight(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, Loop) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Loop(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  Loop(3000 * Scale());
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

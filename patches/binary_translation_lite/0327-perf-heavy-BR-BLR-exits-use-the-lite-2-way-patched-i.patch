@@ -1,0 +1,406 @@
+From ab90b927b6f4e48030bafbc655b92b3801691d04 Mon Sep 17 00:00:00 2001
+From: r2 <r2@localhost>
+Date: Sat, 12 Dec 2026 07:40:06 +0100
+Subject: [PATCH 327/332] perf: heavy: BR/BLR exits use the lite 2-way patched
+ inline cache (0150)
+
+With the heavy shadow stack off (the default) a heavy BR, BLR and RET ended
+in EmitIndirectDispatch (dense hash probe + indirect jmp per exit). They now
+go through EmitIndirectIcDispatch: target moved to rax, then the lite tier's
+provider (registered at start-up next to the RET stub provider) emits the
+same inline cache as LiteTranslator::EmitIndirectExitDispatch: per-site
+IndirectIcEntry, ways compared inline, each way a `jmp rel32` chain site
+marked with kIndirectSiteFlag, so RegionChains::OnPublished files it,
+BindIndirect binds it, invalidation of the target or the heavy region
+unbinds / drops it like a lite site. The last way misses to the shared miss
+stub, with the hot-region own generic dispatch when lite_ic_miss_inline is
+on. A shadow-stack BLR (kCall) uses the cache on its plain exit too.
+
+Fallback to EmitIndirectDispatch: relocatable / twin code, no provider
+(riscv64: stub), cache or chaining off, no shared miss stub (IC stats on),
+and BERBERIS_HEAVY_IC=off (property berberis.heavy_ic=off).
+EmitIndirectExitDispatch is unchanged.
+
+Tests: heavy_chain_exit_tests.cc HeavyIc.* (sites per way for BLR and BR,
+switch off / chaining inactive keep the hash dispatch, a way binds to a
+published target and unbinds on invalidation).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpu_emulation/backend/x86_64/code_emit.cc     |   2 +-
+ .../arm64_to_x86_64/code_gen_lib.cc           |  42 ++++-
+ .../berberis/code_gen_lib/code_gen_lib.h      |  10 ++
+ .../riscv64_to_x86_64/code_gen_lib.cc         |  11 ++
+ .../arm64/heavy_chain_exit_tests.cc           | 151 +++++++++++++++++-
+ .../arm64_to_x86_64/lite_translator.cc        |  52 ++++++
+ 6 files changed, 265 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 991493e1..74ee63b6 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -323,7 +323,7 @@ void IndirectJump::Emit(CodeEmitter* as) const {
+     EmitShadowCallIndirect(as, x86_64::GetGReg(RegAt(0)), link_pc_);
+     return;
+   }
+-  EmitIndirectDispatch(as, x86_64::GetGReg(RegAt(0)));
++  EmitIndirectIcDispatch(as, x86_64::GetGReg(RegAt(0)));  // apklayer patch (heavy-ic): was EmitIndirectDispatch
+ }
+ 
+ void Copy::Emit(CodeEmitter* as) const {
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index 5d0c43c0..dfebf79f 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -19,6 +19,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>  // apklayer patch (heavy-ic): strcmp
+ 
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/config_globals.h"
+@@ -152,6 +153,45 @@ void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register tar
+   as->Jmp(static_cast<uintptr_t>(stub));  // absolute: the stub sits in the hot pool, possibly beyond rel32 reach
+ }
+ 
++// apklayer patch (heavy-ic): see code_gen_lib.h. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++namespace {
++std::atomic<bool (*)(x86_64::Assembler*)> g_indirect_ic_provider{nullptr};
++std::atomic<int> g_heavy_ic_override{-1};
++}  // namespace
++
++void SetIndirectIcProvider(bool (*provider)(x86_64::Assembler* as)) {
++  g_indirect_ic_provider.store(provider, std::memory_order_release);
++}
++
++bool HeavyIcEnabled() {
++  const int override_value = g_heavy_ic_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_IC", "berberis.heavy_ic");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyIcOverrideForTesting(int value) {
++  g_heavy_ic_override.store(value, std::memory_order_relaxed);
++}
++
++void EmitIndirectIcDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  bool (*provider)(x86_64::Assembler*) = g_indirect_ic_provider.load(std::memory_order_acquire);
++  if (provider == nullptr || !ShadowUsable(as) || !HeavyIcEnabled()) {
++    EmitIndirectDispatch(as, target);
++    return;
++  }
++  // insn_addr is passed between regions in rax (the cache compares it, its miss stub and the generic dispatch take it there).
++  if (target != as->rax) {
++    as->Movq(as->rax, target);
++  }
++  if (!provider(as)) {
++    EmitIndirectDispatch(as, as->rax);
++  }
++}
++
+ void EmitShadowCall(x86_64::Assembler* as, GuestAddr target, GuestAddr return_pc, bool check_pending_signals) {
+   if (!ShadowUsable(as)) {
+     EmitDirectDispatch(as, target, check_pending_signals);  // relocatable / twin: never a chain site
+@@ -173,7 +213,7 @@ void EmitShadowCallIndirect(x86_64::Assembler* as, x86_64::Assembler::Register t
+   if (target != as->rdx) {
+     as->Movq(as->rdx, target);
+   }
+-  EmitShadowCallImpl(as, return_pc, [&]() { EmitIndirectDispatch(as, as->rdx); });
++  EmitShadowCallImpl(as, return_pc, [&]() { EmitIndirectIcDispatch(as, as->rdx); });  // apklayer patch (heavy-ic)
+ }
+ 
+ void EmitShadowRet(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index 58891219..cd2a69e5 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -78,6 +78,16 @@ void SetShadowRetStubProvider(HostCodeAddr (*provider)());
+ // plain dispatch), EmitIndirectDispatch when there is none (provider null or returns kNullHostCodeAddr: switch off, riscv64).
+ void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void SetShadowAdaptorRetStubProvider(HostCodeAddr (*provider)());
++// apklayer patch (heavy-ic): the heavy tier's BR / BLR / RET-without-shadow exits through the lite tier's patched inline cache (0150).
++// EmitIndirectIcDispatch: guest pc in `target`, registers stored (rax/rcx/rdx scratch); moves it to rax and asks the provider (the lite tier
++// registers it at start-up) to emit the cache (ways compared inline, each a RegionChains chain site with kIndirectSiteFlag, last way missing to
++// the shared miss stub). The provider returns false having emitted nothing when it cannot (cache off, chaining inactive, no shared miss stub):
++// then, and without a provider, for relocatable / twin code or with BERBERIS_HEAVY_IC=off (berberis.heavy_ic=off), it is EmitIndirectDispatch.
++// SetHeavyIcOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++void SetIndirectIcProvider(bool (*provider)(x86_64::Assembler* as));
++bool HeavyIcEnabled();
++void SetHeavyIcOverrideForTesting(int value);
++void EmitIndirectIcDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ #elif defined(__riscv)
+ void EmitDirectDispatch(rv64i::Assembler* as, GuestAddr pc, bool check_pending_signals);
+ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register target);
+diff --git a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+index 9ddec0e1..980cfca2 100644
+--- a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+@@ -49,4 +49,15 @@ void EmitShadowAdaptorRet(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ 
+ void SetShadowAdaptorRetStubProvider(HostCodeAddr (*/*provider*/)()) {}
+ 
++// apklayer patch (heavy-ic): no lite inline cache for riscv64: the plain dispatch.
++void SetIndirectIcProvider(bool (*/*provider*/)(x86_64::Assembler* as)) {}
++
++bool HeavyIcEnabled() { return false; }
++
++void SetHeavyIcOverrideForTesting(int /*value*/) {}
++
++void EmitIndirectIcDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  EmitIndirectDispatch(as, target);
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+index 62523a11..73fd35d8 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+@@ -16,20 +16,27 @@
+ 
+ // apklayer patch (heavychain): the direct exits of a heavy region are RegionChains chain sites (EmitChainableDirectDispatch), one per exit, each
+ // rel32 inside one 64-byte line; BERBERIS_HEAVY_CHAIN=off (SetHeavyChainOverrideForTesting(0)) keeps the slot dispatch (no site).
++// apklayer patch (heavy-ic): a heavy BR / BLR exit is the lite 0150 inline cache: one indirect chain site per way, bound by the fill function and
++// unbound when the target or the region is invalidated; BERBERIS_HEAVY_IC=off (SetHeavyIcOverrideForTesting(0)) keeps the hash dispatch.
+ 
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+-#include <cstring>  // apklayer patch (heavy-host-call)
++#include <cstring>
+ #include <set>
++#include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/assembler/x86_64.h"  // apklayer patch (heavy-ic)
+ #include "berberis/base/chain_sites.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/lite_translator/lite_translate_region.h"  // apklayer patch (heavy-ic): LiteStubDedupEnabled
+ #include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/ic_stats.h"  // apklayer patch (heavy-ic)
+ #include "berberis/runtime_primitives/region_chain.h"
+ #include "berberis/guest_state/guest_state.h"                    // apklayer patch (heavy-host-call)
+ #include "berberis/runtime_primitives/host_call_cache.h"         // apklayer patch (heavy-host-call)
+@@ -299,6 +306,148 @@ TEST_F(HeavyHostCall, OffSwitchKeepsTheOrdinaryBl) {
+   EXPECT_EQ(g_hc_calls, 0);
+ }
+ 
++// ---- apklayer patch (heavy-ic) ----
++
++constexpr uint32_t kBlrX8 = 0xd63f0100;  // blr x8
++constexpr uint32_t kBrX8 = 0xd61f0100;   // br x8
++
++struct IcRegion {
++  bool ok = false;
++  HostCodeAddr host = kNullHostCodeAddr;
++  uint32_t host_size = 0;
++  std::vector<PendingChainSite> ic_sites;  // the indirect ones, in emission order
++  size_t other_sites = 0;
++};
++
++// The heavy translation of the one-instruction region `insn`, installed; its chain sites are left pending when `keep_pending`.
++IcRegion CompileIndirect(const uint32_t* code, int heavy_ic, bool keep_pending) {
++  const GuestAddr start = ToGuestAddr(code);
++  SetHeavyIcOverrideForTesting(heavy_ic);
++  MachineCode mc;
++  auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + 4});
++  (void)count;
++  SetHeavyIcOverrideForTesting(-1);
++  IcRegion r;
++  r.ok = ok && stop == start + 4;
++  PendingChainSites().clear();
++  r.host = GetDefaultCodePoolInstance()->Add(&mc);
++  r.host_size = mc.install_size();
++  for (const PendingChainSite& site : PendingChainSites()) {
++    if ((site.target_pc & kIndirectSiteFlag) != 0) {
++      r.ic_sites.push_back(site);
++    } else {
++      r.other_sites++;
++    }
++  }
++  if (!keep_pending) {
++    PendingChainSites().clear();
++  }
++  return r;
++}
++
++bool HeavyIcExpected() { return RegionChainingEnabled() && LitePatchIcWays() != 0 && !IcStatsEnabled() && LiteStubDedupEnabled(); }
++
++IndirectIcEntry* EntryOf(const PendingChainSite& site) {
++  return reinterpret_cast<IndirectIcEntry*>(site.target_pc & ~kIndirectSiteFlag & ~uint64_t{31});
++}
++
++int64_t Rel32At(const PendingChainSite& site) {
++  int32_t rel;
++  std::memcpy(&rel, site.disp, sizeof(rel));
++  return static_cast<int64_t>(reinterpret_cast<intptr_t>(site.disp) + 4) + rel;
++}
++
++TEST(HeavyIc, BlrAndBrAreIndirectCacheSites) {
++  if (!HeavyIcExpected()) GTEST_SKIP() << "inline cache off in this environment";
++  const bool was_active = RegionChains::IsActive();
++  RegionChains::SetActiveForTesting(true);
++  alignas(64) static uint32_t blr[2] = {kBlrX8, kNop};
++  alignas(64) static uint32_t br[2] = {kBrX8, kNop};
++  const uint32_t ways = std::min(LitePatchIcWays(), kMaxIcWays);
++  for (const uint32_t* code : {blr, br}) {
++    const IcRegion r = CompileIndirect(code, 1, false);
++    ASSERT_TRUE(r.ok);
++    ASSERT_EQ(r.ic_sites.size(), ways);
++    for (uint32_t w = 0; w < ways; w++) {
++      EXPECT_EQ(EntryOf(r.ic_sites[w]), EntryOf(r.ic_sites[0]));
++      EXPECT_EQ(r.ic_sites[w].target_pc & 31, w);
++      EXPECT_EQ(r.ic_sites[w].disp[-1], 0xe9);  // jmp rel32, to the dispatcher exit until bound
++      EXPECT_EQ(Rel32At(r.ic_sites[w]), static_cast<int64_t>(kEntryExitGeneratedCode));
++      EXPECT_LE(reinterpret_cast<uintptr_t>(r.ic_sites[w].disp) & 63, 60u);
++    }
++    EXPECT_EQ(EntryOf(r.ic_sites[0])->ways, ways);
++  }
++  RegionChains::SetActiveForTesting(was_active);
++}
++
++TEST(HeavyIc, OffKeepsHashDispatch) {
++  const bool was_active = RegionChains::IsActive();
++  RegionChains::SetActiveForTesting(true);
++  alignas(64) static uint32_t blr[2] = {kBlrX8, kNop};
++  const IcRegion off = CompileIndirect(blr, 0, false);
++  ASSERT_TRUE(off.ok);
++  EXPECT_EQ(off.ic_sites.size(), 0u);
++  RegionChains::SetActiveForTesting(false);  // chaining inactive: no cache even with the switch on
++  const IcRegion inactive = CompileIndirect(blr, 1, false);
++  ASSERT_TRUE(inactive.ok);
++  EXPECT_EQ(inactive.ic_sites.size(), 0u);
++  RegionChains::SetActiveForTesting(was_active);
++}
++
++// The region's sites are filed by OnPublished; a miss to a published target binds way 0 (its jmp rel32 goes to the target's host code);
++// invalidating the target unbinds it, invalidating the heavy region drops its sites.
++TEST(HeavyIc, WayBindsAndUnbinds) {
++  if (!HeavyIcExpected()) GTEST_SKIP() << "inline cache off in this environment";
++  const bool was_active = RegionChains::IsActive();
++  RegionChains::SetActiveForTesting(true);
++  alignas(64) static uint32_t blr[2] = {kBlrX8, kNop};
++  alignas(64) static uint32_t target_code[2] = {kNop, kNop};
++  const GuestAddr start = ToGuestAddr(blr);
++  const GuestAddr target = ToGuestAddr(target_code);
++  RegionChains* chains = RegionChains::GetInstance();
++  const RegionChains::Stats before = chains->GetStats();
++
++  const IcRegion r = CompileIndirect(blr, 1, true);
++  ASSERT_TRUE(r.ok);
++  ASSERT_FALSE(r.ic_sites.empty());
++  ASSERT_NE(r.host, kNullHostCodeAddr);
++  chains->OnPublished(start, 4, true, r.host, r.host_size);
++  EXPECT_GE(chains->GetStats().sites, before.sites + r.ic_sites.size());  // (+ the return site of a shadow-stack BLR)
++
++  MachineCode tmc;
++  x86_64::Assembler tas(&tmc);
++  tas.Ret();
++  tas.Finalize();
++  PendingChainSites().clear();
++  const HostCodeAddr target_host = GetDefaultCodePoolInstance()->Add(&tmc);
++  ASSERT_NE(target_host, kNullHostCodeAddr);
++  chains->OnPublished(target, 8, true, target_host, tmc.install_size());
++
++  IndirectIcEntry* entry = EntryOf(r.ic_sites[0]);
++  LiteIndirectIcFill(target, entry);
++  if (chains->GetStats().refused != before.refused) {
++    chains->OnInvalidated(start, start + 4);
++    chains->OnInvalidated(target, target + 8);
++    RegionChains::SetActiveForTesting(was_active);
++    GTEST_SKIP() << "chain patch refused (no write alias for the code pool region)";
++  }
++  EXPECT_EQ(entry->pc[0], target);
++  EXPECT_EQ(Rel32At(r.ic_sites[0]), static_cast<int64_t>(target_host));
++  EXPECT_EQ(chains->GetStats().live, before.live + 1);
++  LiteIndirectIcFill(target, entry);  // already bound: nothing changes
++  EXPECT_EQ(chains->GetStats().live, before.live + 1);
++
++  chains->OnInvalidated(target, target + 8);  // the way waits for the next publication of target
++  EXPECT_EQ(Rel32At(r.ic_sites[0]), static_cast<int64_t>(kEntryExitGeneratedCode));
++  EXPECT_EQ(chains->GetStats().live, before.live);
++
++  chains->OnInvalidated(start, start + 4);  // the heavy region's code is dead: its cache learns nothing more
++  entry->done = 0;
++  LiteIndirectIcFill(target + 4, entry);
++  EXPECT_NE(entry->done, 0u);
++  RegionChains::SetActiveForTesting(was_active);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 7b4ebadf..cf24a50a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1523,6 +1523,58 @@ static const LiteOutlineStubs& GetLiteOutlineStubs() {
+ static HostCodeAddr LiteRetStubForHeavy() { return GetLiteOutlineStubs().ret; }
+ [[maybe_unused]] static const bool g_lite_ret_stub_registered = (SetShadowRetStubProvider(&LiteRetStubForHeavy), true);
+ 
++// apklayer patch (heavy-ic): the 0150 inline cache of EmitIndirectExitDispatch for a heavy region's indirect exit (code_gen_lib
++// EmitIndirectIcDispatch; rax = target pc, registers stored, rcx/rdx scratch). Same ways and chain sites as a lite site; the miss always goes to
++// the shared miss stub (a heavy region has no per-region copy), and, as for a hot lite region (r11 dispatch), the last way first has its own
++// generic dispatch for a site that is done. Same settings as lite (berberis.lite_patch_ic, chain_regions, stub_dedup, lite_ic_miss_share,
++// lite_ic_miss_inline, bp_friendly). Returns false with nothing emitted when the cache is not available (then the caller emits the plain dispatch).
++static bool LiteIndirectIcForHeavy(x86_64::Assembler* as) {
++  using A = x86_64::Assembler;
++  const uint32_t ways = std::min(RegionChainingEnabled() ? LitePatchIcWays() : 0u, kMaxIcWays);
++  if (ways == 0 || IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) || !RegionChains::IsActive() || as->relocatable() || as->twin() ||
++      !LiteStubDedupEnabled()) {
++    return false;
++  }
++  const uintptr_t shared_miss = LiteTranslator::SharedIcMissStub();  // 0 also with BERBERIS_IC_STATS=on (the hit counters stay lite only)
++  if (shared_miss == 0 || !LiteStubReachable(shared_miss)) {
++    return false;
++  }
++  IndirectIcEntry* entry = AllocIndirectIcEntry(ways);
++  if (entry == nullptr) {
++    return false;
++  }
++  A::Label* inline_miss = (LiteBpFriendlyEnabled() && LiteTranslator::IcMissInlineEnabled()) ? as->MakeLabel() : nullptr;
++  as->Movq(as->rcx, std::bit_cast<uint64_t>(entry));
++  for (uint32_t w = 0; w < ways; w++) {
++    const bool last = w + 1 == ways;
++    A::Label* next = last ? nullptr : as->MakeLabel();
++    as->Cmpq(as->rax, {.base = as->rcx, .disp = static_cast<int32_t>(kIcPcOffset + 8 * w)});
++    if (!last) {
++      as->Jcc(A::Condition::kNotEqual, *next);
++    } else if (inline_miss != nullptr) {
++      as->Jcc(A::Condition::kNotEqual, *inline_miss);
++    } else {
++      as->Jcc32(A::Condition::kNotEqual, shared_miss);
++    }
++    as->Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as->Jcc32(A::Condition::kEqual, kEntryExitGeneratedCode);
++    as->StraddlePad(63, 60, 1);  // the rel32 must not cross a 64-byte line (ExecRegion::PatchU32)
++    as->Jmp32(kEntryExitGeneratedCode);
++    as->MarkChainSite(kIndirectSiteFlag | std::bit_cast<uint64_t>(entry) | w);
++    if (!last) {
++      as->Bind(next);
++    }
++  }
++  if (inline_miss != nullptr) {
++    as->Bind(inline_miss);
++    as->Cmpl({.base = as->rcx, .disp = kIndirectIcDoneOffset}, int32_t{0});
++    as->Jcc32(A::Condition::kEqual, shared_miss);
++    EmitIndirectDispatch(as, as->rax);
++  }
++  return true;
++}
++[[maybe_unused]] static const bool g_lite_heavy_ic_registered = (SetIndirectIcProvider(&LiteIndirectIcForHeavy), true);
++
+ // apklayer patch (r12 hostcall): berberis.adaptor_ret (env BERBERIS_ADAPTOR_RET), ON unless "off": a wrapped host function returns through
+ // host_ret (pops the BL's shadow frame) instead of the plain dispatch. Evaluated when an adaptor is generated. Not with the optimized
+ // inter-region ABI (the adaptor reloads r8..r13 there), without native call/ret (no frames exist), or with the shadow stack off.
+-- 
+2.34.1
+

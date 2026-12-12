@@ -1,0 +1,205 @@
+From fd1e04442da25bb57bb9ee9140440839aad35156 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 07:37:39 +0100
+Subject: [PATCH 325/332] perf: heavy: a bail exits through a chainable direct
+ exit at the bail pc
+
+HeavyOptimizerFrontend::Undefined ended the region with kExitGeneratedCode:
+a full return to the dispatcher with no chain site, although a bailed region
+with a loop prefix is installed as heavy (kLoopHeavy). It now uses GenExitTo,
+a kJumpWithPendingSignalsCheck jump that Jump::Emit turns into a RegionChains
+chain site (EmitChainableDirectDispatch, else the slot dispatch; rax = pc on
+both). ResolveJumps skips that jump: when the bail pc is an in-region branch
+target it would become a branch to its own block, a loop that never exits.
+Recovery blocks and syscall paths keep ExitGeneratedCode.
+
+Switch: BERBERIS_HEAVY_BAIL_CHAIN=off (property berberis.heavy_bail_chain=off)
+restores kExitGeneratedCode. Tests: heavy_chain_exit_tests (bail after a loop
+is a chain site; bail pc that is an in-region target still exits; off = none).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 34 ++++++++++-
+ .../heavy_optimizer/arm64/frontend.h          |  9 +++
+ .../arm64/heavy_chain_exit_tests.cc           | 57 +++++++++++++++++++
+ 3 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index d92e083c..b7c8ba59 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -254,6 +254,13 @@ void HeavyOptimizerFrontend::ExitGeneratedCode(GuestAddr target) {
+   builder_.Gen<Jump>(target, Jump::Kind::kExitGeneratedCode);
+ }
+ 
++// apklayer patch (heavybailchain): Jump::Emit makes this a chain site (EmitChainableDirectDispatch, else the slot dispatch), both with
++// rax = target like kExitGeneratedCode. The pending-signals check bounds a bail region that chains to itself. Not in branch_targets_:
++// only ResolveJumps reads the jump targets, and it skips this jump.
++void HeavyOptimizerFrontend::GenExitTo(GuestAddr target) {
++  exit_to_jump_ = builder_.Gen<Jump>(target, Jump::Kind::kJumpWithPendingSignalsCheck);
++}
++
+ void HeavyOptimizerFrontend::ExitRegionIndirect(Register target) {
+   builder_.Gen<IndirectJump>(target);
+ }
+@@ -369,6 +376,24 @@ void HeavyAddrFoldSetEnabledForTest(int forced) {
+   g_heavy_addr_fold_override.store(forced, std::memory_order_relaxed);
+ }
+ 
++namespace {
++std::atomic<int> g_heavy_bail_chain_override{-1};
++}  // namespace
++
++bool HeavyBailChainEnabled() {
++  const int override_value = g_heavy_bail_chain_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_BAIL_CHAIN", "berberis.heavy_bail_chain");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyBailChainOverrideForTesting(int value) {
++  g_heavy_bail_chain_override.store(value, std::memory_order_relaxed);
++}
++
+ bool HeavyFcmpCmovEnabled() {
+   static const bool enabled = [] {
+     ConfigStr config("BERBERIS_HEAVY_FCMP_CMOV", "berberis.heavy_fcmp_cmov");
+@@ -2913,7 +2938,11 @@ void HeavyOptimizerFrontend::Undefined(BailReason reason) {
+     RecordBail(reason);
+   }
+ 
+-  ExitGeneratedCode(GetInsnAddr());
++  if (HeavyBailChainEnabled()) {
++    GenExitTo(GetInsnAddr());  // apklayer patch (heavybailchain)
++  } else {
++    ExitGeneratedCode(GetInsnAddr());
++  }
+   // We don't require the region to end here as control flow may jump around the
+   // undefined instruction, so handle it as an unconditional branch.
+   is_uncond_branch_ = true;
+@@ -2950,8 +2979,9 @@ void HeavyOptimizerFrontend::ResolveJumps() {
+ 
+     auto* jump = static_cast<const Jump*>(last_insn);
+     if (jump->kind() == Jump::Kind::kSyscall || jump->kind() == Jump::Kind::kExitGeneratedCode ||
+-        jump->link_pc() != 0) {
++        jump->link_pc() != 0 || last_insn == exit_to_jump_) {
+       // Syscall or generated-code exit must always exit the region. So must a call (apklayer patch (heavyshadow)): it pushes a shadow frame.
++      // So must a GenExitTo jump (apklayer patch (heavybailchain)): its target is not in branch_targets_ or is its own block.
+       continue;
+     }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 151d0b2e..a7697b64 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -117,6 +117,11 @@ enum class BailReason {
+ // berberis.heavy_addr_fold) restores the old sequences.
+ [[nodiscard]] bool HeavyAddrFoldEnabled();
+ void HeavyAddrFoldSetEnabledForTest(int forced);  // -1: back to the knob
++// apklayer patch (heavybailchain): a bail (Undefined) leaves the region through a chainable direct exit to the bail pc (GenExitTo) instead
++// of kExitGeneratedCode. BERBERIS_HEAVY_BAIL_CHAIN=off (property berberis.heavy_bail_chain) restores the full exit.
++// SetHeavyBailChainOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyBailChainEnabled();
++void SetHeavyBailChainOverrideForTesting(int value);
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -1187,6 +1192,9 @@ class HeavyOptimizerFrontend {
+ 
+   void GenJump(GuestAddr target, GuestAddr link_pc = 0);  // apklayer patch (heavyshadow): link_pc != 0 = a BL call exit
+   void ExitGeneratedCode(GuestAddr target);
++  // apklayer patch (heavybailchain): a region exit to `target` through a direct (chainable) jump that ResolveJumps never links into the
++  // region, even when `target` is an in-region branch target (the bail pc's own block: that would be a self-loop).
++  void GenExitTo(GuestAddr target);
+   void ExitRegionIndirect(Register target);
+ 
+   // After a faulting host memory access, split off a recovery basic block that
+@@ -1229,6 +1237,7 @@ class HeavyOptimizerFrontend {
+   // loops (e.g. integrity-check / CRC loops in real apps).
+   bool has_in_region_backedge_ = false;
+   GuestAddr region_end_pc_ = 0;  // apklayer patch (heavy atomics), see set_region_end_pc
++  const MachineInsn* exit_to_jump_ = nullptr;  // apklayer patch (heavybailchain): the GenExitTo jump, skipped by ResolveJumps
+   // The last few virtual registers known to hold SP or SP plus a small immediate (apklayer patch 0095, see ApplyTbiUnlessSp). Virtual
+   // register numbers are unique in a region, a stale entry only costs a missed or never-wrong skip of the mask.
+   static constexpr unsigned kSpRegs = 4;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+index 05ac9694..293aa432 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_chain_exit_tests.cc
+@@ -31,6 +31,8 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/region_chain.h"
+ 
++#include "frontend.h"  // apklayer patch (heavybailchain): SetHeavyBailChainOverrideForTesting
++
+ namespace berberis {
+ 
+ namespace {
+@@ -90,6 +92,61 @@ TEST(HeavyChainExit, OffKeepsSlotDispatch) {
+   EXPECT_LT(Compile(1).install_size, off.install_size);
+ }
+ 
++// apklayer patch (heavybailchain): a bail exits through a chain site at the bail pc; BERBERIS_HEAVY_BAIL_CHAIN=off keeps kExitGeneratedCode.
++constexpr uint32_t kCbnzX0Minus4 = 0xb5ffffe0;  // cbnz x0, #-4 (in-region back-edge)
++constexpr uint32_t kCbzX0Plus8 = 0xb4000040;    // cbz x0, #+8 (to the bail pc, in-region)
++constexpr uint32_t kMrsX2MidrEl1 = 0xd5380002;  // mrs x2, midr_el1 (the heavy frontend bails on it)
++
++Sites CompileBail(const uint32_t* code, int bail_chain) {
++  const GuestAddr start = ToGuestAddr(code);
++  SetHeavyChainOverrideForTesting(1);
++  SetHeavyBailChainOverrideForTesting(bail_chain);
++  const bool was_active = RegionChains::IsActive();
++  RegionChains::SetActiveForTesting(true);
++  MachineCode mc;
++  auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + 16});
++  (void)count;
++  Sites s;
++  s.ok = !ok && stop == start + 8;  // bailed at the MRS, the prefix compiled
++  s.install_size = mc.install_size();
++  PendingChainSites().clear();
++  (void)GetDefaultCodePoolInstance()->Add(&mc);
++  for (const PendingChainSite& site : PendingChainSites()) {
++    s.targets.insert(site.target_pc - start);
++  }
++  s.count = PendingChainSites().size();
++  PendingChainSites().clear();
++  SetHeavyBailChainOverrideForTesting(-1);
++  SetHeavyChainOverrideForTesting(-1);
++  RegionChains::SetActiveForTesting(was_active);
++  return s;
++}
++
++// [add x1,x1,#1; cbnz x0,-4; mrs x2,midr_el1]: a loop prefix, then a bail at +8.
++TEST(HeavyChainExit, BailAfterLoopIsChainSite) {
++  alignas(64) static uint32_t code[4] = {kAddX1X1Imm1, kCbnzX0Minus4, kMrsX2MidrEl1, kNop};
++  const Sites on = CompileBail(code, 1);
++  ASSERT_TRUE(on.ok);
++  EXPECT_GE(on.count, 1u);
++  EXPECT_EQ(on.targets, (std::set<uint64_t>{8}));
++  const Sites off = CompileBail(code, 0);
++  ASSERT_TRUE(off.ok);
++  EXPECT_EQ(off.count, 0u);  // kExitGeneratedCode: no chain site
++}
++
++// [cbz x0,+8; add x1,x1,#1; mrs x2,midr_el1]: the bail pc is also an in-region branch target. The bail exit must stay an exit (ResolveJumps
++// would make it a branch to its own block, a loop that never leaves the region).
++TEST(HeavyChainExit, BailAtInRegionTargetStillExits) {
++  alignas(64) static uint32_t code[4] = {kCbzX0Plus8, kAddX1X1Imm1, kMrsX2MidrEl1, kNop};
++  const Sites on = CompileBail(code, 1);
++  ASSERT_TRUE(on.ok);
++  EXPECT_GE(on.count, 1u);
++  EXPECT_EQ(on.targets, (std::set<uint64_t>{8}));
++  const Sites off = CompileBail(code, 0);
++  ASSERT_TRUE(off.ok);
++  EXPECT_EQ(off.count, 0u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+
