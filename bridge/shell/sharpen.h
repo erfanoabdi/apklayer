@@ -63,6 +63,8 @@ double framegen_gpu_us(struct sharpen *s);
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
+/* render-filter fast (sharpen_fast.h, apklayer patch): one SGSR 1 pass instead of FSR 1's chain (no anti-aliasing, no temporal pass) on an upscale; FSR 1 where it does not build. Before sharpen_render. */
+void sharpen_set_fast(struct sharpen *s, int on);
 /* 1: the pass gave up for this window (no output buffer at its size, or FSR 1 over its time budget): its frames are shown as they are */
 int sharpen_gave_up(struct sharpen *s, int out_w, int out_h);
 /* The neural pass without holding the app's buffer: snapshot `snap` (0 or 1) takes a copy of app buffer `buf` (0: the GPU has made it, `buf` may go back at once; -1: the neural pass cannot

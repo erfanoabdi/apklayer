@@ -381,3 +381,38 @@ State per pixel: the filtered picture of the last frame (colour + the last luma 
 Other numbers for 8 (65 / 75 %): foliage 5.06 / 4.20 (base 5.07 / 4.21), lines 36.75 / 33.75 (-0.5 %, the 1 px lines do not oscillate in a way a counter can tell from their own motion), bar v1 err 3.41 trail 4 band 0.93 (base 3.42 / 4 / 0.93), bar v12 4.35 / 4 / 0.61 (unchanged); whole picture 20.76 -> 20.41 (65 %), flick 21.12 -> 19.9; hair err 24.05 -> 22.9, text err 23.55 -> 23.4 (the error goes down too). 100 %: hair flick 20.25 -> 17.97 (-11 %), foliage 2.38 -> 2.35; 150 % identical (no temporal pass on a downscale). Box source (65 / 75 / 100 / 150 %): all / hair / text err and flick within 1 % except text 65 % err 18.07 -> 18.19 and 100 % 4.99 -> 5.09. Still-scene noise unchanged (0.891 -> 0.889).
 Cost (SHARPEN_LOOPS=300, random input; 960x540 -> 1280x720 / 2880x1620 -> 3840x2160): temporal off 0.51 / 3.31 ms, old temporal pass 0.62 / 4.18, new 0.67 / 4.67: +0.055 ms at 720p, +0.5 ms at 4K over the old pass (budget 0.2 / 1.0), two RGBA8 targets more (cur and counter, ping-pong).
 What was not tried: Vulkan port (none for the temporal pass at all), a longer than one-frame raw history (two or three previous frames) beyond the held change and the counter, per-pixel variance scaling (the counter already carries the "oscillated recently" fact and a variance scale only moved the weight, not the discrimination). Caveats: the weight 0.7 and the counter's 3x3 max make a thin line that really moves back and forth (a blinking cursor line, a 1 px indicator bouncing) calmer than it is for a few frames; trail of the bar stays 4 levels at WO 0.7 only because the last-big-change fade (0.1..0.4 luma) and the 3x3 clamp work; with WO 0.85 it was 7. A human has to judge hair in PGR (docs/PLAN.md).
+
+## render-filter fast: one SGSR 1 pass (2026-12-12, RTX 5060 Ti, GLES; `--filter 'fast:APKLAYER_SHARPEN_FAST=1'`)
+`bridge/shell/sharpen_fast.h`: one pass at the output size, mediump, 4 fetches in flat areas and 12 on edges, no CMAA2 and no temporal pass (CHANGELOG 2026-12-12). Rows are PSNR / SSIM / edge, bilinear vs fsr1 (the default pipeline: CMAA2 ultra, EASU, RCAS 0.2 stops, temporal) vs fast:
+
+| scale | score | PSNR bil / fsr1 / fast | SSIM bil / fsr1 / fast | edge bil / fsr1 / fast |
+|---|---|---|---|---|
+| 35 % | text | 17.56 / 17.45 / 17.90 | 0.743 / 0.753 / 0.777 | 0.53 / 0.52 / 0.56 |
+| 35 % | 3d | 27.97 / 27.48 / 28.77 | 0.841 / 0.826 / 0.872 | 0.74 / 0.70 / 0.80 |
+| 35 % | ui | 20.72 / 20.63 / 20.98 | 0.808 / 0.815 / 0.823 | 0.56 / 0.57 / 0.60 |
+| 35 % | smooth | 35.19 / 38.96 / 39.63 | 0.987 / 0.990 / 0.987 | 0.99 / 1.01 / 1.01 |
+| 50 % | text | 19.37 / 19.69 / 20.05 | 0.829 / 0.853 / 0.862 | 0.65 / 0.68 / 0.68 |
+| 50 % | 3d | 30.33 / 30.54 / 31.70 | 0.901 / 0.909 / 0.933 | 0.82 / 0.82 / 0.89 |
+| 50 % | ui | 23.20 / 23.71 / 23.89 | 0.874 / 0.891 / 0.895 | 0.67 / 0.74 / 0.73 |
+| 50 % | smooth | 37.37 / 45.67 / 43.80 | 0.991 / 0.996 / 0.994 | 0.99 / 1.01 / 1.00 |
+| 75 % | text | 21.90 / 22.57 / 23.26 | 0.913 / 0.926 / 0.932 | 0.81 / 0.84 / 0.85 |
+| 75 % | 3d | 33.16 / 34.01 / 35.35 | 0.950 / 0.959 / 0.969 | 0.91 / 0.93 / 0.97 |
+| 75 % | ui | 25.93 / 27.12 / 27.55 | 0.940 / 0.955 / 0.955 | 0.84 / 0.88 / 0.91 |
+| 75 % | smooth | 43.41 / 50.17 / 56.05 | 0.996 / 0.997 / 0.999 | 0.99 / 1.02 / 1.00 |
+
+Stems and edges: 1 px stem width (1.0 = the original) bil / fsr1 / fast 2.94 / 2.89 / 3.44 at 35 %, 2.50 / 2.15 / 2.42 at 50 %, 1.46 / 1.22 / 1.47 at 75 % (FSR 1 keeps thin stems thinner); step-edge rise 4.58 / 3.80 / 3.46, 2.20 / 0.95 / 1.60, 2.36 / 2.13 / 2.02 px. Halo%: fast is the lowest of the three at every scale (0.29 / 1.09 / 1.93 % text at 35 %, fast / fsr1 / bil).
+
+Shimmer (`tests/vm/shimmer.py`, aliased source, 16 frames; flick, lower is calmer; edge: the ground truth is 22.4): the price of no AA and no temporal pass on a point-sampled game:
+
+| scale | config | all flick / edge | foliage flick | text flick | noise |
+|---|---|---|---|---|---|
+| 50 % | bilinear | 24.70 / 13.10 | 6.86 | 29.55 | 0.905 |
+| 50 % | default (fsr1) | 25.40 / 11.97 | 7.52 | 31.29 | 0.940 |
+| 50 % | fast | 26.40 / 15.37 | 9.29 | 30.42 | 1.067 |
+| 75 % | bilinear | 18.13 / 18.24 | 3.48 | 20.90 | 0.992 |
+| 75 % | default (fsr1) | 17.95 / 17.14 | 4.20 | 21.68 | 0.862 |
+| 75 % | fast | 19.42 / 20.57 | 5.65 | 21.76 | 1.108 |
+
+Without the busy-texture fade (SGSR's kernel everywhere) the stills were 0.1-0.4 dB better still but flick was 28.97 / 21.72 (all) and 11.64 / 6.97 (foliage): +14 / +21 % over the default pipeline. A full fade (`BUSY` 2.5..4) brings flick to the default's (25.45 / 18.65) with stills about equal to fsr1; 3..5 is the middle chosen. Candidate B, RCAS on five bilinear taps in one pass: +0.1..0.5 dB over bilinear, below fast everywhere: dropped.
+
+GPU time a frame (`APKLAYER_SHARPEN_PASSTIME`, timer queries, 300 frames, the corpus frame as input; RTX 5060 Ti, nothing else running): 1088x680 -> 1663x1039 fsr1 359 us (aa 118, easu 68, rcas+temporal 171), fast 45 us; 1280x720 -> 2560x1080 fsr1 579 us, fast 68 us (8x less). Vega 8 (mp100) not measured yet (CHANGELOG 2026-12-12).

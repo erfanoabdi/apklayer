@@ -35,7 +35,7 @@ namespace {
 
 
 // a stored render-filter value as the buttons name it: FSR 1 ("sharp", also for an empty value and the removed filters nis, sgsr, lanczos, anime4k, auto) or "off"
-std::string filterName(const std::string& v) { return v == "off" || v == "neural" ? v : "sharp"; }
+std::string filterName(const std::string& v) { return v == "off" || v == "neural" || v == "fast" ? v : "sharp"; }
 
 std::string field(const std::vector<std::string>& row, size_t i) { return i < row.size() ? row[i] : ""; }
 

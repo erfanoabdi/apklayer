@@ -528,6 +528,7 @@ int sharpen_win_show(struct window *w, int buf)
         return 1;
     }
     sharpen_set_neural(sw->s, w->neural);
+    sharpen_set_fast(sw->s, w->fast);
     static int async = -1;  /* APKLAYER_SHARPEN_ASYNC=0: wait for the GPU on this thread as before (a test knob) */
     if (async < 0) { const char *e = getenv("APKLAYER_SHARPEN_ASYNC"); async = !(e && !strcmp(e, "0")); }
     int fence = -1;

@@ -296,7 +296,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
             { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
-            if (chosen != "off" && chosen != "neural") chosen = "sharp";  // FSR 1 or off: an empty value and the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
+            if (chosen != "off" && chosen != "neural" && chosen != "fast") chosen = "sharp";  // FSR 1 or off: an empty value and the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
             {  // the render scale's minimum is 30 for every filter (FSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;
