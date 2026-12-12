@@ -123,7 +123,7 @@ export global Backend {
     in property <string> app-window-mode-setting;  // the selected app's window style override (window-mode.<package>): "" follows the instance, "mobile", "desktop"
     in property <string> app-resolution-text;  // the selected app's window pixels and the fullscreen render resolution at its scale
     in property <string> app-render-sharpness-setting;  // the selected app's sharpness (render-sharpness.<package>): "" medium, "off", "low", "medium", "high"
-    in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>, else render-filter): "sharp" FSR 1, "fast" one SGSR 1 pass, "neural", "off" the compositor's plain stretch; unset: "fast" on an integrated GPU, else "sharp"
+    in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>): "sharp" FSR 1 (also what an empty stored value reads as), "off" the compositor's plain stretch
     in property <string> app-framegen-setting;  // the selected app's frame generation (framegen.<package>): "" / "off" off, else the multiplier "2" / "3" / "4"
     in property <string> app-render-scale-setting;  // the selected app's render scale (render-scale.<package>, percent): "" full size; a fullscreen game renders at that share of the window
     in property <float> render-scale-min: 30;  // the slider's minimum for every filter

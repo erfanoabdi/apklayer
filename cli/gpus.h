@@ -27,11 +27,7 @@ std::string compositorModifiers(const Layout& layout);
 // nullptr: no DRM device at all.
 const Gpu* instanceGpu(const std::vector<Gpu>& gpus, const Instance& instance);
 std::string gpuChoiceFile(const Instance& instance);
-// An integrated GPU (it shares the CPU's memory: an APU, Intel's graphics, a SoC's): the default render filter is then `fast` (cli/run.cpp).
-// Vulkan's deviceType of the device with its PCI vendor:device (vulkaninfo --summary, cached per session in $XDG_RUNTIME_DIR/apklayer-gpu-types);
-// without one, sysfs: a device off PCI, or Intel's at bus 0 (00:02.0).
-bool gpuIntegrated(const Layout& layout, const Gpu& gpu);
-// gpus: every GPU (id, node, driver, vendor:device, compositor, chosen for this instance, name, chosen by the user, integrated); gpu set <id|node> | unset
+// gpus: every GPU (id, node, driver, vendor:device, compositor, chosen for this instance, name); gpu set <id|node> | unset
 // The density (dpi) apps get on the session's display, from the shell's `--display-info` (bridge/shell/mobile.c): a handheld's physical bucket, else
 // 160 x the output's scale. 0: no shell or no Wayland. The stack's ro.sf.lcd_density.
 int displayDensity(const Layout& layout);

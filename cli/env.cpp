@@ -37,15 +37,14 @@ std::string frameworkDependencyDir(const Layout& l) {
     }
     return dir;
 }
-}  // namespace
 
+
+// A probe's cached answer (until the next login) is dropped once the CLI is newer than it: a package update may change what the probe finds.
 std::optional<std::string> freshCache(const std::string& path) {
     struct stat cached{}, self{};
     if (stat(path.c_str(), &cached) == 0 && stat("/proc/self/exe", &self) == 0 && cached.st_mtime < self.st_mtime) return std::nullopt;
     return readFile(path);
 }
-
-namespace {
 
 // Android apps ask for the GLES level a device gives (3.2; Off The Road 2 needs 3.1). A host driver that stops lower (virgl: ES 3.0) makes
 // eglCreateContext fail with EGL_BAD_MATCH; the driver's own version override then claims the Android level: what the driver truly lacks
