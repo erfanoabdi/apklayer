@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-13: Bilibili (issue #10) gets past its OAID library: an app's /proc/self/cmdline is as short as on Android
+- Cause: `libmsaoaidsec.so`'s constructor (INIT 0x151b0) does `fopen("/proc/<pid>/cmdline")`, `fscanf(fp, "%s", buf)` into a 2000-byte alloca, then
+  `fclose(fp)`. scanf's `%s` stops only at whitespace, not at NUL, so it copies the whole file. On Android that is the process name padded with NULs to the end
+  of zygote64's argument area (99 bytes). Here proc_title.c writes the name into the JVM's argument area, so the file had 2707 bytes. The copy overran the buffer,
+  zeroed the frame slot that held the FILE*, and `fclose(NULL)` aborted (`FORTIFY: fclose: null FILE*`; guest frames libc fclose <- libmsaoaidsec+0x154f4 <-
+  linker64 call_constructors). The open itself succeeded (`openat64 /proc/<pid>/cmdline -> 189`, and the fd stayed open).
+- Fix: proc_view.c serves the app's own cmdline (kind 10) cut to 99 bytes, or the name plus its NUL when that is longer. That is the size of zygote64's area
+  (`app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote`; Waydroid's identity result has the same 99 bytes). The cut happens
+  only once the process is named (the first string is not a path). btload's branch stays as it was. proc-views-app checks it: re-exec with a 3000-byte
+  argument area, rename, expect 99 bytes. It fails without the fix.
+- The earlier SIGBUS in libblkv.so (0-byte `app_blkv/instance.bili_preference.blkv`) is #9's fix (ad5a2363, `Os.posix_fallocate`): the installed 0.5.16 runtime
+  lacks it (the host-classes.jar has no posix_fallocate shadow and native-runtime.jar's shim has no native), so Robolectric's no-op native left the file empty
+  and the mapping faulted. With the current host-classes.jar and native-runtime.jar every blkv file grows to 4096+ bytes.
+- Verified in a separate instance with a bundle of the installed runtime plus b/'s host-classes.jar, native-runtime.jar and libapklayer-preload.so: no FORTIFY,
+  the home screen (For You, Trending, ...) shows. About 35 s in the process ends after an icon-font drawable exception (docs/PLAN.md #10). Bionic suite 57 ok;
+  fault-chain fails the same way at HEAD without this change.
+
 ## 2026-12-13: NVIDIA: YouTube's thumbnails flickered and showed wrong images: CPU-written textures are tiled
 - Cause: YouTube (21.49.127, x86_64) writes small images (40x40, 24x24 RGBA_8888: AVIF-decoded avatars and icons) into AHardwareBuffers with
   GPU_SAMPLED_IMAGE | CPU_WRITE (HAL usage 0x9) and draws them as HARDWARE bitmaps. The CPU usage made them LINEAR (modifier 0), which NVIDIA samples only

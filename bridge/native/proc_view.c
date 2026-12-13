@@ -26,6 +26,7 @@ int apklayer_proc_parent_is_host_tool(long pid);
 int apklayer_proc_foreign_environment(long pid);
 const char *apklayer_proc_map_name(const char *host, char *out, size_t size);
 int apklayer_proc_in_btload(void);
+size_t apklayer_proc_app_cmdline_size(const char *text, size_t size);
 
 /* apklayer patch (perf4 paths): glibc's syscall() past the preload's wrapper, looked up once (dlsym per call took the loader lock: every getdents64 of a
  * translated app, every served view); APKLAYER_PROC_VIEW read once at load (a getenv per open walked environ while another thread's setenv may move it) */
@@ -415,7 +416,7 @@ static int task_filter(int fd, int cloexec, int kind, long tid, long foreign)
             return kind == 7 ? proc_replace(fd, cloexec, "comm", "zygote64\n", 9) : proc_replace(fd, cloexec, "cmdline", "zygote64", 9);
         return fd;
     }
-    size_t size;
+    size_t size, shown;
     char *text = slurp_fd(fd, &size), out[512], name[16];
     if (!text) return -1;
     int result = fd;
@@ -440,6 +441,9 @@ static int task_filter(int fd, int cloexec, int kind, long tid, long foreign)
     } else if (kind == 10 && apklayer_proc_in_btload()) {  /* btload's moved arguments: no NUL padding after them */
         while (size > 1 && !text[size - 1] && !text[size - 2]) size--;
         result = proc_replace(fd, cloexec, "cmdline", text, size);
+    } else if (kind == 10 && (shown = apklayer_proc_app_cmdline_size(text, size))) {  /* zygote64's argument area (proc_task.c) */
+        memset(text + strlen(text), 0, shown - strlen(text));
+        result = proc_replace(fd, cloexec, "cmdline", text, shown);
     }
     free(text);
     return result;

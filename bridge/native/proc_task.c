@@ -307,6 +307,17 @@ long apklayer_proc_link_view(const char *path, char *buf, long n, size_t size)
     return (long)len;
 }
 
+/* An app's cmdline as on Android: the process name AndroidRuntime::setArgv0 wrote into zygote64's argument area, NUL-padded to that area's 99 bytes
+ * (init.zygote64.rc: app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote; Waydroid's app reads the same). proc_title.c
+ * writes the name into the JVM's own area, about 2.7 kB of NULs after it: Bilibili's libmsaoaidsec.so fscanf("%s")s the file into a 2000-byte buffer and
+ * overran it (fclose(NULL) abort, issue #10). `text` is the kernel's file (size bytes); returns the size to show, or 0 for the file as it is (the JVM not
+ * named yet: its first string is a path; or already that short). */
+size_t apklayer_proc_app_cmdline_size(const char *text, size_t size)
+{
+    size_t name = strnlen(text, size), shown = name + 1 > 99 ? name + 1 : 99;
+    return name && text[0] != '/' && shown < size ? shown : 0;
+}
+
 /* The parent as Android shows an app its zygote: the CLI that started the JVM reads as zygote64 (cmdline and comm). */
 int apklayer_proc_parent_is_host_tool(long pid)
 {

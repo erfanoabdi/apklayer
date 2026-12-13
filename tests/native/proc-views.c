@@ -1,5 +1,6 @@
 /* The app's views of its own process beyond maps and ids (bridge/native/proc_task.c): task comm names (JVM and apklayer threads under ART's names, the same in
- * comm, stat and status), the cgroup line, the security state (status and prctl), and fd links of host runtime jars.
+ * comm, stat and status), the cgroup line, the security state (status and prctl), fd links of host runtime jars, and the cmdline of a named process (zygote64's
+ * 99-byte argument area, not the JVM's long one: Bilibili's libmsaoaidsec.so fscanf("%s")s it into 2000 bytes, issue #10).
  * Run with APKLAYER_OWN_DATA ("app"): the views; with APKLAYER_PROC_VIEW=host ("host") and without it ("service"): the kernel's values. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -61,9 +62,24 @@ static void comm_of(long tid, char *out, size_t size)
 
 struct probe { const char *thread, *app_name; pthread_t id; long tid; };
 
-int main(void)
+int main(int argc, char **argv)
 {
     int app = getenv("APKLAYER_OWN_DATA") && !getenv("APKLAYER_PROC_VIEW");
+    if (argc == 1) {  /* again with a 3000-byte argument area, the size of the JVM's */
+        static char pad[3000];
+        memset(pad, 'x', sizeof pad - 1);
+        execl("/proc/self/exe", argv[0], pad, (char *)NULL);
+        assert(!"exec");
+    }
+    size_t area = argv[argc - 1] + strlen(argv[argc - 1]) + 1 - argv[0];
+    memset(argv[0], 0, area);
+    strcpy(argv[0], "hello.maps");  /* proc_title.c's rename */
+    char *cmdline = slurp("/proc/self/cmdline");
+    FILE *cf = fopen("/proc/self/cmdline", "r");
+    size_t cmdline_size = fread(cmdline, 1, 16383, cf);
+    fclose(cf);
+    printf("cmdline %s: %zu bytes (area %zu)\n", cmdline, cmdline_size, area);
+    assert(!strcmp(cmdline, "hello.maps") && cmdline_size == (app ? 99 : area));
     struct probe probes[] = {{"VM Thread", "HeapTaskDaemon"}, {"C2 CompilerThre", "Jit thread pool"}, {"apklayer-vsync", NULL}, {"Signal Dispatch", "Signal Catcher"},
                              {"MyGameThread", "MyGameThread"}};
     for (size_t i = 0; i < sizeof probes / sizeof *probes; i++) pthread_create(&probes[i].id, NULL, named, (void *)probes[i].thread);
