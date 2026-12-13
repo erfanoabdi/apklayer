@@ -19,6 +19,7 @@ import java.util.List;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.shadows.ShadowNetworkInfo;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * The host's real connectivity for ConnectivityManager and WifiManager: the interface of the default route (/proc/net/route) is the active network, Wi-Fi when it
@@ -168,8 +169,7 @@ final class HostNetwork {
             shadow.setActiveNetworkInfo(null);
         } else {
             // the network's netId is its type (Robolectric keys the active network by type): 1 or 9, a non-zero network handle
-            shadow.setActiveNetworkInfo(ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED,
-                    next.vpn() ? ConnectivityManager.TYPE_VPN : next.wifi() ? ConnectivityManager.TYPE_WIFI : ConnectivityManager.TYPE_ETHERNET, 0, true, NetworkInfo.State.CONNECTED));
+            shadow.setActiveNetworkInfo(connected(next.vpn() ? ConnectivityManager.TYPE_VPN : next.wifi() ? ConnectivityManager.TYPE_WIFI : ConnectivityManager.TYPE_ETHERNET));
             Network network = manager.getActiveNetwork();
             if (network != null) {
                 shadow.setNetworkCapabilities(network, capabilities(next));
@@ -178,8 +178,8 @@ final class HostNetwork {
             int handle = FIRST_OTHER;
             for (Other other : next.others()) {  // netIds clear of the types Robolectric's active network takes
                 Network extra = new Network(handle++);
-                shadow.addNetwork(extra, ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, other.transport() == NetworkCapabilities.TRANSPORT_WIFI ? ConnectivityManager.TYPE_WIFI
-                        : other.transport() == NetworkCapabilities.TRANSPORT_VPN ? ConnectivityManager.TYPE_VPN : ConnectivityManager.TYPE_ETHERNET, 0, true, NetworkInfo.State.CONNECTED));
+                shadow.addNetwork(extra, connected(other.transport() == NetworkCapabilities.TRANSPORT_WIFI ? ConnectivityManager.TYPE_WIFI
+                        : other.transport() == NetworkCapabilities.TRANSPORT_VPN ? ConnectivityManager.TYPE_VPN : ConnectivityManager.TYPE_ETHERNET));
                 shadow.setNetworkCapabilities(extra, capabilities(other.transport()));
                 shadow.setLinkProperties(extra, other.link());
             }
@@ -194,6 +194,14 @@ final class HostNetwork {
             if (lost != null) new Handler(Looper.getMainLooper()).post(() -> callback.onLost(lost));
             if (next != null && network != null) new Handler(Looper.getMainLooper()).post(() -> { callback.onAvailable(network); callback.onCapabilitiesChanged(network, capabilities(next)); callback.onLinkPropertiesChanged(network, next.link()); callback.onBlockedStatusChanged(network, false); });
         }
+    }
+
+    /** A connected NetworkInfo with the type and subtype names ConnectivityService fills in (the shadow leaves them null; apps call isBlank on getTypeName()). */
+    private static NetworkInfo connected(int type) {
+        NetworkInfo info = ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, type, 0, true, NetworkInfo.State.CONNECTED);
+        ReflectionHelpers.setField(info, "mTypeName", ConnectivityManager.getNetworkTypeName(type));
+        ReflectionHelpers.setField(info, "mSubtypeName", "");
+        return info;
     }
 
     private static final int FIRST_OTHER = 100;

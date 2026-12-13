@@ -948,6 +948,14 @@ public final class DexConverter {
     static int classAccessFlags(DexClass cls) {
         int f = cls.accessFlags() & CLASS_FLAGS_MASK;
         if (!cls.isInterface()) f |= ClassFileWriter.ACC_SUPER;
+        // apklayer patch: a member class whose InnerClass annotation says public or protected gets ACC_PUBLIC in its
+        // header, as javac writes it. Class.getModifiers() reads the InnerClasses flags, so without this a shrunk
+        // app's "public" nested interface stays package-private in the header and java.lang.reflect.Proxy puts its
+        // proxy in another package: IllegalAccessError "cannot access its superinterface" (issue #7).
+        DexFile.Annotation inner = systemAnnotation(cls.annotations(), A_INNER_CLASS);
+        DexFile.Value innerFlags = inner == null ? null : inner.element("accessFlags");
+        if (innerFlags != null && (innerFlags.asInt() & (ClassFileWriter.ACC_PUBLIC | ClassFileWriter.ACC_PROTECTED)) != 0)
+            f |= ClassFileWriter.ACC_PUBLIC;
         return f;
     }
 

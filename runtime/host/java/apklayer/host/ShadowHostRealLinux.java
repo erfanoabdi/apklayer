@@ -102,6 +102,7 @@ public class ShadowHostRealLinux extends ShadowLinux {
     @Implementation protected void munmap(long address, long byteCount) { natively("munmap", ClassParameter.from(long.class, address), ClassParameter.from(long.class, byteCount)); }
     @Implementation protected String strerror(int errno) { return natively("strerror", ClassParameter.from(int.class, errno)); }
     @Implementation protected void ftruncate(FileDescriptor fd, long length) { natively("ftruncate", ClassParameter.from(FileDescriptor.class, fd), ClassParameter.from(long.class, length)); }
+    @Implementation protected void posix_fallocate(FileDescriptor fd, long offset, long length) { natively("posix_fallocate", ClassParameter.from(FileDescriptor.class, fd), ClassParameter.from(long.class, offset), ClassParameter.from(long.class, length)); }
     @Implementation @Override protected FileDescriptor open(String path, int flags, int mode) {
         return natively("open", ClassParameter.from(String.class, path), ClassParameter.from(int.class, flags), ClassParameter.from(int.class, mode));
     }

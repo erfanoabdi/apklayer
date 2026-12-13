@@ -1,6 +1,7 @@
 /* Window style and density. Desktop style: a floating window under apklayer's title bar (decor.c). Mobile style: maximized in the work
  * area, no title bar, Android's navigation bar over the bottom of the content (navbar.c), told to the app as its navigation bar inset.
- * WM_AUTO picks mobile in a mobile session (Lomiri, Phosh, Plasma Mobile, Sailfish) or on a phone-sized output.
+ * WM_AUTO picks mobile in a mobile session (Lomiri, Phosh, Plasma Mobile, Sailfish), desktop in a desktop one (Plasma, GNOME, ...), else by
+ * the output's size (a phone-sized one is mobile).
  * Density: on a handheld (the output's physical size says so) the app gets the Android density bucket nearest the panel's real dpi, as a
  * phone's own ro.sf.lcd_density is (a 6.1" 720x1560 panel: 282 dpi -> 280; 6.4" 1080x2400: 411 -> 420), so apps have the size they have
  * on an Android phone; elsewhere 160 * the compositor's scale, desktop logical pixels being Android's dp. */
@@ -71,9 +72,29 @@ static int mobile_session(void)
     return (plasma && !strncmp(plasma, "phone", 5)) || access("/etc/sailfish-release", F_OK) == 0;
 }
 
+/* A desktop shell's session (KDE Plasma, GNOME, ...; a mobile one answered first): its window manager stacks and moves windows, so a small
+ * high-dpi panel (a 8" 1600x2560 tablet-PC under Plasma, issue #8) is still a desktop. A simulated phone (APKLAYER_OUTPUT_MM) is not. */
+static int desktop_session(void)
+{
+    static const char *names[] = { "kde", "gnome", "gnome-classic", "gnome-flashback", "xfce", "x-cinnamon", "cinnamon", "mate", "lxqt", "lxde",
+                                   "budgie", "budgie-desktop", "unity", "cosmic", "pantheon", "deepin" };  /* not bare compositors: sway also runs Sxmo on phones */
+    if (getenv("APKLAYER_OUTPUT_MM")) return 0;
+    const char *vars[] = { getenv("XDG_CURRENT_DESKTOP"), getenv("XDG_SESSION_DESKTOP"), getenv("DESKTOP_SESSION") };
+    for (size_t v = 0; v < 3; v++) {
+        if (!vars[v]) continue;
+        char list[256];
+        snprintf(list, sizeof list, "%s", vars[v]);
+        for (char *save = NULL, *t = strtok_r(list, ":", &save); t; t = strtok_r(NULL, ":", &save))
+            for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) if (!strcasecmp(t, names[i])) return 1;
+    }
+    return 0;
+}
+
 int display_mobile(void)
 {
-    if (mobile_session() || handheld_dpi() > 0) return 1;
+    if (mobile_session()) return 1;
+    if (desktop_session()) return 0;  /* the density still follows the panel (display_density) */
+    if (handheld_dpi() > 0) return 1;
     int mw, mh;
     output_mm(&mw, &mh);
     int shortest = output_mode_w < output_mode_h ? output_mode_w : output_mode_h;
