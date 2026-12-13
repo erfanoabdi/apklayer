@@ -12,11 +12,11 @@ Only what is still to do; done items are deleted. Only the lead edits this file.
 - An Android IME stays optional. No Recents in the mobile navigation bar.
 
 ## Bugs
-- Issue #10 (Bilibili 9.23.0, arm64): the blkv SIGBUS (#9) and the OAID `FORTIFY: fclose: null FILE*` abort are fixed (CHANGELOG 2026-12-13); the home screen
-  comes up. Next blocker: about 35 s in, `ShortcutHelper` (StartupFragmentV2) loads `drawable/ref_magnifier_search_line_500` (res/y0J.xml, root tag `icon-font`)
-  through AppCompatResources; appcompat's `ResourceManagerInternal.loadDrawableFromDelegates` does not hand it to the `icon-font` InflateDelegate that
-  `com.bilibili.iconfont.IconFont` adds by reflection (`addDelegate`, a Proxy built with GuestLoaders), so `Resources.getDrawable` throws
-  `InflateException: Class not found icon-font` and the process ends. Find whether IconFont's install runs (its "install use time:" log never shows) and why the delegate is not used. Checks still open for #6-#9 (CHANGELOG 2026-12-13): VM groups `gpu-window`, `files`, the mobile tests.
+- Issue #10 (Bilibili 9.23.0, arm64): the blkv SIGBUS (#9), the OAID `FORTIFY: fclose: null FILE*` abort and the icon-font InflateException (#7's
+  converter fix, `kConverterAbi` 12) are fixed (CHANGELOG 2026-12-13); in a guest-mode run the home screen stays up for over two minutes. Seen, not
+  blocking: ijkplayer's decoder thread logs a `MediaFormat.getInteger` NPE (a key missing from a format; find which and whether Android's
+  Codec2 sets it). Checks still open for #6-#9
+  (CHANGELOG 2026-12-13): VM groups `gpu-window`, `files`, the mobile tests.
 - perf4 (in main since fe559b31, pushed before these checks; CHANGELOG 2026-12-06/07), still to do: run the VM groups (gpu, gpu-window, webview, webview-input, activities, input-inject, startup, binder, host-binder, hub-services, providers, services, broadcasts, notifications, pendingintents, system-apps, permissions, codec2, audio-*, cds-dump, spare-race, exit-deadline); HEVC/AV1/NV12 on an AMD or Intel (VA) host; prebuilts 98805e42 hold its libraries.
 - perf5 (in main and release 0.5.15, pushed before these checks; CHANGELOG 2026-12-07), still to do: a game A/B for Berberis 0304 (atomics ordering) and a guest posix_spawn for 0306; pendingintents 25x on UTM with the new cond_signal default; the redraw copy on AMD/Intel (their CPU buffers may be cached already).
 - AMD/Intel round 2 (in main since 945668c2, not pushed; CHANGELOG 2026-12-10), still to do (arm64 builds and prebuilts done 2026-12-10, 86ff5fa): the VM groups gpu, gpu-window, vulkan, codec2, native-media; an Intel host (Arc/Xe2/Lunar Lake: winmod's real target, LINEAR there by code reading; VP8 through VA); a scaled single layer in a real instance (a game with setFixedSize) for sflayer. hello-native-codec's HEVC assertion (`red-hevc.mp4: codec c2.apklayer.hevc.decoder`) fails on mp100 with stock 0.5.15 too: look at it.

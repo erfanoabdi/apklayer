@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-13: Bilibili (issue #10) runs past its icon-font drawable: the app needs #7's converter (kConverterAbi 12)
+- Cause: the test install was converted by the installed dex2jvm (deb 0.5.17, converter ABI 11), which lacks #7's fix (ad5a2363). In that classes.jar
+  `androidx/appcompat/widget/ResourceManagerInternal$InflateDelegate` has a package-private header (0x0600) but a public InnerClasses entry, so
+  `Class.getModifiers()` says public and `Proxy.newProxyInstance` (IconFont.install, `GuestLoaders.getClassLoader` as the loader) defines the proxy in
+  another package, which cannot implement the package-private interface. IconFont wraps the install in `runCatching` and swallows the error (only a debug
+  build rethrows), so `addDelegate("icon-font", ...)` never ran, "install use time:" never logged, and ShortcutHelper's
+  `AppCompatResources.getDrawable(ref_magnifier_search_line_500)` (res/y0J.xml, root `icon-font`) fell through to `Resources.getDrawable`: InflateException.
+- No new code: reconverted with b/'s dex2jvm the interface header is 0x0601 (ACC_PUBLIC), the app logs `D/IconFont: install use time:1` and no
+  icon-font exception follows. Run in a separate instance (bundle of runtime 0.5.16 plus b/'s host-classes.jar, native-runtime.jar,
+  libapklayer-preload.so, and b/'s dex2jvm.jar via APKLAYER_BUILD): guest-mode privacy dialog accepted by test input, the home feed (For You,
+  Trending, Animation) is up for 130 s until stopped. A user needs the package with ABI 12 (`apklayer run` reconverts a stale app by itself).
+- meson test apklayer-buffers ok.
+
 ## 2026-12-13: Bilibili (issue #10) gets past its OAID library: an app's /proc/self/cmdline is as short as on Android
 - Cause: `libmsaoaidsec.so`'s constructor (INIT 0x151b0) does `fopen("/proc/<pid>/cmdline")`, `fscanf(fp, "%s", buf)` into a 2000-byte alloca, then
   `fclose(fp)`. scanf's `%s` stops only at whitespace, not at NUL, so it copies the whole file. On Android that is the process name padded with NULs to the end
