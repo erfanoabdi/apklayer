@@ -1,0 +1,87 @@
+From 0f0cf06f7688854531dff51c535177bb9208b35a Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 12:51:26 +0000
+Subject: [PATCH] perf: heavy_shadow on and gear-up threshold 6 by default
+
+The heavy tier now keeps the lite call/return shadow stack (berberis.heavy_shadow=off to disable): before, lite RETs into heavy callers missed it (stub_resync 3.4-4.6 % of Endfield's main thread). The gear-up threshold is 6 guest instructions (was 20). Endfield on mp100: 52.0 -> 54.1 (threshold) -> 58.1 fps (both), 60 (the cap) without frame generation. Host suite and fault matrix (both on; with round 4 features off; with ret_drain) pass with only the known baseline failures.
+---
+ base/config_globals.cc                      | 7 ++++---
+ base/include/berberis/base/config_globals.h | 2 +-
+ runtime/arm64/translator_x86_64.cc          | 3 ++-
+ runtime/arm64/translator_x86_64_test.cc     | 4 ++--
+ 4 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 80fe2e69..c607935b 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -339,13 +339,14 @@ bool GetLiteVex() {
+   return value;
+ }
+ 
+-// apklayer patch (heavyshadow): the heavy tier's BL/BLR push and its RET pops the lite tier's call/return shadow stack; OFF unless
+-// berberis.heavy_shadow=on (and only with lite_native_call on).
++// apklayer patch (heavyshadow): the heavy tier's BL/BLR push and its RET pops the lite tier's call/return shadow stack (only with
++// lite_native_call on). apklayer patch (0425): ON unless berberis.heavy_shadow=off (was OFF unless "on"): without it lite RETs into heavy
++// callers miss the shadow stack (stub_resync 3.4-4.6 % of Endfield's main thread); with it Endfield on mp100 54.1 -> 58.1 fps.
+ bool GetHeavyShadow() {
+   static const bool value = []() -> bool {
+     static ConfigStr var("BERBERIS_HEAVY_SHADOW", "berberis.heavy_shadow");
+     const char* str = var.get();
+-    return str != nullptr && str[0] == 'o' && str[1] == 'n' && str[2] == '\0';
++    return !(str != nullptr && strcmp(str, "off") == 0);
+   }();
+   return value;
+ }
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 7a9c8311..ab110698 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -56,7 +56,7 @@ uint32_t GetLiteRegionMaxInsns();
+ bool GetLiteHotCold();
+ // apklayer patch (0204): cheaper guest thread create/exit (BERBERIS_THREAD_LIGHT / berberis.thread_light), on unless "off"/"0"; read once at InitGuestThreadManager
+ bool GetThreadLight();
+-// apklayer patch (heavyshadow): BERBERIS_HEAVY_SHADOW / berberis.heavy_shadow, OFF unless "on": heavy-tier BL/BLR/RET maintain the lite shadow stack.
++// apklayer patch (heavyshadow): BERBERIS_HEAVY_SHADOW / berberis.heavy_shadow, ON unless "off" (0425): heavy-tier BL/BLR/RET maintain the lite shadow stack.
+ bool GetHeavyShadow();
+ // apklayer patch (heavy-cold-layout): BERBERIS_HEAVY_COLD_LAST / berberis.heavy_cold_last, on unless "off"/"0": heavy regions mark
+ // out-of-region conditional exit blocks cold and lay cold (recovery and exit) blocks out after the hot body once more after AllocRegs.
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 2f2238ba..4bc1b2c0 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -379,7 +379,8 @@ static struct TranslationStats {
+ // tight single-pass output. Declining gear-up keeps the lite region, which is
+ // always correct and never slower than lite. Tunable via BERBERIS_GEARUP_MIN_INSNS
+ // for measurement sweeps.
+-constexpr size_t kDefaultGearUpMinInsns = 20;
++// apklayer patch (0425): 6, was 20. Endfield on mp100 (Ryzen 5825U, main-thread bound): 52.0 -> 54.1 fps; 3 gave 53.0.
++constexpr size_t kDefaultGearUpMinInsns = 6;
+ 
+ size_t GetGearUpMinInsns() {
+   static const size_t value = []() -> size_t {
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 31465c7b..cebbb26e 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -167,7 +167,7 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeUnsupportedRegion) {
+ }
+ 
+ // A region the heavy optimizer fully translates but that is smaller than the
+-// gear-up threshold (GetGearUpMinInsns, default 20) is declined: gearing up a
++// gear-up threshold (GetGearUpMinInsns, default 6) is declined: gearing up a
+ // tiny region cannot recoup the optimizing tier's codegen overhead, so the
+ // wrapper returns failure and the runtime keeps the lite region. This exercises
+ // runtime/arm64/translator_x86_64.cc's gear-up policy, which riscv64 lacks.
+@@ -182,7 +182,7 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
+   auto [success, host_code_piece, guest_size, kind] =
+       HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+ 
+-  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined. With the cost policy (default) the lite candidate the policy
++  // Fully heavy-translatable, but 3 < 6 instructions -> gear-up declined. With the cost policy (default) the lite candidate the policy
+   // built for the comparison may be installed instead (success, kLiteTranslated); the heavy code is never installed.
+   if (success) {
+     EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
+-- 
+2.34.1
+
