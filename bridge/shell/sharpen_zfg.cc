@@ -271,8 +271,9 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     ci.flow_max_width = 640;
     ci.flow_iterations = 6;
     // Where ZeroFG's two warped samples disagree, the neighbours' midpoint motions compete (the light form: 4 at 12 px and zero; at 15 fps 24.05 -> 23.68,
-    // sharper): +0.08-0.10 ms a 1280x720 picture on the RTX 5060 Ti, more with more motion; the full form (2) +0.13-0.17 ms for about the same
-    ci.final_candidates = 1;
+    // sharper): +0.07-0.11 ms a 1280x720 picture on the RTX 5060 Ti (0.19 -> 0.27-0.31, more with more motion; the full form (2) +0.13-0.17 for about the
+    // same). On a dedicated GPU only until measured on an integrated one: at the same share mp100's Vega 8 would go from ~1.7 to ~2.5 ms of its 3.3
+    ci.final_candidates = z->discrete ? 1 : 0;
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_CAND")) ci.final_candidates = (uint32_t)atoi(fe);  // 0 off (upstream's), 1 light, 2 full: a test knob
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps" (0: upstream's), e.g. 640,6 or 0,0: a test knob
         unsigned fw = 0, fi = 0;
