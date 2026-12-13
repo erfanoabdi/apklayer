@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-13: Endfield on mp100 with the 0427 defaults (no instance overrides)
+- mp100's instance has no berberis overrides left (only Endfield's `berberis.mode` two-gear); library 0427 (`591ff1a4`). Owner playing, frame generation off, the heavier preset of the toggle entry below. fps from SurfaceFlinger's frame timeline (3 dumps of 64 frames each).
+- The toggle round's spot, 3.2 and 3.6 min after the start: 51.0 / 51.0 / 51.0 and 51.0 / 51.0 / 51.1 (GPU 61-64 % busy). Against that spot's 48.6 with 0425's defaults (+5 %), 51.1 with `ret_drain` and 51.9 with `lite_inline_cont` in the tests: the defaults give the tests' result; `lite_inline_cont`'s +1.5 % is within the spread.
+- A newer, heavier area (owner): 49.6 at 2.6 min after the start; the earlier session there swung between 44 and 50 with the view. No fixed-view comparison there yet.
+
 ## 2026-12-13: berberis 0427: `lite_inline_cont` on by default
 - Patch 0427 (integration tree `19de85a3`, library sha256 `591ff1a4`, 4759936 bytes): `berberis.lite_inline_cont` is 2 (BL and BLR continuations in the caller's lite region) unless set; `off`/`0` disables. Endfield on mp100 (toggle entry below): 51.1 -> 51.9 fps.
 - Tests on the server (0426 build with `BERBERIS_LITE_INLINE_CONT=on`): host suite 4929 tests, 43 failed = 42 baseline + HotCycleIsOneLoop; fault matrix `~/r4/integ/matrix-i10-m1.log` with the lite suites added (Arm64DifferentialFuzz, Arm64MemoryDifferentialFuzz, LiteDiffHarnessTest, Arm64LiteInlineCont*, Arm64LiteRegionChain*, Arm64LiteRecoveryTest, Arm64RegMappingDifferentialTest, Arm64LiteTranslateRegion*), on / on with round 4's features off / off: identical failure lists in all three (the heavy baseline pair; Arm64LiteTranslateRegion* 38 and RegMapping 1 fail and core-dump in one process with or without it, they pass one per process in the suite), replay divergent=0. The 0427 build without overrides: inline-cont, region-chain, recovery, diff-harness, translator and shadow-stack tests 60/60. On the prebuilts branch and in the x86_64 lock.
