@@ -1,0 +1,47 @@
+From 90d46f60eaf886411b6f4236467d85d9b93e7b24 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:21:48 +0000
+Subject: [PATCH] perf: ret_drain on by default
+
+After a return-stack resync the stub pops the host return-stack-buffer entries of the discarded frames, so later RETs are predicted again (berberis.ret_drain=off to disable). Endfield on mp100 with 0425: 48.6 -> 51.1 fps (heavier preset, no frame generation). Host suite with it on: only the known failures; fault matrix with it on (with 0425's settings): only the baseline failures, replay divergent=0.
+---
+ base/config_globals.cc                      | 5 +++--
+ base/include/berberis/base/config_globals.h | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index c607935b..587164f9 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -425,12 +425,13 @@ bool GetLiteInlineContDedup() {
+   return value;
+ }
+ 
+-// apklayer patch (perf round 6): the resync stub pops the return-stack-buffer entries of the frames it discards; OFF unless berberis.ret_drain=on.
++// apklayer patch (perf round 6): the resync stub pops the return-stack-buffer entries of the frames it discards. apklayer patch (0426): ON unless
++// berberis.ret_drain=off (was OFF unless "on"): Endfield on mp100 48.6 -> 51.1 fps with 0425's defaults.
+ bool GetLiteRetDrain() {
+   static const bool value = []() -> bool {
+     static ConfigStr var("BERBERIS_RET_DRAIN", "berberis.ret_drain");
+     const char* str = var.get();
+-    return str != nullptr && str[0] == 'o' && str[1] == 'n' && str[2] == '\0';
++    return !(str != nullptr && strcmp(str, "off") == 0);
+   }();
+   return value;
+ }
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index ab110698..ebb4ef89 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -81,7 +81,7 @@ uint32_t GetLiteInlineContMax();
+ // apklayer patch (r14 inlinecont): BERBERIS_LITE_INLINE_CONT_DEDUP / berberis.lite_inline_cont_dedup, on unless "off": no inlining when a region
+ // already starts at the return pc (chain to it instead) or when the return pc is a loop head (a branch back to it within the next 256 instructions).
+ bool GetLiteInlineContDedup();
+-// apklayer patch (perf round 6): BERBERIS_RET_DRAIN / berberis.ret_drain, OFF unless "on".
++// apklayer patch (perf round 6): BERBERIS_RET_DRAIN / berberis.ret_drain, ON unless "off" (0426).
+ bool GetLiteRetDrain();
+ // apklayer patch (r14 staleframes): BERBERIS_RET_SCAN / berberis.ret_scan: the RET resync scan loop with a precomputed bound ("fast", default; "orig" = the
+ // old loop with two tests per frame). BERBERIS_RET_RESYNC_MAX / berberis.ret_resync_max: frames the scan examines below the top one (default 16, 1..128).
+-- 
+2.34.1
+

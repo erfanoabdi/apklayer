@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-13: berberis 0426: `ret_drain` on by default
+- Patch 0426 (integration tree `90d46f60`, library sha256 `df13f1b4`, 4760008 bytes): `berberis.ret_drain` is on unless `=off`. Endfield on mp100 (entry below): 48.6 -> 51.1 fps. Host suite with it on (0425 build): 4929 tests, 43 failed = 42 baseline + HotCycleIsOneLoop, as without; fault matrix with it on: baseline failures only, replay divergent=0 (`~/r4/integ/matrix-i6-m1.log`). The 0426 build without overrides: translator, chain-exit, IC, host-call, shadow-stack and drain tests 42/42.
+
 ## 2026-12-13: more berberis toggles in Endfield on mp100 (0425 defaults, heavier preset)
 - Owner playing the same spot, a heavier preset than "everything very low" (no longer at the 60 fps cap), frame generation off. fps from SurfaceFlinger's frame timeline (3 dumps of 64 frames ~2 min and ~3 min after the start; every run was faster in its second set, so the second sets are compared). One instance restart per test, each toggle on top of `ret_drain`.
 - Baseline (0425's defaults, the running session): 48.6 (48.0-49.3). `ret_drain=on`: first set 49.6-50.4, second 50.8-51.2 (+4 %): kept. On top of it, second sets: `heavy_follow_b=on` 51.4 (+0.6 %), `heavy_nzcv_loop=on` + `heavy_jcc_relax=on` 51.2 (0), `lite_inline_cont=on` 51.9 (+1.5 %, not in the fault matrix), `lite_outline_push=on` 48.1 (-6 %). GPU 61-70 % busy throughout.

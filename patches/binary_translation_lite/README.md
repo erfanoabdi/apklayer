@@ -257,10 +257,11 @@ Two patches were made while testing:
 - 0422: removes the device CPU profiles (`berberis.cpuinfo`, 0020/0021/0086): the owner removed every Pixel identity from apklayer the same day.
 - 0424: the guest CPU is a Cortex-A76 r4p1 in /proc/cpuinfo and MIDR_EL1 alike (owner). Before, /proc/cpuinfo said A55 and MIDR_EL1 said A53.
 - 0425: `berberis.heavy_shadow` on by default (heavy BL/BLR/RET keep the lite shadow stack; `=off` disables) and the gear-up threshold `GearUpMinInsns` 6 (was 20). Endfield on mp100: 52.0 -> 58.1 fps with framegen, 60 (cap) without. Host suite and fault matrix (three configurations) only baseline failures.
+- 0426: `berberis.ret_drain` on by default (`=off` disables): after a return-stack resync the stub pops the host RSB entries of the discarded frames. Endfield on mp100 with 0425: 48.6 -> 51.1 fps (heavier preset, no framegen). Host suite and fault matrix with it on: only baseline failures.
 - 0423: fixes 0379 with 0415. The loop-head flush lowered a parked cell, and after 2^31 iterations such a loop would have left at every back
   edge. `SettleUncount.ParkedRegionStopsCounting` caught it.
 
-Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`; final tree `0f0cf06f` (0425), library 4759952 bytes, sha256 `004a013b` (0424: `270548b0`, `be08d12b`).
+Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`; final tree `90d46f60` (0426), library 4760008 bytes, sha256 `df13f1b4` (0425: `0f0cf06f`, `004a013b`; 0424: `270548b0`, `be08d12b`).
 
 Checks:
 - Host suite (4929 tests): 43 failed. That is 42 baseline entries plus `HotCycleIsOneLoop` (known since 0308); 23 old baseline entries now
@@ -320,6 +321,7 @@ The compile passes of 0343-0351 take it from 244 to about 190 ms (same bytes). T
 | 0423 | fix of 0379 with 0415: the loop-head flush skips a parked cell (>= 2^30) | - |
 | 0424 | guest CPU: every /proc/cpuinfo core is a Cortex-A76 r4p1 (0x41/0x4/0xd0b/1), MIDR_EL1 0x414FD0B1 in the interpreter and lite (was A55 in cpuinfo, A53 in MIDR) | - |
 | 0425 | defaults: heavy_shadow on, gear-up threshold 6 guest insns (was off, 20) | - |
+| 0426 | default: ret_drain on (was off) | - |
 
 Known and open:
 - Heavy FADD/FSUB/FMUL/FMADD give x86's negative default NaN on invalid operands (Arm: positive). Only FDIV/FSQRT are fixed, and the fuzzers compare NaNs leniently.
