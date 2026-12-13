@@ -714,7 +714,7 @@ bool apklayer_gfx_linear_external_only(struct gbm_device *gbm, uint32_t fourcc)
     int n = apklayer_gfx_egl_modifiers(gbm, fourcc, mods, ext, 256);
     bool answer = n > 0;
     for (int i = 0; i < n; i++) if (mods[i] == DRM_FORMAT_MOD_LINEAR && !ext[i]) answer = false;
-    if (answer) fprintf(stderr, "apklayer-gfx: the GPU samples LINEAR fourcc 0x%x only as an external texture: CPU-drawn buffers it composes are tiled\n", fourcc);
+    if (answer) fprintf(stderr, "apklayer-gfx: the GPU samples LINEAR fourcc 0x%x only as an external texture: CPU-drawn buffers it samples (windows, textures) are tiled\n", fourcc);
     if (nseen < (int)(sizeof seen / sizeof *seen)) seen[nseen].fourcc = fourcc, seen[nseen].answer = answer, nseen++;
     pthread_mutex_unlock(&lock);
     return answer;

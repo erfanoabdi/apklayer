@@ -126,11 +126,15 @@ int main(int argc, char **argv)
     }
     struct apklayer_gfx *gfx = apklayer_gfx_open(node);
     if (!gfx) { printf("FAIL  %s opens as the graphics HAL\n", node); failures++; }
-    const uint32_t window = APKLAYER_GFX_SAMPLE | APKLAYER_GFX_SCANOUT | APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE;  /* Surface.lockCanvas */
+    /* a window (Surface.lockCanvas) and a CPU-written texture (an AHardwareBuffer the app locks, then wraps as a HARDWARE bitmap: YouTube's
+     * thumbnails): both tiled where the GPU samples LINEAR only as an external texture */
+    for (int u = 0; gfx && u < 2; u++) {
+    const char *kind = u ? "texture" : "window";
+    const uint32_t window = APKLAYER_GFX_SAMPLE | (u ? 0 : APKLAYER_GFX_SCANOUT) | APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE;
     for (size_t f = 0; gfx && f < sizeof formats / sizeof *formats; f++) {
         struct apklayer_gfx_buffer b;
         if (!apklayer_gfx_supports(gfx, formats[f].fourcc, window) || apklayer_gfx_alloc(gfx, w, h, formats[f].fourcc, window, &b)) {
-            printf("SKIP  %s window buffer: not allocated\n", formats[f].name);
+            printf("SKIP  %s %s buffer: not allocated\n", formats[f].name, kind);
             continue;
         }
         unsigned bpp = formats[f].bpp;
@@ -171,15 +175,17 @@ int main(int argc, char **argv)
             }
             free(gpu);
         }
-        printf("%s  %s window buffer (modifier 0x%llx%s): CPU write, then CPU read %s\n", ok ? "PASS" : "FAIL", formats[f].name,
+        printf("%s  %s %s buffer (modifier 0x%llx%s): CPU write, then CPU read %s\n", ok ? "PASS" : "FAIL", formats[f].name, kind,
                (unsigned long long)b.modifier, b.modifier == DRM_FORMAT_MOD_LINEAR ? ", LINEAR" : ", tiled: whole frames and a rows-only lock", ok ? "identical" : "differs");
         ok ? passes++ : failures++;
         free(pattern);
         apklayer_gfx_buffer_close(&b);
     }
-    /* a plain mapping kept between locks (the mapper's per-buffer cache): suspended, resumed, written, read again through a new map */
+    }
+    /* a plain mapping kept between locks (the mapper's per-buffer cache): suspended, resumed, written, read again through a new map.
+     * CPU usage only: a CPU-written texture is tiled where the GPU samples LINEAR only as an external texture (graphics.c alloc_flags) */
     struct apklayer_gfx_buffer lin;
-    if (gfx && !apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_SAMPLE | APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE, &lin)) {
+    if (gfx && !apklayer_gfx_alloc(gfx, w, h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE, &lin)) {
         uint32_t stride = 0;
         struct apklayer_gfx_mapping *m = NULL, *m2 = NULL;
         uint8_t *p = apklayer_gfx_map_linear(gfx, &lin, true, &stride, &m);

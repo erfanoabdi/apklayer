@@ -200,9 +200,12 @@ static uint32_t alloc_flags(struct apklayer_gfx *gfx, uint32_t fourcc, uint32_t 
         return f | GBM_BO_USE_SCANOUT;
     }
     /* CPU-drawn windows need a tiled modifier when the compositor EGL can sample LINEAR only as an external texture. ANGLE handles their CPU
-     * lock/read/write through its Vulkan transfer path; SurfaceFlinger still imports the buffer through EGL, so it needs this layout. */
-    if ((f & GBM_BO_USE_LINEAR) && (usage & APKLAYER_GFX_SCANOUT) && (usage & (APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE))
-        && !gfx->other_gpu  /* another GPU's compositor needs LINEAR */
+     * lock/read/write through its Vulkan transfer path; SurfaceFlinger still imports the buffer through EGL, so it needs this layout.
+     * The same for any CPU-written texture (GPU_SAMPLED_IMAGE | CPU_WRITE: YouTube's AVIF thumbnails wrapped as HARDWARE bitmaps): Skia binds
+     * them as GL_TEXTURE_2D (NVIDIA: glEGLImageTargetTexture2DOES 0x502 on LINEAR, the thumbnails showed stale texels) and ANGLE's Vulkan
+     * import of a LINEAR one failed (vkCreateImage VK_ERROR_FORMAT_NOT_SUPPORTED, EGL_BAD_PARAMETER). */
+    if ((f & GBM_BO_USE_LINEAR) && (usage & (APKLAYER_GFX_SCANOUT | APKLAYER_GFX_SAMPLE)) && (usage & (APKLAYER_GFX_CPU_READ | APKLAYER_GFX_CPU_WRITE))
+        && !(gfx->other_gpu && (usage & APKLAYER_GFX_SCANOUT))  /* another GPU's compositor needs LINEAR */
         && apklayer_gfx_transfer_supported(fourcc)  /* what readback.c copies (RGBA/BGRA/RGBX/BGRX, RGB888, RGB565) */
         && apklayer_gfx_linear_external_only(gfx->gbm, fourcc)) {
         uint32_t tiled = (f & ~GBM_BO_USE_LINEAR) | GBM_BO_USE_RENDERING;  /* rendering: the upload is a blit into it */
@@ -210,7 +213,7 @@ static uint32_t alloc_flags(struct apklayer_gfx *gfx, uint32_t fourcc, uint32_t 
             *supported = true;
             return tiled;
         }
-        fprintf(stderr, "apklayer-gfx: fourcc 0x%x cannot be tiled here: its CPU-drawn window stays LINEAR (the compositor may not show it)\n", fourcc);
+        fprintf(stderr, "apklayer-gfx: fourcc 0x%x cannot be tiled here: its CPU-drawn buffer stays LINEAR (the GPU may not sample it)\n", fourcc);
     }
     return f;
 }
@@ -289,6 +292,7 @@ int apklayer_gfx_alloc(struct apklayer_gfx *gfx, uint32_t width, uint32_t height
         }
         if (!bo) { fprintf(stderr, "apklayer-gfx: gbm_bo_create %ux%u fourcc 0x%x flags 0x%x failed: %s\n", width, height, fourcc, flags, strerror(errno)); return errno ? -errno : -ENOMEM; }
         out->modifier = gbm_bo_get_modifier(bo);
+        if (getenv("APKLAYER_GFX_DEBUG")) fprintf(stderr, "apklayer-gfx: alloc %ux%u fourcc 0x%x usage 0x%x flags 0x%x: modifier 0x%llx\n", width, height, fourcc, usage, flags, (unsigned long long)out->modifier);
         out->num_planes = gbm_bo_get_plane_count(bo);
         r = out->num_planes < 1 || out->num_planes > APKLAYER_GFX_MAX_PLANES ? -ENOTSUP : 0;
         for (int i = 0; !r && i < out->num_planes; i++) {

@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-13: NVIDIA: YouTube's thumbnails flickered and showed wrong images: CPU-written textures are tiled
+- Cause: YouTube (21.49.127, x86_64) writes small images (40x40, 24x24 RGBA_8888: AVIF-decoded avatars and icons) into AHardwareBuffers with
+  GPU_SAMPLED_IMAGE | CPU_WRITE (HAL usage 0x9) and draws them as HARDWARE bitmaps. The CPU usage made them LINEAR (modifier 0), which NVIDIA samples only
+  as an external texture: Skia's GL_TEXTURE_2D bind failed (`skia: glEGLImageTargetTexture2DOES failed (0x502)`, 297 times in a 25 s feed run, 1077 in the
+  owner's session) and the feed's frames came out broken (thumbnails missing or stale). Under ANGLE the same buffer failed in vulkan.apklayer's import
+  (`vkCreateImage ... format 37 ... modifier 0x0 usage 0x87: -11`, then `Could not create EGL image 0x300c`). Window buffers had the fix since 2026-11-11
+  (CPU-drawn windows tiled where LINEAR is external-only); textures did not get it as their usage has no SCANOUT.
+- Fix: graphics.c `alloc_flags` tiles any CPU-touched buffer the GPU samples (SCANOUT or SAMPLE) where EGL reports LINEAR external-only for the format;
+  the CPU's lock goes through the existing GPU copy (shadow.c/readback.c). Mesa keeps LINEAR (no external-only LINEAR there). `APKLAYER_GFX_DEBUG=1` now
+  logs every allocation (size, fourcc, usage, GBM flags, modifier) in allocator.log.
+- Test: readback-test (group gfx-readback) also runs its window checks for a CPU-written texture (SAMPLE | CPU_READ | CPU_WRITE); its kept-mapping check
+  allocates a CPU-only buffer (still LINEAR). RTX 5060 Ti: 21 passed, 0 failed (was 16; the texture buffers are tiled 0x300000000606012 and read back
+  identical). YouTube in a separate instance with the rebuilt libapklayer-hal-graphics.so: 0 Skia errors (was 297), feed frames complete and stable over
+  three screenshots; the 7 such buffers come out tiled (0x300000000606012).
+
 ## 2026-12-13: YouTube (x86_64) no longer aborts at start: native threads get room for the JVM's stack zones
 - YouTube 21.49.127 aborted on every launch: `util.cc:99] Check failed: result == JNI_OK (-1 vs. 0)` (libgoogle3's multiplatform/elements/jni/util.cc: GetEnv, then AttachCurrentThread on JNI_EDETACHED). HotSpot's GetEnv never returns JNI_ERR; its attach does when the Java Thread constructor throws. The core dump: the aborting thread's stack is 48 KiB (+16 KiB guard), less than HotSpot's 24 pages of red/yellow/reserved/shadow zones (96 KiB, the shadow zone no smaller than 10 pages), so the first Java call throws StackOverflowError. ART reserves 8 KiB there.
 - bionic_translation 0093-jvm-stack-zones: a thread created with a chosen stack size gets 32 pages more (the size read back stays the one set). Test `tests/native/attr-jvm-zones` (fails on the 0.5.16 library). Checked in a separate instance with the new libpthread_bio: YouTube starts and shows its home feed (screenshot), no abort.
