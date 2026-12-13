@@ -1,0 +1,84 @@
+From d37cf65a3f53dd4119c0a219bc4819bbc3bcb2e6 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:47:19 +0000
+Subject: [PATCH 407/423] fix: heavy LDADD/SWP/CAS/CASP keep their fault
+ recovery through LowerSSAInstructions
+
+An instruction with a use_def register operand (LOCK XADD, XCHG, LOCK
+CMPXCHG, LOCK CMPXCHG16B: the heavy LDADD, SWP, CAS, CASP) is built in
+SSA form and LowerSSAInstructions replaces it by copies plus a new
+non-SSA instruction. The new instruction did not get the recovery block
+the frontend had set on the old one: the recovery block was emitted, but
+no recovery-map entry pointed at it, so an atomic on an unmapped address
+(a null object) faulted without recovery code: the runtime aborts with
+"FATAL host signal NO-RECOVERY" instead of delivering SIGSEGV to the
+guest. Seen in the new fault fuzz (every CAS, every LDADD/SWP; HeavyDump
+of ldadd/cas: the recovery stub is there, the map entry is not). Now the
+lowered instruction (the last of the list; the copies come first) takes
+recovery_bb and recovery_pc.
+
+Switch: BERBERIS_HEAVY_SSA_RECOVERY=off (berberis.heavy_ssa_recovery=off)
+drops the recovery again, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7c2adaa6740b0952370f2ab3d48ec04713a36885)
+---
+ .../backend/x86_64/lower_ssa_instructions.h   | 21 +++++++++++++++++++
+ .../backend/x86_64/lower_ssa_instructions.cc  |  5 +++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/lower_ssa_instructions.h b/cpu_emulation/backend/include/berberis/backend/x86_64/lower_ssa_instructions.h
+index 77ff8c58..71033fae 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/lower_ssa_instructions.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/lower_ssa_instructions.h
+@@ -17,10 +17,31 @@
+ #ifndef BERBERIS_BACKEND_X86_64_LOWER_SSA_INSTRUCTIONS_H_
+ #define BERBERIS_BACKEND_X86_64_LOWER_SSA_INSTRUCTIONS_H_
+ 
++#include <atomic>
++#include <cstring>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (r4-fault-simd): LowerSSAInstructions replaces an instruction with a use_def register operand (LOCK XADD, XCHG,
++// LOCK CMPXCHG/CMPXCHG16B of the heavy LDADD, SWP, CAS, CASP) by copies and a new non-SSA instruction; the new one did not get
++// the recovery block the frontend set on the old one, so a fault there had no recovery code (the runtime's fatal NO-RECOVERY
++// instead of the guest's SIGSEGV), although the recovery block itself was emitted. Now the recovery moves to the lowered
++// instruction (the last one of the list: the copies come first). BERBERIS_HEAVY_SSA_RECOVERY=off (berberis.heavy_ssa_recovery=off)
++// drops it again, as before.
++inline std::atomic<int> g_heavy_ssa_recovery_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavySsaRecoveryEnabled() {
++  const int override_value = g_heavy_ssa_recovery_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_SSA_RECOVERY", "berberis.heavy_ssa_recovery");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ bool CheckSSA(MachineIR* machine_ir);
+ void LowerSSAInstructions(MachineIR* machine_ir);
+ 
+diff --git a/cpu_emulation/backend/x86_64/lower_ssa_instructions.cc b/cpu_emulation/backend/x86_64/lower_ssa_instructions.cc
+index 5954422a..6d7b6bc6 100644
+--- a/cpu_emulation/backend/x86_64/lower_ssa_instructions.cc
++++ b/cpu_emulation/backend/x86_64/lower_ssa_instructions.cc
+@@ -106,6 +106,11 @@ void LowerSSAInstructions(MachineIR* machine_ir) {
+         continue;
+       }
+       auto new_insns = machine_ir->LowerInsn(*insn_it);
++      // apklayer patch (r4-fault-simd): the lowered instruction keeps the recovery of the old one (see the header).
++      if (HeavySsaRecoveryEnabled() && !new_insns.empty()) {
++        new_insns.back()->set_recovery_bb((*insn_it)->recovery_bb());
++        new_insns.back()->set_recovery_pc((*insn_it)->recovery_pc());
++      }
+       insn_it = insn_list.erase(insn_it);
+       insn_list.splice(insn_it, std::move(new_insns));
+     }
+-- 
+2.34.1
+

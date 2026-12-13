@@ -1,0 +1,92 @@
+From b35165e8ced171077d51fd99e67728338a5af42c Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:50:51 +0100
+Subject: [PATCH 350/423] perf: heavy context liveness on per-block gen/kill
+ (RemoveRedundantPut)
+
+ContextLivenessAnalyzer::Init (used by RemoveRedundantPut) re-classified every instruction of a block and set or reset the
+CPUState bytes one by one on each visit, and its worklist visits blocks in layout order, so most blocks are visited several
+times. Each block's effect is now a gen/kill pair of byte sets built once; a visit is live_in = gen | (live_out & ~kill) on
+the bitset words. Same equations and the same least fixpoint: IsLiveIn and the generated code are unchanged (HEAVY_COMPILE
+host bytes and hash equal with the switch on and off).
+
+Switch: shares BERBERIS_HEAVY_SPARSE_LIVENESS=off (berberis.heavy_sparse_liveness=off) with the vreg liveness. Default on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 87f8812a235f701020120df5e2039361c4635886)
+---
+ .../x86_64/context_liveness_analyzer.cc       | 51 +++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+index 6c34545c..bc8f9c59 100644
+--- a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/backend/x86_64/context_liveness_analyzer.h"
+ 
++#include "berberis/backend/x86_64/liveness_analyzer.h"  // HeavySparseLivenessEnabled
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/algorithm.h"
+@@ -30,6 +31,56 @@ void ContextLivenessAnalyzer::Init() {
+   MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
+                                  machine_ir_->bb_list().rend(),
+                                  ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  // apklayer patch (r4-compile-passes): each block's effect is a gen/kill pair of byte sets, classified once; a visit is then
++  // live_in = gen | (live_out & ~kill) on words instead of a walk of the block's instructions with byte loops. Same equations,
++  // same (least) fixpoint, same IsLiveIn. Off with BERBERIS_HEAVY_SPARSE_LIVENESS=off.
++  if (HeavySparseTables() && HeavySparseLivenessEnabled()) {
++    const size_t num_bbs = machine_ir_->NumBasicBlocks();
++    ArenaVector<ContextLiveness> gen(num_bbs, ContextLiveness(), machine_ir_->arena());
++    ArenaVector<ContextLiveness> kill(num_bbs, ContextLiveness(), machine_ir_->arena());
++    ArenaVector<bool> in_worklist(num_bbs, false, machine_ir_->arena());
++    for (const auto* bb : worklist) {
++      in_worklist[bb->id()] = true;
++      ContextLiveness& g = gen[bb->id()];
++      ContextLiveness& k = kill[bb->id()];
++      for (auto insn_it = bb->insn_list().rbegin(); insn_it != bb->insn_list().rend(); insn_it++) {
++        ContextByteAccess access = ClassifyContextAccess(machine_ir_, *insn_it);
++        if (access.kind == ContextByteAccess::kPut) {
++          for (uint32_t b = access.begin; b < access.end; b++) {
++            g.reset(b);
++            k.set(b);
++          }
++        } else if (access.kind == ContextByteAccess::kGet || access.kind == ContextByteAccess::kOther) {
++          for (uint32_t b = access.begin; b < access.end; b++) g.set(b);
++        }
++      }
++    }
++    while (!worklist.empty()) {
++      auto* bb = worklist.back();
++      worklist.pop_back();
++      in_worklist[bb->id()] = false;
++      ContextLiveness running_liveness;
++      if (bb->out_edges().size() == 0) {
++        running_liveness.set();
++      } else {
++        for (auto* out_edge : bb->out_edges()) {
++          running_liveness |= context_live_in_[out_edge->dst()->id()];
++        }
++      }
++      running_liveness &= ~kill[bb->id()];
++      running_liveness |= gen[bb->id()];
++      if (context_live_in_[bb->id()] == running_liveness) continue;
++      context_live_in_[bb->id()] = running_liveness;
++      for (auto edge : bb->in_edges()) {
++        auto* pred_bb = edge->src();
++        if (!in_worklist[pred_bb->id()]) {
++          in_worklist[pred_bb->id()] = true;
++          worklist.push_back(pred_bb);
++        }
++      }
++    }
++    return;
++  }
+   // Membership by block id instead of a walk of the list for each push (same order and result).
+   // BERBERIS_HEAVY_SPARSE_TABLES=off restores the walk.
+   if (HeavySparseTables()) {
+-- 
+2.34.1
+

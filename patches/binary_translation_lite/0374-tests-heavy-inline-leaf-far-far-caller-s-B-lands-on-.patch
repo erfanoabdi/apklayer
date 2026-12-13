@@ -1,0 +1,57 @@
+From 39c3cfe5d08b112091a8da86cdcf95e4a6a93437 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 13 Dec 2026 03:05:16 +0100
+Subject: [PATCH 374/423] tests: heavy inline-leaf/far: far caller's B lands on
+ the end pc; no NZCV compare at a pending-signal back-edge exit with nzcv-dead
+
+Arm64HeavyInlineFarTest's caller ended in `b .+8` (one word past end_pc). PendingSignalAtBackEdge compared NZCV at the back edge's
+pending-signals exit: with BERBERIS_HEAVY_NZCV_DEAD (0336) the back edge drops its NZCV store when the loop head overwrites NZCV
+before reading it, so that exit carries the previous NZCV (0336's documented trade-off, not an inlining effect).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a487b1b484697656cd91cb00417e7ab320f77a1d)
+---
+ cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc | 4 ++--
+ .../heavy_optimizer/arm64/heavy_inline_leaf_tests.cc          | 4 +++-
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
+index 74862406..de64b898 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
+@@ -16,7 +16,7 @@
+ 
+ // apklayer patch (r4-calls, inline far): heavy inlining of leaf callees outside the region's range (BERBERIS_HEAVY_INLINE_FAR). Page 0 of an
+ // mmap'ed pair holds the callee (registered with GuestRoMap as a read-only file page by hand), page 1 the caller region:
+-//   add x2, x0, x1; bl callee; add x1, x0, #1; b .+8 (end)
++//   add x2, x0, x1; bl callee; add x1, x0, #1; b .+4 (end)
+ // Checked: inlined only on read-only pages and with the switch on, the dependency is registered (unmapping the page returns the region's
+ // range), the result, a fault inside the callee (exit at the callee pc, x30 = the return address) and a tagged pointer inside the callee with
+ // lazy TBI on (accesses of a far callee are always masked: the lazy fix-up would invalidate only the callee's pc, not this region).
+@@ -110,7 +110,7 @@ class Arm64HeavyInlineFarTest : public ::testing::Test {
+   void Write(const std::vector<uint32_t>& callee) {
+     std::memcpy(base_ + kCalleeAt, callee.data(), callee.size() * 4);
+     const int64_t bl_off = (static_cast<int64_t>(Callee()) - static_cast<int64_t>(Caller() + 4)) / 4;
+-    const uint32_t caller[] = {kAddX2X0X1, 0x94000000u | static_cast<uint32_t>(bl_off & 0x3ffffff), kAddX1X0Imm1, 0x14000002u};
++    const uint32_t caller[] = {kAddX2X0X1, 0x94000000u | static_cast<uint32_t>(bl_off & 0x3ffffff), kAddX1X0Imm1, 0x14000001u};
+     std::memcpy(base_ + kCallerAt, caller, sizeof(caller));
+   }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+index 8aa7e9e5..cdba7a89 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+@@ -345,7 +345,9 @@ class Arm64HeavyInlineLeafFuzz : public ::testing::Test {
+       if (one_iteration && guard > 0 && pc == start) break;
+       InterpretInsn(&state_);
+     }
+-    std::string d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()));
++    // NZCV is not compared after a fault (0341) or at the pending-signals exit of a back edge with BERBERIS_HEAVY_NZCV_DEAD: the back edge's
++    // store is dropped when the loop head overwrites NZCV before reading it (0336's trade-off; the interpreter keeps the old value).
++    std::string d = Diff(heavy, !((faults == 1 || one_iteration) && HeavyNzcvDeadEnabled()));
+     const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
+     if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
+     if (d.empty()) return true;
+-- 
+2.34.1
+

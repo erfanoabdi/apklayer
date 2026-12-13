@@ -1,0 +1,352 @@
+From 82f7741871f5e92d9c774af32fe9b4b06f8248e1 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:46:31 +0000
+Subject: [PATCH 395/423] tests: HeavyRegionReplay: interpreter leg in its own
+ process, parent-side timeout, NaN-sign-only states counted apart
+
+Replaying 739837 regions from 30 arm64 libraries (round-4 replay corpus, ~/r4/replay-corpus) gave 417 divergent regions with the
+round-3 binary; most were the harness: the interpreter leg ran first in the same child and its stores outside the 64 KB window
+(adr x8, <global>; ldr x9,[x8]; add x9,x9,x9; str x9,[x8], common in libhwui/libc++) changed what the heavy leg read (x9 = 2 * INTERP),
+or crashed it. The interpreter leg now runs in a grandchild and sends its end state and window back; the heavy leg starts from
+untouched memory. One state hung 2 h 50 min although the child set alarm(30); the parent now polls with a deadline
+(BERBERIS_REPLAY_TIMEOUT, default 30 s), kills the child and reports a heavy hang (or skips the state when the interpreter leg was
+not done). A difference only in the sign bit of NaN lanes (x86 default NaN negative, Arm positive; lite and heavy both use the plain
+SSE ops) is counted as nan-sign-only, not divergent, unless BERBERIS_REPLAY_NAN_SIGN=strict.
+New tests: OutsideWindowStoreDoesNotLeak, NanSignOnly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9585c903f87f291f8be618cdaf7695a82b1d8833)
+---
+ .../arm64/heavy_region_replay_tests.cc        | 203 +++++++++++++++---
+ 1 file changed, 174 insertions(+), 29 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index ebb71fd4..37c3eede 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -27,7 +27,15 @@
+ // reported, when the interpreter needs more than BERBERIS_REPLAY_STEPS steps (default 20000), or when the interpreter leg dies (an
+ // access to an unmapped address, an instruction it cannot execute). Whole regions are skipped when they hold BL/BLR, SVC/HVC/SMC/BRK/HLT,
+ // MRS/MSR/SYS, or exclusive load/store (the monitor models may differ), or when the heavy tier declines or bails on part of them.
+-// Every state runs in a forked child (alarm 30 s), so a heavy-leg crash or hang is reported as a divergence and cannot take the run down.
++// Every state runs in a forked child, so a heavy-leg crash or hang is reported as a divergence and cannot take the run down.
++// apklayer patch (r4-replay-corpus): the interpreter leg runs in its own (grandchild) process and sends its end state and window back, so
++// the heavy leg starts from untouched memory: a store of the interpreter leg outside the window (e.g. ADR/ADRP into the test binary's
++// image, `adr x8; ldr x9,[x8]; add x9,x9,x9; str x9,[x8]`) no longer changes what the heavy leg reads (hundreds of false divergences in
++// the libhwui/libc++ corpus). The parent kills a state that runs longer than BERBERIS_REPLAY_TIMEOUT seconds (default 30; the child's
++// alarm() did not end a heavy-leg hang of 2 h 50 min in that corpus) and reports it as a heavy hang once the interpreter leg is done.
++// NaN sign: x86 makes the default NaN of an invalid operation negative (0xffc00000 / 0xfff8...), Arm positive; lite and heavy both use
++// the plain SSE ops, the interpreter follows Arm. A difference only in the sign bit of NaN lanes (32- or 64-bit, in v0-v31 or in 8-byte
++// words of the window) is counted as "nan-sign only", not as a divergence, unless BERBERIS_REPLAY_NAN_SIGN=strict.
+ //
+ // Environment: BERBERIS_REPLAY_DUMP (file), BERBERIS_REPLAY_STATES (default 6), BERBERIS_REPLAY_SEED, BERBERIS_REPLAY_STEPS,
+ // BERBERIS_REPLAY_MAX (regions, default all), BERBERIS_REPLAY_VERBOSE=1 (one line per region), BERBERIS_REPLAY_FINITE=1 (finite floats
+@@ -38,11 +46,14 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <poll.h>
+ #include <signal.h>
++#include <time.h>
+ #include <sys/wait.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#include <cerrno>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -96,6 +107,7 @@ uint8_t* MapBuffer() {
+ uint8_t* const g_seed_mem = MapBuffer();
+ uint8_t* const g_itp_mem = MapBuffer();
+ alignas(16) uint32_t g_code[kMaxWords + 16];
++uint64_t g_image_probe;  // OutsideWindowStoreDoesNotLeak: a word of the test binary's image (.bss, as g_code), in ADR reach of g_code
+ 
+ struct Region {
+   uint64_t pc = 0;
+@@ -150,8 +162,26 @@ struct InitState {
+   unsigned __int128 v[32];
+ };
+ 
+-// First difference between two states (pc, x0-x30, sp, NZCV, v0-v31), in that order; true when equal.
+-bool CompareRegs(const FullState& h, const FullState& i, std::string* desc) {
++// True when a and b differ only in the sign bits of lanes that are NaN in both (64-bit lanes as doubles, else 32-bit lanes as floats).
++bool NanSignOnly64(uint64_t a, uint64_t b) {
++  if (a == b) return true;
++  auto nan64 = [](uint64_t v) { return (v & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (v & 0x000fffffffffffffull) != 0; };
++  if ((a ^ b) == (1ull << 63) && nan64(a)) return true;
++  for (int sh : {0, 32}) {
++    uint32_t x = static_cast<uint32_t>(a >> sh), y = static_cast<uint32_t>(b >> sh);
++    if (x == y) continue;
++    if ((x ^ y) != 0x80000000u || (x & 0x7f800000u) != 0x7f800000u || (x & 0x007fffffu) == 0) return false;
++  }
++  return true;
++}
++bool NanSignOnly128(unsigned __int128 a, unsigned __int128 b) {
++  return NanSignOnly64(static_cast<uint64_t>(a), static_cast<uint64_t>(b)) &&
++         NanSignOnly64(static_cast<uint64_t>(a >> 64), static_cast<uint64_t>(b >> 64));
++}
++
++// First difference between two states (pc, x0-x30, sp, NZCV, v0-v31), in that order; true when equal. With `nan_sign` non-null, a v
++// register that differs only in NaN sign bits (NanSignOnly128) is not a difference and sets *nan_sign.
++bool CompareRegs(const FullState& h, const FullState& i, std::string* desc, bool* nan_sign = nullptr) {
+   char buf[200];
+   auto lld = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+   if (h.pc != i.pc) {
+@@ -177,6 +207,10 @@ bool CompareRegs(const FullState& h, const FullState& i, std::string* desc) {
+     return false;
+   }
+   for (int k = 0; k < 32; k++) {
++    if (h.v[k] != i.v[k] && nan_sign != nullptr && NanSignOnly128(h.v[k], i.v[k])) {
++      *nan_sign = true;
++      continue;
++    }
+     if (h.v[k] != i.v[k]) {
+       snprintf(buf, sizeof(buf), "v%d HEAVY=0x%016llx:%016llx INTERP=0x%016llx:%016llx", k, lld(static_cast<uint64_t>(h.v[k] >> 64)),
+                lld(static_cast<uint64_t>(h.v[k])), lld(static_cast<uint64_t>(i.v[k] >> 64)), lld(static_cast<uint64_t>(i.v[k])));
+@@ -191,7 +225,7 @@ class Replay {
+  public:
+   struct Totals {
+     int regions = 0, skipped = 0, declined = 0, replayed = 0, divergent = 0;
+-    int states_compared = 0, states_skipped_interp = 0, states_skipped_steps = 0;
++    int states_compared = 0, states_skipped_interp = 0, states_skipped_steps = 0, states_nan_sign = 0;
+     std::map<std::string, int> skip_reasons;
+   };
+ 
+@@ -200,6 +234,9 @@ class Replay {
+     steps_ = EnvInt("BERBERIS_REPLAY_STEPS", 20000);
+     seed0_ = static_cast<uint64_t>(EnvInt("BERBERIS_REPLAY_SEED", 0x6e3a1d)) * 0x9E3779B97F4A7C15ULL;
+     verbose_ = EnvInt("BERBERIS_REPLAY_VERBOSE", 0) != 0;
++    timeout_s_ = EnvInt("BERBERIS_REPLAY_TIMEOUT", 30);
++    const char* ns = getenv("BERBERIS_REPLAY_NAN_SIGN");
++    nan_sign_strict_ = ns != nullptr && strcmp(ns, "strict") == 0;
+     finite_only_ = EnvInt("BERBERIS_REPLAY_FINITE", 0) != 0;
+   }
+ 
+@@ -216,16 +253,17 @@ class Replay {
+     }
+     fprintf(stderr,
+             "HeavyRegionReplay: regions=%d skipped=%d declined=%d replayed=%d divergent=%d; states compared=%d skipped(interp died)=%d "
+-            "skipped(steps)=%d\n",
++            "skipped(steps)=%d nan-sign-only=%d\n",
+             t.regions, t.skipped, t.declined, t.replayed, t.divergent, t.states_compared, t.states_skipped_interp,
+-            t.states_skipped_steps);
++            t.states_skipped_steps, t.states_nan_sign);
+     for (auto& [reason, n] : t.skip_reasons) fprintf(stderr, "  skipped %d: %s\n", n, reason.c_str());
+     return t;
+   }
+ 
+  private:
+   ThreadState state_{};
+-  int states_, steps_;
++  int states_, steps_, timeout_s_;
++  bool nan_sign_strict_;
+   uint64_t seed0_, seed_ = 0;
+   bool verbose_, finite_only_;
+ 
+@@ -308,42 +346,85 @@ class Replay {
+     if (write(fd, msg.data(), msg.size()) < 0) _exit(9);
+   }
+ 
+-  // Child process: interpreter leg, then heavy leg from the same state; reports over `fd`: "I <pc>\n" or "L\n" (step limit), then
+-  // "M\n" (match) or "D <description>\n".
++  static bool WriteAll(int fd, const void* p, size_t n) {
++    const char* c = static_cast<const char*>(p);
++    while (n > 0) {
++      ssize_t w = write(fd, c, n);
++      if (w <= 0) return false;
++      c += w, n -= static_cast<size_t>(w);
++    }
++    return true;
++  }
++
++  // Child process: interpreter leg in a grandchild (it sends 'L' at the step limit, or 'I' + its end state + the window), then the heavy
++  // leg here from the untouched start memory. Reports over `fd`: "I <pc>\n" or "L\n" (step limit), then "M\n" (match), "N\n" (match up
++  // to NaN sign bits) or "D <description>\n". Nothing at all when the interpreter leg died.
+   void ChildRun(int fd, const InitState& in, GuestAddr start, GuestAddr code_end, HostCode heavy_code) {
+-    alarm(30);
+-    Apply(in, start);
+-    int guard = 0;
+-    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end && guard++ < steps_) InterpretInsn(&state_);
+-    if (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end) {
++    int p[2];
++    if (pipe(p) != 0) _exit(0);
++    const pid_t g = fork();
++    if (g < 0) _exit(0);
++    if (g == 0) {
++      close(p[0]);
++      close(fd);
++      Apply(in, start);
++      int guard = 0;
++      while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end && guard++ < steps_) InterpretInsn(&state_);
++      if (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < code_end) {
++        WriteAll(p[1], "L", 1);
++        _exit(0);
++      }
++      FullState s = Capture();
++      if (!WriteAll(p[1], "I", 1) || !WriteAll(p[1], &s, sizeof(s)) || !WriteAll(p[1], g_mem, kMemBytes)) _exit(9);
++      _exit(0);
++    }
++    close(p[1]);
++    std::vector<char> buf;
++    char tmp[16384];
++    for (ssize_t n; (n = read(p[0], tmp, sizeof(tmp))) > 0;) buf.insert(buf.end(), tmp, tmp + n);
++    close(p[0]);
++    waitpid(g, nullptr, 0);
++    if (buf.size() == 1 && buf[0] == 'L') {
+       Send(fd, "L\n");
+       _exit(0);
+     }
+-    FullState itp = Capture();
+-    memcpy(g_itp_mem, g_mem, kMemBytes);
+-    char buf[64];
+-    snprintf(buf, sizeof(buf), "I %llx\n", static_cast<unsigned long long>(itp.pc));
+-    Send(fd, buf);
++    if (buf.size() != 1 + sizeof(FullState) + kMemBytes || buf[0] != 'I') _exit(0);  // the interpreter leg died
++    FullState itp;
++    memcpy(&itp, buf.data() + 1, sizeof(itp));
++    memcpy(g_itp_mem, buf.data() + 1 + sizeof(itp), kMemBytes);
++    char line[64];
++    snprintf(line, sizeof(line), "I %llx\n", static_cast<unsigned long long>(itp.pc));
++    Send(fd, line);
+ 
+     Apply(in, start);
+     TestingRunGeneratedCode(&state_, heavy_code, static_cast<GuestAddr>(itp.pc));
+     FullState heavy = Capture();
+     std::string desc;
+-    if (!CompareRegs(heavy, itp, &desc)) {
++    bool nan_sign = false;
++    if (!CompareRegs(heavy, itp, &desc, nan_sign_strict_ ? nullptr : &nan_sign)) {
+       Send(fd, "D " + desc + "\n");
+-    } else if (memcmp(g_mem, g_itp_mem, kMemBytes) != 0) {
+-      size_t k = 0;
++      _exit(0);
++    }
++    for (size_t k = 0; k < kMemBytes; k += 8) {
++      uint64_t hv, iv;
++      memcpy(&hv, g_mem + k, 8);
++      memcpy(&iv, g_itp_mem + k, 8);
++      if (hv == iv) continue;
++      if (!nan_sign_strict_ && NanSignOnly64(hv, iv)) {
++        nan_sign = true;
++        continue;
++      }
+       while (g_mem[k] == g_itp_mem[k]) k++;
+-      snprintf(buf, sizeof(buf), "%zu", k);
+-      Send(fd, std::string("D memory[+") + buf + " (from the middle " + std::to_string(static_cast<long>(k) - static_cast<long>(kMid)) +
++      snprintf(line, sizeof(line), "%zu", k);
++      Send(fd, std::string("D memory[+") + line + " (from the middle " + std::to_string(static_cast<long>(k) - static_cast<long>(kMid)) +
+                    ")] HEAVY=" + std::to_string(g_mem[k]) + " INTERP=" + std::to_string(g_itp_mem[k]) + "\n");
+-    } else {
+-      Send(fd, "M\n");
++      _exit(0);
+     }
++    Send(fd, nan_sign ? "N\n" : "M\n");
+     _exit(0);
+   }
+ 
+-  enum Outcome { kMatch, kDiverge, kSkipInterp, kSkipSteps };
++  enum Outcome { kMatch, kNanSign, kDiverge, kSkipInterp, kSkipSteps };
+ 
+   Outcome RunState(const InitState& in, GuestAddr start, GuestAddr code_end, HostCode heavy_code, std::string* desc) {
+     int fds[2];
+@@ -367,16 +448,38 @@ class Replay {
+     close(fds[1]);
+     std::string out;
+     char buf[512];
+-    ssize_t n;
+-    while ((n = read(fds[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
++    timespec t0;
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++    bool hung = false;
++    for (;;) {
++      timespec now;
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      const long left_ms = timeout_s_ * 1000L - ((now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L);
++      pollfd pfd = {fds[0], POLLIN, 0};
++      const int ready = left_ms <= 0 ? 0 : poll(&pfd, 1, static_cast<int>(left_ms));
++      if (ready < 0 && errno == EINTR) continue;
++      if (ready == 0) {
++        hung = true;
++        kill(pid, SIGKILL);
++        break;
++      }
++      ssize_t n = read(fds[0], buf, sizeof(buf));
++      if (n <= 0) break;
++      out.append(buf, static_cast<size_t>(n));
++    }
+     close(fds[0]);
+     int status = 0;
+     waitpid(pid, &status, 0);
++    if (hung && out.compare(0, 2, "I ") == 0 && out.find('\n', 2) == out.size() - 1) {
++      *desc = "heavy leg did not return within " + std::to_string(timeout_s_) + " s (interpreter stopped at pc=" + out.substr(2, out.size() - 3) + ")";
++      return kDiverge;
++    }
+     if (out.compare(0, 2, "L\n") == 0) return kSkipSteps;
+     if (out.compare(0, 2, "I ") != 0) return kSkipInterp;  // the interpreter leg died (unmapped access, unsupported instruction)
+     size_t nl = out.find('\n');
+     std::string rest = out.substr(nl + 1);
+     if (rest.compare(0, 2, "M\n") == 0) return kMatch;
++    if (rest.compare(0, 2, "N\n") == 0) return kNanSign;
+     if (rest.compare(0, 2, "D ") == 0) {
+       *desc = rest.substr(2, rest.find('\n') - 2);
+       return kDiverge;
+@@ -426,6 +529,7 @@ class Replay {
+         t->states_skipped_interp++, skipped++;
+       } else {
+         t->states_compared++, compared++;
++        if (o == kNanSign) t->states_nan_sign++;
+         if (o == kDiverge && !diverged) {
+           diverged = true;
+           t->divergent++;
+@@ -529,6 +633,47 @@ TEST(Arm64HeavyRegionReplay, SelfTest) {
+   EXPECT_EQ(t.divergent, 0);
+ }
+ 
++// apklayer patch (r4-replay-corpus): a store of the interpreter leg outside the window (here into the test binary's image through ADR,
++// the pattern of hundreds of libhwui/libc++ regions: adr x8, <global>; ldr x9,[x8]; add x9,x9,x9; str x9,[x8]) must not reach the heavy
++// leg; before the interpreter leg ran in its own process the heavy leg read the doubled value and reported x9 = 2 * INTERP.
++TEST(Arm64HeavyRegionReplay, OutsideWindowStoreDoesNotLeak) {
++  (void)g_env_init;
++  g_image_probe = 3;
++  const int64_t off = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&g_image_probe)) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(g_code));
++  if (off < -(1 << 20) || off >= (1 << 20)) GTEST_SKIP() << "g_image_probe out of ADR reach";
++  const uint32_t imm = static_cast<uint32_t>(off) & 0x1fffff;
++  const uint32_t adr_x8 = 0x10000008u | ((imm & 3) << 29) | ((imm >> 2) << 5);
++  Region r;
++  r.pc = 0x7000;
++  r.words = {adr_x8, 0xf9400109, 0x8b090129, 0xf9000109};  // adr x8; ldr x9,[x8]; add x9,x9,x9; str x9,[x8]
++  Replay replay;
++  Replay::Totals t = replay.Run({r}, 0);
++  EXPECT_EQ(t.replayed, 1);
++  EXPECT_GT(t.states_compared, 0);
++  EXPECT_EQ(t.divergent, 0);
++  EXPECT_EQ(g_image_probe, 3u);  // the legs ran in children
++}
++
++// NaN-sign-only differences (x86 default NaN is negative, Arm's positive) are recognised per 64- and 32-bit lane, nothing else.
++TEST(Arm64HeavyRegionReplay, NanSignOnly) {
++  EXPECT_TRUE(NanSignOnly64(0x7ff8000000000000ull, 0xfff8000000000000ull));
++  EXPECT_TRUE(NanSignOnly64(0x3f8000007fc00000ull, 0x3f800000ffc00000ull));
++  EXPECT_TRUE(NanSignOnly64(0xffc000007fc00000ull, 0x7fc00000ffc00000ull));
++  EXPECT_FALSE(NanSignOnly64(0x3ff0000000000000ull, 0xbff0000000000000ull));  // +1.0 / -1.0
++  EXPECT_FALSE(NanSignOnly64(0x000000003f800000ull, 0x00000000bf800000ull));
++  EXPECT_FALSE(NanSignOnly64(0x7ff0000000000000ull, 0xfff0000000000000ull));  // +inf / -inf
++  EXPECT_FALSE(NanSignOnly64(0x7fc00000ull, 0x7fc00001ull));                  // payload
++  EXPECT_TRUE(NanSignOnly128(static_cast<unsigned __int128>(0x7fc00000u) << 64, static_cast<unsigned __int128>(0xffc00000u) << 64));
++  FullState a{}, b{};
++  a.v[2] = 0x7fc00000u;
++  b.v[2] = 0xffc00000u;
++  std::string desc;
++  bool nan_sign = false;
++  EXPECT_FALSE(CompareRegs(a, b, &desc));
++  EXPECT_TRUE(CompareRegs(a, b, &desc, &nan_sign));
++  EXPECT_TRUE(nan_sign);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

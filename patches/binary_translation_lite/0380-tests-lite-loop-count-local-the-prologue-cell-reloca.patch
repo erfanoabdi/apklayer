@@ -1,0 +1,31 @@
+From 14b64a0cea455eb303f97a37f62592603b6d43a5 Mon Sep 17 00:00:00 2001
+From: ctr-cost <ctr-cost@r4>
+Date: Sat, 12 Dec 2026 22:42:12 +0000
+Subject: [PATCH 380/423] tests: lite loop-count-local: the prologue cell
+ relocation sits at offset 2
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 082040a7ef4c15d1eb7c857c61cb0fa64a275ed3)
+---
+ .../lite_translate_region_counter_slab_tests.cc               | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
+index 4e4c9dd2..eb86db12 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_counter_slab_tests.cc
+@@ -226,9 +226,9 @@ TEST_F(Arm64LiteCounterSlabTest, LoopCountLocalCountsInThreadStateAndFlushes) {
+   const uint8_t* bytes = mc.AddrAs<uint8_t>(0);
+   for (const auto& rel : mc.relocations()) {
+     if (rel.type != RelocationType::RelocCounterDisp32) continue;
+-    ASSERT_GE(rel.dst, 3u);
++    ASSERT_GE(rel.dst, 2u);
+     if (bytes[rel.dst - 2] == 0xff && bytes[rel.dst - 1] == 0x0d) decs++;
+-    if (bytes[rel.dst - 3] == 0x48 && bytes[rel.dst - 2] == 0x8d && bytes[rel.dst - 1] == 0x0d) leas++;
++    if (rel.dst >= 3 && bytes[rel.dst - 3] == 0x48 && bytes[rel.dst - 2] == 0x8d && bytes[rel.dst - 1] == 0x0d) leas++;
+   }
+   EXPECT_EQ(decs, 1u);  // the prologue only
+   EXPECT_EQ(leas, 1u);  // the loop head
+-- 
+2.34.1
+

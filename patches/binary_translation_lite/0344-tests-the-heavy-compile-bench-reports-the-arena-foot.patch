@@ -1,0 +1,145 @@
+From c51e857e722736c779b34ed415d7bdb65de94824 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:51:35 +0000
+Subject: [PATCH 344/423] tests: the heavy compile bench reports the arena
+ footprint per region
+
+Arena counts the bytes of the blocks it mapped or took from the pool (slow path only; an arena never
+frees before it dies, so this is its peak). HeavyOptimizeRegion leaves the MachineIR arena total of
+its last compile in a thread-local (HeavyLastArenaBytes); HeavyCostCalibration.DISABLED_CompileTime
+prints HEAVY_ARENA lines (mean, p50, p90, p99, max, total in KiB) for the IR arena and the
+MachineCode arena of the first round. A game compiles thousands of heavy regions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c680e638d0ed9d05c7a68ebc10d2619c96a2d072)
+---
+ base/include/berberis/base/arena_alloc.h        |  6 ++++++
+ .../arm64/heavy_cost_calibration_tests.cc       | 17 +++++++++++++++++
+ .../arm64/heavy_optimize_region.cc              |  7 +++++++
+ .../arm64/heavy_optimize_region.h               |  4 ++++
+ 4 files changed, 34 insertions(+)
+
+diff --git a/base/include/berberis/base/arena_alloc.h b/base/include/berberis/base/arena_alloc.h
+index e774c1e8..3095ef2f 100644
+--- a/base/include/berberis/base/arena_alloc.h
++++ b/base/include/berberis/base/arena_alloc.h
+@@ -97,6 +97,7 @@ class Arena {
+     } else {
+       // Doesn't fit in the current block, allocate new block of sufficient size.
+       blocks_ = arena_internal::AllocArenaBlock(size, align, blocks_);
++      mapped_bytes_ += blocks_->size;  // apklayer patch (r4-compile-ir)
+ 
+       // Allocate in the new block.
+       res = AlignUp(blocks_->data(), align);
+@@ -112,8 +113,13 @@ class Arena {
+     return res;
+   }
+ 
++  // apklayer patch (r4-compile-ir): the bytes of all blocks this arena mapped (or took from the pool) so far. An arena never frees
++  // before it dies, so this is its peak footprint.
++  [[nodiscard]] size_t mapped_bytes() const { return mapped_bytes_; }
++
+  private:
+   arena_internal::ArenaBlock* blocks_ = nullptr;
++  size_t mapped_bytes_ = 0;  // apklayer patch (r4-compile-ir)
+   uint8_t* current_ = nullptr;
+   uint8_t* end_ = nullptr;
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index bba8d208..fd096501 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -576,6 +576,7 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   };
+   uint64_t best_ns = UINT64_MAX, hash = 0, bytes = 0;
+   int translated = 0;
++  std::vector<size_t> ir_kb, code_kb;  // apklayer patch (r4-compile-ir): arena footprint per region, first round
+   for (int round = 0; round < rounds; round++) {
+     uint64_t ns = 0, h = 1469598103934665603ull, b = 0;
+     int ok_count = 0;
+@@ -590,6 +591,10 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+       auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
+       ns += thread_ns() - t0;
+       (void)num;
++      if (round == 0) {
++        ir_kb.push_back(HeavyLastArenaBytes() / 1024);
++        code_kb.push_back(mc.arena()->mapped_bytes() / 1024);
++      }
+       if (!ok) continue;
+       ok_count++;
+       b += mc.install_size();
+@@ -605,6 +610,18 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   fprintf(stderr, "HEAVY_COMPILE: regions=%zu translated=%d host_bytes=%llu hash=%016llx best_ms=%.1f rounds=%d\n", regions.size(), translated,
+           static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(hash), best_ns / 1e6, rounds);
+   if (heavy_phase::On()) heavy_phase::Print("compile bench");
++  // apklayer patch (r4-compile-ir): the arena each region's compile mapped (an arena only grows, so this is its peak), in KiB.
++  auto stats = [](const char* what, std::vector<size_t> kb) {
++    if (kb.empty()) return;
++    std::sort(kb.begin(), kb.end());
++    size_t sum = 0;
++    for (size_t k : kb) sum += k;
++    auto pct = [&](size_t p) { return kb[std::min(kb.size() - 1, kb.size() * p / 100)]; };
++    fprintf(stderr, "HEAVY_ARENA %s: regions=%zu mean_kib=%zu p50=%zu p90=%zu p99=%zu max=%zu total_mib=%zu\n", what, kb.size(), sum / kb.size(),
++            pct(50), pct(90), pct(99), kb.back(), sum / 1024);
++  };
++  stats("ir", ir_kb);
++  stats("code", code_kb);
+   EXPECT_GT(translated, 0);
+ }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 82d0b58a..30ae2ff9 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -129,12 +129,17 @@ void DumpHeavyRegion(GuestAddr pc, size_t count) {
+ // apklayer patch (heavy nzcv-dead): see HeavyLastNzcvScanHi.
+ namespace {
+ thread_local GuestAddr g_last_nzcv_scan_hi = 0;
++thread_local size_t g_last_arena_bytes = 0;  // apklayer patch (r4-compile-ir)
+ }  // namespace
+ 
+ GuestAddr HeavyLastNzcvScanHi() {
+   return g_last_nzcv_scan_hi;
+ }
+ 
++size_t HeavyLastArenaBytes() {
++  return g_last_arena_bytes;
++}
++
+ // Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
+ // ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
+ // then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
+@@ -192,6 +197,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   if (params.skip_codegen_on_bail && !frontend.success() && !frontend.has_in_region_backedge()) {
+     // apklayer patch (heavycost): the caller discards a bailed region without a loop prefix: no passes, no register allocation, no emit.
+     DumpHeavyRegion(pc, number_of_instructions);  // apklayer patch (diagnostic, 0081)
++    g_last_arena_bytes = arena.mapped_bytes();  // apklayer patch (r4-compile-ir)
+     return {stop_pc, false, number_of_instructions};
+   }
+   x86_64::GenCodeParams gen_params;  // apklayer patch (heavycost)
+@@ -201,6 +207,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   }
+   x86_64::GenCode(&machine_ir, machine_code, gen_params);
+   DumpHeavyRegion(pc, number_of_instructions);  // apklayer patch (diagnostic, 0081)
++  g_last_arena_bytes = arena.mapped_bytes();  // apklayer patch (r4-compile-ir)
+ 
+   return {stop_pc, frontend.success(), number_of_instructions};
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 6d81d102..a84a02f1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -68,6 +68,10 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(
+ // code write there invalidates the region.
+ GuestAddr HeavyLastNzcvScanHi();
+ 
++// apklayer patch (r4-compile-ir): the bytes the MachineIR arena of the calling thread's last HeavyOptimizeRegion mapped (its peak
++// footprint; the code buffer lives in the MachineCode's own arena). For the compile-cost benchmark.
++size_t HeavyLastArenaBytes();
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_OPTIMIZE_REGION_H_
+-- 
+2.34.1
+

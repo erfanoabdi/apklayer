@@ -1,0 +1,345 @@
+From 6491b1f34c4c475c702072cf3ece0acea31b096d Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:44:56 +0100
+Subject: [PATCH 381/423] perf: heavy gear-up switch latency: publish kick,
+ long pending re-arm, timeline
+
+A lite region that gears up in the background keeps running its counting lite loop until the worker publishes, and after the publication
+until its counter cell runs out (up to a threshold of iterations); while it waits, every threshold's worth of iterations leaves the loop,
+re-enters through the counter prologue and calls the trip handler (0314 fast path).
+
+- Publish kick (BERBERIS_HEAVY_PUBLISH_KICK, berberis.heavy_publish_kick, default on): after PublishGearUp (chains re-pointed) the slab cell
+  the replaced lite code counts in is set to trip (TranslationCache::TripReplacedLiteCounter): a thread in the lite loop leaves at its
+  next back edge into the new code. Only while the slot still holds that publication.
+- Long pending re-arm (BERBERIS_HEAVY_PENDING_REARM=<n>, berberis.heavy_pending_rearm, default 8; only with the kick on): a queued region
+  that trips again is re-armed for n thresholds (TranslationCache::RearmGearUpLong), the retrip counts n for the queue order.
+- BERBERIS_BG_TIMELINE=on: per full trip and per worker job (queue wait, compile, publish, lite counter left at publication) on stderr.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ffb70d186f182763c871417e5d29baa683f794f4)
+---
+ runtime/arm64/bg_gearup.cc                    | 80 ++++++++++++++++++-
+ runtime/arm64/bg_gearup.h                     | 17 +++-
+ runtime/arm64/bg_gearup_test.cc               | 52 ++++++++++++
+ runtime/arm64/translator_x86_64.cc            | 16 +++-
+ .../runtime_primitives/translation_cache.h    |  8 ++
+ runtime_primitives/translation_cache.cc       | 29 +++++++
+ 6 files changed, 195 insertions(+), 7 deletions(-)
+
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index b5c3a5b1..58475fb6 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -56,6 +56,7 @@ namespace {
+ 
+ constexpr size_t kQueueCap = 64;
+ constexpr size_t kRefusedCap = 4096;
++constexpr uint32_t kDefaultPendingRearm = 8;  // apklayer patch (r4-switch-latency): BERBERIS_HEAVY_PENDING_REARM default
+ 
+ struct Job {
+   GuestAddr pc;
+@@ -310,7 +311,18 @@ bool TakeNext(State* st, std::unique_lock<std::mutex>& lock, Job* out) {
+   return true;
+ }
+ 
++// apklayer patch (r4-switch-latency): switches of bg_gearup.h.
++std::atomic<int> g_kick_override{-1};
++std::atomic<uint32_t> g_rearm_override{0};
++bool OnUnlessOff(const char* env, const char* prop) {
++  const ConfigStr config(env, prop);
++  const char* s = config.get();
++  return s == nullptr || (strcmp(s, "off") != 0 && strcmp(s, "0") != 0);
++}
++
+ void Process(const Job& job) {
++  const bool timeline = TimelineOn();  // apklayer patch (r4-switch-latency)
++  const uint64_t t_taken = timeline ? telemetry::NowNs() : 0;
+   HostCodePiece piece{};
+   size_t size = 0;
+   GuestCodeEntry::Kind kind = GuestCodeEntry::Kind::kInterpreted;
+@@ -325,10 +337,30 @@ void Process(const Job& job) {
+       if (st->refused_count < kRefusedCap) st->refused[st->refused_count++] = job.pc;
+     }
+     SetNever(job.pc, job.lite_code);
++    if (timeline) {
++      fprintf(stderr, "bg-timeline job pc=0x%lx refused wait_us=%.1f compile_us=%.1f\n", static_cast<unsigned long>(job.pc),
++              (t_taken - job.queued_ns) / 1e3, (telemetry::NowNs() - t_taken) / 1e3);
++    }
+     return;
+   }
++  const uint64_t t_compiled = timeline ? telemetry::NowNs() : 0;
+   // Stale (invalidated or replaced while compiling) -> false: the installed code is dropped on the floor (the pool never frees).
+-  const bool published = TranslationCache::GetInstance()->PublishGearUp(job.pc, job.lite_code, static_cast<uint32_t>(size), kind, piece);
++  auto* cache = TranslationCache::GetInstance();
++  const bool published = cache->PublishGearUp(job.pc, job.lite_code, static_cast<uint32_t>(size), kind, piece);
++  // apklayer patch (r4-switch-latency): after the publication (the chain sites to pc are re-pointed by now): a thread still in the lite loop
++  // leaves it at its next back edge into the new code.
++  int32_t lite_left = INT32_MIN;
++  if (published && (PublishKickEnabled() || timeline)) {
++    (void)cache->TripReplacedLiteCounter(job.pc, piece.code, PublishKickEnabled(), &lite_left);
++  }
++  if (timeline) {
++    const uint64_t t_pub = telemetry::NowNs();
++    fprintf(stderr,
++            "bg-timeline job pc=0x%lx %s published=%d q_us=%.1f wait_us=%.1f compile_us=%.1f publish_us=%.1f lite_left=%d retrips=%u kick=%d rearm=%u\n",
++            static_cast<unsigned long>(job.pc), job.settle ? "settle" : "heavy", published, job.queued_ns / 1e3, (t_taken - job.queued_ns) / 1e3,
++            (t_compiled - t_taken) / 1e3, (t_pub - t_compiled) / 1e3, lite_left, PendingTrips(job.pc), PublishKickEnabled(),
++            PendingRearmMult());
++  }
+   if (published && g_published != nullptr) {
+     g_published(job.pc, piece.size);  // apklayer patch (0293): hot-order pulls of the worker (no lock held)
+   }
+@@ -483,14 +515,56 @@ bool PendingFastEnabled() {
+ 
+ bool IsPending(GuestAddr pc) { return Usable() && FindPending(pc) != nullptr; }
+ 
+-void NoteRetrip(GuestAddr pc) {
++void NoteRetrip(GuestAddr pc, uint32_t weight) {
+   if (PendingSlot* slot = FindPending(pc)) {
+-    if (slot->trips.load(std::memory_order_relaxed) < UINT32_MAX) slot->trips.fetch_add(1, std::memory_order_relaxed);
++    if (slot->trips.load(std::memory_order_relaxed) < UINT32_MAX - weight) slot->trips.fetch_add(weight, std::memory_order_relaxed);
+   }
+ }
+ 
+ void SetPendingFastForTesting(int on) { g_pending_fast_override.store(on, std::memory_order_relaxed); }
+ 
++// apklayer patch (r4-switch-latency): see bg_gearup.h.
++bool PublishKickEnabled() {
++  const int forced = g_kick_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = OnUnlessOff("BERBERIS_HEAVY_PUBLISH_KICK", "berberis.heavy_publish_kick");
++  return on;
++}
++
++uint32_t PendingRearmMult() {
++  if (!PublishKickEnabled()) return 1;
++  if (const uint32_t forced = g_rearm_override.load(std::memory_order_relaxed)) return forced;
++  static const uint32_t mult = []() -> uint32_t {
++    static const ConfigStr config("BERBERIS_HEAVY_PENDING_REARM", "berberis.heavy_pending_rearm");
++    const char* v = config.get();
++    if (v == nullptr) return kDefaultPendingRearm;
++    if (strcmp(v, "off") == 0) return 1;
++    const unsigned long n = strtoul(v, nullptr, 10);
++    return n == 0 ? 1 : static_cast<uint32_t>(std::min<unsigned long>(n, 1024));
++  }();
++  return mult;
++}
++
++bool TimelineOn() {
++  static const bool on = []() {
++    static const ConfigStr config("BERBERIS_BG_TIMELINE", "berberis.bg_timeline");
++    return config.get() != nullptr && strcmp(config.get(), "on") == 0;
++  }();
++  return on;
++}
++
++void TimelineNote(const char* what, GuestAddr pc) {
++  TranslationCache::GearUpInfo info{};
++  const bool lite = TranslationCache::GetInstance()->GetGearUpInfo(pc, &info);
++  fprintf(stderr, "bg-timeline %s pc=0x%lx t_us=%.1f lite=%d count=%u pending=%d\n", what, static_cast<unsigned long>(pc), telemetry::NowNs() / 1e3,
++          lite, info.counter, FindPending(pc) != nullptr);
++}
++
++void SetSwitchLatencyForTesting(int kick, uint32_t rearm_mult) {
++  g_kick_override.store(kick, std::memory_order_relaxed);
++  g_rearm_override.store(rearm_mult, std::memory_order_relaxed);
++}
++
+ void InitSettle(SettleFn settle, PublishedFn published) {
+   if (!ConfigOn()) return;
+   g_settle = settle;
+diff --git a/runtime/arm64/bg_gearup.h b/runtime/arm64/bg_gearup.h
+index aa62076d..8364222a 100644
+--- a/runtime/arm64/bg_gearup.h
++++ b/runtime/arm64/bg_gearup.h
+@@ -60,7 +60,22 @@ bool Submit(GuestAddr pc);
+ // BERBERIS_BG_PENDING_FAST=off (berberis.bg_pending_fast=off): the handler runs in full on every trip as before.
+ [[nodiscard]] bool PendingFastEnabled();
+ [[nodiscard]] bool IsPending(GuestAddr pc);
+-void NoteRetrip(GuestAddr pc);
++void NoteRetrip(GuestAddr pc, uint32_t weight = 1);  // apklayer patch (r4-switch-latency): weight = thresholds' worth the re-arm gave
++
++// apklayer patch (r4-switch-latency): switch latency (gear-up trip -> the guest running the new code).
++// PublishKickEnabled: after a background publication the replaced lite code's counter is set to trip (TranslationCache::TripReplacedLiteCounter),
++//   so a thread in the lite loop leaves at its next back edge into the new code (was: up to a threshold of iterations later).
++//   BERBERIS_HEAVY_PUBLISH_KICK=off (berberis.heavy_publish_kick=off): old behaviour.
++// PendingRearmMult: a queued region that trips again (the 0314 fast path) is re-armed for this many thresholds (fewer loop exits and handler
++//   calls while it waits); only with the publish kick on (the kick ends the longer wait at publication). BERBERIS_HEAVY_PENDING_REARM=<n>
++//   (berberis.heavy_pending_rearm), 1 or off = old behaviour.
++// TimelineOn: BERBERIS_BG_TIMELINE=on (diagnostic, default off) prints one line per trip handled in full and per worker job (wait, compile,
++//   publish times, the lite counter left at publication) to stderr.
++[[nodiscard]] bool PublishKickEnabled();
++[[nodiscard]] uint32_t PendingRearmMult();
++[[nodiscard]] bool TimelineOn();
++void TimelineNote(const char* what, GuestAddr pc);
++void SetSwitchLatencyForTesting(int kick, uint32_t rearm_mult);  // -1 / 0 = the configuration
+ void SetPendingFastForTesting(int on);  // -1 = config, 0 = off, 1 = on
+ 
+ // Tests: process the queue on the calling thread, without a worker thread.
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index 943c603c..fd45b705 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/base/lite_tbi_lazy.h"  // apklayer patch (audit fault)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/counter_slab.h"  // apklayer patch (r4-switch-latency)
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+@@ -346,6 +347,57 @@ TEST(BgGearUp, SettleOffIsNotHandled) {
+   EXPECT_EQ(bg_gearup::DrainForTesting(), 0u);
+ }
+ 
++// apklayer patch (r4-switch-latency): the publication trips the slab cell the replaced lite code counts in (a thread in its loop leaves at the
++// next back edge), only with the publish kick on; the long re-arm of a pending region writes thresholds' worth into the cell.
++TEST(BgGearUp, PublishTripsReplacedLiteCounter) {
++  counter_slab::SetEnabledForTesting(1);
++  if (!counter_slab::Enabled()) {
++    counter_slab::SetEnabledForTesting(-1);
++    GTEST_SKIP() << "no counter slab";
++  }
++  bg_gearup::SetEnabledForTesting(true, 4096, FakeCompileOk);
++  auto* tc = TranslationCache::GetInstance();
++  for (int kick : {1, 0}) {
++    bg_gearup::SetSwitchLatencyForTesting(kick, 0);
++    const GuestAddr pc = kick ? 0x7100'1200 : 0x7100'1300;
++    GuestCodeEntry* entry = MakeLite(pc, 64);
++    auto* cell = reinterpret_cast<int32_t*>(entry->CounterCellFor(1000));
++    ASSERT_TRUE(counter_slab::IsCell(reinterpret_cast<uint32_t*>(cell)));
++    ASSERT_TRUE(bg_gearup::Submit(pc));
++    EXPECT_EQ(*cell, 1000);  // re-armed: count 0
++    *cell = 400;             // the lite loop ran 600 more times
++    EXPECT_EQ(bg_gearup::DrainForTesting(), 1u);
++    EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized);
++    EXPECT_EQ(*cell, kick ? 0 : 400);
++    tc->InvalidateGuestRange(pc, pc + 4);
++  }
++  bg_gearup::SetSwitchLatencyForTesting(-1, 0);
++  counter_slab::SetEnabledForTesting(-1);
++}
++
++TEST(BgGearUp, PendingRearmLong) {
++  counter_slab::SetEnabledForTesting(1);
++  if (!counter_slab::Enabled()) {
++    counter_slab::SetEnabledForTesting(-1);
++    GTEST_SKIP() << "no counter slab";
++  }
++  auto* tc = TranslationCache::GetInstance();
++  constexpr GuestAddr kPc = 0x7100'1400;
++  GuestCodeEntry* entry = MakeLite(kPc, 64);
++  auto* cell = reinterpret_cast<int32_t*>(entry->CounterCellFor(1000));
++  EXPECT_TRUE(tc->RearmGearUpLong(kPc, 8));
++  EXPECT_EQ(*cell, 8000);
++  EXPECT_EQ(entry->Counter(), counter_slab::kNeverCount);  // above the threshold: reads as "never" until it counts below it
++  *cell = 999;
++  EXPECT_EQ(entry->Counter(), 1u);
++  constexpr GuestAddr kFieldPc = 0x7100'1500;
++  MakeLite(kFieldPc, 64);  // counts in the entry field: not handled, the caller re-arms as before
++  EXPECT_FALSE(tc->RearmGearUpLong(kFieldPc, 8));
++  tc->InvalidateGuestRange(kPc, kPc + 4);
++  tc->InvalidateGuestRange(kFieldPc, kFieldPc + 4);
++  counter_slab::SetEnabledForTesting(-1);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index a26386b3..2f2238ba 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -1518,10 +1518,20 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // The region is already queued or being compiled on the gear-up worker: re-arm and go on (lock-free), instead of running the tiering
+   // policy, the predictors, tier memory and Submit (which would only find it queued) every threshold's worth of runs while it waits.
+   // BERBERIS_BG_PENDING_FAST=off: the full handler as before.
+-  if (bg_gearup::PendingFastEnabled() && bg_gearup::IsPending(pc) && TranslationCache::GetInstance()->RearmGearUp(pc, 0)) {
+-    bg_gearup::NoteRetrip(pc);
+-    return;
++  if (bg_gearup::PendingFastEnabled() && bg_gearup::IsPending(pc)) {
++    // apklayer patch (r4-switch-latency): with the publish kick, re-armed for BERBERIS_HEAVY_PENDING_REARM thresholds (fewer loop exits and
++    // handler calls while the worker compiles; the publication trips the counter, so the wait does not get longer).
++    const uint32_t mult = bg_gearup::PendingRearmMult();
++    if (mult > 1 && TranslationCache::GetInstance()->RearmGearUpLong(pc, mult)) {
++      bg_gearup::NoteRetrip(pc, mult);
++      return;
++    }
++    if (TranslationCache::GetInstance()->RearmGearUp(pc, 0)) {
++      bg_gearup::NoteRetrip(pc);
++      return;
++    }
+   }
++  if (bg_gearup::TimelineOn()) bg_gearup::TimelineNote("trip", pc);  // apklayer patch (r4-switch-latency)
+   bool skip_heavy = false;
+   bool predictor_skip = false;  // apklayer patch (0199)+(0194): a guess, never recorded as a settle verdict
+   if (tiering::Enabled()) {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 6b663ad1..b68e2b2e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -325,6 +325,14 @@ class TranslationCache {
+   };
+   [[nodiscard]] bool GetGearUpInfo(GuestAddr pc, GearUpInfo* info);
+   bool RearmGearUp(GuestAddr pc, uint32_t counter);
++  // apklayer patch (r4-switch-latency): re-arms the slab cell of the lite region at pc for `mult` thresholds' worth of runs (Counter() then reads
++  // "never" until it counts below the threshold). False (nothing changed) when pc is no lite region or counts in the entry field.
++  bool RearmGearUpLong(GuestAddr pc, uint32_t mult);
++  // apklayer patch (r4-switch-latency): after a background publication of `published` at pc, the slab cell the replaced lite code (and its entry-spec
++  // versions) still counts in: its value goes to `value_before` and, with `trip`, it is set to trip on the next count, so a guest thread still in
++  // the lite loop leaves at its next back edge (the leave path exits to pc, which now runs the new code) instead of up to a threshold later.
++  // False when the slot no longer holds `published` or the entry has no cell.
++  bool TripReplacedLiteCounter(GuestAddr pc, HostCodeAddr published, bool trip, int32_t* value_before);
+   // apklayer patch (0305): a region settled in place (RearmGearUp to "never": hot, but not republished) gets the dense-table promotion a gear-up
+   // publication gives (TranslationDenseTable::PromoteIfPresent, under mutex_).
+   void PromoteDenseHot(GuestAddr pc);
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 2b2bdf91..e4c4c694 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
+ 
++#include <algorithm>  // apklayer patch (r4-switch-latency): std::min
+ #include <atomic>
+ #include <bit>
+ #include <map>
+@@ -1003,6 +1004,34 @@ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+   return true;
+ }
+ 
++// apklayer patch (r4-switch-latency): see the header. Slab cells only (the field form has no threshold in the entry): false otherwise.
++bool TranslationCache::RearmGearUpLong(GuestAddr pc, uint32_t mult) {
++  PcLock lock(this, pc, /* global */ false);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated || entry->counter_cell == 0) {
++    return false;
++  }
++  const uint64_t value = std::min<uint64_t>(uint64_t{entry->counter_thr} * mult, counter_slab::kMaxThreshold);
++  reinterpret_cast<std::atomic<int32_t>*>(counter_slab::CellAt(entry->counter_cell))->store(static_cast<int32_t>(value), std::memory_order_relaxed);
++  return true;
++}
++
++bool TranslationCache::TripReplacedLiteCounter(GuestAddr pc, HostCodeAddr published, bool trip, int32_t* value_before) {
++  PcLock lock(this, pc, /* global */ false);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  // The slot still holds the publication: the cell is the replaced lite code's (a newer translation of pc would have replaced the code).
++  if (entry == nullptr || entry->host_code->load() != published || entry->counter_cell == 0) {
++    return false;
++  }
++  auto* cell = reinterpret_cast<std::atomic<int32_t>*>(counter_slab::CellAt(entry->counter_cell));
++  const int32_t before = cell->load(std::memory_order_relaxed);
++  if (value_before != nullptr) *value_before = before;
++  // 0 = the next decrement goes negative: the lite back edge leaves the loop, a lite prologue trips. The lite `dec` is not atomic: a racing one
++  // may write its older value back, which only leaves the thread in the loop up to that many runs (as without the trip).
++  if (trip && before > 0) cell->store(0, std::memory_order_relaxed);
++  return true;
++}
++
+ // apklayer patch (0305): see the header. Global lock: the dense table's writers are serialized by mutex_.
+ void TranslationCache::PromoteDenseHot(GuestAddr pc) {
+   if (this != GetInstance() || !TranslationDensePromoteEnabled()) {
+-- 
+2.34.1
+

@@ -1,0 +1,30 @@
+From 76836e59557fc01f4c134470b071ed59b7067695 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 05:53:38 +0000
+Subject: [PATCH 414/423] tests: the UseLeaForCopiedAdds unit tests run in
+ berberis_arm64_host_tests
+
+They were only in the riscv64 backend unit tests, which the arm64 build does not compile; the arm64 list of 0328 gets them, with the
+lea-copies tests of this round.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 81092c7651a007f63dd73cfeb5da186e40989019)
+---
+ cpu_emulation/backend/Android.bp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index 0317552a..b8224377 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -359,6 +359,7 @@ cc_test_library {
+         "x86_64/reg_lifetime_test.cc",
+         "x86_64/sink_puts_into_recovery_test.cc",
+         "x86_64/prune_live_sets_test.cc",
++        "x86_64/use_lea_for_copied_adds_test.cc",  // apklayer patch (r4-int-call)
+     ],
+     cflags: [
+         "-DBERBERIS_GUEST_FRONTEND_EMITS_NON_SSA",
+-- 
+2.34.1
+

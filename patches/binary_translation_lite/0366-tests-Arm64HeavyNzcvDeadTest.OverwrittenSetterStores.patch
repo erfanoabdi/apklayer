@@ -1,0 +1,36 @@
+From b9764ba54b9cd739163a4c82bca9633811c6ca4a Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sun, 13 Dec 2026 03:19:08 +0100
+Subject: [PATCH 366/423] tests:
+ Arm64HeavyNzcvDeadTest.OverwrittenSetterStoresNothing keeps its code inside
+ one page
+
+The guest NZCV scan (nzcv_scan.h) does not cross a 4 KB page border and then keeps the store. The test's three
+words landed at 0x...ff8 in one build (layout only: the test failed after unrelated test files changed size), so
+the first CMP's store stayed and the count was 2. alignas(16) keeps the 12 bytes inside one page.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 47f9eaead41521ab1a5ee82e821254b47851902c)
+---
+ cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
+index 906c0b95..4a92264f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_dead_tests.cc
+@@ -198,8 +198,10 @@ TEST_F(Arm64HeavyNzcvDeadTest, RegionEndKeepsStore) {
+ }
+ 
+ // A flag setter followed (without a reader) by another one stores nothing.
++// apklayer patch (r4-neon): 16-byte aligned, so the three words never straddle a 4 KB page (the scan stops at a page border and keeps
++// the store: the test failed in a build whose layout put the array at ...ff8).
+ TEST_F(Arm64HeavyNzcvDeadTest, OverwrittenSetterStoresNothing) {
+-  static const uint32_t code[] = {kCmpX0X1, kAddX2X2Imm1, kCmpX3Imm0};
++  alignas(16) static const uint32_t code[] = {kCmpX0X1, kAddX2X2Imm1, kCmpX3Imm0};
+   Counts off = BuildAndCount(code, false);
+   Counts on = BuildAndCount(code, true);
+   EXPECT_EQ(off.nzcv_stores, 2);
+-- 
+2.34.1
+

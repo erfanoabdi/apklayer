@@ -1,0 +1,162 @@
+From aa97c22a4d56a76c16ddd25812ed4dff4bd847de Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:50:42 +0000
+Subject: [PATCH 343/423] perf: heavy liveness bit sets in 64-bit words,
+ scratch set reused
+
+LivenessAnalyzer (RenameVRegs, PruneLiveSets) kept one ArenaVector<bool> per block and ORed,
+compared and scanned them bit by bit through vector<bool> proxies: each block visit allocated a
+fresh vreg-sized set in the arena, ORed the successors in one bit at a time, and GetNextLiveIn
+tested every vreg index. VRegBitSet now holds 64-bit words (OR and compare a word at a time,
+FindNext with countr_zero), and the visit reuses one scratch set. Same sets, same IR, same code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 16e63ae61a3b70561c106ba2525134fcd07cf19a)
+---
+ .../backend/x86_64/liveness_analyzer.h        | 16 +++---
+ .../berberis/backend/x86_64/vreg_bit_set.h    | 54 ++++++++++++++-----
+ .../backend/x86_64/liveness_analyzer.cc       |  3 +-
+ 3 files changed, 51 insertions(+), 22 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+index 7d68ca20..cd2ae01d 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+@@ -30,7 +30,8 @@ class LivenessAnalyzer {
+       : machine_ir_(machine_ir),
+         live_in_(machine_ir->NumBasicBlocks(),
+                  VRegBitSet(machine_ir->NumVReg(), machine_ir->arena()),
+-                 machine_ir->arena()) {}
++                 machine_ir->arena()),
++        running_liveness_(machine_ir->NumVReg(), machine_ir->arena()) {}
+ 
+   void Run();
+ 
+@@ -49,13 +50,10 @@ class LivenessAnalyzer {
+     CHECK(prev == kInvalidMachineReg || prev.IsVReg());
+     CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(NumVReg()));
+ 
+-    for (uint32_t vreg_index = (prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
+-         vreg_index < static_cast<uint32_t>(NumVReg());
+-         vreg_index++) {
+-      MachineReg vreg = MachineReg::CreateVRegFromIndex(vreg_index);
+-      if (IsLiveIn(bb, vreg)) {
+-        return vreg;
+-      }
++    // apklayer patch (r4-compile-ir): a word scan of the set instead of a test of every vreg index.
++    const size_t index = live_in_[bb->id()].FindNext(prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
++    if (index < static_cast<size_t>(NumVReg())) {
++      return MachineReg::CreateVRegFromIndex(static_cast<uint32_t>(index));
+     }
+     return kInvalidMachineReg;
+   }
+@@ -71,6 +69,8 @@ class LivenessAnalyzer {
+   const MachineIR* machine_ir_;
+   // Contains a bit-set of live registers for each basic block.
+   ArenaVector<VRegBitSet> live_in_;
++  // apklayer patch (r4-compile-ir): VisitBasicBlock's scratch set, allocated once instead of once per block visit.
++  VRegBitSet running_liveness_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+index b8a99df8..d9b4924c 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+@@ -17,38 +17,66 @@
+ #ifndef BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
+ #define BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
+ 
++#include <bit>
+ #include <cstddef>
++#include <cstdint>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/logging.h"
+ 
+ namespace berberis::x86_64 {
+ 
+-// TODO(b/179708579): Use something with fast bitwise operators like std::bitset,
+-// but with the dynamic size.
++// apklayer patch (r4-compile-ir): 64-bit words instead of ArenaVector<bool>. The liveness analysis ORs, compares and scans these sets
++// once per block visit; with vector<bool> each of those walked the vreg count bit by bit through proxy references (and GetNextLiveIn
++// tested every vreg index), which made the liveness of RenameVRegs and PruneLiveSets O(blocks x vregs) bit operations. Same contents.
+ class VRegBitSet {
+  public:
+-  VRegBitSet(size_t size, Arena* arena) : bit_set_(size, false, arena) {}
++  VRegBitSet(size_t size, Arena* arena) : size_(size), words_((size + 63) / 64, 0, arena) {}
+ 
+-  void Set(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = true; }
+-  void Reset(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = false; }
+-  void ResetAll() { bit_set_.assign(bit_set_.size(), false); }
+-  size_t Size() const { return bit_set_.size(); }
++  void Set(MachineReg reg) {
++    const size_t i = reg.GetVRegIndex();
++    words_[i / 64] |= uint64_t{1} << (i % 64);
++  }
++  void Reset(MachineReg reg) {
++    const size_t i = reg.GetVRegIndex();
++    words_[i / 64] &= ~(uint64_t{1} << (i % 64));
++  }
++  void ResetAll() {
++    for (uint64_t& w : words_) w = 0;
++  }
++  size_t Size() const { return size_; }
+ 
+-  bool operator[](MachineReg reg) const { return bit_set_[reg.GetVRegIndex()]; }
++  bool operator[](MachineReg reg) const {
++    const size_t i = reg.GetVRegIndex();
++    return (words_[i / 64] >> (i % 64)) & 1;
++  }
+ 
+   VRegBitSet& operator|=(const VRegBitSet& other) {
+-    CHECK_EQ(this->bit_set_.size(), other.bit_set_.size());
+-    for (size_t i = 0; i < this->bit_set_.size(); i++) {
+-      this->bit_set_[i] = this->bit_set_[i] || other.bit_set_[i];
++    CHECK_EQ(this->size_, other.size_);
++    for (size_t i = 0; i < words_.size(); i++) {
++      words_[i] |= other.words_[i];
+     }
+     return *this;
+   }
+ 
+-  bool operator!=(const VRegBitSet& other) const { return this->bit_set_ != other.bit_set_; }
++  bool operator!=(const VRegBitSet& other) const { return size_ != other.size_ || words_ != other.words_; }
++
++  // The first set index at or after `from`, or Size() if there is none.
++  [[nodiscard]] size_t FindNext(size_t from) const {
++    if (from >= size_) return size_;
++    size_t w = from / 64;
++    uint64_t bits = words_[w] & (~uint64_t{0} << (from % 64));
++    while (bits == 0) {
++      if (++w == words_.size()) return size_;
++      bits = words_[w];
++    }
++    return w * 64 + static_cast<size_t>(std::countr_zero(bits));
++  }
+ 
+  private:
+-  ArenaVector<bool> bit_set_;
++  size_t size_;
++  ArenaVector<uint64_t> words_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer.cc b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+index 64636b7c..ad859e99 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+@@ -56,7 +56,8 @@ bool LivenessAnalyzer::VisitBasicBlock(const MachineBasicBlock* bb) {
+ 
+   // Compute liveness at the end of basic block.
+   // Exit blocks have all regs dead - the default value for Liveness.
+-  VRegBitSet running_liveness(NumVReg(), machine_ir_->arena());
++  VRegBitSet& running_liveness = running_liveness_;  // apklayer patch (r4-compile-ir): reused scratch set
++  running_liveness.ResetAll();
+   for (auto edge : bb->out_edges()) {
+     running_liveness |= live_in_.at(edge->dst()->id());
+   }
+-- 
+2.34.1
+

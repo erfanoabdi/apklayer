@@ -1,0 +1,92 @@
+From 270548b06907b7dc3810d5bdf86451222552667f Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 09:57:05 +0000
+Subject: [PATCH] perf: guest CPU is a Cortex-A76 in /proc/cpuinfo and MIDR_EL1
+ alike
+
+/proc/cpuinfo listed every core as a Cortex-A55 r1p0 (0xd05) while MIDR_EL1 read Cortex-A53 r0p4 (0x410FD034): two different cores,
+and both little ones, so engines that size their settings by core type rated the CPU as low end. Both now report a Cortex-A76 r4p1
+(part 0xd0b, MIDR_EL1 0x414FD0B1): an ARMv8.2 big core whose ISA is the one already advertised (dotprod, FP16, RCpc, LSE, crypto;
+no SVE/i8mm/bf16). Interpreter, lite tier and /proc/cpuinfo give the same value. The translator speed is unchanged. Owner, 2026-12-13.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../decoder/include/berberis/decoder/arm64/decoder.h      | 2 +-
+ cpu_emulation/interpreter/arm64/interpreter.h             | 8 ++++----
+ .../arm64_to_x86_64/lite_translator_integer_ctrl.inc      | 2 +-
+ kernel_api/arm64/open_emulation.cc                        | 5 +++--
+ 4 files changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index d22e55b4..86261383 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -502,7 +502,7 @@ class Decoder {
+     kCtrEl0 = SysRegEncoding(3, 3, 0, 0, 1),    // CTR_EL0
+     kDczidEl0 = SysRegEncoding(3, 3, 0, 0, 7),  // DCZID_EL0
+     // MIDR_EL1. Read by code that decides whether to use vectorised fast paths;
+-    // returning a real ARM CPU id (Cortex-A53 here) keeps Bionic and
++    // returning a real ARM CPU id (Cortex-A76 here, apklayer patch r4 a76) keeps Bionic and
+     // third-party compression libs (Facebook superpack, etc.) on the
+     // expected fast paths instead of the SIGILL-handler-driven probe
+     // fallbacks that can spin in detection loops.
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 680c53c5..702a11af 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -608,12 +608,12 @@ class Interpreter {
+         // DZP=1 (DC ZVA prohibited), BS=4 (log2 of 64-byte block)
+         return 0x10ULL;  // DZP=1: DC ZVA not available
+       case Decoder::SystemReg::kMidrEl1:
+-        // MIDR_EL1: Main ID Register. Cortex-A53 r0p4 layout.
++        // MIDR_EL1: Main ID Register. apklayer patch (r4 a76): Cortex-A76 r4p1 (was Cortex-A53 r0p4), the core /proc/cpuinfo lists.
+         //   Implementer 0x41 ('A' = ARM Ltd)
+-        //   Variant 0x0, Architecture 0xF (defined by ID_AA64*_EL1)
+-        //   PartNum 0xD03 (Cortex-A53), Revision 0x4
++        //   Variant 0x4, Architecture 0xF (defined by ID_AA64*_EL1)
++        //   PartNum 0xD0B (Cortex-A76), Revision 0x1
+         // apklayer patch (r4 nopixel): no device profile (0020/0086 removed); the generic core only.
+-        return 0x410FD034ULL;
++        return 0x414FD0B1ULL;
+       case Decoder::SystemReg::kRndr:
+       case Decoder::SystemReg::kRndrrs: {
+         if (IsaGate()) {  // apklayer patch (0061): FEAT_RNG is not in the claimed CPU
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index e056a6aa..4e081890 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1630,7 +1630,7 @@
+       // exit on every CPU-detect MRS in hot code (Bionic ifunc
+       // resolvers, compression-lib feature probes).
+       // apklayer patch (r4 nopixel): no device profile (0021/0086 removed); the interpreter's generic value.
+-      static constexpr uint64_t midr = 0x410FD034ULL;
++      static constexpr uint64_t midr = 0x414FD0B1ULL;  // apklayer patch (r4 a76): Cortex-A76 r4p1, as the interpreter and /proc/cpuinfo
+       Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       as_.Movq(res, midr);
+diff --git a/kernel_api/arm64/open_emulation.cc b/kernel_api/arm64/open_emulation.cc
+index c3d11014..dda074cf 100644
+--- a/kernel_api/arm64/open_emulation.cc
++++ b/kernel_api/arm64/open_emulation.cc
+@@ -124,7 +124,8 @@ std::string FormatGuestCpuinfo(int num_cpus) {
+   // Digitalis translates (matches the HWCAPs the guest sees: LSE 'atomics',
+   // FP16 'fphp'/'asimdhp', RDM 'asimdrdm', LRCPC 'lrcpc', DC CVAP 'dcpop',
+   // dotprod 'asimddp', AES/PMULL/SHA1/SHA2/CRC32). The implementer/part/variant
+-  // describe a generic ARMv8 core (0x41 = 'ARM', 0xd05 = Cortex-A55); only the
++  // describe a Cortex-A76 r4p1 (0x41 = 'ARM', 0xd0b; apklayer patch (r4 a76): was 0xd05 Cortex-A55 r1p0, which disagreed with MIDR_EL1's
++  // A53, and both are little cores; the A76 is an ARMv8.2 big core whose ISA matches this feature list, same value as MIDR_EL1); only the
+   // CPU count is taken from the real device, so a guest sees the emulator's
+   // actual online core count rather than a hard-coded value.
+   std::string out;
+@@ -144,7 +145,7 @@ std::string FormatGuestCpuinfo(int num_cpus) {
+                      "CPU part\t: %s\n"
+                      "CPU revision\t: %s\n"
+                      "\n",
+-                     i, "0x41", "0x1", "0xd05", "0");
++                     i, "0x41", "0x4", "0xd0b", "1");
+     if (n > 0) {
+       out.append(block, static_cast<size_t>(n));
+     }
+-- 
+2.34.1
+

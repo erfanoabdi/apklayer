@@ -1,0 +1,565 @@
+From a5ab2f55944017456cbd7d30f1debe5fbc29c66f Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:45:40 +0100
+Subject: [PATCH 367/423] perf: heavy: the guest NZCV slot may be mapped across
+ in-region loops (BERBERIS_HEAVY_NZCV_LOOP, default off)
+
+The loop guest-context pass never maps cpu.flags: a Digitalis exclusion after Unity titles rendered blank frames (no cause given,
+no history before the base). The ways a mapped flags slot can compute wrong results are closed in this tree: any access of its
+bytes other than the 16-bit MOVW get/put (the frontend once read the word with MOVZXWL, see EmitArmCondPredicate: the loop kept
+reading a stale value) is a kOther access that makes the slot unmappable (0078); OptimizeReadFlags' regenerated compare that
+stored an un-inverted carry at a loop exit is fixed (0092). Every way out of a loop is a CFG edge that gets the store: side
+exits, the recovery block of every faulting access (a successor of the access's block), the pending-signals exit; loops with
+calls are not optimized; SVC ends the region; async signals are only taken at region exits.
+
+With BERBERIS_HEAVY_NZCV_LOOP=on (berberis.heavy_nzcv_loop=on) the slot is mapped like a guest register, but last: only when a
+general register is left after the other slots, so it never displaces a guest register.
+
+Tests: Arm64HeavyNzcvLoop (IR: no flags access left in the loop on, kept off), Arm64HeavyNzcvLoopRun (on and off against a C
+model: carry chained through iterations across a load, a side exit, a back edge into a fused B.cond's entry block), and
+Arm64HeavyFaultDifferentialFuzz.LoopNzcvLive* (a loop shape with NZCV live across the back edge: a flag reader at the top,
+CSEL/CSINC/ADC/ADCS/SBCS/CCMP/CCMN/CMP/FCMP and forward B.cond in the body, a CBNZ or SUBS+B.NE latch; NZCV compared at the
+fault with the dead-store elimination off; with the slot mapped and in memory, and with the dead stores on).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d0baec89cdf4c277faed89e17808c469c9fad839)
+---
+ .../x86_64/loop_guest_context_optimizer.h     |  21 ++
+ .../x86_64/loop_guest_context_optimizer.cc    |  13 +
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_fault_differential_fuzz_tests.cc    | 106 +++++++
+ .../arm64/heavy_nzcv_loop_tests.cc            | 273 ++++++++++++++++++
+ 5 files changed, 414 insertions(+)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_loop_tests.cc
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/loop_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/loop_guest_context_optimizer.h
+index 8d086abd..25fe9a76 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/loop_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/loop_guest_context_optimizer.h
+@@ -17,6 +17,8 @@
+ #ifndef BERBERIS_BACKEND_X86_64_LOOP_GUEST_CONTEXT_OPTIMIZER_H_
+ #define BERBERIS_BACKEND_X86_64_LOOP_GUEST_CONTEXT_OPTIMIZER_H_
+ 
++#include <atomic>
++#include <cstring>
+ #include <iterator>
+ #include <optional>
+ #include <utility>
+@@ -24,6 +26,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_analysis.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -60,6 +63,24 @@ OffsetCounterMap GetSortedOffsetCounters(MachineIR* ir, Loop* loop);
+ ArenaVector<bool> FindUnmappableOffsets(const MachineIR* ir, const Loop* loop);
+ // endregion digitalis
+ 
++// apklayer patch (r4-nzcv-loop): map the guest NZCV slot (cpu.flags) to a host register across an in-region loop like a guest X
++// register: the setters' 16-bit stores become register copies, the readers (B.cond, CSEL/CCMP, ADC/SBC carry, a fused B.cond's
++// entry block) read the register, and the slot is stored on every loop exit edge (side exits, the recovery blocks of faulting
++// accesses, the pending-signals exit), so a fault or an exit sees the same NZCV as with the slot in memory. Mapped last, only
++// when a general register is left after the other slots. Default OFF (the Digitalis base excluded the slot after a Unity
++// blank-frame report; see OptimizeLoop). BERBERIS_HEAVY_NZCV_LOOP=on (berberis.heavy_nzcv_loop=on) enables it.
++inline std::atomic<int> g_heavy_nzcv_loop_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyNzcvLoopEnabled() {
++  const int override_value = g_heavy_nzcv_loop_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_NZCV_LOOP", "berberis.heavy_nzcv_loop");
++    const char* value = config.get();
++    return value != nullptr && (strcmp(value, "on") == 0 || strcmp(value, "1") == 0);
++  }();
++  return enabled;
++}
++
+ struct OptimizeLoopParams {
+   size_t general_reg_limit = 12;
+   size_t simd_reg_limit = 12;
+diff --git a/cpu_emulation/backend/x86_64/loop_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/loop_guest_context_optimizer.cc
+index 4e4c9a30..d663fdbd 100644
+--- a/cpu_emulation/backend/x86_64/loop_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/loop_guest_context_optimizer.cc
+@@ -331,6 +331,7 @@ void OptimizeLoop(MachineIR* machine_ir, Loop* loop, const OptimizeLoopParams& p
+ 
+   size_t general_reg_count = 0;
+   size_t simd_reg_count = 0;
++  bool flags_seen = false;  // apklayer patch (r4-nzcv-loop)
+   for (auto [offset, unused_counter] : sorted_offsets) {
+     // region digitalis
+     if (unmappable_offsets.at(offset)) {
+@@ -346,7 +347,15 @@ void OptimizeLoop(MachineIR* machine_ir, Loop* loop, const OptimizeLoopParams& p
+     //
+     // The slot is also the least rewarding thing to hoist, since nearly every
+     // guest instruction writes it, so leaving it in memory costs almost nothing.
++    //
++    // apklayer patch (r4-nzcv-loop): with HeavyNzcvLoopEnabled() it is mapped after all, but last (below), so it never takes a
++    // host register from a guest register. The known ways the mapped slot computed wrong results are closed: a read of its bytes
++    // by anything but the 16-bit MOVW get (the frontend once read it with MOVZXWL, see EmitArmCondPredicate) is a kOther access
++    // that makes the slot unmappable (FindUnmappableOffsets, 0078); OptimizeReadFlags' regenerated compare that overwrote the
++    // store tail's carry inversion at a loop exit is fixed (0092). Loops with calls are not optimized, SVC ends the region, and
++    // every way out of the loop is a CFG edge that gets the store (recovery blocks are successors of the faulting access's block).
+     if (DoesCpuStateHaveFlags() && offset == GetThreadStateFlagOffset()) {
++      flags_seen = true;
+       continue;
+     }
+     // endregion
+@@ -363,6 +372,10 @@ void OptimizeLoop(MachineIR* machine_ir, Loop* loop, const OptimizeLoopParams& p
+       optimized_offsets[offset] = true;
+     }
+   }
++  // apklayer patch (r4-nzcv-loop): the flags slot last, in a general register no guest register wanted.
++  if (flags_seen && HeavyNzcvLoopEnabled() && general_reg_count < params.general_reg_limit) {
++    optimized_offsets[GetThreadStateFlagOffset()] = true;
++  }
+ 
+   MemRegMap mem_reg_map(sizeof(CPUState), std::nullopt, machine_ir->arena());
+   // Replace gets and puts with copy and update mem_reg_map.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 4b61f3ea..8af36e97 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -101,6 +101,7 @@ cc_test_library {
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
++        "heavy_nzcv_loop_tests.cc",  // apklayer patch (r4-nzcv-loop)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 142b4e73..fff81440 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -8,6 +8,8 @@
+ // runs the region heavy with a SIGSEGV handler that continues at the access's recovery code (what the runtime's handler does), and
+ // compares x0-x30, sp, NZCV, v0-v31, the scratch memory and the exit pc with the interpreter stopped just before the faulting access.
+ // Two shapes: straight-line, and a loop whose base is loaded from a table each iteration, so the fault comes in a later iteration.
++// apklayer patch (r4-nzcv-loop): a third, the loop with NZCV live across the back edge (flag readers before the setters, a CBNZ latch
++// or a SUBS + B.NE whose in-loop side is live), run with BERBERIS_HEAVY_NZCV_LOOP on and off and NZCV compared at the fault.
+ // BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE scales the iterations by 25.
+ 
+ #include "gtest/gtest.h"
+@@ -21,6 +23,7 @@
+ #include <ucontext.h>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
+ #include "berberis/base/chain_sites.h"
+ #include "berberis/base/lite_tbi_lazy.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -80,6 +83,8 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   void TearDown() override {
+     sigaction(SIGSEGV, &old_sa_, nullptr);
+     HeavyTbiLazySetEnabledForTest(-1);
++    x86_64::g_heavy_nzcv_loop_override.store(-1);  // apklayer patch (r4-nzcv-loop)
++    SetHeavyNzcvDeadOverrideForTesting(-1);
+   }
+ 
+   uint64_t Rnd() {
+@@ -199,6 +204,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   // BERBERIS_HEAVY_NZCV_DEAD a plain load/store between a flag setter and the next setter does not count as a reader (lite 0131's rule),
+   // so a fault there leaves the stale NZCV in the context, by design.
+   std::string Diff(const CPUState& heavy, bool check_nzcv) {
++    check_nzcv |= always_check_nzcv_;  // apklayer patch (r4-nzcv-loop)
+     char b[160];
+     if (heavy.insn_addr != state_.cpu.insn_addr) {
+       snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
+@@ -346,6 +352,84 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+     EXPECT_GT(matched, iters / 2);
+   }
+ 
++  // apklayer patch (r4-nzcv-loop): instructions that read NZCV (CSEL, CSINC, ADC, ADCS, SBCS, CCMP, CCMN) or write it (ADDS, SUBS,
++  // CMP, FCMP, the ADCS family, CCMP), or any of RandomInsn's.
++  uint32_t RandomFlagInsn() {
++    const uint32_t d = Dst(), n = Src(), m = Src(), cond = Rnd() % 14;
++    switch (Rnd() % 12) {
++      case 0: return 0x9A800000u | (m << 16) | (cond << 12) | (n << 5) | d;          // csel xd, xn, xm, cond
++      case 1: return 0x9A800400u | (m << 16) | (cond << 12) | (n << 5) | d;          // csinc xd, xn, xm, cond
++      case 2: return 0x9A000000u | (m << 16) | (n << 5) | d;                         // adc xd, xn, xm
++      case 3: return 0xBA000000u | (m << 16) | (n << 5) | d;                         // adcs xd, xn, xm
++      case 4: return 0xFA000000u | (m << 16) | (n << 5) | d;                         // sbcs xd, xn, xm
++      case 5: return 0xFA400000u | (m << 16) | (cond << 12) | (n << 5) | (Rnd() % 16);  // ccmp xn, xm, #nzcv, cond
++      case 6: return 0xBA400000u | (m << 16) | (cond << 12) | (n << 5) | (Rnd() % 16);  // ccmn xn, xm, #nzcv, cond
++      case 7: return 0xEB00001Fu | (m << 16) | (n << 5);                             // cmp xn, xm
++      case 8: return 0x1E602000u | (VDst() << 16) | (VDst() << 5);                   // fcmp dn, dm
++      default: return RandomInsn();
++    }
++  }
++
++  // apklayer patch (r4-nzcv-loop): the Loop shape with NZCV live across the back edge. The body starts with a flag reader, mixes
++  // RandomFlagInsn with forward B.cond over one instruction, and ends with `sub x15, x15, #1; cbnz x15` (NZCV flows around the loop
++  // untouched) or `subs x15, x15, #1; b.ne` (a fused B.cond whose in-loop side keeps NZCV live).
++  void LoopNzcvLive(int iters, int nzcv_loop, int nzcv_dead) {
++    x86_64::g_heavy_nzcv_loop_override.store(nzcv_loop);
++    SetHeavyNzcvDeadOverrideForTesting(nzcv_dead);
++    always_check_nzcv_ = nzcv_dead == 0;  // with the dead stores on, a fault may see a stale NZCV by design (see Diff)
++    static uint32_t code[64];
++    int matched = 0, diverged = 0, faulted = 0;
++    std::string first;
++    for (int it = 0; it < iters; it++) {
++      const int body = 2 + Rnd() % 14;
++      const int at = Rnd() % (body + 1);
++      int n = 0;
++      int access = -1;
++      code[n++] = (Rnd() & 1) ? 0x9A800000u | (Src() << 16) | ((Rnd() % 14) << 12) | (Src() << 5) | Dst()  // csel at the top
++                              : 0xBA000000u | (Src() << 16) | (Src() << 5) | Dst();                       // adcs at the top
++      for (int i = 0; i <= body; i++) {
++        if (i == at) {
++          code[n++] = 0xF8607800u | (15u << 16) | (16u << 5) | 0;  // ldr x0, [x16, x15, lsl #3]
++          access = n;
++          code[n++] = BaseAccess();
++        }
++        if (i == body) break;
++        if (Rnd() % 6 == 0) {
++          code[n++] = 0x54000040u | (Rnd() % 14);  // b.cond .+8 over the next instruction (never the table load or the access)
++        }
++        code[n++] = RandomFlagInsn();
++      }
++      const bool cbnz_latch = (Rnd() & 1) != 0;
++      if (cbnz_latch) {
++        code[n++] = 0xD10005EFu;                                                      // sub x15, x15, #1
++        code[n] = 0xB500000Fu | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);         // cbnz x15, start
++      } else {
++        code[n++] = 0xF10005EFu;                                                      // subs x15, x15, #1
++        code[n] = 0x54000001u | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);         // b.ne start
++      }
++      n++;
++      const uint64_t trips = 1 + Rnd() % 5;
++      const uint64_t fault_trip = Rnd() % 6;
++      for (int i = 0; i < 8; i++) g_table[i] = (static_cast<uint64_t>(i) == fault_trip) ? kFaultAddr : ToGuestAddr(g_mem + kWindow - 512);
++      SeedMemory();
++      RandomState(0);
++      state_.cpu.x[15] = trips;
++      std::string desc;
++      const GuestAddr fault_pc = (fault_trip >= 1 && fault_trip <= trips) ? ToGuestAddr(&code[access]) : ToGuestAddr(&code[n]);
++      Result r = Run(code, n, fault_pc, &desc);
++      if (r == kMatch) matched++;
++      if (r == kMatch && fault_pc != ToGuestAddr(&code[n]) && state_.cpu.insn_addr == fault_pc) faulted++;
++      if (r == kDiverge && diverged++ == 0) first = desc;
++    }
++    always_check_nzcv_ = false;
++    fprintf(stderr, "heavy fault fuzz (loop, NZCV live, nzcv-loop %d nzcv-dead %d): %d compared (%d faulted), %d diverged\n", nzcv_loop,
++            nzcv_dead, matched + diverged, faulted, diverged);
++    EXPECT_EQ(diverged, 0) << first;
++    EXPECT_GT(matched, iters / 2);
++    EXPECT_GT(faulted, iters / 10);
++  }
++
++  bool always_check_nzcv_ = false;  // apklayer patch (r4-nzcv-loop)
+   ThreadState state_{};
+   bool pair_shapes_ = false;  // apklayer patch (r4-mem-ops)
+   uint64_t seed_ = 0x5eed'f417'0319ULL;
+@@ -397,6 +481,28 @@ TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopPairsLazyTbi) {
+   Loop(3000 * Scale());
+ }
+ 
++// apklayer patch (r4-nzcv-loop): NZCV live across the back edge, compared at the fault (the dead-store elimination off, so every
++// setter stores), with the flags slot mapped across the loop and in memory; and with the dead stores on (NZCV compared at exits).
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopNzcvLive) {
++  HeavyTbiLazySetEnabledForTest(0);
++  LoopNzcvLive(3000 * Scale(), /*nzcv_loop=*/1, /*nzcv_dead=*/0);
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopNzcvLiveLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  LoopNzcvLive(3000 * Scale(), /*nzcv_loop=*/1, /*nzcv_dead=*/0);
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopNzcvLiveDeadStoresOn) {
++  HeavyTbiLazySetEnabledForTest(0);
++  LoopNzcvLive(3000 * Scale(), /*nzcv_loop=*/1, /*nzcv_dead=*/1);
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopNzcvLiveSlotInMemory) {
++  HeavyTbiLazySetEnabledForTest(0);
++  LoopNzcvLive(3000 * Scale(), /*nzcv_loop=*/0, /*nzcv_dead=*/0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_loop_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_loop_tests.cc
+new file mode 100644
+index 00000000..024b8951
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_nzcv_loop_tests.cc
+@@ -0,0 +1,273 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-nzcv-loop): the guest NZCV slot mapped to a host register across an in-region loop (BERBERIS_HEAVY_NZCV_LOOP).
++// IR: no access of cpu.flags is left in the loop body with the switch on, both stay with it off. Runs (switch on and off, against a C
++// model): a carry chained through the iterations across a guest load (whose recovery block is a loop exit), a side exit in the middle
++// of the loop, and a back edge into a fused B.cond (its entry block reads the mapped NZCV). Faults inside such loops are covered by
++// Arm64HeavyFaultDifferentialFuzz.LoopNzcvLive*.
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
++#include "berberis/backend/x86_64/lower_ssa_instructions.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_analysis.h"
++#include "berberis/backend/x86_64/machine_ir_opt.h"
++#include "berberis/backend/x86_64/merge_basic_blocks.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/decoder/arm64/decoder.h"
++#include "berberis/decoder/arm64/semantics_player.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/guest_state/guest_state_opaque.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kLdrX9X0 = 0xf9400009;       // ldr x9, [x0]
++constexpr uint32_t kAddX0X0Imm8 = 0x91002000;   // add x0, x0, #8
++constexpr uint32_t kAdcsX6X6X7 = 0xba0700c6;    // adcs x6, x6, x7
++constexpr uint32_t kAdcsX6X6X9 = 0xba0900c6;    // adcs x6, x6, x9
++constexpr uint32_t kAddsX6X6X9 = 0xab0900c6;    // adds x6, x6, x9
++constexpr uint32_t kAddsX6X6Imm1 = 0xb10004c6;  // adds x6, x6, #1
++constexpr uint32_t kSubX5X5Imm1 = 0xd10004a5;   // sub x5, x5, #1 (flags untouched)
++constexpr uint32_t kSubsX5X5Imm1 = 0xf10004a5;  // subs x5, x5, #1
++
++// CBNZ/CBZ Xt, .+offset; B.MI .+offset; B .+offset
++constexpr uint32_t CbnzXBy(uint8_t rt, int32_t offset) {
++  return 0xb5000000 | ((static_cast<uint32_t>(offset / 4) & 0x7FFFF) << 5) | rt;
++}
++constexpr uint32_t CbzXBy(uint8_t rt, int32_t offset) {
++  return 0xb4000000 | ((static_cast<uint32_t>(offset / 4) & 0x7FFFF) << 5) | rt;
++}
++constexpr uint32_t BmiBy(int32_t offset) {
++  return 0x54000004 | ((static_cast<uint32_t>(offset / 4) & 0x7FFFF) << 5);
++}
++constexpr uint32_t BBy(int32_t offset) {
++  return 0x14000000 | (static_cast<uint32_t>(offset / 4) & 0x3FFFFFF);
++}
++
++class ScopedNzcvLoop {
++ public:
++  explicit ScopedNzcvLoop(int value) { x86_64::g_heavy_nzcv_loop_override.store(value); }
++  ~ScopedNzcvLoop() { x86_64::g_heavy_nzcv_loop_override.store(-1); }
++};
++
++// cpu.flags word of an ADDS/ADCS of a + b + carry_in.
++uint16_t AddFlags(uint64_t a, uint64_t b, bool carry_in, uint64_t* result) {
++  unsigned __int128 wide = static_cast<unsigned __int128>(a) + b + (carry_in ? 1 : 0);
++  uint64_t res = static_cast<uint64_t>(wide);
++  bool c = (wide >> 64) != 0;
++  bool v = ((~(a ^ b) & (a ^ res)) >> 63) != 0;
++  *result = res;
++  uint16_t flags = 0;
++  if (res >> 63) flags |= CPUState::kFlagNegative;
++  if (res == 0) flags |= CPUState::kFlagZero;
++  if (c) flags |= CPUState::kFlagCarry;
++  if (v) flags |= CPUState::kFlagOverflow;
++  return flags;
++}
++
++// Runs the heavy frontend over code[0..N) into machine_ir (no passes).
++template <size_t N>
++void BuildRegionIR(const uint32_t (&code)[N], x86_64::MachineIR* machine_ir) {
++  GuestAddr start = ToGuestAddr(code);
++  GuestAddr end_pc = start + N * 4;
++  HeavyOptimizerFrontend frontend(machine_ir, start);
++  frontend.set_region_end_pc(end_pc);
++  SemanticsPlayer sem_player(&frontend);
++  Decoder decoder(&sem_player);
++  while (frontend.GetInsnAddr() < end_pc && !frontend.IsRegionEndReached()) {
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    ASSERT_TRUE(frontend.success());
++    frontend.IncrementInsnAddr(size);
++  }
++  ASSERT_EQ(frontend.GetInsnAddr(), end_pc);
++  frontend.Finalize(end_pc);
++}
++
++// adcs x6, x6, x7 in a loop counted by sub/cbnz: the number of cpu.flags gets and puts left in the loop body after the loop pass.
++int FlagsAccessesInLoop(int nzcv_loop) {
++  ScopedNzcvLoop scoped(nzcv_loop);
++  static const uint32_t code[] = {
++      kAdcsX6X6X7,     // [0] loop top
++      kSubX5X5Imm1,    // [1]
++      CbnzXBy(5, -8),  // [2] -> [0]
++  };
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++  BuildRegionIR(code, &machine_ir);
++  x86_64::LowerSSAInstructions(&machine_ir);
++  x86_64::MergeBasicBlocks(&machine_ir);
++  x86_64::RemoveCriticalEdges(&machine_ir);
++  x86_64::RemoveLoopGuestContextAccesses(&machine_ir);
++
++  auto loops = x86_64::FindLoops(&machine_ir);
++  EXPECT_EQ(loops.size(), 1u);
++  if (loops.size() != 1) return -1;
++  int in_loop = 0;
++  for (auto* bb : *loops[0]) {
++    for (auto* insn : bb->insn_list()) {
++      if ((machine_ir.IsCPUStateGet(insn) || machine_ir.IsCPUStatePut(insn)) &&
++          x86_64::AsMachineInsnX86_64(insn)->disp() == GetThreadStateFlagOffset()) {
++        in_loop++;
++      }
++    }
++  }
++  return in_loop;
++}
++
++TEST(Arm64HeavyNzcvLoop, FlagsSlotMappedInLoopWhenOn) {
++  EXPECT_EQ(FlagsAccessesInLoop(1), 0);
++}
++
++TEST(Arm64HeavyNzcvLoop, FlagsSlotInMemoryWhenOff) {
++  EXPECT_GT(FlagsAccessesInLoop(0), 0);
++}
++
++class Arm64HeavyNzcvLoopRun : public ::testing::Test {
++ protected:
++  template <size_t N>
++  void Run(const uint32_t (&code)[N]) {
++    GuestAddr start = ToGuestAddr(code);
++    GuestAddr end_pc = start + N * 4;
++    state_.cpu.insn_addr = start;
++    MachineCode machine_code;
++    bool has_backedge = false;
++    auto [stop, ok, n] = HeavyOptimizeRegion(
++        start, &machine_code, HeavyOptimizeParams{.end_pc = end_pc}, &has_backedge);
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(stop, end_pc);
++    ASSERT_TRUE(has_backedge);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end_pc + 4);
++    ScopedExecRegion exec(&machine_code);
++    TestingRunGeneratedCode(&state_, exec.get(), end_pc);
++    EXPECT_EQ(state_.cpu.insn_addr, end_pc);
++  }
++
++  ThreadState state_{};
++};
++
++// The ADCS reads the carry the previous iteration's ADCS wrote, across a guest load: x6 and the NZCV stored at the exit match the
++// model for both incoming carries.
++TEST_F(Arm64HeavyNzcvLoopRun, CarryChainAcrossLoad) {
++  static const uint32_t code[] = {
++      kLdrX9X0,          // [0] loop top
++      kAdcsX6X6X9,       // [1]
++      kAddX0X0Imm8,      // [2]
++      kSubX5X5Imm1,      // [3]
++      CbnzXBy(5, -16),   // [4] -> [0]
++  };
++  static const uint64_t in[6] = {~uint64_t{0}, 1, 0x8000000000000000, 0x7fffffffffffffff, 0, ~uint64_t{0}};
++  for (int on : {0, 1}) {
++    for (bool carry_in : {false, true}) {
++      SCOPED_TRACE(testing::Message() << "nzcv_loop " << on << " carry_in " << carry_in);
++      ScopedNzcvLoop scoped(on);
++      state_.cpu.x[0] = ToGuestAddr(in);
++      state_.cpu.x[5] = 6;
++      state_.cpu.x[6] = 1;
++      state_.cpu.flags = carry_in ? CPUState::kFlagCarry : 0;
++      Run(code);
++
++      uint64_t x6 = 1;
++      bool carry = carry_in;
++      uint16_t flags = 0;
++      for (uint64_t word : in) {
++        flags = AddFlags(x6, word, carry, &x6);
++        carry = (flags & CPUState::kFlagCarry) != 0;
++      }
++      EXPECT_EQ(state_.cpu.x[6], x6);
++      EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, flags);
++      EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(in + 6));
++      EXPECT_EQ(state_.cpu.x[5], 0u);
++    }
++  }
++}
++
++// A side exit in the middle of the loop (CBZ on a loaded zero, after the ADDS of earlier iterations): the exit stores the NZCV of
++// the last ADDS, not the value the slot had before the loop.
++TEST_F(Arm64HeavyNzcvLoopRun, SideExitStoresFlags) {
++  static const uint32_t code[] = {
++      kLdrX9X0,          // [0] loop top
++      CbzXBy(9, 20),     // [1] -> end (region exit)
++      kAddsX6X6X9,       // [2]
++      kAddX0X0Imm8,      // [3]
++      kSubX5X5Imm1,      // [4]
++      CbnzXBy(5, -20),   // [5] -> [0]
++  };
++  for (int on : {0, 1}) {
++    for (int zero_at : {0, 1, 2, 4}) {
++      SCOPED_TRACE(testing::Message() << "nzcv_loop " << on << " zero_at " << zero_at);
++      ScopedNzcvLoop scoped(on);
++      uint64_t in[5] = {0x8000000000000000, 0x8000000000000000, 5, ~uint64_t{0}, 3};
++      in[zero_at] = 0;
++      state_.cpu.x[0] = ToGuestAddr(in);
++      state_.cpu.x[5] = 5;
++      state_.cpu.x[6] = 0;
++      state_.cpu.x[9] = 1;
++      state_.cpu.flags = kFlagsNZCVMask;  // a stale word the exit must overwrite
++      Run(code);
++
++      uint64_t x6 = 0;
++      uint16_t flags = kFlagsNZCVMask;
++      for (int i = 0; i < zero_at; i++) {
++        flags = AddFlags(x6, in[i], false, &x6);
++      }
++      EXPECT_EQ(state_.cpu.x[6], x6);
++      EXPECT_EQ(state_.cpu.x[9], 0u);
++      EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, flags);
++      EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(in + zero_at));
++    }
++  }
++}
++
++// The back edge targets a B.MI fused with the SUBS before it, so the loop enters it through the entry block that reloads NZCV (the
++// mapped register with the switch on): the ADDS's N decides, and the exit stores N and V of the ADDS that overflowed.
++TEST_F(Arm64HeavyNzcvLoopRun, BackEdgeIntoFusedCondBranch) {
++  static const uint32_t code[] = {
++      kSubsX5X5Imm1,   // [0]
++      BmiBy(12),       // [1] -> end; the back edge's target
++      kAddsX6X6Imm1,   // [2]
++      BBy(-8),         // [3] -> [1]
++  };
++  for (int on : {0, 1}) {
++    SCOPED_TRACE(testing::Message() << "nzcv_loop " << on);
++    ScopedNzcvLoop scoped(on);
++    state_.cpu.x[5] = 5;
++    state_.cpu.x[6] = 0x7ffffffffffffffd;
++    state_.cpu.flags = 0;
++    Run(code);
++    EXPECT_EQ(state_.cpu.x[5], 4u);
++    EXPECT_EQ(state_.cpu.x[6], 0x8000000000000000u);
++    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagNegative | CPUState::kFlagOverflow);
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

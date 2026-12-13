@@ -1,0 +1,251 @@
+From f79971954b7d3a9550e6eb8a1823d4c58cb89434 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sun, 13 Dec 2026 02:23:26 +0100
+Subject: [PATCH 365/423] tests: heavy NEON exact tests skip when switched off,
+ FCVTL of an FP16 sNaN not compared; tier coverage table regenerated
+
+FCVTL of a signalling FP16 NaN: Arm (FPConvertNaN), x86 VCVTPH2PS and so the heavy and the lite tier set the quiet
+bit; the interpreter keeps the signalling payload (an interpreter deviation, left as is). The sweep quiets those
+lanes. The tests skip when BERBERIS_HEAVY_NEON_RECIP / _OPS are off (the matrix runs them so).
+arm64_tier_coverage.txt regenerated (Arm64TierCoverage.DISABLED_RegenerateTable on the build): frecpe/frecps/
+frsqrte/frsqrts, fmls, fmaxp/fminp, fcvtl/fcvtn, ucvtf now translate in heavy; the other changed rows were stale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c586ab90bb3094af7af2a59210b513146213f47d)
+---
+ .../arm64/arm64_tier_coverage.txt             | 60 +++++++++----------
+ .../arm64/heavy_neon_exact_tests.cc           | 21 ++++++-
+ 2 files changed, 49 insertions(+), 32 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt b/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
+index 21fe0598..d81309a5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
++++ b/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
+@@ -168,11 +168,11 @@ cmp 128 128 128
+ cmtst 128 128 128
+ cneg 128 128 128
+ cnt 51 51 51
+-cpye 2 2 0
+-cpyern 1 1 0
+-cpyetn 1 1 0
+-cpyetrn 1 1 0
+-cpyetwn 1 1 0
++cpye 2 2 2
++cpyern 1 1 1
++cpyetn 1 1 1
++cpyetrn 1 1 1
++cpyetwn 1 1 1
+ cpyfen 1 1 1
+ cpyfert 1 1 1
+ cpyfm 1 1 1
+@@ -180,12 +180,12 @@ cpyfmrtwn 1 1 1
+ cpyfmwn 1 1 1
+ cpyfpn 1 1 1
+ cpyfptrn 1 1 1
+-cpym 2 2 0
+-cpymt 1 1 0
+-cpyp 1 1 0
+-cpypn 1 1 0
+-cpyprtrn 1 1 0
+-cpypwtwn 1 1 0
++cpym 2 2 2
++cpymt 1 1 1
++cpyp 1 1 1
++cpypn 1 1 1
++cpyprtrn 1 1 1
++cpypwtwn 1 1 1
+ crc32b 7 7 7
+ crc32cb 2 2 2
+ crc32ch 2 2 2
+@@ -236,12 +236,12 @@ fcsel 128 128 128
+ fcvt 128 125 125
+ fcvtas 128 125 120
+ fcvtau 86 85 85
+-fcvtl 128 128 65
+-fcvtl2 128 128 69
++fcvtl 128 128 128
++fcvtl2 128 128 128
+ fcvtms 128 126 123
+ fcvtmu 71 69 69
+-fcvtn 128 128 62
+-fcvtn2 128 127 64
++fcvtn 128 128 127
++fcvtn2 128 127 127
+ fcvtns 128 121 81
+ fcvtnu 40 39 39
+ fcvtps 128 125 125
+@@ -255,15 +255,15 @@ fjcvtzs 1 1 0
+ fmadd 128 128 128
+ fmax 128 128 128
+ fmaxnm 128 128 128
+-fmaxnmp 1 0 0
++fmaxnmp 1 1 0
+ fmaxnmv 13 13 13
+-fmaxp 24 4 12
++fmaxp 24 16 24
+ fmaxv 24 24 24
+ fmin 128 128 128
+ fminnm 128 128 128
+-fminnmp 1 0 0
++fminnmp 1 1 0
+ fminnmv 1 1 1
+-fminp 7 2 3
++fminp 7 6 7
+ fminv 14 14 14
+ fmla 128 128 113
+ fmlal 100 0 0
+@@ -273,7 +273,7 @@ fmlall 3 0 0
+ fmlalltb 1 0 0
+ fmlalltt 2 1 0
+ fmlalt 3 0 0
+-fmls 128 111 42
++fmls 128 111 108
+ fmlsl 6 0 0
+ fmlsl2 3 0 0
+ fmop4a 3 0 0
+@@ -287,8 +287,8 @@ fneg 128 128 128
+ fnmadd 128 128 128
+ fnmsub 128 128 128
+ fnmul 128 128 128
+-frecpe 124 106 0
+-frecps 128 126 0
++frecpe 124 106 106
++frecps 128 126 126
+ frint32z 2 0 0
+ frint64z 1 0 0
+ frinta 128 128 99
+@@ -298,8 +298,8 @@ frintn 52 44 42
+ frintp 128 128 114
+ frintx 128 128 128
+ frintz 128 128 118
+-frsqrte 44 35 0
+-frsqrts 50 38 0
++frsqrte 44 35 35
++frsqrts 50 38 38
+ fscale 1 0 0
+ fsqrt 128 128 128
+ fsub 128 128 128
+@@ -339,7 +339,7 @@ ldaddlh 1 1 1
+ ldapr 2 2 2
+ ldaprb 2 2 2
+ ldaprh 1 1 1
+-ldapur 38 34 11
++ldapur 38 34 34
+ ldapurb 1 1 1
+ ldapurh 3 3 3
+ ldapursb 8 8 8
+@@ -468,7 +468,7 @@ movi 128 128 128
+ movk 128 128 128
+ movz 1 1 1
+ mrrs 17 0 0
+-mrs 125 83 31
++mrs 125 83 54
+ msr 57 27 4
+ msrr 6 0 0
+ msub 128 128 128
+@@ -558,8 +558,8 @@ sdiv 128 128 128
+ sdot 128 123 123
+ sel 3 0 0
+ setetn 1 1 1
+-setgen 1 1 0
+-setgetn 1 1 0
++setgen 1 1 1
++setgetn 1 1 1
+ setm 1 1 1
+ sev 1 1 1
+ sevl 1 1 1
+@@ -685,7 +685,7 @@ stlr 128 128 128
+ stlrb 87 87 87
+ stlrh 19 19 19
+ stltxr 16 16 0
+-stlur 42 31 9
++stlur 42 31 31
+ stlurb 1 1 1
+ stlurh 11 11 11
+ stlxp 25 25 25
+@@ -774,7 +774,7 @@ uaddw2 128 128 128
+ ubfiz 128 128 128
+ ubfx 128 128 128
+ uclamp 1 0 0
+-ucvtf 128 127 86
++ucvtf 128 127 110
+ udf 128 0 0
+ udiv 128 128 128
+ udot 128 128 128
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+index 66d8cf13..9eaad37f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+@@ -156,14 +156,27 @@ class Arm64HeavyNeonExact : public ::testing::Test {
+   }
+ 
+   // `make(q, sz, rd, rn, rm)` encodes one form; each iteration picks Q / sz (sz only where `has_sz`), registers that may alias.
++  // A signalling FP16 NaN made quiet in every half lane of v0-v31. FCVTL of an FP16 sNaN: Arm (FPConvertNaN) and x86 VCVTPH2PS (the
++  // heavy and the lite tier) set the quiet bit; the interpreter keeps the signalling payload, so those lanes are not compared.
++  void QuietHalfSnans() {
++    for (auto& v : init_v_) {
++      for (int i = 0; i < 8; i++) {
++        const unsigned __int128 h = (v >> (16 * i)) & 0xFFFF;
++        if ((h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0) v |= static_cast<unsigned __int128>(0x0200) << (16 * i);
++      }
++    }
++  }
++
+   template <typename Make>
+-  void Sweep(const char* name, int iters, bool has_sz, bool q_any, Make make, int* compared, int* declined) {
++  void Sweep(const char* name, int iters, bool has_sz, bool q_any, Make make, int* compared, int* declined,
++             bool quiet_half_snan = false) {
+     for (int it = 0; it < iters; it++) {
+       const bool sz = has_sz && (Rnd() & 1) != 0;
+       const bool q = (sz || !q_any) ? true : (Rnd() & 1) != 0;
+       const uint32_t rd = Rnd() % 8, rn = Rnd() % 8, rm = Rnd() % 8;
+       const uint32_t code[1] = {make(q, sz, rd, rn, rm)};
+       Init(sz);
++      if (quiet_half_snan) QuietHalfSnans();
+       std::string desc;
+       const Result r = Run(code, 1, &desc);
+       if (r == kDeclined) {
+@@ -202,6 +215,7 @@ uint32_t FcvtnH(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x0E2
+ uint32_t FmlsV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x0EA0CC00u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
+ 
+ TEST_F(Arm64HeavyNeonExact, RecipStepAndEstimate) {
++  if (!HeavyNeonRecipEnabled()) GTEST_SKIP() << "switched off";
+   if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
+   int compared = 0, declined = 0;
+   Sweep("frecps.v", 3000, true, true, FrecpsV, &compared, &declined);
+@@ -215,6 +229,7 @@ TEST_F(Arm64HeavyNeonExact, RecipStepAndEstimate) {
+ }
+ 
+ TEST_F(Arm64HeavyNeonExact, UcvtfFmaxpFminpFmls) {
++  if (!HeavyNeonOpsEnabled()) GTEST_SKIP() << "switched off";
+   if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
+   int compared = 0, declined = 0;
+   Sweep("ucvtf.v", 3000, false, true, UcvtfV, &compared, &declined);
+@@ -222,7 +237,7 @@ TEST_F(Arm64HeavyNeonExact, UcvtfFmaxpFminpFmls) {
+   Sweep("fminp.v", 3000, true, true, FminpV, &compared, &declined);
+   Sweep("fmls.v", 4000, true, true, FmlsV, &compared, &declined);
+   if (host_platform::kHasF16C) {
+-    Sweep("fcvtl.h", 3000, false, true, FcvtlH, &compared, &declined);
++    Sweep("fcvtl.h", 3000, false, true, FcvtlH, &compared, &declined, /*quiet_half_snan=*/true);
+     Sweep("fcvtn.h", 3000, false, true, FcvtnH, &compared, &declined);
+   }
+   fprintf(stderr, "UcvtfFmaxpFminpFmls: compared=%d declined=%d\n", compared, declined);
+@@ -231,6 +246,7 @@ TEST_F(Arm64HeavyNeonExact, UcvtfFmaxpFminpFmls) {
+ 
+ // UCVTF at the rounding boundaries: every lane a 32-bit integer just around a multiple of a power of two above 2^24.
+ TEST_F(Arm64HeavyNeonExact, UcvtfRounding) {
++  if (!HeavyNeonOpsEnabled()) GTEST_SKIP() << "switched off";
+   int compared = 0;
+   for (int it = 0; it < 4000; it++) {
+     const uint32_t code[1] = {UcvtfV(true, false, Rnd() % 8, Rnd() % 8, 0)};
+@@ -260,6 +276,7 @@ TEST_F(Arm64HeavyNeonExact, UcvtfRounding) {
+ 
+ // A loop of all the forms (as a Newton-Raphson normalise would hold them): the region is heavy with its back edge, values stay in XMMs.
+ TEST_F(Arm64HeavyNeonExact, LoopOfAllForms) {
++  if (!HeavyNeonRecipEnabled() || !HeavyNeonOpsEnabled()) GTEST_SKIP() << "switched off";
+   if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
+   const uint32_t body[] = {
+       0x6EA1D801u,  // frsqrte v1.4s, v0.4s
+-- 
+2.34.1
+

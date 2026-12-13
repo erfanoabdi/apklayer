@@ -1,0 +1,684 @@
+From 30f1a6f4a83dfb75077b4b7797698985703df685 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:54:14 +0100
+Subject: [PATCH 371/423] perf: heavy: in-region dispatch for a switch's
+ jump-table BR
+
+A heavy BR always left the region through the 2-way inline cache (0327),
+so a loop around a switch was never one heavy region: each iteration stored
+the guest registers, missed the cache from the third case on and entered a
+separate region per case. The jump-table idiom (cmp/b.hi or b.hs bound,
+adrp+add or adr table, ldrb/ldrh/ldrsb/ldrsh/ldr/ldrsw register-offset
+entry load, adr/adrp base, add with any extend or lsl, br) is recognised in
+the 16 words behind the BR (frontend_jump_table.cc), the bounded table is
+read at compile time with process_vm_readv (unreadable = no table), and the
+cases that can be in the region (forward up to 16 KB and below the region
+end, or already translated behind the BR) become branch targets, so the
+region goes on past the BR through the case bodies. The BR compares its
+run-time target with the cases (binary search on target - lowest, then an
+equality test per case): a hit is a GenJump to that case (an in-region
+branch, or a chainable direct exit when the case was not translated), a
+miss is the old IndirectJump with its inline cache.
+
+Correctness does not rest on the recognition or on the table contents: a
+case is entered only when the run-time target equals its guest pc, which
+is where the IndirectJump would have gone. A table written after the
+compile, an index past the bound or a target outside the region take the
+miss path. No guest memory is read at run time (no new fault point); a
+backward case gets the pending-signals check of every in-region back edge.
+
+Corpus (BRs whose idiom resolves and whose bound is found / all BRs):
+libil2cpp PGR 1458 / 29195, Endfield 4665 / 238237 (most BRs there are
+il2cpp tail calls through method pointers, not tables), libunity PGR 375,
+Endfield 443, libxlua 4; tables are 1-byte (80 %) or 2-byte entries, all in
+.rodata, median 5 distinct cases, p90 10-16.
+
+Switch: BERBERIS_HEAVY_JUMP_TABLE=off (berberis.heavy_jump_table=off)
+keeps the plain IndirectJump.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit edfaf93193b4b01ad36d7cb6e9515089fb5360d8)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   2 +
+ .../heavy_optimizer/arm64/frontend.cc         |   3 +
+ .../heavy_optimizer/arm64/frontend.h          |  17 +
+ .../arm64/frontend_jump_table.cc              | 348 ++++++++++++++++++
+ .../arm64/heavy_jump_table_tests.cc           | 202 ++++++++++
+ 5 files changed, 572 insertions(+)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/frontend_jump_table.cc
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_jump_table_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 8af36e97..58ee2d5b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -68,6 +68,7 @@ cc_library_static {
+         "frontend.cc",
+         "frontend_llsc.cc",  // apklayer patch (heavy atomics)
+         "frontend_neon_exact.cc",  // apklayer patch (r4-neon)
++        "frontend_jump_table.cc",  // apklayer patch (r4-indirect)
+         "heavy_optimize_region.cc",
+     ],
+ }
+@@ -102,6 +103,7 @@ cc_test_library {
+         "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+         "heavy_nzcv_loop_tests.cc",  // apklayer patch (r4-nzcv-loop)
++        "heavy_jump_table_tests.cc",  // apklayer patch (r4-indirect)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 3420b320..1353b76d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -341,6 +341,9 @@ void HeavyOptimizerFrontend::BranchRegister(Register target) {
+       return;
+     }
+   }
++  if (GenJumpTableDispatch(target)) {  // apklayer patch (r4-indirect): a plain BR through a recognised jump table
++    return;
++  }
+   ExitRegionIndirect(target);
+ }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 8bdde226..d6cdbe60 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -197,6 +197,15 @@ void SetHeavyNzcvDeadOverrideForTesting(int value);
+ void SetHeavyNeonRecipOverrideForTesting(int value);
+ [[nodiscard]] bool HeavyNeonOpsEnabled();
+ void SetHeavyNeonOpsOverrideForTesting(int value);
++// apklayer patch (r4-indirect): a BR recognised as a switch's jump table (frontend_jump_table.cc) compares its run-time target with the
++// table's cases and branches inside the region on a hit; a miss takes the old IndirectJump (inline cache). BERBERIS_HEAVY_JUMP_TABLE=off
++// (property berberis.heavy_jump_table) keeps the plain IndirectJump. SetHeavyJumpTableOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyJumpTableEnabled();
++void SetHeavyJumpTableOverrideForTesting(int value);
++inline constexpr size_t kMaxJumpTableTargets = 64;
++// The distinct targets (sorted, at most max_out, else 0) of the jump-table idiom ending in the BR at br_pc, read from guest memory now;
++// 0 when the words behind it (not below window_lo or the BR's page) are not such an idiom or the table is not readable.
++size_t FindJumpTableTargets(GuestAddr br_pc, GuestAddr window_lo, GuestAddr* out, size_t max_out);
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -1340,6 +1349,14 @@ class HeavyOptimizerFrontend {
+   // region, even when `target` is an in-region branch target (the bail pc's own block: that would be a self-loop).
+   void GenExitTo(GuestAddr target);
+   void ExitRegionIndirect(Register target);
++  // apklayer patch (r4-indirect): frontend_jump_table.cc. False with nothing emitted when the BR is not a recognised jump table.
++  bool GenJumpTableDispatch(Register target);
++  void GenJumpTableSearch(Register rel,
++                          const GuestAddr* targets,
++                          const int32_t* off,
++                          size_t lo,
++                          size_t hi,
++                          MachineBasicBlock* miss_bb);
+ 
+   // After a faulting host memory access, split off a recovery basic block that
+   // exits the region so the guest signal handler runs. Guest-agnostic; copied
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_jump_table.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_jump_table.cc
+new file mode 100644
+index 00000000..4c901e32
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_jump_table.cc
+@@ -0,0 +1,348 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-indirect): in-region dispatch for a switch's jump-table BR in the heavy tier.
++//
++// Why: a heavy BR always left the region through the 2-way inline cache (0327), so a loop around a switch was never one heavy region: every
++// iteration stored the guest registers, missed the IC for its third and later cases and entered a separate region per case. Compilers
++// lower a dense switch to (clang and gcc, both of the libil2cpp / libunity corpora):
++//     cmp   wI, #K ; b.hi default                   (or b.hs with K entries)
++//     adrp  xT, table ; add xT, xT, :lo12:table     (or adr xT, table)
++//     ldrb  wE, [xT, wI, uxtw]                       (ldrh ... lsl #1, ldrsw ... lsl #2)
++//     adr   xB, base                                 (clang's 4-byte form: xB = xT)
++//     add   xD, xB, wE, sxtb #2                      (any extend / lsl)
++//     br    xD
++// FindJumpTableTargets recognises that shape in the words before the BR, reads the K+1 entries with process_vm_readv (an unmapped or
++// unreadable table simply means "no table"), and returns the distinct targets. The frontend (GenJumpTableDispatch) keeps those that can
++// be in the region (forward up to kMaxForward below region_end_pc_, or already translated behind the BR), marks the forward ones as branch
++// targets (so the region goes on past the BR through the case bodies), and compares the BR's run-time target with each of them: a binary
++// search on `target - lowest` ends in an equality test whose hit is a GenJump to that case (resolved into an in-region branch, or a
++// chainable direct exit when the case was not translated), and whose miss is the old IndirectJump (inline cache).
++//
++// Correctness does not rest on the recognition or on the table: the region enters a case only when the run-time target EQUALS its guest
++// pc, which is exactly what the IndirectJump would have dispatched to. So a table written after the compile (a writable table, a JIT, a
++// mis-recognised idiom), an index out of the compiler's bound, or a target outside the region all take the miss path. No memory is read
++// at run time, so there is no new fault or recovery point; a backward case gets the pending-signals check of every in-region back edge
++// (GenJump), forward cases need none. The read at compile time is a syscall that cannot fault.
++//
++// Switch: BERBERIS_HEAVY_JUMP_TABLE=off (property berberis.heavy_jump_table=off) keeps the plain IndirectJump.
++
++#include "frontend.h"
++
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++namespace {
++
++std::atomic<int> g_heavy_jump_table_override{-1};
++
++constexpr int kWindowInsns = 16;          // words searched behind the BR
++constexpr uint32_t kMaxEntries = 1024;    // table entries read
++constexpr GuestAddr kMaxForward = 16384;  // bytes from the BR to the farthest forward case taken into the region
++
++// Reads n bytes of this process's memory at addr; false (nothing read) when any byte is not readable. Never faults.
++bool ReadOwnMemory(GuestAddr addr, void* dst, size_t n) {
++  struct iovec local = {dst, n};
++  struct iovec remote = {ToHostAddr<void>(addr), n};
++  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
++}
++
++int64_t SignExtend(uint64_t v, int bits) {
++  const uint64_t m = uint64_t{1} << (bits - 1);
++  v &= (bits == 64) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
++  return static_cast<int64_t>((v ^ m) - m);
++}
++
++// The register an instruction writes in Rd (bits 0-4), for the instruction classes the idiom uses; -1 for the ones that do not write
++// one there (branches, stores, compares).
++int WrittenReg(uint32_t w) {
++  if ((w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000) {
++    return -1;  // B.cond, CBZ/CBNZ, TBZ/TBNZ
++  }
++  if ((w & 0x0a000000) == 0x08000000 && (((w >> 22) & 1) == 0 || ((w >> 26) & 1) == 1)) {
++    return -1;  // a load/store with the L (or opc<0>) bit clear (a store), or one of SIMD&FP registers
++  }
++  if ((w & 0x1f) == 31 && ((w >> 29) & 1) == 1) {
++    return -1;  // CMP/CMN/TST (flag setter writing XZR)
++  }
++  return static_cast<int>(w & 0x1f);
++}
++
++struct Window {
++  GuestAddr pc[kWindowInsns];
++  uint32_t word[kWindowInsns];
++  int n = 0;  // word[0] is the instruction right before the BR
++};
++
++// The newest instruction at index >= from that writes reg, or -1.
++int FindDef(const Window& win, int reg, int from) {
++  for (int k = from; k < win.n; k++) {
++    if (WrittenReg(win.word[k]) == reg) {
++      return k;
++    }
++  }
++  return -1;
++}
++
++// The absolute address in reg at the point before window index `from`: ADR, ADRP, or ADRP + ADD (immediate).
++bool ResolveAddress(const Window& win, int reg, int from, GuestAddr* out, int depth = 0) {
++  const int k = FindDef(win, reg, from);
++  if (k < 0 || depth > 2) {
++    return false;
++  }
++  const uint32_t w = win.word[k];
++  const int64_t imm21 = SignExtend(((w >> 29) & 3) | (((w >> 5) & 0x7ffff) << 2), 21);
++  if ((w & 0x9f000000) == 0x10000000) {  // ADR
++    *out = win.pc[k] + imm21;
++    return true;
++  }
++  if ((w & 0x9f000000) == 0x90000000) {  // ADRP
++    *out = (win.pc[k] & ~GuestAddr{0xfff}) + (imm21 << 12);
++    return true;
++  }
++  if ((w & 0xff800000) == 0x91000000) {  // ADD Xd, Xn, #imm{, lsl #12}
++    GuestAddr base;
++    if (!ResolveAddress(win, (w >> 5) & 31, k + 1, &base, depth + 1)) {
++      return false;
++    }
++    *out = base + ((((w >> 10) & 0xfff)) << (((w >> 22) & 1) ? 12 : 0));
++    return true;
++  }
++  return false;
++}
++
++}  // namespace
++
++bool HeavyJumpTableEnabled() {
++  const int override_value = g_heavy_jump_table_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_JUMP_TABLE", "berberis.heavy_jump_table");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyJumpTableOverrideForTesting(int value) {
++  g_heavy_jump_table_override.store(value, std::memory_order_relaxed);
++}
++
++size_t FindJumpTableTargets(GuestAddr br_pc, GuestAddr window_lo, GuestAddr* out, size_t max_out) {
++  const uint32_t br = *ToHostAddr<const uint32_t>(br_pc);
++  if ((br & 0xfffffc1f) != 0xd61f0000) {
++    return 0;  // not a plain BR
++  }
++  // The straight-line words behind the BR, newest first; never below both window_lo (the region start: those words were decoded) and
++  // the BR's page (mapped, it holds the BR).
++  const GuestAddr lo = std::min(window_lo, br_pc & ~GuestAddr{0xfff});
++  Window win;
++  for (GuestAddr pc = br_pc; win.n < kWindowInsns && pc >= lo + 4;) {
++    pc -= 4;
++    const uint32_t w = *ToHostAddr<const uint32_t>(pc);
++    if ((w & 0x7c000000) == 0x14000000 || (w & 0xfe9ffc1f) == 0xd61f0000) {
++      break;  // B, BL, BR, BLR, RET: the block starts after it
++    }
++    win.pc[win.n] = pc;
++    win.word[win.n] = w;
++    win.n++;
++  }
++  // add xD, xB, xE{, extend|lsl #s}
++  const int k_add = FindDef(win, (br >> 5) & 31, 0);
++  if (k_add < 0) {
++    return 0;
++  }
++  const uint32_t add = win.word[k_add];
++  int ext_option;  // ADD (extended) option, 3 (UXTX/LSL) for the shifted form
++  int add_shift;
++  if ((add & 0xffe00000) == 0x8b200000) {  // ADD (extended register), 64-bit
++    ext_option = (add >> 13) & 7;
++    add_shift = (add >> 10) & 7;
++    if (add_shift > 4) {
++      return 0;
++    }
++  } else if ((add & 0xffe00000) == 0x8b000000) {  // ADD (shifted register), 64-bit, LSL
++    ext_option = 3;
++    add_shift = (add >> 10) & 63;
++    if (add_shift > 4) {
++      return 0;
++    }
++  } else {
++    return 0;
++  }
++  const int base_reg = (add >> 5) & 31;
++  const int entry_reg = (add >> 16) & 31;
++  // ldr{b,h,sb,sh,,sw} wE/xE, [xT, xI/wI{, extend #s}]: integer load, register offset
++  const int k_ld = FindDef(win, entry_reg, k_add + 1);
++  if (k_ld < 0) {
++    return 0;
++  }
++  const uint32_t ld = win.word[k_ld];
++  if ((ld & 0x3f200c00) != 0x38200800) {
++    return 0;
++  }
++  const int size = ld >> 30;
++  const int opc = (ld >> 22) & 3;
++  const bool scaled = (ld >> 12) & 1;
++  if (opc == 0 || (size == 3 && opc != 1) || (size == 2 && opc == 3) || (size != 0 && !scaled)) {
++    return 0;  // a store, a prefetch, or an index that is not an entry number
++  }
++  const bool ld_signed = opc >= 2;
++  const bool ld_w = (opc == 1 && size < 3) || opc == 3;  // the load writes a W register (zero-extended)
++  const int table_reg = (ld >> 5) & 31;
++  const int index_reg = (ld >> 16) & 31;
++  // cmp wI|xI, #K followed by b.hi (K + 1 entries) or b.hs (K entries); the index not written in between.
++  int64_t entries = -1;
++  for (int k = k_ld + 1; k < win.n; k++) {
++    const uint32_t w = win.word[k];
++    if ((w & 0x7f800000) == 0x71000000 && (w & 0x1f) == 31 && static_cast<int>((w >> 5) & 31) == index_reg) {
++      const uint32_t bound = ((w >> 10) & 0xfff) << (((w >> 22) & 1) ? 12 : 0);
++      // The instruction after the CMP in program order is k - 1 in the window (k > k_ld >= 1).
++      const uint32_t next = win.word[k - 1];
++      if ((next & 0xff000010) != 0x54000000) {
++        break;
++      }
++      const uint32_t cond = next & 0xf;
++      entries = cond == 8 ? int64_t{bound} + 1 : (cond == 2 ? int64_t{bound} : -1);
++      break;
++    }
++    if (WrittenReg(w) == index_reg) {
++      break;
++    }
++  }
++  if (entries <= 0 || entries > kMaxEntries) {
++    return 0;
++  }
++  GuestAddr table;
++  GuestAddr base;
++  if (!ResolveAddress(win, table_reg, k_ld + 1, &table) || !ResolveAddress(win, base_reg, k_add + 1, &base)) {
++    return 0;
++  }
++  const size_t esize = size_t{1} << size;
++  uint8_t raw[kMaxEntries * 8];
++  if (!ReadOwnMemory(table, raw, entries * esize)) {
++    return 0;
++  }
++  size_t count = 0;
++  for (int64_t i = 0; i < entries; i++) {
++    uint64_t v = 0;
++    memcpy(&v, raw + i * esize, esize);
++    if (ld_signed) {
++      v = static_cast<uint64_t>(SignExtend(v, static_cast<int>(esize * 8)));
++    }
++    if (ld_w) {
++      v &= 0xffffffffu;
++    }
++    // The ADD's extend of the entry register: UXTB/H/W/X (0-3), SXTB/H/W/X (4-7).
++    const int from_bits = 8 << (ext_option & 3);
++    v = (ext_option >= 4) ? static_cast<uint64_t>(SignExtend(v, from_bits))
++                          : (from_bits == 64 ? v : (v & ((uint64_t{1} << from_bits) - 1)));
++    const GuestAddr target = base + (v << add_shift);
++    if (std::find(out, out + count, target) == out + count) {
++      if (count == max_out) {
++        return 0;  // too many distinct targets: leave it to the inline cache
++      }
++      out[count++] = target;
++    }
++  }
++  std::sort(out, out + count);
++  return count;
++}
++
++// The dispatch over sorted case offsets off[lo..hi] from `rel` (= target - lowest case) in the current block; a miss goes to miss_bb.
++void HeavyOptimizerFrontend::GenJumpTableSearch(Register rel,
++                                                const GuestAddr* targets,
++                                                const int32_t* off,
++                                                size_t lo,
++                                                size_t hi,
++                                                MachineBasicBlock* miss_bb) {
++  auto* ir = builder_.ir();
++  if (hi - lo < 3) {
++    for (size_t k = lo; k <= hi; k++) {
++      auto* hit_bb = ir->NewBasicBlock();
++      auto* next_bb = k == hi ? miss_bb : ir->NewBasicBlock();
++      Register flags = std::get<0>(Gen<x86_64::CmpqRegImm>(rel, off[k]));
++      ir->AddEdge(builder_.bb(), hit_bb);
++      ir->AddEdge(builder_.bb(), next_bb);
++      builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kEqual, hit_bb, next_bb, flags);
++      builder_.StartBasicBlock(hit_bb);
++      GenJump(targets[k]);
++      if (k != hi) {
++        builder_.StartBasicBlock(next_bb);
++      }
++    }
++    return;
++  }
++  const size_t mid = (lo + hi + 1) / 2;
++  auto* left_bb = ir->NewBasicBlock();
++  auto* right_bb = ir->NewBasicBlock();
++  Register flags = std::get<0>(Gen<x86_64::CmpqRegImm>(rel, off[mid]));
++  ir->AddEdge(builder_.bb(), left_bb);
++  ir->AddEdge(builder_.bb(), right_bb);
++  // Unsigned: a target below the lowest case wraps to a huge rel and fails every equality on the right.
++  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kBelow, left_bb, right_bb, flags);
++  builder_.StartBasicBlock(left_bb);
++  GenJumpTableSearch(rel, targets, off, lo, mid - 1, miss_bb);
++  builder_.StartBasicBlock(right_bb);
++  GenJumpTableSearch(rel, targets, off, mid, hi, miss_bb);
++}
++
++bool HeavyOptimizerFrontend::GenJumpTableDispatch(Register target) {
++  if (!HeavyJumpTableEnabled()) {
++    return false;
++  }
++  const GuestAddr br_pc = GetInsnAddr();
++  GuestAddr all[kMaxJumpTableTargets];
++  const size_t n_all = FindJumpTableTargets(br_pc, region_start_pc_, all, kMaxJumpTableTargets);
++  // The cases that can be in this region: forward ones the region can still reach, backward ones it already translated (every
++  // instruction from the region start to the BR was; one consumed inside a fused idiom has no position and becomes an exit).
++  GuestAddr targets[kMaxJumpTableTargets];
++  size_t n = 0;
++  for (size_t i = 0; i < n_all; i++) {
++    const GuestAddr t = all[i];
++    const bool forward = t > br_pc && t - br_pc <= kMaxForward && (region_end_pc_ == 0 || t < region_end_pc_);
++    const bool backward = t >= region_start_pc_ && t < br_pc;
++    if ((t & 3) == 0 && (forward || backward)) {
++      targets[n++] = t;
++    }
++  }
++  if (n == 0) {
++    return false;
++  }
++  int32_t off[kMaxJumpTableTargets];
++  for (size_t i = 0; i < n; i++) {
++    off[i] = static_cast<int32_t>(targets[i] - targets[0]);  // < kMaxForward + the region's span
++  }
++  auto* miss_bb = builder_.ir()->NewBasicBlock();
++  Register rel = std::get<0>(Gen<x86_64::SubqRegReg>(target, GetImm(targets[0])));
++  GenJumpTableSearch(rel, targets, off, 0, n - 1, miss_bb);
++  builder_.StartBasicBlock(miss_bb);
++  ExitRegionIndirect(target);
++  return true;
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_jump_table_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_jump_table_tests.cc
+new file mode 100644
+index 00000000..31b10ded
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_jump_table_tests.cc
+@@ -0,0 +1,202 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-indirect): the in-region dispatch of a jump-table BR (frontend_jump_table.cc). The recogniser finds the cases of the
++// compiler's idiom; the region runs on past the BR through them and matches the interpreter for every index, for an index out of the
++// bound, for a table written after the compile (an in-region pc that is not a case, a pc outside the region), and in a loop whose case
++// jumps back to the loop head (in-region back edge through the dispatch).
++
++#include "gtest/gtest.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++// [0] cmp w3,#3; b.hi tail; adr x4,table; ldrb w5,[x4,w3,uxtw]; adr x6,case0; add x6,x6,w5,uxtb #2; br x6
++// [7] case0: add x9,#1; b tail; case1: add x9,#2; b tail; case2: add x9,#4; b tail; case3: add x9,#8
++// [14] tail: add x10,#1; [15] end: nop; [16] table bytes 0,2,4,6
++alignas(64) uint32_t g_switch[] = {
++    0x71000c7f, 0x540001a8, 0x100001c4, 0x38634885, 0x10000066, 0x8b2508c6, 0xd61f00c0, 0x91000529,
++    0x14000006, 0x91000929, 0x14000004, 0x91001129, 0x14000002, 0x91002129, 0x9100054a, 0xd503201f,
++    0x06040200, 0xd503201f,
++};
++constexpr size_t kSwitchEnd = 15;
++constexpr size_t kSwitchTable = 16;
++constexpr size_t kSwitchBr = 6;
++
++// [0] loop: subs x0,#1; b.eq end; and w3,w0,#3; cmp w3,#3; b.hi end; adr x4,table; ldrb w5,[x4,w3,uxtw]; adr x6,loop;
++// [8] add x6,x6,w5,uxtb #2; br x6; [10] add x9,#1; b loop; [12] end: nop; [13] table bytes 0,10,10,0 (loop, [10], [10], loop)
++alignas(64) uint32_t g_loop[] = {
++    0xf1000400, 0x54000160, 0x12000403, 0x71000c7f, 0x54000108, 0x10000104, 0x38634885, 0x10ffff26,
++    0x8b2508c6, 0xd61f00c0, 0x91000529, 0x17fffff5, 0xd503201f, 0x000a0a00, 0xd503201f,
++};
++constexpr size_t kLoopEnd = 12;
++
++// mov x6, x7; br x6: no table.
++alignas(64) uint32_t g_plain[] = {0xaa0703e6, 0xd61f00c0, 0xd503201f};
++
++class ScopedJumpTable {
++ public:
++  explicit ScopedJumpTable(int value) { SetHeavyJumpTableOverrideForTesting(value); }
++  ~ScopedJumpTable() { SetHeavyJumpTableOverrideForTesting(-1); }
++};
++
++GuestAddr At(const uint32_t* code, size_t i) {
++  return ToGuestAddr(code + i);
++}
++
++class Arm64HeavyJumpTableTest : public ::testing::Test {
++ protected:
++  // Compiles [code, code + end) heavy with the switch at `on`; returns the stop pc.
++  GuestAddr Compile(const uint32_t* code, size_t end, int on, MachineCode* mc, bool* backedge) {
++    ScopedJumpTable scoped(on);
++    const GuestAddr start = At(code, 0);
++    auto [stop, ok, n] = HeavyOptimizeRegion(start, mc, HeavyOptimizeParams{.end_pc = At(code, end)}, backedge);
++    EXPECT_TRUE(ok);
++    return stop;
++  }
++
++  // Runs the compiled region from `init` until it leaves for `exit` (or the end), then the interpreter from `init` to the same pc;
++  // expects the same pc, x0..x15 and NZCV.
++  void RunAndCompare(const uint32_t* code, size_t end, MachineCode* mc, const CPUState& init, GuestAddr exit) {
++    auto* cache = TranslationCache::GetInstance();
++    const GuestAddr start = At(code, 0);
++    const GuestAddr end_pc = At(code, end);
++    cache->InvalidateGuestRange(start, end_pc + 4);
++    ScopedExecRegion exec(mc);
++    ThreadState heavy{};
++    heavy.cpu = init;
++    heavy.cpu.insn_addr = start;
++    ASSERT_TRUE(cache->SetStop(end_pc));
++    const bool other = exit != end_pc;
++    if (other) {
++      ASSERT_TRUE(cache->SetStop(exit));
++    }
++    berberis_RunGeneratedCode(&heavy, exec.get());
++    if (other) {
++      cache->TestingClearStop(exit);
++    }
++    cache->TestingClearStop(end_pc);
++    EXPECT_EQ(heavy.cpu.insn_addr, exit);
++
++    ThreadState ref{};
++    ref.cpu = init;
++    ref.cpu.insn_addr = start;
++    for (int guard = 0; guard < 100000 && ref.cpu.insn_addr != exit && ref.cpu.insn_addr != end_pc; guard++) {
++      InterpretInsn(&ref);
++    }
++    EXPECT_EQ(ref.cpu.insn_addr, exit);
++    for (int i = 0; i < 16; i++) {
++      EXPECT_EQ(heavy.cpu.x[i], ref.cpu.x[i]) << "x" << i;
++    }
++    EXPECT_EQ(heavy.cpu.flags & 0xc101, ref.cpu.flags & 0xc101);
++  }
++};
++
++TEST_F(Arm64HeavyJumpTableTest, FindsTheCases) {
++  GuestAddr targets[kMaxJumpTableTargets];
++  ASSERT_EQ(FindJumpTableTargets(At(g_switch, kSwitchBr), At(g_switch, 0), targets, kMaxJumpTableTargets), 4u);
++  EXPECT_EQ(targets[0], At(g_switch, 7));
++  EXPECT_EQ(targets[1], At(g_switch, 9));
++  EXPECT_EQ(targets[2], At(g_switch, 11));
++  EXPECT_EQ(targets[3], At(g_switch, 13));
++  ASSERT_EQ(FindJumpTableTargets(At(g_loop, 9), At(g_loop, 0), targets, kMaxJumpTableTargets), 2u);
++  EXPECT_EQ(targets[0], At(g_loop, 0));
++  EXPECT_EQ(targets[1], At(g_loop, 10));
++  // Too many distinct targets for the caller: none.
++  EXPECT_EQ(FindJumpTableTargets(At(g_switch, kSwitchBr), At(g_switch, 0), targets, 3), 0u);
++  // Not a table, not a BR.
++  EXPECT_EQ(FindJumpTableTargets(At(g_plain, 1), At(g_plain, 0), targets, kMaxJumpTableTargets), 0u);
++  EXPECT_EQ(FindJumpTableTargets(At(g_switch, 5), At(g_switch, 0), targets, kMaxJumpTableTargets), 0u);
++}
++
++TEST_F(Arm64HeavyJumpTableTest, RegionGoesOnPastTheBr) {
++  MachineCode on_code;
++  MachineCode off_code;
++  bool backedge = false;
++  EXPECT_EQ(Compile(g_switch, kSwitchEnd, 1, &on_code, &backedge), At(g_switch, kSwitchEnd));
++  EXPECT_EQ(Compile(g_switch, kSwitchEnd, 0, &off_code, &backedge), At(g_switch, kSwitchBr + 1));
++}
++
++TEST_F(Arm64HeavyJumpTableTest, EveryIndexMatchesTheInterpreter) {
++  MachineCode mc;
++  bool backedge = false;
++  ASSERT_EQ(Compile(g_switch, kSwitchEnd, 1, &mc, &backedge), At(g_switch, kSwitchEnd));
++  for (uint64_t index : {uint64_t{0}, uint64_t{1}, uint64_t{2}, uint64_t{3}, uint64_t{4}, uint64_t{100}, uint64_t{0x100000001}}) {
++    CPUState init{};
++    init.x[3] = index;
++    init.x[9] = 0x1000;
++    SCOPED_TRACE(index);
++    RunAndCompare(g_switch, kSwitchEnd, &mc, init, At(g_switch, kSwitchEnd));
++  }
++}
++
++TEST_F(Arm64HeavyJumpTableTest, TableWrittenAfterTheCompile) {
++  MachineCode mc;
++  bool backedge = false;
++  ASSERT_EQ(Compile(g_switch, kSwitchEnd, 1, &mc, &backedge), At(g_switch, kSwitchEnd));
++  uint8_t* table = reinterpret_cast<uint8_t*>(&g_switch[kSwitchTable]);
++  const uint32_t saved = g_switch[kSwitchTable];
++  // Entry 1 -> case0 + 4 (the `b tail` at [8]): in the region but not a case, so the miss path leaves for it.
++  table[1] = 1;
++  CPUState init{};
++  init.x[3] = 1;
++  RunAndCompare(g_switch, kSwitchEnd, &mc, init, At(g_switch, 8));
++  // Entry 2 -> case0 + 800: outside the region.
++  table[2] = 200;
++  init.x[3] = 2;
++  RunAndCompare(g_switch, kSwitchEnd, &mc, init, At(g_switch, 7) + 800);
++  // Entry 0 -> case3: a case of the compile reached through another entry.
++  table[0] = 6;
++  init.x[3] = 0;
++  RunAndCompare(g_switch, kSwitchEnd, &mc, init, At(g_switch, kSwitchEnd));
++  g_switch[kSwitchTable] = saved;
++}
++
++TEST_F(Arm64HeavyJumpTableTest, LoopThroughTheDispatch) {
++  for (int on : {1, 0}) {
++    MachineCode mc;
++    bool backedge = false;
++    const GuestAddr stop = Compile(g_loop, kLoopEnd, on, &mc, &backedge);
++    if (on) {
++      EXPECT_EQ(stop, At(g_loop, kLoopEnd));
++      EXPECT_TRUE(backedge);
++    }
++    CPUState init{};
++    init.x[0] = 23;
++    // Without the switch the region ends at the BR: run it to the first case it leaves for (x0 = 22: index 2 -> [10]).
++    RunAndCompare(g_loop, kLoopEnd, &mc, init, on ? At(g_loop, kLoopEnd) : At(g_loop, 10));
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

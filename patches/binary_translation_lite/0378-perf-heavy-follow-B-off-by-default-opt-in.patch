@@ -1,0 +1,52 @@
+From ed741041958a535e5d1ffcff40cc0dd7470375e5 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 13 Dec 2026 00:57:18 +0000
+Subject: [PATCH 378/423] perf: heavy follow-B off by default (opt-in)
+
+BERBERIS_HEAVY_FOLLOW_B unset now means off (the old formation); on = 64,
+<N> = gap. Measured in one binary (b1/b2, lead PC): DigitalisBench.CallLoop,
+the shape it targets, 3936 Mips on vs 4066 off (lite-only 3751); the other
+Digitalis kernels unchanged; libicui18n compile 761 -> 921 ms (gap 64) /
+868 ms (gap 16), host bytes 1714263 -> 1938253 / 1861909. No win to pay
+for that; kept as a switch for a game A/B.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8a545c2ff40d973c2ab7c394bf19fa11cb961162)
+---
+ cpu_emulation/heavy_optimizer/arm64/frontend.h         | 2 +-
+ cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc | 6 ++++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index eed845c9..377e14f4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -222,7 +222,7 @@ inline constexpr GuestAddr kHeavyInlineMaxSpan = 16384;  // lite_inline_max_span
+ // region: the frontend decodes on through the instructions it skips, so the target and whatever a later backward branch reaches in between
+ // (the body of a loop entered by a B to its condition, a block placed before its latch) join the region. Blocks the entry cannot reach
+ // are dropped after ResolveJumps; an unsupported instruction in such a stretch exits to itself instead of failing the region
+-// (frontend_follow.cc). BERBERIS_HEAVY_FOLLOW_B=off|on|<N> (property berberis.heavy_follow_b); on = 64; off = a B ends the region (old).
++// (frontend_follow.cc). BERBERIS_HEAVY_FOLLOW_B=off|on|<N> (property berberis.heavy_follow_b); on = 64; off (default) = a B ends the region (old).
+ // HeavyFollowBGap: N, 0 = off. SetHeavyFollowBOverrideForTesting: -1 = setting, else N (0 = off).
+ [[nodiscard]] uint32_t HeavyFollowBGap();
+ void SetHeavyFollowBOverrideForTesting(int value);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
+index c110ef33..26878c33 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
+@@ -49,8 +49,10 @@ uint32_t HeavyFollowBGap() {
+   static const uint32_t gap = [] {
+     ConfigStr config("BERBERIS_HEAVY_FOLLOW_B", "berberis.heavy_follow_b");
+     const char* v = config.get();
+-    if (v == nullptr || *v == '\0' || strcmp(v, "on") == 0) return kDefaultFollowGap;
+-    if (strcmp(v, "off") == 0) return uint32_t{0};
++    // Default off: no run-time gain measured (DigitalisBench.CallLoop, the shape it targets: 3936 Mips on, 4066 off) for +14..21 %
++    // heavy compile time and +9..13 % host bytes over the libicui18n corpus.
++    if (v == nullptr || *v == '\0' || strcmp(v, "off") == 0) return uint32_t{0};
++    if (strcmp(v, "on") == 0) return kDefaultFollowGap;
+     char* end = nullptr;
+     const unsigned long n = strtoul(v, &end, 10);
+     return (end != v && n <= 4096) ? static_cast<uint32_t>(n) : kDefaultFollowGap;
+-- 
+2.34.1
+

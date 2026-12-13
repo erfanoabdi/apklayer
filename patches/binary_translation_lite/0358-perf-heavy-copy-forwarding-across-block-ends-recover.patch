@@ -1,0 +1,403 @@
+From 3705ba1a3e9feb3aad416db3c1903cda0acbeb81 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 20:51:20 +0100
+Subject: [PATCH 358/423] perf: heavy copy forwarding across block ends
+ (recovery splits)
+
+Every guest memory access ends its heavy basic block (the recovery split), and RenameVRegs carries a value used
+on both sides through a block-entry copy. ForwardSingleDefCopies (0334) forwards only copies whose destination
+is in no live set, so a copy whose destination was used by two accesses (or by an access and the instruction
+after it) stayed: `mov %base,%tmp` in front of pair, writeback and multi-access sequences, and a register more
+live across each split.
+
+With BERBERIS_HEAVY_COPY_FWD_XBLOCK the copy d <- s is also forwarded when d is live out of its block B, if
+every block d is live into has a single in-edge from B or from another such block (the split chain and its
+recovery blocks), d is live out only of B and of those blocks, s has no def after the copy in B nor anywhere in
+those blocks, and every use of d is a pure use of a class the copy's covers. The uses become s and s takes d's
+place in those live_in/live_out sets, as SinkPutsIntoRecoveryBlocks and the local context pass already carry a
+value across a split. Two more rounds (four in all) catch chains of block-entry copies. A recovery block that
+reads d reads s, which holds the same value at every point d was live.
+
+Switch: BERBERIS_HEAVY_COPY_FWD_XBLOCK=off (berberis.heavy_copy_fwd_xblock=off) keeps those copies; it needs
+BERBERIS_HEAVY_COPY_FWD (off also turns this off). Tests: 5 new ForwardSingleDefCopies cases (forwarded, off,
+source redefined in the successor, successor with two predecessors, live sets that disagree).
+
+apklayer patch (r4-mem-ops)
+
+(cherry picked from commit e7be70607f3506ea7f06d87b3ef167f469a5f140)
+---
+ .../x86_64/forward_single_def_copies.h        |  20 +++
+ .../x86_64/forward_single_def_copies.cc       | 127 ++++++++++++++++--
+ .../x86_64/forward_single_def_copies_test.cc  | 122 +++++++++++++++++
+ 3 files changed, 261 insertions(+), 8 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+index e61249a4..8592e265 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+@@ -44,6 +44,26 @@ inline bool HeavyCopyFwdEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-mem-ops): every guest memory access ends its block (the recovery split), and RenameVRegs carries a value into the
++// next block through a copy, so a copy whose destination is used by two accesses (or an access and the next instruction) was never
++// forwarded: `mov %base,%tmp` stayed in front of most pair, writeback and multi-access sequences. With this switch the copy is also
++// forwarded when d is live out of its block B: every block where d is live in has a single in-edge from B or from another such block
++// (a tree of single-predecessor successors, the recovery-split chain and its recovery blocks), d is live out only of B and of those
++// blocks, s is not defined after the copy in B nor anywhere in those blocks, and every use of d there is a pure use as above. The uses
++// are renamed to s and s takes d's place in those live_in/live_out sets (as SinkPutsIntoRecoveryBlocks and the local pass carry a
++// value across a split). Up to four rounds then catch the chains of block-entry copies. Default ON (with BERBERIS_HEAVY_COPY_FWD);
++// BERBERIS_HEAVY_COPY_FWD_XBLOCK=off (berberis.heavy_copy_fwd_xblock=off) keeps those copies.
++inline std::atomic<int> g_heavy_copy_fwd_xblock_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyCopyFwdXblockEnabled() {
++  const int override_value = g_heavy_copy_fwd_xblock_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_COPY_FWD_XBLOCK", "berberis.heavy_copy_fwd_xblock");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Runs after RenameVRegs (it reads the live_in/live_out sets) and before register allocation. Returns the copies removed.
+ int ForwardSingleDefCopies(MachineIR* machine_ir);
+ 
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+index 5e2f6276..bf5ec64e 100644
+--- a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+@@ -34,6 +34,8 @@ struct VRegInfo {
+   uint32_t defs = 0;
+   uint32_t uses = 0;
+   bool in_live_set = false;
++  uint32_t live_ins = 0;   // apklayer patch (r4-mem-ops): number of live_in sets holding the vreg
++  uint32_t live_outs = 0;  // and of live_out sets
+ };
+ 
+ bool IsForwardableCopy(const berberis::MachineInsn* insn) {
+@@ -48,10 +50,14 @@ bool IsForwardableCopy(const berberis::MachineInsn* insn) {
+ void CountAccesses(const MachineIR* machine_ir, ArenaVector<VRegInfo>* info) {
+   for (auto* bb : machine_ir->bb_list()) {
+     for (auto reg : bb->live_in()) {
+-      if (reg.IsVReg()) info->at(reg.GetVRegIndex()).in_live_set = true;
++      if (!reg.IsVReg()) continue;
++      info->at(reg.GetVRegIndex()).in_live_set = true;
++      info->at(reg.GetVRegIndex()).live_ins++;
+     }
+     for (auto reg : bb->live_out()) {
+-      if (reg.IsVReg()) info->at(reg.GetVRegIndex()).in_live_set = true;
++      if (!reg.IsVReg()) continue;
++      info->at(reg.GetVRegIndex()).in_live_set = true;
++      info->at(reg.GetVRegIndex()).live_outs++;
+     }
+     for (auto* insn : bb->insn_list()) {
+       for (int i = 0; i < insn->NumRegOperands(); ++i) {
+@@ -100,10 +106,93 @@ bool CollectRenamableUses(MachineBasicBlock* bb,
+   return remaining == 0;
+ }
+ 
++// apklayer patch (r4-mem-ops): BERBERIS_HEAVY_COPY_FWD_XBLOCK.
++bool Contains(const MachineRegVector& regs, MachineReg reg) {
++  for (auto r : regs) {
++    if (r == reg) return true;
++  }
++  return false;
++}
++
++// Collects the uses of `dst` in insns [from, end of `bb`); false at a use that may not be renamed or at any def of `src`.
++bool CollectBlockUses(MachineBasicBlock* bb,
++                      MachineInsnList::iterator from,
++                      MachineReg dst,
++                      MachineReg src,
++                      const MachineRegClass* copy_class,
++                      UseList* uses) {
++  for (auto it = from; it != bb->insn_list().end(); ++it) {
++    berberis::MachineInsn* insn = *it;
++    bool uses_dst = false;
++    bool has_early_clobber = false;
++    for (int i = 0; i < insn->NumRegOperands(); ++i) {
++      const MachineRegKind& kind = insn->RegKindAt(i);
++      MachineReg reg = insn->RegAt(i);
++      has_early_clobber |= kind.IsDefEarlyClobber();
++      if (kind.IsDef() && reg == src) return false;
++      if (reg != dst) continue;
++      if (kind.IsDef() || !kind.IsInput() || !copy_class->IsSubsetOf(kind.RegClass())) return false;
++      uses_dst = true;
++      uses->push_back({insn, i});
++    }
++    if (uses_dst && has_early_clobber) return false;
++  }
++  return true;
++}
++
++// The cross-block case of the header: `dst` (one def, the copy at `copy_it` in `bb`) is live out of `bb`. Fills `uses` and `blocks`
++// (the blocks dst is live into, each reached from `bb` through single-in-edge blocks dst is live into) when the copy may be forwarded.
++bool CollectCrossBlockUses(MachineBasicBlock* bb,
++                           MachineInsnList::iterator copy_it,
++                           MachineReg dst,
++                           MachineReg src,
++                           const VRegInfo& dst_info,
++                           UseList* uses,
++                           ArenaVector<MachineBasicBlock*>* blocks) {
++  if (Contains(bb->live_in(), dst) || !Contains(bb->live_out(), dst)) return false;
++  const MachineRegClass* copy_class = (*copy_it)->RegKindAt(0).RegClass();
++  if (!CollectBlockUses(bb, std::next(copy_it), dst, src, copy_class, uses)) return false;
++  uint32_t live_outs = 1;
++  for (size_t next = 0; next <= blocks->size(); next++) {
++    MachineBasicBlock* from = next == 0 ? bb : blocks->at(next - 1);
++    if (next > 0 && !Contains(from->live_out(), dst)) continue;
++    if (next > 0) live_outs++;
++    for (auto* edge : from->out_edges()) {
++      MachineBasicBlock* succ = edge->dst();
++      if (!Contains(succ->live_in(), dst)) continue;
++      if (succ == bb || succ->in_edges().size() != 1 || blocks->size() >= 64) return false;
++      for (auto* seen : *blocks) {
++        if (seen == succ) return false;
++      }
++      blocks->push_back(succ);
++      if (!CollectBlockUses(succ, succ->insn_list().begin(), dst, src, copy_class, uses)) return false;
++    }
++  }
++  return blocks->size() == dst_info.live_ins && live_outs == dst_info.live_outs && uses->size() == dst_info.uses;
++}
++
++// Puts `src` in the place of `dst` in `regs` (drops dst when src is there already).
++void ReplaceInSet(MachineRegVector* regs, MachineReg dst, MachineReg src, VRegInfo* src_info, bool live_in) {
++  const bool has_src = Contains(*regs, src);
++  for (size_t i = 0; i < regs->size(); i++) {
++    if ((*regs)[i] != dst) continue;
++    if (has_src) {
++      regs->erase(regs->begin() + i);
++    } else {
++      (*regs)[i] = src;
++      src_info->in_live_set = true;
++      (live_in ? src_info->live_ins : src_info->live_outs)++;
++    }
++    return;
++  }
++}
++
+ // apklayer patch (r4-compile-passes): `info` holds the counts of the IR as it is; ForwardRound keeps them exact (the uses move to
+ // the source, the copy and its destination go), so a second round may reuse them instead of counting again.
+ int ForwardRound(MachineIR* machine_ir, ArenaVector<VRegInfo>& info) {
+   UseList uses(machine_ir->arena());
++  ArenaVector<MachineBasicBlock*> blocks(machine_ir->arena());  // apklayer patch (r4-mem-ops)
++  const bool xblock = HeavyCopyFwdXblockEnabled();
+   int removed = 0;
+   for (auto* bb : machine_ir->bb_list()) {
+     auto& insns = bb->insn_list();
+@@ -117,8 +206,11 @@ int ForwardRound(MachineIR* machine_ir, ArenaVector<VRegInfo>& info) {
+       MachineReg src = copy->RegAt(1);
+       auto& dst_info = info.at(dst.GetVRegIndex());
+       uses.clear();
+-      if (dst_info.defs != 1 || dst_info.uses == 0 || dst_info.in_live_set ||
+-          !CollectRenamableUses(bb, it, dst, src, dst_info.uses, &uses)) {
++      blocks.clear();
++      const bool cross = xblock && dst_info.in_live_set;  // apklayer patch (r4-mem-ops)
++      if (dst_info.defs != 1 || dst_info.uses == 0 || (dst_info.in_live_set && !cross) ||
++          !(cross ? CollectCrossBlockUses(bb, it, dst, src, dst_info, &uses, &blocks)
++                  : CollectRenamableUses(bb, it, dst, src, dst_info.uses, &uses))) {
+         ++it;
+         continue;
+       }
+@@ -126,6 +218,13 @@ int ForwardRound(MachineIR* machine_ir, ArenaVector<VRegInfo>& info) {
+         insn->SetRegAt(index, src);
+       }
+       auto& src_info = info.at(src.GetVRegIndex());
++      if (cross) {  // apklayer patch (r4-mem-ops)
++        ReplaceInSet(&bb->live_out(), dst, src, &src_info, false);
++        for (auto* blk : blocks) {
++          ReplaceInSet(&blk->live_in(), dst, src, &src_info, true);
++          ReplaceInSet(&blk->live_out(), dst, src, &src_info, false);
++        }
++      }
+       src_info.uses += dst_info.uses - 1;  // the uses moved over, minus the copy's own read
+       dst_info = VRegInfo{};
+       it = insns.erase(it);
+@@ -141,13 +240,25 @@ int ForwardSingleDefCopies(MachineIR* machine_ir) {
+   // A second round catches chains (COPY v3 <- v2 <- mapped) the first round left behind.
+   ArenaVector<VRegInfo> info(machine_ir->NumVReg(), VRegInfo{}, machine_ir->arena());
+   CountAccesses(machine_ir, &info);
+-  int removed = ForwardRound(machine_ir, info);
+-  if (removed > 0) {
+-    if (!HeavyPassFastEnabled()) {
++  // apklayer patch (r4 integration): the cross-block forwarding (r4-mem-ops) edits live sets, so with it on the counts are
++  // taken again before each round instead of reused (r4-compile-passes).
++  const bool recount = !HeavyPassFastEnabled() || HeavyCopyFwdXblockEnabled();
++  auto round = [&]() {
++    if (recount) {
+       info.assign(machine_ir->NumVReg(), VRegInfo{});
+       CountAccesses(machine_ir, &info);
+     }
+-    removed += ForwardRound(machine_ir, info);
++    return ForwardRound(machine_ir, info);
++  };
++  int removed = ForwardRound(machine_ir, info);
++  if (removed > 0) {
++    removed += round();
++    // apklayer patch (r4-mem-ops): a chain of block-entry copies loses one link per round.
++    for (int extra = 0; extra < 2 && removed > 0 && HeavyCopyFwdXblockEnabled(); extra++) {
++      const int more = round();
++      if (more == 0) break;
++      removed += more;
++    }
+   }
+   return removed;
+ }
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+index 9630ddfb..2331943a 100644
+--- a/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+@@ -18,6 +18,8 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>
++
+ #include "berberis/backend/x86_64/forward_single_def_copies.h"
+ 
+ #include "berberis/backend/common/machine_ir.h"
+@@ -149,6 +151,7 @@ TEST(ForwardSingleDefCopies, KeepsCopyWhenUseInstructionDefinesSource) {
+ }
+ 
+ TEST(ForwardSingleDefCopies, KeepsCopyWhenLiveOut) {
++  g_heavy_copy_fwd_xblock_override = 0;  // apklayer patch (r4-mem-ops): the cross-block case is tested below
+   Arena arena;
+   GetCopy t(&arena);
+   t.Finish();
+@@ -160,6 +163,7 @@ TEST(ForwardSingleDefCopies, KeepsCopyWhenLiveOut) {
+   ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
+   EXPECT_EQ(t.load->RegAt(1), t.d);
+   EXPECT_EQ(CountCopies(t.bb0), 1u);
++  g_heavy_copy_fwd_xblock_override = -1;
+ }
+ 
+ TEST(ForwardSingleDefCopies, KeepsCopyWhenUsedInAnotherBlock) {
+@@ -187,6 +191,124 @@ TEST(ForwardSingleDefCopies, KeepsCopyIntoFixedRegisterClassUse) {
+   EXPECT_EQ(shl->RegAt(1), t.d);
+ }
+ 
++// apklayer patch (r4-mem-ops): BERBERIS_HEAVY_COPY_FWD_XBLOCK. bb0: mapped = 1; d = COPY mapped; v = [d] (recovery split) |
++// bb1: [d + 8] = v; `extra` (if any) | bb2: exit. d is live out of bb0 and into bb1, as RenameVRegs leaves a value used on both sides
++// of a split once the block-entry copy is forwarded.
++struct SplitCopy {
++  explicit SplitCopy(Arena* arena) : ir(arena), builder(&ir) {
++    bb0 = ir.NewBasicBlock();
++    bb1 = ir.NewBasicBlock();
++    bb2 = ir.NewBasicBlock();
++    ir.AddEdge(bb0, bb1);
++    ir.AddEdge(bb1, bb2);
++    mapped = ir.AllocVReg();
++    d = ir.AllocVReg();
++    v = ir.AllocVReg();
++    builder.StartBasicBlock(bb0);
++    builder.Gen<MovqRegImm>(mapped, 1);
++    copy = builder.Gen<Copy>(d, mapped, kMeta<&kGeneralReg64>);
++    load = builder.Gen<MovqRegOp>(v, {.base = d});
++    builder.Gen<Branch>(bb1);
++    builder.StartBasicBlock(bb1);
++    store = builder.Gen<MovqOpReg>({.base = d, .disp = 8}, v);
++  }
++  void Finish() {
++    builder.Gen<Branch>(bb2);
++    builder.StartBasicBlock(bb2);
++    builder.Gen<Jump>(kNullGuestAddr);
++    bb0->live_out().push_back(d);
++    bb0->live_out().push_back(v);
++    bb1->live_in().push_back(d);
++    bb1->live_in().push_back(v);
++    bb1->live_out().push_back(mapped);
++    bb2->live_in().push_back(mapped);
++  }
++  MachineIR ir;
++  MachineIRBuilder builder;
++  MachineBasicBlock* bb0;
++  MachineBasicBlock* bb1;
++  MachineBasicBlock* bb2;
++  MachineReg mapped;
++  MachineReg d;
++  MachineReg v;
++  berberis::MachineInsn* copy;
++  berberis::MachineInsn* load;
++  berberis::MachineInsn* store;
++};
++
++bool Has(const MachineRegVector& regs, MachineReg reg) {
++  for (auto r : regs) {
++    if (r == reg) return true;
++  }
++  return false;
++}
++
++TEST(ForwardSingleDefCopies, ForwardsAcrossBlockEnd) {
++  g_heavy_copy_fwd_xblock_override = 1;
++  Arena arena;
++  SplitCopy t(&arena);
++  // `mapped` is not live out of bb0 yet: it becomes live across the edge in d's place.
++  t.Finish();
++  t.bb1->live_in().push_back(t.mapped);  // as RenameVRegs-free IR would have it; exercises the "src already there" case
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 1);
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(CountCopies(t.bb0), 0u);
++  EXPECT_EQ(t.load->RegAt(1), t.mapped);
++  EXPECT_EQ(t.store->RegAt(0), t.mapped);
++  EXPECT_TRUE(Has(t.bb0->live_out(), t.mapped));
++  EXPECT_FALSE(Has(t.bb0->live_out(), t.d));
++  EXPECT_FALSE(Has(t.bb1->live_in(), t.d));
++  EXPECT_EQ(std::count(t.bb1->live_in().begin(), t.bb1->live_in().end(), t.mapped), 1);
++  g_heavy_copy_fwd_xblock_override = -1;
++}
++
++TEST(ForwardSingleDefCopies, KeepsCrossBlockCopyWhenOff) {
++  g_heavy_copy_fwd_xblock_override = 0;
++  Arena arena;
++  SplitCopy t(&arena);
++  t.Finish();
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(t.store->RegAt(0), t.d);
++  g_heavy_copy_fwd_xblock_override = -1;
++}
++
++TEST(ForwardSingleDefCopies, KeepsCrossBlockCopyWhenSourceRedefinedInSuccessor) {
++  g_heavy_copy_fwd_xblock_override = 1;
++  Arena arena;
++  SplitCopy t(&arena);
++  t.builder.Gen<MovqRegImm>(t.mapped, 2);  // after the use, still on the path: d is not renamed
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(t.load->RegAt(1), t.d);
++  EXPECT_EQ(t.store->RegAt(0), t.d);
++  g_heavy_copy_fwd_xblock_override = -1;
++}
++
++TEST(ForwardSingleDefCopies, KeepsCrossBlockCopyWhenSuccessorHasTwoPredecessors) {
++  g_heavy_copy_fwd_xblock_override = 1;
++  Arena arena;
++  SplitCopy t(&arena);
++  t.Finish();
++  t.ir.AddEdge(t.bb2, t.bb1);  // not a real loop (bb2 exits); only the edge count matters
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(t.store->RegAt(0), t.d);
++  g_heavy_copy_fwd_xblock_override = -1;
++}
++
++TEST(ForwardSingleDefCopies, KeepsCrossBlockCopyWhenLiveFurther) {
++  g_heavy_copy_fwd_xblock_override = 1;
++  Arena arena;
++  SplitCopy t(&arena);
++  t.Finish();
++  t.bb2->live_in().push_back(t.d);  // d live into a block reached from bb1, but not out of bb1: the sets disagree, nothing renamed
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 0);
++  EXPECT_EQ(t.store->RegAt(0), t.d);
++  g_heavy_copy_fwd_xblock_override = -1;
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+

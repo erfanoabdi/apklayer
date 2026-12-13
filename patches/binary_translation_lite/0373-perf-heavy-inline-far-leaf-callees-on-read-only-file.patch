@@ -1,0 +1,664 @@
+From 74c7fff37c51bfce5cf0a8e80c9f7eeaefcc40a2 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:45:56 +0100
+Subject: [PATCH 373/423] perf: heavy: inline far leaf callees on read-only
+ file pages (the lite tier's r8); leaf scan checks Rt2/Rs only where they are
+ registers
+
+Static census of PGR's libil2cpp (il2cpp section): 2.44 M BL sites, 35.5 k of
+them to leaf functions in the section (empty methods, cmp+cset compares,
+conversions); only 228 of those callees lie above the call site within 16 KB,
+the in-range case of the previous patch. Almost every il2cpp leaf call is far.
+
+A BL to a leaf outside the region's range (below its start, or past the
+inline end) is now inlined when [callee, callee + 160 bytes) lies on
+read-only file pages (GuestRoMap::IsRoForCode) and the callee pc is not a
+host-wrapped function. The pages are registered as dependencies of the
+region range (GuestRoMap::CommitDeps, epoch taken before the first guest
+byte is read, committed after the frontend and before the backend): a
+write, mprotect, munmap or remap of them invalidates the region and kills
+it in flight. A failed commit translates again without inlining. Inside a
+far callee no access uses lazy TBI (the fix-up invalidates only [pc, pc+4),
+which does not reach the caller region).
+
+Fix of the previous patch's leaf scan (copied from lite 0122): it rejected
+every load/store whose bits 14:10 or 20:16 read 30, which is every
+LDR/STR (register offset) scaled by LSL #3 (option 011, S 1), the common
+array access, and many immediates. Rt2 is now checked only for pairs and
+exclusives, Rs only for exclusives/CAS and LSE atomics. The fuzz caught it
+(its harness now reports a BL that was not inlined).
+
+Switch: BERBERIS_HEAVY_INLINE_FAR=off (berberis.heavy_inline_far=off);
+needs BERBERIS_HEAVY_INLINE_LEAF.
+Tests: heavy_inline_far_tests.cc (RO pages only, switch, dependency
+returned on unmap, fault in the callee, tagged pointer masked in the
+callee); DigitalisBench.CallFar (the call kernel with the leaf on a
+read-only page below the loop).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f36f26e9eaba17ff87168cc8b1feecc3bc48fb3d)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         |  68 +++++-
+ .../heavy_optimizer/arm64/frontend.h          |  19 +-
+ .../arm64/heavy_inline_far_tests.cc           | 211 ++++++++++++++++++
+ .../arm64/heavy_inline_leaf_tests.cc          |   9 +
+ .../arm64/heavy_optimize_region.cc            |  18 +-
+ .../arm64/heavy_optimize_region.h             |   7 +
+ .../lite_translate_region_bench.cc            |  58 +++++
+ runtime/arm64/translator_x86_64.cc            |   1 +
+ 9 files changed, 384 insertions(+), 8 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 287d7058..d2125aa9 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -99,6 +99,7 @@ cc_test_library {
+         "heavy_dump_tests.cc",  // apklayer patch (0330)
+         "heavy_fp_tests.cc",  // apklayer patch (r4-fp)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
++        "heavy_inline_far_tests.cc",  // apklayer patch (r4-calls, inline far)
+         "heavy_inline_leaf_tests.cc",  // apklayer patch (r4-calls)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index f4debf78..28fb0a63 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"  // apklayer patch (heavy-host-call)
+ #include "berberis/base/arena_set.h"
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (r4-calls, inline far)
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+@@ -343,8 +344,17 @@ bool IsInlinableLeafInsn(uint32_t w) {
+   if ((w & 0x7e000000u) == 0x36000000u) return false;  // TBZ, TBNZ
+   if ((w & 0xfe000000u) == 0xd6000000u) return false;  // BR, BLR, RET, ERET and the pointer-authenticated forms
+   if ((w & 0xff000000u) == 0xd4000000u) return false;  // SVC, HVC, SMC, BRK, HLT
+-  if ((w & 0x0a000000u) == 0x08000000u) {              // loads and stores: Rt, Rn (writeback), Rt2, Rs
+-    return (w & 0x1f) != 30 && ((w >> 5) & 0x1f) != 30 && ((w >> 10) & 0x1f) != 30 && ((w >> 16) & 0x1f) != 30;
++  if ((w & 0x0a000000u) == 0x08000000u) {              // loads and stores: Rt, Rn (writeback) always
++    if ((w & 0x1f) == 30 || ((w >> 5) & 0x1f) == 30) return false;
++    // Rt2 (bits 14:10) only for pairs and exclusives, Rs (bits 20:16) only for exclusives/CAS and LSE atomics: the lite scan checks both fields
++    // in every form, which rejects every LDR/STR (register offset) with LSL #3 / UXTX scaled (option 011, S 1 = 0b11110 in bits 14:10), the
++    // usual il2cpp array access. Other forms hold an immediate or Rm (read only) there.
++    const bool pair = (w & 0x38000000u) == 0x28000000u;
++    const bool excl = (w & 0x3f000000u) == 0x08000000u;
++    const bool lse = (w & 0x3f200c00u) == 0x38200000u;
++    if ((pair || excl) && ((w >> 10) & 0x1f) == 30) return false;
++    if ((excl || lse) && ((w >> 16) & 0x1f) == 30) return false;
++    return true;
+   }
+   return (w & 0x1f) != 30;
+ }
+@@ -377,6 +387,24 @@ void SetHeavyInlineLeafOverrideForTesting(int value) {
+   g_heavy_inline_leaf_override.store(value, std::memory_order_relaxed);
+ }
+ 
++namespace {
++std::atomic<int> g_heavy_inline_far_override{-1};
++}  // namespace
++
++bool HeavyInlineFarEnabled() {  // apklayer patch (r4-calls, inline far)
++  const int override_value = g_heavy_inline_far_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_INLINE_FAR", "berberis.heavy_inline_far");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyInlineFarOverrideForTesting(int value) {
++  g_heavy_inline_far_override.store(value, std::memory_order_relaxed);
++}
++
+ // Called by Branch for a BL (x30 already written): true if the callee is inlined; the driver's IncrementInsnAddr then lands on its first word.
+ bool HeavyOptimizerFrontend::TryInlineLeafCall(GuestAddr target) {
+   if (!inline_leaf_ || inline_ret_pc_ != 0 || region_end_pc_ == 0) {
+@@ -384,12 +412,12 @@ bool HeavyOptimizerFrontend::TryInlineLeafCall(GuestAddr target) {
+   }
+   const GuestAddr ret_pc = GetInsnAddr() + 4;
+   // Not a call of the region start (recursion: its own entry), the return address must be inside the region's range.
+-  if ((target & 3) != 0 || target <= region_start_pc_ || ret_pc >= region_end_pc_) {
++  if ((target & 3) != 0 || target == region_start_pc_ || ret_pc >= region_end_pc_) {
+     return false;
+   }
+   const GuestAddr limit = std::max(region_end_pc_, inline_end_pc_);
+-  if (target >= limit) {
+-    return false;
++  if (target < region_start_pc_ || target >= limit) {
++    return TryInlineFarLeaf(target, ret_pc);  // apklayer patch (r4-calls, inline far)
+   }
+   const uint32_t n = LeafCalleeInsns(target, limit);
+   if (n == 0) {
+@@ -405,6 +433,35 @@ bool HeavyOptimizerFrontend::TryInlineLeafCall(GuestAddr target) {
+   return true;
+ }
+ 
++// apklayer patch (r4-calls, inline far): the lite tier's r8 TryInlineFarLeaf. The callee's bytes are read only when [target, target + window)
++// lies on read-only file pages (GuestRoMap::IsRoForCode); the pages go to ro_pages_, registered as dependencies of the region: they leave the
++// read-only set before a write, mprotect, munmap or remap of them takes effect, and the region is invalidated then. The window is the longest
++// callee plus kFarMarginInsns words (the look-ahead scans read past the instruction they translate, never past the callee's RET). A callee whose
++// pc is wrapped by a host function is never inlined (its entry runs the host code). Inside a far callee no access uses lazy TBI.
++bool HeavyOptimizerFrontend::TryInlineFarLeaf(GuestAddr target, GuestAddr ret_pc) {
++  constexpr uint32_t kFarMarginInsns = 16;
++  constexpr uint64_t window = 4ull * (kHeavyInlineMaxInsns + kFarMarginInsns);
++  if (!inline_far_ok_ || target + window < target) {
++    return false;
++  }
++  if (target < region_start_pc_ && target + window > region_start_pc_) {
++    return false;  // the window would run into the region
++  }
++  if ((far_callee_ok_ != nullptr && !far_callee_ok_(target)) || !GuestRoMap::Get().IsRoForCode(target, window)) {
++    return false;
++  }
++  if (LeafCalleeInsns(target, target + 4ull * kHeavyInlineMaxInsns) == 0) {
++    return false;
++  }
++  for (uint64_t page = target >> GuestRoMap::kDepPageShift; page <= (target + window - 1) >> GuestRoMap::kDepPageShift; page++) {
++    if (ro_pages_.empty() || ro_pages_.back() != page) ro_pages_.push_back(page);
++  }
++  inline_ret_pc_ = ret_pc;
++  inline_far_ = true;
++  pc_ = target - 4;
++  return true;
++}
++
+ // BR / RET / BLR (indirect). SemanticsPlayer has already written X30 for BLR.
+ // Mirrors lite_translator.h::BranchRegister, which does NOT mask the top byte
+ // (no TBI): it simply exits indirect to `target`.
+@@ -415,6 +472,7 @@ void HeavyOptimizerFrontend::BranchRegister(Register target) {
+   if (inline_ret_pc_ != 0) {  // apklayer patch (r4-calls): the RET x30 of an inlined leaf continues at the return address (x30 holds it)
+     pc_ = inline_ret_pc_ - 4;  // the driver adds the RET's 4 bytes
+     inline_ret_pc_ = 0;
++    inline_far_ = false;  // apklayer patch (r4-calls, inline far)
+     return;
+   }
+   is_uncond_branch_ = true;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 3f8e11c1..6d153aa0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -24,6 +24,7 @@
+ #include <optional>
+ #include <tuple>
+ #include <utility>
++#include <vector>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+@@ -214,6 +215,7 @@ size_t FindJumpTableTargets(GuestAddr br_pc, GuestAddr window_lo, GuestAddr* out
+ // kHeavyInlineMaxSpan bytes of the region start; the installed guest range is raised to cover it (HeavyOptimizeRegion's stop pc), so a code
+ // write or a lazy-TBI fix-up at a callee pc invalidates the region. BERBERIS_HEAVY_INLINE_LEAF=off (property berberis.heavy_inline_leaf)
+ // restores the old behaviour. HeavyInlineLeafEnabled / SetHeavyInlineLeafOverrideForTesting: heavy_optimize_region.h.
++// Far callees (outside that range, the case of almost every il2cpp leaf call): HeavyInlineFarEnabled, heavy_optimize_region.h.
+ inline constexpr uint32_t kHeavyInlineMaxInsns = 24;  // lite_inline_max_insns' default
+ inline constexpr GuestAddr kHeavyInlineMaxSpan = 16384;  // lite_inline_max_span
+ 
+@@ -400,6 +402,15 @@ class HeavyOptimizerFrontend {
+   [[nodiscard]] GuestAddr inline_cover_end() const { return inline_cover_end_; }
+   // The region bailed on an instruction of an inlined callee (HeavyOptimizeRegion then translates it again without inlining).
+   [[nodiscard]] bool bailed_inside_inline() const { return inline_bail_; }
++  // apklayer patch (r4-calls, inline far): leaf callees outside the region's range (below its start, or past the inline end / span), on
++  // read-only file pages (GuestRoMap), see HeavyInlineFarEnabled. ro_pages(): the pages the inlined far callees were read from (addresses >>
++  // GuestRoMap::kDepPageShift): HeavyOptimizeRegion registers them as dependencies of the region (CommitDeps).
++  // callee_ok (may be null): false for a callee that must not be inlined (the runtime passes "not wrapped by a host function").
++  void set_inline_far(bool on, bool (*callee_ok)(GuestAddr)) {
++    inline_far_ok_ = on;
++    far_callee_ok_ = callee_ok;
++  }
++  [[nodiscard]] const std::vector<uint64_t>& ro_pages() const { return ro_pages_; }
+ 
+   // B.cond (conditional). AL/NV are unconditional.
+   void BranchCond(Decoder::Condition cond, int32_t offset);
+@@ -956,8 +967,9 @@ class HeavyOptimizerFrontend {
+     return IsSpDerived(base) || HeavyTbiLazyUnmasked() ? base : ApplyTbi(base);
+   }
+ 
++  // apklayer patch (r4-calls): never inside a far inlined callee: the fault path invalidates [pc, pc + 4), which does not reach this region.
+   [[nodiscard]] bool HeavyTbiLazyUnmasked() const {
+-    return HeavyTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(GetInsnAddr());
++    return !inline_far_ && HeavyTbiLazyEnabled() && !LiteTbiLazyTable::Instance().IsTagged(GetInsnAddr());
+   }
+ 
+   void NoteSpDerived(Register reg) { sp_regs_[sp_next_++ % kSpRegs] = reg; }
+@@ -1415,6 +1427,11 @@ class HeavyOptimizerFrontend {
+   // apklayer patch (r4-calls): leaf-call inlining state (see set_inline_leaf). inline_ret_pc_ != 0 while a callee is translated: the pc to
+   // continue at after its RET.
+   bool TryInlineLeafCall(GuestAddr target);
++  bool TryInlineFarLeaf(GuestAddr target, GuestAddr ret_pc);
++  bool inline_far_ok_ = false;
++  bool (*far_callee_ok_)(GuestAddr) = nullptr;
++  bool inline_far_ = false;  // the callee being translated is a far one
++  std::vector<uint64_t> ro_pages_;
+   bool inline_leaf_ = false;
+   bool inline_bail_ = false;
+   GuestAddr inline_end_pc_ = 0;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
+new file mode 100644
+index 00000000..74862406
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_far_tests.cc
+@@ -0,0 +1,211 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-calls, inline far): heavy inlining of leaf callees outside the region's range (BERBERIS_HEAVY_INLINE_FAR). Page 0 of an
++// mmap'ed pair holds the callee (registered with GuestRoMap as a read-only file page by hand), page 1 the caller region:
++//   add x2, x0, x1; bl callee; add x1, x0, #1; b .+8 (end)
++// Checked: inlined only on read-only pages and with the switch on, the dependency is registered (unmapping the page returns the region's
++// range), the result, a fault inside the callee (exit at the callee pc, x30 = the return address) and a tagged pointer inside the callee with
++// lazy TBI on (accesses of a far callee are always masked: the lazy fix-up would invalidate only the callee's pc, not this region).
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstring>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/base/guest_ro_map.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/recovery_for_test.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr size_t kPage = 4096;
++constexpr uint32_t kRet = 0xd65f03c0u;
++constexpr uint32_t kAddX0X0Imm10 = 0x91002800u;  // add x0, x0, #10
++constexpr uint32_t kAddX2X0X1 = 0x8b010002u;     // add x2, x0, x1
++constexpr uint32_t kAddX1X0Imm1 = 0x91000401u;   // add x1, x0, #1
++constexpr uint32_t kLdrX4X5 = 0xf94000a4u;       // ldr x4, [x5]
++constexpr uint32_t kMovX3X30 = 0xaa1e03e3u;      // mov x3, x30
++
++int g_faults;
++
++void SegvHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  const uintptr_t recovery = FindRecoveryCodeForTest(context, context->uc_mcontext.gregs[REG_RIP]);
++  g_faults++;
++  if (recovery == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = recovery;
++}
++
++class Arm64HeavyInlineFarTest : public ::testing::Test {
++ protected:
++  static constexpr size_t kCalleeAt = 0x100;
++  static constexpr size_t kCallerAt = kPage + 0x40;
++
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = SegvHandler;
++    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    base_ = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(base_, MAP_FAILED);
++    static uint64_t next_ino = 0x7ca0000;
++    ino_ = next_ino++;
++    SetHeavyInlineLeafOverrideForTesting(1);
++    SetHeavyInlineFarOverrideForTesting(1);
++    HeavyTbiLazySetEnabledForTest(0);
++  }
++
++  void TearDown() override {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Unmapped(ToGuestAddr(base_), ToGuestAddr(base_) + 2 * kPage, &deps);
++    munmap(base_, 2 * kPage);
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    SetHeavyInlineLeafOverrideForTesting(-1);
++    SetHeavyInlineFarOverrideForTesting(-1);
++    HeavyTbiLazySetEnabledForTest(-1);
++  }
++
++  void RegisterCalleePageReadOnly() {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Mapped(ToGuestAddr(base_), ToGuestAddr(base_) + kPage, 0xFA3, ino_, /*read_only=*/true, &deps);
++  }
++
++  GuestAddr Callee() const { return ToGuestAddr(base_ + kCalleeAt); }
++  GuestAddr Caller() const { return ToGuestAddr(base_ + kCallerAt); }
++  GuestAddr End() const { return Caller() + 16; }
++
++  void Write(const std::vector<uint32_t>& callee) {
++    std::memcpy(base_ + kCalleeAt, callee.data(), callee.size() * 4);
++    const int64_t bl_off = (static_cast<int64_t>(Callee()) - static_cast<int64_t>(Caller() + 4)) / 4;
++    const uint32_t caller[] = {kAddX2X0X1, 0x94000000u | static_cast<uint32_t>(bl_off & 0x3ffffff), kAddX1X0Imm1, 0x14000002u};
++    std::memcpy(base_ + kCallerAt, caller, sizeof(caller));
++  }
++
++  // Compiles the caller region; returns the instruction count (0 when declined) and keeps the host code.
++  size_t Compile() {
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(Caller(), &mc, HeavyOptimizeParams{.end_pc = End()});
++    stop_ = stop;
++    if (!ok) return 0;
++    TranslationCache::GetInstance()->InvalidateGuestRange(Caller(), End() + 4);
++    host_ = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++    PendingChainSites().clear();
++    return num;
++  }
++
++  void Run(uint64_t x0, uint64_t x1, uint64_t x5, GuestAddr extra_stop = 0) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = 0;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = x1;
++    state_.cpu.x[5] = x5;
++    state_.cpu.x[30] = 0x1234;
++    state_.cpu.insn_addr = Caller();
++    g_faults = 0;
++    auto* cache = TranslationCache::GetInstance();
++    cache->SetStop(End());
++    if (extra_stop != 0) cache->SetStop(extra_stop);
++    berberis_RunGeneratedCode(&state_, host_);
++    if (extra_stop != 0) cache->TestingClearStop(extra_stop);
++    cache->TestingClearStop(End());
++  }
++
++  uint8_t* base_ = nullptr;
++  uint64_t ino_ = 0;
++  GuestAddr stop_ = 0;
++  HostCode host_ = nullptr;
++  ThreadState state_{};
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64HeavyInlineFarTest, InlinedOnReadOnlyPagesWithDependency) {
++  Write({kAddX0X0Imm10, kMovX3X30, kRet});
++  RegisterCalleePageReadOnly();
++  const size_t deps_before = GuestRoMap::Get().DepCount();
++  ASSERT_EQ(Compile(), 7u);  // add, bl, add, mov, ret, add, b
++  EXPECT_EQ(stop_, End());  // the far callee does not widen the range
++  EXPECT_GT(GuestRoMap::Get().DepCount(), deps_before);
++  Run(5, 7, 0);
++  EXPECT_EQ(state_.cpu.insn_addr, End());
++  EXPECT_EQ(state_.cpu.x[0], 15u);
++  EXPECT_EQ(state_.cpu.x[1], 16u);
++  EXPECT_EQ(state_.cpu.x[2], 12u);
++  EXPECT_EQ(state_.cpu.x[3], Caller() + 8);   // x30 read inside the callee
++  EXPECT_EQ(state_.cpu.x[30], Caller() + 8);
++  // The page leaves the read-only set: the region's range comes back as a dependency to invalidate.
++  std::vector<GuestRoMap::CodeRange> deps;
++  EXPECT_TRUE(GuestRoMap::Get().Unmapped(ToGuestAddr(base_), ToGuestAddr(base_) + kPage, &deps));
++  bool found = false;
++  for (const auto& range : deps) found |= range.first == Caller();
++  EXPECT_TRUE(found);
++}
++
++TEST_F(Arm64HeavyInlineFarTest, NotInlined) {
++  Write({kAddX0X0Imm10, kRet});
++  EXPECT_EQ(Compile(), 2u);  // not on read-only pages: the BL ends the region
++  RegisterCalleePageReadOnly();
++  SetHeavyInlineFarOverrideForTesting(0);
++  EXPECT_EQ(Compile(), 2u);
++  SetHeavyInlineFarOverrideForTesting(1);
++  EXPECT_EQ(Compile(), 6u);
++}
++
++TEST_F(Arm64HeavyInlineFarTest, FaultInsideCallee) {
++  Write({kAddX0X0Imm10, kLdrX4X5, kRet});
++  RegisterCalleePageReadOnly();
++  ASSERT_EQ(Compile(), 7u);
++  Run(5, 7, 0x10, Callee() + 4);  // x5 on the unmapped first page
++  EXPECT_EQ(g_faults, 1);
++  EXPECT_EQ(state_.cpu.insn_addr, Callee() + 4);
++  EXPECT_EQ(state_.cpu.x[0], 15u);
++  EXPECT_EQ(state_.cpu.x[2], 12u);
++  EXPECT_EQ(state_.cpu.x[30], Caller() + 8);
++}
++
++TEST_F(Arm64HeavyInlineFarTest, TaggedPointerMaskedInsideCallee) {
++  HeavyTbiLazySetEnabledForTest(1);
++  Write({kLdrX4X5, kRet});
++  RegisterCalleePageReadOnly();
++  ASSERT_EQ(Compile(), 6u);
++  static uint64_t value = 0x1122334455667788ull;
++  Run(5, 7, ToGuestAddr(&value) | (uint64_t{0x5a} << 56), Callee());
++  EXPECT_EQ(g_faults, 0);
++  EXPECT_EQ(state_.cpu.insn_addr, End());
++  EXPECT_EQ(state_.cpu.x[4], value);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+index 7ddcca7f..8aa7e9e5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+@@ -88,11 +88,16 @@ TEST(Arm64HeavyInlineLeaf, InlinesLeafAndCoversIt) {
+   auto [num_off, bytes_off] = Compile(code, 0, 5, 0);
+   EXPECT_EQ(num_off, 1u);  // the BL ends the region
+   EXPECT_EQ(bytes_off, 4u);
++  // ldr x2, [x1, x14, lsl #3]: bits 14:10 are 0b11110 (option, S), not a register: inlined.
++  static const uint32_t reg_offset[] = {Bl(0, 3), kAddX2, B(2, 5), 0xf86e7822, kRet};
++  EXPECT_EQ(Compile(reg_offset, 0, 5, 1).first, 5u);
+ }
+ 
+ TEST(Arm64HeavyInlineLeaf, NotInlined) {
+   static const uint32_t writes_x30[] = {Bl(0, 3), kAddX2, B(2, 6), kMovX30X1, kAddX9, kRet};
+   EXPECT_EQ(Compile(writes_x30, 0, 6, 1).first, 1u);
++  static const uint32_t ldp_x30[] = {Bl(0, 3), kAddX2, B(2, 5), 0xa9407be2, kRet};  // ldp x2, x30, [sp]
++  EXPECT_EQ(Compile(ldp_x30, 0, 5, 1).first, 1u);
+   static const uint32_t branches[] = {Bl(0, 3), kAddX2, B(2, 6), kCbzX3By8, kAddX9, kRet};
+   EXPECT_EQ(Compile(branches, 0, 6, 1).first, 1u);
+   // The callee lies below the region start (2).
+@@ -310,6 +315,10 @@ class Arm64HeavyInlineLeafFuzz : public ::testing::Test {
+     }
+     (void)stop;
+     *inlined = num > static_cast<size_t>(caller);
++    if (!*inlined) {
++      *desc = "not inlined:" + Words(code, n);  // the region would exit to the callee, which this harness does not run
++      return false;
++    }
+     auto* cache = TranslationCache::GetInstance();
+     cache->InvalidateGuestRange(start, end + 4);
+     HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 9520f330..9e73cd77 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -34,6 +34,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/config_globals.h"
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (r4-calls, inline far)
+ #include "berberis/base/heavy_phase_stats.h"  // apklayer patch (heavycost)
+ #include "berberis/base/tracing.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -156,12 +157,15 @@ static std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegionOnce(GuestAddr pc,
+                                                                    const HeavyOptimizeParams& params,
+                                                                    bool* out_has_in_region_backedge,
+                                                                    bool inline_leaf,
++                                                                   bool inline_far,
++                                                                   uint64_t ro_epoch,
+                                                                    bool* retry) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+   HeavyOptimizerFrontend frontend(&machine_ir, pc);
+   frontend.set_shadow_calls(params.shadow_calls);  // apklayer patch (heavyshadow)
+   frontend.set_inline_leaf(inline_leaf, params.inline_end_pc);  // apklayer patch (r4-calls)
++  frontend.set_inline_far(inline_far, params.far_callee_ok);  // apklayer patch (r4-calls, inline far)
+   frontend.set_region_end_pc(params.end_pc);  // apklayer patch (heavy atomics)
+   frontend.set_nzcv_dead(HeavyNzcvDeadEnabled() && params.end_pc != GetGuestAddrRangeEnd());  // apklayer patch (heavy nzcv-dead)
+   SemanticsPlayer sem_player(&frontend);
+@@ -202,6 +206,13 @@ static std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegionOnce(GuestAddr pc,
+   // The region itself still ends at the pc Finalize got; a discarded bail reports that pc (its caller reads the bail word there).
+   const GuestAddr bail_pc = stop_pc;
+   stop_pc = std::max(stop_pc, frontend.inline_cover_end());
++  // apklayer patch (r4-calls, inline far): the region's guest range depends on the read-only pages of its far callees. Registered before the
++  // backend runs (the frontend read everything it reads): a page that leaves the read-only set from here on invalidates the range, which
++  // also kills this translation in flight. Fails when a page left it since `ro_epoch`: translate again without far callees.
++  if (!frontend.ro_pages().empty() && !GuestRoMap::Get().CommitDeps(ro_epoch, pc, stop_pc, frontend.ro_pages())) {
++    *retry = true;
++    return {pc, false, 0};
++  }
+ 
+   if (IsConfigFlagSet(kVerboseTranslation) || IsConfigFlagSet(kPrintTranslatedAddrs)) {
+     // Trace only after all the potential failure points.
+@@ -237,11 +248,14 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+                                                         bool* out_has_in_region_backedge) {
+   // apklayer patch (r4-calls): leaf-call inlining only with a real end_pc bound (the callee scan reads guest words up to it).
+   const bool inline_leaf = HeavyInlineLeafEnabled() && params.end_pc != GetGuestAddrRangeEnd();
++  const bool inline_far = inline_leaf && HeavyInlineFarEnabled();  // apklayer patch (r4-calls, inline far)
++  const uint64_t ro_epoch = GuestRoMap::Get().Epoch();  // before the first guest byte is read
+   bool retry = false;
+-  auto result = HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, inline_leaf, &retry);
++  auto result =
++      HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, inline_leaf, inline_far, ro_epoch, &retry);
+   if (retry) {
+     retry = false;
+-    result = HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, false, &retry);
++    result = HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, false, false, ro_epoch, &retry);
+   }
+   return result;
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 24081736..b0b568e7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -31,6 +31,10 @@ namespace berberis {
+ // (property berberis.heavy_inline_leaf=off). SetHeavyInlineLeafOverrideForTesting: -1 = setting, 0 = off, 1 = on.
+ [[nodiscard]] bool HeavyInlineLeafEnabled();
+ void SetHeavyInlineLeafOverrideForTesting(int value);
++// apklayer patch (r4-calls, inline far): with leaf inlining on, also leaf callees outside the region's range whose bytes lie on read-only file
++// pages (GuestRoMap; their pages become dependencies of the region). ON unless BERBERIS_HEAVY_INLINE_FAR=off (berberis.heavy_inline_far=off).
++[[nodiscard]] bool HeavyInlineFarEnabled();
++void SetHeavyInlineFarOverrideForTesting(int value);
+ 
+ struct HeavyOptimizeParams {
+   // Regions longer than ~200 insns are rare and the LivenessAnalyzer's memory
+@@ -54,6 +58,9 @@ struct HeavyOptimizeParams {
+   // apklayer patch (r4-calls): when set, a pc after the start for which it returns true ends the region (an exit to it): the translation-cache
+   // stops (ExecuteGuest returns there) must not be translated through once a region captures a loop across calls.
+   bool (*stop_at)(GuestAddr pc) = nullptr;
++  // apklayer patch (r4-calls, inline far): when set, a far leaf callee is inlined only if it returns true (MakeHeavyParams: the callee pc is
++  // not wrapped by a host function). The heavy optimizer library cannot see the translation cache itself.
++  bool (*far_callee_ok)(GuestAddr target) = nullptr;
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+index 6ec2ea9d..d779bbb3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+@@ -42,6 +42,7 @@
+ #include <cstdio>
+ #include <vector>
+ 
++#include "berberis/base/guest_ro_map.h"  // apklayer patch (r4-calls)
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -293,6 +294,63 @@ TEST(DigitalisBench, Branch) {
+ TEST(DigitalisBench, Call) {
+   RunKernel({"call", kCall, std::size(kCall), 6u * 4u, 3'000'000, 14});
+ }
++// apklayer patch (r4-calls): call/return to a FAR leaf (below the loop region, on a page registered as a read-only file page, as an il2cpp
++// callee is): page 0 holds leaf={add x9,#1; ret} at +0x100, page 1 the loop [bl leaf x4; subs; b.ne; <stop>]. Lite inlines such a callee only
++// with BERBERIS_LITE_INLINE_FAR=on, heavy with BERBERIS_HEAVY_INLINE_FAR (on). guest insns/iter = 14.
++double TimeCallFarOnce(uint64_t iters) {
++  constexpr size_t kPage = 4096;
++  alignas(4096) static uint32_t pages[2 * kPage / 4];
++  static bool registered = false;
++  GuestAddr base = ToGuestAddr(pages);
++  GuestAddr leaf = base + 0x100;
++  GuestAddr loop = base + kPage;
++  auto* cache = TranslationCache::GetInstance();
++  cache->InvalidateGuestRange(base, base + 2 * kPage);
++  std::fill(std::begin(pages), std::end(pages), 0u);
++  pages[0x100 / 4] = 0x91000529;  // add x9, x9, #1
++  pages[0x100 / 4 + 1] = 0xd65f03c0;
++  uint32_t* l = pages + kPage / 4;
++  for (int i = 0; i < 4; i++) {
++    l[i] = 0x94000000u | (static_cast<uint32_t>((static_cast<int64_t>(leaf) - static_cast<int64_t>(loop + 4 * i)) / 4) & 0x3ffffffu);
++  }
++  l[4] = 0xf1000400;  // subs x0, x0, #1
++  l[5] = 0x54ffff61;  // b.ne loop
++  if (!registered) {
++    std::vector<GuestRoMap::CodeRange> deps;
++    GuestRoMap::Get().Mapped(base, base + kPage, 0xFA4, 0xca11fa4, /*read_only=*/true, &deps);
++    registered = true;
++  }
++  GuestMapShadow::GetInstance()->SetExecutable(base, 2 * kPage);
++  GuestThread* thread = GetCurrentGuestThread();
++  auto& cpu = thread->state()->cpu;
++  GuestAddr stop = loop + 6 * 4;
++  cpu.insn_addr = loop;
++  cpu.x[0] = 1;
++  cache->SetStop(stop);
++  ExecuteGuest(thread->state());
++  cpu.insn_addr = loop;
++  cpu.x[0] = iters;
++  struct timespec t0, t1;
++  clock_gettime(CLOCK_MONOTONIC, &t0);
++  ExecuteGuest(thread->state());
++  clock_gettime(CLOCK_MONOTONIC, &t1);
++  cache->TestingClearStop(stop);
++  GuestMapShadow::GetInstance()->ClearExecutable(base, 2 * kPage);
++  return (t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec);
++}
++
++TEST(DigitalisBench, CallFar) {
++  InitBerberis();
++  constexpr int kRuns = 5;
++  constexpr uint64_t kIters = 3'000'000;
++  std::vector<double> ns;
++  for (int i = 0; i < kRuns; ++i) ns.push_back(TimeCallFarOnce(kIters));
++  std::sort(ns.begin(), ns.end());
++  std::printf("BENCH %-8s: %10.0f ns / %9lu insns = %8.1f Mips (median of %d)\n", "callfar", ns[kRuns / 2],
++              static_cast<unsigned long>(kIters * 14), kIters * 14 / (ns[kRuns / 2] / 1e9) / 1e6, kRuns);
++  std::fflush(stdout);
++}
++
+ TEST(DigitalisBench, Neon) {
+   RunKernel({"neon", kNeon, std::size(kNeon), std::size(kNeon) * 4u, 3'000'000, 10});
+ }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 85a8da42..06733965 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -473,6 +473,7 @@ static HeavyOptimizeParams MakeHeavyParams(GuestAddr pc) {
+   if (HeavyInlineLeafEnabled()) {  // apklayer patch (r4-calls): an inlined leaf callee may lie past the function end; stops end the region
+     if (params.end_pc < exec_end) params.inline_end_pc = exec_end;
+     params.stop_at = [](GuestAddr stop_pc) { return TranslationCache::GetInstance()->GetHostCode(stop_pc) == kEntryStop; };
++    params.far_callee_ok = [](GuestAddr target) { return !TranslationCache::GetInstance()->IsHostFunctionWrapped(target); };
+   }
+   params.skip_codegen_on_bail = skip_codegen;
+   params.no_ir_check = no_ir_check;
+-- 
+2.34.1
+

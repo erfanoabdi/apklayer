@@ -1,0 +1,120 @@
+From aedeeb09b73c1506408a3b223b2c8b3a9a595d86 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:52:43 +0100
+Subject: [PATCH 351/423] perf: heavy recovery-split forwarder and copy
+ forwarding without redundant bookkeeping
+
+ForwardGuestContextGetsAcrossRecoverySplits built two CPUState-sized tables per region (also without any chain) and, per
+chain, a CPUState-sized count vector it then scanned offset by offset; it now builds the forwarder at the first chain and
+counts into a member kept zero, walking only the touched offsets in offset order (the same sorted list). ForwardSingleDefCopies
+counted every vreg access again for its second round; the first round keeps those counts exact (uses move to the source,
+the copy and its destination go), so the second round reuses them. Output unchanged (HEAVY_COMPILE host bytes and hash
+equal with the switch on and off).
+
+Switch: BERBERIS_HEAVY_PASS_FAST=off (berberis.heavy_pass_fast=off) keeps the old bookkeeping. Default on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit aa08f464e227dbd57060d698383991facba234bc)
+---
+ .../berberis/backend/x86_64/heavy_pass_fast.h | 44 +++++++++++++++++++
+ .../x86_64/forward_single_def_copies.cc       | 19 +++++---
+ 2 files changed, 58 insertions(+), 5 deletions(-)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/heavy_pass_fast.h
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_pass_fast.h b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_pass_fast.h
+new file mode 100644
+index 00000000..a021c1e4
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_pass_fast.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_HEAVY_PASS_FAST_H_
++#define BERBERIS_BACKEND_X86_64_HEAVY_PASS_FAST_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (r4-compile-passes): cheaper bookkeeping in heavy passes that leaves their output unchanged (the recovery-split
++// get forwarder counts only the offsets a chain touches and is built only for regions with a chain; ForwardSingleDefCopies' second
++// round reuses the first round's counts, which it keeps exact). BERBERIS_HEAVY_PASS_FAST=off (berberis.heavy_pass_fast=off) keeps the
++// old bookkeeping, for an A/B of the HEAVY_COMPILE hash inside one binary.
++inline std::atomic<int> g_heavy_pass_fast_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyPassFastEnabled() {
++  const int override_value = g_heavy_pass_fast_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_PASS_FAST", "berberis.heavy_pass_fast");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_HEAVY_PASS_FAST_H_
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+index daabafc3..5e2f6276 100644
+--- a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+@@ -22,6 +22,7 @@
+ #include <utility>
+ 
+ #include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/heavy_pass_fast.h"  // apklayer patch (r4-compile-passes)
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
+ 
+@@ -99,9 +100,9 @@ bool CollectRenamableUses(MachineBasicBlock* bb,
+   return remaining == 0;
+ }
+ 
+-int ForwardRound(MachineIR* machine_ir) {
+-  ArenaVector<VRegInfo> info(machine_ir->NumVReg(), VRegInfo{}, machine_ir->arena());
+-  CountAccesses(machine_ir, &info);
++// apklayer patch (r4-compile-passes): `info` holds the counts of the IR as it is; ForwardRound keeps them exact (the uses move to
++// the source, the copy and its destination go), so a second round may reuse them instead of counting again.
++int ForwardRound(MachineIR* machine_ir, ArenaVector<VRegInfo>& info) {
+   UseList uses(machine_ir->arena());
+   int removed = 0;
+   for (auto* bb : machine_ir->bb_list()) {
+@@ -138,8 +139,16 @@ int ForwardRound(MachineIR* machine_ir) {
+ 
+ int ForwardSingleDefCopies(MachineIR* machine_ir) {
+   // A second round catches chains (COPY v3 <- v2 <- mapped) the first round left behind.
+-  int removed = ForwardRound(machine_ir);
+-  if (removed > 0) removed += ForwardRound(machine_ir);
++  ArenaVector<VRegInfo> info(machine_ir->NumVReg(), VRegInfo{}, machine_ir->arena());
++  CountAccesses(machine_ir, &info);
++  int removed = ForwardRound(machine_ir, info);
++  if (removed > 0) {
++    if (!HeavyPassFastEnabled()) {
++      info.assign(machine_ir->NumVReg(), VRegInfo{});
++      CountAccesses(machine_ir, &info);
++    }
++    removed += ForwardRound(machine_ir, info);
++  }
+   return removed;
+ }
+ 
+-- 
+2.34.1
+

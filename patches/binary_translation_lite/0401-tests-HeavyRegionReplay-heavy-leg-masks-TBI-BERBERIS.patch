@@ -1,0 +1,31 @@
+From 9d16ae2bcc2f62fb714afbd04e9f27448ceb7747 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:03:38 +0000
+Subject: [PATCH 401/423] tests: HeavyRegionReplay: heavy leg masks TBI
+ (BERBERIS_HEAVY_TBI_LAZY=off unless set): the harness has no lazy-TBI fault
+ path
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit feaeecbc945a44b7a8b97f482691cd554bbe80c8)
+---
+ .../heavy_optimizer/arm64/heavy_region_replay_tests.cc        | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index 3edc18c6..bb89ec3d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -79,6 +79,10 @@ namespace {
+ // Before the first heavy translation: code_gen.cc reads BERBERIS_HEAVY_SKIP once; the ARM64 default ("loop,local", 0081) would hide the bug.
+ // overwrite=0: a value given by the caller wins (to replay with other passes off).
+ const int g_env_init = (setenv("BERBERIS_HEAVY_SKIP", "", 0), 0);
++// apklayer patch (r4-replay-corpus): lazy TBI (0227) leaves a tagged base unmasked and relies on the runtime fault path (#GP -> table ->
++// retranslate), which this harness does not have: the heavy leg died of SIGSEGV on every tagged pointer (libc MTE code). Mask as before
++// lazy TBI unless BERBERIS_HEAVY_TBI_LAZY is set by the caller.
++const int g_env_init_tbi = (setenv("BERBERIS_HEAVY_TBI_LAZY", "off", 0), 0);
+ 
+ constexpr uint16_t kNZCVMask = kFlagsNZCVMask;
+ constexpr size_t kMemBytes = 65536;
+-- 
+2.34.1
+

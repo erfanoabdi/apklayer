@@ -236,3 +236,94 @@ Leads for a later patch (not applied):
   k-branch (1.33-1.59 -> 1.06 ns).
 - A default-off patch that keeps NZCV in a register across loops (the loop pass never maps the flags slot) is in the lead's scratchpad
   (`nzcv-loop-patch`), not applied.
+
+## 0342 on: heavy tier round 4 (2026-12-12/13), two-gear the default
+
+Round 4: 20 agents, one topic each, each on its own clone of the round-3 tree (`c11c5246`), four builds at most through one queue on the
+build server, timing on the lead's PC (Ryzen 5 5600, Zen 3) and mp100. Their 78 commits were applied with `git cherry-pick -x` in the order
+of this list. Conflicts were resolved by hand where two agents touched the same code:
+- 0349 and 0343 both rewrote LivenessAnalyzer: both are kept (0349's sparse analyzer, 0343's word scan for its fallback).
+- 0351 and 0346 made the same forwarder change: 0346's is kept.
+- 0358 (cross-block copy forwarding) edits live sets, so 0351's reuse of the access counts is off while it is on (the counts are taken
+  again before each round).
+- 0393's fixed-register guard is combined with 0358's cross-block forwarding.
+- 0392 and 0399 fixed the same read-flags copy-chain bug: 0399's switch (`BERBERIS_HEAVY_RFLAGS_CHAIN`) is the one.
+- 0387 and 0397 fixed the same interpreter fixed-point conversions: 0387's code (also XZR, one rounding) with 0397's tests.
+- 0398 is 0362's vector UCVTF again: 0362's code, 0398's test under `BERBERIS_HEAVY_NEON_OPS`.
+- 0391 made decline tests out of frontend tests whose instructions 0362 now translates exactly: those keep 0362's value checks, and
+  `FrecpsFrsqrtsVector` expects translation while `NEON_RECIP` is on.
+
+Two patches were made while testing:
+- 0422: removes the device CPU profiles (`berberis.cpuinfo`, 0020/0021/0086): the owner removed every Pixel identity from apklayer the same day.
+- 0424: the guest CPU is a Cortex-A76 r4p1 in /proc/cpuinfo and MIDR_EL1 alike (owner). Before, /proc/cpuinfo said A55 and MIDR_EL1 said A53.
+- 0423: fixes 0379 with 0415. The loop-head flush lowered a parked cell, and after 2^31 iterations such a loop would have left at every back
+  edge. `SettleUncount.ParkedRegionStopsCounting` caught it.
+
+Built `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`; final tree `270548b0` (0424), library 4759504 bytes, sha256 `be08d12b`.
+
+Checks:
+- Host suite (4929 tests): 43 failed. That is 42 baseline entries plus `HotCycleIsOneLoop` (known since 0308); 23 old baseline entries now
+  pass (0391's decline tests, 0362).
+- Fault matrix (`~/r4/matrix.sh`, with the new suites `Arm64HeavyRegionFuzz`, `Arm64HeavyFaultSimdFuzz`, `Arm64HeavyAsyncSignal`,
+  `Arm64HeavyInlineLeafFuzz`, `Arm64HeavyInlineFarTest`, `Arm64HeavyJumpTableTest`, `Arm64HeavyNeonExact`, `Arm64HeavyNzcvLoopRun`, `HeavyFp`),
+  run three ways: all on, every round-4 switch off, and the four opt-ins on. In each, only `LoopRegionsSimdWide` and `FpSimdFiniteSweep` fail
+  (baseline); replay is 0 divergent of 5076; fault fuzz is 0 diverged.
+- Every agent also ran the matrix with its own switches on and off, and the suite, on its own build.
+- Not run in any app.
+
+DigitalisBench two-gear, lead's PC (`~/r4-bench/bench.sh`, test binary i2 = this series without 0422/0423, medians of 3, Mips; compile over
+the icu corpus on cpu 5):
+
+| configuration | int | branch | call | neon | fp | mem | heavy bytes | compile |
+|---|---|---|---|---|---|---|---|---|
+| round 4 default | **13128** | 14303 | **15280** | **9560** | **2593** | 14203 | **1224770** | 207 ms |
+| every round-4 switch off (= round 3) | 12009 | 13068 | 11046 | 9483 | 2257 | 12239 | 1714263 | 199 ms |
+| lite only | 11563 | 14518 | 11132 | 3163 | 2010 | 14749 | - | - |
+| + `HEAVY_JCC_RELAX=on` | 13206 | 14307 | 15355 | 9568 | 2593 | 14260 | 1195482 | 212 ms |
+| + `HEAVY_LOOP_HEAD_MOD64=16` | 13170 | 14326 | 15309 | 9557 | 2595 | 14426 | 1229914 | 207 ms |
+
+Two-gear against lite only: int +14 %, call +37 %, neon 3x, fp +29 %, branch -1.5 %, mem -3.7 %. Round 3 was -11 % on branch and -22 % on mem.
+
+Compile times are only comparable within one binary. 0342 found that every earlier compile number was about 3x too high:
+- Soong builds the host gtest libraries with -O0, and lld kept their copies of the shared templates. So the compile bench ran -O0 code
+  (round 3's 768 ms is 244 ms with the link fixed).
+- `libberberis_arm64.so` was never affected.
+
+The compile passes of 0343-0351 take it from 244 to about 190 ms (same bytes). The default compile above includes the code that 0362
+(NEON), 0372/0373 (inlining) and 0412 (csel-fuse) now generate.
+
+| patch | change | switch (old behaviour) |
+|---|---|---|
+| 0342 | tests: the test binary links the translator libraries before the -O0 unit-test libraries (compile bench 771 -> 244 ms, same bytes) | - |
+| 0343-0348 | compile-ir: liveness bit sets in 64-bit words with a reused scratch set; RenameVRegs (block, vreg) map as a hash table; the recovery-split forwarder made on demand; worklist membership by block id; the PLT probe of a host call remembered per thread (lite 0164). -21 % compile, same code | `BERBERIS_HEAVY_COMPILE_DS=off` (the bit sets have no switch) |
+| 0349-0351 | compile-passes: sparse liveness (upward-exposed vregs only), context liveness on per-block gen/kill, forwarder and copy forwarding without redundant bookkeeping. -25 % compile, same code | `BERBERIS_HEAVY_SPARSE_LIVENESS=off`, `BERBERIS_HEAVY_PASS_FAST=off` |
+| 0352-0356 | code-size: direct recovery points (fault handler sets rax = pc from lite's r9 table), one store-only recovery block per distinct body + a shared tail (recovery code 468693 -> 48450 bytes, heavy code -25 %); an IC site tests the pending signals once; heavy size statistics (`BERBERIS_HEAVY_SIZE_STATS=1`); branch relaxation, opt-in | `BERBERIS_HEAVY_DIRECT_RECOVERY=off`, `BERBERIS_HEAVY_IC_SIGNAL_ONCE=off`; `BERBERIS_HEAVY_JCC_RELAX=on` (off by default) |
+| 0357-0358 | mem-ops: the signed offset of LDP/STP is the access displacement (22 % of icu's accesses); copy forwarding across block ends (recovery splits). mem +14 % | `BERBERIS_HEAVY_PAIR_FOLD=off`, `BERBERIS_HEAVY_COPY_FWD_XBLOCK=off` |
+| 0359 | boundary: full vector values forwarded across recovery splits (jxl regions -5 %) | `BERBERIS_HEAVY_FWD_VEC=off` |
+| 0360-0361 | fp: upper-bit clearing of scalar FP operands known clean is elided (`ElideFpUpperZeroing`); scalar FMAX/FMIN(NM) fast path when no operand is a NaN. fp +14 % | `BERBERIS_HEAVY_FP_ZEXT=off`, `BERBERIS_HEAVY_FP_MINMAX=off` |
+| 0362-0366 | neon: FRECPS/FRSQRTS, FRECPE/FRSQRTE (FP32), UCVTF, FMAXP/FMINP, FMLS (vector) and FP16 FCVTL/FCVTN in lite's exact recipes instead of a bail (libunity regions translated whole: 336 -> 1946 of 1994; 35k-case test vs the interpreter) | `BERBERIS_HEAVY_NEON_RECIP=off`, `BERBERIS_HEAVY_NEON_OPS=off` |
+| 0367-0369 | nzcv-loop: the NZCV slot may be mapped across in-region loops, opt-in (stored at every loop exit); a 16-bit NZCV get is not folded into a wider memory operand (store-forwarding stall) | `BERBERIS_HEAVY_NZCV_LOOP=on` (off by default); `BERBERIS_HEAVY_NARROW_NOFOLD=off` |
+| 0370-0371 | indirect: a switch's jump-table BR dispatches inside the region (table read at compile time, exact pc compare per case, a miss takes the IC); Switch/Vcall bench kernels | `BERBERIS_HEAVY_JUMP_TABLE=off` |
+| 0372-0375 | calls: short leaf callees of BL (at most 24 insns, straight-line, RET x30) inlined in heavy regions, far ones too on read-only file pages (GuestRoMap); the gear-up predictor no longer skips such regions. call +37 % over lite, callfar 1002 -> 13469 | `BERBERIS_HEAVY_INLINE_LEAF=off`, `BERBERIS_HEAVY_INLINE_FAR=off` |
+| 0376-0378 | region-form: region formation follows a forward B, opt-in (compile +21 %, no run-time gain); CallLoop bench kernel | `BERBERIS_HEAVY_FOLLOW_B=on` (off by default) |
+| 0379-0380 | ctr-cost: the first tier's loop counter in ThreadState (rbp-relative, renamed by Zen 2-4) instead of `dec [rip+cell]` (not renamed by Zen 4: 1.65 vs 0.53 ns per iteration), flushed at the next loop head | `BERBERIS_LITE_LOOP_COUNT_LOCAL=off` |
+| 0381-0382 | switch-latency: after a publish the old lite counter is set to trip so the running loop leaves at its next back edge; a queued region is re-armed for 32 thresholds; gear-up timeline diagnostic | `BERBERIS_HEAVY_PUBLISH_KICK=off`, `BERBERIS_HEAVY_PENDING_REARM=1`; `BERBERIS_BG_TIMELINE=on` |
+| 0383-0386 | gearup-policy: straight-line regions need 2000 executions, straight ones under 20 insns settle on lite (heavy compiles -44 %, worker CPU -21 % on GameLikeBench, main thread unchanged) | `BERBERIS_HEAVY_POLICY4=off` |
+| 0387-0394 | fuzz-correct: interpreter fixed-point conversions per the ARM ARM; heavy DUP (general) element size; `Arm64HeavyRegionFuzz`; `BERBERIS_HEAVY_DUMP_IR`; decline tests; fixes: read-flags copy chain (wrong guest NZCV), copy forwarding of fixed-register defs (allocator abort), XMM spills and reloads whole (garbage in V registers) | `BERBERIS_HEAVY_CFWD_FIXED=off`, `BERBERIS_HEAVY_SPILL_WIDE=off` |
+| 0395-0404 | replay-corpus: replay harness (interpreter leg in its own process, TBI, NaN-sign class, in-region exits); fixes: scalar UCVTF rounds once, read-flags copy chain (this switch) | `BERBERIS_HEAVY_UCVTF_S_EXACT=off`, `BERBERIS_HEAVY_RFLAGS_CHAIN=off` |
+| 0405-0410 | fault-simd: LSE CMPXCHG-loop atomics recover a fault of their first load; LDADD/SWP/CAS/CASP keep their recovery through LowerSSAInstructions; SIMD/pair/structure/atomic/writeback fault fuzz; async signal in a heavy loop | - |
+| 0411-0414 | int-call: copied adds of carried registers become LEA; CSEL/CSINC/CSINV/CSNEG after a setter CMOV on the host flags (csel-fuse, with its fix 0413); no MOVL before 32-bit ops; NZCV scan of 24 insns at a taken target | `BERBERIS_HEAVY_LEA_COPIES=off`, `BERBERIS_HEAVY_CSEL_FUSE=off`, `BERBERIS_HEAVY_W_NOMOVL=off`, `BERBERIS_HEAVY_NZCV_TARGET24=off` |
+| 0415-0418 | settle-lite: a parked first-tier region stops counting (its counter sites jump over themselves; `test` form where the 2 bytes straddle an 8-byte word); `BERBERIS_TIERING_FORCE_SETTLE=on` diagnostic | `BERBERIS_HEAVY_SETTLE_UNCOUNT=off` (`=test`: test form only) |
+| 0419-0421 | loop-layout: the in-loop arm of a B.cond that falls out of the loop is pulled up, one taken jump less per iteration; loop heads at a chosen 64-byte offset, opt-in; `BERBERIS_CALIB_CODE_OUT` | `BERBERIS_HEAVY_LOOP_FALLTHROUGH=off`; `BERBERIS_HEAVY_LOOP_HEAD_MOD64=<n>` (unset by default) |
+| 0422 | no device CPU profile: /proc/cpuinfo lists the instance's online CPUs (one block each); `berberis.cpuinfo` no longer read | - |
+| 0423 | fix of 0379 with 0415: the loop-head flush skips a parked cell (>= 2^30) | - |
+| 0424 | guest CPU: every /proc/cpuinfo core is a Cortex-A76 r4p1 (0x41/0x4/0xd0b/1), MIDR_EL1 0x414FD0B1 in the interpreter and lite (was A55 in cpuinfo, A53 in MIDR) | - |
+
+Known and open:
+- Heavy FADD/FSUB/FMUL/FMADD give x86's negative default NaN on invalid operands (Arm: positive). Only FDIV/FSQRT are fixed, and the fuzzers compare NaNs leniently.
+- With two NaN inputs, FADD/FMUL return the second operand's payload.
+- FP16 FMAXNM/FMINNM with a signalling NaN; BFDOT/BFMMLA 1 ulp.
+- `FP_ZEXT` is 4 % slower on the EPYC (Zen 4) fp loop, 13 % faster on Zen 3.
+- The opt-ins need a game A/B: `NZCV_LOOP` (the old Unity blank-frame report has no known cause), `FOLLOW_B`, `JCC_RELAX`, `LOOP_HEAD_MOD64`.
+- `BERBERIS_LITE_PATCH_IC=4` gives Vcall +7 % (code size in games unmeasured).
+- The cost model re-translates every non-loop heavy region with lite.

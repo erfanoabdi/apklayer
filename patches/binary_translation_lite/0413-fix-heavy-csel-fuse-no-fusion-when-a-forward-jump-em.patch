@@ -1,0 +1,111 @@
+From 0cef147ef319a9126cb753988d84a9d406ce105e Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 03:15:59 +0000
+Subject: [PATCH 413/423] fix: heavy csel-fuse: no fusion when a forward jump
+ emitted earlier lands in the select or its gap
+
+b1 fused such selects and turned the jump into a region exit (FlagSettersAndConsumersRegion and TakenTargetReaderKeepsStore saw the
+early exit). A forward jump already emitted targets a guest instruction whose code starts after the last NZCV store of the block: the
+select keeps the TEST of the stored NZCV word there and the jump stays in the region. A later (backward) jump into a fused select
+still exits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9095d2b065f25727260a24a80b32c18175d0c335)
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 40 ++++++++++++++++++-
+ .../heavy_optimizer/arm64/frontend.h          |  7 +++-
+ 2 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index fce22f9f..96f0ef43 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -252,6 +252,9 @@ void HeavyOptimizerFrontend::GenJump(GuestAddr target, GuestAddr link_pc) {
+     builder_.Gen<Jump>(target, kind, link_pc);
+     return;
+   }
++  if (target > GetInsnAddr()) {
++    forward_jump_targets_.push_back(target);  // apklayer patch (r4-int-call): csel-fuse
++  }
+   builder_.Gen<Jump>(target, kind);
+ }
+ 
+@@ -1487,7 +1490,10 @@ HeavyOptimizerFrontend::Register HeavyOptimizerFrontend::FusedConditionalSelect(
+       false_val = lea_plus_one(std::get<0>(GenInPlace<x86_64::NotqReg>(Copy(src2))));
+       break;
+   }
+-  std::optional<NZCVStoreTail> tail = TakeNZCVStoreTail(cond);
++  std::optional<NZCVStoreTail> tail;
++  if (!ForwardJumpLandsInNZCVTail()) {
++    tail = TakeNZCVStoreTail(cond);
++  }
+   Register host_flags;
+   x86_64::Assembler::Condition taken;
+   if (tail) {
+@@ -1510,6 +1516,38 @@ HeavyOptimizerFrontend::Register HeavyOptimizerFrontend::FusedConditionalSelect(
+   return false_val;
+ }
+ 
++// apklayer patch (r4-int-call): csel-fuse. Whether a forward jump emitted earlier targets a guest instruction whose code starts in the
++// current block at or after its last NZCV store (the store and the gap after it, where TakeNZCVStoreTail would look): such a jump
++// would reach a fused CMOV without its setter's host flags.
++bool HeavyOptimizerFrontend::ForwardJumpLandsInNZCVTail() const {
++  MachineBasicBlock* bb = builder_.bb();
++  MachineInsnList& insns = bb->insn_list();
++  MachineInsnList::iterator store_it = insns.end();
++  for (auto it = insns.end(); it != insns.begin();) {
++    --it;
++    if (IsNZCVStore(*it)) {
++      store_it = it;
++      break;
++    }
++  }
++  if (store_it == insns.end()) {
++    return false;
++  }
++  for (GuestAddr target : forward_jump_targets_) {
++    auto map_it = branch_targets_.find(target);
++    if (target > GetInsnAddr() || map_it == branch_targets_.end() || map_it->second.first != bb ||
++        !map_it->second.second.has_value()) {
++      continue;
++    }
++    for (auto it = store_it; it != insns.end(); ++it) {
++      if (it == map_it->second.second.value()) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ // UDIV Xd/Wd, Xn/Wn, Xm/Wm. ARM division never traps: if the divisor is 0 the
+ // result is 0. x86 DIV #DE-faults on a zero divisor, so guard it with a branch.
+ // Mirrors lite_translator.h::DataProc2Src kUdiv. The dividend goes into RAX and
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 67164e2b..3080db66 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -296,7 +296,8 @@ class HeavyOptimizerFrontend {
+         is_uncond_branch_(false),
+         branch_targets_(machine_ir->arena()),
+         fused_cond_branches_(machine_ir->arena()),
+-        fused_csels_(machine_ir->arena()) {
++        fused_csels_(machine_ir->arena()),
++        forward_jump_targets_(machine_ir->arena()) {
+     region_start_pc_ = pc;  // apklayer patch (heavy nzcv-dead)
+     StartRegion();
+   }
+@@ -1545,6 +1546,10 @@ class HeavyOptimizerFrontend {
+   // apklayer patch (r4-int-call): [gap_begin, select pc] of every select fused with its setter's host flags (HeavyCselFuseEnabled); an
+   // in-region jump into one of these ranges becomes a region exit (AddFusedCondBranchEntries).
+   ArenaVector<std::pair<GuestAddr, GuestAddr>> fused_csels_;
++  // apklayer patch (r4-int-call): the targets of the forward in-region jumps emitted so far (GenJump); a select one of them lands in or
++  // just before is not fused (the jump would otherwise have to leave the region).
++  ArenaVector<GuestAddr> forward_jump_targets_;
++  [[nodiscard]] bool ForwardJumpLandsInNZCVTail() const;
+ 
+   template <typename... T>
+   static constexpr void UNUSED_ARGS(const T&...) {}
+-- 
+2.34.1
+

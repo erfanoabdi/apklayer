@@ -1,0 +1,87 @@
+From 0564243189b9daba6833ee6fbaddbea6d0f873e2 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 13 Dec 2026 04:12:50 +0100
+Subject: [PATCH 418/423] perf: first tier: uncount with the jump form by
+ default
+
+A/B in one binary (b3), Digitalis with every trip settled in place
+(BERBERIS_TIERING_FORCE_SETTLE=on, BERBERIS_SETTLE_INPLACE=on), Mips:
+EPYC 9454P: jmp call 10403 mem 11116 branch 10373; test 8113 / 9387 /
+10956; off 8293 / 6410 / 7855. Ryzen 5 5600: jmp call 12380 int 11378;
+test 11716 / 10823; off 12286 / 10816; mem and branch equal. The test form
+loses call on both, so the jump is the default and test the fallback for
+a site whose two bytes cross an aligned 8-byte word.
+
+Switch: BERBERIS_HEAVY_SETTLE_UNCOUNT=off (old behaviour), =test (test form
+only).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2f0f7b9e0aefc2ab1db463296393b2441c3589d0)
+---
+ runtime_primitives/counter_uncount.cc             | 15 ++++++++-------
+ .../berberis/runtime_primitives/counter_uncount.h | 11 ++++++-----
+ 2 files changed, 14 insertions(+), 12 deletions(-)
+
+diff --git a/runtime_primitives/counter_uncount.cc b/runtime_primitives/counter_uncount.cc
+index 22d01fbc..c7277d36 100644
+--- a/runtime_primitives/counter_uncount.cc
++++ b/runtime_primitives/counter_uncount.cc
+@@ -29,12 +29,14 @@ namespace {
+ 
+ std::atomic<int> g_override{-1};
+ 
+-// BERBERIS_HEAVY_SETTLE_UNCOUNT=jmp: the first version's form (jmp short over dec + js; 2 bytes, refused when they cross an aligned 8-byte
+-// word, then the test form). Anything else but off: the test form.
++// apklayer patch (r4-settle-lite): the form of a patched site. Default (on): `jmp short` over dec + js (2 bytes; where they cross an aligned
++// 8-byte word, the test form). BERBERIS_HEAVY_SETTLE_UNCOUNT=test: always the test form. Measured, settled in place, Mips: EPYC 9454P (server)
++// jmp call 10403 mem 11116 branch 10373, test 8113 / 9387 / 10956, off 8293 / 6410 / 7855; Ryzen 5 5600 jmp call 12380 int 11378, test
++// 11716 / 10823, off 12286 / 10816 (mem and branch equal there).
+ bool JumpForm() {
+   static const bool jmp = []() {
+     ConfigStr config("BERBERIS_HEAVY_SETTLE_UNCOUNT", "berberis.heavy_settle_uncount");
+-    return config.get() != nullptr && strcmp(config.get(), "jmp") == 0;
++    return !(config.get() != nullptr && strcmp(config.get(), "test") == 0);
+   }();
+   return jmp;
+ }
+@@ -98,10 +100,9 @@ size_t Uncount(uintptr_t code, size_t size, const uint32_t* cell) {
+       i++;
+       continue;
+     }
+-    // `dec dword [rip+d]` (FF /1) -> `test dword [rip+d], ecx` (85 /r, ModRM 0D = ecx, rip+disp32): same 6 bytes, one byte changed. A load,
+-    // no store, no register written; SF = bit 31 of (cell & ecx) = 0 while the cell holds a count below 2^31 (parked: INT32_MAX), so the js
+-    // that follows is not taken. (A first version jumped over both instructions with `jmp short`: one more taken branch per loop iteration,
+-    // Digitalis mem 10308 -> 8829 Mips on a Ryzen 5 5600.)
++    // Jump form: `jmp short` to the instruction after the js. Test form: `dec dword [rip+d]` (FF /1) -> `test dword [rip+d], ecx` (85 /r,
++    // ModRM 0D = ecx, rip+disp32): same 6 bytes, one byte changed, a load without a store or register write; SF = bit 31 of (cell & ecx) = 0
++    // while the cell holds a count below 2^31 (parked: INT32_MAX), so the js is not taken.
+     static const uint8_t kDec[2] = {0xff, 0x0d};
+     static const uint8_t kTest[1] = {0x85};
+     const uint8_t jmp[2] = {0xeb, static_cast<uint8_t>(len - 2)};  // jmp short to the instruction after the js
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+index b7b813f5..bd8efa5f 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+@@ -21,13 +21,14 @@
+ // carries a store-to-load dependency through the cell: on the Digitalis branch kernel the counting first-tier loop runs at ~60 % of the
+ // lite-only code. Lite-only mode emits none of it.
+ // Now: when the counter is parked, every `dec [rip+cell]; js` of the region's host code (found by its exact bytes: FF 0D, a disp32 that points
+-// at this region's own cell, then js rel8 or rel32) becomes `test dword [rip+cell], ecx; js`: its first byte FF -> 85 (one byte store
+-// through the code's write alias, ExecRegion::PatchBytesInWord). The test only reads the cell and writes nothing but EFLAGS (which the dec
+-// clobbered too); SF = 0 since the cell's bit 31 is clear (INT32_MAX), so the js is not taken. A thread that fetched the old byte decrements a
+-// cell that holds "never" (no trip for 2^31 entries) and goes on. Stats::straddled counts sites whose store was refused (no write alias).
++// at this region's own cell, then js rel8 or rel32) is disabled with one atomic store through the code's write alias
++// (ExecRegion::PatchBytesInWord): its first two bytes become `jmp short` over both instructions, or, where those two bytes cross an aligned
++// 8-byte word (or with BERBERIS_HEAVY_SETTLE_UNCOUNT=test), its first byte FF becomes 85: `test dword [rip+cell], ecx`, a load that writes
++// only EFLAGS with SF = 0 (the cell's bit 31 is clear), so the js is not taken. A thread that fetched the old bytes decrements a cell that
++// holds "never" (no trip for 2^31 entries) and goes on.
+ // The cell keeps its "never" value, so GuestCodeEntry::Counter() still reads kCounterNever. Nothing else reads the patched bytes: the
+ // relocatable code cache (lite_reloc_cache.cc) keeps its own copy of the machine code, RegionChains only patches the exits' rel32.
+-// BERBERIS_HEAVY_SETTLE_UNCOUNT=off / berberis.heavy_settle_uncount=off: the parked code keeps counting (the old behaviour).
++// BERBERIS_HEAVY_SETTLE_UNCOUNT=off / berberis.heavy_settle_uncount=off: the parked code keeps counting (the old behaviour); =test: test form only.
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_COUNTER_UNCOUNT_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_COUNTER_UNCOUNT_H_
+ 
+-- 
+2.34.1
+

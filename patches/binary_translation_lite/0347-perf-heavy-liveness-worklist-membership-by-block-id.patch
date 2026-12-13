@@ -1,0 +1,42 @@
+From 7bdd2bee40ce98a4852378746ee5f6050687cbc4 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:48:30 +0000
+Subject: [PATCH 347/423] perf: heavy liveness worklist membership by block id
+
+LivenessAnalyzer::Run searched its worklist list for every predecessor of a changed block. A flag per
+block id answers the same question; the visit order is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d5d4275e93c3aacf9ed782f1e402510f0835fa08)
+---
+ cpu_emulation/backend/x86_64/liveness_analyzer.cc | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer.cc b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+index ad859e99..ac2dbb1d 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+@@ -35,14 +35,19 @@ void LivenessAnalyzer::Run() {
+   MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
+                                  machine_ir_->bb_list().rend(),
+                                  ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  // apklayer patch (r4-compile-ir): worklist membership by block id (Contains walked the list once per predecessor).
++  ArenaVector<uint8_t> in_worklist(machine_ir_->NumBasicBlocks(), 0, machine_ir_->arena());
++  for (const auto* bb : worklist) in_worklist.at(bb->id()) = 1;
+   while (!worklist.empty()) {
+     auto* bb = worklist.back();
+     worklist.pop_back();
++    in_worklist[bb->id()] = 0;
+     if (VisitBasicBlock(bb)) {
+       // Since there is a change we need to process preds again.
+       for (auto edge : bb->in_edges()) {
+         auto* pred_bb = edge->src();
+-        if (!Contains(worklist, pred_bb)) {
++        if (!in_worklist.at(pred_bb->id())) {
++          in_worklist[pred_bb->id()] = 1;
+           worklist.push_back(pred_bb);
+         }
+       }
+-- 
+2.34.1
+

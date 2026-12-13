@@ -1,0 +1,37 @@
+From 9385a1e9318779f1619e6f2de8b4e0c250d575e9 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 00:59:07 +0000
+Subject: [PATCH 386/423] perf: gear-up policy: straight-line regions need 2000
+ executions (was 4000 in the previous commit)
+
+GameLikeBench.Frames on the lead PC (b3, cpus 6-11, median of 3-5 rounds; total = wall time of all 2000 frames, steady = every 10th
+frame again afterwards, worker = CPU of the gear-up thread):
+  BERBERIS_HEAVY_POLICY4=off (round 3):  total 1076.7 ms  steady 85.26 ms  worker 420 ms  geared 3386
+  tiny settle only (STRAIGHT_EXECS=0):    total 1070.3     steady 84.98     worker 400     geared 2625
+  tiny + STRAIGHT_EXECS=2000:              total 1077.8     steady 84.16     worker 340     geared 1888
+  tiny + STRAIGHT_EXECS=4000:              total 1086.8     steady 84.2      worker 290     geared 1344
+4000 cost 0.9-1.5% of total (main-thread) time in this short run (regions waited longer in lite, more counter trips); 2000 is
+neutral on total, -1.3% steady, -19% worker CPU, -44% heavy compiles. DigitalisBench unchanged (loops are not affected).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6bb0540c83e81beb0e5773769d94f3c2bdffe513)
+---
+ runtime/arm64/tiering_policy.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 902ab945..6d906bf6 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -37,7 +37,7 @@ struct Params {
+   uint32_t straight_execs = 0;
+   uint32_t tiny_insns = 0;
+ };
+-inline constexpr uint32_t kR4StraightExecs = 4000;  // apklayer patch (r4-gearup-policy): default of straight_execs (BERBERIS_HEAVY_POLICY4)
++inline constexpr uint32_t kR4StraightExecs = 2000;  // apklayer patch (r4-gearup-policy): default of straight_execs (BERBERIS_HEAVY_POLICY4)
+ inline constexpr uint32_t kR4TinyInsns = 20;        // = the default BERBERIS_GEARUP_MIN_INSNS: below it the heavy code is declined anyway
+ 
+ struct Scan {
+-- 
+2.34.1
+

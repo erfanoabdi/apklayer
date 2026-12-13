@@ -1,0 +1,1138 @@
+From ca1979ec073374604a5103158bd2d2be20fea6ea Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:45:18 +0000
+Subject: [PATCH 360/423] perf: heavy fp: elide scalar FP upper-bit clearing of
+ clean values; scalar FMAX/FMIN fast path
+
+Two scalar FP changes, each behind its own switch.
+
+1. BERBERIS_HEAVY_FP_ZEXT (berberis.heavy_fp_zext, BERBERIS_HEAVY_SKIP=fpzx):
+ElideFpUpperZeroing (new backend pass, after the context passes, before
+ForwardSingleDefCopies) tracks per XMM vreg from which bit up it is known zero
+(forward dataflow in block order; a block with an unvisited predecessor starts
+with nothing known) and turns MOVQ x,y (y zero from bit 64) and
+PXOR x,x; MOVSS|MOVSD x,y (y zero from bit 32|64) into COPY x,y, deleting the
+PXOR. Producers: loads, MOVD/MOVQ from GP, logic ops, MAX/MIN packed, ADD/SUB/
+MUL/DIV SS/SD (SSE and VEX; both sources for the VEX commutation), FMA231,
+copies; any other def is unknown (SQRTSS/CVT* are Def-only in the IR, so their
+upper bits are unknown). FCMP/FCCMP and the FDIV NaN check read their operands
+with the 16-byte get and no MOVQ (UCOMIS reads lane 0 only).
+Why: the Digitalis fp loop with the clearing MOVQs removed by hand runs
+4.41 -> 3.07 ns per iteration on a Zen 3 (the add chain was the bottleneck).
+
+2. BERBERIS_HEAVY_FP_MINMAX (berberis.heavy_fp_minmax): scalar FMAX/FMIN/
+FMAXNM/FMINNM take a UCOMIS and a not-taken branch to an ordered block:
+MAXPS/MINPS both ways and AND (max) / OR (min), which gives +0 > -0; the
+45-instruction packed Arm NaN sequence runs only in the unordered block.
+
+Tests: backend ElideFpUpperZeroing.*; heavy HeavyFp.* (straight and loop
+regions of scalar FP on specials with dirty upper lanes vs the interpreter,
+both switches on/off; min/max specials exhaustive).
+
+New code: no existing pass tracks known-zero upper bits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c88491642320adb86478281c4efa5a8e3aa7e2f6)
+---
+ cpu_emulation/backend/Android.bp              |   3 +
+ .../backend/x86_64/elide_fp_upper_zeroing.h   |  56 ++++
+ cpu_emulation/backend/x86_64/code_gen.cc      |   3 +
+ .../backend/x86_64/elide_fp_upper_zeroing.cc  | 299 ++++++++++++++++++
+ .../x86_64/elide_fp_upper_zeroing_test.cc     | 171 ++++++++++
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         |  90 +++++-
+ .../heavy_optimizer/arm64/frontend.h          |  33 ++
+ .../heavy_optimizer/arm64/heavy_fp_tests.cc   | 279 ++++++++++++++++
+ 9 files changed, 927 insertions(+), 8 deletions(-)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/elide_fp_upper_zeroing.h
+ create mode 100644 cpu_emulation/backend/x86_64/elide_fp_upper_zeroing.cc
+ create mode 100644 cpu_emulation/backend/x86_64/elide_fp_upper_zeroing_test.cc
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index 3a56411e..dd51f04f 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -206,6 +206,7 @@ filegroup {
+         "x86_64/rename_copy_uses.cc",
+         "x86_64/rename_vregs.cc",
+         // region digitalis
++        "x86_64/elide_fp_upper_zeroing.cc",
+         "x86_64/forward_single_def_copies.cc",
+         "x86_64/place_blocks_before_branch_targets.cc",
+         "x86_64/sink_puts_into_recovery.cc",
+@@ -302,6 +303,7 @@ filegroup {
+         "x86_64/rename_copy_uses_test.cc",
+         // region digitalis
+         "x86_64/cond_branch_emit_test.cc",
++        "x86_64/elide_fp_upper_zeroing_test.cc",
+         "x86_64/forward_single_def_copies_test.cc",
+         "x86_64/rename_copy_uses_order_test.cc",
+         "x86_64/place_blocks_before_branch_targets_test.cc",
+@@ -344,6 +346,7 @@ cc_test_library {
+         "common/lifetime_test.cc",
+         "common/reg_alloc_test.cc",
+         "x86_64/cond_branch_emit_test.cc",
++        "x86_64/elide_fp_upper_zeroing_test.cc",
+         "x86_64/forward_single_def_copies_test.cc",
+         "x86_64/insn_folding_test.cc",
+         "x86_64/local_guest_context_optimizer_test.cc",
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/elide_fp_upper_zeroing.h b/cpu_emulation/backend/include/berberis/backend/x86_64/elide_fp_upper_zeroing.h
+new file mode 100644
+index 00000000..df3684a2
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/elide_fp_upper_zeroing.h
+@@ -0,0 +1,56 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_ELIDE_FP_UPPER_ZEROING_H_
++#define BERBERIS_BACKEND_X86_64_ELIDE_FP_UPPER_ZEROING_H_
++
++#include <atomic>
++#include <cstring>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++// apklayer patch (r4-fp): the arm64 heavy frontend reads every scalar FP operand with its upper bits cleared (MOVQ for D,
++// PXOR+MOVSS for S) and merges results that may carry garbage the same way, because an Arm scalar write zeroes the rest of
++// the V register. After the context passes most of those operands are the result of the previous scalar op or load, whose
++// upper bits are already zero, so the clearing only adds a cycle to every link of a dependency chain (the Digitalis fp
++// loop: 4.4 -> 3.1 ns per iteration with them gone on a Zen 3). This pass tracks, per XMM vreg, from which bit up the
++// value is known zero (a forward dataflow over the blocks in list order; a block with an unvisited predecessor, such as a
++// loop header, starts with nothing known) and turns MOVQ x, y into COPY x, y when y is zero from bit 64 up, and
++// PXOR x, x; MOVSS|MOVSD x, y into COPY x, y when y is zero from bit 32|64 up (the PXOR goes too when nothing read x in
++// between). Only instructions whose upper result bits are defined by the ISA count as producers (loads, MOVD/MOVQ from a
++// GP register, the logic ops, ADD/SUB/MUL/DIV SS/SD in their SSE and VEX forms, FMA, copies); anything else defining a vreg
++// makes it unknown. BERBERIS_HEAVY_FP_ZEXT=off (berberis.heavy_fp_zext=off) or BERBERIS_HEAVY_SKIP=fpzx keeps the clearing.
++inline std::atomic<int> g_heavy_fp_zext_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyFpZextEnabled() {
++  const int override_value = g_heavy_fp_zext_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_FP_ZEXT", "berberis.heavy_fp_zext");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++// Runs after the context passes and before ForwardSingleDefCopies, which forwards the copies it leaves. Only does
++// anything in the arm64 (non-SSA frontend) build. Returns the clearing instructions turned into copies.
++int ElideFpUpperZeroing(MachineIR* machine_ir);
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_ELIDE_FP_UPPER_ZEROING_H_
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index ca751a2f..2041acf2 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -22,6 +22,7 @@
+ #include "berberis/backend/code_emitter.h"
+ #include "berberis/backend/common/machine_ir_opt.h"
+ #include "berberis/backend/common/reg_alloc.h"
++#include "berberis/backend/x86_64/elide_fp_upper_zeroing.h"  // apklayer patch (r4-fp)
+ #include "berberis/backend/x86_64/insn_folding.h"
+ #include "berberis/backend/x86_64/local_guest_context_optimizer.h"
+ #include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
+@@ -148,6 +149,8 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     { heavy_phase::Scope phase(heavy_phase::kRenameCopy); RenameCopyUses(machine_ir); }
+     // region digitalis
+ #else
++    // apklayer patch (r4-fp): scalar FP upper-bit clearing of values already known clean becomes copies, forwarded next.
++    { heavy_phase::Scope phase(heavy_phase::kRenameCopy); if (!Skip(params, "fpzx") && HeavyFpZextEnabled()) ElideFpUpperZeroing(machine_ir); }
+     { heavy_phase::Scope phase(heavy_phase::kRenameCopy); if (!Skip(params, "cfwd") && HeavyCopyFwdEnabled()) ForwardSingleDefCopies(machine_ir); }  // apklayer patch (heavy-copy-fwd)
+ #endif
+     // endregion
+diff --git a/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing.cc b/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing.cc
+new file mode 100644
+index 00000000..49e5176e
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing.cc
+@@ -0,0 +1,299 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-fp): see elide_fp_upper_zeroing.h.
++
++#include "berberis/backend/x86_64/elide_fp_upper_zeroing.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <iterator>
++#include <utility>
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_vector.h"
++
++namespace berberis::x86_64 {
++
++#if defined(BERBERIS_GUEST_FRONTEND_EMITS_NON_SSA)
++
++namespace {
++
++// zero_from: every bit of the vreg at or above it is zero (0: the whole register; 32 / 64: above a scalar). kUnknown: nothing known.
++constexpr uint8_t kUnknown = 128;
++
++using KnownList = ArenaVector<std::pair<uint32_t, uint8_t>>;  // (vreg index, zero_from < kUnknown), sorted by vreg index
++
++bool IsXmmClass(const MachineRegClass* reg_class) {
++  return reg_class == &kXmmReg || reg_class == &kFpReg64 || reg_class == &kFpReg32 ||
++         reg_class == &kRegisterClass<device_arch_info::VecReg128>;
++}
++
++class FpUpperZeroing {
++ public:
++  explicit FpUpperZeroing(MachineIR* ir)
++      : ir_(ir),
++        zero_from_(ir->NumVReg(), kUnknown, ir->arena()),
++        zeroing_(ir->NumVReg(), nullptr, ir->arena()),
++        touched_(ir->arena()),
++        out_(ir->NumBasicBlocks(), KnownList(ir->arena()), ir->arena()),
++        visited_(ir->NumBasicBlocks(), 0, ir->arena()) {}
++
++  int Run() {
++    for (auto* bb : ir_->bb_list()) {
++      EnterBlock(bb);
++      for (auto it = bb->insn_list().begin(); it != bb->insn_list().end(); ++it) {
++        Visit(bb, it);
++      }
++      LeaveBlock(bb);
++    }
++    return rewritten_;
++  }
++
++ private:
++  uint8_t Get(MachineReg reg) const { return reg.IsVReg() ? zero_from_[reg.GetVRegIndex()] : kUnknown; }
++
++  void Set(MachineReg reg, uint8_t value) {
++    if (!reg.IsVReg()) return;
++    const uint32_t index = reg.GetVRegIndex();
++    if (zero_from_[index] == kUnknown && value != kUnknown) touched_.push_back(index);
++    zero_from_[index] = value;
++  }
++
++  // The state at the block start: what every predecessor agrees on, nothing when one of them is not visited yet (a back edge).
++  void EnterBlock(const MachineBasicBlock* bb) {
++    const auto& edges = bb->in_edges();
++    if (edges.empty()) return;
++    for (const auto* edge : edges) {
++      if (!visited_[edge->src()->id()]) return;
++    }
++    KnownList known = out_[edges[0]->src()->id()];
++    for (size_t e = 1; e < edges.size() && !known.empty(); e++) {
++      const KnownList& other = out_[edges[e]->src()->id()];
++      KnownList both(ir_->arena());
++      size_t j = 0;
++      for (const auto& [index, value] : known) {
++        while (j < other.size() && other[j].first < index) j++;
++        if (j < other.size() && other[j].first == index) both.push_back({index, std::max(value, other[j].second)});
++      }
++      known = both;
++    }
++    for (const auto& [index, value] : known) {
++      zero_from_[index] = value;
++      touched_.push_back(index);
++    }
++  }
++
++  void LeaveBlock(const MachineBasicBlock* bb) {
++    std::sort(touched_.begin(), touched_.end());
++    touched_.erase(std::unique(touched_.begin(), touched_.end()), touched_.end());
++    KnownList& out = out_[bb->id()];
++    for (uint32_t index : touched_) {
++      if (zero_from_[index] != kUnknown) out.push_back({index, zero_from_[index]});
++      zero_from_[index] = kUnknown;
++      zeroing_[index] = nullptr;
++    }
++    touched_.clear();
++    visited_[bb->id()] = 1;
++  }
++
++  // Replaces *it (a MOVQ/MOVSS/MOVSD whose result equals its source) with COPY dst, src. For MOVSS/MOVSD also deletes the
++  // PXOR that zeroed dst (and the PseudoDefReg before it) when they sit just before it and nothing read dst in between.
++  void ReplaceWithCopy(MachineBasicBlock* bb, MachineInsnList::iterator it, bool drop_zeroing) {
++    berberis::MachineInsn* insn = *it;
++    const MachineReg dst = insn->RegAt(0);
++    const MachineReg src = insn->RegAt(1);
++    if (drop_zeroing && dst.IsVReg() && zeroing_[dst.GetVRegIndex()] != nullptr) {
++      auto pos = it;
++      for (int steps = 0; steps < 8 && pos != bb->insn_list().begin(); steps++) {
++        --pos;
++        if (*pos != zeroing_[dst.GetVRegIndex()]) continue;
++        if (pos != bb->insn_list().begin()) {
++          auto prev = std::prev(pos);
++          if ((*prev)->opcode() == kMachineOpPseudoDefReg && (*prev)->RegAt(0) == dst) bb->insn_list().erase(prev);
++        }
++        bb->insn_list().erase(pos);
++        break;
++      }
++    }
++    *it = ir_->NewInsn<Copy>(dst, src, &kXmmReg);
++    rewritten_++;
++  }
++
++  void Visit(MachineBasicBlock* bb, MachineInsnList::iterator it) {
++    berberis::MachineInsn* insn = *it;
++    const int n = insn->NumRegOperands();
++    const MachineReg r0 = n > 0 ? insn->RegAt(0) : kInvalidMachineReg;
++    const MachineReg r1 = n > 1 ? insn->RegAt(1) : kInvalidMachineReg;
++    const MachineReg r2 = n > 2 ? insn->RegAt(2) : kInvalidMachineReg;
++    bool known = true;  // `value` is the zero_from of the def at operand 0
++    uint8_t value = kUnknown;
++    bool self_zero = false;
++    switch (insn->opcode()) {
++      case kMachineOpPxorXRegXReg:
++      case kMachineOpXorpsXRegXReg:
++      case kMachineOpXorpdXRegXReg:
++        self_zero = r0 == r1;
++        value = self_zero ? 0 : std::max(Get(r0), Get(r1));
++        break;
++      case kMachineOpPorXRegXReg:
++      case kMachineOpOrpsXRegXReg:
++      case kMachineOpOrpdXRegXReg:
++        value = std::max(Get(r0), Get(r1));
++        break;
++      case kMachineOpPandXRegXReg:
++      case kMachineOpAndpsXRegXReg:
++      case kMachineOpAndpdXRegXReg:
++        value = std::min(Get(r0), Get(r1));
++        break;
++      // Packed MAX/MIN of two lanes that are both +0 give +0.
++      case kMachineOpMaxpsXRegXReg:
++      case kMachineOpMinpsXRegXReg:
++        value = std::max(Get(r0), Get(r1));
++        break;
++      case kMachineOpMaxpdXRegXReg:
++      case kMachineOpMinpdXRegXReg:
++        value = std::max(Get(r0), Get(r1));
++        if (value > 0 && value < 64) value = 64;
++        break;
++      case kMachineOpPandnXRegXReg:
++        value = Get(r1);
++        break;
++      case kMachineOpMovdXRegReg:
++      case kMachineOpMovdXRegMemAbsolute:
++      case kMachineOpMovdXRegMemBaseDisp:
++      case kMachineOpMovdXRegMemIndexDisp:
++      case kMachineOpMovdXRegMemBaseIndexDisp:
++      case kMachineOpMovssXRegMemAbsolute:
++      case kMachineOpMovssXRegMemBaseDisp:
++      case kMachineOpMovssXRegMemIndexDisp:
++      case kMachineOpMovssXRegMemBaseIndexDisp:
++        value = 32;
++        break;
++      case kMachineOpMovqXRegReg:
++      case kMachineOpMovqXRegMemAbsolute:
++      case kMachineOpMovqXRegMemBaseDisp:
++      case kMachineOpMovqXRegMemIndexDisp:
++      case kMachineOpMovqXRegMemBaseIndexDisp:
++      case kMachineOpMovsdXRegMemAbsolute:
++      case kMachineOpMovsdXRegMemBaseDisp:
++      case kMachineOpMovsdXRegMemIndexDisp:
++      case kMachineOpMovsdXRegMemBaseIndexDisp:
++        value = 64;
++        break;
++      case kMachineOpMovqXRegXReg:
++        value = std::min(Get(r1), uint8_t{64});
++        if (Get(r1) <= 64 && r0.IsVReg() && r1.IsVReg()) ReplaceWithCopy(bb, it, /*drop_zeroing=*/false);
++        break;
++      case kMachineOpMovssXRegXReg:
++      case kMachineOpMovsdXRegXReg: {
++        const uint8_t width = insn->opcode() == kMachineOpMovssXRegXReg ? 32 : 64;
++        value = std::max(width, Get(r0));
++        if (Get(r0) == 0 && Get(r1) <= width && r0.IsVReg() && r1.IsVReg()) {
++          value = Get(r1);
++          ReplaceWithCopy(bb, it, /*drop_zeroing=*/true);
++        }
++        break;
++      }
++      case kMachineOpCopy:
++      case kMachineOpMovdqaXRegXReg:
++      case kMachineOpMovapsXRegXReg:
++      case kMachineOpMovapdXRegXReg:
++        known = IsXmmClass(insn->RegKindAt(0).RegClass());
++        value = Get(r1);
++        break;
++      // Two-operand SSE: the bits above the scalar come from operand 0. The later VEX pass may make it a three-operand
++      // form whose assembler swaps commutative sources, so operand 1 must be as clean.
++      case kMachineOpAddssXRegXReg:
++      case kMachineOpSubssXRegXReg:
++      case kMachineOpMulssXRegXReg:
++      case kMachineOpDivssXRegXReg:
++        value = std::max({uint8_t{32}, Get(r0), Get(r1)});
++        break;
++      case kMachineOpAddsdXRegXReg:
++      case kMachineOpSubsdXRegXReg:
++      case kMachineOpMulsdXRegXReg:
++      case kMachineOpDivsdXRegXReg:
++        value = std::max({uint8_t{64}, Get(r0), Get(r1)});
++        break;
++      case kMachineOpVaddssXRegXRegXReg:
++      case kMachineOpVsubssXRegXRegXReg:
++      case kMachineOpVmulssXRegXRegXReg:
++      case kMachineOpVdivssXRegXRegXReg:
++        value = std::max({uint8_t{32}, Get(r1), Get(r2)});
++        break;
++      case kMachineOpVaddsdXRegXRegXReg:
++      case kMachineOpVsubsdXRegXRegXReg:
++      case kMachineOpVmulsdXRegXRegXReg:
++      case kMachineOpVdivsdXRegXRegXReg:
++        value = std::max({uint8_t{64}, Get(r1), Get(r2)});
++        break;
++      // FMA231: the accumulator (operand 0, use-def) keeps its bits above the scalar.
++      case kMachineOpVfmadd231ssXRegXRegXReg:
++      case kMachineOpVfmsub231ssXRegXRegXReg:
++      case kMachineOpVfnmadd231ssXRegXRegXReg:
++      case kMachineOpVfnmsub231ssXRegXRegXReg:
++        value = std::max(uint8_t{32}, Get(r0));
++        break;
++      case kMachineOpVfmadd231sdXRegXRegXReg:
++      case kMachineOpVfmsub231sdXRegXRegXReg:
++      case kMachineOpVfnmadd231sdXRegXRegXReg:
++      case kMachineOpVfnmsub231sdXRegXRegXReg:
++        value = std::max(uint8_t{64}, Get(r0));
++        break;
++      default:
++        known = false;
++        break;
++    }
++    insn = *it;  // ReplaceWithCopy may have put a COPY there
++    // A read ends the chance to delete a zeroing PXOR; every def gets its new state (operand 0 the computed one).
++    for (int i = 0; i < insn->NumRegOperands(); i++) {
++      MachineReg reg = insn->RegAt(i);
++      if (reg.IsVReg() && insn->RegKindAt(i).IsInput()) zeroing_[reg.GetVRegIndex()] = nullptr;
++    }
++    for (int i = 0; i < insn->NumRegOperands(); i++) {
++      MachineReg reg = insn->RegAt(i);
++      if (!reg.IsVReg() || !insn->RegKindAt(i).IsDef()) continue;
++      Set(reg, (known && i == 0) ? value : kUnknown);
++    }
++    if (self_zero && r0.IsVReg()) zeroing_[r0.GetVRegIndex()] = insn;
++  }
++
++  MachineIR* ir_;
++  ArenaVector<uint8_t> zero_from_;
++  ArenaVector<const berberis::MachineInsn*> zeroing_;  // the PXOR x, x that last defined x, while nothing read x since
++  ArenaVector<uint32_t> touched_;  // vregs whose zero_from_ may be known in the current block
++  ArenaVector<KnownList> out_;
++  ArenaVector<uint8_t> visited_;
++  int rewritten_ = 0;
++};
++
++}  // namespace
++
++int ElideFpUpperZeroing(MachineIR* machine_ir) {
++  return FpUpperZeroing(machine_ir).Run();
++}
++
++#else
++
++int ElideFpUpperZeroing(MachineIR*) {
++  return 0;
++}
++
++#endif
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing_test.cc b/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing_test.cc
+new file mode 100644
+index 00000000..d1b479f3
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/elide_fp_upper_zeroing_test.cc
+@@ -0,0 +1,171 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-fp)
++
++#include "gtest/gtest.h"
++
++#include "berberis/backend/x86_64/elide_fp_upper_zeroing.h"
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++#if defined(BERBERIS_GUEST_FRONTEND_EMITS_NON_SSA)
++
++size_t Count(const MachineBasicBlock* bb, MachineOpcode opcode) {
++  size_t count = 0;
++  for (auto* insn : bb->insn_list()) count += insn->opcode() == opcode ? 1 : 0;
++  return count;
++}
++
++// S read of a value loaded by MOVD (zero from bit 32): PXOR z; MOVSS z, a is a COPY, the PXOR and its PseudoDefReg go.
++TEST(ElideFpUpperZeroing, MovssMergeOfCleanScalarIsCopy) {
++  Arena arena;
++  MachineIR ir(&arena);
++  MachineIRBuilder builder(&ir);
++  auto* bb = ir.NewBasicBlock();
++  MachineReg g = ir.AllocVReg(), a = ir.AllocVReg(), z = ir.AllocVReg(), r = ir.AllocVReg();
++  builder.StartBasicBlock(bb);
++  builder.Gen<MovqRegImm>(g, 0x3f800000);
++  builder.Gen<MovdXRegReg>(a, g);
++  builder.Gen<PseudoDefReg>(z, kMeta<&kXmmReg>);
++  builder.Gen<PxorXRegXReg, kNoSSA>(z, z);
++  builder.Gen<MovssXRegXReg, kNoSSA>(z, a);
++  builder.Gen<VaddssXRegXRegXReg>(r, z, z);
++  builder.GenSetSimd<16>(0x100, r);
++  builder.Gen<Jump>(kNullGuestAddr);
++  EXPECT_EQ(ElideFpUpperZeroing(&ir), 1);
++  EXPECT_EQ(Count(bb, kMachineOpMovssXRegXReg), 0u);
++  EXPECT_EQ(Count(bb, kMachineOpPxorXRegXReg), 0u);
++  EXPECT_EQ(Count(bb, kMachineOpPseudoDefReg), 0u);
++  EXPECT_EQ(Count(bb, kMachineOpCopy), 1u);
++}
++
++// D read of the result of a scalar op on clean operands: MOVQ is a COPY; the result of an op on a context GET is unknown.
++TEST(ElideFpUpperZeroing, MovqOfCleanResultIsCopyOfGetIsNot) {
++  Arena arena;
++  MachineIR ir(&arena);
++  MachineIRBuilder builder(&ir);
++  auto* bb = ir.NewBasicBlock();
++  MachineReg g = ir.AllocVReg(), a = ir.AllocVReg(), s = ir.AllocVReg(), low = ir.AllocVReg();
++  MachineReg full = ir.AllocVReg(), low2 = ir.AllocVReg(), s2 = ir.AllocVReg(), low3 = ir.AllocVReg();
++  builder.StartBasicBlock(bb);
++  builder.Gen<MovqRegImm>(g, 1);
++  builder.Gen<MovqXRegReg>(a, g);
++  builder.Gen<VaddsdXRegXRegXReg>(s, a, a);
++  builder.Gen<MovqXRegXReg>(low, s);  // clean: COPY
++  builder.GenGetSimd<16>(full, 0x120);
++  builder.Gen<MovqXRegXReg>(low2, full);  // unknown upper: stays
++  builder.Gen<VaddsdXRegXRegXReg>(s2, low, full);  // one source unknown: unknown
++  builder.Gen<MovqXRegXReg>(low3, s2);  // stays
++  builder.GenSetSimd<16>(0x100, low3);
++  builder.GenSetSimd<16>(0x110, low2);
++  builder.Gen<Jump>(kNullGuestAddr);
++  EXPECT_EQ(ElideFpUpperZeroing(&ir), 1);
++  EXPECT_EQ(Count(bb, kMachineOpMovqXRegXReg), 2u);
++  EXPECT_EQ(Count(bb, kMachineOpCopy), 1u);
++}
++
++// Across blocks: a single visited predecessor carries the state; a loop header (unvisited back edge) starts unknown; a join
++// keeps what both sides agree on.
++TEST(ElideFpUpperZeroing, BlocksJoinsAndBackEdges) {
++  Arena arena;
++  MachineIR ir(&arena);
++  MachineIRBuilder builder(&ir);
++  auto* bb0 = ir.NewBasicBlock();
++  auto* head = ir.NewBasicBlock();
++  auto* left = ir.NewBasicBlock();
++  auto* right = ir.NewBasicBlock();
++  auto* join = ir.NewBasicBlock();
++  auto* exit = ir.NewBasicBlock();
++  ir.AddEdge(bb0, head);
++  ir.AddEdge(head, left);
++  ir.AddEdge(head, right);
++  ir.AddEdge(left, join);
++  ir.AddEdge(right, join);
++  ir.AddEdge(join, head);
++  ir.AddEdge(join, exit);
++  MachineReg g = ir.AllocVReg(), a = ir.AllocVReg(), b = ir.AllocVReg(), l1 = ir.AllocVReg(), l2 = ir.AllocVReg();
++  MachineReg l3 = ir.AllocVReg(), l4 = ir.AllocVReg();
++  builder.StartBasicBlock(bb0);
++  builder.Gen<MovqRegImm>(g, 1);
++  builder.Gen<MovqXRegReg>(a, g);  // a: zero from 64, defined before the loop
++  builder.Gen<Branch>(head);
++  builder.StartBasicBlock(head);
++  builder.Gen<MovqXRegXReg>(l1, a);  // header: back edge unvisited, stays
++  builder.Gen<MovqXRegReg>(b, g);  // b: zero from 64 here
++  builder.Gen<MovqXRegXReg>(l2, b);  // same block: COPY
++  builder.Gen<CmpqRegReg>(g, g, kMachineRegFLAGS);
++  builder.Gen<CondBranch>(Assembler::Condition::kZero, left, right, kMachineRegFLAGS);
++  builder.StartBasicBlock(left);
++  builder.GenGetSimd<16>(b, 0x120);  // b unknown on this side
++  builder.Gen<Branch>(join);
++  builder.StartBasicBlock(right);
++  builder.Gen<MovqXRegXReg>(l3, b);  // single predecessor: COPY
++  builder.Gen<Branch>(join);
++  builder.StartBasicBlock(join);
++  builder.Gen<MovqXRegXReg>(l4, b);  // the sides disagree: stays
++  builder.Gen<CmpqRegReg>(g, g, kMachineRegFLAGS);
++  builder.Gen<CondBranch>(Assembler::Condition::kZero, head, exit, kMachineRegFLAGS);
++  builder.StartBasicBlock(exit);
++  builder.GenSetSimd<16>(0x100, l1);
++  builder.GenSetSimd<16>(0x110, l2);
++  builder.GenSetSimd<16>(0x120, l4);
++  builder.Gen<Jump>(kNullGuestAddr);
++  EXPECT_EQ(ElideFpUpperZeroing(&ir), 2);
++  EXPECT_EQ(Count(head, kMachineOpMovqXRegXReg), 1u);
++  EXPECT_EQ(Count(right, kMachineOpCopy), 1u);
++  EXPECT_EQ(Count(join, kMachineOpMovqXRegXReg), 1u);
++}
++
++// A MOVSS merge into a register that is not known zero stays, and so does one whose PXOR was read in between (the COPY
++// is made but the PXOR stays for the read).
++TEST(ElideFpUpperZeroing, MergeNeedsZeroedDestination) {
++  Arena arena;
++  MachineIR ir(&arena);
++  MachineIRBuilder builder(&ir);
++  auto* bb = ir.NewBasicBlock();
++  MachineReg g = ir.AllocVReg(), a = ir.AllocVReg(), d = ir.AllocVReg(), z = ir.AllocVReg(), t = ir.AllocVReg();
++  builder.StartBasicBlock(bb);
++  builder.Gen<MovqRegImm>(g, 1);
++  builder.Gen<MovdXRegReg>(a, g);
++  builder.GenGetSimd<16>(d, 0x120);
++  builder.Gen<MovssXRegXReg, kNoSSA>(d, a);  // d unknown: stays
++  builder.Gen<PseudoDefReg>(z, kMeta<&kXmmReg>);
++  builder.Gen<PxorXRegXReg, kNoSSA>(z, z);
++  builder.Gen<VaddssXRegXRegXReg>(t, z, a);  // reads the zero
++  builder.Gen<MovssXRegXReg, kNoSSA>(z, a);  // COPY, the PXOR stays
++  builder.GenSetSimd<16>(0x100, d);
++  builder.GenSetSimd<16>(0x110, z);
++  builder.GenSetSimd<16>(0x130, t);
++  builder.Gen<Jump>(kNullGuestAddr);
++  EXPECT_EQ(ElideFpUpperZeroing(&ir), 1);
++  EXPECT_EQ(Count(bb, kMachineOpMovssXRegXReg), 1u);
++  EXPECT_EQ(Count(bb, kMachineOpPxorXRegXReg), 1u);
++}
++
++#endif  // BERBERIS_GUEST_FRONTEND_EMITS_NON_SSA
++
++}  // namespace
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 5bbce27e..6b7ad5ea 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -95,6 +95,7 @@ cc_test_library {
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_dump_tests.cc",  // apklayer patch (0330)
++        "heavy_fp_tests.cc",  // apklayer patch (r4-fp)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1bb4bb34..ed97490e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -1572,8 +1572,8 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
+   }
+   const bool is_double = (args.ftype == 0b01);
+ 
+-  FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
+-  FpRegister xmm_m = args.with_zero ? AllocZeroedSimdReg() : GetVRegScalar(args.rm, is_double);
++  FpRegister xmm_n = GetVRegScalarLane0(args.rn, is_double);  // apklayer patch (r4-fp)
++  FpRegister xmm_m = args.with_zero ? AllocZeroedSimdReg() : GetVRegScalarLane0(args.rm, is_double);
+ 
+   Register flags = is_double
+                        ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
+@@ -1622,8 +1622,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+   };
+ 
+   auto emit_compare_path = [&]() {
+-    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
+-    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
++    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalarLane0(args.rn, is_double);  // apklayer patch (r4-fp)
++    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalarLane0(args.rm, is_double);
+     Register flags = is_double
+                          ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
+                                                                     xmm_m.machine_reg()))
+@@ -1645,8 +1645,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+   // condition fails: UCOMIS has no effect besides the flags (this tier keeps
+   // no FPSR), and the scalar reads cannot fault.
+   if (HeavyCmovEnabled() && HeavyFcmpCmovEnabled()) {
+-    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
+-    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
++    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalarLane0(args.rn, is_double);  // apklayer patch (r4-fp)
++    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalarLane0(args.rm, is_double);
+     Register flags = is_double
+                          ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
+                                                                     xmm_m.machine_reg()))
+@@ -5698,6 +5698,11 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+   // VADDSD alike; the FDIV NaN fix's MOVQ/MOVD and the FNMUL sign XOR keep
+   // them zero), so with src1 read upper-zero the result is stored unmerged.
+   const bool nomerge = !is_min_max && HeavyFpNoMergeEnabled();
++  if (is_min_max && HeavyFpMinMaxEnabled()) {  // apklayer patch (r4-fp)
++    EmitScalarFpMinMaxFast(args.rd, args.rn, args.rm, /*is_max=*/args.opcode == 0b0100 || args.opcode == 0b0110,
++                           /*is_nm=*/args.opcode >= 0b0110, is_double);
++    return;
++  }
+   FpRegister src1 = GetVRegScalar(args.rn, is_double, /*upper_zero=*/nomerge);
+   // src2 upper-zero too: the assembler encodes VADDSS/VMULSS (and the SD forms)
+   // with the two sources swapped when that gives the short VEX prefix
+@@ -14107,8 +14112,8 @@ void HeavyOptimizerFrontend::EmitArmInvalidNaNFix(FpRegister result, uint8_t rn,
+ 
+   // NaN result: an operand NaN (PF of a compare of the operands) propagates unchanged, else the x86 indefinite is replaced.
+   builder_.StartBasicBlock(chk_bb);
+-  FpRegister a = GetVRegScalar(rn, is_double);
+-  FpRegister b = rm >= 0 ? GetVRegScalar(static_cast<uint8_t>(rm), is_double) : a;
++  FpRegister a = GetVRegScalarLane0(rn, is_double);  // apklayer patch (r4-fp)
++  FpRegister b = rm >= 0 ? GetVRegScalarLane0(static_cast<uint8_t>(rm), is_double) : a;
+   Register op_flags = is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(a.machine_reg(), b.machine_reg()))
+                                 : std::get<0>(Gen<x86_64::UcomissXRegXReg>(a.machine_reg(), b.machine_reg()));
+   ir->AddEdge(chk_bb, done_bb);
+@@ -14127,6 +14132,75 @@ void HeavyOptimizerFrontend::EmitArmInvalidNaNFix(FpRegister result, uint8_t rn,
+   builder_.StartBasicBlock(done_bb);
+ }
+ 
++// apklayer patch (r4-fp): see HeavyFpMinMaxEnabled(). Both operands are read with every bit above the scalar zero, so the
++// packed MAXPS/MINPS keep the other lanes +0 and the result is stored without a merge; the unordered block merges.
++void HeavyOptimizerFrontend::EmitScalarFpMinMaxFast(uint8_t rd,
++                                                    uint8_t rn,
++                                                    uint8_t rm,
++                                                    bool is_max,
++                                                    bool is_nm,
++                                                    bool is_double) {
++  if (!success()) {
++    return;
++  }
++  FpRegister a = GetVRegScalar(rn, is_double, /*upper_zero=*/true);
++  FpRegister b = GetVRegScalar(rm, is_double, /*upper_zero=*/true);
++  FpRegister res = AllocTempSimdReg();
++  Register flags = is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(a.machine_reg(), b.machine_reg()))
++                             : std::get<0>(Gen<x86_64::UcomissXRegXReg>(a.machine_reg(), b.machine_reg()));
++  auto* ir = builder_.ir();
++  MachineBasicBlock* fast_bb = ir->NewBasicBlock();
++  MachineBasicBlock* slow_bb = ir->NewBasicBlock();
++  MachineBasicBlock* done_bb = ir->NewBasicBlock();
++  auto* cur_bb = builder_.bb();
++  ir->AddEdge(cur_bb, slow_bb);
++  ir->AddEdge(cur_bb, fast_bb);
++  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kParityEven, slow_bb, fast_bb, flags);
++
++  // Ordered: x86 MAX/MIN return the second operand when the two compare equal, so op(a, b) and op(b, a) differ only for
++  // +0 / -0, where AND gives +0 (max) and OR gives -0 (min). FMAX and FMAXNM agree without NaNs.
++  builder_.StartBasicBlock(fast_bb);
++  FpRegister t = AllocTempSimdReg();
++  FpRegister u = AllocTempSimdReg();
++  auto op = [&](FpRegister d, FpRegister s) {
++    if (is_max) {
++      if (is_double) GenRaw<x86_64::MaxpdXRegXReg>(d.machine_reg(), s.machine_reg());
++      else GenRaw<x86_64::MaxpsXRegXReg>(d.machine_reg(), s.machine_reg());
++    } else {
++      if (is_double) GenRaw<x86_64::MinpdXRegXReg>(d.machine_reg(), s.machine_reg());
++      else GenRaw<x86_64::MinpsXRegXReg>(d.machine_reg(), s.machine_reg());
++    }
++  };
++  GenRaw<x86_64::MovdqaXRegXReg>(t.machine_reg(), a.machine_reg());
++  op(t, b);
++  GenRaw<x86_64::MovdqaXRegXReg>(u.machine_reg(), b.machine_reg());
++  op(u, a);
++  if (is_max) {
++    GenRaw<x86_64::PandXRegXReg>(t.machine_reg(), u.machine_reg());
++  } else {
++    GenRaw<x86_64::PorXRegXReg>(t.machine_reg(), u.machine_reg());
++  }
++  GenRaw<x86_64::MovdqaXRegXReg>(res.machine_reg(), t.machine_reg());
++  ir->AddEdge(fast_bb, done_bb);
++  builder_.Gen<berberis::Branch>(done_bb);
++
++  // Unordered: the Arm NaN rules, as without the switch.
++  builder_.StartBasicBlock(slow_bb);
++  FpRegister r = EmitArmFpMinMax(a, b, is_max, is_nm, is_double);
++  FpRegister merged = AllocZeroedSimdReg();
++  if (is_double) {
++    GenRaw<x86_64::MovsdXRegXReg>(merged.machine_reg(), r.machine_reg());
++  } else {
++    GenRaw<x86_64::MovssXRegXReg>(merged.machine_reg(), r.machine_reg());
++  }
++  GenRaw<x86_64::MovdqaXRegXReg>(res.machine_reg(), merged.machine_reg());
++  ir->AddEdge(builder_.bb(), done_bb);
++  builder_.Gen<berberis::Branch>(done_bb);
++
++  builder_.StartBasicBlock(done_bb);
++  SetVRegScalar(rd, res, is_double, /*upper_zero=*/true);
++}
++
+ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFmulxF32Packed(
+     FpRegister a, FpRegister b) {
+   // mul = a * b.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 51618b38..6c4aa513 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -41,6 +41,7 @@
+ #include "berberis/intrinsics/macro_assembler.h"
+ #include "berberis/runtime_primitives/platform.h"
+ 
++#include "berberis/backend/x86_64/elide_fp_upper_zeroing.h"  // apklayer patch (r4-fp)
+ #include "inline_intrinsic.h"
+ #include "simd_register.h"
+ 
+@@ -107,6 +108,26 @@ inline bool HeavyPairFoldEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-fp): tests only: -1 = use the property, 0 = off, 1 = on. Set before translating.
++inline int& HeavyFpMinMaxTestOverride() {
++  static int value = -1;
++  return value;
++}
++
++// apklayer patch (r4-fp): scalar FMAX/FMIN/FMAXNM/FMINNM (S, D) take a fast path when neither operand is a NaN (one
++// UCOMIS, a not-taken branch): MAXPS/MINPS both ways and an AND (max) / OR (min) of the two results, which also gives
++// Arm's +0 > -0 order; the packed Arm NaN sequence (about 45 instructions) runs only in the unordered block.
++// Default ON; BERBERIS_HEAVY_FP_MINMAX=off (berberis.heavy_fp_minmax=off) always runs the packed sequence.
++inline bool HeavyFpMinMaxEnabled() {
++  const int forced = HeavyFpMinMaxTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_FP_MINMAX", "berberis.heavy_fp_minmax");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Why a heavy-optimizer region bailed to the lite tier. A bail is correct (lite
+ // re-translates the region) but slower; silent bails on common instructions have
+ // previously required a manual multi-app sweep to localize. Threaded through the
+@@ -1009,6 +1030,18 @@ class HeavyOptimizerFrontend {
+     return low;
+   }
+ 
++  // apklayer patch (r4-fp): a scalar read for an instruction that only looks at lane 0 and never writes the register
++  // (UCOMISS/UCOMISD): with get16 and BERBERIS_HEAVY_FP_ZEXT on, the 16-byte get itself, without the MOVQ.
++  [[nodiscard]] FpRegister GetVRegScalarLane0(uint8_t reg, bool is_double) {
++    if (!HeavyScalarGet16Enabled() || !x86_64::HeavyFpZextEnabled()) return GetVRegScalar(reg, is_double);
++    FpRegister full = AllocTempSimdReg();
++    builder_.GenGetSimd<16>(full.machine_reg(), GetVRegOffset(reg));
++    return full;
++  }
++
++  // apklayer patch (r4-fp): HeavyFpMinMaxEnabled(): scalar FMAX/FMIN/FMAXNM/FMINNM of V[rn], V[rm] into V[rd].
++  void EmitScalarFpMinMaxFast(uint8_t rd, uint8_t rn, uint8_t rm, bool is_max, bool is_nm, bool is_double);
++
+   // Widen a scalar FP16 in V[reg] bits[15:0] to an FP32 in lane 0 of a fresh XMM,
+   // forcing lanes 1..3 to +0.0. GetVRegScalar's 64-bit load may leave garbage in
+   // bits[63:16], so PAND with [0x0000FFFF,0,0,0] isolates the half BEFORE
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
+new file mode 100644
+index 00000000..7fb463df
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
+@@ -0,0 +1,279 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-fp): heavy scalar FP against the interpreter with every V register's upper bits dirty and the
++// operands drawn from specials (signed zeros, denormals, infinities, quiet and signalling NaNs), in straight regions and
++// in loops, with BERBERIS_HEAVY_FP_ZEXT and BERBERIS_HEAVY_FP_MINMAX on and off. Bits are compared exactly, except two
++// lanes that are both NaN (the NaN payload rules of the interpreter and x86 differ, a known divergence of every tier).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/elide_fp_upper_zeroing.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++class HeavyFp : public ::testing::Test {
++ protected:
++  uint64_t seed_ = 1;
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return (Rnd() << 32) ^ Rnd(); }
++
++  uint32_t Special32() {
++    static const uint32_t kS[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xbfc00000u, 0x00000001u, 0x807fffffu,
++                                  0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7fa00001u, 0xffc12345u,
++                                  0x40490fdbu, 0x3f800000u, 0xc2c80000u};
++    return Rnd() % 4 == 0 ? static_cast<uint32_t>(Rnd64()) : kS[Rnd() % (sizeof(kS) / sizeof(kS[0]))];
++  }
++  uint64_t Special64() {
++    static const uint64_t kD[] = {0x0ULL, 0x8000000000000000ULL, 0x3ff0000000000000ULL, 0xbff8000000000000ULL,
++                                  0x1ULL, 0x800fffffffffffffULL, 0x7fefffffffffffffULL, 0x7ff0000000000000ULL,
++                                  0xfff0000000000000ULL, 0x7ff8000000000000ULL, 0x7ff4000000000001ULL,
++                                  0xfff8000000012345ULL, 0x400921fb54442d18ULL, 0x3ff0000000000000ULL};
++    return Rnd() % 4 == 0 ? Rnd64() : kD[Rnd() % (sizeof(kD) / sizeof(kD[0]))];
++  }
++
++  // One scalar FP instruction on v0-v5 (ftype S or D), or a vector ADD that leaves full-width garbage.
++  uint32_t GenInsn() {
++    const uint32_t ftype = Rnd() & 1;
++    const uint32_t rd = Rnd() % 6, rn = Rnd() % 6, rm = Rnd() % 6, ra = Rnd() % 6;
++    switch (Rnd() % 9) {
++      case 0:
++      case 1:
++      case 2:  // FMUL FDIV FADD FSUB FMAX FMIN FMAXNM FMINNM FNMUL
++        return 0x1E200800u | (ftype << 22) | (rm << 16) | ((Rnd() % 9) << 12) | (rn << 5) | rd;
++      case 3: {  // FMOV FABS FNEG FSQRT, FCVT to the other precision, FRINTM
++        static const uint32_t kOpc[] = {0, 1, 2, 3, 0, 0b001010};
++        uint32_t opc = kOpc[Rnd() % 6];
++        if (opc == 0 && Rnd() % 2) opc = ftype ? 0b000100 : 0b000101;
++        return 0x1E204000u | (ftype << 22) | (opc << 15) | (rn << 5) | rd;
++      }
++      case 4:  // FMADD FMSUB FNMADD FNMSUB
++        return 0x1F000000u | (ftype << 22) | ((Rnd() & 1) << 21) | (rm << 16) | ((Rnd() & 1) << 15) | (ra << 10) |
++               (rn << 5) | rd;
++      case 5:  // FCMP; FCSEL
++        return (Rnd() & 1) ? (0x1E202000u | (ftype << 22) | (rm << 16) | (rn << 5) | ((Rnd() & 1) << 4))
++                           : (0x1E200C00u | (ftype << 22) | (rm << 16) | ((Rnd() % 14) << 12) | (rn << 5) | rd);
++      case 6:  // ADD Vd.4S, Vn.4S, Vm.4S
++        return 0x4EA08400u | (rm << 16) | (rn << 5) | rd;
++      case 7:  // SCVTF Sd|Dd, Wn
++        return 0x1E220000u | (ftype << 22) | (rn << 5) | rd;
++      default:  // FMAXNM / FMINNM / FMAX / FMIN again: the min/max fast path
++        return 0x1E204800u | (ftype << 22) | (rm << 16) | ((Rnd() % 4) << 12) | (rn << 5) | rd;
++    }
++  }
++
++  void Init(CPUState* cpu) {
++    for (int i = 0; i < 31; i++) cpu->x[i] = Rnd() % 3 ? Rnd() % 1000 : Rnd64();
++    for (int i = 0; i < 32; i++) {
++      uint64_t lo = (Rnd() & 1) ? Special64() : ((Rnd64() << 32) | Special32());
++      uint64_t hi = Rnd64();
++      memcpy(reinterpret_cast<uint8_t*>(&cpu->v[i]), &lo, 8);
++      memcpy(reinterpret_cast<uint8_t*>(&cpu->v[i]) + 8, &hi, 8);
++    }
++  }
++
++  static bool Nan32(uint32_t w) { return (w & 0x7f800000u) == 0x7f800000u && (w & 0x7fffffu) != 0; }
++  static bool Nan64(uint64_t w) {
++    return (w & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL && (w & 0xfffffffffffffULL) != 0;
++  }
++  static bool LanesEqual(const uint8_t* a, const uint8_t* b) {
++    for (int h = 0; h < 2; h++) {
++      uint64_t x, y;
++      memcpy(&x, a + 8 * h, 8);
++      memcpy(&y, b + 8 * h, 8);
++      if (x == y || (Nan64(x) && Nan64(y))) continue;
++      for (int w = 0; w < 2; w++) {
++        uint32_t p = static_cast<uint32_t>(x >> (32 * w)), q = static_cast<uint32_t>(y >> (32 * w));
++        if (p != q && !(Nan32(p) && Nan32(q))) return false;
++      }
++    }
++    return true;
++  }
++
++  enum Result { kDeclined, kMatch, kDiverge };
++
++  // Heavy vs interpreter from the same state; `code` may loop (x0 counts down).
++  Result Run(const uint32_t* code, int n, std::string* desc) {
++    ThreadState init{};
++    Init(&init.cpu);
++    init.cpu.x[0] = 1 + Rnd() % 3;
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + n * 4;
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++    if (!ok || stop != end) return kDeclined;
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    ThreadState heavy{};
++    heavy.cpu = init.cpu;
++    heavy.cpu.insn_addr = start;
++    {
++      ScopedExecRegion exec(&mc);
++      TestingRunGeneratedCode(&heavy, exec.get(), stop);
++    }
++    ThreadState itp{};
++    itp.cpu = init.cpu;
++    itp.cpu.insn_addr = start;
++    for (int guard = 0; itp.cpu.insn_addr >= start && itp.cpu.insn_addr < stop && guard < 512; guard++) {
++      InterpretInsn(&itp);
++    }
++    std::string where;
++    for (int i = 0; i < 31 && where.empty(); i++)
++      if (heavy.cpu.x[i] != itp.cpu.x[i]) where = "x" + std::to_string(i);
++    if (where.empty() && (heavy.cpu.flags & kFlagsNZCVMask) != (itp.cpu.flags & kFlagsNZCVMask)) where = "nzcv";
++    for (int i = 0; i < 32 && where.empty(); i++) {
++      if (!LanesEqual(reinterpret_cast<const uint8_t*>(&heavy.cpu.v[i]), reinterpret_cast<const uint8_t*>(&itp.cpu.v[i]))) {
++        uint64_t h[2], t[2], in[2];
++        memcpy(h, &heavy.cpu.v[i], 16);
++        memcpy(t, &itp.cpu.v[i], 16);
++        memcpy(in, &init.cpu.v[i], 16);
++        char b[160];
++        snprintf(b, sizeof(b), "v%d heavy %016llx:%016llx interp %016llx:%016llx in %016llx:%016llx", i,
++                 (unsigned long long)h[1], (unsigned long long)h[0], (unsigned long long)t[1], (unsigned long long)t[0],
++                 (unsigned long long)in[1], (unsigned long long)in[0]);
++        where = b;
++      }
++    }
++    if (where.empty()) return kMatch;
++    *desc = where + " code";
++    for (int k = 0; k < n; k++) {
++      char b[16];
++      snprintf(b, sizeof(b), " %08x", code[k]);
++      *desc += b;
++    }
++    return kDiverge;
++  }
++
++  // Straight regions of 1-8 instructions, and loops: the same body, then SUBS x0, x0, #1; B.NE body.
++  void Sweep(uint64_t seed, bool loop, int iters) {
++    seed_ = seed;
++    int compared = 0;
++    for (int iter = 0; iter < iters; iter++) {
++      uint32_t code[12];
++      const int body = 1 + Rnd() % 8;
++      for (int k = 0; k < body; k++) code[k] = GenInsn();
++      int n = body;
++      if (loop) {
++        code[n++] = 0xf1000400u;  // subs x0, x0, #1
++        code[n] = 0x54000001u | ((static_cast<uint32_t>(-(body + 1)) & 0x7ffffu) << 5);  // b.ne code[0]
++        n++;
++      }
++      std::string desc;
++      Result r = Run(code, n, &desc);
++      if (r == kDeclined) continue;
++      compared++;
++      if (r == kDiverge) {
++        ADD_FAILURE() << "iter " << iter << " " << desc;
++        return;
++      }
++    }
++    EXPECT_GT(compared, iters / 3) << "heavy declined too many regions";
++  }
++
++  void SetSwitches(int zext, int minmax) {
++    x86_64::g_heavy_fp_zext_override.store(zext);
++    HeavyFpMinMaxTestOverride() = minmax;
++  }
++  void TearDown() override { SetSwitches(-1, -1); }
++};
++
++TEST_F(HeavyFp, StraightRegionsSwitchesOnAndOff) {
++  for (int zext : {1, 0}) {
++    for (int minmax : {1, 0}) {
++      SetSwitches(zext, minmax);
++      Sweep(0xF9A5EED0ULL + zext * 2 + minmax, /*loop=*/false, 3000);
++    }
++  }
++}
++
++TEST_F(HeavyFp, LoopRegionsSwitchesOnAndOff) {
++  for (int zext : {1, 0}) {
++    for (int minmax : {1, 0}) {
++      SetSwitches(zext, minmax);
++      Sweep(0x100F5EEDULL + zext * 2 + minmax, /*loop=*/true, 2000);
++    }
++  }
++}
++
++// Every pair of specials through the four scalar min/max forms, S and D, both register orders (the fast path's +0/-0
++// and equal-operand cases, and the NaN block).
++TEST_F(HeavyFp, MinMaxSpecialsExhaustive) {
++  static const uint64_t kD[] = {0x0ULL, 0x8000000000000000ULL, 0x1ULL, 0x8000000000000001ULL, 0x3ff0000000000000ULL,
++                                0xbff0000000000000ULL, 0x7ff0000000000000ULL, 0xfff0000000000000ULL,
++                                0x7ff8000000000000ULL, 0x7ff4000000000001ULL};
++  static const uint32_t kS[] = {0x0u, 0x80000000u, 0x1u, 0x80000001u, 0x3f800000u,
++                                0xbf800000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7fa00001u};
++  for (int minmax : {1, 0}) {
++    SetSwitches(-1, minmax);
++    for (uint32_t ftype = 0; ftype < 2; ftype++) {
++      for (uint32_t opc = 0; opc < 4; opc++) {
++        const uint32_t code[] = {0x1E204800u | (ftype << 22) | (2u << 16) | (opc << 12) | (1u << 5) | 0u};
++        for (int i = 0; i < 10; i++) {
++          for (int j = 0; j < 10; j++) {
++            ThreadState init{};
++            Init(&init.cpu);
++            uint64_t a = ftype ? kD[i] : (Rnd64() << 32) | kS[i];
++            uint64_t b = ftype ? kD[j] : (Rnd64() << 32) | kS[j];
++            memcpy(&init.cpu.v[1], &a, 8);
++            memcpy(&init.cpu.v[2], &b, 8);
++            const GuestAddr start = ToGuestAddr(code);
++            MachineCode mc;
++            auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = start + 4});
++            ASSERT_TRUE(ok && stop == start + 4);
++            TranslationCache::GetInstance()->InvalidateGuestRange(start, start + 8);
++            ThreadState heavy{};
++            heavy.cpu = init.cpu;
++            heavy.cpu.insn_addr = start;
++            {
++              ScopedExecRegion exec(&mc);
++              TestingRunGeneratedCode(&heavy, exec.get(), stop);
++            }
++            ThreadState itp{};
++            itp.cpu = init.cpu;
++            itp.cpu.insn_addr = start;
++            InterpretInsn(&itp);
++            EXPECT_TRUE(LanesEqual(reinterpret_cast<const uint8_t*>(&heavy.cpu.v[0]),
++                                   reinterpret_cast<const uint8_t*>(&itp.cpu.v[0])))
++                << "minmax=" << minmax << " ftype=" << ftype << " opc=" << opc << " a=" << std::hex << a << " b=" << b;
++          }
++        }
++      }
++    }
++  }
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

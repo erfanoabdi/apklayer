@@ -1,0 +1,379 @@
+From 0c5522f2a972035b12183c7daef965b4abc57b01 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@local>
+Date: Sat, 12 Dec 2026 19:46:59 +0000
+Subject: [PATCH 352/423] perf: heavy direct recovery points; heavy size
+ statistics
+
+A heavy memory access that recovers to a plain guest pc (recovery_pc, no recovery block) had its own
+recovery stub, `movabs rax, pc; jmp tail` (15 bytes before relaxation) at the end of the region. It
+now gets a direct recovery point (lite r9, direct_recovery_table.h): the recovery label is bound to the
+region's shared tail and the map entry carries the guest pc; the fault handler sets rax = pc (all pools,
+FindRecoveryCode / SetHostRegRecoveryPc, as for lite). Not for relocatable code.
+
+Switch: BERBERIS_HEAVY_DIRECT_RECOVERY=off (berberis.heavy_direct_recovery=off): one stub per access.
+
+Diagnostic: BERBERIS_HEAVY_SIZE_STATS=1 makes MachineIR::Emit add the bytes of every instruction, loop
+pad, recovery stub and tail to a kind (hot/cold/recovery block x context get/put, copy, branch, exits,
+indirect exits, other); HeavyCostCalibration.DISABLED_CompileTime prints them (HEAVY_SIZE lines).
+
+apklayer patch (r4-code-size)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d67a9c4ba5c86343103c39875a7db2e8f85462e8)
+---
+ .../berberis/backend/x86_64/heavy_code_size.h | 146 ++++++++++++++++++
+ cpu_emulation/backend/x86_64/code_emit.cc     |  94 ++++++++++-
+ .../arm64/heavy_cost_calibration_tests.cc     |   3 +
+ 3 files changed, 237 insertions(+), 6 deletions(-)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
+new file mode 100644
+index 00000000..0a1d663d
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
+@@ -0,0 +1,146 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_HEAVY_CODE_SIZE_H_
++#define BERBERIS_BACKEND_X86_64_HEAVY_CODE_SIZE_H_
++
++// apklayer patch (r4-code-size): size of the heavy tier's host code.
++//
++// Switches (env, property; ON unless "off"; tests force them with the atomics, -1 = use the config):
++//   BERBERIS_HEAVY_DIRECT_RECOVERY (berberis.heavy_direct_recovery): a memory access that recovers to a plain guest pc (recovery_pc, no
++//     recovery block) gets a direct recovery point (lite r9, direct_recovery_table.h): no `movabs rax, pc; jmp tail` stub, the map entry
++//     names the region's shared recovery tail and the guest pc, the fault handler sets rax = pc. off: one stub per access as before.
++//   BERBERIS_HEAVY_JCC_RELAX (berberis.heavy_jcc_relax): branch relaxation (lite jccrelax, jump_relax.h) of the heavy code: every forward
++//     label jmp/jcc that fits gets its rel8 form. With cost records (the gear-up cost model) the records are moved with the code.
++//
++// Size statistics (diagnostic, no code change): BERBERIS_HEAVY_SIZE_STATS=1 (berberis.heavy_size_stats=1) makes MachineIR::Emit add the bytes
++// of every instruction, pad and recovery stub to a kind (block class x instruction kind, before relaxation); Print() writes them
++// (HeavyCostCalibration.DISABLED_CompileTime calls it).
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++
++namespace berberis::x86_64 {
++
++inline std::atomic<int> g_heavy_direct_recovery_for_testing{-1};
++inline std::atomic<int> g_heavy_jcc_relax_for_testing{-1};
++
++inline bool HeavySizeSwitchOn(const char* env, const char* prop) {
++  ConfigStr config(env, prop);
++  const char* v = config.get();
++  return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++}
++
++inline bool HeavyDirectRecovery() {
++  const int forced = g_heavy_direct_recovery_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = HeavySizeSwitchOn("BERBERIS_HEAVY_DIRECT_RECOVERY", "berberis.heavy_direct_recovery");
++  return on;
++}
++
++inline bool HeavyJccRelax() {
++  const int forced = g_heavy_jcc_relax_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = HeavySizeSwitchOn("BERBERIS_HEAVY_JCC_RELAX", "berberis.heavy_jcc_relax");
++  return on;
++}
++
++namespace heavy_size {
++
++enum BlockClass : unsigned { kHot, kCold, kRecovery, kNumClasses };
++enum InsnKind : unsigned {
++  kCtxGet,      // guest context load (rbp-relative, CPUState)
++  kCtxPut,      // guest context store
++  kCopy,        // register / spill copies
++  kBranch,      // in-region Branch / CondBranch
++  kExitChain,   // Jump: direct exit (chain site or slot dispatch), with the frame free
++  kExitCall,    // Jump: BL with a shadow-stack frame
++  kExitHost,    // Jump: direct host call
++  kExitOther,   // Jump: syscall, exit to the dispatcher
++  kIndirectIc,  // IndirectJump: BR (inline cache)
++  kIndirectRet, // IndirectJump: RET
++  kIndirectCall,// IndirectJump: BLR
++  kOther,       // everything else (the computation)
++  kNumKinds
++};
++enum Extra : unsigned { kPrologue, kLoopPad, kRecoveryStub, kRecoveryTail, kDirectPoints, kNumExtra };
++
++inline constexpr const char* kClassNames[kNumClasses] = {"hot", "cold", "rec"};
++inline constexpr const char* kKindNames[kNumKinds] = {"ctxget", "ctxput", "copy", "branch", "exit_chain", "exit_call",
++                                                     "exit_host", "exit_other", "br_ic", "ret", "blr", "other"};
++inline constexpr const char* kExtraNames[kNumExtra] = {"prologue", "loop_pad", "rec_stub", "rec_tail", "direct_points(count)"};
++
++inline std::atomic<uint64_t> g_bytes[kNumClasses][kNumKinds];
++inline std::atomic<uint64_t> g_count[kNumClasses][kNumKinds];
++inline std::atomic<uint64_t> g_extra[kNumExtra];
++inline std::atomic<uint64_t> g_extra_count[kNumExtra];
++
++inline bool On() {
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_SIZE_STATS", "berberis.heavy_size_stats");
++    const char* v = config.get();
++    return v != nullptr && *v != '\0' && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
++  }();
++  return on;
++}
++
++inline void Add(BlockClass c, InsnKind k, uint32_t bytes) {
++  g_bytes[c][k].fetch_add(bytes, std::memory_order_relaxed);
++  g_count[c][k].fetch_add(1, std::memory_order_relaxed);
++}
++
++inline void AddExtra(Extra e, uint32_t bytes) {
++  g_extra[e].fetch_add(bytes, std::memory_order_relaxed);
++  g_extra_count[e].fetch_add(1, std::memory_order_relaxed);
++}
++
++inline void Reset() {
++  for (auto& row : g_bytes) for (auto& a : row) a = 0;
++  for (auto& row : g_count) for (auto& a : row) a = 0;
++  for (auto& a : g_extra) a = 0;
++  for (auto& a : g_extra_count) a = 0;
++}
++
++// One line per non-empty cell: "HEAVY_SIZE <class>.<kind> bytes=<n> count=<n>", then the extras and the total.
++inline void Print() {
++  uint64_t total = 0;
++  for (unsigned c = 0; c < kNumClasses; c++) {
++    for (unsigned k = 0; k < kNumKinds; k++) {
++      const uint64_t b = g_bytes[c][k].load(std::memory_order_relaxed);
++      if (b == 0) continue;
++      total += b;
++      fprintf(stderr, "HEAVY_SIZE %s.%s bytes=%llu count=%llu\n", kClassNames[c], kKindNames[k], static_cast<unsigned long long>(b),
++              static_cast<unsigned long long>(g_count[c][k].load(std::memory_order_relaxed)));
++    }
++  }
++  for (unsigned e = 0; e < kNumExtra; e++) {
++    const uint64_t b = g_extra[e].load(std::memory_order_relaxed);
++    total += e == kDirectPoints ? 0 : b;
++    fprintf(stderr, "HEAVY_SIZE extra.%s bytes=%llu count=%llu\n", kExtraNames[e], static_cast<unsigned long long>(b),
++            static_cast<unsigned long long>(g_extra_count[e].load(std::memory_order_relaxed)));
++  }
++  fprintf(stderr, "HEAVY_SIZE total_before_relax=%llu\n", static_cast<unsigned long long>(total));
++}
++
++}  // namespace heavy_size
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_HEAVY_CODE_SIZE_H_
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 74ee63b6..908dbe03 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -22,6 +22,7 @@
+ 
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/backend/code_emitter.h"
++#include "berberis/backend/x86_64/heavy_code_size.h"  // apklayer patch (r4-code-size)
+ #include "berberis/backend/x86_64/heavy_loop_align.h"  // apklayer patch (heavy-loop-align)
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
+@@ -135,12 +136,15 @@ void EmitCopy(CodeEmitter* as, MachineReg dst, MachineReg src, int size) {
+ 
+ using RecoveryLabels = ArenaVector<std::pair<CodeEmitter::Label*, GuestAddr>>;
+ 
+-void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels) {
+-  if (labels.empty()) {
++// apklayer patch (r4-code-size): `labels` holds the stub recovery points, `direct` the direct ones (bound to the shared tail, no stub).
++void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels, const ArenaVector<CodeEmitter::Label*>& direct) {
++  if (labels.empty() && direct.empty()) {
+     return;
+   }
+ 
+   auto* exit_label = as->MakeLabel();
++  const bool stats = heavy_size::On();
++  const uint32_t stubs_start = as->pc();
+ 
+   for (auto pair : labels) {
+     as->Bind(pair.first);
+@@ -153,15 +157,68 @@ void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels) {
+   }
+ 
+   as->Bind(exit_label);
++  for (auto* label : direct) {
++    as->Bind(label);
++  }
++  const uint32_t tail_start = as->pc();
++  if (stats && tail_start != stubs_start) {
++    heavy_size::AddExtra(heavy_size::kRecoveryStub, tail_start - stubs_start);
++  }
+ 
+   EmitFreeStackFrame(as, as->frame_size());
+ 
+   if (as->exit_label_for_testing()) {
+     as->Jmp(*as->exit_label_for_testing());
+-    return;
++  } else {
++    EmitExitGeneratedCode(as, as->rax);
++  }
++  if (stats) {
++    heavy_size::AddExtra(heavy_size::kRecoveryTail, as->pc() - tail_start);
+   }
++}
+ 
+-  EmitExitGeneratedCode(as, as->rax);
++// apklayer patch (r4-code-size): the size-statistics kind of an instruction (heavy_code_size.h). Context accesses are the opcodes of
++// IsCPUStateGet / IsCPUStatePut on rbp below sizeof(CPUState) (callable after folding, unlike those).
++heavy_size::InsnKind SizeKindOf(const berberis::MachineInsn* insn) {
++  switch (insn->opcode()) {
++    case kMachineOpCopy:
++      return heavy_size::kCopy;
++    case kMachineOpBranch:
++    case kMachineOpCondBranch:
++      return heavy_size::kBranch;
++    case kMachineOpJump: {
++      const auto* jump = static_cast<const Jump*>(insn);
++      if (jump->host_call() != nullptr) return heavy_size::kExitHost;
++      if (jump->link_pc() != 0) return heavy_size::kExitCall;
++      return (jump->kind() == Jump::Kind::kJumpWithPendingSignalsCheck ||
++              jump->kind() == Jump::Kind::kJumpWithoutPendingSignalsCheck)
++                 ? heavy_size::kExitChain
++                 : heavy_size::kExitOther;
++    }
++    case kMachineOpIndirectJump: {
++      const auto mode = static_cast<const IndirectJump*>(insn)->mode();
++      return mode == IndirectJump::Mode::kRet    ? heavy_size::kIndirectRet
++             : mode == IndirectJump::Mode::kCall ? heavy_size::kIndirectCall
++                                                       : heavy_size::kIndirectIc;
++    }
++    case kMachineOpMovqRegMemBaseDisp:
++    case kMachineOpMovdqaXRegMemBaseDisp:
++    case kMachineOpMovwRegMemBaseDisp:
++    case kMachineOpMovsdXRegMemBaseDisp: {
++      const auto* x = AsMachineInsnX86_64(insn);
++      return (x->RegAt(1) == kCPUStatePointer && x->disp() < sizeof(CPUState)) ? heavy_size::kCtxGet : heavy_size::kOther;
++    }
++    case kMachineOpMovqMemBaseDispReg:
++    case kMachineOpMovdqaMemBaseDispXReg:
++    case kMachineOpMovwMemBaseDispReg:
++    case kMachineOpMovsdMemBaseDispXReg:
++    case kMachineOpMovqMemBaseDispImm: {
++      const auto* x = AsMachineInsnX86_64(insn);
++      return (x->RegAt(0) == kCPUStatePointer && x->disp() < sizeof(CPUState)) ? heavy_size::kCtxPut : heavy_size::kOther;
++    }
++    default:
++      return heavy_size::kOther;
++  }
+ }
+ 
+ }  // namespace
+@@ -396,7 +453,14 @@ bool MayFallInto(const MachineBasicBlock* prev, const MachineBasicBlock* bb) {
+ }  // namespace
+ 
+ bool MachineIR::Emit(CodeEmitter* as) const {
++  // apklayer patch (r4-code-size): size statistics and direct recovery points (heavy_code_size.h)
++  const bool stats = x86_64::heavy_size::On();
++  const bool direct_recovery = x86_64::HeavyDirectRecovery() && !as->relocatable();
++  ArenaVector<CodeEmitter::Label*> direct_labels(arena());
+   EmitAllocStackFrame(as, as->frame_size());
++  if (stats) {
++    x86_64::heavy_size::AddExtra(x86_64::heavy_size::kPrologue, as->pc());
++  }
+   ArenaVector<std::pair<CodeEmitter::Label*, GuestAddr>> recovery_labels(arena());
+   bool contains_calls = false;
+ 
+@@ -416,7 +480,11 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+     const MachineBasicBlock* bb = *bb_it;
+     if (has_loop_heads && loop_head[bb->id()]) {
+       const uint32_t max_pad = MayFallInto(prev_bb, bb) ? kPlacementMaxLoopHeadPad : kPlacementLoopHeadAlign - 1;
++      const uint32_t pad_start = as->pc();
+       as->AlignPad(kPlacementLoopHeadAlign - 1, max_pad);
++      if (stats) {
++        x86_64::heavy_size::AddExtra(x86_64::heavy_size::kLoopPad, as->pc() - pad_start);
++      }
+     }
+     prev_bb = bb;
+     as->Bind(as->GetLabelAt(bb->id()));
+@@ -432,22 +500,36 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+       as->set_next_label(as->GetLabelAt((*next_bb_it)->id()));
+     }
+ 
++    const x86_64::heavy_size::BlockClass block_class =
++        bb->is_recovery() ? x86_64::heavy_size::kRecovery : (bb->IsCold() ? x86_64::heavy_size::kCold : x86_64::heavy_size::kHot);
+     for (const auto* insn : bb->insn_list()) {
+       if (insn->recovery_bb()) {
+         as->SetRecoveryPoint(as->GetLabelAt(insn->recovery_bb()->id()));
+       } else if (insn->recovery_pc() != kNullGuestAddr) {
+         auto* label = as->MakeLabel();
+         as->SetRecoveryPoint(label);
+-        recovery_labels.push_back(std::make_pair(label, insn->recovery_pc()));
++        // apklayer patch (r4-code-size): a direct point (rax = pc set by the fault handler) needs no stub; else `mov rax, pc; jmp tail`.
++        if (direct_recovery && as->SetRecoveryGuestPc(label, insn->recovery_pc())) {
++          direct_labels.push_back(label);
++          if (stats) {
++            x86_64::heavy_size::AddExtra(x86_64::heavy_size::kDirectPoints, 0);
++          }
++        } else {
++          recovery_labels.push_back(std::make_pair(label, insn->recovery_pc()));
++        }
+       }
+       if (insn->opcode() == kMachineOpCallImm) {
+         contains_calls = true;
+       }
++      const uint32_t insn_start = as->pc();
+       insn->Emit(as);
++      if (stats) {
++        x86_64::heavy_size::Add(block_class, x86_64::SizeKindOf(insn), as->pc() - insn_start);
++      }
+     }
+   }
+ 
+-  x86_64::EmitRecoveryLabels(as, recovery_labels);
++  x86_64::EmitRecoveryLabels(as, recovery_labels, direct_labels);
+ 
+   return contains_calls;
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index fd096501..b737ed0f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -54,6 +54,7 @@
+ #include "berberis/assembler/code_cost.h"
+ #include "berberis/assembler/cycle_model.h"
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/heavy_code_size.h"  // apklayer patch (r4-code-size): HEAVY_SIZE lines
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+@@ -580,6 +581,7 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   for (int round = 0; round < rounds; round++) {
+     uint64_t ns = 0, h = 1469598103934665603ull, b = 0;
+     int ok_count = 0;
++    x86_64::heavy_size::Reset();  // apklayer patch (r4-code-size): the last round's bytes
+     for (const Region& r : regions) {
+       const size_t n = std::min(r.words.size(), kMaxWords);
+       memset(g_code, 0, sizeof(g_code));
+@@ -622,6 +624,7 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   };
+   stats("ir", ir_kb);
+   stats("code", code_kb);
++  if (x86_64::heavy_size::On()) x86_64::heavy_size::Print();  // apklayer patch (r4-code-size)
+   EXPECT_GT(translated, 0);
+ }
+ 
+-- 
+2.34.1
+

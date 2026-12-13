@@ -1,0 +1,97 @@
+From 8698030a31021c99520ae84c8cb4139b41e2f1f0 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sun, 13 Dec 2026 01:59:05 +0100
+Subject: [PATCH 363/423] tests: heavy FRECPE/FRSQRTE/FRECPS frontend tests
+ expect the interpreter's results
+
+FrecpeVec4S / FrsqrteVec4S expected the exact 1/x and 1/sqrt(x) of the recipe 0035 disabled; with
+BERBERIS_HEAVY_NEON_RECIP they are the architectural estimates (fp_estimate.h, the same values the differential
+test compares). FrecpsScalarSNaN: Arm negates op1 before the NaN choice, -qNaN. The .2D estimate tests expect the
+heavy tier to decline (FP64 estimate stays with the interpreter, as in lite). All five were in the suite's baseline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 69649c89ccfbd41eac91398908193f77d482f24d)
+---
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 29 +++++++++----------
+ 1 file changed, 14 insertions(+), 15 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 2c2014e3..abd6dd50 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -7868,7 +7868,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Fcvtxn2Vec4S) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x3F8000013FC00000ULL);     // {0x3FC00000, 0x3F800001}
+ }
+ 
+-// FRECPE v0.4s: 1.0/x per lane (full precision, matches interpreter).
++// FRECPE v0.4s: the architectural 8-bit estimate per lane (apklayer patch r4-neon: as the interpreter's fp_estimate.h; was 1.0/x).
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeVec4S) {
+   static const uint32_t code[] = {FrecpeVec(/*dbl=*/false, /*q=*/true, 0, 1)};
+   SetV128(&state_, 1, 0x4080000040000000ULL, 0x3F000000C1000000ULL);
+@@ -7877,12 +7877,12 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeVec4S) {
+   bool ok = false;
+   RunRegion(&state_, code, end_pc, &ok);
+   ASSERT_TRUE(ok);
+-  // {0.5, 0.25, -0.125, 2.0} = {0x3F000000,0x3E800000,0xBE000000,0x40000000}.
+-  EXPECT_EQ(VLo64(&state_, 0), 0x3E8000003F000000ULL);
+-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x40000000BE000000ULL);
++  // estimates of {2, 4, -8, 0.5}: {0x3EFF8000, 0x3E7F8000, 0xBDFF8000, 0x3FFF8000}.
++  EXPECT_EQ(VLo64(&state_, 0), 0x3E7F80003EFF8000ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x3FFF8000BDFF8000ULL);
+ }
+ 
+-// FRSQRTE v0.4s: 1/sqrt(x), with (x<=0 || NaN) -> default qNaN (0x7FC00000).
++// FRSQRTE v0.4s: the 8-bit estimate of 1/sqrt(x), negative -> default qNaN (0x7FC00000) (apklayer patch r4-neon: as the interpreter).
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrteVec4S) {
+   static const uint32_t code[] = {FrsqrteVec(/*dbl=*/false, /*q=*/true, 0, 1)};
+   SetV128(&state_, 1, 0x4180000040800000ULL, 0x3E800000BF800000ULL);
+@@ -7891,9 +7891,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrteVec4S) {
+   bool ok = false;
+   RunRegion(&state_, code, end_pc, &ok);
+   ASSERT_TRUE(ok);
+-  // {0.5, 0.25, qNaN, 2.0} = {0x3F000000,0x3E800000,0x7FC00000,0x40000000}.
+-  EXPECT_EQ(VLo64(&state_, 0), 0x3E8000003F000000ULL);
+-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x400000007FC00000ULL);
++  // estimates of {4, 16, -1, 0.25}: {0x3EFF8000, 0x3E7F8000, 0x7FC00000, 0x3FFF8000}.
++  EXPECT_EQ(VLo64(&state_, 0), 0x3E7F80003EFF8000ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x3FFF80007FC00000ULL);
+ }
+ 
+ // FRECPE v0.2d (incl. a negative lane: 1/-4 = -0.25).
+@@ -7904,9 +7904,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeVec2D) {
+   GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+   bool ok = false;
+   RunRegion(&state_, code, end_pc, &ok);
+-  ASSERT_TRUE(ok);
+-  EXPECT_EQ(VLo64(&state_, 0), 0x3FE0000000000000ULL);   // 0.5
+-  EXPECT_EQ(VUpperHi64(&state_, 0), 0xBFD0000000000000ULL);  // -0.25
++  // apklayer patch (r4-neon): the FP64 estimate stays with the interpreter (lite does the same): the heavy tier declines.
++  EXPECT_FALSE(ok);
+ }
+ 
+ // FRSQRTE v0.2d: negative lane -> default qNaN (0x7FF8000000000000).
+@@ -7917,9 +7916,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrteVec2DNaN) {
+   GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+   bool ok = false;
+   RunRegion(&state_, code, end_pc, &ok);
+-  ASSERT_TRUE(ok);
+-  EXPECT_EQ(VLo64(&state_, 0), 0x7FF8000000000000ULL);   // qNaN
+-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x3FE0000000000000ULL);  // 0.5
++  // apklayer patch (r4-neon): the FP64 estimate stays with the interpreter (lite does the same): the heavy tier declines.
++  EXPECT_FALSE(ok);
+ }
+ 
+ // SQABS v0.4s: per-lane saturating signed abs; INT_MIN -> INT_MAX.
+@@ -11893,7 +11891,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpsScalarSNaN) {
+   SetV128(&state_, 0, 0xDEADBEEFCAFEF00DULL, 0x0123456789ABCDEFULL);
+   GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+   bool ok = false; RunRegion(&state_, code, end_pc, &ok); ASSERT_TRUE(ok);
+-  EXPECT_EQ(VLo64(&state_, 0), 0x000000007FC00000ULL);
++  // apklayer patch (r4-neon): Arm negates op1 before the NaN choice (FPRecipStepFused): -qNaN, as the interpreter.
++  EXPECT_EQ(VLo64(&state_, 0), 0x00000000FFC00000ULL);
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
+ }
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpsScalarD) {
+-- 
+2.34.1
+

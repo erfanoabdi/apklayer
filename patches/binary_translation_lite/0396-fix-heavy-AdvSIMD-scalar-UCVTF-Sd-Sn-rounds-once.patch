@@ -1,0 +1,93 @@
+From d5b5c3b489540bdffced20e1bc2a836055fa7a56 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:46:31 +0000
+Subject: [PATCH 396/423] fix: heavy: AdvSIMD scalar UCVTF Sd, Sn rounds once
+
+The scalar S form used the vector recipe (CVTDQ2PS of the signed value, + 2^32 for MSB-set inputs), which rounds twice: one ulp off
+for many inputs >= 2^31 (0x80016083 -> 0x4f000160, Arm and lite 0x4f000161). The vector form bails since 0036 for this reason; the
+scalar form now goes through EmitScvtfUcvtf (zero-extend, CVTSI2SS of a 64-bit source), like the .d form and lite. Found by the
+region replay of libhwui (pc 0x35ba1c, 0x2f3244 and 6 more: ldr s0; ucvtf s0, s0; bl). Switch BERBERIS_HEAVY_UCVTF_S_EXACT
+(berberis.heavy_ucvtf_s_exact), default on; off = the old lowering. Test UcvtfScalarSRoundsOnce.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 33e5a125a93968fda6ac158460be03f64b29e17d)
+---
+ cpu_emulation/heavy_optimizer/arm64/frontend.cc   | 10 ++++++++++
+ cpu_emulation/heavy_optimizer/arm64/frontend.h    | 13 +++++++++++++
+ .../heavy_optimizer/arm64/frontend_tests.cc       | 15 +++++++++++++++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index df379e6c..992dfd33 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -13433,6 +13433,16 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
+   // src_from_simd / dest_to_simd flags. Mirrors lite_translator.h::
+   // AdvSimdScalarTwoRegMisc's `.d` lowering (Cvtsi2sdq / Cvttsd2siq + the
+   // ARM saturation/NaN ladder, sf=1 int64).
++  if (is_ucvtf && (args.size & 1) == 0 && HeavyUcvtfSExactEnabled()) {
++    // apklayer patch (r4-replay-corpus): UCVTF Sd, Sn rounds once (see HeavyUcvtfSExactEnabled).
++    Decoder::FpIntConvArgs fargs{};
++    fargs.rd = args.rd;
++    fargs.rn = args.rn;
++    fargs.sf = false;  // 32-bit unsigned source: zero-extended, converted as int64
++    fargs.op = uint8_t{0b011};
++    EmitScvtfUcvtf(fargs, /*is_double=*/false, /*fbits=*/0, /*src_from_simd=*/true);
++    return;
++  }
+   if ((args.size & 1) != 0 && (is_scvtf || is_ucvtf || is_fcvtzs || is_fcvtzu)) {
+     Decoder::FpIntConvArgs fargs{};
+     fargs.rd = args.rd;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 377e14f4..5b84b574 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -129,6 +129,19 @@ inline bool HeavyFpMinMaxEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-replay-corpus): AdvSIMD scalar UCVTF Sd, Sn (uint32 -> FP32) converts once, through EmitScvtfUcvtf's GP path
++// (zero-extend + CVTSI2SS of a 64-bit source), like lite. The old lowering (CVTDQ2PS of the signed value + 2^32 for MSB-set inputs)
++// rounds twice and is one ulp off for many inputs >= 2^31 (0x80016083: 0x4f000160, Arm 0x4f000161); the vector form had the same recipe
++// and bails since 0036. Found by the region replay of the libhwui/libjxl corpus. Default ON; BERBERIS_HEAVY_UCVTF_S_EXACT=off
++// (berberis.heavy_ucvtf_s_exact=off) restores the old lowering.
++inline bool HeavyUcvtfSExactEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_UCVTF_S_EXACT", "berberis.heavy_ucvtf_s_exact");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Why a heavy-optimizer region bailed to the lite tier. A bail is correct (lite
+ // re-translates the region) but slower; silent bails on common instructions have
+ // previously required a manual multi-app sweep to localize. Threaded through the
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 110226ff..ed9abb8a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -12335,6 +12335,21 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UcvtfScalarSBig) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
+ }
+ 
++// apklayer patch (r4-replay-corpus): UCVTF scalar S rounds once. 0x80016083 -> 0x4F000161 (Arm, round to nearest even of the exact
++// value); the old CVTDQ2PS + 2^32 recipe rounded -2147393405 first and gave 0x4F000160 (libhwui region 0x35ba1c of the replay corpus).
++TEST_F(Arm64HeavyOptimizerFrontendTest, UcvtfScalarSRoundsOnce) {
++  if (!HeavyUcvtfSExactEnabled()) GTEST_SKIP() << "BERBERIS_HEAVY_UCVTF_S_EXACT=off";
++  static const uint32_t code[] = {CvtfScalar(true, false, 0, 1)};  // ucvtf s0, s1
++  SetV128(&state_, 1, 0xAAAAAAAA80016083ULL, 0xBBBBBBBBBBBBBBBBULL);
++  SetV128(&state_, 0, 0xDEADBEEFCAFEF00DULL, 0x0123456789ABCDEFULL);
++  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
++  bool ok = false;
++  RunRegion(&state_, code, end_pc, &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x000000004F000161ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
++}
++
+ // SCVTF scalar D (signed int64 -> FP64).  Vn.d[0] = 5 -> 5.0 (0x4014000000000000).
+ // Routes through the GP-register EmitScvtfUcvtf (src_from_simd).
+ TEST_F(Arm64HeavyOptimizerFrontendTest, ScvtfScalarDInRange) {
+-- 
+2.34.1
+

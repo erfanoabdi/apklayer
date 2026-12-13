@@ -1,0 +1,116 @@
+From f490088b27d837b1002f62db8f06374c5e4fae2f Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:43:01 +0000
+Subject: [PATCH 383/423] tests: heavy cost calibration prints the compile time
+ of both tiers per region
+
+HeavyCostCalibration.Corpus gains two columns, h_cns and l_cns: thread CPU ns of HeavyOptimizeRegion and of the settled-lite
+TryLiteTranslateRegion for the region (minimum over BERBERIS_CALIB_CTIME_REPS compiles, default 1). With the measured run
+time columns (BERBERIS_CALIB_MEASURE=1) they give the break-even execution count of a gear-up per region, the input of the
+r4 gear-up policy calibration. Test only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4ee28cfe98dce0db2a30308948ed05ff2e5784f9)
+---
+ .../arm64/heavy_cost_calibration_tests.cc     | 37 +++++++++++++++++--
+ 1 file changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index d8688d49..f9c68d10 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -156,6 +156,13 @@ struct Candidate {
+   bool loop = false;
+ };
+ 
++// apklayer patch (r4-gearup-policy): thread CPU time, for the compile-time columns (h_cns, l_cns).
++uint64_t ThreadNs() {
++  timespec ts;
++  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
++}
++
+ uint64_t Rdtsc() {
+   unsigned lo, hi;
+   asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi)::"memory");
+@@ -175,6 +182,7 @@ class Harness {
+     measure_ = EnvInt("BERBERIS_CALIB_MEASURE", 0) != 0;
+     states_ = EnvInt("BERBERIS_CALIB_STATES", 6);
+     reps_ = EnvInt("BERBERIS_CALIB_REPS", 32);
++    ctime_reps_ = std::max(1, EnvInt("BERBERIS_CALIB_CTIME_REPS", 1));  // apklayer patch (r4-gearup-policy)
+     const char* out = getenv("BERBERIS_CALIB_OUT");
+     out_ = (out != nullptr && *out != '\0') ? fopen(out, "w") : nullptr;
+     if (out_ == nullptr) out_ = stdout;
+@@ -191,7 +199,7 @@ class Harness {
+     fprintf(out_,
+             "CALIB_HDR\tsrc\tpc\tinsns\tmem\tsimd\tcalls\texits\tloop\tstop_same\th_bytes\tl_bytes\th_insns\tl_insns\th_score\tl_score\told_heavy\t"
+             "h_cyc100\tl_cyc100\tnew_heavy\th_port100\tl_port100\th_loads\tl_loads\th_stores\tl_stores\th_stlf\tl_stlf\th_flag\tl_flag\th_cmov\tl_cmov\t"
+-            "h_vec\tl_vec\th_other\tl_other\th_meas\tl_meas\tstates\n");
++            "h_vec\tl_vec\th_other\tl_other\th_meas\tl_meas\tstates\th_cns\tl_cns\n");
+   }
+ 
+   void Run(const Region& r, Totals* t) {
+@@ -205,7 +213,19 @@ class Harness {
+ 
+     MachineCode hmc(true), lmc(true);
+     Candidate h, l;
++    // apklayer patch (r4-gearup-policy): compile time of both tiers (thread CPU, minimum over BERBERIS_CALIB_CTIME_REPS compiles; extra compiles go to
++    // scratch MachineCode objects, the timed code is the same).
++    uint64_t h_cns = ~0ull, l_cns = ~0ull;
++    for (int rep = 1; rep < ctime_reps_; rep++) {
++      MachineCode scratch(true);
++      bool loop = false;
++      const uint64_t t0 = ThreadNs();
++      (void)HeavyOptimizeRegion(start, &scratch, HeavyOptimizeParams{.end_pc = end}, &loop);
++      h_cns = std::min(h_cns, ThreadNs() - t0);
++    }
++    const uint64_t th0 = ThreadNs();
+     auto [hstop, hok, hnum] = HeavyOptimizeRegion(start, &hmc, HeavyOptimizeParams{.end_pc = end}, &h.loop);
++    h_cns = std::min(h_cns, ThreadNs() - th0);
+     (void)hnum;
+     h.ok = hok;
+     h.stop = hstop;
+@@ -218,7 +238,15 @@ class Harness {
+     params.allow_in_region_loops = true;
+     params.allow_chaining = false;
+     params.lite_patch_ic_ways = 0;
++    for (int rep = 1; rep < ctime_reps_; rep++) {
++      MachineCode scratch(true);
++      const uint64_t t0 = ThreadNs();
++      (void)TryLiteTranslateRegion(start, &scratch, params);
++      l_cns = std::min(l_cns, ThreadNs() - t0);
++    }
++    const uint64_t tl0 = ThreadNs();
+     auto [lok, lstop] = TryLiteTranslateRegion(start, &lmc, params);
++    l_cns = std::min(l_cns, ThreadNs() - tl0);
+     l.ok = lok;
+     l.stop = lstop;
+     if (lok) {
+@@ -246,7 +274,7 @@ class Harness {
+       t->measured += ns > 0;
+     }
+     auto cls = [](const CodeCostSummary& s, X86Class c) { return s.counts.cls[static_cast<int>(c)]; };
+-    fprintf(out_, "CALIB\t%s\t%llx\t%u\t%u\t%u\t%u\t%u\t%d\t%d\t%u\t%u\t%llu\t%llu\t%llu\t%llu\t%d\t%llu\t%llu\t%d\t%llu\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%.1f\t%.1f\t%d\n",
++    fprintf(out_, "CALIB\t%s\t%llx\t%u\t%u\t%u\t%u\t%u\t%d\t%d\t%u\t%u\t%llu\t%llu\t%llu\t%llu\t%d\t%llu\t%llu\t%d\t%llu\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%.1f\t%.1f\t%d\t%llu\t%llu\n",
+             r.src.c_str(), static_cast<unsigned long long>(r.pc), f.insns, f.mem, f.simd, f.calls, f.exits, f.backedge, comparable ? 1 : 0, h.bytes, l.bytes,
+             static_cast<unsigned long long>(h.cost.counts.insns), static_cast<unsigned long long>(l.cost.counts.insns),
+             static_cast<unsigned long long>(h.cost.score), static_cast<unsigned long long>(l.cost.score), old_heavy,
+@@ -255,12 +283,13 @@ class Harness {
+             h.cost.counts.loads, l.cost.counts.loads, h.cost.counts.stores, l.cost.counts.stores, h.cost.counts.stlf, l.cost.counts.stlf,
+             cls(h.cost, X86Class::kFlagMove) + cls(h.cost, X86Class::kFlagStack), cls(l.cost, X86Class::kFlagMove) + cls(l.cost, X86Class::kFlagStack),
+             cls(h.cost, X86Class::kCmov), cls(l.cost, X86Class::kCmov), cls(h.cost, X86Class::kVec), cls(l.cost, X86Class::kVec),
+-            cls(h.cost, X86Class::kOther), cls(l.cost, X86Class::kOther), hm, lm, ns);
++            cls(h.cost, X86Class::kOther), cls(l.cost, X86Class::kOther), hm, lm, ns,
++            static_cast<unsigned long long>(h_cns), static_cast<unsigned long long>(l_cns));
+   }
+ 
+  private:
+   bool measure_;
+-  int states_, reps_;
++  int states_, reps_, ctime_reps_;
+   FILE* out_;
+   uint64_t seed_ = 0;
+ 
+-- 
+2.34.1
+

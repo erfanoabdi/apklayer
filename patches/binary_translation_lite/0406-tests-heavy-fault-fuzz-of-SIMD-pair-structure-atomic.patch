@@ -1,0 +1,905 @@
+From 1bb0de1e954f982304cf81fb011f95ffcf648f70 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:50:03 +0000
+Subject: [PATCH 406/423] tests: heavy fault fuzz of SIMD, pair, structure,
+ atomic and writeback accesses; async signal in a heavy loop
+
+Arm64HeavyFaultSimdFuzz: like 0329 with LDR/STR Q/D/S (also pre/post),
+LDP/STP Q/D/X (signed, pre, post), LD1/ST1 1-4 regs, LD2-4/ST2-4 (also
+post), LD1/ST1 lane, LSE atomics, CAS and the fused LL/SC idiom as the
+faulting access, off the unmapped first page or crossing into a guard
+page (the second host access of a pair/vector faults); V-register ALU,
+Q/LDP/LD1-4 window accesses and (straight) forward branches around it.
+A fault without recovery is caught and reported per form.
+
+Arm64HeavyAsyncSignal: a random heavy loop gets SIGUSR1 from another
+thread (handler marks signals pending, as the runtime does); the state
+at the back-edge exit is compared with the interpreter after the same
+number of iterations.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit df72a563b6d10bd5b41fec967670871c367c1bd6)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   2 +
+ .../arm64/heavy_async_signal_tests.cc         | 248 ++++++++
+ .../arm64/heavy_fault_simd_fuzz_tests.cc      | 600 ++++++++++++++++++
+ 3 files changed, 850 insertions(+)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 6cd73a10..0adba101 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -102,6 +102,8 @@ cc_test_library {
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_inline_far_tests.cc",  // apklayer patch (r4-calls, inline far)
+         "heavy_inline_leaf_tests.cc",  // apklayer patch (r4-calls)
++        "heavy_fault_simd_fuzz_tests.cc",  // apklayer patch (r4-fault-simd)
++        "heavy_async_signal_tests.cc",  // apklayer patch (r4-fault-simd)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
+new file mode 100644
+index 00000000..fe93c12c
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
+@@ -0,0 +1,248 @@
++// apklayer patch (r4-fault-simd): exact guest state when an asynchronous signal stops a heavy loop.
++//
++// A host signal for the guest (a GC suspension, a profiling timer, tgkill) that lands in generated code only marks the thread's signals
++// pending (guest_signal_handling.cc: pending_signals_status = kPendingSignalsPresent); the heavy code leaves at the next back edge whose
++// pending-signals check sees it (ReplaceJumpWithBranch: exit to the loop head), and the dispatcher then runs the guest handler with the
++// context the region stored. Boehm-style collectors scan that context for pointers, so it must be the exact state at the loop head:
++// guest registers kept in host registers across the loop (0125, 0320), V registers kept in XMMs (0309), sunk PUTs (0323) and forwarded
++// copies (0334) must all be in the context. Each case runs a random loop heavy, sends SIGUSR1 from another thread after a random delay
++// (its handler sets the status like the runtime's), and compares the state at the exit with the interpreter run for the same number of
++// iterations. NZCV: with BERBERIS_HEAVY_NZCV_DEAD a back edge whose flags are dead at the loop head stores none, so the handler would see
++// the NZCV of an earlier setter; such cases are counted apart (and only fail with the switch off).
++
++#include "gtest/gtest.h"
++
++#include <pthread.h>
++
++#include <atomic>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <thread>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr size_t kBytes = 4096;
++constexpr size_t kWindow = 2048;
++alignas(16) uint8_t g_mem[kBytes];
++alignas(16) uint8_t g_seed[kBytes];
++alignas(16) uint8_t g_heavy_mem[kBytes];
++ThreadState* g_signal_state;
++
++void UsrHandler(int) {
++  // What the runtime's handler does for a signal that is not a fault of the generated code: mark it pending, return.
++  g_signal_state->pending_signals_status.store(kPendingSignalsPresent, std::memory_order_relaxed);
++}
++
++class Arm64HeavyAsyncSignal : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_handler = UsrHandler;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGUSR1, &sa, &old_sa_), 0);
++    g_signal_state = &state_;
++  }
++  void TearDown() override { sigaction(SIGUSR1, &old_sa_, nullptr); }
++
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++  uint32_t Dst() { return 2 + Rnd() % 12; }
++  uint32_t Src() { return 2 + Rnd() % 12; }
++  uint32_t V() { return 2 + Rnd() % 8; }
++
++  // x1 (window), x14 (index), x15 (counter) are never written. Flag setters and readers both, so NZCV is sometimes live at the loop head.
++  uint32_t RandomInsn() {
++    const uint32_t d = Dst(), n = Src(), m = Src(), vd = V(), vn = V(), vm = V();
++    switch (Rnd() % 20) {
++      case 0: return 0x91000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // add xd, xn, #imm
++      case 1: return 0x8B000000u | (m << 16) | (n << 5) | d;                // add xd, xn, xm
++      case 2: return 0xCA000000u | (m << 16) | (n << 5) | d;                // eor xd, xn, xm
++      case 3: return 0xAA0003E0u | (n << 16) | d;                           // mov xd, xn
++      case 4: return 0xB1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // adds xd, xn, #imm
++      case 5: return 0xEB00001Fu | (m << 16) | (n << 5);                    // cmp xn, xm
++      case 6: return 0x9A800000u | (m << 16) | ((Rnd() % 14) << 12) | (n << 5) | d;  // csel xd, xn, xm, cond
++      case 7: return 0xF9400000u | ((Rnd() % 128) << 10) | (1u << 5) | d;  // ldr xd, [x1, #8*k]
++      case 8: return 0xF9000000u | ((Rnd() % 128) << 10) | (1u << 5) | n;  // str xn, [x1, #8*k]
++      case 9: return 0xF8607800u | (14u << 16) | (1u << 5) | d;            // ldr xd, [x1, x14, lsl #3]
++      case 10: return 0x1E602800u | (vm << 16) | (vn << 5) | vd;           // fadd dd, dn, dm
++      case 11: return 0x4EA08400u | (vm << 16) | (vn << 5) | vd;           // add vd.4s, vn.4s, vm.4s
++      case 12: return 0x6E201C00u | (vm << 16) | (vn << 5) | vd;           // eor vd.16b, vn.16b, vm.16b
++      case 13: return 0x4E181C00u | (n << 5) | vd;                         // ins vd.d[1], xn
++      case 14: return 0x4E183C00u | (vn << 5) | d;                         // umov xd, vn.d[1]
++      case 15: return 0x3DC00000u | ((Rnd() % 64) << 10) | (1u << 5) | vd;  // ldr qd, [x1, #16*k]
++      case 16: return 0x3D800000u | ((Rnd() % 64) << 10) | (1u << 5) | vd;  // str qd, [x1, #16*k]
++      case 17: return 0xFD400000u | ((Rnd() % 128) << 10) | (1u << 5) | vd;  // ldr dd, [x1, #8*k]
++      case 18: return 0x1E604000u | (vn << 5) | vd;                        // fmov dd, dn
++      default: return 0xF1000000u | ((1 + Rnd() % 63) << 10) | (n << 5) | d;   // subs xd, xn, #k
++    }
++  }
++
++  void RandomState() {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = (Rnd() & 1) ? Rnd64() : Rnd() % 1000;
++    state_.cpu.x[1] = ToGuestAddr(g_mem + kWindow);
++    state_.cpu.x[14] = Rnd() % 64;
++    state_.cpu.sp = ToGuestAddr(g_mem) & ~uint64_t{15};
++    state_.cpu.flags = static_cast<uint16_t>(Rnd() & kFlagsNZCVMask);
++    state_.cpu.emulated_fpsr = 0;
++    for (int i = 0; i < 32; i++) {
++      double lo = static_cast<double>(static_cast<int64_t>(Rnd64() % 2000001) - 1000000) / 7.0;
++      uint64_t hi = Rnd64();
++      memcpy(&state_.cpu.v[i], &lo, 8);
++      memcpy(reinterpret_cast<uint8_t*>(&state_.cpu.v[i]) + 8, &hi, 8);
++    }
++    for (size_t i = 0; i < kBytes; i += 8) {
++      uint64_t v = Rnd64();
++      memcpy(g_seed + i, &v, 8);
++    }
++  }
++
++  // "" when equal; "NZCV ..." when only NZCV differs.
++  std::string Diff(const CPUState& heavy) {
++    char b[160];
++    if (heavy.insn_addr != state_.cpu.insn_addr) return "pc";
++    for (int i = 0; i < 31; i++) {
++      if (heavy.x[i] != state_.cpu.x[i]) {
++        snprintf(b, sizeof(b), "x%d HEAVY=%llx INTERP=%llx", i, (unsigned long long)heavy.x[i], (unsigned long long)state_.cpu.x[i]);
++        return b;
++      }
++    }
++    if (heavy.sp != state_.cpu.sp) return "sp";
++    for (int i = 0; i < 32; i++) {
++      if (memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
++        snprintf(b, sizeof(b), "v%d", i);
++        return b;
++      }
++    }
++    if (memcmp(g_heavy_mem, g_mem, kBytes) != 0) return "memory";
++    if ((heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
++      snprintf(b, sizeof(b), "NZCV HEAVY=%x INTERP=%x", heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask);
++      return b;
++    }
++    return "";
++  }
++
++  // `preset`: the signal is pending before the region starts (the first back edge must leave), else SIGUSR1 comes from another thread.
++  void Fuzz(int iters, bool preset) {
++    static uint32_t code[24];
++    int compared = 0, interrupted = 0, diverged = 0, nzcv_only = 0, declined = 0;
++    std::string first, first_nzcv;
++    const pthread_t self = pthread_self();
++    for (int it = 0; it < iters; it++) {
++      const int body = 2 + Rnd() % 14;
++      int n = 0;
++      for (int i = 0; i < body; i++) code[n++] = RandomInsn();
++      code[n++] = 0xF10005EFu;                                                // subs x15, x15, #1
++      code[n] = 0x54000001u | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);  // b.ne start
++      n++;
++      const GuestAddr start = ToGuestAddr(code);
++      const GuestAddr end = start + 4 * n;
++      MachineCode mc;
++      auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++      if (!ok || stop != end || num != static_cast<size_t>(n)) {
++        declined++;
++        continue;
++      }
++      auto* cache = TranslationCache::GetInstance();
++      cache->InvalidateGuestRange(start, end + 4);
++      HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++      PendingChainSites().clear();
++
++      RandomState();
++      const uint64_t trips = preset ? 1000 : 100000;  // the thread's signal comes long before the end
++      state_.cpu.x[15] = trips;
++      state_.cpu.insn_addr = start;
++      const CPUState init = state_.cpu;
++      memcpy(g_mem, g_seed, kBytes);
++      state_.pending_signals_status.store(preset ? kPendingSignalsPresent : kPendingSignalsEnabled, std::memory_order_relaxed);
++      cache->SetStop(start);
++      cache->SetStop(end);
++      std::atomic<bool> go{false};
++      const uint64_t delay = Rnd() % 20000;
++      std::thread sender;
++      if (!preset) {
++        sender = std::thread([&go, delay, self] {
++          while (!go.load(std::memory_order_acquire)) {
++          }
++          for (volatile uint64_t i = 0; i < delay; i = i + 1) {
++          }
++          pthread_kill(self, SIGUSR1);
++        });
++      }
++      go.store(true, std::memory_order_release);
++      berberis_RunGeneratedCode(&state_, host);
++      if (sender.joinable()) sender.join();
++      cache->TestingClearStop(start);
++      cache->TestingClearStop(end);
++      state_.pending_signals_status.store(kPendingSignalsEnabled, std::memory_order_relaxed);
++      const CPUState heavy = state_.cpu;
++      memcpy(g_heavy_mem, g_mem, kBytes);
++      if (heavy.insn_addr == start) interrupted++;
++
++      // The interpreter runs as many iterations as the heavy code did (x15 counts them).
++      state_.cpu = init;
++      memcpy(g_mem, g_seed, kBytes);
++      for (uint64_t guard = 0; guard < 64 * trips; guard++) {
++        InterpretInsn(&state_);
++        const GuestAddr pc = state_.cpu.insn_addr;
++        if (pc == end || (pc == start && state_.cpu.x[15] == heavy.x[15])) break;
++      }
++      compared++;
++      const std::string d = Diff(heavy);
++      if (d.empty()) continue;
++      char b[64];
++      snprintf(b, sizeof(b), " (after %llu iterations) region:", (unsigned long long)(trips - heavy.x[15]));
++      std::string desc = d + b;
++      for (int i = 0; i < n; i++) {
++        snprintf(b, sizeof(b), " %08x", code[i]);
++        desc += b;
++      }
++      if (d.compare(0, 4, "NZCV") == 0) {
++        if (nzcv_only++ == 0) first_nzcv = desc;
++      } else if (diverged++ == 0) {
++        first = desc;
++      }
++    }
++    fprintf(stderr, "heavy async signal (%s): %d compared (%d interrupted, %d declined), %d diverged, %d NZCV only\n",
++            preset ? "preset" : "thread", compared, interrupted, declined, diverged, nzcv_only);
++    if (!first_nzcv.empty()) fprintf(stderr, "  first NZCV-only: %s\n", first_nzcv.c_str());
++    EXPECT_EQ(diverged, 0) << first;
++    if (!HeavyNzcvDeadEnabled()) EXPECT_EQ(nzcv_only, 0) << first_nzcv;
++    EXPECT_GT(interrupted, compared / 2);
++  }
++
++  ThreadState state_{};
++  uint64_t seed_ = 0xa5f9'51c0'0412ULL;
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64HeavyAsyncSignal, PendingBeforeEntry) {
++  Fuzz(600, /*preset=*/true);
++}
++
++TEST_F(Arm64HeavyAsyncSignal, SignalFromOtherThread) {
++  Fuzz(400, /*preset=*/false);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+new file mode 100644
+index 00000000..7c9d0f3c
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+@@ -0,0 +1,600 @@
++// apklayer patch (r4-fault-simd): fault differential fuzz of the heavy tier, SIMD/FP, pair, structure, atomic and writeback accesses.
++//
++// heavy_fault_differential_fuzz_tests.cc (0329) faults integer and D accesses off an unmapped base. This file extends it to the access forms
++// whose recovery state is harder to get right: LDR/STR Q/D/S (also pre/post-index), LDP/STP of Q, D and X (signed offset, pre, post),
++// LD1/ST1 of 1-4 registers and LD2-4/ST2-4 (also post-index), LD1/ST1 of one lane, the LSE atomics (LDADD, LDCLR, LDEOR, LDSET, LDSMAX,
++// LDSMIN, LDUMAX, LDUMIN, SWP, CAS; also the ST* forms) and the fused LL/SC idiom of 0313, LDR/STR X with writeback. Each runs in two
++// modes: the base is the unmapped first page, or the access starts just below a PROT_NONE guard page and crosses into it (the pair, vector
++// and structure forms then fault in their second or later host access, after the first succeeded). The other instructions are ALU, CSEL,
++// moves, V-register ALU (ADD/EOR/EXT/INS/UMOV/DUP), Q/LDP-Q/LD1-4/ST1-2 and LSE accesses inside a scratch window, and (straight shape)
++// forward branches that make join blocks: PUT sinking (0323), copy forwarding (0334), join contexts (0338), V registers kept in XMMs in
++// loops (0125, 0309) all meet the recovery blocks. The interpreter is the reference, stopped just before the faulting access.
++// A store that crosses into the guard page may have written its bytes below the page (the architecture allows it): there each byte must
++// be either the old value or the one the whole store writes (the interpreter runs the store on a shadow copy with both pages mapped).
++// A fault without recovery code (fatal in the runtime) is caught with siglongjmp and reported as a divergence of its form.
++// BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE scales the iterations by 25.
++
++#include "gtest/gtest.h"
++
++#include <csetjmp>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <sys/mman.h>
++#include <ucontext.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/recovery_for_test.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint64_t kFaultAddr = 0x10;  // the first page is never mapped
++constexpr size_t kPage = 4096;
++constexpr size_t kWindow = 2048;  // x1 = g_mem + kWindow; window offsets stay below +1024+64
++
++uint8_t* g_mem;     // one RW page followed by a PROT_NONE guard page
++uint8_t* g_shadow;  // two RW pages: the faulting store re-run by the interpreter
++alignas(16) uint8_t g_seed[kPage];
++alignas(16) uint8_t g_heavy_mem[kPage];
++alignas(8) uint64_t g_table[8];
++
++uintptr_t g_recovery_rip;
++uintptr_t g_no_recovery_rip;
++int g_faults;
++sigjmp_buf g_jmp;
++volatile bool g_jmp_armed;
++
++void FaultHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  const uintptr_t rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = FindRecoveryCodeForTest(context, rip);
++  g_faults++;
++  if (g_recovery_rip == 0) {
++    if (g_jmp_armed) {  // the runtime would abort here ("NO-RECOVERY"): leave the generated code and report it
++      g_jmp_armed = false;
++      g_no_recovery_rip = rip;
++      siglongjmp(g_jmp, 1);
++    }
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++int Scale() {
++  const char* e = getenv("BERBERIS_DIFFERENTIAL_FUZZ_EXHAUSTIVE");
++  return (e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0')) ? 25 : 1;
++}
++
++// The access off x0: up to 4 instructions (the LL/SC idiom), its offset from x0, its size, whether it writes memory and whether it may cross
++// into the guard page (an aligned atomic never does).
++struct Access {
++  uint32_t insn[4];
++  int n;
++  int form;
++  int32_t off;
++  int bytes;
++  bool store;
++  bool straddle;
++};
++
++constexpr int kForms = 14;
++const char* const kFormNames[kForms] = {"ldr/str q", "ldr/str q pre/post", "ldr/str s,d", "ldp/stp q", "ldp/stp d", "ldp/stp x",
++                                        "ldr/str x pre/post", "ld1/st1 multi", "ld2-4/st2-4", "ld1/st1 lane", "lse x", "lse w",
++                                        "cas", "ldxr/stxr idiom"};
++
++class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
++ protected:
++  static void SetUpTestSuite() {
++    auto* p = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(p, MAP_FAILED);
++    ASSERT_EQ(mprotect(p + kPage, kPage, PROT_NONE), 0);
++    g_mem = p;
++    auto* s = static_cast<uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(s, MAP_FAILED);
++    g_shadow = s;
++  }
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = FaultHandler;
++    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    HeavyTbiLazySetEnabledForTest(-1);
++  }
++
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++
++  // x0 (fault base), x1 (window base), x14 (index), x15 (counter), x16 (table) are never written.
++  uint32_t Dst() { return (Rnd() % 4 != 0) ? 2 + Rnd() % 6 : 8 + Rnd() % 6; }
++  uint32_t Src() { return 2 + Rnd() % 12; }
++  uint32_t VDst() { return 2 + Rnd() % 6; }
++  uint32_t Dst2(uint32_t other) {
++    uint32_t d;
++    do d = Dst(); while (d == other);
++    return d;
++  }
++
++  // One random non-faulting instruction (no branch).
++  uint32_t RandomInsn() {
++    const uint32_t d = Dst(), n = Src(), m = Src();
++    const uint32_t vd = VDst(), vn = VDst(), vm = VDst();
++    switch (Rnd() % 28) {
++      case 0: return 0x91000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // add xd, xn, #imm
++      case 1: return 0xD1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // sub xd, xn, #imm
++      case 2: return 0x8B000000u | (m << 16) | (n << 5) | d;                // add xd, xn, xm
++      case 3: return 0xCA000000u | (m << 16) | (n << 5) | d;                // eor xd, xn, xm
++      case 4: return 0xD2800000u | ((Rnd() & 0xffff) << 5) | d;             // movz xd, #imm
++      case 5: return 0xB1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // adds xd, xn, #imm
++      case 6: return 0xEB000000u | (m << 16) | (n << 5) | d;                // subs xd, xn, xm
++      case 7: return 0x9A800000u | (m << 16) | ((Rnd() % 14) << 12) | (n << 5) | d;  // csel xd, xn, xm, cond
++      case 8: return 0xF9400000u | ((Rnd() % 128) << 10) | (1u << 5) | d;  // ldr xd, [x1, #8*k]
++      case 9: return 0xF9000000u | ((Rnd() % 128) << 10) | (1u << 5) | n;  // str xn, [x1, #8*k]
++      case 10: return 0xAA0003E0u | (n << 16) | d;                          // mov xd, xn (a copy)
++      case 11: return 0xF8607800u | (14u << 16) | (1u << 5) | d;            // ldr xd, [x1, x14, lsl #3]
++      case 12: return 0x1E602800u | (vm << 16) | (vn << 5) | vd;            // fadd dd, dn, dm
++      case 13: return 0x1E604000u | (vn << 5) | vd;                         // fmov dd, dn
++      case 14: return 0x4EA08400u | (vm << 16) | (vn << 5) | vd;            // add vd.4s, vn.4s, vm.4s
++      case 15: return 0x6E201C00u | (vm << 16) | (vn << 5) | vd;            // eor vd.16b, vn.16b, vm.16b
++      case 16: return 0x6E000000u | (vm << 16) | ((Rnd() % 16) << 11) | (vn << 5) | vd;  // ext vd.16b, vn, vm, #k
++      case 17: return 0x4E181C00u | (n << 5) | vd;                          // ins vd.d[1], xn
++      case 18: return 0x4E183C00u | (vn << 5) | d;                          // umov xd, vn.d[1]
++      case 19: return 0x4E080C00u | (n << 5) | vd;                          // dup vd.2d, xn
++      case 20: return 0x3DC00000u | ((Rnd() % 64) << 10) | (1u << 5) | vd;  // ldr qd, [x1, #16*k]
++      case 21: return 0x3D800000u | ((Rnd() % 64) << 10) | (1u << 5) | vd;  // str qd, [x1, #16*k]
++      case 22: {                                                            // ldp/stp q, [x1, #16*k]
++        const uint32_t v2 = (vd == 7) ? 2 : vd + 1;
++        return ((Rnd() & 1) ? 0xAD400000u : 0xAD000000u) | (((Rnd() % 32 - 16) & 0x7f) << 15) | (v2 << 10) | (1u << 5) | vd;
++      }
++      case 23: {                                                            // ld1/st1 {2-4 x .4s}, [x1]
++        static const uint32_t kOp[3] = {0xA, 0x6, 0x2};
++        return ((Rnd() & 1) ? 0x4C400000u : 0x4C000000u) | (kOp[Rnd() % 3] << 12) | (2u << 10) | (1u << 5) | vd;
++      }
++      case 24: return ((Rnd() & 1) ? 0x4C400000u : 0x4C000000u) | (0x8u << 12) | ((Rnd() % 3) << 10) | (1u << 5) | vd;  // ld2/st2
++      case 25: return 0xF8200000u | ((Rnd() & 1) ? 0x0000u : 0x3000u) | (n << 16) | (1u << 5) | d;  // ldadd/ldset xn, xd, [x1]
++      case 26: return 0xFD400000u | ((Rnd() % 128) << 10) | (1u << 5) | vd;  // ldr dd, [x1, #8*k]
++      default: return 0xFD000000u | ((Rnd() % 128) << 10) | (1u << 5) | vd;  // str dd, [x1, #8*k]
++    }
++  }
++
++  // The access off x0 (fills a).
++  void BaseAccess(Access* a) {
++    const uint32_t vt = VDst();
++    const uint32_t vt2 = (vt == 7) ? 2 : vt + 1;
++    const bool load = Rnd() & 1;
++    a->n = 1;
++    a->store = !load;
++    a->straddle = true;
++    a->form = Rnd() % kForms;
++    const int32_t imm9 = static_cast<int32_t>(Rnd() % 512) - 256;
++    const int32_t imm7 = static_cast<int32_t>(Rnd() % 64) - 32;
++    const int mode = Rnd() % 3;  // signed offset / pre-index / post-index
++    switch (a->form) {
++      case 0: {  // ldr/str q [x0, #16*k]
++        const uint32_t k = Rnd() % 64;
++        a->insn[0] = (load ? 0x3DC00000u : 0x3D800000u) | (k << 10) | vt;
++        a->off = 16 * k, a->bytes = 16;
++        break;
++      }
++      case 1: {  // ldr/str q pre/post-index
++        const bool pre = Rnd() & 1;
++        a->insn[0] = (load ? 0x3CC00000u : 0x3C800000u) | (pre ? 0xC00u : 0x400u) | ((imm9 & 0x1ff) << 12) | vt;
++        a->off = pre ? imm9 : 0, a->bytes = 16;
++        break;
++      }
++      case 2: {  // ldr/str s or d [x0, #k]
++        const bool d = Rnd() & 1;
++        const uint32_t k = Rnd() % 64;
++        a->insn[0] = (d ? (load ? 0xFD400000u : 0xFD000000u) : (load ? 0xBD400000u : 0xBD000000u)) | (k << 10) | vt;
++        a->bytes = d ? 8 : 4, a->off = a->bytes * k;
++        break;
++      }
++      case 3:    // ldp/stp q
++      case 4:    // ldp/stp d
++      case 5: {  // ldp/stp x
++        static const uint32_t kBase[3][2] = {{0xAC000000u, 0xAC400000u}, {0x6C000000u, 0x6C400000u}, {0xA8000000u, 0xA8400000u}};
++        static const uint32_t kMode[3] = {0x01000000u, 0x01800000u, 0x00800000u};  // signed, pre, post
++        const int scale = (a->form == 3) ? 16 : 8;
++        uint32_t t1 = vt, t2 = vt2;
++        if (a->form == 5) {
++          t1 = load ? Dst() : Src();
++          t2 = load ? Dst2(t1) : Src();
++        }
++        a->insn[0] = kBase[a->form - 3][load] | kMode[mode] | ((imm7 & 0x7f) << 15) | (t2 << 10) | t1;
++        a->off = (mode == 2) ? 0 : imm7 * scale, a->bytes = 2 * scale;
++        break;
++      }
++      case 6: {  // ldr/str x pre/post-index
++        const bool pre = Rnd() & 1;
++        a->insn[0] = (load ? 0xF8400000u : 0xF8000000u) | (pre ? 0xC00u : 0x400u) | ((imm9 & 0x1ff) << 12) | (load ? Dst() : Src());
++        a->off = pre ? imm9 : 0, a->bytes = 8;
++        break;
++      }
++      case 7:    // ld1/st1 {1-4 regs}
++      case 8: {  // ld2-4/st2-4
++        static const uint32_t kOp1[4] = {0x7, 0xA, 0x6, 0x2};
++        static const uint32_t kOpN[3] = {0x8, 0x4, 0x0};
++        const int regs = (a->form == 7) ? 1 + Rnd() % 4 : 2 + Rnd() % 3;
++        const uint32_t size = Rnd() % 4;
++        const uint32_t q = (a->form == 8 && size == 3) ? 1 : Rnd() & 1;
++        const bool post = Rnd() & 1;
++        a->insn[0] = 0x0C000000u | (q << 30) | (load ? 0x400000u : 0u) | (post ? (0x800000u | (31u << 16)) : 0u) |
++                     (((a->form == 7) ? kOp1[regs - 1] : kOpN[regs - 2]) << 12) | (size << 10) | vt;
++        a->off = 0, a->bytes = regs * (q ? 16 : 8);
++        break;
++      }
++      case 9: {  // ld1/st1 {vt.s}[i] or {vt.d}[i]
++        const bool d = Rnd() & 1;
++        const uint32_t q = Rnd() & 1;
++        a->insn[0] = (load ? 0x0D400000u : 0x0D000000u) | (q << 30) | (d ? 0x8400u : (0x8000u | ((Rnd() & 1) << 12))) | vt;
++        a->off = 0, a->bytes = d ? 8 : 4;
++        break;
++      }
++      case 10:    // lse x
++      case 11: {  // lse w
++        static const uint32_t kOps[9] = {0x0000, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000};
++        const uint32_t t = (Rnd() % 4 == 0) ? 31 : Dst();  // 31: the ST* forms
++        a->insn[0] = ((a->form == 10) ? 0xF8200000u : 0xB8200000u) | kOps[Rnd() % 9] | ((Rnd() % 4) << 22) | (Src() << 16) | t;
++        a->off = 0, a->bytes = (a->form == 10) ? 8 : 4, a->store = true, a->straddle = false;
++        break;
++      }
++      case 12: {  // cas / casal x or w
++        const uint32_t s = Dst();
++        a->insn[0] = ((Rnd() & 1) ? 0xC8A07C00u : 0x88A07C00u) | ((Rnd() & 1) ? 0x408000u : 0u) | (s << 16) | Src();
++        a->off = 0, a->bytes = 8, a->store = true, a->straddle = false;
++        break;
++      }
++      default: {  // ldxr xa, [x0]; add|orr|eor xa, xa, xb; stxr wc, xa, [x0]; cbnz wc, retry
++        static const uint32_t kAlu[3] = {0x8B000000u, 0xAA000000u, 0xCA000000u};
++        const uint32_t ra = Dst(), rc = Dst2(ra);
++        uint32_t rb;
++        do rb = Src(); while (rb == ra || rb == rc);
++        a->insn[0] = 0xC85F7C00u | ra;
++        a->insn[1] = kAlu[Rnd() % 3] | (rb << 16) | (ra << 5) | ra;
++        a->insn[2] = 0xC8007C00u | (rc << 16) | ra;
++        a->insn[3] = 0x35000000u | ((static_cast<uint32_t>(-3) & 0x7ffff) << 5) | rc;
++        a->n = 4, a->off = 0, a->bytes = 8, a->store = true, a->straddle = false;
++        break;
++      }
++    }
++  }
++
++  // x0 at the faulting access: the unmapped first page, or below the guard page so the access crosses into it (an access that may not
++  // cross starts at the guard page).
++  uint64_t FaultX0(const Access& a, bool partial) {
++    if (!partial) return kFaultAddr;
++    const int split = a.straddle ? 1 + static_cast<int>(Rnd() % (a.bytes - 1)) : 0;
++    return ToGuestAddr(g_mem + kPage) - a.off - split;
++  }
++
++  void RandomState(uint64_t x0) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = (Rnd() & 1) ? Rnd64() : Rnd() % 1000;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = ToGuestAddr(g_mem + kWindow);
++    state_.cpu.x[14] = Rnd() % 64;
++    state_.cpu.x[16] = ToGuestAddr(g_table);
++    state_.cpu.sp = ToGuestAddr(g_mem) & ~uint64_t{15};
++    state_.cpu.flags = static_cast<uint16_t>(Rnd() & kFlagsNZCVMask);
++    state_.cpu.emulated_fpsr = 0;
++    for (int i = 0; i < 32; i++) {
++      double lo = static_cast<double>(static_cast<int64_t>(Rnd64() % 2000001) - 1000000) / 7.0;
++      uint64_t hi = Rnd64();
++      memcpy(&state_.cpu.v[i], &lo, 8);
++      memcpy(reinterpret_cast<uint8_t*>(&state_.cpu.v[i]) + 8, &hi, 8);
++    }
++  }
++
++  static std::string Words(const uint32_t* code, int n) {
++    std::string s;
++    char b[16];
++    for (int i = 0; i < n; i++) {
++      snprintf(b, sizeof(b), " %08x", code[i]);
++      s += b;
++    }
++    return s;
++  }
++
++  // Heavy state vs state_; memory bytes in [allow_lo, kPage) may also hold the shadow's value (a crossing store's part below the guard).
++  std::string Diff(const CPUState& heavy, bool check_nzcv, size_t allow_lo) {
++    char b[160];
++    if (heavy.insn_addr != state_.cpu.insn_addr) {
++      snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
++      return b;
++    }
++    for (int i = 0; i < 31; i++) {
++      if (heavy.x[i] != state_.cpu.x[i]) {
++        snprintf(b, sizeof(b), "x%d HEAVY=%llx INTERP=%llx", i, (unsigned long long)heavy.x[i], (unsigned long long)state_.cpu.x[i]);
++        return b;
++      }
++    }
++    if (heavy.sp != state_.cpu.sp) return "sp";
++    if (check_nzcv && (heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
++      snprintf(b, sizeof(b), "NZCV HEAVY=%x INTERP=%x", heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask);
++      return b;
++    }
++    for (int i = 0; i < 32; i++) {
++      if (memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
++        uint64_t h[2], s[2];
++        memcpy(h, &heavy.v[i], 16);
++        memcpy(s, &state_.cpu.v[i], 16);
++        snprintf(b, sizeof(b), "v%d HEAVY=%016llx:%016llx INTERP=%016llx:%016llx", i, (unsigned long long)h[1], (unsigned long long)h[0],
++                 (unsigned long long)s[1], (unsigned long long)s[0]);
++        return b;
++      }
++    }
++    for (size_t i = 0; i < kPage; i++) {
++      if (g_heavy_mem[i] != g_mem[i] && !(i >= allow_lo && g_heavy_mem[i] == g_shadow[i])) {
++        snprintf(b, sizeof(b), "memory[%+d]", static_cast<int>(i) - static_cast<int>(kWindow));
++        return b;
++      }
++    }
++    return "";
++  }
++
++  enum Result { kDeclined, kMatch, kDiverge };
++
++  // Runs code[0..n) heavy and in the interpreter. The interpreter stops at `fault_pc` when x0 is `fault_x0` there, else at the end.
++  Result Run(const uint32_t* code, int n, GuestAddr fault_pc, uint64_t fault_x0, const Access& a, bool* faulted, std::string* desc) {
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + 4 * n;
++    state_.cpu.insn_addr = start;
++    const CPUState init = state_.cpu;
++
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++    if (!ok || stop != end || num != static_cast<size_t>(n)) return kDeclined;
++    auto* cache = TranslationCache::GetInstance();
++    cache->InvalidateGuestRange(start, end + 4);
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++    PendingChainSites().clear();
++
++    memcpy(g_mem, g_seed, kPage);
++    g_recovery_rip = 0;
++    g_faults = 0;
++    cache->SetStop(end);
++    if (fault_pc != end) cache->SetStop(fault_pc);
++    bool no_recovery = false;
++    g_jmp_armed = true;
++    if (sigsetjmp(g_jmp, 1) == 0) {
++      berberis_RunGeneratedCode(&state_, host);
++    } else {
++      no_recovery = true;
++    }
++    g_jmp_armed = false;
++    if (fault_pc != end) cache->TestingClearStop(fault_pc);
++    cache->TestingClearStop(end);
++    const CPUState heavy = state_.cpu;
++    const int faults = g_faults;
++    memcpy(g_heavy_mem, g_mem, kPage);
++
++    state_.cpu = init;
++    memcpy(g_mem, g_seed, kPage);
++    for (int guard = 0; guard < 100000; guard++) {
++      const GuestAddr pc = state_.cpu.insn_addr;
++      if (pc < start || pc >= end) break;
++      if (pc == fault_pc && state_.cpu.x[0] == fault_x0) break;
++      InterpretInsn(&state_);
++    }
++    const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
++    *faulted = expect_fault;
++    size_t allow_lo = kPage;
++    if (expect_fault && a.store && a.straddle && fault_x0 != kFaultAddr) {
++      // The whole store on a shadow copy with both pages mapped: the values the part below the guard page may hold.
++      memcpy(g_shadow, g_mem, kPage);
++      shadow_.cpu = state_.cpu;
++      shadow_.cpu.x[0] = fault_x0 - ToGuestAddr(g_mem) + ToGuestAddr(g_shadow);
++      InterpretInsn(&shadow_);
++      allow_lo = static_cast<size_t>(fault_x0 + a.off - ToGuestAddr(g_mem));
++    }
++    char b[96];
++    std::string d;
++    if (no_recovery) {
++      snprintf(b, sizeof(b), "fault without recovery code at host pc %llx", (unsigned long long)g_no_recovery_rip);
++      d = b;
++    } else {
++      d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()), allow_lo);
++    }
++    if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
++    if (d.empty()) return kMatch;
++    snprintf(b, sizeof(b), " x0=%llx form %s at %d:", (unsigned long long)fault_x0, kFormNames[a.form],
++             static_cast<int>((fault_pc - start) / 4));
++    *desc = d + b + Words(code, n);
++    return kDiverge;
++  }
++
++  void SeedMemory() {
++    for (size_t i = 0; i < kPage; i += 8) {
++      uint64_t v = Rnd64();
++      memcpy(g_seed + i, &v, 8);
++    }
++  }
++
++  void Count(Result r, const Access& a, bool faulted, const std::string& desc) {
++    stats_[a.form][r]++;
++    if (r == kMatch && faulted) faulted_[a.form]++;
++    if (r == kDiverge && stats_[a.form][kDiverge] <= 2) fprintf(stderr, "  diverged: %s\n", desc.c_str());
++    if (r == kDiverge && first_.empty()) first_ = desc;
++  }
++
++  void Report(const char* shape) {
++    int compared = 0, diverged = 0;
++    for (int f = 0; f < kForms; f++) {
++      fprintf(stderr, "  %-20s compared %5d (faulted %5d) declined %5d diverged %d\n", kFormNames[f], stats_[f][kMatch] + stats_[f][kDiverge],
++              faulted_[f], stats_[f][kDeclined], stats_[f][kDiverge]);
++      compared += stats_[f][kMatch] + stats_[f][kDiverge];
++      diverged += stats_[f][kDiverge];
++    }
++    fprintf(stderr, "heavy fault simd fuzz (%s): %d compared, %d diverged\n", shape, compared, diverged);
++    EXPECT_EQ(diverged, 0) << first_;
++    EXPECT_GT(compared, 0);
++  }
++
++  // Straight-line region with the access at a random position; forward B.cond/CBZ over 1-3 instructions make join blocks (never into
++  // the access's instructions).
++  void Straight(int iters, bool partial) {
++    static uint32_t code[48];
++    for (int it = 0; it < iters; it++) {
++      Access a;
++      BaseAccess(&a);
++      const int n = a.n + 3 + Rnd() % 24;
++      const int at = Rnd() % (n - a.n + 1);
++      for (int i = 0; i < n;) {
++        if (i == at) {
++          for (int j = 0; j < a.n; j++) code[i++] = a.insn[j];
++          continue;
++        }
++        if (Rnd() % 8 == 0) {
++          int target = i + 2 + Rnd() % 3;
++          if (target > n) target = n;
++          if (target > at && target < at + a.n) target = at;  // not into the middle of the access
++          const uint32_t off = static_cast<uint32_t>(target - i) & 0x7ffff;
++          code[i++] = (Rnd() & 1) ? (0x54000000u | (off << 5) | (Rnd() % 14)) : (0xB4000000u | ((Rnd() & 1) << 24) | (off << 5) | Src());
++          continue;
++        }
++        code[i++] = RandomInsn();
++      }
++      SeedMemory();
++      RandomState(0);
++      const uint64_t x0 = FaultX0(a, partial);
++      state_.cpu.x[0] = x0;
++      std::string desc;
++      bool faulted = false;
++      Result r = Run(code, n, ToGuestAddr(&code[at]), x0, a, &faulted, &desc);
++      Count(r, a, faulted, desc);
++    }
++    Report(partial ? "straight, crossing" : "straight, unmapped");
++  }
++
++  // A loop: `ldr x0, [x16, x15, lsl #3]`, the access off x0, random instructions, `subs x15, x15, #1; b.ne start`. The table entry of one
++  // iteration (or none) is the fault address, the others point into the window.
++  void Loop(int iters, bool partial) {
++    static uint32_t code[48];
++    for (int it = 0; it < iters; it++) {
++      Access a;
++      BaseAccess(&a);
++      const int body = 2 + Rnd() % 14;
++      const int at = Rnd() % (body + 1);
++      int n = 0, access = 0;
++      for (int i = 0; i <= body; i++) {
++        if (i == at) {
++          code[n++] = 0xF8607800u | (15u << 16) | (16u << 5) | 0;  // ldr x0, [x16, x15, lsl #3]
++          access = n;
++          for (int j = 0; j < a.n; j++) code[n++] = a.insn[j];
++        }
++        if (i < body) code[n++] = RandomInsn();
++      }
++      code[n++] = 0xF10005EFu;                                                // subs x15, x15, #1
++      code[n] = 0x54000001u | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);  // b.ne start
++      n++;
++      const uint64_t trips = 1 + Rnd() % 5;
++      const uint64_t fault_trip = Rnd() % 6;
++      const uint64_t x0 = FaultX0(a, partial);
++      for (int i = 0; i < 8; i++) g_table[i] = (static_cast<uint64_t>(i) == fault_trip) ? x0 : ToGuestAddr(g_mem + kWindow - 512);
++      SeedMemory();
++      RandomState(0);
++      state_.cpu.x[15] = trips;
++      std::string desc;
++      bool faulted = false;
++      const GuestAddr fault_pc = (fault_trip >= 1 && fault_trip <= trips) ? ToGuestAddr(&code[access]) : ToGuestAddr(&code[n]);
++      Result r = Run(code, n, fault_pc, x0, a, &faulted, &desc);
++      Count(r, a, faulted, desc);
++    }
++    Report(partial ? "loop, crossing" : "loop, unmapped");
++  }
++
++  ThreadState state_{};
++  ThreadState shadow_{};
++  uint64_t seed_ = 0x5eed'f417'51dULL;
++  int stats_[kForms][3] = {};
++  int faulted_[kForms] = {};
++  std::string first_;
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64HeavyFaultSimdFuzz, StraightUnmapped) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Straight(4000 * Scale(), /*partial=*/false);
++}
++
++TEST_F(Arm64HeavyFaultSimdFuzz, StraightCrossing) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Straight(4000 * Scale(), /*partial=*/true);
++}
++
++TEST_F(Arm64HeavyFaultSimdFuzz, StraightCrossingLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  Straight(2000 * Scale(), /*partial=*/true);
++}
++
++TEST_F(Arm64HeavyFaultSimdFuzz, LoopUnmapped) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Loop(4000 * Scale(), /*partial=*/false);
++}
++
++TEST_F(Arm64HeavyFaultSimdFuzz, LoopCrossing) {
++  HeavyTbiLazySetEnabledForTest(0);
++  Loop(4000 * Scale(), /*partial=*/true);
++}
++
++TEST_F(Arm64HeavyFaultSimdFuzz, LoopCrossingLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  Loop(2000 * Scale(), /*partial=*/true);
++}
++
++// The LSE loops of LDCLR/LDSET/LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN on an unmapped address exit at the instruction with
++// BERBERIS_HEAVY_LSE_PROBE; without it their first load had no recovery code (the runtime's "NO-RECOVERY" abort).
++TEST_F(Arm64HeavyFaultSimdFuzz, LseLoopFaultRecovers) {
++  static uint32_t code[3];
++  static const uint32_t kOps[7] = {0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000};
++  for (int probe : {1, 0}) {
++    HeavyLseProbeSetEnabledForTest(probe);
++    int recovered = 0, total = 0;
++    for (uint32_t size_bits : {0x38000000u, 0x78000000u, 0xB8000000u, 0xF8000000u}) {
++      for (uint32_t op : kOps) {
++        code[0] = 0x91000442u;                                    // add x2, x2, #1
++        code[1] = size_bits | 0x200000u | op | (3u << 16) | 4u;  // ld<op>[b|h|w|x] x3, x4, [x0]
++        code[2] = 0x91000442u;                                    // add x2, x2, #1
++        Access a = {{code[1], 0, 0, 0}, 1, 10, 0, 8, true, false};
++        SeedMemory();
++        RandomState(kFaultAddr);
++        std::string desc;
++        bool faulted = false;
++        const Result r = Run(code, 3, ToGuestAddr(&code[1]), kFaultAddr, a, &faulted, &desc);
++        if (r == kDeclined) continue;
++        total++;
++        if (r == kMatch && faulted) recovered++;
++        if (probe) EXPECT_EQ(r, kMatch) << desc;
++      }
++    }
++    fprintf(stderr, "lse loop fault, probe %d: %d of %d recovered\n", probe, recovered, total);
++    EXPECT_GT(total, 0);
++  }
++  HeavyLseProbeSetEnabledForTest(-1);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

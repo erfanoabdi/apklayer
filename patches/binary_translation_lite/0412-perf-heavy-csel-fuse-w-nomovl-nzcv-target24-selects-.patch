@@ -1,0 +1,473 @@
+From 66ad3353cf2787bf1a7ce3896fb7a45833b464ec Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:44:20 +0000
+Subject: [PATCH 412/423] perf: heavy csel-fuse, w-nomovl, nzcv-target24:
+ selects on the setter host flags, no MOVL before 32-bit ops, longer NZCV scan
+ at taken targets
+
+csel-fuse: CSEL/CSINC/CSINV/CSNEG right after a flag setter (the block ends with its NZCV materialization plus gap instructions)
+CMOV on the setter host flags, like a fused B.cond (TakeNZCVStoreTail), instead of LAHF/SETO/AND/XOR + copy + TEST of the packed
+word; the ReadFlags and the store move after the CMOV, so chains of selects and a following B.cond fuse too, and DCE/redundant-put
+drop the word when no one else reads it. False values without flag writes (LEA +1, NOT, NOT + LEA); W forms use CMOVL (zero-extends
+always), no MOVL of either operand. Jumps into a fused select or its gap exit the region. BERBERIS_HEAVY_CSEL_FUSE=off.
+
+w-nomovl: ADD/SUB imm, the bitfield moves, MSUB W forms start from a plain copy when a 32-bit op always follows (it zero-extends);
+an unshifted W op2 of ADD/SUB/logical (shifted register) is used as is. libicui18n corpus: 3874 movl r,r directly before a 32-bit op
+on r, 2100 before CMPL. BERBERIS_HEAVY_W_NOMOVL=off.
+
+nzcv-target24: the NZCV liveness scan from a B.cond taken target may look at 24 instructions (was 12; the fall-through side has
+24): the DigitalisBench int loop (16 ALU ops before its SUBS) loses its NZCV store on the back edge. BERBERIS_HEAVY_NZCV_TARGET24=off.
+
+Tests: Arm64HeavyDifferentialFuzz.JumpIntoFusedSelect, .W32ImmBitfieldDirtyUpperHalves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fce401b4d8b4adb602e80eafb454a440edb173d1)
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 144 ++++++++++++++++--
+ .../heavy_optimizer/arm64/frontend.h          |  41 ++++-
+ .../arm64/heavy_differential_fuzz_tests.cc    |  77 ++++++++++
+ 3 files changed, 248 insertions(+), 14 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 0e58efa1..fce22f9f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -658,6 +658,48 @@ bool HeavyFcmpCmovEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-int-call): csel-fuse, w-nomovl and nzcv-target24 (see frontend.h).
++namespace {
++std::atomic<int> g_heavy_csel_fuse_override{-1};
++std::atomic<int> g_heavy_w_nomovl_override{-1};
++}  // namespace
++
++bool HeavyCselFuseEnabled() {
++  const int override_value = g_heavy_csel_fuse_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_CSEL_FUSE", "berberis.heavy_csel_fuse");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyCselFuseOverrideForTesting(int value) {
++  g_heavy_csel_fuse_override.store(value, std::memory_order_relaxed);
++}
++
++bool HeavyWNoMovlEnabled() {
++  const int override_value = g_heavy_w_nomovl_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_W_NOMOVL", "berberis.heavy_w_nomovl");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyWNoMovlOverrideForTesting(int value) {
++  g_heavy_w_nomovl_override.store(value, std::memory_order_relaxed);
++}
++
++bool HeavyNzcvTarget24Enabled() {
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_NZCV_TARGET24", "berberis.heavy_nzcv_target24");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Materialize a 0/1 predicate for ARM64 condition `cond` from the NZCV bits in
+ // ThreadState.cpu.flags. Bit positions and boolean algebra mirror
+ // lite_translator.h::EmitJumpIfCondNotMet exactly:
+@@ -926,7 +968,7 @@ bool HeavyOptimizerFrontend::NzcvTargetDead(GuestAddr br, GuestAddr target) {
+   if ((target & ~GuestAddr{0xfff}) != (br & ~GuestAddr{0xfff}) && !(target > br && target < region_end_pc_)) {
+     return false;
+   }
+-  int budget = 12;
++  int budget = HeavyNzcvTarget24Enabled() ? 24 : 12;  // apklayer patch (r4-int-call): nzcv-target24
+   GuestAddr hi = 0;
+   if (!nzcv_scan::NzcvDeadScan<HeavyNzcvScanPolicy>(
+           target, ~GuestAddr{0}, region_end_pc_, &budget, 1, &hi, region_start_pc_, region_end_pc_)) {
+@@ -1177,7 +1219,7 @@ void HeavyOptimizerFrontend::EmitNZCVStoreTail(const NZCVStoreTail& tail) {
+ // successors. The B.cond's branch target then starts that block. Runs in
+ // Finalize before ResolveJumps, which is the only user of the target positions.
+ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
+-  if (fused_cond_branches_.empty()) {
++  if (fused_cond_branches_.empty() && fused_csels_.empty()) {  // apklayer patch (r4-int-call): csel-fuse
+     return;
+   }
+   auto* ir = builder_.ir();
+@@ -1227,6 +1269,18 @@ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
+       }
+     }
+   }
++
++  // apklayer patch (r4-int-call): csel-fuse. A fused select's CMOV reads the host flags of its setter; a jump into the select or the
++  // gap before it would reach the CMOV with other host flags. Leave such a jump a region exit, as for the gap of a fused B.cond.
++  for (const auto& [gap_begin, select_pc] : fused_csels_) {
++    for (auto target_it = branch_targets_.lower_bound(gap_begin);
++         target_it != branch_targets_.end() && target_it->first <= select_pc;
++         ++target_it) {
++      if (jump_targets.find(target_it->first) != jump_targets.end()) {
++        target_it->second = MachineInsnPosition{};
++      }
++    }
++  }
+ }
+ 
+ // CBZ (is_nonzero=false) / CBNZ (is_nonzero=true). Test the source for zero and
+@@ -1309,6 +1363,12 @@ Register HeavyOptimizerFrontend::ConditionalSelect(Decoder::ConditionalSelectOpc
+     return AllocTempReg();
+   }
+ 
++  // apklayer patch (r4-int-call): csel-fuse (frontend.h, HeavyCselFuseEnabled).
++  if (HeavyCmovEnabled() && HeavyCselFuseEnabled() && cond != Decoder::Condition::kAl &&
++      cond != Decoder::Condition::kNv) {
++    return FusedConditionalSelect(opcode, is_64bit, src1, src2, cond);
++  }
++
+   // The false case = transform(src2), and the true case = src1, each produced
+   // into a fresh 64-bit-wide value (a 32-bit op clears the upper half, matching
+   // ARM64 W-write semantics). They are funneled into a single `result` vreg via
+@@ -1397,6 +1457,59 @@ Register HeavyOptimizerFrontend::ConditionalSelect(Decoder::ConditionalSelectOpc
+   return result;
+ }
+ 
++// apklayer patch (r4-int-call): csel-fuse. The false value is made without writing the host flags, so it can sit in the gap between
++// the setter's NZCV materialization and the CMOV: CSEL a copy, CSINC LEA +1, CSINV NOT, CSNEG NOT + LEA +1 (-x = ~x + 1). A W form
++// selects with a 32-bit CMOV, which zero-extends its destination whether or not the condition holds, so neither operand needs a MOVL
++// (the bits above 31 of the false value may be anything). With the block ending in the setter's EmitMaterializeNZCV sequence
++// (TakeNZCVStoreTail: only gap instructions after it, and a condition with one host test) the CMOV uses the setter's host flags and
++// the ReadFlags, AND, XOR and store are emitted again after it, so the block ends with the sequence again for the next select or
++// B.cond; otherwise the CMOV tests the NZCV word as before.
++HeavyOptimizerFrontend::Register HeavyOptimizerFrontend::FusedConditionalSelect(Decoder::ConditionalSelectOpcode opcode,
++                                                                               bool is_64bit,
++                                                                               Register src1,
++                                                                               Register src2,
++                                                                               Decoder::Condition cond) {
++  auto lea_plus_one = [&](Register base) -> Register {
++    return std::get<0>(Gen<x86_64::LeaqRegOp>(x86_64::MemoryOperand{.base = base, .disp = 1}));
++  };
++  Register false_val;
++  switch (opcode) {
++    case Decoder::ConditionalSelectOpcode::kCsel:
++      false_val = Copy(src2);
++      break;
++    case Decoder::ConditionalSelectOpcode::kCsinc:
++      false_val = lea_plus_one(src2);
++      break;
++    case Decoder::ConditionalSelectOpcode::kCsinv:
++      false_val = std::get<0>(GenInPlace<x86_64::NotqReg>(Copy(src2)));
++      break;
++    case Decoder::ConditionalSelectOpcode::kCsneg:
++      false_val = lea_plus_one(std::get<0>(GenInPlace<x86_64::NotqReg>(Copy(src2))));
++      break;
++  }
++  std::optional<NZCVStoreTail> tail = TakeNZCVStoreTail(cond);
++  Register host_flags;
++  x86_64::Assembler::Condition taken;
++  if (tail) {
++    EraseNZCVReadFlags(*tail);
++    host_flags = tail->host_flags;
++    taken = tail->host_cond;
++  } else {
++    std::tie(host_flags, taken) = EmitCondFlags(cond);
++  }
++  if (is_64bit) {
++    GenRaw<x86_64::CmovqRegReg>(taken, false_val, src1, host_flags);
++  } else {
++    GenRaw<x86_64::CmovlRegReg>(taken, false_val, src1, host_flags);
++  }
++  if (tail) {
++    GenRaw<x86_64::ReadFlagsWithOverflow>(tail->raw, tail->host_flags);
++    EmitNZCVStoreTail(*tail);
++    fused_csels_.push_back({tail->gap_begin, GetInsnAddr()});
++  }
++  return false_val;
++}
++
+ // UDIV Xd/Wd, Xn/Wn, Xm/Wm. ARM division never traps: if the divisor is 0 the
+ // result is 0. x86 DIV #DE-faults on a zero divisor, so guard it with a branch.
+ // Mirrors lite_translator.h::DataProc2Src kUdiv. The dividend goes into RAX and
+@@ -3576,7 +3689,7 @@ Register HeavyOptimizerFrontend::AddSubImm(bool is_sub, bool set_flags, bool is_
+   }
+   // 32-bit: a 32-bit mov zero-extends src to 64, then the 32-bit op keeps the
+   // upper 32 bits clear (ARM64 W-write semantics).
+-  Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++  Register res = StartW(src, set_flags || imm != 0);  // apklayer patch (r4-int-call): w-nomovl
+   if (set_flags || imm != 0) {
+     if (is_sub) {
+       auto [r, flags] = GenInPlace<x86_64::SublRegImm>(res, static_cast<int32_t>(imm));
+@@ -3748,7 +3861,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+         }
+         return res;
+       }
+-      Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++      Register res = StartW(src, immr != 0);  // apklayer patch (r4-int-call): w-nomovl
+       if (immr != 0) {
+         res = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(res, static_cast<int8_t>(immr)));
+       }
+@@ -3788,7 +3901,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+         }
+         return res;
+       }
+-      Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++      Register res = StartW(src, immr != 0 || width < 32);  // apklayer patch (r4-int-call): w-nomovl
+       if (immr != 0) {
+         res = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(res, static_cast<int8_t>(immr)));
+       }
+@@ -3813,7 +3926,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+       }
+       return res;
+     }
+-    Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++    Register res = StartW(src, width < 32 || pos != 0);  // apklayer patch (r4-int-call): w-nomovl
+     if (width < 32) {
+       res = std::get<0>(
+           GenInPlace<x86_64::AndlRegImm>(res, static_cast<int32_t>(mask & 0xFFFFFFFFULL)));
+@@ -3836,7 +3949,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+       }
+       // 32-bit ASR: Sarl writes the low 32 and zero-extends to 64, matching
+       // ARM64 W-write semantics. Do NOT sign-extend further.
+-      Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++      Register res = StartW(src, immr != 0);  // apklayer patch (r4-int-call): w-nomovl
+       if (immr != 0) {
+         res = std::get<0>(GenInPlace<x86_64::SarlRegImm>(res, static_cast<int8_t>(immr)));
+       }
+@@ -3879,7 +3992,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+         }
+         return res;
+       }
+-      Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++      Register res = StartW(src, left != 0 || right != 0);  // apklayer patch (r4-int-call): w-nomovl
+       if (left != 0) {
+         res = std::get<0>(GenInPlace<x86_64::ShllRegImm>(res, static_cast<int8_t>(left)));
+       }
+@@ -3906,7 +4019,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+       }
+       return res;
+     }
+-    Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++    Register res = StartW(src, sbfiz_left != 0 || sbfiz_right != 0);  // apklayer patch (r4-int-call): w-nomovl
+     if (sbfiz_left != 0) {
+       res = std::get<0>(GenInPlace<x86_64::ShllRegImm>(res, static_cast<int8_t>(sbfiz_left)));
+     }
+@@ -3933,7 +4046,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+         Register mask_reg = GetImm(mask);
+         res = std::get<0>(GenInPlace<x86_64::AndqRegReg>(res, mask_reg));
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++        res = StartW(src, true);  // apklayer patch (r4-int-call): w-nomovl (the ANDL always runs)
+         if (immr != 0) {
+           res = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(res, static_cast<int8_t>(immr)));
+         }
+@@ -3954,7 +4067,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+           res = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(res, static_cast<int8_t>(pos)));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++        res = StartW(src, true);  // apklayer patch (r4-int-call): w-nomovl (the ANDL always runs)
+         res = std::get<0>(
+             GenInPlace<x86_64::AndlRegImm>(res, static_cast<int32_t>(field_mask & 0xFFFFFFFFULL)));
+         if (pos != 0) {
+@@ -3969,7 +4082,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+       keep = std::get<0>(GenInPlace<x86_64::AndqRegReg>(keep, notmask_reg));
+       return std::get<0>(GenInPlace<x86_64::OrqRegReg>(res, keep));
+     }
+-    Register keep = std::get<0>(Gen<x86_64::MovlRegReg>(dst_val));
++    Register keep = StartW(dst_val, true);  // apklayer patch (r4-int-call): w-nomovl (the ANDL always runs)
+     keep = std::get<0>(
+         GenInPlace<x86_64::AndlRegImm>(keep, static_cast<int32_t>((~mask) & 0xFFFFFFFFULL)));
+     return std::get<0>(GenInPlace<x86_64::OrlRegReg>(res, keep));
+@@ -4743,7 +4856,7 @@ Register HeavyOptimizerFrontend::DataProc3Src(Decoder::DataProc3SrcOpcode opcode
+         return std::get<0>(GenInPlace<x86_64::SubqRegReg>(res, prod));
+       }
+       Register prod = std::get<0>(Gen<x86_64::ImullRegReg>(src1, src2));
+-      Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src3));
++      Register res = StartW(src3, true);  // apklayer patch (r4-int-call): w-nomovl
+       return std::get<0>(GenInPlace<x86_64::SublRegReg>(res, prod));
+     }
+     case Decoder::DataProc3SrcOpcode::kSmaddl:
+@@ -17599,6 +17712,11 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
+     }
+     return dst;
+   }
++  // apklayer patch (r4-int-call): w-nomovl. Both callers read an unshifted W op2 only with 32-bit ops (and the NOT of a BIC/ORN/EON is
++  // applied to a copy), so it needs no MOVL.
++  if (shift_amount == 0 && HeavyWNoMovlEnabled()) {
++    return src;
++  }
+   Register dst = std::get<0>(Gen<x86_64::MovlRegReg>(src));
+   if (shift_amount == 0) {
+     return dst;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 50ac1d12..67164e2b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -243,6 +243,26 @@ inline constexpr GuestAddr kHeavyInlineMaxSpan = 16384;  // lite_inline_max_span
+ // HeavyFollowBGap: N, 0 = off. SetHeavyFollowBOverrideForTesting: -1 = setting, else N (0 = off).
+ [[nodiscard]] uint32_t HeavyFollowBGap();
+ void SetHeavyFollowBOverrideForTesting(int value);
++// apklayer patch (r4-int-call): CSEL/CSINC/CSINV/CSNEG right after a flag setter (the block ends with its EmitMaterializeNZCV sequence,
++// only gap instructions after it) CMOV on the setter's host flags, like a fused B.cond, instead of a TEST of the packed NZCV word; the
++// ReadFlags and the NZCV store move after the CMOV, so a chain of selects (and a B.cond) after one compare fuses too, and when nothing
++// else reads the word the ReadFlags, AND, XOR and store go (dead-code and redundant-put passes). The false value is computed without
++// writing the host flags (LEA for +1, NOT, NOT + LEA for the negation) and the W forms use a 32-bit CMOV (it zero-extends the
++// destination whether or not it moves), so they need no MOVL of either operand. An in-region jump into a fused select (or its gap)
++// exits the region there. BERBERIS_HEAVY_CSEL_FUSE=off (property berberis.heavy_csel_fuse) restores the TEST of the NZCV word.
++// Set...ForTesting: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyCselFuseEnabled();
++void SetHeavyCselFuseOverrideForTesting(int value);
++// apklayer patch (r4-int-call): a W-form result made by a 32-bit x86 op that always runs (ADD/SUB immediate, the bitfield moves, MSUB)
++// starts from a plain copy of its source instead of a MOVL (the 32-bit op zero-extends the result, the allocator coalesces the copy),
++// and an unshifted W second operand of ADD/SUB/logical (shifted register) is used as it is (only 32-bit ops read it).
++// BERBERIS_HEAVY_W_NOMOVL=off (property berberis.heavy_w_nomovl) restores the MOVLs. Set...ForTesting as above.
++[[nodiscard]] bool HeavyWNoMovlEnabled();
++void SetHeavyWNoMovlOverrideForTesting(int value);
++// apklayer patch (r4-int-call): the NZCV liveness scan from a B.cond's taken target (NzcvTargetDead) may look at 24 instructions
++// instead of 12 (the fall-through side already has 24): a loop body of 13-23 instructions before its next flag setter no longer keeps
++// the NZCV store on its back edge. BERBERIS_HEAVY_NZCV_TARGET24=off (property berberis.heavy_nzcv_target24) restores 12.
++[[nodiscard]] bool HeavyNzcvTarget24Enabled();
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -275,7 +295,8 @@ class HeavyOptimizerFrontend {
+         flag_register_(machine_ir->AllocVReg()),
+         is_uncond_branch_(false),
+         branch_targets_(machine_ir->arena()),
+-        fused_cond_branches_(machine_ir->arena()) {
++        fused_cond_branches_(machine_ir->arena()),
++        fused_csels_(machine_ir->arena()) {
+     region_start_pc_ = pc;  // apklayer patch (heavy nzcv-dead)
+     StartRegion();
+   }
+@@ -348,6 +369,15 @@ class HeavyOptimizerFrontend {
+   // A caller whose 32-bit op is conditional keeps an explicit MOVL.
+   [[nodiscard]] Register CopyForWrite32(Register value) { return Copy(value); }
+ 
++  // apklayer patch (r4-int-call): w-nomovl. The start of a W result: a MOVL of `value`, or, with HeavyWNoMovlEnabled() and a 32-bit op
++  // that always runs on the result next (`op_follows`), a plain copy (that op zero-extends the result; the allocator coalesces the copy).
++  [[nodiscard]] Register StartW(Register value, bool op_follows) {
++    if (op_follows && HeavyWNoMovlEnabled()) {
++      return Copy(value);
++    }
++    return std::get<0>(Gen<x86_64::MovlRegReg>(value));
++  }
++
+   // A W-register copy with no 32-bit op to zero-extend it: an explicit MOVL,
+   // which the allocator cannot coalesce away.
+   [[nodiscard]] Register Copy32(Register value) {
+@@ -586,6 +616,12 @@ class HeavyOptimizerFrontend {
+                              Register src1,
+                              Register src2,
+                              Decoder::Condition cond);
++  // apklayer patch (r4-int-call): csel-fuse, the CMOV lowering of ConditionalSelect with HeavyCselFuseEnabled (frontend.cc).
++  Register FusedConditionalSelect(Decoder::ConditionalSelectOpcode opcode,
++                                  bool is_64bit,
++                                  Register src1,
++                                  Register src2,
++                                  Decoder::Condition cond);
+ 
+   // UDIV/SDIV. Defined in the .cc: ARM division never traps, so these wrap the
+   // fixed-RDX:RAX x86 DIV/IDIV pseudo-op in guard blocks. UDIV/SDIV with Rm==0
+@@ -1506,6 +1542,9 @@ class HeavyOptimizerFrontend {
+   ArenaMap<GuestAddr, MachineInsnPosition> branch_targets_;
+   // Every B.cond of the region that BranchCond fused with its setter.
+   ArenaVector<FusedCondBranch> fused_cond_branches_;
++  // apklayer patch (r4-int-call): [gap_begin, select pc] of every select fused with its setter's host flags (HeavyCselFuseEnabled); an
++  // in-region jump into one of these ranges becomes a region exit (AddFusedCondBranchEntries).
++  ArenaVector<std::pair<GuestAddr, GuestAddr>> fused_csels_;
+ 
+   template <typename... T>
+   static constexpr void UNUSED_ARGS(const T&...) {}
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 2b6fe949..f4dff324 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -3417,4 +3417,81 @@ TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedCondBranchGap) {
+   EXPECT_GT(compared, 300) << "heavy declined the jump-into-gap regions";
+ }
+ 
++// apklayer patch (r4-int-call): csel-fuse. A loop back-edge into a CSEL fused with the CMP before it arrives with the host flags of
++// another setter (and the AND/XOR of its NZCV store), so it must leave the region there instead of reaching the CMOV.
++TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedSelect) {
++  static const uint32_t kBackEdge[] = {
++      0xEB01001FU,  // cmp x0, x1
++      0x9A830083U,  // 1: csel x3, x4, x3, eq
++      0x1A853086U,  // csel w6, w4, w5, cc
++      0x91000C84U,  // add x4, x4, #3
++      0xB1000400U,  // adds x0, x0, #1
++      0x54FFFF81U,  // b.ne 1b
++  };                // 2:
++  Seed(0x5E1F05EDC0FFEE11ULL);
++  int compared = 0;
++  for (int iter = 0; iter < 400; iter++) {
++    InitState in = RandomInit();
++    in.x[0] = -static_cast<uint64_t>(1 + Rnd() % 40);
++    in.x[1] = (Rnd() % 2) ? in.x[0] : 7;
++    std::string desc;
++    Result r = RunDifferential(kBackEdge, 6, in, /*compare_fpsr=*/false, &desc, /*interpret_after_exit=*/true);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) ADD_FAILURE() << "iter " << iter << " " << desc;
++  }
++  EXPECT_GT(compared, 300) << "heavy declined the jump-into-select regions";
++}
++
++// apklayer patch (r4-int-call): w-nomovl. W forms whose result starts as a plain copy of a source with random upper half: ADD/SUB(S)
++// (immediate), SBFM/UBFM/BFM (every immr/imms), MADD/MSUB, and ADD/SUB/CMP/logical (shifted register, unshifted operand), alone and
++// before a CSEL/CSINC/CSINV/CSNEG (W and X) on their flags.
++TEST_F(Arm64HeavyDifferentialFuzz, W32ImmBitfieldDirtyUpperHalves) {
++  Seed(0x3232B17F1E1D5EEDULL);
++  auto gen = [this]() -> uint32_t {
++    constexpr uint32_t kMaxReg = 13;
++    uint32_t rd = Rnd() % kMaxReg, rn = Rnd() % kMaxReg, rm = Rnd() % kMaxReg, ra = Rnd() % kMaxReg;
++    uint32_t immr = Rnd() % 32, imms = Rnd() % 32;
++    switch (Rnd() % 8) {
++      case 0:  // ADD/ADDS/SUB/SUBS Wd, Wn, #imm12{, LSL #12}
++        return 0x11000000U | ((Rnd() & 1) << 30) | ((Rnd() & 1) << 29) | ((Rnd() & 1) << 22) |
++               ((Rnd() % 4 == 0 ? 0 : Rnd() % 4096) << 10) | (rn << 5) | rd;
++      case 1:  // SBFM Wd, Wn, #immr, #imms
++        return 0x13000000U | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++      case 2:  // UBFM
++        return 0x53000000U | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++      case 3:  // BFM
++        return 0x33000000U | (immr << 16) | (imms << 10) | (rn << 5) | rd;
++      case 4:  // MADD/MSUB Wd, Wn, Wm, Wa
++        return 0x1B000000U | (rm << 16) | ((Rnd() & 1) << 15) | (ra << 10) | (rn << 5) | rd;
++      case 5:  // ADD/ADDS/SUB/SUBS Wd, Wn, Wm (CMP when rd = 31)
++        return 0x0B000000U | ((Rnd() & 1) << 30) | ((Rnd() & 1) << 29) | (rm << 16) | (rn << 5) | (Rnd() % 4 ? rd : 31);
++      case 6:  // AND/ORR/EOR/ANDS (N: BIC/ORN/EON/BICS) Wd, Wn, Wm (TST when rd = 31)
++        return 0x0A000000U | ((Rnd() % 4) << 29) | ((Rnd() & 1) << 21) | (rm << 16) | (rn << 5) | (Rnd() % 4 ? rd : 31);
++      default: {  // CSEL/CSINC/CSINV/CSNEG, W or X
++        uint32_t sf31 = static_cast<uint32_t>(Rnd() & 1) << 31;
++        uint32_t op = (Rnd() & 1) << 30, o2 = (Rnd() & 1) << 10;
++        return sf31 | op | o2 | 0x1A800000U | (rm << 16) | ((Rnd() % 16) << 12) | (rn << 5) | rd;
++      }
++    }
++  };
++  const int kIters = 4000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    int n = 1 + (Rnd() % 6);
++    uint32_t code[6];
++    for (int i = 0; i < n; i++) code[i] = gen();
++    InitState in = RandomInit();
++    std::string desc;
++    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      break;
++    }
++  }
++  EXPECT_GT(compared, kIters / 2) << "heavy accepted too few W-form regions";
++}
++
+ }  // namespace berberis
+-- 
+2.34.1
+

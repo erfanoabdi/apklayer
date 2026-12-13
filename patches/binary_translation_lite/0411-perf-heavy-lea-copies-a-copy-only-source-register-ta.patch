@@ -1,0 +1,206 @@
+From 30e3826a63631404f8af4f2a558d448ab5002821 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:44:20 +0000
+Subject: [PATCH 411/423] perf: heavy lea-copies: a copy-only source register
+ takes the class of its copy neighbours, so copied adds of carried registers
+ become LEA
+
+UseLeaForCopiedAdds ignored copies when it decided whether a source register is general, so a register that only copies touch (a
+guest register value RenameVRegs carries into a block, a context GET the local pass turned into a copy) never qualified: in the
+libicui18n corpus 15488 copy + ADDQ imm pairs stayed (mostly the address of every STP/LDP with an offset, after the recovery
+splits). Such a register now takes the class of the registers connected to it through copies (other wins over general).
+Switch: BERBERIS_HEAVY_LEA_COPIES=off (berberis.heavy_lea_copies) restores the old rule.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 79012e71fc46847133d32bd017777459891ddb27)
+---
+ .../backend/x86_64/use_lea_for_copied_adds.h  |  8 +++
+ .../backend/x86_64/use_lea_for_copied_adds.cc | 60 +++++++++++++++++++
+ .../x86_64/use_lea_for_copied_adds_test.cc    | 54 +++++++++++++++++
+ 3 files changed, 122 insertions(+)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/use_lea_for_copied_adds.h b/cpu_emulation/backend/include/berberis/backend/x86_64/use_lea_for_copied_adds.h
+index d6a81f0a..9592a492 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/use_lea_for_copied_adds.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/use_lea_for_copied_adds.h
+@@ -1,6 +1,8 @@
+ #ifndef BERBERIS_BACKEND_X86_64_USE_LEA_FOR_COPIED_ADDS_H_
+ #define BERBERIS_BACKEND_X86_64_USE_LEA_FOR_COPIED_ADDS_H_
+ 
++#include <atomic>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
+ 
+ namespace berberis::x86_64 {
+@@ -19,6 +21,12 @@ namespace berberis::x86_64 {
+ // live past the addition, and it leaves the host flags alone.
+ void UseLeaForCopiedAdds(MachineIR* machine_ir);
+ 
++// apklayer patch (r4-int-call): lea-copies. A source register that only copies touch counts as general when the registers it is
++// copied from or to are (FindGeneralRegs), so the copy of a guest register carried into a block (e.g. the base of every STP/LDP
++// offset address) merges too. BERBERIS_HEAVY_LEA_COPIES=off (property berberis.heavy_lea_copies) restores copies being ignored.
++inline std::atomic<int> g_heavy_lea_copies_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++[[nodiscard]] bool HeavyLeaCopiesEnabled();
++
+ }  // namespace berberis::x86_64
+ 
+ #endif  // BERBERIS_BACKEND_X86_64_USE_LEA_FOR_COPIED_ADDS_H_
+diff --git a/cpu_emulation/backend/x86_64/use_lea_for_copied_adds.cc b/cpu_emulation/backend/x86_64/use_lea_for_copied_adds.cc
+index 35a15e7c..fbf01098 100644
+--- a/cpu_emulation/backend/x86_64/use_lea_for_copied_adds.cc
++++ b/cpu_emulation/backend/x86_64/use_lea_for_copied_adds.cc
+@@ -1,12 +1,14 @@
+ #include "berberis/backend/x86_64/use_lea_for_copied_adds.h"
+ 
+ #include <cstdint>
++#include <cstring>
+ #include <iterator>
+ #include <limits>
+ #include <vector>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
+@@ -94,6 +96,54 @@ std::vector<bool> FindGeneralRegs(const MachineIR* machine_ir) {
+       }
+     }
+   }
++  // apklayer patch (r4-int-call): lea-copies. A register that no instruction other than a copy touches (the arm64 frontend's IR is
++  // full of them: a guest register value carried into a block by RenameVRegs, or a context GET the local pass turned into a copy)
++  // takes the class of the registers it is copied from or to: other if any register connected to it through such copies has a
++  // class without general registers, else general if one of them is general. The copies' own classes are not trusted (a copy may
++  // move an XMM into a general register).
++  if (HeavyLeaCopiesEnabled()) {
++    const size_t n = general.size();
++    std::vector<bool> free_reg(n);
++    for (size_t i = 0; i < n; i++) {
++      free_reg[i] = !general[i] && !other[i];
++    }
++    std::vector<std::vector<uint32_t>> adjacent(n);
++    for (const auto* bb : machine_ir->bb_list()) {
++      for (const auto* insn : bb->insn_list()) {
++        if (insn->opcode() != kMachineOpCopy) {
++          continue;
++        }
++        MachineReg a = insn->RegAt(0);
++        MachineReg b = insn->RegAt(1);
++        if (!a.IsVReg() || !b.IsVReg()) {
++          continue;
++        }
++        adjacent[a.GetVRegIndex()].push_back(static_cast<uint32_t>(b.GetVRegIndex()));
++        adjacent[b.GetVRegIndex()].push_back(static_cast<uint32_t>(a.GetVRegIndex()));
++      }
++    }
++    // Spread `mark` from the registers that have it into the free registers connected to them.
++    auto spread = [&](std::vector<bool>& mark) {
++      std::vector<uint32_t> work;
++      for (size_t i = 0; i < n; i++) {
++        if (mark[i]) {
++          work.push_back(static_cast<uint32_t>(i));
++        }
++      }
++      while (!work.empty()) {
++        uint32_t r = work.back();
++        work.pop_back();
++        for (uint32_t next : adjacent[r]) {
++          if (free_reg[next] && !mark[next]) {
++            mark[next] = true;
++            work.push_back(next);
++          }
++        }
++      }
++    };
++    spread(other);
++    spread(general);
++  }
+   for (size_t i = 0; i < general.size(); i++) {
+     general[i] = general[i] && !other[i];
+   }
+@@ -191,6 +241,16 @@ bool TryMerge(MachineIR* machine_ir,
+ 
+ }  // namespace
+ 
++bool HeavyLeaCopiesEnabled() {
++  const int override_value = g_heavy_lea_copies_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_LEA_COPIES", "berberis.heavy_lea_copies");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ void UseLeaForCopiedAdds(MachineIR* machine_ir) {
+   std::vector<bool> general = FindGeneralRegs(machine_ir);
+   for (auto* bb : machine_ir->bb_list()) {
+diff --git a/cpu_emulation/backend/x86_64/use_lea_for_copied_adds_test.cc b/cpu_emulation/backend/x86_64/use_lea_for_copied_adds_test.cc
+index 9957c9ad..48387462 100644
+--- a/cpu_emulation/backend/x86_64/use_lea_for_copied_adds_test.cc
++++ b/cpu_emulation/backend/x86_64/use_lea_for_copied_adds_test.cc
+@@ -242,6 +242,60 @@ TEST_F(MachineIRUseLeaForCopiedAddsTest, KeepsThirtyTwoBitAdd) {
+   ExpectUnchanged(7u, 3, kMachineOpAddlRegImm);
+ }
+ 
++// apklayer patch (r4-int-call): lea-copies. The copied register is itself only a copy of a general register (a guest register
++// value RenameVRegs carried into the block): it counts as general, so the copy merges into a LEA.
++TEST_F(MachineIRUseLeaForCopiedAddsTest, MergesCopyOfCarriedGeneralRegister) {
++  MachineReg carried = machine_ir_.AllocVReg();
++  builder_.Gen<Copy>(carried, copied_, kMeta<&kGeneralReg64>);
++  builder_.Gen<Copy>(dst_, carried, kMeta<&kGeneralReg64>);
++  builder_.Gen<AddqRegImm, kNoSSA>(dst_, 32, flags_);
++  Finish();
++
++  g_heavy_lea_copies_override.store(1);
++  UseLeaForCopiedAdds(&machine_ir_);
++  g_heavy_lea_copies_override.store(-1);
++
++  EXPECT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
++  ASSERT_EQ(bb_->insn_list().size(), 7u);
++  const berberis::MachineInsn* lea = InsnAt(3);
++  ASSERT_EQ(lea->opcode(), kMachineOpLeaqRegMemBaseDisp);
++  EXPECT_EQ(lea->RegAt(0), dst_);
++  EXPECT_EQ(lea->RegAt(1), carried);
++  EXPECT_EQ(AsMachineInsnX86_64(lea)->disp(), 32u);
++}
++
++TEST_F(MachineIRUseLeaForCopiedAddsTest, KeepsCopyOfCarriedRegisterWithSwitchOff) {
++  MachineReg carried = machine_ir_.AllocVReg();
++  builder_.Gen<Copy>(carried, copied_, kMeta<&kGeneralReg64>);
++  builder_.Gen<Copy>(dst_, carried, kMeta<&kGeneralReg64>);
++  builder_.Gen<AddqRegImm, kNoSSA>(dst_, 32, flags_);
++  Finish();
++
++  g_heavy_lea_copies_override.store(0);
++  UseLeaForCopiedAdds(&machine_ir_);
++  g_heavy_lea_copies_override.store(-1);
++
++  ExpectUnchanged(8u, 4, kMachineOpAddqRegImm);
++}
++
++// A register copied from a vector register stays out, also when a general register is copied into it too.
++TEST_F(MachineIRUseLeaForCopiedAddsTest, KeepsCopyOfCarriedRegisterTouchingVector) {
++  MachineReg vector = machine_ir_.AllocVReg();
++  MachineReg carried = machine_ir_.AllocVReg();
++  builder_.Gen<PseudoDefReg>(vector, kMeta<&kXmmReg>);
++  builder_.Gen<Copy>(carried, vector, kMeta<&kGeneralReg64>);
++  builder_.Gen<Copy>(carried, copied_, kMeta<&kGeneralReg64>);
++  builder_.Gen<Copy>(dst_, carried, kMeta<&kGeneralReg64>);
++  builder_.Gen<AddqRegImm, kNoSSA>(dst_, 32, flags_);
++  Finish();
++
++  g_heavy_lea_copies_override.store(1);
++  UseLeaForCopiedAdds(&machine_ir_);
++  g_heavy_lea_copies_override.store(-1);
++
++  ExpectUnchanged(10u, 6, kMachineOpAddqRegImm);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+

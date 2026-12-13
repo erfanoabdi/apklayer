@@ -1,0 +1,125 @@
+From 28cc76d5afd0abd9c8415678e8c9ff37ba04fea9 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 03:44:55 +0000
+Subject: [PATCH 393/423] fix: heavy copy forwarding keeps copies of
+ fixed-register defs
+
+ForwardSingleDefCopies renamed uses of d (COPY d <- RDX result of SMULH) to the RDX result itself; with a second SMULH
+before the use the result lived across another RDX clobber and the register allocator aborted
+(reg_alloc.cc:117 CHECK active_lifetimes_begin_ <= new_lifetime->begin(), region fuzz: 5 aborts in 4.75M cases).
+Sources defined by a one-register operand are no longer forwarded.
+Switch: BERBERIS_HEAVY_CFWD_FIXED=off (berberis.heavy_cfwd_fixed) forwards them again. Unit test added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ec8dd7e3d24bab1879514bc8c1f3b2722f2249e0)
+---
+ .../x86_64/forward_single_def_copies.h        | 14 +++++++++
+ .../x86_64/forward_single_def_copies.cc       | 12 +++++++-
+ .../x86_64/forward_single_def_copies_test.cc  | 29 +++++++++++++++++++
+ 3 files changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+index 8592e265..096f0bcd 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/forward_single_def_copies.h
+@@ -64,6 +64,20 @@ inline bool HeavyCopyFwdXblockEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-fuzz-correct): copies whose source is defined by a one-register operand (IMULQ/MULQ's RDX, ...) are not
++// forwarded: the stretched fixed-register lifetime made the register allocator abort. BERBERIS_HEAVY_CFWD_FIXED=off
++// (berberis.heavy_cfwd_fixed=off) forwards them again, as before.
++inline std::atomic<int> g_heavy_cfwd_fixed_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyCopyFwdFixedGuardEnabled() {
++  const int override_value = g_heavy_cfwd_fixed_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_CFWD_FIXED", "berberis.heavy_cfwd_fixed");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Runs after RenameVRegs (it reads the live_in/live_out sets) and before register allocation. Returns the copies removed.
+ int ForwardSingleDefCopies(MachineIR* machine_ir);
+ 
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+index bf5ec64e..689df0ad 100644
+--- a/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies.cc
+@@ -36,6 +36,8 @@ struct VRegInfo {
+   bool in_live_set = false;
+   uint32_t live_ins = 0;   // apklayer patch (r4-mem-ops): number of live_in sets holding the vreg
+   uint32_t live_outs = 0;  // and of live_out sets
++  // apklayer patch (r4-fuzz-correct): defined by an operand of a one-register class (IMULQ's RDX, DIV's RAX, ...).
++  bool fixed_def = false;
+ };
+ 
+ bool IsForwardableCopy(const berberis::MachineInsn* insn) {
+@@ -64,7 +66,10 @@ void CountAccesses(const MachineIR* machine_ir, ArenaVector<VRegInfo>* info) {
+         MachineReg reg = insn->RegAt(i);
+         if (!reg.IsVReg()) continue;
+         auto& data = info->at(reg.GetVRegIndex());
+-        if (insn->RegKindAt(i).IsDef()) data.defs++;
++        if (insn->RegKindAt(i).IsDef()) {
++          data.defs++;
++          if (insn->RegKindAt(i).RegClass()->NumRegs() == 1) data.fixed_def = true;
++        }
+         if (insn->RegKindAt(i).IsInput()) data.uses++;
+       }
+     }
+@@ -209,6 +214,11 @@ int ForwardRound(MachineIR* machine_ir, ArenaVector<VRegInfo>& info) {
+       blocks.clear();
+       const bool cross = xblock && dst_info.in_live_set;  // apklayer patch (r4-mem-ops)
+       if (dst_info.defs != 1 || dst_info.uses == 0 || (dst_info.in_live_set && !cross) ||
++          // apklayer patch (r4-fuzz-correct): renaming the uses of d to a source defined in a fixed register stretches that
++          // source's lifetime over the next instruction that clobbers the same register (two SMULH in a row: the first RDX
++          // result lived across the second IMULQ) and the register allocator aborted (reg_alloc.cc CHECK
++          // active_lifetimes_begin_ <= new_lifetime->begin()). Such copies stay.
++          (HeavyCopyFwdFixedGuardEnabled() && info.at(src.GetVRegIndex()).fixed_def) ||
+           !(cross ? CollectCrossBlockUses(bb, it, dst, src, dst_info, &uses, &blocks)
+                   : CollectRenamableUses(bb, it, dst, src, dst_info.uses, &uses))) {
+         ++it;
+diff --git a/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+index 2331943a..d787cab6 100644
+--- a/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
++++ b/cpu_emulation/backend/x86_64/forward_single_def_copies_test.cc
+@@ -309,6 +309,35 @@ TEST(ForwardSingleDefCopies, KeepsCrossBlockCopyWhenLiveFurther) {
+   g_heavy_copy_fwd_xblock_override = -1;
+ }
+ 
++TEST(ForwardSingleDefCopies, KeepsCopyOfFixedRegisterDef) {
++  // apklayer patch (r4-fuzz-correct): hi = RDX of IMULQ; d2 = COPY hi; a second IMULQ clobbers RDX before d2 is used.
++  // Renaming d2's use to hi stretched hi over the second IMULQ and the register allocator aborted.
++  Arena arena;
++  GetCopy t(&arena);
++  MachineReg lo = t.ir.AllocVReg();
++  MachineReg hi = t.ir.AllocVReg();
++  MachineReg lo2 = t.ir.AllocVReg();
++  MachineReg hi2 = t.ir.AllocVReg();
++  MachineReg d2 = t.ir.AllocVReg();
++  MachineReg m = t.ir.AllocVReg();
++  t.builder.Gen<MovqRegImm>(m, 3);
++  t.builder.Gen<MovqRegImm>(lo, 5);
++  t.builder.Gen<ImulqRegRegReg, kNoSSA>(lo, hi, m, kMachineRegFLAGS);
++  t.builder.Gen<Copy>(d2, hi, kMeta<&kGeneralReg64>);
++  t.builder.Gen<MovqRegImm>(lo2, 7);
++  t.builder.Gen<ImulqRegRegReg, kNoSSA>(lo2, hi2, m, kMachineRegFLAGS);
++  auto* load2 = t.builder.Gen<MovqRegOp>(t.ir.AllocVReg(), {.base = d2});
++  t.Finish();
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++
++  g_heavy_cfwd_fixed_override = 1;
++  EXPECT_EQ(ForwardSingleDefCopies(&t.ir), 1);  // only d <- mapped
++  g_heavy_cfwd_fixed_override = -1;
++  ASSERT_EQ(CheckMachineIR(t.ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(load2->RegAt(1), d2);
++  EXPECT_EQ(CountCopies(t.bb0), 1u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+

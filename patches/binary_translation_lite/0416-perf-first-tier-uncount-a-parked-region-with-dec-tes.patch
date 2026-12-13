@@ -1,0 +1,122 @@
+From 348adde74ce43f53521d458f1a11ca032db4f3da Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:43:45 +0100
+Subject: [PATCH 416/423] perf: first tier: uncount a parked region with dec ->
+ test, not a jump
+
+The first version (jmp short over `dec [rip+cell]; js`) made the parked
+loop slower: one more taken branch per iteration (Digitalis mem, settled
+in place: 10308 Mips counting, 8829 with the jump; branch unchanged).
+Now the dec's opcode byte FF becomes 85: `test dword [rip+cell], ecx`,
+same 6 bytes, a load without a store and without a register write; SF is
+0 because the parked cell holds INT32_MAX, so the js is not taken. One
+byte store, so no site straddles any more (every site is patched).
+
+Switch unchanged: BERBERIS_HEAVY_SETTLE_UNCOUNT=off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5aa62bc7c362a9bcc201a74e6414af1c3e0cb5ea)
+---
+ runtime/arm64/settle_uncount_test.cc                | 13 +++++++------
+ runtime_primitives/counter_uncount.cc               | 10 +++++++---
+ .../berberis/runtime_primitives/counter_uncount.h   | 10 +++++-----
+ 3 files changed, 19 insertions(+), 14 deletions(-)
+
+diff --git a/runtime/arm64/settle_uncount_test.cc b/runtime/arm64/settle_uncount_test.cc
+index 68e5b8e0..60d787e7 100644
+--- a/runtime/arm64/settle_uncount_test.cc
++++ b/runtime/arm64/settle_uncount_test.cc
+@@ -16,7 +16,7 @@
+ 
+ // apklayer patch (r4-settle-lite): end-to-end tests of counter_uncount.h. A real first-tier (two-gear, self-profiling) lite region with an
+ // in-region loop is translated, its counter is parked (kCounterNever, as a settle in place or the code cap back-off does) and run again:
+-// with the switch on its counter sites are jumps and the cell is never written; off, it keeps counting. Results are checked against the model.
++// with the switch on its counter sites only read the cell and it is never written; off, it keeps counting. Results are checked against the model.
+ 
+ #include "gtest/gtest.h"
+ 
+@@ -129,13 +129,14 @@ TEST_F(SettleUncount, ParkedRegionStopsCounting) {
+   const uint64_t patched0 = stats.patched.load(), straddled0 = stats.straddled.load();
+   ASSERT_TRUE(TranslationCache::GetInstance()->RearmGearUp(Pc(), bg_gearup::kCounterNever));
+   const uint64_t patched = stats.patched.load() - patched0, straddled = stats.straddled.load() - straddled0;
+-  EXPECT_EQ(patched + straddled, sites);
+-  EXPECT_EQ(Sites(entry), straddled);
++  EXPECT_EQ(patched, sites);
++  EXPECT_EQ(straddled, 0u);
++  EXPECT_EQ(Sites(entry), 0u);
+ 
+   const int32_t before = CellValue(entry);
+   EXPECT_TRUE(Run(1000));
+   EXPECT_TRUE(Run(1));
+-  if (straddled == 0) EXPECT_EQ(CellValue(entry), before) << "patched code never writes the cell";
++  EXPECT_EQ(CellValue(entry), before) << "patched code never writes the cell";
+   EXPECT_EQ(entry->Counter(), bg_gearup::kCounterNever);
+ 
+   // Parking again finds nothing left to patch; the code still runs right.
+@@ -148,12 +149,12 @@ TEST_F(SettleUncount, BackgroundParkStopsCounting) {
+   counter_uncount::SetEnabledForTesting(1);
+   GuestCodeEntry* entry = FirstTier();
+   if (entry == nullptr) GTEST_SKIP() << "no slab counter in the first tier of this configuration";
+-  const size_t sites = Sites(entry);
++  ASSERT_GE(Sites(entry), 1u);
+   HostCodeAddr code;
+   uint32_t guest_size;
+   // The worker's "too big / refused / failed" park (bg_gearup.cc SetNever, SubmitJob).
+   ASSERT_TRUE(TranslationCache::GetInstance()->BeginBackgroundGearUp(Pc(), bg_gearup::kCounterNever, &code, &guest_size));
+-  EXPECT_LE(Sites(entry), sites);  // fewer unless every site straddles an 8-byte word (1 in 64 for two sites)
++  EXPECT_EQ(Sites(entry), 0u);
+   EXPECT_TRUE(Run(500));
+   EXPECT_EQ(entry->Counter(), bg_gearup::kCounterNever);
+ }
+diff --git a/runtime_primitives/counter_uncount.cc b/runtime_primitives/counter_uncount.cc
+index a5978d67..eafdb8b1 100644
+--- a/runtime_primitives/counter_uncount.cc
++++ b/runtime_primitives/counter_uncount.cc
+@@ -88,9 +88,13 @@ size_t Uncount(uintptr_t code, size_t size, const uint32_t* cell) {
+       i++;
+       continue;
+     }
+-    static const uint8_t kDec[2] = {0xff, 0x0d};
+-    const uint8_t jmp[2] = {0xeb, static_cast<uint8_t>(len - 2)};  // jmp short to the instruction after the js
+-    if (ExecRegion::PatchBytesInWord(p + i, kDec, jmp, 2)) {
++    // `dec dword [rip+d]` (FF /1) -> `test dword [rip+d], ecx` (85 /r, ModRM 0D = ecx, rip+disp32): same 6 bytes, one byte changed. A load,
++    // no store, no register written; SF = bit 31 of (cell & ecx) = 0 while the cell holds a count below 2^31 (parked: INT32_MAX), so the js
++    // that follows is not taken. (A first version jumped over both instructions with `jmp short`: one more taken branch per loop iteration,
++    // Digitalis mem 10308 -> 8829 Mips on a Ryzen 5 5600.)
++    static const uint8_t kDec[1] = {0xff};
++    static const uint8_t kTest[1] = {0x85};
++    if (ExecRegion::PatchBytesInWord(p + i, kDec, kTest, 1)) {
+       patched++;
+     } else {
+       stats.straddled.fetch_add(1, std::memory_order_relaxed);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+index d28656eb..b7b813f5 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+@@ -21,10 +21,10 @@
+ // carries a store-to-load dependency through the cell: on the Digitalis branch kernel the counting first-tier loop runs at ~60 % of the
+ // lite-only code. Lite-only mode emits none of it.
+ // Now: when the counter is parked, every `dec [rip+cell]; js` of the region's host code (found by its exact bytes: FF 0D, a disp32 that points
+-// at this region's own cell, then js rel8 or rel32) gets its first two bytes replaced by `jmp short` over both instructions, with one atomic
+-// 8-byte compare-exchange through the code's write alias (ExecRegion::PatchBytesInWord). A thread that fetched the old bytes decrements a cell
+-// that holds "never" (no trip for 2^31 entries) and goes on; a thread that sees the new bytes skips. Sites whose two bytes cross an aligned
+-// 8-byte word stay as they were (counted in Stats::straddled; the prologue is at the 64-byte aligned region start, so it is never one).
++// at this region's own cell, then js rel8 or rel32) becomes `test dword [rip+cell], ecx; js`: its first byte FF -> 85 (one byte store
++// through the code's write alias, ExecRegion::PatchBytesInWord). The test only reads the cell and writes nothing but EFLAGS (which the dec
++// clobbered too); SF = 0 since the cell's bit 31 is clear (INT32_MAX), so the js is not taken. A thread that fetched the old byte decrements a
++// cell that holds "never" (no trip for 2^31 entries) and goes on. Stats::straddled counts sites whose store was refused (no write alias).
+ // The cell keeps its "never" value, so GuestCodeEntry::Counter() still reads kCounterNever. Nothing else reads the patched bytes: the
+ // relocatable code cache (lite_reloc_cache.cc) keeps its own copy of the machine code, RegionChains only patches the exits' rel32.
+ // BERBERIS_HEAVY_SETTLE_UNCOUNT=off / berberis.heavy_settle_uncount=off: the parked code keeps counting (the old behaviour).
+@@ -43,7 +43,7 @@ void SetEnabledForTesting(int value);  // -1 = the configuration, 0 = off, 1 = o
+ struct Stats {
+   std::atomic<uint64_t> regions{0};    // parked regions scanned
+   std::atomic<uint64_t> patched{0};    // counter sites turned into a jump
+-  std::atomic<uint64_t> straddled{0};  // sites left counting (the two bytes cross an aligned 8-byte word, or the store was refused)
++  std::atomic<uint64_t> straddled{0};  // sites left counting (the store was refused)
+ };
+ Stats& GetStats();
+ 
+-- 
+2.34.1
+

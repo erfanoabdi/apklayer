@@ -1,0 +1,329 @@
+From b6176ce73c3637112641c4f4b5475ecc11423c3a Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@local>
+Date: Sat, 12 Dec 2026 19:51:46 +0000
+Subject: [PATCH 354/423] perf: heavy shared recovery code (one per distinct
+ recovery state, direct recovery points)
+
+Every heavy memory access has its own recovery block (GenRecoveryBlockForLastInsn): the context stores
+the passes put there, then `[add rsp]; movabs rax, pc; jmp32 exit`. The accesses now get direct recovery
+points (lite r9: the map entry carries the guest pc, the fault handler sets rax = pc), so the pc no longer
+has to be in the code: a recovery block that holds only plain stores and copies (no rax operand) and ends in
+that exit is emitted once per distinct body, ending in a jump to the region's shared tail
+(`[add rsp]; jmp32 exit`); a block without stores is the tail itself (heavy_recovery_share.h). A block a
+branch targets is never shared; others are emitted as before.
+
+Switch: BERBERIS_HEAVY_DIRECT_RECOVERY=off (berberis.heavy_direct_recovery=off) (with the previous commit).
+
+apklayer patch (r4-code-size)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2470f0f5249cfe1f723b1eab0604e05db24f43ef)
+---
+ .../backend/x86_64/heavy_recovery_share.h     | 159 ++++++++++++++++++
+ cpu_emulation/backend/x86_64/code_emit.cc     |  65 +++++--
+ 2 files changed, 210 insertions(+), 14 deletions(-)
+ create mode 100644 cpu_emulation/backend/include/berberis/backend/x86_64/heavy_recovery_share.h
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_recovery_share.h b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_recovery_share.h
+new file mode 100644
+index 00000000..fe145b7a
+--- /dev/null
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_recovery_share.h
+@@ -0,0 +1,159 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_BACKEND_X86_64_HEAVY_RECOVERY_SHARE_H_
++#define BERBERIS_BACKEND_X86_64_HEAVY_RECOVERY_SHARE_H_
++
++// apklayer patch (r4-code-size): shared recovery code of the heavy tier (switch BERBERIS_HEAVY_DIRECT_RECOVERY, heavy_code_size.h).
++//
++// Every heavy memory access has a recovery block (HeavyOptimizerFrontend::GenRecoveryBlockForLastInsn): the context stores the passes put
++// there (mapped guest registers, sunk PUTs, spills), then Jump(kExitGeneratedCode, pc) = `[add rsp] ; movabs rax, pc ; jmp32 exit`, one
++// per access. With direct recovery points (lite r9, direct_recovery_table.h) the fault handler sets rax = pc, so the pc no longer has to be
++// in the code: a recovery block that holds only plain stores and copies (the opcodes below, no rax operand) and ends in that exit is emitted
++// once per distinct body (its accesses recover there with their own pc in rax), followed by a jump to the region's shared recovery tail
++// (`[add rsp] ; jmp32 exit`); a block with an empty body is the tail itself. A block that a branch targets is never shared.
++
++#include <cstdint>
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_vector.h"
++
++namespace berberis::x86_64 {
++
++inline constexpr uint32_t kNoRecoveryRep = 0xffff'ffffu;
++inline constexpr uint32_t kRecoveryRepTail = 0xffff'fffeu;  // the block is the shared tail (no body)
++
++inline bool IsShareableRecoveryInsn(const berberis::MachineInsn* insn) {
++  switch (insn->opcode()) {
++    case kMachineOpCopy:
++    case kMachineOpMovqMemBaseDispReg:
++    case kMachineOpMovdqaMemBaseDispXReg:
++    case kMachineOpMovwMemBaseDispReg:
++    case kMachineOpMovsdMemBaseDispXReg:
++    case kMachineOpMovqMemBaseDispImm:
++      break;
++    default:
++      return false;
++  }
++  for (int i = 0; i < insn->NumRegOperands(); i++) {
++    if (insn->RegAt(i) == MachineRegs::kRAX) {
++      return false;  // rax holds the guest pc when the block is entered
++    }
++  }
++  return true;
++}
++
++inline bool SameRecoveryInsn(const berberis::MachineInsn* a, const berberis::MachineInsn* b) {
++  if (a->opcode() != b->opcode() || a->NumRegOperands() != b->NumRegOperands()) {
++    return false;
++  }
++  for (int i = 0; i < a->NumRegOperands(); i++) {
++    if (a->RegAt(i) != b->RegAt(i)) {
++      return false;
++    }
++  }
++  if (a->opcode() == kMachineOpCopy) {
++    return a->RegKindAt(0).RegClass() == b->RegKindAt(0).RegClass() && a->RegKindAt(1).RegClass() == b->RegKindAt(1).RegClass();
++  }
++  const auto* x = AsMachineInsnX86_64(a);
++  const auto* y = AsMachineInsnX86_64(b);
++  if (x->disp() != y->disp()) {
++    return false;
++  }
++  return a->opcode() != kMachineOpMovqMemBaseDispImm || x->imm() == y->imm();
++}
++
++// The guest pc of a shareable recovery block (its last insn is the exit), 0 if the block is not shareable.
++inline GuestAddr ShareableRecoveryPc(const MachineBasicBlock* bb) {
++  if (!bb->is_recovery() || bb->insn_list().empty()) {
++    return 0;
++  }
++  const berberis::MachineInsn* last = bb->insn_list().back();
++  if (last->opcode() != kMachineOpJump) {
++    return 0;
++  }
++  const auto* jump = static_cast<const Jump*>(last);
++  if (jump->kind() != Jump::Kind::kExitGeneratedCode || jump->link_pc() != 0 || jump->host_call() != nullptr ||
++      jump->target() == 0 || (jump->target() >> 48) != 0) {
++    return 0;
++  }
++  for (const auto* insn : bb->insn_list()) {
++    if (insn != last && !IsShareableRecoveryInsn(insn)) {
++      return 0;
++    }
++  }
++  return jump->target();
++}
++
++// Fills rep (NumBasicBlocks entries): for a shareable recovery block the id of the block whose code serves it (the first block of the layout
++// with the same body), kRecoveryRepTail for one without a body, kNoRecoveryRep for every other block. Returns whether any block is shared.
++inline bool FindSharedRecoveryBlocks(const berberis::MachineIR* ir, ArenaVector<uint32_t>* rep) {
++  ArenaVector<uint8_t> targeted(ir->NumBasicBlocks(), 0, ir->arena());
++  for (const auto* bb : ir->bb_list()) {
++    if (bb->insn_list().empty()) {
++      continue;
++    }
++    const berberis::MachineInsn* last = bb->insn_list().back();
++    if (last->opcode() == kMachineOpBranch) {
++      targeted[static_cast<const Branch*>(last)->then_bb()->id()] = 1;
++    } else if (last->opcode() == kMachineOpCondBranch) {
++      targeted[static_cast<const CondBranch*>(last)->then_bb()->id()] = 1;
++      targeted[static_cast<const CondBranch*>(last)->else_bb()->id()] = 1;
++    }
++  }
++  ArenaVector<const MachineBasicBlock*> reps(ir->arena());
++  bool any = false;
++  for (const auto* bb : ir->bb_list()) {
++    if (targeted[bb->id()] || ShareableRecoveryPc(bb) == 0) {
++      continue;
++    }
++    any = true;
++    if (bb->insn_list().size() == 1) {
++      (*rep)[bb->id()] = kRecoveryRepTail;
++      continue;
++    }
++    const MachineBasicBlock* same = nullptr;
++    for (const auto* r : reps) {
++      if (r->insn_list().size() != bb->insn_list().size()) {
++        continue;
++      }
++      auto it = r->insn_list().begin();
++      bool equal = true;
++      for (const auto* insn : bb->insn_list()) {
++        if (insn != bb->insn_list().back() && !SameRecoveryInsn(*it, insn)) {
++          equal = false;
++          break;
++        }
++        ++it;
++      }
++      if (equal) {
++        same = r;
++        break;
++      }
++    }
++    if (same == nullptr) {
++      reps.push_back(bb);
++      same = bb;
++    }
++    (*rep)[bb->id()] = same->id();
++  }
++  return any;
++}
++
++}  // namespace berberis::x86_64
++
++#endif  // BERBERIS_BACKEND_X86_64_HEAVY_RECOVERY_SHARE_H_
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 908dbe03..d43b99e6 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/backend/code_emitter.h"
+ #include "berberis/backend/x86_64/heavy_code_size.h"  // apklayer patch (r4-code-size)
+ #include "berberis/backend/x86_64/heavy_loop_align.h"  // apklayer patch (heavy-loop-align)
++#include "berberis/backend/x86_64/heavy_recovery_share.h"  // apklayer patch (r4-code-size)
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/logging.h"
+@@ -136,13 +137,12 @@ void EmitCopy(CodeEmitter* as, MachineReg dst, MachineReg src, int size) {
+ 
+ using RecoveryLabels = ArenaVector<std::pair<CodeEmitter::Label*, GuestAddr>>;
+ 
+-// apklayer patch (r4-code-size): `labels` holds the stub recovery points, `direct` the direct ones (bound to the shared tail, no stub).
+-void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels, const ArenaVector<CodeEmitter::Label*>& direct) {
+-  if (labels.empty() && direct.empty()) {
++// apklayer patch (r4-code-size): `exit_label` is the shared tail; `tail_used`: direct recovery points or shared recovery blocks go there.
++void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels, CodeEmitter::Label* exit_label, bool tail_used) {
++  if (labels.empty() && !tail_used) {
+     return;
+   }
+ 
+-  auto* exit_label = as->MakeLabel();
+   const bool stats = heavy_size::On();
+   const uint32_t stubs_start = as->pc();
+ 
+@@ -157,9 +157,6 @@ void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels, const Are
+   }
+ 
+   as->Bind(exit_label);
+-  for (auto* label : direct) {
+-    as->Bind(label);
+-  }
+   const uint32_t tail_start = as->pc();
+   if (stats && tail_start != stubs_start) {
+     heavy_size::AddExtra(heavy_size::kRecoveryStub, tail_start - stubs_start);
+@@ -456,7 +453,14 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+   // apklayer patch (r4-code-size): size statistics and direct recovery points (heavy_code_size.h)
+   const bool stats = x86_64::heavy_size::On();
+   const bool direct_recovery = x86_64::HeavyDirectRecovery() && !as->relocatable();
+-  ArenaVector<CodeEmitter::Label*> direct_labels(arena());
++  CodeEmitter::Label* const tail_label = as->MakeLabel();
++  bool tail_used = false;
++  // rep[id]: the block whose code serves recovery block id (heavy_recovery_share.h); empty when direct recovery is off.
++  ArenaVector<uint32_t> rep(direct_recovery ? NumBasicBlocks() : 0, x86_64::kNoRecoveryRep, arena());
++  if (direct_recovery && !x86_64::FindSharedRecoveryBlocks(this, &rep)) {
++    rep.clear();
++  }
++  auto rep_of = [&](const MachineBasicBlock* bb) { return rep.empty() ? x86_64::kNoRecoveryRep : rep[bb->id()]; };
+   EmitAllocStackFrame(as, as->frame_size());
+   if (stats) {
+     x86_64::heavy_size::AddExtra(x86_64::heavy_size::kPrologue, as->pc());
+@@ -478,6 +482,11 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+ 
+   for (auto bb_it = bb_list().begin(); bb_it != bb_list().end(); ++bb_it) {
+     const MachineBasicBlock* bb = *bb_it;
++    // apklayer patch (r4-code-size): a shared recovery block is emitted only as the representative of its kind (none for the tail kind).
++    const uint32_t bb_rep = rep_of(bb);
++    if (bb_rep != x86_64::kNoRecoveryRep && bb_rep != bb->id()) {
++      continue;
++    }
+     if (has_loop_heads && loop_head[bb->id()]) {
+       const uint32_t max_pad = MayFallInto(prev_bb, bb) ? kPlacementMaxLoopHeadPad : kPlacementLoopHeadAlign - 1;
+       const uint32_t pad_start = as->pc();
+@@ -494,6 +503,10 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+     // CondBranch to avoid generating jumps to the next basic
+     // block.
+     auto next_bb_it = std::next(bb_it);
++    while (next_bb_it != bb_list().end() && rep_of(*next_bb_it) != x86_64::kNoRecoveryRep &&
++           rep_of(*next_bb_it) != (*next_bb_it)->id()) {
++      ++next_bb_it;  // apklayer patch (r4-code-size): not emitted
++    }
+     if (next_bb_it == bb_list().end()) {
+       as->set_next_label(nullptr);
+     } else {
+@@ -503,18 +516,42 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+     const x86_64::heavy_size::BlockClass block_class =
+         bb->is_recovery() ? x86_64::heavy_size::kRecovery : (bb->IsCold() ? x86_64::heavy_size::kCold : x86_64::heavy_size::kHot);
+     for (const auto* insn : bb->insn_list()) {
++      // apklayer patch (r4-code-size): the representative of a shared recovery block ends in a jump to the shared tail (rax = pc already).
++      if (bb_rep == bb->id() && insn == bb->insn_list().back()) {
++        const uint32_t jump_start = as->pc();
++        as->Jmp(*tail_label);
++        tail_used = true;
++        if (stats) {
++          x86_64::heavy_size::Add(block_class, x86_64::heavy_size::kExitOther, as->pc() - jump_start);
++        }
++        break;
++      }
+       if (insn->recovery_bb()) {
+-        as->SetRecoveryPoint(as->GetLabelAt(insn->recovery_bb()->id()));
++        const uint32_t target_rep = rep_of(insn->recovery_bb());
++        if (target_rep == x86_64::kNoRecoveryRep) {
++          as->SetRecoveryPoint(as->GetLabelAt(insn->recovery_bb()->id()));
++        } else {
++          // apklayer patch (r4-code-size): a direct point to the shared code of its kind, with its own pc
++          auto* label = target_rep == x86_64::kRecoveryRepTail ? tail_label : as->GetLabelAt(target_rep);
++          as->SetRecoveryPoint(label);
++          CHECK(as->SetRecoveryGuestPc(label, x86_64::ShareableRecoveryPc(insn->recovery_bb())));
++          tail_used |= target_rep == x86_64::kRecoveryRepTail;
++          if (stats) {
++            x86_64::heavy_size::AddExtra(x86_64::heavy_size::kDirectPoints, 0);
++          }
++        }
+       } else if (insn->recovery_pc() != kNullGuestAddr) {
+-        auto* label = as->MakeLabel();
+-        as->SetRecoveryPoint(label);
+         // apklayer patch (r4-code-size): a direct point (rax = pc set by the fault handler) needs no stub; else `mov rax, pc; jmp tail`.
+-        if (direct_recovery && as->SetRecoveryGuestPc(label, insn->recovery_pc())) {
+-          direct_labels.push_back(label);
++        if (direct_recovery && (insn->recovery_pc() >> 48) == 0) {
++          as->SetRecoveryPoint(tail_label);
++          CHECK(as->SetRecoveryGuestPc(tail_label, insn->recovery_pc()));
++          tail_used = true;
+           if (stats) {
+             x86_64::heavy_size::AddExtra(x86_64::heavy_size::kDirectPoints, 0);
+           }
+         } else {
++          auto* label = as->MakeLabel();
++          as->SetRecoveryPoint(label);
+           recovery_labels.push_back(std::make_pair(label, insn->recovery_pc()));
+         }
+       }
+@@ -529,7 +566,7 @@ bool MachineIR::Emit(CodeEmitter* as) const {
+     }
+   }
+ 
+-  x86_64::EmitRecoveryLabels(as, recovery_labels, direct_labels);
++  x86_64::EmitRecoveryLabels(as, recovery_labels, tail_label, tail_used);
+ 
+   return contains_calls;
+ }
+-- 
+2.34.1
+

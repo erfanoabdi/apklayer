@@ -1,0 +1,33 @@
+From af98e2da2e69ec1fad8f8dc2c3b9fa44517db3f7 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:04:41 +0000
+Subject: [PATCH 404/423] tests: HeavyRegionReplay: a heavy exit at a pc inside
+ the region continues in the interpreter (gap of a fused B.cond)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5549490b8ac54e8b8d64ce09aafb5bcd7a6095c7)
+---
+ .../heavy_optimizer/arm64/heavy_region_replay_tests.cc     | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index 270606ca..6679a86c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -399,6 +399,13 @@ class Replay {
+ 
+     Apply(in, start);
+     TestingRunGeneratedCode(&state_, heavy_code, static_cast<GuestAddr>(itp.pc));
++    // apklayer patch (r4-replay-corpus): heavy may leave the region at a pc inside it (a jump into the gap of a fused compare and B.cond is
++    // a region exit, AddFusedCondBranchEntries); the runtime goes on from there, so does the harness, with the interpreter.
++    for (int guard = 0; state_.cpu.insn_addr != static_cast<GuestAddr>(itp.pc) && state_.cpu.insn_addr >= start &&
++                        state_.cpu.insn_addr < code_end && guard < steps_;
++         guard++) {
++      InterpretInsn(&state_);
++    }
+     FullState heavy = Capture();
+     std::string desc;
+     bool nan_sign = false;
+-- 
+2.34.1
+

@@ -1,0 +1,147 @@
+From 689c966a34758786bf7647dfb699e2f054019722 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 09:38:46 +0000
+Subject: [PATCH 422/423] perf: no device CPU profile: berberis.cpuinfo
+ (pixel5, pixel8) removed
+
+The owner (2026-12-13) removed every Pixel identity from apklayer: the device profiles of 0020/0021 (pixel5: Kryo 475) and 0086 (pixel8:
+Tensor G3, 4 of 8 cores reported as Cortex-A510 little cores, MIDR_EL1 of the A510) could make a game size its threads and quality for a
+phone. /proc/cpuinfo now always lists the instance's online CPUs as the generic core (implementer 0x41, part 0xd05), and MIDR_EL1 is the
+generic 0x410FD034 in the interpreter and the lite tier, as before 0020. berberis.cpuinfo / BERBERIS_CPUINFO are no longer read. The ISA
+gate (0061, berberis.isa_gate, off by default) is unchanged; its comment no longer names the profile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../berberis/decoder/arm64/absent_features.h  |  2 +-
+ cpu_emulation/interpreter/arm64/interpreter.h | 13 +-----
+ .../lite_translator_integer_ctrl.inc          | 11 +----
+ kernel_api/arm64/open_emulation.cc            | 42 ++-----------------
+ 4 files changed, 7 insertions(+), 61 deletions(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
+index 757c8109..37ac3ffb 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/absent_features.h
+@@ -1,5 +1,5 @@
+ /*
+- * apklayer patch (0061): instructions of features the claimed CPU (berberis.cpuinfo profile pixel5: Kryo 475 Silver, a Cortex-A55-class ARMv8.2 core: no FCMA,
++ * apklayer patch (0061): instructions of features the claimed CPU (written for the former pixel5 profile, removed in r4 nopixel; a Cortex-A55-class ARMv8.2 core: no FCMA,
+  * JSCVT, FlagM, FRINT32/64, BF16, I8MM, SB, SSBS, DIT, PAuth, MTE, RNG, SHA3/SHA512/SM3/SM4, FHM, LRCPC2/3, LSE128, HBC, MOPS, CSSC, WFxT, DPB2) does not have, and the
+  * EL1-only system instructions, are UNDEFINED, as on that CPU (SIGILL): an anti-emulation probe executes them and expects the fault. Berberis can run most of them, but
+  * its HWCAP / cpuinfo / ID registers (patch 0010, the Mrs table) deny them, so executing them told translation from hardware. The table is (mask, value) over the
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index f5c7031d..680c53c5 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -612,18 +612,7 @@ class Interpreter {
+         //   Implementer 0x41 ('A' = ARM Ltd)
+         //   Variant 0x0, Architecture 0xF (defined by ID_AA64*_EL1)
+         //   PartNum 0xD03 (Cortex-A53), Revision 0x4
+-        // apklayer patch (0020): a device profile's core (berberis.cpuinfo, the same setting as /proc/cpuinfo): pixel5 = Kryo 475 Silver r13p14
+-        // (implementer 0x51, variant 0xd, part 0x805, revision 14), so MIDR_EL1 agrees with the cpuinfo the guest reads.
+-        {
+-          static ConfigStr cpuinfo_profile("BERBERIS_CPUINFO", "berberis.cpuinfo");
+-          const char* profile = cpuinfo_profile.get();
+-          if (profile != nullptr && std::strcmp(profile, "pixel5") == 0) {
+-            return 0x51DF805EULL;
+-          }
+-          if (profile != nullptr && std::strcmp(profile, "pixel8") == 0) {  // apklayer patch (0086): Cortex-A510 r1p1, cpu0 of the Tensor G3
+-            return 0x411FD461ULL;
+-          }
+-        }
++        // apklayer patch (r4 nopixel): no device profile (0020/0086 removed); the generic core only.
+         return 0x410FD034ULL;
+       case Decoder::SystemReg::kRndr:
+       case Decoder::SystemReg::kRndrrs: {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 7d7ca72a..e056a6aa 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1629,15 +1629,8 @@
+       // interpreter returns; keeping it JIT-resolved avoids a region
+       // exit on every CPU-detect MRS in hot code (Bionic ifunc
+       // resolvers, compression-lib feature probes).
+-      // apklayer patch (0021): a device profile's core (berberis.cpuinfo; interpreter.h and FormatGuestCpuinfo read the same setting): pixel5 = Kryo 475
+-      // Silver. The region is translated once, so the value is read when it is translated.
+-      static const uint64_t midr = [] {
+-        ConfigStr profile("BERBERIS_CPUINFO", "berberis.cpuinfo");
+-        if (profile.get() != nullptr && strcmp(profile.get(), "pixel5") == 0) return 0x51DF805EULL;
+-        // apklayer patch (0086): Cortex-A510 r1p1, cpu0 of the Tensor G3
+-        if (profile.get() != nullptr && strcmp(profile.get(), "pixel8") == 0) return 0x411FD461ULL;
+-        return 0x410FD034ULL;
+-      }();
++      // apklayer patch (r4 nopixel): no device profile (0021/0086 removed); the interpreter's generic value.
++      static constexpr uint64_t midr = 0x410FD034ULL;
+       Register res = TakeDest();  // apklayer patch (0230): straight into the destination register
+       if (!success()) return no_register;
+       as_.Movq(res, midr);
+diff --git a/kernel_api/arm64/open_emulation.cc b/kernel_api/arm64/open_emulation.cc
+index e703ac1b..c3d11014 100644
+--- a/kernel_api/arm64/open_emulation.cc
++++ b/kernel_api/arm64/open_emulation.cc
+@@ -112,36 +112,8 @@ int SwapArchSpecificBits(int flags) {
+ 
+ const char* kGuestCpuinfoPath = "/system/etc/cpuinfo.arm64.txt";
+ 
+-// apklayer patch (0020): the CPU a device profile presents (`berberis.cpuinfo`, BERBERIS_CPUINFO; tools/device-profile.sh). "pixel5": Snapdragon 765G
+-// (SM7250), 8 cores: cpu0-5 Kryo 475 Silver (Cortex-A55 based, part 0x805), cpu6-7 Kryo 475 Gold/Prime (Cortex-A76 based, part 0x804), implementer
+-// 0x51 (Qualcomm), variant 0xd, revision 14. Values from a Pixel 5's /proc/cpuinfo as remembered, not captured. The feature list stays the
+-// translator's (0010: AT_HWCAP agrees with it); only the identity changes. Without the setting the generic core below.
+-namespace {
+-struct CoreIdentity {
+-  int cpus;
+-  const char* implementer;
+-  const char* variant;
+-  const char* part;
+-  const char* revision;
+-  const char* part_big;  // cores from `big_from` on
+-  int big_from;
+-  const char* part_mid;  // apklayer patch (0086): cores from `mid_from` up to `big_from` (nullptr: none)
+-  int mid_from;
+-};
+-bool ProfileIdentity(CoreIdentity* id) {
+-  static ConfigStr config("BERBERIS_CPUINFO", "berberis.cpuinfo");
+-  const char* profile = config.get();
+-  if (profile != nullptr && strcmp(profile, "pixel5") == 0) {
+-    *id = {8, "0x51", "0xd", "0x805", "14", "0x804", 6, nullptr, 0};
+-    return true;
+-  }
+-  if (profile != nullptr && strcmp(profile, "pixel8") == 0) {  // Tensor G3: 4x A510, 3x A715, 1x X3
+-    *id = {8, "0x41", "0x1", "0xd46", "1", "0xd4e", 7, "0xd4d", 4};
+-    return true;
+-  }
+-  return false;
+-}
+-}  // namespace
++// apklayer patch (r4 nopixel): the device profiles (0020 pixel5, 0086 pixel8, berberis.cpuinfo) are removed (owner, 2026-12-13): the guest
++// sees the generic core below on every host CPU the instance has.
+ 
+ std::string FormatGuestCpuinfo(int num_cpus) {
+   if (num_cpus < 1) {
+@@ -155,11 +127,6 @@ std::string FormatGuestCpuinfo(int num_cpus) {
+   // describe a generic ARMv8 core (0x41 = 'ARM', 0xd05 = Cortex-A55); only the
+   // CPU count is taken from the real device, so a guest sees the emulator's
+   // actual online core count rather than a hard-coded value.
+-  CoreIdentity identity;  // apklayer patch (0020)
+-  const bool profile = ProfileIdentity(&identity);
+-  if (profile) {
+-    num_cpus = identity.cpus;
+-  }
+   std::string out;
+   out.reserve(static_cast<size_t>(num_cpus) * 256);
+   for (int i = 0; i < num_cpus; ++i) {
+@@ -177,10 +144,7 @@ std::string FormatGuestCpuinfo(int num_cpus) {
+                      "CPU part\t: %s\n"
+                      "CPU revision\t: %s\n"
+                      "\n",
+-                     i, profile ? identity.implementer : "0x41", profile ? identity.variant : "0x1",
+-                     profile ? (i >= identity.big_from ? identity.part_big
+-                                : (identity.part_mid != nullptr && i >= identity.mid_from) ? identity.part_mid : identity.part) : "0xd05",
+-                     profile ? identity.revision : "0");
++                     i, "0x41", "0x1", "0xd05", "0");
+     if (n > 0) {
+       out.append(block, static_cast<size_t>(n));
+     }
+-- 
+2.34.1
+

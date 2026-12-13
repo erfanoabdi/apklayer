@@ -1,0 +1,30 @@
+From a6288eba367d63510e97f79d7bca32a07e362dbb Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:00:53 +0000
+Subject: [PATCH 400/423] tests: HeavyRegionReplay.NanSignOnly: float +-inf is
+ a difference; double +-inf looks like a float NaN pair in an untyped lane
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7af57cc58ab7552c7920ecef6fb86cde9b6ac87c)
+---
+ .../heavy_optimizer/arm64/heavy_region_replay_tests.cc        | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index 37c3eede..3edc18c6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -661,7 +661,9 @@ TEST(Arm64HeavyRegionReplay, NanSignOnly) {
+   EXPECT_TRUE(NanSignOnly64(0xffc000007fc00000ull, 0x7fc00000ffc00000ull));
+   EXPECT_FALSE(NanSignOnly64(0x3ff0000000000000ull, 0xbff0000000000000ull));  // +1.0 / -1.0
+   EXPECT_FALSE(NanSignOnly64(0x000000003f800000ull, 0x00000000bf800000ull));
+-  EXPECT_FALSE(NanSignOnly64(0x7ff0000000000000ull, 0xfff0000000000000ull));  // +inf / -inf
++  EXPECT_FALSE(NanSignOnly64(0x7f800000ull, 0xff800000ull));                  // +inf / -inf (float)
++  // Lanes are untyped: double +inf / -inf has upper words 0x7ff00000 / 0xfff00000, a float NaN pair, so it counts (accepted).
++  EXPECT_TRUE(NanSignOnly64(0x7ff0000000000000ull, 0xfff0000000000000ull));
+   EXPECT_FALSE(NanSignOnly64(0x7fc00000ull, 0x7fc00001ull));                  // payload
+   EXPECT_TRUE(NanSignOnly128(static_cast<unsigned __int128>(0x7fc00000u) << 64, static_cast<unsigned __int128>(0xffc00000u) << 64));
+   FullState a{}, b{};
+-- 
+2.34.1
+

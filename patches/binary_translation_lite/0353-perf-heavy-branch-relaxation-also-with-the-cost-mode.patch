@@ -1,0 +1,247 @@
+From c297a75890cca329dcb47da177528b1954b1f140 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@local>
+Date: Sat, 12 Dec 2026 19:47:01 +0000
+Subject: [PATCH 353/423] perf: heavy branch relaxation, also with the cost
+ model's records
+
+The heavy code emitted every forward label jmp/jcc as rel32 (5/6 bytes): in-region forward branches,
+jumps to the cold tail, the IC site's way-to-way jcc, the recovery stubs' jmp. The emitter now runs
+lite's branch relaxation (jccrelax, jump_relax.h). The gear-up compiles heavy code with cost records
+(MachineCode(use_cost_model), on by default), which made the relaxation give up; with
+SetRelaxJumpsWithCost the records move with the code (MachineCode::ReplaceCodeRelaxed with the
+relaxation's items: a record of a branch or pad gets its new length, a pad that shrank to nothing loses its
+record, bytes a pad grew into between adjacent records get a weight-0 kNext record, as Nop records).
+Lite is unchanged (SetRelaxJumps keeps refusing cost records).
+
+Switch: BERBERIS_HEAVY_JCC_RELAX=off (berberis.heavy_jcc_relax=off).
+Test: HeavyCodeSize.RelaxKeepsCostRecords (same validity, score, loop score, back edges; never larger).
+
+apklayer patch (r4-code-size)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bd843395e2184eadd018d5b3d7542b830075e5d2)
+---
+ .../include/berberis/assembler/common.h       |  6 +++
+ .../include/berberis/assembler/machine_code.h | 10 +++-
+ .../berberis/assembler/x86_32_or_x86_64.h     |  4 +-
+ cpu_emulation/assembler/machine_code.cc       | 36 ++++++++++++-
+ cpu_emulation/backend/x86_64/code_gen.cc      |  3 ++
+ .../arm64/heavy_cost_calibration_tests.cc     | 53 +++++++++++++++++++
+ 6 files changed, 107 insertions(+), 5 deletions(-)
+
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/common.h b/cpu_emulation/assembler/include/berberis/assembler/common.h
+index f4eca844..268406b0 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/common.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/common.h
+@@ -197,6 +197,11 @@ class AssemblerBase {
+ 
+   // apklayer patch (jccrelax): see jump_relax.h and Assembler::Finalize. Call before the first instruction is emitted.
+   void SetRelaxJumps(bool on) { relax_ = on; }
++  // apklayer patch (r4-code-size): relax also when the code collects cost records (they move with the code, MachineCode::ReplaceCodeRelaxed).
++  void SetRelaxJumpsWithCost(bool on) {
++    relax_ = on;
++    relax_cost_ = on;
++  }
+   [[nodiscard]] bool relax_jumps() const { return relax_; }
+ 
+   void SetRecoveryPoint(Label* recovery_label) {
+@@ -277,6 +282,7 @@ class AssemblerBase {
+     uint8_t cc;
+   };
+   bool relax_ = false;
++  bool relax_cost_ = false;  // apklayer patch (r4-code-size)
+   bool relax_unsupported_ = false;  // something was emitted that the relaxation cannot move (an explicit rel8 label jump): it does nothing
+   ArenaVector<jump_relax::Item> relax_pads_;
+   ArenaVector<RelaxBound> relax_bound_;
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index abdd675a..5eeafd00 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -39,6 +39,10 @@
+ 
+ namespace berberis {
+ 
++namespace jump_relax {
++struct Item;  // apklayer patch (r4-code-size): jump_relax.h
++}  // namespace jump_relax
++
+ enum class InstructionSize {
+   // x86 assembly has 1 byte instructions.
+   OneByte,
+@@ -218,7 +222,11 @@ class MachineCode {
+   // apklayer patch (jccrelax): the assembler's branch relaxation (jump_relax.h) rewrote the code: `bytes` replace it and every position kept here
+   // (relocation fields and ends, section marks) moves with jump_relax::Map(ends, cums, n, p). False (nothing changed) if the code holds a
+   // relocation that is not a position of this kind (a recovery point is only made at Finalize, after the relaxation) or cost records.
+-  [[nodiscard]] bool ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n);
++  // apklayer patch (r4-code-size): with `items` (the relaxation's items, ordered by position, final new_len) the cost records move with the code
++  // instead (a record of an item gets the item's new length; a pad that shrank to nothing loses its record; bytes a pad grew into between two
++  // records that were adjacent get a weight-0 kNext record, as Nop records), so the heavy tier relaxes with the gear-up cost model on.
++  [[nodiscard]] bool ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n,
++                                        const jump_relax::Item* items = nullptr);
+ 
+   // Install to executable memory.
+   template <typename ExecRegionType>
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+index 20966e9b..e46ef07d 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/x86_32_or_x86_64.h
+@@ -1083,7 +1083,7 @@ inline void Assembler<DerivedAssemblerType>::RelaxJumps() {
+   relax_ = false;  // once
+   MachineCode* mc = machine_code();
+   const uint32_t size = pc();
+-  if (relax_unsupported_ || mc->collect_cost() || size == 0) {
++  if (relax_unsupported_ || (mc->collect_cost() && !relax_cost_) || size == 0) {  // apklayer patch (r4-code-size): relax_cost_
+     return;
+   }
+   Arena* arena = mc->arena();
+@@ -1252,7 +1252,7 @@ inline void Assembler<DerivedAssemblerType>::RelaxJumps() {
+   }
+   out.insert(out.end(), code + cursor, code + size);
+ 
+-  if (!mc->ReplaceCodeRelaxed(out.data(), out.size(), ends.data(), cums.data(), n)) {
++  if (!mc->ReplaceCodeRelaxed(out.data(), out.size(), ends.data(), cums.data(), n, relax_cost_ ? items.data() : nullptr)) {  // apklayer patch (r4-code-size)
+     return;
+   }
+   for (uint32_t i = 0; i < n; i++) {
+diff --git a/cpu_emulation/assembler/machine_code.cc b/cpu_emulation/assembler/machine_code.cc
+index 7e573721..45faba80 100644
+--- a/cpu_emulation/assembler/machine_code.cc
++++ b/cpu_emulation/assembler/machine_code.cc
+@@ -142,8 +142,9 @@ void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_
+ }
+ 
+ // apklayer patch (jccrelax)
+-bool MachineCode::ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n) {
+-  if (!cost_insns_.empty()) {
++bool MachineCode::ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const uint32_t* ends, const int32_t* cums, uint32_t n,
++                                     const jump_relax::Item* items) {
++  if (!cost_insns_.empty() && items == nullptr) {
+     return false;
+   }
+   for (const auto& rel : relocations_) {
+@@ -152,6 +153,37 @@ bool MachineCode::ReplaceCodeRelaxed(const uint8_t* bytes, uint32_t size, const
+     }
+   }
+   code_.assign(bytes, bytes + size);
++  if (!cost_insns_.empty()) {  // apklayer patch (r4-code-size): move the cost records (see the header)
++    ArenaVector<CodeCostInsn> moved(&arena_);
++    moved.reserve(cost_insns_.size() + 16);
++    uint32_t item = 0;
++    uint32_t old_prev_end = 0;
++    uint32_t new_prev_end = 0;
++    for (const CodeCostInsn& rec : cost_insns_) {
++      const uint32_t begin = jump_relax::Map(ends, cums, n, rec.begin);
++      int64_t len = static_cast<int64_t>(rec.end) - rec.begin;
++      while (item < n && items[item].pos < rec.begin) {
++        item++;
++      }
++      // the item this record is (same span; a pad of length 0 at rec.begin is not it, it is already in Map(rec.begin))
++      for (uint32_t i = item; i < n && items[i].pos == rec.begin; i++) {
++        if (items[i].old_len != 0 && items[i].pos + items[i].old_len == rec.end) {
++          len = items[i].new_len;
++        }
++      }
++      if (len <= 0) {
++        old_prev_end = rec.end;
++        continue;
++      }
++      if (rec.begin == old_prev_end && begin > new_prev_end) {
++        moved.push_back({new_prev_end, begin, 0, CodeCostFlow::kNext});
++      }
++      moved.push_back({begin, begin + static_cast<uint32_t>(len), rec.weight, rec.flow});
++      old_prev_end = rec.end;
++      new_prev_end = begin + static_cast<uint32_t>(len);
++    }
++    cost_insns_.swap(moved);
++  }
+   for (auto& rel : relocations_) {
+     const uint32_t old_dst = rel.dst;
+     rel.dst = jump_relax::Map(ends, cums, n, old_dst);
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index b72d3bdb..ca751a2f 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -33,6 +33,7 @@
+ #include "berberis/backend/x86_64/read_flags_optimizer.h"
+ // region digitalis
+ #include "berberis/backend/x86_64/forward_single_def_copies.h"
++#include "berberis/backend/x86_64/heavy_code_size.h"  // apklayer patch (r4-code-size)
+ #include "berberis/backend/x86_64/place_blocks_before_branch_targets.h"
+ #include "berberis/backend/x86_64/remove_nop_reg_moves.h"
+ #include "berberis/backend/x86_64/use_lea_for_copied_adds.h"
+@@ -207,6 +208,8 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     heavy_phase::Scope phase(heavy_phase::kEmit);
+     CodeEmitter emitter(
+         machine_code, machine_ir->FrameSize(), machine_ir->NumBasicBlocks(), machine_ir->arena());
++    // apklayer patch (r4-code-size): branch relaxation of the heavy code (heavy_code_size.h), also with the cost model's records.
++    emitter.SetRelaxJumpsWithCost(HeavyJccRelax());
+     bool region_contains_calls = machine_ir->Emit(&emitter);
+     if (region_contains_calls) {
+       machine_ir->set_contains_calls();
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index b737ed0f..d8688d49 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -628,6 +628,59 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   EXPECT_GT(translated, 0);
+ }
+ 
++// apklayer patch (r4-code-size): the heavy code relaxed with cost records (BERBERIS_HEAVY_JCC_RELAX, MachineCode::ReplaceCodeRelaxed with items)
++// keeps a cost summary of the same shape as the code emitted without relaxation: valid in the same cases, same score, loop score and back
++// edges (the records of shrunk pads and the fill records of grown pads weigh 0), and it is never larger. Synthetic regions, plus the corpus of
++// BERBERIS_CALIB_BIN when set.
++TEST(HeavyCodeSize, RelaxKeepsCostRecords) {
++  (void)g_env_init;
++  std::vector<Region> regions = Synthetic();
++  if (const char* bin = getenv("BERBERIS_CALIB_BIN")) LoadBin(bin, 0x10000, &regions);
++  const size_t max_regions = static_cast<size_t>(EnvInt("BERBERIS_CALIB_MAX", 2000));
++  if (regions.size() > max_regions) regions.resize(max_regions);
++  int compared = 0, shrunk = 0;
++  uint64_t bytes_off = 0, bytes_on = 0;
++  for (const Region& r : regions) {
++    const size_t n = std::min(r.words.size(), kMaxWords);
++    memset(g_code, 0, sizeof(g_code));
++    memcpy(g_code, r.words.data(), n * 4);
++    const GuestAddr start = ToGuestAddr(g_code);
++    const GuestAddr end = start + static_cast<GuestAddr>(n) * 4;
++    CodeCostSummary sum[2];
++    uint32_t size[2] = {0, 0};
++    bool ok[2] = {false, false};
++    for (int relax = 0; relax < 2; relax++) {
++      x86_64::g_heavy_jcc_relax_for_testing = relax;
++      MachineCode mc(/* collect_cost */ true);
++      auto [stop, success, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++      (void)stop;
++      (void)num;
++      ok[relax] = success;
++      if (success) {
++        sum[relax] = AnalyzeCodeCost(mc);
++        size[relax] = mc.install_size();
++      }
++    }
++    x86_64::g_heavy_jcc_relax_for_testing = -1;
++    ASSERT_EQ(ok[0], ok[1]) << r.src;
++    if (!ok[0]) continue;
++    compared++;
++    bytes_off += size[0];
++    bytes_on += size[1];
++    if (size[1] < size[0]) shrunk++;
++    EXPECT_LE(size[1], size[0]) << r.src;
++    EXPECT_EQ(sum[0].valid, sum[1].valid) << r.src;
++    if (!sum[0].valid || !sum[1].valid) continue;
++    EXPECT_EQ(sum[0].score, sum[1].score) << r.src;
++    EXPECT_EQ(sum[0].loop_score, sum[1].loop_score) << r.src;
++    EXPECT_EQ(sum[0].backedges, sum[1].backedges) << r.src;
++  }
++  fprintf(stderr, "HEAVY_RELAX_COST: compared=%d shrunk=%d bytes_off=%llu bytes_on=%llu\n", compared, shrunk,
++          static_cast<unsigned long long>(bytes_off), static_cast<unsigned long long>(bytes_on));
++  EXPECT_GT(compared, 0);
++  EXPECT_GT(shrunk, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

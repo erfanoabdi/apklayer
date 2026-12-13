@@ -1,0 +1,139 @@
+From d342478af21e4d99a54e71124c1886e85b0595cf Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:48:15 +0000
+Subject: [PATCH 346/423] perf: heavy recovery-split forwarder made on demand,
+ slot counts reset sparsely
+
+ForwardGuestContextGetsAcrossRecoverySplits built its forwarder (two CPUState-sized tables, one of
+optional mapped values) for every region, also the many without a recovery chain, and SelectOffsets
+allocated and scanned a fresh CPUState-sized count array per chain. The forwarder is made at the
+first chain, and the counts live in the forwarder: the chain counts the slots it touches, lists
+them, and the list (sorted by offset, as the full scan produced it) builds the same (offset, count)
+order and resets them. Same offsets selected, same code.
+
+Switch: BERBERIS_HEAVY_COMPILE_DS=off (as the RenameVRegs table).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit afb693cb24ed871050691b7d4c349074ac6a6944)
+---
+ .../x86_64/local_guest_context_optimizer.cc   | 60 ++++++++++++++-----
+ 1 file changed, 46 insertions(+), 14 deletions(-)
+
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index 050d072e..40b0cb85 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/backend/x86_64/local_guest_context_optimizer.h"
+ 
++#include <algorithm>
+ #include <bitset>
+ #include <cstddef>
+ #include <iterator>
+@@ -23,6 +24,7 @@
+ #include <variant>
+ 
+ #include "berberis/backend/x86_64/context_liveness_analyzer.h"
++#include "berberis/backend/x86_64/heavy_compile_ds.h"  // apklayer patch (r4-compile-ir)
+ #include "berberis/backend/x86_64/machine_ir_analysis.h"
+ #include "berberis/backend/x86_64/machine_ir_opt.h"
+ #include "berberis/base/algorithm.h"
+@@ -582,7 +584,10 @@ class RecoverySplitGetForwarder {
+         params_(params),
+         map_(sizeof(CPUState), std::nullopt, machine_ir->arena()),
+         optimized_offsets_(sizeof(CPUState), false, machine_ir->arena()),
+-        optimized_offset_list_(machine_ir->arena()) {}
++        optimized_offset_list_(machine_ir->arena()),
++        sparse_(HeavyCompileDs()),
++        counts_(sparse_ ? sizeof(CPUState) : 0, 0, machine_ir->arena()),
++        counted_(machine_ir->arena()) {}
+ 
+   void ForwardChain(const ArenaVector<MachineBasicBlock*>& chain);
+ 
+@@ -612,6 +617,11 @@ class RecoverySplitGetForwarder {
+   ArenaVector<bool> optimized_offsets_;
+   ArenaVector<size_t> optimized_offset_list_;
+   size_t position_ = 0;
++  // apklayer patch (r4-compile-ir): SelectOffsets' per-slot counts, kept across chains; only the counted slots are read and reset
++  // (was a fresh CPUState-sized array per chain, scanned in full). BERBERIS_HEAVY_COMPILE_DS=off: the old way.
++  bool sparse_;
++  ArenaVector<int> counts_;
++  ArenaVector<uint32_t> counted_;
+ };
+ 
+ // Like the local pass, map only the most accessed slots of each class so the
+@@ -625,19 +635,38 @@ void RecoverySplitGetForwarder::SelectOffsets(const ArenaVector<MachineBasicBloc
+   }
+   optimized_offset_list_.clear();
+ 
+-  ArenaVector<int> counts(sizeof(CPUState), 0, machine_ir_->arena());
+-  for (auto* bb : chain) {
+-    for (auto* insn : bb->insn_list()) {
+-      if ((machine_ir_->IsCPUStateGet(insn) || machine_ir_->IsCPUStatePut(insn)) &&
+-          GetContextAccess(insn).size != 2) {
+-        counts.at(AsMachineInsnX86_64(insn)->disp())++;
++  OffsetCounterMap sorted(machine_ir_->arena());
++  if (sparse_) {
++    // apklayer patch (r4-compile-ir): the same (offset, count) list in ascending offset order, from the slots the chain touches.
++    counted_.clear();
++    for (auto* bb : chain) {
++      for (auto* insn : bb->insn_list()) {
++        if ((machine_ir_->IsCPUStateGet(insn) || machine_ir_->IsCPUStatePut(insn)) &&
++            GetContextAccess(insn).size != 2) {
++          const size_t disp = AsMachineInsnX86_64(insn)->disp();
++          if (counts_.at(disp)++ == 0) counted_.push_back(static_cast<uint32_t>(disp));
++        }
+       }
+     }
+-  }
+-  OffsetCounterMap sorted(machine_ir_->arena());
+-  for (size_t offset = 0; offset < sizeof(CPUState); offset++) {
+-    if (counts[offset] > 0) {
+-      sorted.push_back({offset, counts[offset]});
++    std::sort(counted_.begin(), counted_.end());
++    for (uint32_t offset : counted_) {
++      sorted.push_back({offset, counts_[offset]});
++      counts_[offset] = 0;
++    }
++  } else {
++    ArenaVector<int> counts(sizeof(CPUState), 0, machine_ir_->arena());
++    for (auto* bb : chain) {
++      for (auto* insn : bb->insn_list()) {
++        if ((machine_ir_->IsCPUStateGet(insn) || machine_ir_->IsCPUStatePut(insn)) &&
++            GetContextAccess(insn).size != 2) {
++          counts.at(AsMachineInsnX86_64(insn)->disp())++;
++        }
++      }
++    }
++    for (size_t offset = 0; offset < sizeof(CPUState); offset++) {
++      if (counts[offset] > 0) {
++        sorted.push_back({offset, counts[offset]});
++      }
+     }
+   }
+   std::stable_sort(
+@@ -790,7 +819,9 @@ void RecoverySplitGetForwarder::ForwardChain(const ArenaVector<MachineBasicBlock
+ 
+ void ForwardGuestContextGetsAcrossRecoverySplits(x86_64::MachineIR* machine_ir,
+                                                  const OptimizeLocalParams& params) {
+-  RecoverySplitGetForwarder forwarder(machine_ir, params);
++  // apklayer patch (r4-compile-ir): the forwarder (two CPUState-sized tables) is made at the first chain; most regions have none.
++  std::optional<RecoverySplitGetForwarder> forwarder;
++  if (!HeavyCompileDs()) forwarder.emplace(machine_ir, params);
+   ArenaVector<MachineBasicBlock*> chain(machine_ir->arena());
+   for (auto* bb : machine_ir->bb_list()) {
+     if (bb->in_edges().size() == 1 && GetRecoveryContinuation(bb->in_edges()[0]->src()) == bb) {
+@@ -801,7 +832,8 @@ void ForwardGuestContextGetsAcrossRecoverySplits(x86_64::MachineIR* machine_ir,
+       chain.push_back(link);
+     }
+     if (chain.size() > 1) {
+-      forwarder.ForwardChain(chain);
++      if (!forwarder.has_value()) forwarder.emplace(machine_ir, params);
++      forwarder->ForwardChain(chain);
+     }
+   }
+ }
+-- 
+2.34.1
+

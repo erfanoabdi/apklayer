@@ -1,0 +1,156 @@
+From c3be275ecdaee540ac76eb173d4d4b975f6248e9 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:42:16 +0000
+Subject: [PATCH 387/423] fix: interpreter fixed-point
+ SCVTF/UCVTF/FCVTZS/FCVTZU per the ARM ARM
+
+FCVTZS/FCVTZU (scalar, fixed-point) cast the scaled double straight to an
+integer: out of range it wrapped (W: the low half of the int64) or was
+undefined, NaN gave INT64_MIN; Arm saturates to the destination width and
+gives 0 for NaN. Register 31 (XZR/WZR) indexed x[31], past the array
+(it read and wrote the next CPUState field). SCVTF/UCVTF of an X source
+rounded twice (int64 -> double -> float). Now scaled in long double
+(exact), truncated, saturated; rn/rd 31 are the zero register. Found by
+FpSimdFiniteSweep (heavy was right, the reference was wrong). Lite
+translates the S/D forms itself; the interpreter runs them when lite
+declines (and for FP16). No switch: only wrong results change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 84ac179bf424b0fd4d46324b8bef27cc45e74445)
+---
+ cpu_emulation/interpreter/arm64/interpreter.h | 93 ++++++-------------
+ 1 file changed, 30 insertions(+), 63 deletions(-)
+
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index f51a5b8f..f5c7031d 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3593,21 +3593,24 @@ class Interpreter {
+   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
+     CHECK(!exception_raised_);
+     using Op = Decoder::FpFixedPointOp;
+-    double scale = static_cast<double>(1ULL << args.fbits);
+-
++    // apklayer patch (r4-fuzz-correct): FixedToFP / FPToFixed as the ARM ARM has them. Register 31 is XZR/WZR (x[31] is past the
++    // array: it read and wrote the field after it); the integer side is scaled in long double (64-bit significand: every int64 and
++    // every double times 2^fbits is exact there), so SCVTF/UCVTF round once (an X source went through double first) and FCVTZS/FCVTZU
++    // truncate, saturate to the destination width and give 0 for NaN (the plain casts wrapped, or were undefined, out of range).
++    const uint64_t src = args.rn < 31 ? state_->cpu.x[args.rn] : 0;
+     switch (args.op) {
+-      case Op::kScvtf: {
+-        // Signed integer -> FP, divided by 2^fbits
+-        int64_t int_val;
+-        if (args.sf) {
+-          int_val = static_cast<int64_t>(state_->cpu.x[args.rn]);
++      case Op::kScvtf:
++      case Op::kUcvtf: {
++        long double int_val;
++        if (args.op == Op::kScvtf) {
++          int_val = args.sf ? static_cast<long double>(static_cast<int64_t>(src))
++                            : static_cast<long double>(static_cast<int32_t>(static_cast<uint32_t>(src)));
+         } else {
+-          int_val = static_cast<int64_t>(static_cast<int32_t>(
+-              static_cast<uint32_t>(state_->cpu.x[args.rn])));
++          int_val = args.sf ? static_cast<long double>(src) : static_cast<long double>(static_cast<uint32_t>(src));
+         }
+         state_->cpu.v[args.rd] = 0;
+         if (args.ftype == 0b00) {
+-          float result = static_cast<float>(static_cast<double>(int_val) / scale);
++          float result = static_cast<float>(ldexpl(int_val, -args.fbits));
+           memcpy(&state_->cpu.v[args.rd], &result, 4);
+         } else if (args.ftype == 0b11) {
+           // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
+@@ -3618,59 +3621,14 @@ class Interpreter {
+           uint16_t h = FpSingleToHalfRN(static_cast<float>(int_val) * sf);
+           memcpy(&state_->cpu.v[args.rd], &h, 2);
+         } else {
+-          double result = static_cast<double>(int_val) / scale;
+-          memcpy(&state_->cpu.v[args.rd], &result, 8);
+-        }
+-        break;
+-      }
+-      case Op::kUcvtf: {
+-        // Unsigned integer -> FP, divided by 2^fbits
+-        uint64_t uint_val;
+-        if (args.sf) {
+-          uint_val = state_->cpu.x[args.rn];
+-        } else {
+-          uint_val = static_cast<uint32_t>(state_->cpu.x[args.rn]);
+-        }
+-        state_->cpu.v[args.rd] = 0;
+-        if (args.ftype == 0b00) {
+-          float result = static_cast<float>(static_cast<double>(uint_val) / scale);
+-          memcpy(&state_->cpu.v[args.rd], &result, 4);
+-        } else if (args.ftype == 0b11) {
+-          uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
+-          float sf; memcpy(&sf, &sb, 4);
+-          uint16_t h = FpSingleToHalfRN(static_cast<float>(uint_val) * sf);
+-          memcpy(&state_->cpu.v[args.rd], &h, 2);
+-        } else {
+-          double result = static_cast<double>(uint_val) / scale;
++          double result = static_cast<double>(ldexpl(int_val, -args.fbits));
+           memcpy(&state_->cpu.v[args.rd], &result, 8);
+         }
+         break;
+       }
+-      case Op::kFcvtzs: {
+-        // FP -> signed fixed-point, multiplied by 2^fbits, round toward zero
+-        double fp_val;
+-        if (args.ftype == 0b00) {
+-          float f;
+-          memcpy(&f, &state_->cpu.v[args.rn], 4);
+-          fp_val = static_cast<double>(f);
+-        } else if (args.ftype == 0b11) {
+-          uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
+-          fp_val = static_cast<double>(FpHalfToSingle(h));  // exact fp16 widen
+-        } else {
+-          memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
+-        }
+-        double scaled = fp_val * scale;
+-        int64_t result = static_cast<int64_t>(trunc(scaled));
+-        if (args.sf) {
+-          state_->cpu.x[args.rd] = static_cast<uint64_t>(result);
+-        } else {
+-          state_->cpu.x[args.rd] = static_cast<uint64_t>(static_cast<uint32_t>(
+-              static_cast<int32_t>(result)));
+-        }
+-        break;
+-      }
++      case Op::kFcvtzs:
+       case Op::kFcvtzu: {
+-        // FP -> unsigned fixed-point, multiplied by 2^fbits, round toward zero
++        // FP -> fixed-point, multiplied by 2^fbits, round toward zero
+         double fp_val;
+         if (args.ftype == 0b00) {
+           float f;
+@@ -3682,13 +3640,22 @@ class Interpreter {
+         } else {
+           memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
+         }
+-        double scaled = fp_val * scale;
+-        uint64_t result = static_cast<uint64_t>(trunc(scaled));
+-        if (args.sf) {
+-          state_->cpu.x[args.rd] = result;
++        const int width = args.sf ? 64 : 32;
++        const bool is_signed = args.op == Op::kFcvtzs;
++        const long double t = truncl(ldexpl(static_cast<long double>(fp_val), args.fbits));
++        const long double lo = is_signed ? -ldexpl(1.0L, width - 1) : 0.0L;
++        const long double hi = is_signed ? ldexpl(1.0L, width - 1) : ldexpl(1.0L, width);  // exclusive
++        uint64_t result;
++        if (std::isnan(fp_val)) {
++          result = 0;
++        } else if (t < lo) {
++          result = is_signed ? (uint64_t{1} << (width - 1)) : 0;
++        } else if (t >= hi) {
++          result = is_signed ? (uint64_t{1} << (width - 1)) - 1 : (width == 64 ? ~uint64_t{0} : 0xFFFFFFFFULL);
+         } else {
+-          state_->cpu.x[args.rd] = static_cast<uint32_t>(result);
++          result = is_signed ? static_cast<uint64_t>(static_cast<int64_t>(t)) : static_cast<uint64_t>(t);
+         }
++        if (args.rd < 31) state_->cpu.x[args.rd] = args.sf ? result : (result & 0xFFFFFFFFULL);
+         break;
+       }
+     }
+-- 
+2.34.1
+

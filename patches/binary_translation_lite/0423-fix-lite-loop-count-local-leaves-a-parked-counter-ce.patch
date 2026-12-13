@@ -1,0 +1,36 @@
+From 82e6245af89cfa0d33f401c24e1990e14af0c5a5 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 09:44:29 +0000
+Subject: [PATCH 423/423] fix: lite loop-count-local leaves a parked counter
+ cell alone
+
+r4-ctr-cost flushes a thread's loop count into the region's cell at the next loop head; r4-settle-lite parks a region (cell = INT32_MAX)
+and patches its counter sites so the region stops counting. Together the flushes still lowered a parked cell, and after 2^31 iterations it
+would go negative with nothing left to re-park it: the loop would then leave at every back edge. The loop head now skips the flush when
+the cell is at or above 2^30 (parked; live cells start at the threshold, far below). SettleUncount.ParkedRegionStopsCounting failed on the
+combined tree (cell 2147482648 after one loop); it is the check for this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lite_translator/arm64_to_x86_64/lite_translator.cc       | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 4cc57a63..9bdaaad1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -891,6 +891,11 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+     as_.Movq(as_.rcx, {.base = Assembler::rbp, .disp = cell_off});
+     as_.Testq(as_.rcx, as_.rcx);
+     as_.Jcc(Condition::kEqual, *no_previous);
++    // apklayer patch (r4 integration): a parked cell (kCounterNever, INT32_MAX; r4-settle-lite stops its region counting) takes no flush: the
++    // flushes would carry it below zero after 2^31 iterations, and with the prologue counter uncounted nothing would re-park it, so the loop
++    // would leave at every back edge from then on. Every live cell is below 2^30 (thresholds are far smaller).
++    as_.Cmpl({.base = as_.rcx}, int32_t{0x40000000});
++    as_.Jcc(Condition::kGreaterEqual, *no_previous);
+     as_.Movl(as_.rax, {.base = Assembler::rbp, .disp = base_off});
+     as_.Subl(as_.rax, {.base = Assembler::rbp, .disp = budget_off});
+     as_.Subl({.base = as_.rcx}, as_.rax);
+-- 
+2.34.1
+

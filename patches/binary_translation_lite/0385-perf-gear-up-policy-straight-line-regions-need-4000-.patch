@@ -1,0 +1,362 @@
+From 4144a1f5217ec3e15121c4d70ccb16802c5abc98 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:44:12 +0000
+Subject: [PATCH 385/423] perf: gear-up policy: straight-line regions need 4000
+ executions, tiny ones settle without a heavy compile; GameLikeBench
+
+Calibration (HeavyCostCalibration.Corpus with BERBERIS_CALIB_BATCH=64, the 5692 regions of the libicui18n .text, build server): heavy compile
+102 us median (p90 340 us), lite 27 us; heavy code is faster in 91% of the 2742 measured regions, but the gain per run of a
+straight-line region is small where it can be measured cleanly (comparable regions: 1.3 cycles median, 1.31x): a heavy compile pays
+after ~1e4-1e5 runs. A region that trips the counter at 1000 runs mostly never gets there; one that does loses at most 3000 runs of
+a few cycles by waiting until 4000.
+ * straight_execs default 4000 (was the base threshold 1000; loops unchanged);
+ * tiny_insns default 20 (= the default BERBERIS_GEARUP_MIN_INSNS): such regions were heavy-compiled and then declined anyway.
+Switch: BERBERIS_HEAVY_POLICY4=off (berberis.heavy_policy4=off) restores both old defaults; BERBERIS_TIERING_STRAIGHT_EXECS /
+BERBERIS_TIERING_TINY_INSNS set them directly.
+New: GameLikeBench.Frames (cpu_emulation/lite_translator/arm64_to_x86_64/game_like_bench.cc), a generated guest program of 3000 warm
+functions, 200 hot functions and 100 hot loops called in frames through BLR; prints wall time, steady-state time and the gear-up
+worker CPU time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 473bf4966615dff93349a26263307c219e73c8ee)
+---
+ cpu_emulation/lite_translator/Android.bp      |   1 +
+ .../arm64_to_x86_64/game_like_bench.cc        | 278 ++++++++++++++++++
+ runtime/arm64/tiering_policy.cc               |  10 +-
+ runtime/arm64/tiering_policy.h                |   2 +
+ 4 files changed, 288 insertions(+), 3 deletions(-)
+ create mode 100644 cpu_emulation/lite_translator/arm64_to_x86_64/game_like_bench.cc
+
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 629a3568..bf543f8d 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -92,6 +92,7 @@ cc_test_library {
+         "arm64_to_x86_64/differential_fuzz_tests.cc",
+         "arm64_to_x86_64/memory_differential_fuzz_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_bench.cc",
++        "arm64_to_x86_64/game_like_bench.cc",  // apklayer patch (r4-gearup-policy)
+         "arm64_to_x86_64/lite_diff_harness_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_exec_tests.cc",
+         "arm64_to_x86_64/lite_translate_region_recovery_tests.cc",
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/game_like_bench.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/game_like_bench.cc
+new file mode 100644
+index 00000000..f31c43cc
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/game_like_bench.cc
+@@ -0,0 +1,278 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-gearup-policy): game-like workload for the two-gear tiering policy. Not a correctness test (suite GameLikeBench,
++// run explicitly: --gtest_filter=GameLikeBench.*).
++//
++// DigitalisBench times one hot loop at a time; the gear-up policy decides over thousands of regions of very different heat. Here a
++// generated guest program runs "frames": a driver walks a frame list, each frame a table of function pointers it calls with BLR.
++//   * warm functions (GAMELIKE_WARM, default 3000): straight-line bodies of 8-60 insns (ALU, loads/stores, a forward B.cond, scalar FP,
++//     NEON), each live in one of 10 phases and called 2^u times per frame of its phase (u uniform 0..7): 200..25600 calls per run with
++//     the default 2000 frames, most of them in the range where a gear-up does not pay;
++//   * hot functions (GAMELIKE_HOT, default 200): the same kind of bodies, called 4..32 times in every frame (8000..64000 calls);
++//   * hot loops (GAMELIKE_LOOPS, default 100): a counted loop of 6-16 insns, 16..512 iterations per call, one call per frame.
++// Prints `GAMELIKE total_ms=<wall time of all frames> steady_ms=<wall time of every 10th frame run again afterwards> main_cpu_ms=
++// worker_cpu_ms=<CPU time of the berberis-gearup thread>`; with BERBERIS_TIERING_STATS=1 the tiering lines follow at exit.
++// GAMELIKE_FRAMES (default 2000), GAMELIKE_SEED. Each process translates from scratch: run one configuration per process.
++
++#include "gtest/gtest.h"
++
++#include <dirent.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/berberis.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++namespace {
++
++int EnvInt(const char* name, int def) {
++  const char* v = getenv(name);
++  return (v != nullptr && *v != '\0') ? atoi(v) : def;
++}
++
++uint64_t NowNs(clockid_t clock) {
++  timespec ts;
++  clock_gettime(clock, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++// CPU ms of the gear-up worker thread (comm "berberis-gearup"), 0 if it never started.
++double WorkerCpuMs() {
++  double ms = 0;
++  DIR* dir = opendir("/proc/self/task");
++  if (dir == nullptr) return 0;
++  const double tick_ms = 1000.0 / static_cast<double>(sysconf(_SC_CLK_TCK));
++  while (dirent* e = readdir(dir)) {
++    if (e->d_name[0] == '.') continue;
++    char path[128], buf[512];
++    snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
++    FILE* f = fopen(path, "re");
++    if (f == nullptr) continue;
++    const bool worker = fgets(buf, sizeof(buf), f) != nullptr && strncmp(buf, "berberis-gearup", 15) == 0;
++    fclose(f);
++    if (!worker) continue;
++    snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
++    f = fopen(path, "re");
++    if (f == nullptr) continue;
++    if (fgets(buf, sizeof(buf), f) != nullptr) {
++      const char* p = strrchr(buf, ')');  // fields after the comm: state is field 3, utime 14, stime 15
++      unsigned long long utime = 0, stime = 0;
++      if (p != nullptr && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) == 2) {
++        ms += static_cast<double>(utime + stime) * tick_ms;
++      }
++    }
++    fclose(f);
++  }
++  closedir(dir);
++  return ms;
++}
++
++// Encoders (verified with llvm-mc). Registers: x1..x8 / v1..v8 work registers, x9 loop counter, x16 call target, x19 data base,
++// x20/x21 driver cursors, x30 link.
++uint32_t LdrX(uint32_t t, uint32_t off) { return 0xf9400000u | ((off / 8) << 10) | (19u << 5) | t; }
++uint32_t StrX(uint32_t t, uint32_t off) { return 0xf9000000u | ((off / 8) << 10) | (19u << 5) | t; }
++uint32_t LdrQ(uint32_t t, uint32_t off) { return 0x3dc00000u | ((off / 16) << 10) | (19u << 5) | t; }
++uint32_t StrQ(uint32_t t, uint32_t off) { return 0x3d800000u | ((off / 16) << 10) | (19u << 5) | t; }
++uint32_t AddX(uint32_t d, uint32_t m) { return 0x8b000000u | (m << 16) | (d << 5) | d; }
++uint32_t EorLsl(uint32_t d, uint32_t m, uint32_t sh) { return 0xca000000u | (m << 16) | (sh << 10) | (d << 5) | d; }
++uint32_t Madd(uint32_t d, uint32_t n, uint32_t m) { return 0x9b000000u | (m << 16) | (d << 10) | (n << 5) | d; }
++uint32_t AddImm(uint32_t d, uint32_t imm) { return 0x91000000u | (imm << 10) | (d << 5) | d; }
++uint32_t CmpX(uint32_t n, uint32_t m) { return 0xeb00001fu | (m << 16) | (n << 5); }
++uint32_t CselEq(uint32_t d, uint32_t n, uint32_t m) { return 0x9a800000u | (m << 16) | (n << 5) | d; }
++uint32_t Fadd(uint32_t d, uint32_t m) { return 0x1e602800u | (m << 16) | (d << 5) | d; }
++uint32_t Fsub(uint32_t d, uint32_t m) { return 0x1e603800u | (m << 16) | (d << 5) | d; }
++uint32_t AddV4s(uint32_t d, uint32_t m) { return 0x4ea08400u | (m << 16) | (d << 5) | d; }
++uint32_t MulV4s(uint32_t d, uint32_t m) { return 0x4ea09c00u | (m << 16) | (d << 5) | d; }
++constexpr uint32_t kBltSkip1 = 0x5400004b;  // b.lt +8
++constexpr uint32_t kSubsX9 = 0xf1000529;    // subs x9, x9, #1
++constexpr uint32_t kRet = 0xd65f03c0;
++uint32_t MovzX9(uint32_t k) { return 0xd2800000u | (k << 5) | 9u; }
++uint32_t BneBack(uint32_t insns) { return 0x54000001u | (((0u - insns) & 0x7ffffu) << 5); }
++
++class Gen {
++ public:
++  explicit Gen(uint32_t seed) : rng_(seed) {}
++  uint32_t R(uint32_t n) { return static_cast<uint32_t>(rng_() % n); }
++  uint32_t Reg() { return 1 + R(8); }
++
++  // One body instruction (or two: cmp + b.lt that skips the next one, when room >= 3).
++  void Body(std::vector<uint32_t>* out, uint32_t room, bool simd_heavy) {
++    const uint32_t k = R(simd_heavy ? 16 : 20);
++    if (simd_heavy && k < 8) {
++      switch (k % 4) {
++        case 0: out->push_back(Fadd(Reg(), Reg())); return;
++        case 1: out->push_back(AddV4s(Reg(), Reg())); return;
++        case 2: out->push_back(MulV4s(Reg(), Reg())); return;
++        default: out->push_back(R(2) ? LdrQ(Reg(), R(256) * 16) : StrQ(Reg(), R(256) * 16)); return;
++      }
++    }
++    switch (k % 12) {
++      case 0: out->push_back(AddX(Reg(), Reg())); return;
++      case 1: out->push_back(EorLsl(Reg(), Reg(), R(8))); return;
++      case 2: out->push_back(Madd(Reg(), Reg(), Reg())); return;
++      case 3: out->push_back(AddImm(Reg(), R(64))); return;
++      case 4: case 5: out->push_back(LdrX(Reg(), R(512) * 8)); return;
++      case 6: out->push_back(StrX(Reg(), R(512) * 8)); return;
++      case 7: out->push_back(CselEq(Reg(), Reg(), Reg())); return;
++      case 8:
++        if (room >= 3) {
++          out->push_back(CmpX(Reg(), Reg()));
++          out->push_back(kBltSkip1);
++          return;
++        }
++        out->push_back(AddX(Reg(), Reg()));
++        return;
++      case 9: out->push_back(Fadd(Reg(), Reg())); return;
++      case 10: out->push_back(Fsub(Reg(), Reg())); return;
++      default: out->push_back(AddV4s(Reg(), Reg())); return;
++    }
++  }
++
++  std::vector<uint32_t> Straight(uint32_t insns) {
++    std::vector<uint32_t> f;
++    while (f.size() < insns) Body(&f, insns - static_cast<uint32_t>(f.size()), false);
++    f.push_back(kRet);
++    return f;
++  }
++
++  std::vector<uint32_t> Loop(uint32_t body, uint32_t iters) {
++    std::vector<uint32_t> f{MovzX9(iters)};
++    std::vector<uint32_t> b;
++    const bool simd = R(2) != 0;  // half the loops are FP/NEON heavy
++    while (b.size() < body) Body(&b, 0, simd);  // room 0: no forward branch inside the loop body
++    f.insert(f.end(), b.begin(), b.end());
++    f.push_back(kSubsX9);
++    f.push_back(BneBack(static_cast<uint32_t>(b.size()) + 1));
++    f.push_back(kRet);
++    return f;
++  }
++
++ private:
++  std::mt19937 rng_;
++};
++
++TEST(GameLikeBench, Frames) {
++  InitBerberis();
++  const int warm = EnvInt("GAMELIKE_WARM", 3000), hot = EnvInt("GAMELIKE_HOT", 200), loops = EnvInt("GAMELIKE_LOOPS", 100);
++  const int frames = std::max(10, EnvInt("GAMELIKE_FRAMES", 2000) / 10 * 10);
++  constexpr int kPhases = 10;
++  Gen gen(static_cast<uint32_t>(EnvInt("GAMELIKE_SEED", 1)));
++
++  // Code: driver first, then the functions.
++  const uint32_t driver[] = {
++      0xf84086b4,  // 0: ldr x20, [x21], #8   next frame table (0 = end)
++      0xb40000b4,  // 1: cbz x20, 6
++      0xf8408690,  // 2: ldr x16, [x20], #8   next function (0 = end of frame)
++      0xb4ffffb0,  // 3: cbz x16, 0
++      0xd63f0200,  // 4: blr x16
++      0x17fffffd,  // 5: b 2
++                   // 6: stop
++  };
++  std::vector<uint32_t> code(driver, driver + 6);
++  code.push_back(0);  // the stop slot (never executed)
++  struct Fn {
++    size_t word;
++    int phase;  // -1: every phase
++    uint32_t per_frame;
++  };
++  std::vector<Fn> fns;
++  auto add = [&](const std::vector<uint32_t>& body, int phase, uint32_t per_frame) {
++    while (code.size() % 4 != 0) code.push_back(0);  // 16-byte aligned starts
++    fns.push_back({code.size(), phase, per_frame});
++    code.insert(code.end(), body.begin(), body.end());
++  };
++  for (int i = 0; i < warm; i++) add(gen.Straight(8 + gen.R(53)), static_cast<int>(gen.R(kPhases)), 1u << gen.R(8));
++  for (int i = 0; i < hot; i++) add(gen.Straight(8 + gen.R(53)), -1, 4u << gen.R(4));
++  for (int i = 0; i < loops; i++) add(gen.Loop(6 + gen.R(11), 16u << gen.R(6)), -1, 1);
++
++  const size_t code_bytes = (code.size() * 4 + 4095) & ~size_t{4095};
++  void* mem = mmap(nullptr, code_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(mem, MAP_FAILED);
++  memcpy(mem, code.data(), code.size() * 4);
++  const GuestAddr base = ToGuestAddr(mem);
++  GuestMapShadow::GetInstance()->SetExecutable(base, code_bytes);
++
++  // Frame tables per phase (shuffled), then the frame list.
++  std::vector<std::vector<uint64_t>> tables(kPhases);
++  for (int p = 0; p < kPhases; p++) {
++    for (const Fn& f : fns) {
++      if (f.phase != -1 && f.phase != p) continue;
++      for (uint32_t k = 0; k < f.per_frame; k++) tables[p].push_back(base + f.word * 4);
++    }
++    std::shuffle(tables[p].begin(), tables[p].end(), std::mt19937(1234 + p));
++    tables[p].push_back(0);
++  }
++  std::vector<uint64_t> list, steady;
++  for (int fr = 0; fr < frames; fr++) {
++    const uint64_t t = ToGuestAddr(tables[fr * kPhases / frames].data());
++    list.push_back(t);
++    if (fr % 10 == 9) steady.push_back(t);
++  }
++  list.push_back(0);
++  steady.push_back(0);
++  static uint8_t data[65536] __attribute__((aligned(64)));
++
++  GuestThread* thread = GetCurrentGuestThread();
++  auto& cpu = thread->state()->cpu;
++  auto* cache = TranslationCache::GetInstance();
++  const GuestAddr stop = base + 6 * 4;
++  auto run = [&](const std::vector<uint64_t>& frame_list) {
++    for (int i = 1; i <= 8; i++) {
++      cpu.x[i] = 3 + i;
++      const double d = 1.5 + i;
++      memcpy(&cpu.v[i], &d, sizeof(d));
++    }
++    cpu.x[19] = ToGuestAddr(data);
++    cpu.x[21] = ToGuestAddr(frame_list.data());
++    cpu.insn_addr = base;
++    cache->SetStop(stop);
++    const uint64_t t0 = NowNs(CLOCK_MONOTONIC);
++    ExecuteGuest(thread->state());
++    const uint64_t t1 = NowNs(CLOCK_MONOTONIC);
++    cache->TestingClearStop(stop);
++    EXPECT_EQ(cpu.insn_addr, stop);
++    return (t1 - t0) / 1e6;
++  };
++  const uint64_t c0 = NowNs(CLOCK_THREAD_CPUTIME_ID);
++  const double total_ms = run(list);
++  const double main_cpu_ms = (NowNs(CLOCK_THREAD_CPUTIME_ID) - c0) / 1e6;
++  const double steady_ms = run(steady);
++  uint64_t calls = 0;
++  for (int fr = 0; fr < frames; fr++) calls += tables[fr * kPhases / frames].size() - 1;
++  printf("GAMELIKE total_ms=%.1f steady_ms=%.2f main_cpu_ms=%.1f worker_cpu_ms=%.1f functions=%zu calls=%llu frames=%d\n", total_ms, steady_ms,
++         main_cpu_ms, WorkerCpuMs(), fns.size(), static_cast<unsigned long long>(calls), frames);
++  fflush(stdout);
++  GuestMapShadow::GetInstance()->ClearExecutable(base, code_bytes);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 9cd18d14..f1379248 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -132,9 +132,13 @@ Params ParamsFromConfig() {
+     // apklayer patch (tierparity): BERBERIS_TIERING_STRAIGHT=policy restores 0147's size/expansion formula for straight-line regions (default: the base rule).
+     ConfigStr straight("BERBERIS_TIERING_STRAIGHT", "berberis.tiering_straight");
+     p.straight_base = !(straight.get() != nullptr && strcmp(straight.get(), "policy") == 0);
+-    // apklayer patch (r4-gearup-policy): see Params.
+-    p.straight_execs = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_STRAIGHT_EXECS", "berberis.tiering_straight_execs", 0), 1u << 30));
+-    p.tiny_insns = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_TINY_INSNS", "berberis.tiering_tiny_insns", 0), 4096));
++    // apklayer patch (r4-gearup-policy): see Params. Defaults from the r4 calibration (heavy compile ~100 us median on the icu corpus, per-run
++    // gain of straight heavy code ~1-3 cycles): kR4StraightExecs and kR4TinyInsns; BERBERIS_HEAVY_POLICY4=off (berberis.heavy_policy4=off)
++    // restores the round-3 defaults (0 = the base threshold, no tiny settle). The two variables override either way.
++    const bool r4 = !EnvOff("BERBERIS_HEAVY_POLICY4", "berberis.heavy_policy4");
++    p.straight_execs = static_cast<uint32_t>(
++        std::min<uint64_t>(EnvU64("BERBERIS_TIERING_STRAIGHT_EXECS", "berberis.tiering_straight_execs", r4 ? kR4StraightExecs : 0), 1u << 30));
++    p.tiny_insns = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_TINY_INSNS", "berberis.tiering_tiny_insns", r4 ? kR4TinyInsns : 0), 4096));
+     return p;
+   }();
+   return params;
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 69f61253..902ab945 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -37,6 +37,8 @@ struct Params {
+   uint32_t straight_execs = 0;
+   uint32_t tiny_insns = 0;
+ };
++inline constexpr uint32_t kR4StraightExecs = 4000;  // apklayer patch (r4-gearup-policy): default of straight_execs (BERBERIS_HEAVY_POLICY4)
++inline constexpr uint32_t kR4TinyInsns = 20;        // = the default BERBERIS_GEARUP_MIN_INSNS: below it the heavy code is declined anyway
+ 
+ struct Scan {
+   uint32_t insns = 0;  // instructions looked at (up to and including the first unconditional terminator)
+-- 
+2.34.1
+

@@ -1,0 +1,265 @@
+From 87cef731ea420e2d2c9c4bc32e46dde94a3e0596 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 23:05:36 +0000
+Subject: [PATCH 399/423] fix: heavy: read-flags optimizer follows a chain of
+ flag copies in a post-loop block
+
+CheckPostLoopNode collected only direct copies of the flags register for its live_out check. An exit
+block with COPY a, flags; COPY b, a (what RenameVRegs leaves when the exit feeds a join) let b leave the
+block; ReplaceFlagRegisters then followed b into the join, which has a second predecessor and updates
+the value in place (AND/XOR of the NZCV store tail): the regenerated CMP read the wrong registers and the
+stored NZCV had V set (hwui 0x1ef864, found by the replay corpus). A copy of a copy now counts as a
+copy. Switch BERBERIS_HEAVY_RFLAGS_CHAIN / berberis.heavy_rflags_chain (default on; off = old check).
+Tests: read_flags_chain_test.cc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7966dae03f567ccc605d2844bfbbf97ca30115ac)
+---
+ cpu_emulation/backend/Android.bp              |   2 +
+ .../backend/x86_64/read_flags_optimizer.h     |  20 +++
+ .../backend/x86_64/read_flags_chain_test.cc   | 131 ++++++++++++++++++
+ .../backend/x86_64/read_flags_optimizer.cc    |  20 +--
+ 4 files changed, 158 insertions(+), 15 deletions(-)
+ create mode 100644 cpu_emulation/backend/x86_64/read_flags_chain_test.cc
+
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index dd51f04f..0317552a 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -299,6 +299,7 @@ filegroup {
+         "x86_64/machine_ir_test_corpus.cc",
+         "x86_64/merge_basic_blocks_test.cc",
+         "x86_64/read_flags_optimizer_test.cc",
++        "x86_64/read_flags_chain_test.cc",
+         "x86_64/reg_lifetime_test.cc",
+         "x86_64/rename_copy_uses_test.cc",
+         // region digitalis
+@@ -354,6 +355,7 @@ cc_test_library {
+         "x86_64/machine_ir_test_corpus.cc",
+         "x86_64/place_blocks_before_branch_targets_test.cc",
+         "x86_64/read_flags_optimizer_test.cc",
++        "x86_64/read_flags_chain_test.cc",
+         "x86_64/reg_lifetime_test.cc",
+         "x86_64/sink_puts_into_recovery_test.cc",
+         "x86_64/prune_live_sets_test.cc",
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/read_flags_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/read_flags_optimizer.h
+index f4406a2d..67725e6f 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/read_flags_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/read_flags_optimizer.h
+@@ -17,13 +17,33 @@
+ #ifndef BERBERIS_BACKEND_X86_64_READ_FLAGS_OPTIMIZER_H_
+ #define BERBERIS_BACKEND_X86_64_READ_FLAGS_OPTIMIZER_H_
+ 
++#include <atomic>
++#include <cstring>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_analysis.h"
+ #include "berberis/base/arena_map.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (r4-replay-corpus): CheckPostLoopNode checked live_out only for direct copies of the flags register. A chain
++// (COPY a, flags; COPY b, a: what RenameVRegs leaves in an exit block that feeds a join) let `b` leave the block, and
++// ReplaceFlagRegisters followed it into the join, which has a second predecessor and updates the value in place: the loop exit of
++// hwui 0x1ef864 stored V=1 (NZCV regenerated from the wrong registers). With this on (the default) a copy of a copy counts too.
++// BERBERIS_HEAVY_RFLAGS_CHAIN=off (berberis.heavy_rflags_chain=off) keeps the old check.
++inline std::atomic<int> g_heavy_rflags_chain_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyReadFlagsChainEnabled() {
++  const int override_value = g_heavy_rflags_chain_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_RFLAGS_CHAIN", "berberis.heavy_rflags_chain");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ using InsnGenerator = berberis::MachineInsn* (*)(MachineIR*, berberis::MachineInsn*);
+ 
+ struct FlagSettingInsn {
+diff --git a/cpu_emulation/backend/x86_64/read_flags_chain_test.cc b/cpu_emulation/backend/x86_64/read_flags_chain_test.cc
+new file mode 100644
+index 00000000..9aec45d3
+--- /dev/null
++++ b/cpu_emulation/backend/x86_64/read_flags_chain_test.cc
+@@ -0,0 +1,131 @@
++/*
++ * Copyright (C) 2025 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-replay-corpus): CheckPostLoopNode and a chain of copies of the flags register (HeavyReadFlagsChainEnabled).
++
++#include "gtest/gtest.h"
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/machine_ir_check.h"
++#include "berberis/backend/x86_64/read_flags_optimizer.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis::x86_64 {
++
++namespace {
++
++class ScopedChainOverride {
++ public:
++  explicit ScopedChainOverride(int value) : old_(g_heavy_rflags_chain_override.exchange(value)) {}
++  ~ScopedChainOverride() { g_heavy_rflags_chain_override.store(old_); }
++
++ private:
++  int old_;
++};
++
++// The exit block of hwui 0x1ef864 after RenameVRegs: COPY a, flags; COPY b, a; `b` live_out into a join (bb3) that another
++// path reaches too. The flags may not be regenerated there.
++TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeCopyChainLiveOut) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++
++  MachineReg flags = machine_ir.AllocVReg();
++  MachineReg copy_a = machine_ir.AllocVReg();
++  MachineReg copy_b = machine_ir.AllocVReg();
++  MachineRegVector regs({flags}, machine_ir.arena());
++
++  auto bb0 = machine_ir.NewBasicBlock();
++  auto bb1 = machine_ir.NewBasicBlock();
++  auto bb2 = machine_ir.NewBasicBlock();
++  auto bb3 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb1);
++  machine_ir.AddEdge(bb1, bb2);
++  machine_ir.AddEdge(bb2, bb3);
++
++  builder.StartBasicBlock(bb0);
++  builder.Gen<Branch>(bb1);
++
++  builder.StartBasicBlock(bb1);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb2, kMachineRegFLAGS);
++
++  bb2->live_in().push_back(flags);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Copy>(copy_a, flags, kMeta<&kGeneralReg64>);
++  builder.Gen<Copy>(copy_b, copy_a, kMeta<&kGeneralReg64>);
++  builder.Gen<Branch>(bb3);
++  bb2->live_out().push_back(copy_b);
++
++  bb3->live_in().push_back(copy_b);
++  builder.StartBasicBlock(bb3);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++  {
++    ScopedChainOverride on(1);
++    EXPECT_FALSE(CheckPostLoopNode(bb2, regs));
++  }
++  {
++    // The old check saw only `a` and let `b` leave the block.
++    ScopedChainOverride off(0);
++    EXPECT_TRUE(CheckPostLoopNode(bb2, regs));
++  }
++}
++
++// A chain that stays inside the block is still fine.
++TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeCopyChainLocal) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++
++  MachineReg flags = machine_ir.AllocVReg();
++  MachineReg copy_a = machine_ir.AllocVReg();
++  MachineReg copy_b = machine_ir.AllocVReg();
++  MachineRegVector regs({flags}, machine_ir.arena());
++
++  auto bb0 = machine_ir.NewBasicBlock();
++  auto bb1 = machine_ir.NewBasicBlock();
++  auto bb2 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb1);
++  machine_ir.AddEdge(bb1, bb2);
++
++  builder.StartBasicBlock(bb0);
++  builder.Gen<Branch>(bb1);
++
++  builder.StartBasicBlock(bb1);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb1, bb2, kMachineRegFLAGS);
++
++  bb2->live_in().push_back(flags);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Copy>(copy_a, flags, kMeta<&kGeneralReg64>);
++  builder.Gen<Copy>(copy_b, copy_a, kMeta<&kGeneralReg64>);
++  builder.Gen<MovqRegReg>(machine_ir.AllocVReg(), copy_b);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++  ScopedChainOverride on(1);
++  EXPECT_TRUE(CheckPostLoopNode(bb2, regs));
++}
++
++}  // namespace
++
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+index 8dad1146..af39df17 100644
+--- a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+@@ -24,19 +24,11 @@
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/arena_set.h"
+ #include "berberis/base/arena_vector.h"
+-#include "berberis/base/config_globals.h"  // apklayer patch (r4-fuzz-correct)
+ 
+ namespace berberis::x86_64 {
+ 
+-// apklayer patch (r4-fuzz-correct): BERBERIS_HEAVY_FLAGS_CHAIN=off (berberis.heavy_flags_chain=off) drops the copy-chain check
+-// in CheckPostLoopNode, as before.
+-static bool HeavyFlagsCopyChainEnabled() {
+-  static const bool enabled = []() {
+-    static const ConfigStr config("BERBERIS_HEAVY_FLAGS_CHAIN", "berberis.heavy_flags_chain");
+-    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
+-  }();
+-  return enabled;
+-}
++// apklayer patch (r4 integration): r4-fuzz-correct and r4-replay-corpus found the same copy-chain bug (fuzz-correct: guest NZCV
++// lost its C bit on a fused B.cond's exit side; replay: hwui 0x1ef864 stored V=1); one fix, HeavyReadFlagsChainEnabled (header).
+ 
+ // Reads range of instructions to see if any of the registers in regs is used.
+ // Will also insert new registers into regs if we encounter COPY.
+@@ -133,13 +125,11 @@ bool CheckPostLoopNode(MachineBasicBlock* bb, const MachineRegVector& regs) {
+   // Keep track of copies to check live_out since we don't call
+   // CheckRegsUnusedWithinInsnRange.
+   MachineRegVector copies(regs.get_allocator());
++  // apklayer patch (r4-replay-corpus): with HeavyReadFlagsChainEnabled a copy of a copy is a copy too.
++  const bool chain = HeavyReadFlagsChainEnabled();
+   for (auto* insn : bb->insn_list()) {
+-    // apklayer patch (r4-fuzz-correct): a copy of a copy counts too. The ARM64 NZCV store tail on a fused B.cond's exit
+-    // side copies twice (COPY v78 <- flags; COPY v33 <- v78; v33 live_out to a join block also reached from the jump-in
+-    // entry block); only v78 was seen, the node passed, and the join block got the compare regenerated from a register
+-    // the other predecessor never set (guest NZCV lost its C bit). BERBERIS_HEAVY_FLAGS_CHAIN=off restores the old check.
+     if ((insn->opcode() == kMachineOpCopy) &&
+-        (Contains(regs, insn->RegAt(1)) || (HeavyFlagsCopyChainEnabled() && Contains(copies, insn->RegAt(1))))) {
++        (Contains(regs, insn->RegAt(1)) || (chain && Contains(copies, insn->RegAt(1))))) {
+       copies.push_back(insn->RegAt(0));
+     }
+   }
+-- 
+2.34.1
+

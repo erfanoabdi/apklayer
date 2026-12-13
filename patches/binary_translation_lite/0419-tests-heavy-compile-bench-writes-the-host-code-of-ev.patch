@@ -1,0 +1,52 @@
+From 3877ce746e074f9b447550a1d3950d8faa82a16b Mon Sep 17 00:00:00 2001
+From: r4-loop-layout <r4-loop-layout@local>
+Date: Sat, 12 Dec 2026 19:52:18 +0000
+Subject: [PATCH 419/423] tests: heavy compile bench writes the host code of
+ every region (BERBERIS_CALIB_CODE_OUT)
+
+HeavyCostCalibration.DISABLED_CompileTime with BERBERIS_CALIB_CODE_OUT=<file>
+writes, for each translated region of the first round, its host size, guest
+size and host bytes (before relocation). Used for an offline count of loop
+layout shapes over the libicui18n corpus (taken jumps on loop paths, branch
+density per 64-byte line). Off unless the variable is set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 23a0e0c23ec6c78a1e2ad14fcef2521d486f074a)
+---
+ .../arm64/heavy_cost_calibration_tests.cc           | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index 1f93b701..2ca16cca 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -621,6 +621,10 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+   uint64_t best_ns = UINT64_MAX, hash = 0, bytes = 0;
+   int translated = 0;
+   std::vector<size_t> ir_kb, code_kb;  // apklayer patch (r4-compile-ir): arena footprint per region, first round
++  // apklayer patch (r4-loop-layout): BERBERIS_CALIB_CODE_OUT=<file> writes the host code of every translated region of the first
++  // round (per region: uint32 host size, uint32 guest size, the host bytes before relocation) for an offline layout analysis.
++  const char* code_out = getenv("BERBERIS_CALIB_CODE_OUT");
++  FILE* code_file = (code_out != nullptr && *code_out != '\0') ? fopen(code_out, "wb") : nullptr;
+   for (int round = 0; round < rounds; round++) {
+     uint64_t ns = 0, h = 1469598103934665603ull, b = 0;
+     int ok_count = 0;
+@@ -646,6 +650,15 @@ TEST(HeavyCostCalibration, DISABLED_CompileTime) {
+       const uint8_t* code = mc.AddrAs<uint8_t>(0);  // before relocation; run under `setarch -R` for a hash comparable across runs
+       for (uint32_t i = 0; i < mc.install_size(); i++) h = (h ^ code[i]) * 1099511628211ull;
+       h = (h ^ (stop - start)) * 1099511628211ull;
++      if (code_file != nullptr && round == 0) {
++        const uint32_t head[2] = {mc.install_size(), static_cast<uint32_t>(stop - start)};
++        fwrite(head, sizeof(head), 1, code_file);
++        fwrite(code, 1, mc.install_size(), code_file);
++      }
++    }
++    if (code_file != nullptr) {
++      fclose(code_file);
++      code_file = nullptr;
+     }
+     best_ns = std::min(best_ns, ns);
+     hash = h;
+-- 
+2.34.1
+

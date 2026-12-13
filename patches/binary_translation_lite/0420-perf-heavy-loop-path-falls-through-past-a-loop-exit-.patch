@@ -1,0 +1,249 @@
+From 6f32bedc9661cddd9f68e0cc29c462e2d45aeaa3 Mon Sep 17 00:00:00 2001
+From: r4-loop-layout <r4-loop-layout@local>
+Date: Sat, 12 Dec 2026 19:52:18 +0000
+Subject: [PATCH 420/423] perf: heavy loop path falls through past a loop exit
+ (pull the in-loop arm up)
+
+A conditional branch inside a loop whose fall-through is a block outside the
+loop, with its in-loop arm laid out further down, takes a jump on every
+iteration on top of the back edge. 0333 moves such an exit to the end only
+when it is a region exit (ends in a Jump) and the in-loop arm comes right
+after it. In the heavy dumps of the 1447 loop regions of libicui18n (167
+with an in-region loop, 221 latches) 60 latches are reached that way over an
+exit that continues in the region (a loop-exit split block ending in a
+Branch, e.g. B.EQ out; ...; CMP; B.NE head; out:) and 84 sit further away
+(a latch after the post-loop code, or the latch of a first loop after a
+second loop).
+
+PlaceBlocksBeforeBranchTargets now moves the in-loop arm right after the
+branch when that arm has no other predecessor (it is in the loop and is
+reached only from the branch), together with the region exit it falls into
+if nothing else reaches that exit (the pending-signal exit of a latch). The
+loop path falls through; the exit takes the jump once per loop exit. Only
+the layout changes (Branch/CondBranch emit the jumps they need).
+
+Switch: BERBERIS_HEAVY_LOOP_FALLTHROUGH=off (berberis.heavy_loop_fallthrough)
+restores the old layout. Test: PullsTheLoopPathUpOverAnExit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0a24a09c45f662f3e5967b23ef6d5eae169d3428)
+---
+ .../place_blocks_before_branch_targets.h      | 10 +++
+ .../place_blocks_before_branch_targets.cc     | 90 ++++++++++++++++---
+ ...place_blocks_before_branch_targets_test.cc | 58 ++++++++++++
+ 3 files changed, 146 insertions(+), 12 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+index 0b47eb5d..faa1b431 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+@@ -22,6 +22,16 @@ namespace berberis::x86_64 {
+ // Tests set g_heavy_place_keep_cold_for_testing to 0/1 (-1 = use the config).
+ inline std::atomic<int> g_heavy_place_keep_cold_for_testing{-1};
+ 
++// apklayer patch (r4-loop-layout): a conditional branch inside a loop that falls through to a block
++// outside the loop (an exit) while its in-loop arm lies further down takes a jump on every iteration
++// (and a second one at the latch). When the in-loop arm has no other way in, it moves right after the
++// branch, together with the region exit it falls into (the pending-signal exit of a latch), so the
++// loop path falls through and the exit takes the jump. Covers what the keep-cold exit move above does
++// not: exits that continue in the region (end in a Branch), and latches laid out far below the branch.
++// BERBERIS_HEAVY_LOOP_FALLTHROUGH=off (berberis.heavy_loop_fallthrough=off) restores the old layout.
++// Tests set g_heavy_loop_fallthrough_for_testing to 0/1 (-1 = use the config).
++inline std::atomic<int> g_heavy_loop_fallthrough_for_testing{-1};
++
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir);
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+index 0fb5a440..4b296516 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+@@ -83,6 +83,70 @@ bool IsLoopExitInTheWay(const MachineBasicBlock* cond,
+   return other == after_exit && depth[exit->id()] < depth[cond->id()];
+ }
+ 
++// apklayer patch (r4-loop-layout): see the header.
++bool HeavyLoopFallthrough() {
++  int forced = g_heavy_loop_fallthrough_for_testing.load(std::memory_order_relaxed);
++  if (forced >= 0) {
++    return forced != 0;
++  }
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_LOOP_FALLTHROUGH", "berberis.heavy_loop_fallthrough");
++    const char* v = config.get();
++    return v == nullptr || (strcmp(v, "off") != 0 && strcmp(v, "0") != 0);
++  }();
++  return on;
++}
++
++bool EndsInJump(const MachineBasicBlock* bb) {
++  return !bb->insn_list().empty() && bb->insn_list().back()->opcode() == kMachineOpJump;
++}
++
++// apklayer patch (r4-loop-layout): `cond` falls through to `out`, a block outside a loop `cond` is in,
++// and its other arm `in` (inside the loop, reached only from `cond`) lies further down: `in` moves
++// right after `cond`, and so does the region exit `in` falls into when nothing else reaches it.
++void PullLoopPathUp(MachineIR* machine_ir, const ArenaVector<uint32_t>& depth) {
++  auto& bb_list = machine_ir->bb_list();
++  const MachineBasicBlock* entry = bb_list.front();
++  for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
++    const MachineBasicBlock* cond = *it;
++    auto out_it = std::next(it);
++    if (out_it == bb_list.end() || cond->insn_list().empty() ||
++        cond->insn_list().back()->opcode() != kMachineOpCondBranch || cond->is_recovery() ||
++        cond->IsCold() || depth[cond->id()] == 0) {
++      continue;
++    }
++    const MachineBasicBlock* out = *out_it;
++    const auto* branch = static_cast<const CondBranch*>(cond->insn_list().back());
++    const MachineBasicBlock* in = nullptr;
++    if (branch->else_bb() == out) {
++      in = branch->then_bb();
++    } else if (branch->then_bb() == out) {
++      in = branch->else_bb();
++    }
++    if (in == nullptr || in == out || in == entry || in->is_recovery() || in->IsCold() ||
++        in->in_edges().size() != 1 || depth[out->id()] >= depth[cond->id()] ||
++        depth[in->id()] < depth[cond->id()]) {
++      continue;
++    }
++    auto in_it = std::next(out_it);
++    while (in_it != bb_list.end() && *in_it != in) {
++      ++in_it;
++    }
++    if (in_it == bb_list.end()) {
++      continue;  // `in` comes before `cond`: a back edge, already a jump.
++    }
++    auto tail_it = std::next(in_it);
++    bb_list.splice(out_it, bb_list, in_it);
++    if (tail_it != bb_list.end()) {
++      const MachineBasicBlock* tail = *tail_it;
++      if (tail != entry && !tail->is_recovery() && !tail->IsCold() && tail->in_edges().size() == 1 &&
++          BranchesTo(in, tail) && EndsInJump(tail)) {
++        bb_list.splice(out_it, bb_list, tail_it);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+@@ -172,20 +236,22 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+     bb_list.splice(target_it, bb_list, bb_it);
+   }
+ 
+-  if (!keep_cold) {
+-    return;
+-  }
+-  for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
+-    auto exit_it = std::next(it);
+-    if (exit_it == bb_list.end()) {
+-      break;
+-    }
+-    auto after_it = std::next(exit_it);
+-    const MachineBasicBlock* after = after_it == bb_list.end() ? nullptr : *after_it;
+-    if (*exit_it != entry && IsLoopExitInTheWay(*it, *exit_it, after, depth)) {
+-      bb_list.splice(bb_list.end(), bb_list, exit_it);
++  if (keep_cold) {
++    for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
++      auto exit_it = std::next(it);
++      if (exit_it == bb_list.end()) {
++        break;
++      }
++      auto after_it = std::next(exit_it);
++      const MachineBasicBlock* after = after_it == bb_list.end() ? nullptr : *after_it;
++      if (*exit_it != entry && IsLoopExitInTheWay(*it, *exit_it, after, depth)) {
++        bb_list.splice(bb_list.end(), bb_list, exit_it);
++      }
+     }
+   }
++  if (HeavyLoopFallthrough()) {
++    PullLoopPathUp(machine_ir, depth);
++  }
+ }
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+index ac906102..121da608 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+@@ -240,6 +240,7 @@ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, KeepsColdTailApart) {
+ // BERBERIS_HEAVY_PLACE_KEEP_COLD the exit goes to the end and bb2 falls through to bb4.
+ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, MovesLoopExitOutOfTheLoopPath) {
+   std::vector<std::vector<uint32_t>> layouts;
++  g_heavy_loop_fallthrough_for_testing.store(0);  // that pass would move the latch up instead (PullsTheLoopPathUpOverAnExit)
+   for (int keep : {0, 1}) {
+     g_heavy_place_keep_cold_for_testing.store(keep);
+     Arena arena;
+@@ -282,10 +283,67 @@ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, MovesLoopExitOutOfTheLoopPath)
+     layouts.push_back(ids);
+   }
+   g_heavy_place_keep_cold_for_testing.store(-1);
++  g_heavy_loop_fallthrough_for_testing.store(-1);
+   EXPECT_EQ(layouts[0], (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+   EXPECT_EQ(layouts[1], (std::vector<uint32_t>{0, 1, 2, 4, 5, 3}));
+ }
+ 
++// apklayer patch (r4-loop-layout): a loop with two exits to one join (cf. the HeavyDump of B.EQ out;
++// LDR; CMP; B.NE head; out:). bb2 falls through to the exit split bb3 (it continues in the region at
++// the join bb6) and jumps over it to the latch bb4 on every iteration. With
++// BERBERIS_HEAVY_LOOP_FALLTHROUGH the latch and its pending-signal exit bb7 move up after bb2.
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, PullsTheLoopPathUpOverAnExit) {
++  std::vector<std::vector<uint32_t>> layouts;
++  for (int on : {0, 1}) {
++    g_heavy_loop_fallthrough_for_testing.store(on);
++    Arena arena;
++    MachineIR machine_ir(&arena);
++    std::vector<MachineBasicBlock*> bb;
++    for (int i = 0; i < 8; i++) {
++      bb.push_back(machine_ir.NewBasicBlock());
++    }
++    machine_ir.AddEdge(bb[0], bb[1]);
++    machine_ir.AddEdge(bb[1], bb[5]);
++    machine_ir.AddEdge(bb[1], bb[2]);
++    machine_ir.AddEdge(bb[2], bb[4]);
++    machine_ir.AddEdge(bb[2], bb[3]);
++    machine_ir.AddEdge(bb[3], bb[6]);
++    machine_ir.AddEdge(bb[4], bb[7]);
++    machine_ir.AddEdge(bb[4], bb[1]);
++    machine_ir.AddEdge(bb[5], bb[6]);
++
++    MachineIRBuilder builder(&machine_ir);
++    builder.StartBasicBlock(bb[0]);
++    builder.Gen<Branch>(bb[1]);
++    builder.StartBasicBlock(bb[1]);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb[5], bb[2], kMachineRegFLAGS);
++    builder.StartBasicBlock(bb[2]);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kNotZero, bb[4], bb[3], kMachineRegFLAGS);
++    builder.StartBasicBlock(bb[3]);
++    builder.Gen<Branch>(bb[6]);
++    builder.StartBasicBlock(bb[4]);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, bb[7], bb[1], kMachineRegFLAGS);
++    builder.StartBasicBlock(bb[7]);  // laid out 0, 1, 2, 3, 4, 7, 5, 6
++    builder.Gen<Jump>(kNullGuestAddr);
++    builder.StartBasicBlock(bb[5]);
++    builder.Gen<Branch>(bb[6]);
++    builder.StartBasicBlock(bb[6]);
++    builder.Gen<Jump>(kNullGuestAddr);
++    ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++    PlaceBlocksBeforeBranchTargets(&machine_ir);
++
++    EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++    layouts.push_back({});
++    for (const auto* block : machine_ir.bb_list()) {
++      layouts.back().push_back(block->id());
++    }
++  }
++  g_heavy_loop_fallthrough_for_testing.store(-1);
++  EXPECT_EQ(layouts[0], (std::vector<uint32_t>{0, 1, 2, 3, 4, 7, 5, 6}));
++  EXPECT_EQ(layouts[1], (std::vector<uint32_t>{0, 1, 2, 4, 7, 3, 5, 6}));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis::x86_64
+-- 
+2.34.1
+

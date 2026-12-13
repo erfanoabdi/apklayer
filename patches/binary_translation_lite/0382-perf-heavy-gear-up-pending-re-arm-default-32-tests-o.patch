@@ -1,0 +1,64 @@
+From 58d4c520cb845e101ba6579bbab23af84384b948 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:51:30 +0100
+Subject: [PATCH 382/423] perf: heavy gear-up pending re-arm default 32; tests:
+ own pcs for the switch-latency BgGearUp tests
+
+PENDING_REARM A/B in one binary (b1), DigitalisBench two-gear, Mips, kick+rearm 32 vs BERBERIS_HEAVY_PUBLISH_KICK=off:
+mp100 (6 runs) int 11754 -> 12065, branch 12215 -> 12627, mem 11546 -> 12190; PC (9 runs) int 11799 -> 11891, branch 12295 -> 12059
+(noisy, bimodal), mem 11502 -> 12139. The new tests collided with pcs of earlier BgGearUp tests (0x7100'1200..1500).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 92673612e2753fe2b30ebd4d4fa30e9553db6a6a)
+---
+ runtime/arm64/bg_gearup.cc      | 2 +-
+ runtime/arm64/bg_gearup_test.cc | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/arm64/bg_gearup.cc b/runtime/arm64/bg_gearup.cc
+index 58475fb6..22ab6c88 100644
+--- a/runtime/arm64/bg_gearup.cc
++++ b/runtime/arm64/bg_gearup.cc
+@@ -56,7 +56,7 @@ namespace {
+ 
+ constexpr size_t kQueueCap = 64;
+ constexpr size_t kRefusedCap = 4096;
+-constexpr uint32_t kDefaultPendingRearm = 8;  // apklayer patch (r4-switch-latency): BERBERIS_HEAVY_PENDING_REARM default
++constexpr uint32_t kDefaultPendingRearm = 32;  // apklayer patch (r4-switch-latency): BERBERIS_HEAVY_PENDING_REARM default
+ 
+ struct Job {
+   GuestAddr pc;
+diff --git a/runtime/arm64/bg_gearup_test.cc b/runtime/arm64/bg_gearup_test.cc
+index fd45b705..51c88434 100644
+--- a/runtime/arm64/bg_gearup_test.cc
++++ b/runtime/arm64/bg_gearup_test.cc
+@@ -359,7 +359,7 @@ TEST(BgGearUp, PublishTripsReplacedLiteCounter) {
+   auto* tc = TranslationCache::GetInstance();
+   for (int kick : {1, 0}) {
+     bg_gearup::SetSwitchLatencyForTesting(kick, 0);
+-    const GuestAddr pc = kick ? 0x7100'1200 : 0x7100'1300;
++    const GuestAddr pc = kick ? 0x7200'0100 : 0x7200'0200;
+     GuestCodeEntry* entry = MakeLite(pc, 64);
+     auto* cell = reinterpret_cast<int32_t*>(entry->CounterCellFor(1000));
+     ASSERT_TRUE(counter_slab::IsCell(reinterpret_cast<uint32_t*>(cell)));
+@@ -382,7 +382,7 @@ TEST(BgGearUp, PendingRearmLong) {
+     GTEST_SKIP() << "no counter slab";
+   }
+   auto* tc = TranslationCache::GetInstance();
+-  constexpr GuestAddr kPc = 0x7100'1400;
++  constexpr GuestAddr kPc = 0x7200'0300;
+   GuestCodeEntry* entry = MakeLite(kPc, 64);
+   auto* cell = reinterpret_cast<int32_t*>(entry->CounterCellFor(1000));
+   EXPECT_TRUE(tc->RearmGearUpLong(kPc, 8));
+@@ -390,7 +390,7 @@ TEST(BgGearUp, PendingRearmLong) {
+   EXPECT_EQ(entry->Counter(), counter_slab::kNeverCount);  // above the threshold: reads as "never" until it counts below it
+   *cell = 999;
+   EXPECT_EQ(entry->Counter(), 1u);
+-  constexpr GuestAddr kFieldPc = 0x7100'1500;
++  constexpr GuestAddr kFieldPc = 0x7200'0400;
+   MakeLite(kFieldPc, 64);  // counts in the entry field: not handled, the caller re-arms as before
+   EXPECT_FALSE(tc->RearmGearUpLong(kFieldPc, 8));
+   tc->InvalidateGuestRange(kPc, kPc + 4);
+-- 
+2.34.1
+

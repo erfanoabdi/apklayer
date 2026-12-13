@@ -41,7 +41,7 @@ std::string field(const std::vector<std::string>& row, size_t i) { return i < ro
 
 // the native bridge's mode without the heavy tier (binary_translation 0008: the property berberis.mode.<package>)
 const char* const kLiteMode = "lite-translate-or-interpret";
-// upstream's default with the heavy tier (an app set to two-gear; the instance default is lite-translate-or-interpret again since 2026-11-30)
+// upstream's mode with the heavy tier (the instance default again since 2026-12-13, heavy tier round 4; lite was the default 2026-11-30 to 2026-12-13)
 const char* const kTwoGearMode = "two-gear";
 
 // What the selected app's detail shows besides the list's row: `info` and `permissions` (whose failure, an install older than the list, is a note there)

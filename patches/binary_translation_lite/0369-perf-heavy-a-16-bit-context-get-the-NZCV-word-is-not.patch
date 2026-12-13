@@ -1,0 +1,93 @@
+From d3ff8a03bfb87300a17af69cc99a187aef3de7ef Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:47:49 +0100
+Subject: [PATCH 369/423] perf: heavy: a 16-bit context get (the NZCV word) is
+ not folded into a wider memory operand
+
+FoldInsns folded the MOVW get of cpu.flags into its user's memory operand:
+BTQ $8, flags(%rbp) for the ADC/SBC/ADCS carry, TESTL for B.cond/CSEL/CCMP
+conditions. That 8- or 4-byte load reads the 2-byte store of the previous
+setter, which cannot be store-forwarded to a wider load: a stall on every
+flag read whose setter is in an earlier block or iteration. With the switch
+on the MOVW get stays a separate 16-bit load (which forwards) and its user
+reads the register.
+
+Switch: BERBERIS_HEAVY_NARROW_NOFOLD=off (berberis.heavy_narrow_nofold=off)
+folds it again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 34c2aba96263883a2bef69f61820c62271af0da3)
+---
+ .../berberis/backend/x86_64/insn_folding.h    | 19 +++++++++++++++++++
+ cpu_emulation/backend/x86_64/insn_folding.cc  |  8 ++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+index 4d2c7f0b..967ab42e 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+@@ -17,16 +17,35 @@
+ #ifndef BERBERIS_BACKEND_X86_64_INSN_FOLDING_H_
+ #define BERBERIS_BACKEND_X86_64_INSN_FOLDING_H_
+ 
++#include <atomic>
++#include <cstring>
+ #include <tuple>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/reg_lifetime.h"  // HeavySparseTables
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/page_size.h"
+ #include "berberis/guest_state/guest_state.h"
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (r4-nzcv-loop): a 16-bit context get (MOVW, only the guest NZCV word cpu.flags) is not folded into the 32/64-bit memory
++// operand of its user (BTQ $8 of the ADC/SBC carry, TESTL of a B.cond/CSEL/CCMP condition). That wider load reads a 2-byte store of
++// the word, usually the previous setter's a few instructions back, and cannot be store-forwarded from it: a stall of ~20 cycles on
++// Zen 3 per read (see the commit message for the numbers). The MOVW get stays a separate
++// 16-bit load that forwards. BERBERIS_HEAVY_NARROW_NOFOLD=off (berberis.heavy_narrow_nofold=off) folds it again.
++inline std::atomic<int> g_heavy_narrow_nofold_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyNarrowNoFoldEnabled() {
++  const int override_value = g_heavy_narrow_nofold_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_NARROW_NOFOLD", "berberis.heavy_narrow_nofold");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Flags in LAHF-compatible format.
+ enum class LahfFlags : uint16_t {
+   kNegative = 1 << 15,
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index c9b6c867..977dd962 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -623,6 +623,10 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldContextRead(
+   if (!machine_ir_->IsCPUStateGet(def_insn)) {
+     return {FoldingType::kImpossible, nullptr};
+   }
++  // apklayer patch (r4-nzcv-loop): no wider load of a 16-bit slot (HeavyNarrowNoFoldEnabled).
++  if (def_insn->opcode() == kMachineOpMovwRegMemBaseDisp && HeavyNarrowNoFoldEnabled()) {
++    return {FoldingType::kImpossible, nullptr};
++  }
+   if (!def_map_.IsContextReadActive(non_copy_def.def_insn_index)) {
+     return {FoldingType::kImpossible, nullptr};
+   }
+@@ -700,6 +704,10 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldContextReadA
+   if (!machine_ir_->IsCPUStateGet(def_insn)) {
+     return {FoldingType::kImpossible, nullptr};
+   }
++  // apklayer patch (r4-nzcv-loop): no wider load of a 16-bit slot (HeavyNarrowNoFoldEnabled).
++  if (def_insn->opcode() == kMachineOpMovwRegMemBaseDisp && HeavyNarrowNoFoldEnabled()) {
++    return {FoldingType::kImpossible, nullptr};
++  }
+   if (!def_map_.IsContextReadActive(non_copy_def.def_insn_index)) {
+     return {FoldingType::kImpossible, nullptr};
+   }
+-- 
+2.34.1
+

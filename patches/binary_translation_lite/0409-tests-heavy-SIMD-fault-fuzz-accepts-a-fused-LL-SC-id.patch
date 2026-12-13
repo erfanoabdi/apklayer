@@ -1,0 +1,28 @@
+From c976cd3912f3b55fcc930ca09568b74f02eefee5 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:48:35 +0000
+Subject: [PATCH 409/423] tests: heavy SIMD fault fuzz accepts a fused LL/SC
+ idiom (counted as one instruction)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 79e09df922391a102d1bc05e89cb38d8a75db2e7)
+---
+ .../heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc        | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+index 0f44bae5..81d70d1b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+@@ -373,7 +373,7 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+ 
+     MachineCode mc;
+     auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
+-    if (!ok || stop != end || num != static_cast<size_t>(n)) return kDeclined;
++    if (!ok || stop != end || num == 0) return kDeclined;  // a fused LL/SC idiom counts as one instruction
+     auto* cache = TranslationCache::GetInstance();
+     cache->InvalidateGuestRange(start, end + 4);
+     HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+-- 
+2.34.1
+

@@ -1,0 +1,48 @@
+From be45ee6e8023dcc888128b4b1d9b7f5bf96a2c32 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:43:51 +0100
+Subject: [PATCH 368/423] tests: heavy fault fuzz LoopNzcvLive: at most one
+ forward B.cond per body
+
+With two, the first one's target can sit in the gap between a setter and the
+second B.cond fused with it; a jump into such a gap is a region exit
+(AddFusedCondBranchEntries) that the harness does not continue, so the heavy
+run stopped at an in-region pc the interpreter ran past (3 of 3000 regions,
+the same with the flags slot mapped and in memory: not a miscompile).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bbf4e33aecc8004a921aa7ea55ece6e4cce86af2)
+---
+ .../arm64/heavy_fault_differential_fuzz_tests.cc         | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index fff81440..ad50aef6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -385,6 +385,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+       const int at = Rnd() % (body + 1);
+       int n = 0;
+       int access = -1;
++      bool has_bcond = false;
+       code[n++] = (Rnd() & 1) ? 0x9A800000u | (Src() << 16) | ((Rnd() % 14) << 12) | (Src() << 5) | Dst()  // csel at the top
+                               : 0xBA000000u | (Src() << 16) | (Src() << 5) | Dst();                       // adcs at the top
+       for (int i = 0; i <= body; i++) {
+@@ -394,8 +395,12 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+           code[n++] = BaseAccess();
+         }
+         if (i == body) break;
+-        if (Rnd() % 6 == 0) {
+-          code[n++] = 0x54000040u | (Rnd() % 14);  // b.cond .+8 over the next instruction (never the table load or the access)
++        // b.cond .+8 over the next instruction (never the table load or the access), at most one per body: with two, the first one's
++        // target can sit in the gap between a setter and the second B.cond fused with it, and a jump into such a gap is a region exit
++        // (AddFusedCondBranchEntries) that this harness does not continue (the heavy run stops there, the interpreter does not).
++        if (!has_bcond && Rnd() % 4 == 0) {
++          code[n++] = 0x54000040u | (Rnd() % 14);
++          has_bcond = true;
+         }
+         code[n++] = RandomFlagInsn();
+       }
+-- 
+2.34.1
+

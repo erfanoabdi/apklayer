@@ -1,0 +1,57 @@
+From cf0e38240daf97baa41f9a2719f01fd64599aadf Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@local>
+Date: Sat, 12 Dec 2026 22:48:16 +0000
+Subject: [PATCH 356/423] perf: heavy branch relaxation off by default (opt-in
+ BERBERIS_HEAVY_JCC_RELAX=on)
+
+Measured on b2 (A/B in one binary, 3 rounds; PC Ryzen 5 5600 and mp100 Zen 3): relaxation saves 28677 bytes
+(-2.2 % of the heavy code after shared recovery, 1279078 -> 1250401 on the icu corpus) but costs 44 ms of
+compile (738 -> 782 ms, +6 %), and the DigitalisBench loops move: int -6.3 % (11957 -> 11208), branch +9 %
+(12414 -> 13555), mem +0.4 % (PC); mp100 int -6.3 %, branch +12 %, mem +4.7 %. The int loop's code alone
+(HeavyDump DUMP_RUN) runs the same with and without (5.37 vs 5.29 ms per 3M iterations): a layout effect, not
+a measured win, so it is opt-in. The cost-record moving it needs stays (HeavyCodeSize.RelaxKeepsCostRecords).
+
+apklayer patch (r4-code-size)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 010e717273014b97b50a3879523a659e175c3447)
+---
+ .../berberis/backend/x86_64/heavy_code_size.h        | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
+index 0a1d663d..dbd979c7 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/heavy_code_size.h
+@@ -19,11 +19,11 @@
+ 
+ // apklayer patch (r4-code-size): size of the heavy tier's host code.
+ //
+-// Switches (env, property; ON unless "off"; tests force them with the atomics, -1 = use the config):
++// Switches (env, property; ON unless "off" except JCC_RELAX; tests force them with the atomics, -1 = use the config):
+ //   BERBERIS_HEAVY_DIRECT_RECOVERY (berberis.heavy_direct_recovery): a memory access that recovers to a plain guest pc (recovery_pc, no
+ //     recovery block) gets a direct recovery point (lite r9, direct_recovery_table.h): no `movabs rax, pc; jmp tail` stub, the map entry
+ //     names the region's shared recovery tail and the guest pc, the fault handler sets rax = pc. off: one stub per access as before.
+-//   BERBERIS_HEAVY_JCC_RELAX (berberis.heavy_jcc_relax): branch relaxation (lite jccrelax, jump_relax.h) of the heavy code: every forward
++//   BERBERIS_HEAVY_JCC_RELAX=on (berberis.heavy_jcc_relax=on; OFF by default, see HeavyJccRelax): branch relaxation (lite jccrelax, jump_relax.h) of the heavy code: every forward
+ //     label jmp/jcc that fits gets its rel8 form. With cost records (the gear-up cost model) the records are moved with the code.
+ //
+ // Size statistics (diagnostic, no code change): BERBERIS_HEAVY_SIZE_STATS=1 (berberis.heavy_size_stats=1) makes MachineIR::Emit add the bytes
+@@ -58,7 +58,13 @@ inline bool HeavyDirectRecovery() {
+ inline bool HeavyJccRelax() {
+   const int forced = g_heavy_jcc_relax_for_testing.load(std::memory_order_relaxed);
+   if (forced >= 0) return forced != 0;
+-  static const bool on = HeavySizeSwitchOn("BERBERIS_HEAVY_JCC_RELAX", "berberis.heavy_jcc_relax");
++  // Default OFF (opt-in "on"): -1.7 % bytes on the icu corpus but +6 % compile time, and the DigitalisBench loops move (int -6 %,
++  // branch +9 %, the int loop's code alone runs the same): a layout effect, not a measured win.
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_JCC_RELAX", "berberis.heavy_jcc_relax");
++    const char* v = config.get();
++    return v != nullptr && (strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
++  }();
+   return on;
+ }
+ 
+-- 
+2.34.1
+

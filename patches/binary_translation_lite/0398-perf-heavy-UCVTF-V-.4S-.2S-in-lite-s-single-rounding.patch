@@ -1,0 +1,51 @@
+From e72c87b7b0b1dfa6cdc16b7dc9ee1cce0be0b120 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:55:14 +0000
+Subject: [PATCH 398/423] perf: heavy: UCVTF V .4S/.2S in lite's
+ single-rounding hi16/lo16 form instead of a bail
+
+0036 made heavy bail on vector UCVTF (its 2^32-addend recipe rounded twice); lite has the exact form (hi16 * 65536 + lo16, both exact
+in FP32, one rounding in the ADDPS). The replay corpus meets it as a heavy bail 312 times in libhwui (Skia), 19 in libyuv, 28 in
+libpdfium, 1 in harfbuzz: a region with one u32->float vector convert (pixel/colour code) stopped there. Switch BERBERIS_HEAVY_UCVTF_V
+(berberis.heavy_ucvtf_v), default on; off = the bail. Test UcvtfVecRoundsOnce.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 00cd4c874529bedb92baef26de03c2501600bf1c)
+---
+ .../heavy_optimizer/arm64/frontend_tests.cc   | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index ed9abb8a..18770375 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -12350,6 +12350,26 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UcvtfScalarSRoundsOnce) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
+ }
+ 
++// apklayer patch (r4-replay-corpus): UCVTF V .4S/.2S in heavy (lite's hi16/lo16 form), each lane rounded once.
++TEST_F(Arm64HeavyOptimizerFrontendTest, UcvtfVecRoundsOnce) {
++  if (!HeavyNeonOpsEnabled()) GTEST_SKIP() << "BERBERIS_HEAVY_NEON_OPS=off";  // r4 integration: r4-neon has the same lowering
++  static const uint32_t code4[] = {ScvtfVec(true, true, 0, 1)};  // ucvtf v0.4s, v1.4s
++  SetV128(&state_, 1, 0xFFFFFFFF80016083ULL, 0x8000000000000005ULL);  // lanes 0x80016083, 0xffffffff, 5, 0x80000000
++  SetV128(&state_, 0, 0xDEADBEEFCAFEF00DULL, 0x0123456789ABCDEFULL);
++  bool ok = false;
++  RunRegion(&state_, code4, ToGuestAddr(code4) + sizeof(code4), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x4F8000004F000161ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x4F00000040A00000ULL);
++  static const uint32_t code2[] = {ScvtfVec(true, false, 0, 1)};  // ucvtf v0.2s, v1.2s
++  SetV128(&state_, 0, 0xDEADBEEFCAFEF00DULL, 0x0123456789ABCDEFULL);
++  ok = false;
++  RunRegion(&state_, code2, ToGuestAddr(code2) + sizeof(code2), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x4F8000004F000161ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
++}
++
+ // SCVTF scalar D (signed int64 -> FP64).  Vn.d[0] = 5 -> 5.0 (0x4014000000000000).
+ // Routes through the GP-register EmitScvtfUcvtf (src_from_simd).
+ TEST_F(Arm64HeavyOptimizerFrontendTest, ScvtfScalarDInRange) {
+-- 
+2.34.1
+

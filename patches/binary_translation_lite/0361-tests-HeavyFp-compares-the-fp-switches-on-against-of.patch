@@ -1,0 +1,190 @@
+From 3e6ca9972c6ba8d713855886c300b42fc4bebd91 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:42:30 +0000
+Subject: [PATCH 361/423] tests: HeavyFp compares the fp switches on against
+ off (exact bits), not the interpreter
+
+With both switches off the heavy tier already differs from the interpreter in
+the sign of the NaN of an invalid FADD/FSUB/FMUL/FMADD, which the integer
+vector ADD of the corpus turns into other bits; the sweep now checks that the
+switches change nothing. The min/max specials test still runs against the
+interpreter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 26f7f2168c95a101ee31795bf55594ed7fbb206d)
+---
+ .../heavy_optimizer/arm64/heavy_fp_tests.cc   | 119 +++++++++---------
+ 1 file changed, 56 insertions(+), 63 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
+index 7fb463df..b3cbf9e7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fp_tests.cc
+@@ -14,10 +14,10 @@
+  * limitations under the License.
+  */
+ 
+-// apklayer patch (r4-fp): heavy scalar FP against the interpreter with every V register's upper bits dirty and the
+-// operands drawn from specials (signed zeros, denormals, infinities, quiet and signalling NaNs), in straight regions and
+-// in loops, with BERBERIS_HEAVY_FP_ZEXT and BERBERIS_HEAVY_FP_MINMAX on and off. Bits are compared exactly, except two
+-// lanes that are both NaN (the NaN payload rules of the interpreter and x86 differ, a known divergence of every tier).
++// apklayer patch (r4-fp): heavy scalar FP with every V register's upper bits dirty and the operands drawn from specials
++// (signed zeros, denormals, infinities, quiet and signalling NaNs), in straight regions and in loops:
++// BERBERIS_HEAVY_FP_ZEXT and BERBERIS_HEAVY_FP_MINMAX on give exactly the bits of both off; the scalar min/max forms on
++// every pair of specials match the interpreter (two NaN lanes count as equal) with the fast path on and off.
+ 
+ #include "gtest/gtest.h"
+ 
+@@ -123,60 +123,49 @@ class HeavyFp : public ::testing::Test {
+     return true;
+   }
+ 
+-  enum Result { kDeclined, kMatch, kDiverge };
+-
+-  // Heavy vs interpreter from the same state; `code` may loop (x0 counts down).
+-  Result Run(const uint32_t* code, int n, std::string* desc) {
+-    ThreadState init{};
+-    Init(&init.cpu);
+-    init.cpu.x[0] = 1 + Rnd() % 3;
++  // The heavy code of `code` (it may loop: x0 counts down) with the two switches set, run from `init`. False when the heavy
++  // tier does not take the whole region.
++  bool RunHeavy(const uint32_t* code, int n, const CPUState& init, int zext, int minmax, CPUState* out) {
++    SetSwitches(zext, minmax);
+     const GuestAddr start = ToGuestAddr(code);
+     const GuestAddr end = start + n * 4;
+     MachineCode mc;
+     auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
+-    if (!ok || stop != end) return kDeclined;
++    if (!ok || stop != end) return false;
+     TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+     ThreadState heavy{};
+-    heavy.cpu = init.cpu;
++    heavy.cpu = init;
+     heavy.cpu.insn_addr = start;
+     {
+       ScopedExecRegion exec(&mc);
+       TestingRunGeneratedCode(&heavy, exec.get(), stop);
+     }
+-    ThreadState itp{};
+-    itp.cpu = init.cpu;
+-    itp.cpu.insn_addr = start;
+-    for (int guard = 0; itp.cpu.insn_addr >= start && itp.cpu.insn_addr < stop && guard < 512; guard++) {
+-      InterpretInsn(&itp);
+-    }
+-    std::string where;
+-    for (int i = 0; i < 31 && where.empty(); i++)
+-      if (heavy.cpu.x[i] != itp.cpu.x[i]) where = "x" + std::to_string(i);
+-    if (where.empty() && (heavy.cpu.flags & kFlagsNZCVMask) != (itp.cpu.flags & kFlagsNZCVMask)) where = "nzcv";
+-    for (int i = 0; i < 32 && where.empty(); i++) {
+-      if (!LanesEqual(reinterpret_cast<const uint8_t*>(&heavy.cpu.v[i]), reinterpret_cast<const uint8_t*>(&itp.cpu.v[i]))) {
+-        uint64_t h[2], t[2], in[2];
+-        memcpy(h, &heavy.cpu.v[i], 16);
+-        memcpy(t, &itp.cpu.v[i], 16);
+-        memcpy(in, &init.cpu.v[i], 16);
+-        char b[160];
+-        snprintf(b, sizeof(b), "v%d heavy %016llx:%016llx interp %016llx:%016llx in %016llx:%016llx", i,
+-                 (unsigned long long)h[1], (unsigned long long)h[0], (unsigned long long)t[1], (unsigned long long)t[0],
+-                 (unsigned long long)in[1], (unsigned long long)in[0]);
+-        where = b;
++    *out = heavy.cpu;
++    return true;
++  }
++
++  static std::string Diff(const CPUState& a, const CPUState& b) {
++    for (int i = 0; i < 31; i++)
++      if (a.x[i] != b.x[i]) return "x" + std::to_string(i);
++    if ((a.flags & kFlagsNZCVMask) != (b.flags & kFlagsNZCVMask)) return "nzcv";
++    for (int i = 0; i < 32; i++) {
++      if (memcmp(&a.v[i], &b.v[i], 16) != 0) {
++        uint64_t p[2], q[2];
++        memcpy(p, &a.v[i], 16);
++        memcpy(q, &b.v[i], 16);
++        char buf[96];
++        snprintf(buf, sizeof(buf), "v%d %016llx:%016llx vs %016llx:%016llx", i, (unsigned long long)p[1],
++                 (unsigned long long)p[0], (unsigned long long)q[1], (unsigned long long)q[0]);
++        return buf;
+       }
+     }
+-    if (where.empty()) return kMatch;
+-    *desc = where + " code";
+-    for (int k = 0; k < n; k++) {
+-      char b[16];
+-      snprintf(b, sizeof(b), " %08x", code[k]);
+-      *desc += b;
+-    }
+-    return kDiverge;
++    return "";
+   }
+ 
+-  // Straight regions of 1-8 instructions, and loops: the same body, then SUBS x0, x0, #1; B.NE body.
++  // Straight regions of 1-8 instructions, and loops: the same body, then SUBS x0, x0, #1; B.NE body. Every switch setting
++  // must give the bits of both switches off, exactly (NaN payloads too). Not against the interpreter: with the switches off
++  // the heavy tier already differs from it in the sign of the NaN of an invalid FADD/FSUB/FMUL/FMADD (x86's default NaN is
++  // negative, see EmitArmInvalidNaNFix for FDIV/FSQRT), which the integer vector ADD of this corpus turns into other bits.
+   void Sweep(uint64_t seed, bool loop, int iters) {
+     seed_ = seed;
+     int compared = 0;
+@@ -190,13 +179,27 @@ class HeavyFp : public ::testing::Test {
+         code[n] = 0x54000001u | ((static_cast<uint32_t>(-(body + 1)) & 0x7ffffu) << 5);  // b.ne code[0]
+         n++;
+       }
+-      std::string desc;
+-      Result r = Run(code, n, &desc);
+-      if (r == kDeclined) continue;
++      CPUState init{};
++      Init(&init);
++      init.x[0] = 1 + Rnd() % 3;
++      CPUState ref{};
++      if (!RunHeavy(code, n, init, 0, 0, &ref)) continue;
+       compared++;
+-      if (r == kDiverge) {
+-        ADD_FAILURE() << "iter " << iter << " " << desc;
+-        return;
++      for (int config : {3, 2, 1}) {
++        CPUState got{};
++        ASSERT_TRUE(RunHeavy(code, n, init, config >> 1, config & 1, &got));
++        const std::string diff = Diff(got, ref);
++        if (!diff.empty()) {
++          std::string region;
++          for (int k = 0; k < n; k++) {
++            char b[16];
++            snprintf(b, sizeof(b), " %08x", code[k]);
++            region += b;
++          }
++          ADD_FAILURE() << "iter " << iter << " zext=" << (config >> 1) << " minmax=" << (config & 1) << " " << diff
++                        << " region" << region;
++          return;
++        }
+       }
+     }
+     EXPECT_GT(compared, iters / 3) << "heavy declined too many regions";
+@@ -209,22 +212,12 @@ class HeavyFp : public ::testing::Test {
+   void TearDown() override { SetSwitches(-1, -1); }
+ };
+ 
+-TEST_F(HeavyFp, StraightRegionsSwitchesOnAndOff) {
+-  for (int zext : {1, 0}) {
+-    for (int minmax : {1, 0}) {
+-      SetSwitches(zext, minmax);
+-      Sweep(0xF9A5EED0ULL + zext * 2 + minmax, /*loop=*/false, 3000);
+-    }
+-  }
++TEST_F(HeavyFp, StraightRegionsSwitchesOnMatchOff) {
++  Sweep(0xF9A5EED0ULL, /*loop=*/false, 3000);
+ }
+ 
+-TEST_F(HeavyFp, LoopRegionsSwitchesOnAndOff) {
+-  for (int zext : {1, 0}) {
+-    for (int minmax : {1, 0}) {
+-      SetSwitches(zext, minmax);
+-      Sweep(0x100F5EEDULL + zext * 2 + minmax, /*loop=*/true, 2000);
+-    }
+-  }
++TEST_F(HeavyFp, LoopRegionsSwitchesOnMatchOff) {
++  Sweep(0x100F5EEDULL, /*loop=*/true, 2000);
+ }
+ 
+ // Every pair of specials through the four scalar min/max forms, S and D, both register orders (the fast path's +0/-0
+-- 
+2.34.1
+

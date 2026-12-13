@@ -1,0 +1,122 @@
+From b25ec955d316430338dbc0a375178003814fbe87 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sun, 13 Dec 2026 01:59:05 +0100
+Subject: [PATCH 364/423] perf: heavy NEON: FCVTL/FCVTL2 and FCVTN/FCVTN2 of
+ FP16 (F16C) without a bail
+
+After the first commit, the half-precision FCVTL / FCVTN were the largest remaining heavy-only bails of the
+libunity.so / Burst census (static uses: FCVTN 87 + 6, FCVTL 85 + 6, FCVTN2 2). Lowered as lite: VCVTPH2PS
+(exact widen) and VCVTPS2PH imm 0 (round to nearest even), the FCVTN2 merge as the FP64 form.
+Switch: BERBERIS_HEAVY_NEON_OPS=off bails again. Test: Arm64HeavyNeonExact.UcvtfFmaxpFminpFmls sweeps both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bce8623f6f36eee7892077d978fdd4297321ace1)
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 21 +++++++++++++++----
+ .../heavy_optimizer/arm64/frontend.h          |  2 +-
+ .../arm64/frontend_neon_exact.cc              |  2 +-
+ .../arm64/heavy_neon_exact_tests.cc           |  6 ++++++
+ 4 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 00a2c13a..3420b320 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -12543,14 +12543,21 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+     // it is stored full-width regardless of Q. size=00 (FP16->FP32) needs F16C
+     // (absent) and bails. Mirrors lite's kFcvtl.
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtl: {
+-      if (args.size != 0b01) { UndefinedReturningVoid(); return; }
++      // apklayer patch (r4-neon): size=00 (FP16 -> FP32, exact) with VCVTPH2PS as lite, when BERBERIS_HEAVY_NEON_OPS is on.
++      const bool half = args.size == 0b00 && host_platform::kHasF16C && HeavyNeonOpsEnabled();
++      if (args.size != 0b01 && !half) { UndefinedReturningVoid(); return; }
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       if (args.q) {
+         GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
+       }
+       FpRegister res = AllocTempSimdReg();
+-      GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());
++      if (half) {
++        GenRaw<x86_64::MovdqaXRegXReg>(res.machine_reg(), xn.machine_reg());
++        GenRaw<x86_64::Vcvtph2psXRegXReg>(res.machine_reg(), res.machine_reg());
++      } else {
++        GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());
++      }
+       builder_.GenSetSimd<16>(GetVRegOffset(args.rd), res.machine_reg());
+       return;
+     }
+@@ -12561,12 +12568,18 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+     // FCVTN2 (Q=1) merges into Vd's high 64, preserving the low 64. size=00
+     // (FP32->FP16) needs F16C and bails. Mirrors lite's kFcvtn.
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtn: {
+-      if (args.size != 0b01) { UndefinedReturningVoid(); return; }
++      // apklayer patch (r4-neon): size=00 (FP32 -> FP16, round to nearest even) with VCVTPS2PH as lite, when BERBERIS_HEAVY_NEON_OPS is on.
++      const bool half = args.size == 0b00 && host_platform::kHasF16C && HeavyNeonOpsEnabled();
++      if (args.size != 0b01 && !half) { UndefinedReturningVoid(); return; }
+       const int32_t vd_off = GetVRegOffset(args.rd);
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       FpRegister res = AllocTempSimdReg();
+-      GenRaw<x86_64::Cvtpd2psXRegXReg>(res.machine_reg(), xn.machine_reg());
++      if (half) {
++        GenRaw<x86_64::Vcvtps2phXRegXRegImm>(res.machine_reg(), xn.machine_reg(), int8_t{0});  // 4 halves in the low 64, upper zeroed
++      } else {
++        GenRaw<x86_64::Cvtpd2psXRegXReg>(res.machine_reg(), xn.machine_reg());
++      }
+       if (!args.q) {
+         builder_.GenSetSimd<16>(vd_off, res.machine_reg());
+       } else {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 5c857330..8bdde226 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -192,7 +192,7 @@ void SetHeavyBailChainOverrideForTesting(int value);
+ void SetHeavyNzcvDeadOverrideForTesting(int value);
+ // apklayer patch (r4-neon): frontend_neon_exact.cc. BERBERIS_HEAVY_NEON_RECIP=off (property berberis.heavy_neon_recip) bails again on
+ // FRECPS / FRSQRTS (vector, scalar) and FRECPE / FRSQRTE (vector FP32); BERBERIS_HEAVY_NEON_OPS=off (berberis.heavy_neon_ops) on UCVTF
+-// (vector FP32), FMAXP / FMINP (vector FP32 / FP64) and FMLS (vector FP32 / FP64). Override for tests: -1 = setting, 0 = off, 1 = on.
++// (vector FP32), FMAXP / FMINP (vector FP32 / FP64), FMLS (vector FP32 / FP64) and FCVTL / FCVTN of FP16. Override for tests: -1 = setting, 0 = off, 1 = on.
+ [[nodiscard]] bool HeavyNeonRecipEnabled();
+ void SetHeavyNeonRecipOverrideForTesting(int value);
+ [[nodiscard]] bool HeavyNeonOpsEnabled();
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
+index 3b3d7b51..e392f896 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
+@@ -20,7 +20,7 @@
+ //   BERBERIS_HEAVY_NEON_RECIP: FRECPS / FRSQRTS (vector .2S/.4S/.2D, scalar S/D; lite_translator_fp_dataproc.inc EmitArmFpStepFused) and
+ //     FRECPE / FRSQRTE (vector FP32 .2S/.4S; lite_translator_simd_two_reg_misc.inc EmitFpEstimate32, the architectural 8-bit estimate).
+ //   BERBERIS_HEAVY_NEON_OPS: UCVTF (vector FP32, hi16 * 65536 + lo16 as lite 0036), FMAXP / FMINP (vector .2S/.4S/.2D, Arm NaN choice and
+-//     +-0 ties as lite's EmitArmFpMinMax), FMLS (vector .2S/.4S/.2D, lite's EmitArmFpFmls).
++//     +-0 ties as lite's EmitArmFpMinMax), FMLS (vector .2S/.4S/.2D, lite's EmitArmFpFmls), FCVTL / FCVTN (2) of FP16 (F16C, frontend.cc).
+ // Both are bit-exact with the interpreter (arm_nan.h, fp_estimate.h) except FPCR.DN / FZ and the FPSR flags, which the lite recipes do not
+ // model either. `off` (property berberis.heavy_neon_recip / berberis.heavy_neon_ops = off) restores the bails.
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+index 5f8d4f60..66d8cf13 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+@@ -197,6 +197,8 @@ uint32_t FrsqrteV(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x2
+ uint32_t UcvtfV(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x2E21D800u | Q(q) | R3(rd, rn, 0); }
+ uint32_t FmaxpV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x2E20F400u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
+ uint32_t FminpV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x2EA0F400u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FcvtlH(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x0E217800u | Q(q) | R3(rd, rn, 0); }
++uint32_t FcvtnH(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x0E216800u | Q(q) | R3(rd, rn, 0); }
+ uint32_t FmlsV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x0EA0CC00u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
+ 
+ TEST_F(Arm64HeavyNeonExact, RecipStepAndEstimate) {
+@@ -219,6 +221,10 @@ TEST_F(Arm64HeavyNeonExact, UcvtfFmaxpFminpFmls) {
+   Sweep("fmaxp.v", 3000, true, true, FmaxpV, &compared, &declined);
+   Sweep("fminp.v", 3000, true, true, FminpV, &compared, &declined);
+   Sweep("fmls.v", 4000, true, true, FmlsV, &compared, &declined);
++  if (host_platform::kHasF16C) {
++    Sweep("fcvtl.h", 3000, false, true, FcvtlH, &compared, &declined);
++    Sweep("fcvtn.h", 3000, false, true, FcvtnH, &compared, &declined);
++  }
+   fprintf(stderr, "UcvtfFmaxpFminpFmls: compared=%d declined=%d\n", compared, declined);
+   EXPECT_EQ(declined, 0);
+ }
+-- 
+2.34.1
+

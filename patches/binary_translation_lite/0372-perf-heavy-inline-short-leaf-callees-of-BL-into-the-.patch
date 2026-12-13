@@ -1,0 +1,872 @@
+From 38d5ba6c56f89a8f80088fdb5c856b53a12cb449 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:50:20 +0100
+Subject: [PATCH 372/423] perf: heavy: inline short leaf callees of BL into the
+ region (the lite tier's 0122)
+
+A BL ended every heavy region: the call stored all mapped guest registers,
+pushed a shadow-stack frame and left through a chain site, the callee ran as
+its own region, its RET went through the shared RET stub and the continuation
+chained to the return pc, which reloaded the registers. A loop that calls a
+getter was never an in-region loop, and a region of one BL is below the
+gear-up minimum, so it settled on lite (DigitalisBench call: two-gear 11020
+vs lite 11127 Mips, the heavy tier took no part).
+
+Now a BL to a short straight-line leaf that ends in RET x30 and never writes
+x30 (the lite tier's scan, IsInlinableLeafInsn / LeafCalleeInsns, copied:
+at most 24 instructions, RET included) continues the region in the callee,
+and its RET continues at the return address: no exit, frame or reload. The
+guest state stays exact: the BL writes x30 before Branch, a fault in the
+callee exits at the callee's pc (recovery blocks use the instruction's own
+pc). Conditions as lite: the callee lies above the region start (not the
+start itself), inside end_pc or, past a function-entry clamp, inside the
+executable range (HeavyOptimizeParams::inline_end_pc, lite 0166), and ends
+within 16 KB of the region start; the reported stop pc is raised to cover
+it, so a code write or lazy-TBI fix-up at a callee pc invalidates the
+region. The callee's instructions are not branch targets (a jump to a callee
+pc must reach the function, not this copy). A bail inside a callee makes
+HeavyOptimizeRegion translate the region again without inlining. A pc
+holding a translation-cache stop ends the region (stop_at, set by
+MakeHeavyParams): a region that now captures the bench's call loop would
+otherwise run past the bench's stop (the RET after its loop).
+
+Switch: BERBERIS_HEAVY_INLINE_LEAF=off (berberis.heavy_inline_leaf=off)
+restores the old behaviour (also the stop check).
+Test: heavy_inline_leaf_tests.cc (which callees are inlined; differential
+fuzz vs the interpreter with faults in callees and callers, straight and
+loop shapes, x30 reads, stack frames; pending signal at the back edge).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6a5f15a118c45d56a1ac356b643cfb64b154a9d9)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   1 +
+ .../heavy_optimizer/arm64/frontend.cc         |  94 ++++
+ .../heavy_optimizer/arm64/frontend.h          |  30 ++
+ .../arm64/heavy_inline_leaf_tests.cc          | 472 ++++++++++++++++++
+ .../arm64/heavy_optimize_region.cc            |  46 +-
+ .../arm64/heavy_optimize_region.h             |  11 +
+ runtime/arm64/translator_x86_64.cc            |   7 +-
+ 7 files changed, 654 insertions(+), 7 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 58ee2d5b..287d7058 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -99,6 +99,7 @@ cc_test_library {
+         "heavy_dump_tests.cc",  // apklayer patch (0330)
+         "heavy_fp_tests.cc",  // apklayer patch (r4-fp)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
++        "heavy_inline_leaf_tests.cc",  // apklayer patch (r4-calls)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
+         "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1353b76d..f4debf78 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -37,6 +37,7 @@
+ #include "berberis/base/yield_pause.h"  // apklayer patch (r14 yieldpause)
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"  // apklayer patch (r4-calls)
+ #include "berberis/runtime_primitives/release_pending.h"  // apklayer patch (0304)
+ #include "berberis/runtime_primitives/host_call_site.h"  // apklayer patch (heavy-host-call)
+ #include "nzcv_scan.h"  // apklayer patch (heavy nzcv-dead)
+@@ -319,9 +320,91 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
+     builder_.Gen<Jump>(target, kind, GetInsnAddr() + 4, NewInArena<HostCallSite>(builder_.ir()->arena(), site));
+     return;
+   }
++  if (is_bl_insn && TryInlineLeafCall(target)) {  // apklayer patch (r4-calls): the region goes on in the callee
++    is_uncond_branch_ = false;
++    return;
++  }
+   GenJump(target, is_bl ? GetInsnAddr() + 4 : 0);
+ }
+ 
++// apklayer patch (r4-calls): leaf-call inlining, see HeavyInlineLeafEnabled. The callee scan is the lite tier's (LiteTranslator::
++// IsInlinableLeafInsn / LeafCalleeInsns, 0122): conservative, anything that is not plain straight-line code leaving x30 alone ends it.
++namespace {
++
++std::atomic<int> g_heavy_inline_leaf_override{-1};
++
++constexpr uint32_t kRetX30 = 0xd65f03c0u;
++
++bool IsInlinableLeafInsn(uint32_t w) {
++  if ((w >> 24) == 0xd5u) return w == 0xd503201fu;     // system class: only NOP (PACIASP/AUTIASP write x30; MSR/SYS/barriers stay out)
++  if ((w & 0x7c000000u) == 0x14000000u) return false;  // B, BL
++  if ((w & 0xff000000u) == 0x54000000u) return false;  // B.cond, BC.cond
++  if ((w & 0x7e000000u) == 0x34000000u) return false;  // CBZ, CBNZ
++  if ((w & 0x7e000000u) == 0x36000000u) return false;  // TBZ, TBNZ
++  if ((w & 0xfe000000u) == 0xd6000000u) return false;  // BR, BLR, RET, ERET and the pointer-authenticated forms
++  if ((w & 0xff000000u) == 0xd4000000u) return false;  // SVC, HVC, SMC, BRK, HLT
++  if ((w & 0x0a000000u) == 0x08000000u) {              // loads and stores: Rt, Rn (writeback), Rt2, Rs
++    return (w & 0x1f) != 30 && ((w >> 5) & 0x1f) != 30 && ((w >> 10) & 0x1f) != 30 && ((w >> 16) & 0x1f) != 30;
++  }
++  return (w & 0x1f) != 30;
++}
++
++// The number of instructions (RET included) of the leaf function at `target`, 0 if it is none. Reads only words below `limit`.
++uint32_t LeafCalleeInsns(GuestAddr target, GuestAddr limit) {
++  const uint32_t* code = ToHostAddr<const uint32_t>(target);
++  uint32_t n = 0;
++  for (;;) {
++    if (n >= kHeavyInlineMaxInsns || target + 4ull * (n + 1) > limit) return 0;
++    const uint32_t w = code[n++];
++    if (w == kRetX30) return n;
++    if (!IsInlinableLeafInsn(w)) return 0;
++  }
++}
++
++}  // namespace
++
++bool HeavyInlineLeafEnabled() {
++  const int override_value = g_heavy_inline_leaf_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_INLINE_LEAF", "berberis.heavy_inline_leaf");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void SetHeavyInlineLeafOverrideForTesting(int value) {
++  g_heavy_inline_leaf_override.store(value, std::memory_order_relaxed);
++}
++
++// Called by Branch for a BL (x30 already written): true if the callee is inlined; the driver's IncrementInsnAddr then lands on its first word.
++bool HeavyOptimizerFrontend::TryInlineLeafCall(GuestAddr target) {
++  if (!inline_leaf_ || inline_ret_pc_ != 0 || region_end_pc_ == 0) {
++    return false;
++  }
++  const GuestAddr ret_pc = GetInsnAddr() + 4;
++  // Not a call of the region start (recursion: its own entry), the return address must be inside the region's range.
++  if ((target & 3) != 0 || target <= region_start_pc_ || ret_pc >= region_end_pc_) {
++    return false;
++  }
++  const GuestAddr limit = std::max(region_end_pc_, inline_end_pc_);
++  if (target >= limit) {
++    return false;
++  }
++  const uint32_t n = LeafCalleeInsns(target, limit);
++  if (n == 0) {
++    return false;
++  }
++  const GuestAddr callee_end = target + 4ull * n;
++  if (callee_end - region_start_pc_ > kHeavyInlineMaxSpan) {
++    return false;
++  }
++  inline_ret_pc_ = ret_pc;
++  inline_cover_end_ = std::max(inline_cover_end_, callee_end);
++  pc_ = target - 4;
++  return true;
++}
++
+ // BR / RET / BLR (indirect). SemanticsPlayer has already written X30 for BLR.
+ // Mirrors lite_translator.h::BranchRegister, which does NOT mask the top byte
+ // (no TBI): it simply exits indirect to `target`.
+@@ -329,6 +412,11 @@ void HeavyOptimizerFrontend::BranchRegister(Register target) {
+   if (!success()) {
+     return;
+   }
++  if (inline_ret_pc_ != 0) {  // apklayer patch (r4-calls): the RET x30 of an inlined leaf continues at the return address (x30 holds it)
++    pc_ = inline_ret_pc_ - 4;  // the driver adds the RET's 4 bytes
++    inline_ret_pc_ = 0;
++    return;
++  }
+   is_uncond_branch_ = true;
+   if (shadow_calls_) {  // apklayer patch (heavyshadow): same encodings as the lite tier (NativeInsnWord): plain RET Xn, BLR Xn
+     const uint32_t insn = *ToHostAddr<const uint32_t>(GetInsnAddr());
+@@ -3079,6 +3167,7 @@ void HeavyOptimizerFrontend::Undefined(BailReason reason) {
+     return;
+   }
+   success_ = false;
++  inline_bail_ = inline_ret_pc_ != 0;  // apklayer patch (r4-calls)
+ 
+   // Bail-reason instrumentation, gated on the trace fd: a production build with
+   // no berberis.tracing property pays only this branch.
+@@ -3245,6 +3334,11 @@ void HeavyOptimizerFrontend::StartInsn() {
+   // If a basic block is empty before generating insn, an empty optional typed
+   // value is returned. We will resolve it to the first insn of the basic block
+   // in Finalize().
++  // apklayer patch (r4-calls): an inlined callee's instructions are no branch targets: a jump to such a pc must reach the function itself
++  // (whose RET returns through x30), not this copy, whose RET continues at one call site's return address.
++  if (inline_ret_pc_ != 0) {
++    return;
++  }
+   branch_targets_[GetInsnAddr()] = builder_.GetMachineInsnPosition();
+ }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index d6cdbe60..3f8e11c1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -206,6 +206,16 @@ inline constexpr size_t kMaxJumpTableTargets = 64;
+ // The distinct targets (sorted, at most max_out, else 0) of the jump-table idiom ending in the BR at br_pc, read from guest memory now;
+ // 0 when the words behind it (not below window_lo or the BR's page) are not such an idiom or the table is not readable.
+ size_t FindJumpTableTargets(GuestAddr br_pc, GuestAddr window_lo, GuestAddr* out, size_t max_out);
++// apklayer patch (r4-calls): leaf-call inlining in the heavy tier (the lite tier's 0122, LiteTranslator::TryInlineLeafCall). A BL to a short
++// straight-line function that ends in RET x30 and never writes x30 (at most kHeavyInlineMaxInsns instructions, RET included) does not end the
++// region: the frontend continues in the callee and its RET continues at the return address. No exit, no shadow-stack frame, no register
++// store/reload for the call and the return. The guest state stays exact: the BL wrote x30 before Branch, a fault inside the callee exits at the
++// callee's pc (recovery blocks use the instruction's own address). The callee must lie in [region start, inline end) and end within
++// kHeavyInlineMaxSpan bytes of the region start; the installed guest range is raised to cover it (HeavyOptimizeRegion's stop pc), so a code
++// write or a lazy-TBI fix-up at a callee pc invalidates the region. BERBERIS_HEAVY_INLINE_LEAF=off (property berberis.heavy_inline_leaf)
++// restores the old behaviour. HeavyInlineLeafEnabled / SetHeavyInlineLeafOverrideForTesting: heavy_optimize_region.h.
++inline constexpr uint32_t kHeavyInlineMaxInsns = 24;  // lite_inline_max_insns' default
++inline constexpr GuestAddr kHeavyInlineMaxSpan = 16384;  // lite_inline_max_span
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -378,6 +388,18 @@ class HeavyOptimizerFrontend {
+   // apklayer patch (heavyshadow): BL / BLR / RET keep the lite tier's call/return shadow stack (code_gen_lib EmitShadowCall, EmitShadowRet) when
+   // on (HeavyOptimizeParams::shadow_calls, default BERBERIS_HEAVY_SHADOW=on together with lite_native_call).
+   void set_shadow_calls(bool on) { shadow_calls_ = on; }
++  // apklayer patch (r4-calls): see HeavyInlineLeafEnabled. inline_end_pc: the limit of a callee body (0 = the region end); a callee may lie past
++  // a function-entry clamped end (HeavyOptimizeParams::inline_end_pc, the lite tier's 0166).
++  void set_inline_leaf(bool on, GuestAddr inline_end_pc) {
++    inline_leaf_ = on;
++    inline_end_pc_ = inline_end_pc;
++  }
++  // True while the instructions of an inlined callee are translated (the driver goes on past end_pc then).
++  [[nodiscard]] bool InsideInlinedCallee() const { return inline_ret_pc_ != 0; }
++  // The end (exclusive) of the highest inlined callee, 0 when none: the installed region must cover it.
++  [[nodiscard]] GuestAddr inline_cover_end() const { return inline_cover_end_; }
++  // The region bailed on an instruction of an inlined callee (HeavyOptimizeRegion then translates it again without inlining).
++  [[nodiscard]] bool bailed_inside_inline() const { return inline_bail_; }
+ 
+   // B.cond (conditional). AL/NV are unconditional.
+   void BranchCond(Decoder::Condition cond, int32_t offset);
+@@ -1390,6 +1412,14 @@ class HeavyOptimizerFrontend {
+   MachineReg flag_register_;
+   bool is_uncond_branch_;
+   bool shadow_calls_ = false;  // apklayer patch (heavyshadow)
++  // apklayer patch (r4-calls): leaf-call inlining state (see set_inline_leaf). inline_ret_pc_ != 0 while a callee is translated: the pc to
++  // continue at after its RET.
++  bool TryInlineLeafCall(GuestAddr target);
++  bool inline_leaf_ = false;
++  bool inline_bail_ = false;
++  GuestAddr inline_end_pc_ = 0;
++  GuestAddr inline_ret_pc_ = 0;
++  GuestAddr inline_cover_end_ = 0;
+   // Set when ResolveJumps links a backward branch into an in-region loop
+   // (a real hot loop captured in this region). Used by the runtime to decide
+   // whether a small region — or a region that later bailed — is still worth
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+new file mode 100644
+index 00000000..7ddcca7f
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_inline_leaf_tests.cc
+@@ -0,0 +1,472 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-calls): leaf-call inlining in the heavy tier (BERBERIS_HEAVY_INLINE_LEAF). Which callees are inlined (and which are
++// not: x30 writers, branches, callees below the region start, the region start itself, too long, past the range), and a differential fuzz
++// against the interpreter: callers with several BLs to leaves that read x30, use the stack, set and read NZCV, and fault (one access off the
++// unmapped first page, in a leaf or in the caller, in a straight region or in a later iteration of a loop), plus a pending signal at the back
++// edge of a loop with inlined calls. State compared: x0-x30, sp, NZCV, v0-v31, memory, exit pc.
++
++#include "gtest/gtest.h"
++
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <ucontext.h>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/chain_sites.h"
++#include "berberis/base/lite_tbi_lazy.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/recovery_for_test.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kRet = 0xd65f03c0;
++constexpr uint32_t kAddX9 = 0x91000529;      // add x9, x9, #1
++constexpr uint32_t kAddX2 = 0x91000442;      // add x2, x2, #1
++constexpr uint32_t kMovX30X1 = 0xaa0103fe;   // mov x30, x1
++constexpr uint32_t kCbzX3By8 = 0xb4000043;   // cbz x3, .+8
++constexpr uint32_t kSubsX15 = 0xf10005ef;    // subs x15, x15, #1
++constexpr uint32_t kLdrX0Table = 0xf8607800u | (15u << 16) | (16u << 5);  // ldr x0, [x16, x15, lsl #3]
++
++uint32_t Bl(int from, int to) { return 0x94000000u | (static_cast<uint32_t>(to - from) & 0x03ffffffu); }
++uint32_t B(int from, int to) { return 0x14000000u | (static_cast<uint32_t>(to - from) & 0x03ffffffu); }
++uint32_t BNe(int from, int to) { return 0x54000001u | ((static_cast<uint32_t>(to - from) & 0x7ffffu) << 5); }
++
++class ScopedInlineLeaf {
++ public:
++  explicit ScopedInlineLeaf(int value) { SetHeavyInlineLeafOverrideForTesting(value); }
++  ~ScopedInlineLeaf() { SetHeavyInlineLeafOverrideForTesting(-1); }
++};
++
++// Heavy-compiles code[first, n) (end_pc = code + end, inline_end_pc as given) and returns {instructions translated, stop - start}.
++std::pair<size_t, size_t> Compile(const uint32_t* code, int first, int end, int inline_on, GuestAddr inline_end = 0) {
++  ScopedInlineLeaf scoped(inline_on);
++  const GuestAddr start = ToGuestAddr(code + first);
++  MachineCode mc;
++  HeavyOptimizeParams params{.end_pc = ToGuestAddr(code + end)};
++  params.inline_end_pc = inline_end;
++  auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, params);
++  EXPECT_TRUE(ok);
++  return {num, static_cast<size_t>(stop - start)};
++}
++
++TEST(Arm64HeavyInlineLeaf, InlinesLeafAndCoversIt) {
++  // 0: bl 3; 1: add x2; 2: b 5; 3: add x9; 4: ret   (end 5)
++  static const uint32_t code[] = {Bl(0, 3), kAddX2, B(2, 5), kAddX9, kRet};
++  auto [num, bytes] = Compile(code, 0, 5, 1);
++  EXPECT_EQ(num, 5u);       // bl, add x9, ret, add x2, b
++  EXPECT_EQ(bytes, 5u * 4);  // covers the callee
++  auto [num_off, bytes_off] = Compile(code, 0, 5, 0);
++  EXPECT_EQ(num_off, 1u);  // the BL ends the region
++  EXPECT_EQ(bytes_off, 4u);
++}
++
++TEST(Arm64HeavyInlineLeaf, NotInlined) {
++  static const uint32_t writes_x30[] = {Bl(0, 3), kAddX2, B(2, 6), kMovX30X1, kAddX9, kRet};
++  EXPECT_EQ(Compile(writes_x30, 0, 6, 1).first, 1u);
++  static const uint32_t branches[] = {Bl(0, 3), kAddX2, B(2, 6), kCbzX3By8, kAddX9, kRet};
++  EXPECT_EQ(Compile(branches, 0, 6, 1).first, 1u);
++  // The callee lies below the region start (2).
++  static const uint32_t below[] = {kAddX9, kRet, Bl(2, 0), kAddX2, B(4, 5)};
++  EXPECT_EQ(Compile(below, 2, 5, 1).first, 1u);
++  // A call of the region start itself.
++  static const uint32_t self[] = {Bl(0, 0), kRet};
++  EXPECT_EQ(Compile(self, 0, 2, 1).first, 1u);
++  // The callee ends past end_pc (no inline_end_pc), then the same with inline_end_pc covering it.
++  static const uint32_t past[] = {Bl(0, 3), kAddX2, B(2, 5), kAddX9, kRet};
++  EXPECT_EQ(Compile(past, 0, 3, 1).first, 1u);
++  auto [num, bytes] = Compile(past, 0, 3, 1, ToGuestAddr(past + 5));
++  EXPECT_EQ(num, 5u);
++  EXPECT_EQ(bytes, 5u * 4);
++}
++
++TEST(Arm64HeavyInlineLeaf, CalleeLength) {
++  // 0: bl 3; 1: add x2; 2: b <end>; 3..: leaf of `len` instructions, RET included. kHeavyInlineMaxInsns is inlined, one more is not.
++  for (uint32_t len : {kHeavyInlineMaxInsns, kHeavyInlineMaxInsns + 1}) {
++    static uint32_t code[64];
++    const int end = 3 + static_cast<int>(len);
++    code[0] = Bl(0, 3);
++    code[1] = kAddX2;
++    code[2] = B(2, end);
++    for (uint32_t i = 0; i + 1 < len; i++) code[3 + i] = kAddX9;
++    code[3 + len - 1] = kRet;
++    EXPECT_EQ(Compile(code, 0, end, 1).first, len == kHeavyInlineMaxInsns ? 3u + len : 1u) << len;
++  }
++}
++
++// ---- differential fuzz against the interpreter ----
++
++constexpr uint64_t kFaultAddr = 0x10;  // the first page is never mapped
++constexpr size_t kScratchBytes = 4096;
++constexpr size_t kWindow = 2048;  // x1 points here
++constexpr size_t kStack = 1024;   // sp points here: leaves push and pop below it
++
++alignas(16) uint8_t g_mem[kScratchBytes];
++alignas(16) uint8_t g_seed[kScratchBytes];
++alignas(16) uint8_t g_heavy_mem[kScratchBytes];
++alignas(8) uint64_t g_table[8];
++uintptr_t g_recovery_rip;
++int g_faults;
++
++void FaultHandler(int, siginfo_t*, void* raw_context) {
++  auto* context = static_cast<ucontext_t*>(raw_context);
++  const uintptr_t rip = context->uc_mcontext.gregs[REG_RIP];
++  g_recovery_rip = FindRecoveryCodeForTest(context, rip);
++  g_faults++;
++  if (g_recovery_rip == 0) {
++    signal(SIGSEGV, SIG_DFL);
++    return;
++  }
++  context->uc_mcontext.gregs[REG_RIP] = g_recovery_rip;
++}
++
++class Arm64HeavyInlineLeafFuzz : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    struct sigaction sa = {};
++    sa.sa_sigaction = FaultHandler;
++    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
++    sigemptyset(&sa.sa_mask);
++    ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa_), 0);
++    SetHeavyInlineLeafOverrideForTesting(1);
++    HeavyTbiLazySetEnabledForTest(0);
++  }
++  void TearDown() override {
++    sigaction(SIGSEGV, &old_sa_, nullptr);
++    SetHeavyInlineLeafOverrideForTesting(-1);
++    HeavyTbiLazySetEnabledForTest(-1);
++  }
++
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++  uint32_t Dst() { return 2 + Rnd() % 12; }  // x2..x13: never x0/x1 (bases), x14-x16 (index, counter, table), x30
++  uint32_t VDst() { return 2 + Rnd() % 6; }
++
++  // One random non-faulting instruction that leaves x0, x1, x14-x16 and x30 alone (reads x30 sometimes).
++  uint32_t RandomInsn() {
++    const uint32_t d = Dst(), n = Dst(), m = Dst();
++    switch (Rnd() % 14) {
++      case 0: return 0x91000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // add xd, xn, #imm
++      case 1: return 0x8B000000u | (m << 16) | (n << 5) | d;                // add xd, xn, xm
++      case 2: return 0xCA000000u | (m << 16) | (n << 5) | d;                // eor xd, xn, xm
++      case 3: return 0xD2800000u | ((Rnd() & 0xffff) << 5) | d;             // movz xd, #imm
++      case 4: return 0xB1000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // adds xd, xn, #imm
++      case 5: return 0xEB000000u | (m << 16) | (n << 5) | d;                // subs xd, xn, xm
++      case 6: return 0x9A800000u | (m << 16) | ((Rnd() % 14) << 12) | (n << 5) | d;  // csel xd, xn, xm, cond
++      case 7: return 0xF9400000u | ((Rnd() % 128) << 10) | (1u << 5) | d;  // ldr xd, [x1, #8*k]
++      case 8: return 0xF9000000u | ((Rnd() % 128) << 10) | (1u << 5) | n;  // str xn, [x1, #8*k]
++      case 9: return 0xF8607800u | (14u << 16) | (1u << 5) | d;            // ldr xd, [x1, x14, lsl #3]
++      case 10: return 0x1E602800u | (VDst() << 16) | (VDst() << 5) | VDst();  // fadd dd, dn, dm
++      case 11: return 0xAA1E03E0u | d;                                      // mov xd, x30
++      case 12: return 0x8B1E0000u | (n << 5) | d;                           // add xd, xn, x30
++      default: return 0xFD000000u | ((Rnd() % 128) << 10) | (1u << 5) | VDst();  // str dd, [x1, #8*k]
++    }
++  }
++
++  // The access off x0: faults when x0 is kFaultAddr, else stays in the window.
++  uint32_t BaseAccess() {
++    const uint32_t d = Dst();
++    switch (Rnd() % 4) {
++      case 0: return 0xF9400000u | ((Rnd() % 64) << 10) | d;  // ldr xd, [x0, #8*k]
++      case 1: return 0xF9000000u | ((Rnd() % 64) << 10) | d;  // str xd, [x0, #8*k]
++      case 2: return 0xF8607800u | (14u << 16) | d;           // ldr xd, [x0, x14, lsl #3]
++      default: return 0xFD000000u | ((Rnd() % 64) << 10) | VDst();  // str dd, [x0, #8*k]
++    }
++  }
++
++  // Appends a leaf at code[*n]: optional stack frame, `body` random instructions, the base access at `access_at` (-1: none), RET. Returns
++  // the index of the base access (-1: none).
++  int AppendLeaf(uint32_t* code, int* n, int body, int access_at) {
++    const bool frame = Rnd() % 3 == 0;
++    int access = -1;
++    if (frame) {
++      code[(*n)++] = 0xD10043FFu;              // sub sp, sp, #16
++      code[(*n)++] = 0xF90007E0u | Dst();      // str xn, [sp, #8]
++    }
++    for (int i = 0; i < body; i++) {
++      if (i == access_at) {
++        access = *n;
++        code[(*n)++] = BaseAccess();
++      }
++      code[(*n)++] = RandomInsn();
++    }
++    if (frame) {
++      code[(*n)++] = 0xF94007E0u | Dst();      // ldr xd, [sp, #8]
++      code[(*n)++] = 0x910043FFu;              // add sp, sp, #16
++    }
++    code[(*n)++] = kRet;
++    return access;
++  }
++
++  void RandomState(uint64_t x0) {
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = (Rnd() & 1) ? Rnd64() : Rnd() % 1000;
++    state_.cpu.x[0] = x0;
++    state_.cpu.x[1] = ToGuestAddr(g_mem + kWindow);
++    state_.cpu.x[14] = Rnd() % 64;
++    state_.cpu.x[16] = ToGuestAddr(g_table);
++    state_.cpu.sp = ToGuestAddr(g_mem + kStack);
++    state_.cpu.flags = static_cast<uint16_t>(Rnd() & kFlagsNZCVMask);
++    state_.cpu.emulated_fpsr = 0;
++    for (int i = 0; i < 32; i++) {
++      double lo = static_cast<double>(static_cast<int64_t>(Rnd64() % 2000001) - 1000000) / 7.0;
++      uint64_t hi = Rnd64();
++      memcpy(&state_.cpu.v[i], &lo, 8);
++      memcpy(reinterpret_cast<uint8_t*>(&state_.cpu.v[i]) + 8, &hi, 8);
++    }
++    for (size_t i = 0; i < kScratchBytes; i += 8) {
++      uint64_t v = Rnd64();
++      memcpy(g_seed + i, &v, 8);
++    }
++  }
++
++  std::string Diff(const CPUState& heavy, bool check_nzcv) {
++    char b[160];
++    if (heavy.insn_addr != state_.cpu.insn_addr) {
++      snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
++      return b;
++    }
++    for (int i = 0; i < 31; i++) {
++      if (heavy.x[i] != state_.cpu.x[i]) {
++        snprintf(b, sizeof(b), "x%d HEAVY=%llx INTERP=%llx", i, (unsigned long long)heavy.x[i], (unsigned long long)state_.cpu.x[i]);
++        return b;
++      }
++    }
++    if (heavy.sp != state_.cpu.sp) return "sp";
++    if (check_nzcv && (heavy.flags & kFlagsNZCVMask) != (state_.cpu.flags & kFlagsNZCVMask)) {
++      snprintf(b, sizeof(b), "NZCV HEAVY=%x INTERP=%x", heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask);
++      return b;
++    }
++    for (int i = 0; i < 32; i++) {
++      if (memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
++        snprintf(b, sizeof(b), "v%d", i);
++        return b;
++      }
++    }
++    for (size_t i = 0; i < kScratchBytes; i++) {
++      if (g_heavy_mem[i] != g_mem[i]) {
++        snprintf(b, sizeof(b), "memory[%d]", static_cast<int>(i));
++        return b;
++      }
++    }
++    return "";
++  }
++
++  static std::string Words(const uint32_t* code, int n) {
++    std::string s;
++    char b[16];
++    for (int i = 0; i < n; i++) {
++      snprintf(b, sizeof(b), " %08x", code[i]);
++      s += b;
++    }
++    return s;
++  }
++
++  // Runs code[0, n) heavy (region from code[0], end_pc = code + n) and in the interpreter from state_ and g_seed. The interpreter stops at
++  // code + n, at `fault_pc` when x0 is the fault address there, and (one_iteration) when it comes back to code[0]. *inlined: the heavy
++  // region translated more instructions than `caller` (it went into a callee). Returns false and fills *desc on a divergence.
++  bool Run(const uint32_t* code, int n, int caller, GuestAddr fault_pc, bool one_iteration, bool* inlined, std::string* desc) {
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + 4 * n;
++    state_.cpu.insn_addr = start;
++    const CPUState init = state_.cpu;
++
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++    if (!ok) {
++      *desc = "heavy declined:" + Words(code, n);
++      return false;
++    }
++    (void)stop;
++    *inlined = num > static_cast<size_t>(caller);
++    auto* cache = TranslationCache::GetInstance();
++    cache->InvalidateGuestRange(start, end + 4);
++    HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++    PendingChainSites().clear();
++
++    memcpy(g_mem, g_seed, kScratchBytes);
++    g_recovery_rip = 0;
++    g_faults = 0;
++    cache->SetStop(end);
++    if (fault_pc != end) cache->SetStop(fault_pc);
++    berberis_RunGeneratedCode(&state_, host);
++    if (fault_pc != end) cache->TestingClearStop(fault_pc);
++    cache->TestingClearStop(end);
++    const CPUState heavy = state_.cpu;
++    const int faults = g_faults;
++    memcpy(g_heavy_mem, g_mem, kScratchBytes);
++
++    state_.cpu = init;
++    memcpy(g_mem, g_seed, kScratchBytes);
++    for (int guard = 0; guard < 100000; guard++) {
++      const GuestAddr pc = state_.cpu.insn_addr;
++      if (pc < start || pc >= end) break;
++      if (pc == fault_pc && state_.cpu.x[0] == kFaultAddr) break;
++      if (one_iteration && guard > 0 && pc == start) break;
++      InterpretInsn(&state_);
++    }
++    std::string d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()));
++    const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
++    if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
++    if (d.empty()) return true;
++    *desc = d + " region:" + Words(code, n);
++    return false;
++  }
++
++  // Lays out a caller of `body` random instructions with BLs to one of two leaves, a `b end` after it, then the leaves. In a loop shape
++  // the caller loads x0 from the table each iteration and counts x15 down. The base access sits in leaf 0 (fault_in_leaf) or in the
++  // caller. Returns the number of words; *caller: words up to and including the `b end`; *access: index of the base access.
++  int Build(uint32_t* code, bool loop, bool fault_in_leaf, int* caller, int* access) {
++    const int body = 2 + Rnd() % 10;
++    int calls[8], ncalls = 0;
++    int n = 0;
++    *access = -1;
++    if (loop) code[n++] = kLdrX0Table;
++    const int caller_access = fault_in_leaf ? -1 : static_cast<int>(Rnd() % body);
++    for (int i = 0; i < body; i++) {
++      if (ncalls < 8 && Rnd() % 3 == 0) {
++        calls[ncalls++] = n;
++        code[n++] = 0;  // BL, patched below
++      }
++      if (i == caller_access) {
++        *access = n;
++        code[n++] = BaseAccess();
++      }
++      code[n++] = RandomInsn();
++    }
++    if (ncalls == 0 || (fault_in_leaf && Rnd() % 2 == 0)) {
++      calls[ncalls++] = n;
++      code[n++] = 0;
++    }
++    if (loop) {
++      code[n++] = kSubsX15;
++      code[n] = BNe(n, 0);
++      n++;
++    }
++    const int b_end = n++;
++    *caller = n;
++    int leaf[2];
++    for (int l = 0; l < 2; l++) {
++      leaf[l] = n;
++      const int lbody = 1 + Rnd() % 8;
++      int a = AppendLeaf(code, &n, lbody, (l == 0 && fault_in_leaf) ? static_cast<int>(Rnd() % lbody) : -1);
++      if (a >= 0) *access = a;
++    }
++    for (int c = 0; c < ncalls; c++) {
++      const int to = (fault_in_leaf && c == 0) ? leaf[0] : leaf[Rnd() % 2];
++      code[calls[c]] = Bl(calls[c], to);
++    }
++    code[b_end] = B(b_end, n);
++    return n;
++  }
++
++  void Fuzz(bool loop, int iters) {
++    static uint32_t code[160];
++    int matched = 0, diverged = 0, inlined_runs = 0, faulted = 0;
++    std::string first;
++    for (int it = 0; it < iters; it++) {
++      const bool fault_in_leaf = Rnd() % 4 != 0;
++      int caller, access;
++      const int n = Build(code, loop, fault_in_leaf, &caller, &access);
++      GuestAddr fault_pc = ToGuestAddr(code + n);
++      if (loop) {
++        const uint64_t trips = 1 + Rnd() % 5;
++        const uint64_t fault_trip = Rnd() % 6;  // x15 at the faulting iteration; 0 (or > trips) = no fault
++        for (int i = 0; i < 8; i++) {
++          g_table[i] = (static_cast<uint64_t>(i) == fault_trip) ? kFaultAddr : ToGuestAddr(g_mem + kWindow - 512);
++        }
++        RandomState(0);
++        state_.cpu.x[15] = trips;
++        if (access >= 0 && fault_trip >= 1 && fault_trip <= trips) fault_pc = ToGuestAddr(code + access);
++      } else {
++        const bool fault = access >= 0 && Rnd() % 5 != 0;
++        RandomState(fault ? kFaultAddr : ToGuestAddr(g_mem + kWindow - 512));
++        if (fault) fault_pc = ToGuestAddr(code + access);
++      }
++      std::string desc;
++      bool inlined = false;
++      if (Run(code, n, caller, fault_pc, false, &inlined, &desc)) {
++        matched++;
++        inlined_runs += inlined;
++        faulted += fault_pc != ToGuestAddr(code + n) && state_.cpu.insn_addr == fault_pc;
++      } else if (diverged++ == 0) {
++        first = desc;
++      }
++    }
++    fprintf(stderr, "heavy inline-leaf fuzz (%s): %d compared, %d inlined, %d faulted, %d diverged\n", loop ? "loop" : "straight",
++            matched + diverged, inlined_runs, faulted, diverged);
++    EXPECT_EQ(diverged, 0) << first;
++    EXPECT_GT(inlined_runs, iters * 3 / 4);
++    EXPECT_GT(faulted, iters / 4);
++  }
++
++  ThreadState state_{};
++  uint64_t seed_ = 0x1eaf'ca11'0004ULL;
++  struct sigaction old_sa_ = {};
++};
++
++TEST_F(Arm64HeavyInlineLeafFuzz, Straight) {
++  Fuzz(false, 3000);
++}
++
++TEST_F(Arm64HeavyInlineLeafFuzz, Loop) {
++  Fuzz(true, 3000);
++}
++
++// A pending signal: the loop's back edge leaves the region at the loop head after one iteration (calls inlined), with the state the
++// interpreter has after one iteration.
++TEST_F(Arm64HeavyInlineLeafFuzz, PendingSignalAtBackEdge) {
++  static uint32_t code[160];
++  int compared = 0;
++  for (int it = 0; it < 300; it++) {
++    int caller, access;
++    const int n = Build(code, true, true, &caller, &access);
++    for (int i = 0; i < 8; i++) g_table[i] = ToGuestAddr(g_mem + kWindow - 512);
++    RandomState(0);
++    state_.cpu.x[15] = 3;
++    state_.pending_signals_status = kPendingSignalsPresent;
++    std::string desc;
++    bool inlined = false;
++    const bool same = Run(code, n, caller, ToGuestAddr(code + n), true, &inlined, &desc);
++    state_.pending_signals_status = kPendingSignalsDisabled;
++    ASSERT_TRUE(same) << desc;
++    EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code));
++    compared += inlined;
++  }
++  EXPECT_GT(compared, 200);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 30ae2ff9..9520f330 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -148,14 +148,20 @@ size_t HeavyLastArenaBytes() {
+ // Any instruction the frontend does not lower makes it bail (success_ = false),
+ // so the loop stops and the caller falls back to the lite translator /
+ // interpreter for that region.
+-std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+-                                                        MachineCode* machine_code,
+-                                                        const HeavyOptimizeParams& params,
+-                                                        bool* out_has_in_region_backedge) {
++// apklayer patch (r4-calls): one translation attempt; inline_leaf enables leaf-call inlining. *retry is set (nothing generated) when the frontend
++// bailed inside an inlined callee: the caller translates again without inlining, so a callee the heavy tier cannot translate never costs it the
++// region.
++static std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegionOnce(GuestAddr pc,
++                                                                   MachineCode* machine_code,
++                                                                   const HeavyOptimizeParams& params,
++                                                                   bool* out_has_in_region_backedge,
++                                                                   bool inline_leaf,
++                                                                   bool* retry) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+   HeavyOptimizerFrontend frontend(&machine_ir, pc);
+   frontend.set_shadow_calls(params.shadow_calls);  // apklayer patch (heavyshadow)
++  frontend.set_inline_leaf(inline_leaf, params.inline_end_pc);  // apklayer patch (r4-calls)
+   frontend.set_region_end_pc(params.end_pc);  // apklayer patch (heavy atomics)
+   frontend.set_nzcv_dead(HeavyNzcvDeadEnabled() && params.end_pc != GetGuestAddrRangeEnd());  // apklayer patch (heavy nzcv-dead)
+   SemanticsPlayer sem_player(&frontend);
+@@ -164,7 +170,12 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+ 
+   std::optional<heavy_phase::Scope> frontend_phase(std::in_place, heavy_phase::kFrontend);  // apklayer patch (heavycost)
+   while (number_of_instructions != params.max_number_of_instructions &&
+-         frontend.GetInsnAddr() < params.end_pc && !frontend.IsRegionEndReached()) {
++         (frontend.GetInsnAddr() < params.end_pc || frontend.InsideInlinedCallee()) && !frontend.IsRegionEndReached()) {
++    // apklayer patch (r4-calls): a stop ends the region (the exit to it returns from ExecuteGuest).
++    if (params.stop_at != nullptr && frontend.GetInsnAddr() != pc && !frontend.InsideInlinedCallee() &&
++        params.stop_at(frontend.GetInsnAddr())) {
++      break;
++    }
+     frontend.StartInsn();
+     if (unsigned deny = HeavyDenyMask();
+         deny != 0 && (InsnGroup(*ToHostAddr<const uint32_t>(frontend.GetInsnAddr())) & deny) != 0) {
+@@ -180,9 +191,17 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     number_of_instructions++;
+   }
+ 
++  if (!frontend.success() && frontend.bailed_inside_inline()) {  // apklayer patch (r4-calls)
++    *retry = true;
++    return {pc, false, 0};
++  }
+   auto stop_pc = frontend.GetInsnAddr();
+   frontend.Finalize(stop_pc);
+   g_last_nzcv_scan_hi = frontend.nzcv_scan_hi();  // apklayer patch (heavy nzcv-dead)
++  // apklayer patch (r4-calls): the guest range of the region covers every inlined callee (the reported stop pc; the lite tier's InlineCoverEnd).
++  // The region itself still ends at the pc Finalize got; a discarded bail reports that pc (its caller reads the bail word there).
++  const GuestAddr bail_pc = stop_pc;
++  stop_pc = std::max(stop_pc, frontend.inline_cover_end());
+ 
+   if (IsConfigFlagSet(kVerboseTranslation) || IsConfigFlagSet(kPrintTranslatedAddrs)) {
+     // Trace only after all the potential failure points.
+@@ -198,7 +217,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     // apklayer patch (heavycost): the caller discards a bailed region without a loop prefix: no passes, no register allocation, no emit.
+     DumpHeavyRegion(pc, number_of_instructions);  // apklayer patch (diagnostic, 0081)
+     g_last_arena_bytes = arena.mapped_bytes();  // apklayer patch (r4-compile-ir)
+-    return {stop_pc, false, number_of_instructions};
++    return {bail_pc, false, number_of_instructions};
+   }
+   x86_64::GenCodeParams gen_params;  // apklayer patch (heavycost)
+   if (params.no_ir_check) gen_params.cheap = 1;
+@@ -212,4 +231,19 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   return {stop_pc, frontend.success(), number_of_instructions};
+ }
+ 
++std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
++                                                        MachineCode* machine_code,
++                                                        const HeavyOptimizeParams& params,
++                                                        bool* out_has_in_region_backedge) {
++  // apklayer patch (r4-calls): leaf-call inlining only with a real end_pc bound (the callee scan reads guest words up to it).
++  const bool inline_leaf = HeavyInlineLeafEnabled() && params.end_pc != GetGuestAddrRangeEnd();
++  bool retry = false;
++  auto result = HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, inline_leaf, &retry);
++  if (retry) {
++    retry = false;
++    result = HeavyOptimizeRegionOnce(pc, machine_code, params, out_has_in_region_backedge, false, &retry);
++  }
++  return result;
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index a84a02f1..24081736 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -27,6 +27,11 @@
+ 
+ namespace berberis {
+ 
++// apklayer patch (r4-calls): leaf-call inlining in the heavy tier (frontend.h, kHeavyInlineMaxInsns). ON unless BERBERIS_HEAVY_INLINE_LEAF=off
++// (property berberis.heavy_inline_leaf=off). SetHeavyInlineLeafOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyInlineLeafEnabled();
++void SetHeavyInlineLeafOverrideForTesting(int value);
++
+ struct HeavyOptimizeParams {
+   // Regions longer than ~200 insns are rare and the LivenessAnalyzer's memory
+   // use grows with region length, so cap region size like the riscv64 tier.
+@@ -43,6 +48,12 @@ struct HeavyOptimizeParams {
+   uint8_t cheap_level = 2;
+   // apklayer patch (heavycost): GenCodeParams::cheap = 1 for every region (no CheckMachineIR; BERBERIS_HEAVY_IR_CHECK=off).
+   bool no_ir_check = false;
++  // apklayer patch (r4-calls): leaf-call inlining (BERBERIS_HEAVY_INLINE_LEAF): a callee body may extend up to this pc when end_pc is clamped at
++  // the next function entry (0 = end_pc), as the lite tier's inline_end_pc (0166).
++  GuestAddr inline_end_pc = 0;
++  // apklayer patch (r4-calls): when set, a pc after the start for which it returns true ends the region (an exit to it): the translation-cache
++  // stops (ExecuteGuest returns there) must not be translated through once a region captures a loop across calls.
++  bool (*stop_at)(GuestAddr pc) = nullptr;
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index baad5268..85a8da42 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -468,7 +468,12 @@ static HeavyOptimizeParams MakeHeavyParams(GuestAddr pc) {
+     return {static_cast<size_t>(n), static_cast<uint8_t>(level == 1 ? 1 : 2)};
+   }();
+   HeavyOptimizeParams params;
+-  params.end_pc = FuncMapClampEnd(pc, pc + GetExecutableRegionSize(pc));  // apklayer patch (0166)
++  const GuestAddr exec_end = pc + GetExecutableRegionSize(pc);
++  params.end_pc = FuncMapClampEnd(pc, exec_end);  // apklayer patch (0166)
++  if (HeavyInlineLeafEnabled()) {  // apklayer patch (r4-calls): an inlined leaf callee may lie past the function end; stops end the region
++    if (params.end_pc < exec_end) params.inline_end_pc = exec_end;
++    params.stop_at = [](GuestAddr stop_pc) { return TranslationCache::GetInstance()->GetHostCode(stop_pc) == kEntryStop; };
++  }
+   params.skip_codegen_on_bail = skip_codegen;
+   params.no_ir_check = no_ir_check;
+   params.cheap_above_insns = big.first;
+-- 
+2.34.1
+

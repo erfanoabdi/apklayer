@@ -1,0 +1,472 @@
+From deca321a491c3adbc61d6f396961b794f5e9aca5 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 19:51:00 +0000
+Subject: [PATCH 376/423] perf: heavy region formation follows a forward B
+
+The heavy frontend decodes a region linearly and ended it at every
+unconditional branch whose next instruction no earlier branch of the
+region targets. Over the libicui18n .text corpus (5692 regions from
+function starts) that is the stop of 1109 regions; at loop heads (targets
+of backward branches) 772 of 5750 regions stop there without closing their
+loop. The region then pays an exit (context store, chain) where the B
+jumps, and a loop entered through a B to its condition, or with a block
+laid out before its latch, runs as several regions per iteration (the lite
+tier follows such a B since 0113).
+
+A forward B (not BL, not a host call) to a target at most N instructions
+ahead and below the region end now keeps the region going: the decoder
+goes on through the skipped instructions to the target, which ResolveJumps
+links like any in-region branch, and whatever a later backward branch
+reaches in the stretch joins the region. Blocks the entry cannot reach are
+dropped after ResolveJumps (RemoveUnreachableBlocks, new; has_in_region_
+backedge is recounted from the back-edges left). An unsupported
+instruction inside the stretch exits to its own pc instead of failing the
+region (it is unreachable or an exit like any bail).
+
+Switch: BERBERIS_HEAVY_FOLLOW_B=off|on|<N> (berberis.heavy_follow_b),
+on = 64 instructions; off = the old formation. New file
+frontend_follow.cc; tests heavy_follow_b_tests.cc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 894a00f9a9fadf48ec31fa4a2763aecabbd143c4)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   2 +
+ .../heavy_optimizer/arm64/frontend.cc         |  20 ++-
+ .../heavy_optimizer/arm64/frontend.h          |  31 +++-
+ .../heavy_optimizer/arm64/frontend_follow.cc  | 112 ++++++++++++++
+ .../arm64/heavy_follow_b_tests.cc             | 140 ++++++++++++++++++
+ .../arm64/heavy_optimize_region.cc            |   3 +-
+ 6 files changed, 305 insertions(+), 3 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_follow_b_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index d2125aa9..8eb1d112 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -69,6 +69,7 @@ cc_library_static {
+         "frontend_llsc.cc",  // apklayer patch (heavy atomics)
+         "frontend_neon_exact.cc",  // apklayer patch (r4-neon)
+         "frontend_jump_table.cc",  // apklayer patch (r4-indirect)
++        "frontend_follow.cc",  // apklayer patch (r4-region-form)
+         "heavy_optimize_region.cc",
+     ],
+ }
+@@ -106,6 +107,7 @@ cc_test_library {
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+         "heavy_nzcv_loop_tests.cc",  // apklayer patch (r4-nzcv-loop)
+         "heavy_jump_table_tests.cc",  // apklayer patch (r4-indirect)
++        "heavy_follow_b_tests.cc",  // apklayer patch (r4-region-form)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+         "heavy_memory_differential_fuzz_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 58369093..81ec9d65 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -326,6 +326,9 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
+     return;
+   }
+   GenJump(target, is_bl ? GetInsnAddr() + 4 : 0);
++  if (!is_bl_insn) {
++    NoteFollowTarget(target);  // apklayer patch (r4-region-form)
++  }
+ }
+ 
+ // apklayer patch (r4-calls): leaf-call inlining, see HeavyInlineLeafEnabled. The callee scan is the lite tier's (LiteTranslator::
+@@ -3225,7 +3228,15 @@ void HeavyOptimizerFrontend::Undefined(BailReason reason) {
+   // (e.g. a pre/post-index access calls AddImm then Load/Store). If more than one
+   // bails, only the first may append the region-exit terminator — a second exit
+   // in the same basic block would make it fail CheckMachineIR.
+-  if (!success_) {
++  if (!success()) {  // apklayer patch (r4-region-form): also after a gap bail of this instruction
++    return;
++  }
++  // apklayer patch (r4-region-form): inside a followed B's stretch the instruction may be unreachable (then its block goes in
++  // RemoveUnreachableBlocks); if reached, it leaves the region at its own pc like a bail. A plain exit: ResolveJumps never links it.
++  if (GetInsnAddr() < follow_until_) {
++    gap_bail_ = true;
++    ExitGeneratedCode(GetInsnAddr());
++    is_uncond_branch_ = true;
+     return;
+   }
+   success_ = false;
+@@ -3251,6 +3262,9 @@ bool HeavyOptimizerFrontend::IsRegionEndReached() const {
+   if (!is_uncond_branch_) {
+     return false;
+   }
++  if (GetInsnAddr() < follow_until_) {
++    return false;  // apklayer patch (r4-region-form): decode on to the followed B's target
++  }
+ 
+   auto map_it = branch_targets_.find(GetInsnAddr());
+   // If this instruction following an unconditional branch isn't reachable by
+@@ -3361,6 +3375,7 @@ void HeavyOptimizerFrontend::ReplaceJumpWithBranch(MachineBasicBlock* bb,
+ 
+     builder_.StartBasicBlock(exit_bb);
+     ExitGeneratedCode(target);
++    backedge_exits_.push_back(exit_bb);  // apklayer patch (r4-region-form)
+ 
+     ir->AddEdge(bb, exit_bb);
+     ir->AddEdge(bb, target_bb);
+@@ -3436,6 +3451,9 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+   }
+ 
+   ResolveJumps();
++  if (follow_until_ != 0) {
++    RemoveUnreachableBlocks();  // apklayer patch (r4-region-form)
++  }
+ 
+   // apklayer patch (heavy-cold-layout): a B.cond/CBZ/TBZ whose target lies outside the region leaves a block that only exits; mark it
+   // cold so MoveColdBlocksToEnd lays it out after the hot body and the not-taken path falls through. Only forward direct exits
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 6d153aa0..eed845c9 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -218,6 +218,14 @@ size_t FindJumpTableTargets(GuestAddr br_pc, GuestAddr window_lo, GuestAddr* out
+ // Far callees (outside that range, the case of almost every il2cpp leaf call): HeavyInlineFarEnabled, heavy_optimize_region.h.
+ inline constexpr uint32_t kHeavyInlineMaxInsns = 24;  // lite_inline_max_insns' default
+ inline constexpr GuestAddr kHeavyInlineMaxSpan = 16384;  // lite_inline_max_span
++// apklayer patch (r4-region-form): a forward B whose target lies at most N instructions ahead and below the region end does not end the
++// region: the frontend decodes on through the instructions it skips, so the target and whatever a later backward branch reaches in between
++// (the body of a loop entered by a B to its condition, a block placed before its latch) join the region. Blocks the entry cannot reach
++// are dropped after ResolveJumps; an unsupported instruction in such a stretch exits to itself instead of failing the region
++// (frontend_follow.cc). BERBERIS_HEAVY_FOLLOW_B=off|on|<N> (property berberis.heavy_follow_b); on = 64; off = a B ends the region (old).
++// HeavyFollowBGap: N, 0 = off. SetHeavyFollowBOverrideForTesting: -1 = setting, else N (0 = off).
++[[nodiscard]] uint32_t HeavyFollowBGap();
++void SetHeavyFollowBOverrideForTesting(int value);
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -332,7 +340,18 @@ class HeavyOptimizerFrontend {
+     return std::get<0>(Gen<x86_64::MovlRegReg>(value));
+   }
+ 
+-  [[nodiscard]] bool success() const { return success_; }
++  // apklayer patch (r4-region-form): a bail inside a followed B's stretch (gap_bail_) is inert like a region bail for the rest of that
++  // instruction; the region driver clears it with TakeGapBail and goes on.
++  [[nodiscard]] bool success() const { return success_ && !gap_bail_; }
++  // apklayer patch (r4-region-form): HeavyFollowBGap for this region (0 = never follow), set by HeavyOptimizeRegion.
++  void set_follow_gap(uint32_t insns) { follow_gap_ = insns; }
++  // apklayer patch (r4-region-form): true (and cleared) when the instruction just decoded bailed inside a followed stretch: it exits to
++  // itself and the region goes on.
++  bool TakeGapBail() {
++    const bool was = gap_bail_;
++    gap_bail_ = false;
++    return was;
++  }
+ 
+   void Undefined(BailReason reason = BailReason::kUnimplemented);
+   void Nop() {}
+@@ -1404,6 +1423,9 @@ class HeavyOptimizerFrontend {
+   bool TryEmitFusedLlsc(const Decoder::LoadStoreExclusiveArgs& args, Register base);
+ 
+   void ResolveJumps();
++  // apklayer patch (r4-region-form): a followed B's target (Branch), and the blocks the region entry cannot reach (Finalize).
++  void NoteFollowTarget(GuestAddr target);
++  void RemoveUnreachableBlocks();
+   void ReplaceJumpWithBranch(MachineBasicBlock* bb, MachineBasicBlock* target_bb);
+   void UpdateBranchTargetsAfterSplit(GuestAddr addr,
+                                      const MachineBasicBlock* old_bb,
+@@ -1449,6 +1471,13 @@ class HeavyOptimizerFrontend {
+   GuestAddr nzcv_scan_hi_ = 0;  // apklayer patch (heavy nzcv-dead), see nzcv_scan_hi
+   bool nzcv_dead_ = false;  // apklayer patch (heavy nzcv-dead), see set_nzcv_dead
+   const MachineInsn* exit_to_jump_ = nullptr;  // apklayer patch (heavybailchain): the GenExitTo jump, skipped by ResolveJumps
++  // apklayer patch (r4-region-form): see HeavyFollowBGap. follow_until_ is the highest followed target: below it no unconditional
++  // branch ends the region. backedge_exits_ are the pending-signal exit blocks of the in-region back-edges (RemoveUnreachableBlocks
++  // recounts has_in_region_backedge_ from the ones left).
++  uint32_t follow_gap_ = 0;
++  GuestAddr follow_until_ = 0;
++  bool gap_bail_ = false;
++  std::vector<const MachineBasicBlock*> backedge_exits_;
+   // The last few virtual registers known to hold SP or SP plus a small immediate (apklayer patch 0095, see ApplyTbiUnlessSp). Virtual
+   // register numbers are unique in a region, a stale entry only costs a missed or never-wrong skip of the mask.
+   static constexpr unsigned kSpRegs = 4;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
+new file mode 100644
+index 00000000..c110ef33
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_follow.cc
+@@ -0,0 +1,112 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-region-form): region formation past a forward B (see HeavyFollowBGap in frontend.h).
++//
++// The heavy frontend decodes a region linearly and ended it at every unconditional branch whose next instruction no earlier branch of
++// the region targets. Over the libicui18n .text that was the stop of 1109 of 5692 regions (after BL: 3518, owned by the call work), and
++// the region then pays an exit (context store, chain or dispatch) where the B jumps. A forward B now lets the decoder go on through the
++// instructions it skips to its target, which ResolveJumps links like any in-region branch. Whatever in the skipped stretch a later
++// backward branch reaches joins the region too: a loop entered through a B to its condition, a block laid out before the latch it
++// jumps back to. The rest of the stretch is unreachable from the entry; RemoveUnreachableBlocks drops it before the backend runs.
++
++#include "frontend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/base/config.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kDefaultFollowGap = 64;
++std::atomic<int> g_heavy_follow_b_override{-1};
++
++}  // namespace
++
++uint32_t HeavyFollowBGap() {
++  const int override_value = g_heavy_follow_b_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return static_cast<uint32_t>(override_value);
++  static const uint32_t gap = [] {
++    ConfigStr config("BERBERIS_HEAVY_FOLLOW_B", "berberis.heavy_follow_b");
++    const char* v = config.get();
++    if (v == nullptr || *v == '\0' || strcmp(v, "on") == 0) return kDefaultFollowGap;
++    if (strcmp(v, "off") == 0) return uint32_t{0};
++    char* end = nullptr;
++    const unsigned long n = strtoul(v, &end, 10);
++    return (end != v && n <= 4096) ? static_cast<uint32_t>(n) : kDefaultFollowGap;
++  }();
++  return gap;
++}
++
++void SetHeavyFollowBOverrideForTesting(int value) {
++  g_heavy_follow_b_override.store(value, std::memory_order_relaxed);
++}
++
++// A forward B (not BL) to a target at most follow_gap_ instructions ahead and below the region end: no unconditional branch ends the
++// region before the decoder reaches that target (IsRegionEndReached).
++void HeavyOptimizerFrontend::NoteFollowTarget(GuestAddr target) {
++  const GuestAddr pc = GetInsnAddr();
++  if (follow_gap_ == 0 || region_end_pc_ == 0 || target <= pc || target >= region_end_pc_ ||
++      target - pc > GuestAddr{follow_gap_} * 4) {
++    return;
++  }
++  follow_until_ = std::max(follow_until_, target);
++}
++
++// Called after ResolveJumps when a B was followed: blocks without a path from the region entry (the skipped instructions no in-region
++// branch reaches, and the blocks only they lead to) leave the block list, their edges leave the in-edge lists of their successors, and
++// has_in_region_backedge_ counts only the back-edges that are left. Every block a jump, branch or recovery point uses is a successor
++// through an edge (AddEdge), so nothing reachable refers to a removed block.
++void HeavyOptimizerFrontend::RemoveUnreachableBlocks() {
++  auto* ir = builder_.ir();
++  std::vector<bool> reached(ir->NumBasicBlocks(), false);
++  std::vector<MachineBasicBlock*> work;
++  MachineBasicBlock* entry = ir->bb_list().front();
++  reached[entry->id()] = true;
++  work.push_back(entry);
++  while (!work.empty()) {
++    MachineBasicBlock* bb = work.back();
++    work.pop_back();
++    for (auto* edge : bb->out_edges()) {
++      MachineBasicBlock* dst = edge->dst();
++      if (!reached[dst->id()]) {
++        reached[dst->id()] = true;
++        work.push_back(dst);
++      }
++    }
++  }
++  for (auto* bb : ir->bb_list()) {
++    if (reached[bb->id()]) {
++      continue;
++    }
++    for (auto* edge : bb->out_edges()) {
++      auto& in = edge->dst()->in_edges();
++      in.erase(std::remove(in.begin(), in.end(), edge), in.end());
++    }
++  }
++  ir->bb_list().remove_if([&reached](MachineBasicBlock* bb) { return !reached[bb->id()]; });
++  has_in_region_backedge_ = std::any_of(backedge_exits_.begin(), backedge_exits_.end(),
++                                        [&reached](const MachineBasicBlock* bb) { return reached[bb->id()]; });
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_follow_b_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_follow_b_tests.cc
+new file mode 100644
+index 00000000..021a08a5
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_follow_b_tests.cc
+@@ -0,0 +1,140 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-region-form): a forward B no longer ends a heavy region (HeavyFollowBGap): the skipped instructions are decoded, a
++// loop entered through a B to its condition becomes an in-region loop, unreachable skipped code (also a loop, also an unsupported
++// instruction) is dropped, and with the switch off or the target beyond the gap the region ends at the B as before.
++
++#include "gtest/gtest.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kMovzX0_0 = 0xd2800000;     // movz x0, #0
++constexpr uint32_t kAddX0X0Imm1 = 0x91000400;  // add x0, x0, #1
++constexpr uint32_t kAddX2X2Imm1 = 0x91000442;  // add x2, x2, #1
++constexpr uint32_t kCmpX0X2 = 0xeb02001f;      // cmp x0, x2
++constexpr uint32_t kBltByM8 = 0x54ffffcb;      // b.lt .-8
++constexpr uint32_t kBBy8 = 0x14000002;         // b .+8
++constexpr uint32_t kBBy12 = 0x14000003;        // b .+12
++constexpr uint32_t kBBy16 = 0x14000004;        // b .+16
++constexpr uint32_t kUdf = 0x00000000;          // udf #0: the heavy frontend bails on it
++
++class ScopedFollowB {
++ public:
++  explicit ScopedFollowB(int value) { SetHeavyFollowBOverrideForTesting(value); }
++  ~ScopedFollowB() { SetHeavyFollowBOverrideForTesting(-1); }
++};
++
++struct Formed {
++  GuestAddr stop;
++  bool ok;
++  bool backedge;
++};
++
++template <size_t N>
++Formed Form(const uint32_t (&code)[N], int follow, MachineCode* machine_code) {
++  ScopedFollowB scoped(follow);
++  const GuestAddr start = ToGuestAddr(code);
++  bool backedge = false;
++  auto [stop, ok, n] = HeavyOptimizeRegion(start, machine_code, HeavyOptimizeParams{.end_pc = start + N * 4}, &backedge);
++  (void)n;
++  return {stop, ok, backedge};
++}
++
++// Forms the region with the follow switch on, runs it from x0 = 0x77, x2 = 5 to its end, returns x0 and x2.
++template <size_t N>
++std::pair<uint64_t, uint64_t> FormAndRun(const uint32_t (&code)[N], bool expect_backedge) {
++  MachineCode machine_code;
++  Formed formed = Form(code, 64, &machine_code);
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end_pc = start + N * 4;
++  EXPECT_TRUE(formed.ok);
++  EXPECT_EQ(formed.stop, end_pc);
++  EXPECT_EQ(formed.backedge, expect_backedge);
++  ThreadState state{};
++  state.cpu.x[0] = 0x77;
++  state.cpu.x[2] = 5;
++  state.cpu.insn_addr = start;
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end_pc + 4);
++  ScopedExecRegion exec(&machine_code);
++  TestingRunGeneratedCode(&state, exec.get(), end_pc);
++  EXPECT_EQ(state.cpu.insn_addr, end_pc);
++  return {state.cpu.x[0], state.cpu.x[2]};
++}
++
++// A B over an unsupported instruction: with the switch on the region goes on to the target (the UDF is unreachable: no bail); off, it
++// ends at the B.
++TEST(Arm64HeavyFollowB, SkipsUnreachableBail) {
++  static const uint32_t code[] = {kMovzX0_0, kBBy12, kUdf, kAddX0X0Imm1, kAddX2X2Imm1};
++  auto [x0, x2] = FormAndRun(code, false);
++  EXPECT_EQ(x0, 0u);
++  EXPECT_EQ(x2, 6u);
++  MachineCode machine_code;
++  Formed off = Form(code, 0, &machine_code);
++  EXPECT_TRUE(off.ok);
++  EXPECT_EQ(off.stop, ToGuestAddr(code) + 8);
++}
++
++// A loop entered through a B to its condition: the body before the condition is reached by the back-edge, so the loop is in the region.
++TEST(Arm64HeavyFollowB, RotatedLoopIsInRegion) {
++  static const uint32_t code[] = {kMovzX0_0, kBBy8, kAddX0X0Imm1, kCmpX0X2, kBltByM8};
++  auto [x0, x2] = FormAndRun(code, true);
++  EXPECT_EQ(x0, 5u);
++  EXPECT_EQ(x2, 5u);
++  MachineCode machine_code;
++  Formed off = Form(code, 0, &machine_code);
++  EXPECT_TRUE(off.ok);
++  EXPECT_EQ(off.stop, ToGuestAddr(code) + 8);
++  EXPECT_FALSE(off.backedge);
++}
++
++// A loop entirely inside the skipped stretch is unreachable: its blocks are dropped and it does not count as an in-region back-edge.
++TEST(Arm64HeavyFollowB, SkippedLoopIsDropped) {
++  static const uint32_t code[] = {kMovzX0_0, kBBy16, kAddX0X0Imm1, kCmpX0X2, kBltByM8, kAddX2X2Imm1};
++  auto [x0, x2] = FormAndRun(code, false);
++  EXPECT_EQ(x0, 0u);
++  EXPECT_EQ(x2, 6u);
++}
++
++// A target further ahead than the gap ends the region at the B.
++TEST(Arm64HeavyFollowB, TargetBeyondGapEndsRegion) {
++  static const uint32_t code[] = {kMovzX0_0, kBBy8, kAddX0X0Imm1, kCmpX0X2, kBltByM8};
++  MachineCode machine_code;
++  Formed formed = Form(code, 1, &machine_code);
++  EXPECT_TRUE(formed.ok);
++  EXPECT_EQ(formed.stop, ToGuestAddr(code) + 8);
++  EXPECT_FALSE(formed.backedge);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 9e73cd77..7405d5eb 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -168,6 +168,7 @@ static std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegionOnce(GuestAddr pc,
+   frontend.set_inline_far(inline_far, params.far_callee_ok);  // apklayer patch (r4-calls, inline far)
+   frontend.set_region_end_pc(params.end_pc);  // apklayer patch (heavy atomics)
+   frontend.set_nzcv_dead(HeavyNzcvDeadEnabled() && params.end_pc != GetGuestAddrRangeEnd());  // apklayer patch (heavy nzcv-dead)
++  frontend.set_follow_gap(params.end_pc != GetGuestAddrRangeEnd() ? HeavyFollowBGap() : 0);  // apklayer patch (r4-region-form)
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+@@ -187,7 +188,7 @@ static std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegionOnce(GuestAddr pc,
+       break;
+     }
+     auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
+-    if (!frontend.success()) {
++    if (!frontend.success() && !frontend.TakeGapBail()) {  // apklayer patch (r4-region-form): a gap bail exits to itself, go on
+       // Do not increment the insn counter if we could not generate the instruction.
+       break;
+     }
+-- 
+2.34.1
+

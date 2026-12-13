@@ -1,0 +1,1082 @@
+From e14142f59611be080f6c9989feac3318fdf30070 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesley@localhost>
+Date: Sat, 12 Dec 2026 22:42:48 +0000
+Subject: [PATCH 362/423] perf: heavy NEON: FRECPS/FRSQRTS, FRECPE/FRSQRTE,
+ UCVTF, FMAXP/FMINP, FMLS (vector) without a bail
+
+A census of the SIMD words of Endfield's libunity.so and lib_burst_generated.so (217581 distinct words, each as
+a one-instruction region through HeavyCostCalibration.Corpus on the round-3 binary) found the heavy tier bails on
+these, while lite translates them exactly (static uses in those libraries): FRECPS 2642, FRSQRTS 1474, FRSQRTE 680,
+FRECPE 836, UCVTF.v 307, FMINP/FMAXP .2S 208, FMLS.v 67 (the Burst library alone: FMLS 20). A bail ends the heavy
+region at the instruction and the region starting there can never be heavy, so each Newton-Raphson normalise or
+divide of Unity's math went to the lite tier.
+
+New file frontend_neon_exact.cc ports the lite recipes op for op into heavy MachineIR: EmitArmFpStepFused
+(FRECPS/FRSQRTS vector and scalar, Arm NaN choice of (-a, b), 0*inf -> 2.0/1.5, the FRSQRTS overflow fix),
+EmitFpEstimate32 (FRECPE/FRSQRTE FP32 vector, the architectural 8-bit estimate by table), EmitArmFpFmls
+(straight line, no fast branch), the result of EmitArmFpMinMax for FMAXP/FMINP (plain min/max with the +-0 tie,
+NaN lanes take FPProcessNaNs quieted), and UCVTF's hi16*65536+lo16 (0036).
+
+Switches: BERBERIS_HEAVY_NEON_RECIP=off (berberis.heavy_neon_recip) bails again on FRECPS/FRSQRTS/FRECPE/
+FRSQRTE; BERBERIS_HEAVY_NEON_OPS=off (berberis.heavy_neon_ops) on UCVTF/FMAXP/FMINP/FMLS.
+Tests: heavy_neon_exact_tests.cc (heavy vs interpreter with specials: +-0, +-inf, qNaN/sNaN, denormals,
+exponent edges of the estimate, UCVTF rounding ties; a loop holding all forms; switches off decline).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ecd8e8daf1a2da7efc54a4167a9ebab2f687dbf3)
+---
+ .../heavy_optimizer/arm64/Android.bp          |   2 +
+ .../heavy_optimizer/arm64/frontend.cc         | 102 +++-
+ .../heavy_optimizer/arm64/frontend.h          |  20 +
+ .../arm64/frontend_neon_exact.cc              | 512 ++++++++++++++++++
+ .../arm64/heavy_neon_exact_tests.cc           | 306 +++++++++++
+ 5 files changed, 934 insertions(+), 8 deletions(-)
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
+ create mode 100644 cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 6b7ad5ea..4b61f3ea 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -67,6 +67,7 @@ cc_library_static {
+     srcs: [
+         "frontend.cc",
+         "frontend_llsc.cc",  // apklayer patch (heavy atomics)
++        "frontend_neon_exact.cc",  // apklayer patch (r4-neon)
+         "heavy_optimize_region.cc",
+     ],
+ }
+@@ -98,6 +99,7 @@ cc_test_library {
+         "heavy_fp_tests.cc",  // apklayer patch (r4-fp)
+         "heavy_fault_differential_fuzz_tests.cc",  // apklayer patch (0329)
+         "heavy_llsc_tests.cc",  // apklayer patch (heavy atomics)
++        "heavy_neon_exact_tests.cc",  // apklayer patch (r4-neon)
+         "heavy_nzcv_dead_tests.cc",  // apklayer patch (heavy nzcv-dead)
+         "heavy_stlr_lazy_tests.cc",  // apklayer patch (0304)
+         "heavy_yield_pause_tests.cc",  // apklayer patch (r14 yieldpause)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index ed97490e..00a2c13a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7705,6 +7705,35 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kFminpV ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kFminnmpV) {
++    // apklayer patch (r4-neon): FP32 / FP64 FMAXP / FMINP (not the NM forms) as lite r13 neonfp: the even and the odd elements of Vn:Vm,
++    // then FMAX / FMIN with the Arm NaN choice (EmitArmFpMaxMinPacked), the even element first. BERBERIS_HEAVY_NEON_OPS=off: bail.
++    if (!args.is_fp16 && HeavyNeonOpsEnabled() &&
++        (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV ||
++         args.opcode == Decoder::AdvSimdThreeSameOpcode::kFminpV) &&
++        !((args.size & 1) && !args.q)) {
++      const bool dbl = (args.size & 1);
++      FpRegister xe = AllocTempSimdReg();
++      FpRegister xm = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(xe.machine_reg(), vn_off);
++      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
++      FpRegister xo = AllocTempSimdReg();
++      if (dbl) {
++        GenRaw<x86_64::MovdqaXRegXReg>(xo.machine_reg(), xe.machine_reg());
++        GenRaw<x86_64::PunpckhqdqXRegXReg>(xo.machine_reg(), xm.machine_reg());  // {n1, m1}
++        GenRaw<x86_64::PunpcklqdqXRegXReg>(xe.machine_reg(), xm.machine_reg());  // {n0, m0}
++      } else if (args.q) {
++        GenRaw<x86_64::MovdqaXRegXReg>(xo.machine_reg(), xe.machine_reg());
++        GenRaw<x86_64::ShufpsXRegXRegImm>(xo.machine_reg(), xm.machine_reg(), static_cast<int8_t>(0xDD));  // {n1, n3, m1, m3}
++        GenRaw<x86_64::ShufpsXRegXRegImm>(xe.machine_reg(), xm.machine_reg(), static_cast<int8_t>(0x88));  // {n0, n2, m0, m2}
++      } else {
++        GenRaw<x86_64::PunpcklqdqXRegXReg>(xe.machine_reg(), xm.machine_reg());                           // {n0, n1, m0, m1}
++        GenRaw<x86_64::PshufdXRegXRegImm>(xo.machine_reg(), xe.machine_reg(), static_cast<int8_t>(0xDD));  // {n1, m1, n1, m1}
++        GenRaw<x86_64::PshufdXRegXRegImm>(xe.machine_reg(), xe.machine_reg(), static_cast<int8_t>(0x88));  // {n0, m0, n0, m0}
++      }
++      FpRegister res = EmitArmFpMaxMinPacked(xe, xo, args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV, dbl);
++      SetVRegFull(args.rd, res, args.q);
++      return;
++    }
+     if (!args.is_fp16 || !host_platform::kHasF16C) {
+       UndefinedReturningVoid();
+       return;
+@@ -7761,7 +7790,22 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
+   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlaV ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV) {
+     // apklayer patch (0041): FMLS: Arm negates a NaN operand before the fused multiply-add; the interpreter has that (interpreter/arm64/arm_nan.h).
+-    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV) { UndefinedReturningVoid(); return; }
++    // apklayer patch (r4-neon): FP32 / FP64 FMLS with lite's exact recipe (EmitArmFpFmlsPacked) when BERBERIS_HEAVY_NEON_OPS is on.
++    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV) {
++      if (!HeavyNeonOpsEnabled() || args.is_fp16 || !host_platform::kHasFMA || ((args.size & 1) && !args.q)) {
++        UndefinedReturningVoid();
++        return;
++      }
++      FpRegister xn = AllocTempSimdReg();
++      FpRegister xm = AllocTempSimdReg();
++      FpRegister xd = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
++      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
++      builder_.GenGetSimd<16>(xd.machine_reg(), GetVRegOffset(args.rd));
++      FpRegister res = EmitArmFpFmlsPacked(xd, xn, xm, /*is_double=*/(args.size & 1) != 0);
++      SetVRegFull(args.rd, res, args.q);
++      return;
++    }
+     if (!host_platform::kHasFMA) {
+       UndefinedReturningVoid();
+       return;
+@@ -8267,16 +8311,24 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
+   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrecpsV ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV) {
+     // apklayer patch (0041): bail to the interpreter, which has the Arm NaN rules and the fused step (interpreter/arm64/arm_nan.h).
+-    if (true) { UndefinedReturningVoid(); return; }
+-    if (args.is_fp16 || !host_platform::kHasFMA) {
++    // apklayer patch (r4-neon): with BERBERIS_HEAVY_NEON_RECIP on, lite's exact step (EmitArmFpStepFusedPacked) instead; the old
++    // recipe below (default NaN for a NaN operand) stays unreachable.
++    if (!HeavyNeonRecipEnabled() || args.is_fp16 || !host_platform::kHasFMA || ((args.size & 1) && !args.q)) {
+       UndefinedReturningVoid();
+       return;
+     }
+-    const bool is_double = (args.size & 1);
+-    if (is_double && !args.q) {
+-      UndefinedReturningVoid();  // .1D is ARM-reserved.
++    if (true) {
++      const bool dbl = (args.size & 1);
++      FpRegister xn = AllocTempSimdReg();
++      FpRegister xm = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
++      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
++      FpRegister res = EmitArmFpStepFusedPacked(
++          xn, xm, /*is_rsqrt=*/args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV, dbl);
++      SetVRegFull(args.rd, res, args.q);
+       return;
+     }
++    const bool is_double = (args.size & 1);
+     const bool is_frecps = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrecpsV);
+ 
+     const int64_t k_fma_bits_d = is_frecps ? int64_t{0x4000000000000000LL}    // +2.0
+@@ -12107,9 +12159,24 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+       const bool is_unsigned =
+           (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kUcvtfV);
+       // apklayer patch (0036): UCVTF V rounds once only in lite's hi16/lo16 form; the 2^32 addend below double-rounds.
+-      if (is_unsigned) { UndefinedReturningVoid(); return; }
++      // apklayer patch (r4-neon): lite's hi16 * 65536 + lo16 form (both parts exact in FP32, one rounding) when BERBERIS_HEAVY_NEON_OPS is on.
++      if (is_unsigned && !HeavyNeonOpsEnabled()) { UndefinedReturningVoid(); return; }
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
++      if (is_unsigned) {
++        FpRegister hi = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(hi.machine_reg(), xn.machine_reg());
++        GenRaw<x86_64::PsrldXRegImm>(hi.machine_reg(), int8_t{16});  // hi16
++        GenRaw<x86_64::PslldXRegImm>(xn.machine_reg(), int8_t{16});
++        GenRaw<x86_64::PsrldXRegImm>(xn.machine_reg(), int8_t{16});  // lo16
++        GenRaw<x86_64::Cvtdq2psXRegXReg>(hi.machine_reg(), hi.machine_reg());
++        GenRaw<x86_64::Cvtdq2psXRegXReg>(xn.machine_reg(), xn.machine_reg());
++        FpRegister k = NeonBroadcast(0x47800000u, /*is_double=*/false);  // 65536.0f
++        GenRaw<x86_64::MulpsXRegXReg>(hi.machine_reg(), k.machine_reg());
++        GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), hi.machine_reg());
++        SetVRegFull(args.rd, xn, args.q);
++        return;
++      }
+       if (!is_unsigned) {
+         // SCVTF V: signed int32 -> FP32 is native.
+         GenRaw<x86_64::Cvtdq2psXRegXReg>(xn.machine_reg(), xn.machine_reg());
+@@ -12626,6 +12693,11 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
+       // apklayer patch (0035): bail (lite, then the interpreter) for the architectural 8-bit estimate (interpreter/arm64/fp_estimate.h).
++      // apklayer patch (r4-neon): FP32 lanes take lite's table estimate (EmitFpEstimate32) when BERBERIS_HEAVY_NEON_RECIP is on.
++      if (HeavyNeonRecipEnabled() && !args.is_fp16 && args.size == 0b10) {
++        EmitFpEstimate32(args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV, args.q ? 4 : 2, /*scalar=*/false, args.rn, args.rd);
++        return;
++      }
+       if (true) { UndefinedReturningVoid(); return; }
+       if (args.is_fp16) { UndefinedReturningVoid(); return; }
+       if (args.size != 0b10 && args.size != 0b11) { UndefinedReturningVoid(); return; }
+@@ -13697,7 +13769,21 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
+   if (args.opcode == ScOp::kFabd || args.opcode == ScOp::kFmulx ||
+       args.opcode == ScOp::kFrecps || args.opcode == ScOp::kFrsqrts) {
+     // apklayer patch (0041): bail to the interpreter, which has the Arm NaN rules and the fused step (interpreter/arm64/arm_nan.h).
+-    if (args.opcode == ScOp::kFrecps || args.opcode == ScOp::kFrsqrts) { UndefinedReturningVoid(); return; }
++    // apklayer patch (r4-neon): lite's exact step on lane 0 (EmitArmFpStepFusedPacked) when BERBERIS_HEAVY_NEON_RECIP is on.
++    if (args.opcode == ScOp::kFrecps || args.opcode == ScOp::kFrsqrts) {
++      if (!HeavyNeonRecipEnabled() || args.is_fp16 || !host_platform::kHasFMA) {
++        UndefinedReturningVoid();
++        return;
++      }
++      const bool dbl = (args.size & 1) != 0;
++      FpRegister n = AllocTempSimdReg();
++      FpRegister m = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(args.rn));
++      builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(args.rm));
++      FpRegister res = EmitArmFpStepFusedPacked(n, m, /*is_rsqrt=*/args.opcode == ScOp::kFrsqrts, dbl);
++      SetVRegScalar(args.rd, res, dbl);
++      return;
++    }
+     if (args.is_fp16) {
+       // FP16 scalar: only FMULX is covered here via the F16C round-trip (widen
+       // Vn.h[0]/Vm.h[0] to FP32 lane 0 with upper lanes +0.0, apply the packed
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 6c4aa513..5c857330 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -190,6 +190,13 @@ void SetHeavyBailChainOverrideForTesting(int value);
+ // restores the stores. SetHeavyNzcvDeadOverrideForTesting: -1 = setting, 0 = off, 1 = on.
+ [[nodiscard]] bool HeavyNzcvDeadEnabled();
+ void SetHeavyNzcvDeadOverrideForTesting(int value);
++// apklayer patch (r4-neon): frontend_neon_exact.cc. BERBERIS_HEAVY_NEON_RECIP=off (property berberis.heavy_neon_recip) bails again on
++// FRECPS / FRSQRTS (vector, scalar) and FRECPE / FRSQRTE (vector FP32); BERBERIS_HEAVY_NEON_OPS=off (berberis.heavy_neon_ops) on UCVTF
++// (vector FP32), FMAXP / FMINP (vector FP32 / FP64) and FMLS (vector FP32 / FP64). Override for tests: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyNeonRecipEnabled();
++void SetHeavyNeonRecipOverrideForTesting(int value);
++[[nodiscard]] bool HeavyNeonOpsEnabled();
++void SetHeavyNeonOpsOverrideForTesting(int value);
+ 
+ // ARM64 optimizing-tier frontend: translates the ARM64 decoder's
+ // SemanticsPlayer callbacks into guest-agnostic x86_64 MachineIR. The generic
+@@ -1153,6 +1160,19 @@ class HeavyOptimizerFrontend {
+   [[nodiscard]] FpRegister EmitFpPairwiseMinMaxF32Packed(FpRegister xa, FpRegister xb,
+                                                          bool is_max, bool is_nm);
+ 
++  // apklayer patch (r4-neon): the exact Arm recipes of the lite tier in heavy MachineIR (frontend_neon_exact.cc).
++  [[nodiscard]] FpRegister NeonCopy(FpRegister s);
++  [[nodiscard]] FpRegister NeonBroadcast(uint64_t bits, bool is_double);
++  void NeonUnord(FpRegister d, FpRegister s, bool is_double);
++  void NeonSelect(FpRegister d_a, FpRegister sel, FpRegister b);
++  void NeonQuietAndSign(FpRegister* q, FpRegister* sign, bool is_double);
++  [[nodiscard]] FpRegister NeonSnan(FpRegister v, FpRegister nan_mask, FpRegister q, bool is_double);
++  void NeonNaNPick(FpRegister a, FpRegister b, FpRegister q, bool is_double, FpRegister* val, FpRegister* any, FpRegister* snan);
++  [[nodiscard]] FpRegister EmitArmFpStepFusedPacked(FpRegister xn, FpRegister xm, bool is_rsqrt, bool is_double);
++  [[nodiscard]] FpRegister EmitArmFpFmlsPacked(FpRegister xd, FpRegister xn, FpRegister xm, bool is_double);
++  [[nodiscard]] FpRegister EmitArmFpMaxMinPacked(FpRegister a, FpRegister b, bool is_max, bool is_double);
++  void EmitFpEstimate32(bool is_rsqrt, int lanes, bool scalar, uint8_t rn, uint8_t rd);
++
+   // upper_zero: every bit of `value` above the scalar is already zero (see
+   // HeavyFpNoMergeEnabled()), so it is stored as is.
+   void SetVRegScalar(uint8_t reg, FpRegister value, bool is_double, bool upper_zero = false);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
+new file mode 100644
+index 00000000..3b3d7b51
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_neon_exact.cc
+@@ -0,0 +1,512 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-neon): NEON forms the heavy tier used to bail on, lowered op for op like the lite tier's exact recipes, so a hot
++// Unity loop that holds one of them can stay in the heavy tier (a bail ends the heavy region at that instruction, and the region that starts
++// there can never be heavy: every Newton-Raphson normalise / divide in libunity.so went to the lite tier).
++//   BERBERIS_HEAVY_NEON_RECIP: FRECPS / FRSQRTS (vector .2S/.4S/.2D, scalar S/D; lite_translator_fp_dataproc.inc EmitArmFpStepFused) and
++//     FRECPE / FRSQRTE (vector FP32 .2S/.4S; lite_translator_simd_two_reg_misc.inc EmitFpEstimate32, the architectural 8-bit estimate).
++//   BERBERIS_HEAVY_NEON_OPS: UCVTF (vector FP32, hi16 * 65536 + lo16 as lite 0036), FMAXP / FMINP (vector .2S/.4S/.2D, Arm NaN choice and
++//     +-0 ties as lite's EmitArmFpMinMax), FMLS (vector .2S/.4S/.2D, lite's EmitArmFpFmls).
++// Both are bit-exact with the interpreter (arm_nan.h, fp_estimate.h) except FPCR.DN / FZ and the FPSR flags, which the lite recipes do not
++// model either. `off` (property berberis.heavy_neon_recip / berberis.heavy_neon_ops = off) restores the bails.
++
++#include "frontend.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <tuple>
++
++#include "berberis/assembler/x86_64.h"
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/config_globals.h"
++
++namespace berberis {
++
++namespace {
++
++std::atomic<int> g_heavy_neon_recip_override{-1};
++std::atomic<int> g_heavy_neon_ops_override{-1};
++
++bool SwitchOn(const char* env, const char* prop) {
++  ConfigStr config(env, prop);
++  return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++}
++
++// The FRECPE / FRSQRTE estimate tables of lite_translator_simd_two_reg_misc.inc (BuildFpEstimateTable32), built the same way: entries
++// are (estimate & 0xFF) << 15. FRECPE: 256 entries, index = the top 8 fraction bits; FRSQRTE: 512 entries, the 9-bit index (128..511).
++const uint32_t* BuildHeavyFpEstimateTable32(bool is_rsqrt) {
++  uint32_t* table = new uint32_t[is_rsqrt ? 512 : 256]();  // never freed, like HeavyUnsignedEstimateTable
++  for (int scaled = is_rsqrt ? 128 : 256; scaled < 512; ++scaled) {
++    int estimate;
++    if (!is_rsqrt) {
++      estimate = ((1 << 19) / (scaled * 2 + 1) + 1) / 2;
++    } else {
++      const int a = scaled < 256 ? scaled * 2 + 1 : (((scaled >> 1) << 1) + 1) * 2;
++      int b = 512;
++      while (static_cast<int64_t>(a) * (b + 1) * (b + 1) < (int64_t{1} << 28)) b++;
++      estimate = (b + 1) / 2;
++    }
++    table[is_rsqrt ? scaled : scaled - 256] = static_cast<uint32_t>(estimate & 0xFF) << 15;
++  }
++  return table;
++}
++
++const uint32_t* HeavyFpEstimateTable32(bool is_rsqrt) {
++  static const uint32_t* const kRecpe = BuildHeavyFpEstimateTable32(false);
++  static const uint32_t* const kRsqrte = BuildHeavyFpEstimateTable32(true);
++  return is_rsqrt ? kRsqrte : kRecpe;
++}
++
++uint64_t FpConstBits(double v, bool is_double) {
++  if (is_double) {
++    uint64_t bits;
++    memcpy(&bits, &v, 8);
++    return bits;
++  }
++  const float f = static_cast<float>(v);
++  uint32_t bits;
++  memcpy(&bits, &f, 4);
++  return bits;
++}
++
++}  // namespace
++
++bool HeavyNeonRecipEnabled() {
++  const int override_value = g_heavy_neon_recip_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = SwitchOn("BERBERIS_HEAVY_NEON_RECIP", "berberis.heavy_neon_recip");
++  return enabled;
++}
++
++void SetHeavyNeonRecipOverrideForTesting(int value) {
++  g_heavy_neon_recip_override.store(value, std::memory_order_relaxed);
++}
++
++bool HeavyNeonOpsEnabled() {
++  const int override_value = g_heavy_neon_ops_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = SwitchOn("BERBERIS_HEAVY_NEON_OPS", "berberis.heavy_neon_ops");
++  return enabled;
++}
++
++void SetHeavyNeonOpsOverrideForTesting(int value) {
++  g_heavy_neon_ops_override.store(value, std::memory_order_relaxed);
++}
++
++// ---- small helpers: every x86 op below is a two-operand RMW on `d` (defined before), as in lite ----
++
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::NeonCopy(FpRegister s) {
++  FpRegister d = AllocTempSimdReg();
++  GenRaw<x86_64::MovdqaXRegXReg>(d.machine_reg(), s.machine_reg());
++  return d;
++}
++
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::NeonBroadcast(uint64_t bits, bool is_double) {
++  FpRegister x = AllocTempSimdReg();
++  if (is_double) {
++    GenRaw<x86_64::MovqXRegReg>(x.machine_reg(), GetImm(bits));
++    GenRaw<x86_64::PunpcklqdqXRegXReg>(x.machine_reg(), x.machine_reg());
++  } else {
++    GenRaw<x86_64::MovdXRegReg>(x.machine_reg(), GetImm(bits & 0xffffffffULL));
++    GenRaw<x86_64::PshufdXRegXRegImm>(x.machine_reg(), x.machine_reg(), int8_t{0});
++  }
++  return x;
++}
++
++void HeavyOptimizerFrontend::NeonUnord(FpRegister d, FpRegister s, bool is_double) {
++  if (is_double) {
++    GenRaw<x86_64::CmpunordpdXRegXReg>(d.machine_reg(), s.machine_reg());
++  } else {
++    GenRaw<x86_64::CmpunordpsXRegXReg>(d.machine_reg(), s.machine_reg());
++  }
++}
++
++// d = (sel & a) | (~sel & b); sel is clobbered (it holds the ~sel & b part).
++void HeavyOptimizerFrontend::NeonSelect(FpRegister d_a, FpRegister sel, FpRegister b) {
++  GenRaw<x86_64::PandXRegXReg>(d_a.machine_reg(), sel.machine_reg());
++  GenRaw<x86_64::PandnXRegXReg>(sel.machine_reg(), b.machine_reg());
++  GenRaw<x86_64::PorXRegXReg>(d_a.machine_reg(), sel.machine_reg());
++}
++
++// q = the quiet bit per lane, sign = the sign bit per lane (lite EmitArmFpQuietAndSign).
++void HeavyOptimizerFrontend::NeonQuietAndSign(FpRegister* q, FpRegister* sign, bool is_double) {
++  *q = AllocOnesSimdReg();
++  *sign = AllocOnesSimdReg();
++  if (is_double) {
++    GenRaw<x86_64::PsllqXRegImm>(q->machine_reg(), int8_t{63});
++    GenRaw<x86_64::PsrlqXRegImm>(q->machine_reg(), int8_t{12});
++    GenRaw<x86_64::PsllqXRegImm>(sign->machine_reg(), int8_t{63});
++  } else {
++    GenRaw<x86_64::PslldXRegImm>(q->machine_reg(), int8_t{31});
++    GenRaw<x86_64::PsrldXRegImm>(q->machine_reg(), int8_t{9});
++    GenRaw<x86_64::PslldXRegImm>(sign->machine_reg(), int8_t{31});
++  }
++}
++
++// The lanes of v that are signalling NaNs (nan_mask = the lanes where v is a NaN; lite EmitArmFpSnan).
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::NeonSnan(FpRegister v, FpRegister nan_mask, FpRegister q, bool is_double) {
++  FpRegister s = NeonCopy(v);
++  GenRaw<x86_64::PandXRegXReg>(s.machine_reg(), q.machine_reg());
++  GenRaw<x86_64::PcmpeqdXRegXReg>(s.machine_reg(), q.machine_reg());
++  if (is_double) {
++    GenRaw<x86_64::PshufdXRegXRegImm>(s.machine_reg(), s.machine_reg(), static_cast<int8_t>(0xF5));
++  }
++  GenRaw<x86_64::PandnXRegXReg>(s.machine_reg(), nan_mask.machine_reg());
++  return s;
++}
++
++// ARM ARM FPProcessNaNs of (a, b) (lite EmitArmNaNPick): *val = a where a is a signalling NaN, or a NaN and b not signalling, else b (raw,
++// not quieted); *any = a or b is a NaN; *snan = a or b is signalling.
++void HeavyOptimizerFrontend::NeonNaNPick(FpRegister a, FpRegister b, FpRegister q, bool is_double, FpRegister* val, FpRegister* any,
++                                         FpRegister* snan) {
++  FpRegister t0 = NeonCopy(a);
++  NeonUnord(t0, t0, is_double);  // a is NaN
++  FpRegister t1 = NeonCopy(b);
++  NeonUnord(t1, t1, is_double);  // b is NaN
++  FpRegister t2 = NeonSnan(a, t0, q, is_double);
++  FpRegister t3 = NeonSnan(b, t1, q, is_double);
++  *any = NeonCopy(t0);
++  GenRaw<x86_64::PorXRegXReg>(any->machine_reg(), t1.machine_reg());
++  *snan = NeonCopy(t2);
++  GenRaw<x86_64::PorXRegXReg>(snan->machine_reg(), t3.machine_reg());
++  GenRaw<x86_64::PandnXRegXReg>(t3.machine_reg(), t0.machine_reg());  // a NaN, b not signalling
++  GenRaw<x86_64::PorXRegXReg>(t2.machine_reg(), t3.machine_reg());    // the lanes that take a
++  *val = NeonCopy(a);
++  NeonSelect(*val, t2, b);
++}
++
++// FRECPS: 2 - a*b, FRSQRTS: (3 - a*b) / 2, one rounding, the Arm specials (lite EmitArmFpStepFused, op for op). xn, xm are kept.
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitArmFpStepFusedPacked(FpRegister xn, FpRegister xm, bool is_rsqrt,
++                                                                                    bool is_double) {
++  auto mul = [&](FpRegister d, FpRegister s) {
++    if (is_double) {
++      GenRaw<x86_64::MulpdXRegXReg>(d.machine_reg(), s.machine_reg());
++    } else {
++      GenRaw<x86_64::MulpsXRegXReg>(d.machine_reg(), s.machine_reg());
++    }
++  };
++  auto fnmadd = [&](FpRegister d, FpRegister a, FpRegister b) {  // d = d - a*b, one rounding
++    if (is_double) {
++      GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(d.machine_reg(), a.machine_reg(), b.machine_reg());
++    } else {
++      GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(d.machine_reg(), a.machine_reg(), b.machine_reg());
++    }
++  };
++  auto cmpeq = [&](FpRegister d, FpRegister s) {
++    if (is_double) {
++      GenRaw<x86_64::CmpeqpdXRegXReg>(d.machine_reg(), s.machine_reg());
++    } else {
++      GenRaw<x86_64::CmpeqpsXRegXReg>(d.machine_reg(), s.machine_reg());
++    }
++  };
++  FpRegister q, sign;
++  NeonQuietAndSign(&q, &sign, is_double);
++  FpRegister r = NeonBroadcast(FpConstBits(is_rsqrt ? 3.0 : 2.0, is_double), is_double);
++  fnmadd(r, xn, xm);  // K - a*b
++  if (is_rsqrt) {
++    FpRegister half = NeonBroadcast(FpConstBits(0.5, is_double), is_double);
++    mul(r, half);  // exact, unless 3 - a*b overflowed before the halving
++    // Where r is infinite from finite a, b: 1.5 - (a/2)*b (|a*b| overflows there, so |a| >= 1 and a/2 is exact).
++    FpRegister inf = NeonBroadcast(is_double ? 0x7ff0000000000000ULL : 0x7f800000ULL, is_double);
++    FpRegister ovf = NeonCopy(sign);
++    GenRaw<x86_64::PandnXRegXReg>(ovf.machine_reg(), r.machine_reg());  // |r|
++    cmpeq(ovf, inf);                                                      // r is infinite
++    FpRegister t0 = NeonCopy(sign);
++    GenRaw<x86_64::PandnXRegXReg>(t0.machine_reg(), xn.machine_reg());
++    cmpeq(t0, inf);
++    FpRegister t1 = NeonCopy(sign);
++    GenRaw<x86_64::PandnXRegXReg>(t1.machine_reg(), xm.machine_reg());
++    cmpeq(t1, inf);
++    GenRaw<x86_64::PorXRegXReg>(t0.machine_reg(), t1.machine_reg());
++    GenRaw<x86_64::PandnXRegXReg>(t0.machine_reg(), ovf.machine_reg());  // ... and a, b are not
++    FpRegister a2 = NeonCopy(xn);
++    GenRaw<x86_64::PandXRegXReg>(a2.machine_reg(), t0.machine_reg());
++    FpRegister b2 = NeonCopy(xm);
++    GenRaw<x86_64::PandXRegXReg>(b2.machine_reg(), t0.machine_reg());
++    mul(a2, half);
++    FpRegister alt = NeonBroadcast(FpConstBits(1.5, is_double), is_double);
++    fnmadd(alt, a2, b2);
++    NeonSelect(alt, t0, r);
++    r = alt;
++  }
++  // (0, inf) or (inf, 0): r is NaN, neither input is: +2.0 / +1.5.
++  FpRegister t = NeonCopy(xn);
++  NeonUnord(t, xm, is_double);
++  FpRegister u = NeonCopy(r);
++  NeonUnord(u, u, is_double);
++  GenRaw<x86_64::PandnXRegXReg>(t.machine_reg(), u.machine_reg());
++  FpRegister sat = NeonBroadcast(FpConstBits(is_rsqrt ? 1.5 : 2.0, is_double), is_double);
++  NeonSelect(sat, t, r);
++  // A NaN operand: the Arm choice of (-a, b), quieted.
++  FpRegister na = NeonCopy(xn);
++  GenRaw<x86_64::PxorXRegXReg>(na.machine_reg(), sign.machine_reg());
++  FpRegister val, any, snan;
++  NeonNaNPick(na, xm, q, is_double, &val, &any, &snan);
++  GenRaw<x86_64::PorXRegXReg>(val.machine_reg(), q.machine_reg());
++  NeonSelect(val, any, sat);
++  return val;
++}
++
++// FMLS: d + (-n)*m, one rounding, FPProcessNaNs3 of (d, -n, m) (lite EmitArmFpFmls without its no-NaN branch: straight line here).
++// xn is clobbered; xd, xm are kept.
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitArmFpFmlsPacked(FpRegister xd, FpRegister xn, FpRegister xm,
++                                                                               bool is_double) {
++  auto cmpeq = [&](FpRegister d, FpRegister s) {
++    if (is_double) {
++      GenRaw<x86_64::CmpeqpdXRegXReg>(d.machine_reg(), s.machine_reg());
++    } else {
++      GenRaw<x86_64::CmpeqpsXRegXReg>(d.machine_reg(), s.machine_reg());
++    }
++  };
++  FpRegister r = NeonCopy(xd);
++  if (is_double) {
++    GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(r.machine_reg(), xn.machine_reg(), xm.machine_reg());
++  } else {
++    GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(r.machine_reg(), xn.machine_reg(), xm.machine_reg());
++  }
++  FpRegister q, sign;
++  NeonQuietAndSign(&q, &sign, is_double);
++  GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), sign.machine_reg());  // op1 = -n (Arm negates before the NaN choice)
++  FpRegister val, any, snan;
++  NeonNaNPick(xn, xm, q, is_double, &val, &any, &snan);
++  FpRegister t = NeonCopy(xd);
++  NeonUnord(t, t, is_double);                 // d is NaN
++  FpRegister u = NeonSnan(xd, t, q, is_double);  // d is signalling
++  // inf*0 of the operands (no NaN among them): (|n| == inf && m == 0) || (n == 0 && |m| == inf)
++  FpRegister s0 = NeonBroadcast(is_double ? 0x7ff0000000000000ULL : 0x7f800000ULL, is_double);
++  FpRegister s1 = AllocZeroedSimdReg();
++  FpRegister s2 = NeonCopy(sign);
++  GenRaw<x86_64::PandnXRegXReg>(s2.machine_reg(), xn.machine_reg());
++  cmpeq(s2, s0);
++  FpRegister s3 = NeonCopy(xm);
++  cmpeq(s3, s1);
++  GenRaw<x86_64::PandXRegXReg>(s2.machine_reg(), s3.machine_reg());
++  GenRaw<x86_64::MovdqaXRegXReg>(s3.machine_reg(), sign.machine_reg());
++  GenRaw<x86_64::PandnXRegXReg>(s3.machine_reg(), xm.machine_reg());
++  cmpeq(s3, s0);
++  GenRaw<x86_64::MovdqaXRegXReg>(s0.machine_reg(), xn.machine_reg());
++  cmpeq(s0, s1);
++  GenRaw<x86_64::PandXRegXReg>(s0.machine_reg(), s3.machine_reg());
++  GenRaw<x86_64::PorXRegXReg>(s0.machine_reg(), s2.machine_reg());  // s0 = inf*0
++  // Default NaN: a quiet NaN d with inf*0, or a NaN result from no NaN operand.
++  GenRaw<x86_64::MovdqaXRegXReg>(s1.machine_reg(), u.machine_reg());
++  GenRaw<x86_64::PandnXRegXReg>(s1.machine_reg(), t.machine_reg());  // d is a quiet NaN
++  GenRaw<x86_64::PandXRegXReg>(s0.machine_reg(), s1.machine_reg());
++  GenRaw<x86_64::PorXRegXReg>(any.machine_reg(), t.machine_reg());  // any operand is a NaN
++  GenRaw<x86_64::MovdqaXRegXReg>(s2.machine_reg(), r.machine_reg());
++  NeonUnord(s2, s2, is_double);
++  GenRaw<x86_64::MovdqaXRegXReg>(s3.machine_reg(), any.machine_reg());
++  GenRaw<x86_64::PandnXRegXReg>(s3.machine_reg(), s2.machine_reg());
++  GenRaw<x86_64::PorXRegXReg>(s0.machine_reg(), s3.machine_reg());  // s0 = the default-NaN lanes
++  // The NaN to return: d where d is signalling, or a NaN and neither product operand is signalling.
++  GenRaw<x86_64::PandnXRegXReg>(snan.machine_reg(), t.machine_reg());
++  GenRaw<x86_64::PorXRegXReg>(snan.machine_reg(), u.machine_reg());
++  GenRaw<x86_64::MovdqaXRegXReg>(s1.machine_reg(), xd.machine_reg());
++  NeonSelect(s1, snan, val);
++  GenRaw<x86_64::PorXRegXReg>(s1.machine_reg(), q.machine_reg());  // quieted
++  NeonSelect(s1, any, r);
++  FpRegister dnan = NeonBroadcast(is_double ? 0x7ff8000000000000ULL : 0x7fc00000ULL, is_double);
++  NeonSelect(dnan, s0, s1);
++  return dnan;
++}
++
++// FMAX / FMIN (not the NM forms) of a and b per lane with the Arm NaN choice and +-0 ties (the result of lite's EmitArmFpMinMax): without
++// a NaN, max(b,a) & max(a,b) / min(b,a) | min(a,b) (the two orders agree except on a +-0 tie, where AND gives +0 and OR gives -0); a NaN
++// lane takes FPProcessNaNs(a, b), quieted. a, b are kept.
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitArmFpMaxMinPacked(FpRegister a, FpRegister b, bool is_max,
++                                                                                 bool is_double) {
++  auto op = [&](FpRegister d, FpRegister s) {
++    if (is_max) {
++      if (is_double) {
++        GenRaw<x86_64::MaxpdXRegXReg>(d.machine_reg(), s.machine_reg());
++      } else {
++        GenRaw<x86_64::MaxpsXRegXReg>(d.machine_reg(), s.machine_reg());
++      }
++    } else {
++      if (is_double) {
++        GenRaw<x86_64::MinpdXRegXReg>(d.machine_reg(), s.machine_reg());
++      } else {
++        GenRaw<x86_64::MinpsXRegXReg>(d.machine_reg(), s.machine_reg());
++      }
++    }
++  };
++  FpRegister r = NeonCopy(b);
++  op(r, a);
++  FpRegister t = NeonCopy(a);
++  op(t, b);
++  if (is_max) {
++    GenRaw<x86_64::PandXRegXReg>(r.machine_reg(), t.machine_reg());
++  } else {
++    GenRaw<x86_64::PorXRegXReg>(r.machine_reg(), t.machine_reg());
++  }
++  FpRegister q, sign;
++  NeonQuietAndSign(&q, &sign, is_double);
++  FpRegister val, any, snan;
++  NeonNaNPick(a, b, q, is_double, &val, &any, &snan);
++  GenRaw<x86_64::PorXRegXReg>(val.machine_reg(), q.machine_reg());
++  NeonSelect(val, any, r);
++  return val;
++}
++
++// FRECPE / FRSQRTE of FP32 lanes (lanes = 1 with scalar = true: the S form; 2 / 4: .2S / .4S), lite EmitFpEstimate32 op for op: one
++// table load per lane, the rest lane-parallel integer SSE. Writes V[rd].
++void HeavyOptimizerFrontend::EmitFpEstimate32(bool is_rsqrt, int lanes, bool scalar, uint8_t rn, uint8_t rd) {
++  auto pand = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PandXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto pandn = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PandnXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto por = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PorXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto mov = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::MovdqaXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto psrld = [&](FpRegister d, int8_t n) { GenRaw<x86_64::PsrldXRegImm>(d.machine_reg(), n); };
++  auto pslld = [&](FpRegister d, int8_t n) { GenRaw<x86_64::PslldXRegImm>(d.machine_reg(), n); };
++  auto pcmpgtd = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PcmpgtdXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto pcmpeqd = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PcmpeqdXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto psubd = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PsubdXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto paddd = [&](FpRegister d, FpRegister s) { GenRaw<x86_64::PadddXRegXReg>(d.machine_reg(), s.machine_reg()); };
++  auto bc = [&](uint32_t v) { return NeonBroadcast(v, /*is_double=*/false); };
++  Register tbl = GetImm(reinterpret_cast<uint64_t>(HeavyFpEstimateTable32(is_rsqrt)));
++  // table[lane of x_idx] per lane, the lanes above `lanes` 0.
++  auto lookup = [&](FpRegister x_idx) -> FpRegister {
++    FpRegister res = AllocZeroedSimdReg();
++    for (int i = 0; i < lanes; ++i) {
++      Register idx = std::get<0>(Gen<x86_64::PextrdRegXRegImm>(x_idx.machine_reg(), static_cast<int8_t>(i)));
++      Register val = std::get<0>(Gen<x86_64::MovlRegOp>(
++          x86_64::MemoryOperand{.base = tbl, .index = idx, .scale = x86_64::Assembler::kTimesFour}));
++      GenRaw<x86_64::PinsrdXRegRegImm>(res.machine_reg(), val, static_cast<int8_t>(i));
++    }
++    return res;
++  };
++  FpRegister x0 = AllocTempSimdReg();  // the source
++  builder_.GenGetSimd<16>(x0.machine_reg(), GetVRegOffset(rn));
++  FpRegister x2 = AllocOnesSimdReg();
++  psrld(x2, 1);  // 0x7FFFFFFF
++  FpRegister x1 = NeonCopy(x0);
++  pand(x1, x2);  // x1 = |source| bits (m)
++  FpRegister x3 = bc(0x00800000u);
++  FpRegister x4 = NeonCopy(x3);
++  pcmpgtd(x4, x1);  // x4: denormal (and zero) lanes, 2^23 > m
++  FpRegister x5 = NeonCopy(x1);
++  pand(x5, x4);
++  GenRaw<x86_64::Cvtdq2psXRegXReg>(x5.machine_reg(), x5.machine_reg());  // exact (m < 2^23): 1.f x 2^k
++  FpRegister x6 = NeonCopy(x4);
++  pandn(x6, x1);  // m of the normal lanes
++  por(x5, x6);    // x5 = Z: normal lanes m, denormal lanes the float
++  mov(x6, x5);
++  psrld(x6, 23);
++  x3 = bc(149u);
++  pand(x3, x4);
++  psubd(x6, x3);  // x6 = E: the (possibly <= 0) biased exponent after normalising
++  pslld(x5, 9);
++  psrld(x5, 24);  // x5 = the top 8 fraction bits of the normalised value
++  FpRegister res;
++  if (!is_rsqrt) {
++    x3 = bc(253u);
++    psubd(x3, x6);  // x3 = result exponent 253 - E
++    FpRegister est = lookup(x5);  // estimate << 15
++    x2 = NeonCopy(x3);
++    pslld(x2, 23);
++    por(x2, est);  // x2 = result of a normal result exponent
++    x4 = NeonCopy(est);
++    psrld(x4, 1);
++    FpRegister x7 = bc(0x00400000u);
++    por(x4, x7);  // result exponent 0: 1 : estimate >> 1
++    x5 = AllocZeroedSimdReg();
++    pcmpeqd(x5, x3);
++    pand(x4, x5);
++    pandn(x5, x2);
++    por(x5, x4);  // x5 = blended
++    x4 = NeonCopy(est);
++    psrld(x4, 2);
++    x7 = bc(0x00200000u);
++    por(x4, x7);  // result exponent -1: exponent field 0, 01 : estimate >> 2
++    x7 = AllocOnesSimdReg();
++    pcmpeqd(x7, x3);
++    pand(x4, x7);
++    pandn(x7, x5);
++    por(x7, x4);  // x7 = result magnitude
++    x3 = bc(0x00200000u);
++    pcmpgtd(x3, x1);  // |source| < 2^-129 (and zero): infinity
++    x4 = bc(0x7F800000u);
++    x5 = NeonCopy(x4);
++    pand(x5, x3);
++    pandn(x3, x7);
++    por(x3, x5);
++    x5 = NeonCopy(x4);
++    pcmpeqd(x5, x1);  // infinity -> 0
++    pandn(x5, x3);
++    x2 = bc(0x80000000u);
++    pand(x2, x0);
++    por(x5, x2);  // the sign of the source
++    res = x5;
++  } else {
++    x2 = NeonCopy(x5);
++    psrld(x2, 1);
++    x3 = bc(128u);
++    paddd(x2, x3);  // odd exponent: 128 + fraction >> 16
++    x3 = bc(256u);
++    paddd(x5, x3);  // even exponent: 256 + fraction >> 15
++    x4 = NeonCopy(x6);
++    pslld(x4, 31);
++    x3 = AllocZeroedSimdReg();
++    pcmpgtd(x3, x4);  // x3: odd exponents
++    pand(x2, x3);
++    pandn(x3, x5);
++    por(x3, x2);  // x3 = table index
++    x2 = bc(380u);
++    psubd(x2, x6);
++    psrld(x2, 1);
++    pslld(x2, 23);  // ((380 - E) / 2) << 23
++    x6 = lookup(x3);
++    por(x6, x2);  // x6 = result of a positive finite non-zero source
++    x2 = AllocZeroedSimdReg();
++    pcmpeqd(x2, x1);  // x2: zero lanes
++    x3 = AllocZeroedSimdReg();
++    pcmpgtd(x3, x0);  // x3: sign set
++    x4 = NeonCopy(x2);
++    pandn(x4, x3);  // x4: negative, non-zero: the positive default NaN
++    x5 = bc(0x7FC00000u);
++    pand(x5, x4);
++    pandn(x4, x6);
++    por(x4, x5);
++    x3 = bc(0x7F800000u);
++    x5 = NeonCopy(x0);
++    por(x5, x3);
++    pand(x5, x2);
++    pandn(x2, x4);
++    por(x2, x5);  // +-0 -> +-infinity
++    x5 = NeonCopy(x3);
++    pcmpeqd(x5, x0);
++    pandn(x5, x2);  // +infinity -> 0
++    res = x5;
++  }
++  // NaN lanes -> the source with the quiet bit set.
++  x3 = bc(0x7F800000u);
++  pcmpgtd(x1, x3);  // x1: NaN lanes (m > infinity)
++  x6 = bc(0x00400000u);
++  por(x6, x0);
++  pand(x6, x1);
++  pandn(x1, res);
++  por(x1, x6);
++  if (scalar) {
++    GenRaw<x86_64::PslldqXRegImm>(x1.machine_reg(), int8_t{12});
++    GenRaw<x86_64::PsrldqXRegImm>(x1.machine_reg(), int8_t{12});
++    SetVRegFull(rd, x1, /*q=*/true);
++  } else {
++    SetVRegFull(rd, x1, /*q=*/lanes == 4);
++  }
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+new file mode 100644
+index 00000000..5f8d4f60
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_neon_exact_tests.cc
+@@ -0,0 +1,306 @@
++/*
++ * Copyright (C) 2026 apklayer
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-neon): heavy vs interpreter for the NEON forms of frontend_neon_exact.cc (FRECPS / FRSQRTS vector and scalar, FRECPE /
++// FRSQRTE vector FP32, UCVTF vector FP32, FMAXP / FMINP vector, FMLS vector), lanes drawn from specials (+-0, +-inf, quiet and signalling
++// NaNs, denormals, the largest finite, exponent edges of the estimates) and random bits, one instruction and a loop holding all of them.
++// With the switch off each form is declined (the old bail).
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/platform.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "frontend.h"  // SetHeavyNeon*OverrideForTesting
++
++namespace berberis {
++
++namespace {
++
++class Arm64HeavyNeonExact : public ::testing::Test {
++ protected:
++  enum Result { kDeclined, kMatch, kDiverge };
++
++  void TearDown() override {
++    SetHeavyNeonRecipOverrideForTesting(-1);
++    SetHeavyNeonOpsOverrideForTesting(-1);
++  }
++
++  uint64_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return ((Rnd() & 0xffffffffULL) << 32) | (Rnd() & 0xffffffffULL); }
++
++  uint32_t Word32() {
++    static const uint32_t kS[] = {
++        0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u, 0x7F800001u, 0xFFA00000u,
++        0x3F800000u, 0xBF800000u, 0x40000000u, 0x00000001u, 0x807FFFFFu, 0x00400000u, 0x7F7FFFFFu, 0xFF7FFFFFu,
++        0x00800000u, 0x7E800000u, 0x7F000000u, 0x7EFFFFFFu, 0x00200000u, 0x001FFFFFu, 0x3EAAAAABu, 0x40400000u,
++        0x3FC00000u, 0x5F000000u, 0x4F800000u, 0xFFFFFFFFu, 0x0000FFFFu, 0x00010000u, 0x7FFFFFFFu, 0xCB800001u,
++    };
++    switch (Rnd() % 4) {
++      case 0: return static_cast<uint32_t>(Rnd());
++      case 1: return (static_cast<uint32_t>(Rnd() % 254 + 1) << 23) | (static_cast<uint32_t>(Rnd()) & 0x807FFFFFu);  // finite normal
++      default: return kS[Rnd() % (sizeof(kS) / sizeof(kS[0]))];
++    }
++  }
++  uint64_t Word64() {
++    static const uint64_t kD[] = {
++        0x0000000000000000ULL, 0x8000000000000000ULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x7FF8000000000000ULL,
++        0xFFF8000000000001ULL, 0x7FF0000000000001ULL, 0xFFF4000000000000ULL, 0x3FF0000000000000ULL, 0xBFF0000000000000ULL,
++        0x4000000000000000ULL, 0x0000000000000001ULL, 0x800FFFFFFFFFFFFFULL, 0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL,
++        0x0010000000000000ULL, 0x4008000000000000ULL, 0x3FF8000000000000ULL, 0x5FE0000000000000ULL, 0xDFE0000000000001ULL,
++    };
++    switch (Rnd() % 4) {
++      case 0: return Rnd64();
++      case 1: return (static_cast<uint64_t>(Rnd() % 2046 + 1) << 52) | (Rnd64() & 0x800FFFFFFFFFFFFFULL);
++      default: return kD[Rnd() % (sizeof(kD) / sizeof(kD[0]))];
++    }
++  }
++  unsigned __int128 VReg(bool is_double) {
++    uint64_t lo, hi;
++    if (is_double) {
++      lo = Word64();
++      hi = Word64();
++    } else {
++      lo = Word32() | (static_cast<uint64_t>(Word32()) << 32);
++      hi = Word32() | (static_cast<uint64_t>(Word32()) << 32);
++    }
++    return (static_cast<unsigned __int128>(hi) << 64) | lo;
++  }
++
++  void Init(bool is_double) {
++    for (int i = 0; i < 31; i++) init_x_[i] = Rnd64();
++    for (int i = 0; i < 32; i++) init_v_[i] = VReg(is_double);
++  }
++  void Apply() {
++    state_.cpu.flags = 0;
++    state_.cpu.emulated_fpsr = 0;
++    state_.cpu.sp = 0;
++    for (int i = 0; i < 31; i++) state_.cpu.x[i] = init_x_[i];
++    for (int i = 0; i < 32; i++) memcpy(&state_.cpu.v[i], &init_v_[i], 16);
++  }
++
++  // The region [code, code + n) heavy (only when translated whole) and interpreted from the same state; x, NZCV and v0-v31 compared.
++  Result Run(const uint32_t* code, int n, std::string* desc) {
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + static_cast<GuestAddr>(n) * 4;
++    MachineCode mc;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = end});
++    if (!ok || stop != end || num != static_cast<size_t>(n)) return kDeclined;
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    Apply();
++    state_.cpu.insn_addr = start;
++    ScopedExecRegion exec(&mc);
++    TestingRunGeneratedCode(&state_, exec.get(), stop);
++    uint64_t hx[31];
++    unsigned __int128 hv[32];
++    const uint16_t hflags = state_.cpu.flags & kFlagsNZCVMask;
++    for (int i = 0; i < 31; i++) hx[i] = state_.cpu.x[i];
++    for (int i = 0; i < 32; i++) memcpy(&hv[i], &state_.cpu.v[i], 16);
++    Apply();
++    state_.cpu.insn_addr = start;
++    for (int guard = 0; state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard < 4096; guard++) InterpretInsn(&state_);
++    char buf[256];
++    for (int i = 0; i < 31; i++) {
++      if (hx[i] != state_.cpu.x[i]) {
++        snprintf(buf, sizeof(buf), "x%d heavy=%016llx interp=%016llx", i, (unsigned long long)hx[i], (unsigned long long)state_.cpu.x[i]);
++        *desc = buf;
++        return kDiverge;
++      }
++    }
++    if (hflags != (state_.cpu.flags & kFlagsNZCVMask)) {
++      *desc = "NZCV";
++      return kDiverge;
++    }
++    for (int i = 0; i < 32; i++) {
++      unsigned __int128 iv;
++      memcpy(&iv, &state_.cpu.v[i], 16);
++      if (hv[i] != iv) {
++        unsigned __int128 in = init_v_[(code[0] >> 5) & 31], im = init_v_[(code[0] >> 16) & 31];
++        snprintf(buf, sizeof(buf), "insn %08x v%d heavy=%016llx:%016llx interp=%016llx:%016llx (first insn's vn=%016llx:%016llx vm=%016llx:%016llx)",
++                 code[0], i, (unsigned long long)(uint64_t)(hv[i] >> 64), (unsigned long long)(uint64_t)hv[i],
++                 (unsigned long long)(uint64_t)(iv >> 64), (unsigned long long)(uint64_t)iv, (unsigned long long)(uint64_t)(in >> 64),
++                 (unsigned long long)(uint64_t)in, (unsigned long long)(uint64_t)(im >> 64), (unsigned long long)(uint64_t)im);
++        *desc = buf;
++        return kDiverge;
++      }
++    }
++    return kMatch;
++  }
++
++  // `make(q, sz, rd, rn, rm)` encodes one form; each iteration picks Q / sz (sz only where `has_sz`), registers that may alias.
++  template <typename Make>
++  void Sweep(const char* name, int iters, bool has_sz, bool q_any, Make make, int* compared, int* declined) {
++    for (int it = 0; it < iters; it++) {
++      const bool sz = has_sz && (Rnd() & 1) != 0;
++      const bool q = (sz || !q_any) ? true : (Rnd() & 1) != 0;
++      const uint32_t rd = Rnd() % 8, rn = Rnd() % 8, rm = Rnd() % 8;
++      const uint32_t code[1] = {make(q, sz, rd, rn, rm)};
++      Init(sz);
++      std::string desc;
++      const Result r = Run(code, 1, &desc);
++      if (r == kDeclined) {
++        (*declined)++;
++        continue;
++      }
++      (*compared)++;
++      if (r == kDiverge) {
++        ADD_FAILURE() << name << " iter " << it << ": " << desc;
++        return;
++      }
++    }
++  }
++
++  ThreadState state_{};
++  uint64_t seed_ = 0x4E30E5ACULL;
++  uint64_t init_x_[31];
++  unsigned __int128 init_v_[32];
++};
++
++constexpr uint32_t Q(bool q) { return q ? (1u << 30) : 0u; }
++constexpr uint32_t Sz(bool sz) { return sz ? (1u << 22) : 0u; }
++constexpr uint32_t R3(uint32_t rd, uint32_t rn, uint32_t rm) { return (rm << 16) | (rn << 5) | rd; }
++
++uint32_t FrecpsV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x0E20FC00u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FrsqrtsV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x0EA0FC00u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FrecpsS(bool, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5E20FC00u | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FrsqrtsS(bool, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x5EA0FC00u | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FrecpeV(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x0EA1D800u | Q(q) | R3(rd, rn, 0); }
++uint32_t FrsqrteV(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x2EA1D800u | Q(q) | R3(rd, rn, 0); }
++uint32_t UcvtfV(bool q, bool, uint32_t rd, uint32_t rn, uint32_t) { return 0x2E21D800u | Q(q) | R3(rd, rn, 0); }
++uint32_t FmaxpV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x2E20F400u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FminpV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x2EA0F400u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++uint32_t FmlsV(bool q, bool sz, uint32_t rd, uint32_t rn, uint32_t rm) { return 0x0EA0CC00u | Q(q) | Sz(sz) | R3(rd, rn, rm); }
++
++TEST_F(Arm64HeavyNeonExact, RecipStepAndEstimate) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
++  int compared = 0, declined = 0;
++  Sweep("frecps.v", 3000, true, true, FrecpsV, &compared, &declined);
++  Sweep("frsqrts.v", 3000, true, true, FrsqrtsV, &compared, &declined);
++  Sweep("frecps.s", 2000, true, false, FrecpsS, &compared, &declined);
++  Sweep("frsqrts.s", 2000, true, false, FrsqrtsS, &compared, &declined);
++  Sweep("frecpe.v", 3000, false, true, FrecpeV, &compared, &declined);
++  Sweep("frsqrte.v", 3000, false, true, FrsqrteV, &compared, &declined);
++  fprintf(stderr, "RecipStepAndEstimate: compared=%d declined=%d\n", compared, declined);
++  EXPECT_EQ(declined, 0);
++}
++
++TEST_F(Arm64HeavyNeonExact, UcvtfFmaxpFminpFmls) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
++  int compared = 0, declined = 0;
++  Sweep("ucvtf.v", 3000, false, true, UcvtfV, &compared, &declined);
++  Sweep("fmaxp.v", 3000, true, true, FmaxpV, &compared, &declined);
++  Sweep("fminp.v", 3000, true, true, FminpV, &compared, &declined);
++  Sweep("fmls.v", 4000, true, true, FmlsV, &compared, &declined);
++  fprintf(stderr, "UcvtfFmaxpFminpFmls: compared=%d declined=%d\n", compared, declined);
++  EXPECT_EQ(declined, 0);
++}
++
++// UCVTF at the rounding boundaries: every lane a 32-bit integer just around a multiple of a power of two above 2^24.
++TEST_F(Arm64HeavyNeonExact, UcvtfRounding) {
++  int compared = 0;
++  for (int it = 0; it < 4000; it++) {
++    const uint32_t code[1] = {UcvtfV(true, false, Rnd() % 8, Rnd() % 8, 0)};
++    Init(false);
++    for (int r = 0; r < 8; r++) {
++      uint32_t lanes[4];
++      for (uint32_t& l : lanes) {
++        const int low = 1 + static_cast<int>(Rnd() % 8);  // bits below the 24-bit significand (most significant bit 24..31)
++        const uint32_t top = (1u << 23) | (static_cast<uint32_t>(Rnd()) & 0x7FFFFFu);
++        const uint32_t half = 1u << (low - 1), mask = (1u << low) - 1;
++        const uint32_t tails[] = {half, half - 1, half + 1, 0, mask};
++        l = (top << low) | (tails[Rnd() % 5] & mask);
++      }
++      memcpy(&init_v_[r], lanes, 16);
++    }
++    std::string desc;
++    const Result res = Run(code, 1, &desc);
++    ASSERT_NE(res, kDeclined);
++    compared++;
++    if (res == kDiverge) {
++      ADD_FAILURE() << "iter " << it << ": " << desc;
++      return;
++    }
++  }
++  EXPECT_EQ(compared, 4000);
++}
++
++// A loop of all the forms (as a Newton-Raphson normalise would hold them): the region is heavy with its back edge, values stay in XMMs.
++TEST_F(Arm64HeavyNeonExact, LoopOfAllForms) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
++  const uint32_t body[] = {
++      0x6EA1D801u,  // frsqrte v1.4s, v0.4s
++      0x6E21DC22u,  // fmul    v2.4s, v1.4s, v1.4s
++      0x4EA2FC02u,  // frsqrts v2.4s, v0.4s, v2.4s
++      0x6E22DC21u,  // fmul    v1.4s, v1.4s, v2.4s
++      0x4EA1D824u,  // frecpe  v4.4s, v1.4s
++      0x4E24FC25u,  // frecps  v5.4s, v1.4s, v4.4s
++      0x6E25F4C6u,  // fmaxp   v6.4s, v6.4s, v5.4s
++      0x4EA5CC23u,  // fmls    v3.4s, v1.4s, v5.4s
++      0x6E21D8E7u,  // ucvtf   v7.4s, v7.4s
++      0x2EA6F4E7u,  // fminp   v7.2s, v7.2s, v6.2s
++      0x4E20D400u,  // fadd    v0.4s, v0.4s, v0.4s
++      0xF1000508u,  // subs    x8, x8, #1
++      0x54FFFE81u,  // b.ne    body
++  };
++  int compared = 0;
++  for (int it = 0; it < 2000; it++) {
++    Init(false);
++    init_x_[8] = 1 + Rnd() % 6;
++    std::string desc;
++    const Result r = Run(body, sizeof(body) / 4, &desc);
++    ASSERT_NE(r, kDeclined) << "heavy declined the loop";
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << it << ": " << desc;
++      return;
++    }
++  }
++  EXPECT_EQ(compared, 2000);
++}
++
++TEST_F(Arm64HeavyNeonExact, SwitchesOffDecline) {
++  int compared = 0, declined = 0;
++  SetHeavyNeonRecipOverrideForTesting(0);
++  Sweep("frecps.v", 50, true, true, FrecpsV, &compared, &declined);
++  Sweep("frsqrts.s", 50, true, false, FrsqrtsS, &compared, &declined);
++  Sweep("frecpe.v", 50, false, true, FrecpeV, &compared, &declined);
++  SetHeavyNeonRecipOverrideForTesting(-1);
++  SetHeavyNeonOpsOverrideForTesting(0);
++  Sweep("ucvtf.v", 50, false, true, UcvtfV, &compared, &declined);
++  Sweep("fmaxp.v", 50, true, true, FmaxpV, &compared, &declined);
++  Sweep("fmls.v", 50, true, true, FmlsV, &compared, &declined);
++  EXPECT_EQ(compared, 0);
++  EXPECT_EQ(declined, 300);
++}
++
++}  // namespace
++
++}  // namespace berberis
+-- 
+2.34.1
+

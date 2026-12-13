@@ -1,0 +1,269 @@
+From 3238bdbf855e2f37ddae7eba0df03ade61b19df1 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 23:48:16 +0100
+Subject: [PATCH 349/423] perf: heavy sparse liveness (LivenessAnalyzer on the
+ upward-exposed vregs only, 64-bit words)
+
+LivenessAnalyzer kept a vector<bool> of every vreg per basic block, allocated a fresh one per visit and OR-ed successors
+bit by bit: about 22% of a heavy compile (RenameVRegs and the second liveness of PruneLiveSets, 0332). Only a vreg some
+block reads before it writes it can be live at a block start, so Run() now numbers those (in vreg order), builds gen/kill
+words per block and solves the same equations on 64-bit words. The least fixpoint is unique and GetFirst/NextLiveIn walk
+the dense numbers in vreg order, so IsLiveIn and the iteration order are unchanged: identical generated code (checked with
+the HEAVY_COMPILE host bytes and hash, switch on and off in one binary).
+
+Switch: BERBERIS_HEAVY_SPARSE_LIVENESS=off (berberis.heavy_sparse_liveness=off) keeps the old analyzer. Default on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 90fbe45651b80c155a54865cf6f555d81d4a31f7)
+---
+ .../backend/x86_64/liveness_analyzer.h        |  57 +++++++--
+ .../backend/x86_64/liveness_analyzer.cc       | 113 +++++++++++++++++-
+ 2 files changed, 160 insertions(+), 10 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+index cd2ae01d..09ba1ed8 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+@@ -17,26 +17,56 @@
+ #ifndef BERBERIS_BACKEND_X86_64_LIVENESS_ANALYZER_H_
+ #define BERBERIS_BACKEND_X86_64_LIVENESS_ANALYZER_H_
+ 
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/vreg_bit_set.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/logging.h"
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (r4-compile-passes): sparse liveness. Only a vreg that some block reads before writing it (upward-exposed) can be live
++// at a block start, so Run() numbers those vregs densely (in vreg order) and solves the same equations on 64-bit words over them,
++// instead of a vector<bool> of every vreg per block and per visit (bit by bit |=, a fresh arena bit set per visit). The least fixpoint
++// is unique, so IsLiveIn and the GetFirst/NextLiveIn order are the same as before: the generated code is identical. Liveness was ~22%
++// of a heavy compile (RenameVRegs and PruneLiveSets). BERBERIS_HEAVY_SPARSE_LIVENESS=off (berberis.heavy_sparse_liveness=off) keeps
++// the old analyzer.
++inline std::atomic<int> g_heavy_sparse_liveness_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavySparseLivenessEnabled() {
++  const int override_value = g_heavy_sparse_liveness_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_SPARSE_LIVENESS", "berberis.heavy_sparse_liveness");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ class LivenessAnalyzer {
+  public:
+   explicit LivenessAnalyzer(const MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+-        live_in_(machine_ir->NumBasicBlocks(),
+-                 VRegBitSet(machine_ir->NumVReg(), machine_ir->arena()),
++        sparse_(HeavySparseLivenessEnabled()),
++        num_vreg_(machine_ir->NumVReg()),
++        live_in_(sparse_ ? 0 : machine_ir->NumBasicBlocks(),
++                 VRegBitSet(sparse_ ? 0 : machine_ir->NumVReg(), machine_ir->arena()),
+                  machine_ir->arena()),
+-        running_liveness_(machine_ir->NumVReg(), machine_ir->arena()) {}
++        running_liveness_(sparse_ ? 0 : machine_ir->NumVReg(), machine_ir->arena()),
++        dense_of_(machine_ir->arena()),
++        vreg_of_(machine_ir->arena()),
++        bits_(machine_ir->arena()) {}
+ 
+   void Run();
+ 
+   bool IsLiveIn(const MachineBasicBlock* bb, MachineReg reg) const {
+-    return live_in_[bb->id()][reg];
++    if (!sparse_) return live_in_[bb->id()][reg];
++    if (reg.GetVRegIndex() >= dense_of_.size()) return false;
++    const int32_t dense = dense_of_[reg.GetVRegIndex()];
++    return dense >= 0 && ((Words(bb)[dense >> 6] >> (dense & 63)) & 1) != 0;
+   }
+ 
+   // We provide live-in iterators instead of exposing individual bit-sets
+@@ -50,6 +80,7 @@ class LivenessAnalyzer {
+     CHECK(prev == kInvalidMachineReg || prev.IsVReg());
+     CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(NumVReg()));
+ 
++    if (sparse_) return SparseNextLiveIn(bb, prev);
+     // apklayer patch (r4-compile-ir): a word scan of the set instead of a test of every vreg index.
+     const size_t index = live_in_[bb->id()].FindNext(prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
+     if (index < static_cast<size_t>(NumVReg())) {
+@@ -59,18 +90,26 @@ class LivenessAnalyzer {
+   }
+ 
+  private:
+-  [[nodiscard]] int NumVReg() const {
+-    CHECK_GT(live_in_.size(), 0);
+-    return live_in_[0].Size();
+-  }
++  [[nodiscard]] int NumVReg() const { return num_vreg_; }
+ 
+   bool VisitBasicBlock(const MachineBasicBlock* bb);
++  void RunSparse();
++  MachineReg SparseNextLiveIn(const MachineBasicBlock* bb, MachineReg prev) const;
++  const uint64_t* Words(const MachineBasicBlock* bb) const { return bits_.data() + bb->id() * num_words_; }
+ 
+   const MachineIR* machine_ir_;
+-  // Contains a bit-set of live registers for each basic block.
++  const bool sparse_;
++  const int num_vreg_;
++  // Contains a bit-set of live registers for each basic block (old analyzer).
+   ArenaVector<VRegBitSet> live_in_;
+   // apklayer patch (r4-compile-ir): VisitBasicBlock's scratch set, allocated once instead of once per block visit.
+   VRegBitSet running_liveness_;
++  // Sparse analyzer: dense index of each vreg (-1: never live at a block start), the vreg of each dense index (ascending), and
++  // num_words_ words of live-in bits per basic block id.
++  ArenaVector<int32_t> dense_of_;
++  ArenaVector<uint32_t> vreg_of_;
++  ArenaVector<uint64_t> bits_;
++  size_t num_words_ = 0;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer.cc b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+index ac2dbb1d..251fd104 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/backend/x86_64/liveness_analyzer.h"
+ 
++#include <algorithm>
++
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/vreg_bit_set.h"
+ #include "berberis/base/algorithm.h"
+@@ -26,8 +28,12 @@ namespace x86_64 {
+ 
+ void LivenessAnalyzer::Run() {
+   // IR must not change between analyzer construction and run.
+-  CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
+   CHECK_EQ(machine_ir_->NumVReg(), NumVReg());
++  if (sparse_) {
++    RunSparse();
++    return;
++  }
++  CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
+   // Copy the original list in reverse order to foster faster liveness
+   // propagation from successors to predecessors.
+   // TODO(b/179708579): For better post order approximation need to implement an
+@@ -91,6 +97,111 @@ bool LivenessAnalyzer::VisitBasicBlock(const MachineBasicBlock* bb) {
+   return changed;
+ }
+ 
++// apklayer patch (r4-compile-passes): see liveness_analyzer.h.
++void LivenessAnalyzer::RunSparse() {
++  const size_t num_bbs = machine_ir_->NumBasicBlocks();
++  const auto& bbs = machine_ir_->bb_list();
++  // 1. The vregs some block reads before it writes them (as VisitBasicBlock: an insn's uses count before its defs). seen[v] is the
++  //    id + 1 of the last block that wrote v.
++  dense_of_.assign(num_vreg_, -1);
++  ArenaVector<uint32_t> seen(num_vreg_, 0, machine_ir_->arena());
++  size_t num_dense = 0;
++  for (const auto* bb : bbs) {
++    const uint32_t stamp = bb->id() + 1;
++    for (const auto* insn : bb->insn_list()) {
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        const MachineReg reg = insn->RegAt(i);
++        if (reg.IsVReg() && insn->RegKindAt(i).IsInput() && seen[reg.GetVRegIndex()] != stamp && dense_of_[reg.GetVRegIndex()] < 0) {
++          dense_of_[reg.GetVRegIndex()] = 0;
++          num_dense++;
++        }
++      }
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        if (insn->RegAt(i).IsVReg() && insn->RegKindAt(i).IsDef()) seen[insn->RegAt(i).GetVRegIndex()] = stamp;
++      }
++    }
++  }
++  if (num_dense == 0) return;  // num_words_ = 0: nothing is live anywhere
++  vreg_of_.reserve(num_dense);
++  for (int v = 0; v < num_vreg_; v++) {
++    if (dense_of_[v] < 0) continue;
++    dense_of_[v] = static_cast<int32_t>(vreg_of_.size());
++    vreg_of_.push_back(static_cast<uint32_t>(v));
++  }
++  num_words_ = (num_dense + 63) / 64;
++  const size_t w = num_words_;
++  // 2. Per block: gen (read before written in the block) and kill (written), over the dense vregs.
++  ArenaVector<uint64_t> gen(num_bbs * w, 0, machine_ir_->arena());
++  ArenaVector<uint64_t> kill(num_bbs * w, 0, machine_ir_->arena());
++  for (const auto* bb : bbs) {
++    uint64_t* g = gen.data() + bb->id() * w;
++    uint64_t* k = kill.data() + bb->id() * w;
++    for (const auto* insn : bb->insn_list()) {
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        const MachineReg reg = insn->RegAt(i);
++        if (!reg.IsVReg() || !insn->RegKindAt(i).IsInput()) continue;
++        const int32_t d = dense_of_[reg.GetVRegIndex()];
++        if (d >= 0 && ((k[d >> 6] >> (d & 63)) & 1) == 0) g[d >> 6] |= uint64_t{1} << (d & 63);
++      }
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        const MachineReg reg = insn->RegAt(i);
++        if (!reg.IsVReg() || !insn->RegKindAt(i).IsDef()) continue;
++        const int32_t d = dense_of_[reg.GetVRegIndex()];
++        if (d >= 0) k[d >> 6] |= uint64_t{1} << (d & 63);
++      }
++    }
++  }
++  // 3. live_in = gen | (OR of the successors' live_in & ~kill), to the (unique, least) fixpoint, as Run() but on words.
++  bits_.assign(num_bbs * w, 0);
++  MachineBasicBlockList worklist(bbs.rbegin(), bbs.rend(), ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  ArenaVector<uint8_t> queued(num_bbs, 0, machine_ir_->arena());
++  for (const auto* bb : bbs) queued[bb->id()] = 1;
++  ArenaVector<uint64_t> out(w, 0, machine_ir_->arena());
++  while (!worklist.empty()) {
++    auto* bb = worklist.back();
++    worklist.pop_back();
++    queued[bb->id()] = 0;
++    std::fill(out.begin(), out.end(), 0);
++    for (const auto* edge : bb->out_edges()) {
++      const uint64_t* succ = bits_.data() + edge->dst()->id() * w;
++      for (size_t j = 0; j < w; j++) out[j] |= succ[j];
++    }
++    uint64_t* live = bits_.data() + bb->id() * w;
++    const uint64_t* g = gen.data() + bb->id() * w;
++    const uint64_t* k = kill.data() + bb->id() * w;
++    bool changed = false;
++    for (size_t j = 0; j < w; j++) {
++      const uint64_t v = g[j] | (out[j] & ~k[j]);
++      changed |= v != live[j];
++      live[j] = v;
++    }
++    if (!changed) continue;
++    for (const auto* edge : bb->in_edges()) {
++      auto* pred = edge->src();
++      if (queued[pred->id()] == 0) {
++        queued[pred->id()] = 1;
++        worklist.push_back(pred);
++      }
++    }
++  }
++}
++
++MachineReg LivenessAnalyzer::SparseNextLiveIn(const MachineBasicBlock* bb, MachineReg prev) const {
++  if (num_words_ == 0) return kInvalidMachineReg;
++  // prev was returned by this iterator, so it has a dense index.
++  size_t d = (prev == kInvalidMachineReg) ? 0 : static_cast<size_t>(dense_of_[prev.GetVRegIndex()]) + 1;
++  const uint64_t* words = Words(bb);
++  while (d < vreg_of_.size()) {
++    const uint64_t rest = words[d >> 6] >> (d & 63);
++    if (rest != 0) {
++      d += static_cast<size_t>(__builtin_ctzll(rest));
++      return d < vreg_of_.size() ? MachineReg::CreateVRegFromIndex(vreg_of_[d]) : kInvalidMachineReg;
++    }
++    d = (d | 63) + 1;
++  }
++  return kInvalidMachineReg;
++}
++
+ }  // namespace x86_64
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

@@ -1,0 +1,72 @@
+From 24f52bed2b9f88ed6dc194b6b1b0d5beaef60210 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:51:22 +0000
+Subject: [PATCH 348/423] perf: heavy host-call lookup remembers the PLT probe
+ per thread (as lite 0164)
+
+LookupHostCallSite ran HostCallSitePltGotSlot (getpid + process_vm_readv) for every B/BL the heavy
+frontend translated whose target is not a registered wrapper: about 4 % of the heavy compile time
+over the libicui18n corpus. The probe result (the GOT slot, 0 = not a PLT stub) depends only on the
+stub bytes; it is kept in lite 0164s 64-entry thread-local memo scheme, valid until a guest code
+range is invalidated (NegativeCache generation) or the host-call registry changes. The GOT slot
+value is still read at every lookup (lazy binding rewrites it). Same code.
+
+Switch: BERBERIS_HEAVY_COMPILE_DS=off (no memo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d286d7dce457df46daf0ddaf6f7791a310683788)
+---
+ .../runtime_primitives/host_call_site.h       | 30 ++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h b/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
+index a40c16c0..123c402f 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_call_site.h
+@@ -37,6 +37,7 @@
+ #include "berberis/base/config_globals.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_call_cache.h"
++#include "berberis/runtime_primitives/negative_cache.h"  // apklayer patch (r4-compile-ir): generation of the PLT probe memo
+ 
+ namespace berberis {
+ 
+@@ -101,7 +102,34 @@ inline bool LookupHostCallSite(GuestAddr target, HostCallSite* site) {
+   uint32_t epoch = 0;
+   GuestAddr got = 0;
+   if (!cache->Lookup(target, &desc, &epoch)) {
+-    got = HostCallSitePltGotSlot(target);
++    // apklayer patch (r4-compile-ir): HostCallSitePltGotSlot costs getpid + process_vm_readv for every B/BL the heavy frontend translates
++    // (about 4 % of the heavy compile time over libicui18n). Its answer depends only on the stub's bytes, so it is remembered per thread
++    // exactly as lite 0164 does (64 entries, valid until any guest code range is invalidated (NegativeCache generation) or the registry
++    // changes); the GOT slot itself is still read at every lookup. BERBERIS_HEAVY_COMPILE_DS=off: no memo.
++    static const bool memo_on = []() {
++      static const ConfigStr config("BERBERIS_HEAVY_COMPILE_DS", "berberis.heavy_compile_ds");
++      return config.get() == nullptr || (strcmp(config.get(), "off") != 0 && strcmp(config.get(), "0") != 0);
++    }();
++    if (memo_on) {
++      struct PltMemo {
++        GuestAddr pc;
++        GuestAddr got;
++        uint64_t generation;
++        uint64_t version;
++      };
++      static thread_local PltMemo plt_memo[64];
++      PltMemo& memo = plt_memo[(target >> 2) & 63];
++      const uint64_t generation = NegativeCache::GetInstance()->Generation();
++      const uint64_t version = cache->Version();
++      if (memo.pc == target && memo.generation == generation && memo.version == version) {
++        got = memo.got;
++      } else {
++        got = HostCallSitePltGotSlot(target);
++        memo = {target, got, generation, version};
++      }
++    } else {
++      got = HostCallSitePltGotSlot(target);
++    }
+     uint64_t slot_value = 0;
+     if (got == 0 || (got & 7) != 0 || !HostCallSiteSafeRead(got, &slot_value, sizeof(slot_value)) ||
+         !cache->Lookup(static_cast<GuestAddr>(slot_value), &desc, &epoch)) {
+-- 
+2.34.1
+

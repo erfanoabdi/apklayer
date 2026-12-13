@@ -1,0 +1,109 @@
+From c0d688f405503aebee3899f8bb2ae6701d947f0e Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:50:02 +0000
+Subject: [PATCH 405/423] fix: heavy LSE CMPXCHG-loop atomics recover a fault
+ of their first load
+
+LDCLR/LDSET/LDEOR and LDSMAX/LDSMIN/LDUMAX/LDUMIN run as a LOCK CMPXCHG
+retry loop whose first instruction is a plain load without a recovery
+block (LDADD, SWP, CAS and CASP have theirs). On an unmapped address (an
+atomic on a null object) the host fault had no recovery code: the
+runtime aborts with "FATAL host signal NO-RECOVERY" instead of
+delivering SIGSEGV to the guest. Lite does an initial fetch with
+recovery (lite_translator_int_carry_excl.inc). Now a probe load with
+recovery runs before the loop (the same pattern as the probe of the
+fused LL/SC idiom, frontend_llsc.cc). A write fault on a readable but
+not writable page stays unrecovered, as documented for the LL/SC code.
+
+Switch: BERBERIS_HEAVY_LSE_PROBE=off (berberis.heavy_lse_probe=off)
+restores the loop without the probe. Found by the new fault fuzz
+(Arm64HeavyFaultSimdFuzz.LseLoopFaultRecovers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 06c1bccfba14a634756479fa10abc7a452e8f654)
+---
+ .../heavy_optimizer/arm64/frontend.cc         | 38 +++++++++++++++++++
+ .../heavy_optimizer/arm64/frontend.h          |  4 ++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 992dfd33..0e58efa1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -626,6 +626,30 @@ void SetHeavyNzcvDeadOverrideForTesting(int value) {
+   g_heavy_nzcv_dead_override.store(value, std::memory_order_relaxed);
+ }
+ 
++// apklayer patch (r4-fault-simd): the LSE atomics that x86 runs as a LOCK CMPXCHG retry loop (LDCLR/LDSET/LDEOR, LDSMAX/LDSMIN/LDUMAX/
++// LDUMIN) read memory first with a plain load that had no recovery block, so an unmapped address (a null object in an atomic) faulted
++// in generated code without recovery: a fatal "NO-RECOVERY" host signal instead of the guest's SIGSEGV. A probe load with recovery
++// before the loop exits at the instruction, as lite's initial fetch does (LoadUntagged with recovery). A write fault on a readable but
++// not writable page stays unrecovered (the CMPXCHG's flags feed the loop branch; see frontend_llsc.cc). Default ON;
++// BERBERIS_HEAVY_LSE_PROBE=off (berberis.heavy_lse_probe=off) restores the old code.
++namespace {
++std::atomic<int> g_heavy_lse_probe_override{-1};
++}  // namespace
++
++bool HeavyLseProbeEnabled() {
++  const int forced = g_heavy_lse_probe_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = [] {
++    ConfigStr config("BERBERIS_HEAVY_LSE_PROBE", "berberis.heavy_lse_probe");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
++void HeavyLseProbeSetEnabledForTest(int forced) {
++  g_heavy_lse_probe_override.store(forced, std::memory_order_relaxed);
++}
++
+ bool HeavyFcmpCmovEnabled() {
+   static const bool enabled = [] {
+     ConfigStr config("BERBERIS_HEAVY_FCMP_CMOV", "berberis.heavy_fcmp_cmov");
+@@ -2675,6 +2699,13 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+         applied = std::get<0>(GenInPlace<x86_64::NotqReg>(Copy(mask)));
+       }
+ 
++      if (HeavyLseProbeEnabled()) {  // apklayer patch (r4-fault-simd): fault recovery before the retry loop
++        Register probe = LoadUntagged(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
++        UNUSED_ARGS(probe);
++        if (!success()) {
++          return;
++        }
++      }
+       auto* ir = builder_.ir();
+       MachineBasicBlock* loop_bb = ir->NewBasicBlock();
+       MachineBasicBlock* exit_bb = ir->NewBasicBlock();
+@@ -2782,6 +2813,13 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+                            args.op == Decoder::AtomicOp::kLdumax);
+       Register operand = (args.rs != 31) ? GetReg(args.rs) : GetImm(0);
+ 
++      if (HeavyLseProbeEnabled()) {  // apklayer patch (r4-fault-simd): fault recovery before the retry loop
++        Register probe = LoadUntagged(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
++        UNUSED_ARGS(probe);
++        if (!success()) {
++          return;
++        }
++      }
+       auto* ir = builder_.ir();
+       MachineBasicBlock* loop_bb = ir->NewBasicBlock();
+       MachineBasicBlock* pick_old_bb = ir->NewBasicBlock();
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 5b84b574..50ac1d12 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -202,6 +202,10 @@ void SetHeavyBailChainOverrideForTesting(int value);
+ // reader from pc + 4 stores nothing (EmitMaterializeNZCV), and a fused B.cond re-emits the store only on the side where NZCV is still live.
+ // Faults, exits, calls and SVC count as readers, as in the lite tier. BERBERIS_HEAVY_NZCV_DEAD=off (property berberis.heavy_nzcv_dead)
+ // restores the stores. SetHeavyNzcvDeadOverrideForTesting: -1 = setting, 0 = off, 1 = on.
++// apklayer patch (r4-fault-simd): a recovered probe load before the CMPXCHG loop of LDCLR/LDSET/LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN
++// (frontend.cc). BERBERIS_HEAVY_LSE_PROBE=off restores the loop without it. HeavyLseProbeSetEnabledForTest: -1 = setting, 0 = off, 1 = on.
++[[nodiscard]] bool HeavyLseProbeEnabled();
++void HeavyLseProbeSetEnabledForTest(int forced);
+ [[nodiscard]] bool HeavyNzcvDeadEnabled();
+ void SetHeavyNzcvDeadOverrideForTesting(int value);
+ // apklayer patch (r4-neon): frontend_neon_exact.cc. BERBERIS_HEAVY_NEON_RECIP=off (property berberis.heavy_neon_recip) bails again on
+-- 
+2.34.1
+

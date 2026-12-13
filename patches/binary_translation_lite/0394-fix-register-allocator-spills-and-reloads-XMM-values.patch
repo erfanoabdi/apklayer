@@ -1,0 +1,118 @@
+From 0d84167e46d2a500de5e2fb81fee3cfb18cbfac1 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 04:03:03 +0000
+Subject: [PATCH 394/423] fix: register allocator spills and reloads XMM values
+ whole
+
+One vreg may be defined with a scalar class (VDIVSS FpReg32 v) and read as XmmReg (COPY XmmReg d, v; the arm64 heavy
+frontend zeroes the upper lanes first and relies on them). Spill used the def access class (MOVSS, 4 bytes), the XmmReg
+reload read 16 bytes (MOVDQU): the guest V register got stale stack bytes (host pointers) in its upper 96 bits. Region
+fuzz: fdiv s12 + fminnm d8 in a nested loop, v12 HEAVY=000055a56a0e3b85:00007ffd00000000 INTERP=0. Spills of XReg
+classes now use XmmReg (every spill slot is 16 bytes); copies of a narrower class are no longer rewritten in place.
+Switch: BERBERIS_HEAVY_SPILL_WIDE=off (berberis.heavy_spill_wide) restores the access-sized spills.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b8af8e2c6ef9f6069a7f0b2a94ec53d5be81d298)
+---
+ cpu_emulation/backend/common/lifetime.cc      | 15 +++++++++++----
+ .../berberis/backend/common/machine_ir.h      |  2 ++
+ cpu_emulation/backend/x86_64/code.cc          | 19 +++++++++++++++++++
+ 3 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/backend/common/lifetime.cc b/cpu_emulation/backend/common/lifetime.cc
+index 3a3bc936..ee63cfa3 100644
+--- a/cpu_emulation/backend/common/lifetime.cc
++++ b/cpu_emulation/backend/common/lifetime.cc
+@@ -38,12 +38,16 @@ void VRegAccess::Spill(MachineIR* machine_ir,
+   CHECK_NE(slot, -1);
+   CHECK(IsDef());
+   MachineReg spill = MachineReg::CreateSpilledRegFromIndex(machine_ir->SpillSlotOffset(slot));
+-  if (!needs_value_in_hard_reg && pos_.insn()->is_copy() && !pos_.insn()->RegAt(1).IsSpilledReg()) {
++  // apklayer patch (r4-fuzz-correct): spill with Copy::SpillRegClass (whole XMM register); a copy of a narrower class is not
++  // rewritten in place then.
++  const MachineRegClass* spill_class = Copy::SpillRegClass(GetRegClass());
++  if (!needs_value_in_hard_reg && pos_.insn()->is_copy() && !pos_.insn()->RegAt(1).IsSpilledReg() &&
++      spill_class == GetRegClass()) {
+     // Rewrite the dst of the copy itself, unless the result is mem-to-mem copy.
+     CHECK_EQ(0, index_);
+     pos_.insn()->SetRegAt(0, spill);
+   } else {
+-    pos_.InsertAfter(machine_ir->NewInsn<Copy>(spill, hard_reg, GetRegClass()));
++    pos_.InsertAfter(machine_ir->NewInsn<Copy>(spill, hard_reg, spill_class));
+   }
+ }
+ 
+@@ -54,12 +58,15 @@ void VRegAccess::Reload(MachineIR* machine_ir,
+   CHECK_NE(slot, -1);
+   CHECK(IsInput());
+   MachineReg spill = MachineReg::CreateSpilledRegFromIndex(machine_ir->SpillSlotOffset(slot));
+-  if (!needs_value_in_hard_reg && pos_.insn()->is_copy() && !pos_.insn()->RegAt(0).IsSpilledReg()) {
++  // apklayer patch (r4-fuzz-correct): reload with Copy::SpillRegClass, see Spill.
++  const MachineRegClass* spill_class = Copy::SpillRegClass(GetRegClass());
++  if (!needs_value_in_hard_reg && pos_.insn()->is_copy() && !pos_.insn()->RegAt(0).IsSpilledReg() &&
++      spill_class == GetRegClass()) {
+     // Rewrite the src of the copy itself, unless the result is mem-to-mem copy.
+     CHECK_EQ(1, index_);
+     pos_.insn()->SetRegAt(1, spill);
+   } else {
+-    pos_.InsertBefore(machine_ir->NewInsn<Copy>(hard_reg, spill, GetRegClass()));
++    pos_.InsertBefore(machine_ir->NewInsn<Copy>(hard_reg, spill, spill_class));
+   }
+ }
+ 
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+index bc31c296..28677e18 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+@@ -637,6 +637,8 @@ class Copy final : public MachineInsn {
+       : Copy(dst, src, kCopyRegInfo<kRegClass>) {}
+   // For Spill/Reload. Does checks at runtime. Prefer previous constructor, if possible.
+   Copy(MachineReg dst, MachineReg src, const MachineRegClass* reg_class);
++  // apklayer patch (r4-fuzz-correct): the class to spill and reload a value of `reg_class` with (see VRegAccess::Spill).
++  static const MachineRegClass* SpillRegClass(const MachineRegClass* reg_class);
+ 
+   std::string GetDebugString() const override;
+   void Emit(CodeEmitter* as) const override;
+diff --git a/cpu_emulation/backend/x86_64/code.cc b/cpu_emulation/backend/x86_64/code.cc
+index 768c815d..42b6b51c 100644
+--- a/cpu_emulation/backend/x86_64/code.cc
++++ b/cpu_emulation/backend/x86_64/code.cc
+@@ -14,9 +14,12 @@
+  * limitations under the License.
+  */
+ 
++#include <cstring>  // apklayer patch (r4-fuzz-correct)
++
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (r4-fuzz-correct)
+ #include "berberis/device_arch_info/x86_64/device_arch_info.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
+@@ -228,6 +231,22 @@ const MachineRegKind* Copy::GetRegInfoByRegClass(const MachineRegClass* reg_clas
+   }
+ }
+ 
++// apklayer patch (r4-fuzz-correct): spill and reload XMM values whole. One vreg may be defined with a scalar class
++// (VDIVSS FpReg32 v) and read with XmmReg (COPY XmmReg d, v; the arm64 heavy frontend zeroes the upper lanes first and
++// relies on them). The spill stored 4 bytes (MOVSS) and the XmmReg reload read 16 (MOVDQU): the upper 96 bits of the guest
++// V register came from stale stack bytes (host pointers; region fuzz, scalar FDIV result in a loop). A 16-byte slot exists
++// for every spill. BERBERIS_HEAVY_SPILL_WIDE=off (berberis.heavy_spill_wide=off) spills with the access's own size again.
++const MachineRegClass* Copy::SpillRegClass(const MachineRegClass* reg_class) {
++  static const bool wide = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_SPILL_WIDE", "berberis.heavy_spill_wide");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  if (wide && x86_64::IsXReg(reg_class) && reg_class->reg_size < int{sizeof(__int128)}) {
++    return &x86_64::kXmmReg;
++  }
++  return reg_class;
++}
++
+ Copy::Copy(MachineReg dst, MachineReg src, const MachineRegClass* reg_class)
+     : MachineInsn(kMachineOpCopy, 2, GetRegInfoByRegClass(reg_class), regs_, kMachineInsnCopy),
+       regs_{dst, src} {}
+-- 
+2.34.1
+

@@ -1,0 +1,60 @@
+From 3b46d6374b39f8368a4aedeaaad4a7e3193cde3f Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:09:51 +0000
+Subject: [PATCH 390/423] tests: BERBERIS_HEAVY_DUMP_IR prints the heavy
+ machine IR before copy forwarding and allocation
+
+Diagnosis aid for reduced fuzz cases; read once, no effect when unset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ef3f7f29219b6a8c486f32b5cc39c5a4878a9bc4)
+---
+ cpu_emulation/backend/x86_64/code_gen.cc | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 2041acf2..48fe3ed4 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/backend/x86_64/code_gen.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -79,6 +81,13 @@ bool Skip(const GenCodeParams& params, const char* name) {
+   return params.cheap >= 2 && (strcmp(name, "fwd") == 0 || strcmp(name, "lea") == 0 || strcmp(name, "place") == 0);
+ }
+ 
++// apklayer patch (r4-fuzz-correct): BERBERIS_HEAVY_DUMP_IR=1 prints the machine IR before copy forwarding and before allocation
++// (diagnosis of reduced fuzz cases; read once).
++void DumpIr(const MachineIR* machine_ir, const char* when) {
++  static const bool on = getenv("BERBERIS_HEAVY_DUMP_IR") != nullptr;
++  if (on) fprintf(stderr, "=== heavy IR %s\n%s\n", when, machine_ir->GetDebugString().c_str());
++}
++
+ }  // namespace
+ 
+ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodeParams& params) {
+@@ -151,6 +160,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+ #else
+     // apklayer patch (r4-fp): scalar FP upper-bit clearing of values already known clean becomes copies, forwarded next.
+     { heavy_phase::Scope phase(heavy_phase::kRenameCopy); if (!Skip(params, "fpzx") && HeavyFpZextEnabled()) ElideFpUpperZeroing(machine_ir); }
++    DumpIr(machine_ir, "before cfwd");
+     { heavy_phase::Scope phase(heavy_phase::kRenameCopy); if (!Skip(params, "cfwd") && HeavyCopyFwdEnabled()) ForwardSingleDefCopies(machine_ir); }  // apklayer patch (heavy-copy-fwd)
+ #endif
+     // endregion
+@@ -167,6 +177,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+     // endregion
+   }
+ 
++  DumpIr(machine_ir, "before alloc");
+   { heavy_phase::Scope phase(heavy_phase::kAlloc); AllocRegs(machine_ir); }
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+-- 
+2.34.1
+

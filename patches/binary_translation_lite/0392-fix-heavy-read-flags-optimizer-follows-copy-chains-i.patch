@@ -1,0 +1,67 @@
+From a1e1d2be21c3debe8a2a46ceb8ce8600df43f1e3 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 03:44:55 +0000
+Subject: [PATCH 392/423] fix: heavy read-flags optimizer follows copy chains
+ in the post-loop node
+
+A fused B.cond whose exit side stores NZCV copies the read flags twice (COPY v78 <- flags; COPY v33 <- v78); v33 is live
+out to a join block that the jump-in entry block (AddFusedCondBranchEntries) also reaches. CheckPostLoopNode only knew
+direct copies, accepted the node, and the join block got the compare regenerated from a register its other predecessor
+never set: guest C lost (region fuzz, NZCV HEAVY=8000 INTERP=8100). Copies of copies now count.
+Switch: BERBERIS_HEAVY_FLAGS_CHAIN=off (berberis.heavy_flags_chain) restores the old check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c76caced98d1c0f4ebe440e3d299ef03b5e7af8f)
+---
+ .../backend/x86_64/read_flags_optimizer.cc    | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+index be0f3bf6..8dad1146 100644
+--- a/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/read_flags_optimizer.cc
+@@ -17,15 +17,27 @@
+ #include "berberis/backend/x86_64/read_flags_optimizer.h"
+ 
+ #include <iterator>
++#include <cstring>
+ #include <optional>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/arena_set.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/config_globals.h"  // apklayer patch (r4-fuzz-correct)
+ 
+ namespace berberis::x86_64 {
+ 
++// apklayer patch (r4-fuzz-correct): BERBERIS_HEAVY_FLAGS_CHAIN=off (berberis.heavy_flags_chain=off) drops the copy-chain check
++// in CheckPostLoopNode, as before.
++static bool HeavyFlagsCopyChainEnabled() {
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_FLAGS_CHAIN", "berberis.heavy_flags_chain");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Reads range of instructions to see if any of the registers in regs is used.
+ // Will also insert new registers into regs if we encounter COPY.
+ // Returns true iff we reach the end without encountering any uses of regs.
+@@ -122,7 +134,12 @@ bool CheckPostLoopNode(MachineBasicBlock* bb, const MachineRegVector& regs) {
+   // CheckRegsUnusedWithinInsnRange.
+   MachineRegVector copies(regs.get_allocator());
+   for (auto* insn : bb->insn_list()) {
+-    if ((insn->opcode() == kMachineOpCopy) && Contains(regs, insn->RegAt(1))) {
++    // apklayer patch (r4-fuzz-correct): a copy of a copy counts too. The ARM64 NZCV store tail on a fused B.cond's exit
++    // side copies twice (COPY v78 <- flags; COPY v33 <- v78; v33 live_out to a join block also reached from the jump-in
++    // entry block); only v78 was seen, the node passed, and the join block got the compare regenerated from a register
++    // the other predecessor never set (guest NZCV lost its C bit). BERBERIS_HEAVY_FLAGS_CHAIN=off restores the old check.
++    if ((insn->opcode() == kMachineOpCopy) &&
++        (Contains(regs, insn->RegAt(1)) || (HeavyFlagsCopyChainEnabled() && Contains(copies, insn->RegAt(1))))) {
+       copies.push_back(insn->RegAt(0));
+     }
+   }
+-- 
+2.34.1
+

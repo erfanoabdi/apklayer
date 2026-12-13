@@ -1,0 +1,105 @@
+From 012416c31a356be21cb1b55d7f5b45f4daf26f3b Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:01:57 +0000
+Subject: [PATCH 410/423] tests: heavy async signal: the sender waits until the
+ loop runs, the loop never ends by itself
+
+On a loaded host the thread often came after the 100000 iterations (74 of
+400 interrupted). The loop now stores x15 to a mark slot and has 2^40
+trips; the sender waits for the mark, then for its random delay.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 41edd8c675ff9c2b9c97315d45042935fa46e668)
+---
+ .../arm64/heavy_async_signal_tests.cc         | 24 ++++++++++++++-----
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
+index fe93c12c..0fac4cf4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_async_signal_tests.cc
+@@ -40,6 +40,8 @@ namespace {
+ 
+ constexpr size_t kBytes = 4096;
+ constexpr size_t kWindow = 2048;
++constexpr uint32_t kMarkSlot = 255;  // x1 + 2040: no random access reaches it
++constexpr uint64_t kNoMark = ~uint64_t{0};
+ alignas(16) uint8_t g_mem[kBytes];
+ alignas(16) uint8_t g_seed[kBytes];
+ alignas(16) uint8_t g_heavy_mem[kBytes];
+@@ -143,14 +145,18 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+ 
+   // `preset`: the signal is pending before the region starts (the first back edge must leave), else SIGUSR1 comes from another thread.
+   void Fuzz(int iters, bool preset) {
+-    static uint32_t code[24];
++    static uint32_t code[28];
+     int compared = 0, interrupted = 0, diverged = 0, nzcv_only = 0, declined = 0;
+     std::string first, first_nzcv;
+     const pthread_t self = pthread_self();
+     for (int it = 0; it < iters; it++) {
+       const int body = 2 + Rnd() % 14;
+       int n = 0;
+-      for (int i = 0; i < body; i++) code[n++] = RandomInsn();
++      const int mark_at = Rnd() % (body + 1);
++      for (int i = 0; i <= body; i++) {
++        if (i == mark_at) code[n++] = 0xF9000000u | (kMarkSlot << 10) | (1u << 5) | 15u;  // str x15, [x1, #8*kMarkSlot]: the loop runs
++        if (i < body) code[n++] = RandomInsn();
++      }
+       code[n++] = 0xF10005EFu;                                                // subs x15, x15, #1
+       code[n] = 0x54000001u | ((static_cast<uint32_t>(-n) & 0x7ffff) << 5);  // b.ne start
+       n++;
+@@ -168,10 +174,12 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+       PendingChainSites().clear();
+ 
+       RandomState();
+-      const uint64_t trips = preset ? 1000 : 100000;  // the thread's signal comes long before the end
++      // The thread's signal always comes: the loop never ends by itself, the sender waits until it runs (the mark store).
++      const uint64_t trips = preset ? 1000 : (uint64_t{1} << 40);
+       state_.cpu.x[15] = trips;
+       state_.cpu.insn_addr = start;
+       const CPUState init = state_.cpu;
++      memcpy(g_seed + kWindow + 8 * kMarkSlot, &kNoMark, 8);
+       memcpy(g_mem, g_seed, kBytes);
+       state_.pending_signals_status.store(preset ? kPendingSignalsPresent : kPendingSignalsEnabled, std::memory_order_relaxed);
+       cache->SetStop(start);
+@@ -183,6 +191,9 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+         sender = std::thread([&go, delay, self] {
+           while (!go.load(std::memory_order_acquire)) {
+           }
++          const auto* mark = reinterpret_cast<volatile uint64_t*>(g_mem + kWindow + 8 * kMarkSlot);
++          while (*mark == kNoMark) {
++          }
+           for (volatile uint64_t i = 0; i < delay; i = i + 1) {
+           }
+           pthread_kill(self, SIGUSR1);
+@@ -201,7 +212,8 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+       // The interpreter runs as many iterations as the heavy code did (x15 counts them).
+       state_.cpu = init;
+       memcpy(g_mem, g_seed, kBytes);
+-      for (uint64_t guard = 0; guard < 64 * trips; guard++) {
++      const uint64_t iterations = trips - heavy.x[15];
++      for (uint64_t guard = 0; guard < 64 * (iterations + 2); guard++) {
+         InterpretInsn(&state_);
+         const GuestAddr pc = state_.cpu.insn_addr;
+         if (pc == end || (pc == start && state_.cpu.x[15] == heavy.x[15])) break;
+@@ -210,7 +222,7 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+       const std::string d = Diff(heavy);
+       if (d.empty()) continue;
+       char b[64];
+-      snprintf(b, sizeof(b), " (after %llu iterations) region:", (unsigned long long)(trips - heavy.x[15]));
++      snprintf(b, sizeof(b), " (after %llu iterations) region:", (unsigned long long)iterations);
+       std::string desc = d + b;
+       for (int i = 0; i < n; i++) {
+         snprintf(b, sizeof(b), " %08x", code[i]);
+@@ -227,7 +239,7 @@ class Arm64HeavyAsyncSignal : public ::testing::Test {
+     if (!first_nzcv.empty()) fprintf(stderr, "  first NZCV-only: %s\n", first_nzcv.c_str());
+     EXPECT_EQ(diverged, 0) << first;
+     if (!HeavyNzcvDeadEnabled()) EXPECT_EQ(nzcv_only, 0) << first_nzcv;
+-    EXPECT_GT(interrupted, compared / 2);
++    EXPECT_EQ(interrupted, compared);
+   }
+ 
+   ThreadState state_{};
+-- 
+2.34.1
+

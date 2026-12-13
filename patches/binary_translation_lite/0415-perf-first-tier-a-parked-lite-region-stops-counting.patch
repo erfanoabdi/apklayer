@@ -1,0 +1,596 @@
+From 66f90cd1e633496fe65347ddcba00d78c44f7538 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:47:10 +0100
+Subject: [PATCH 415/423] perf: first tier: a parked lite region stops counting
+
+A first-tier lite region whose hotness counter is parked for good
+(kCounterNever: settle in place, gear-up refused or too big for the worker,
+a failed gear-up that kept its lite copy, the back-off near the code cap)
+kept running its counter code: `dec dword [rip+cell]; js trip` in the
+prologue and at the in-region loop's back edge. The dec is a memory
+read-modify-write, so a loop carries a store-to-load dependency through the
+cell every iteration; lite-only mode emits none of it.
+
+When TranslationCache::RearmGearUp / BeginBackgroundGearUp park a counter,
+every `dec [rip+cell]; js` of the region's live host code (found by its exact
+bytes, the disp32 pointing at the region's own cell) gets its first two bytes
+replaced by `jmp short` over both instructions, with one atomic aligned
+8-byte compare-exchange through the code's write alias (new
+ExecRegion::PatchBytesInWord, PatchJmp5's rule). Sites whose two bytes cross
+an aligned 8-byte word stay (1 in 8). The cell keeps its never value.
+
+Also a diagnostic switch for benches of settled first-tier code:
+BERBERIS_TIERING_FORCE_SETTLE=on makes every counter trip settle on lite.
+
+New code: no existing helper patches arbitrary bytes atomically (PatchU32
+and PatchJmp5 write a rel32 / jmp rel32).
+
+Switch: BERBERIS_HEAVY_SETTLE_UNCOUNT=off (berberis.heavy_settle_uncount=off)
+keeps the parked code counting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f5a9edd90fccd6b59d35fc917820ede1af16c74a)
+---
+ base/exec_region.cc                           |  52 +++++
+ base/include/berberis/base/exec_region.h      |   4 +
+ runtime/arm64/Android.bp                      |   1 +
+ runtime/arm64/settle_uncount_test.cc          | 187 ++++++++++++++++++
+ runtime/arm64/tiering_policy.cc               |   3 +
+ runtime/arm64/tiering_policy.h                |   1 +
+ runtime_primitives/Android.bp                 |   1 +
+ runtime_primitives/counter_uncount.cc         | 104 ++++++++++
+ .../runtime_primitives/counter_uncount.h      |  59 ++++++
+ runtime_primitives/translation_cache.cc       |  10 +
+ 10 files changed, 422 insertions(+)
+ create mode 100644 runtime/arm64/settle_uncount_test.cc
+ create mode 100644 runtime_primitives/counter_uncount.cc
+ create mode 100644 runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+
+diff --git a/base/exec_region.cc b/base/exec_region.cc
+index 9825e785..becde526 100644
+--- a/base/exec_region.cc
++++ b/base/exec_region.cc
+@@ -352,6 +352,58 @@ bool ExecRegion::PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unc
+ #endif
+ }
+ 
++// apklayer patch (r4-settle-lite): see the header. Same atomicity argument as PatchJmp5 (one aligned 8-byte store); the old bytes are checked
++// in the same compare-exchange, so a site that changed meanwhile is left alone.
++bool ExecRegion::PatchBytesInWord(void* exec_addr, const uint8_t* expect, const uint8_t* bytes, size_t size) {
++#if defined(__x86_64__)
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
++  const uintptr_t word = addr & ~uintptr_t{7};
++  const unsigned shift = static_cast<unsigned>(addr - word);
++  if (size == 0 || shift + size > 8) {
++    return false;
++  }
++  uint64_t mask = 0;
++  uint64_t want = 0;
++  uint64_t bits = 0;
++  for (unsigned i = 0; i < size; i++) {
++    mask |= uint64_t{0xff} << (8 * (shift + i));
++    want |= uint64_t{expect[i]} << (8 * (shift + i));
++    bits |= uint64_t{bytes[i]} << (8 * (shift + i));
++  }
++  std::lock_guard<std::mutex> lock(*AliasMutex());
++  auto it = Aliases()->upper_bound(addr);
++  if (it == Aliases()->begin()) {
++    return false;
++  }
++  --it;
++  const uintptr_t offset = word - it->first;
++  if (word < it->first || offset + 8 > it->second.size || it->second.owner != CheapGetpid()) {
++    return false;
++  }
++  uint8_t* alias = UseAliasLocked(it->second);
++  if (alias == nullptr) {
++    return false;
++  }
++  uint64_t* target = reinterpret_cast<uint64_t*>(alias + offset);
++  uint64_t old = __atomic_load_n(target, __ATOMIC_RELAXED);
++  bool ok = true;
++  do {
++    if ((old & mask) != want) {
++      ok = false;
++      break;
++    }
++  } while (!__atomic_compare_exchange_n(target, &old, (old & ~mask) | bits, /* weak */ true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
++  MaybeTrimLocked();
++  return ok;
++#else
++  (void)exec_addr;
++  (void)expect;
++  (void)bytes;
++  (void)size;
++  return false;
++#endif
++}
++
+ bool ExecRegion::FillBytes(void* exec_addr, uint8_t byte, size_t size) {
+   const uintptr_t addr = reinterpret_cast<uintptr_t>(exec_addr);
+   std::lock_guard<std::mutex> lock(*AliasMutex());
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index d149d5ff..fa63a968 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -118,6 +118,10 @@ class ExecRegion {
+   // bytes of the word are kept). Refused (false, nothing written) if the 5 bytes are not inside one aligned 8-byte word of a registered
+   // region, or for the same alias/fork reasons as PatchU32 (`unchain` has the same meaning).
+   static bool PatchJmp5(void* opcode_addr, bool nop, uint32_t rel32, bool unchain);
++  // apklayer patch (r4-settle-lite): replaces the `size` (1..8) bytes at exec_addr, which must still hold `expect`, by `bytes`, with ONE atomic
++  // 8-byte compare-exchange of the aligned word that holds them (PatchJmp5's rule; the other bytes of the word are kept). False, nothing
++  // written: the bytes cross an aligned 8-byte word, are not inside one registered region of this process, or do not hold `expect`.
++  static bool PatchBytesInWord(void* exec_addr, const uint8_t* expect, const uint8_t* bytes, size_t size);
+   // apklayer patch (0203): writes `size` (<= 15) bytes of multi-byte nops at exec_addr, for the padding in front of a region that a chain
+   // site falls into. The bytes must be unreachable until a PatchJmp5(nop) makes them reachable. Same refusals as PatchU32 (no cache line rule).
+   static bool FillNops(void* exec_addr, size_t size);
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index f3b322a3..7c5d4f90 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -76,6 +76,7 @@ cc_test_library {
+                 "bg_gearup.cc",  // apklayer patch (0173)
+                 "bg_gearup_test.cc",  // apklayer patch (0173)
+                 "code_cap_test.cc",  // apklayer patch (captests)
++                "settle_uncount_test.cc",  // apklayer patch (r4-settle-lite)
+                 "eager_core_test.cc",  // apklayer patch (load merge)
+                 "eager_translate_test.cc",  // apklayer patch (load merge)
+                 "func_map.cc",  // apklayer patch (0166)
+diff --git a/runtime/arm64/settle_uncount_test.cc b/runtime/arm64/settle_uncount_test.cc
+new file mode 100644
+index 00000000..68e5b8e0
+--- /dev/null
++++ b/runtime/arm64/settle_uncount_test.cc
+@@ -0,0 +1,187 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-settle-lite): end-to-end tests of counter_uncount.h. A real first-tier (two-gear, self-profiling) lite region with an
++// in-region loop is translated, its counter is parked (kCounterNever, as a settle in place or the code cap back-off does) and run again:
++// with the switch on its counter sites are jumps and the cell is never written; off, it keeps counting. Results are checked against the model.
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <iterator>
++#include <memory>
++
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_primitives/counter_slab.h"
++#include "berberis/runtime_primitives/counter_uncount.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_guest_exec_region.h"
++#include "berberis/test_utils/translation_test.h"
++
++#include "bg_gearup.h"
++#include "speculative_translate.h"
++
++namespace berberis {
++
++// Defined in runtime/arm64/translator_x86_64.cc ("exported for testing only"), no header.
++bool GearUpTranslate(GuestAddr pc, HostCodePiece* piece, size_t* size, GuestCodeEntry::Kind* kind);
++
++namespace {
++
++constexpr uint32_t kLoop[] = {
++    0x91000400u,  // add  x0, x0, #1
++    0xf1000463u,  // subs x3, x3, #1
++    0x54ffffc1u,  // b.ne .-8 (an in-region loop: the back edge counts in the first tier)
++    0xd65f03c0u,  // ret
++};
++constexpr size_t kBufBytes = 8192;
++
++class SettleUncount : public TranslationTest {
++ protected:
++  void SetUp() override {
++    TranslationTest::SetUp();
++    SpeculativeTranslateSetEnabledForTesting(false);
++    bg_gearup::SetEnabledForTesting(false, 4096, &GearUpTranslate);
++    void* p = mmap(nullptr, kBufBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    ASSERT_NE(p, MAP_FAILED);
++    words_ = static_cast<uint32_t*>(p);
++    std::copy(std::begin(kLoop), std::end(kLoop), words_);
++    exec_ = std::make_unique<ScopedGuestExecRegion>(Pc(), kBufBytes);
++    TranslationCache::GetInstance()->SetStop(StopPc());
++  }
++
++  void TearDown() override {
++    counter_uncount::SetEnabledForTesting(-1);
++    if (words_ != nullptr) {
++      TranslationCache::GetInstance()->InvalidateGuestRange(Pc(), Pc() + kBufBytes);
++      TranslationCache::GetInstance()->TestingClearStop(StopPc());
++      exec_.reset();
++      munmap(words_, kBufBytes);
++    }
++    TranslationTest::TearDown();
++  }
++
++  GuestAddr Pc() const { return ToGuestAddr(words_); }
++  GuestAddr StopPc() const { return Pc() + 4096; }
++
++  // Runs the loop n times (n >= 1); true when x0 == n.
++  bool Run(uint64_t n) {
++    GuestThread* thread = GetCurrentGuestThread();
++    auto& cpu = thread->state()->cpu;
++    cpu.insn_addr = Pc();
++    cpu.x[0] = 0;
++    cpu.x[3] = n;
++    cpu.x[30] = StopPc();
++    ExecuteGuest(thread->state());
++    return cpu.x[0] == n;
++  }
++
++  // The first-tier region at Pc() (translated by a couple of short runs, far below the gear-up threshold), or null when this build does not
++  // emit slab counters (not two-gear, slab off).
++  GuestCodeEntry* FirstTier() {
++    for (int i = 0; i < 3; i++) EXPECT_TRUE(Run(1));
++    GuestCodeEntry* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(Pc());
++    if (entry == nullptr || entry->kind != GuestCodeEntry::Kind::kLiteTranslated || entry->counter_cell == 0) return nullptr;
++    return entry;
++  }
++
++  static int32_t CellValue(const GuestCodeEntry* entry) {
++    return reinterpret_cast<const std::atomic<int32_t>*>(counter_slab::CellAt(entry->counter_cell))->load();
++  }
++  static size_t Sites(const GuestCodeEntry* entry) {
++    return counter_uncount::CountSites(entry->host_code->load(), entry->host_size, counter_slab::CellAt(entry->counter_cell));
++  }
++
++  uint32_t* words_ = nullptr;
++  std::unique_ptr<ScopedGuestExecRegion> exec_;
++};
++
++TEST_F(SettleUncount, ParkedRegionStopsCounting) {
++  counter_uncount::SetEnabledForTesting(1);
++  GuestCodeEntry* entry = FirstTier();
++  if (entry == nullptr) GTEST_SKIP() << "no slab counter in the first tier of this configuration";
++  const size_t sites = Sites(entry);
++  ASSERT_GE(sites, 1u) << "the prologue counts";
++  EXPECT_LT(entry->Counter(), bg_gearup::kCounterNever);
++
++  auto& stats = counter_uncount::GetStats();
++  const uint64_t patched0 = stats.patched.load(), straddled0 = stats.straddled.load();
++  ASSERT_TRUE(TranslationCache::GetInstance()->RearmGearUp(Pc(), bg_gearup::kCounterNever));
++  const uint64_t patched = stats.patched.load() - patched0, straddled = stats.straddled.load() - straddled0;
++  EXPECT_EQ(patched + straddled, sites);
++  EXPECT_EQ(Sites(entry), straddled);
++
++  const int32_t before = CellValue(entry);
++  EXPECT_TRUE(Run(1000));
++  EXPECT_TRUE(Run(1));
++  if (straddled == 0) EXPECT_EQ(CellValue(entry), before) << "patched code never writes the cell";
++  EXPECT_EQ(entry->Counter(), bg_gearup::kCounterNever);
++
++  // Parking again finds nothing left to patch; the code still runs right.
++  ASSERT_TRUE(TranslationCache::GetInstance()->RearmGearUp(Pc(), bg_gearup::kCounterNever));
++  EXPECT_EQ(stats.patched.load() - patched0, patched);
++  EXPECT_TRUE(Run(77));
++}
++
++TEST_F(SettleUncount, BackgroundParkStopsCounting) {
++  counter_uncount::SetEnabledForTesting(1);
++  GuestCodeEntry* entry = FirstTier();
++  if (entry == nullptr) GTEST_SKIP() << "no slab counter in the first tier of this configuration";
++  const size_t sites = Sites(entry);
++  HostCodeAddr code;
++  uint32_t guest_size;
++  // The worker's "too big / refused / failed" park (bg_gearup.cc SetNever, SubmitJob).
++  ASSERT_TRUE(TranslationCache::GetInstance()->BeginBackgroundGearUp(Pc(), bg_gearup::kCounterNever, &code, &guest_size));
++  EXPECT_LE(Sites(entry), sites);  // fewer unless every site straddles an 8-byte word (1 in 64 for two sites)
++  EXPECT_TRUE(Run(500));
++  EXPECT_EQ(entry->Counter(), bg_gearup::kCounterNever);
++}
++
++TEST_F(SettleUncount, OffKeepsCounting) {
++  counter_uncount::SetEnabledForTesting(0);
++  GuestCodeEntry* entry = FirstTier();
++  if (entry == nullptr) GTEST_SKIP() << "no slab counter in the first tier of this configuration";
++  const size_t sites = Sites(entry);
++  ASSERT_TRUE(TranslationCache::GetInstance()->RearmGearUp(Pc(), bg_gearup::kCounterNever));
++  EXPECT_EQ(Sites(entry), sites);
++  const int32_t before = CellValue(entry);
++  EXPECT_TRUE(Run(100));
++  EXPECT_LT(CellValue(entry), before) << "the old behaviour: the parked code still decrements its cell";
++}
++
++TEST_F(SettleUncount, RearmBelowNeverDoesNotPatch) {
++  counter_uncount::SetEnabledForTesting(1);
++  GuestCodeEntry* entry = FirstTier();
++  if (entry == nullptr) GTEST_SKIP() << "no slab counter in the first tier of this configuration";
++  const size_t sites = Sites(entry);
++  ASSERT_TRUE(TranslationCache::GetInstance()->RearmGearUp(Pc(), 0));  // a defer / re-arm: the region must still count
++  EXPECT_EQ(Sites(entry), sites);
++  const int32_t before = CellValue(entry);
++  EXPECT_TRUE(Run(10));
++  EXPECT_LT(CellValue(entry), before);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index f1379248..7f37908e 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -139,6 +139,8 @@ Params ParamsFromConfig() {
+     p.straight_execs = static_cast<uint32_t>(
+         std::min<uint64_t>(EnvU64("BERBERIS_TIERING_STRAIGHT_EXECS", "berberis.tiering_straight_execs", r4 ? kR4StraightExecs : 0), 1u << 30));
+     p.tiny_insns = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_TINY_INSNS", "berberis.tiering_tiny_insns", r4 ? kR4TinyInsns : 0), 4096));
++    ConfigStr force("BERBERIS_TIERING_FORCE_SETTLE", "berberis.tiering_force_settle");  // apklayer patch (r4-settle-lite)
++    p.force_settle = force.get() != nullptr && strcmp(force.get(), "on") == 0;
+     return p;
+   }();
+   return params;
+@@ -235,6 +237,7 @@ Trip OnThreshold(const Params& params, GuestAddr pc, const uint32_t* code, uint6
+ 
+   if (params.heavy_cap_bytes != 0 && s.heavy_bytes.load(std::memory_order_relaxed) >= params.heavy_cap_bytes) return settle(s.settle_cap);
+   if (negative) return settle(s.settle_neg);
++  if (params.force_settle) return settle(s.settle_small);  // apklayer patch (r4-settle-lite): diagnostic
+ 
+   Scan scan = ScanRegion(code, std::min<uint32_t>(info.guest_size / 4, 4096));
+   if (scan.backedge) s.loops.fetch_add(1, std::memory_order_relaxed);
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 6d906bf6..31000cb2 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -36,6 +36,7 @@ struct Params {
+   // the lite region size (guest insns) below which a straight-line region settles on lite without a heavy compile (0 = off; BERBERIS_TIERING_TINY_INSNS).
+   uint32_t straight_execs = 0;
+   uint32_t tiny_insns = 0;
++  bool force_settle = false;   // apklayer patch (r4-settle-lite): BERBERIS_TIERING_FORCE_SETTLE=on, diagnostic: every trip settles on lite (benches of settled first-tier code)
+ };
+ inline constexpr uint32_t kR4StraightExecs = 2000;  // apklayer patch (r4-gearup-policy): default of straight_execs (BERBERIS_HEAVY_POLICY4)
+ inline constexpr uint32_t kR4TinyInsns = 20;        // = the default BERBERIS_GEARUP_MIN_INSNS: below it the heavy code is declined anyway
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index a41bd095..30b80155 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -48,6 +48,7 @@ cc_library_static {
+         "code_pool.cc",
+         "code_epoch.cc",  // apklayer patch (quiescence)
+         "counter_slab.cc",  // apklayer patch (counterprologue)
++        "counter_uncount.cc",  // apklayer patch (r4-settle-lite)
+         "crash_reporter.cc",
+         "exec_region_anonymous.cc",
+         "guest_code_region.cc",
+diff --git a/runtime_primitives/counter_uncount.cc b/runtime_primitives/counter_uncount.cc
+new file mode 100644
+index 00000000..a5978d67
+--- /dev/null
++++ b/runtime_primitives/counter_uncount.cc
+@@ -0,0 +1,104 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// apklayer patch (r4-settle-lite): see counter_uncount.h.
++
++#include "berberis/runtime_primitives/counter_uncount.h"
++
++#include <cstring>
++
++#include "berberis/base/config_globals.h"
++#include "berberis/base/exec_region.h"
++
++namespace berberis::counter_uncount {
++
++namespace {
++
++std::atomic<int> g_override{-1};
++
++// Length of the counter site at p[0] (dec [rip+disp32] on `cell`, then js rel8 / js rel32), 0 if there is none. `avail` bytes are readable.
++size_t SiteLength(const uint8_t* p, size_t avail, const uint32_t* cell) {
++  if (avail < 8 || p[0] != 0xff || p[1] != 0x0d) return 0;
++  int32_t disp;
++  memcpy(&disp, p + 2, sizeof(disp));
++  if (reinterpret_cast<uintptr_t>(p + 6) + static_cast<intptr_t>(disp) != reinterpret_cast<uintptr_t>(cell)) return 0;
++  if (p[6] == 0x78) return 8;                                  // js rel8
++  if (avail >= 12 && p[6] == 0x0f && p[7] == 0x88) return 12;  // js rel32
++  return 0;
++}
++
++}  // namespace
++
++bool Enabled() {
++  const int forced = g_override.load(std::memory_order_relaxed);
++  if (forced >= 0) return forced != 0;
++  static const bool on = []() {
++    ConfigStr config("BERBERIS_HEAVY_SETTLE_UNCOUNT", "berberis.heavy_settle_uncount");
++    const char* v = config.get();
++    return !(v != nullptr && (strcmp(v, "off") == 0 || strcmp(v, "0") == 0));
++  }();
++  return on;
++}
++
++void SetEnabledForTesting(int value) { g_override.store(value, std::memory_order_relaxed); }
++
++Stats& GetStats() {
++  static Stats* stats = new Stats;  // never destroyed
++  return *stats;
++}
++
++size_t CountSites(uintptr_t code, size_t size, const uint32_t* cell) {
++  const uint8_t* p = reinterpret_cast<const uint8_t*>(code);
++  size_t n = 0;
++  for (size_t i = 0; i < size;) {
++    const size_t len = SiteLength(p + i, size - i, cell);
++    if (len == 0) {
++      i++;
++      continue;
++    }
++    n++;
++    i += len;
++  }
++  return n;
++}
++
++size_t Uncount(uintptr_t code, size_t size, const uint32_t* cell) {
++  if (!Enabled() || code == 0 || cell == nullptr || size < 8) return 0;
++  if (!ExecRegion::HasWriteAlias(reinterpret_cast<const void*>(code), size)) return 0;  // not translated code of this process
++  Stats& stats = GetStats();
++  stats.regions.fetch_add(1, std::memory_order_relaxed);
++  uint8_t* p = reinterpret_cast<uint8_t*>(code);
++  size_t patched = 0;
++  for (size_t i = 0; i < size;) {
++    const size_t len = SiteLength(p + i, size - i, cell);
++    if (len == 0) {
++      i++;
++      continue;
++    }
++    static const uint8_t kDec[2] = {0xff, 0x0d};
++    const uint8_t jmp[2] = {0xeb, static_cast<uint8_t>(len - 2)};  // jmp short to the instruction after the js
++    if (ExecRegion::PatchBytesInWord(p + i, kDec, jmp, 2)) {
++      patched++;
++    } else {
++      stats.straddled.fetch_add(1, std::memory_order_relaxed);
++    }
++    i += len;
++  }
++  stats.patched.fetch_add(patched, std::memory_order_relaxed);
++  return patched;
++}
++
++}  // namespace berberis::counter_uncount
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+new file mode 100644
+index 00000000..d28656eb
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/counter_uncount.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++// apklayer patch (r4-settle-lite): a first-tier lite region whose hotness counter is parked for good (kCounterNever: settled in place, gear-up
++// refused, too big for the worker, failed gear-up that kept its lite copy, the gear-up back-off near the code cap) stops counting.
++//
++// Before: such a region kept running its counter code: `dec dword [rip+cell]; js trip` in the prologue (every entry) and at the in-region loop's
++// back edge (every iteration, lite 0139). The `dec` is a read-modify-write of one memory word, so a loop (or a region entered over and over)
++// carries a store-to-load dependency through the cell: on the Digitalis branch kernel the counting first-tier loop runs at ~60 % of the
++// lite-only code. Lite-only mode emits none of it.
++// Now: when the counter is parked, every `dec [rip+cell]; js` of the region's host code (found by its exact bytes: FF 0D, a disp32 that points
++// at this region's own cell, then js rel8 or rel32) gets its first two bytes replaced by `jmp short` over both instructions, with one atomic
++// 8-byte compare-exchange through the code's write alias (ExecRegion::PatchBytesInWord). A thread that fetched the old bytes decrements a cell
++// that holds "never" (no trip for 2^31 entries) and goes on; a thread that sees the new bytes skips. Sites whose two bytes cross an aligned
++// 8-byte word stay as they were (counted in Stats::straddled; the prologue is at the 64-byte aligned region start, so it is never one).
++// The cell keeps its "never" value, so GuestCodeEntry::Counter() still reads kCounterNever. Nothing else reads the patched bytes: the
++// relocatable code cache (lite_reloc_cache.cc) keeps its own copy of the machine code, RegionChains only patches the exits' rel32.
++// BERBERIS_HEAVY_SETTLE_UNCOUNT=off / berberis.heavy_settle_uncount=off: the parked code keeps counting (the old behaviour).
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_COUNTER_UNCOUNT_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_COUNTER_UNCOUNT_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++namespace berberis::counter_uncount {
++
++bool Enabled();
++void SetEnabledForTesting(int value);  // -1 = the configuration, 0 = off, 1 = on
++
++struct Stats {
++  std::atomic<uint64_t> regions{0};    // parked regions scanned
++  std::atomic<uint64_t> patched{0};    // counter sites turned into a jump
++  std::atomic<uint64_t> straddled{0};  // sites left counting (the two bytes cross an aligned 8-byte word, or the store was refused)
++};
++Stats& GetStats();
++
++// Number of live counter sites (`dec [rip+disp32]` on `cell` followed by js) in [code, code + size). The range must be readable host code.
++size_t CountSites(uintptr_t code, size_t size, const uint32_t* cell);
++// Patches the counter sites of the region at [code, code + size) that count in `cell` (see above). Does nothing when off or when the range is
++// not inside one registered code region of this process. The caller holds the region's cache lock and `code` is its live code. Returns the
++// number of sites patched.
++size_t Uncount(uintptr_t code, size_t size, const uint32_t* cell);
++
++}  // namespace berberis::counter_uncount
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_COUNTER_UNCOUNT_H_
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index e4c4c694..b647abd2 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/code_epoch.h"  // apklayer patch (quiescence)
++#include "berberis/runtime_primitives/counter_uncount.h"  // apklayer patch (r4-settle-lite)
+ 
+ #include <algorithm>  // apklayer patch (r4-switch-latency): std::min
+ #include <atomic>
+@@ -222,6 +223,13 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc, HostCod
+   return entry;
+ }
+ 
++// apklayer patch (r4-settle-lite): a lite region whose counter is parked for good ("never") stops counting (counter_uncount.h). Shard lock held:
++// the entry's host code is its live code.
++static void UncountIfParked(GuestCodeEntry* entry, uint32_t counter) {
++  if (counter < counter_slab::kNeverCount || entry->counter_cell == 0) return;
++  counter_uncount::Uncount(entry->host_code->load(), entry->host_size, counter_slab::CellAt(entry->counter_cell));
++}
++
+ bool TranslationCache::BeginBackgroundGearUp(GuestAddr pc,
+                                              uint32_t new_counter,
+                                              HostCodeAddr* lite_code,
+@@ -234,6 +242,7 @@ bool TranslationCache::BeginBackgroundGearUp(GuestAddr pc,
+   *lite_code = entry->host_code->load();
+   *guest_size = entry->guest_size;
+   entry->SetCounter(new_counter);  // apklayer patch (counterprologue)
++  UncountIfParked(entry, new_counter);  // apklayer patch (r4-settle-lite)
+   return true;
+ }
+ 
+@@ -998,6 +1007,7 @@ bool TranslationCache::RearmGearUp(GuestAddr pc, uint32_t counter) {
+   }
+   if (entry->counter_cell != 0) {  // apklayer patch (counterprologue)
+     entry->SetCounter(counter);
++    UncountIfParked(entry, counter);  // apklayer patch (r4-settle-lite)
+     return true;
+   }
+   *std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter) = counter;
+-- 
+2.34.1
+

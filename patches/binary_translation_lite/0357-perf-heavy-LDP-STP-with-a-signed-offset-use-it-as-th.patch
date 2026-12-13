@@ -1,0 +1,356 @@
+From 569ab6a4787be46d5bf40957535047c190fb34e1 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 20:51:20 +0100
+Subject: [PATCH 357/423] perf: heavy LDP/STP with a signed offset use it as
+ the access displacement
+
+The heavy frontend got the signed offset of an LDP/STP (GP X/W, LDPSW, SIMD&FP Q/D/S) already added to the base
+by the SemanticsPlayer (AddImm: a copy + ADD, or a LEA after UseLeaForCopiedAdds), then accessed [addr] and
+[addr + size]. Lite folds the offset into both displacements since 0133 (GP) and r11 (SIMD). LDP/STP with a
+signed offset are 22 % of the guest memory accesses in the arm64 libicui18n .text (ldp/stp [sp, #imm] of
+prologues and epilogues, stp q / ldp q copies), so heavy paid one or two host instructions and a register on
+the address path of each.
+
+A listener with `static bool PairFoldEnabled()` (new trait ListenerPairFold in semantics_player.h; only the
+heavy frontend has it) now gets the offset as the `offset` argument of LoadPair/StorePair and of a new
+SimdLoadStorePair(args, base, offset), which use [base + offset] and [base + offset + size]. The TBI mask (when
+applied) is taken of the base, as LDR/STR (immediate) already do. Pre/post-index forms are unchanged. A fault on
+either access still exits through that access's recovery block before any register is written.
+
+Switch: BERBERIS_HEAVY_PAIR_FOLD=off (berberis.heavy_pair_fold=off) restores the address register (the old IR).
+Tests: the heavy fault fuzz gets pair shapes (StraightLinePairs, LoopPairs, each with lazy TBI off and on): the
+faulting access is mostly an LDP/STP (X, W, LDPSW, Q, D, S, signed offset; X pre/post-index; LDR/STR X
+pre/post-index) and a quarter of the other instructions are pair accesses off the window base.
+
+apklayer patch (r4-mem-ops)
+
+(cherry picked from commit 8ed6e8aa1a637e5bf77df011b197c9a3df3830aa)
+---
+ .../berberis/decoder/arm64/semantics_player.h | 26 ++++++++
+ .../heavy_optimizer/arm64/frontend.cc         | 41 ++++++------
+ .../heavy_optimizer/arm64/frontend.h          | 26 +++++++-
+ .../heavy_fault_differential_fuzz_tests.cc    | 64 +++++++++++++++++++
+ 4 files changed, 137 insertions(+), 20 deletions(-)
+
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 703d2a5f..ba9e601f 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -32,6 +32,14 @@ template <class Listener>
+ struct ListenerFoldsPairOffset<Listener, std::void_t<decltype(Listener::kFoldPairOffset)>>
+     : std::bool_constant<Listener::kFoldPairOffset> {};
+ 
++// apklayer patch (r4-mem-ops): a listener with `static bool PairFoldEnabled()` (the heavy optimizer) gets, while it returns true, the signed
++// offset of an LDP/STP (no writeback) as the `offset` argument of LoadPair/StorePair and SimdLoadStorePair(args, base, offset), with the
++// base register as is (no AddImm), like kFoldPairOffset. Pre/post-index forms and every other listener are unchanged.
++template <class Listener, class = void>
++struct ListenerPairFold : std::false_type {};
++template <class Listener>
++struct ListenerPairFold<Listener, std::void_t<decltype(&Listener::PairFoldEnabled)>> : std::true_type {};
++
+ // apklayer patch (r6-mem): a listener with `static bool MemFoldEnabled()` (the lite translator) gets, while it returns true: StoreZero/StoreRegZero/
+ // StorePairZero for stores of XZR/WZR (the listener stores an immediate instead of materialising a zero register); AddImmInPlace for the
+ // pre/post-index writeback (the access uses [base + offset], the base register is then updated in place and written back with SetReg/SetSp,
+@@ -283,6 +291,8 @@ class SemanticsPlayer {
+     } else if (!args.is_postindex && args.offset != 0) {
+       if constexpr (ListenerFoldsPairOffset<SemanticsListener>::value) {
+         folded_offset = args.offset;  // apklayer patch (0133): the listener adds it to each access
++      } else if (PairFold()) {
++        folded_offset = args.offset;  // apklayer patch (r4-mem-ops): as 0133, for the heavy optimizer
+       } else {
+         // Signed-offset: apply offset without writeback.
+         addr = listener_->AddImm(base, args.offset);
+@@ -595,6 +605,13 @@ class SemanticsPlayer {
+       }
+     }
+ 
++    if constexpr (ListenerPairFold<SemanticsListener>::value) {
++      if (!args.is_preindex && !args.is_postindex && PairFold()) {  // apklayer patch (r4-mem-ops): [base + offset], no address register
++        listener_->SimdLoadStorePair(args, base, static_cast<int32_t>(args.offset));
++        return;
++      }
++    }
++
+     Register addr = base;
+     if (args.is_preindex || !args.is_postindex) {
+       // Pre-index or signed-offset: apply offset before access.
+@@ -872,6 +889,15 @@ class SemanticsPlayer {
+     }
+   }
+ 
++  // apklayer patch (r4-mem-ops): ListenerPairFold's switch; false for a listener without it.
++  bool PairFold() const {
++    if constexpr (ListenerPairFold<SemanticsListener>::value) {
++      return SemanticsListener::PairFoldEnabled();
++    } else {
++      return false;
++    }
++  }
++
+   // The store of XZR/WZR as an immediate; true when emitted.
+   bool StoreZeroImm([[maybe_unused]] typename Decoder::LoadStoreSize size, [[maybe_unused]] Register base, [[maybe_unused]] int32_t offset,
+                     [[maybe_unused]] uint8_t rt) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 9cad9921..1bb4bb34 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3923,15 +3923,16 @@ void HeavyOptimizerFrontend::LoadPair(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
+-  UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
++  // apklayer patch (r4-mem-ops): `offset` is the signed offset of the pair while PairFoldEnabled(), else 0 (the SemanticsPlayer
++  // already added it to the base).
+   bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+   Register masked = ApplyTbiUnlessSp(base);
+-  Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, 0);
++  Register val1 = LoadUntagged(size, is_signed, is_64bit_target, masked, offset);
+   if (!success()) {
+     return;
+   }
+   Register val2 =
+-      LoadUntagged(size, is_signed, is_64bit_target, masked, static_cast<int32_t>(scale));
++      LoadUntagged(size, is_signed, is_64bit_target, masked, offset + static_cast<int32_t>(scale));
+   if (!success()) {
+     return;
+   }
+@@ -3955,13 +3956,13 @@ void HeavyOptimizerFrontend::StorePair(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
+-  UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
++  // apklayer patch (r4-mem-ops): `offset` as in LoadPair.
+   Register masked = ApplyTbiUnlessSp(base);
+-  StoreUntagged(size, masked, 0, data1);
++  StoreUntagged(size, masked, offset, data1);
+   if (!success()) {
+     return;
+   }
+-  StoreUntagged(size, masked, static_cast<int32_t>(scale), data2);
++  StoreUntagged(size, masked, offset + static_cast<int32_t>(scale), data2);
+ }
+ 
+ // LDR (register offset): address = base + extend(offset_reg) << shift_amount,
+@@ -6485,7 +6486,9 @@ void HeavyOptimizerFrontend::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArg
+ // zero. The 64/32-bit D/S pair is the ubiquitous callee-saved FP save/restore
+ // (ldp/stp d8-d15) in function prologues/epilogues. Mirrors
+ // lite_translator.h::SimdLoadStorePair.
+-void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
++// apklayer patch (r4-mem-ops): `offset` is the signed offset of the pair while PairFoldEnabled() (the accesses are [addr + offset] and
++// [addr + offset + element_size]), else 0.
++void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr, int32_t offset) {
+   if (!success()) {
+     return;
+   }
+@@ -6508,21 +6511,21 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+     builder_.GenGetSimd<16>(xmm2.machine_reg(), v2_off);
+     switch (args.size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = offset}, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = offset + element_size}, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = offset}, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = offset + element_size}, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+       default:  // k32bit
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = offset}, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = offset + element_size}, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+     }
+@@ -6531,25 +6534,25 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+     FpRegister xmm2;
+     switch (args.size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = offset}))};
+         GenRecoveryBlockForLastInsn();
+         xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = element_size}))};
++            std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = offset + element_size}))};
+         GenRecoveryBlockForLastInsn();
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+         // MOVSD reg<-mem zero-extends the upper 64 bits of the XMM.
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = offset}))};
+         GenRecoveryBlockForLastInsn();
+         xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = element_size}))};
++            std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = offset + element_size}))};
+         GenRecoveryBlockForLastInsn();
+         break;
+       default:  // k32bit; MOVSS reg<-mem zero-extends the upper 96 bits.
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = offset}))};
+         GenRecoveryBlockForLastInsn();
+         xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = element_size}))};
++            std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = offset + element_size}))};
+         GenRecoveryBlockForLastInsn();
+         break;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 39051b94..51618b38 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -87,6 +87,26 @@ inline bool HeavyFpNoMergeEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-mem-ops): tests only: -1 = use the property, 0 = off, 1 = on. Set before translating.
++inline int& HeavyPairFoldTestOverride() {
++  static int value = -1;
++  return value;
++}
++
++// apklayer patch (r4-mem-ops): the signed offset of an LDP/STP (GP and SIMD&FP, no writeback) is the displacement of both accesses
++// ([base + offset], [base + offset + size]) instead of a copy + ADD (or LEA) of the base first, as lite does since 0133 / r11. The
++// TBI mask (when one is applied) is taken of the base, as for LDR/STR (immediate). Pre/post-index forms are unchanged.
++// Default ON; BERBERIS_HEAVY_PAIR_FOLD=off (berberis.heavy_pair_fold=off) restores the address register.
++inline bool HeavyPairFoldEnabled() {
++  const int forced = HeavyPairFoldTestOverride();
++  if (forced >= 0) return forced != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_PAIR_FOLD", "berberis.heavy_pair_fold");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ // Why a heavy-optimizer region bailed to the lite tier. A bail is correct (lite
+ // re-translates the region) but slower; silent bails on common instructions have
+ // previously required a manual multi-app sweep to localize. Threaded through the
+@@ -350,6 +370,10 @@ class HeavyOptimizerFrontend {
+ 
+   Register AddImm(Register base, int32_t offset);
+ 
++  // apklayer patch (r4-mem-ops): SemanticsPlayer asks this before passing the signed offset of an LDP/STP to LoadPair/StorePair/
++  // SimdLoadStorePair (HeavyPairFoldEnabled); while it returns false the offset arrives as 0 with the base already advanced (AddImm).
++  static bool PairFoldEnabled() { return HeavyPairFoldEnabled(); }
++
+   void LoadPair(Decoder::LoadStoreSize size,
+                 Register base,
+                 int32_t offset,
+@@ -605,7 +629,7 @@ class HeavyOptimizerFrontend {
+ 
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base);
+ 
+-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr);
++  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr, int32_t offset = 0);  // apklayer patch (r4-mem-ops): offset
+ 
+   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args, Register base, Register offset);
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 13b4318a..142b4e73 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -93,8 +93,45 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   uint32_t Src() { return 2 + Rnd() % 12; }
+   uint32_t VDst() { return 2 + Rnd() % 6; }
+ 
++  // apklayer patch (r4-mem-ops): LDP/STP with a signed offset (GP X/W, LDPSW, SIMD&FP Q/D/S) and pre/post-index LDP/STP/LDR/STR, the
++  // forms BERBERIS_HEAVY_PAIR_FOLD changes (and the base copies BERBERIS_HEAVY_COPY_FWD_XBLOCK forwards past the accesses' recovery splits).
++  static uint32_t Pair(uint32_t op, uint32_t rt1, uint32_t rt2, uint32_t rn, int imm7) {
++    return op | ((static_cast<uint32_t>(imm7) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt1;
++  }
++  static uint32_t Next(uint32_t r) { return r == 13 ? 2 : r + 1; }  // a second, different destination
++  int Imm(int lo, int hi) { return lo + static_cast<int>(Rnd() % static_cast<uint64_t>(hi - lo + 1)); }
++
++  // A pair access off `rn`. Off x0 (rn 0, the fault base 0x10 or a window pointer) the offsets stay in the first page; off x1 they span
++  // the window. Writeback forms only off x0 (x1 is never written).
++  uint32_t PairAccess(uint32_t rn) {
++    const uint32_t d = Dst(), n = Src(), m = Src(), v = VDst();
++    const bool low = rn == 0;
++    const int i8 = low ? Imm(-2, 29) : Imm(-64, 62);  // scale 8
++    const int i16 = low ? Imm(-1, 14) : Imm(-64, 62);  // scale 16
++    const int i4 = low ? Imm(-4, 59) : Imm(-64, 63);  // scale 4
++    switch (Rnd() % (low ? 16 : 10)) {
++      case 0: return Pair(0xA9400000u, d, Next(d), rn, i8);   // ldp xd, xd2, [xn, #8*k]
++      case 1: return Pair(0xA9000000u, n, m, rn, i8);         // stp xn, xm, [xn, #8*k]
++      case 2: return Pair(0x29400000u, d, Next(d), rn, i4);   // ldp wd, wd2, [xn, #4*k]
++      case 3: return Pair(0x29000000u, n, m, rn, i4);         // stp wn, wm, [xn, #4*k]
++      case 4: return Pair(0x69400000u, d, Next(d), rn, i4);   // ldpsw xd, xd2, [xn, #4*k]
++      case 5: return Pair(0xAD400000u, v, 2 + (v - 1) % 6, rn, i16);  // ldp qd, qd2, [xn, #16*k]
++      case 6: return Pair(0xAD000000u, v, VDst(), rn, i16);   // stp qn, qm, [xn, #16*k]
++      case 7: return Pair(0x6D400000u, v, 2 + (v - 1) % 6, rn, i8);   // ldp dd, dd2, [xn, #8*k]
++      case 8: return Pair(0x6D000000u, v, VDst(), rn, i8);    // stp dn, dm, [xn, #8*k]
++      case 9: return Pair(0x2D400000u, v, 2 + (v - 1) % 6, rn, i4);   // ldp sd, sd2, [xn, #4*k]
++      case 10: return Pair(0xA9C00000u, d, Next(d), rn, Imm(-2, 14));  // ldp xd, xd2, [x0, #8*k]!
++      case 11: return Pair(0xA9800000u, n, m, rn, Imm(-2, 14));        // stp xn, xm, [x0, #8*k]!
++      case 12: return Pair(0xA8C00000u, d, Next(d), rn, Imm(-8, 8));   // ldp xd, xd2, [x0], #8*k
++      case 13: return Pair(0xA8800000u, n, m, rn, Imm(-8, 8));         // stp xn, xm, [x0], #8*k
++      case 14: return ((Rnd() & 1) ? 0xF8400C00u : 0xF8400400u) | ((static_cast<uint32_t>(Imm(-16, 120)) & 0x1ff) << 12) | d;  // ldr xd, [x0, #k]! / [x0], #k
++      default: return ((Rnd() & 1) ? 0xF8000C00u : 0xF8000400u) | ((static_cast<uint32_t>(Imm(-16, 120)) & 0x1ff) << 12) | n;  // str xn, ...
++    }
++  }
++
+   // One random non-faulting instruction. x0 (fault base), x1 (scratch base), x14 (index), x15 (counter), x16 (table) are never written.
+   uint32_t RandomInsn() {
++    if (pair_shapes_ && Rnd() % 4 == 0) return PairAccess(1);  // apklayer patch (r4-mem-ops)
+     const uint32_t d = Dst(), n = Src(), m = Src();
+     switch (Rnd() % 15) {
+       case 0: return 0x91000000u | ((Rnd() % 4096) << 10) | (n << 5) | d;   // add xd, xn, #imm
+@@ -118,6 +155,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+ 
+   // The access off x0: faults when x0 is kFaultAddr, else stays in the window (x0 then points into it too).
+   uint32_t BaseAccess() {
++    if (pair_shapes_ && Rnd() % 4 != 0) return PairAccess(0);  // apklayer patch (r4-mem-ops)
+     const uint32_t d = Dst(), n = Src();
+     switch (Rnd() % 6) {
+       case 0: return 0xF9400000u | ((Rnd() % 64) << 10) | d;           // ldr xd, [x0, #8*k]
+@@ -309,6 +347,7 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   }
+ 
+   ThreadState state_{};
++  bool pair_shapes_ = false;  // apklayer patch (r4-mem-ops)
+   uint64_t seed_ = 0x5eed'f417'0319ULL;
+   struct sigaction old_sa_ = {};
+ };
+@@ -333,6 +372,31 @@ TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopLazyTbi) {
+   Loop(3000 * Scale());
+ }
+ 
++// apklayer patch (r4-mem-ops): the faulting access (and a quarter of the others) is a pair or a pre/post-index access.
++TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLinePairs) {
++  HeavyTbiLazySetEnabledForTest(0);
++  pair_shapes_ = true;
++  Straight(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLinePairsLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  pair_shapes_ = true;
++  Straight(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopPairs) {
++  HeavyTbiLazySetEnabledForTest(0);
++  pair_shapes_ = true;
++  Loop(3000 * Scale());
++}
++
++TEST_F(Arm64HeavyFaultDifferentialFuzz, LoopPairsLazyTbi) {
++  HeavyTbiLazySetEnabledForTest(1);
++  pair_shapes_ = true;
++  Loop(3000 * Scale());
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+-- 
+2.34.1
+

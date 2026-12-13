@@ -1,0 +1,39 @@
+From 48faa771ecc0369f4dbc4ed6001839b1e975c783 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:42:16 +0000
+Subject: [PATCH 388/423] fix: heavy DUP (general) takes the element size from
+ the lowest set bit of imm5
+
+imm5 bits above the size bit are ignored by the architecture; heavy
+compared imm5<3:0> against 1/2/4/8 and sent everything else (e.g.
+0b10110, .4H) to the 32-bit path, and imm5<3:0>=0 (reserved) too.
+Canonical encodings (what compilers emit) are unchanged, so no switch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a822d47e6a1d3fb4319446cbb79269e8272a2194)
+---
+ cpu_emulation/heavy_optimizer/arm64/frontend.cc | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 81ec9d65..df379e6c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7154,7 +7154,13 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+     return;
+   }
+ 
+-  const uint8_t esize_bits = args.imm5 & 0xf;
++  // apklayer patch (r4-fuzz-correct): the element size is the LOWEST set bit of imm5 (the bits above it are ignored); a non-canonical
++  // imm5 such as 0b10110 (H) took the S path. imm5<3:0> == 0 is reserved.
++  const uint8_t esize_bits = args.imm5 & 0xf & -(args.imm5 & 0xf);
++  if (esize_bits == 0) {
++    UndefinedReturningVoid();
++    return;
++  }
+   // 1D (Q==0, esize=D) is ARM-reserved.
+   if (esize_bits == 0x08 && !args.q) {
+     UndefinedReturningVoid();
+-- 
+2.34.1
+

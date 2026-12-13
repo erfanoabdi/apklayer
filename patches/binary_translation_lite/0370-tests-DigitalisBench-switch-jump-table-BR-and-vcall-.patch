@@ -1,0 +1,67 @@
+From ea4aea642fe63be1e9ad36bcb42deb1b9aa182da Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sat, 12 Dec 2026 20:54:14 +0100
+Subject: [PATCH 370/423] tests: DigitalisBench switch (jump-table BR) and
+ vcall (4-target BLR) kernels
+
+Two kernels for the indirect-branch paths, which no Digitalis kernel used.
+Switch is clang's jump-table idiom (cmp/b.hi, adr table, ldrb, adr base,
+add uxtb #2, br) over 8 one-op cases, the case cycling 7..0 with the
+counter: the BR sees 8 targets, more than the 2-way inline cache holds.
+Vcall is an indirect call through a table of 4 relative pointers (a virtual
+call site seeing 4 classes) to `add; ret` leaves. Run them with
+--gtest_filter=DigitalisBench.Switch:DigitalisBench.Vcall.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 79ada57679c052e1dbc694c5fc19ea9ed7d6b8f8)
+---
+ .../lite_translate_region_bench.cc            | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+index 4b47829f..6ec2ea9d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+@@ -109,6 +109,26 @@ constexpr uint32_t kSys[] = {
+     0x54ffff81,  // b.ne idx1
+ };  // stop = 6*4; guest insns/iter (loop body) = 5.
+ 
++// apklayer patch (r4-indirect): switch through a jump table (clang's idiom: cmp/b.hi, adr table, ldrb, adr base, add uxtb #2, br), the
++// case index cycling 7..0 with the counter. 8 cases of `op; b tail`. The table bytes sit after the stop word (a UDF: never decoded).
++//   loop: and w3,w0,#7; cmp w3,#7; b.hi tail; adr x4,table; ldrb w5,[x4,w3,uxtw]; adr x6,case0; add x6,x6,w5,uxtb #2; br x6
++//   case0..7: add x9,#1 | add x10,#1 | eor x11,x11,x0 | add x12,x12,x0 | sub x13,#3 | orr x14,x14,x0 | add x15,#5 | add x9,x9,x10; b tail
++//   tail: subs x0,x0,#1; b.ne loop; stop: .word 0; table: .byte 0,2,4,...,14
++constexpr uint32_t kSwitch[] = {
++    0x12000803, 0x71001c7f, 0x540002c8, 0x10000304, 0x38634885, 0x10000066, 0x8b2508c6, 0xd61f00c0,
++    0x91000529, 0x1400000f, 0x9100054a, 0x1400000d, 0xca00016b, 0x1400000b, 0x8b00018c, 0x14000009,
++    0xd1000dad, 0x14000007, 0xaa0001ce, 0x14000005, 0x910015ef, 0x14000003, 0x8b0a0129, 0x14000001,
++    0xf1000400, 0x54fffce1, 0x00000000, 0x06040200, 0x0e0c0a08,
++};  // stop = 26*4; guest insns/iter = 8 + 2 + 2 = 12.
++
++// apklayer patch (r4-indirect): an indirect call with 4 targets (a virtual call site seeing 4 classes), the target cycling with the
++// counter: and x3,x0,#3; adr x4,tab; ldrsw x5,[x4,x3,lsl #2]; add x5,x4,x5; blr x5; subs; b.ne; stop; f0..f3: add xN,#1; ret; tab.
++constexpr uint32_t kVcall[] = {
++    0x92400403, 0x100001e4, 0xb8a37885, 0x8b050085, 0xd63f00a0, 0xf1000400, 0x54ffff41, 0x00000000,
++    0x91000529, 0xd65f03c0, 0x9100054a, 0xd65f03c0, 0x9100056b, 0xd65f03c0, 0x9100058c, 0xd65f03c0,
++    0xffffffe0, 0xffffffe8, 0xfffffff0, 0xfffffff8,
++};  // stop = 7*4; guest insns/iter = 5 + add + ret + 2 = 9.
++
+ struct Kernel {
+   const char* name;
+   const uint32_t* code;
+@@ -282,6 +302,12 @@ TEST(DigitalisBench, Fp) {
+ TEST(DigitalisBench, Mem) {
+   RunKernel({"mem", kMem, std::size(kMem), std::size(kMem) * 4u, 3'000'000, 10});
+ }
++TEST(DigitalisBench, Switch) {  // apklayer patch (r4-indirect)
++  RunKernel({"switch", kSwitch, std::size(kSwitch), 26u * 4u, 3'000'000, 12});
++}
++TEST(DigitalisBench, Vcall) {  // apklayer patch (r4-indirect)
++  RunKernel({"vcall", kVcall, std::size(kVcall), 7u * 4u, 3'000'000, 9});
++}
+ TEST(DigitalisBench, Syscall) {
+   // Fewer iters: each carries a clock_gettime. insns/iter counts the 5 loop-body
+   // guest instructions; the figure is syscall-bound, so a vDSO fast path shows.
+-- 
+2.34.1
+

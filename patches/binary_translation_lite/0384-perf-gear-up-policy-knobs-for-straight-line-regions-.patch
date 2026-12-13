@@ -1,0 +1,207 @@
+From 4a2b4b54bff0168e6e9df7d8cea9485dea6e4ab2 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:48:57 +0000
+Subject: [PATCH 384/423] perf: gear-up policy knobs for straight-line regions
+ (executions needed, tiny settle), default off; calibration batches
+
+tiering_policy (apklayer patch r4-gearup-policy), both default 0 = the old rule:
+ * BERBERIS_TIERING_STRAIGHT_EXECS=N (berberis.tiering_straight_execs): with the base rule for straight-line regions (tierparity), the
+   executions such a region needs before the heavy tier is asked (was: the base threshold, berberis.gear_threshold, which also moves
+   the loop thresholds). The counter is re-armed through the existing defer path.
+ * BERBERIS_TIERING_TINY_INSNS=N (berberis.tiering_tiny_insns): a straight-line lite region of fewer guest insns settles on lite at its
+   first trip, without the heavy compile that GearUpMinInsns would throw away afterwards.
+HeavyCostCalibration.Corpus: BERBERIS_CALIB_BATCH=K times K passes back to back (registers re-applied, memory carried over, every exit
+pc of the K interpreter passes set as a stop), so passes shorter than the 27-tick TSC granularity of the build server are measured.
+Test: TieringPolicy.StraightExecsAndTiny.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2422d113f0755fc79c597b976142b584281e89e8)
+---
+ .../arm64/heavy_cost_calibration_tests.cc     | 40 +++++++++++++------
+ runtime/arm64/tiering_policy.cc               |  8 +++-
+ runtime/arm64/tiering_policy.h                |  4 ++
+ runtime/arm64/tiering_policy_test.cc          | 29 ++++++++++++++
+ 4 files changed, 67 insertions(+), 14 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+index f9c68d10..1f93b701 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_cost_calibration_tests.cc
+@@ -183,6 +183,7 @@ class Harness {
+     states_ = EnvInt("BERBERIS_CALIB_STATES", 6);
+     reps_ = EnvInt("BERBERIS_CALIB_REPS", 32);
+     ctime_reps_ = std::max(1, EnvInt("BERBERIS_CALIB_CTIME_REPS", 1));  // apklayer patch (r4-gearup-policy)
++    batch_ = std::clamp(EnvInt("BERBERIS_CALIB_BATCH", 1), 1, 1024);
+     const char* out = getenv("BERBERIS_CALIB_OUT");
+     out_ = (out != nullptr && *out != '\0') ? fopen(out, "w") : nullptr;
+     if (out_ == nullptr) out_ = stdout;
+@@ -289,7 +290,7 @@ class Harness {
+ 
+  private:
+   bool measure_;
+-  int states_, reps_, ctime_reps_;
++  int states_, reps_, ctime_reps_, batch_;
+   FILE* out_;
+   uint64_t seed_ = 0;
+ 
+@@ -315,14 +316,14 @@ class Harness {
+     }
+   }
+ 
+-  static void Apply(ThreadState* st, const InitState& in, GuestAddr pc) {
++  static void Apply(ThreadState* st, const InitState& in, GuestAddr pc, bool memory = true) {
+     for (int i = 0; i < 31; i++) st->cpu.x[i] = in.x[i];
+     st->cpu.sp = in.sp;
+     st->cpu.flags = in.flags;
+     st->cpu.emulated_fpsr = 0;
+     for (int i = 0; i < 32; i++) memcpy(&st->cpu.v[i], &in.v[i], 16);
+     st->cpu.insn_addr = pc;
+-    memcpy(g_mem, g_seed_mem, kMemBytes);
++    if (memory) memcpy(g_mem, g_seed_mem, kMemBytes);
+   }
+ 
+   // Child: interpreter leg for the exit pc, then `reps_` timed runs of each tier from the same state. Writes "H <ticks> L <ticks>" (minimum of reps)
+@@ -330,27 +331,40 @@ class Harness {
+   void Child(int fd, const InitState& in, GuestAddr start, GuestAddr end, HostCode hcode, HostCode lcode) {
+     alarm(20);
+     ThreadState st{};
++    // apklayer patch (r4-gearup-policy): BERBERIS_CALIB_BATCH=K times K passes back to back (registers re-applied before each pass, memory
++    // carried over, the same sequence for both tiers), so a pass shorter than the TSC granularity of the host (27 ticks on the build
++    // server) is still measured. The interpreter leg runs the same K passes and collects every exit pc.
++    std::vector<GuestAddr> stops;
+     Apply(&st, in, start);
+-    int guard = 0;
+-    while (st.cpu.insn_addr >= start && st.cpu.insn_addr < end && guard++ < 20000) InterpretInsn(&st);
+-    if (st.cpu.insn_addr >= start && st.cpu.insn_addr < end) _exit(0);
+-    const GuestAddr stop = static_cast<GuestAddr>(st.cpu.insn_addr);
++    for (int k = 0; k < batch_; k++) {
++      if (k != 0) Apply(&st, in, start, /*memory=*/false);
++      int guard = 0;
++      while (st.cpu.insn_addr >= start && st.cpu.insn_addr < end && guard++ < 20000) InterpretInsn(&st);
++      if (st.cpu.insn_addr >= start && st.cpu.insn_addr < end) _exit(0);
++      if (std::find(stops.begin(), stops.end(), st.cpu.insn_addr) == stops.end()) stops.push_back(st.cpu.insn_addr);
++    }
+     auto* cache = TranslationCache::GetInstance();
+-    cache->SetStop(stop);
++    for (GuestAddr stop : stops) cache->SetStop(stop);
+     uint64_t best_h = ~0ull, best_l = ~0ull;
+     for (int rep = 0; rep < reps_; rep++) {
+       Apply(&st, in, start);
+       const uint64_t a = Rdtsc();
+-      berberis_RunGeneratedCode(&st, hcode);
++      for (int k = 0; k < batch_; k++) {
++        if (k != 0) Apply(&st, in, start, false);
++        berberis_RunGeneratedCode(&st, hcode);
++      }
+       const uint64_t b = Rdtsc();
+       best_h = std::min(best_h, b - a);
+       Apply(&st, in, start);
+       const uint64_t c = Rdtsc();
+-      berberis_RunGeneratedCode(&st, lcode);
++      for (int k = 0; k < batch_; k++) {
++        if (k != 0) Apply(&st, in, start, false);
++        berberis_RunGeneratedCode(&st, lcode);
++      }
+       const uint64_t d = Rdtsc();
+       best_l = std::min(best_l, d - c);
+     }
+-    cache->TestingClearStop(stop);
++    for (GuestAddr stop : stops) cache->TestingClearStop(stop);
+     char buf[64];
+     const int len = snprintf(buf, sizeof(buf), "%llu %llu\n", static_cast<unsigned long long>(best_h), static_cast<unsigned long long>(best_l));
+     if (write(fd, buf, static_cast<size_t>(len)) < 0) _exit(9);
+@@ -437,8 +451,8 @@ class Harness {
+       MakeState(s, &in);
+       uint64_t h = 0, l = 0;
+       if (!RunState(in, start, end, he.get(), le.get(), &h, &l)) continue;
+-      hv.push_back(static_cast<double>(h) - static_cast<double>(bh));
+-      lv.push_back(static_cast<double>(l) - static_cast<double>(bl));
++      hv.push_back((static_cast<double>(h) - static_cast<double>(bh)) / batch_);  // per pass (apklayer patch r4-gearup-policy)
++      lv.push_back((static_cast<double>(l) - static_cast<double>(bl)) / batch_);
+     }
+     if (hv.empty()) return 0;
+     *hm = Median(&hv);
+diff --git a/runtime/arm64/tiering_policy.cc b/runtime/arm64/tiering_policy.cc
+index 12a443c4..9cd18d14 100644
+--- a/runtime/arm64/tiering_policy.cc
++++ b/runtime/arm64/tiering_policy.cc
+@@ -132,6 +132,9 @@ Params ParamsFromConfig() {
+     // apklayer patch (tierparity): BERBERIS_TIERING_STRAIGHT=policy restores 0147's size/expansion formula for straight-line regions (default: the base rule).
+     ConfigStr straight("BERBERIS_TIERING_STRAIGHT", "berberis.tiering_straight");
+     p.straight_base = !(straight.get() != nullptr && strcmp(straight.get(), "policy") == 0);
++    // apklayer patch (r4-gearup-policy): see Params.
++    p.straight_execs = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_STRAIGHT_EXECS", "berberis.tiering_straight_execs", 0), 1u << 30));
++    p.tiny_insns = static_cast<uint32_t>(std::min<uint64_t>(EnvU64("BERBERIS_TIERING_TINY_INSNS", "berberis.tiering_tiny_insns", 0), 4096));
+     return p;
+   }();
+   return params;
+@@ -245,8 +248,11 @@ Trip OnThreshold(const Params& params, GuestAddr pc, const uint32_t* code, uint6
+       s.backoff_time.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
++  // apklayer patch (r4-gearup-policy): a tiny straight-line region settles before the heavy compile (the heavy tier declines it after the compile
++  // when it is under BERBERIS_GEARUP_MIN_INSNS, so the compile would be thrown away).
++  if (params.straight_base && !scan.backedge && params.tiny_insns != 0 && info.guest_size / 4 < params.tiny_insns) return settle(s.settle_small);
+   uint32_t need = params.straight_base && !scan.backedge
+-                      ? params.base  // apklayer patch (tierparity): the base library's rule; a counter that tripped is never deferred
++                      ? (params.straight_execs != 0 ? params.straight_execs : params.base)  // apklayer patch (tierparity, r4-gearup-policy)
+                       : RequiredExecutions(params.base, info.guest_size / 4, info.host_size, info.guest_size, scan.backedge, pressure16);
+   if (need == kNever) return settle(s.settle_small);
+ 
+diff --git a/runtime/arm64/tiering_policy.h b/runtime/arm64/tiering_policy.h
+index 1419b246..69f61253 100644
+--- a/runtime/arm64/tiering_policy.h
++++ b/runtime/arm64/tiering_policy.h
+@@ -32,6 +32,10 @@ struct Params {
+   uint64_t heavy_cap_bytes = 0;   // 0 = no cap
+   uint32_t budget_pct = 0;        // heavy compile time share of the process time before back-off, 0 = off
+   bool straight_base = false;     // apklayer patch (tierparity): a straight-line region gears up at the plain base threshold and is never settled by size (the base library's rule; the heavy tier's own 0162 cost model / GearUpMinInsns decides)
++  // apklayer patch (r4-gearup-policy): with straight_base, the executions a straight-line region needs (0 = base; BERBERIS_TIERING_STRAIGHT_EXECS) and
++  // the lite region size (guest insns) below which a straight-line region settles on lite without a heavy compile (0 = off; BERBERIS_TIERING_TINY_INSNS).
++  uint32_t straight_execs = 0;
++  uint32_t tiny_insns = 0;
+ };
+ 
+ struct Scan {
+diff --git a/runtime/arm64/tiering_policy_test.cc b/runtime/arm64/tiering_policy_test.cc
+index 22c73d02..4fe87512 100644
+--- a/runtime/arm64/tiering_policy_test.cc
++++ b/runtime/arm64/tiering_policy_test.cc
+@@ -114,5 +114,34 @@ TEST(TieringPolicy, LoopRegionThresholdIsRecorded) {
+   EXPECT_EQ(OnThreshold(p, 0x5000, loop, 1, info).action, Action::kGearUp);
+ }
+ 
++// apklayer patch (r4-gearup-policy): straight_execs defers a straight-line region past the base threshold; tiny_insns settles small ones at once.
++TEST(TieringPolicy, StraightExecsAndTiny) {
++  ResetForTesting();
++  Params p;
++  p.base = 100;
++  p.straight_base = true;
++  static const uint32_t code[64] = {kNop};
++  EntryInfo info{64 * 4, 64 * 4 * 10, 101};
++  EXPECT_EQ(OnThreshold(p, 0x6000, code, 1, info).action, Action::kGearUp);  // the base rule
++  p.straight_execs = 250;
++  Trip t = OnThreshold(p, 0x7000, code, 1, info);
++  ASSERT_EQ(t.action, Action::kDefer);  // 101 of 250
++  info.counter = 101;
++  t = OnThreshold(p, 0x7000, code, 1, info);
++  ASSERT_EQ(t.action, Action::kDefer);  // 202 of 250: 48 remain
++  EXPECT_EQ(t.new_counter, 101u - 48u);
++  info.counter = 101;
++  EXPECT_EQ(OnThreshold(p, 0x7000, code, 1, info).action, Action::kGearUp);
++  p.tiny_insns = 65;
++  info.counter = 101;
++  EXPECT_EQ(OnThreshold(p, 0x8000, code, 1, info).action, Action::kSettle);  // 64 insns < 65
++  p.tiny_insns = 64;
++  p.straight_execs = 0;
++  EXPECT_EQ(OnThreshold(p, 0x9000, code, 1, info).action, Action::kGearUp);
++  const uint32_t loop[] = {kNop, kNop, 0x35ffffe0, kRet};
++  EntryInfo loop_info{16, 16 * 10, 251};
++  EXPECT_EQ(OnThreshold(p, 0xa000, loop, 1, loop_info).action, Action::kGearUp);  // loops are never tiny
++}
++
+ }  // namespace
+ }  // namespace berberis::tiering
+-- 
+2.34.1
+

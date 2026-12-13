@@ -1,0 +1,98 @@
+From 2d1572daf15a67b35d58e7a0944aa081004048f2 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 13 Dec 2026 03:05:16 +0100
+Subject: [PATCH 375/423] perf: gear-up: the heavy predictor does not skip a
+ region that calls a leaf the heavy tier inlines
+
+A lite region ends at each BL (the lite tier inlines only in-range leaves by default), so the gear-up candidate at a loop head that
+calls a far leaf is a one-instruction region whose predictor bucket never paid: heavy_predict skipped it and the heavy tier, which
+now inlines the callee and closes the loop, was never asked. RegionCallsInlinableLeaf: a BL among the first 64 words of the lite
+region targets a leaf HeavyIsInlinableLeaf accepts (above pc in the executable range, or on read-only file pages with
+BERBERIS_HEAVY_INLINE_FAR): the predictor is not consulted (the tiering policy and the cost model still decide).
+
+Measured on b3 with the predictor off as a stand-in: DigitalisBench.CallFar 1497 -> 12021 Mips (far inlining on vs off);
+with the predictor on, 1000 Mips either way (14 of 14 attempts skipped).
+Switch: part of BERBERIS_HEAVY_INLINE_LEAF (off: the predictor as before).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 12a47ea024b16e03e785d7671693f606cdb5b5cf)
+---
+ .../heavy_optimizer/arm64/frontend.cc         |  4 ++++
+ .../arm64/heavy_optimize_region.h             |  3 +++
+ runtime/arm64/translator_x86_64.cc            | 24 ++++++++++++++++++-
+ 3 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 28fb0a63..58369093 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -401,6 +401,10 @@ bool HeavyInlineFarEnabled() {  // apklayer patch (r4-calls, inline far)
+   return enabled;
+ }
+ 
++bool HeavyIsInlinableLeaf(GuestAddr target) {  // apklayer patch (r4-calls)
++  return (target & 3) == 0 && LeafCalleeInsns(target, target + 4ull * kHeavyInlineMaxInsns) != 0;
++}
++
+ void SetHeavyInlineFarOverrideForTesting(int value) {
+   g_heavy_inline_far_override.store(value, std::memory_order_relaxed);
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index b0b568e7..0c957c8e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -35,6 +35,9 @@ void SetHeavyInlineLeafOverrideForTesting(int value);
+ // pages (GuestRoMap; their pages become dependencies of the region). ON unless BERBERIS_HEAVY_INLINE_FAR=off (berberis.heavy_inline_far=off).
+ [[nodiscard]] bool HeavyInlineFarEnabled();
+ void SetHeavyInlineFarOverrideForTesting(int value);
++// apklayer patch (r4-calls): true when the words at `target` form a leaf the heavy tier inlines (straight line up to RET x30, x30 never written,
++// at most 24 instructions). Reads up to 96 bytes at target: the caller makes sure they are readable.
++[[nodiscard]] bool HeavyIsInlinableLeaf(GuestAddr target);
+ 
+ struct HeavyOptimizeParams {
+   // Regions longer than ~200 insns are rare and the LivenessAnalyzer's memory
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 06733965..a26386b3 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -664,6 +664,26 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   return HeavyOptimizeAndInstallRegion(pc, UseGearUpCostModel());
+ }
+ 
++// apklayer patch (r4-calls): a BL among the first 64 words of the lite region at pc targets a leaf the heavy tier would inline (in the
++// executable range above pc, or with BERBERIS_HEAVY_INLINE_FAR on read-only file pages). Off with BERBERIS_HEAVY_INLINE_LEAF=off.
++static bool RegionCallsInlinableLeaf(GuestAddr pc) {
++  TranslationCache::GearUpInfo info;
++  if (!HeavyInlineLeafEnabled() || !TranslationCache::GetInstance()->GetGearUpInfo(pc, &info) || info.guest_size < 4) return false;
++  const GuestAddr exec_end = pc + GetExecutableRegionSize(pc);
++  const uint32_t* code = ToHostAddr<const uint32_t>(pc);
++  const uint32_t n = std::min<uint32_t>(info.guest_size / 4, 64);
++  constexpr GuestAddr kWindow = 96;  // the words HeavyIsInlinableLeaf may read
++  for (uint32_t i = 0; i < n && pc + 4 * i + 4 <= exec_end; i++) {
++    if ((code[i] & 0xfc000000u) != 0x94000000u) continue;
++    const int64_t offset = static_cast<int64_t>(static_cast<int32_t>(code[i] << 6) >> 6) * 4;
++    const GuestAddr target = pc + 4 * i + static_cast<GuestAddr>(offset);
++    const bool readable = (target > pc && target + kWindow <= exec_end && target + kWindow > target) ||
++                          (HeavyInlineFarEnabled() && GuestRoMap::Get().IsRoForCode(target, kWindow));
++    if (readable && HeavyIsInlinableLeaf(target)) return true;
++  }
++  return false;
++}
++
+ // apklayer patch (0147): hash of the first guest words at pc (the negative cache key of the tiering policy).
+ uint64_t TieringCodeHash(GuestAddr pc) {
+   const uint32_t* code = ToHostAddr<const uint32_t>(pc);
+@@ -1522,7 +1542,9 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+     }
+   }
+   // apklayer patch (0199): static benefit predictor (heavy_predict.h): a bucket of regions the heavy tier almost never paid for settles on lite.
+-  if (!skip_heavy && heavy_predict::Enabled()) {
++  // apklayer patch (r4-calls): not for a region that calls a leaf the heavy tier inlines: the lite region ends at that BL (it is short and
++  // its bucket never paid), while the heavy region goes on through the callee and may close the loop around the call.
++  if (!skip_heavy && heavy_predict::Enabled() && !RegionCallsInlinableLeaf(pc)) {
+     TranslationCache::GearUpInfo pinfo;
+     if (TranslationCache::GetInstance()->GetGearUpInfo(pc, &pinfo) &&
+         heavy_predict::ShouldSkip(ToHostAddr<const uint32_t>(pc), pinfo.guest_size, pinfo.counter)) {
+-- 
+2.34.1
+

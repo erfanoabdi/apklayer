@@ -1,0 +1,140 @@
+From b50a44cfcb966921caed84c04934fd7ea405c86a Mon Sep 17 00:00:00 2001
+From: r4-boundary <r4-boundary@localhost>
+Date: Sat, 12 Dec 2026 19:53:52 +0000
+Subject: [PATCH 359/423] perf: heavy forward full vector values across
+ recovery splits
+
+Since 0309 (scalar FP reads of V registers are 16-byte gets) and 0337 (scalar FP results are one MOVDQA put) every V register access
+of the heavy tier is 16 bytes wide, and ForwardGuestContextGetsAcrossRecoverySplits carried only values up to 8 bytes: no V value
+was forwarded across a recovery split. A V register written before a guest load/store and read after it was stored and reloaded
+through ThreadState, an XMM store-to-load forward of about 9 cycles on Zen 3 and Zen 4 (GP slots round-trip for free there: memory
+renaming). The size rule is lifted; the 32-instruction distance rule stays.
+
+Switch: BERBERIS_HEAVY_FWD_VEC=off (berberis.heavy_fwd_vec=off) keeps full vectors out, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b58e559378ee26c4b82acb3dce446e9831662578)
+---
+ .../x86_64/local_guest_context_optimizer.h    | 18 +++++++
+ .../x86_64/local_guest_context_optimizer.cc   |  3 +-
+ .../local_guest_context_optimizer_test.cc     | 48 ++++++++++++++++++-
+ 3 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+index 0591e576..2a4c6c58 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+@@ -77,12 +77,30 @@ inline bool HeavyJoinCtxEnabled() {
+   return enabled;
+ }
+ 
++// apklayer patch (r4-boundary): ForwardGuestContextGetsAcrossRecoverySplits also carries full (16-byte) vector values across the
++// splits, within the same distance limit as the 8-byte ones. Since 0309 (scalar FP reads are 16-byte gets) and 0337 (scalar results are
++// one MOVDQA put) every V access is 16 bytes, so the old 8-byte-only rule forwarded no V value at all: a V register written before a
++// guest load or store and read after it was stored and reloaded, a store-to-load forward of an XMM value that costs about 9 cycles on
++// Zen 3/4 (a GP slot round trip costs none there: memory renaming). BERBERIS_HEAVY_FWD_VEC=off (berberis.heavy_fwd_vec=off) keeps
++// full vectors out of the forwarding, as before.
++inline std::atomic<int> g_heavy_fwd_vec_override{-1};  // tests: -1 follow the setting, 0 off, 1 on
++inline bool HeavyFwdVecEnabled() {
++  const int override_value = g_heavy_fwd_vec_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_FWD_VEC", "berberis.heavy_fwd_vec");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ struct OptimizeLocalParams {
+   size_t general_reg_limit = 13;
+   size_t simd_reg_limit = 13;
+   bool use_slot_list = HeavyCtxSlotsEnabled();  // apklayer patch (ctxslots)
+   bool forward_in_loops = HeavyGlobalCtxLoopsEnabled();  // apklayer patch (heavy-global-ctx-loops)
+   bool join_ctx = HeavyJoinCtxEnabled();  // apklayer patch (heavy-join-ctx)
++  bool forward_vectors = HeavyFwdVecEnabled();  // apklayer patch (r4-boundary)
+ };
+ 
+ struct PredecessorReg {
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index 40b0cb85..a666cb05 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -749,7 +749,8 @@ void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
+     // Reload instead, and carry the reloaded value on.
+     constexpr size_t kMaxForwardDistance = 32;
+     constexpr size_t kMaxForwardedSimdSize = 8;
+-    if (access.is_simd && access.size > kMaxForwardedSimdSize) {
++    // apklayer patch (r4-boundary): forward_vectors (HeavyFwdVecEnabled) lifts the size rule; the distance rule below still holds.
++    if (access.is_simd && access.size > kMaxForwardedSimdSize && !params_.forward_vectors) {
+       if (dst.IsVReg()) {
+         entry = MappedValue{dst, access, position_, bb, false, true};
+       }
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+index 7144cd6c..2c0f33e8 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer_test.cc
+@@ -1021,7 +1021,9 @@ TEST(MachineIRRecoverySplitGetForwarding, NarrowSimdGetZeroExtends) {
+   builder.GenGetSimd<16>(full, GetThreadStateSimdRegOffset(0));
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::ForwardGuestContextGetsAcrossRecoverySplits(&machine_ir);
++  x86_64::OptimizeLocalParams params;
++  params.forward_vectors = false;  // apklayer patch (r4-boundary): the old rule; FullSimdPutForwardedAcrossSplit covers the new one
++  x86_64::ForwardGuestContextGetsAcrossRecoverySplits(&machine_ir, params);
+   ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
+ 
+   auto it = next->insn_list().begin();
+@@ -1033,6 +1035,50 @@ TEST(MachineIRRecoverySplitGetForwarding, NarrowSimdGetZeroExtends) {
+   EXPECT_EQ((*it)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
+ }
+ 
++// apklayer patch (r4-boundary): with forward_vectors a full vector put feeds a full and a narrow read after the split (the narrow one
++// through MOVQ, which zeroes the upper half like the MOVSD load it replaces); without it the full read reloads.
++TEST(MachineIRRecoverySplitGetForwarding, FullSimdPutForwardedAcrossSplit) {
++  if (!DoesCpuStateHaveDedicatedSimdRegs()) {
++    GTEST_SKIP() << "guest has no dedicated SIMD registers";
++  }
++  for (bool forward_vectors : {true, false}) {
++    Arena arena;
++    x86_64::MachineIR machine_ir(&arena);
++    x86_64::MachineIRBuilder builder(&machine_ir);
++
++    auto* bb = machine_ir.NewBasicBlock();
++    builder.StartBasicBlock(bb);
++    auto value = machine_ir.AllocVReg();
++    auto full = machine_ir.AllocVReg();
++    auto low = machine_ir.AllocVReg();
++    builder.GenSetSimd<16>(GetThreadStateSimdRegOffset(3), value);
++    GenGuestLoadSplit(&machine_ir, &builder);
++    auto* next = GenGuestLoadSplit(&machine_ir, &builder);
++    builder.GenGetSimd<16>(full, GetThreadStateSimdRegOffset(3));
++    builder.GenGetSimd<8>(low, GetThreadStateSimdRegOffset(3));
++    builder.Gen<Jump>(kNullGuestAddr);
++
++    x86_64::OptimizeLocalParams params;
++    params.forward_vectors = forward_vectors;
++    x86_64::ForwardGuestContextGetsAcrossRecoverySplits(&machine_ir, params);
++    ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
++
++    // The put stays for the recovery exits.
++    EXPECT_EQ((*bb->insn_list().begin())->opcode(), kMachineOpMovdqaMemBaseDispXReg);
++    auto it = next->insn_list().begin();
++    if (!forward_vectors) {
++      EXPECT_EQ((*it)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
++      continue;
++    }
++    ASSERT_EQ((*it)->opcode(), kMachineOpCopy);
++    EXPECT_EQ((*it)->RegAt(0), full);
++    EXPECT_EQ((*it)->RegAt(1), value);
++    ++it;
++    ASSERT_EQ((*it)->opcode(), kMachineOpMovqXRegXReg);
++    EXPECT_EQ((*it)->RegAt(0), low);
++  }
++}
++
+ // A narrow put records only its own bytes: a later full-width read loads.
+ TEST(MachineIRRecoverySplitGetForwarding, NarrowSimdPutDoesNotFeedWideGet) {
+   if (!DoesCpuStateHaveDedicatedSimdRegs()) {
+-- 
+2.34.1
+

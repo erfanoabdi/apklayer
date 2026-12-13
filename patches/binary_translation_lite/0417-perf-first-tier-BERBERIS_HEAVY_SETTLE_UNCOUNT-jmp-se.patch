@@ -1,0 +1,53 @@
+From 76186d6c82889c84dc44d512c76d2eaa96e37292 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <wesleyvanneck1012@gmail.com>
+Date: Sun, 13 Dec 2026 01:58:13 +0100
+Subject: [PATCH 417/423] perf: first tier: BERBERIS_HEAVY_SETTLE_UNCOUNT=jmp
+ selects the jump form
+
+For an A/B of the two uncount forms in one binary: `jmp` jumps over the
+counter site (b1's form, falling back to the test form where the two
+bytes cross an aligned 8-byte word); unset/on keeps the dec -> test form.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 76a597d7f97c7439217f14353e5b06724120928f)
+---
+ runtime_primitives/counter_uncount.cc | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/runtime_primitives/counter_uncount.cc b/runtime_primitives/counter_uncount.cc
+index eafdb8b1..22d01fbc 100644
+--- a/runtime_primitives/counter_uncount.cc
++++ b/runtime_primitives/counter_uncount.cc
+@@ -29,6 +29,16 @@ namespace {
+ 
+ std::atomic<int> g_override{-1};
+ 
++// BERBERIS_HEAVY_SETTLE_UNCOUNT=jmp: the first version's form (jmp short over dec + js; 2 bytes, refused when they cross an aligned 8-byte
++// word, then the test form). Anything else but off: the test form.
++bool JumpForm() {
++  static const bool jmp = []() {
++    ConfigStr config("BERBERIS_HEAVY_SETTLE_UNCOUNT", "berberis.heavy_settle_uncount");
++    return config.get() != nullptr && strcmp(config.get(), "jmp") == 0;
++  }();
++  return jmp;
++}
++
+ // Length of the counter site at p[0] (dec [rip+disp32] on `cell`, then js rel8 / js rel32), 0 if there is none. `avail` bytes are readable.
+ size_t SiteLength(const uint8_t* p, size_t avail, const uint32_t* cell) {
+   if (avail < 8 || p[0] != 0xff || p[1] != 0x0d) return 0;
+@@ -92,9 +102,10 @@ size_t Uncount(uintptr_t code, size_t size, const uint32_t* cell) {
+     // no store, no register written; SF = bit 31 of (cell & ecx) = 0 while the cell holds a count below 2^31 (parked: INT32_MAX), so the js
+     // that follows is not taken. (A first version jumped over both instructions with `jmp short`: one more taken branch per loop iteration,
+     // Digitalis mem 10308 -> 8829 Mips on a Ryzen 5 5600.)
+-    static const uint8_t kDec[1] = {0xff};
++    static const uint8_t kDec[2] = {0xff, 0x0d};
+     static const uint8_t kTest[1] = {0x85};
+-    if (ExecRegion::PatchBytesInWord(p + i, kDec, kTest, 1)) {
++    const uint8_t jmp[2] = {0xeb, static_cast<uint8_t>(len - 2)};  // jmp short to the instruction after the js
++    if ((JumpForm() && ExecRegion::PatchBytesInWord(p + i, kDec, jmp, 2)) || ExecRegion::PatchBytesInWord(p + i, kDec, kTest, 1)) {
+       patched++;
+     } else {
+       stats.straddled.fetch_add(1, std::memory_order_relaxed);
+-- 
+2.34.1
+

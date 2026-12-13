@@ -1,0 +1,85 @@
+From b6138888946a0df80dd8ff5ab4f2b06e89e37fe5 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 19:48:38 +0000
+Subject: [PATCH 342/423] tests: berberis_arm64_host_tests links the translator
+ libraries ahead of the -O0 unit-test libraries
+
+Soong builds host gtest code with -O0, and the *_unit_tests static libraries instantiate the same inline
+and template functions as the translator (std::vector growth on arena vectors, the x86-64 assembler,
+MachineCode). lld keeps the first COMDAT copy it reads; the unit-test libraries came first in
+whole_static_libs, so every out-of-line call of the -O2 translator code (heavy optimizer, backend,
+assembler, lite translator) ran an -O0 copy. A sampling profile of
+HeavyCostCalibration.DISABLED_CompileTime spent 64 % of its samples in such -O0 functions, so the
+compile-time numbers of the test binary did not describe the -O2 libberberis_arm64.so.
+
+The translator libraries now come first in whole_static_libs. Every member of them was linked
+before (checked: all their defined text symbols are in the old binary and none is defined by a
+unit-test library), so the link pulls in no new objects. libberberis_intrinsics_arm64 stays a plain
+static library: a unit-test library defines intrinsics::InitState too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d232a48024dc2c8d930a815303d0512e3917c905)
+---
+ Android.bp | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/Android.bp b/Android.bp
+index 812b61e7..3f534f3c 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -393,8 +393,6 @@ cc_test_host {
+     name: "berberis_arm64_host_tests",
+     defaults: ["berberis_guest_agnostic_defaults"],
+     static_libs: [
+-        "libberberis_assembler",
+-        "libberberis_base",
+         "libberberis_elf_backed_exec_region",
+         "libberberis_instrument",
+         "libberberis_runtime_primitives",
+@@ -414,30 +412,36 @@ cc_test_host {
+     arch: {
+         x86_64: {
+             static_libs: [
+-                "libberberis_backend_arm64_to_x86_64",
+-                "libberberis_code_gen_lib_arm64",
+                 // Must use ARM64 runtime — it compiles runtime_library_x86_64.cc
+                 // with ARM64 ThreadState layout for correct offsetof() in entry/exit code.
+                 "libberberis_runtime_arm64",
+                 "libberberis_runtime_primitives_arm64",
+                 "libberberis_guest_os_primitives_arm64",
+                 "libberberis_guest_state_arm64",
+-                "libberberis_heavy_optimizer_arm64",
+                 "libberberis_kernel_api_arm64",
+                 "libberberis_interpreter_arm64",
+                 "libberberis_intrinsics_arm64",
+-                // Host x86_64 macro-assembler constant pool referenced by the
+-                // optimizing backend's code emitter (guest-independent data).
+-                "libberberis_macro_assembler_riscv64_to_x86_64",
+                 "libberberis_guest_abi_arm64",
+                 // arm64 proxy loader: defines DoGracefulBadTrampoline, exercised
+                 // by libberberis_digitalis_extra_proxy_arm64_unit_tests.
+                 "libberberis_proxy_loader_arm64",
+             ],
+             whole_static_libs: [
++                // apklayer patch (r4-compile-ir): the translator libraries come first. The *_unit_tests libraries are built -O0 (Soong adds -O0
++                // to host gtest code) and define the same inline and template functions (vector growth, the assembler, MachineCode); the linker
++                // keeps the first copy it reads, so with the unit tests first the -O2 translator code called their -O0 copies, which took about
++                // two thirds of HeavyCostCalibration.DISABLED_CompileTime. Every member of these libraries was linked before as well.
++                "libberberis_assembler",
++                "libberberis_base",
++                "libberberis_backend_arm64_to_x86_64",
++                "libberberis_code_gen_lib_arm64",
++                "libberberis_heavy_optimizer_arm64",
++                // Host x86_64 macro-assembler constant pool referenced by the
++                // optimizing backend's code emitter (guest-independent data).
++                "libberberis_macro_assembler_riscv64_to_x86_64",
++                "libberberis_lite_translator_arm64_to_x86_64",
+                 "libberberis_tests_main",
+                 "libberberis_heavy_optimizer_arm64_unit_tests",
+-                "libberberis_lite_translator_arm64_to_x86_64",
+                 "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
+                 "libberberis_kernel_api_arm64_unit_tests",
+                 "libberberis_guest_os_primitives_arm64_unit_tests",
+-- 
+2.34.1
+

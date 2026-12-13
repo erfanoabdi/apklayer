@@ -1,0 +1,181 @@
+From 8f8699c0d063fa13dc4e364576ea2462870c0c8c Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 12 Dec 2026 22:47:19 +0000
+Subject: [PATCH 408/423] tests: heavy SIMD fault fuzz: region exits into a
+ fused-B.cond gap, LD1 partial loads, all atomics
+
+A forward jump into the gap between a flag setter and its fused B.cond is
+a region exit by design (AddFusedCondBranchEntries): the state there is
+compared with the interpreter stopped at that pc, and counted. The
+destination registers of an LD1 of 2-4 registers that crosses into the
+guard page are not compared (UNKNOWN architecturally; heavy and lite
+commit them one by one). AtomicFaultRecovers checks every LSE op and CAS
+in all four sizes with both fixes on and off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3d58f433d6021d91d98a514c6a229e16fc5bf64f)
+---
+ .../arm64/heavy_fault_simd_fuzz_tests.cc      | 58 +++++++++++++------
+ 1 file changed, 39 insertions(+), 19 deletions(-)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+index 7c9d0f3c..0f44bae5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_simd_fuzz_tests.cc
+@@ -27,6 +27,7 @@
+ #include <ucontext.h>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/backend/x86_64/lower_ssa_instructions.h"
+ #include "berberis/base/chain_sites.h"
+ #include "berberis/base/lite_tbi_lazy.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -92,6 +93,7 @@ struct Access {
+   int bytes;
+   bool store;
+   bool straddle;
++  uint32_t vskip;  // LD1 of 2-4 registers: the V registers a crossing load may have written before its fault
+ };
+ 
+ constexpr int kForms = 14;
+@@ -186,6 +188,7 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+     const uint32_t vt2 = (vt == 7) ? 2 : vt + 1;
+     const bool load = Rnd() & 1;
+     a->n = 1;
++    a->vskip = 0;
+     a->store = !load;
+     a->straddle = true;
+     a->form = Rnd() % kForms;
+@@ -244,6 +247,11 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+         a->insn[0] = 0x0C000000u | (q << 30) | (load ? 0x400000u : 0u) | (post ? (0x800000u | (31u << 16)) : 0u) |
+                      (((a->form == 7) ? kOp1[regs - 1] : kOpN[regs - 2]) << 12) | (size << 10) | vt;
+         a->off = 0, a->bytes = regs * (q ? 16 : 8);
++        // Architecturally the destination registers of a faulting load are UNKNOWN; heavy (like lite) commits LD1's registers one
++        // by one, so a load that crosses into the guard page leaves the first ones loaded.
++        if (a->form == 7 && load) {
++          for (int r = 0; r < regs; r++) a->vskip |= 1u << ((vt + r) & 31);
++        }
+         break;
+       }
+       case 9: {  // ld1/st1 {vt.s}[i] or {vt.d}[i]
+@@ -318,7 +326,7 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+   }
+ 
+   // Heavy state vs state_; memory bytes in [allow_lo, kPage) may also hold the shadow's value (a crossing store's part below the guard).
+-  std::string Diff(const CPUState& heavy, bool check_nzcv, size_t allow_lo) {
++  std::string Diff(const CPUState& heavy, bool check_nzcv, size_t allow_lo, uint32_t vskip) {
+     char b[160];
+     if (heavy.insn_addr != state_.cpu.insn_addr) {
+       snprintf(b, sizeof(b), "pc HEAVY=%llx INTERP=%llx", (unsigned long long)heavy.insn_addr, (unsigned long long)state_.cpu.insn_addr);
+@@ -336,7 +344,7 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+       return b;
+     }
+     for (int i = 0; i < 32; i++) {
+-      if (memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
++      if ((vskip & (1u << i)) == 0 && memcmp(&heavy.v[i], &state_.cpu.v[i], 16) != 0) {
+         uint64_t h[2], s[2];
+         memcpy(h, &heavy.v[i], 16);
+         memcpy(s, &state_.cpu.v[i], 16);
+@@ -390,12 +398,18 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+     const int faults = g_faults;
+     memcpy(g_heavy_mem, g_mem, kPage);
+ 
++    // A heavy exit inside the region that is neither the fault nor the end: a jump into the gap between a flag setter and its fused
++    // B.cond is a region exit by design (AddFusedCondBranchEntries). The interpreter then stops there (same x15: same iteration).
++    const GuestAddr hpc = heavy.insn_addr;
++    const bool early = !no_recovery && hpc >= start && hpc < end && hpc != fault_pc;
++    early_exits_ += early;
+     state_.cpu = init;
+     memcpy(g_mem, g_seed, kPage);
+     for (int guard = 0; guard < 100000; guard++) {
+       const GuestAddr pc = state_.cpu.insn_addr;
+       if (pc < start || pc >= end) break;
+       if (pc == fault_pc && state_.cpu.x[0] == fault_x0) break;
++      if (early && guard > 0 && pc == hpc && state_.cpu.x[15] == heavy.x[15]) break;
+       InterpretInsn(&state_);
+     }
+     const bool expect_fault = fault_pc != end && state_.cpu.insn_addr == fault_pc;
+@@ -415,7 +429,8 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+       snprintf(b, sizeof(b), "fault without recovery code at host pc %llx", (unsigned long long)g_no_recovery_rip);
+       d = b;
+     } else {
+-      d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()), allow_lo);
++      d = Diff(heavy, !(faults == 1 && HeavyNzcvDeadEnabled()), allow_lo,
++               (expect_fault && fault_x0 != kFaultAddr) ? a.vskip : 0u);
+     }
+     if (d.empty() && expect_fault != (faults == 1)) d = "faults " + std::to_string(faults);
+     if (d.empty()) return kMatch;
+@@ -447,7 +462,8 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+       compared += stats_[f][kMatch] + stats_[f][kDiverge];
+       diverged += stats_[f][kDiverge];
+     }
+-    fprintf(stderr, "heavy fault simd fuzz (%s): %d compared, %d diverged\n", shape, compared, diverged);
++    fprintf(stderr, "heavy fault simd fuzz (%s): %d compared, %d diverged, %d region exits into a fused-B.cond gap\n", shape, compared,
++            diverged, early_exits_);
+     EXPECT_EQ(diverged, 0) << first_;
+     EXPECT_GT(compared, 0);
+   }
+@@ -531,6 +547,7 @@ class Arm64HeavyFaultSimdFuzz : public ::testing::Test {
+   int stats_[kForms][3] = {};
+   int faulted_[kForms] = {};
+   std::string first_;
++  int early_exits_ = 0;
+   struct sigaction old_sa_ = {};
+ };
+ 
+@@ -564,20 +581,22 @@ TEST_F(Arm64HeavyFaultSimdFuzz, LoopCrossingLazyTbi) {
+   Loop(2000 * Scale(), /*partial=*/true);
+ }
+ 
+-// The LSE loops of LDCLR/LDSET/LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN on an unmapped address exit at the instruction with
+-// BERBERIS_HEAVY_LSE_PROBE; without it their first load had no recovery code (the runtime's "NO-RECOVERY" abort).
+-TEST_F(Arm64HeavyFaultSimdFuzz, LseLoopFaultRecovers) {
++// Every LSE atomic and CAS on an unmapped address exits at the instruction: LDCLR/LDSET/LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN need the probe
++// load (BERBERIS_HEAVY_LSE_PROBE), LDADD/SWP/CAS the recovery of their lowered use_def instruction (BERBERIS_HEAVY_SSA_RECOVERY).
++TEST_F(Arm64HeavyFaultSimdFuzz, AtomicFaultRecovers) {
+   static uint32_t code[3];
+-  static const uint32_t kOps[7] = {0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000};
+-  for (int probe : {1, 0}) {
+-    HeavyLseProbeSetEnabledForTest(probe);
++  static const uint32_t kOps[9] = {0x200000, 0x201000, 0x202000, 0x203000, 0x204000, 0x205000, 0x206000, 0x207000, 0x208000};
++  for (int on : {1, 0}) {
++    HeavyLseProbeSetEnabledForTest(on);
++    x86_64::g_heavy_ssa_recovery_override.store(on, std::memory_order_relaxed);
+     int recovered = 0, total = 0;
+-    for (uint32_t size_bits : {0x38000000u, 0x78000000u, 0xB8000000u, 0xF8000000u}) {
+-      for (uint32_t op : kOps) {
+-        code[0] = 0x91000442u;                                    // add x2, x2, #1
+-        code[1] = size_bits | 0x200000u | op | (3u << 16) | 4u;  // ld<op>[b|h|w|x] x3, x4, [x0]
+-        code[2] = 0x91000442u;                                    // add x2, x2, #1
+-        Access a = {{code[1], 0, 0, 0}, 1, 10, 0, 8, true, false};
++    for (uint32_t size : {0u, 1u, 2u, 3u}) {
++      for (int k = 0; k < 10; k++) {
++        code[0] = 0x91000442u;  // add x2, x2, #1
++        code[1] = (k == 9) ? ((size << 30) | 0x08A07C00u | (3u << 16) | 4u)            // cas x3, x4, [x0]
++                           : ((size << 30) | 0x38000000u | kOps[k % 9] | (3u << 16) | 4u);  // ld<op>/swp x3, x4, [x0]
++        code[2] = 0x91000442u;
++        Access a = {{code[1], 0, 0, 0}, 1, 10, 0, 8, true, false, 0};
+         SeedMemory();
+         RandomState(kFaultAddr);
+         std::string desc;
+@@ -586,13 +605,14 @@ TEST_F(Arm64HeavyFaultSimdFuzz, LseLoopFaultRecovers) {
+         if (r == kDeclined) continue;
+         total++;
+         if (r == kMatch && faulted) recovered++;
+-        if (probe) EXPECT_EQ(r, kMatch) << desc;
++        if (on) EXPECT_EQ(r, kMatch) << desc;
+       }
+     }
+-    fprintf(stderr, "lse loop fault, probe %d: %d of %d recovered\n", probe, recovered, total);
+-    EXPECT_GT(total, 0);
++    fprintf(stderr, "atomic fault, switches %d: %d of %d recovered\n", on, recovered, total);
++    EXPECT_EQ(total, 40);
+   }
+   HeavyLseProbeSetEnabledForTest(-1);
++  x86_64::g_heavy_ssa_recovery_override.store(-1, std::memory_order_relaxed);
+ }
+ 
+ }  // namespace
+-- 
+2.34.1
+

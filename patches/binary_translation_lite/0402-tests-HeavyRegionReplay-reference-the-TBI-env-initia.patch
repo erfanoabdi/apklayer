@@ -1,0 +1,27 @@
+From 0b769debdc7e05b9c4abd080df9f98f43e463618 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 13 Dec 2026 01:03:44 +0000
+Subject: [PATCH 402/423] tests: HeavyRegionReplay: reference the TBI env
+ initialiser
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b27d5cdf101f58dcefb5644f454b8a1219f5a064)
+---
+ cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+index bb89ec3d..c64d5557 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_region_replay_tests.cc
+@@ -554,6 +554,7 @@ class Replay {
+ 
+ TEST(Arm64HeavyRegionReplay, ReplayDump) {
+   (void)g_env_init;
++  (void)g_env_init_tbi;
+   const char* path = getenv("BERBERIS_REPLAY_DUMP");
+   if (path == nullptr || *path == '\0') {
+     GTEST_SKIP() << "BERBERIS_REPLAY_DUMP is not set";
+-- 
+2.34.1
+

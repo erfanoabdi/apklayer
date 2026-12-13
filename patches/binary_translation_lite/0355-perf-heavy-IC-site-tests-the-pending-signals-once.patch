@@ -1,0 +1,73 @@
+From 60f4673668e0de1a44048d207679d406c9192e36 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@local>
+Date: Sat, 12 Dec 2026 19:51:46 +0000
+Subject: [PATCH 355/423] perf: heavy IC site tests the pending signals once
+
+A heavy BR/BLR inline-cache site (LiteIndirectIcForHeavy, heavy only) tested the pending signals on each
+way's hit path (cmpb + jcc32, 13 bytes per way). It now tests once before the ways. A miss tests too and,
+with a signal pending, leaves to the dispatcher with rax = target, as a hit does. Lite sites unchanged.
+
+Switch: BERBERIS_HEAVY_IC_SIGNAL_ONCE=off (berberis.heavy_ic_signal_once=off).
+
+apklayer patch (r4-code-size)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 10af9b8f9882f17288631eb1cc4ef8b58af5fefc)
+---
+ .../arm64_to_x86_64/lite_translator.cc        | 26 +++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index f5d6c55d..e23727b3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -1529,6 +1529,21 @@ static HostCodeAddr LiteRetStubForHeavy() { return GetLiteOutlineStubs().ret; }
+ // the shared miss stub (a heavy region has no per-region copy), and, as for a hot lite region (r11 dispatch), the last way first has its own
+ // generic dispatch for a site that is done. Same settings as lite (berberis.lite_patch_ic, chain_regions, stub_dedup, lite_ic_miss_share,
+ // lite_ic_miss_inline, bp_friendly). Returns false with nothing emitted when the cache is not available (then the caller emits the plain dispatch).
++// apklayer patch (r4-code-size): BERBERIS_HEAVY_IC_SIGNAL_ONCE (berberis.heavy_ic_signal_once), ON unless "off": a heavy IC site tests the pending
++// signals once, before its ways, instead of on each way's hit path (13 bytes less per way after the first). A miss now tests too and, with a signal
++// pending, leaves to the dispatcher with rax = target, as a hit does. Test switch: -1 = follow the setting, 0 = off, 1 = on.
++std::atomic<int> g_heavy_ic_signal_once_override{-1};
++
++static bool HeavyIcSignalOnce() {
++  const int override_value = g_heavy_ic_signal_once_override.load(std::memory_order_relaxed);
++  if (override_value >= 0) return override_value != 0;
++  static const bool enabled = []() {
++    static const ConfigStr config("BERBERIS_HEAVY_IC_SIGNAL_ONCE", "berberis.heavy_ic_signal_once");
++    return config.get() == nullptr || strcmp(config.get(), "off") != 0;
++  }();
++  return enabled;
++}
++
+ static bool LiteIndirectIcForHeavy(x86_64::Assembler* as) {
+   using A = x86_64::Assembler;
+   const uint32_t ways = std::min(RegionChainingEnabled() ? LitePatchIcWays() : 0u, kMaxIcWays);
+@@ -1545,6 +1560,11 @@ static bool LiteIndirectIcForHeavy(x86_64::Assembler* as) {
+     return false;
+   }
+   A::Label* inline_miss = (LiteBpFriendlyEnabled() && LiteTranslator::IcMissInlineEnabled()) ? as->MakeLabel() : nullptr;
++  const bool signal_once = HeavyIcSignalOnce();  // apklayer patch (r4-code-size)
++  if (signal_once) {
++    as->Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++    as->Jcc32(A::Condition::kEqual, kEntryExitGeneratedCode);
++  }
+   as->Movq(as->rcx, std::bit_cast<uint64_t>(entry));
+   for (uint32_t w = 0; w < ways; w++) {
+     const bool last = w + 1 == ways;
+@@ -1557,8 +1577,10 @@ static bool LiteIndirectIcForHeavy(x86_64::Assembler* as) {
+     } else {
+       as->Jcc32(A::Condition::kNotEqual, shared_miss);
+     }
+-    as->Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
+-    as->Jcc32(A::Condition::kEqual, kEntryExitGeneratedCode);
++    if (!signal_once) {
++      as->Cmpb({.base = A::rbp, .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))}, kPendingSignalsPresent);
++      as->Jcc32(A::Condition::kEqual, kEntryExitGeneratedCode);
++    }
+     as->StraddlePad(63, 60, 1);  // the rel32 must not cross a 64-byte line (ExecRegion::PatchU32)
+     as->Jmp32(kEntryExitGeneratedCode);
+     as->MarkChainSite(kIndirectSiteFlag | std::bit_cast<uint64_t>(entry) | w);
+-- 
+2.34.1
+
