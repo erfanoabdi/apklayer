@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-13: more berberis toggles in Endfield on mp100 (0425 defaults, heavier preset)
+- Owner playing the same spot, a heavier preset than "everything very low" (no longer at the 60 fps cap), frame generation off. fps from SurfaceFlinger's frame timeline (3 dumps of 64 frames ~2 min and ~3 min after the start; every run was faster in its second set, so the second sets are compared). One instance restart per test, each toggle on top of `ret_drain`.
+- Baseline (0425's defaults, the running session): 48.6 (48.0-49.3). `ret_drain=on`: first set 49.6-50.4, second 50.8-51.2 (+4 %): kept. On top of it, second sets: `heavy_follow_b=on` 51.4 (+0.6 %), `heavy_nzcv_loop=on` + `heavy_jcc_relax=on` 51.2 (0), `lite_inline_cont=on` 51.9 (+1.5 %, not in the fault matrix), `lite_outline_push=on` 48.1 (-6 %). GPU 61-70 % busy throughout.
+- Left on mp100's instance: `ret_drain=on` only (fault matrix passed with 0425's settings, `~/r4/integ/matrix-i6-m1.log`). Not a berberis default yet (needs the host suite with it).
+
 ## 2026-12-13: berberis 0425: `heavy_shadow` on and gear-up threshold 6 by default
 - Patch 0425 (integration tree `0f0cf06f`, library sha256 `004a013b`, 4759952 bytes): `berberis.heavy_shadow` is on unless `=off`, `GearUpMinInsns` is 6 (was 20; `berberis.gearup_min_insns` still overrides). Measured in Endfield on mp100 (entry below): 52.0 -> 58.1 fps with framegen, 60 (cap) without.
 - Tests on the server with both on: host suite 4929 tests, 43 failed = 42 baseline + HotCycleIsOneLoop (as without); fault matrix (`~/r4/integ/matrix-i6-m1.log`) with both on, with round 4's features off, and with `ret_drain=on`: each only LoopRegionsSimdWide and FpSimdFiniteSweep (baseline), replay 5076 regions divergent=0, fault fuzz 12/12. The 0425 build without overrides: the translator, chain-exit, IC, host-call and shadow-stack tests 40/40.
