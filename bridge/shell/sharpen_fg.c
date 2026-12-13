@@ -80,7 +80,10 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
     float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.5f : 0.6f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
-    if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h) && sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
+    if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
+        if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
+        else s->zmid_new = 1;
+    }
     struct zfg_buf zk = zo;  /* where ZeroFG's picture goes: zmid, then FS_ZCAS into slot k */
     if (cas) zk = (struct zfg_buf){ s->zmid.fd, DRM_FORMAT_XRGB8888, s->zmid.w, s->zmid.h, s->zmid.stride, gbm_bo_get_offset(s->zmid.bo, 0), s->zmid.modifier };
     if (za.fd < 0 || zb.fd < 0 || zk.fd < 0) return -1;
@@ -117,6 +120,9 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
             if (sy == EGL_NO_SYNC_KHR) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, -1); close(fence); }
             else { s->wait_sync(s->dpy, sy, 0); s->destroy_sync(s->dpy, sy); }
         }
+        /* apklayer patch: the first draw from a new zmid reads ZeroFG's picture only after a glFinish (NVIDIA, RTX 5060 Ti: without it about half the
+         * first pictures came out black, also with ZeroFG's fence waited for on the CPU; every later picture was right). Once per zmid: no stall per picture */
+        if (s->zmid_new) { glFinish(); s->zmid_new = 0; }
         glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
         glViewport(0, 0, o->w, o->h);
         glUseProgram(s->zcas_prog);

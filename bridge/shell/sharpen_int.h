@@ -50,6 +50,7 @@ struct sharpen {
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
     struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
+    int zmid_new;                                 /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
     struct slot omid;                             /* the hybrid's other half: our motion pass's picture at the output size (APKLAYER_FRAMEGEN_HYBRID) */
     int zfg_hyb;                                  /* the hybrid ran: fg_time holds our pass's GL time (framegen_gpu_us adds it) */
     float zfg_hybw;                               /* the hybrid's weight (-1: not read yet; zfg_impl) */
