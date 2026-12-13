@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-13: Endfield on mp100 with two-gear, round 4 and no Pixel identity
+- mp100 (Vega 8, 3440x1440 at 100 Hz, framegen on, render filter off) on deb 0.5.17+gite3f57004 (two-gear the default, binary_translation 0342-0424, Linux desktop identity, guest CPU Cortex-A76), the owner playing; the shell's framegen line every 10 s.
+- Everything on very low: app 48.3 fps (47.4-48.8 over 8 samples), 99-100 pictures/s, interval sd 1.4-1.8 ms. Yesterday, same settings, older version: 43.6 fps: +11 %. Not an A/B in one spot: the scene may differ, and the version changed round 4, two-gear as the default, the identity and the CPU at once (the old library is kept on mp100 at `~/.local/share/apklayer/runtime/0.5.16/libberberis_arm64.so.runtime-0.5.16-orig`).
+- High preset with render scale very low: about 41 fps (37.7-43.2), 98-100 pictures/s; 80-100 late pictures and 50-70 holds a 10 s (the game is the limit).
+- Also on mp100: a round-4 benchmark left by a stopped agent had run one core at 100 % for 12 h (`DigitalisBench` stuck); ended by pid with its queue, `~/r4-bench` (531 MB) deleted. The two-gear vs lite benchmark on mp100 ended with it (no numbers).
+
 ## 2026-12-13: frame generation: no black first picture with ZeroFG alone
 - Found while benchmarking camera pans (owner: PGR's camera moves break up with framegen on this PC): with ZeroFG alone (`APKLAYER_FRAMEGEN_HYBRID=0`, the default on an integrated GPU such as mp100's) the first generated picture after the intermediate buffer (zmid) is made came out black in about half the runs (`sharpen-test` `SHARPEN_FG_SEQ`, RTX 5060 Ti: 8 of 16). ZeroFG's picture was right; the sharpening draw (FS_ZCAS) read zmid empty, also with ZeroFG's fence waited for on the CPU and with blend / vertex state reset. A `glFinish` before that first draw from a new zmid fixes it (20 of 20 right); once per zmid, no stall per picture. The hybrid (this PC's default) was never affected.
 - Bench (`~/apklayer-work/fgreal`): ZeroFG alone 29.81 -> 15.46 (its documented score; the black pictures were the difference), the hybrid unchanged at 14.865. Not checked on AMD (mp100), where the same path runs.
