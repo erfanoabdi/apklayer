@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-13: YouTube (x86_64) no longer aborts at start: native threads get room for the JVM's stack zones
+- YouTube 21.49.127 aborted on every launch: `util.cc:99] Check failed: result == JNI_OK (-1 vs. 0)` (libgoogle3's multiplatform/elements/jni/util.cc: GetEnv, then AttachCurrentThread on JNI_EDETACHED). HotSpot's GetEnv never returns JNI_ERR; its attach does when the Java Thread constructor throws. The core dump: the aborting thread's stack is 48 KiB (+16 KiB guard), less than HotSpot's 24 pages of red/yellow/reserved/shadow zones (96 KiB, the shadow zone no smaller than 10 pages), so the first Java call throws StackOverflowError. ART reserves 8 KiB there.
+- bionic_translation 0093-jvm-stack-zones: a thread created with a chosen stack size gets 32 pages more (the size read back stays the one set). Test `tests/native/attr-jvm-zones` (fails on the 0.5.16 library). Checked in a separate instance with the new libpthread_bio: YouTube starts and shows its home feed (screenshot), no abort.
+
 ## 2026-12-13: berberis 0426: `ret_drain` on by default
 - Patch 0426 (integration tree `90d46f60`, library sha256 `df13f1b4`, 4760008 bytes): `berberis.ret_drain` is on unless `=off`. Endfield on mp100 (entry below): 48.6 -> 51.1 fps. Host suite with it on (0425 build): 4929 tests, 43 failed = 42 baseline + HotCycleIsOneLoop, as without; fault matrix with it on: baseline failures only, replay divergent=0 (`~/r4/integ/matrix-i6-m1.log`). The 0426 build without overrides: translator, chain-exit, IC, host-call, shadow-stack and drain tests 42/42.
 

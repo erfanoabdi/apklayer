@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH 93/93] apklayer: jvm-stack-zones
+
+A thread created with a chosen stack size gets 32 pages more: HotSpot keeps its red, yellow, reserved and shadow zones (24 pages
+on x86_64 and aarch64) inside the thread's stack and throws StackOverflowError at the first Java call of a thread with less, so
+AttachCurrentThread returned JNI_ERR. YouTube 21.49 (x86_64) attaches 48 KiB threads and aborted at start in
+multiplatform/elements/jni/util.cc ("Check failed: result == JNI_OK (-1 vs. 0)"). ART reserves a few KiB there. The size the app
+reads back (pthread_attr_getstacksize) stays the one it set.
+
+apklayer patch: patch 0093 of patches/bionic_translation.
+---
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -560,10 +560,17 @@
+ 	return pthread_attr_getdetachstate(attr->glibc, detachstate);
+ }
+ 
++/* apklayer patch: a stack size the caller chose gets room for the JVM's zones on top. HotSpot keeps its red, yellow, reserved and
++ * shadow pages (24 pages on x86_64 and aarch64, the shadow zone no smaller than 10) inside a thread's stack, and a thread with less
++ * cannot run Java code: AttachCurrentThread's Thread constructor throws StackOverflowError and returns JNI_ERR (YouTube's 48 KiB
++ * threads, util.cc "Check failed: result == JNI_OK (-1 vs. 0)"). ART needs a few KiB there. */
++#define APKLAYER_JVM_STACK_PAGES 32
++
+ int bionic_pthread_create(bionic_pthread_t *thread, const bionic_attr_t *attr, void* (*start)(void*), void *arg)
+ {
+ 	assert(thread && (!attr || IS_MAPPED(attr)));
+-	if (attr && apklayer_attr_is_copy(attr)) {  // apklayer patch: a byte copy's stack is in bionic's fields (see apklayer_attr_page)
++	/* apklayer patch: a byte copy's stack is in bionic's fields (see apklayer_attr_page); a chosen size gets the JVM's zones (above) */
++	if (attr && (apklayer_attr_is_copy(attr) || (!attr->bionic.stack_base && attr->bionic.stack_size))) {
+ 		pthread_attr_t copy;
+ 		struct sched_param param;
+ 		int value, ret;
+@@ -574,7 +581,8 @@
+ 		if (!pthread_attr_getschedparam(attr->glibc, &param)) pthread_attr_setschedparam(&copy, &param);
+ 		if (attr->bionic.guard_size) pthread_attr_setguardsize(&copy, attr->bionic.guard_size);
+ 		if (attr->bionic.stack_base) pthread_attr_setstack(&copy, attr->bionic.stack_base, attr->bionic.stack_size);
+-		else if (attr->bionic.stack_size) pthread_attr_setstacksize(&copy, attr->bionic.stack_size);
++		else if (attr->bionic.stack_size)
++			pthread_attr_setstacksize(&copy, attr->bionic.stack_size + APKLAYER_JVM_STACK_PAGES * (size_t)sysconf(_SC_PAGESIZE));
+ 		ret = pthread_create((pthread_t*)thread, &copy, start, arg);
+ 		pthread_attr_destroy(&copy);
+ 		return ret;
