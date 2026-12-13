@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width and flow_iterations (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width and flow_iterations, the densification's weight exponent (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -609,8 +609,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         MakePass(&passes_[uint32_t(Stage::kUp)], zerofg_df_up_spv, sizeof(zerofg_df_up_spv), DfBindings(false), 64, 1) &&
         MakePass(&passes_[uint32_t(Stage::kPatch)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 0) &&
         (!use_quad_ || MakePass(&passes_[uint32_t(Stage::kPatch1)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 1)) &&
-        MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, 1) &&
-        MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, 1) &&
+        // apklayer patch: the densification's weight exponent 8 (upstream 1, DIS's average): where an object's patches and the background's
+        // overlap a pixel, the one that matches it wins instead of a blend of both motions (edges of moving objects; df_dense.comp)
+        MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, 8) &&
+        MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, 8) &&
         MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
         MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, 1) &&
         MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&
