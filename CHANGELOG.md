@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-13: ZeroFG's final candidates measured on mp100: stay off on integrated GPUs
+- `sharpen-test` on mp100 (Vega 8, RADV RENOIR, idle), ZeroFG alone (`APKLAYER_FRAMEGEN_HYBRID=0`, mp100's default), 1280x720, a new pair every 3 pictures (`SHARPEN_FRAMEGEN_RAW=0.5 SHARPEN_FG_LOOPS=300 SHARPEN_FG_PAIR=3`), GPU by timer query, two runs each, CSGO / Fallout4 frames: `APKLAYER_FRAMEGEN_ZFG_CAND=0` 2.07 / 2.12 ms a picture, `=1` (light, the dedicated-GPU default) 2.88 / 3.13 ms (+39-48 %), `=2` (full) 3.55 / 3.96 ms. At 100 Hz the budget is 3.3 ms a picture; in Endfield the GPU is already 76 % busy. The light form's gain (fast pans 24.05 -> 23.68) does not pay for a third more GPU time there: the candidates stay off on integrated GPUs (as committed in 1167d02f). Nothing left on mp100.
+
 ## 2026-12-13: Endfield's main thread profiled on mp100; gear-up thresholds tried in game
 - Owner: "it uses a vega 8 igpu, I can't squeeze more out unless you find stuff". Everything on very low, deb 0.5.17+gite3f57004, the owner playing the same spot. `perf` (Debian `linux-perf`, installed on mp100 with the owner's OK) on the `UnityMain` thread, `berberis.telemetry=detail` for the code map (`/tmp/berberis-dump-<pid>`).
 - Where the time is: `UnityMain` 89 % of a core while the GPU is 76 % busy: the main thread is the limit, not the Vega 8. 95 % of its samples are translated code, berberis' runtime 0.26 %, vdso 2 %, libc 1.5 %. Flat: half the time in ~540 places, the top 10 only 12.5 %. By tier: heavy 45 %, settled lite (`lite_hot`) 41 %, of which 36 points are regions under 20 guest insns; `stub_resync` (a RET that missed the shadow stack) 3.4 %, the single hottest item.
