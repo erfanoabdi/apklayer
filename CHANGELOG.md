@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-13: where ZeroFG's GPU time goes on mp100's Vega 8
+- `sharpen-test` on mp100 (idle), ZeroFG alone as there (`APKLAYER_FRAMEGEN_HYBRID=0`, candidates off), 1280x720, CSGO / Fallout4 frames, 300 pictures. A new pair every 1 / 2 / 3 / 6 pictures: 2.93 / 2.28 / 2.07 / 1.86 ms (CSGO; Fallout4 +0.03-0.05): the motion estimate is ~1.28 ms a pair, each picture (densification, warp, blend) ~1.65 ms. At Endfield's 58 fps on 100 Hz (~1.7 pictures a frame) that is ~2.3 ms a picture.
+- Motion field (`APKLAYER_FRAMEGEN_ZFG_FLOW=width,steps`, a pair every 2 pictures): 640 px (ours) 2.29 / 2.34 ms; 480 px, 320 px and upstream's own (`0,0`) all 1.82-1.86: the 640 px field costs ~0.47 ms a picture, the number of steps nothing. Quality (this PC's bench, same settings) 640 / 480 / upstream: base 15.33 / 15.45 / 15.36, g4 24.05 / 24.28 / 24.40, g6 30.18 / 30.51 / 30.45, sharpness 0.98 / 0.95 / 0.96 on base.
+- In Endfield (very low, `heavy_shadow=on`, 57.6 fps) the shell's log said 98-100 pictures/s, GPU 1.75-1.89 ms a picture, ~17 late pictures/s. Kept at 640 px; 480 px is the knob if the Vega 8's GPU becomes the limit.
+
 ## 2026-12-13: ZeroFG's final candidates measured on mp100: stay off on integrated GPUs
 - `sharpen-test` on mp100 (Vega 8, RADV RENOIR, idle), ZeroFG alone (`APKLAYER_FRAMEGEN_HYBRID=0`, mp100's default), 1280x720, a new pair every 3 pictures (`SHARPEN_FRAMEGEN_RAW=0.5 SHARPEN_FG_LOOPS=300 SHARPEN_FG_PAIR=3`), GPU by timer query, two runs each, CSGO / Fallout4 frames: `APKLAYER_FRAMEGEN_ZFG_CAND=0` 2.07 / 2.12 ms a picture, `=1` (light, the dedicated-GPU default) 2.88 / 3.13 ms (+39-48 %), `=2` (full) 3.55 / 3.96 ms. At 100 Hz the budget is 3.3 ms a picture; in Endfield the GPU is already 76 % busy. The light form's gain (fast pans 24.05 -> 23.68) does not pay for a third more GPU time there: the candidates stay off on integrated GPUs (as committed in 1167d02f). Nothing left on mp100.
 
