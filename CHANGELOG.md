@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-13: berberis 0427: `lite_inline_cont` on by default
+- Patch 0427 (integration tree `19de85a3`, library sha256 `591ff1a4`, 4759936 bytes): `berberis.lite_inline_cont` is 2 (BL and BLR continuations in the caller's lite region) unless set; `off`/`0` disables. Endfield on mp100 (toggle entry below): 51.1 -> 51.9 fps.
+- Tests on the server (0426 build with `BERBERIS_LITE_INLINE_CONT=on`): host suite 4929 tests, 43 failed = 42 baseline + HotCycleIsOneLoop; fault matrix `~/r4/integ/matrix-i10-m1.log` with the lite suites added (Arm64DifferentialFuzz, Arm64MemoryDifferentialFuzz, LiteDiffHarnessTest, Arm64LiteInlineCont*, Arm64LiteRegionChain*, Arm64LiteRecoveryTest, Arm64RegMappingDifferentialTest, Arm64LiteTranslateRegion*), on / on with round 4's features off / off: identical failure lists in all three (the heavy baseline pair; Arm64LiteTranslateRegion* 38 and RegMapping 1 fail and core-dump in one process with or without it, they pass one per process in the suite), replay divergent=0. The 0427 build without overrides: inline-cont, region-chain, recovery, diff-harness, translator and shadow-stack tests 60/60. On the prebuilts branch and in the x86_64 lock.
+
 ## 2026-12-13: Bilibili (issue #10) runs past its icon-font drawable: the app needs #7's converter (kConverterAbi 12)
 - Cause: the test install was converted by the installed dex2jvm (deb 0.5.17, converter ABI 11), which lacks #7's fix (ad5a2363). In that classes.jar
   `androidx/appcompat/widget/ResourceManagerInternal$InflateDelegate` has a package-private header (0x0600) but a public InnerClasses entry, so

@@ -1,0 +1,47 @@
+From 19de85a367636dbbf3e5e30c24e26815eec9a206 Mon Sep 17 00:00:00 2001
+From: WesleyVanNeck <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 14:56:24 +0000
+Subject: [PATCH] perf: lite_inline_cont on (BL and BLR) by default
+
+The continuation of a call is translated in the caller's lite region instead of ending the region at the call (berberis.lite_inline_cont=off to disable). Endfield on mp100 with 0426: 51.1 -> 51.9 fps. Host suite with it on: only the known failures; fault matrix with it on, with round 4's features off, and off for comparison, plus the lite fuzz, diff-harness, inline-cont, region-chain and recovery suites: identical failure lists (baseline only), replay divergent=0.
+---
+ base/config_globals.cc                      | 5 +++--
+ base/include/berberis/base/config_globals.h | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 587164f9..4534721a 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -392,12 +392,13 @@ bool GetLiteRetLean() {
+   return value;
+ }
+ 
+-// apklayer patch (r9 blcont): the continuation of a BL/BLR as part of the caller's region (see lite_translator_inline_cont.inc); off unless set.
++// apklayer patch (r9 blcont): the continuation of a BL/BLR as part of the caller's region (see lite_translator_inline_cont.inc).
++// apklayer patch (0427): 2 (BL and BLR) unless set (was 0); "off" or "0" disables. Endfield on mp100 51.1 -> 51.9 fps.
+ uint32_t GetLiteInlineCont() {
+   static const uint32_t value = []() -> uint32_t {
+     static ConfigStr var("BERBERIS_LITE_INLINE_CONT", "berberis.lite_inline_cont");
+     const char* str = var.get();
+-    if (str == nullptr) return 0;
++    if (str == nullptr) return 2;  // apklayer patch (0427)
+     if (strcmp(str, "1") == 0 || strcmp(str, "bl") == 0) return 1;
+     if (strcmp(str, "2") == 0 || strcmp(str, "on") == 0 || strcmp(str, "all") == 0) return 2;
+     return 0;
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index ebb4ef89..b0c8fd75 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -73,7 +73,7 @@ bool GetLiteOutlinePush();
+ bool GetLiteRetLean();
+ 
+ // apklayer patch (r9 blcont): BERBERIS_LITE_INLINE_CONT / berberis.lite_inline_cont: the continuation of a BL (1, "bl") or of a BL and BLR (2, "on",
+-// "all") is translated in the caller's region instead of ending the region at the call. Default 0 ("off").
++// "all") is translated in the caller's region instead of ending the region at the call. Default 2 (0427; was 0), "off" or "0" disables.
+ uint32_t GetLiteInlineCont();
+ // apklayer patch (r14 inlinecont): BERBERIS_LITE_INLINE_CONT_MAX / berberis.lite_inline_cont_max: at most this many guest instructions are translated
+ // after an inlined call before the region ends with a chained exit (the rest stays a region of its own); default 24, 0 = no cap (the r9 form).
+-- 
+2.34.1
+
