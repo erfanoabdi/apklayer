@@ -256,6 +256,11 @@ apklayer is the deb's only so far).
 x86_64: `sudo pacman -U apklayer-X.Y.Z-1-x86_64.pkg.tar.zst` from the release (it pulls `jdk25-openjdk` and the libraries), then open
 apklayer-manager or run `apklayer setup` (section "Installed package: first run"). Built by `tools/release/arch-pkg.sh` (docs/RELEASES.md "The Arch package").
 
+## Fedora
+
+Fedora 43, 44, 45 (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
+the libraries), then open apklayer-manager or run `apklayer setup`. Built by `tools/release/fedora-rpm.sh` (docs/RELEASES.md "The Fedora RPMs").
+
 ## Flatpak
 
 **New (2026-11-08): run end to end on aarch64 and x86_64; see docs/history/PLAN-2026-11-10.md "Flatpak".** The release's `apklayer-<version>-<cpu>.flatpak` (aarch64, x86_64; app id `io.github.erfanoabdi.Apklayer`, runtime `org.freedesktop.Platform` 26.08 from Flathub):

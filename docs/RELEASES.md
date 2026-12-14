@@ -8,6 +8,7 @@ Open work: `docs/PLAN.md` "Click, Flatpak, packaging, releases"; the release pla
 | Piece | Made by | For |
 |---|---|---|
 | `apklayer_X.Y.Z-1~<codename>1_<arch>.deb` (uploaded with `.` for `~`) | `debian/` through `tools/release/build-deb.sh` | one OS release (noble, trixie, resolute) and CPU (arm64; amd64 experimental) |
+| `apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm`, `apklayer-devel-...` | `rpm/fedora/apklayer.spec` through `tools/release/fedora-rpm.sh` | Fedora 43, 44, 45 (x86_64, aarch64), section "The Fedora RPMs" |
 | `apklayer-X.Y.Z-1-x86_64.pkg.tar.zst` | `arch/PKGBUILD` through `tools/release/arch-pkg.sh` | Arch Linux (x86_64), section "The Arch package" |
 | `apklayer.erfanoabdi_X.Y.Z_arm64.click` | `tools/release/click.sh` (the noble arm64 deb's tree and a JDK image) | Ubuntu Touch 24.04 (arm64), section "The click" |
 | `apklayer-runtime-<cpu>-<R>.tar.zst` + `.sha256` | `tools/release/runtime-bundle.sh <prebuilts> <cpu> <out>` | every Linux of that CPU (`<cpu>`: `arm64`, `x86_64`, the prebuilts' names) |
@@ -66,6 +67,29 @@ postinst and postrm (AppArmor profile where AppArmor has userns rules, subordina
 package `depends` does not list. The release job `arch` (`.github/workflows/arch.yml`, also runnable by hand for a test package) builds it in
 `archlinux:base-devel`, installs it there and runs `apklayer --version`. Users update it with a new package from the release; the manager's
 updater knows debs only. No aarch64 build yet (Arch Linux ARM has no official container for GitHub's arm runners).
+
+## The Fedora RPMs
+
+`rpm/fedora/apklayer.spec` is debian/rules' build for Fedora 43, 44 and 45 (x86_64, aarch64; 43 is past its end of life, 2026-12-02), kept apart
+from Sailfish OS's `rpm/apklayer.spec` so `diff rpm/apklayer.spec rpm/fedora/apklayer.spec` shows what differs. `tools/release/fedora-rpm.sh <version>
+<prebuilts> <out>` builds it as root in `registry.fedoraproject.org/fedora:<N>` (dnf builddep, `git archive` of HEAD as Source0, rpmbuild); the
+release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for test RPMs) builds the six, installs each in its container and runs
+`apklayer --version`. Users update with the next release's RPM; the manager's updater knows debs only.
+
+| | Sailfish OS (`rpm/apklayer.spec`) | Fedora (`rpm/fedora/apklayer.spec`) |
+|---|---|---|
+| CPUs, Release | aarch64; `1` | x86_64 and aarch64; `1%{?dist}` (`fc43`...) |
+| Build root | the Platform SDK's SailfishOS-5.0.0.62 target as a docker image (rpm/Dockerfile) | Fedora's own container |
+| JDK 25 | `temurin-25-jdk`, built by us (rpm/temurin-25-jdk.spec) | Fedora's `java-25-openjdk-devel` (`/usr/lib/jvm/java-25-openjdk`) |
+| libmd, libbsd, libunwind | built by us (rpm/*.spec) | Fedora's |
+| Audio, input | PulseAudio only | also PipeWire (`libpipewire-0.3`) and libinput, as the deb |
+| apklayer-manager | Slint built from source (sailfish-slint.sh; the prebuilt compiler needs a newer glibc), on Lipstick's wl_shell (`-Dwlshell=true`) | Slint's prebuilt (manager/fetch-slint.sh), xdg-shell |
+| Desktop file | Lipstick's icon path, no single-instance lock, sailjail off | as installed |
+| wget | Recommends (Chum only) | Requires `/usr/bin/wget` (wget2-wget) |
+| Sandbox side | none | the deb's: AppArmor profile where AppArmor has userns rules, udev render rule, subordinate ids, `apklayerd` user unit on by a preset |
+| Requirements filter | `.*\.so\(\)` and `lib[a-z]*_bio`: Sailfish's rpm writes unversioned sonames as `libc.so()(64bit)` | `lib*.so` bare or with `(`: Fedora's rpm writes `libc.so`, `libc.so(LIBC)(64bit)`; `lib*_bio` (`libstdc++_bio`) |
+| Strip | rpm's | rpm's off (`__strip /bin/true`), `strip --strip-unneeded` on every ELF but libdl_bio, as dh_strip; shebang mangling off under /usr/lib/apklayer |
+| `/userdata/apklayer` | made in %post (phones with a small home) | no |
 
 ## The runtime bundle
 

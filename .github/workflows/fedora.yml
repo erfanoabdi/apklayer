@@ -1,0 +1,51 @@
+# The Fedora RPMs (docs/RELEASES.md "The Fedora RPMs"): rpm/fedora/apklayer.spec built in Fedora's container for each release and CPU, then
+# installed there and its CLI run. Called by release.yml for a tag (the RPMs join the release); run by hand it builds test RPMs (artifacts).
+name: fedora
+
+on:
+  workflow_call:
+    inputs:
+      version: {type: string, required: true}
+      prebuilts: {type: string, required: true}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: package version (X.Y.Z)
+        default: 0.0.0
+        required: true
+      prebuilts:
+        description: ref of the prebuilts branch to build from
+        default: prebuilts
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  fedora:
+    name: fedora ${{ matrix.release }} ${{ matrix.cpu.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [43, 44, 45]  # 43 is past its end of life (2026-12-02); built while its repositories answer
+        cpu:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.cpu.runner }}
+    container: registry.fedoraproject.org/fedora:${{ matrix.release }}
+    steps:
+      - name: Tools
+        run: dnf -y -q install git tar
+      - uses: actions/checkout@v4
+        with: {path: src}
+      - uses: actions/checkout@v4
+        with: {path: prebuilts, ref: '${{ inputs.prebuilts }}'}
+      - name: Build
+        run: sh src/tools/release/fedora-rpm.sh "${{ inputs.version }}" prebuilts out
+      - name: Install and run
+        run: |
+          dnf -y install ./out/*.rpm
+          apklayer --version
+          systemctl --global is-enabled apklayerd.service
+      - uses: actions/upload-artifact@v4
+        with: {name: 'fedora-${{ matrix.release }}-${{ matrix.cpu.arch }}', path: out/*.rpm, if-no-files-found: error}
