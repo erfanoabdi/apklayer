@@ -8,6 +8,7 @@ Open work: `docs/PLAN.md` "Click, Flatpak, packaging, releases"; the release pla
 | Piece | Made by | For |
 |---|---|---|
 | `apklayer_X.Y.Z-1~<codename>1_<arch>.deb` (uploaded with `.` for `~`) | `debian/` through `tools/release/build-deb.sh` | one OS release (noble, trixie, resolute) and CPU (arm64; amd64 experimental) |
+| `apklayer-X.Y.Z-1-x86_64.pkg.tar.zst` | `arch/PKGBUILD` through `tools/release/arch-pkg.sh` | Arch Linux (x86_64), section "The Arch package" |
 | `apklayer.erfanoabdi_X.Y.Z_arm64.click` | `tools/release/click.sh` (the noble arm64 deb's tree and a JDK image) | Ubuntu Touch 24.04 (arm64), section "The click" |
 | `apklayer-runtime-<cpu>-<R>.tar.zst` + `.sha256` | `tools/release/runtime-bundle.sh <prebuilts> <cpu> <out>` | every Linux of that CPU (`<cpu>`: `arm64`, `x86_64`, the prebuilts' names) |
 | `SHA256SUMS` | the release job | every file of the release |
@@ -53,6 +54,18 @@ the always-on unit, `-Dapklayer.cli`, the runtime's links into the package half,
 A running always-on hub keeps its old, deleted files until its next start; launches after an update run the new version.
 The Android runtime bundle comes from `apklayer setup` (the manager's first run) into `~/.local/share/apklayer`, as with the deb. The manager's own
 update check reads `debs` in releases.json and does not know the click: the OpenStore (or a newer click) updates it.
+
+## The Arch package
+
+`arch/PKGBUILD` is debian/rules' build for Arch Linux (x86_64): the same Meson build and install with prefix `/usr`, the same files (headers and
+`apklayer-plugin.pc` in the one package, `/usr/lib/pkgconfig`; plugins in `/usr/lib/apklayer/plugins`), JDK 25 from `jdk25-openjdk`
+(`/usr/lib/jvm/java-25-openjdk`, which the CLI takes over Arch's default newer JDK), stripped except libdl_bio. `arch/apklayer.install` does the deb's
+postinst and postrm (AppArmor profile where AppArmor has userns rules, subordinate ids, render nodes) and enables apklayerd for every user
+(`systemctl --global`); pacman's own hooks update the MIME and desktop databases. `tools/release/arch-pkg.sh <version> <prebuilts> <out>` runs makepkg
+(as root in a container: pacman installs the dependencies, a user `builder` builds) and fails when a library the package links to belongs to a
+package `depends` does not list. The release job `arch` (`.github/workflows/arch.yml`, also runnable by hand for a test package) builds it in
+`archlinux:base-devel`, installs it there and runs `apklayer --version`. Users update it with a new package from the release; the manager's
+updater knows debs only. No aarch64 build yet (Arch Linux ARM has no official container for GitHub's arm runners).
 
 ## The runtime bundle
 

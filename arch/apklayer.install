@@ -1,0 +1,47 @@
+# The per-app sandbox's host side, as debian/apklayer.postinst: AppArmor's permission for apklayer's user namespaces where AppArmor has userns
+# rules (4.0), subordinate ids for users without them, the render nodes' new mode. update-mime-database and update-desktop-database run from
+# pacman's hooks (shared-mime-info, desktop-file-utils).
+_apklayer_setup() {
+    if [ -e /etc/apparmor.d/abi/4.0 ]; then
+        cp /usr/share/apklayer/apparmor/apklayer /etc/apparmor.d/apklayer
+        if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null; then
+            apparmor_parser -r -T -W /etc/apparmor.d/apklayer || echo "apklayer: the AppArmor profile did not load; the sandbox needs it (sudo apparmor_parser -r /etc/apparmor.d/apklayer)" >&2
+        fi
+    fi
+    # the sandbox's app uids come from the user's subordinate id range: a regular user without one gets 65536 ids
+    getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ {print $1}' | while read -r u; do
+        grep -q "^$u:" /etc/subuid 2>/dev/null || usermod --add-subuids 100000-165535 "$u" || true
+        grep -q "^$u:" /etc/subgid 2>/dev/null || usermod --add-subgids 100000-165535 "$u" || true
+    done
+    if [ -d /run/udev ]; then
+        udevadm control --reload || true
+        udevadm trigger --subsystem-match=drm --action=change || true
+    fi
+}
+
+post_install() {
+    _apklayer_setup
+    # apklayerd for every user, as the deb (dh_installsystemduser); a user turns it off with `systemctl --user disable apklayerd`
+    systemctl --global enable apklayerd.service >/dev/null 2>&1 || true
+    echo "apklayer: open apklayer-manager (or run 'apklayer setup') to download the Android runtime"
+}
+
+post_upgrade() {
+    _apklayer_setup
+    # a running instance keeps the programs it started with; a package manager must not stop a user's apps
+    if pgrep -x apklayer-shell >/dev/null 2>&1; then
+        echo "apklayer: updated from $2; running instances keep the old programs until stopped: run 'apklayer stop' (and 'apklayer --instance ID stop' for each other instance), or log out" >&2
+    fi
+}
+
+pre_remove() {
+    systemctl --global disable apklayerd.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+    # the AppArmor profile post_install put in place goes with the package (pacman does not know the copy)
+    if [ -e /etc/apparmor.d/apklayer ]; then
+        if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null; then apparmor_parser -R /etc/apparmor.d/apklayer 2>/dev/null || true; fi
+        rm -f /etc/apparmor.d/apklayer
+    fi
+}

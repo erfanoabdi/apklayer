@@ -251,6 +251,11 @@ Ubuntu Touch 24.04 (Halium phones): the click, not the deb (docs/HALIUM.md "Ubun
 Java); "Choose file…" and Share to apklayer go through Lomiri Content Hub (docs/HALIUM.md "Choosing and sharing files on Ubuntu Touch"; Share to
 apklayer is the deb's only so far).
 
+## Arch Linux
+
+x86_64: `sudo pacman -U apklayer-X.Y.Z-1-x86_64.pkg.tar.zst` from the release (it pulls `jdk25-openjdk` and the libraries), then open
+apklayer-manager or run `apklayer setup` (section "Installed package: first run"). Built by `tools/release/arch-pkg.sh` (docs/RELEASES.md "The Arch package").
+
 ## Flatpak
 
 **New (2026-11-08): run end to end on aarch64 and x86_64; see docs/history/PLAN-2026-11-10.md "Flatpak".** The release's `apklayer-<version>-<cpu>.flatpak` (aarch64, x86_64; app id `io.github.erfanoabdi.Apklayer`, runtime `org.freedesktop.Platform` 26.08 from Flathub):

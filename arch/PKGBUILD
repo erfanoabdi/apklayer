@@ -1,0 +1,70 @@
+# The Arch Linux package (docs/RELEASES.md "The Arch package"): the Meson build and install of debian/rules from a source tree, without the
+# Android half, which the per-user runtime bundle brings. tools/release/arch-pkg.sh runs makepkg with APKLAYER_SRC (the source tree),
+# APKLAYER_PREBUILTS (a joined prebuilts checkout), APKLAYER_SLINT (manager/fetch-slint.sh) and APKLAYER_VERSION.
+pkgname=apklayer
+pkgver=${APKLAYER_VERSION:-0.0.0}
+pkgrel=1
+pkgdesc='Run Android apps on Linux in Wayland windows'
+arch=(x86_64 aarch64)
+url=https://github.com/erfanoabdi/apklayer
+license=(AGPL-3.0-or-later)
+# the libraries' owners are checked against this list after the build (arch-pkg.sh); JDK 25 is the one the runtime is built for (cli/env.cpp findJava)
+depends=(jdk25-openjdk python python-gobject zip unzip wget zstd shadow
+         glibc libgcc libstdc++ wayland libxkbcommon cairo libpng libdrm mesa libglvnd libpipewire libpulse glib2 gstreamer gst-plugins-base-libs
+         libelf libunwind libbsd libinput systemd-libs
+         libx11 libxext libxcb fontconfig freetype2)  # the last line: apklayer-manager (Slint)
+makedepends=(meson ninja pkgconf git binutils wayland-protocols)
+optdepends=('mesa-utils: GPU checks'
+            'erofs-utils: EROFS images (OBB)'
+            'vulkan-tools: Vulkan checks'
+            'polkit: the kernel binder setup'
+            'xdg-utils: opening links in the host browser'
+            'gst-plugins-good: media codecs'
+            'gst-plugins-bad: media codecs'
+            'gst-libav: media codecs')
+backup=(etc/apklayer/instances)
+# meson's flags, as debian/rules: the path layer and bionic_translation interpose symbols across libraries (no LTO); package() strips, keeping
+# libdl_bio's .symtab (it is /system/bin/linker64 to Android code, and PLT hook libraries read it)
+options=(!strip !debug !lto)
+install=apklayer.install
+
+_meson() {
+    env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u OBJCFLAGS -u OBJCXXFLAGS -u FFLAGS -u FCFLAGS meson "$@"
+}
+
+build() {
+    export PATH=/usr/lib/jvm/java-25-openjdk/bin:$PATH
+    _meson setup build "$APKLAYER_SRC" --prefix=/usr -Dprebuilts="$APKLAYER_PREBUILTS" -Dandroid_runtime=false -Dpackage_version="$pkgver"
+    _meson setup build-manager "$APKLAYER_SRC/manager" --prefix=/usr -Dlibdir=lib/apklayer -Dslint="$APKLAYER_SLINT"
+    ninja -C build
+    ninja -C build-manager apklayer-manager
+}
+
+package() {
+    export PATH=/usr/lib/jvm/java-25-openjdk/bin:$PATH
+    local s="$APKLAYER_SRC"
+    DESTDIR="$pkgdir" meson install -C build --skip-subprojects --no-rebuild --quiet
+    DESTDIR="$pkgdir" meson install -C build-manager --no-rebuild --quiet
+    install -D -m644 "$s/debian/instances" "$pkgdir/etc/apklayer/instances"
+    # the per-app sandbox (cli/sandbox.cpp): the AppArmor profile (put in place by the install script where AppArmor knows userns rules), render
+    # nodes for app uids, apklayerd's user unit; the kernel binder's unit, off (`systemctl enable --now apklayer-binder`)
+    install -d "$pkgdir/usr/share/apklayer/apparmor"
+    sed 's#@NAME@##; s#@BIN@#/usr/lib/apklayer/cli/apklayer#' "$s/tools/host-setup/apklayer.apparmor" > "$pkgdir/usr/share/apklayer/apparmor/apklayer"
+    install -D -m644 "$s/tools/host-setup/70-apklayer-render.rules" "$pkgdir/usr/lib/udev/rules.d/70-apklayer-render.rules"
+    install -D -m644 "$s/tools/host-setup/apklayerd.service" "$pkgdir/usr/lib/systemd/user/apklayerd.service"
+    install -D -m644 "$s/debian/apklayer.apklayer-binder.service" "$pkgdir/usr/lib/systemd/system/apklayer-binder.service"
+    # the Lomiri content hub peer is Ubuntu Touch's
+    rm -f "$pkgdir/usr/share/applications/apklayer-share.desktop"
+    rm -rf "$pkgdir/usr/share/lomiri-content-hub"
+    # the audio backends are `required: false` in meson: a build without libpulse or libpipewire must fail here, not ship without one
+    local b
+    for b in pulse pipewire; do
+        [ -n "$(find "$pkgdir" -name "libapklayer-audio-$b.so")" ] || { echo "PKGBUILD: libapklayer-audio-$b.so missing: install makedepends" >&2; return 1; }
+    done
+    # strip as dh_strip does, all ELF files but libdl_bio
+    find "$pkgdir" -type f ! -name 'libdl_bio*' | while read -r f; do
+        [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' ')" = 7f454c46 ] && strip --strip-unneeded "$f" 2>/dev/null || true
+    done
+    # no link of the package may dangle or point into this build root
+    APKLAYER_BUILD_ROOT="$srcdir" sh "$s/tools/check-runtime-links.sh" "$pkgdir"
+}

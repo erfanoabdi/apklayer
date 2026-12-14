@@ -1,0 +1,46 @@
+# The Arch Linux package (docs/RELEASES.md "The Arch package"): built in Arch's container from this source tree and the prebuilts, then installed
+# there and its CLI run. Called by release.yml for a tag (its package joins the release); run by hand it builds a test package (an artifact).
+name: arch
+
+on:
+  workflow_call:
+    inputs:
+      version: {type: string, required: true}
+      prebuilts: {type: string, required: true}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: package version (X.Y.Z)
+        default: 0.0.0
+        required: true
+      prebuilts:
+        description: ref of the prebuilts branch to build from
+        default: prebuilts
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: arch x86_64
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Tools
+        run: pacman -Syu --needed --noconfirm --noprogressbar git >/dev/null
+      - uses: actions/checkout@v4
+        with: {path: src}
+      - uses: actions/checkout@v4
+        with: {path: prebuilts, ref: '${{ inputs.prebuilts }}'}
+      - name: Build
+        run: bash src/tools/release/arch-pkg.sh "${{ inputs.version }}" prebuilts out
+      - name: Install and run
+        run: |
+          pacman -U --noconfirm --noprogressbar out/apklayer-*.pkg.tar.zst
+          apklayer --version
+          test -x /usr/lib/jvm/java-25-openjdk/bin/java
+          systemctl --global is-enabled apklayerd.service || true
+      - uses: actions/upload-artifact@v4
+        with: {name: arch-x86_64, path: out/*.pkg.tar.zst, if-no-files-found: error}
+
