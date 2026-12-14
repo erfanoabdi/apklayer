@@ -156,6 +156,7 @@ Tags are plain `vX.Y.Z` (no `-rc`: `releases-json.py` sorts versions as integers
    ```
 3. The `release` workflow first checks `runtime=` against releases.json (a runtime version released from other prebuilts fails: bump it), then builds the four debs and the bundle, makes the GitHub Release `vX.Y.Z` and commits the entry to `releases.json` on `pages`.
    A dry run without releasing: Actions -> release -> Run workflow (version, prebuilts ref); it prints the `releases.json` entry.
+   One kind of package alone, as a test (artifacts, nothing released): Actions -> deb, arch or fedora -> Run workflow (version, prebuilts ref); release.yml calls these three workflows.
 4. Once: the `pages` branch exists on GitHub and Pages serves it (Settings -> Pages -> Deploy from branch `pages`, `/`).
 
 Local build of one deb, the same steps (Ubuntu 24.04 container or machine, in the source tree):

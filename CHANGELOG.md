@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-14: the debs in their own workflow (owner: "yes split deb into its own workflow")
+- `.github/workflows/deb.yml`: release.yml's `deb` job moved there unchanged (noble, trixie, resolute x arm64, amd64; amd64 experimental); release.yml calls it as job `deb`, so the click still takes the `deb-noble-arm64` artifact of the same run and the release still needs it. Runnable by hand for test debs, as arch.yml and fedora.yml (docs/RELEASES.md "Cutting a release").
+
 ## 2026-12-14: Fedora RPMs for Fedora 43, 44, 45 (owner: "do the same for latest stable fedora and keep them so you can see the differences between sailfish os", "maybe do it also for 44 and 43")
 - `rpm/fedora/apklayer.spec` (beside Sailfish's `rpm/apklayer.spec`, the differences in a table in docs/RELEASES.md "The Fedora RPMs"), `tools/release/fedora-rpm.sh`, `.github/workflows/fedora.yml` (43, 44, 45 x x86_64, aarch64; release.yml job `fedora`, does not hold a release back), release notes, docs/INSTALL.md "Fedora".
 - Tested in local containers (podman, x86_64): the RPMs build for fc43, fc44 and fc45, install with dnf, `apklayer --version` runs, apklayerd is enabled by the preset. The first build's RPM could not be installed: Fedora's rpm writes Android's unversioned sonames bare (`libc.so`, `liblog.so`, `libGLESv2_angle.so`) and Sailfish's requirements filter misses them and `libstdc++_bio`; the Fedora spec's filter takes both. On fc45 `apklayer setup` finds Java 25, downloads runtime 0.5.17 and builds the JDK image on java-25-openjdk 25.0.5.1. Not tested: aarch64 (GitHub's arm runners will build it), the Android services and apps (no compositor or render node in the container, as for Arch).

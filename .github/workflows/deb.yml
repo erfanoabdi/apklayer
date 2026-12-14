@@ -1,0 +1,57 @@
+# The debs (docs/RELEASES.md "The deb"): tools/release/build-deb.sh in each OS release's container and CPU. Called by release.yml for a tag (the
+# debs are the release; the click is made from the noble arm64 one); run by hand it builds test debs (artifacts), nothing is released.
+name: deb
+
+on:
+  workflow_call:
+    inputs:
+      version: {type: string, required: true}
+      prebuilts: {type: string, required: true}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: package version (X.Y.Z)
+        default: 0.0.0
+        required: true
+      prebuilts:
+        description: ref of the prebuilts branch to build from
+        default: prebuilts
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}  # vX.Y.Z from a tag; the v is dropped below
+
+jobs:
+  deb:
+    name: deb ${{ matrix.os.codename }} ${{ matrix.cpu.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - {codename: noble, image: 'ubuntu:24.04'}
+          - {codename: trixie, image: 'debian:trixie'}
+          - {codename: resolute, image: 'ubuntu:26.04'}  # Ubuntu 26.04 LTS; never built before: a failed leg is read before the release is trusted
+        cpu:
+          - {arch: arm64, runner: ubuntu-24.04-arm, experimental: false}
+          - {arch: amd64, runner: ubuntu-24.04, experimental: true}  # never run on x86_64 hardware (docs/X86_64.md)
+    runs-on: ${{ matrix.cpu.runner }}
+    continue-on-error: ${{ matrix.cpu.experimental }}
+    container: ${{ matrix.os.image }}
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl dpkg-dev zstd >/dev/null
+      - uses: actions/checkout@v4
+        with: {path: src}
+      - uses: actions/checkout@v4
+        with: {path: prebuilts, ref: '${{ inputs.prebuilts }}'}
+      - name: Build-Depends
+        run: DEBIAN_FRONTEND=noninteractive apt-get build-dep -y -qq ./src >/dev/null
+      - name: Build
+        run: sh src/tools/release/build-deb.sh ${{ matrix.os.codename }} "${VERSION#v}" prebuilts out
+      - uses: actions/upload-artifact@v4
+        with: {name: 'deb-${{ matrix.os.codename }}-${{ matrix.cpu.arch }}', path: out/*.deb, if-no-files-found: error}
