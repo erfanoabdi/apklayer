@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-14: Release v0.5.19 (owner: "make a arch linux release", Fedora 43/44/45 the same)
+- Package only: the Arch Linux package (x86_64) and the Fedora RPMs (43, 44, 45 x x86_64, aarch64, with apklayer-devel) join the release (entries below); the CLI finds Arch's JDK 25 (`/usr/lib/jvm/java-25-openjdk`); the debs build in their own workflow (deb.yml).
+- Runtime unchanged: `tools/release/versions` keeps runtime=0.5.17; `prebuilts-v0.5.19` tags the same prebuilts commit 6691e358 as 0.5.18, and nix/prebuilts.nix already pins it.
+- Before tagging, test runs on GitHub from prebuilts-v0.5.18: deb.yml (6 debs), arch.yml (built, installed, CLI run), fedora.yml (6 RPMs, each installed and its CLI run): all passed.
+- NOT tested: the Android services and apps on Arch or Fedora (containers only, no compositor or render node).
+
 ## 2026-12-14: the debs in their own workflow (owner: "yes split deb into its own workflow")
 - `.github/workflows/deb.yml`: release.yml's `deb` job moved there unchanged (noble, trixie, resolute x arm64, amd64; amd64 experimental); release.yml calls it as job `deb`, so the click still takes the `deb-noble-arm64` artifact of the same run and the release still needs it. Runnable by hand for test debs, as arch.yml and fedora.yml (docs/RELEASES.md "Cutting a release").
 
