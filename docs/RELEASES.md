@@ -91,6 +91,15 @@ release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for 
 | Strip | rpm's | rpm's off (`__strip /bin/true`), `strip --strip-unneeded` on every ELF but libdl_bio, as dh_strip; shebang mangling off under /usr/lib/apklayer |
 | `/userdata/apklayer` | made in %post (phones with a small home) | no |
 
+## Nightly builds
+
+`.github/workflows/nightly.yml`, every night at 03:00 UTC (and by hand: Actions -> nightly -> Run workflow, which builds even without a new
+commit): main's debs, Arch package and Fedora RPMs (deb.yml, arch.yml, fedora.yml) and the runtime bundles of the prebuilts branch tip, as one
+GitHub pre-release with the tag `nightly`, deleted and made again each time (only the latest nightly exists). Version `<meson.build's version>+git<UTC
+date>.<commit>`: after that release, before the next (dpkg, pacman, rpm and compareVersions agree); asset names have `.` for `~` and `+`. Not in
+releases.json (the manager's updater never offers one; compareVersions counts a nightly newer than its release, so no downgrade is offered either),
+not tagged `v*` (release.yml does not run), no Flatpak, Sailfish or click. A scheduled night whose main commit is already the `nightly` tag's builds nothing.
+
 ## The runtime bundle
 
 The Android half (Apache-2.0 content of the prebuilts branch for one CPU). Files at the top of the tarball:

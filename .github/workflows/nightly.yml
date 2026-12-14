@@ -1,0 +1,88 @@
+# Nightly builds (docs/RELEASES.md "Nightly builds"): main's packages every night as one GitHub pre-release, tag `nightly`, replaced each time.
+# The debs, the Arch package, the Fedora RPMs (deb.yml, arch.yml, fedora.yml, as release.yml) and the runtime bundles of the prebuilts branch tip;
+# not Flatpak, Sailfish or the click. Version <last release>+git<date>.<commit> (after that release, before the next). Not in releases.json: the
+# manager's updater never offers a nightly. The tag is not v*, so release.yml does not run. A night without a new commit on main builds nothing.
+name: nightly
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:  # builds even when main has not changed
+
+permissions:
+  contents: read
+
+concurrency: {group: nightly, cancel-in-progress: false}
+
+jobs:
+  prep:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.v.outputs.build }}
+      version: ${{ steps.v.outputs.version }}
+      prebuilts: ${{ steps.v.outputs.prebuilts }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version and prebuilts
+        id: v
+        run: |
+          base=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+          echo "version=$base+git$(date -u +%Y%m%d).$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "prebuilts=$(git ls-remote origin refs/heads/prebuilts | cut -f1)" >> "$GITHUB_OUTPUT"
+          last=$(git ls-remote origin 'refs/tags/nightly^{}' 'refs/tags/nightly' | head -1 | cut -f1)
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$last" = "$GITHUB_SHA" ]; then echo "build=false" >> "$GITHUB_OUTPUT"; else echo "build=true" >> "$GITHUB_OUTPUT"; fi
+
+  deb:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    uses: ./.github/workflows/deb.yml
+    with: {version: '${{ needs.prep.outputs.version }}', prebuilts: '${{ needs.prep.outputs.prebuilts }}'}
+
+  arch:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    uses: ./.github/workflows/arch.yml
+    with: {version: '${{ needs.prep.outputs.version }}', prebuilts: '${{ needs.prep.outputs.prebuilts }}'}
+
+  fedora:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    uses: ./.github/workflows/fedora.yml
+    with: {version: '${{ needs.prep.outputs.version }}', prebuilts: '${{ needs.prep.outputs.prebuilts }}'}
+
+  bundle:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: src}
+      - uses: actions/checkout@v4
+        with: {path: prebuilts, ref: '${{ needs.prep.outputs.prebuilts }}'}
+      - name: Runtime bundle
+        run: for cpu in arm64 x86_64; do sh src/tools/release/runtime-bundle.sh prebuilts "$cpu" out; done
+      - uses: actions/upload-artifact@v4
+        with: {name: runtime, path: out/apklayer-runtime-*, if-no-files-found: error}
+
+  publish:
+    needs: [prep, deb, arch, fedora, bundle]
+    # the debs and the bundles make a nightly; the Arch package and the Fedora RPMs join it when their jobs succeeded
+    if: ${{ !cancelled() && needs.prep.outputs.build == 'true' && needs.deb.result == 'success' && needs.bundle.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: dist, merge-multiple: true}
+      - name: SHA256SUMS
+        # GitHub renames ~ and + in asset names: do it here, so the names are the URLs
+        run: cd dist && for f in *[~+]*; do [ -e "$f" ] || continue; n="${f//\~/.}"; mv "$f" "${n//+/.}"; done && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
+      - name: Replace the nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prep.outputs.version }}
+        run: |
+          gh release delete nightly --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create nightly dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Nightly $VERSION" \
+            --notes "Nightly build of main at $GITHUB_SHA ($VERSION): untested beyond the build and an install in a container; not offered by apklayer-manager's updater. Debian/Ubuntu: \`sudo apt install ./apklayer_*.deb\`. Arch Linux (x86_64): \`sudo pacman -U apklayer-*.pkg.tar.zst\`. Fedora 43, 44, 45: \`sudo dnf install ./apklayer-*.fc<release>.<cpu>.rpm\`. The runtime bundle of the prebuilts branch tip is attached: when its version is not released yet, \`apklayer setup --bundle <its URL>\`. Back to the last release: install its package. SHA256SUMS lists every file."

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-14: nightly pre-releases (owner: "make it build nightlys prerelease")
+- `.github/workflows/nightly.yml`: every night (03:00 UTC, or by hand) main's debs, Arch package, Fedora RPMs and runtime bundles as the GitHub pre-release `nightly` (replaced each time), version `<release>+git<date>.<commit>`; skipped when main has not changed. Not in releases.json, no v* tag, no Flatpak/Sailfish/click. docs/RELEASES.md "Nightly builds".
+
 ## 2026-12-14: Release v0.5.19 (owner: "make a arch linux release", Fedora 43/44/45 the same)
 - Package only: the Arch Linux package (x86_64) and the Fedora RPMs (43, 44, 45 x x86_64, aarch64, with apklayer-devel) join the release (entries below); the CLI finds Arch's JDK 25 (`/usr/lib/jvm/java-25-openjdk`); the debs build in their own workflow (deb.yml).
 - Runtime unchanged: `tools/release/versions` keeps runtime=0.5.17; `prebuilts-v0.5.19` tags the same prebuilts commit 6691e358 as 0.5.18, and nix/prebuilts.nix already pins it.
