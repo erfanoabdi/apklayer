@@ -2,13 +2,19 @@
 # The debs, the Arch package, the Fedora RPMs (deb.yml, arch.yml, fedora.yml, as release.yml) and, for a runtime version not released yet, its
 # bundles (tools/release/nightly-prebuilts.py: a released version's content changed fails the nightly);
 # not Flatpak, Sailfish or the click. Version <last release>+git<date>.<commit> (after that release, before the next). Not in releases.json: the
-# manager's updater never offers a nightly. The tag is not v*, so release.yml does not run. A night without a new commit on main builds nothing.
+# manager's updater never offers a nightly. The tag is not v*, so release.yml does not run. When neither main nor the prebuilts changed since the
+# last nightly (its notes name both commits), nothing is built, also by hand unless `force`. Switched off on GitHub for now (gh workflow enable).
 name: nightly
 
 on:
   schedule:
     - cron: '0 3 * * *'
-  workflow_dispatch:  # builds even when main has not changed
+  workflow_dispatch:
+    inputs:
+      force:
+        description: build even when main and the prebuilts have not changed since the last nightly
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +25,7 @@ jobs:
   prep:
     runs-on: ubuntu-24.04
     outputs:
-      build: ${{ steps.v.outputs.build }}
+      build: ${{ steps.s.outputs.build }}
       version: ${{ steps.v.outputs.version }}
       prebuilts: ${{ steps.p.outputs.prebuilts }}
       bundle: ${{ steps.p.outputs.bundle }}
@@ -30,8 +36,6 @@ jobs:
         run: |
           base=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
           echo "version=$base+git$(date -u +%Y%m%d).$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-          last=$(git ls-remote origin 'refs/tags/nightly^{}' 'refs/tags/nightly' | head -1 | cut -f1)
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$last" = "$GITHUB_SHA" ]; then echo "build=false" >> "$GITHUB_OUTPUT"; else echo "build=true" >> "$GITHUB_OUTPUT"; fi
       - name: Prebuilts and bundle
         # the tip's runtime content against the released runtime of the same version (tools/release/nightly-prebuilts.py): fails on a mismatch
         id: p
@@ -41,6 +45,18 @@ jobs:
           released=$(python3 -c 'import json,sys; v=[l.split("=",1)[1].strip() for l in open("tools/release/versions") if l.startswith("runtime=")][0]; print(next((r["runtime"].get("prebuilts","") for r in json.load(open("../releases.json"))["releases"] if r["runtime"]["version"]==v), ""))')
           [ -z "$released" ] || git fetch -q --depth=1 --filter=blob:none origin "$released"
           python3 tools/release/nightly-prebuilts.py ../releases.json . "$tip" >> "$GITHUB_OUTPUT"
+      - name: Changed since the last nightly
+        # the last nightly's notes name the main and prebuilts commits it was built from; both the same: nothing to build (force: build anyway)
+        id: s
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+          PREBUILTS: ${{ steps.p.outputs.prebuilts }}
+        run: |
+          last=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null | grep -o 'Built from main [0-9a-f]*, prebuilts [0-9a-f]*' || true)
+          if [ "$FORCE" != true ] && [ "$last" = "Built from main $GITHUB_SHA, prebuilts $PREBUILTS" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "nothing changed since the last nightly ($last): no build"
+          else echo "build=true" >> "$GITHUB_OUTPUT"; fi
 
   deb:
     needs: prep
@@ -92,8 +108,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prep.outputs.version }}
+          PREBUILTS: ${{ needs.prep.outputs.prebuilts }}
         run: |
           gh release delete nightly --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create nightly dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
             --title "Nightly $VERSION" \
-            --notes "Nightly build of main at $GITHUB_SHA ($VERSION): untested beyond the build and an install in a container; not offered by apklayer-manager's updater. Debian/Ubuntu: \`sudo apt install ./apklayer_*.deb\`. Arch Linux (x86_64): \`sudo pacman -U apklayer-*.pkg.tar.zst\`. Fedora 43, 44, 45: \`sudo dnf install ./apklayer-*.fc<release>.<cpu>.rpm\`. When the nightly needs a runtime that is not released yet, its bundles are attached: \`apklayer setup --bundle <its URL>\`; otherwise \`apklayer setup\` fetches the released one. Back to the last release: install its package. SHA256SUMS lists every file."
+            --notes "Built from main $GITHUB_SHA, prebuilts $PREBUILTS ($VERSION). Nightly: untested beyond the build and an install in a container; not offered by apklayer-manager's updater. Debian/Ubuntu: \`sudo apt install ./apklayer_*.deb\`. Arch Linux (x86_64): \`sudo pacman -U apklayer-*.pkg.tar.zst\`. Fedora 43, 44, 45: \`sudo dnf install ./apklayer-*.fc<release>.<cpu>.rpm\`. When the nightly needs a runtime that is not released yet, its bundles are attached: \`apklayer setup --bundle <its URL>\`; otherwise \`apklayer setup\` fetches the released one. Back to the last release: install its package. SHA256SUMS lists every file."
