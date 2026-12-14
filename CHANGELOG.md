@@ -1,6 +1,8 @@
 # Changelog
 
 ## 2026-12-14: nightly pre-releases (owner: "make it build nightlys prerelease")
+- The runtime bundle mismatch (a bundle of changed prebuilts under an already released runtime version): `tools/release/nightly-prebuilts.py` compares the prebuilts tip's `common/`, `arm64/`, `x86_64/` trees with the released commit of `runtime=`; equal: no bundle, the released commit; not released: the tip's bundles; different: the nightly fails ("bump runtime="). Checked against the real releases.json and prebuilts: runtime 0.5.17 (released from 6691e358 = tip): no bundle; an unreleased 0.5.99: bundle; 0.5.16 (released from 61a2072b): fails.
+- The workflow is switched off on GitHub (`gh workflow disable nightly.yml`, owner: "dont push the nightlys yet"); no nightly has run. `gh workflow enable nightly.yml -R erfanoabdi/apklayer` turns it on.
 - `.github/workflows/nightly.yml`: every night (03:00 UTC, or by hand) main's debs, Arch package, Fedora RPMs and runtime bundles as the GitHub pre-release `nightly` (replaced each time), version `<release>+git<date>.<commit>`; skipped when main has not changed. Not in releases.json, no v* tag, no Flatpak/Sailfish/click. docs/RELEASES.md "Nightly builds".
 
 ## 2026-12-14: Release v0.5.19 (owner: "make a arch linux release", Fedora 43/44/45 the same)

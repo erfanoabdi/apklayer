@@ -94,11 +94,14 @@ release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for 
 ## Nightly builds
 
 `.github/workflows/nightly.yml`, every night at 03:00 UTC (and by hand: Actions -> nightly -> Run workflow, which builds even without a new
-commit): main's debs, Arch package and Fedora RPMs (deb.yml, arch.yml, fedora.yml) and the runtime bundles of the prebuilts branch tip, as one
+commit): main's debs, Arch package and Fedora RPMs (deb.yml, arch.yml, fedora.yml), as one
 GitHub pre-release with the tag `nightly`, deleted and made again each time (only the latest nightly exists). Version `<meson.build's version>+git<UTC
 date>.<commit>`: after that release, before the next (dpkg, pacman, rpm and compareVersions agree); asset names have `.` for `~` and `+`. Not in
 releases.json (the manager's updater never offers one; compareVersions counts a nightly newer than its release, so no downgrade is offered either),
-not tagged `v*` (release.yml does not run), no Flatpak, Sailfish or click. A scheduled night whose main commit is already the `nightly` tag's builds nothing.
+not tagged `v*` (release.yml does not run), no Flatpak, Sailfish or click. The runtime (`tools/release/nightly-prebuilts.py`, in the job `prep`): `runtime=` not released yet: the
+prebuilts branch tip and its bundles; released, with the tip's `common/`, `arm64/`, `x86_64/` trees equal to the released commit's: that commit and no
+bundle (commits that only touch `experiments/` change nothing); released from other content: the nightly fails with "bump runtime=", so no bundle
+ever carries a released version with other files. A scheduled night whose main commit is already the `nightly` tag's builds nothing.
 
 ## The runtime bundle
 
