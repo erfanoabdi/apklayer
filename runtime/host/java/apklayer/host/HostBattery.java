@@ -30,7 +30,9 @@ final class HostBattery {
         File[] supplies = new File("/sys/class/power_supply").listFiles();
         if (supplies != null) for (File supply : supplies) {
             String type = read(supply, "type");
-            if ("Battery".equals(type) && !"0".equals(read(supply, "present"))) {
+            // a peripheral's battery (scope=Device: a wireless mouse, keyboard, headset, controller) is not the machine's power: reading one as the system
+            // battery makes a desktop look like it runs on a discharging battery, and Play services then throttles its background sync to save "battery"
+            if ("Battery".equals(type) && !"Device".equals(read(supply, "scope")) && !"0".equals(read(supply, "present"))) {
                 present = true;
                 String capacity = read(supply, "capacity"), state = read(supply, "status"), volts = read(supply, "voltage_now"), t = read(supply, "temp");
                 if (capacity != null) level = Integer.parseInt(capacity);
@@ -47,7 +49,7 @@ final class HostBattery {
             else if ("USB".equals(type) && "1".equals(read(supply, "online"))) usb = true;
         }
         int plugged = mains ? BatteryManager.BATTERY_PLUGGED_AC : usb ? BatteryManager.BATTERY_PLUGGED_USB : 0;
-        if (!present) plugged = BatteryManager.BATTERY_PLUGGED_AC;  // a machine without a battery runs on mains
+        if (!present) { plugged = BatteryManager.BATTERY_PLUGGED_AC; status = BatteryManager.BATTERY_STATUS_FULL; }  // a machine without a battery runs on mains, always full
         return new State(present, level, status, plugged, voltage, temp);
     }
 
@@ -91,7 +93,7 @@ final class HostBattery {
         BatteryManager manager = app.getSystemService(BatteryManager.class);
         org.robolectric.shadows.ShadowBatteryManager shadow = Shadows.shadowOf(manager);
         shadow.setIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY, next.level());
-        shadow.setIsCharging(next.status() == BatteryManager.BATTERY_STATUS_CHARGING);
+        shadow.setIsCharging(next.plugged() != 0 || next.status() == BatteryManager.BATTERY_STATUS_CHARGING || next.status() == BatteryManager.BATTERY_STATUS_FULL);
     }
 
     private static synchronized void publish(java.util.function.BiConsumer<Intent, Boolean> send, State next) {
