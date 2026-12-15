@@ -27,15 +27,15 @@ u32 text(const char* s)
     return known.try_emplace(s, p).first->second;
 }
 
-void missing(Cpu& c, u32 index)
+void missing(Cpu& c, u32 index, int answer)
 {
     static std::mutex lock;
     static std::set<u32> said;
     std::lock_guard<std::mutex> g(lock);
     if (said.insert(index).second) fprintf(stderr, "arm32: %s: not here\n", ndkCalls[index].name);
-    c.r(0) = 0;
+    c.r(0) = (u32)answer;
 }
-template <u32 I> static void unsupported(Cpu& c) { missing(c, I); }
+template <u32 I, int Answer> static void unsupported(Cpu& c) { missing(c, I, Answer); }
 
 // Android's libraries through bionic_translation in an apklayer process; without it (bridge/arm32/test) the desktop's own EGL and GLES
 static void* findHost(const char* name)
@@ -44,7 +44,7 @@ static void* findHost(const char* name)
     static auto sym = (void* (*)(void*, const char*))dlsym(RTLD_DEFAULT, "bionic_dlsym");
     static const std::vector<void*> libs = [] {
         std::vector<void*> v;
-        const char* const android[] = {"libEGL.so", "libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "liblog.so", "libandroid.so", "libjnigraphics.so"};
+        const char* const android[] = {"libEGL.so", "libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "liblog.so", "libandroid.so", "libjnigraphics.so", "libaaudio.so", "libOpenSLES.so"};
         const char* const desktop[] = {"libEGL.so.1", "libGLESv2.so.2", "libGLESv1_CM.so.1"};
         if (open && sym) { for (const char* n : android) if (void* h = open(n, 2 /* RTLD_NOW */)) v.push_back(h); else fprintf(stderr, "arm32: the host has no %s\n", n); }
         else for (const char* n : desktop) if (void* h = dlopen(n, RTLD_NOW)) v.push_back(h);
@@ -55,6 +55,7 @@ static void* findHost(const char* name)
     static auto proc = libs.empty() ? nullptr : (void* (*)(const char*))(open && sym ? sym(libs[0], "eglGetProcAddress") : dlsym(libs[0], "eglGetProcAddress"));
     return proc ? proc(name) : nullptr;
 }
+void* hostSymbol(const char* name) { return findHost(name); }
 static std::atomic<void*> found[4096];
 void* ndkHost(u32 i)
 {

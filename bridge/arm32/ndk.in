@@ -94,6 +94,10 @@ LIB libjnigraphics
 E(int, AndroidBitmap_getInfo, JNIEnv*, jobject, void*)
 E(int, AndroidBitmap_lockPixels, JNIEnv*, jobject, void**)
 E(int, AndroidBitmap_unlockPixels, JNIEnv*, jobject)
+LIB libOpenSLES
+E(int, slCreateEngine, void*, int, const void*, int, const void*, const void*)
+E(int, slQueryNumSupportedEngineInterfaces, void*)
+E(int, slQuerySupportedEngineInterfaces, int, void*)
 LIB -
 E(EGLBoolean, eglPresentationTimeANDROID, EGLDisplay, EGLSurface, int64_t)
 E(const char*, eglQueryStringImplementationANDROID, EGLDisplay, EGLint)

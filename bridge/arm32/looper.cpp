@@ -11,7 +11,6 @@ using P = void*;
 #define W(i) (i < 4 ? c.r(i) : load<u32>(c.r(13) + (i - 4) * 4))
 #define GET(name) void* f = ndkHost(i_##name); if (!f) return missing(c, i_##name)
 
-struct Callback { u32 fn, data; };
 static int onEvent(int fd, int events, void* p) { auto* k = (Callback*)p; return (int)current().call(k->fn, {(u32)fd, (u32)events, k->data}); }
 // shortcut: an fd's callback record stays (a few bytes per addFd), as the looper may still be running it when it is removed
 static void* record(u32 fn, u32 data) { return fn ? new Callback{fn, data} : (void*)(uintptr_t)data; }

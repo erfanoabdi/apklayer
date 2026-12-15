@@ -12,9 +12,10 @@ WIDE = {'GLuint64', 'GLint64', 'GLuint64EXT', 'GLint64EXT', 'EGLTimeKHR', 'EGLTi
 LONG = {'GLintptr', 'GLsizeiptr', 'EGLAttrib', 'long'}
 FLOAT = {'GLfloat', 'GLclampf', 'float'}
 INT = '''GLenum GLuint GLint GLsizei GLbitfield GLboolean GLfixed GLclampx GLubyte GLbyte GLshort GLushort EGLint EGLenum EGLBoolean EGLNativeFileDescriptorKHR int int8_t size_t'''.split()
-special = set(re.findall(r'SPECIAL\((\w+)\)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp', 'looper.cpp'))))
+special = set(re.findall(r'SPECIAL\((\w+)\)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp', 'looper.cpp', 'sles.cpp', 'aaudio.cpp', 'media.cpp', 'camera.cpp') if (here / f).exists())))
 
 funcs, libs = {}, {}
+opaque, plain, calls = set(), set('int32_t uint32_t int16_t uint16_t uint8_t bool clockid_t'.split()), {}  # of the headers read below; calls: a function of theirs -> what it answers when it is not here
 def split(args):
     r, depth, cur = [], 0, ''
     for c in args:
@@ -27,7 +28,14 @@ def kind(text, named):
     array = t.endswith(']')
     t = re.sub(r'\[\d*\]$', '', t)
     if named: t = re.sub(r'(?<=[\s*])\w+$', '', t).strip()
-    bare = re.sub(r'\bconst\b', '', t).replace(' ', '')
+    bare = re.sub(r'\bconst\b|\b_N\w+\b', '', t).replace(' ', '')
+    if bare in opaque: return 'H'
+    if bare[:-1] in opaque and bare.endswith('*'): return 'O'   # an object handed out
+    if bare == 'size_t*': return 'Z'
+    if bare == 'char**': return 'T'
+    if bare in plain: return 'I'
+    if bare in ('int64_t', 'uint64_t'): return 'W'
+    if bare == 'double': return 'D'
     if bare == 'JNIEnv*': return 'E'
     if bare in HANDLE: return 'H'
     if array or bare.endswith('*'): return 'P'
@@ -54,25 +62,40 @@ del libs['-']
 for n, note in re.findall(r'^\s+(A\w+);(.*)$', (lists / 'libandroid.map.txt').read_text(), re.M):
     api = re.search(r'introduced=(\d+)', note)
     if n not in funcs and not (api and int(api.group(1)) > 23) and 'llndk' not in note and 'systemapi' not in note: funcs[n] = ('?', [], False); libs['libandroid'].append(n)
+# libraries described by their C headers: an opaque struct is a handle, an enum or int typedef a number; callbacks and structs with pointers are written by hand
+def headers(lib, directory, symbols, failure):
+    text = '\n'.join(re.sub(r'/\*.*?\*/|//[^\n]*|^\s*#[^\n]*(?:\\\n[^\n]*)*', '', f.read_text(), flags=re.S | re.M) for f in sorted((lists.parent / 'ndk' / directory).glob('*.h')))
+    text = re.sub(r'\b(AAUDIO_API|_Nonnull|_Nullable|_Null_unspecified|EXPORT)\b', '', text)
+    for tag, name in re.findall(r'typedef\s+struct\s+(\w+)\s+(\w+)\s*;', text):
+        if not re.search(r'struct %s\s*\{' % tag, text): opaque.add(name + '*')
+    plain.update(re.findall(r'typedef\s+(?:u?int\d+_t|enum\s+\w+)\s+(\w+)\s*;', text)); plain.update(re.findall(r'typedef\s+enum[^{;]*\{[^}]*\}\s*(\w+)\s*;', text))
+    libs[lib] = []
+    wanted = re.findall(r'^\s+(A\w+);(.*)$', (lists.parent / 'ndk' / symbols).read_text(), re.M)
+    for name, note in wanted:
+        m = re.search(r'(?:^|[;}\n])\s*((?:const\s+)?(?:struct\s+)?\w+[\s*]+(?:_N\w+\s+)?)%s\s*\(([^;]*?)\)\s*(?:__\w+\([^;]*)?;' % name, text)
+        if not m or 'systemapi' in note: continue
+        libs[lib].append(add('E(%s, %s, %s)' % (m[1].strip(), name, ' '.join(m[2].split())), True)); calls[name] = failure
+headers('libaaudio', 'av/media/libaaudio/include/aaudio', 'av/media/libaaudio/src/libaaudio.map.txt', -890)  # AAUDIO_ERROR_UNIMPLEMENTED
 for l in ('libEGL', 'libGLESv1_CM', 'libGLESv2', 'libGLESv3'):
     libs[l] = [n for n in re.findall(r'^\s+((?:gl|egl)\w+);', (lists / f'{l}.map.txt').read_text(), re.M) if n in funcs]
 
-TAKE = {'H': 'handle(a)', 'W': '(long)a.wide()', 'L': '(long)(s32)a.word()', 'F': 'real(a)', 'P': 'hostOrNull(a.word())', 'I': 'a.word()', 'B': 'a.word()', 'S': '(int)(int8_t)a.word()', 'E': '(a.word(), (void*)env())'}
-CT = {'H': 'void*', 'W': 'long', 'L': 'long', 'F': 'float', 'P': 'void*', 'I': 'u32', 'B': 'u32', 'S': 'int', 'E': 'void*', 'V': 'void'}
+TAKE = {'O': '0', 'Z': '0', 'T': '0', 'D': 'realWide(a)', 'H': 'handle(a)', 'W': '(long)a.wide()', 'L': '(long)(s32)a.word()', 'F': 'real(a)', 'P': 'hostOrNull(a.word())', 'I': 'a.word()', 'B': 'a.word()', 'S': '(int)(int8_t)a.word()', 'E': '(a.word(), (void*)env())'}
+CT = {'O': 'void*', 'Z': 'size_t', 'T': 'const char*', 'D': 'double', 'H': 'void*', 'W': 'long', 'L': 'long', 'F': 'float', 'P': 'void*', 'I': 'u32', 'B': 'u32', 'S': 'int', 'E': 'void*', 'V': 'void'}
 # functions that call into the guest (its malloc) or make a guest function: the JIT must have stopped; all others run inside it (cpu.cpp CallSVC)
-STOPS = set('''glGetString glGetStringi glMapBufferRange glMapBufferRangeEXT glMapBufferOES glUnmapBuffer glUnmapBufferOES eglGetProcAddress AAsset_getBuffer AAsset_close
+STOPS = set('''slCreateEngine glGetString glGetStringi glMapBufferRange glMapBufferRangeEXT glMapBufferOES glUnmapBuffer glUnmapBufferOES eglGetProcAddress AAsset_getBuffer AAsset_close
 AndroidBitmap_lockPixels AndroidBitmap_unlockPixels ALooper_pollOnce ALooper_pollAll ASensorManager_getSensorList ANativeWindow_lock ANativeWindow_unlockAndPost'''.split())
-def leaf(name): return 'false' if name in STOPS or funcs[name][2] or any(k == 'E' for k, _ in funcs[name][1]) else 'true'
+def leaf(name): return 'false' if name in STOPS or name in calls or funcs[name][2] or any(k == 'E' for k, _ in funcs[name][1]) else 'true'
 table, left = [], []
 for i, (name, (ret, args, text)) in enumerate(funcs.items()):
     if name in special: table.append(f'    {{"{name}", special_{name}, {leaf(name)}}},'); continue
-    bad = ret == '?' or (ret == 'P' and not text) or any(k == '?' or re.sub(r'\bconst\b', '', a).count('*') > 1 or (k == 'P' and re.search(r'\b(GLsizeiptr|GLintptr|EGLAttrib|EGLConfig|long)\b', a)) for k, a in args)
-    if bad: left.append(name); table.append(f'    {{"{name}", unsupported<{i}>, true}},'); continue
-    body = ''.join(f' {CT[k]} p{j} = {TAKE[k]};' for j, (k, _) in enumerate(args))
+    bad = ret == '?' or (ret == 'P' and not text) or any(k == '?' or (k == 'P' and re.sub(r'\bconst\b', '', a).count('*') > 1) or (k == 'P' and re.search(r'\b(GLsizeiptr|GLintptr|EGLAttrib|EGLConfig|long)\b', a)) for k, a in args)
+    if bad: left.append(name); table.append(f'    {{"{name}", unsupported<{i}, {calls.get(name, 0)}>, true}},'); continue
+    body = ''.join(f' u32 g{j} = a.word(); {CT[k]} p{j}{{}};' + (f' if (g{j}) p{j} = load<u32>(g{j});' if k == 'Z' else '') if k in 'OZT' else f' {CT[k]} p{j} = {TAKE[k]};' for j, (k, _) in enumerate(args))
+    after = ''.join(f' if (g{j}) store<u32>(g{j}, {dict(O="handleOf(p%d)", Z="(u32)p%d", T="text(p%d)")[k] % j});' for j, (k, _) in enumerate(args) if k in 'OZT')
     rt = {'B': 'u8', 'P': 'const char*'}.get(ret, CT[ret])
-    call = f'(({rt}(*)({", ".join(CT[k] for k, _ in args)}))f)({", ".join(f"p{j}" for j in range(len(args)))})'
+    call = f'(({rt}(*)({", ".join(CT[k] + ("*" if k in "OZT" else "") for k, _ in args)}))f)({", ".join(f"g{j} ? &p{j} : nullptr" if k in "OZT" else f"p{j}" for j, (k, _) in enumerate(args))})'
     give = {'V': f'{call};', 'H': f'c.r(0) = handleOf({call});', 'W': f'wide(c, {call});', 'P': f'c.r(0) = text({call});', 'F': f'giveReal(c, {call});'}.get(ret, f'c.r(0) = (u32){call};')
-    table.append(f'    {{"{name}", [](Cpu& c) {{ void* f = ndkHost({i}); if (!f) return missing(c, {i}); Args a(c, 0); (void)a;{body} {give} }}, {leaf(name)}}},')
+    table.append(f'    {{"{name}", [](Cpu& c) {{ void* f = ndkHost({i}); if (!f) return missing(c, {i}, {calls.get(name, 0)}); Args a(c, 0); (void)a;{body} {give}{after} }}, {leaf(name)}}},')
 index = {n: i for i, n in enumerate(funcs)}
 out.mkdir(parents=True, exist_ok=True)
 (out / 'ndk_gen.inc').write_text('// generated by gen.py\nconst NdkCall ndkCalls[] = {\n' + '\n'.join(table) + f'\n}};\nconst u32 ndkCount = {len(table)};\n')
