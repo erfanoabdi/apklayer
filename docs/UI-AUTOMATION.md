@@ -40,6 +40,52 @@ counting from the frontmost window (a dialog's button before the activity's).
 **Coordinates** are the app's pixels, the same as the dump's `bounds` (not the desktop's logical pixels): a `tap X Y` taken from a dump
 hits that node whatever the window's scale.
 
+## From adb to apklayer
+
+| Android (adb) | apklayer |
+|---|---|
+| `adb install app.apk` | `apklayer install app.apk` (`-d` downgrade) |
+| `adb shell am start -n pkg/.Main` | `apklayer run pkg` |
+| `adb shell uiautomator dump` | `apklayer ui dump pkg [-o file]` |
+| `adb shell input tap X Y` | `apklayer ui tap pkg X Y`, or by selector: `apklayer ui tap pkg text=Login` |
+| `adb shell input text "hi"` | `apklayer ui text pkg "hi"` |
+| `adb shell input keyevent BACK` | `apklayer ui key pkg BACK` (or `ui back pkg`) |
+| `adb shell input swipe x1 y1 x2 y2 ms` | `apklayer ui swipe pkg x1 y1 x2 y2 [ms]` |
+| long press | `apklayer ui longtap pkg X Y` or by selector |
+| (Espresso/UiAutomator waits) | `apklayer ui wait pkg [timeout=MS] SELECTOR`, `ui gone`, `ui find` |
+| `adb exec-out screencap -p` | `apklayer screenshot pkg out.png` |
+| `adb logcat` | `apklayer logs pkg` |
+| `adb shell pm clear pkg` | `apklayer clear-data pkg` |
+| `adb shell am force-stop pkg` | `apklayer stop pkg` |
+| several emulators | `apklayer --instance ci1 ...`, `apklayer --instance ci2 ...` (each its own apps, data and hub) |
+
+## A CI job
+
+```sh
+set -e
+I="apklayer --instance ci1"
+$I install app.apk
+$I run com.example.app &                      # runs until stopped; its output is also in `$I logs`
+trap '$I stop com.example.app; $I clear-data com.example.app' EXIT
+$I ui wait com.example.app timeout=60000 text="Sign in"
+$I ui tap  com.example.app id=username
+$I ui text com.example.app "ci-user"
+$I ui tap  com.example.app text="Sign in"
+$I ui wait com.example.app timeout=15000 text~=welcome
+$I screenshot com.example.app out/welcome.png
+$I ui dump com.example.app -o out/welcome.xml
+```
+
+Every `ui` command exits non-zero on failure, so `set -e` fails the job at the first step that does not happen. Give a `wait` a timeout that
+fits a loaded runner: the app's first window and its first dump can take several seconds when the host is busy (one `ui wait` failed with
+"main thread did not answer in 5000 ms" while another test group loaded the VM; the same run passed alone), so retry a first `wait` once
+rather than shortening timeouts. One instance runs one job's apps: use a separate `--instance` per parallel job; a command for a package that
+has no window in that instance exits 1 ("shows no window in instance ...").
+
+**Tested** (group `ui`, UTM and Parallels, test app `hello.input`): wait, dump, `dump -o`, tap by selector and by `X Y`, longtap, swipe, text,
+key, back, find, gone, failures and exit codes, screenshot, a second `--instance`. **Not tested yet**: Compose and WebView nodes, dumps of
+very large hierarchies, apps with several windows beyond the test app's.
+
 **What the dump covers**: every shown window of the app (activity, dialogs, popups), each view with uiautomator's attributes, and the nodes
 of views that draw their content themselves through their accessibility provider (Jetpack Compose, WebView). Password fields have no text.
 Games and other apps that draw on a SurfaceView or GL surface have one node for it: use `apklayer screenshot` and coordinates.
