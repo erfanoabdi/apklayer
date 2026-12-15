@@ -17,7 +17,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation drops pictures on AMD and Intel.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
 - Minecraft crashes in Google's PairIP check.
-- 0304 slows ldar loops: check it out of line.
+- ldar-only loop 0.26 to 0.53 ns after 0304 (code placement?).
+  Measure with the stub out of line (Berberis build).
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
 
