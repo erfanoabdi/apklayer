@@ -14,7 +14,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Bugs
 - VPN: server-to-app return path unchecked.
 - Scoped storage: old links in the app's own data.
-- Frame generation drops pictures on AMD and Intel.
+- Frame generation: margin fixed (late 265 to 70 per 10 s).
+  Check late count and latency on 120 Hz (mp100) and UHD 630.
+  First picture still 13-15 ms (ZeroFG flow per picture).
+  +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
 - Minecraft crashes in Google's PairIP check.
 - ldar-only loop 0.26 to 0.53 ns after 0304 (code placement?).
