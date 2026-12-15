@@ -285,6 +285,9 @@ static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const
     }
     std::string fingerprint = get("ro.product.brand") + "/" + get("ro.product.name") + "/" + get("ro.product.device") + ":" + get("ro.build.version.release_or_codename") +
                               "/" + get("ro.build.id") + "/" + incremental + ":" + get("ro.build.type") + "/" + get("ro.build.tags");
+    // an exact fingerprint the prop files pin (apklayer.prop's apklayer.build.fingerprint): a certified build whose Android release differs from the
+    // instance's live one (a stable Pixel, release 12, on this Android 17 framework), so it cannot be derived from the version. The tree's build.prop never sets it.
+    if (std::string pinned = get("apklayer.build.fingerprint"); !pinned.empty()) fingerprint = pinned;
     // a staged native bridge adds its ABI, as on an x86_64 device with one (ro.dalvik.vm.native.bridge names it; apps pick their libraries by the list)
     bool bridge = *kBridgeAbi && exists(join(l.androidLibs, kBridgeLib));
     std::string abis64 = std::string(kAbi) + (bridge ? std::string(",") + kBridgeAbi : "");
