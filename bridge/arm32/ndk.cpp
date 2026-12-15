@@ -44,8 +44,8 @@ static void* findHost(const char* name)
     static auto sym = (void* (*)(void*, const char*))dlsym(RTLD_DEFAULT, "bionic_dlsym");
     static const std::vector<void*> libs = [] {
         std::vector<void*> v;
-        const char* const android[] = {"libEGL.so", "libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "liblog.so", "libandroid.so", "libjnigraphics.so", "libaaudio.so", "libOpenSLES.so"};
-        const char* const desktop[] = {"libEGL.so.1", "libGLESv2.so.2", "libGLESv1_CM.so.1"};
+        const char* const android[] = {"libEGL.so", "libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "liblog.so", "libandroid.so", "libjnigraphics.so", "libaaudio.so", "libOpenSLES.so", "libvulkan.so"};
+        const char* const desktop[] = {"libEGL.so.1", "libGLESv2.so.2", "libGLESv1_CM.so.1", "libvulkan.so.1"};
         if (open && sym) { for (const char* n : android) if (void* h = open(n, 2 /* RTLD_NOW */)) v.push_back(h); else fprintf(stderr, "arm32: the host has no %s\n", n); }
         else for (const char* n : desktop) if (void* h = dlopen(n, RTLD_NOW)) v.push_back(h);
         return v;

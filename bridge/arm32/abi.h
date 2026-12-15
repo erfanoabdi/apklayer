@@ -14,6 +14,7 @@ struct Args {
 // a guest number for a host pointer or id, and back. Shortcut: never freed, one entry per distinct host value (addresses are reused, so it stays small)
 u32 handleOf(const void* p);
 u64 handleValue(u32 h);
+u64 handleOrNull(u32 h);  // the same for a word that may be anything (a struct to be filled)
 template <class T> T valueOf(u32 h) { return (T)handleValue(h); }
 JNIEnv* env();
 extern JavaVM* vm;
@@ -29,6 +30,12 @@ struct NdkCall { const char* name; void (*run)(Cpu&); bool leaf; };  // leaf: ne
 constexpr u32 kNdkCalls = 0x200000;
 extern const NdkCall ndkCalls[];
 extern const u32 ndkCount;
+constexpr u32 kVkCalls = 0x300000;  // vulkan.cpp's, in the same way
+extern const u32 vkCount;
+const char* vkName(u32 index);
+bool vkLeaf(u32 index);
+void vkRun(Cpu& c, u32 index);
+u32 svcStub(u32 number);  // a guest function for an svc number
 u32 ndkStub(u32 index);  // a guest function for it beside the library's
 void* ndkHost(u32 index);  // the host's function of ndkCalls[index], null when it has none
 }  // namespace arm32

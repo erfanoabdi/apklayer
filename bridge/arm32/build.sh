@@ -15,6 +15,7 @@ $gcc_arm -Wall -Wextra -I$G/inc/frameworks/native/opengl/include -I$G/inc/system
 $gcc_arm -Wall -Wextra -c "$H/test/more.c" -o "$O/obj/more.o"
 $link -shared -soname libmore.so -o "$O/libmore.so" "$G/bin/crtbegin_so.o" "$O/obj/more.o" -lc -lm -ldl "$G/bin/builtins.a" "$G/bin/crtend_so.o"
 python3 "$H/gen.py" "$G/gl" "$O/gen"
+python3 "$H/gen_vk.py" "$G/ndk/external/vulkan-headers/registry/vk.xml" "$G/ndk/native/vulkan/libvulkan/libvulkan.map.txt" "$O/gen"
 python3 "$H/gen_sles.py" "$G/ndk/wilhelm/include/SLES" "$H/guest/sles.c" "$O/gen/sles_gen.inc"
 mkdir -p "$O/lib"
 for f in linker libc.so libm.so libdl.so ld-android.so libz.so; do [ -f "$G/lib/$f" ] || continue; install -m 755 "$G/lib/$f" "$O/lib/$f"; done
@@ -24,6 +25,8 @@ for f in "$O"/gen/*.S; do
     clang --target=armv7a-linux-androideabi35 -c "$f" -o "$O/obj/$n.o"
     $link -shared -soname $n.so -o "$O/lib/$n.so" "$O/obj/$n.o" $extra
 done
+$gcc_arm -Wall -Wextra -I$G/ndk/external/vulkan-headers/include -c "$H/test/vk.c" -o "$O/obj/vktest.o"
+$link -shared -soname libvktest.so -o "$O/libvktest.so" "$G/bin/crtbegin_so.o" "$O/obj/vktest.o" "$O/lib/libvulkan.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
 $link -shared -soname libgltest.so -o "$O/libgltest.so" "$G/bin/crtbegin_so.o" "$O/obj/gltest.o" "$O/lib/libEGL.so" "$O/lib/libGLESv3.so" "$O/lib/liblog.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
 for n in stdcpp:libstdc++; do
     $gcc_arm -Wno-everything -c "$H/guest/${n%:*}.c" -o "$O/obj/g_${n%:*}.o"
@@ -31,13 +34,13 @@ for n in stdcpp:libstdc++; do
 done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
 cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
-for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio itf; do
+for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio vulkan itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
 B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
-core="$O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
+core="$O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
 g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
 javac -d "$O/classes" "$H/test/Arm32.java" "$H"/test/hello/arm32/*.java

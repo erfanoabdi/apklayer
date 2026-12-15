@@ -118,6 +118,7 @@ void Cpu::fault(u32 a, bool write)
 void Cpu::CallSVC(u32 n)
 {
     if (n >= kNdkCalls && n - kNdkCalls < ndkCount && ndkCalls[n - kNdkCalls].leaf && !traceNdk) { ndkCalls[n - kNdkCalls].run(*this); return; }
+    if (n >= kVkCalls && n - kVkCalls < vkCount && vkLeaf(n - kVkCalls) && !traceNdk) { vkRun(*this, n - kVkCalls); return; }
     svc = n; pending = true;
     jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
 }
@@ -169,7 +170,8 @@ static u32 stub(u32 number)  // a guest function: svc #number, return. Under hos
     store<u32>(a + 4, 0xe12fff1eu);  // bx lr
     return a;
 }
-u32 ndkStub(u32 index) { std::lock_guard<std::mutex> g(hostCallsLock); return stub(kNdkCalls + index); }
+u32 svcStub(u32 number) { std::lock_guard<std::mutex> g(hostCallsLock); return stub(number); }
+u32 ndkStub(u32 index) { return svcStub(kNdkCalls + index); }
 
 u32 hostCall(std::function<void(Cpu&)> f, const char* name)
 {
@@ -200,6 +202,10 @@ void Cpu::run()
             if (traceNdk) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", f.name, r(0), r(1), r(2), r(3));
             if (traceNdk && !strcmp(f.name, "eglSwapBuffers")) traceFrame();
             f.run(*this);
+        } else if (n >= kVkCalls && n - kVkCalls < vkCount) {
+            if (traceNdk) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", vkName(n - kVkCalls), r(0), r(1), r(2), r(3));
+            vkRun(*this, n - kVkCalls);
+            if (traceNdk) fprintf(stderr, "arm32:   = %d\n", (s32)r(0));
         } else if (n >= kHostCalls && n - kHostCalls < hostCalls().size()) {
             auto& c = hostCalls()[n - kHostCalls];
             if (traceCalls) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", c.second, r(0), r(1), r(2), r(3));

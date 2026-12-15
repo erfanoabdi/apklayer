@@ -34,6 +34,11 @@ u64 handleValue(u32 h)
     if (h / 4 >= values.size() || h & 3) { fprintf(stderr, "arm32: not a handle: %08x\n", h); abort(); }
     return values[h / 4];
 }
+u64 handleOrNull(u32 h)
+{
+    std::lock_guard<std::mutex> g(lock);
+    return h / 4 < values.size() && !(h & 3) ? values[h / 4] : 0;
+}
 JNIEnv* env()
 {
     JNIEnv* e = nullptr;
