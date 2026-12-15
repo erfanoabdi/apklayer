@@ -20,7 +20,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
 - Minecraft crashes in Google's PairIP check.
-- Berberis 0428 in the x86_64 prebuilts: build the v3 variant too.
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
   Not reproduced for VP8/VP9 (crop keys exist). Try H.264, size change.
