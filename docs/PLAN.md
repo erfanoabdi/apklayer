@@ -11,7 +11,3 @@ Done items leave this file (CHANGELOG has them). Parked: `docs/NOTPLAN.md`, `doc
 
 ## Open
 - A package's main process can run twice (a headless component host, then the launch). Fix: split `AppHost.run` into boot and windowing, so a launch joins the running process.
-- `apklayer ui`: a Compose app and a very large dump are untested.
-- AIDA64 aborts at render scale 200 (berberis code pool `mmap` ENOMEM).
-- Minecraft crashes in Google's PairIP check.
-- Next release: 0.5.20 with `apklayer ui` (runtime bump).
