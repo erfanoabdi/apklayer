@@ -12,8 +12,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Open (in progress, 2026-12-15)
-- AMD/Intel graphics checks on the MacBook.
-  DCC, tiled windows, fp16 filter, fast filter, frame generation.
+- Frame generation drops pictures on AMD and Intel.
+  165-237 late pictures per 10 s (MacBook), cause not found.
 - Audio, storage, VPN, USB checks on UTM.
   Groups: audio-uid, audio-backend-swap, vpn, usb-sandbox.
 - Bilibili #6-#9 groups, pendingintents 25 times.
