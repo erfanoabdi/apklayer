@@ -15,7 +15,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - VPN: server-to-app return path unchecked.
 - Scoped storage: old links in the app's own data.
 - Frame generation: margin fixed (late 265 to 70 per 10 s).
-  Check late count and latency on 120 Hz (mp100) and UHD 630.
+  UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
+  Check 120 Hz (mp100).
   First picture still 13-15 ms (ZeroFG flow per picture).
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
