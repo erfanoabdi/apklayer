@@ -10,4 +10,4 @@ Done items leave this file (CHANGELOG has them). Parked: `docs/NOTPLAN.md`, `doc
 - No cached app processes. Always-on only for push.
 
 ## Open
-- A package's main process can run twice (a headless component host, then the launch). Fix: split `AppHost.run` into boot and windowing, so a launch joins the running process.
+Nothing open. New work goes here as one short line.

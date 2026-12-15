@@ -64,6 +64,16 @@ public class Main extends Activity {
                 require((int) fresh[0] == 0, "service survived stopService " + java.util.Arrays.toString(fresh));
                 System.out.println("[svc] PASS start: started in another app (pid " + first[3] + "), start ids, stopService destroys it");
             }
+            case "hold" -> {  // tests/vm/mainproc.py: started and left running, the target's host stays up
+                require(COUNTER.equals(startService(counter("h"))), "startService result");
+                int[] connects = {0};  // the binding stays; the hub must connect it again when the service's process is replaced
+                require(bindService(new Intent().setComponent(COUNTER), new ServiceConnection() {
+                    @Override public void onServiceConnected(ComponentName name, IBinder service) { System.out.println("[svc] hold connected " + (++connects[0])); }
+                    @Override public void onServiceDisconnected(ComponentName name) { System.out.println("[svc] hold disconnected"); }
+                }, Context.BIND_AUTO_CREATE), "bind");
+                System.out.println("[svc] PASS hold: started and bound, not stopped");
+                Thread.sleep(45000);
+            }
             case "selfstop" -> {
                 startService(counter("s").putExtra("selfstop", true));
                 // the hub starts a service's process without making the caller wait: the start may land after this bind (the service then

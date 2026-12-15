@@ -159,6 +159,8 @@ final class HubServiceBindings {
             }
         }
         for (Binding binding : detached) commands.execute(binding.key, () -> detach(binding));
-        directory.ensureHost(HubDirectory.key(peer));  // its auto-create bindings (one whose delivery to it failed just before too) get a new host
+        HubDirectory.Peer window = directory.windowPeer(HubDirectory.key(peer));  // a window process of the package took over a headless host (HubDirectory.replaceHeadlessHost)
+        if (window != null) registered(window);  // its bindings go there; ensureHost would find that peer and start nothing
+        else directory.ensureHost(HubDirectory.key(peer));  // its auto-create bindings (one whose delivery to it failed just before too) get a new host
     }
 }

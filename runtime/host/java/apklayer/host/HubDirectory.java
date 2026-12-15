@@ -185,6 +185,22 @@ final class HubDirectory extends Binder {
         try { HubProtocol.call(target.endpoint, HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_EXIT_IF_IDLE, request -> {}, reply -> null); }
         catch (IllegalStateException gone) { /* it may end before this reply */ }
     }
+    /**
+     * A package has one main process (Android: a launch joins the running one). A launch whose window process registers while a headless component host
+     * of the same key runs ends that host: its services and bindings restart in the window process, as after a process death (the host saves its due work
+     * on SIGTERM, ComponentHost).
+     */
+    private void replaceHeadlessHost(Peer window) {
+        java.util.List<ProcessHandle> ending = new java.util.ArrayList<>();
+        synchronized (peers) {
+            for (Peer peer : peers.values())
+                if (peer.headless && peer.pid != window.pid && peer.pid != android.os.Process.myPid() && key(peer).equals(key(window))) ProcessHandle.of(peer.pid).ifPresent(ending::add);
+        }
+        if (ending.isEmpty()) return;
+        System.out.println("[apklayer-hub] " + key(window) + ": the window process replaces its headless host (" + ending.size() + ")");
+        Thread.ofPlatform().daemon().name("hub-replace-host").start(() -> end(ending, 4000));
+    }
+
     /** The process that shows activities (not a headless component host) of this key: the package's own, or one of its android:process names. */
     Peer windowPeer(String key) {
         synchronized (peers) { return peers.values().stream().filter(peer -> key(peer).equals(key) && !peer.headless).findFirst().orElse(null); }
@@ -338,6 +354,7 @@ final class HubDirectory extends Binder {
                 HubLockScreen.appStarted();
                 bindings.registered(peer);
                 broadcasts.registered(peer);
+                if (!headless) replaceHeadlessHost(peer);
                 reply.writeNoException(); reply.writeInt(pid); return true;
             }
             case HubProtocol.STATUS -> {
