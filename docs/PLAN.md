@@ -20,7 +20,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
 - Minecraft crashes in Google's PairIP check.
-- Berberis 0428 (lite loop head pad up to 31 bytes, fixes the ldar loop): run the host suite, rebuild libberberis_arm64.so, stage.
+- Berberis 0428 (ldar loop fix): host suite and native-bridge pass.
+  Stage libberberis_arm64.so (sha 2958a39c) into the x86_64 and v3
+  prebuilts and their locks.
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
   Not reproduced for VP8/VP9 (crop keys exist). Try H.264, size change.
