@@ -11,6 +11,15 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Replace a mapped library with a temp file and `mv`, never `cp`.
 - No cached app processes. Always-on only for push.
 
-## Open
-Nothing open.
-Add new work here as one short line.
+## Open (in progress, 2026-12-15)
+- AMD/Intel graphics checks on the MacBook.
+  DCC, tiled windows, fp16 filter, fast filter, frame generation.
+- Audio, storage, VPN, USB checks on UTM.
+  Groups: audio-uid, audio-backend-swap, vpn, usb-sandbox.
+- Bilibili #6-#9 groups, pendingintents 25 times.
+- pthread wrappers (0094) and NativeActivity test.
+  Done on a branch, merging after the regression run.
+
+## Not fixed
+- AIDA64 abort at render scale 200 (needs the NVIDIA PC).
+- Minecraft crash in Google's PairIP check.
