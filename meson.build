@@ -28,6 +28,15 @@ cpu = host_machine.cpu_family() == 'aarch64' ? 'arm64' : host_machine.cpu_family
 android_libs = get_option('android_libs')
 if android_libs == '' and prebuilts != ''
   android_libs = prebuilts / cpu / 'android-libs/lib64'
+  # the same libraries built for x86-64-v3 (docs/X86_64.md "x86-64-v3"); the Android root and the system apps stay <cpu>'s
+  v3_libs = prebuilts / 'x86_64_v3/android-libs/lib64'
+  if cpu == 'x86_64' and get_option('x86_64_level') == 'v3'
+    if fs.is_dir(v3_libs)
+      android_libs = v3_libs
+    else
+      warning('the prebuilts have no x86_64_v3/android-libs: the baseline Android libraries are used')
+    endif
+  endif
 endif
 
 # bionic_translation's C11 atomics for C++ with gcc before 12 (patches/bionic_translation/compat/include), a global argument: a subproject's
@@ -35,6 +44,17 @@ endif
 cc = meson.get_compiler('c')
 if host_machine.system() == 'linux' and cc.version().version_compare('<12')
   add_global_arguments('-I' + meson.project_source_root() / 'patches/bionic_translation/compat/include', language: 'cpp')
+endif
+# -Dx86_64_level: global, so that the bionic_translation subproject gets it too. No FMA contraction: the same floating-point results at every level
+march = []
+if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'baseline'
+  march = ['-march=x86-64-' + get_option('x86_64_level'), '-ffp-contract=off']
+  foreach lang : ['c', 'cpp']
+    if not meson.get_compiler(lang).has_multi_arguments(march)
+      error('the @0@ compiler does not know @1@ (gcc 11, clang 12 or newer)'.format(lang, march[0]))
+    endif
+  endforeach
+  add_global_arguments(march, language: ['c', 'cpp'])
 endif
 # the binder uapi header (bridge/compat/include) where the kernel headers predate it (Sailfish OS 5.0: 3.18)
 if host_machine.system() == 'linux' and not cc.has_header('linux/android/binder.h')

@@ -10,10 +10,12 @@ if gfxstream == '' and prebuilts != '' and fs.is_dir(prebuilts / 'common/gfxstre
 endif
 if gfxstream != ''
   gfx_build = meson.current_build_dir() / 'gfxstream-build'
+  # -Dx86_64_level's flags (../../../../meson.build): global arguments do not reach this build of its own
+  march_opts = march.length() > 0 ? '"-Dc_args=@0@" "-Dcpp_args=@0@" '.format(' '.join(march)) : ''
   # decoders: gles alone leaves gfxstream's inc_renderdoc_external undefined; nothing of the Vulkan decoder is built
   gfx_lib = custom_target('gfxstream-gles1.ld', output: 'gfxstream-gles1.ld',
     command: ['sh', '-c', 'set -e; b="$1" src="$2" out="$3"; shift 3; [ -f "$b/build.ninja" ] || meson setup "$b" "$src" -Dgfxstream-build=host ' +
-      '-Ddecoders=gles,vulkan -Dbuildtype=release >/dev/null; ninja -C "$b" "$@"; ' +
+      '-Ddecoders=gles,vulkan -Dbuildtype=release ' + march_opts + '>/dev/null; ninja -C "$b" "$@"; ' +
       'echo "GROUP ( $(for a; do printf "%s " "$b/$a"; done))" > "$out"', 'sh', gfx_build, gfxstream, '@OUTPUT@',
       'host/gl/glestranslator/gles_cm/libglescm_translator.a', 'host/gl/OpenGLESDispatch/libgl_openglesdispatch.a',
       'host/gl/glestranslator/common/libgl_common.a', 'host/compressed_textures/libhost_compressed_textures.a', 'common/etc/libetc.a',
