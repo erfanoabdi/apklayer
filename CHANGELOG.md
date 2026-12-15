@@ -1,5 +1,8 @@
 ## 2026-12-15: berberis 0428 rebuilt for x86-64-v3 (libberberis_arm64.so): native-bridge and native-bridge-vulkan pass on the MacBook
 - Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64 APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-berberis0428.txt` (new list file, one line), flock, log `~/los24-build-x86v3-0428.log`, 4:30, `BUILDEXIT=0`; nothing removed): only the haswell intermediate of libberberis_arm64 (source with 0428). New v3 library sha256 e29ff4cc7a250786a0364ea266e2ea1448b278207ee1ec620690a90628926ec1, 4808872 bytes (old 0979a66a..., same size); copy on the Mac in the agent scratch dir v3/. Prebuilts and v3 lock not changed: the lead stages it and runs `tools/gen/v3-lock.py`.
+## 2026-12-16: group `jobs` (platform JobScheduler)
+- New test app hello-jobs and `tests/vm/jobs.py`: immediate job, minimum latency 2 s (ran at 2004 ms), cellular + deadline 3 s (3006 ms), periodic job listed by getPendingJob and removed by cancel, NETWORK_TYPE_ANY, jobFinished(true) with 10 s backoff runs again, a persisted job of a closed app runs in a new process (always-on hub). `tests/run jobs` and `services` pass on UTM. No host code changed. Not supported: persisted jobs after the hub ends (HostJobs); periodic runs after 15 min and suspend untested.
+
 - MacBook (i9-9880H: avx2, bmi2, fma, movbe; private `kwin_wayland --virtual`, own tree, `-Dx86_64_level=v3`, prebuilts b5b3b8ce; check-prebuilts bypassed in the throwaway tree only): `native-bridge` and `native-bridge-vulkan` pass with the old and with the new v3 library. Tree, state and processes deleted.
 
 ## 2026-12-15: berberis 0428 on the MacBook: native-bridge and native-bridge-vulkan pass
