@@ -105,7 +105,8 @@ extern bool traceCalls;             // $APKLAYER_ARM32_TRACE
 void systemCall(Cpu& cpu);
 s32 signalAction(int sig, u32 act, u32 old);
 std::string guestPath(const char* path);  // /system/lib/..., the program: the host's file
-bool start(const std::string& libs, const std::string& program, std::string& error);  // runs the guest linker and the helper program up to its park
+extern u32 guestFreeFn;
+bool start(const std::string& libs, const std::string& program, std::string& error, const std::string& appLibs = "");  // runs the guest linker and the helper program up to its park
 u32 guestOpen(const char* path, std::string& error);  // dlopen in the guest
 u32 guestSymbol(u32 handle, const char* name);
 u32 guestAlloc(u32 size);           // memory of the host's for the guest (never freed)

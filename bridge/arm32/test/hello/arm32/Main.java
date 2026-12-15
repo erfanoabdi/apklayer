@@ -1,6 +1,6 @@
 package hello.arm32;
 
-/** tests/apps/hello-arm32's checks without the Activity and without GL: same library, same native methods, same expected values. */
+/** tests/apps/hello-arm32's checks without the Activity: same library, same native methods, same expected values. */
 public class Main {
     private static native String cpu();
     private static native double work(int n);
@@ -10,6 +10,7 @@ public class Main {
     private static native int field(long v);
     private static native int fault();
     private static native int errnos();
+    private static native int gl();
 
     static int twice(int v) { return 2 * v; }
     private static int failed;
@@ -32,6 +33,7 @@ public class Main {
         check("field()", field(), 5L);
         check("errnos", errnos(), 222);
         check("fault", fault(), 1);
+        check("gl pixel", (gl() & 0xffff00ff) | 0x8000, 0xff0080ff);
         int[] good = new int[8];
         Thread[] t = new Thread[8];
         for (int i = 0; i < 8; i++) { int n = i; t[i] = new Thread(() -> { for (int k = 0; k < 200; k++) if (callJava(k + n) == 2 * (k + n) && threadCall(k) == 2 * k) good[n]++; }); t[i].start(); }

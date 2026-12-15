@@ -1,10 +1,9 @@
 /* JNI between the 64-bit JVM and arm32 code. Guest to host: a guest JNIEnv whose functions are host calls; host to guest: a small x86-64 entry per
  * native method. References and ids are 64-bit on the host, so the guest sees a number for each (handleOf); signatures of methods are
  * kept from GetMethodID, as a variadic call needs the argument types. Arrays and strings are copied into guest memory. */
-#include "guest.h"
+#include "abi.h"
 
 #include <cstdio>
-#include <jni.h>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -12,16 +11,16 @@
 #include <unordered_map>
 
 namespace arm32 {
-static JavaVM* vm;
-static u32 guestEnv, guestVm;
+JavaVM* vm;
+u32 guestEnv, guestVm;
+std::function<std::string(jmethodID)> shortyOf;
 static std::mutex lock;
 static std::unordered_map<u64, u32> numbers;
 static std::vector<u64> values{0};
 static std::unordered_map<u32, std::string> signatures;  // guest method id -> parameter types ("IJL") and, last, the return type
 static std::unordered_map<u32, u32> sizes;               // guest copy of an array -> its bytes
 
-// shortcut: never freed, one entry per distinct host value (HotSpot reuses the addresses of its reference slots, so it stays small)
-static u32 handleOf(const void* p)
+u32 handleOf(const void* p)
 {
     if (!p) return 0;
     std::lock_guard<std::mutex> g(lock);
@@ -29,26 +28,19 @@ static u32 handleOf(const void* p)
     if (added) values.push_back((u64)p);
     return it->second * 4;  // spaced, as code may look at low bits
 }
-template <class T> T valueOf(u32 h)
+u64 handleValue(u32 h)
 {
     std::lock_guard<std::mutex> g(lock);
-    if (h / 4 >= values.size() || h & 3) { fprintf(stderr, "arm32: not a JNI handle: %08x\n", h); abort(); }
-    return (T)values[h / 4];
+    if (h / 4 >= values.size() || h & 3) { fprintf(stderr, "arm32: not a handle: %08x\n", h); abort(); }
+    return values[h / 4];
 }
-static JNIEnv* env()
+JNIEnv* env()
 {
     JNIEnv* e = nullptr;
     vm->GetEnv((void**)&e, JNI_VERSION_1_6);
     return e;
 }
 
-// the words of a call by AAPCS with soft floats: r0-r3, then the stack; 64-bit values start at an even word
-struct Args {
-    Cpu& c; int i = 1; u32 at = 0;  // at: a va_list in memory in place of registers
-    explicit Args(Cpu& cpu, int first = 1) : c(cpu), i(first) {}
-    u32 word() { if (at) { u32 v = load<u32>(at); at += 4; return v; } u32 v = i < 4 ? c.r(i) : load<u32>(c.r(13) + (i - 4) * 4); i++; return v; }
-    u64 wide() { if (at) at = (at + 7) & ~7u; else i = (i + 1) & ~1; u64 lo = word(); return lo | (u64)word() << 32; }
-};
 template <class T> constexpr bool isRef = std::is_convertible_v<T, jobject> && !std::is_same_v<T, std::nullptr_t>;
 template <class T> constexpr bool isHandle = isRef<T> || std::is_same_v<T, jmethodID> || std::is_same_v<T, jfieldID>;
 template <class T> T take(Args& a)
@@ -120,6 +112,7 @@ template <class R, class... H> std::function<void(Cpu&)> caller(R(JNICALL* JNINa
         u32 target = a.word(), cls = kind == kNonvirtual ? a.word() : 0, id = a.word();
         std::string sig;
         { std::lock_guard<std::mutex> g(lock); auto i = signatures.find(id); if (i != signatures.end()) sig = i->second; }
+        if (sig.empty() && shortyOf) { sig = shortyOf(valueOf<jmethodID>(id)); std::lock_guard<std::mutex> g(lock); signatures[id] = sig; }
         if (sig.empty()) { fprintf(stderr, "arm32: a method id without a known signature\n"); abort(); }
         size_t n = sig.size() - 1;
         std::vector<jvalue> v(n + 1);
@@ -138,7 +131,6 @@ template <class R, class... H> std::function<void(Cpu&)> caller(R(JNICALL* JNINa
     };
 }
 
-static void guestFree(u32 p);
 static u32 copyIn(const void* from, u32 bytes, u32 extra = 0)
 {
     u32 p = guestAlloc(bytes + extra + 1);
@@ -235,8 +227,9 @@ static std::unordered_map<std::string, std::function<void(Cpu&)>> special()
     return s;
 }
 
-static void makeEnv()
+bool makeEnv()
 {
+    if (guestEnv) return true;
     constexpr size_t kCount = sizeof(JNINativeInterface_) / sizeof(void*);
     std::vector<std::function<void(Cpu&)>> f(kCount);
     std::vector<std::string> names(kCount, "reserved");
@@ -283,6 +276,7 @@ static void makeEnv()
     store<u32>(t + 28, hostCall(attach(true), "AttachCurrentThreadAsDaemon"));
     guestVm = guestAlloc(4);
     store<u32>(guestVm, t);
+    return true;
 }
 
 // --- a Java native method into the guest
@@ -290,6 +284,7 @@ struct Method { std::string sig; u32 fn; };
 struct Saved { u64 gpr[6]; double xmm[8]; u64 pad[2], ret; u64 stack[]; };  // as entry pushes it
 extern "C" u64 arm32Enter(const Method* m, Saved* s)
 {
+    if (m->sig.empty()) return (u64)(s64)(s32)current().call(m->fn, {guestVm, 0});  // JNI_OnLoad
     int g = 2, x = 0, o = 0;
     auto integer = [&] { return g < 6 ? s->gpr[g++] : s->stack[o++]; };
     u32 w[520];
@@ -354,10 +349,9 @@ arm32Entry:
 .size arm32Entry, .-arm32Entry
 )");
 
-static void* entryFor(const char* sig, u32 fn)
+static void* entry(const Method* m)
 {
     static u8 *at, *end;
-    auto* m = new Method{shorty(sig), fn};
     std::lock_guard<std::mutex> g(lock);
     if (end - at < 32) {
         at = (u8*)mmap(nullptr, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -371,13 +365,14 @@ static void* entryFor(const char* sig, u32 fn)
     p[20] = 0xff; p[21] = 0xe0;                          // jmp rax
     return p;
 }
+void* entryFor(const char* types, u32 fn) { return entry(new Method{types, fn}); }
+void* entryOnLoad(u32 fn) { return entry(new Method{"", fn}); }
 static void registerNative(JNIEnv* e, jclass c, const char* name, const char* sig, u32 fn)
 {
-    JNINativeMethod m{(char*)name, (char*)sig, entryFor(sig, fn)};
+    JNINativeMethod m{(char*)name, (char*)sig, entryFor(shorty(sig).c_str(), fn)};
     e->RegisterNatives(c, &m, 1);
 }
-static u32 freeFn;
-static void guestFree(u32 p) { if (p) current().call(freeFn, {p}); }
+void guestFree(u32 p) { if (p) current().call(guestFreeFn, {p}); }
 
 static std::string mangle(const std::string& s)
 {
@@ -395,10 +390,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_Arm32_load(JNIEnv* e, jclass, jstring 
     e->GetJavaVM(&vm);
     std::string err;
     if (!start(str(libs), str(helper), err)) return e->NewStringUTF(err.c_str());
-    if (!guestEnv) makeEnv();
+    makeEnv();
     u32 h = guestOpen(str(path).c_str(), err);
     if (!h) return e->NewStringUTF(err.c_str());
-    if (!freeFn) freeFn = guestSymbol(h, "free");
     auto getName = e->GetMethodID(e->FindClass("java/lang/Class"), "getName", "()Ljava/lang/String;");
     std::string prefix = "Java_" + mangle(str(e->CallObjectMethod(cls, getName))) + "_";
     for (jsize i = 0; i < e->GetArrayLength(names); i++) {

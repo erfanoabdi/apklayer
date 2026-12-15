@@ -11,17 +11,27 @@ $gcc_arm -c "$H/guest/helper.c" -o "$O/obj/helper.o"
 $link -pie -dynamic-linker /system/bin/linker -o "$O/helper" "$G/bin/crtbegin_dynamic.o" "$O/obj/helper.o" -lc -ldl "$G/bin/builtins.a" "$G/bin/crtend_android.o"
 $gcc_arm -Wno-everything -c "$H/../../tests/apps/hello-arm32/hello.c" -o "$O/obj/hello.o"
 $link -shared -soname libhello.so -o "$O/libhello.so" "$G/bin/crtbegin_so.o" "$O/obj/hello.o" -lc -lm -ldl "$G/bin/builtins.a" "$G/bin/crtend_so.o"
+$gcc_arm -Wall -Wextra -I$G/inc/frameworks/native/opengl/include -I$G/inc/system/logging/liblog/include -c "$H/test/gl.c" -o "$O/obj/gltest.o"
 $gcc_arm -Wall -Wextra -c "$H/test/more.c" -o "$O/obj/more.o"
 $link -shared -soname libmore.so -o "$O/libmore.so" "$G/bin/crtbegin_so.o" "$O/obj/more.o" -lc -lm -ldl "$G/bin/builtins.a" "$G/bin/crtend_so.o"
+python3 "$H/gen.py" "$G/gl" "$O/gen"
+mkdir -p "$O/lib"
+for f in linker libc.so libm.so libdl.so ld-android.so libz.so; do [ -f "$G/lib/$f" ] || continue; install -m 755 "$G/lib/$f" "$O/lib/$f"; done
+for f in "$O"/gen/*.S; do
+    n=$(basename "$f" .S); extra=; [ $n = liblog ] && { $gcc_arm -c "$H/guest/log.c" -o "$O/obj/log.o"; extra="$O/obj/log.o -lc"; }
+    clang --target=armv7a-linux-androideabi35 -c "$f" -o "$O/obj/$n.o"
+    $link -shared -soname $n.so -o "$O/lib/$n.so" "$O/obj/$n.o" $extra
+done
+$link -shared -soname libgltest.so -o "$O/libgltest.so" "$G/bin/crtbegin_so.o" "$O/obj/gltest.o" "$O/lib/libEGL.so" "$O/lib/libGLESv3.so" "$O/lib/liblog.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
-cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux"
-for f in memory cpu signals syscalls loader tool jni; do
+cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
+for f in memory cpu signals syscalls loader tool jni gl ndk; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
 B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
-core="$O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
-g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread
-[ ! -f "$O/obj/jni.o" ] || g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" "$O/obj/jni.o" $core $libs -lpthread
+core="$O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
+g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
+g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
 javac -d "$O/classes" "$H/test/Arm32.java" "$H"/test/hello/arm32/*.java

@@ -1,6 +1,6 @@
 /* One guest thread: a Dynarmic JIT over the shared window. System calls, host functions and faults stop the JIT and are handled outside it, so
  * they may call the guest again (a JNI call into Java that calls native code). */
-#include "guest.h"
+#include "abi.h"
 
 #include <array>
 #include <cstdio>
@@ -159,7 +159,11 @@ void Cpu::run()
         if (n == 0) systemCall(*this);
         else if (n == kReturn) return;
         else if (n == kPark) { parked = true; return; }
-        else if (n >= kHostCalls && n - kHostCalls < hostCalls().size()) {
+        else if (n >= kNdkCalls && n - kNdkCalls < ndkCount) {
+            auto& f = ndkCalls[n - kNdkCalls];
+            if (traceCalls) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", f.name, r(0), r(1), r(2), r(3));
+            f.run(*this);
+        } else if (n >= kHostCalls && n - kHostCalls < hostCalls().size()) {
             auto& c = hostCalls()[n - kHostCalls];
             if (traceCalls) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", c.second, r(0), r(1), r(2), r(3));
             c.first(*this);

@@ -15,6 +15,7 @@ thread_local std::unique_ptr<Cpu>* adopting;
 static Cpu* mainCpu;  // lives as long as the process
 static std::mutex mainLock;
 static u32 fDlopen, fDlsym, fDlerror, fMalloc, fSpawn;
+u32 guestFreeFn;
 
 std::string guestPath(const char* p)
 {
@@ -51,7 +52,7 @@ static bool loadElf(const std::string& path, Image& im, std::string& error)
     return ok;
 }
 
-bool start(const std::string& libs, const std::string& program, std::string& error)
+bool start(const std::string& libs, const std::string& program, std::string& error, const std::string& appLibs)
 {
     std::lock_guard<std::mutex> g(mainLock);
     if (fDlopen) return true;
@@ -63,7 +64,7 @@ bool start(const std::string& libs, const std::string& program, std::string& err
     constexpr u32 kStack = 8 << 20;
     u32 stack = (u32)map(0, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), sp = stack + kStack - 64;
     auto push = [&](const std::string& s) { sp -= (u32)s.size() + 1; memcpy(host(sp), s.c_str(), s.size() + 1); return sp; };
-    u32 name = push(program), path = push("LD_LIBRARY_PATH=" + libs), platform = push("v8l");
+    u32 name = push(program), path = push("LD_LIBRARY_PATH=" + (appLibs.empty() ? "" : appLibs + ":") + libs), platform = push("v8l");
     sp = (sp - 16) & ~15u;
     u32 random = sp;
     if (getentropy(host(random), 16) != 0) { error = "no random bytes"; return false; }
@@ -79,7 +80,7 @@ bool start(const std::string& libs, const std::string& program, std::string& err
     mainCpu->run();
     if (!mainCpu->parked) { error = "the guest program ended early"; return false; }
     u32 t = mainCpu->r(0);
-    fDlsym = load<u32>(t + 4); fDlerror = load<u32>(t + 8); fMalloc = load<u32>(t + 12); fSpawn = load<u32>(t + 20);
+    fDlsym = load<u32>(t + 4); fDlerror = load<u32>(t + 8); fMalloc = load<u32>(t + 12); guestFreeFn = load<u32>(t + 16); fSpawn = load<u32>(t + 20);
     fDlopen = load<u32>(t);
     return true;
 }
