@@ -3,7 +3,8 @@
 ## 2026-12-15: arm32 apps on x86_64, a trial (owner: "start the arm32 trial"; reopens the item closed 2026-11-08)
 - Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, incremental, `flock -n ~/los24-build.lock`, script `~/los24-build-arm32-linker.sh`, new; nothing removed): bionic's 32-bit dynamic linker and crt files by intermediate path. Why: the trial runs Android's own arm32 linker and libc in an ARM32 JIT inside the 64-bit JVM; the tree has the arm32 libc, libm and libdl but not the linker.
 - Build result: BUILDEXIT=0 (4:04). New on the server: `~/los24-build-arm32-linker.sh`, `~/los24-build-arm32-linker-1.log`, the linker's and crt files' intermediates.
-- Result (docs/ARM32.md, branch `arm32-trial`): hello-arm32's JNI checks and a wider JNI test pass in the 64-bit JVM, 20 of 20 runs, at 1.8 times the native time of the same C code. No graphics; no real app tried.
+- Result (docs/ARM32.md, branch `arm32-trial`): hello-arm32's JNI checks and a wider JNI test pass in the 64-bit JVM, 20 of 20 runs, at 1.8 times the native time of the same C code.
+- App loading and OpenGL (owner: "yes, continue with app loading and opengl"): armeabi-v7a-only APKs install with `nativeRoute bridge-arm` and load through the NativeBridge interface. Elements and Fractal Forge (Flutter) and LBalance (Kivy, SDL2) draw on the owner's PC. glbench draws: 1756 fps against 2295 for arm64 and 2499 for x86_64. No sound yet. Not in Meson or the prebuilts.
 
 ## 2026-12-15: x86-64-v3 builds (owner: "optimise everything for x86_64_v3")
 - Meson: `-Dx86_64_level=baseline|v2|v3` (main build and manager; default baseline) compiles everything this repo builds, bionic_translation and gfxstream's nested build included, for that level.

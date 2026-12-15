@@ -203,6 +203,7 @@ void Cpu::run()
         } else if (n >= kHostCalls && n - kHostCalls < hostCalls().size()) {
             auto& c = hostCalls()[n - kHostCalls];
             if (traceCalls) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", c.second, r(0), r(1), r(2), r(3));
+            if (bool cls = !strcmp(c.second, "FindClass"); traceNdk && (cls || !strcmp(c.second, "GetMethodID") || !strcmp(c.second, "GetStaticMethodID"))) fprintf(stderr, "arm32: %s %s\n", c.second, host<char>(r(cls ? 1 : 2)));
             c.first(*this);
         } else if (n == 0x9f0005) tls = r(0);  // OABI spelling of set_tls
         else { faultAddress = r(15); raise(SIGILL); }
