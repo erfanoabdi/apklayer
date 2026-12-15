@@ -29,7 +29,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   reproduced in 11 runs (overlapping runs share android-root?).
 
 ## Checks still to run
-- HEVC, AV1, NV12 on an AMD or Intel VA host.
+- AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook's UHD 630 and Navi 14 have none) or the dav1d GStreamer element.
 - Game A/B for berberis 0304 and 0306.
 - Intel Arc/Xe: LINEAR buffers, VP8 through VA.
 - Scaled single layer in a real app (setFixedSize).

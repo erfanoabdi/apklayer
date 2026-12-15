@@ -62,8 +62,13 @@ final class MoreCodecsCheck {
         try (FileInputStream input = new FileInputStream(path)) {
             extractor.setDataSource(input.getFD());
             MediaFormat format = track(extractor, "video/", mime);
+            StringBuilder names = new StringBuilder();  // the decoders the list offers, in order: which host decoder (hardware or not) is there
+            for (android.media.MediaCodecInfo i : new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos())
+                if (!i.isEncoder() && java.util.Arrays.asList(i.getSupportedTypes()).contains(mime)) names.append(' ').append(i.getName());
+            System.out.println("[hello-native-codec] VIDEO codecs for " + mime + ":" + names);
             codec = MediaCodec.createDecoderByType(mime);
-            require(codec.getName().equals(codecName), asset + ": codec " + codec.getName());
+            // a host with a hardware (VA, nvcodec) HEVC or AV1 decoder offers c2.apklayer.<codec>.decoder first (bridge/hals/media/codec.c fast_only)
+            require(codec.getName().equals(codecName) || codec.getName().startsWith("c2.apklayer."), asset + ": codec " + codec.getName());
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
             codec.configure(format, null, null, 0);
             codec.start();
@@ -103,7 +108,7 @@ final class MoreCodecsCheck {
             // solid red (255,0,0): Y = 81 limited range
             require(frames >= (asset.endsWith(".ts") ? 5 : 8) && frames <= 12, asset + ": " + frames + " frames"); // the TS extractor holds back the last access units of a tiny stream
             require(luma > 70 && luma < 95, asset + ": mean luma " + luma);
-            System.out.println("[hello-native-codec] VIDEO PASS " + asset + " via " + codecName + ": " + frames + " frames, mean luma " + (int) luma + ", EOS");
+            System.out.println("[hello-native-codec] VIDEO PASS " + asset + " via " + codec.getName() + ": " + frames + " frames, mean luma " + (int) luma + ", EOS");
         } finally {
             if (codec != null) { try { codec.stop(); } catch (RuntimeException ignored) {} codec.release(); }
             extractor.release();

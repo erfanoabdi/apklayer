@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-15: hardware HEVC/NV12 through VA on the MacBook (Intel UHD 630 renderD128, AMD Navi 14 renderD129; x86_64 tree, KDE Ubuntu 24.04)
+- Needed apt: vainfo, gstreamer1.0-plugins-bad (the va plugin), -libav, -ugly (x264enc for codec-reorder-test), -tools, openjdk-25-jdk. vainfo VLD: Intel iHD: MPEG2, H.264, VP8, HEVC Main/Main10, VP9 P0/P2, JPEG; AMD radeonsi: MPEG2, VC1, H.264, HEVC Main/Main10, VP9 P0/P2, JPEG (no VP8). Neither has AV1.
+- `codec2` and `native-media` pass on both (APKLAYER_GPU per node). The va decoders that ran (GST_DEBUG): Intel vah264dec, vah265dec, vavp8dec, vavp9dec; AMD varenderD129 h264, h265, vp9 (VP8 stays libvpx). All negotiate NV12.
+- The HEVC assertion "red-hevc.mp4: codec c2.apklayer.hevc.decoder" was the test: a host with a hardware HEVC decoder lists c2.apklayer.hevc.decoder first. MoreCodecsCheck now accepts any c2.apklayer.* name for video and prints the codec used and the list. AV1: no c2.apklayer.av1.decoder here (no VA AV1, no dav1d GStreamer element): c2.android.av1-dav1d.decoder decodes it.
+
 ## 2026-12-15: native-media and native-surface on UTM, 5 runs each
 - native-media asserts >= 2 "decoded 3 YUV frames" PASS lines (the activity is recreated). On a fresh UTM tree (slots nm1 nm2): native-surface 11 of 11 runs passed, native-media 10 of 10 (5 with codec2 alongside). The bare IllegalArgumentException of native-surface did not occur in any run, so no cause was found and no code was changed.
 
