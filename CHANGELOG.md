@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-15: vpn-openvpn measures the return path
+- The local openvpn server runs in the namespace au-ovpn (veth 10.98.0.0/24, a python forwarder from the host's port 1194: protected sockets are bound to the default interface and cannot reach the veth); a ping from the namespace to the client's tun address must get 4 replies (server -> app -> TUN write -> host kernel -> TUN read -> back). UTM: PASS, group `vpn` PASS.
+
 ## 2026-12-15: arm32 apps on x86_64, a trial (owner: "start the arm32 trial"; reopens the item closed 2026-11-08)
 - Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, incremental, `flock -n ~/los24-build.lock`, script `~/los24-build-arm32-linker.sh`, new; nothing removed): bionic's 32-bit dynamic linker and crt files by intermediate path. Why: the trial runs Android's own arm32 linker and libc in an ARM32 JIT inside the 64-bit JVM; the tree has the arm32 libc, libm and libdl but not the linker.
 - Build result: BUILDEXIT=0 (4:04). New on the server: `~/los24-build-arm32-linker.sh`, `~/los24-build-arm32-linker-1.log`, the linker's and crt files' intermediates.
