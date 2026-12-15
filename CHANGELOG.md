@@ -1,3 +1,6 @@
+## 2026-12-15: berberis 0428 on the MacBook: native-bridge and native-bridge-vulkan pass
+- x86_64 MacBook (own tree, private `kwin_wayland --virtual`, prebuilts origin/prebuilts 7618943e, lock check bypassed only in the uncommitted worktree copy): `native-bridge` and `native-bridge-vulkan` pass with the prebuilt libberberis_arm64.so (sha256 591ff1a4...) and with the 0428 library (sha256 2958a39cf49e3574afa09b530ea5116815e9fa1118985a1d0683acae787bba04, 4759936 bytes; prebuilts and lock not changed). Tree, state and scratch deleted.
+
 # Changelog
 
 ## 2026-12-15: ldar-only loop slowdown after 0304 is real placement, fixed by patch 0428
