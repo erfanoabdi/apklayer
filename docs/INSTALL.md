@@ -240,6 +240,10 @@ Framework, Play services, Play Store and the contacts/calendar sync adapters as 
 that read-only -- the Nix one -- works too; restart the instance afterwards, as the hub reads the allowlists once). The two share package
 names, so installing one replaces the other: `--gapps` removes microG first, and `--microg` (the microG tile) removes Google's five apps first,
 with their data and Google's XMLs (`google-apps/` goes with them; a later `--gapps` downloads again). Signed-in Google accounts go with them.
+Play services' DroidGuard process (`com.google.android.gms.unstable`, Play Integrity and the device check-in) presents a certified device, a Pixel Beta
+build's fingerprint (`apklayer.gms.*` in bridge/native/apklayer.prop); every other process keeps the instance's own identity. Beta fingerprints stop being
+accepted some weeks after their release: `tools/gms-fingerprint.sh` prints the current one as `apklayer prop set` lines (restart the instance afterwards);
+`apklayer prop set apklayer.gms.fingerprint ""` turns it off.
 Space: the runtime takes ~1.6 GB unpacked per version and an update unpacks the new one beside the current one (the one before stays; older
 ones go), with the bundle (~0.5 GB) downloaded beside them. Setup checks the free space of `~/.local/share/apklayer` before it downloads or unpacks
 and fails early with what is needed, what is free and where; when only removing the runtimes other than the current one makes room it removes

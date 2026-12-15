@@ -18,9 +18,13 @@ public class ShadowHostSystemProperties extends ShadowSystemProperties {
     private static final Object MISSING = new Object();
     /** The original natives (Robolectric's renamed `$$robo$$` methods), looked up once each: a property read reflected per call before. */
     private static final ConcurrentHashMap<String, Method> ORIGINALS = new ConcurrentHashMap<>();
+    /** Values this process answers in place of the store's (HostGmsIdentity: the certified device in DroidGuard's process), empty elsewhere. */
+    static volatile java.util.Map<String, String> overlay = java.util.Map.of();
 
     @Implementation protected static String native_get(String key) { return native_get(key, ""); }  // the original's (Robolectric's answers from its map)
     @Implementation protected static String native_get(String key, String def) {
+        String own = overlay.get(key);
+        if (own != null) return own;
         Object value = store("native_get", STRING_STRING, key, def);
         return value != MISSING ? (String) value : ShadowSystemProperties.native_get(key, def);
     }

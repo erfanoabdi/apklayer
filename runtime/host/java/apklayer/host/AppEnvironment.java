@@ -109,6 +109,7 @@ final class AppEnvironment {
         // before any class of the app is initialised (the lazy Application among them): static initialisers read Build (OpenVPN returns from
         // Application.onCreate when FINGERPRINT is Robolectric's "robolectric")
         HostBuild.install();
+        HostGmsIdentity.install();  // DroidGuard's process only: a certified device's fingerprint for Play Integrity and the check-in
         HostSystemConfigService.install();  // before the manifest providers (ShadowHostInstrumentation): SettingsProvider's first upgrade reads it
         StartTrace.mark("native process installed");
         persistDataDirs();
