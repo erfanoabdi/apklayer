@@ -111,6 +111,12 @@ alone = true  # the host's network changes for the others: a TUN with its routes
 apps = ["hello-vpn"]
 run = ["python3 -u tests/vm/vpn-helper.py", "tests/vm/vpn.sh"]
 
+[vpn-openvpn]
+# OpenVPN for Android's data channel (docs/VPN.md): the corpus APK against a local openvpn server (sudo -n, ~/corpus-openvpn.apk), packets from the host's TUN reach the server
+optional = true
+alone = true
+run = ["python3 -u tests/vm/vpn-openvpn.py"]
+
 [settings]
 alone = true  # flips the desktop's colour scheme for a few seconds: every instance's apps follow it (their screenshots too)
 apps = ["hello-settings"]
@@ -568,6 +574,11 @@ setup = ["rm -f ${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root/vendor/etc/v
 alone = true
 run = ["python3 -u tests/vm/native-surface.py"]
 
+[nativeactivity]
+# android.app.NativeActivity (HostNativeActivity + libapklayer_nativeloader.so): a NDK library without native_app_glue, input through its InputQueue, finish()
+apps = ["hello-nativeactivity"]
+run = ["python3 -u tests/vm/nativeactivity.py"]
+
 [native-media]
 apps = ["hello-native-codec"]
 setup = ["rm -f ${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root/vendor/etc/vintf/manifest/apklayer-*.xml", "N=${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root; mkdir -p $N/vendor/etc $N/system/lib64 && cp -a --remove-destination bridge/native/android-root/system/lib64/extractors $N/system/lib64/ && cp --remove-destination bridge/native/android-root/vendor/etc/media_codecs.xml $N/vendor/etc/"]
@@ -767,3 +778,8 @@ run = ["tests/vm/setup-runtime-foreign.sh"]
 # game controllers (docs/GAMEPAD.md): a uinput Xbox 360 pad (needs sudo -n, /dev/uinput) through the shell's evdev reader and HostGamepad to hello-gamepad: hot-plug, sources, buttons, axes, hat, rumble
 apps = ["hello-gamepad"]
 run = ["python3 -u tests/vm/gamepad.py"]
+
+[progressbar]
+# a software-drawn indeterminate ProgressBar draws its spinner and keeps turning (screenshot corner not plain, changes between shots)
+apps = ["hello-redraw"]
+run = ["python3 -u tests/vm/progressbar.py"]

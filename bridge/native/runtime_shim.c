@@ -370,6 +370,8 @@ static int register_classes(JNIEnv *env, JavaVM *vm, void *rt)
         /* not GL: android.app.NativeActivity (3DMark's workloads, NDK games) and the InputQueue it takes; both get a real NativeMessageQueue of
          * the main thread (HostNativeActivity), their libraries open through libapklayer_nativeloader.so (nativeloader_host.c) */
         "register_android_app_NativeActivity", "register_android_view_InputQueue",
+        /* the real android::MotionEvent the InputQueue's JNI reads (Robolectric's MotionEvent is Java only): HostNativeActivity.InputQueue makes one per event */
+        "register_android_view_MotionEvent",
         NULL
     };
     for (int i = 0; device_gl[i]; i++) {

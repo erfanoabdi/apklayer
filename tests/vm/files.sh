@@ -7,6 +7,7 @@ bin/apklayer stop >/dev/null 2>&1
 if [ -n "$SCOPED" ]; then  # another package's files on the instance's external storage, made behind the app's back
     n=${APKLAYER_INSTANCE:-default}; [ $n != default ] || n=0; ext=${XDG_DATA_HOME:-$HOME/.local/share}/apklayer/$n/storage/emulated/0
     mkdir -p $ext/Android/data/hello.scopedother/files $ext/Android/obb/hello.scopedother; echo s > $ext/Android/data/hello.scopedother/files/secret; echo s > $ext/Android/obb/hello.scopedother/secret
+    ln -sfn $ext/Android/data/hello.scopedother $ext/olink  # a link of an earlier process: the app reads through it
 fi
 if [ -n "$OWNDATA" ]; then  # a stale link into another instance's data (an instance dir copied with its absolute links) must be replaced by the own one
     n=${APKLAYER_INSTANCE:-default}; [ $n != default ] || n=0; dh=${XDG_DATA_HOME:-$HOME/.local/share}/apklayer; stale=$dh/$n/stale-decoy
@@ -23,7 +24,7 @@ volumes() { grep -aq "\[volumes\] external /storage/emulated/0 state=mounted man
     && grep -aq "\[volumes\] volume /storage/emulated/0 desc=.* primary=true removable=false emulated=true state=mounted" $out && grep -aq "\[volumes\] DONE" $out; }
 if [ -n "$LIBCORE" ]; then grep -a "\[libcore\]" $out; grep -aq "\[libcore\] cleaner ran=true" $out && grep -aq "shm prot=5 perms=r-xs" $out && grep -aq "shm prot=0 perms=---s" $out && grep -aq "shm prot=3 perms=rw-s" $out && grep -aq "\[libcore\] DONE" $out; exit; fi
 if [ -n "$VOLUMES" ]; then volumes; exit; fi
-if [ -n "$SCOPED" ]; then rm -rf $ext/Android/data/hello.scopedother $ext/Android/obb/hello.scopedother; grep -a "\[files\] scoped" $out; grep -aq "\[files\] scoped own=true dataHidden=true obbHidden=true" $out && grep -aq "\[files\] scoped link=true" $out; exit; fi
+if [ -n "$SCOPED" ]; then rm -rf $ext/Android/data/hello.scopedother $ext/Android/obb/hello.scopedother $ext/olink; grep -a "\[files\] scoped" $out; grep -aq "\[files\] scoped own=true dataHidden=true obbHidden=true" $out && grep -aq "\[files\] scoped link=true" $out && grep -aq "\[files\] scoped early=true fd=true" $out; exit; fi
 [ -z "$OWNDATA" ] || { [ "$(readlink $dh/$n/data/user/0/hello.files)" = $dh/$n/app-data/hello.files/app ] && [ -z "$(ls -A $stale)" ]; rc=$?; rmdir $stale 2>/dev/null; [ $rc = 0 ] || { echo "stale data link kept"; exit 1; }; }
 grep -aq "\[files\] DONE" $out && { [ -z "$OWNDATA" ] || grep -aq "\[files\] owndata java=java os=os nio=true other=false" $out; }
 

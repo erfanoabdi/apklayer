@@ -99,7 +99,7 @@ try:
                     w, h, scale, bar, style, dpi, nav_l, nav_px = configures()[-1]
                     assert (style, bar, dpi) == ('mobile', 0, 420), 'first configure %s' % (configures()[-1],)
                     assert nav_px == 126 and nav_l * scale // 100 in range(nav_px - 1, nav_px + 2), 'navigation bar %s' % (configures()[-1],)
-                    assert any('@420dpi, navigation bar %d px' % nav_px in l for l in seen), 'the app did not take 420 dpi and the bar'
+                    assert any('@420dpi (' in l and 'navigation bar %d px' % nav_px in l for l in seen), 'the app did not take 420 dpi and the bar'
                     shot = Image.open(instance.capture('mobile', PKG)).size
                     assert abs(shot[0] - w * scale // 100) <= 1 and abs(shot[1] - h * scale // 100) <= 1, 'picture %s px for %dx%d @%d%%' % (shot, w, h, scale)
                     first = (w, h, scale)

@@ -1,6 +1,6 @@
 # arm32 apps on x86_64: a trial (2026-12-15)
 
-Branch `arm32-trial`, code in `bridge/arm32/`. Not in Meson, not in the prebuilts. armeabi-v7a-only apps install with `nativeRoute bridge-arm` when `<native>/arm32-bridge` is staged, and run in the normal 64-bit JVM; only their own libraries are translated. arm64 apps stay on Berberis/DigitalisX64, which has no arm32 decoder or translator.
+Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-staged `arm32-bridge` nothing changes for any app. armeabi-v7a-only apps install with `nativeRoute bridge-arm` when `<native>/arm32-bridge` is staged, and run in the normal 64-bit JVM; only their own libraries are translated. arm64 apps stay on Berberis/DigitalisX64, which has no arm32 decoder or translator.
 
 ## How it works
 - The guest's 4 GB of addresses are one reserved window of host memory (`memory.cpp`); a guest address is an offset into it.

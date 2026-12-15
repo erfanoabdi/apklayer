@@ -599,9 +599,12 @@ int apklayer_proc_hidden(const char *path)
 
 /* an *at call's path: relative to a directory fd that is /proc (opendir + openat/fstatat "1/status"), or absolute/cwd-relative as above. A path relative to /proc
  * is judged as the absolute one it names ("self/../1" is /proc/1, "../proc/1" too), so the textual rules above apply to it as they do to /proc/<path>. */
+static int other_scoped_at(int dirfd, const char *path);
+
 int apklayer_proc_hidden_at(int dirfd, const char *path)
 {
     if (apklayer_proc_map_hidden && apklayer_proc_map_hidden(dirfd, path)) return 1;
+    if (other_scoped_at(dirfd, path)) return 1;
     if (!path || path[0] == '/' || dirfd == AT_FDCWD) return apklayer_proc_hidden(path);
     if (!*path) return 0;  /* AT_EMPTY_PATH: the open descriptor itself (glibc's fstat is fstatat(fd, "", AT_EMPTY_PATH)), no name to hide */
     char abs[PATH_MAX];
@@ -683,7 +686,7 @@ static int other_package_path(const char *path)
 
 /* apklayer patch (scoped storage, Android 11+): <external>/Android/data/<other> and Android/obb/<other> are the owning package's alone (the FUSE daemon answers
  * ENOENT for the others), also for an app with MANAGE_EXTERNAL_STORAGE. The system's (no own package), MediaProvider, the storage provider and DownloadProvider (it writes a download into the requesting app's
- * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). shortcut: a symlink is followed only in a process that made a symlink itself (or a child of it); a link made by an earlier process and a path relative to a directory fd are not; upgrade with a fd-based check. */
+ * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). shortcut: a link of an earlier process outside external storage (in the app's own data) is not followed. */
 static bool mapped_path(char **path);
 static int symlinks_made;
 /* apklayer patch: the links this process made, by their absolute path, so that only a path through one of them is resolved (every process makes a symlink at start-up,
@@ -705,6 +708,10 @@ void apklayer_note_symlink(const char *linkpath)  /* paths_preload.c: the proces
 static int may_cross_made_link(const char *path)
 {
     if (__atomic_load_n(&links_unknown, __ATOMIC_ACQUIRE)) return 1;
+    /* a link an earlier process made (the app's previous run, a file manager) in external storage: a path under any of its spellings is resolved */
+    static const char *const external[] = { "/storage/", "/sdcard", "/mnt/user/", "/mnt/runtime/", "/mnt/pass_through/", "/data/media/", NULL };
+    for (int i = 0; external[i]; i++) if (!strncmp(path, external[i], strlen(external[i]))) return 1;
+    if (storage_env[0] && !strncmp(path, storage_env, strlen(storage_env))) return 1;
     int n = __atomic_load_n(&link_count, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) { size_t k = strlen(link_paths[i]); if (!strncmp(path, link_paths[i], k) && (!path[k] || path[k] == '/')) return 1; }
     return 0;
@@ -712,7 +719,7 @@ static int may_cross_made_link(const char *path)
 
 /* The same check for what the path names once resolved: a relative path against the process's working directory, a path through a symlink the process made
  * (Android's kernel resolves both, FUSE answers for the target). Judged on the instance's host storage directory, the real spelling after the kernel's resolution. */
-static int other_scoped_resolved(const char *path)
+static int other_scoped_resolved(const char *path, int force)
 {
     static __thread volatile int busy;
     static char base[PATH_MAX]; static size_t base_len; static int known;
@@ -741,7 +748,7 @@ static int other_scoped_resolved(const char *path)
         size_t n = strlen(abs);
         if (n + 1 + strlen(path) >= sizeof abs) return 0;
         snprintf(abs + n, sizeof abs - n, "/%s", path);
-    } else if ((!may_cross_made_link(path) && strncmp(path, "/proc/", 6)) || strlen(path) >= sizeof abs) return 0;  /* /proc/self/cwd and the like are links the kernel follows */
+    } else if ((!force && !may_cross_made_link(path) && strncmp(path, "/proc/", 6)) || strlen(path) >= sizeof abs) return 0;  /* /proc/self/cwd and the like are links the kernel follows */
     else strcpy(abs, path);
     char *m = abs;
     busy = 1;
@@ -783,7 +790,22 @@ static int other_scoped_path(const char *path)
         if (!*rest) return 0;
         return !(!strncmp(rest, o->pkg, k) && (!rest[k] || rest[k] == '/'));
     }
-    return other_scoped_resolved(path);
+    return other_scoped_resolved(path, 0);
+}
+
+/* apklayer patch (scoped storage): a name relative to a directory fd (openat, fstatat...) is judged on the directory's real path, as the kernel resolves it.
+ * Only directories of the instance's own external storage are looked at (a readlink of /proc/self/fd/N per such call). */
+static int other_scoped_at(int dirfd, const char *path)
+{
+    char fdlink[48], dir[PATH_MAX], abs[PATH_MAX];
+    if (!path || !*path || path[0] == '/' || dirfd == AT_FDCWD || !storage_env[0] || !data_filter_active()) return 0;
+    snprintf(fdlink, sizeof fdlink, "/proc/self/fd/%d", dirfd);
+    long n = syscall(SYS_readlinkat, AT_FDCWD, fdlink, dir, sizeof dir - 1);
+    if (n <= 0 || (size_t)n + 1 + strlen(path) >= sizeof abs) return 0;
+    dir[n] = 0;
+    if (!strstr(dir, "/storage")) return 0;  /* the instance's external storage is <data home>/<instance>/storage/emulated/0 */
+    snprintf(abs, sizeof abs, "%s/%s", dir, path);
+    return other_scoped_resolved(abs, 1);
 }
 
 /* The desktop's terminals: /dev/pts/<n> are the user's shells and terminal tabs. An app on Android has none of them in its /dev/pts; ACE (PGR) probes

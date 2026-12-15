@@ -51,6 +51,17 @@ public final class Main extends Activity {
                     }
                     link.delete();
                     System.out.println("[files] scoped link=" + linkHidden);
+                    // a link an earlier process made (the runner, before the app started) and a name relative to a directory descriptor (SecureDirectoryStream: openat)
+                    boolean earlyHidden = !new java.io.File("/sdcard/olink/files/secret").exists(), fdHidden = true;
+                    try { new java.io.FileInputStream("/sdcard/olink/files/secret").close(); earlyHidden = false; } catch (java.io.IOException denied) { /* expected */ }
+                    try (java.nio.file.DirectoryStream<java.nio.file.Path> dirs = java.nio.file.Files.newDirectoryStream(java.nio.file.Paths.get("/storage/emulated/0/Android"))) {
+                        if (dirs instanceof java.nio.file.SecureDirectoryStream) {
+                            @SuppressWarnings("unchecked") java.nio.file.SecureDirectoryStream<java.nio.file.Path> secure = (java.nio.file.SecureDirectoryStream<java.nio.file.Path>) dirs;
+                            try { secure.newByteChannel(java.nio.file.Paths.get("data/" + other + "/files/secret"), java.util.Set.of(java.nio.file.StandardOpenOption.READ)).close(); fdHidden = false; }
+                            catch (java.io.IOException denied) { /* expected */ }
+                        } else fdHidden = false;
+                    }
+                    System.out.println("[files] scoped early=" + earlyHidden + " fd=" + fdHidden);
                     System.out.println("[files] scoped own=" + own + " dataHidden=" + dataHidden + " obbHidden=" + obbHidden);
                     System.out.println("[files] DONE"); finish(); return;
                 }

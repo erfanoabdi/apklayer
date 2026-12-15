@@ -1,6 +1,6 @@
 /* A thread with a stack size the app chose gets HotSpot's zones on top (bionic_translation 0093): the JVM keeps 24 pages of guard and
  * shadow zones inside a thread's stack, and YouTube's 48 KiB threads could not attach (AttachCurrentThread returned JNI_ERR). The app
- * reads back the size it set. */
+ * reads back the size it set (at least the host's minimum). */
 #define _GNU_SOURCE  /* pthread_getattr_np */
 #include <assert.h>
 #include <dlfcn.h>
@@ -38,8 +38,10 @@ int main(int argc, char **argv)
     assert(create(&thread, &attr, stack_size_of_self, NULL) == 0);
     assert(pthread_join(thread, &size) == 0);
     assert((size_t)size >= asked + zones);
-    size_t read_back = 0;
-    assert(attr_getstacksize(&attr, &read_back) == 0 && read_back == asked);
+    size_t read_back = 0, min = (size_t)sysconf(_SC_THREAD_STACK_MIN), expected = asked < min ? min : asked;  /* glibc raises a size below its minimum (128 KiB on aarch64) */
+    int got = attr_getstacksize(&attr, &read_back);
+    if (got != 0 || read_back != expected) fprintf(stderr, "getstacksize returned %d, size %zu, expected %zu\n", got, read_back, expected);
+    assert(got == 0 && read_back == expected);
     assert(attr_destroy(&attr) == 0);
     printf("PASS a 48 KiB thread has %zu bytes of stack (the JVM's zones: %zu)\n", (size_t)size, zones);
     dlclose(lib);
