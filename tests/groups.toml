@@ -778,3 +778,8 @@ run = ["tests/vm/setup-runtime-foreign.sh"]
 # game controllers (docs/GAMEPAD.md): a uinput Xbox 360 pad (needs sudo -n, /dev/uinput) through the shell's evdev reader and HostGamepad to hello-gamepad: hot-plug, sources, buttons, axes, hat, rumble
 apps = ["hello-gamepad"]
 run = ["python3 -u tests/vm/gamepad.py"]
+
+[progressbar]
+# a software-drawn indeterminate ProgressBar draws its spinner and keeps turning (screenshot corner not plain, changes between shots)
+apps = ["hello-redraw"]
+run = ["python3 -u tests/vm/progressbar.py"]

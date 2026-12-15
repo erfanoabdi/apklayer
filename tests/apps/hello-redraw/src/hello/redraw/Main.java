@@ -90,7 +90,12 @@ public final class Main extends Activity implements SurfaceHolder.Callback2 {
         text.setText(sb);
         android.widget.EditText edit = new android.widget.EditText(this);
         edit.setText("cursor here");
-        root.addView(new android.widget.ProgressBar(this));
+        final android.widget.ProgressBar bar = new android.widget.ProgressBar(this);
+        root.addView(bar);
+        bar.postDelayed(() -> { android.graphics.drawable.Drawable d = bar.getIndeterminateDrawable();
+            System.out.println("redraw: progressbar drawable " + d.getClass().getName() + " running="
+                + (d instanceof android.graphics.drawable.Animatable && ((android.graphics.drawable.Animatable) d).isRunning()) + " attached=" + bar.isAttachedToWindow()
+                + " shown=" + bar.isShown() + " " + bar.getWidth() + "x" + bar.getHeight()); }, 1500);
         root.addView(edit);
         root.addView(new Ticker(this), new android.widget.LinearLayout.LayoutParams(200, 40));
         root.addView(text);

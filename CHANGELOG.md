@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-15: ProgressBar and attr-jvm-zones
+- Software-drawn indeterminate ProgressBar: draws and turns now (new group `progressbar`, screenshots of the spinner differ; also with HWUI). The old "draws nothing" no longer reproduces; PLAN line removed.
+- attr-jvm-zones expects the host's minimum stack size; `native` 61/61.
+
 ## 2026-12-15: old-plan checks on UTM (own tree ~/apklayer-agent-utm, slots au1 au2)
 - PASS: `gpu-window`, `files` (also with the new scoped checks below), `audio-uid`, `audio-backend-swap`, `vpn`, `usb`, `pendingintents` 25 of 25 runs in a row (cond_signal default).
 - usb-sandbox fixed: the sandboxed hub got no attach/detach events (udevadm's udev group is dropped by libudev in the user namespace: the sender, root, is an unmapped uid). HubUsb now
