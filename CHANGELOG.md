@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-15: native-media and native-surface on UTM, 5 runs each
+- native-media asserts >= 2 "decoded 3 YUV frames" PASS lines (the activity is recreated). On a fresh UTM tree (slots nm1 nm2): native-surface 11 of 11 runs passed, native-media 10 of 10 (5 with codec2 alongside). The bare IllegalArgumentException of native-surface did not occur in any run, so no cause was found and no code was changed.
+
 ## 2026-12-15: vpn-openvpn measures the return path
 - The local openvpn server runs in the namespace au-ovpn (veth 10.98.0.0/24, a python forwarder from the host's port 1194: protected sockets are bound to the default interface and cannot reach the veth); a ping from the namespace to the client's tun address must get 4 replies (server -> app -> TUN write -> host kernel -> TUN read -> back). UTM: PASS, group `vpn` PASS.
 
