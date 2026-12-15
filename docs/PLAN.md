@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- VPN: server-to-app return path unchecked.
 - Scoped storage: old links in the app's own data.
 - Frame generation: margin fixed (late 265 to 70 per 10 s).
   UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
