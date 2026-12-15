@@ -44,7 +44,10 @@ final class HubScheduler {
         Job(String pkg, JobInfo info) { this.pkg = pkg; this.info = info; }
     }
 
-    HubScheduler(HubDirectory directory, HubPendingIntents pendingIntents, HubBroadcasts broadcasts) {
+    private final HubJobStore store;
+
+    HubScheduler(HubDirectory directory, HubPendingIntents pendingIntents, HubBroadcasts broadcasts, java.nio.file.Path jobsFile) {
+        store = new HubJobStore(jobsFile);
         this.directory = directory; this.pendingIntents = pendingIntents; this.broadcasts = broadcasts; timer.setRemoveOnCancelPolicy(true);
         // storage has no host event (DeviceStorageMonitorService.DEFAULT_CHECK_INTERVAL), and the network watcher reports only a state that differs from its
         // last one: a job that looked during a change shorter than its settle time would otherwise wait for the next change
@@ -75,15 +78,30 @@ final class HubScheduler {
 
     /** JobScheduler.schedule (a new job, or a periodic one's next period): due {@code delayMs} from now; its deadline counts from now too. */
     void scheduleJob(HubDirectory.Peer caller, JobInfo info, long delayMs) {
-        String pkg = caller.name();
+        schedule(caller.name(), info, delayMs, info.getMaxExecutionDelayMillis());
+        if (info.isPersisted()) store.put(new HubJobStore.Entry(caller.name(), info, System.currentTimeMillis(), Math.max(delayMs, 0), info.getMaxExecutionDelayMillis()));
+        else store.remove(caller.name(), info.getId());
+    }
+
+    /** The persisted jobs of before the hub ended run again with what is left of their delay and deadline (a passed one at once). Called once the hub is built. */
+    void restoreJobs() {
+        long now = System.currentTimeMillis();
+        for (HubJobStore.Entry e : store.load()) {
+            long past = Math.max(now - e.at(), 0);
+            System.out.println("[apklayer-hub] job " + e.info().getId() + " of " + e.pkg() + " restored");
+            schedule(e.pkg(), e.info(), Math.max(e.delayMs() - past, 0), e.deadlineMs() > 0 ? Math.max(e.deadlineMs() - past, 1) : 0);
+        }
+    }
+
+    private void schedule(String pkg, JobInfo info, long delayMs, long deadlineMs) {
         System.out.println("[apklayer-hub] job " + info.getId() + " of " + pkg + " in " + delayMs + " ms");
         List<Object> key = List.of("job", pkg, info.getId());
         Job job = new Job(pkg, info);
         synchronized (jobs) { jobs.put(key, job); }
         long delay = Math.max(delayMs, 0);
         plan(key, delay, 0, () -> due(key, job));
-        if (!info.isPeriodic() && info.getMaxExecutionDelayMillis() > 0) {  // setOverrideDeadline: it runs then whatever its constraints
-            plan(List.of("deadline", key), Math.max(delay, info.getMaxExecutionDelayMillis()), 0, () -> {
+        if (!info.isPeriodic() && deadlineMs > 0) {  // setOverrideDeadline: it runs then whatever its constraints
+            plan(List.of("deadline", key), Math.max(delay, deadlineMs), 0, () -> {
                 synchronized (jobs) { job.pastDeadline = true; if (jobs.get(key) != job || !job.due) return; }
                 start(key, job);
             });
@@ -178,6 +196,7 @@ final class HubScheduler {
     void cancelJob(HubDirectory.Peer caller, int jobId) {
         List<Object> key = List.of("job", caller.name(), jobId);
         synchronized (jobs) { jobs.remove(key); }
+        store.remove(caller.name(), jobId);
         cancel(key); cancel(List.of("deadline", key));
     }
 

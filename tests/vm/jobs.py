@@ -2,10 +2,12 @@
 """The platform JobScheduler (hello.jobs, one phase per run: `jobs.py all|persist`).
   all      21 no constraints, 22 minimum latency 2 s, 23 cellular + deadline 3 s, 24 periodic listed then cancelled, 25 network ANY, 26 jobFinished(true) then a second run
   persist  a persisted job set by an app that is then closed runs in a new process
+  restart  a persisted job (8 s) outlives the whole instance: stopped, started again, it runs in a new process after the time that is left
 Every JVM is owned and reaped (this instance's stop)."""
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
@@ -51,6 +53,19 @@ try:
         assert not instance.mine(APP, exact=True), instance.mine(APP, exact=True)
         instance.wait_file(LOGS / ('component-%s.log' % APP), '[jobs] RUN 27', 60)
         print('PASS persist: a persisted job of a closed app ran in a new process', flush=True)
+    elif PHASE == 'restart':
+        run_app('persist8')
+        instance.wait_file(app_log, '[jobs] PERSIST-SET', 90)
+        instance.wait_file(LOGS / 'hub.log', 'job 27 of hello.jobs in', 10)
+        t0 = time.time()
+        stop()  # the whole instance: the hub ends
+        for f in (app_log, LOGS / 'hub.log', LOGS / ('component-%s.log' % APP)): f.unlink(missing_ok=True)
+        run_app('idle')
+        instance.wait_file(LOGS / 'hub.log', 'job 27 of hello.jobs restored', 90)
+        instance.wait_file(app_log, '[jobs] RUN 27', 60)  # the idle launch is a process of the app: the job runs in it (the hub ended, so it is a new one)
+        took = time.time() - t0
+        assert took >= 7.5, 'the job ran %.1f s after it was set, before its 8 s latency' % took
+        print('PASS restart: a persisted job outlived the hub and ran %.1f s after it was set (8 s latency)' % took, flush=True)
 finally:
     stop()
     for c in children:

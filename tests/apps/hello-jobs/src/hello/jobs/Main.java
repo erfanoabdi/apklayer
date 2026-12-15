@@ -15,8 +15,10 @@ public class Main extends Activity {
         setContentView(new TextView(this));
         JobScheduler js = getSystemService(JobScheduler.class);
         ComponentName svc = new ComponentName(this, TestJob.class);
-        if (System.getProperty("hello.jobs", "all").equals("persist")) {
-            js.schedule(new JobInfo.Builder(27, svc).setMinimumLatency(6000).setPersisted(true).build());
+        String phase = System.getProperty("hello.jobs", "all");
+        if (phase.equals("idle")) return;  // starts the hub only (the persisted job of an earlier run is restored by it)
+        if (phase.equals("persist") || phase.equals("persist8")) {
+            js.schedule(new JobInfo.Builder(27, svc).setMinimumLatency(phase.equals("persist") ? 6000 : 8000).setPersisted(true).build());
             System.out.println("[jobs] PERSIST-SET");
             return;
         }

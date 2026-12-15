@@ -24,7 +24,7 @@ import org.robolectric.RuntimeEnvironment;
  * Runs the jobs an app schedules (the service is bound through Services, as converted app code is; Robolectric's own bindService hands out no binder): after its minimum latency (or its period) the job's service is bound and started the way the system's JobSchedulerService does
  * (IJobService.startJob with parameters whose callback is ours). The end of the job (jobFinished from any thread, which ShadowHostJobService lets reach us, or onStartJob returning false)
  * unbinds and plans a periodic job again, or one that asked for it after its backoff. The hub holds the jobs (HubScheduler: constraints, deadline, the
- * failure count), so they outlive the process (persisted jobs are not restored after the hub ends). A running job is stopped (onStopJob) when the app
+ * failure count), so they outlive the process, and the persisted ones are restored when the hub starts (HubJobStore). A running job is stopped (onStopJob) when the app
  * cancels or schedules it again and when the hub says a constraint went. Its JobWorkItems (enqueue) are queued here: dequeueWork hands them out,
  * completeWork drops them, and the job ends when none is left (JobServiceContext.doDequeueWork); one not completed comes again at the next run.
  * shortcut: the work queue lives in the app's process (JobSchedulerService keeps it in system_server), so work enqueued and not done is lost when it ends.

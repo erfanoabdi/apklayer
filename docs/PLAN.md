@@ -57,7 +57,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - NFC: PC/SC reader, neard, permission check, chooser.
 - Bluetooth: pairing on real devices, PIN dialog.
 - USB serial adapter.
-- Push: work-runtime test app (needs the AAR), resume after suspend; persisted jobs are not restored after the hub ends.
+- Push: work-runtime test app (needs the AAR), resume after suspend.
 - Push: real Telegram/WhatsApp message through microG.
 - Sailfish: landscape keyboard, manager text field, Bluetooth.
 - Sailfish: location fix outdoors, sensors with screen off.

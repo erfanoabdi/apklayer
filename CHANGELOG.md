@@ -10,6 +10,8 @@
 
 # Changelog
 
+## 2026-12-16: persisted jobs survive the hub
+- New `HubJobStore` (jobs.parcel in the instance data dir, atomic rewrite): `HubScheduler` stores a job with `setPersisted(true)` (JobInfo with extras, scheduled-at wall time, delay, deadline) when scheduled (periodic: each period) and drops it on cancel or when the job finished (HostJobs cancels it). `restoreJobs()` at hub start reschedules with what is left of the delay and deadline (passed: at once). `jobs.py restart` (8 s job, instance stopped, started again, runs in a new process). UTM: jobs, services, push pass. Not kept: backoff failure counts, queued JobWorkItems.
 ## 2026-12-16: F1-F12
 - keysym_to_android maps F1-F12 (KEYCODE_F1..F12 131-142), Insert, Caps/Num/Scroll Lock and Menu. New group `fkeys` (evdev keys through the shell's xkb: F1-F10 and F12 arrive; F11 stays the window's fullscreen key). UTM: PASS.
 
