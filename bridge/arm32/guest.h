@@ -95,6 +95,8 @@ private:
 };
 constexpr u32 kHostCalls = 0x10000, kReturn = 0xfffffe, kPark = 0xfffffd;  // svc numbers: the host's functions (hostCall), and the two ways out of run()
 u32 hostCall(std::function<void(Cpu&)> f, const char* name);  // a guest function (its address) that runs f on the calling CPU and returns
+std::unique_ptr<Cpu> newCpu();       // for a new thread: one made ahead when there is one
+void makeSpare();
 Cpu& current();                     // the calling host thread's CPU; a thread without one (a JVM thread) gets a guest thread of its own
 void useCurrent(Cpu* cpu);
 void invalidate(u32 a, u32 size);  // code changed (every CPU)

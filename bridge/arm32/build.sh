@@ -22,6 +22,7 @@ for f in linker libc.so libm.so libdl.so ld-android.so libz.so; do [ -f "$G/lib/
 for f in "$O"/gen/*.S; do
     n=$(basename "$f" .S); extra=; [ $n = liblog ] && { $gcc_arm -c "$H/guest/log.c" -o "$O/obj/log.o"; extra="$O/obj/log.o -lc"; }
     [ $n = libOpenSLES ] && { $gcc_arm -Wno-everything -c "$H/guest/sles.c" -o "$O/obj/g_sles.o"; extra="$O/obj/g_sles.o -lc"; }
+    [ $n = libmediandk ] && { $gcc_arm -c "$O/gen/mediakeys.c" -o "$O/obj/mediakeys.o"; extra="$O/obj/mediakeys.o"; }
     clang --target=armv7a-linux-androideabi35 -c "$f" -o "$O/obj/$n.o"
     $link -shared -soname $n.so -o "$O/lib/$n.so" "$O/obj/$n.o" $extra
 done
@@ -34,13 +35,13 @@ for n in stdcpp:libstdc++; do
 done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
 cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
-for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio vulkan itf; do
+for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio vulkan media camera itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
 B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
-core="$O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
+core="$O/obj/media.o $O/obj/camera.o $O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
 g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
 javac -d "$O/classes" "$H/test/Arm32.java" "$H"/test/hello/arm32/*.java

@@ -76,7 +76,7 @@ static s32 clone(Cpu& c)
     constexpr u32 kVm = 0x100, kThread = 0x10000, kSetTls = 0x80000, kParentTid = 0x100000, kClearTid = 0x200000, kChildTid = 0x1000000;
     u32 flags = c.r(0), parentTid = c.r(2);
     if (!(flags & kVm) || !(flags & kThread)) return -ENOSYS;  // fork and vfork: not in the trial
-    auto child = std::make_unique<Cpu>();
+    auto child = newCpu();
     child->jit->Regs() = c.jit->Regs();
     child->jit->ExtRegs() = c.jit->ExtRegs();
     child->jit->SetCpsr(c.jit->Cpsr());
@@ -257,8 +257,8 @@ static s32 doCall(Cpu& c, u32 n)
         bool waits = op == 0 || op == 9 || op == 6 || op == 11;
         return result(syscall(SYS_futex, host(a), b, d, waits ? (void*)(timeIn(e, t) ? &t : nullptr) : (void*)(uintptr_t)e, hostOrNull(f), g));
     }
-    case 241: return result(syscall(SYS_sched_setaffinity, thread(a), b, host(d)));
-    case 242: return result(syscall(SYS_sched_getaffinity, thread(a), b, host(d)));
+    case 241: return result(syscall(SYS_sched_setaffinity, a ? thread(a) : 0, b, host(d)));
+    case 242: return result(syscall(SYS_sched_getaffinity, a ? thread(a) : 0, b, host(d)));
     case 256: c.clearTid = a; return c.tid();
     case 263: { int r = clock_gettime((clockid_t)a, &t); if (r) return -errno; timeOut(b, t.tv_sec, t.tv_nsec); return 0; }
     case 264: { int r = clock_getres((clockid_t)a, &t); if (r) return -errno; timeOut(b, t.tv_sec, t.tv_nsec); return 0; }

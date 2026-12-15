@@ -72,5 +72,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Playback, audio, colours, IME look.
 
 ## x86_64 (2026-12-15)
-- arm32 apps on x86_64: the JNI trial works (docs/ARM32.md, branch `arm32-trial`); open: loader, NDK library proxies (GLES first), a real app.
+- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work in the trial; open: touch and keyboard, a real 3D game, large video, Intel/AMD, Meson and prebuilts.
+- NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

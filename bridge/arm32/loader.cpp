@@ -106,6 +106,7 @@ bool start(const std::string& libs, const std::string& program, std::string& err
     u32 t = mainCpu->r(0);
     fDlsym = load<u32>(t + 4); fDlerror = load<u32>(t + 8); fMalloc = load<u32>(t + 12); guestFreeFn = load<u32>(t + 16); fSpawn = load<u32>(t + 20);
     fDlopen = load<u32>(t);
+    makeSpare();
     return true;
 }
 

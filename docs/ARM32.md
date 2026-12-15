@@ -8,7 +8,9 @@ Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-stage
 - Android's own arm32 linker, libc, libm and libdl (from `~/los24`) run in the window, started as the kernel would (`loader.cpp`), with Android's environment variables and the kernel's helper page at 0xffff0000; system calls are done on the host (`syscalls.cpp`), paths through `paths.c` as for arm64 apps.
 - A host thread that calls guest code gets a guest thread of its own. Guest threads are host threads.
 - JNI (`jni.cpp`): the guest's JNIEnv and JavaVM call the host's; 64-bit references and ids become 32-bit numbers. Java's direct buffers come from the window (`direct.cpp`: Unsafe's allocation natives over the guest's malloc; over 1 GB, or made before the first library loads: not visible to the guest).
-- NDK libraries are stubs generated from AOSP's lists and `ndk.in` (`gen.py`); they call the host's 64-bit function, so GL is the normal driver or ANGLE. By hand: `gl.cpp` (mapped buffers are copied, strings, client arrays), `ndk.cpp` (assets, bitmaps), `looper.cpp` (event loops, frame callbacks, sensors, window buffers).
+- NDK libraries are stubs generated from AOSP's lists and `ndk.in` (`gen.py`); they call the host's 64-bit function, so GL is the normal driver or ANGLE. By hand: `gl.cpp` (mapped buffers are copied, strings, client arrays), `ndk.cpp` (assets, bitmaps), `looper.cpp` (event loops, frame callbacks, sensors, window buffers), `sles.cpp` (OpenSL ES objects and buffer queues; the interface calls from `gen_sles.py`), `aaudio.cpp`, `media.cpp` (codec buffers and image planes are copied, callbacks, data sources), `camera.cpp` (callback structs, id lists, metadata entries).
+- Vulkan (`vulkan.cpp`, `gen_vk.py` from `vk.xml`): every structure is converted between the 32-bit and 64-bit layouts; mapped memory is placed inside the window (VK_EXT_map_memory_placed), so it is not copied.
+- Two CPUs (JITs) are always made ahead: making one takes 12 ms, which cut the sound at its first callback. A host thread's first call into the guest takes about 3 ms then, 16 ms when several threads start within that time.
 - `itf.cpp` is Android's NativeBridge interface over all this, loaded by `bridge/native/native_bridge.c`.
 - A fault in guest code goes to the guest's handler (`signals.cpp`); other SIGSEGVs go on to the JVM.
 
@@ -24,12 +26,19 @@ Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-stage
 | fill | 1803 | 1801 | 1770 | 0.01 / 0.01 / 0.02 |
 | draws | 2499 | 2295 | 1756 | 0.23 / 0.27 / 0.40 |
 
+- Sound, a tone recorded from a PipeWire dummy output: AAudio 6.28 s at 447.7 Hz, OpenSL ES 5.8 s at 447.7 Hz (expected 448.4), no gaps over 1 ms, 2 runs each.
+- Vulkan: `test/run.sh` draws off-screen; the hello-vulkan window is pixel for pixel the x86_64 one; LightCraft (F-Droid) and Yaga (Flutter, Impeller on Vulkan) draw.
+- Video decoding (tests/apps/hello-ndk-codec, H.264 64x48): 12 of 12 frames right into memory and, with callbacks, into an AImageReader. With Android's default `allow-frame-drop` a burst of frames reached the reader once or twice of 12 (x86_64: 12): the first callback is slower, and frames not yet taken are replaced.
+- Camera (tests/apps/hello-camera-ndk, the simulated camera): list, characteristics, open, a YUV frame.
+
 ## Found on the way
+- Not arm32's: an extractor on an app's own AMediaDataSource finds no tracks, on x86_64 too (the same file through a descriptor works; Java's MediaDataSource is tested and works). The test app prints it.
 - bionic in `~/los24` is built for armv8-a; Dynarmic had 14 of its Thumb instructions in ARM mode only (load-acquire, store-release, CRC32). Added: `patches/`.
 - bionic's 32-bit mutexes hold thread ids up to 65535 and abort beyond; this PC's are above 800000. The guest gets ids of its own (1000 + slot).
 
 ## Limits
-- **No sound**: OpenSL ES answers "not supported", there is no AAudio. No Vulkan, media codec, camera or NativeActivity.
+- No NativeActivity. MediaDrm/MediaCrypto callbacks and key requests, `AMediaCodec_queueSecureInputBuffer`, and the camera's V2, logical-camera and extended-availability calls answer an error.
+- Codec buffers and image planes are copied once per frame: not measured with large video. No real camera tried, no real app that uses the codec or camera NDK.
 - libandroid functions of API 23 and older that are not written answer 0 (said once on stderr); newer ones are not found.
 - At most 256 guest threads. Signals only from a thread to itself. No fork or priority-inheritance futexes; a missing system call is named once on stderr.
 - Thread names are lost on attach. JNI numbers are never freed.
@@ -41,4 +50,4 @@ Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-stage
 ## Build and run
 `bridge/arm32/build.sh GUEST DYNARMIC OUT`, then `bridge/arm32/test/run.sh OUT` (no window, no apklayer instance). For apps: copy `OUT/{libapklayer_arm32.so,helper,lib/}` to `<native>/arm32-bridge/`.
 - DYNARMIC: `github.com/Vita3K/dynarmic` at e6fc9c5d with `patches/`, built in `../b` (CMake: `-DDYNARMIC_FRONTENDS=A32 -DDYNARMIC_TESTS=OFF -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON`; needs Boost headers).
-- GUEST: `lib/` linker, libc, libm, libdl, ld-android, libz (linked from the NDK's `libz.a`); `gl/` AOSP's `entries.in` lists and `libandroid.map.txt`; `bin/` the crt files and `builtins.a` (clang-r547379's `libclang_rt.builtins-arm-android.a`); `inc/` bionic's and libnativehelper's headers. All from `~/los24` on the server (`out/soong/.intermediates/bionic/.../android_arm_armv8-a*`; the linker and executable crt files: `~/los24-build-arm32-linker.sh`).
+- GUEST: `lib/` linker, libc, libm, libdl, ld-android, libz (linked from the NDK's `libz.a`); `gl/` AOSP's `entries.in` lists and `libandroid.map.txt`; `bin/` the crt files and `builtins.a` (clang-r547379's `libclang_rt.builtins-arm-android.a`); `inc/` bionic's and libnativehelper's headers; `ndk/` headers and `.map.txt` lists of `wilhelm`, `av/media/libaaudio`, `av/media/ndk` (with its .cpp: the AMEDIAFORMAT_KEY strings), `av/camera/ndk`, `native/vulkan/libvulkan` and `external/vulkan-headers` (registry, include). All from `~/los24` on the server (`out/soong/.intermediates/bionic/.../android_arm_armv8-a*`; the linker and executable crt files: `~/los24-build-arm32-linker.sh`).

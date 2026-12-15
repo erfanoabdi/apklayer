@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <unistd.h>
 
@@ -79,8 +80,10 @@ Cpu::Cpu()
     c.define_unpredictable_behaviour = true;
     c.code_cache_size = 32 << 20;
     c.coprocessors[15] = std::make_shared<Cp15>(&tls);
-    jit = std::make_unique<A32::Jit>(c);
-    jit->SetCpsr(0x10);  // user mode
+    auto made = std::make_unique<A32::Jit>(c);
+    made->SetCpsr(0x10);  // user mode
+    std::lock_guard<std::mutex> g(cpusLock);  // invalidate() looks at it from other threads
+    jit = std::move(made);
 }
 
 Cpu::~Cpu()
@@ -88,6 +91,24 @@ Cpu::~Cpu()
     std::lock_guard<std::mutex> g(cpusLock);
     monitor.ClearProcessor(id);
     cpus[id] = nullptr;
+}
+
+// A new JIT writes its memory stubs for every register first: 12 ms, too long for an audio callback's thread. So two CPUs are always made ahead.
+static std::atomic<Cpu*> spares[2];
+void makeSpare()
+{
+    std::thread([] {
+        for (auto& s : spares) {
+            if (s) continue;
+            Cpu *c = new Cpu, *none = nullptr;
+            if (!s.compare_exchange_strong(none, c)) delete c;
+        }
+    }).detach();
+}
+std::unique_ptr<Cpu> newCpu()
+{
+    for (auto& s : spares) if (Cpu* c = s.exchange(nullptr)) { makeSpare(); return std::unique_ptr<Cpu>(c); }
+    return std::make_unique<Cpu>();
 }
 
 s32 Cpu::hostThread(s32 tid)
