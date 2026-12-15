@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-15: old-plan checks on UTM (own tree ~/apklayer-agent-utm, slots au1 au2)
+- PASS: `gpu-window`, `files` (also with the new scoped checks below), `audio-uid`, `audio-backend-swap`, `vpn`, `usb`, `pendingintents` 25 of 25 runs in a row (cond_signal default).
+- usb-sandbox fixed: the sandboxed hub got no attach/detach events (udevadm's udev group is dropped by libudev in the user namespace: the sender, root, is an unmapped uid). HubUsb now
+  reads the kernel's uevent netlink socket (HostNetlink, as HostBattery); the udevadm child stays as the fallback. UTM needed `sudo tools/host-setup/sandbox.sh` once for the tree's binary.
+- Scoped storage: a name relative to a directory fd (SecureDirectoryStream/openat) and a link made by an earlier process were not judged (test `SCOPED=1 tests/vm/files.sh`: `early`, `fd`
+  failed before, pass now); `other_scoped_at` and `may_cross_made_link` in paths.c (docs/PATCHES.md).
+- VPN: OpenVPN's data channel works on UTM (new optional group `vpn-openvpn`, docs/VPN.md); the old `ppoll` report is not reproducible.
+
 ## 2026-12-15: `apklayer ui` for CI jobs (owner: "a CI bot able to use apps, read the XML of what is on display")
 - `apklayer ui <command> <package>`: `dump [-o FILE]` (uiautomator XML of every shown window: views with uiautomator's attributes, the accessibility-provider nodes of Compose and WebView, bounds in app pixels), `find`, `tap`/`longtap` (X Y or a selector), `swipe`, `text` (the IME commit into the focused field), `key`, `back`, `wait` (a node, or the first window), `gone`. Selectors: text/desc exact, contains (`~=`), regex (`/=`), id, class, state flags, index from the frontmost window. docs/UI-AUTOMATION.md.
 - Route: `cli/ui.cpp` -> `servicetool dump apklayer.instance ui ...` (the hub's Binder.dump: an answer of any length, no rebuilt tool) -> `HubUi` (same user) -> the window process's `ENDPOINT_UI` -> `HostUiAutomation` (binder thread; reads and input on the main thread) / `HostUiTree`. Input takes the shell's path in the app (`HostInput.onHostEvent`: finger 9 on the touchscreen, the host key path, `textCommit`), without the shell's `APKLAYER_TEST_INPUT` gate: the command reaches only the app, from the same user.

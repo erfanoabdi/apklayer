@@ -111,6 +111,12 @@ alone = true  # the host's network changes for the others: a TUN with its routes
 apps = ["hello-vpn"]
 run = ["python3 -u tests/vm/vpn-helper.py", "tests/vm/vpn.sh"]
 
+[vpn-openvpn]
+# OpenVPN for Android's data channel (docs/VPN.md): the corpus APK against a local openvpn server (sudo -n, ~/corpus-openvpn.apk), packets from the host's TUN reach the server
+optional = true
+alone = true
+run = ["python3 -u tests/vm/vpn-openvpn.py"]
+
 [settings]
 alone = true  # flips the desktop's colour scheme for a few seconds: every instance's apps follow it (their screenshots too)
 apps = ["hello-settings"]
