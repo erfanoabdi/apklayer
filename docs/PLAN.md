@@ -22,7 +22,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Minecraft crashes in Google's PairIP check.
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
-  Not reproduced for VP8/VP9 (crop keys exist). Try H.264, size change.
+  Not reproduced: VP8/VP9/H.264 output formats have crop-*,
+  stride, slice-height, color-format. Needs the app's real key.
 - native-surface: one IllegalArgumentException seen, not
   reproduced in 11 runs (overlapping runs share android-root?).
 
