@@ -2,9 +2,11 @@
 #include "guest.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace arm32 {
 u8* base;
@@ -33,6 +35,22 @@ bool allowed(u32 a, u32 size, int prot)
 
 static void mark(u32 page, u32 n, int v) { std::memset(&pages[page], v, n); }
 
+struct FileMap { u32 at, size; u64 offset; std::string path; };
+static std::vector<FileMap> files;
+static void noteFile(u32 at, u32 size, int fd, u64 offset)
+{
+    char path[512];
+    ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), path, sizeof path);
+    if (n > 0) files.push_back({at, size, offset, std::string(path, (size_t)n)});
+}
+std::string whereIs(u32 a)
+{
+    std::lock_guard<std::recursive_mutex> g(lock);
+    for (auto i = files.rbegin(); i != files.rend(); ++i)
+        if (a - i->at < i->size) { char b[32]; snprintf(b, sizeof b, "+0x%llx", (unsigned long long)(a - i->at + i->offset)); return i->path.substr(i->path.rfind('/') + 1) + b + " (file offset)"; }
+    return "?";
+}
+
 s64 map(u32 hint, u32 size, int prot, int flags, int fd, u64 offset)
 {
     std::lock_guard<std::recursive_mutex> g(lock);
@@ -55,7 +73,7 @@ s64 map(u32 hint, u32 size, int prot, int flags, int fd, u64 offset)
     int f = (flags & (MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)) | MAP_FIXED;
     if (mmap(base + (u64)at * kPage, (u64)n * kPage, hostProt(prot), f, fd, (off_t)offset) == MAP_FAILED) return -errno;
     mark(at, n, kMapped | (prot & 7));
-    if (prot & kExec) invalidate(at * kPage, n * kPage);
+    if (prot & kExec) { invalidate(at * kPage, n * kPage); if (fd >= 0) noteFile(at * kPage, n * kPage, fd, offset); }
     return at * kPage;
 }
 

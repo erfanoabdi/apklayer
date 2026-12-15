@@ -220,13 +220,14 @@ static std::unordered_map<std::string, std::function<void(Cpu&)>> special()
     s["GetPrimitiveArrayCritical"] = get;
     s["ReleasePrimitiveArrayCritical"] = release;
     s["NewDirectByteBuffer"] = [](Cpu& c) { Args a(c, 1); u32 p = a.word(); jlong n = (jlong)a.wide(); c.r(0) = handleOf(env()->NewDirectByteBuffer(host(p), n)); };
-    s["GetDirectBufferAddress"] = [](Cpu& c) {  // a buffer Java allocated lies outside the window: none
+    s["GetDirectBufferAddress"] = [](Cpu& c) {  // none when it lies outside the window (direct.cpp: allocated before the guest started, or over 1 GB)
         u64 p = (u64)env()->GetDirectBufferAddress(valueOf<jobject>(c.r(1))) - (u64)base;
         c.r(0) = p >> 32 ? 0 : (u32)p;
     };
     return s;
 }
 
+void directBuffers(JNIEnv* e);  // direct.cpp
 bool makeEnv()
 {
     if (guestEnv) return true;
@@ -257,6 +258,7 @@ bool makeEnv()
         if (!f[i]) f[i] = [i](Cpu&) { fprintf(stderr, "arm32: JNI function %zu is not there\n", i); abort(); };
         store<u32>(table + (u32)i * 4, hostCall(f[i], name));
     }
+    directBuffers(env());
     guestEnv = guestAlloc(4);
     store<u32>(guestEnv, table);
 

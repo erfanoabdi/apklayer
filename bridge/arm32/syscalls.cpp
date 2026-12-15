@@ -17,6 +17,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/sysinfo.h>
+#include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/utsname.h>
@@ -99,6 +104,63 @@ static s32 vectored(bool write, int fd, u32 v, u32 n)
     std::vector<iovec> iov(n);
     for (u32 i = 0; i < n; i++) iov[i] = {host(load<u32>(v + i * 8)), load<u32>(v + i * 8 + 4)};
     return result(write ? writev(fd, iov.data(), (int)n) : readv(fd, iov.data(), (int)n));
+}
+
+static s32 message(bool send, int fd, u32 m, int flags)
+{
+    u32 n = load<u32>(m + 12);
+    if (n > IOV_MAX) return -EINVAL;
+    std::vector<iovec> iov(n);
+    for (u32 i = 0; i < n; i++) iov[i] = {host(load<u32>(load<u32>(m + 8) + i * 8)), load<u32>(load<u32>(m + 8) + i * 8 + 4)};
+    msghdr h{};
+    h.msg_name = hostOrNull(load<u32>(m)); h.msg_namelen = load<u32>(m + 4); h.msg_iov = iov.data(); h.msg_iovlen = n;
+    // control messages: a 12-byte header aligned to 4 in the guest, 16 bytes aligned to 8 here; only fds and credentials (32-bit values) are passed
+    u32 control = load<u32>(m + 16), size = load<u32>(m + 20);
+    std::vector<u64> room(control ? size / 4 + 8 : 0);
+    if (control && send) {
+        u8* to = (u8*)room.data();
+        for (u32 at = 0; at + 12 <= size;) {
+            u32 len = load<u32>(control + at);
+            if (len < 12 || at + len > size) return -EINVAL;
+            cmsghdr c{len + 4, load<s32>(control + at + 4), load<s32>(control + at + 8)};
+            memcpy(to, &c, sizeof c); memcpy(to + 16, host(control + at + 12), len - 12);
+            to += CMSG_SPACE(len - 12); at += (len + 3) & ~3u;
+        }
+        h.msg_control = room.data(); h.msg_controllen = (size_t)(to - (u8*)room.data());
+    } else if (control) { h.msg_control = room.data(); h.msg_controllen = room.size() * 8; }
+    ssize_t r = send ? sendmsg(fd, &h, flags) : recvmsg(fd, &h, flags);
+    if (r < 0) return -errno;
+    if (!send) {
+        u32 at = 0;
+        if (control) for (cmsghdr* c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c)) {
+            u32 data = (u32)(c->cmsg_len - 16);
+            if (at + 12 + data > size) { h.msg_flags |= MSG_CTRUNC; break; }
+            store<u32>(control + at, data + 12); store<s32>(control + at + 4, c->cmsg_level); store<s32>(control + at + 8, c->cmsg_type);
+            memcpy(host(control + at + 12), CMSG_DATA(c), data);
+            at += (12 + data + 3) & ~3u;
+        }
+        store<u32>(m + 4, h.msg_namelen); store<u32>(m + 20, at); store<s32>(m + 24, h.msg_flags);
+    }
+    return (s32)r;
+}
+
+static s32 epollWait(int fd, u32 to, s32 n, int timeout, const u64* mask)
+{
+    if (n <= 0) return -EINVAL;
+    std::vector<epoll_event> v((size_t)n);  // 12 bytes here, 16 in the guest
+    (void)mask;                             // shortcut: guest signals never interrupt a wait
+    int r = epoll_wait(fd, v.data(), n, timeout);
+    for (int i = 0; i < r; i++) { store<u32>(to + (u32)i * 16, v[(size_t)i].events); store<u64>(to + (u32)i * 16 + 8, v[(size_t)i].data.u64); }
+    return result(r);
+}
+
+static s32 timerSet(int fd, int flags, u32 in, u32 out)
+{
+    itimerspec a{}, b{};
+    timeIn(in, a.it_interval); timeIn(in + 8, a.it_value);
+    if (timerfd_settime(fd, flags, &a, &b)) return -errno;
+    if (out) { timeOut(out, b.it_interval.tv_sec, b.it_interval.tv_nsec); timeOut(out + 8, b.it_value.tv_sec, b.it_value.tv_nsec); }
+    return 0;
 }
 
 static s32 readLink(int dir, const char* path, char* to, u32 size)
@@ -230,6 +292,62 @@ static s32 doCall(Cpu& c, u32 n)
     case 389: return result(syscall(SYS_membarrier, a, b, d));
     case 0xf0002: invalidate(a, b - a); return 0;  // cacheflush
     case 0xf0005: c.tls = a; return 0;             // set_tls
+    case 12: return result(chdir(path(a).c_str()));
+    case 42: return result(pipe(host<int>(a)));
+    case 60: return (s32)umask(a);
+    case 77: { rusage u; if (getrusage((int)a, &u)) return -errno; memset(host(b), 0, 72); timeOut(b, u.ru_utime.tv_sec, u.ru_utime.tv_usec); timeOut(b + 8, u.ru_stime.tv_sec, u.ru_stime.tv_usec); store<u32>(b + 16, (u32)u.ru_maxrss); return 0; }
+    case 94: return result(fchmod((int)a, b));
+    case 96: return result(syscall(SYS_getpriority, a, a == 0 ? thread(b) : (s32)b));
+    case 97: return result(setpriority((int)a, (id_t)(a == 0 ? thread(b) : (s32)b), (int)d));
+    case 116: {
+        struct sysinfo i;
+        if (sysinfo(&i)) return -errno;
+        memset(host(a), 0, 64);
+        u32 unit = 4096;
+        const u32 v[] = {(u32)i.uptime, 0, 0, 0, (u32)(i.totalram / unit), (u32)(i.freeram / unit), (u32)(i.sharedram / unit), (u32)(i.bufferram / unit), (u32)(i.totalswap / unit), (u32)(i.freeswap / unit)};
+        memcpy(host(a), v, sizeof v); store<u16>(a + 40, i.procs); store<u32>(a + 52, unit);
+        return 0;
+    }
+    case 142: case 335: {
+        timespec x; u32 l = f; bool limit = timeIn(l, x); if (limit && n == 142) x.tv_nsec *= 1000;
+        return result(pselect((int)a, hostOrNull<fd_set>(b), hostOrNull<fd_set>(d), hostOrNull<fd_set>(e), limit ? &x : nullptr, nullptr));
+    }
+    case 143: return result(flock((int)a, (int)b));
+    case 148: return result(fdatasync((int)a));
+    case 150: case 151: return 0;  // mlock, munlock
+    case 205: return result(syscall(SYS_getgroups, a, hostOrNull(b)));
+    case 219: return result(mincore(host(a), b, host<u8>(d)));
+    case 250: case 357: return result(epoll_create1(n == 357 ? (int)a : 0));
+    case 251: { epoll_event v{}; if (e) { v.events = load<u32>(e); v.data.u64 = load<u64>(e + 8); } return result(epoll_ctl((int)a, (int)b, (int)d, &v)); }
+    case 252: case 346: return epollWait((int)a, b, (s32)d, (int)e, nullptr);
+    case 282: return result(syscall(SYS_bind, a, host(b), d));
+    case 284: return result(listen((int)a, (int)b));
+    case 285: case 366: return result(syscall(SYS_accept4, a, hostOrNull(b), hostOrNull(d), n == 366 ? e : 0));
+    case 286: return result(syscall(SYS_getsockname, a, host(b), host(d)));
+    case 287: return result(syscall(SYS_getpeername, a, host(b), host(d)));
+    case 288: return result(socketpair((int)a, (int)b, (int)d, host<int>(e)));
+    case 290: return result(syscall(SYS_sendto, a, host(b), d, e, hostOrNull(f), g));
+    case 292: return result(syscall(SYS_recvfrom, a, host(b), d, e, hostOrNull(f), hostOrNull(g)));
+    case 293: return result(shutdown((int)a, (int)b));
+    case 294:
+        if (b == SOL_SOCKET && (d == SO_RCVTIMEO || d == SO_SNDTIMEO)) { timeval v{load<s32>(e), load<s32>(e + 4)}; return result(setsockopt((int)a, (int)b, (int)d, &v, sizeof v)); }
+        return result(syscall(SYS_setsockopt, a, b, d, hostOrNull(e), f));
+    case 295: return result(syscall(SYS_getsockopt, a, b, d, host(e), host(f)));
+    case 296: return message(true, (int)a, b, (int)d);
+    case 297: return message(false, (int)a, b, (int)d);
+    case 329: case 382: return result(syscall(SYS_renameat2, a, path(b).c_str(), d, path(e).c_str(), n == 382 ? f : 0));
+    case 330: return result(linkat((int)a, path(b).c_str(), (int)d, path(e).c_str(), (int)f));
+    case 331: return result(symlinkat(host<char>(a), (int)b, path(d).c_str()));
+    case 333: return result(fchmodat((int)a, path(b).c_str(), d, 0));
+    case 336: return result(ppoll(host<pollfd>(a), b, timeIn(d, t) ? &t : nullptr, nullptr));
+    case 348: { timespec v[2]; if (d) { timeIn(d, v[0]); timeIn(d + 8, v[1]); } std::string p = b ? path(b) : ""; return result(b ? utimensat((int)a, p.c_str(), d ? v : nullptr, (int)e) : futimens((int)a, d ? v : nullptr)); }
+    case 350: return result(timerfd_create((int)a, (int)b));
+    case 352: return result(fallocate((int)a, (int)b, (off_t)((u64)e << 32 | d), (off_t)((u64)g << 32 | f)));
+    case 353: return timerSet((int)a, (int)b, d, e);
+    case 360: return result(syscall(SYS_inotify_init1, a));
+    case 317: return result(syscall(SYS_inotify_add_watch, a, path(b).c_str(), d));
+    case 318: return result(syscall(SYS_inotify_rm_watch, a, b));
+    case 397: return result(syscall(SYS_statx, a, path(b).c_str(), d, e, host(f)));
     default: {
         static std::set<u32> said;
         if (said.insert(n).second) fprintf(stderr, "arm32: system call %u is not there (ENOSYS)\n", n);
@@ -243,6 +361,7 @@ void systemCall(Cpu& c)
     u32 n = c.r(7), a = c.r(0), b = c.r(1), d = c.r(2);
     if (n == 173 || n == 119) { signalReturn(c); return; }
     s32 r = n == 120 ? clone(c) : doCall(c, n);
+    if (traceCalls && n == 322) fprintf(stderr, "arm32: open %s -> %s = %d\n", host<char>(b), guestPath(host<char>(b)).c_str(), r);
     if (traceCalls) fprintf(stderr, "arm32 %d: syscall %u(%x, %x, %x) = %d\n", gettid(), n, a, b, d, r);
     if (r != INT_MIN && !c.ended) c.r(0) = (u32)r;  // INT_MIN: a handler was entered, its registers are set
 }

@@ -10,6 +10,8 @@ public class More {
     static native long sum(int[] a, double[] d);
     static native String calls(More o);
     static native int caught();
+    static native int helpers();
+    static native int direct(java.nio.ByteBuffer b);
     static native long threads();
     int value; double wide;
     More(int v) { value = v; }
@@ -35,6 +37,11 @@ public class More {
         String m = null;
         try { caught(); } catch (IllegalStateException e) { m = e.getMessage(); }
         check("exceptions", m, "from arm32");
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocateDirect(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        buffer.putInt(0, 77);
+        check("Java's direct buffer", direct(buffer), 77);
+        check("written by the guest", buffer.getInt(4), 78);
+        check("kernel helpers", helpers(), 1);
         check("guest threads, locks, atomics, malloc", threads(), 160000L * 5);
         int npe = 0;  // the JVM's own null checks are SIGSEGVs: they must still reach it past the JIT's handler
         for (int i = 0; i < 30000; i++) try { deref(i > 20000 && i % 10 == 0 ? null : a); } catch (NullPointerException e) { npe++; }

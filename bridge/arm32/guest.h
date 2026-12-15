@@ -29,6 +29,7 @@ bool allowed(u32 a, u32 size, int prot);                                       /
 s64 map(u32 hint, u32 size, int prot, int flags, int fd, u64 offset);  // the guest address or -errno
 int unmap(u32 a, u32 size);
 int protect(u32 a, u32 size, int prot);
+std::string whereIs(u32 a);  // "libfoo.so+0x1234" for an address in a file the guest mapped, for crash reports
 s64 remap(u32 old, u32 oldSize, u32 size, int flags, u32 to);
 
 // --- cpu.cpp

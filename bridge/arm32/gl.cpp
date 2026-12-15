@@ -197,5 +197,10 @@ SPECIAL(eglCreatePlatformWindowSurfaceEXT)
 CALLS(eglCreatePlatformWindowSurfaceEXT, c.r(0) = handleOf(((P(*)(P, P, P, P))f)(valueOf<P>(c.r(0)), valueOf<P>(c.r(1)), valueOf<P>(c.r(2)), hostOrNull(c.r(3)))))
 SPECIAL(eglCreateSync) CALLS(eglCreateSync, ATTRS(2); c.r(0) = handleOf(((P(*)(P, u32, P))f)(valueOf<P>(c.r(0)), c.r(1), at)))
 SPECIAL(eglGetSyncAttrib) CALLS(eglGetSyncAttrib, long v = 0; u32 r = ((u32(*)(P, P, s32, long*))f)(valueOf<P>(c.r(0)), valueOf<P>(c.r(1)), (s32)c.r(2), &v); if (r) store<s32>(c.r(3), (s32)v); c.r(0) = r)
-SPECIAL(eglGetProcAddress) { c.r(0) = ndkAddress(host<char>(c.r(0))); }
+SPECIAL(eglGetProcAddress)
+{
+    const char* name = host<char>(c.r(0));
+    c.r(0) = ndkAddress(name);
+    if (!c.r(0) && getenv("APKLAYER_ARM32_TRACE")) fprintf(stderr, "arm32: eglGetProcAddress %s: none\n", name);
+}
 }  // namespace arm32

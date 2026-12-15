@@ -23,15 +23,19 @@ for f in "$O"/gen/*.S; do
     $link -shared -soname $n.so -o "$O/lib/$n.so" "$O/obj/$n.o" $extra
 done
 $link -shared -soname libgltest.so -o "$O/libgltest.so" "$G/bin/crtbegin_so.o" "$O/obj/gltest.o" "$O/lib/libEGL.so" "$O/lib/libGLESv3.so" "$O/lib/liblog.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
+for n in sles:libOpenSLES stdcpp:libstdc++; do
+    $gcc_arm -Wno-everything -c "$H/guest/${n%:*}.c" -o "$O/obj/g_${n%:*}.o"
+    $link -shared -soname ${n#*:}.so -o "$O/lib/${n#*:}.so" "$O/obj/g_${n%:*}.o" -lc
+done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
 cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
-for f in memory cpu signals syscalls loader tool jni gl ndk itf; do
+for f in memory cpu signals syscalls loader tool jni gl ndk looper direct itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
 B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
-core="$O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
+core="$O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
 g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
 javac -d "$O/classes" "$H/test/Arm32.java" "$H"/test/hello/arm32/*.java

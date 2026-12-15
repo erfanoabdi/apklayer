@@ -57,6 +57,23 @@ J(jint, caught)(JNIEnv *e, jclass c)
     (*e)->ExceptionClear(e);
     return (*e)->ThrowNew(e, (*e)->FindClass(e, "java/lang/IllegalStateException"), "from arm32") == 0;
 }
+J(jint, direct)(JNIEnv *e, jclass c, jobject b)  /* a buffer Java allocated: read, then written */
+{
+    (void)c;
+    int *p = (*e)->GetDirectBufferAddress(e, b);
+    if (!p) return -1;
+    int v = p[0]; p[1] = v + 1;
+    return v;
+}
+J(jint, helpers)(JNIEnv *e, jclass c)  /* the kernel's helper page */
+{
+    (void)e; (void)c;
+    volatile int v = 5; long long a = 1ll << 40, b = 7, w = a;
+    int ok = *(int *)0xffff0ffc == 5 && ((int (*)(int, int, volatile int *))0xffff0fc0)(5, 6, &v) == 0 && v == 6 && ((int (*)(int, int, volatile int *))0xffff0fc0)(5, 9, &v) != 0 && v == 6;
+    ok = ok && ((int (*)(long long *, long long *, long long *))0xffff0f60)(&a, &b, &w) == 0 && w == 7 && ((int (*)(long long *, long long *, long long *))0xffff0f60)(&a, &b, &w) != 0;
+    ((void (*)(void))0xffff0fa0)();
+    return ok && ((void *(*)(void))0xffff0fe0)() == __builtin_thread_pointer();
+}
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static int plain; static atomic_int atom; static _Atomic long long atom64;
 static void *adder(void *a) { for (int i = 0; i < 20000; i++) { pthread_mutex_lock(&mutex); plain++; pthread_mutex_unlock(&mutex); atom++; atom64 += 3; void *p = malloc((size_t)(i % 500) + 1); memset(p, i, (size_t)(i % 500) + 1); free(p); } return a; }

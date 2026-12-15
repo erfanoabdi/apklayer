@@ -14,7 +14,24 @@
 
 namespace arm32 {
 namespace A32 = Dynarmic::A32;
-bool traceCalls = getenv("APKLAYER_ARM32_TRACE") != nullptr;
+static const char* trace = getenv("APKLAYER_ARM32_TRACE");  // "ndk": the NDK functions only (EGL, GLES...); anything else: all
+static const bool traceNdk = trace != nullptr;
+bool traceCalls = trace && strcmp(trace, "ndk");
+// what the guest drew, said before it is shown: how many of 64 samples of the back buffer are not black
+static void traceFrame()
+{
+    void (*read)(int, int, int, int, u32, u32, void*) = nullptr; void (*integer)(u32, int*) = nullptr; u32 (*error)() = nullptr;
+    for (u32 i = 0; i < ndkCount; i++) {
+        if (!strcmp(ndkCalls[i].name, "glReadPixels")) read = (decltype(read))ndkHost(i);
+        if (!strcmp(ndkCalls[i].name, "glGetIntegerv")) integer = (decltype(integer))ndkHost(i);
+        if (!strcmp(ndkCalls[i].name, "glGetError")) error = (decltype(error))ndkHost(i);
+    }
+    if (!read || !integer || !error) return;
+    int v[4] = {}, lit = 0; u32 p = 0, last = 0, e = error();
+    integer(0xba2 /* GL_VIEWPORT */, v);
+    for (int i = 0; i < 64; i++) { read(v[0] + v[2] * (i % 8 * 2 + 1) / 16, v[1] + v[3] * (i / 8 * 2 + 1) / 16, 1, 1, 0x1908, 0x1401, &p); if (p & 0xffffff) lit++, last = p; }
+    fprintf(stderr, "arm32: frame %dx%d: %d of 64 samples lit (%08x), GL error %x then %x\n", v[2], v[3], lit, last, e, error());
+}
 constexpr size_t kMaxCpus = 256;
 static auto& monitor = *new Dynarmic::ExclusiveMonitor(kMaxCpus);  // never destroyed: threads outlive exit()
 static std::mutex cpusLock;
@@ -100,7 +117,7 @@ void Cpu::fault(u32 a, bool write)
 
 void Cpu::CallSVC(u32 n)
 {
-    if (n >= kNdkCalls && n - kNdkCalls < ndkCount && ndkCalls[n - kNdkCalls].leaf && !traceCalls) { ndkCalls[n - kNdkCalls].run(*this); return; }
+    if (n >= kNdkCalls && n - kNdkCalls < ndkCount && ndkCalls[n - kNdkCalls].leaf && !traceNdk) { ndkCalls[n - kNdkCalls].run(*this); return; }
     svc = n; pending = true;
     jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
 }
@@ -124,7 +141,12 @@ void Cpu::ExceptionRaised(u32 pc, A32::Exception e)
 void Cpu::raise(int sig)
 {
     u32 a = faultAddress;
-    if (traceCalls) fprintf(stderr, "arm32: signal %d at pc %08x %s [%08x] address %08x lr %08x\n", sig, r(15), jit->Cpsr() & 0x20 ? "thumb" : "arm", allowed(r(15), 4, kRead) ? load<u32>(r(15)) : 0, a, r(14));
+    if (traceNdk || sig == SIGILL || sig == SIGABRT) {
+        fprintf(stderr, "arm32: at %s, called from %s\n", whereIs(r(15)).c_str(), whereIs(r(14)).c_str());
+        for (u32 p = r(13), n = 0; n < 24 && p < r(13) + 2048 && allowed(p, 4, kRead); p += 4)  // likely return addresses on the stack
+            if (u32 v = load<u32>(p); allowed(v, 4, kExec)) { fprintf(stderr, "arm32:   stack %s\n", whereIs(v).c_str()); n++; }
+    }
+    if (traceNdk || sig == SIGILL) fprintf(stderr, "arm32: signal %d at pc %08x %s [%08x] address %08x lr %08x\n", sig, r(15), jit->Cpsr() & 0x20 ? "thumb" : "arm", allowed(r(15), 4, kRead) ? load<u32>(r(15)) : 0, a, r(14));
     if (deliver(*this, sig, a, sig == SIGSEGV ? (allowed(a, 1, 0) ? 2 : 1) : 1)) return;
     fprintf(stderr, "arm32: signal %d at pc %08x (%s), address %08x%s, no guest handler\n", sig, r(15), jit->Cpsr() & 0x20 ? "thumb" : "arm", a, faultWrite ? " (write)" : "");
     for (int i = 0; i < 16; i++) fprintf(stderr, "  r%-2d %08x%s", i, r(i), i % 4 == 3 ? "\n" : "");
@@ -175,7 +197,8 @@ void Cpu::run()
         else if (n == kPark) { parked = true; return; }
         else if (n >= kNdkCalls && n - kNdkCalls < ndkCount) {
             auto& f = ndkCalls[n - kNdkCalls];
-            if (traceCalls) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", f.name, r(0), r(1), r(2), r(3));
+            if (traceNdk) fprintf(stderr, "arm32: %s(%x, %x, %x, %x)\n", f.name, r(0), r(1), r(2), r(3));
+            if (traceNdk && !strcmp(f.name, "eglSwapBuffers")) traceFrame();
             f.run(*this);
         } else if (n >= kHostCalls && n - kHostCalls < hostCalls().size()) {
             auto& c = hostCalls()[n - kHostCalls];

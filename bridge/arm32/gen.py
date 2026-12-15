@@ -6,12 +6,13 @@ import pathlib, re, sys
 lists, out, here = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(__file__).parent
 
 HANDLE = set('''EGLDisplay EGLConfig EGLSurface EGLContext EGLImage EGLImageKHR EGLSync EGLSyncKHR EGLStreamKHR EGLClientBuffer NativeWindowType NativePixmapType
-NativeDisplayType GLsync GLeglImageOES GLeglClientBufferEXT jobject ANativeWindow* AAssetManager* AAsset* AAssetDir* AHardwareBuffer*'''.split())
+NativeDisplayType GLsync GLeglImageOES GLeglClientBufferEXT jobject ANativeWindow* AAssetManager* AAsset* AAssetDir* AHardwareBuffer* ALooper* AChoreographer* ASensorManager* ASensor* ASensorEventQueue*
+AConfiguration*'''.split())
 WIDE = {'GLuint64', 'GLint64', 'GLuint64EXT', 'GLint64EXT', 'EGLTimeKHR', 'EGLTime', 'EGLuint64NV', 'EGLuint64KHR', 'int64_t'}
 LONG = {'GLintptr', 'GLsizeiptr', 'EGLAttrib', 'long'}
 FLOAT = {'GLfloat', 'GLclampf', 'float'}
 INT = '''GLenum GLuint GLint GLsizei GLbitfield GLboolean GLfixed GLclampx GLubyte GLbyte GLshort GLushort EGLint EGLenum EGLBoolean EGLNativeFileDescriptorKHR int int8_t size_t'''.split()
-special = set(re.findall(r'SPECIAL\((\w+)\)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp'))))
+special = set(re.findall(r'SPECIAL\((\w+)\)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp', 'looper.cpp'))))
 
 funcs, libs = {}, {}
 def split(args):
@@ -49,6 +50,10 @@ for line in (here / 'ndk.in').read_text().splitlines():
     if line.startswith('LIB '): lib = line[4:]; libs.setdefault(lib, [])
     elif line.startswith('E('): libs[lib].append(add(line, False))
 del libs['-']
+# libandroid's other functions up to API 23, which an app may link to: present, answering 0 (said once). Newer ones stay out: an app asks for them with dlsym first
+for n, note in re.findall(r'^\s+(A\w+);(.*)$', (lists / 'libandroid.map.txt').read_text(), re.M):
+    api = re.search(r'introduced=(\d+)', note)
+    if n not in funcs and not (api and int(api.group(1)) > 23) and 'llndk' not in note and 'systemapi' not in note: funcs[n] = ('?', [], False); libs['libandroid'].append(n)
 for l in ('libEGL', 'libGLESv1_CM', 'libGLESv2', 'libGLESv3'):
     libs[l] = [n for n in re.findall(r'^\s+((?:gl|egl)\w+);', (lists / f'{l}.map.txt').read_text(), re.M) if n in funcs]
 
@@ -56,7 +61,7 @@ TAKE = {'H': 'handle(a)', 'W': '(long)a.wide()', 'L': '(long)(s32)a.word()', 'F'
 CT = {'H': 'void*', 'W': 'long', 'L': 'long', 'F': 'float', 'P': 'void*', 'I': 'u32', 'B': 'u32', 'S': 'int', 'E': 'void*', 'V': 'void'}
 # functions that call into the guest (its malloc) or make a guest function: the JIT must have stopped; all others run inside it (cpu.cpp CallSVC)
 STOPS = set('''glGetString glGetStringi glMapBufferRange glMapBufferRangeEXT glMapBufferOES glUnmapBuffer glUnmapBufferOES eglGetProcAddress AAsset_getBuffer AAsset_close
-AndroidBitmap_lockPixels AndroidBitmap_unlockPixels'''.split())
+AndroidBitmap_lockPixels AndroidBitmap_unlockPixels ALooper_pollOnce ALooper_pollAll ASensorManager_getSensorList ANativeWindow_lock ANativeWindow_unlockAndPost'''.split())
 def leaf(name): return 'false' if name in STOPS or funcs[name][2] or any(k == 'E' for k, _ in funcs[name][1]) else 'true'
 table, left = [], []
 for i, (name, (ret, args, text)) in enumerate(funcs.items()):
@@ -77,5 +82,5 @@ for l, names in libs.items():
     s = '    .syntax unified\n    .arch armv7-a\n    .arm\n    .text\n'
     for n in names: s += f'    .globl {n}\n    .type {n}, %function\n{n}:\n    svc #{0x200000 + index[n]}\n    bx lr\n    .size {n}, .-{n}\n'
     (out / f'{l}.S').write_text(s)
-print(len(funcs), 'functions,', len(special), 'by hand; not supported:', ' '.join(left))
+print(len(funcs), 'functions,', len(special), 'by hand; answering 0:', len(left))
 print('special names not in any list:', ' '.join(n for n in special if n not in index) or 'none')
