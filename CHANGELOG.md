@@ -7,6 +7,11 @@
 - Scoped storage: a name relative to a directory fd (SecureDirectoryStream/openat) and a link made by an earlier process were not judged (test `SCOPED=1 tests/vm/files.sh`: `early`, `fd`
   failed before, pass now); `other_scoped_at` and `may_cross_made_link` in paths.c (docs/PATCHES.md).
 - VPN: OpenVPN's data channel works on UTM (new optional group `vpn-openvpn`, docs/VPN.md); the old `ppoll` report is not reproducible.
+## 2026-12-15: pthread entries 0094, NativeActivity test (hello-nativeactivity)
+
+- bionic_translation 0094: rwlock try/timed/clock locks, mutex clocklock/timedlock_monotonic_np/lock_timeout_np, mutexattr and condattr pshared/getclock/gettype are unwrapped like the other entries (test pthread-entries, group native; attr-jvm-zones fails there on Parallels, a test of other code).
+- tests/apps/hello-nativeactivity (x86_64 + arm64-v8a, NDK, no native_app_glue) and group `nativeactivity`: library load, window lock/draw, a touch through its InputQueue, ANativeActivity_finish. Two bugs found and fixed: touch went to the views through UiAutomation, never to the window's InputQueue (HostInput.deliverMotion now uses the ViewRootImpl pipeline when it has an InputQueue), and the InputQueue JNI read Robolectric's Java-only MotionEvent id as an android::MotionEvent pointer (HostNativeActivity.InputQueue makes a real one with the framework's nativeInitialize; register_android_view_MotionEvent added in runtime_shim.c). Checked on Parallels: nativeactivity, native, ui, input.
+- Seen: ANativeWindow_lock without ANativeWindow_setBuffersGeometry(RGBA_8888) crashed in libgallium on Parallels (SIGSEGV in a render thread, 1 of 2 runs); not chased, the test sets the format.
 
 ## 2026-12-15: `apklayer ui` for CI jobs (owner: "a CI bot able to use apps, read the XML of what is on display")
 - `apklayer ui <command> <package>`: `dump [-o FILE]` (uiautomator XML of every shown window: views with uiautomator's attributes, the accessibility-provider nodes of Compose and WebView, bounds in app pixels), `find`, `tap`/`longtap` (X Y or a selector), `swipe`, `text` (the IME commit into the focused field), `key`, `back`, `wait` (a node, or the first window), `gone`. Selectors: text/desc exact, contains (`~=`), regex (`/=`), id, class, state flags, index from the frontmost window. docs/UI-AUTOMATION.md.

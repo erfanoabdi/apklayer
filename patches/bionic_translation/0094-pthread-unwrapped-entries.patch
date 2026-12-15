@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <noreply@apklayer.invalid>
+Date: Tue, 15 Dec 2026 00:00:00 +0000
+Subject: [PATCH 94/94] apklayer: pthread-unwrapped-entries
+
+Entries the wrapper did not have fell through to glibc with a bionic object: glibc wrote its own state into bionic's struct, over the stored native pointer.
+Added: pthread_rwlock_tryrdlock/trywrlock/timedrdlock/timedwrlock/clockrdlock/clockwrlock, pthread_mutex_clocklock/timedlock_monotonic_np/lock_timeout_np,
+pthread_mutexattr_gettype/setpshared/getpshared, pthread_condattr_getclock/setpshared/getpshared. Barriers and spinlocks are not wrapped: bionic's objects
+(32 and 40 bytes on LP64) are at least as large as glibc's, which are used in place. Test tests/native/pthread-entries.
+---
+ pthread_wrapper/libpthread.c | 103 +
+ 1 file changed, 103 insertions(+)
+
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -359,6 +359,50 @@
+ 	assert(rwlock);
+ 	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
+ 	return pthread_rwlock_wrlock(rwlock->glibc);
++}
++
++/* apklayer patch: the other rwlock entries unwrap the same way (glibc would write into bionic's struct). */
++
++int bionic_pthread_rwlock_tryrdlock(bionic_rwlock_t *rwlock)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_tryrdlock(rwlock->glibc);
++}
++
++int bionic_pthread_rwlock_trywrlock(bionic_rwlock_t *rwlock)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_trywrlock(rwlock->glibc);
++}
++
++int bionic_pthread_rwlock_timedrdlock(bionic_rwlock_t *rwlock, const struct timespec *abstime)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_timedrdlock(rwlock->glibc, abstime);
++}
++
++int bionic_pthread_rwlock_timedwrlock(bionic_rwlock_t *rwlock, const struct timespec *abstime)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_timedwrlock(rwlock->glibc, abstime);
++}
++
++int bionic_pthread_rwlock_clockrdlock(bionic_rwlock_t *rwlock, clockid_t clock, const struct timespec *abstime)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_clockrdlock(rwlock->glibc, clock, abstime);
++}
++
++int bionic_pthread_rwlock_clockwrlock(bionic_rwlock_t *rwlock, clockid_t clock, const struct timespec *abstime)
++{
++	assert(rwlock);
++	INIT_IF_NOT_READY(rwlock, default_rwlock_init);
++	return pthread_rwlock_clockwrlock(rwlock->glibc, clock, abstime);
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *
+@@ -615,6 +659,24 @@
+     return pthread_mutexattr_getprotocol(attr->glibc, protocol);
+ }
+ 
++int bionic_pthread_mutexattr_gettype(const bionic_mutexattr_t *attr, int *type)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_mutexattr_gettype(attr->glibc, type);
++}
++
++int bionic_pthread_mutexattr_setpshared(bionic_mutexattr_t *attr, int pshared)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_mutexattr_setpshared(attr->glibc, pshared);
++}
++
++int bionic_pthread_mutexattr_getpshared(const bionic_mutexattr_t *attr, int *pshared)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_mutexattr_getpshared(attr->glibc, pshared);
++}
++
+ int bionic_pthread_mutexattr_destroy(bionic_mutexattr_t *attr)
+ {
+ 	assert(attr);
+@@ -704,6 +766,29 @@
+ 	return pthread_mutex_timedlock(mutex->glibc, abstime);
+ }
+ 
++int bionic_pthread_mutex_clocklock(bionic_mutex_t *mutex, clockid_t clock, const struct timespec *abstime)
++{
++	assert(mutex);
++	INIT_IF_NOT_READY(mutex, default_pthread_mutex_init);
++	return pthread_mutex_clocklock(mutex->glibc, clock, abstime);
++}
++
++int bionic_pthread_mutex_timedlock_monotonic_np(bionic_mutex_t *mutex, const struct timespec *abstime)
++{
++	return bionic_pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, abstime);
++}
++
++/* relative timeout in milliseconds, as bionic's */
++int bionic_pthread_mutex_lock_timeout_np(bionic_mutex_t *mutex, unsigned ms)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	ts.tv_sec += ms / 1000;
++	ts.tv_nsec += (long)(ms % 1000) * 1000000;
++	if (ts.tv_nsec >= 1000000000) { ++ts.tv_sec; ts.tv_nsec -= 1000000000; }
++	return bionic_pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, &ts);
++}
++
+ int bionic_pthread_mutex_unlock(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+@@ -739,6 +824,24 @@
+ {
+ 	assert(attr && IS_MAPPED(attr));
+ 	return pthread_condattr_setclock(attr->glibc, clock_id);
++}
++
++int bionic_pthread_condattr_getclock(const bionic_condattr_t *attr, clockid_t *clock_id)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_condattr_getclock(attr->glibc, clock_id);
++}
++
++int bionic_pthread_condattr_setpshared(bionic_condattr_t *attr, int pshared)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_condattr_setpshared(attr->glibc, pshared);
++}
++
++int bionic_pthread_condattr_getpshared(const bionic_condattr_t *attr, int *pshared)
++{
++	assert(attr && IS_MAPPED(attr));
++	return pthread_condattr_getpshared(attr->glibc, pshared);
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *

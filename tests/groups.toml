@@ -574,6 +574,11 @@ setup = ["rm -f ${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root/vendor/etc/v
 alone = true
 run = ["python3 -u tests/vm/native-surface.py"]
 
+[nativeactivity]
+# android.app.NativeActivity (HostNativeActivity + libapklayer_nativeloader.so): a NDK library without native_app_glue, input through its InputQueue, finish()
+apps = ["hello-nativeactivity"]
+run = ["python3 -u tests/vm/nativeactivity.py"]
+
 [native-media]
 apps = ["hello-native-codec"]
 setup = ["rm -f ${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root/vendor/etc/vintf/manifest/apklayer-*.xml", "N=${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root; mkdir -p $N/vendor/etc $N/system/lib64 && cp -a --remove-destination bridge/native/android-root/system/lib64/extractors $N/system/lib64/ && cp --remove-destination bridge/native/android-root/vendor/etc/media_codecs.xml $N/vendor/etc/"]
