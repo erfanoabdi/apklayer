@@ -223,6 +223,11 @@ apps = ["hello-files"]
 needs = ["com.android.providers.media.module", "com.android.externalstorage"]
 run = ["APKLAYER_SANDBOX=1 tests/vm/volumes.py"]
 
+[ui]
+# `apklayer ui` for CI jobs (cli/ui.cpp, HubUi, HostUiAutomation): wait, uiautomator XML dump, tap/text/key/find/gone by selector, through the CLI only
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/ui.py"]
+
 [view]
 apps = ["hello-files", "hello-reader"]
 needs = ["com.android.externalstorage"]  # the linux-home documents provider

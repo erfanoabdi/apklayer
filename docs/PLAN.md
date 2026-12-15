@@ -12,6 +12,7 @@ Only what is still to do; done items are deleted. Only the lead edits this file.
 - An Android IME stays optional. No Recents in the mobile navigation bar.
 
 ## Bugs
+- `apklayer ui` (CHANGELOG 2026-12-15): run group `ui` on UTM and the x86 PC; then a Compose app (the dump's virtual nodes, a tap by text) and a WebView page; a dump of a large app (one binder reply carries it: check the size the userspace binder takes).
 - Issue #10 (Bilibili 9.23.0, arm64): the blkv SIGBUS (#9), the OAID `FORTIFY: fclose: null FILE*` abort and the icon-font InflateException (#7's
   converter fix, `kConverterAbi` 12) are fixed (CHANGELOG 2026-12-13); in a guest-mode run the home screen stays up for over two minutes. Seen, not
   blocking: ijkplayer's decoder thread logs a `MediaFormat.getInteger` NPE (a key missing from a format; find which and whether Android's

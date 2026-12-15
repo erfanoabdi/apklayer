@@ -175,7 +175,7 @@ final class HubDirectory extends Binder {
             return peer;
         }
     }
-    private static boolean sameUser(int pid) {
+    static boolean sameUser(int pid) {
         try { return Files.getAttribute(Path.of("/proc/" + pid), "unix:uid").equals(Files.getAttribute(Path.of("/proc/self"), "unix:uid")); }
         catch (IOException | UnsupportedOperationException gone) { return false; }
     }
@@ -290,6 +290,8 @@ final class HubDirectory extends Binder {
             } catch (IOException failure) { throw new IllegalStateException("Cannot launch service host " + name, failure); }
         }
     }
+    /** `apklayer ui` (the CLI, through servicetool dump: any length of answer, no rebuilt tool): HubUi. */
+    @Override protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) { HubUi.dump(this, Binder.getCallingPid(), out, args); }
     @Override protected boolean onTransact(int code, Parcel request, Parcel reply, int flags) throws RemoteException {
         try { return handle(code, request, reply, flags); }
         catch (RuntimeException failure) { System.out.println("[apklayer-hub] request " + code + " failed: " + failure); throw failure; }

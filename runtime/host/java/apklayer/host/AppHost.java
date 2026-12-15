@@ -320,6 +320,9 @@ public final class AppHost implements Runnable {
     private long runMs, loopStart;
     private static AppHost running;
 
+    /** The window process's input path (`apklayer ui`, HostUiAutomation); null before the app's window is set up. */
+    static HostInput input() { AppHost host = running; return host == null ? null : host.input; }
+
     /** An app's own Looper.loop() on the main thread waits here for its next message (ShadowHostMessageQueue.nativePollOnce): the run loop goes on inside it.
      * False before the run loop started (the caller waits as usual). The app's loop is never left (a crash guard calls it again), so the run ends here. */
     static boolean stepInAppLoop() {

@@ -37,7 +37,7 @@ meson setup b --prefix ~/apklayer-install -Dprebuilts=<prebuilts checkout>   # b
 ninja -C b                                   # tool, shell, converter, host HALs, native runtime, host classes, framework jars (instrumented once)
 meson install -C b --skip-subprojects        # the runtime into the prefix (bin/apklayer uses it)
 # no root step: binder is apklayer's own (docs/BINDER.md); the kernel's: sudo tools/host-setup/binder.sh, apklayer binder kernel
-bin/apklayer install app.apk | run <package|app.apk> | list | uninstall <package> | screenshot <package> <out.png> | stop
+bin/apklayer install app.apk | run <package|app.apk> | list | uninstall <package> | screenshot <package> <out.png> | ui <command> <package> (CI: docs/UI-AUTOMATION.md) | stop
 bin/apklayer instances | instance create|remove <id> | prop [set KEY VALUE | unset KEY] | info | clear-data | permissions [grant|revoke] | stop <package> | status
 bin/apklayer gpus | gpu set <id>|unset         # the host's GPUs; the instance runs on the chosen one (default: the desktop compositor's)
 ```

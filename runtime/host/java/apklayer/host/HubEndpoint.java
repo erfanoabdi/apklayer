@@ -127,6 +127,11 @@ final class HubEndpoint extends Binder {
         if (code == HubProtocol.ENDPOINT_STATUS) {
             request.enforceNoDataAvail(); reply.writeNoException(); reply.writeInt(ComponentHost.status()); return true;
         }
+        if (code == HubProtocol.ENDPOINT_UI) {  // on this binder thread: the command waits for the main thread itself (HostUiAutomation)
+            java.util.List<String> args = new java.util.ArrayList<>(); request.readStringList(args); request.enforceNoDataAvail();
+            String answer = HostUiAutomation.run(args);
+            reply.writeNoException(); reply.writeString(answer); return true;
+        }
         if (code == HubProtocol.ENDPOINT_END) {
             request.enforceNoDataAvail(); main.post(ComponentHost::endUnneeded); reply.writeNoException(); return true;
         }

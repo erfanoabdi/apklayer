@@ -57,7 +57,8 @@ final class HubProtocol {
             ENDPOINT_CALL_AUDIO = 13,  // {mode, AudioDeviceAttributes or null}: another app changed the instance's audio mode or communication device (HubCallAudio)
             ENDPOINT_VOLUME = 14,  // {VolumeInfo in its new state, old state}: a removable drive came or went (HubVolumes, ShadowHostStorageManager.changed)
             ENDPOINT_STATUS = 15,  // {} -> what keeps this process (HubTrim's bits); not a use of it (ShadowHostRealBinder)
-            ENDPOINT_END = 16;  // a component host bound only among unneeded processes: it ends (HubTrim)
+            ENDPOINT_END = 16,  // a component host bound only among unneeded processes: it ends (HubTrim)
+            ENDPOINT_UI = 17;  // {arguments} -> text: `apklayer ui` (HostUiAutomation) in the window process; the CLI reaches the hub through its dump (HubDirectory.dump)
     private HubProtocol() {}
     static <T> T call(IBinder target, String descriptor, int code, Consumer<Parcel> write, Function<Parcel, T> read) {
         Parcel request = Parcel.obtain(), reply = Parcel.obtain();

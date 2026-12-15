@@ -25,6 +25,7 @@
 #include "providers.h"
 #include "run.h"
 #include "spare.h"
+#include "ui.h"
 #include "unit.h"
 #include "version.h"
 #include "vkprobe.h"
@@ -56,6 +57,8 @@ int usage() {
           "  uninstall <package>    remove an app and its data\n"
           "  ime enable|disable <package>  let the app's input method be used (from the instance's next start)\n"
           "  screenshot <package|stack> <out.png>  PNG of the app's window as SurfaceFlinger composes it\n"
+          "  ui <command> <package> [arguments]  for CI and scripts: dump (uiautomator XML), find, tap, longtap, swipe, text, key, back, wait, gone\n"
+          "                         (apklayer ui: the selectors and arguments)\n"
           "  stop [package]         stop the instance's Android services (apps end with them), or one app\n"
           "  instances              id, running, binder ready, root of every instance\n"
           "  instance create|remove <id>  make an instance (with the kernel binder: prints the setup it still needs) or remove it with its data\n"
@@ -208,6 +211,7 @@ int main(int argc, char** argv) {
     if (cmd == "launcher" && n == 3) return launcherCommand(layout, args[1], args[2]);
     if (cmd == "ime" && n == 3) return inputMethod(layout, inst, args[1], args[2]);
     if (cmd == "screenshot" && n == 3) return screenshot(layout, inst, args[1], args[2]);
+    if (cmd == "ui") return uiCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "stop") { stopStack(layout, inst); return 0; }
     if (cmd == "stack-daemon") return runStackDaemon(layout, inst);
     // test harness: the services plus one tool in the foreground (ends with the tool); exec: one library under the environment
