@@ -14,14 +14,14 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 PKG = 'hello.input'
-ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dhello.backlog=1 -Dapklayer.runms=120000')
+ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dhello.backlog=1 -Dhello.many=12000 -Dapklayer.runms=120000')
 seen = []
 arrived = threading.Condition()
 
 
 def ui(*args, ok=True):
     r = subprocess.run(['bin/apklayer', 'ui', args[0], PKG, *args[1:]], env=ENV, capture_output=True, text=True, timeout=60)
-    print('$ apklayer ui %s -> %d %s%s' % (' '.join(args), r.returncode, r.stdout[:300].strip(), (' | ' + r.stderr.strip()) if r.stderr else ''), flush=True)
+    print('$ apklayer ui %s -> %d %s%s' % (' '.join(args), r.returncode, (r.stdout[:300].strip() if len(r.stdout) < 100000 else '(%d bytes)' % len(r.stdout)), (' | ' + r.stderr.strip()) if r.stderr else ''), flush=True)
     assert (r.returncode == 0) == ok, 'apklayer ui %s: exit %d (%s)' % (' '.join(args), r.returncode, r.stderr.strip())
     return r.stdout
 
@@ -90,6 +90,10 @@ try:
     assert r.returncode == 0 and png.read_bytes()[:4] == b'\x89PNG', 'apklayer screenshot: %s' % r.stderr
     other = subprocess.run(['bin/apklayer', '--instance', 'uiother', 'ui', 'dump', PKG], env=ENV, capture_output=True, text=True, timeout=60)
     assert other.returncode == 1, 'a second instance sees the first one\'s app (exit %d)' % other.returncode
+    # a dump larger than a binder reply (1 MB): 12000 rows, the answer comes whole through the dump fd
+    big = ui('dump')
+    assert len(big) > 1200000 and ET.fromstring(big).tag == 'hierarchy' and big.count('row 11999 ') == 1, 'large dump: %d bytes' % len(big)
+    print('large dump: %d bytes' % len(big), flush=True)
     assert app.poll() is None, 'the app ended'
     print('PASS apklayer ui: wait, dump (uiautomator XML), tap by selector and X Y, longtap, swipe, text, key Back, find, gone, failures; screenshot; --instance', flush=True)
 finally:

@@ -83,8 +83,7 @@ rather than shortening timeouts. One instance runs one job's apps: use a separat
 has no window in that instance exits 1 ("shows no window in instance ...").
 
 **Tested** (group `ui`, UTM and Parallels, test app `hello.input`): wait, dump, `dump -o`, tap by selector and by `X Y`, longtap, swipe, text,
-key, back, find, gone, failures and exit codes, screenshot, a second `--instance`. WebView (group `ui-webview`: the WebView node, tap X Y, text accepted; arrival of the text in the page is not checked). **Not tested yet**: Compose nodes, dumps of
-very large hierarchies, apps with several windows beyond the test app's.
+key, back, find, gone, failures and exit codes, screenshot, a second `--instance`. WebView (group `ui-webview`: the WebView node, tap X Y, text accepted; arrival of the text in the page is not checked). a dump of 12000 views (4.5 MB, larger than a binder reply) arrives whole. **Not tested yet**: Compose nodes, apps with several windows beyond the test app's.
 
 **What the dump covers**: every shown window of the app (activity, dialogs, popups), each view with uiautomator's attributes, and the nodes
 of views that draw their content themselves through their accessibility provider (Jetpack Compose: not tested yet). A WebView shows as one `android.webkit.WebView` node: the page's own elements are not in the dump (Chromium's accessibility tree is off), so tap and type by coordinates; a page's field takes focus only once the page has loaded (about 15 s after the window on the test VM), before that `ui text` fails with "no text field has focus". Password fields have no text.

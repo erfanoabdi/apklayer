@@ -167,6 +167,17 @@ public class Main extends Activity {
                 else System.out.println("[hello-input] other clip length=" + text.length());
             }
         });
+        int many = Integer.getInteger("hello.many", 0);
+        System.out.println("[hello-input] many=" + many);  // tests/vm/ui.py: a hierarchy whose dump is larger than a binder reply
+        if (many > 0) {  // all inside one small frame: every row is visible, so every row is in the dump
+            android.widget.FrameLayout rows = new android.widget.FrameLayout(this);
+            for (int i = 0; i < many; i++) {
+                android.widget.TextView row = new android.widget.TextView(this);
+                row.setText("row " + i + " of a long hierarchy for the ui dump");
+                rows.addView(row, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            }
+            layout.addView(rows, 0, new LinearLayout.LayoutParams(-1, (int) (20 * dp)));  // first: on screen
+        }
         setContentView(layout);
         field.requestFocus();
         if (System.getProperty("hello.ime") != null) ImeInsets.watch(this, System.getProperty("hello.ime"));
