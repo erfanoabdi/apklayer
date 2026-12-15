@@ -128,9 +128,13 @@ final class HubEndpoint extends Binder {
             request.enforceNoDataAvail(); reply.writeNoException(); reply.writeInt(ComponentHost.status()); return true;
         }
         if (code == HubProtocol.ENDPOINT_UI) {  // on this binder thread: the command waits for the main thread itself (HostUiAutomation)
-            java.util.List<String> args = new java.util.ArrayList<>(); request.readStringList(args); request.enforceNoDataAvail();
-            String answer = HostUiAutomation.run(args);
-            reply.writeNoException(); reply.writeString(answer); return true;
+            java.util.List<String> args = new java.util.ArrayList<>(); request.readStringList(args);
+            android.os.ParcelFileDescriptor fd = request.readFileDescriptor(); request.enforceNoDataAvail();
+            // the answer goes to the CLI's fd (the hub's dump), not into the reply: a large dump would pass the binder's ~1 MB per reply
+            try (java.io.OutputStream out = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(fd)) {
+                out.write(HostUiAutomation.run(args).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (java.io.IOException failure) { System.out.println("[apklayer] ui: cannot write the answer: " + failure); }
+            reply.writeNoException(); return true;
         }
         if (code == HubProtocol.ENDPOINT_END) {
             request.enforceNoDataAvail(); main.post(ComponentHost::endUnneeded); reply.writeNoException(); return true;

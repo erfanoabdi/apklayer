@@ -1,18 +1,25 @@
 package apklayer.host;
 
+import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import java.util.Arrays;
 import java.util.List;
 
 /**
  * `apklayer ui <command> <package> ...` in the hub: the CLI calls the hub's dump with {"ui", package, command, arguments...} (servicetool dump
- * apklayer.instance, cli/ui.cpp), the hub hands the command to the package's window process (ENDPOINT_UI, HostUiAutomation) and writes its
- * text answer. Same Linux user only, as RELAUNCH. A failure is one line starting "ERROR: " (the CLI's exit status).
+ * apklayer.instance, cli/ui.cpp), the hub hands the command and the dump's fd to the package's window process (ENDPOINT_UI, HostUiAutomation),
+ * which writes its text answer there itself: a dump of any size, no binder reply limit (about 1 MB). Same Linux user only, as RELAUNCH. A
+ * failure is one line starting "ERROR: " (the CLI's exit status), also for a bad argument the hub reads (Binder.doDump would print a stack).
  */
 final class HubUi {
     private HubUi() {}
 
-    static void dump(HubDirectory directory, int callerPid, PrintWriter out, String[] args) {
+    static void dump(HubDirectory directory, int callerPid, FileDescriptor fd, PrintWriter out, String[] args) {
+        try { run(directory, callerPid, fd, out, args); }
+        catch (RuntimeException failure) { out.println("ERROR: " + failure); }
+    }
+
+    private static void run(HubDirectory directory, int callerPid, FileDescriptor fd, PrintWriter out, String[] args) {
         if (!HubDirectory.sameUser(callerPid)) { out.println("ERROR: a caller of another user"); return; }
         if (args == null || args.length < 3 || !args[0].equals("ui")) { out.println("ERROR: usage: ui <package> <command> [arguments]"); return; }
         String name = args[1];
@@ -21,7 +28,7 @@ final class HubUi {
         if (target == null && command.get(0).equals("wait")) target = awaitWindow(directory, name, timeout(command));  // a CI job waits for its app's first screen
         if (target == null) { out.println("ERROR: " + name + " shows no window in this instance (apklayer run " + name + ")"); return; }
         try {
-            out.print(HubProtocol.<String>call(target.endpoint(), HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_UI, request -> request.writeStringList(command), reply -> reply.readString()));
+            HubProtocol.<Void>call(target.endpoint(), HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_UI, request -> { request.writeStringList(command); request.writeFileDescriptor(fd); }, reply -> null);
         } catch (RuntimeException failure) {
             out.println("ERROR: " + name + " did not answer: " + failure.getMessage());
         }
