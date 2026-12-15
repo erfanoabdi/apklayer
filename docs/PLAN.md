@@ -76,3 +76,4 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64, a trial (reopened by the owner, 2026-12-15; closed 2026-11-08): hello-arm32's JNI calls through an ARM32 JIT and Android's arm32 libc in the 64-bit JVM; no graphics yet.
+- Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).
