@@ -141,7 +141,7 @@ int main(int argc, char **argv)
     for (int fr = 0; fr < nseq; fr++) {
         /* the producer's buffer: every render node in turn until one allocates it */
         struct gbm_bo *bo = NULL;
-        for (int n = 128; n < 140 && !bo; n++) {
+        for (int n = getenv("SHARPEN_RENDER_NODE") ? atoi(getenv("SHARPEN_RENDER_NODE")) : 128; n < 140 && !bo; n++) {  /* SHARPEN_RENDER_NODE=129: start at that node (a two-GPU host) */
             if (!gbm) {
                 char path[32];
                 snprintf(path, sizeof path, "/dev/dri/renderD%d", n);
