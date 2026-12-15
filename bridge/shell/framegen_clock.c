@@ -112,7 +112,14 @@ double fgc_margin_us(struct fgwin *fg, double per)
      * Endfield on mp100 missed ~4 refreshes a second with the arrival margin alone). APKLAYER_FRAMEGEN_LATMARGIN=0: the arrivals alone */
     static int latm = -1;
     if (latm < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_LATMARGIN"); latm = !(e && !strcmp(e, "0")); }
-    if (latm && fg->lat_us > 0) tgt = fmax(tgt, fg->lat_us + 2.0 * fg->lat_dev + 500.0);
+    if (latm && fg->lat_us > 0) {
+        /* a picture is committed at the callback of the refresh before the one that shows it, so its draw has the margin less one refresh: the margin is the draw
+         * (submit to done) plus two deviations plus that refresh. Navi 14 and UHD 630 (glbench 30 fps on 60 Hz, 1920x1080, first picture 13-15 ms): 275 late pictures
+         * a 10 s with the draw alone and 0.6 of a frame as the cap, 70-77 with this (margin 38-42 ms, ~20 ms more latency); the cap yields to it up to three refreshes */
+        double lt = fg->lat_us + 2.0 * fg->lat_dev + 500.0 + per;
+        tgt = fmax(tgt, lt);
+        cap = fmax(cap, fmin(3.0 * per, lt));
+    }
     tgt = fmin(cap, tgt);
     fg->margin_s = fg->margin_s <= 0 ? tgt : fg->margin_s + (tgt - fg->margin_s) * (tgt > fg->margin_s ? 0.3 : 0.03);
     return fg->margin_s;
