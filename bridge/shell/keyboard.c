@@ -20,7 +20,13 @@ static int32_t keysym_to_android(xkb_keysym_t sym, int32_t *uni)
     if (ch >= 'a' && ch <= 'z') return 29 + (int32_t)(ch - 'a');
     if (ch >= 'A' && ch <= 'Z') return 29 + (int32_t)(ch - 'A');
     if (ch >= '0' && ch <= '9') return 7 + (int32_t)(ch - '0');
+    if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) return 131 + (int32_t)(sym - XKB_KEY_F1);  /* KEYCODE_F1..F12 */
     switch (sym) {
+    case XKB_KEY_Insert: return 124;
+    case XKB_KEY_Caps_Lock: return 115;
+    case XKB_KEY_Num_Lock: return 143;
+    case XKB_KEY_Scroll_Lock: return 116;
+    case XKB_KEY_Menu: return 82;
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: return 66;
     case XKB_KEY_BackSpace: return 67;
     case XKB_KEY_Tab: return 61;

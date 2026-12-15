@@ -41,7 +41,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Wheel and stylus on real hardware.
 - Non-Latin input: RTL cursor, bidi, layout hotkeys.
 - text-input-v3 on GNOME, KWin, Phosh.
-- F1-F12 have no Android keycode.
 - Mouse capture with a real mouse.
 
 ## Packaging

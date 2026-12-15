@@ -783,3 +783,8 @@ run = ["python3 -u tests/vm/gamepad.py"]
 # a software-drawn indeterminate ProgressBar draws its spinner and keeps turning (screenshot corner not plain, changes between shots)
 apps = ["hello-redraw"]
 run = ["python3 -u tests/vm/progressbar.py"]
+
+[fkeys]
+# F1-F12 arrive as KEYCODE_F1..F12 (keysym_to_android)
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/fkeys.py"]

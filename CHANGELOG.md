@@ -7,6 +7,9 @@
 
 # Changelog
 
+## 2026-12-16: F1-F12
+- keysym_to_android maps F1-F12 (KEYCODE_F1..F12 131-142), Insert, Caps/Num/Scroll Lock and Menu. New group `fkeys` (evdev keys through the shell's xkb: F1-F10 and F12 arrive; F11 stays the window's fullscreen key). UTM: PASS.
+
 ## 2026-12-15: ldar-only loop slowdown after 0304 is real placement, fixed by patch 0428
 - Bench: `Arm64LiteBench.DISABLED_StlrLazyLoops` (server `~/los24/frameworks/libs/binary_translation/.../lite_bench_tests.cc`, host x86 test, not UTM). Reproduced 3 of 3: ldar loop lazy off 0.26 ns, lazy on 0.53 ns.
 - Cause: after 0304 the loop head (behind the acquire check) needed a 25-31 byte pad to the 32 byte block; `AlignPad` allowed 24, so none. 0428 allows 31 (one line, `lite_translator.cc`; the pad runs once per entry). Result: ldar loop lazy on 0.26 / 0.30 ns; stlr 0.53, stlr+ldr 0.53, stlr+ldar 1.98, lazy-off loops unchanged.
