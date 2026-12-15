@@ -2,6 +2,7 @@ package apklayer.host;
 
 import android.content.res.AssetManager;
 import android.os.MessageQueue;
+import android.view.MotionEvent;
 import java.lang.ref.WeakReference;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -36,6 +37,38 @@ final class HostNativeActivity {
         @Implementation protected static long nativeInit(WeakReference<?> weakQueue, MessageQueue queue) throws Exception {
             return NativeQueueCarrier.call(queue, carrier -> NativeBinding.<Long>call(Class.forName("android.view.InputQueue"), "nativeInit",
                     new Class<?>[] {WeakReference.class, MessageQueue.class}, weakQueue, carrier));
+        }
+
+        /**
+         * The JNI reads the event's mNativePtr as an android::MotionEvent, but Robolectric's MotionEvent keeps its data in Java (the pointer is a registry id):
+         * a real native event is made from the Java one (the framework's own nativeInitialize), carried in a bare MotionEvent object for the JNI, then freed.
+         */
+        @Implementation protected static long nativeSendMotionEvent(long ptr, MotionEvent event) throws Exception {
+            int n = event.getPointerCount();
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[n];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[n];
+            for (int i = 0; i < n; i++) {
+                props[i] = new MotionEvent.PointerProperties();
+                coords[i] = new MotionEvent.PointerCoords();
+                event.getPointerProperties(i, props[i]);
+                event.getPointerCoords(i, coords[i]);
+            }
+            Class<?> motion = MotionEvent.class;
+            long nativeEvent = NativeBinding.<Long>call(motion, "nativeInitialize", new Class<?>[] {long.class, int.class, int.class, int.class, int.class, int.class,
+                    int.class, int.class, int.class, int.class, float.class, float.class, float.class, float.class, long.class, long.class, int.class,
+                    MotionEvent.PointerProperties[].class, MotionEvent.PointerCoords[].class},
+                    0L, event.getDeviceId(), event.getSource(), event.getDisplayId(), event.getAction(), event.getFlags(), event.getEdgeFlags(), event.getMetaState(),
+                    event.getButtonState(), event.getClassification(), 0f, 0f, event.getXPrecision(), event.getYPrecision(), event.getDownTime() * 1000000L,
+                    event.getEventTimeNanos(), n, props, coords);
+            try {
+                java.lang.reflect.Field unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+                unsafeField.setAccessible(true);
+                MotionEvent carrier = (MotionEvent) ((sun.misc.Unsafe) unsafeField.get(null)).allocateInstance(motion);
+                org.robolectric.util.ReflectionHelpers.setField(carrier, "mNativePtr", nativeEvent);
+                return NativeBinding.<Long>call(Class.forName("android.view.InputQueue"), "nativeSendMotionEvent", new Class<?>[] {long.class, MotionEvent.class}, ptr, carrier);
+            } finally {
+                NativeBinding.<Void>call(motion, "nativeDispose", new Class<?>[] {long.class}, nativeEvent);
+            }
         }
     }
 }

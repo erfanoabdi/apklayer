@@ -90,7 +90,16 @@ final class HostInput {
         this.main = main;
         this.uiAutomation = uiAutomation;
         this.onConfigure = onConfigure;
-        this.motion = new HostMotionBatch(main, e -> uiAutomation.injectInputEvent(e, true), HostWindows::dispatchHover);
+        this.motion = new HostMotionBatch(main, this::deliverMotion, HostWindows::dispatchHover);
+    }
+
+    /** Motion into the app: a window whose activity takes an InputQueue (NativeActivity) gets it through its ViewRootImpl's pipeline, whose native stage feeds that queue; UiAutomation goes to the views. */
+    private void deliverMotion(InputEvent event) {
+        List<View> views = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+        View root = HostWindows.topWindow(views, -1, -1);
+        android.view.ViewRootImpl impl = root == null ? null : root.getViewRootImpl();
+        if (impl != null && org.robolectric.util.ReflectionHelpers.getField(impl, "mInputQueue") != null) impl.dispatchInputEvent(event);
+        else uiAutomation.injectInputEvent(event, true);
     }
 
     /** Pointer moves batched per frame; everything for the app goes through it or after its flush, in order. */
