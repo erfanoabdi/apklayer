@@ -60,6 +60,17 @@ final class HubUsb {
     /** udev's usb events (`udevadm monitor`, as HostBattery's): the device list again, broadcasts for what came and went. */
     void watch() {
         attached = HostUsb.devices();  // the devices present at start: no events, as after a device's boot
+        // the kernel's uevents on a netlink socket of the hub's own; udevadm's udev group is dropped by libudev in the sandbox's user namespace
+        // (the sender, root of the host, is an unmapped uid there) and the sandboxed hub got no attach events
+        HostNetlink uevents = HostNetlink.open(HostNetlink.KOBJECT_UEVENT, HostNetlink.UEVENT_KERNEL);
+        if (uevents != null) {
+            Thread kernel = new Thread(() -> {
+                for (String event; (event = uevents.next()) != null; ) if (event.isEmpty() || event.contains("SUBSYSTEM=usb")) changed();
+            }, "hub-usb");
+            kernel.setDaemon(true);
+            kernel.start();
+            return;
+        }
         try {
             Process monitor = new ProcessBuilder(HostProcess.dying("udevadm", "monitor", "--udev", "--subsystem-match=usb")).redirectErrorStream(true).start();
             Thread thread = new Thread(() -> {
