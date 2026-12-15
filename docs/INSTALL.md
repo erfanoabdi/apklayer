@@ -244,10 +244,13 @@ The instance presents a certified Pixel 6 Pro (a long-certified stable build) so
 (`bridge/native/apklayer.prop`: the device identity and the pinned `apklayer.build.fingerprint`; only the identity, not the chipset — ro.hardware, the
 CPU ABIs and the Android version stay the host's, and the density stays the desktop's 160). Play services' own processes (the check-in
 `com.google.android.gms` and DroidGuard `com.google.android.gms.unstable`) also carry the certified identity through `apklayer.gms.*`, so Play Integrity
-and the check-in hold even when the global identity is changed for app compatibility. The first time, Play Protect may still say "device not certified": its certification is an allowlist of the instance's Google Services Framework
-(GSF) android ID. Register it once, signed in with the instance's Google account, at <https://www.google.com/android/uncertified/> (the ID is the
-`android_id` in `com.google.android.gms`'s `app/shared_prefs/Checkin.xml`), then restart the instance. Because that ID is kept in the app's data, which
-persists on disk, one registration lasts: the device stays certified across restarts, with no need to register again.
+and the check-in hold even when the global identity is changed for app compatibility. Play Protect certification is an allowlist of the instance's Google Services Framework (GSF) android ID, and Google pins the verdict to the ID at its
+**first** check-in: an instance that first checked in before the Pixel identity was set (as the old "Linux desktop") is flagged uncertified, and setting
+the fingerprint afterwards does not clear the flag. The clean fix is a fresh ID, as a new GApps setup has: with the certified identity in place, clear Play
+services' data so the next check-in registers a new ID against the Pixel from the start — `apklayer clear-data com.google.android.gms com.android.vending
+com.google.android.gsf`, then restart and re-add the Google account (the clear signs it out). It then certifies without any manual step, and stays
+certified across restarts (the new ID persists in the app's data). As a fallback, register the ID (the `android_id` in `com.google.android.gms`'s
+`app/shared_prefs/Checkin.xml`) once at <https://www.google.com/android/uncertified/>, signed in with the instance's account.
 `apklayer prop set apklayer.gms.fingerprint ""` turns it off. For the Play Integrity *device* verdict a fresh Pixel Beta fingerprint can work better:
 `tools/gms-fingerprint.sh` prints a current one as `apklayer prop set` lines (restart the instance afterwards), but Google marks beta builds uncertified
 for Play Protect, so the stable default is what keeps "device certified".
