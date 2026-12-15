@@ -77,8 +77,21 @@ try:
     ui('gone', 'timeout=500', 'text=No such button')
     ui('wait', 'timeout=500', 'text=No such button', ok=False)
     ui('tap', 'colour=red', ok=False)  # a bad selector key
+    # by coordinates: the field's centre from the dump, the same adb-style commands (tap X Y, longtap, swipe), a screenshot, another instance
+    import re
+    x1, y1, x2, y2 = map(int, re.findall(r'\d+', fields[0].get('bounds')))
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    ui('tap', str(cx), str(cy))
+    ui('longtap', str(cx), str(cy))
+    assert logged('[hello-input] long press'), 'longtap X Y did not reach the field'
+    ui('swipe', str(cx), str(cy), str(cx), str(max(y1 - 100, 1)), '200')
+    png = Path(instance.OUT) / 'ui-shot.png'
+    r = subprocess.run(['bin/apklayer', 'screenshot', PKG, str(png)], env=ENV, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and png.read_bytes()[:4] == b'\x89PNG', 'apklayer screenshot: %s' % r.stderr
+    other = subprocess.run(['bin/apklayer', '--instance', 'uiother', 'ui', 'dump', PKG], env=ENV, capture_output=True, text=True, timeout=60)
+    assert other.returncode == 1, 'a second instance sees the first one\'s app (exit %d)' % other.returncode
     assert app.poll() is None, 'the app ended'
-    print('PASS apklayer ui: wait, dump (uiautomator XML), tap by selector, text, key Back, find, gone, failures', flush=True)
+    print('PASS apklayer ui: wait, dump (uiautomator XML), tap by selector and X Y, longtap, swipe, text, key Back, find, gone, failures; screenshot; --instance', flush=True)
 finally:
     subprocess.run(['bin/apklayer', 'stop', PKG], env=ENV, capture_output=True)
     instance.stop()
