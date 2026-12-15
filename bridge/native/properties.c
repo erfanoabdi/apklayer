@@ -149,10 +149,55 @@ static void index_catch_up(struct prop_area *a, uint32_t n)
     pthread_mutex_unlock(&index_lock);
 }
 
+/* This process's own values over the store's (apklayer_property_override): a process that presents another device than the instance (Play services'
+ * DroidGuard, runtime/host HostGmsIdentity). Records outside the shared area, only appended (a name's record keeps its address), read like the area's. */
+#define OVERLAY_MAX 48
+static struct prop_info overlay[OVERLAY_MAX];
+static _Atomic uint32_t overlay_count;
+static pthread_mutex_t overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct prop_info *overlay_find(const char *name)
+{
+    for (uint32_t i = 0, n = atomic_load_explicit(&overlay_count, memory_order_acquire); i < n; i++)
+        if (!strcmp(overlay[i].name, name)) return &overlay[i];
+    return NULL;
+}
+
+/* Sets name to value for this process only (other processes and the store keep theirs); 0, or -1 when it does not fit. */
+int apklayer_property_override(const char *name, const char *value)
+{
+    size_t nlen = name ? strlen(name) : 0, vlen = value ? strlen(value) : 0;
+    if (nlen == 0 || nlen >= PROP_NAME_MAX || vlen >= PROP_VALUE_MAX) return -1;
+    pthread_mutex_lock(&overlay_lock);
+    struct prop_info *pi = (struct prop_info *)overlay_find(name);
+    int r = 0;
+    if (pi) {
+        uint32_t s = atomic_load(&pi->serial);
+        atomic_store(&pi->serial, s | 1);
+        memset(pi->value, 0, sizeof pi->value);
+        memcpy(pi->value, value, vlen);
+        atomic_store(&pi->serial, (((uint32_t)vlen << 24) | (((s & 0xffffff) + 2) & 0xffffff)) & ~1u);
+    } else if (atomic_load(&overlay_count) >= OVERLAY_MAX) {
+        r = -1;
+    } else {
+        pi = &overlay[atomic_load(&overlay_count)];
+        memcpy(pi->name, name, nlen + 1);
+        memcpy(pi->value, value, vlen + 1);
+        atomic_store(&pi->serial, (uint32_t)vlen << 24);
+        atomic_fetch_add_explicit(&overlay_count, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&overlay_lock);
+    return r;
+}
+
 const struct prop_info *__system_property_find(const char *name)
 {
     struct prop_area *a = open_area();
     if (!a || !name) return NULL;
+    if (atomic_load_explicit(&overlay_count, memory_order_relaxed)) {
+        const struct prop_info *own = overlay_find(name);
+        if (own) return own;
+    }
     uint32_t h = name_hash(name), n = atomic_load(&a->count);
     if (atomic_load_explicit(&index_area, memory_order_acquire) == a) {
         const struct prop_info *pi = index_lookup(a, name, h);
@@ -209,14 +254,19 @@ int __system_property_set_filename(const char *f) { setenv("APKLAYER_PROPERTIES"
 const struct prop_info *__system_property_find_nth(unsigned n)
 {
     struct prop_area *a = open_area();
-    return a && n < atomic_load(&a->count) ? &a->records[n] : NULL;
+    if (!a || n >= atomic_load(&a->count)) return NULL;
+    const struct prop_info *own = atomic_load(&overlay_count) ? overlay_find(a->records[n].name) : NULL;
+    return own ? own : &a->records[n];
 }
 
 int __system_property_foreach(void (*fn)(const struct prop_info *, void *), void *cookie)
 {
     struct prop_area *a = open_area();
     if (!a) return -1;
-    for (uint32_t i = 0, n = atomic_load(&a->count); i < n; i++) fn(&a->records[i], cookie);
+    for (uint32_t i = 0, n = atomic_load(&a->count); i < n; i++) {
+        const struct prop_info *own = atomic_load(&overlay_count) ? overlay_find(a->records[i].name) : NULL;
+        fn(own ? own : &a->records[i], cookie);
+    }
     return 0;
 }
 

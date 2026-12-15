@@ -44,6 +44,12 @@ public class ShadowHostSystemProperties extends ShadowSystemProperties {
         if (store("native_set", STRING_STRING, key, value) == MISSING) ShadowSystemProperties.native_set(key, value);
     }
 
+    /** The store's answer as the natives give it, past this process's Java overlay; null before the natives are registered. */
+    static String fromStore(String key) {
+        Object value = store("native_get", STRING_STRING, key, "");
+        return value != MISSING ? (String) value : null;
+    }
+
     private static final Class<?>[] STRING_STRING = {String.class, String.class}, STRING_INT = {String.class, int.class},
             STRING_LONG = {String.class, long.class}, STRING_BOOLEAN = {String.class, boolean.class};
 

@@ -13,7 +13,7 @@ import org.robolectric.util.ReflectionHelpers;
  *
  * <p>The values are properties of the instance (bridge/native/apklayer.prop; `apklayer prop set apklayer.gms.fingerprint ...` for another one,
  * `apklayer prop set apklayer.gms.fingerprint ""` turns it off). Pixel Beta fingerprints stop being accepted some weeks after their release:
- * tools/gms-fingerprint.sh reads the current one. Natives of that process still read the store's values (one store per instance).
+ * tools/gms-fingerprint.sh reads the current one. The process's natives see the same values (bridge/native/properties.c's per-process overlay).
  */
 final class HostGmsIdentity {
     private HostGmsIdentity() {}
@@ -49,8 +49,13 @@ final class HostGmsIdentity {
         set(Build.class, "IS_USER", "user".equals(f[6]));
         set(Build.class, "IS_USERDEBUG", "userdebug".equals(f[6]));
         set(Build.class, "IS_ENG", "eng".equals(f[6]));
+        // the process's natives (DroidGuard's own code reads ro.* through __system_property_*) and SystemProperties: properties.c's overlay;
+        // the Java overlay answers too, should the native runtime be missing
+        int nativeSet = 0;
+        for (Map.Entry<String, String> e : props.entrySet()) if (NativeLoader.ownProperty(e.getKey(), e.getValue())) nativeSet++;
         ShadowHostSystemProperties.overlay = Map.copyOf(props);
-        System.out.println("[apklayer] gms identity: " + fingerprint);
+        System.out.println("[apklayer] gms identity: " + fingerprint + " (" + nativeSet + "/" + props.size() + " for natives; native ro.build.fingerprint="
+                + ShadowHostSystemProperties.fromStore("ro.build.fingerprint") + ")");
     }
 
     private static void build(Map<String, String> props, String field, String value, String... keys) {

@@ -43,3 +43,17 @@ void Java_apklayer_host_NativeLoader_setProcessName(JNIEnv *env, jclass cls, jst
     apklayer_set_process_name(s);
     (*env)->ReleaseStringUTFChars(env, name, s);
 }
+
+int apklayer_property_override(const char *name, const char *value);  /* properties.c */
+
+/* NativeLoader.overrideProperty: this process's own value of a property (HostGmsIdentity), for natives and SystemProperties alike; false when it does not fit */
+jboolean Java_apklayer_host_NativeLoader_overrideProperty(JNIEnv *env, jclass cls, jstring name, jstring value)
+{
+    (void)cls;
+    const char *n = (*env)->GetStringUTFChars(env, name, NULL);
+    const char *v = n ? (*env)->GetStringUTFChars(env, value, NULL) : NULL;
+    int r = n && v ? apklayer_property_override(n, v) : -1;
+    if (v) (*env)->ReleaseStringUTFChars(env, value, v);
+    if (n) (*env)->ReleaseStringUTFChars(env, name, n);
+    return r == 0;
+}

@@ -68,6 +68,13 @@ public final class NativeLoader {
     /** mprotect of a direct buffer's pages (SharedMemory.map): 0 or the errno. */
     static native int mprotect(java.nio.ByteBuffer buffer, int prot);
 
+    private static native boolean overrideProperty(String name, String value);
+
+    /** This process's own value of a property, over the instance's store (properties.c): native readers and SystemProperties see it, other processes do not. */
+    static boolean ownProperty(String name, String value) {
+        try { return overrideProperty(name, value); } catch (LinkageError noShim) { return false; }
+    }
+
     /** The process's command line and name as Android's Process.setArgV0 sets them (native code reads /proc/self/cmdline). */
     static void nameProcess(String name) {
         try { setProcessName(name); } catch (LinkageError noShim) { /* no native runtime in this process */ }
