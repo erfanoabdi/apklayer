@@ -46,8 +46,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Packaging
 - Double-click of .apk/.apks/.xapk in GNOME Files and Dolphin.
 - Flatpak launcher portal dialog.
-- Flatpak openjdk25 extension and 26.08 runtime install.
-- Deb install through PackageKit and pkexec.
+- Deb through PackageKit/pkexec: only with a polkit agent in a desktop session (headless gives "Failed to obtain authentication").
 - NVIDIA sandbox broker on a real NVIDIA box.
 - Release-candidate deb with the sandbox on for a day.
 - JDK 25 on the phones: speed not measured.
