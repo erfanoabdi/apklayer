@@ -1,0 +1,70 @@
+/* JNI beyond hello-arm32: argument passing, strings, arrays, the V and A call forms, fields, exceptions, locks, C++-style atomics. */
+#include <jni.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define J(r, n) JNIEXPORT r JNICALL Java_hello_arm32_More_##n
+J(jdouble, mix)(JNIEnv *e, jclass c, jint a, jlong b, jfloat f, jdouble d, jbyte y, jshort s, jchar h, jboolean z, jlong l, jfloat g, jdouble k, jdouble m, jdouble n, jdouble o, jdouble p, jdouble q, jdouble r)
+{ (void)e; (void)c; return a + (double)b + f * 2 + d * 3 + y * 5 + s * 7 + h * 11 + z * 13 + (double)l * 17 + g * 19 + k * 23 + m * 29 + n * 31 + o * 37 + p * 41 + q * 43 + r * 47; }
+J(jfloat, half)(JNIEnv *e, jclass c, jfloat f) { (void)e; (void)c; return f / 2; }
+J(jlong, flip)(JNIEnv *e, jclass c, jlong v) { (void)e; (void)c; return ~v; }
+J(jbyte, b)(JNIEnv *e, jclass c, jbyte v) { (void)e; (void)c; return (jbyte)(v - 1); }
+J(jstring, text)(JNIEnv *e, jclass c, jstring s)
+{
+    (void)c;
+    const char *u = (*e)->GetStringUTFChars(e, s, NULL);
+    char out[200];
+    snprintf(out, sizeof out, "<%s|%d|%.3f|%lld>", u, (int)(*e)->GetStringLength(e, s), 1.5, 1234567890123ll);
+    (*e)->ReleaseStringUTFChars(e, s, u);
+    return (*e)->NewStringUTF(e, out);
+}
+J(jlong, sum)(JNIEnv *e, jclass c, jintArray a, jdoubleArray d)
+{
+    (void)c;
+    jint n = (*e)->GetArrayLength(e, a), *p = (*e)->GetIntArrayElements(e, a, NULL);
+    jlong r = 0;
+    for (jint i = 0; i < n; i++) { r += p[i]; p[i] = -p[i]; }
+    (*e)->ReleaseIntArrayElements(e, a, p, 0);
+    jdouble two[2];
+    (*e)->GetDoubleArrayRegion(e, d, 1, 2, two);
+    two[0] += 1; two[1] += 2;
+    (*e)->SetDoubleArrayRegion(e, d, 1, 2, two);
+    return r;
+}
+static jlong viaV(JNIEnv *e, jobject o, jmethodID m, ...) { va_list v; va_start(v, m); jlong r = (*e)->CallLongMethodV(e, o, m, v); va_end(v); return r; }
+J(jstring, calls)(JNIEnv *e, jclass c, jobject o)
+{
+    jmethodID m = (*e)->GetMethodID(e, c, "all", "(IJFDZLjava/lang/String;D)J"), k = (*e)->GetMethodID(e, c, "<init>", "(I)V");
+    jstring s = (*e)->NewStringUTF(e, "four");
+    jlong a = (*e)->CallLongMethod(e, o, m, 1, 20000000000ll, 2.5f, 3.5, JNI_TRUE, s, 8.0), b = viaV(e, o, m, 1, 20000000000ll, 2.5f, 3.5, JNI_TRUE, s, 8.0);
+    jvalue v[7] = {{.i = 1}, {.j = 20000000000ll}, {.f = 2.5f}, {.d = 3.5}, {.z = 1}, {.l = s}, {.d = 8.0}};
+    jlong d = (*e)->CallLongMethodA(e, o, m, v);
+    jobject n = (*e)->NewObject(e, c, k, 77);
+    jfieldID f = (*e)->GetFieldID(e, c, "value", "I"), g = (*e)->GetFieldID(e, c, "wide", "D");
+    (*e)->SetDoubleField(e, n, g, 6.25);
+    char out[200];
+    snprintf(out, sizeof out, "%lld %lld %lld %d %.2f", (long long)a, (long long)b, (long long)d, (int)(*e)->GetIntField(e, n, f), (*e)->GetDoubleField(e, n, g));
+    return (*e)->NewStringUTF(e, out);
+}
+J(jint, caught)(JNIEnv *e, jclass c)
+{
+    jmethodID m = (*e)->GetStaticMethodID(e, c, "throwing", "()V");
+    (*e)->CallStaticVoidMethod(e, c, m);
+    if (!(*e)->ExceptionCheck(e)) return 0;
+    (*e)->ExceptionClear(e);
+    return (*e)->ThrowNew(e, (*e)->FindClass(e, "java/lang/IllegalStateException"), "from arm32") == 0;
+}
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static int plain; static atomic_int atom; static _Atomic long long atom64;
+static void *adder(void *a) { for (int i = 0; i < 20000; i++) { pthread_mutex_lock(&mutex); plain++; pthread_mutex_unlock(&mutex); atom++; atom64 += 3; void *p = malloc((size_t)(i % 500) + 1); memset(p, i, (size_t)(i % 500) + 1); free(p); } return a; }
+J(jlong, threads)(JNIEnv *e, jclass c)
+{
+    (void)e; (void)c;
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, adder, NULL)) return -1;
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    return plain + atom + atom64;
+}

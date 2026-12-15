@@ -1,0 +1,198 @@
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 2d76358..4ba2fea 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -188,7 +188,9 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+         }
+     }
+ 
+-    fmt::print(stderr, "Unhandled {} at rip {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_RIP);
++    // apklayer patch: said only when no other handler follows (the JVM's null checks and safepoints are SIGSEGVs)
++    if ((sig == SIGSEGV ? sig_handler->old_sa_segv : sig_handler->old_sa_bus).sa_handler == SIG_DFL)
++        fmt::print(stderr, "Unhandled {} at rip {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_RIP);
+ 
+ #elif defined(MCL_ARCHITECTURE_ARM64)
+ 
+diff --git a/src/dynarmic/frontend/A32/decoder/thumb32.inc b/src/dynarmic/frontend/A32/decoder/thumb32.inc
+index ecc7a65..e3e81a5 100644
+--- a/src/dynarmic/frontend/A32/decoder/thumb32.inc
++++ b/src/dynarmic/frontend/A32/decoder/thumb32.inc
+@@ -21,6 +21,18 @@ INST(thumb32_LDRD_imm_1,     "LDRD (imm)",               "11101000U111nnnnttttss
+ INST(thumb32_LDRD_imm_2,     "LDRD (imm)",               "11101001U1W1nnnnttttssssiiiiiiii")
+ INST(thumb32_STL,            "STL",                      "111010001100nnnntttt111110101111") // v8
+ INST(thumb32_LDA,            "LDA",                      "111010001101nnnntttt111110101111") // v8
++INST(thumb32_LDAB,           "LDAB",                     "111010001101nnnntttt111110001111") // v8
++INST(thumb32_LDAH,           "LDAH",                     "111010001101nnnntttt111110011111") // v8
++INST(thumb32_LDAEXB,         "LDAEXB",                   "111010001101nnnntttt111111001111") // v8
++INST(thumb32_LDAEXH,         "LDAEXH",                   "111010001101nnnntttt111111011111") // v8
++INST(thumb32_LDAEX,          "LDAEX",                    "111010001101nnnntttt111111101111") // v8
++INST(thumb32_LDAEXD,         "LDAEXD",                   "111010001101nnnnttttuuuu11111111") // v8
++INST(thumb32_STLB,           "STLB",                     "111010001100nnnntttt111110001111") // v8
++INST(thumb32_STLH,           "STLH",                     "111010001100nnnntttt111110011111") // v8
++INST(thumb32_STLEXB,         "STLEXB",                   "111010001100nnnntttt11111100dddd") // v8
++INST(thumb32_STLEXH,         "STLEXH",                   "111010001100nnnntttt11111101dddd") // v8
++INST(thumb32_STLEX,          "STLEX",                    "111010001100nnnntttt11111110dddd") // v8
++INST(thumb32_STLEXD,         "STLEXD",                   "111010001100nnnnttttuuuu1111dddd") // v8
+ INST(thumb32_STREXB,         "STREXB",                   "111010001100nnnntttt11110100dddd")
+ INST(thumb32_STREXH,         "STREXH",                   "111010001100nnnntttt11110101dddd")
+ INST(thumb32_STREXD,         "STREXD",                   "111010001100nnnnttttuuuu0111dddd")
+@@ -250,6 +262,8 @@ INST(thumb32_REV16,          "REV16",                    "111110101001nnnn1111dd
+ INST(thumb32_RBIT,           "RBIT",                     "111110101001nnnn1111dddd1010mmmm")
+ INST(thumb32_REVSH,          "REVSH",                    "111110101001nnnn1111dddd1011mmmm")
+ INST(thumb32_SEL,            "SEL",                      "111110101010nnnn1111dddd1000mmmm")
++INST(thumb32_CRC32,          "CRC32",                    "111110101100nnnn1111dddd10zzmmmm") // v8
++INST(thumb32_CRC32C,         "CRC32C",                   "111110101101nnnn1111dddd10zzmmmm") // v8
+ INST(thumb32_CLZ,            "CLZ",                      "111110101011nnnn1111dddd1000mmmm")
+ 
+ // Multiply, Multiply Accumulate, and Absolute Difference
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_crc32.cpp b/src/dynarmic/frontend/A32/translate/impl/a32_crc32.cpp
+index 8ee5441..ea3ce92 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_crc32.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_crc32.cpp
+@@ -92,4 +92,13 @@ bool TranslatorVisitor::arm_CRC32C(Cond cond, Imm<2> sz, Reg n, Reg d, Reg m) {
+     return CRC32Variant(*this, cond, sz, n, d, m, CRCType::Castagnoli);
+ }
+ 
++// apklayer patch: the Thumb encodings (bionic's allocator uses them)
++bool TranslatorVisitor::thumb32_CRC32(Reg n, Reg d, Imm<2> sz, Reg m) {
++    return CRC32Variant(*this, Cond::AL, sz, n, d, m, CRCType::ISO);
++}
++
++bool TranslatorVisitor::thumb32_CRC32C(Reg n, Reg d, Imm<2> sz, Reg m) {
++    return CRC32Variant(*this, Cond::AL, sz, n, d, m, CRCType::Castagnoli);
++}
++
+ }  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+index 86d2da4..71bb488 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
++++ b/src/dynarmic/frontend/A32/translate/impl/a32_translate_impl.h
+@@ -495,6 +495,20 @@ struct TranslatorVisitor final {
+     bool thumb32_STMDB(bool W, Reg n, Imm<15> reg_list);
+ 
+     // thumb32 load/store dual, load/store exclusive, table branch instructions
++    bool thumb32_CRC32(Reg n, Reg d, Imm<2> sz, Reg m);
++    bool thumb32_CRC32C(Reg n, Reg d, Imm<2> sz, Reg m);
++    bool thumb32_LDAB(Reg n, Reg t);
++    bool thumb32_LDAH(Reg n, Reg t);
++    bool thumb32_LDAEXB(Reg n, Reg t);
++    bool thumb32_LDAEXH(Reg n, Reg t);
++    bool thumb32_LDAEX(Reg n, Reg t);
++    bool thumb32_STLB(Reg n, Reg t);
++    bool thumb32_STLH(Reg n, Reg t);
++    bool thumb32_LDAEXD(Reg n, Reg t, Reg t2);
++    bool thumb32_STLEXB(Reg n, Reg t, Reg d);
++    bool thumb32_STLEXH(Reg n, Reg t, Reg d);
++    bool thumb32_STLEX(Reg n, Reg t, Reg d);
++    bool thumb32_STLEXD(Reg n, Reg t, Reg t2, Reg d);
+     bool thumb32_LDA(Reg n, Reg t);
+     bool thumb32_LDRD_imm_1(bool U, Reg n, Reg t, Reg t2, Imm<8> imm8);
+     bool thumb32_LDRD_imm_2(bool U, bool W, Reg n, Reg t, Reg t2, Imm<8> imm8);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp
+index 17d4285..539e7ea 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp
+@@ -289,4 +289,103 @@ bool TranslatorVisitor::thumb32_TBH(Reg n, Reg m) {
+     return TableBranch(*this, n, m, true);
+ }
+ 
++// apklayer patch: the rest of v8's load-acquire/store-release in Thumb (bionic is built for armv8-a)
++bool TranslatorVisitor::thumb32_LDAB(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(t, ir.ZeroExtendToWord(ir.ReadMemory8(ir.GetRegister(n), IR::AccType::ORDERED)));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLB(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.WriteMemory8(ir.GetRegister(n), ir.LeastSignificantByte(ir.GetRegister(t)), IR::AccType::ORDERED);
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_LDAEXB(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(t, ir.ZeroExtendToWord(ir.ExclusiveReadMemory8(ir.GetRegister(n), IR::AccType::ORDERED)));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLEXB(Reg n, Reg t, Reg d) {
++    if (d == Reg::PC || d == n || d == t || t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(d, ir.ExclusiveWriteMemory8(ir.GetRegister(n), ir.LeastSignificantByte(ir.GetRegister(t)), IR::AccType::ORDERED));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_LDAH(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(t, ir.ZeroExtendToWord(ir.ReadMemory16(ir.GetRegister(n), IR::AccType::ORDERED)));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLH(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.WriteMemory16(ir.GetRegister(n), ir.LeastSignificantHalf(ir.GetRegister(t)), IR::AccType::ORDERED);
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_LDAEXH(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(t, ir.ZeroExtendToWord(ir.ExclusiveReadMemory16(ir.GetRegister(n), IR::AccType::ORDERED)));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLEXH(Reg n, Reg t, Reg d) {
++    if (d == Reg::PC || d == n || d == t || t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(d, ir.ExclusiveWriteMemory16(ir.GetRegister(n), ir.LeastSignificantHalf(ir.GetRegister(t)), IR::AccType::ORDERED));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_LDAEX(Reg n, Reg t) {
++    if (t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(t, ir.ExclusiveReadMemory32(ir.GetRegister(n), IR::AccType::ORDERED));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLEX(Reg n, Reg t, Reg d) {
++    if (d == Reg::PC || d == n || d == t || t == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(d, ir.ExclusiveWriteMemory32(ir.GetRegister(n), ir.GetRegister(t), IR::AccType::ORDERED));
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_LDAEXD(Reg n, Reg t, Reg t2) {
++    if (t == Reg::PC || t2 == Reg::PC || t == t2 || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    const auto [lo, hi] = ir.ExclusiveReadMemory64(ir.GetRegister(n), IR::AccType::ORDERED);
++    ir.SetRegister(t, lo);
++    ir.SetRegister(t2, hi);
++    return true;
++}
++
++bool TranslatorVisitor::thumb32_STLEXD(Reg n, Reg t, Reg t2, Reg d) {
++    if (d == Reg::PC || d == n || d == t || d == t2 || t == Reg::PC || t2 == Reg::PC || n == Reg::PC) {
++        return UnpredictableInstruction();
++    }
++    ir.SetRegister(d, ir.ExclusiveWriteMemory64(ir.GetRegister(n), ir.GetRegister(t), ir.GetRegister(t2), IR::AccType::ORDERED));
++    return true;
++}
++
+ }  // namespace Dynarmic::A32
