@@ -53,6 +53,8 @@ int uiCommand(const Layout& l, const Instance& inst, std::vector<std::string> ar
     call.env = ne.env;
     int status = 0;
     std::string answer = runCapture(call, &status);
+    // btload's own first line (it prints the library it loaded before the tool's output) is not part of the answer
+    if (answer.rfind("LOADED ", 0) == 0) answer.erase(0, answer.find('\n') == std::string::npos ? answer.size() : answer.find('\n') + 1);
     // an answer's failure is its line "ERROR: <reason>" (HubUi, HostUiAutomation)
     size_t error = answer.rfind("ERROR: ", 0) == 0 ? 0 : answer.find("\nERROR: ");
     if (error != std::string::npos) {

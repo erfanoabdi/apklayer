@@ -38,8 +38,9 @@ def tar_to(tar_args, remote_command, names=None, attempts=5):
     for attempt in range(attempts):
         tar = subprocess.Popen(['tar', '-c', '-f', '-', '--no-xattrs', *tar_args], stdout=subprocess.PIPE, env=dict(os.environ, COPYFILE_DISABLE='1'),
                                cwd=REPO if names is not None else None, stdin=subprocess.PIPE if names is not None else None)
-        if names is not None: tar.stdin.write(names); tar.stdin.close()  # the file list fits the pipe: tar reads it while ssh takes its output
-        remote = subprocess.run(SSH + [remote_command], stdin=tar.stdout)
+        remote = subprocess.Popen(SSH + [remote_command], stdin=tar.stdout)  # ssh takes the archive while tar still reads the list: a first push's list (>64 KB) blocked before
+        if names is not None: tar.stdin.write(names); tar.stdin.close()
+        remote.wait()
         tar.stdout.close()
         if tar.wait() == 0 and remote.returncode == 0: return
         if remote.returncode != 255: break
