@@ -5,7 +5,7 @@ if is_variable('c_bio')
   native_dl = dependency('dl')
   native_threads = dependency('threads')
   foreach name : ['mutex-timedlock', 'pthread-entries', 'cond-destroy', 'cond-clock', 'fortify-read', 'attr-copy', 'attr-stack', 'attr-jvm-zones', 'strerror-r', 'app-uid', 'std-streams']
-    test(name, executable(name + '-test', name + '.c', dependencies: [native_dl, native_threads], c_args: ['-Wno-unused-parameter']),
+    test(name, executable(name + '-test', name + '.c', dependencies: [native_dl, native_threads], c_args: ['-Wno-unused-parameter', '-std=gnu17']),  # gnu17: pthread-entries casts dlsym results to int (*)() (a C23 compiler reads that as (void))
       args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   endforeach
   # a chaining bionic crash handler ends the process (0046); JVM_get_signal_action exported as libjsig's
