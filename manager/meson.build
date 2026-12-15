@@ -30,6 +30,9 @@ ui = custom_target('app.h',
 
 common = '../common'  # shared with the CLI (cli/setup.cpp)
 add_project_arguments('-I' + meson.current_source_dir() / common, language: 'cpp')
+if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'baseline'  # as the main build's option (../meson.options)
+  add_project_arguments('-march=x86-64-' + get_option('x86_64_level'), '-ffp-contract=off', language: 'cpp')
+endif
 backend = static_library('backend', 'src/backend.cpp', common / 'proc.cpp', common / 'json.cpp', common / 'releases.cpp', common / 'fetch.cpp', common / 'downloads.cpp',
   include_directories: include_directories(common))
 manager_src = ['src/main.cpp', 'src/setup.cpp', 'src/hardware.cpp', 'src/addons.cpp', 'src/settings.cpp', ui]

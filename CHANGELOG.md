@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-15: x86-64-v3 builds (owner: "optimise everything for x86_64_v3")
+- Meson: `-Dx86_64_level=baseline|v2|v3` (main build and manager; default baseline) compiles everything this repo builds, bionic_translation and gfxstream's nested build included, for that level.
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, incremental, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64 APKLAYER_X86_64_V3=1`, script `~/los24-build-x86v3.sh`, new; nothing removed): the x86_64 android-libs of the prebuilts as Soong's haswell variant, by intermediate path (`out/soong/.intermediates/.../android_x86_64_haswell_*`), so the baseline's outputs and installed files stay. Why: the Android half of the same request.
+
 ## 2026-12-15: `apklayer ui` for CI jobs (owner: "a CI bot able to use apps, read the XML of what is on display")
 - `apklayer ui <command> <package>`: `dump [-o FILE]` (uiautomator XML of every shown window: views with uiautomator's attributes, the accessibility-provider nodes of Compose and WebView, bounds in app pixels), `find`, `tap`/`longtap` (X Y or a selector), `swipe`, `text` (the IME commit into the focused field), `key`, `back`, `wait` (a node, or the first window), `gone`. Selectors: text/desc exact, contains (`~=`), regex (`/=`), id, class, state flags, index from the frontmost window. docs/UI-AUTOMATION.md.
 - Route: `cli/ui.cpp` -> `servicetool dump apklayer.instance ui ...` (the hub's Binder.dump: an answer of any length, no rebuilt tool) -> `HubUi` (same user) -> the window process's `ENDPOINT_UI` -> `HostUiAutomation` (binder thread; reads and input on the main thread) / `HostUiTree`. Input takes the shell's path in the app (`HostInput.onHostEvent`: finger 9 on the touchscreen, the host key path, `textCommit`), without the shell's `APKLAYER_TEST_INPUT` gate: the command reaches only the app, from the same user.
