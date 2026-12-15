@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 20:45:00 +0000
+Subject: [PATCH] perf: lite loop head pads up to 31 bytes (was 24)
+
+After 0304 the ldar-only loop's head needed a 25-31 byte pad and got none (0.26 -> 0.53 ns/iter). The pad runs once per region entry, never per iteration; with up to 31 bytes the loop is back at 0.26-0.30 ns. Other bench loops unchanged. Not run in any app, host suite not run.
+---
+ cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -934,7 +934,7 @@
+   // never per iteration), only if at most 24 bytes are needed. CodePool::Add installs every region at a 64 byte aligned address, so an offset
+   // that is a multiple of 32 in the MachineCode is one in memory (a different install path only loses the alignment, never correctness).
+   if (GetCodePlacement().align) {
+-    as_.AlignPad(kPlacementLoopHeadAlign - 1, kPlacementMaxLoopHeadPad);  // apklayer patch (jccrelax): was PlacementPadding + Nop
++    as_.AlignPad(kPlacementLoopHeadAlign - 1, kPlacementLoopHeadAlign - 1);  // apklayer patch (jccrelax): was PlacementPadding + Nop
+     as_.RequireAlign32();  // apklayer patch (0174): CodePool::Add must not pack such a region off a 32 byte boundary
+   }
+   loop_head_ = as_.MakeLabel();
+--
+2.43.0

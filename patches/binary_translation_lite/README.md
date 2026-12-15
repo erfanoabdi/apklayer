@@ -333,3 +333,9 @@ Known and open:
 - The opt-ins need a game A/B: `NZCV_LOOP` (the old Unity blank-frame report has no known cause), `FOLLOW_B`, `JCC_RELAX`, `LOOP_HEAD_MOD64`.
 - `BERBERIS_LITE_PATCH_IC=4` gives Vcall +7 % (code size in games unmeasured).
 - The cost model re-translates every non-loop heavy region with lite.
+
+## 0428 (2026-12-15)
+
+| patch | change | measured |
+|---|---|---|
+| 0428 | lite loop head pads up to 31 bytes to the 32 byte block (was 24; pad runs once per entry) | ldar loop (lazy on) 0.53 -> 0.26/0.30 ns; stlr loops unchanged; test binary only |

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-15: ldar-only loop slowdown after 0304 is real placement, fixed by patch 0428
+- Bench: `Arm64LiteBench.DISABLED_StlrLazyLoops` (server `~/los24/frameworks/libs/binary_translation/.../lite_bench_tests.cc`, host x86 test, not UTM). Reproduced 3 of 3: ldar loop lazy off 0.26 ns, lazy on 0.53 ns.
+- Cause: after 0304 the loop head (behind the acquire check) needed a 25-31 byte pad to the 32 byte block; `AlignPad` allowed 24, so none. 0428 allows 31 (one line, `lite_translator.cc`; the pad runs once per entry). Result: ldar loop lazy on 0.26 / 0.30 ns; stlr 0.53, stlr+ldr 0.53, stlr+ldar 1.98, lazy-off loops unchanged.
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `flock -n ~/los24-build.lock`, `APKLAYER_NATIVE_BRIDGE=arm64 m berberis_arm64_host_tests`, log `~/los24-build-ld1.log`; nothing removed): only the test binary. Left on the server: `lite_translator.cc.bak-ld1` beside the edited source (132K, the original; owner may delete); the edit is uncommitted in the working tree. libberberis_arm64.so not rebuilt, host suite not run. UTM not used.
+
 ## 2026-12-15: hardware HEVC/NV12 through VA on the MacBook (Intel UHD 630 renderD128, AMD Navi 14 renderD129; x86_64 tree, KDE Ubuntu 24.04)
 - Needed apt: vainfo, gstreamer1.0-plugins-bad (the va plugin), -libav, -ugly (x264enc for codec-reorder-test), -tools, openjdk-25-jdk. vainfo VLD: Intel iHD: MPEG2, H.264, VP8, HEVC Main/Main10, VP9 P0/P2, JPEG; AMD radeonsi: MPEG2, VC1, H.264, HEVC Main/Main10, VP9 P0/P2, JPEG (no VP8). Neither has AV1.
 - `codec2` and `native-media` pass on both (APKLAYER_GPU per node). The va decoders that ran (GST_DEBUG): Intel vah264dec, vah265dec, vavp8dec, vavp9dec; AMD varenderD129 h264, h265, vp9 (VP8 stays libvpx). All negotiate NV12.
