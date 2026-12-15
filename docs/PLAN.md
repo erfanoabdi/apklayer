@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Native test attr-jvm-zones aborts (stack size read-back).
 - VPN: server-to-app return path unchecked.
 - Scoped storage: old links in the app's own data.
 - Frame generation drops pictures on AMD and Intel.
