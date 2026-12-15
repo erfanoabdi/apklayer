@@ -28,6 +28,15 @@ cpu = host_machine.cpu_family() == 'aarch64' ? 'arm64' : host_machine.cpu_family
 android_libs = get_option('android_libs')
 if android_libs == '' and prebuilts != ''
   android_libs = prebuilts / cpu / 'android-libs/lib64'
+  # the same libraries built for x86-64-v3 (docs/X86_64.md "x86-64-v3"); the Android root and the system apps stay <cpu>'s
+  v3_libs = prebuilts / 'x86_64_v3/android-libs/lib64'
+  if cpu == 'x86_64' and get_option('x86_64_level') == 'v3'
+    if fs.is_dir(v3_libs)
+      android_libs = v3_libs
+    else
+      warning('the prebuilts have no x86_64_v3/android-libs: the baseline Android libraries are used')
+    endif
+  endif
 endif
 
 # bionic_translation's C11 atomics for C++ with gcc before 12 (patches/bionic_translation/compat/include), a global argument: a subproject's

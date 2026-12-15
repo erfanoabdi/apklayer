@@ -13,4 +13,4 @@ option('bionic_translation', type: 'string', value: '', deprecated: true,
 option('audio_backend', type: 'combo', choices: ['auto', 'pipewire', 'pulse'], value: 'auto',
   description: 'the audio backends to build (bridge/hals/audio: libapklayer-audio-<backend>.so, picked per instance by `apklayer providers`); auto: every one whose library is found')
 option('x86_64_level', type: 'combo', choices: ['baseline', 'v2', 'v3'], value: 'baseline',
-  description: 'x86_64 hosts: the psABI level (-march=x86-64-<level>) of everything this build compiles, bionic_translation included; v3 (AVX2, BMI2, FMA: Haswell, Zen and newer) does not start on an older CPU. The Android libraries of the prebuilts are not affected')
+  description: 'x86_64 hosts: the psABI level (-march=x86-64-<level>) of everything this build compiles, bionic_translation included; v3 (AVX2, BMI2, FMA: Haswell, Zen and newer) does not start on an older CPU, and takes the Android libraries from the prebuilts\' x86_64_v3/')

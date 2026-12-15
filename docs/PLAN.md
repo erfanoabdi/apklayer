@@ -73,3 +73,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Fullscreen: NewPipe player, default insets.
 - Godot 4 game, JW Library thumbnails, NewPipe download.
 - Playback, audio, colours, IME look.
+
+## x86_64 (2026-12-15)
+- arm32 apps on x86_64, a trial (reopened by the owner, 2026-12-15; closed 2026-11-08): hello-arm32's JNI calls through an ARM32 JIT and Android's arm32 libc in the 64-bit JVM; no graphics yet.

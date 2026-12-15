@@ -20,6 +20,14 @@ awk '!/^#/ && NF >= 3 { f = $3; sub(/^android-arm64\/lib64\//, "arm64/android-li
 # a staged library the lock does not name is never compared (libvulkan, libapklayer_vulkan, vulkan.apklayer were once missing): a note
 awk '{ print $2 }' "$list" | LC_ALL=C sort > "$list.l"; (cd "$p" && ls -d "$cpu"/android-libs/lib64/*.so | LC_ALL=C sort) | LC_ALL=C comm -13 "$list.l" - | sed 's/^/check-prebuilts: note: not in the lock, unchecked: /' >&2; rm -f "$list.l"
 stale=$(cd "$p" && LC_ALL=C sha256sum -c --quiet "$list" 2>/dev/null | sed -n 's/: FAILED$//p') || true
+# x86_64_v3/ (docs/X86_64.md "x86-64-v3"): its lock names for each library the baseline sha256 it was built beside (column 5, v3-of:...)
+v3lock=$repo/deps/android-tree-files-x86_64_v3.lock
+if [ "$cpu" = x86_64 ] && [ -d "$p/x86_64_v3" ] && [ -f "$v3lock" ]; then
+    old=$(awk '/^#/ { next } NR == FNR { n = $3; sub(/.*\//, "", n); if ($3 ~ /android-libs\/lib64\//) base[n] = $1; next }
+        { n = $3; sub(/.*\//, "", n); if ($5 != "v3-of:" base[n]) print "x86_64_v3: " n " (the baseline changed: build its v3 variant too)" }' "$lock" "$v3lock")
+    bad=$(awk '!/^#/ { print $1 "  " $3 }' "$v3lock" | (cd "$p" && LC_ALL=C sha256sum -c --quiet - 2>/dev/null) | sed -n 's/: FAILED.*$//p') || true
+    stale=$(printf '%s\n%s\n%s\n' "$stale" "$old" "$bad" | sed '/^$/d')
+fi
 [ -z "$stale" ] && exit 0
 echo "check-prebuilts: $p is behind $(basename "$lock") (copy these from the prebuilts branch):" >&2
 echo "$stale" | sed 's/^/  /' >&2
