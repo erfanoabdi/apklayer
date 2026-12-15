@@ -228,6 +228,12 @@ run = ["APKLAYER_SANDBOX=1 tests/vm/volumes.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/ui.py"]
 
+[ui-webview]
+# `apklayer ui` on a page in the real Chromium WebView: the dump holds web nodes, tap and text reach the page's field
+apps = ["hello-wvprobe"]
+needs = ["com.android.webview"]
+run = ["python3 -u tests/vm/ui-webview.py"]
+
 [view]
 apps = ["hello-files", "hello-reader"]
 needs = ["com.android.externalstorage"]  # the linux-home documents provider
