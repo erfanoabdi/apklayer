@@ -266,9 +266,10 @@ JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env
     /* Berberis seeds a guest thread's bionic TLS from the host's thread slots; on glibc those are glibc's (bionic_translation): this flag
      * gives each guest thread its own records instead (Digitalis's config_globals.h; patches/aosp/frameworks/libs/binary_translation). */
     setenv("BERBERIS_FLAGS", "glibc-host-thread-id-handoff", 0);
-    void *h = bionic_dlopen(bridge, RTLD_NOW_BIONIC);
-    nb = h ? bionic_dlsym(h, "NativeBridgeItf") : NULL;
-    if (!nb) snprintf(err, sizeof err, "%s: %s", bridge, h ? "no NativeBridgeItf" : bionic_dlerror());
+    bool arm32 = !strcmp(isa, "arm");  /* bridge/arm32: a library of this system, not an Android one; its guest has none of Berberis's system world */
+    void *h = arm32 ? dlopen(bridge, RTLD_NOW) : bionic_dlopen(bridge, RTLD_NOW_BIONIC);
+    nb = !h ? NULL : arm32 ? dlsym(h, "NativeBridgeItf") : bionic_dlsym(h, "NativeBridgeItf");
+    if (!nb) snprintf(err, sizeof err, "%s: %s", bridge, h ? "no NativeBridgeItf" : arm32 ? dlerror() : bionic_dlerror());
     else if (!nb->initialize(&runtime_cbs, cache, isa)) snprintf(err, sizeof err, "%s: initialize(%s) failed", bridge, isa);
     else {
         wrap_register_natives();
@@ -278,6 +279,7 @@ JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env
         app_ns = nb->createNamespace("classloader-namespace", NULL, libdir, kAppNamespaceType, libdir, system);
         if (!app_ns || !nb->linkNamespaces(app_ns, system, pub))
             snprintf(err, sizeof err, "%s: app namespace: %s", bridge, nb->getError() ? nb->getError() : "?");
+        else if (arm32) bind_nativeloader();  /* Os.setenv stays the host's: the guest has its own environment */
         else if (!install_guest_environment(h))
             snprintf(err, sizeof err, "%s: guest environment authority unavailable", bridge);
         else {

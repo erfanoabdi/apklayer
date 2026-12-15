@@ -73,7 +73,7 @@ public:
     bool MemoryWriteExclusive32(u32 a, u32 v, u32 e) override { return exchange(a, v, e); }
     bool MemoryWriteExclusive64(u32 a, u64 v, u64 e) override { return exchange(a, v, e); }
     void InterpreterFallback(u32 pc, size_t n) override;
-    void CallSVC(u32 n) override { svc = n; pending = true; jit->HaltExecution(Dynarmic::HaltReason::UserDefined1); }
+    void CallSVC(u32 n) override;
     void ExceptionRaised(u32 pc, Dynarmic::A32::Exception e) override;
     void AddTicks(u64) override {}
     u64 GetTicksRemaining() override { return 1u << 30; }

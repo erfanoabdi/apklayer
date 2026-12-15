@@ -25,6 +25,7 @@ struct Layout {
 
     static Layout detect(bool setUp = true);  // setUp false: leave the bundle's setup to the caller (`apklayer setup` repairs a broken one)
     bool hasArm32() const { return isExecutable(join(arm32, "bin/java")); }  // armeabi-v7a apps can run (nativeRoute arm32)
+    bool hasArm32Bridge() const { return exists(join(native, "arm32-bridge/libapklayer_arm32.so")); }  // armeabi-v7a apps in the 64-bit JVM (nativeRoute bridge-arm: docs/ARM32.md)
     Layout arm32Layout() const;  // this layout with the 32-bit runtime's JVM, native dir and libraries (an arm32 app's JVM)
 
     bool setUpBundle(bool fatal = true) const;  // false (when not fatal): the setup script failed

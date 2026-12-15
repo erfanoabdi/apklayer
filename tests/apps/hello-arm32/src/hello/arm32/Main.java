@@ -40,7 +40,8 @@ public class Main extends Activity {
         log("errno " + (errno == 222 ? "ok" : "WRONG " + errno));
         int fault = fault();  // a null read the library's own SIGSEGV handler recovers from (chained behind the JVM's: libjsig)
         log("native fault " + (fault == 1 ? "recovered" : "FAIL " + fault));
-        boolean ok = "arm".equals(jvm) && "arm".equals(cpu) && first == warm && call == 42 && thread == 100 && overloads && errno == 222 && fault == 1;
+        boolean ok = jvm.startsWith("arm")  // the 32-bit JVM says arm, Android (and the arm32 bridge) the kernel's name: armv7l
+                 && "arm".equals(cpu) && first == warm && call == 42 && thread == 100 && overloads && errno == 222 && fault == 1;
         log(ok ? "PASS" : "FAIL first=" + first + " warm=" + warm);
         int px = gl();  // EGL pbuffer cleared to (1, 0.5, 0, 1): 0xff0080ff, read back as RGBA bytes
         int green = (px >> 8) & 0xff;

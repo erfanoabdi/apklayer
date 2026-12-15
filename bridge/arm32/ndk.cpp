@@ -72,7 +72,7 @@ u32 ndkAddress(const char* name)
     if (i == index.end() || !ndkHost(i->second)) return 0;
     std::lock_guard<std::mutex> g(lock);
     u32& a = made[name];
-    if (!a) a = hostCall(ndkCalls[i->second].run, ndkCalls[i->second].name);
+    if (!a) a = ndkStub(i->second);
     return a;
 }
 

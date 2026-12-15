@@ -98,6 +98,13 @@ void Cpu::fault(u32 a, bool write)
     jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
 }
 
+void Cpu::CallSVC(u32 n)
+{
+    if (n >= kNdkCalls && n - kNdkCalls < ndkCount && ndkCalls[n - kNdkCalls].leaf && !traceCalls) { ndkCalls[n - kNdkCalls].run(*this); return; }
+    svc = n; pending = true;
+    jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
+}
+
 void Cpu::InterpreterFallback(u32 pc, size_t)
 {
     signal = SIGILL; faultAddress = pc; r(15) = pc;
@@ -127,21 +134,28 @@ void Cpu::raise(int sig)
 static std::vector<std::pair<std::function<void(Cpu&)>, const char*>>& hostCalls() { static std::vector<std::pair<std::function<void(Cpu&)>, const char*>> v; return v; }
 static std::mutex hostCallsLock;
 
-u32 hostCall(std::function<void(Cpu&)> f, const char* name)
+static u32 stub(u32 number)  // a guest function: svc #number, return. Under hostCallsLock
 {
     static u32 at, left;
-    std::lock_guard<std::mutex> g(hostCallsLock);
-    auto& v = hostCalls();
-    if (v.capacity() == 0) v.reserve(4096);  // never moves: run() reads without the lock
-    if (v.size() == v.capacity()) abort();
     if (left < 8) {
         at = (u32)map(0, 0x10000, kRead | kWrite | kExec, 0x22 /* private, anonymous */, -1, 0);
         left = 0x10000;
     }
     u32 a = at;
     at += 8; left -= 8;
-    store<u32>(a, 0xef000000u | (kHostCalls + (u32)v.size()));  // svc #n
-    store<u32>(a + 4, 0xe12fff1eu);                              // bx lr
+    store<u32>(a, 0xef000000u | number);
+    store<u32>(a + 4, 0xe12fff1eu);  // bx lr
+    return a;
+}
+u32 ndkStub(u32 index) { std::lock_guard<std::mutex> g(hostCallsLock); return stub(kNdkCalls + index); }
+
+u32 hostCall(std::function<void(Cpu&)> f, const char* name)
+{
+    std::lock_guard<std::mutex> g(hostCallsLock);
+    auto& v = hostCalls();
+    if (v.capacity() == 0) v.reserve(4096);  // never moves: run() reads without the lock
+    if (v.size() == v.capacity()) abort();
+    u32 a = stub(kHostCalls + (u32)v.size());
     v.emplace_back(std::move(f), name);
     return a;
 }

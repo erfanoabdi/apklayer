@@ -75,6 +75,7 @@ std::string extractLibs(const Layout& l, const std::string& dir) {
     std::vector<std::pair<std::string, std::string>> routes = {{kAbi, "native"}};  // ABI, route
     if (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib))) routes.push_back({kBridgeAbi, std::string("bridge-") + kBridgeIsa});
     if (l.hasArm32()) routes.insert(routes.end(), {{"armeabi-v7a", "arm32"}, {"armeabi", "arm32"}});
+    else if (l.hasArm32Bridge()) routes.insert(routes.end(), {{"armeabi-v7a", "bridge-arm"}, {"armeabi", "bridge-arm"}});
     std::string abi, route;
     for (const auto& [a, r] : routes)
         if (abi.empty() && any("lib/" + a + "/")) abi = a, route = r;
@@ -144,7 +145,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     // the ABIs this machine runs, in extractLibs' order: a staged native bridge's and the 32-bit runtime's too
     std::string abis = kAbi;
     if (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib))) abis += std::string(",") + kBridgeAbi;
-    if (l.hasArm32()) abis += ",armeabi-v7a,armeabi";
+    if (l.hasArm32() || l.hasArm32Bridge()) abis += ",armeabi-v7a,armeabi";
     stage.argv = {findJava(l), "-cp", l.hostClasses(), "apklayer.tools.ApkSet", tmp, abis};
     stage.argv.insert(stage.argv.end(), apks.begin(), apks.end());
     stage.env = currentEnv();
@@ -247,7 +248,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     if (route.empty()) {
         std::cerr << "apklayer: INSTALL_FAILED_NO_MATCHING_ABIS: " << pkg << " has native libraries only for ABIs this machine cannot run (it runs "
                   << kAbi << (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib)) ? std::string(", ") + kBridgeAbi : std::string())
-                  << (l.hasArm32() ? ", armeabi-v7a, armeabi" : "") << ")" << std::endl;
+                  << (l.hasArm32() || l.hasArm32Bridge() ? ", armeabi-v7a, armeabi" : "") << ")" << std::endl;
         std::exit(kInstallNoMatchingAbis);
     }
     makeDirs(dir);

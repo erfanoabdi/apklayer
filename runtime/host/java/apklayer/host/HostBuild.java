@@ -21,8 +21,11 @@ final class HostBuild {
         default -> "x86_64";
     };
 
-    /** The ABI of the app's own libraries: arm64-v8a for an app that runs through the native bridge (as ART reports the app's ISA on a device with one), else ABI. */
-    static String appAbi() { return "arm64".equals(System.getProperty("apklayer.nativebridge")) ? "arm64-v8a" : ABI; }  // a spare-born process gets the property with its launch
+    /** The ABI of the app's own libraries: arm64-v8a or armeabi-v7a for an app that runs through the native bridge (as ART reports the app's ISA on a device with one), else ABI. */
+    static String appAbi() {
+        String bridge = System.getProperty("apklayer.nativebridge", "");
+        return bridge.equals("arm64") ? "arm64-v8a" : bridge.equals("arm") ? "armeabi-v7a" : ABI;
+    }  // a spare-born process gets the property with its launch
 
     /** Build field -> its property, as android.os.Build reads them. */
     private static final Map<String, String> BUILD = Map.ofEntries(Map.entry("ID", "ro.build.id"), Map.entry("DISPLAY", "ro.build.display.id"),

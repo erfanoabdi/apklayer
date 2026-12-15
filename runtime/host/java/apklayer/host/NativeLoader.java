@@ -173,12 +173,12 @@ public final class NativeLoader {
         return new File(System.getProperty("apklayer.libdir", ""), "lib" + name + ".so").getAbsolutePath();
     }
 
-    /** A library for the bridge's CPU (an AArch64 ELF): it loads through the native bridge; any other (the WebView provider's) natively. */
+    /** A library for the bridge's CPU (an AArch64 or ARM ELF): it loads through the native bridge; any other (the WebView provider's) natively. */
     private static boolean guest(String path) {
         if (bridge() == null) return false;
         try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(path, "r")) {
             f.seek(18);
-            return (f.read() | f.read() << 8) == 183;  // e_machine EM_AARCH64
+            return (f.read() | f.read() << 8) == ("arm".equals(bridge()) ? 40 : 183);  // e_machine EM_ARM, EM_AARCH64
         } catch (IOException notAFile) {
             return false;
         }
@@ -257,7 +257,8 @@ public final class NativeLoader {
         setLibraryPath(systemPath, appPath); // the WebView provider's libs, then Android's
         if (bridge() != null) {  // the bridge library (an Android library of this CPU, on the system path) and the app's guest namespace
             long start = System.nanoTime();
-            String error = bridgeInit("libberberis_" + bridge() + ".so", bridge(), appPath, "/data/user/0/" + System.getProperty("apklayer.package", "") + "/code_cache");
+            String library = "arm".equals(bridge()) ? nativeRoot + "/arm32-bridge/libapklayer_arm32.so" : "libberberis_" + bridge() + ".so";  // docs/ARM32.md
+            String error = bridgeInit(library, bridge(), appPath, "/data/user/0/" + System.getProperty("apklayer.package", "") + "/code_cache");
             if (error != null) throw new UnsatisfiedLinkError("native bridge: " + error);
             System.out.println("[apklayer] native bridge " + bridge() + " ready (" + (System.nanoTime() - start) / 1_000_000 + " ms)");
         }

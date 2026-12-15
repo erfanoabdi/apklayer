@@ -291,7 +291,8 @@ static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const
     // a staged native bridge adds its ABI, as on an x86_64 device with one (ro.dalvik.vm.native.bridge names it; apps pick their libraries by the list)
     bool bridge = *kBridgeAbi && exists(join(l.androidLibs, kBridgeLib));
     std::string abis64 = std::string(kAbi) + (bridge ? std::string(",") + kBridgeAbi : "");
-    std::string abis = abis64 + (*kAbi32 ? std::string(",") + kAbi32 : "");
+    const std::string abi32 = l.hasArm32Bridge() ? "armeabi-v7a,armeabi" : kAbi32;
+    std::string abis = abis64 + (!abi32.empty() ? "," + abi32 : "");
     if (bridge) {
         setIdentity("ro.dalvik.vm.native.bridge", "libndk_translation.so");  // AOSP's bridge name, what an app sees (the loader takes the real library from -Dapklayer.nativebridge, not this property)
         set("ro.berberis.flags", "glibc-host-thread-id-handoff");  // bionic_translation's thread slots are glibc's (native_bridge.c)
@@ -323,7 +324,7 @@ static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const
     setIdentity("ro.product.cpu.abi", kAbi);
     setIdentity("ro.product.cpu.abilist", abis.c_str());
     setIdentity("ro.product.cpu.abilist64", abis64.c_str());
-    setIdentity("ro.product.cpu.abilist32", kAbi32);
+    setIdentity("ro.product.cpu.abilist32", abi32.c_str());
     return out;
 }
 

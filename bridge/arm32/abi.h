@@ -25,9 +25,10 @@ void* entryOnLoad(u32 fn);
 extern std::function<std::string(jmethodID)> shortyOf;  // for an id GetMethodID did not give
 
 // functions the generated guest libraries call by a fixed svc number (gen.py)
-struct NdkCall { const char* name; void (*run)(Cpu&); };
+struct NdkCall { const char* name; void (*run)(Cpu&); bool leaf; };  // leaf: never enters the guest
 constexpr u32 kNdkCalls = 0x200000;
 extern const NdkCall ndkCalls[];
 extern const u32 ndkCount;
+u32 ndkStub(u32 index);  // a guest function for it beside the library's
 void* ndkHost(u32 index);  // the host's function of ndkCalls[index], null when it has none
 }  // namespace arm32
