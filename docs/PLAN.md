@@ -25,8 +25,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
   Not reproduced for VP8/VP9 (crop keys exist). Try H.264, size change.
-- native-media fails about half the runs (2 PASS lines expected).
-- native-surface fails with IllegalArgumentException.
+- native-surface: one IllegalArgumentException seen, not
+  reproduced in 11 runs (overlapping runs share android-root?).
 
 ## Checks still to run
 - HEVC, AV1, NV12 on an AMD or Intel VA host.
