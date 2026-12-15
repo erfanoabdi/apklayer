@@ -6,23 +6,32 @@ import java.util.Map;
 import org.robolectric.util.ReflectionHelpers;
 
 /**
- * A certified device's identity for Play services' DroidGuard process only (com.google.android.gms.unstable, where Play Integrity and the device
- * check-in's attestation run): Google certifies devices by their build fingerprint, and apklayer's own ("lineage/lineage_desktop/desktop", a Linux
- * desktop) is no certified device. Every other process, apps and games included, keeps the instance's identity (bridge/native/apklayer.prop: no
- * Pixel identity for apps, owner 2026-12-13). As custom ROMs and PlayIntegrityFix do it: Build's fields and the matching ro.* reads of that process.
+ * A certified device's identity for Play services' own processes: the device check-in (the main process com.google.android.gms, which reports the
+ * device to Google and drives Play Protect certification) and DroidGuard (com.google.android.gms.unstable, where Play Integrity's attestation runs).
+ * Google certifies devices by their build fingerprint, and apklayer's own ("lineage/lineage_desktop/desktop", a Linux desktop) is no certified device.
+ * Every other process, apps and games included, keeps the instance's identity (bridge/native/apklayer.prop: no Pixel identity for apps, owner
+ * 2026-12-13). As custom ROMs and PlayIntegrityFix do it: Build's fields and the matching ro.* reads, in those processes only.
  *
  * <p>The values are properties of the instance (bridge/native/apklayer.prop; `apklayer prop set apklayer.gms.fingerprint ...` for another one,
- * `apklayer prop set apklayer.gms.fingerprint ""` turns it off). Pixel Beta fingerprints stop being accepted some weeks after their release:
- * tools/gms-fingerprint.sh reads the current one. The process's natives see the same values (bridge/native/properties.c's per-process overlay).
+ * `apklayer prop set apklayer.gms.fingerprint ""` turns it off). The processes are apklayer.gms.processes (comma-separated; default below). Pixel
+ * Beta fingerprints stop being accepted some weeks after their release: tools/gms-fingerprint.sh reads the current one. The process's natives see
+ * the same values (bridge/native/properties.c's per-process overlay).
  */
 final class HostGmsIdentity {
     private HostGmsIdentity() {}
 
-    static final String PROCESS = "com.google.android.gms.unstable";
+    /** The GMS processes that present the certified device: the check-in (main) process and DroidGuard; apklayer.gms.processes overrides it. */
+    static final String DEFAULT_PROCESSES = "com.google.android.gms,com.google.android.gms.unstable";
 
-    /** In DroidGuard's process: Build and SystemProperties answer the certified device. Call after HostBuild.install. */
+    /** True once this process presents the certified device, for callers whose behaviour must follow the spoof. */
+    static boolean active;
+
+    /** In a GMS process named by apklayer.gms.processes: Build and SystemProperties answer the certified device. Call after HostBuild.install. */
     static void install() {
-        if (!PROCESS.equals(System.getProperty("apklayer.processname"))) return;
+        String here = System.getProperty("apklayer.processname", System.getProperty("apklayer.package"));
+        String processes = android.os.SystemProperties.get("apklayer.gms.processes");
+        if (processes.isEmpty()) processes = DEFAULT_PROCESSES;
+        if (here == null || !java.util.Arrays.asList(processes.split(",")).contains(here)) return;
         String fingerprint = android.os.SystemProperties.get("apklayer.gms.fingerprint");
         // brand/product/device:release/id/incremental:type/tags
         String[] f = fingerprint.split("[/:]");
@@ -54,8 +63,9 @@ final class HostGmsIdentity {
         int nativeSet = 0;
         for (Map.Entry<String, String> e : props.entrySet()) if (NativeLoader.ownProperty(e.getKey(), e.getValue())) nativeSet++;
         ShadowHostSystemProperties.overlay = Map.copyOf(props);
-        System.out.println("[apklayer] gms identity: " + fingerprint + " (" + nativeSet + "/" + props.size() + " for natives; native ro.build.fingerprint="
-                + ShadowHostSystemProperties.fromStore("ro.build.fingerprint") + ")");
+        active = true;
+        System.out.println("[apklayer] gms identity (" + here + "): " + fingerprint + " (" + nativeSet + "/" + props.size()
+                + " for natives; native ro.build.fingerprint=" + ShadowHostSystemProperties.fromStore("ro.build.fingerprint") + ")");
     }
 
     private static void build(Map<String, String> props, String field, String value, String... keys) {
