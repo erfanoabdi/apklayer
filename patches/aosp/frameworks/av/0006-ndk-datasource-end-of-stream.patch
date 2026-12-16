@@ -1,0 +1,30 @@
+Subject: [PATCH] apklayer: NdkDataSource::readAt turns the app's -1 into ERROR_END_OF_STREAM
+
+The NDK contract (AMediaDataSourceReadAt) answers -1 at the end of the stream.
+CallbackDataSource keeps the bytes of a partly filled read only for
+ERROR_END_OF_STREAM and passed a plain -1 on, so the extractor lost the last
+bytes of a file that ends inside a read (a 2095-byte mp4: no tracks).
+JMediaDataSource converts the same way.
+Against frameworks/av 937eb9047ec2 (REVISION).
+---
+diff --git a/media/ndk/NdkMediaDataSource.cpp b/media/ndk/NdkMediaDataSource.cpp
+--- a/media/ndk/NdkMediaDataSource.cpp
++++ b/media/ndk/NdkMediaDataSource.cpp
+@@ -34,6 +34,7 @@
+ #include <media/NdkMediaError.h>
+ #include <media/NdkMediaDataSource.h>
+ #include <media/stagefright/InterfaceUtils.h>
++#include <media/stagefright/MediaErrors.h>
+ #include <utils/Log.h>
+ #include <utils/StrongPointer.h>
+
+@@ -80,7 +81,8 @@
+     if (mDataSource->readAt == NULL || mDataSource->userdata == NULL) {
+         return -1;
+     }
+-    return mDataSource->readAt(mDataSource->userdata, offset, data, size);
++    ssize_t n = mDataSource->readAt(mDataSource->userdata, offset, data, size);
++    return n == -1 ? ERROR_END_OF_STREAM : n;
+ }
+
+ status_t NdkDataSource::getSize(off64_t *size) {

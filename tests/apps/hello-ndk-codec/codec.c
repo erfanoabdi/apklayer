@@ -40,15 +40,8 @@ static const char *open_movie(JNIEnv *env, jobject assets)
     source = AMediaDataSource_new(); extractor = AMediaExtractor_new();
     AMediaDataSource_setUserdata(source, &token); AMediaDataSource_setReadAt(source, readAt); AMediaDataSource_setGetSize(source, size); AMediaDataSource_setClose(source, done);
     if (AMediaExtractor_setDataSourceCustom(extractor, source)) return "setDataSourceCustom";
-    custom = (int)AMediaExtractor_getTrackCount(extractor);  /* 0 on apklayer for now, on every CPU: then the same movie from a file descriptor */
-    if (custom < 1) {
-        AMediaExtractor_delete(extractor); extractor = AMediaExtractor_new();
-        int fd = (int)syscall(__NR_memfd_create, "movie", 0);
-        if (fd < 0 || write(fd, movie, movieSize) != (ssize_t)movieSize) return "memfd";
-        media_status_t r = AMediaExtractor_setDataSourceFd(extractor, fd, 0, (off64_t)movieSize);
-        close(fd);
-        if (r || AMediaExtractor_getTrackCount(extractor) < 1) return "no tracks from the file descriptor either";
-    }
+    custom = (int)AMediaExtractor_getTrackCount(extractor);
+    if (custom < 1) return "no tracks from the data source";
     format = AMediaExtractor_getTrackFormat(extractor, 0);
     if (!AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime) || strcmp(mime, "video/avc")) return "mime";
     if (!AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) || !AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height)) return "size";
