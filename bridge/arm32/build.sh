@@ -29,19 +29,19 @@ done
 $gcc_arm -Wall -Wextra -I$G/ndk/external/vulkan-headers/include -c "$H/test/vk.c" -o "$O/obj/vktest.o"
 $link -shared -soname libvktest.so -o "$O/libvktest.so" "$G/bin/crtbegin_so.o" "$O/obj/vktest.o" "$O/lib/libvulkan.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
 $link -shared -soname libgltest.so -o "$O/libgltest.so" "$G/bin/crtbegin_so.o" "$O/obj/gltest.o" "$O/lib/libEGL.so" "$O/lib/libGLESv3.so" "$O/lib/liblog.so" -lc -lm "$G/bin/builtins.a" "$G/bin/crtend_so.o"
-for n in stdcpp:libstdc++; do
+for n in stdcpp:libstdc++ netd:libnetd_client; do
     $gcc_arm -Wno-everything -c "$H/guest/${n%:*}.c" -o "$O/obj/g_${n%:*}.o"
     $link -shared -soname ${n#*:}.so -o "$O/lib/${n#*:}.so" "$O/obj/g_${n%:*}.o" -lc
 done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
 cxx="g++ -std=c++20 -O2 -g -fPIC -ffile-prefix-map=$H=bridge/arm32 -ffile-prefix-map=$D=dynarmic -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
-for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio vulkan media camera itf; do
+for f in memory cpu signals syscalls loader tool dns jni gl ndk looper direct sles aaudio vulkan media camera input itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
 B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
-core="$O/obj/media.o $O/obj/camera.o $O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
+core="$O/obj/dns.o $O/obj/input.o $O/obj/media.o $O/obj/camera.o $O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
 # libstdc++ inside: the one file serves every distribution (it needs glibc 2.38; Ubuntu 24.04 has 2.39)
 g++ -shared -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl

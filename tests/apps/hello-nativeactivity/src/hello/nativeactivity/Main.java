@@ -9,6 +9,13 @@ public class Main extends NativeActivity {
         System.out.println("[hello-nativeactivity] java onResume");
     }
 
+    @Override public boolean onKeyDown(int code, android.view.KeyEvent event) {  // a key the library did not handle
+        System.out.println("[hello-nativeactivity] java onKeyDown " + code);
+        if (code != android.view.KeyEvent.KEYCODE_R) return super.onKeyDown(code, event);
+        recreate();
+        return true;
+    }
+
     @Override protected void onDestroy() {
         System.out.println("[hello-nativeactivity] java onDestroy isFinishing=" + isFinishing());
         super.onDestroy();

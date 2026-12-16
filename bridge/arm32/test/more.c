@@ -1,5 +1,7 @@
 /* JNI beyond hello-arm32: argument passing, strings, arrays, the V and A call forms, fields, exceptions, locks, C++-style atomics. */
+#include <arpa/inet.h>
 #include <jni.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -73,6 +75,26 @@ J(jint, helpers)(JNIEnv *e, jclass c)  /* the kernel's helper page */
     ok = ok && ((int (*)(long long *, long long *, long long *))0xffff0f60)(&a, &b, &w) == 0 && w == 7 && ((int (*)(long long *, long long *, long long *))0xffff0f60)(&a, &b, &w) != 0;
     ((void (*)(void))0xffff0fa0)();
     return ok && ((void *(*)(void))0xffff0fe0)() == __builtin_thread_pointer();
+}
+J(jint, oddCompare)(JNIEnv *e, jclass c, jint a, jint b)  /* CMP's high-register form with low registers, as OpenAL Soft's atomics have it */
+{
+    (void)e; (void)c;
+    int r;
+    __asm__("mov r0, %1\n mov r1, %2\n .inst.n 0x4508\n ite eq\n moveq %0, #1\n movne %0, #0" : "=l"(r) : "l"(a), "l"(b) : "r0", "r1", "cc");
+    return r;
+}
+J(jstring, lookup)(JNIEnv *e, jclass c)  /* names, through the libc's resolver socket */
+{
+    (void)c;
+    struct addrinfo h = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM, .ai_flags = AI_CANONNAME | AI_NUMERICSERV}, *r = NULL;
+    char out[200], a[64] = "";
+    int rc = getaddrinfo("localhost", "80", &h, &r), port = 0;
+    if (!rc) { struct sockaddr_in *s = (struct sockaddr_in *)r->ai_addr; inet_ntop(AF_INET, &s->sin_addr, a, sizeof a); port = ntohs(s->sin_port); }
+    struct hostent *n = gethostbyname("localhost");
+    struct addrinfo *none = NULL;
+    snprintf(out, sizeof out, "%d %s:%d %s %s %d", rc, a, port, rc ? "" : r->ai_canonname, n ? inet_ntoa(*(struct in_addr *)n->h_addr_list[0]) : "none", getaddrinfo("no.such.invalid", NULL, &h, &none) != 0);
+    if (r) freeaddrinfo(r);
+    return (*e)->NewStringUTF(e, out);
 }
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static int plain; static atomic_int atom; static _Atomic long long atom64;

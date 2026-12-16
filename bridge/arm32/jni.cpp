@@ -356,7 +356,7 @@ arm32Entry:
 .size arm32Entry, .-arm32Entry
 )");
 
-static void* entry(const Method* m)
+void* entry(const void* m, void* to)
 {
     static u8 *at, *end;
     std::lock_guard<std::mutex> g(lock);
@@ -366,14 +366,13 @@ static void* entry(const Method* m)
     }
     u8* p = at;
     at += 32;
-    void* to = (void*)arm32Entry;
     p[0] = 0x49; p[1] = 0xbb; memcpy(p + 2, &m, 8);    // mov r11, method
-    p[10] = 0x48; p[11] = 0xb8; memcpy(p + 12, &to, 8);  // mov rax, arm32Entry
+    p[10] = 0x48; p[11] = 0xb8; memcpy(p + 12, &to, 8);  // mov rax, to
     p[20] = 0xff; p[21] = 0xe0;                          // jmp rax
     return p;
 }
-void* entryFor(const char* types, u32 fn) { return entry(new Method{types, fn}); }
-void* entryOnLoad(u32 fn) { return entry(new Method{"", fn}); }
+void* entryFor(const char* types, u32 fn) { return entry(new Method{types, fn}, (void*)arm32Entry); }
+void* entryOnLoad(u32 fn) { return entry(new Method{"", fn}, (void*)arm32Entry); }
 static void registerNative(JNIEnv* e, jclass c, const char* name, const char* sig, u32 fn)
 {
     JNINativeMethod m{(char*)name, (char*)sig, entryFor(shorty(sig).c_str(), fn)};

@@ -14,5 +14,7 @@ void* hostSymbol(const char* name);         // a function or variable of the hos
 u32 ndkAddress(const char* name);           // eglGetProcAddress: a guest function for it, 0 when the host has none
 // a guest function and its word of context behind a host callback. Shortcut: never freed, as a late callback may still use it
 struct Callback { u32 fn, data; };
+int onLooperEvent(int fd, int events, void* record);  // looper.cpp: the host's looper callback for a guest one, and what it takes
+void* looperRecord(u32 fn, u32 data);
 inline u32 guestOf(const void* p) { u64 a = (u64)p - (u64)base; return a >> 32 ? 0 : (u32)a; }  // 0: not in the window
 }  // namespace arm32

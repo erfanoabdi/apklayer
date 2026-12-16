@@ -6,13 +6,13 @@ import pathlib, re, sys
 lists, out, here = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(__file__).parent
 
 HANDLE = set('''EGLDisplay EGLConfig EGLSurface EGLContext EGLImage EGLImageKHR EGLSync EGLSyncKHR EGLStreamKHR EGLClientBuffer NativeWindowType NativePixmapType
-NativeDisplayType GLsync GLeglImageOES GLeglClientBufferEXT jobject ANativeWindow* AAssetManager* AAsset* AAssetDir* AHardwareBuffer* ALooper* AChoreographer* ASensorManager* ASensor* ASensorEventQueue*
+NativeDisplayType GLsync GLeglImageOES GLeglClientBufferEXT jobject ANativeWindow* AAssetManager* AAsset* AAssetDir* AHardwareBuffer* ALooper* AChoreographer* ASensorManager* ASensor* ASensorEventQueue* AInputQueue* AInputEvent*
 AConfiguration* ACameraWindowType*'''.split())
 WIDE = {'GLuint64', 'GLint64', 'GLuint64EXT', 'GLint64EXT', 'EGLTimeKHR', 'EGLTime', 'EGLuint64NV', 'EGLuint64KHR', 'int64_t'}
 LONG = {'GLintptr', 'GLsizeiptr', 'EGLAttrib', 'long'}
 FLOAT = {'GLfloat', 'GLclampf', 'float'}
 INT = '''GLenum GLuint GLint GLsizei GLbitfield GLboolean GLfixed GLclampx GLubyte GLbyte GLshort GLushort EGLint EGLenum EGLBoolean EGLNativeFileDescriptorKHR int int8_t size_t'''.split()
-special = set(re.findall(r'SPECIAL\((\w+)\)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp', 'looper.cpp', 'sles.cpp', 'aaudio.cpp', 'media.cpp', 'camera.cpp') if (here / f).exists())))
+special = set(re.findall(r'(?:SPECIAL|ON_ACTIVITY)\((?!name\b)(\w+)', ''.join((here / f).read_text() for f in ('gl.cpp', 'ndk.cpp', 'looper.cpp', 'sles.cpp', 'aaudio.cpp', 'media.cpp', 'camera.cpp', 'input.cpp') if (here / f).exists())))
 
 funcs, libs = {}, {}
 opaque, plain, calls = set(), set('int32_t uint32_t int16_t uint16_t uint8_t bool clockid_t ssize_t off_t'.split()), {}  # of the headers read below; calls: a function of theirs -> what it answers when it is not here
@@ -30,7 +30,7 @@ def kind(text, named):
     if named: t = re.sub(r'(?<=[\s*])\w+$', '', t).strip()
     bare = re.sub(r'\bconst\b|\b_N\w+\b', '', t).replace(' ', '')
     if bare in opaque: return 'H'
-    if (bare[:-1] in opaque or bare[:-1] in ('ANativeWindow*', 'AHardwareBuffer*', 'ACameraWindowType*')) and bare.endswith('*'): return 'O'   # an object handed out
+    if (bare[:-1] in opaque or bare[:-1] in ('AInputEvent*', 'ANativeWindow*', 'AHardwareBuffer*', 'ACameraWindowType*')) and bare.endswith('*'): return 'O'   # an object handed out
     if bare == 'size_t*': return 'Z'
     if bare == 'char**': return 'T'
     if bare in plain: return 'I'

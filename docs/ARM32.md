@@ -9,6 +9,8 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - A host thread that calls guest code gets a guest thread of its own. Guest threads are host threads.
 - JNI (`jni.cpp`): the guest's JNIEnv and JavaVM call the host's; 64-bit references and ids become 32-bit numbers. Java's direct buffers come from the window (`direct.cpp`: Unsafe's allocation natives over the guest's malloc; over 1 GB, or made before the first library loads: not visible to the guest).
 - NDK libraries are stubs generated from AOSP's lists and `ndk.in` (`gen.py`); they call the host's 64-bit function, so GL is the normal driver or ANGLE. By hand: `gl.cpp` (mapped buffers are copied, strings, client arrays), `ndk.cpp` (assets, bitmaps), `looper.cpp` (event loops, frame callbacks, sensors, window buffers), `sles.cpp` (OpenSL ES objects and buffer queues; the interface calls from `gen_sles.py`), `aaudio.cpp`, `media.cpp` (codec buffers and image planes are copied, callbacks, data sources), `camera.cpp` (callback structs, id lists, metadata entries).
+- NativeActivity (`input.cpp`): the guest gets a 32-bit ANativeActivity; the host's callbacks go to what the guest's table holds at that moment. The input queue and its key and motion events are the framework's own (`ndk.in`). Apps that take input in Java views only need JNI.
+- Names (`dns.cpp`, `guest/netd.c`): the guest's libc asks Android's resolver socket; the host's getaddrinfo answers.
 - Vulkan (`vulkan.cpp`, `gen_vk.py` from `vk.xml`): every structure is converted between the 32-bit and 64-bit layouts; mapped memory is placed inside the window (VK_EXT_map_memory_placed), so it is not copied.
 - Two CPUs (JITs) are always made ahead: making one takes 12 ms, which cut the sound at its first callback. A host thread's first call into the guest takes about 3 ms then, 16 ms when several threads start within that time.
 - `itf.cpp` is Android's NativeBridge interface over all this, loaded by `bridge/native/native_bridge.c`.
@@ -31,18 +33,23 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - Video decoding (tests/apps/hello-ndk-codec, H.264 64x48): 12 of 12 frames right into memory and, with callbacks, into an AImageReader. With Android's default `allow-frame-drop` a burst of frames reached the reader once or twice of 12 (x86_64: 12): the first callback is slower, and frames not yet taken are replaced.
 - Camera (tests/apps/hello-camera-ndk, the simulated camera): list, characteristics, open, a YUV frame.
 
+- Touch and keyboard: group `nativeactivity`'s app as arm32 gives the same events as x86_64 (main and thread looper, recreate with saved state; two fingers by script). Luanti 5.18.1 (SDL, a 3D game; the F-Droid APK with only its arm32 library kept): world named and made, walked with W, view turned by dragging, inventory by key, online list loaded. Minetest 5.6.1 and 5.2.0.26 (NativeActivity): menu, text dialog, Back.
+
 ## Found on the way
+- Any key crashed a NativeActivity on every route: the framework's KeyEvent JNI was not registered (`runtime_shim.c`).
+- OpenAL Soft's atomics use CMP's high-register form with low registers, "unpredictable" by the manual but plain on every CPU: Dynarmic refused it (`patches/`).
+- Minetest 5.2.0.26's text is black: it uploads its font while its window is gone (the asset copy's activity covers it and ends within a second here). The game's own race, not looked into further.
 - Not arm32's: an extractor on an app's own AMediaDataSource finds no tracks, on x86_64 too (the same file through a descriptor works; Java's MediaDataSource is tested and works). The test app prints it.
 - bionic in `~/los24` is built for armv8-a; Dynarmic had 14 of its Thumb instructions in ARM mode only (load-acquire, store-release, CRC32). Added: `patches/`.
 - bionic's 32-bit mutexes hold thread ids up to 65535 and abort beyond; this PC's are above 800000. The guest gets ids of its own (1000 + slot).
 
 ## Limits
-- No NativeActivity. MediaDrm/MediaCrypto callbacks and key requests, `AMediaCodec_queueSecureInputBuffer`, and the camera's V2, logical-camera and extended-availability calls answer an error.
+- MediaDrm/MediaCrypto callbacks and key requests, `AMediaCodec_queueSecureInputBuffer`, and the camera's V2, logical-camera and extended-availability calls answer an error.
 - Codec buffers and image planes are copied once per frame: not measured with large video. No real camera tried, no real app that uses the codec or camera NDK.
 - libandroid functions of API 23 and older that are not written answer 0 (said once on stderr); newer ones are not found.
 - At most 256 guest threads. Signals only from a thread to itself. No fork or priority-inheritance futexes; a missing system call is named once on stderr.
 - Thread names are lost on attach. JNI numbers are never freed.
-- Not tried: touch and keyboard, a real 3D game, long runs, Intel or AMD graphics, the repo's other test groups on this branch.
+- Not tried: gamepads, frame rates of a 3D game, long runs, Intel or AMD graphics, the repo's other test groups on this branch.
 
 ## Looking into a failure
 `APKLAYER_ARM32_TRACE=ndk`: every NDK call, the JNI lookups, missing GL functions, and how much of each frame is lit at `eglSwapBuffers`. `=all`: JNI and system calls too. A guest crash prints its place as `libfoo.so+0x...` (file offset).

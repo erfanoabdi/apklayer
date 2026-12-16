@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""android.app.NativeActivity (HostNativeActivity, libapklayer_nativeloader.so): hello-nativeactivity's library is loaded, draws into its window, takes a
-touch through its InputQueue (attached to the main thread's looper) and ends the activity with ANativeActivity_finish."""
+"""android.app.NativeActivity (HostNativeActivity, libapklayer_nativeloader.so): hello-nativeactivity's library is loaded, draws into its window, takes
+keys and a finger through its InputQueue (attached to the main thread's looper), leaves one key to Java, which recreates the activity with its saved state;
+then the same from a thread's looper, and a touch ends the activity with ANativeActivity_finish."""
 import os
 from pathlib import Path
 import selectors
@@ -19,7 +20,7 @@ app = None
 try:
     subprocess.run(['bin/apklayer', 'stop'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    tapped = False
+    step = 0
     end = time.monotonic() + 40
     with selectors.DefaultSelector() as events, (instance.OUT / 'nativeactivity.out').open('w') as log:
         events.register(app.stdout, selectors.EVENT_READ)
@@ -31,15 +32,23 @@ try:
             seen.append(line)
             log.write(line)
             if 'hello-nativeactivity' in line: print(line.rstrip(), flush=True)
-            if 'window drawn' in line and not tapped:
-                instance.inject(PKG, 'focus', 'tap:100,100')
-                tapped = True
+            if step in (0, 2) and 'window drawn' in line:  # the first activity, then the recreated one
+                instance.inject(PKG, 'focus', 'key:30', 'combo:shift+48', 'press:50,60', 'move:70,90', 'release:70,90')
+                step += 1
+            elif step in (1, 3) and 'input motion action=1 ' in line:
+                instance.inject(PKG, 'key:19' if step == 1 else 'tap:100,100')
+                step += 1
             assert time.monotonic() < end, 'NativeActivity did not finish'
     text = ''.join(seen)
-    for need in ('onCreate sdk=', 'input queue created', 'window created', 'window drawn', 'resumed', 'input touch down 100,100', 'java onDestroy isFinishing=true'):
+    for need in ('onCreate sdk=', 'input queue created', 'window created', 'window drawn', 'resumed', 'input touch down 100,100', 'java onDestroy isFinishing=true',
+                 'java onKeyDown 46', 'java onDestroy isFinishing=false', 'state=6 restored', 'input queue created, read on a thread', 'focus 1'):
         assert need in text, 'missing: ' + need
+    for need in ('input key action=0 code=29 meta=0x0', 'input key action=1 code=29 ', 'input key action=0 code=30 meta=0x1', 'input motion action=0 index=0 source=0x1002 tool=1 0:50,60/100',
+                 ' 0:70,90/'):
+        assert text.count(need) >= 2, 'not from both loopers: ' + need
+    assert 'WRONG' not in text, 'an event time is off'
     assert 'Unable to load native library' not in text
-    print('PASS NativeActivity: library loaded, window drawn, InputQueue touch, finish()', flush=True)
+    print('PASS NativeActivity: library loaded, window drawn, InputQueue keys and touch on the main and a thread\'s looper, recreate, finish()', flush=True)
 finally:
     subprocess.run(['bin/apklayer', 'stop'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if app is not None:

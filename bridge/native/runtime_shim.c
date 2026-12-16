@@ -372,6 +372,7 @@ static int register_classes(JNIEnv *env, JavaVM *vm, void *rt)
         "register_android_app_NativeActivity", "register_android_view_InputQueue",
         /* the real android::MotionEvent the InputQueue's JNI reads (Robolectric's MotionEvent is Java only): HostNativeActivity.InputQueue makes one per event */
         "register_android_view_MotionEvent",
+        "register_android_view_KeyEvent", /* the field ids the same JNI reads a key with (unset: any key crashed a NativeActivity) */
         NULL
     };
     for (int i = 0; device_gl[i]; i++) {

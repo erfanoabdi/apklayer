@@ -48,12 +48,12 @@ static void* loadLibraryExt(const char* path, int, void*)
     return (void*)(uintptr_t)h;
 }
 static void* loadLibrary(const char* path, int flag) { return loadLibraryExt(path, flag, nullptr); }
-static void* trampoline(u32 fn, const char* shorty)
+static void* trampoline(u32 fn, const char* shorty, const char* name = "")
 {
     if (!fn) return nullptr;
-    return shorty ? entryFor((std::string(shorty + 1) + shorty[0]).c_str(), fn) : entryOnLoad(fn);
+    return shorty ? entryFor((std::string(shorty + 1) + shorty[0]).c_str(), fn) : strncmp(name, "JNI_On", 6) && *name ? entryActivity(fn) : entryOnLoad(fn);  // NativeActivity asks by its manifest's android.app.func_name
 }
-static void* getTrampolineWithJNICallType(void* h, const char* name, const char* shorty, u32, int) { return trampoline(guestSymbol((u32)(uintptr_t)h, name), shorty); }
+static void* getTrampolineWithJNICallType(void* h, const char* name, const char* shorty, u32, int) { return trampoline(guestSymbol((u32)(uintptr_t)h, name), shorty, name); }
 static void* getTrampoline(void* h, const char* name, const char* shorty, u32 n) { return getTrampolineWithJNICallType(h, name, shorty, n, 1); }
 static void* getTrampolineForFunctionPointer(const void* fn, const char* shorty, u32, int) { return trampoline((u32)(uintptr_t)fn, shorty); }
 static bool isNativeBridgeFunctionPointer(const void*) { return false; }  // what RegisterNatives gets from jni.cpp is a host function already

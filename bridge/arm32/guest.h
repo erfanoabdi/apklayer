@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <sys/socket.h>
 
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
@@ -107,6 +108,7 @@ extern bool traceCalls;             // $APKLAYER_ARM32_TRACE
 // --- syscalls.cpp, signals.cpp, loader.cpp
 void systemCall(Cpu& cpu);
 s32 signalAction(int sig, u32 act, u32 old);
+bool connectResolver(int fd, const sockaddr* to, u32 size, int& result);  // dns.cpp
 std::string guestPath(const char* path);  // /system/lib/..., the program: the host's file
 extern u32 guestFreeFn;
 bool start(const std::string& libs, const std::string& program, std::string& error, const std::string& appLibs = "");  // runs the guest linker and the helper program up to its park

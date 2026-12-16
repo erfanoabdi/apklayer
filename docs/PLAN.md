@@ -82,7 +82,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
 
 ## x86_64 (2026-12-15)
-- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work, shipped in the prebuilts; open: touch and keyboard, a real 3D game, large video, AMD.
+- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch and keyboard, NativeActivity work; the last two and name lookup are not in the prebuilts yet (runtime 0.5.18 lacks them); open: gamepads, large video, AMD.
 - NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
 - MC3 (arm32): runs to its Play licence check; microG and GApps both need a signed-in account that owns the game (2026-12-16).
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

@@ -102,6 +102,21 @@ index 86d2da4..71bb488 100644
      bool thumb32_LDA(Reg n, Reg t);
      bool thumb32_LDRD_imm_1(bool U, Reg n, Reg t, Reg t2, Imm<8> imm8);
      bool thumb32_LDRD_imm_2(bool U, bool W, Reg n, Reg t, Reg t2, Imm<8> imm8);
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+index 67a94a0..82101df 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+@@ -387,9 +387,7 @@ bool TranslatorVisitor::thumb16_ADD_reg_t2(bool d_n_hi, Reg m, Reg d_n_lo) {
+ // CMP <Rn>, <Rm>
+ bool TranslatorVisitor::thumb16_CMP_reg_t2(bool n_hi, Reg m, Reg n_lo) {
+     const Reg n = n_hi ? (n_lo + 8) : n_lo;
+-    if (n < Reg::R8 && m < Reg::R8) {
+-        return UnpredictableInstruction();
+-    }
++    // apklayer patch: two low registers are "unpredictable" here, but every CPU compares them, and inline assembly (OpenAL Soft's atomics) has it
+     if (n == Reg::PC || m == Reg::PC) {
+         return UnpredictableInstruction();
+     }
 diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp
 index 17d4285..539e7ea 100644
 --- a/src/dynarmic/frontend/A32/translate/impl/thumb32_load_store_dual.cpp

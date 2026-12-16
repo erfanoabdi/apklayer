@@ -23,6 +23,8 @@ bool makeEnv();          // jni.cpp: the guest's JNIEnv and JavaVM, once
 void guestFree(u32 p);
 void* entryFor(const char* shorty, u32 fn);  // an x86-64 function for a guest JNI function; shorty: parameters, then the return type
 void* entryOnLoad(u32 fn);
+void* entry(const void* record, void* to);  // an x86-64 function that jumps to `to` with record in r11
+void* entryActivity(u32 fn);  // input.cpp: for a library's ANativeActivity_onCreate
 extern std::function<std::string(jmethodID)> shortyOf;  // for an id GetMethodID did not give
 
 // functions the generated guest libraries call by a fixed svc number (gen.py)

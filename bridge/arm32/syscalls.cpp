@@ -197,6 +197,8 @@ static s32 doCall(Cpu& c, u32 n)
     case 78: { timeval v; int r = gettimeofday(&v, nullptr); timeOut(a, v.tv_sec, v.tv_usec); return result(r); }
     case 91: return unmap(a, b);
     case 118: return result(fsync((int)a));
+    case 198: case 212: { std::string p = path(a); return result(n == 198 ? lchown(p.c_str(), b, d) : chown(p.c_str(), b, d)); }
+    case 207: return result(fchown((int)a, b, d));
     case 122: { int r = uname(host<utsname>(a)); strcpy(host<utsname>(a)->machine, "armv8l"); return result(r); }
     case 125: return protect(a, b, (int)d);
     case 136: return 8;  // personality: PER_LINUX32
@@ -274,7 +276,7 @@ static s32 doCall(Cpu& c, u32 n)
         return 0;
     }
     case 281: return result(syscall(SYS_socket, a, b, d));
-    case 283: return result(syscall(SYS_connect, a, host(b), d));
+    case 283: { int r; return connectResolver((int)a, host<sockaddr>(b), d, r) ? result(r) : result(syscall(SYS_connect, a, host(b), d)); }
     case 322: return result(openat((int)a, path(b).c_str(), flagsIn(d), e));
     case 323: return result(mkdirat((int)a, path(b).c_str(), d));
     case 327: { std::string p = path(b); return statOut(fstatat((int)a, p.c_str(), &st, (int)e), st, d); }

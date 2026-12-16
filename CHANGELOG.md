@@ -1,3 +1,8 @@
+## 2026-12-16: arm32 apps: touch, keyboard, NativeActivity, name lookup
+- `bridge/arm32/input.cpp`: ANativeActivity_onCreate and its callbacks for arm32 libraries; the AInput/AKeyEvent/AMotionEvent functions. Before, such an app did not start.
+- Every route: a key crashed a NativeActivity (KeyEvent's JNI field ids unset); `register_android_view_KeyEvent` added in runtime_shim.c.
+- arm32 apps could not resolve a host name (no netd for the guest's libc): `dns.cpp`, `guest/netd.c`. Also chown, lchown, fchown, and a CMP form Dynarmic refused (OpenAL Soft).
+- Checked (this PC, hidden session): nativeactivity.py on x86_64 and arm32 (arm64 through its Java side: the guest's native log is not on stdout), Luanti 5.18.1 played by touch and keys, Minetest 5.6.1, `test/run.sh`, hello-arm32, hello-arm64, hello-ndk-codec, hello-camera-ndk.
 ## 2026-12-16: microG sign-in stuck on "Just a sec": the WebView provider was not installed
 - Cause: instance mc3 had no `com.android.webview` (setup step skipped), so microG's LoginActivity never got a page. Fix: `apklayer install --system prebuilts/x86_64/system-apps/webview.apk` (shared apps dir) and an instance restart. accounts.google.com/EmbeddedSetup then loads (email field shown, no account used).
 - Second bug found: `apklayer ui <pkg>:ui` passed the CLI check but the hub looked up peer key `pkg#pkg:ui`; HubUi now maps a process name to that key (apklayer patch).

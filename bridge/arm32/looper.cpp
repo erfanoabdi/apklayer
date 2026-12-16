@@ -11,14 +11,14 @@ using P = void*;
 #define W(i) (i < 4 ? c.r(i) : load<u32>(c.r(13) + (i - 4) * 4))
 #define GET(name) void* f = ndkHost(i_##name); if (!f) return missing(c, i_##name)
 
-static int onEvent(int fd, int events, void* p) { auto* k = (Callback*)p; return (int)current().call(k->fn, {(u32)fd, (u32)events, k->data}); }
+int onLooperEvent(int fd, int events, void* p) { auto* k = (Callback*)p; return (int)current().call(k->fn, {(u32)fd, (u32)events, k->data}); }
 // shortcut: an fd's callback record stays (a few bytes per addFd), as the looper may still be running it when it is removed
-static void* record(u32 fn, u32 data) { return fn ? new Callback{fn, data} : (void*)(uintptr_t)data; }
+void* looperRecord(u32 fn, u32 data) { return fn ? new Callback{fn, data} : (void*)(uintptr_t)data; }
 SPECIAL(ALooper_addFd)
 {
     GET(ALooper_addFd);
     u32 fn = W(4), data = W(5);
-    c.r(0) = (u32)((int (*)(P, int, int, int, int (*)(int, int, void*), P))f)(valueOf<P>(c.r(0)), (int)c.r(1), (int)c.r(2), (int)c.r(3), fn ? onEvent : nullptr, record(fn, data));
+    c.r(0) = (u32)((int (*)(P, int, int, int, int (*)(int, int, void*), P))f)(valueOf<P>(c.r(0)), (int)c.r(1), (int)c.r(2), (int)c.r(3), fn ? onLooperEvent : nullptr, looperRecord(fn, data));
 }
 static void poll(Cpu& c, void* f)
 {
@@ -94,6 +94,6 @@ SPECIAL(ASensorManager_createEventQueue)
 {
     GET(ASensorManager_createEventQueue);
     u32 fn = c.r(3), data = W(4);
-    c.r(0) = handleOf(((P(*)(P, P, int, int (*)(int, int, void*), P))f)(valueOf<P>(c.r(0)), valueOf<P>(c.r(1)), (int)c.r(2), fn ? onEvent : nullptr, record(fn, data)));
+    c.r(0) = handleOf(((P(*)(P, P, int, int (*)(int, int, void*), P))f)(valueOf<P>(c.r(0)), valueOf<P>(c.r(1)), (int)c.r(2), fn ? onLooperEvent : nullptr, looperRecord(fn, data)));
 }
 }  // namespace arm32
