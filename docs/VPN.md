@@ -108,7 +108,7 @@ the TUN and a `protect()`ed one does not, `ip route` identical afterwards). The 
 - OpenVPN for Android's data channel (2026-11-16, local server): TLS completes and the app reports "Initialization Sequence Completed", but its `libovpnexec` child sits
   in `ppoll` on one descriptor and never reads the TUN (the TUN's packets queue up unread; the server sees no traffic). **Not reproducible any more (2026-12-15, UTM,
   default `RAW_SYSCALL_VIEW`)**: group `vpn-openvpn` (`tests/vm/vpn-openvpn.py`: the corpus APK against a local server on the same host, driven through the UI) reads 4 of 4
-  packets from the TUN and the server's tun receives them. Only that direction is measurable with both ends on one host; the return path (server -> app -> TUN write) is unchecked.
+  packets from the TUN and the server's tun receives them. The server runs in the network namespace `au-ovpn` (veth, a small forwarder because protected sockets cannot leave by the veth), so the return path is measured too (2026-12-15): a ping from the namespace to the client's tun address gets 4 of 4 replies, 4 packets written into the app's TUN, 4 read back.
 - The pkexec dialog on a real desktop (the helper's logic is tested as root through `sudo -n` with `PKEXEC_UID`).
 - A real VPN provider end to end; Sailfish; KDE/Lomiri polkit agents; the default-route case against a working VPN resolver (the test checks that
   resolved lists the app's DNS as the default route, not that names resolve through it).

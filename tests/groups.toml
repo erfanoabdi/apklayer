@@ -350,6 +350,11 @@ run = ["python3 -u tests/vm/push.py push", "python3 -u tests/vm/push.py alarm", 
        "python3 -u tests/vm/push.py retry", "python3 -u tests/vm/push.py boot",
        "python3 -u tests/vm/push.py autostart"]
 
+[jobs]
+# the platform JobScheduler (hello-jobs): immediate, minimum latency, deadline, periodic listed and cancelled, network ANY, reschedule with backoff, a persisted job of a closed app
+apps = ["hello-jobs"]
+run = ["python3 -u tests/vm/jobs.py all", "python3 -u tests/vm/jobs.py persist", "python3 -u tests/vm/jobs.py restart"]
+
 [push-microg]
 # microG's real push connection (needs the network): with no app open an always-on instance's microG checks in and McsService logs in to mtalk.google.com, and again after the connection drops
 apps = ["hello-push"]
@@ -783,3 +788,8 @@ run = ["python3 -u tests/vm/gamepad.py"]
 # a software-drawn indeterminate ProgressBar draws its spinner and keeps turning (screenshot corner not plain, changes between shots)
 apps = ["hello-redraw"]
 run = ["python3 -u tests/vm/progressbar.py"]
+
+[fkeys]
+# F1-F12 arrive as KEYCODE_F1..F12 (keysym_to_android)
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/fkeys.py"]

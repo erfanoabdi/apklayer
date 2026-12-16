@@ -74,7 +74,7 @@ final class HubDirectory extends Binder {
     HubDirectory(Path apps) {
         packages = new HubPackages(apps); bindings = new HubServiceBindings(this, packages); broadcasts = new HubBroadcasts(this, packages); providers = new HubProviders(this, packages, broadcasts); activities = new HubActivities(this, packages, providers); startedServices = new HubStartedServices(this, packages, broadcasts); pendingIntents = new HubPendingIntents(this, broadcasts, activities, startedServices);
         notifications = new HubNotifications(packages, pendingIntents);
-        scheduler = new HubScheduler(this, pendingIntents, broadcasts);
+        scheduler = new HubScheduler(this, pendingIntents, broadcasts, Path.of(System.getProperty("apklayer.storage")).getParent().resolve("jobs.parcel"));
         inputMethods = new HubInputMethods(bindings, packages);
         // the instance's own data directory (the volumes' parent): accounts belong to the instance, as /data/system_ce does to a device
         accounts = new HubAccounts(this, bindings, packages, new HubAuthenticators(apps, packages), Path.of(System.getProperty("apklayer.storage")).getParent().resolve("accounts.json"));
@@ -83,6 +83,7 @@ final class HubDirectory extends Binder {
         usb = new HubUsb(this, packages, apps);
         permissionPrompt = new HubPermissionPrompt(packages);
         callAudio = new HubCallAudio(packages, this);
+        scheduler.restoreJobs();
         attachInterface(null, HubProtocol.DESCRIPTOR);
         exitWhenIdle(60_000); // nobody ever connected
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

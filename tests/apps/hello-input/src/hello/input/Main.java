@@ -67,6 +67,8 @@ public class Main extends Activity {
             System.out.println("[hello-input] haptic setting " + on + " put=" + android.provider.Settings.System.putInt(cr, android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED, on));
             return true;
         }
+        if (e.getAction() == android.view.KeyEvent.ACTION_DOWN && e.getKeyCode() >= android.view.KeyEvent.KEYCODE_F1 && e.getKeyCode() <= android.view.KeyEvent.KEYCODE_F12)
+            System.out.println("[hello-input] fkey code=" + e.getKeyCode());  // tests/vm/fkeys.py
         if (e.getAction() == android.view.KeyEvent.ACTION_DOWN && e.getUnicodeChar() >= 128)
             System.out.println("[hello-input] key code=" + e.getKeyCode() + " unicode=" + e.getUnicodeChar());
         return super.dispatchKeyEvent(e);

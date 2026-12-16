@@ -12,18 +12,29 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- VPN: server-to-app return path unchecked.
+- Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).
+- Test render-scale races after leaving fullscreen (1 in 2 runs).
+- Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
+- 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.
-- Frame generation drops pictures on AMD and Intel.
-- AIDA64 aborts at render scale 200 (needs the NVIDIA PC).
+- Frame generation: margin fixed (late 265 to 70 per 10 s).
+  UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
+  Check 120 Hz (mp100).
+  First picture still 13-15 ms (ZeroFG flow per picture).
+  +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
+- AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or on the MacBook x86_64 (hello-arm64 / hello-vulkan-arm64 through berberis at render scale 200, fullscreen 6880x2880 px, 4 reopens, 2 instances in parallel, 0 ENOMEM; plain memfd RW+RX mmap pair fine with 100000 GiB reserved); open: take `strace -f -e trace=mmap,memfd_create` and /proc/<pid>/{status,limits} of AIDA64 on the NVIDIA PC at the failure).
 - Minecraft crashes in Google's PairIP check.
-- ldar-only loop 0.26 to 0.53 ns after 0304 (code placement?).
-  Measure with the stub out of line (Berberis build).
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
+  Not reproduced: VP8/VP9/H.264 output formats have crop-*,
+  stride, slice-height, color-format. Needs the app's real key.
+- native-surface: one IllegalArgumentException seen, not
+  reproduced in 11 + 8 sequential + 8 four-way parallel runs; the
+  per-tree APKLAYER_NATIVE is not shared (tests/lib/vm.py), alone
+  groups run serially. Next time: keep the app log at once.
 
 ## Checks still to run
-- HEVC, AV1, NV12 on an AMD or Intel VA host.
+- AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
 - Game A/B for berberis 0304 and 0306.
 - Intel Arc/Xe: LINEAR buffers, VP8 through VA.
 - Scaled single layer in a real app (setFixedSize).
@@ -37,14 +48,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Wheel and stylus on real hardware.
 - Non-Latin input: RTL cursor, bidi, layout hotkeys.
 - text-input-v3 on GNOME, KWin, Phosh.
-- F1-F12 have no Android keycode.
 - Mouse capture with a real mouse.
 
 ## Packaging
 - Double-click of .apk/.apks/.xapk in GNOME Files and Dolphin.
 - Flatpak launcher portal dialog.
-- Flatpak openjdk25 extension and 26.08 runtime install.
-- Deb install through PackageKit and pkexec.
+- Deb through PackageKit/pkexec: only with a polkit agent in a desktop session (headless gives "Failed to obtain authentication").
 - NVIDIA sandbox broker on a real NVIDIA box.
 - Release-candidate deb with the sandbox on for a day.
 - JDK 25 on the phones: speed not measured.
@@ -54,7 +63,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - NFC: PC/SC reader, neard, permission check, chooser.
 - Bluetooth: pairing on real devices, PIN dialog.
 - USB serial adapter.
-- Push: work-runtime test app, jobs, resume after suspend.
+- Push: work-runtime test app (needs the AAR), resume after suspend.
 - Push: real Telegram/WhatsApp message through microG.
 - Sailfish: landscape keyboard, manager text field, Bluetooth.
 - Sailfish: location fix outdoors, sensors with screen off.
@@ -74,4 +83,5 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work in the trial; open: touch and keyboard, a real 3D game, large video, Intel/AMD, Meson and prebuilts.
 - NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
+- MC3 (arm32): loads and reaches its "Checking license..." screen (2026-12-16, MacBook); next: what the license check waits for, then GL.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

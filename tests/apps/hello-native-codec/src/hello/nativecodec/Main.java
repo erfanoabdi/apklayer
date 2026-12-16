@@ -114,6 +114,9 @@ public class Main extends Activity {
                         System.out.println("[hello-native-codec] output-format=" + codec.getOutputFormat());
                     }
                     require(output >= 0 && info.presentationTimeUs == pts, "output PTS");
+                    MediaFormat out = codec.getOutputFormat();  // ijkplayer/ExoPlayer getInteger these: a missing key is a NullPointerException
+                    require(out.getInteger("crop-right") - out.getInteger("crop-left") + 1 == width
+                            && out.getInteger("crop-bottom") - out.getInteger("crop-top") + 1 == height, "output crop rect: " + out);
                     try (Image image = codec.getOutputImage(output)) {
                         require(image != null && image.getWidth() == width && image.getHeight() == height, "output image");
                         Image.Plane[] planes = image.getPlanes();

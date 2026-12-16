@@ -77,6 +77,14 @@ public final class AvcCheck {
                     if (output == MediaCodec.INFO_TRY_AGAIN_LATER) continue;
                     require(output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED,
                             "AVC output " + output);
+                    if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {  // ijkplayer reads these keys: getInteger on a missing one throws NullPointerException
+                        MediaFormat out = codec.getOutputFormat();
+                        for (String key : new String[] {"crop-left", "crop-top", "crop-right", "crop-bottom"})
+                            require(out.containsKey(key), "AVC output format lacks " + key + ": " + out);
+                        System.out.println(tag + " AVC output format " + out);
+                        System.out.println(tag + " AVC output crop " + out.getInteger("crop-left") + "," + out.getInteger("crop-top") + ","
+                                + out.getInteger("crop-right") + "," + out.getInteger("crop-bottom"));
+                    }
                     continue;
                 }
                 boolean picture = info.size > 0 || (surface != null && pictures < count);
