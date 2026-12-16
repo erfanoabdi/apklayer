@@ -1,7 +1,7 @@
 ## 2026-12-16: per-tree XDG data home re-applied; cause of the activities failure: an app got empty host settings
 - Cause: the hub is published before its HubHostSettings exists (HubHost: ~2 s later on the first boot of a data home). An app that registered in that gap got an empty settings bundle at once (HubDirectory HOST_SETTINGS: hostSettings == null), then the desktop's (night, accent) pushed after its first Main: a UI-mode/assets configuration change recreated Main (relaunch.py 'a second Main was created', `[apklayer] configuration change: recreated`). A tree's fresh data home always boots that way; the shared home was warm. Fix: HOST_SETTINGS waits (up to 5 s) for hostSettings, then HubHostSettings.current() waits for the first settings as before.
 - tests/lib/vm.py own XDG_DATA/STATE/CACHE per tree (c4fa3db2) back. UTM: activities services providers pass 3 of 3.
-- Source-tree runs: `apklayer instance create` prints a hint when no WebView provider is installed and no runtime ships one (cli/manage.cpp).
+- Source-tree runs: a cold stack start (ensureStack, cli/stack.cpp) prints a hint when no runtime is installed and the data home has no WebView provider (tests/run installs it via sysapps.sh for groups that need it).
 ## 2026-12-16: tests/lib/vm.py: a tree with its own APKLY_VM_ROOT has its own XDG_DATA_HOME/STATE/CACHE
 
 ### 2026-12-16 (revert)
