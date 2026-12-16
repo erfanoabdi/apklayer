@@ -96,7 +96,9 @@ final class HubProviders {
             System.out.println("[apklayer-hub] no content provider found for the grant of " + uri + " by " + caller.name());
             return;
         }
-        if (!info.packageName.equals(caller.name())) throw new SecurityException(caller.name() + " does not own the provider of " + uri);
+        // grant: also an app that holds a grant itself or the provider's permission (NewPipe re-grants itself the tree DocumentsUI handed it); revoke: the owner only
+        if (!info.packageName.equals(caller.name()) && (revoke || !mayHandOut(caller, info, uri, mode)))
+            throw new SecurityException(caller.name() + " does not own the provider of " + uri);
         if (revoke) grants.removeIf(g -> (target == null || g.target.equals(target)) && covers(uri, g.uri, true));
         else grants.add(new Grant(target, uri, mode));
     }
@@ -116,13 +118,17 @@ final class HubProviders {
             ProviderInfo info = "content".equals(uri.getScheme()) && uri.getAuthority() != null ? packages.provider(uri.getAuthority()) : null;
             if (info == null || !info.grantUriPermissions) continue;
             boolean read = (mode & 1) != 0, write = (mode & 2) != 0;
-            boolean allowed = info.packageName.equals(caller.name())
-                    || ((!read || granted(caller.name(), uri, 1) || info.readPermission == null || packages.holds(caller.name(), info.readPermission))
-                    && (!write || granted(caller.name(), uri, 2) || info.writePermission == null || packages.holds(caller.name(), info.writePermission)));
-            if (!allowed) { System.out.println("[apklayer-hub] " + caller.name() + " may not grant " + uri); continue; }
+            if (!info.packageName.equals(caller.name()) && !mayHandOut(caller, info, uri, mode)) { System.out.println("[apklayer-hub] " + caller.name() + " may not grant " + uri); continue; }
             int bits = (read ? 1 : 0) | (write ? 2 : 0) | ((intent.getFlags() & android.content.Intent.FLAG_GRANT_PREFIX_URI_PERMISSION) != 0 ? 0x80 : 0);
             grants.add(new Grant(targetPackage, uri, bits));
         }
+    }
+
+    /** Whether a caller that does not own the provider may hand out the uri: for each mode bit it holds a grant or the permission the provider asks for. */
+    private boolean mayHandOut(HubDirectory.Peer caller, ProviderInfo info, android.net.Uri uri, int mode) {
+        boolean read = (mode & 1) != 0, write = (mode & 2) != 0;
+        return (read || write) && (!read || granted(caller.name(), uri, 1) || info.readPermission == null || packages.holds(caller.name(), info.readPermission))
+                && (!write || granted(caller.name(), uri, 2) || info.writePermission == null || packages.holds(caller.name(), info.writePermission));
     }
 
     private static boolean covers(android.net.Uri granted, android.net.Uri wanted, boolean prefix) {
