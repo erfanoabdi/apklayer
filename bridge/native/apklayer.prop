@@ -78,6 +78,8 @@ apklayer.gms.fingerprint=google/tokay_beta/tokay:DEV/DP21.261120.006/17058340:us
 apklayer.gms.manufacturer=Google
 apklayer.gms.model=Pixel 9
 apklayer.gms.security_patch=2026-11-05
+# A hardwired GSF Android ID so Play Protect certification (register it once at google.com/android/uncertified) survives data clears. Empty: GMS keeps its own.
+apklayer.gms.android_id=
 # The heap the Dalvik runtime hands apps (android:largeHeap gets heapsize) and the ART compiler's limits: runtime tuning, kept from the former
 # Pixel 8 extras (2026-12-13); dex2oat runs on every CPU of the instance.
 dalvik.vm.heapsize=512m
