@@ -24,7 +24,10 @@ final class HubUi {
         if (args == null || args.length < 3 || !args[0].equals("ui")) { out.println("ERROR: usage: ui <package> <command> [arguments]"); return; }
         String name = args[1];
         List<String> command = Arrays.asList(args).subList(2, args.length);
-        HubDirectory.Peer target = directory.windowPeer(name);
+        // apklayer patch: a process name (pkg:proc, what the CLI's window check takes) is the peer key pkg#pkg:proc
+        String key = name.indexOf(':') > 0 && name.indexOf('#') < 0 ? name.substring(0, name.indexOf(':')) + "#" + name : name;
+        HubDirectory.Peer target = directory.windowPeer(key);
+        if (target == null) target = directory.windowPeer(name);
         if (target == null && command.get(0).equals("wait")) target = awaitWindow(directory, name, timeout(command));  // a CI job waits for its app's first screen
         if (target == null) { out.println("ERROR: " + name + " shows no window in this instance (apklayer run " + name + ")"); return; }
         try {

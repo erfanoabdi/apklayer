@@ -1,3 +1,6 @@
+## 2026-12-16: microG sign-in stuck on "Just a sec": the WebView provider was not installed
+- Cause: instance mc3 had no `com.android.webview` (setup step skipped), so microG's LoginActivity never got a page. Fix: `apklayer install --system prebuilts/x86_64/system-apps/webview.apk` (shared apps dir) and an instance restart. accounts.google.com/EmbeddedSetup then loads (email field shown, no account used).
+- Second bug found: `apklayer ui <pkg>:ui` passed the CLI check but the hub looked up peer key `pkg#pkg:ui`; HubUi now maps a process name to that key (apklayer patch).
 ## 2026-12-16: gl-formats astc-real/astc-array failures on the MacBook AMD: not a bug, the CLI's lossy ASTC->BC3
 - Cause: on AMD the CLI sets `transcode_astc=true` (2026-12-10, cli/env.cpp; BC3, ~40 dB), so the checks against astcenc's exact decode failed (168, offscreen and window; the host driver alone in linux.c has no transcode and passed). Intel UHD 630 and AMD with `APKLAYER_GLES_ASTC_BC=0` pass all.
 - Fix: tests/vm/gl-formats.py pins `APKLAYER_GLES_ASTC_BC=0` (as vulkan-textures-test pins BC=0). The extension stays advertised (Mesa does decode ASTC).
