@@ -793,3 +793,8 @@ run = ["python3 -u tests/vm/progressbar.py"]
 # F1-F12 arrive as KEYCODE_F1..F12 (keysym_to_android)
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
+
+[cipher]
+# a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)
+apps = ["hello-cipher"]
+run = ["python3 -u tests/vm/cipher.py"]
