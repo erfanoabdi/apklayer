@@ -6203,3 +6203,6 @@ Tested with hello.bluetooth's real-device roles (tests/apps/hello-bluetooth Real
 - Not separated by A/B yet, switches for it: `BERBERIS_LITE_TBI_REG=2` (reserved r15), `berberis.code_placement=nohugepage`, `BERBERIS_LITE_OUTLINE_PUSH=on`, `BERBERIS_TIERING_STRAIGHT=policy`.
 - mp100 was restored to the original library (sha 83126a8b), instance stopped; test tree `~/apklayer-merged-0100-test` still there (build 20 library, test binary, run logs).
 - Pushed x86_64 `libberberis_arm64.so` build 20 (sha256 2744f8fd...) to the `prebuilts` branch (commit 33378bda; only this file changed) and updated its line in `deps/android-tree-files-x86_64.lock`. The arm64-guest side libraries (`libberberis_*` other files) and the arm64 prebuilts are unchanged. Runtime default stays ENTRY_SPEC off; users need no switch (0163 is off by default).
+
+## 2026-12-16: AIDA64 render-scale-200 berberis ENOMEM: not reproduced (no x86_64 host reachable)
+- UTM is aarch64 (berberis is not used there), the MacBook (192.168.178.116) did not answer ssh (timeout), so the guest path could not run. Nothing was built, started or left on any host. UTM `/dev/shm` is 16G tmpfs, empty. No code change; PLAN line kept with this note. Next: the strace/`/proc/<pid>/status` run on the NVIDIA PC named in the PLAN line.
