@@ -25,7 +25,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   Not reproduced: VP8/VP9/H.264 output formats have crop-*,
   stride, slice-height, color-format. Needs the app's real key.
 - native-surface: one IllegalArgumentException seen, not
-  reproduced in 11 runs (overlapping runs share android-root?).
+  reproduced in 11 + 8 sequential + 8 four-way parallel runs; the
+  per-tree APKLAYER_NATIVE is not shared (tests/lib/vm.py), alone
+  groups run serially. Next time: keep the app log at once.
 
 ## Checks still to run
 - AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
