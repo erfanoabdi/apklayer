@@ -39,7 +39,6 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - Any key crashed a NativeActivity on every route: the framework's KeyEvent JNI was not registered (`runtime_shim.c`).
 - OpenAL Soft's atomics use CMP's high-register form with low registers, "unpredictable" by the manual but plain on every CPU: Dynarmic refused it (`patches/`).
 - Minetest 5.2.0.26's text is black: it uploads its font while its window is gone (the asset copy's activity covers it and ends within a second here). The game's own race, not looked into further.
-- Not arm32's: an extractor on an app's own AMediaDataSource finds no tracks, on x86_64 too (the same file through a descriptor works; Java's MediaDataSource is tested and works). The test app prints it.
 - bionic in `~/los24` is built for armv8-a; Dynarmic had 14 of its Thumb instructions in ARM mode only (load-acquire, store-release, CRC32). Added: `patches/`.
 - bionic's 32-bit mutexes hold thread ids up to 65535 and abort beyond; this PC's are above 800000. The guest gets ids of its own (1000 + slot).
 
