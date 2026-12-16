@@ -82,4 +82,5 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64: the JNI trial works (docs/ARM32.md, branch `arm32-trial`); open: loader, NDK library proxies (GLES first), a real app.
+- MC3 (arm32): loads and reaches its "Checking license..." screen (2026-12-16, MacBook); next: what the license check waits for, then GL.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

@@ -31,6 +31,13 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
         return false;
     }
 
+    /** Robolectric answers null; PackageManagerService an empty list (Modern Combat 3 calls size() on it). Providers of one process or uid are not listed. */
+    @Implementation
+    protected java.util.List<android.content.pm.ProviderInfo> queryContentProviders(String processName, int uid, int flags) { return new java.util.ArrayList<>(); }
+
+    @Implementation
+    protected java.util.List<android.content.pm.InstrumentationInfo> queryInstrumentation(String targetPackage, int flags) { return new java.util.ArrayList<>(); }
+
     /** An isolated process's uid (android:isolatedProcess) belongs to the package it runs for, as PackageManagerService's mIsolatedOwners says. */
     private static String isolatedOwner(int uid) {
         if (!android.os.Process.isIsolated(uid) || !HubClient.connected()) return null;
