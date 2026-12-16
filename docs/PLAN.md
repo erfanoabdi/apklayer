@@ -84,5 +84,4 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work, shipped in the prebuilts; open: large video (touch, keyboard and Back tested: group arm32-input, Intel and AMD).
-- NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

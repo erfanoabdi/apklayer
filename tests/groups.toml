@@ -813,3 +813,8 @@ run = ["python3 -u tests/vm/cipher.py"]
 # a real android.widget.VideoView (MediaPlayer on its SurfaceView) plays an H.264 clip from file://, content:// (asset offset/length) and android.resource:// URIs: prepared, completed, no error, frames drawn
 apps = ["hello-videoview"]
 run = ["tests/vm/videoview.sh"]
+
+[ndk-codec]
+# libmediandk from a native app: AMediaExtractor on the app's own data source, MediaCodec into byte buffers and an AImageReader
+apps = ["hello-ndk-codec"]
+run = ["tests/vm/ndk-codec.sh"]
