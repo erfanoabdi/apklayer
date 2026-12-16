@@ -18,6 +18,7 @@ import instance  # noqa: E402  (changes into the repo root)
 APK = Path('.tests/apks/hello-glformats.apk')
 OUT = instance.OUT
 ENV = dict(instance.ENV)
+ENV.setdefault('APKLAYER_GLES_ASTC_BC', '0')  # AMD: the CLI's default transcode_astc turns ASTC into lossy BC3 (~40 dB); these checks compare exact decodes
 
 
 def verdicts(text):
