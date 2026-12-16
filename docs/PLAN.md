@@ -76,7 +76,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## By eye
 - Needs a person: portal file chooser and pkexec (a logged-in desktop session), Google Sign-In (a Google account), audio by ear, Maliit/Lomiri keyboard look (phones), window raise of a relaunched app (KWin without a launcher's XDG_ACTIVATION_TOKEN keeps the other window on top; click-raise needs a pointer).
 - Godot 4 game (Pomodorot, arm64 on the x86_64 MacBook, 2026-12-16): Godot's runtime GLSL compile fails ("ERROR: 0:93: 'return' : type does not match" in libgodot, variant_stages empty), then a null-shader SIGSEGV in berberis (fault_addr 0x60). Not on UTM (no Vulkan presentation there). No x86_64 Godot 4 game APK on the hosts.
-- NewPipe download (UTM): the Download dialog draws and DocumentsUI's folder picker works (fixed: grantUriPermission by an app that holds the grant), but after OK no download starts (dialog stays, Downloads page empty).
 - NewPipe fullscreen button (UTM, media.ccc.de video; YouTube streams give HTTP 302): the window turns landscape (1031x579) in NewPipe's tablet layout, the player does not go fullscreen; whether that matches Android is open. Default insets of new windows: not looked at.
 - IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
 
