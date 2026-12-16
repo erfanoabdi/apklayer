@@ -300,6 +300,10 @@ run = ["python3 -u tests/vm/hub.py services start", "python3 -u tests/vm/hub.py 
        "python3 -u tests/vm/hub.py services late", "python3 -u tests/vm/hub.py services oneway", "python3 -u tests/vm/hub.py services respawn",
        "python3 -u tests/vm/hub.py services rebind", "python3 -u tests/vm/hub.py services framework", "python3 -u tests/vm/hub.py services stoplock"]
 
+[slowservice]  # a service answers a oneway callback after its binding is gone: its process outlives the last service
+apps = ["hello-slowservice"]
+run = ["python3 -u tests/vm/hub.py slowservice run"]
+
 [mainproc]  # a launch replaces the headless component host of its package: one main process (HubDirectory.replaceHeadlessHost)
 apps = ["hello-svc-target", "hello-svc-caller"]
 run = ["python3 -u tests/vm/mainproc.py"]

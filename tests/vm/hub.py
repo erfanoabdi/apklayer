@@ -19,6 +19,7 @@ TEST, PHASE = sys.argv[1], sys.argv[2]
 TESTS = {
     'providers': ({'denied': 'hello.cpdenied', 'grant': 'hello.cpdenied'}, 'hello.cp', 'cpc', ('[cpp]',), 120),
     'services': ('hello.svccaller', 'hello.svc', 'svc', ('[svc-t]',), 120),
+    'slowservice': ('hello.slowsvc', None, 'ss', ('[ss]',), 90),
     'activities': ('hello.actcaller', 'hello.act', 'act', ('[act-t]',), 120),
     'restart': ('hello.actrestart', None, 'ar', (), 90),  # the activity below the top one comes back in a new process with its saved state
     'processes': ('hello.actprocess', None, 'ap', (), 120),
