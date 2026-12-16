@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Test services: svccaller 'second state' failed once in 3 runs (flaky).
 - Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).
 - Test render-scale races after leaving fullscreen (1 in 2 runs).
 - Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
