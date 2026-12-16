@@ -89,12 +89,24 @@ public class ShadowHostRealBinder {
     @Implementation protected boolean execTransact(int code, long dataObj, long replyObj, int flags) {
         boolean use = !(real instanceof HubEndpoint && code == HubProtocol.ENDPOINT_STATUS);  // the hub asking what keeps a process is no use of it
         if (use) IN_FLIGHT.incrementAndGet();
+        if (!(real instanceof HubEndpoint) && hasBinders(dataObj)) LAST_CALLBACK = System.nanoTime();
         Integer previous = HEADER_UID.get();
         HEADER_UID.set(Binder.getCallingPid() == 0 ? headerUid(dataObj) : null);
         try { return (Boolean) EXEC_TRANSACT.invoke(real, code, dataObj, replyObj, flags); }
         catch (java.lang.reflect.InvocationTargetException failed) { throw sneaky(failed.getCause()); }
         catch (IllegalAccessException impossible) { throw new IllegalStateException(impossible); }
         finally { HEADER_UID.set(previous); if (use) { LAST_TRANSACTION = System.nanoTime(); IN_FLIGHT.decrementAndGet(); } }
+    }
+
+    /** When a call to an app's own binder last carried a binder (a callback the service may answer later), and how long the process then stays after its last service ends (Services.exitIfIdle). */
+    static volatile long LAST_CALLBACK = System.nanoTime() - 3_600_000_000_000L;
+    static final long CALLBACK_HELD_MS = 30_000;
+
+    private static boolean hasBinders(long dataObj) {
+        Parcel data;
+        try { data = (Parcel) OBTAIN.invoke(null, dataObj); }
+        catch (ReflectiveOperationException failed) { throw new IllegalStateException(failed); }
+        try { return data.hasBinders(); } finally { data.recycle(); }
     }
 
     /** Incoming transactions being served, and when the last one ended: a component host with neither for a while is idle (ComponentHost). */

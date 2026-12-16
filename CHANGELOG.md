@@ -1,3 +1,6 @@
+## 2026-12-16: a service process stays 30 s after its last service when a client gave it a callback binder (group slowservice)
+Services.exitIfIdle ended the process at once when its last service was destroyed, killing async answers (microG LicensingService answers checkLicense ~7 s later). Now ShadowHostRealBinder.execTransact records calls to the app's own binders that carry a binder (LAST_CALLBACK); exitIfIdle waits CALLBACK_HELD_MS (30 s) after the last such call. Other idle exits unchanged. Test: tests/apps/hello-slowservice, `tests/run slowservice`.
+
 ## 2026-12-16: group videoview (tests/apps/hello-videoview, tests/vm/videoview.sh)
 - A real VideoView plays a 3 s H.264 clip (red|green halves, 2.4 KB asset) from file://, content:// (provider with openFd offset/length) and android.resource:// URIs: onPrepared, no onError, position passes 1 s, onCompletion, and an `apklayer screenshot` of the held frame has red and green video pixels. UTM arm64: all three cases pass.
 
