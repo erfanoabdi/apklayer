@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- No test plays a VideoView (real MediaPlayer on a SurfaceView, content:// URI); MC3's briefing video unchecked.
 - Source-tree runs (no installed runtime) skip the WebView provider; sign-in pages then hang. Say so, or install it from prebuilts.
 - Test services: svccaller 'second state' failed once in 3 runs (flaky).
 - Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).

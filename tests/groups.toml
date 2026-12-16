@@ -798,3 +798,8 @@ run = ["python3 -u tests/vm/fkeys.py"]
 # a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)
 apps = ["hello-cipher"]
 run = ["python3 -u tests/vm/cipher.py"]
+
+[videoview]
+# a real android.widget.VideoView (MediaPlayer on its SurfaceView) plays an H.264 clip from file://, content:// (asset offset/length) and android.resource:// URIs: prepared, completed, no error, frames drawn
+apps = ["hello-videoview"]
+run = ["tests/vm/videoview.sh"]

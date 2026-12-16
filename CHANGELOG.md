@@ -1,3 +1,6 @@
+## 2026-12-16: group videoview (tests/apps/hello-videoview, tests/vm/videoview.sh)
+- A real VideoView plays a 3 s H.264 clip (red|green halves, 2.4 KB asset) from file://, content:// (provider with openFd offset/length) and android.resource:// URIs: onPrepared, no onError, position passes 1 s, onCompletion, and an `apklayer screenshot` of the held frame has red and green video pixels. UTM arm64: all three cases pass.
+
 ## 2026-12-16: microG sign-in stuck on "Just a sec": the WebView provider was not installed
 
 ## 2026-12-16 MC3 briefing video: VideoView and AMD YUV planes
