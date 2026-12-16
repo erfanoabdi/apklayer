@@ -30,6 +30,7 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - Vulkan: `test/run.sh` draws off-screen; the hello-vulkan window is pixel for pixel the x86_64 one; LightCraft (F-Droid) and Yaga (Flutter, Impeller on Vulkan) draw.
 - Video decoding (tests/apps/hello-ndk-codec, H.264 64x48): 12 of 12 frames right into memory and, with callbacks, into an AImageReader. With Android's default `allow-frame-drop` a burst of frames reached the reader once or twice of 12 (x86_64: 12): the first callback is slower, and frames not yet taken are replaced.
 - Camera (tests/apps/hello-camera-ndk, the simulated camera): list, characteristics, open, a YUV frame.
+- Input (group `arm32-input`, tests/apps/hello-arm32-input, MacBook Intel UHD 630 and AMD Navi 14, a virtual KWin): `apklayer ui` tap/swipe/key/text/back and the shell's test input (finger, mouse click, evdev keys, Shift+key, IME text, Esc, the mouse's back button) reach the arm32 library as MotionEvents (action, x, y, pointer count; a second finger gives ACTION_POINTER_DOWN with two pointers) and KeyEvents (code, unicode, meta), on the UI thread and queued to the GLSurfaceView render thread (SDL style). No bug found.
 
 ## Found on the way
 - Not arm32's: an extractor on an app's own AMediaDataSource finds no tracks, on x86_64 too (the same file through a descriptor works; Java's MediaDataSource is tested and works). The test app prints it.
@@ -42,7 +43,7 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - libandroid functions of API 23 and older that are not written answer 0 (said once on stderr); newer ones are not found.
 - At most 256 guest threads. Signals only from a thread to itself. No fork or priority-inheritance futexes; a missing system call is named once on stderr.
 - Thread names are lost on attach. JNI numbers are never freed.
-- Not tried: touch and keyboard, a real 3D game, long runs, Intel or AMD graphics, the repo's other test groups on this branch.
+- Not tried: a real 3D game, long runs, the repo's other test groups on this branch.
 
 ## Looking into a failure
 `APKLAYER_ARM32_TRACE=ndk`: every NDK call, the JNI lookups, missing GL functions, and how much of each frame is lit at `eglSwapBuffers`. `=all`: JNI and system calls too. A guest crash prints its place as `libfoo.so+0x...` (file offset).

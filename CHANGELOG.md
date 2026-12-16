@@ -1,3 +1,8 @@
+## 2026-12-16: group arm32-input: touch, keyboard, text and Back in arm32-only apps (tests/apps/hello-arm32-input, tests/vm/arm32-input.py)
+- Java activity plus an armeabi-v7a JNI library that logs every MotionEvent (action, x, y, pointers) and KeyEvent (code, unicode, meta), the field's text and Back from native code, also through a queue read by the GLSurfaceView's render thread (SDL style).
+- Driven by `apklayer ui` tap/swipe/key/text/back and instance.inject (tap, click, press/move/release, a second finger: inject finger 0 held while `ui swipe` runs, evdev keys, Shift+S, IME text, Esc, mouse back). All coordinates and key codes arrive; the second finger gives ACTION_POINTER_DOWN with 2 pointers. No bug in bridge/arm32 or the host.
+- Run on the MacBook (release 0.5.18 runtime, v0.5.20-era prebuilts' arm32-bridge, private `kwin_wayland --virtual`): passes on the Intel render node and on the AMD one (`APKLAYER_GPU=/dev/dri/renderD129`; `APKLAYER_RENDER_NODE` is overwritten by the instance's GPU choice).
+
 ## 2026-12-16: group videoview (tests/apps/hello-videoview, tests/vm/videoview.sh)
 - A real VideoView plays a 3 s H.264 clip (red|green halves, 2.4 KB asset) from file://, content:// (provider with openFd offset/length) and android.resource:// URIs: onPrepared, no onError, position passes 1 s, onCompletion, and an `apklayer screenshot` of the held frame has red and green video pixels. UTM arm64: all three cases pass.
 
