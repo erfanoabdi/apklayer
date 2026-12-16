@@ -63,6 +63,16 @@ public final class NavigationBarInset {
     if (l != null) l.accept(!visible);
   }
 
+  private static volatile java.util.function.Consumer<android.view.View> systemUiListener;
+
+  /** Who runs the app's pending layout when it sets View.setSystemUiVisibility (patch 0032: the bars hide at once, as on Android). */
+  public static void onSystemUiVisibility(java.util.function.Consumer<android.view.View> l) { systemUiListener = l; }
+
+  public static void systemUiVisibilityChanged(android.view.View v) {
+    java.util.function.Consumer<android.view.View> l = systemUiListener;
+    if (l != null) l.accept(v);
+  }
+
   /**
    * IWindowManager.getWindowInsets (a window context's WindowMetrics): the insets state the app's newest window has (its bars, the IME), as
    * WindowManagerService answers from the display's state. False without a window yet: the state stays empty (no insets).

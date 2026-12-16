@@ -79,7 +79,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## By eye
 - Needs a person: portal file chooser and pkexec (a logged-in desktop session), Google Sign-In (a Google account), audio by ear, Maliit/Lomiri keyboard look (phones), window raise of a relaunched app (KWin without a launcher's XDG_ACTIVATION_TOKEN keeps the other window on top; click-raise needs a pointer).
 - Godot 4 game (Pomodorot, arm64 on the x86_64 MacBook, 2026-12-16): Godot's runtime GLSL compile fails ("ERROR: 0:93: 'return' : type does not match" in libgodot, variant_stages empty), then a null-shader SIGSEGV in berberis (fault_addr 0x60). Not on UTM (no Vulkan presentation there). No x86_64 Godot 4 game APK on the hosts.
-- NewPipe fullscreen: player height stays stale on a desktop window (hide-bars call runs before the resize); fix: layout pass inside the hide call. Probe: tests/vm/newpipe-fullscreen.sh.
+- NewPipe fullscreen: host side fixed (synchronous hide, CHANGELOG 2026-12-16); the player itself is untested on a fresh data home (media.ccc.de link opens no player). Probe: tests/vm/newpipe-fullscreen.sh.
 - IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
 
 ## x86_64 (2026-12-15)

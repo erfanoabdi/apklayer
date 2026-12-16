@@ -1,0 +1,31 @@
+apklayer patch: ShadowView.setSystemUiVisibility runs View's own code, then tells NavigationBarInset.systemUiVisibilityChanged (AppHost lays the
+window out at once, so a call that hides the bars with the legacy flags (SYSTEM_UI_FLAG_FULLSCREEN: NewPipe's player) finds the window at its
+fullscreen size when the app reads decorView.getHeight() next, as on Android where hiding the bars is synchronous).
+Against external/robolectric 87aa52b08 (REVISION). Applied by runtime/meson.build onto the staged
+upstream sources (<native>/aosp/robolectric-src); the result is compiled into native-runtime.jar ahead of Robolectric_all.jar.
+---
+--- a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowView.java
++++ b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowView.java
+@@ -260,6 +260,12 @@
+   }
+ 
+   @Implementation
++  protected void setSystemUiVisibility(int visibility) {  // apklayer patch
++    reflector(ViewReflector.class, realView).setSystemUiVisibility(visibility);
++    NavigationBarInset.systemUiVisibilityChanged(realView);
++  }
++
++  @Implementation
+   protected void setOnSystemUiVisibilityChangeListener(
+       View.OnSystemUiVisibilityChangeListener onSystemUiVisibilityChangeListener) {
+     this.onSystemUiVisibilityChangeListener = onSystemUiVisibilityChangeListener;
+@@ -828,6 +834,9 @@
+   private interface ViewReflector {
+ 
+     @Direct
++    void setSystemUiVisibility(int visibility);  // apklayer patch
++
++    @Direct
+     void draw(Canvas canvas);
+ 
+     @Direct

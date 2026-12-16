@@ -65,6 +65,10 @@ def fullscreen(name):
     ow, oh = ow * oscale // scale, oh * oscale // scale  # the log's size is the mode over the integer wl_output scale: a fractional scale (KDE 150%) shows it smaller
     assert abs(w - ow) <= 1 and abs(h - oh) <= 1 and bar == 0, '%s: configure %s, expected the whole %dx%d output, no title bar' % (name, configure(), ow, oh)
     picture('fullscreen-' + name, w, h, scale)
+    mode = {'insets-controller': 1, 'legacy-flags': 3}.get(name)
+    if mode:  # the app's decor view, read right after the hide call, already has the fullscreen size (NewPipe sizes its player so)
+        read = [tuple(int(n) for n in m.groups()) for l in seen for m in [re.search(r'fullscreen %d decor (\d+)x(\d+)' % mode, l)] if m]
+        assert read and abs(read[-1][0] - w) <= 2 and abs(read[-1][1] - h) <= 2, '%s: decor %s right after the hide, expected %dx%d' % (name, read, w, h)
     checks.append('%s: %dx%d, no bar' % (name, w, h))
 
 
