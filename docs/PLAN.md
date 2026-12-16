@@ -22,7 +22,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   Check 120 Hz (mp100).
   First picture still 13-15 ms (ZeroFG flow per picture).
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
-- AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or the MacBook (ssh timed out); memfd/tmpfs quota not the cause on UTM: /dev/shm 16G).
+- AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or on the MacBook x86_64 (hello-arm64 / hello-vulkan-arm64 through berberis at render scale 200, fullscreen 6880x2880 px, 4 reopens, 2 instances in parallel, 0 ENOMEM; plain memfd RW+RX mmap pair fine with 100000 GiB reserved); open: take `strace -f -e trace=mmap,memfd_create` and /proc/<pid>/{status,limits} of AIDA64 on the NVIDIA PC at the failure).
 - Minecraft crashes in Google's PairIP check.
 - VP9 async decoder: open point after perf5.
 - Bilibili: ijkplayer MediaFormat.getInteger NPE.
