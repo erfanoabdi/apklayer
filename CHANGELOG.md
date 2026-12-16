@@ -1,3 +1,7 @@
+## 2026-12-16: runtime 0.5.19 in the prebuilts, for a nightly (owner: no release, a nightly)
+- Prebuilts `3d99a996`: x86_64/arm32-bridge with NativeActivity, input, name lookup and the CMP form; libmediandk 0006 (all CPUs) since 0.5.18. `nix/prebuilts.nix` follows.
+- Checked on the owner's PC as an installed package (that commit's x86_64 bundle, setup-runtime.sh, a package-style build): nativeactivity.py (x86_64, arm32), arm32-input, hello-arm32, hello-arm64, hello-ndk-codec (arm32, x86_64), hello-camera-ndk. Not run: the repo's other groups, arm64.
+
 ## 2026-12-16: arm32 apps: touch, keyboard, NativeActivity, name lookup
 - `bridge/arm32/input.cpp`: ANativeActivity_onCreate and its callbacks for arm32 libraries; the AInput/AKeyEvent/AMotionEvent functions. Before, such an app did not start.
 - Every route: a key crashed a NativeActivity (KeyEvent's JNI field ids unset); `register_android_view_KeyEvent` added in runtime_shim.c.
