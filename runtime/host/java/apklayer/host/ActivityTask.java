@@ -376,6 +376,7 @@ final class ActivityTask {
                 HostApps.writeResult(answered.getResultCode(), answered.getResultIntent());
             }
             android.os.ResultReceiver answerTo = hubResults.remove(top);
+            if (answerTo != null) HubActivityClient.grantResult(top, ((ShadowActivity) Shadow.extract(top)).getResultIntent());
             if (answerTo != null) HubActivityClient.answer(answerTo, ((ShadowActivity) Shadow.extract(top)).getResultCode(), ((ShadowActivity) Shadow.extract(top)).getResultIntent());
             ShadowActivity.IntentForResult request = resultFor.remove(top);
             if (request != null && !stack.isEmpty()) {

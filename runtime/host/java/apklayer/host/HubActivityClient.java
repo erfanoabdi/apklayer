@@ -128,6 +128,25 @@ final class HubActivityClient {
         else early.add(new Object[] {intent, resultTo});
     }
 
+    /**
+     * What the activity manager does when an activity finishes with a result that carries FLAG_GRANT_*_URI_PERMISSION: the activity that started it
+     * (the CALLER extra) gets a grant on each content uri of the result (DocumentsUI's picked tree or document; NewPipe re-grants itself the tree).
+     */
+    static void grantResult(Activity answering, Intent result) {
+        String caller = answering.getIntent() == null ? null : answering.getIntent().getStringExtra(CALLER);
+        int mode = result == null ? 0 : result.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        if (caller == null || (mode & 3) == 0 || caller.equals(answering.getPackageName())) return;
+        java.util.List<android.net.Uri> uris = new java.util.ArrayList<>();
+        if (result.getData() != null) uris.add(result.getData());
+        android.content.ClipData clip = result.getClipData();
+        for (int i = 0; clip != null && i < clip.getItemCount(); i++) if (clip.getItemAt(i).getUri() != null) uris.add(clip.getItemAt(i).getUri());
+        for (android.net.Uri uri : uris) {
+            if (!"content".equals(uri.getScheme())) continue;
+            try { answering.grantUriPermission(caller, uri, mode); }
+            catch (RuntimeException refused) { System.out.println("[apklayer] result grant of " + uri + " to " + caller + " refused: " + refused); }
+        }
+    }
+
     static void answer(ResultReceiver resultTo, int code, Intent data) {
         Bundle bundle = new Bundle();
         if (data != null) bundle.putParcelable("intent", data);
