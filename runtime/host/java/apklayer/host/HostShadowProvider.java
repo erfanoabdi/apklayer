@@ -36,6 +36,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.os.Parcel", ShadowHostRealParcel.class.getName()),
                 Map.entry("android.os.Binder", ShadowHostRealBinder.class.getName()),
                 Map.entry("libcore.io.Linux", ShadowHostRealLinux.class.getName()),
+                Map.entry("libcore.io.ClassPathURLStreamHandler", ShadowHostClassPathURLStreamHandler.class.getName()),  // host JarFile has no 3-arg ctor: resource loads (DroidGuard <clinit>) failed -> Play Integrity -100
                 Map.entry("libcore.io.BlockGuardOs", ShadowHostRealBlockGuardOs.class.getName()),
                 Map.entry("android.os.BinderProxy", ShadowHostRealBinderProxy.class.getName()),
                 Map.entry("com.android.internal.os.BinderInternal", ShadowHostRealBinderInternal.class.getName()),

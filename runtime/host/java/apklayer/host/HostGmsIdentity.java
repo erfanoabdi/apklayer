@@ -32,6 +32,10 @@ final class HostGmsIdentity {
         String processes = android.os.SystemProperties.get("apklayer.gms.processes");
         if (processes.isEmpty()) processes = DEFAULT_PROCESSES;
         if (here == null || !java.util.Arrays.asList(processes.split(",")).contains(here)) return;
+        // A hardwired GSF Android ID (apklayer.gms.android_id): the device id Google ties Play Protect certification to. GMS normally gets it from a
+        // check-in (which apklayer does not complete), then keeps it in gservices.db; pinning it keeps one stable id across data clears and instances,
+        // so a one-time registration at google.com/android/uncertified sticks. Only the main GMS process owns that db. Empty turns it off.
+        if ("com.google.android.gms".equals(here)) pinAndroidId(android.os.SystemProperties.get("apklayer.gms.android_id"));
         String fingerprint = android.os.SystemProperties.get("apklayer.gms.fingerprint");
         // brand/product/device:release/id/incremental:type/tags
         String[] f = fingerprint.split("[/:]");
@@ -66,6 +70,33 @@ final class HostGmsIdentity {
         active = true;
         System.out.println("[apklayer] gms identity (" + here + "): " + fingerprint + " (" + nativeSet + "/" + props.size()
                 + " for natives; native ro.build.fingerprint=" + ShadowHostSystemProperties.fromStore("ro.build.fingerprint") + ")");
+    }
+
+    /** Pin gservices.db's android_id to a fixed GSF Android ID. Runs in the main GMS process before its GServices provider reads the db. */
+    private static void pinAndroidId(String id) {
+        if (id == null || id.isEmpty()) return;
+        try {
+            String data = System.getProperty("apklayer.data");
+            if (data == null) { System.out.println("[apklayer] gms identity: no apklayer.data, cannot pin android_id"); return; }
+            java.io.File db = findGservices(new java.io.File(data), 4);
+            if (db == null) { db = new java.io.File(data, "app/databases/gservices.db"); db.getParentFile().mkdirs(); }  // not created yet: the standard path
+            android.database.sqlite.SQLiteDatabase d = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(db, null);
+            try {
+                d.execSQL("CREATE TABLE IF NOT EXISTS main (name TEXT PRIMARY KEY, value TEXT)");
+                d.execSQL("INSERT OR REPLACE INTO main (name, value) VALUES ('android_id', ?)", new Object[] {id});
+            } finally { d.close(); }
+            System.out.println("[apklayer] gms identity: pinned android_id=" + id + " in " + db);
+        } catch (Throwable t) { System.out.println("[apklayer] gms identity: android_id pin failed: " + t); }
+    }
+
+    /** Find gservices.db under a GMS data dir (its location varies: .../app/databases/gservices.db), bounded depth. */
+    private static java.io.File findGservices(java.io.File dir, int depth) {
+        if (depth < 0 || dir == null) return null;
+        java.io.File[] kids = dir.listFiles();
+        if (kids == null) return null;
+        for (java.io.File k : kids) if (k.isFile() && k.getName().equals("gservices.db")) return k;
+        for (java.io.File k : kids) if (k.isDirectory()) { java.io.File hit = findGservices(k, depth - 1); if (hit != null) return hit; }
+        return null;
     }
 
     private static void build(Map<String, String> props, String field, String value, String... keys) {

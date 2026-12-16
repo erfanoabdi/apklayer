@@ -1,14 +1,13 @@
-# Nightly builds (docs/RELEASES.md "Nightly builds"): main's packages every night as one GitHub pre-release, tag `nightly`, replaced each time.
+# Nightly builds (docs/RELEASES.md "Nightly builds"): main's packages as one GitHub pre-release, tag `nightly`, replaced each time.
+# Hand-triggered only (workflow_dispatch): run it from the Actions tab or `gh workflow run nightly.yml`; the nightly cron was dropped (owner, 2026-12-16).
 # The debs, the Arch package, the Fedora RPMs (deb.yml, arch.yml, fedora.yml, as release.yml) and, for a runtime version not released yet, its
 # bundles (tools/release/nightly-prebuilts.py: a released version's content changed fails the nightly);
 # not Flatpak, Sailfish or the click. Version <last release>+git<date>.<commit> (after that release, before the next). Not in releases.json: the
 # manager's updater never offers a nightly. The tag is not v*, so release.yml does not run. When neither main nor the prebuilts changed since the
-# last nightly (its notes name both commits), nothing is built, also by hand unless `force`. Switched off on GitHub for now (gh workflow enable).
+# last nightly (its notes name both commits), nothing is built, also by hand unless `force`.
 name: nightly
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       force:
