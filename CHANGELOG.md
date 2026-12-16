@@ -1,4 +1,9 @@
 ## 2026-12-16: microG sign-in stuck on "Just a sec": the WebView provider was not installed
+
+## 2026-12-16 MC3 briefing video: VideoView and AMD YUV planes
+- Black video cause 1: Robolectric's ShadowVideoView replaced android.widget.VideoView and only recorded the URI (no MediaPlayer). New ShadowHostRealVideoView (HostShadowProvider entry) runs the real VideoView.
+- Cause 2 (AMD): `alloc_packed` (YUV planes as R8/GR88) got DRM_FORMAT_MOD_INVALID from radeonsi's plain USE_LINEAR and returned -ENOTSUP, so the decoder's output buffers failed (480x268 format 35). Ask for LINEAR by modifier on AMD, as the single-plane path does (bridge/hals/graphics/graphics.c, apklayer patch).
+- Result in instance mc3 (MacBook): Campaign -> in-engine intro -> skip -> first mission with the 3D scene drawn.
 - Cause: instance mc3 had no `com.android.webview` (setup step skipped), so microG's LoginActivity never got a page. Fix: `apklayer install --system prebuilts/x86_64/system-apps/webview.apk` (shared apps dir) and an instance restart. accounts.google.com/EmbeddedSetup then loads (email field shown, no account used).
 - Second bug found: `apklayer ui <pkg>:ui` passed the CLI check but the hub looked up peer key `pkg#pkg:ui`; HubUi now maps a process name to that key (apklayer patch).
 ## 2026-12-16: gl-formats astc-real/astc-array failures on the MacBook AMD: not a bug, the CLI's lossy ASTC->BC3
