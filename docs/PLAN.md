@@ -12,6 +12,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).
+- Test render-scale races after leaving fullscreen (1 in 2 runs).
+- Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
+- 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.
 - Frame generation: margin fixed (late 265 to 70 per 10 s).
   UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
