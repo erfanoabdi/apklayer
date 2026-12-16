@@ -12,10 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Per-tree XDG data home (tests/lib/vm.py) made activities fail 2 of 2 (reverted 2026-12-16): find why (relaunch 'a second Main was created'), then retry.
-- Test activities: relaunch.py 'a second Main was created' failed once in a parallel run; 0 in 5 runs on UTM (2026-12-16), cause unknown.
 - videoview on the MacBook: which GPU it ran on is not asserted (AMD LINEAR path).
-- Source-tree runs (no installed runtime) skip the WebView provider; sign-in pages then hang. Say so, or install it from prebuilts.
 - Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.

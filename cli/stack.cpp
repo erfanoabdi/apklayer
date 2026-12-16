@@ -6,6 +6,7 @@
 #include "providers.h"
 #include "gpus.h"
 #include "flatpak.h"
+#include "fetch.h"
 
 #include <algorithm>
 #include <fcntl.h>
@@ -754,6 +755,9 @@ bool ensureStack(const Layout& l, const Instance& inst, bool loaded) {
     NativeEnv ne = nativeEnv(l, inst);
     if (pid && alive(atoi(pid->c_str())) && propertyIs(l, ne, wanted, "1")) return true;
     if (!(pid && alive(atoi(pid->c_str())))) {
+        // a source-tree run has no installed runtime to take the WebView provider from: web pages and sign-in screens hang without it
+        if (!exists(manager::runtimeRoot() + "/current") && !exists(join(l.appsDir, "com.android.webview/classes.jar")))
+            fprintf(stderr, "apklayer: no WebView provider in this data home (web pages hang): APKLAYER_PREBUILTS=<prebuilts> sh tests/vm/sysapps.sh com.android.webview, or apklayer install --system <webview.apk>\n");
         removeTree(inst.runtimeDir);  // the new stack's property store: made before the waiter opens it, so both see the same file
         makeDirs(inst.runtimeDir);
         ne.env["APKLAYER_STACK_PREPARED"] = "1";

@@ -5,6 +5,7 @@ APKLY_VM_PASS=secret
 # APKLY_VM_ROOT=~/wt/me/repo
 # APKLY_VM_ENV=APKLAYER_PREBUILTS=$HOME/prebuilts XDG_DATA_HOME=$HOME/wt/me/data XDG_STATE_HOME=$HOME/wt/me/state
 #   (tests/run builds with Meson and installs into <APKLY_VM_ROOT>/inst; APKLAYER_PREBUILTS is the joined prebuilts checkout its first `meson setup` takes)
+# (a tree other than ~/apklayer gets its own XDG_DATA_HOME/STATE/CACHE in <APKLY_VM_ROOT>/.data .state .cache: apps and instances are not shared with other trees or the real home; deleting the tree deletes them; APKLY_VM_ENV can override)
 # APKLY_SLOTS=me1 me2 me3 me4   (tests/run's instance ids, default tests tests2 ...: other users of the VM use those)
 # A second VM without editing this file: tests/vm/<name>.conf (untracked) with the same keys, picked by APKLY_VM_CONF=<name>; no APKLY_VM_PASS = ssh key
 # authentication. The Parallels VM (runtime staged beside its old setup in ~/apklayer-rt), tests/vm/parallels.conf:
