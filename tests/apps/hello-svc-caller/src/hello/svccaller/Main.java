@@ -55,9 +55,11 @@ public class Main extends Activity {
             case "start" -> {
                 require(COUNTER.equals(startService(counter("a"))), "startService result");
                 Object[] first = state();
+                for (int i = 0; i < 50 && (int) first[0] < 1; i++) { Thread.sleep(200); first = state(); }
                 require((int) first[0] == 1 && "a".equals(first[1]), "first state " + java.util.Arrays.toString(first));
                 startService(counter("b"));
-                Object[] second = state();
+                Object[] second = state();  // the hub delivers a cross-app start without making the caller wait: the bind may land first
+                for (int i = 0; i < 50 && (int) second[0] < 2; i++) { Thread.sleep(200); second = state(); }
                 require((int) second[0] == 2 && "b".equals(second[1]) && (int) second[2] > (int) first[2] && (int) second[3] == (int) first[3], "second state " + java.util.Arrays.toString(second));
                 require(stopService(new Intent().setComponent(COUNTER)), "stopService");
                 Object[] fresh = state();  // a new instance: the old one was destroyed

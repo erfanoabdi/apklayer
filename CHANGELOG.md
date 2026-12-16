@@ -1,3 +1,9 @@
+## 2026-12-16: flaky tests: svccaller start ordering, gpu-select env, render-scale retries
+- services svccaller: a cross-app startService is delivered without the caller waiting, so the next bind can see the instance before onStartCommand (count 1 after "b"). The test now polls (like selfstop) for the first and second state. Hub behaviour unchanged (by design).
+- gpu-select: its CLI calls drop APKLAYER_GPU (the environment beats `gpu set`, cli/gpus.cpp:150).
+- render-scale: picture() retries 8 times, not 3, after the window resizes (leaving fullscreen). Not reproduced in 5 runs either way.
+- relaunch 'a second Main': not reproduced (5 runs activities); left in PLAN. On UTM 3 of 5 `services` runs failed at other points (Unknown app endpoint, sticky 'no connection') while other agents ran services in the shared ~/.local/share/apklayer/apps; the 2 runs after they ended passed.
+
 ## 2026-12-16: group videoview (tests/apps/hello-videoview, tests/vm/videoview.sh)
 - A real VideoView plays a 3 s H.264 clip (red|green halves, 2.4 KB asset) from file://, content:// (provider with openFd offset/length) and android.resource:// URIs: onPrepared, no onError, position passes 1 s, onCompletion, and an `apklayer screenshot` of the held frame has red and green video pixels. UTM arm64: all three cases pass.
 
