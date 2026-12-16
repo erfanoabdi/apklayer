@@ -28,7 +28,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   reproduced in 11 runs (overlapping runs share android-root?).
 
 ## Checks still to run
-- AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook's UHD 630 and Navi 14 have none) or the dav1d GStreamer element.
+- AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
 - Game A/B for berberis 0304 and 0306.
 - Intel Arc/Xe: LINEAR buffers, VP8 through VA.
 - Scaled single layer in a real app (setFixedSize).
