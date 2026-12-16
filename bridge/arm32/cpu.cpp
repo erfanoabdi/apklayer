@@ -240,6 +240,7 @@ void Cpu::run()
 u64 Cpu::call(u32 fn, const u32* args, int n)
 {
     static u32 back = [] { u32 a = (u32)map(0, 4096, kRead | kWrite | kExec, 0x22, -1, 0); store<u32>(a, 0xef000000u | kReturn); return a; }();
+    if (traceCalls) fprintf(stderr, "arm32 %d: call %s(%x, %x, %x, %x)\n", gettid(), whereIs(fn).c_str(), n > 0 ? args[0] : 0, n > 1 ? args[1] : 0, n > 2 ? args[2] : 0, n > 3 ? args[3] : 0);  // a host call into guest code (JNI natives, callbacks)
     auto regs = jit->Regs();
     auto ext = jit->ExtRegs();
     u32 cpsr = jit->Cpsr(), fpscr = jit->Fpscr();
