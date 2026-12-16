@@ -10,6 +10,9 @@
 
 # Changelog
 
+## 2026-12-16: native-surface race hunt on UTM, not reproduced
+- 8 rounds of `tests/run -j 4 native-surface native-media native-player codec2` (32 group runs) and 8 rounds with native-surface x2, native-media and native-player truly concurrent in 4 slots of one tree: all 64 runs passed. The shared-android-root theory does not hold: tests/run gives each tree its own APKLAYER_NATIVE (inst/lib/apklayer/native) and runs `alone` groups one by one. No code changed.
+
 ## 2026-12-16: packaging checks on UTM (Ubuntu 26.04 arm64), v0.5.19
 - Release deb (resolute1) via `apt install`: postinst ok (AppArmor profile /etc/apparmor.d/apklayer loads, subuid/subgid range added for a new user, apklayerd enabled), `apklayer --version`/`list` ok, purge removes profile, files and unit. PackageKit 1.3 has `pkgcli` (no pkcon): `pkgcli -y install x.deb` reaches polkit and fails "Failed to obtain authentication" without an agent; pkexec dialog not run. Flatpak 1.16.6 from apt: runtime 26.08 and openjdk25//26.08 install from Flathub, release bundle installs, `--command=apklayer --version` ok, manager `--version` prints its usage. Not run: deb/flatpak-builder builds from source (release artifacts used). All removed again.
 
