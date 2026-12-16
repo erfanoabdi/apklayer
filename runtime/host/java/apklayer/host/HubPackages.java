@@ -305,7 +305,11 @@ final class HubPackages {
             case PermissionInfo.PROTECTION_NORMAL: return true;
             case PermissionInfo.PROTECTION_DANGEROUS:  // the person's answer (HubPermissionPrompt, the manager), or a system app's default grant
                 return HostRuntimePermissions.granted(name, permission, source.applicationInfo.targetSdkVersion) || (SYSTEM.defaultGrants.getOrDefault(name, java.util.Set.of()).contains(permission) && !HostRuntimePermissions.revoked(name, permission));
-            case PermissionInfo.PROTECTION_SIGNATURE: return SYSTEM.privileged.containsKey(name);  // platform-signed system apps (the privileged allowlist)
+            case PermissionInfo.PROTECTION_SIGNATURE: {  // platform-signed system apps (the privileged allowlist), or an app signed as the permission's declaring package (apklayer patch: microG Companion holds Services' READ_SETTINGS)
+                if (SYSTEM.privileged.containsKey(name)) return true;
+                String signer = property(name, "signer");
+                return definition.packageName != null && !signer.isEmpty() && signer.equalsIgnoreCase(property(definition.packageName, "signer"));
+            }  // platform-signed system apps (the privileged allowlist)
             default: return false;
         }
     }
