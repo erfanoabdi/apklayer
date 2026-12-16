@@ -92,8 +92,6 @@ def instance_env(instance, out=None):
            'APKLAYER_SANDBOX': '0',  # groups run unsandboxed whatever the VM's setup (the sandbox is on by default where set up); group sandbox turns it on
            'APKLAYER_PERMISSIONS': 'grant',  # runtime permissions held without the prompt (HostRuntimePermissions); group permissions turns it on
            'APKLAYER_NATIVE': ROOT + '/inst/lib/apklayer/native'}  # tests/run's meson install (the CLI finds it itself; shell tests read $APKLAYER_NATIVE)
-    if ROOT.rstrip('/') != '$HOME/apklayer':  # another tree on the host (agents): own data/state/cache, so trees do not share apps/instances and deleting the tree deletes them
-        env.update({'XDG_DATA_HOME': ROOT + '/.data', 'XDG_STATE_HOME': ROOT + '/.state', 'XDG_CACHE_HOME': ROOT + '/.cache'})
     if out: env['APKLY_OUT'] = out
     exports = ' '.join('%s="%s"' % kv for kv in env.items())
     state = 'APKLY_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/%s"' % instance  # the instance's logs, for shell tests

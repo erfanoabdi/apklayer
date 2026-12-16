@@ -1,5 +1,8 @@
 ## 2026-12-16: tests/lib/vm.py: a tree with its own APKLY_VM_ROOT has its own XDG_DATA_HOME/STATE/CACHE
 
+### 2026-12-16 (revert)
+- tests/lib/vm.py: reverted the per-tree XDG data home (c4fa3db2). With it `activities` failed 2 of 2 runs on a quiet UTM ("a second Main was created", `[ar]` relaunch); without it 2 of 2 passed.
+
 ### 2026-12-16 (build log)
 - libmediandk (patch 0006: NdkDataSource::readAt maps -1 to ERROR_END_OF_STREAM) in ~/los24 on the build server, incremental, flock ~/los24-build.lock: arm64 `m libmediandk` 3:41 (sha 9fdcd924…, log ~/los24-build-ndkeos-arm64.log); gsi_x86_64 `m libmediandk` 5:02 (sha 9dd1cb92…, ~/los24-build-ndkeos-x86_64.log); x86_64_v3 haswell via ~/los24-build-x86v3.sh with ~/ndkeos-v3-targets.txt 4:14 (sha 1016f202…, ~/los24-build-ndkeos-v3.log). Staged in the prebuilts branch 76c6d6cb; locks match.
 - Trees on one host shared ~/.local/share/apklayer/apps, so parallel agents made services/activities fail at random. instance_env now exports XDG_DATA_HOME=<root>/.data, XDG_STATE_HOME=<root>/.state, XDG_CACHE_HOME=<root>/.cache unless the root is ~/apklayer (the real home stays for that tree). tests/run installs the test apps and system apps into it on first use; deleting the tree deletes apps and instances. APKLY_VM_ENV can still override. No group needs the real $HOME (groups use $XDG_DATA_HOME already).
