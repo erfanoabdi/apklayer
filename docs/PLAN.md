@@ -13,13 +13,13 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
-- Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
+- Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.
 - Frame generation: margin fixed (late 265 to 70 per 10 s).
   UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
   Check 120 Hz (mp100).
-  First picture still 13-15 ms (ZeroFG flow per picture).
+  First picture 13-15 ms: GPU work, see the Bugs line.
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or on the MacBook x86_64 (hello-arm64 / hello-vulkan-arm64 through berberis at render scale 200, fullscreen 6880x2880 px, 4 reopens, 2 instances in parallel, 0 ENOMEM; plain memfd RW+RX mmap pair fine with 100000 GiB reserved); open: take `strace -f -e trace=mmap,memfd_create` and /proc/<pid>/{status,limits} of AIDA64 on the NVIDIA PC at the failure).
 - Minecraft crashes in Google's PairIP check.

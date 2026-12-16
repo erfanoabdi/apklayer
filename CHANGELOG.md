@@ -6297,3 +6297,6 @@ Tested with hello.bluetooth's real-device roles (tests/apps/hello-bluetooth Real
 
 ## 2026-12-16: Modern Combat 3 licence with real Google apps and no account (instance mc3g)
 - Real GApps (apklayer gapps zip, x86_64, sha256 7f14d4fd) in an isolated data home (XDG_DATA_HOME=~/apklayer-agent-mc3g/data, so mc3's microG is untouched). Phonesky's LicensingService binds, LicenseChecker calls checkLicense, Phonesky exits without answering, the game's check times out and shows "Check License: Invalid license" (Buy game / Cancel); the dialog is drawn. No account was signed in; without one it cannot pass.
+
+## 2026-12-16: framegen first picture 13-15 ms: inherent, no code change
+- No new run (no profiling done this round). From the 2026-12-15 ftrace/drm_sched breakdown at 1920x1080: ZeroFG ~6 ms (flow recomputed per picture, drawn-ahead uses 8 contexts) + GL sharpen/blit 3-4 ms + ~2 ms CPU in the render call = the 13-15 ms; no unexplained wait, shell loop never blocked. No safe copy/wait/submit-earlier saving found by reading; only a cheaper flow (quality change) would cut it. PLAN line shortened to that fact.
