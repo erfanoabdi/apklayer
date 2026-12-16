@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Test window-geometry fails on main: leaving forced landscape gives 447x797, expected 448x797 (rounding).
 - Trees on one test host share ~/.local/share/apklayer/apps: parallel agents made services/activities fail at random. Give each tree its own XDG_DATA_HOME in tests/lib/vm.py.
 - Test activities: relaunch.py 'a second Main was created' failed once in a parallel run; 0 in 5 runs on UTM (2026-12-16), cause unknown.
 - videoview on the MacBook: which GPU it ran on is not asserted (AMD LINEAR path).

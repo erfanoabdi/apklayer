@@ -1,3 +1,8 @@
+## 2026-12-16: window-geometry: 447x797 after the forced landscape, and a late unmaximize
+- Cause 1 (bridge/shell/geometry.c): an orientation request back to the first shape was fitted again from the turned window (fit_size floors), 448x797 became 447x797. window_request_size now keeps the size before the turn (pre_w/pre_h) and restores it exactly.
+- Cause 2 (test only): expect()'s screenshot wait delayed the injected unmaximize past the next scripted step on a loaded VM (configure still 900x654 maximized). Gaps after the maximize step widened.
+- UTM: 7 passes of window-geometry (the run before the test fix flaked), fullscreen and view pass.
+
 ## 2026-12-16: group arm32-input: touch, keyboard, text and Back in arm32-only apps (tests/apps/hello-arm32-input, tests/vm/arm32-input.py)
 - Java activity plus an armeabi-v7a JNI library that logs every MotionEvent (action, x, y, pointers) and KeyEvent (code, unicode, meta), the field's text and Back from native code, also through a queue read by the GLSurfaceView's render thread (SDL style).
 - Driven by `apklayer ui` tap/swipe/key/text/back and instance.inject (tap, click, press/move/release, a second finger: inject finger 0 held while `ui swipe` runs, evdev keys, Shift+S, IME text, Esc, mouse back). All coordinates and key codes arrive; the second finger gives ACTION_POINTER_DOWN with 2 pointers. No bug in bridge/arm32 or the host.
