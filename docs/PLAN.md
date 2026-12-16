@@ -12,7 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Instances installed by hand (no `setup`) have no WebView provider: microG sign-in hangs on 'Just a sec'. Setup should add it; the page should say so.
+- Source-tree runs (no installed runtime) skip the WebView provider; sign-in pages then hang. Say so, or install it from prebuilts.
 - Test services: svccaller 'second state' failed once in 3 runs (flaky).
 - Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).
 - Test render-scale races after leaving fullscreen (1 in 2 runs).
