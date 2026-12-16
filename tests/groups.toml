@@ -62,6 +62,12 @@ apps = ["hello-arm32"]
 run = ["tests/vm/arm32.sh"]
 optional = true
 
+[arm32-input]
+# touch, keys, text and Back reach an arm32-only app's native code (the arm32 bridge on x86_64: prebuilts' x86_64/arm32-bridge)
+apps = ["hello-arm32-input"]
+run = ["python3 -u tests/vm/arm32-input.py"]
+optional = true
+
 [native-bridge-vulkan]
 # hello-vulkan-arm64: vulkan-present's swapchain from an arm64-only library (the guest libvulkan proxy of the host's loader); needs a host
 # Vulkan device that presents (the owner's x86 PC; native on arm64)
@@ -293,6 +299,10 @@ run = ["python3 -u tests/vm/hub.py services start", "python3 -u tests/vm/hub.py 
        "python3 -u tests/vm/hub.py services private", "python3 -u tests/vm/hub.py services filters", "python3 -u tests/vm/hub.py services own",
        "python3 -u tests/vm/hub.py services late", "python3 -u tests/vm/hub.py services oneway", "python3 -u tests/vm/hub.py services respawn",
        "python3 -u tests/vm/hub.py services rebind", "python3 -u tests/vm/hub.py services framework", "python3 -u tests/vm/hub.py services stoplock"]
+
+[slowservice]  # a service answers a oneway callback after its binding is gone: its process outlives the last service
+apps = ["hello-slowservice"]
+run = ["python3 -u tests/vm/hub.py slowservice run"]
 
 [mainproc]  # a launch replaces the headless component host of its package: one main process (HubDirectory.replaceHeadlessHost)
 apps = ["hello-svc-target", "hello-svc-caller"]
@@ -798,3 +808,13 @@ run = ["python3 -u tests/vm/fkeys.py"]
 # a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)
 apps = ["hello-cipher"]
 run = ["python3 -u tests/vm/cipher.py"]
+
+[videoview]
+# a real android.widget.VideoView (MediaPlayer on its SurfaceView) plays an H.264 clip from file://, content:// (asset offset/length) and android.resource:// URIs: prepared, completed, no error, frames drawn
+apps = ["hello-videoview"]
+run = ["tests/vm/videoview.sh"]
+
+[ndk-codec]
+# libmediandk from a native app: AMediaExtractor on the app's own data source, MediaCodec into byte buffers and an AImageReader
+apps = ["hello-ndk-codec"]
+run = ["tests/vm/ndk-codec.sh"]

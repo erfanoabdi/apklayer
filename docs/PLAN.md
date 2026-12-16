@@ -12,17 +12,14 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Source-tree runs (no installed runtime) skip the WebView provider; sign-in pages then hang. Say so, or install it from prebuilts.
-- Test services: svccaller 'second state' failed once in 3 runs (flaky).
-- Test gpu-select fails when APKLAYER_GPU is set (env beats `gpu set`).
-- Test render-scale races after leaving fullscreen (1 in 2 runs).
-- Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
+- videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
+- Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.
 - Frame generation: margin fixed (late 265 to 70 per 10 s).
   UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
   Check 120 Hz (mp100).
-  First picture still 13-15 ms (ZeroFG flow per picture).
+  First picture 13-15 ms: GPU work, see the Bugs line.
   +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
 - AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or on the MacBook x86_64 (hello-arm64 / hello-vulkan-arm64 through berberis at render scale 200, fullscreen 6880x2880 px, 4 reopens, 2 instances in parallel, 0 ENOMEM; plain memfd RW+RX mmap pair fine with 100000 GiB reserved); open: take `strace -f -e trace=mmap,memfd_create` and /proc/<pid>/{status,limits} of AIDA64 on the NVIDIA PC at the failure).
 - Minecraft crashes in Google's PairIP check.
@@ -78,11 +75,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## By eye
 - Needs a person: portal file chooser and pkexec (a logged-in desktop session), Google Sign-In (a Google account), audio by ear, Maliit/Lomiri keyboard look (phones), window raise of a relaunched app (KWin without a launcher's XDG_ACTIVATION_TOKEN keeps the other window on top; click-raise needs a pointer).
 - Godot 4 game (Pomodorot, arm64 on the x86_64 MacBook, 2026-12-16): Godot's runtime GLSL compile fails ("ERROR: 0:93: 'return' : type does not match" in libgodot, variant_stages empty), then a null-shader SIGSEGV in berberis (fault_addr 0x60). Not on UTM (no Vulkan presentation there). No x86_64 Godot 4 game APK on the hosts.
-- NewPipe fullscreen: player height stays stale on a desktop window (hide-bars call runs before the resize); fix: layout pass inside the hide call. Probe: tests/vm/newpipe-fullscreen.sh.
+- NewPipe fullscreen: host side fixed (synchronous hide, CHANGELOG 2026-12-16); the player itself is untested on a fresh data home (media.ccc.de link opens no player). Probe: tests/vm/newpipe-fullscreen.sh.
 - IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
 
 ## x86_64 (2026-12-15)
-- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch and keyboard, NativeActivity work; the last two and name lookup are not in the prebuilts yet (runtime 0.5.18 lacks them); open: gamepads, large video, AMD.
-- NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
-- MC3 (arm32): runs to its Play licence check; microG and GApps both need a signed-in account that owns the game (2026-12-16).
+- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch, keyboard and Back work (group arm32-input, Intel and AMD); NativeActivity and host name lookup too, but not in the prebuilts yet (runtime 0.5.18 lacks them); open: gamepads, large video.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

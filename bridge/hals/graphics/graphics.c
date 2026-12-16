@@ -171,7 +171,15 @@ static int alloc_packed(struct apklayer_gfx *gfx, struct apklayer_gfx_buffer *ou
     for (int p = 0; p < sp->planes; p++) {
         uint32_t width = out->width / (p ? 2 : 1);
         uint32_t height = out->height * sp->plane[p].num / sp->plane[p].den;
-        struct gbm_bo *bo = gbm_bo_create(gfx->gbm, width, height, plane_format(sp, p), gbm_flags(gfx, usage) | GBM_BO_USE_LINEAR);
+        uint32_t pf = gbm_flags(gfx, usage) | GBM_BO_USE_LINEAR;
+        struct gbm_bo *bo = NULL;
+        /* apklayer patch: radeonsi's plain USE_LINEAR plane reports DRM_FORMAT_MOD_INVALID (-ENOTSUP below: no YUV buffer for a video decoder's surface on AMD),
+         * so ask for LINEAR by its modifier as the single-plane path does */
+        if (gfx->amd && !gfx->other_gpu) {
+            bo = gbm_bo_create_with_modifiers2(gfx->gbm, width, height, plane_format(sp, p), &(uint64_t){ DRM_FORMAT_MOD_LINEAR }, 1, pf & ~GBM_BO_USE_LINEAR);
+            if (bo && gbm_bo_get_modifier(bo) != DRM_FORMAT_MOD_LINEAR) { gbm_bo_destroy(bo); bo = NULL; }
+        }
+        if (!bo) bo = gbm_bo_create(gfx->gbm, width, height, plane_format(sp, p), pf);
         if (!bo) return errno ? -errno : -ENOMEM;
         out->fd[p] = gbm_bo_get_fd(bo);
         out->stride[p] = gbm_bo_get_stride(bo);

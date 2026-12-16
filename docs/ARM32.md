@@ -32,8 +32,8 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - Vulkan: `test/run.sh` draws off-screen; the hello-vulkan window is pixel for pixel the x86_64 one; LightCraft (F-Droid) and Yaga (Flutter, Impeller on Vulkan) draw.
 - Video decoding (tests/apps/hello-ndk-codec, H.264 64x48): 12 of 12 frames right into memory and, with callbacks, into an AImageReader. With Android's default `allow-frame-drop` a burst of frames reached the reader once or twice of 12 (x86_64: 12): the first callback is slower, and frames not yet taken are replaced.
 - Camera (tests/apps/hello-camera-ndk, the simulated camera): list, characteristics, open, a YUV frame.
-
-- Touch and keyboard: group `nativeactivity`'s app as arm32 gives the same events as x86_64 (main and thread looper, recreate with saved state; two fingers by script). Luanti 5.18.1 (SDL, a 3D game; the F-Droid APK with only its arm32 library kept): world named and made, walked with W, view turned by dragging, inventory by key, online list loaded. Minetest 5.6.1 and 5.2.0.26 (NativeActivity): menu, text dialog, Back.
+- Input (group `arm32-input`, tests/apps/hello-arm32-input, MacBook Intel UHD 630 and AMD Navi 14, a virtual KWin): `apklayer ui` tap/swipe/key/text/back and the shell's test input (finger, mouse click, evdev keys, Shift+key, IME text, Esc, the mouse's back button) reach the arm32 library as MotionEvents (action, x, y, pointer count; a second finger gives ACTION_POINTER_DOWN with two pointers) and KeyEvents (code, unicode, meta), on the UI thread and queued to the GLSurfaceView render thread (SDL style). No bug found on this Java route; NativeActivity is the next line.
+- NativeActivity and games: group `nativeactivity`'s app as arm32 gives the same events as x86_64 (main and thread looper, recreate with saved state; two fingers by script). Luanti 5.18.1 (SDL, a 3D game; the F-Droid APK with only its arm32 library kept): world named and made, walked with W, view turned by dragging, inventory by key, online list loaded. Minetest 5.6.1 and 5.2.0.26 (NativeActivity): menu, text dialog, Back.
 
 ## Found on the way
 - Any key crashed a NativeActivity on every route: the framework's KeyEvent JNI was not registered (`runtime_shim.c`).
@@ -49,7 +49,7 @@ Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32
 - libandroid functions of API 23 and older that are not written answer 0 (said once on stderr); newer ones are not found.
 - At most 256 guest threads. Signals only from a thread to itself. No fork or priority-inheritance futexes; a missing system call is named once on stderr.
 - Thread names are lost on attach. JNI numbers are never freed.
-- Not tried: gamepads, frame rates of a 3D game, long runs, Intel or AMD graphics, the repo's other test groups on this branch.
+- Not tried: gamepads, frame rates of a 3D game, long runs, the repo's other test groups on this branch.
 
 ## Looking into a failure
 `APKLAYER_ARM32_TRACE=ndk`: every NDK call, the JNI lookups, missing GL functions, and how much of each frame is lit at `eglSwapBuffers`. `=all`: JNI and system calls too. A guest crash prints its place as `libfoo.so+0x...` (file offset).

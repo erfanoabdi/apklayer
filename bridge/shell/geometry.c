@@ -300,7 +300,11 @@ void window_request_size(struct window *w, int lw, int lh)
     }
     if (w->mobile && !w->nav.remote) return;
     if (!w->configured || !w->lock || (w->cfg_w > w->cfg_h) == (w->lock == 1)) return;  /* already that shape */
-    fit_size(w, lw, lh, 1, &fw, &fh);  /* the app turns its window (as a rotated phone), fitted to the work area */
+    if (w->pre_w > 0 && (w->pre_w > w->pre_h) == (w->lock == 1)) { fw = w->pre_w; fh = w->pre_h; w->pre_w = w->pre_h = 0; }  /* back to the shape before */
+    else {
+        if (!w->pre_w && !w->constrained) { w->pre_w = w->cfg_w; w->pre_h = w->cfg_h; }
+        fit_size(w, lw, lh, 1, &fw, &fh);  /* the app turns its window (as a rotated phone), fitted to the work area */
+    }
     if (w->constrained) {
         w->float_w = fw;
         w->float_h = fh;

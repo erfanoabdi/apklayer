@@ -572,6 +572,9 @@ final class HubDirectory extends Binder {
             }
             case HubProtocol.HOST_SETTINGS -> {
                 request.enforceNoDataAvail(); HubHostSettings settings = hostSettings;
+                // an app that registers while the hub is still starting (the hub is published before its settings are set up: ~2 s on a first boot of a data home) waits for them, as for the desktop's
+                for (long end = System.nanoTime() + 5_000_000_000L; settings == null && System.nanoTime() < end; settings = hostSettings)
+                    try { Thread.sleep(20); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
                 reply.writeNoException(); reply.writeBundle(settings == null ? new android.os.Bundle() : settings.current()); return true;
             }
             case HubProtocol.SETTINGS_CHANGED -> {  // from the CLI, as RELAUNCH

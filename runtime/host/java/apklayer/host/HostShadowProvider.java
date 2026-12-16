@@ -92,6 +92,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.content.AttributionSource.ScopedParcelState", ShadowHostNativeAttributionParcel.class.getName()),
                 // a SurfaceView owns a real BLAST-backed window: native code (NDK, Vulkan, EGL) needs an ANativeWindow
                 Map.entry("android.view.SurfaceView", ShadowHostNativeSurfaceView.class.getName()),
+                Map.entry("android.widget.VideoView", ShadowHostRealVideoView.class.getName()),  // the real VideoView/MediaPlayer, not Robolectric's URI-recording stub
                 Map.entry("android.view.TextureView", ShadowHostRealTextureView.class.getName()),
                 Map.entry("android.view.SurfaceSession", HostPlainShadows.SurfaceSession.class.getName()),
                 Map.entry("android.net.LocalSocketImpl", HostPlainShadows.LocalSocketImpl.class.getName()),

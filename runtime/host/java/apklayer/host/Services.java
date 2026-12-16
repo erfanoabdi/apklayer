@@ -207,6 +207,13 @@ public final class Services {
      */
     static void exitIfIdle() {
         if (!Boolean.getBoolean("apklayer.componenthost") || !RUNNING.isEmpty() || creating || ending) return;
+        // a client handed a callback binder to a service of this process: its answer may come after the last service is gone (microG's LicensingService
+        // answers a game's checkLicense seconds later from a worker thread); Android keeps the process until memory runs short, not for seconds
+        long callbackLeft = ShadowHostRealBinder.CALLBACK_HELD_MS - (System.nanoTime() - ShadowHostRealBinder.LAST_CALLBACK) / 1_000_000;
+        if (callbackLeft > 0) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(Services::exitIfIdle, callbackLeft + 100);
+            return;
+        }
         if (!HostJobs.scheduled) { exit(); return; }
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             // a service came meanwhile, or a client's call runs (a provider's): the next service end or the idle rule decides

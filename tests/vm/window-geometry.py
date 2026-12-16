@@ -20,10 +20,10 @@ import instance  # noqa: E402  (changes into the repo root)
 PKG = 'com.android.test.uibench'
 DECOR_H = 46  # bridge/shell/decor.h; 0 where the compositor draws the title bar (KDE, sway: server-side decorations, see bar_h)
 ENV = dict(instance.ENV)
-STEPS = ((5000, 'hover:1,0'), (8000, 'hover:2,0'), (11000, 'hover:3,0'), (14000, 'hover:4,0'), (17000, 'hover:5,0'), (17500, 'orient:0'),
-         (20000, 'hover:6,0'), (22000, 'hover:7,0'),
-         (22500, 'orient:-1'), (25000, 'hover:8,0'))
-ENV['APKLAYER_JOPTS'] = '-Dapklayer.runms=27000 -Dapklayer.script=' + '+'.join('%d:%s' % s for s in STEPS)
+STEPS = ((5000, 'hover:1,0'), (8000, 'hover:2,0'), (11000, 'hover:3,0'), (14000, 'hover:4,0'), (22000, 'hover:5,0'), (22500, 'orient:0'),
+         (27000, 'hover:6,0'), (31000, 'hover:7,0'),  # the gaps cover the screenshot waits of expect() before the next injected event
+         (31500, 'orient:-1'), (35000, 'hover:8,0'))
+ENV['APKLAYER_JOPTS'] = '-Dapklayer.runms=37000 -Dapklayer.script=' + '+'.join('%d:%s' % s for s in STEPS)
 CONFIGURE = re.compile(r'configure content (\d+)x(\d+) @(\d+)% \((\d+)x(\d+) px\), title bar (\d+) logical = (\d+) px(, maximized)?')
 seen, checks = [], []
 bar_h = DECOR_H
