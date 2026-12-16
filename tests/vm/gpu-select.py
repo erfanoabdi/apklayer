@@ -11,7 +11,7 @@ import instance  # noqa: E402  (changes into the repo root)
 
 
 def cli(*args, check=True):
-    r = subprocess.run(['bin/apklayer', *args], env=instance.ENV, capture_output=True, text=True)
+    r = subprocess.run(['bin/apklayer', *args], env={k: v for k, v in instance.ENV.items() if k != 'APKLAYER_GPU'}, capture_output=True, text=True)
     assert not check or r.returncode == 0, '%s: %s' % (' '.join(args), r.stderr)
     return r
 

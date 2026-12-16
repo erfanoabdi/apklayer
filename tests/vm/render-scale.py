@@ -37,7 +37,7 @@ def configure():
 
 def picture(name):
     """The app's picture must be PCT percent of the window's own pixels, in the window's shape; returns the checked text."""
-    for _ in range(3):  # the app redraws at its new size a moment after the configure
+    for _ in range(8):  # the app redraws at its new size a moment after the configure (leaving fullscreen: the window resizes first)
         size = Image.open(instance.capture(name, PKG)).size
         w, h, ww, wh = configure()
         if abs(size[0] - ww * PCT / 100) <= 1.5 and abs(size[1] - wh * PCT / 100) <= 1.5: break
