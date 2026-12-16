@@ -186,7 +186,7 @@ final class ScriptRunner {
                 else lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN;
                 g.updateViewLayout(v, lp);
             }
-            System.out.println("[apklayer] fullscreen " + mode);
+            System.out.println("[apklayer] fullscreen " + mode + " decor " + v.getWidth() + "x" + v.getHeight());  // read at once, as an app does after hiding the bars
         } else if (step.equals("dialog")) { // a full-screen dialog with a text field over the top activity (KuroSDK's login dialog), magenta
             java.util.List<android.view.View> views = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
             android.content.Context ctx = views.get(0).getContext();

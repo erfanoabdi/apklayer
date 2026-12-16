@@ -207,7 +207,8 @@ public final class AppHost implements Runnable {
         input.gamepad.shell = shell;
         HostMouse.shell = shell;
         if (shell != null) org.robolectric.shadows.NavigationBarInset.onVisibility(shell::sendNavigationBar);  // immersive mode: the shell hides its bar
-        if (shell != null) org.robolectric.shadows.NavigationBarInset.onFullscreen(shell::sendFullscreen);  // the shell makes the window fullscreen
+        if (shell != null) org.robolectric.shadows.NavigationBarInset.onFullscreen(on -> fullscreen(shell, on));
+        if (shell != null) org.robolectric.shadows.NavigationBarInset.onSystemUiVisibility(AppHost::layoutNow);  // the shell makes the window fullscreen
         if (shell != null && HostConfiguration.night() != null) shell.sendDecorDark(HostConfiguration.night());
         text.shell = shell;
         text.followShowRequests();
@@ -547,6 +548,44 @@ public final class AppHost implements Runnable {
     private static int scaled(int value) {
         int r = renderScale();
         return r == 100 ? value : (int) (((long) value * r + 50) / 100);
+    }
+
+    /**
+     * The app hid (on) or showed the status bar: the shell makes the window fullscreen. On Android the window is already as large as the
+     * hidden bars leave it when the call returns, and an app reads decorView.getHeight() right after it (NewPipe's player stayed as high as
+     * the old window), so a hide waits briefly for the compositor's configure and lays out at that size before returning.
+     */
+    /** View.setSystemUiVisibility (patch 0032): the layout it asked for runs now, so a hide reaches fullscreen() before the app's next call. */
+    private static void layoutNow(View v) {
+        android.view.ViewRootImpl root = v.getViewRootImpl();
+        if (root == null || Looper.myLooper() != Looper.getMainLooper()) return;
+        try {
+            if (!(boolean) org.robolectric.util.ReflectionHelpers.getField(root, "mIsInTraversal")
+                    && (boolean) org.robolectric.util.ReflectionHelpers.getField(root, "mTraversalScheduled"))
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod(android.view.ViewRootImpl.class, root, "doTraversal",
+                        org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, System.nanoTime()));
+        } catch (Throwable e) { System.out.println("[apklayer] system ui layout failed: " + e); }
+    }
+
+    private void fullscreen(ShellClient shell, boolean on) {
+        shell.sendFullscreen(on);
+        if (!on || Looper.myLooper() != Looper.getMainLooper() || input == null) return;
+        long deadline = System.nanoTime() + 300_000_000L;  // shortcut: bounded wait, a slow compositor falls back to the later resize
+        while (System.nanoTime() < deadline) {
+            int[] ev = shell.poll();
+            if (ev == null) {
+                try { LoopWake.awaitWake(deadline - System.nanoTime()); } catch (InterruptedException e) { return; }
+                continue;
+            }
+            input.onHostEvent(ev);
+            if (ev[0] != 14) continue;
+            List<android.view.ViewRootImpl> roots = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mRoots");
+            for (android.view.ViewRootImpl root : new ArrayList<>(roots)) {
+                try { if (!(boolean) org.robolectric.util.ReflectionHelpers.getField(root, "mIsInTraversal")) org.robolectric.util.ReflectionHelpers.callInstanceMethod(android.view.ViewRootImpl.class, root, "doTraversal", org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, System.nanoTime())); }
+                catch (Throwable e) { System.out.println("[apklayer] fullscreen layout failed: " + e); }
+            }
+            return;
+        }
     }
 
     private void hostResize(int w, int h, int scalePct, int dpi, int navPx) {
