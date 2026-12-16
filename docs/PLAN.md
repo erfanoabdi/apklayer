@@ -12,7 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- videoview on the MacBook: which GPU it ran on is not asserted (AMD LINEAR path).
+- videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms (ZeroFG flow).
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
 - Scoped storage: old links in the app's own data.
