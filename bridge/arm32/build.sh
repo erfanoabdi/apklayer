@@ -1,5 +1,5 @@
 #!/bin/sh
-# Trial build (not in Meson): build.sh GUEST DYNARMIC OUT. GUEST: lib/ (arm32 linker, libc, libm, libdl, ld-android), bin/ (crt, builtins.a), inc/ (bionic headers);
+# build.sh GUEST DYNARMIC OUT: makes OUT/arm32-bridge, the prebuilts' x86_64/arm32-bridge (Meson and the runtime bundle install it from there). GUEST: lib/ (arm32 linker, libc, libm, libdl, ld-android), bin/ (crt, builtins.a), inc/ (bionic headers);
 # DYNARMIC: the source with its build in ../b. docs/ARM32.md says where each comes from.
 set -e
 H=$(cd "$(dirname "$0")" && pwd); G=$1; D=$2; O=$3
@@ -34,7 +34,7 @@ for n in stdcpp:libstdc++; do
     $link -shared -soname ${n#*:}.so -o "$O/lib/${n#*:}.so" "$O/obj/g_${n%:*}.o" -lc
 done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
-cxx="g++ -std=c++20 -O2 -g -fPIC -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
+cxx="g++ -std=c++20 -O2 -g -fPIC -ffile-prefix-map=$H=bridge/arm32 -ffile-prefix-map=$D=dynarmic -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
 for f in memory cpu signals syscalls loader tool jni gl ndk looper direct sles aaudio vulkan media camera itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
@@ -43,5 +43,13 @@ B=$D/../b
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
 core="$O/obj/media.o $O/obj/camera.o $O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl
-g++ -shared -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
+# libstdc++ inside: the one file serves every distribution (it needs glibc 2.38; Ubuntu 24.04 has 2.39)
+g++ -shared -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,--exclude-libs,ALL -o "$O/libapklayer_arm32.so" $core $libs -lpthread -ldl
 javac -d "$O/classes" "$H/test/Arm32.java" "$H"/test/hello/arm32/*.java
+rm -rf "$O/arm32-bridge"; mkdir -p "$O/arm32-bridge/lib"
+install -m 755 "$O"/lib/* "$O/arm32-bridge/lib/"
+install -m 755 "$O/libapklayer_arm32.so" "$O/helper" "$O/arm32-bridge/"
+strip --strip-unneeded "$O/arm32-bridge/libapklayer_arm32.so"
+{ echo "libapklayer_arm32.so contains Dynarmic (github.com/Vita3K/dynarmic e6fc9c5d with bridge/arm32/patches) and, with it:"
+  for l in LICENSE.txt externals/fmt/LICENSE.rst externals/mcl/LICENSE externals/robin-map/LICENSE externals/xbyak/COPYRIGHT externals/zydis/LICENSE externals/zycore/LICENSE; do printf '\n==== %s\n' "$l"; cat "$D/$l"; done
+} > "$O/arm32-bridge/LICENSES"

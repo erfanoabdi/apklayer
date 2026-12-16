@@ -113,6 +113,7 @@ android-libs/       Android's libraries (prebuilts <cpu>/android-libs/lib64)
 android-root/       the Android root (prebuilts <cpu>/android-root)
 aosp/               Robolectric_all.jar, sim-classes/, android-all/ (the framework, under both names Robolectric asks for)
 android-stub.jar    the SDK's android.jar
+arm32-bridge/       x86_64 only: armeabi-v7a apps (prebuilts x86_64/arm32-bridge; docs/ARM32.md)
 system-apps/        the providers, DocumentsUI and webview.apk for the first run
 ```
 

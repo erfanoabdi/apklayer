@@ -81,7 +81,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Playback, audio, colours, IME look.
 
 ## x86_64 (2026-12-15)
-- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work in the trial; open: touch and keyboard, a real 3D game, large video, Intel/AMD, Meson and prebuilts.
+- arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec and camera work, shipped in the prebuilts; open: touch and keyboard, a real 3D game, large video, AMD.
 - NDK AMediaExtractor_setDataSourceCustom: no tracks from an app's own data source, on x86_64 too (tests/apps/hello-ndk-codec prints "custom source tracks 0").
 - MC3 (arm32): loads and reaches its "Checking license..." screen (2026-12-16, MacBook); next: what the license check waits for, then GL.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

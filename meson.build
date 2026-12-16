@@ -135,6 +135,9 @@ if host_machine.system() == 'linux'
   # bridge/native's libjavacore.so link goes through this one (declared in runtime/meson.build it came too late: "Tried to install symlink to missing file")
   if get_option('android_runtime') and android_libs != '' and prebuilts != ''
     install_symlink('android-libs', pointing_to: android_libs, install_dir: native_dir)
+    if fs.is_dir(prebuilts / cpu / 'arm32-bridge')  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
+      install_symlink('arm32-bridge', pointing_to: prebuilts / cpu / 'arm32-bridge', install_dir: native_dir)
+    endif
   endif
   subdir('bridge/native')  # the native runtime: JNI shim, btload, the path layer, bionic_translation's library mapping
   subdir('bridge/ndk')

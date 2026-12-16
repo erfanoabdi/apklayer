@@ -1,6 +1,6 @@
-# arm32 apps on x86_64: a trial (2026-12-15)
+# arm32 apps on x86_64 (2026-12-16)
 
-Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-staged `arm32-bridge` nothing changes for any app. armeabi-v7a-only apps install with `nativeRoute bridge-arm` when `<native>/arm32-bridge` is staged, and run in the normal 64-bit JVM; only their own libraries are translated. arm64 apps stay on Berberis/DigitalisX64, which has no arm32 decoder or translator.
+Code in `bridge/arm32/`, built by hand (below) into the prebuilts' `x86_64/arm32-bridge`; Meson links it into the native dir and the runtime bundle carries it (runtime 0.5.18 on). armeabi-v7a-only apps then install with `nativeRoute bridge-arm` and run in the normal 64-bit JVM; only their own libraries are translated. Without that folder they are refused as before. arm64 apps stay on Berberis/DigitalisX64, which has no arm32 decoder or translator.
 
 ## How it works
 - The guest's 4 GB of addresses are one reserved window of host memory (`memory.cpp`); a guest address is an offset into it.
@@ -48,6 +48,6 @@ Code in `bridge/arm32/`. Not in Meson or the prebuilts yet: without a hand-stage
 `APKLAYER_ARM32_TRACE=ndk`: every NDK call, the JNI lookups, missing GL functions, and how much of each frame is lit at `eglSwapBuffers`. `=all`: JNI and system calls too. A guest crash prints its place as `libfoo.so+0x...` (file offset).
 
 ## Build and run
-`bridge/arm32/build.sh GUEST DYNARMIC OUT`, then `bridge/arm32/test/run.sh OUT` (no window, no apklayer instance). For apps: copy `OUT/{libapklayer_arm32.so,helper,lib/}` to `<native>/arm32-bridge/`.
+`bridge/arm32/build.sh GUEST DYNARMIC OUT`, then `bridge/arm32/test/run.sh OUT` (no window, no apklayer instance). For apps: `OUT/arm32-bridge` is the folder to ship: copy it over the prebuilts' `x86_64/arm32-bridge`, commit there, and raise `runtime=` in `tools/release/versions` when that runtime is already released. It needs glibc 2.38 (libstdc++ is inside; Ubuntu 24.04 has 2.39). A rebuild from the same inputs gives the same bytes but for the build id, which follows the output path.
 - DYNARMIC: `github.com/Vita3K/dynarmic` at e6fc9c5d with `patches/`, built in `../b` (CMake: `-DDYNARMIC_FRONTENDS=A32 -DDYNARMIC_TESTS=OFF -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON`; needs Boost headers).
 - GUEST: `lib/` linker, libc, libm, libdl, ld-android, libz (linked from the NDK's `libz.a`); `gl/` AOSP's `entries.in` lists and `libandroid.map.txt`; `bin/` the crt files and `builtins.a` (clang-r547379's `libclang_rt.builtins-arm-android.a`); `inc/` bionic's and libnativehelper's headers; `ndk/` headers and `.map.txt` lists of `wilhelm`, `av/media/libaaudio`, `av/media/ndk` (with its .cpp: the AMEDIAFORMAT_KEY strings), `av/camera/ndk`, `native/vulkan/libvulkan` and `external/vulkan-headers` (registry, include). All from `~/los24` on the server (`out/soong/.intermediates/bionic/.../android_arm_armv8-a*`; the linker and executable crt files: `~/los24-build-arm32-linker.sh`).

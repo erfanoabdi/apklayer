@@ -21,6 +21,7 @@ mkdir -p "$stage/aosp/android-all"
 put() { s="$(realpath "$1")" && cp -al "$s" "$2" 2>/dev/null || { rm -rf "$2" && cp -a "$s" "$2"; }; }
 put "$P/$cpu/android-libs/lib64" "$stage/android-libs"
 put "$P/$cpu/android-root" "$stage/android-root"
+[ ! -d "$P/$cpu/arm32-bridge" ] || put "$P/$cpu/arm32-bridge" "$stage/arm32-bridge"  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
 [ ! -d "$P/$cpu/system-apps" ] || put "$P/$cpu/system-apps" "$stage/system-apps"
 put "$P/common/sim-classes" "$stage/aosp/sim-classes"
 put "$P/common/Robolectric_all.jar" "$stage/aosp/Robolectric_all.jar"
