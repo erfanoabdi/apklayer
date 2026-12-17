@@ -12,7 +12,8 @@ struct zfg;
 struct zfg_buf { int fd; uint32_t fourcc; int w, h; uint32_t stride, offset; uint64_t modifier; };
 
 /* The engine APKLAYER_FRAMEGEN_ENGINE names: zero (ZeroFG's quality engine), reallyzero (its economy engine), apklayer (ours: no ZeroFG); unset: zero on
- * a dedicated GPU, ours on an integrated one. Returns NULL for ours, or when no device takes the probe buffer (one of the app's). */
+ * reallyzero on any GPU (the economy engine beats zero on 5 of 6 1080p60 game recordings and costs less, CHANGELOG 2026-12-09; it is also the one a weak
+ * integrated GPU wants). Returns NULL for ours, or when no device takes the probe buffer (one of the app's). */
 struct zfg *zfg_open(const struct zfg_buf *probe);
 void zfg_close(struct zfg *z);
 /* a dmabuf is gone (a forgotten app buffer, a freed output slot): its images are dropped (by the fd's inode) */
