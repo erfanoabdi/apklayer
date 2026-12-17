@@ -1,3 +1,7 @@
+## 2026-12-17: berberis for x86-64-v3 with CachyOS's flags: tried, dropped (owner)
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64 APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-berberis-o3.txt`, flock, log `~/los24-build-x86v3-berberis-o3.log`, `BUILDEXIT=0`; nothing removed): -O3 -fno-plt under `arch.x86_64.haswell` in berberis_cflags_defaults did not reach the compile rules (cause not found); libberberis_arm64.so unchanged (e29ff4cc...). The Android.bp edit is taken back.
+- A separate cachyos (x86-64-v3) package is not made either: the gains are a few percent in places, for a second package and runtime bundle. `-Dx86_64_level=v3` stays for source builds.
+
 ## 2026-12-17: CachyOS's compiler flags in the x86-64-v3 build (owner: "apply cachyos optimisation everywhere")
 - `-Dx86_64_level=v3` adds -O3, -fno-plt, LTO and linker options to everything this repo compiles, the manager and gfxstream's nested build included; a v3 arm32-bridge (docs/X86_64.md "x86-64-v3"). Releases and nightlies stay baseline; the Android libraries stay Soong's -O2 haswell ones.
 - -fno-plt on the JNI shim broke its dlopen (undefined bionic_getenv; test fork-exit): it keeps its PLT.
