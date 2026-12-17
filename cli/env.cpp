@@ -538,12 +538,21 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
     // noise. APKLAYER_JVM_MEM=default: the JVM's own sizing. shortcut: the same on every device; an app whose live heap passes ~500 MB sees more Full GCs
     // while it grows: measure on the phones (docs/PLAN.md)
     if (getenvOr("APKLAYER_JVM_MEM", "") != "default") {
-        a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
+        long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+        long long ramMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / (1 << 20) : 4096;
+        // the shrink policy is tight (keep 20-30% free) to hold the PSS down on the phones. On a RAM-rich host (>= 8 GB: desktops, laptops) that tightness
+        // only made allocation-heavy apps thrash GC: the Play Store's home feed took 115 young GCs (one every ~275 ms), each stop-the-world pause freezing
+        // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap and widen the young
+        // generation (MaxHeapFreeRatio=70 et al.: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
+        if (ramMb >= 8192)
+            a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2",
+                                     "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:+DisableExplicitGC"});
+        else
+            a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
         // (3) a heap limit: the JVM's default is a quarter of the RAM (8 GB a JVM on a 32 GB PC), so a leaking app grew until the machine swapped. Apps
         // see ART's limits (Runtime.maxMemory: dalvik.vm.heapgrowthlimit 256m, heapsize 512m with largeHeap, GuestLoaders); this heap also holds the framework
         // and Robolectric's per-object data (hub ~60 MB live, apps 90-260 MB measured): 2 GB, 4x the largeHeap limit, one value for every JVM as a spare
         // becomes any app. A 32-bit JVM (l.java, the arm32 runtime) keeps its own default: it may not reserve 2 GB at all
-        long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
         long long quarterMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / 4 / (1 << 20) : 2048;
         // The heap starts at 4 GiB or above: a heap of 2 GB or less otherwise takes 2-4 GiB (unscaled compressed oops), the range berberis's code window
         // (binary_translation 0063/0090) reserves for translated code, and every arm64 app died at its first code region ("Unable to reserve executable
