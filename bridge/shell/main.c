@@ -45,6 +45,7 @@ int main(int argc, char **argv)
      * query answers with its GPU and exits too (an unknown argument would start it in full, and the CLI would wait for it for ever) */
     const char *qenv = getenv("APKLAYER_SHELL_QUERY");
     int query_mods = query_gpu && qenv && !strcmp(qenv, "modifiers");
+    if (query_gpu && qenv && !strcmp(qenv, "devtype")) return print_compositor_devtype();  /* the GPUs' kind (cli/gpus.cpp): Vulkan only, no Wayland */
     int query_display = argc == 2 && !strcmp(argv[1], "--display-info");  /* print the density and style apps get, and exit (cli/stack.cpp) */
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt) { fprintf(stderr, "[shell] XDG_RUNTIME_DIR is not set\n"); return 1; }

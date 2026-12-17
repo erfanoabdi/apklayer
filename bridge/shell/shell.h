@@ -362,6 +362,7 @@ int dmabuf_tracked_format(uint32_t fmt);  /* one of the 8888 formats whose pairs
 int dmabuf_compositor_lists(uint32_t fmt, uint64_t mod);
 int print_compositor_modifiers(void);  /* feedback.c: those pairs (APKLAYER_SHELL_QUERY=modifiers on --compositor-gpu) */
 int print_compositor_gpu(void);  /* feedback.c: the compositor's main device (--compositor-gpu) */
+int print_compositor_devtype(void);  /* feedback.c: the GPUs' kind, integrated|discrete|other (APKLAYER_SHELL_QUERY=devtype on --compositor-gpu) */
 void window_request_size(struct window *w, int lw, int lh);
 void window_attach_input(struct client *c, int own_id, const char *title);  /* window.c */
 void window_drop_proxy(struct client *c);  /* window.c */
