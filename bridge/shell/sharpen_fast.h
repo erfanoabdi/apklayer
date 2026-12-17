@@ -1,55 +1,72 @@
-/* The cheap render filter (`render-filter fast`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, 16 bit math, no intermediate
- * picture, no anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs where FSR 1's chain (EASU, RCAS, CMAA2, the temporal pass) costs
- * the game frames (AMD Vega 8 at Endfield's 1088x680 -> 1663x1039: ~3.8 ms a frame, CHANGELOG 2026-12-12).
+/* The cheap render filter (`render-filter fast`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
+ * anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs (integrated: the default there, cli/gpus.cpp) where FSR 1's chain (EASU,
+ * RCAS, CMAA2, the temporal pass) costs the game frames (AMD Vega 8 at Endfield's 1088x680 -> 1663x1039: FSR 1 ~4.5 ms vs one pass ~0.8 ms, CHANGELOG
+ * 2026-12-12). Frame generation upscales its in-between picture with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c),
+ * so it is a peer of FSR 1's EASU+RCAS upscale (sharpen_fg.c kind 2) on the frame-generation path too.
  *
- * FS_FAST is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag; the GLES2 port that was in sharpen.c until bd3546e8):
- * the four textureGather of the reference are point fetches of the same twelve texels (EASU's 4x4 minus the corners: external images have no gather),
- * and since a point fetch returns all channels at no extra cost the edge-directed kernel weights (from green, as the reference) are applied to r, g and b
- * instead of adding green's delta to all three. apklayer changes (docs/PATCHES.md): the bilinear base is computed from the four nearest texels (no
- * extra tap), the edge vote is their green range behind a soft gate (no flip between the two paths from frame to frame), the sharpening factor follows
- * render-sharpness (1 + sharp: 1.87 at medium, 2.0 = the reference's at high, 1.0 none), and busy texture (the 12 taps' total variation against their
- * range, as RCAS's busy fade) keeps the bilinear base: SGSR's kernel shows an aliased game's foliage crawl one to one (tests/vm/shimmer.py, flicker
- * +40 % over FSR 1's pipeline without the fade, +4..8 % with it). Flat areas cost 4 fetches, edges 12. */
+ * FS_FAST is vanilla Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode) ported to GLES2: the reference's
+ * four textureGather are four texel-centre point fetches of the green channel (external images have no gather), the fastLanczos2 edge-directed kernel
+ * (lz/wy) is the reference's, edgeSharpness follows render-sharpness (1 + sharp: 2.0 = the reference's at high, 1.0 none). The flat/base path is a
+ * Catmull-Rom (cr), and the edge delta is clamped into the range of the four nearest texels so it cannot ring. The edge vote is a soft gate (smoothstep,
+ * not the reference's hard threshold) so a pixel does not flip between the two paths from frame to frame. This is the faithful SGSR 1 (sharper, with the
+ * crawl SGSR's kernel shows on an aliased game's foliage one-to-one), not the shimmer-faded variant that kept the bilinear base in busy texture. */
 #ifndef APKLAYER_SHARPEN_FAST_H
 #define APKLAYER_SHARPEN_FAST_H
 static const char *FS_FAST =
     "#extension GL_OES_EGL_image_external : require\n"
-    "precision mediump float;\n"
-    "uniform samplerExternalOES tex; uniform highp vec2 src; uniform float sharp; varying highp vec2 uv;\n"
-    "highp vec2 fp, inv;\n"
-    "const float BUSY_LO = 3.0, BUSY_HI = 5.0;\n"
-    "vec3 T(float x, float y) { return texture2D(tex, (fp + vec2(x + 0.5, y + 0.5)) * inv).rgb; }  /* texel fp + (x, y), at its centre */\n"
-    "float lz(float x) { float a = x - 4.0; float b = x * a - a; a *= a; return b * a; }  /* fastLanczos2 of the reference */\n"
-    "void W(inout vec3 acc, inout float sw, vec2 d, vec3 t, vec3 m, float sd) {  /* weightY of the reference, applied to all three channels */\n"
-    "  vec3 c = t - m; float w = lz(dot(d, d) * 0.55 + clamp(abs(c.g) * sd, 0.0, 1.0)); acc += w * c; sw += w; }\n"
+    "precision highp float;\n"
+    "uniform samplerExternalOES tex; uniform vec2 src; uniform float sharp; varying vec2 uv;\n"
+    "vec4 G(vec2 c) { vec2 q = c * src; /* a texel corner: the four texels round it, x y z w as textureGather orders them */\n"
+    "  return vec4(texture2D(tex, (q + vec2(-0.5, 0.5)) / src).g, texture2D(tex, (q + vec2(0.5, 0.5)) / src).g, texture2D(tex, (q + vec2(0.5, -0.5)) / src).g, texture2D(tex, (q + vec2(-0.5, -0.5)) / src).g); }\n"
+    "vec3 cr(vec2 p) { /* Catmull-Rom through five bilinear taps (the flat areas the edge gate skips) */\n"
+    "  vec2 t = p * src, tc = floor(t - 0.5) + 0.5, f = t - tc, f2 = f * f;\n"
+    "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f2 * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f2 * (-0.5 + 0.5 * f);\n"
+    "  vec2 w12 = w1 + w2, o = w2 / w12, a = (tc - 1.0) / src, b = (tc + 2.0) / src, m = (tc + o) / src;\n"
+    "  vec3 c = texture2D(tex, vec2(m.x, a.y)).rgb * (w12.x * w0.y) + texture2D(tex, vec2(a.x, m.y)).rgb * (w0.x * w12.y) + texture2D(tex, m).rgb * (w12.x * w12.y)\n"
+    "         + texture2D(tex, vec2(b.x, m.y)).rgb * (w3.x * w12.y) + texture2D(tex, vec2(m.x, b.y)).rgb * (w12.x * w3.y);\n"
+    "  return clamp(c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0, 1.0); }\n"
+    "float lz(float x) { float a = x - 4.0; float b = x * a - a; a *= a; return b * a; }\n"
+    "vec2 wy(float dx, float dy, float c, float std) { float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0); float w = lz(x); return vec2(w, w * c); }\n"
     "void main() {\n"
-    "  inv = 1.0 / src;\n"
-    "  highp vec2 q = uv * src - 0.5; fp = floor(q);\n"
-    "  vec2 pl = q - fp;\n"
-    "  vec3 f = T(0.0, 0.0), g = T(1.0, 0.0), j = T(0.0, 1.0), k = T(1.0, 1.0);  /* the four nearest texels: the bilinear base */\n"
-    "  vec3 bil = mix(mix(f, g, pl.x), mix(j, k, pl.x), pl.y);\n"
-    "  vec3 mn = min(min(f, g), min(j, k)), mx = max(max(f, g), max(j, k));\n"
-    "  float gate = smoothstep(2.0 / 255.0, 6.0 / 255.0, mx.g - mn.g);  /* the edge vote (reference: hard, 8/255 on twice the step) */\n"
+    "  vec3 color = texture2D(tex, uv).rgb;\n"
+    "  vec2 inv = 1.0 / src;\n"
+    "  float dl = 0.0;\n"
+    "  vec2 ic = uv * src + vec2(-0.5, 0.5), ip = floor(ic), coord = ip * inv, pl = ic - ip;\n"
+    "  vec4 left = G(coord);\n"
+    "  float edge = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
+    "  float gate = smoothstep(4.0 / 255.0, 12.0 / 255.0, edge);  /* soft gate: no flip between the two paths from frame to frame */\n"
     "  if (gate > 0.0) {\n"
-    "    vec3 b = T(0.0, -1.0), c = T(1.0, -1.0), e = T(-1.0, 0.0), h = T(2.0, 0.0), i = T(-1.0, 1.0), l = T(2.0, 1.0), n = T(0.0, 2.0), o = T(1.0, 2.0);\n"
-    "    vec3 m = (f + g + j + k) * 0.25;\n"
-    "    float sum = abs(b.g - m.g) + abs(c.g - m.g) + abs(e.g - m.g) + abs(f.g - m.g) + abs(g.g - m.g) + abs(h.g - m.g)\n"
-    "              + abs(i.g - m.g) + abs(j.g - m.g) + abs(k.g - m.g) + abs(l.g - m.g) + abs(n.g - m.g) + abs(o.g - m.g);\n"
-    "    float sd = 2.181818 / max(sum, 1.0 / 1024.0);\n"
-    "    vec3 acc = vec3(0.0); float sw = 0.0;\n"
-    "    W(acc, sw, pl - vec2(0.0, -1.0), b, m, sd); W(acc, sw, pl - vec2(1.0, -1.0), c, m, sd);\n"
-    "    W(acc, sw, pl - vec2(-1.0, 0.0), e, m, sd); W(acc, sw, pl, f, m, sd); W(acc, sw, pl - vec2(1.0, 0.0), g, m, sd); W(acc, sw, pl - vec2(2.0, 0.0), h, m, sd);\n"
-    "    W(acc, sw, pl - vec2(-1.0, 1.0), i, m, sd); W(acc, sw, pl - vec2(0.0, 1.0), j, m, sd); W(acc, sw, pl - vec2(1.0, 1.0), k, m, sd); W(acc, sw, pl - vec2(2.0, 1.0), l, m, sd);\n"
-    "    W(acc, sw, pl - vec2(0.0, 2.0), n, m, sd); W(acc, sw, pl - vec2(1.0, 2.0), o, m, sd);\n"
-    "    vec3 fy = acc / (abs(sw) < 1.0 / 1024.0 ? 1.0 / 1024.0 : sw);\n"
-    "    float tv = abs(b.g - f.g) + abs(c.g - g.g) + abs(e.g - f.g) + abs(f.g - g.g) + abs(g.g - h.g) + abs(i.g - j.g) + abs(j.g - k.g) + abs(k.g - l.g)\n"
-    "             + abs(f.g - j.g) + abs(g.g - k.g) + abs(n.g - j.g) + abs(o.g - k.g);\n"
-    "    float rg = max(max(max(max(b.g, c.g), max(e.g, h.g)), max(max(i.g, l.g), max(n.g, o.g))), mx.g) - min(min(min(min(b.g, c.g), min(e.g, h.g)), min(min(i.g, l.g), min(n.g, o.g))), mn.g);\n"
-    "    float busy = smoothstep(BUSY_LO, BUSY_HI, tv / max(rg, 1.0 / 1024.0));  /* apklayer: ~3 on a straight edge, 4 and more in texture (as RCAS's busy fade) */\n"
-    "    fy = clamp((1.0 + sharp * (1.0 - busy)) * fy, mn - m, mx - m);  /* the reference's edgeSharpness (2.0), faded out in busy texture, and clamp to the four nearest */\n"
-    "    bil += gate * (1.0 - busy) * clamp(fy + m - bil, -23.0 / 255.0, 23.0 / 255.0);  /* busy texture keeps the bilinear base: no shimmer from aliased foliage */\n"
+    "    coord.x += inv.x;\n"
+    "    vec4 right = G(coord + vec2(inv.x, 0.0));\n"
+    "    vec4 ud; ud.xy = G(coord + vec2(0.0, -inv.y)).wz; ud.zw = G(coord + vec2(0.0, inv.y)).yx;\n"
+    "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+    "    left -= vec4(mean); right -= vec4(mean); ud -= vec4(mean);\n"
+    "    float cw = color.g - mean;\n"
+    "    float sum = dot(abs(left), vec4(1.0)) + dot(abs(right), vec4(1.0)) + dot(abs(ud), vec4(1.0));\n"
+    "    float std = 2.181818 / sum;\n"
+    "    vec2 a = wy(pl.x, pl.y + 1.0, ud.x, std);\n"
+    "    a += wy(pl.x - 1.0, pl.y + 1.0, ud.y, std);\n"
+    "    a += wy(pl.x - 1.0, pl.y - 2.0, ud.z, std);\n"
+    "    a += wy(pl.x, pl.y - 2.0, ud.w, std);\n"
+    "    a += wy(pl.x + 1.0, pl.y - 1.0, left.x, std);\n"
+    "    a += wy(pl.x, pl.y - 1.0, left.y, std);\n"
+    "    a += wy(pl.x, pl.y, left.z, std);\n"
+    "    a += wy(pl.x + 1.0, pl.y, left.w, std);\n"
+    "    a += wy(pl.x - 1.0, pl.y - 1.0, right.x, std);\n"
+    "    a += wy(pl.x - 2.0, pl.y - 1.0, right.y, std);\n"
+    "    a += wy(pl.x - 2.0, pl.y, right.z, std);\n"
+    "    a += wy(pl.x - 1.0, pl.y, right.w, std);\n"
+    "    float fy = a.y / a.x;\n"
+    "    float mx = max(max(left.y, left.z), max(right.x, right.w)), mn = min(min(left.y, left.z), min(right.x, right.w));\n"
+    "    fy = clamp((1.0 + sharp) * fy, mn, mx);\n"
+    "    float d = clamp(fy - cw, -sharp * 23.0 / 255.0, sharp * 23.0 / 255.0);  /* sharp 1.0 = 40/255 */\n"
+    "    dl = d * gate;\n"
     "  }\n"
-    "  gl_FragColor = vec4(clamp(bil, 0.0, 1.0), 1.0);\n"
+    "  /* flat or edge: Catmull-Rom (+ the SGSR delta), kept inside the range of the four nearest texels so it cannot ring */\n"
+    "  vec2 q = (floor(uv * src - 0.5) + 0.5) * inv;\n"
+    "  vec3 t0 = texture2D(tex, q).rgb, t1 = texture2D(tex, q + vec2(inv.x, 0.0)).rgb, t2 = texture2D(tex, q + vec2(0.0, inv.y)).rgb, t3 = texture2D(tex, q + inv).rgb;\n"
+    "  color = clamp(cr(uv) + dl, min(min(t0, t1), min(t2, t3)), max(max(t0, t1), max(t2, t3)));\n"
+    "  gl_FragColor = vec4(color, 1.0);\n"
     "}\n";
 
 #endif
