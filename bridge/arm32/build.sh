@@ -1,6 +1,7 @@
 #!/bin/sh
 # build.sh GUEST DYNARMIC OUT: makes OUT/arm32-bridge, the prebuilts' x86_64/arm32-bridge (Meson and the runtime bundle install it from there). GUEST: lib/ (arm32 linker, libc, libm, libdl, ld-android), bin/ (crt, builtins.a), inc/ (bionic headers);
 # DYNARMIC: the source with its build in ../b. docs/ARM32.md says where each comes from.
+# $DYNARMIC_BUILD and $CXXFLAGS: another Dynarmic build and more flags (the x86-64-v3 one: docs/X86_64.md).
 set -e
 H=$(cd "$(dirname "$0")" && pwd); G=$1; D=$2; O=$3
 mkdir -p "$O/obj"
@@ -34,12 +35,12 @@ for n in stdcpp:libstdc++ netd:libnetd_client; do
     $link -shared -soname ${n#*:}.so -o "$O/lib/${n#*:}.so" "$O/obj/g_${n%:*}.o" -lc
 done
 J=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include
-cxx="g++ -std=c++20 -O2 -g -fPIC -ffile-prefix-map=$H=bridge/arm32 -ffile-prefix-map=$D=dynarmic -Wall -Wextra -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
+cxx="g++ -std=c++20 -O2 -g -fPIC -ffile-prefix-map=$H=bridge/arm32 -ffile-prefix-map=$D=dynarmic -Wall -Wextra $CXXFLAGS -I$D/src -I$D/externals/mcl/include -I$J -I$J/linux -I$O/gen"
 for f in memory cpu signals syscalls loader tool dns jni gl ndk looper direct sles aaudio vulkan media camera input itf; do
     [ -f "$H/$f.cpp" ] && $cxx -c "$H/$f.cpp" -o "$O/obj/$f.o" &
 done
 wait
-B=$D/../b
+B=${DYNARMIC_BUILD:-$D/../b}
 libs="$B/src/dynarmic/libdynarmic.a $B/externals/fmt/libfmt.a $B/externals/mcl/src/libmcl.a $B/externals/zydis/libZydis.a $B/externals/zydis/zycore/libZycore.a"
 core="$O/obj/dns.o $O/obj/input.o $O/obj/media.o $O/obj/camera.o $O/obj/vulkan.o $O/obj/sles.o $O/obj/aaudio.o $O/obj/direct.o $O/obj/looper.o $O/obj/itf.o $O/obj/jni.o $O/obj/gl.o $O/obj/ndk.o $O/obj/memory.o $O/obj/cpu.o $O/obj/signals.o $O/obj/syscalls.o $O/obj/loader.o"
 g++ -o "$O/arm32-run" "$O/obj/tool.o" $core $libs -lpthread -ldl

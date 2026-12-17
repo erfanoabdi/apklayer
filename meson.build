@@ -47,6 +47,7 @@ if host_machine.system() == 'linux' and cc.version().version_compare('<12')
 endif
 # -Dx86_64_level: global, so that the bionic_translation subproject gets it too. No FMA contraction: the same floating-point results at every level
 march = []
+keep_plt = []
 if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'baseline'
   march = ['-march=x86-64-' + get_option('x86_64_level'), '-ffp-contract=off']
   foreach lang : ['c', 'cpp']
@@ -54,6 +55,15 @@ if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'base
       error('the @0@ compiler does not know @1@ (gcc 11, clang 12 or newer)'.format(lang, march[0]))
     endif
   endforeach
+  if get_option('x86_64_level') == 'v3'  # with it CachyOS's flags (docs/X86_64.md "x86-64-v3"); -O3 here also wins over a target's optimization=2
+    march += ['-O3', '-fno-plt']
+    keep_plt = ['-fplt']  # for a library whose functions must be looked up at the first call
+    if cc.get_id() == 'gcc'
+      march += '-flto=auto'
+      add_global_link_arguments('-flto=auto', language: ['c', 'cpp'])
+    endif
+    add_global_link_arguments(cc.get_supported_link_arguments('-Wl,-O1', '-Wl,--sort-common', '-Wl,-z,pack-relative-relocs'), language: ['c', 'cpp'])
+  endif
   add_global_arguments(march, language: ['c', 'cpp'])
 endif
 # the binder uapi header (bridge/compat/include) where the kernel headers predate it (Sailfish OS 5.0: 3.18)
@@ -135,8 +145,12 @@ if host_machine.system() == 'linux'
   # bridge/native's libjavacore.so link goes through this one (declared in runtime/meson.build it came too late: "Tried to install symlink to missing file")
   if get_option('android_runtime') and android_libs != '' and prebuilts != ''
     install_symlink('android-libs', pointing_to: android_libs, install_dir: native_dir)
-    if fs.is_dir(prebuilts / cpu / 'arm32-bridge')  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
-      install_symlink('arm32-bridge', pointing_to: prebuilts / cpu / 'arm32-bridge', install_dir: native_dir)
+    arm32_bridge = prebuilts / cpu / 'arm32-bridge'  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
+    if get_option('x86_64_level') == 'v3' and fs.is_dir(prebuilts / 'x86_64_v3/arm32-bridge')
+      arm32_bridge = prebuilts / 'x86_64_v3/arm32-bridge'
+    endif
+    if fs.is_dir(arm32_bridge)
+      install_symlink('arm32-bridge', pointing_to: arm32_bridge, install_dir: native_dir)
     endif
   endif
   subdir('bridge/native')  # the native runtime: JNI shim, btload, the path layer, bionic_translation's library mapping

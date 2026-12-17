@@ -1,3 +1,9 @@
+## 2026-12-17: CachyOS's compiler flags in the x86-64-v3 build (owner: "apply cachyos optimisation everywhere")
+- `-Dx86_64_level=v3` adds -O3, -fno-plt, LTO and linker options to everything this repo compiles, the manager and gfxstream's nested build included; a v3 arm32-bridge (docs/X86_64.md "x86-64-v3"). Releases and nightlies stay baseline; the Android libraries stay Soong's -O2 haswell ones.
+- -fno-plt on the JNI shim broke its dlopen (undefined bionic_getenv; test fork-exit): it keeps its PLT.
+- Measured on the owner's PC (Ryzen 5 5600): path layer -1.5 %, arm32 bridge suite -4 %. App start and frame rates: not measured.
+- Checked as v3: the native tests (bionic_tests_from_cts, camera-fake and fault-chain fail the same on a baseline build), hello-arm32, hello-arm64, hello-ndk-codec, hello-camera-ndk, hello-vulkan, nativeactivity.py (x86_64, arm32), arm32-input.
+
 ## 2026-12-16: runtime 0.5.19 in the prebuilts, for a nightly (owner: no release, a nightly)
 - Prebuilts `3d99a996`: x86_64/arm32-bridge with NativeActivity, input, name lookup and the CMP form; libmediandk 0006 (all CPUs) since 0.5.18. `nix/prebuilts.nix` follows.
 - Checked on the owner's PC as an installed package (that commit's x86_64 bundle, setup-runtime.sh, a package-style build): nativeactivity.py (x86_64, arm32), arm32-input, hello-arm32, hello-arm64, hello-ndk-codec (arm32, x86_64), hello-camera-ndk. Not run: the repo's other groups, arm64.
