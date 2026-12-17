@@ -21,6 +21,11 @@ mkdir -p "$stage/aosp/android-all"
 put() { s="$(realpath "$1")" && cp -al "$s" "$2" 2>/dev/null || { rm -rf "$2" && cp -a "$s" "$2"; }; }
 put "$P/$cpu/android-libs/lib64" "$stage/android-libs"
 put "$P/$cpu/android-root" "$stage/android-root"
+if [ "$cpu" = x86_64 ] && [ -d "$P/x86_64_v3/android-libs/lib64" ]; then  # the same for x86-64-v3: the CLI takes them on a CPU that has it (docs/X86_64.md)
+    mkdir "$stage/x86_64_v3"
+    put "$P/x86_64_v3/android-libs/lib64" "$stage/x86_64_v3/android-libs"
+    [ ! -d "$P/x86_64_v3/arm32-bridge" ] || put "$P/x86_64_v3/arm32-bridge" "$stage/x86_64_v3/arm32-bridge"
+fi
 [ ! -d "$P/$cpu/arm32-bridge" ] || put "$P/$cpu/arm32-bridge" "$stage/arm32-bridge"  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
 [ ! -d "$P/$cpu/system-apps" ] || put "$P/$cpu/system-apps" "$stage/system-apps"
 put "$P/common/sim-classes" "$stage/aosp/sim-classes"

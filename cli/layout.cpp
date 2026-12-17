@@ -39,6 +39,16 @@ std::string selfPath() {
     std::string current = exe.substr(0, app) + "/current";
     return realPath(current) == exe.substr(0, version) ? current + exe.substr(version) : exe;
 }
+
+// the Android libraries of this CPU: the runtime's x86-64-v3 ones (docs/X86_64.md) where the CPU and the kernel have AVX2, BMI2 and FMA;
+// APKLAYER_X86_64_V3=0: never
+std::string cpuLibs(const std::string& native) {
+#ifdef __x86_64__
+    const std::string v3 = join(native, "x86_64_v3/android-libs");
+    if (__builtin_cpu_supports("x86-64-v3") && getenvOr("APKLAYER_X86_64_V3", "1") != "0" && isDir(v3)) return v3;
+#endif
+    return join(native, "android-libs");
+}
 }  // namespace
 
 Layout Layout::detect(bool setUp) {
@@ -68,7 +78,7 @@ Layout Layout::detect(bool setUp) {
     bool complete = isDir(join(lib, "native/aosp/android-all"));
     bool ours = installed || isDir(join(lib, "native"));
     l.native = getenvOr("APKLAYER_NATIVE", complete || !installed ? (ours ? join(lib, "native") : join(homeDir(), "arm64-native")) : bundle);
-    l.androidLibs = getenvOr("APKLAYER_ANDROID_LIBS", ours ? join(l.native, "android-libs") : join(homeDir(), "android-arm64/lib64"));
+    l.androidLibs = getenvOr("APKLAYER_ANDROID_LIBS", ours ? cpuLibs(l.native) : join(homeDir(), "android-arm64/lib64"));
     l.angle = installed ? l.build : APKLAYER_LIB;  // a source tree's build dir has no angle/: meson install puts it beside native/
     l.bionic = getenvOr("APKLAYER_BT", ours ? join(lib, "bionic_translation/b") : join(homeDir(), "bt-arm/bionic_translation/b"));
     l.deps = getenvOr("APKLAYER_DEPS", ours ? l.native : join(homeDir(), ".cache/apklayer/deps"));

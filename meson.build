@@ -152,6 +152,11 @@ if host_machine.system() == 'linux'
     if fs.is_dir(arm32_bridge)
       install_symlink('arm32-bridge', pointing_to: arm32_bridge, install_dir: native_dir)
     endif
+    foreach name, dir : {'android-libs': 'android-libs/lib64', 'arm32-bridge': 'arm32-bridge'}  # picked at launch on a CPU with x86-64-v3 (cli/layout.cpp)
+      if cpu == 'x86_64' and get_option('android_libs') == '' and fs.is_dir(prebuilts / 'x86_64_v3' / dir)
+        install_symlink(name, pointing_to: prebuilts / 'x86_64_v3' / dir, install_dir: native_dir / 'x86_64_v3')
+      endif
+    endforeach
   endif
   subdir('bridge/native')  # the native runtime: JNI shim, btload, the path layer, bionic_translation's library mapping
   subdir('bridge/ndk')

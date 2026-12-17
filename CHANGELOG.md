@@ -1,3 +1,15 @@
+## 2026-12-17: x86-64-v3 libraries chosen at launch (owner: "add v3 stuff on runtime detections")
+- The x86_64 runtime bundle carries the v3 Android libraries and arm32 bridge beside the baseline ones (662 -> 724 MB); the CLI picks by CPU, `APKLAYER_X86_64_V3=0` forces the baseline (docs/X86_64.md).
+- Checked package-style on a Ryzen 5 5600, v3 and forced baseline: hello-arm64 and hello-arm32 map only the expected set; codec, camera, Vulkan, NativeActivity and arm32 input pass with v3.
+- Emulated CPUs (qemu-user 10.0.13): Nehalem and IvyBridge make the CLI pick the baseline, Haswell v3. The androidlibs bench gives equal results with the baseline libraries on all three; the v3 ones
+  end in SIGILL on the two old CPUs, as they must. Not done: a whole app's JVM on an emulated old CPU.
+- hello-acediff's "munmap views anonymous" lines differ in about 1 run of 4 on any build: when mmap returns a 16 KB aligned address, the test's "mapped page" (base + 4096) is inside its own hole.
+
+## 2026-12-17: berberis for x86-64-v3 with CachyOS's flags, second try (owner: "dont forget to apply the cachy os stuff to berberis")
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `bash ~/los24-build-x86v3.sh ~/x86v3-berberis-o3.txt`, flock, log `~/los24-build-x86v3-berberis-o3b.log`, incremental, nothing removed): the haswell intermediate of libberberis_arm64 with -O3 -fno-plt. Why the first try did nothing: this Soong ignores `arch.x86_64.<variant>`; it takes `arch.x86_64.<feature>`, and `avx` is a feature of haswell and not of the baseline variant.
+- Result: the flags reach the compile rules, and bring nothing. Medians of baseline / v3 / v3 with the flags: hello-acediff 2303 / 2258 / 2354 ms (4 runs each), CPU time of arm64 Luanti's first 8 s
+  5.11 / 5.05 / 5.06 s (6 runs each); equal computed results. Not used; the Android.bp edit on the server is taken back (compared with the saved copy).
+
 ## 2026-12-17: berberis for x86-64-v3 with CachyOS's flags: tried, dropped (owner)
 - Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64 APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-berberis-o3.txt`, flock, log `~/los24-build-x86v3-berberis-o3.log`, `BUILDEXIT=0`; nothing removed): -O3 -fno-plt under `arch.x86_64.haswell` in berberis_cflags_defaults did not reach the compile rules (cause not found); libberberis_arm64.so unchanged (e29ff4cc...). The Android.bp edit is taken back.
 - A separate cachyos (x86-64-v3) package is not made either: the gains are a few percent in places, for a second package and runtime bundle. `-Dx86_64_level=v3` stays for source builds.

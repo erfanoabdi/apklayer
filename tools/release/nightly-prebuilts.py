@@ -2,7 +2,7 @@
 """nightly-prebuilts.py <releases.json> <source tree> <prebuilts tip commit>: which prebuilts a nightly builds from and whether it carries a
 runtime bundle (docs/RELEASES.md "Nightly builds"). Prints `prebuilts=<commit>` and `bundle=true|false` (GitHub step outputs).
 - runtime= of tools/release/versions not released yet: the tip, with its bundle (a new version, no other bundle carries it);
-- released, and the tip's runtime content (the trees common/, arm64/, x86_64/) is the released commit's: that commit, no bundle (users have it);
+- released, and the tip's runtime content (the trees common/, arm64/, x86_64/, x86_64_v3/) is the released commit's: that commit, no bundle (users have it);
 - released from other content: fails. A bundle would carry the released version with other files (the mismatch); bump runtime=.
 Both commits' trees must be in the repository (git fetch --filter=blob:none)."""
 import json, os, subprocess, sys
@@ -13,7 +13,7 @@ released = next((r["runtime"].get("prebuilts") for r in json.load(open(path))["r
 
 def content(commit):
     return [subprocess.run(["git", "-C", tree, "rev-parse", f"{commit}:{d}"], capture_output=True, text=True).stdout.strip()
-            for d in ("common", "arm64", "x86_64")]
+            for d in ("common", "arm64", "x86_64", "x86_64_v3")]
 
 if released is None:
     print(f"prebuilts={tip}\nbundle=true")

@@ -257,7 +257,9 @@ public final class NativeLoader {
         setLibraryPath(systemPath, appPath); // the WebView provider's libs, then Android's
         if (bridge() != null) {  // the bridge library (an Android library of this CPU, on the system path) and the app's guest namespace
             long start = System.nanoTime();
-            String library = "arm".equals(bridge()) ? nativeRoot + "/arm32-bridge/libapklayer_arm32.so" : "libberberis_" + bridge() + ".so";  // docs/ARM32.md
+            File arm = new File(new File(String.valueOf(androidLibs)).getParentFile(), "arm32-bridge/libapklayer_arm32.so");  // beside the libraries chosen for this CPU (cli/layout.cpp)
+            if (!arm.isFile()) arm = new File(nativeRoot, "arm32-bridge/libapklayer_arm32.so");
+            String library = "arm".equals(bridge()) ? arm.getPath() : "libberberis_" + bridge() + ".so";  // docs/ARM32.md
             String error = bridgeInit(library, bridge(), appPath, "/data/user/0/" + System.getProperty("apklayer.package", "") + "/code_cache");
             if (error != null) throw new UnsatisfiedLinkError("native bridge: " + error);
             System.out.println("[apklayer] native bridge " + bridge() + " ready (" + (System.nanoTime() - start) / 1_000_000 + " ms)");
