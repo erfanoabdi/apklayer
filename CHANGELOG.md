@@ -1,3 +1,6 @@
+## 2026-12-18: runtime 0.5.20 (owner: "sure")
+- The bundle with both library sets (x86-64-v3 chosen at launch) gets a new version, so installs that already hold 0.5.19 from the nightly download it. Not released; nightly only.
+
 ## 2026-12-17: x86-64-v3 libraries chosen at launch (owner: "add v3 stuff on runtime detections")
 - The x86_64 runtime bundle carries the v3 Android libraries and arm32 bridge beside the baseline ones (662 -> 724 MB); the CLI picks by CPU, `APKLAYER_X86_64_V3=0` forces the baseline (docs/X86_64.md).
 - Checked package-style on a Ryzen 5 5600, v3 and forced baseline: hello-arm64 and hello-arm32 map only the expected set; codec, camera, Vulkan, NativeActivity and arm32 input pass with v3.
