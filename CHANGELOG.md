@@ -1,5 +1,9 @@
 ## 2026-12-19: regression tests for GitHub issues #6-#9 (fixed in ad5a2363 without them)
 
+### 2026-12-19: Ubuntu Touch apps stuck on the shell's splash (Poco F3, click 0.5.20)
+- Cause: a660f795 (2026-11-21) made window_dmabuf_show send every frame to dshm_show when the compositor has no linux-dmabuf (Lomiri). A gralloc frame (android_wlegl, Halium) has no dshm copy, so dshm_show refused it: the shell never attached the app's buffer and Lomiri kept the splash. WAYLAND_DEBUG on the phone: create_buffer for the app's gralloc buffer, no wl_surface.attach after it; Lomiri's own screenshot showed the splash while `apklayer screenshot` showed the drawn app.
+- Fix (bridge/shell/dmabuf.c): the shm copy only where the window has one (`!dmabuf_mgr && w->dshm`); otherwise the buffer is attached. On the phone, with the rebuilt shell (built on UTM, copied over the click's shell; the original kept as apklayer-shell.orig): attach(wl_buffer) on every frame. Not in a release yet.
+
 ### 2026-12-19 (phone: Poco F3 haydn, Ubuntu Touch 24.04, USB network)
 - v0.5.20 click + runtime bundle 0.5.18 installed (fresh phone). phone-checks: hello, providers, hidl, camera (8 cameras), sensors (14 + GPS), race PASS. fullscreen needs com.android.test.uibench (tests/uibench/uibench.apk; phone-test.sh does not push it): not run to the end, the phone left the USB network.
 - tools/halium/hidl-list.sh: grants hello.camera CAMERA first and bounds the SurfaceFlinger wait (90 s): on a fresh instance the app died at once and `wait SurfaceFlinger` blocked for ever (28 min).
