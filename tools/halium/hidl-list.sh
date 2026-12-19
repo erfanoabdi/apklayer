@@ -5,8 +5,9 @@
 A=${APKLAYER:-$(command -v apklayer || echo /opt/click.ubuntu.com/apklayer.erfanoabdi/current/usr/bin/apklayer)}
 I="$A --instance ${1:-ut}"
 fail=0
+$I permissions grant hello.camera android.permission.CAMERA >/dev/null 2>&1  # a fresh instance has none: the app would die at once and the wait below never end
 APKLAYER_JOPTS="-Dapklayer.runms=60000" $I run hello.camera >/dev/null 2>&1 &  # any app: it starts the stack
-$I exec libapklayer_servicetool.so wait SurfaceFlinger >/dev/null 2>&1
+timeout 90 $I exec libapklayer_servicetool.so wait SurfaceFlinger >/dev/null 2>&1
 for fq in android.hardware.camera.provider@2.4::ICameraProvider android.hardware.media.c2@1.0::IComponentStore android.hardware.media.c2@1.2::IComponentStore; do
     out=$($I exec libapklayer_hidltool.so manifest "$fq" 2>&1 | grep -a '^manifest: [0-9]')
     case "$out" in "manifest: 0"*|"") echo "FAIL $fq: $out"; fail=1 ;; *) echo "PASS $fq: $out" ;; esac

@@ -1,5 +1,9 @@
 ## 2026-12-19: regression tests for GitHub issues #6-#9 (fixed in ad5a2363 without them)
 
+### 2026-12-19 (phone: Poco F3 haydn, Ubuntu Touch 24.04, USB network)
+- v0.5.20 click + runtime bundle 0.5.18 installed (fresh phone). phone-checks: hello, providers, hidl, camera (8 cameras), sensors (14 + GPS), race PASS. fullscreen needs com.android.test.uibench (tests/uibench/uibench.apk; phone-test.sh does not push it): not run to the end, the phone left the USB network.
+- tools/halium/hidl-list.sh: grants hello.camera CAMERA first and bounds the SurfaceFlinger wait (90 s): on a fresh instance the app died at once and `wait SurfaceFlinger` blocked for ever (28 min).
+
 ### 2026-12-19
 - cli/env.cpp: the >= 8 GB JVM flags (G1NewSizePercent, G1MaxNewSizePercent: experimental) were inserted before the existing -XX:+UnlockExperimentalVMOptions, so Java 25 on UTM refused to start without APKLAYER_JVM_MEM=default; the insert now carries its own unlock. `files` passes on UTM without the override.
 - Each test was run on the UTM VM with the fix (pass) and with the fix hunk reverted (fail), then the fix restored. #6 `devices` (hello-devices prints `[dev] netinfo`; reverted: `type=null`). #7 `dex2jvm` (hello-stub: a Proxy of `Main.Callback`, public in its InnerClasses flags but not in its header, made by tests/apps/build.sh `unpublic.list`; reverted: IllegalAccessError "cannot access its superinterface"). #9 `files` LIBCORE=1 (Os.posix_fallocate on a 0-byte file: length 8192 before any mapping, mmap write). #8 `mobile` runs `meson test --suite shell` (tests/native/window-mode.c includes mobile.c; reverted: the KDE assertion fails). A VM run of tests/vm/mobile.py cannot tell it: the VM's compositor reports a 14" size, so the phone style is not chosen there either way.
