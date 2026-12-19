@@ -1,3 +1,5 @@
+## 2026-12-19: release 0.5.21 (Lomiri splash fix 90a808ec, Java 25 JVM flags, hidl-list fix, issue #6-#10 tests; runtime 0.5.20 from prebuilts 05997396; nix/prebuilts.nix hashes still need nix to refresh)
+
 ## 2026-12-19: regression tests for GitHub issues #6-#9 (fixed in ad5a2363 without them)
 
 ### 2026-12-19: Ubuntu Touch apps stuck on the shell's splash (Poco F3, click 0.5.20)

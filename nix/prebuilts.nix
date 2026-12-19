@@ -9,7 +9,7 @@
   runCommand,
 }: let
   # the prebuilts branch of erfanoabdi/apklayer, matching tools/release/versions (runtime=)
-  rev = "3d99a9965d83c48771d56481456e98da18b7a2fb";
+  rev = "05997396414f7fb39ff3adf6ca49a25e49c9dcc4";
 
   cpus = {
     aarch64-linux = "arm64";
