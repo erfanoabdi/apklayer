@@ -545,7 +545,7 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
         // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap and widen the young
         // generation (MaxHeapFreeRatio=70 et al.: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
         if (ramMb >= 8192)
-            a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2",
+            a.insert(a.begin() + 1, {"-XX:+UnlockExperimentalVMOptions", "-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2",
                                      "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:+DisableExplicitGC"});
         else
             a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
