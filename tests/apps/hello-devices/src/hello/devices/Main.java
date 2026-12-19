@@ -28,6 +28,8 @@ public final class Main extends Activity {
                 NetworkCapabilities caps = cm.getActiveNetwork() == null ? null : cm.getNetworkCapabilities(cm.getActiveNetwork());
                 System.out.println("[dev] network online=" + (caps != null) + " wifi=" + (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
                         + " ethernet=" + (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) + " internet=" + (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)));
+                android.net.NetworkInfo info = cm.getActiveNetworkInfo();  // apps call isBlank on getTypeName() (issue #6)
+                System.out.println("[dev] netinfo connected=" + (info != null && info.isConnected()) + " type=" + (info == null ? null : info.getTypeName()) + " subtype=" + (info == null ? null : info.getSubtypeName()));
                 // what WebRTC's NetworkMonitorAutoDetect and Chromium's DnsConfig read: every network with its interface, addresses, routes, DNS
                 for (Network network : cm.getAllNetworks()) {
                     LinkProperties link = cm.getLinkProperties(network);

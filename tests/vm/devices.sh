@@ -11,6 +11,8 @@ echo "host: default route $(awk '$2=="00000000" {print $1}' /proc/net/route | he
 grep -aq "\[dev\] PASS" $out
 # the fake tethering service answers TetheringManager's listener at once: unsupported (it waited for ever, and Play services' main thread with it)
 grep -aq "\[dev\] tethering supported=false" $out || { echo "FAIL: isTetheringSupported did not answer false"; exit 1; }
+# the active NetworkInfo carries its type name as ConnectivityService fills it (issue #6: null before)
+grep -aq "\[dev\] netinfo connected=true type=\(WIFI\|ETHERNET\|VPN\) subtype=$" $out || { echo "FAIL: the active NetworkInfo has no type name"; exit 1; }
 # one network, the host's: its default-route interface with that interface's IPv4 address, a default route and DNS servers
 iface=$(awk '$2=="00000000" {print $1}' /proc/net/route | head -1)
 v4=$(ip -4 -o addr show dev "$iface" | awk '{split($4, a, "/"); print a[1]; exit}')

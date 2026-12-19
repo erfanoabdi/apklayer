@@ -21,6 +21,15 @@ final class LibCore {
                 SharedMemory.unmap(b);
             }
         }
+        // Os.posix_fallocate grows a 0-byte file (Android's own cache sizing, issue #9), and its mapping is writable without SIGBUS
+        java.io.File f = java.io.File.createTempFile("falloc", null);
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "rw")) {
+            android.system.Os.posix_fallocate(raf.getFD(), 0, 8192);
+            long length = raf.length();  // before the mapping: FileChannel.map grows a file itself
+            java.nio.MappedByteBuffer m = raf.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, 8192);
+            m.put(8191, (byte) 7);
+            System.out.println("[libcore] fallocate length=" + length + " tail=" + m.get(8191));
+        } finally { f.delete(); }
         System.out.println("[libcore] DONE");
     }
 

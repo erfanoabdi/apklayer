@@ -31,6 +31,16 @@ fi
 OPT=$(ls "$SDK"/platforms/android-36.1/optional/*.jar | paste -sd: -)  # the optional shared libraries (<uses-library>): compile only, as the SDK's stubs
 CO=""; if [ -d compile-only ]; then mkdir -p "$W/co"; javac -nowarn -d "$W/co" -cp "$AJ" $(find compile-only -name '*.java'); CO=":$W/co"; fi  # compile-only/: framework classes the SDK hides, on the classpath only
 javac -nowarn -d "$W/cls" -cp "$AJ:$OPT$CO" $(find -H src "$W/aidl" -name '*.java')
+if [ -f unpublic.list ]; then  # classes (binary names) whose class-file header loses ACC_PUBLIC but keeps its InnerClasses flags: what R8 leaves of a nested public interface (dex2jvm issue #7)
+  python3 - "$W/cls" unpublic.list <<'PY'
+import struct, sys
+for name in open(sys.argv[2]).read().split():
+    f = sys.argv[1] + '/' + name + '.class'; b = bytearray(open(f, 'rb').read()); n = struct.unpack('>H', b[8:10])[0]; i = 10; k = 1
+    while k < n:
+        t = b[i]; i += 1 + {1: 2 + struct.unpack('>H', b[i+1:i+3])[0], 3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}[t]; k += 2 if t in (5, 6) else 1
+    b[i+1] &= 0xfe; open(f, 'wb').write(b)
+PY
+fi
 "$BT"/d8 --min-api 26 --lib "$AJ" --output "$W" $(find "$W/cls" -name '*.class')
 key() { local ks="$PWD/../../../build/keys/$1.jks"; mkdir -p "$(dirname "$ks")"
   [ -f "$ks" ] || keytool -genkeypair -keystore "$ks" -alias key -storepass apklayer -keypass apklayer -dname "CN=$1" -keyalg RSA -validity 10000 -noprompt >/dev/null 2>&1
