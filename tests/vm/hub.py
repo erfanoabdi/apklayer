@@ -39,7 +39,7 @@ if TEST in ('webview', 'webgpu'):
     env.update(APKLAYER_WEBVIEW_PROVIDER='com.android.webview', APKLAYER_LOGCAT='1')
     if TEST == 'webgpu':
         env.update(APKLAYER_WEBVIEW_FLAGS=os.environ.get('WEBGPU_FLAGS', '--enable-unsafe-webgpu'))  # --enable-features=Vulkan crashes the in-process GPU (docs/WEBGPU.md)
-        env['APKLAYER_JOPTS'] += ' -Dhello.wvgpu=1'
+        env['APKLAYER_JOPTS'] += ' -Dhello.wvgpu=' + os.environ.get('WEBGPU_ADAPTER', '1')  # WEBGPU_ADAPTER=fallback: ask for the CPU (lavapipe) adapter first
     if os.environ.get('WV_RTDEBUG'): env['APKLAYER_RUNTIME_DEBUG'] = '1'
 log = Path(LOGDIR)
 def hub_wait(needle, seconds): return instance.wait_file(log / 'hub.log', needle, seconds)  # the stack's logs start empty

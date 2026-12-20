@@ -577,3 +577,8 @@ Numbers 0211-0225 are PROPOSED here (the round-4 diffs label themselves differen
 - HubPackages.holds (2026-12-16): a requested signature-protection permission is also granted to an app whose signer equals the declaring package's (microG Companion and Services' READ_SETTINGS); before only the privileged allowlist held signature permissions.
 
 - `runtime/patches/dalvik/system/BaseDexClassLoader.java`, `AppClassLoader.getResources`: apklayer patch, `META-INF/services/androidx.test.*` come only from the app loader (hides the sandbox providers from a test runner, am instrument).
+
+## EGL HAL (aosp/hals/graphics/egl)
+| Patch | Purpose |
+|---|---|
+| apklayer patch: eglCreateContext without robustness | the host refuses EGL_CONTEXT_OPENGL_ROBUST_ACCESS (no EGL_EXT_create_context_robustness: Mesa virgl, llvmpipe): the same context is created without it (Dawn/WebGPU asks for it) |

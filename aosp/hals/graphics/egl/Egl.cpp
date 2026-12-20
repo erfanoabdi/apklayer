@@ -355,6 +355,9 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share, con
         lowFailed = ctx == EGL_NO_CONTEXT;
     }
     if (ctx == EGL_NO_CONTEXT) ctx = make(a);  // also when only the priority was refused
+    // apklayer patch: hosts without EGL_EXT_create_context_robustness (Mesa virgl, llvmpipe) refuse EGL_CONTEXT_OPENGL_ROBUST_ACCESS with BAD_MATCH
+    // (Chromium's Dawn/WebGPU asks for it): the same context without robustness
+    if (ctx == EGL_NO_CONTEXT) ctx = make(filtered(a.data(), {0x31B2 /* ROBUST_ACCESS */, 0x31BD /* RESET_NOTIFICATION_STRATEGY */, 0x30BF /* EXT robust */}));
     if (lowFailed && ctx != EGL_NO_CONTEXT) ALOGW("GPU priority: the host refused an app context at LOW, made it at the default");
     if (ctx == EGL_NO_CONTEXT) {  // diagnosis: engines (bgfx) probe several versions, the last failure is the one they report
         EGLint err = host<EGLint (*)()>("eglGetError")();
