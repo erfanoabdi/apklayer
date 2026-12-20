@@ -17,7 +17,7 @@ They are the instance settings `car`, `driving`, `car-density` (`apklayer settin
 - Broadcasts `UiModeManager.ACTION_ENTER_CAR_MODE` / `ACTION_EXIT_CAR_MODE`.
 - Density raised by `car-density` percent (AppHost.hostResize), also live.
 - The window style is mobile (maximized, no title bar) with the navigation bar (home, back, recents), whatever `window-mode` and `navbar` say.
-- Driving state, without `android.car`: `Settings.Global.getInt(cr, "apklayer_driving", 0)` (1 only in car mode while driving), `apklayer_car_mode`, and the broadcast `apklayer.intent.action.DRIVING_STATE_CHANGED` (extra boolean `driving`).
+- Driving state, without `android.car`: the system properties `sys.apklayer.driving` (1 only in car mode while driving) and `sys.apklayer.car`, read live with SystemProperties.get, and the broadcast `apklayer.intent.action.DRIVING_STATE_CHANGED` (extra boolean `driving`).
 
 ## Driving restriction
 While car mode and driving are both on, the hub (HubActivities) refuses an activity that another app or process starts unless its manifest has `<meta-data android:name="distractionOptimized" android:value="true"/>` (Android Automotive's); the person sees "Not available while driving". The system's own starts pass.

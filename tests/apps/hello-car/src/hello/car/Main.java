@@ -8,7 +8,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.os.Bundle;
-import android.provider.Settings;
 import android.widget.Button;
 import android.widget.LinearLayout;
 
@@ -16,11 +15,16 @@ import android.widget.LinearLayout;
 public class Main extends Activity {
     private void log(String s) { System.out.println("[car] " + s); }
 
+    private static String prop(String key) {
+        try { return (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class, String.class).invoke(null, key, "0"); }
+        catch (ReflectiveOperationException e) { return "err"; }
+    }
+
     private void state(String why) {
         Configuration c = getResources().getConfiguration();
         UiModeManager m = getSystemService(UiModeManager.class);
         log(why + " uiType=" + (c.uiMode & Configuration.UI_MODE_TYPE_MASK) + " modeType=" + m.getCurrentModeType() + " dpi=" + c.densityDpi
-                + " driving=" + Settings.Global.getInt(getContentResolver(), "apklayer_driving", 0) + " car=" + Settings.Global.getInt(getContentResolver(), "apklayer_car_mode", 0));
+                + " driving=" + prop("sys.apklayer.driving") + " car=" + prop("sys.apklayer.car"));
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -35,7 +39,7 @@ public class Main extends Activity {
         }
         setContentView(l);
         BroadcastReceiver r = new BroadcastReceiver() {
-            @Override public void onReceive(Context c, Intent i) { log("broadcast " + i.getAction() + (i.hasExtra("driving") ? " driving=" + i.getBooleanExtra("driving", false) : "")); }
+            @Override public void onReceive(Context c, Intent i) { log("broadcast " + i.getAction() + (i.hasExtra("driving") ? " driving=" + i.getBooleanExtra("driving", false) : "")); state("after-broadcast"); }
         };
         IntentFilter f = new IntentFilter();
         f.addAction(UiModeManager.ACTION_ENTER_CAR_MODE);

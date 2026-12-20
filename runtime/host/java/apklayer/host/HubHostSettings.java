@@ -160,8 +160,8 @@ final class HubHostSettings {
     private void writeSystemSettings(Bundle before, Bundle next) {
         ContentResolver resolver = context.getContentResolver();
         try {
-            Settings.Global.putInt(resolver, "apklayer_car_mode", next.getBoolean("car") ? 1 : 0);  // for apps: Settings.Global.getInt(cr, "apklayer_driving", 0)
-            Settings.Global.putInt(resolver, "apklayer_driving", next.getBoolean("car") && next.getBoolean("driving") ? 1 : 0);
+            android.os.SystemProperties.set("sys.apklayer.car", next.getBoolean("car") ? "1" : "0");  // for apps, live (SystemProperties.get; a Settings value is cached per process)
+            android.os.SystemProperties.set("sys.apklayer.driving", next.getBoolean("car") && next.getBoolean("driving") ? "1" : "0");
             if (next.containsKey("night")) Settings.Secure.putInt(resolver, Settings.Secure.UI_NIGHT_MODE, next.getBoolean("night") ? 2 : 1);  // UiModeManager.MODE_NIGHT_YES/NO
             if (next.containsKey("fontScale")) Settings.System.putFloat(resolver, Settings.System.FONT_SCALE, next.getFloat("fontScale"));
             if (next.containsKey("time24")) Settings.System.putString(resolver, Settings.System.TIME_12_24, next.getBoolean("time24") ? "24" : "12");

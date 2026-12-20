@@ -10,5 +10,6 @@ public class Safe extends Activity {
         super.onCreate(b);
         System.out.println("[car] SAFE created");
         setContentView(new TextView(this));
+        new android.os.Handler().postDelayed(this::finish, 1500);  // back to the starting window
     }
 }
