@@ -28,6 +28,9 @@ if [ "$cpu" = x86_64 ] && [ -d "$P/x86_64_v3/android-libs/lib64" ]; then  # the 
 fi
 [ ! -d "$P/$cpu/arm32-bridge" ] || put "$P/$cpu/arm32-bridge" "$stage/arm32-bridge"  # armeabi-v7a apps on x86_64 (docs/ARM32.md)
 [ ! -d "$P/$cpu/system-apps" ] || put "$P/$cpu/system-apps" "$stage/system-apps"
+# the text-to-speech engine (docs/TTS.md) is built from this repo (Android SDK, as the other test apps), not staged from the LineageOS tree: a system app of every bundle
+mkdir -p "$stage/system-apps"
+"$repo/tests/apps/build.sh" apklayer-tts-engine "$stage/system-apps/apklayer-tts-engine.apk" >/dev/null
 put "$P/common/sim-classes" "$stage/aosp/sim-classes"
 put "$P/common/Robolectric_all.jar" "$stage/aosp/Robolectric_all.jar"
 put "$P/common/android-all-16-robolectric-13921718.jar" "$stage/aosp/android-all/android-all-16-robolectric-13921718.jar"
