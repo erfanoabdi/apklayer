@@ -76,15 +76,23 @@ try:
         except AssertionError: pass
     first = expect('pad row', n)
     assert ' pad row 0 ' in first, first
-    # D-pad down moves to the second row (a second app is installed: hello-gamepad), the left stick up goes back to the first
+    # D-pad down moves to the next row, the left stick up back (the list is in the CLI's order and shows every app of this tree: walk down to the app first)
+    rows = [first]
+    down, up = ('abs 17 1', 'sync', 'abs 17 0', 'sync'), ('abs 1 -32768', 'sync', 'abs 1 0', 'sync')
+    while PKG not in rows[-1]:
+        n = len(seen)
+        pad(*down)
+        rows.append(expect('pad row', n))
+        assert ' pad row %d ' % (len(rows) - 1) in rows[-1] and len(rows) < 60, rows
+    at = len(rows) - 1
+    first_move, back = (down, up) if at == 0 else (up, down)  # at the first row: down and up again; else up and down again
     n = len(seen)
-    pad('abs 17 1', 'sync', 'abs 17 0', 'sync')
-    second = expect('pad row', n)
-    assert ' pad row 1 ' in second and PKG not in second, second
+    pad(*first_move)
+    other = expect('pad row', n)
+    assert ' pad row %d ' % (1 if at == 0 else at - 1) in other and PKG not in other, other
     n = len(seen)
-    pad('abs 1 -32768', 'sync', 'abs 1 0', 'sync')
-    assert ' pad row 0 ' in expect('pad row', n) and PKG in seen[-1], seen[-1]
-    rows = [first, second]
+    pad(*back)
+    assert ' pad row %d ' % at in expect('pad row', n) and PKG in seen[-1], seen[-1]
     n = len(seen)
     press(304)  # A: select
     assert PKG in expect('pad select', n)
