@@ -807,6 +807,11 @@ alone = true
 apps = ["hello-keymap", "hello-input"]
 run = ["python3 -u tests/vm/keymap.py", "python3 -u tests/vm/keymap-more.py", "python3 -u tests/vm/keymap-edit.py"]
 
+[keymap-edit]  # the editor part of `keymap` alone (flake hunting: tests/run keymap-edit)
+apps = ["hello-keymap", "hello-input"]
+run = ["python3 -u tests/vm/keymap-edit.py"]
+optional = true
+
 [open-files]
 # the files an app's manifest opens, from the desktop: .desktop MimeType= and mime package, `apklayer open` (a content Uri, onNewIntent), docs/FILE-ASSOCIATIONS.md
 apps = ["hello-openfile"]
