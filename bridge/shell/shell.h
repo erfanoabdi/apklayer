@@ -480,6 +480,7 @@ void window_display_changed(struct window *w);   /* the outputs changed: style (
 void window_nav_visible(struct window *w, int visible);  /* MSG_NAVBAR */
 void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
+int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */

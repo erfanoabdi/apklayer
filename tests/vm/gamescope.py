@@ -4,7 +4,8 @@ doesn't support VK_EXT_physical_device_drm", llvmpipe), so a nested Weston (dock
 gm-gamescope: --net=host and the session's /run/user/<uid>) stands in for it: its socket is named gamescope-0, its output is fixed at 1280x800, and the
 app is started as gamescope starts its child: WAYLAND_DISPLAY and GAMESCOPE_WAYLAND_DISPLAY set to that socket, plain `apklayer run` (no `gamemode`, no
 APKLAYER_GAMEMODE). The window must fill the whole output (fullscreen, no title bar) and draw (frames, screenshot). The same script is run with the real
-gamescope on a GPU: GAMESCOPE=1 starts `gamescope -W 1280 -H 800 -- sleep` on the host instead."""
+gamescope on a GPU: where `gamescope` is on PATH it is started instead (`gamescope -W 1280 -H 800 -- sleep`), in the instance's private runtime dir; GAMESCOPE_ARGS adds
+options (--backend headless: no compositor around it; --prefer-vk-device 8086:3e9b: the GPU it takes). Without GAMESCOPE_ARGS it is nested in the session's compositor."""
 import os
 from pathlib import Path
 import re
@@ -27,8 +28,10 @@ RT = '/run/user/%d' % UID
 
 instance.stop()
 REAL = shutil.which('gamescope')  # the real one where installed (a GPU host); else the weston stand-in below
-if REAL:  # nested in the session's compositor; its socket (gamescope-0) and GAMESCOPE_WAYLAND_DISPLAY for children; `sleep` is the child that keeps it up
-    comp = subprocess.Popen([REAL, '-W', str(W), '-H', str(H), '--', 'sleep', '300'], env=dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0')),
+if REAL:  # its socket (gamescope-0) and GAMESCOPE_WAYLAND_DISPLAY for children; `sleep` is the child that keeps it up
+    args = os.environ.get('GAMESCOPE_ARGS', '').split()
+    if args: RT = instance.ENV['XDG_RUNTIME_DIR']  # headless etc.: no session needed, the socket lives in the instance's private dir
+    comp = subprocess.Popen([REAL, *args, '-W', str(W), '-H', str(H), '--', 'sleep', '300'], env=dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0')),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 else:
   subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'true'], check=True)  # the container with weston
