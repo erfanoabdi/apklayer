@@ -200,7 +200,7 @@ public final class HubClient {
     /** The focused field's autofill (HubAutofill): the {AutofillId, AutofillValue} pairs of the dataset the person picked in the hub's dialog; empty for none. */
     java.util.List<Object[]> autofill(android.app.assist.AssistStructure structure, android.view.autofill.AutofillId focused) {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.AUTOFILL_FILL, request -> { request.writeTypedObject(structure, 0); request.writeTypedObject(focused, 0); }, reply -> {
-            List<Object[]> out = new java.util.ArrayList<>();
+            java.util.List<Object[]> out = new java.util.ArrayList<>();
             for (int i = reply.readInt(); i > 0; i--) out.add(new Object[] {reply.readTypedObject(android.view.autofill.AutofillId.CREATOR), reply.readTypedObject(android.view.autofill.AutofillValue.CREATOR)});
             return out;
         });

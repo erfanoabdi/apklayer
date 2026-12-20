@@ -131,8 +131,8 @@ final class HubAutofill {
             RemoteViews views = set.getFieldPresentation(0);
             List<?> actions = views == null ? null : ReflectionHelpers.getField(views, "mActions");
             if (actions != null) for (Object action : actions)
-                if (action.getClass().getSimpleName().equals("ReflectionAction") && "setText".equals(ReflectionHelpers.getField(action, "methodName"))
-                        && ReflectionHelpers.getField(action, "value") instanceof CharSequence value) text.append(text.length() == 0 ? "" : " ").append(value);
+                if (action.getClass().getSimpleName().equals("ReflectionAction") && "setText".equals(ReflectionHelpers.getField(action, "mMethodName"))
+                        && ReflectionHelpers.getField(action, "mValue") instanceof CharSequence value) text.append(text.length() == 0 ? "" : " ").append(value);
         } catch (RuntimeException | LinkageError unreadable) { /* a layout without readable actions: the number */ }
         return text.length() == 0 ? "Dataset " + n : text.toString();
     }

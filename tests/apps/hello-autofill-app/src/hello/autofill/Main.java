@@ -35,6 +35,7 @@ public class Main extends Activity {
         form.addView(user);
         form.addView(password);
         setContentView(form);
+        user.requestFocus();
         System.out.println("[af] enabled=" + getSystemService(AutofillManager.class).isEnabled());
         main.post(this::poll);
     }

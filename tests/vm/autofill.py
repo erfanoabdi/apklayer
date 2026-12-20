@@ -31,7 +31,7 @@ def run(wait_for, answer, seconds):
         end, pending = time.monotonic() + seconds, b''
         with selectors.DefaultSelector() as events:
             events.register(proc.stdout, selectors.EVENT_READ)
-            while time.monotonic() < end and not any(wait_for in l for l in lines):
+            while time.monotonic() < end and not (wait_for and any(wait_for in l for l in lines)):
                 if events.select(0.5):
                     chunk = os.read(proc.stdout.fileno(), 65536)
                     if not chunk: break
@@ -71,7 +71,7 @@ try:
     results['form holds the picked account'] = '[af] FILLED bob/hunter2' in lines
     results['apklayer ui shows the filled username'] = 'text="bob"' in ui
     settings('unset', 'autofill-service')
-    lines, question, ui = run('', [], 12)
+    lines, question, ui = run(None, [], 12)
     results['no service: disabled, no picker'] = '[af] enabled=false' in lines and question is None and not any('[af] FILLED' in l for l in lines)
 finally:
     stop()

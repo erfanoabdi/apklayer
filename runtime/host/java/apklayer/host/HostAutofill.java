@@ -51,7 +51,11 @@ final class HostAutofill {
         if (activity == null) return;
         AssistStructure structure;
         AutofillId focused;
-        try { structure = new AssistStructure(activity, true, 0); focused = editor.getAutofillId(); }
+        try {
+            structure = new AssistStructure(activity, true, 0);
+            structure.setActivityComponent(new ComponentName(activity.getPackageName(), activity.getClass().getName()));  // ActivityThread.handleRequestAssistContextExtras sets it
+            focused = editor.getAutofillId();
+        }
         catch (RuntimeException | LinkageError failure) { System.out.println("[apklayer] autofill: no structure: " + failure); return; }
         calls.execute(() -> {
             List<Object[]> picked = HubClient.current().autofill(structure, focused);
