@@ -49,5 +49,19 @@ public class ShadowHostDexFile extends ShadowDexFile {
 
     @Implementation protected static String getSafeModeCompilerFilter(String filter) { return rank(filter) > 2 ? "verify" : filter; }
 
+    /** am instrument: a runner's classpath scan lists the classes of the test package (its converted classes.jar). */
+    @Implementation protected java.util.Enumeration<String> entries() {
+        String spec = System.getProperty("apklayer.instrument");
+        java.util.List<String> names = new java.util.ArrayList<>();
+        if (spec != null) {
+            java.nio.file.Path jar = java.nio.file.Path.of(System.getProperty("apklayer.apps"), spec.substring(0, spec.indexOf('/')), "classes.jar");
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(jar.toFile())) {
+                zip.stream().map(java.util.zip.ZipEntry::getName).filter(n -> n.endsWith(".class"))
+                        .forEach(n -> names.add(n.substring(0, n.length() - 6).replace('/', '.')));
+            } catch (java.io.IOException ignored) { }
+        }
+        return java.util.Collections.enumeration(names);
+    }
+
     @Implementation protected static boolean isReadOnlyJavaDclEnforced() { return false; }
 }

@@ -327,6 +327,14 @@ public class BaseDexClassLoader extends ClassLoader {
         return null;
     }
 
+    /** apklayer patch: the sandbox's own androidx.test services (Robolectric's ThreadChecker and the like) implement the sandbox's copy of the interfaces; an
+     *  app (a test APK's runner) ships its own androidx.test and finds only its own providers. */
+    @Override
+    public Enumeration<URL> getResources(String name) throws java.io.IOException {
+        if (name.startsWith("META-INF/services/androidx.test.")) return findResources(name);
+        return super.getResources(name);
+    }
+
     @Override
     protected Enumeration<URL> findResources(String name) {
         Enumeration<URL> myResources = pathList.findResources(name);

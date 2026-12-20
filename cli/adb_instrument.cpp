@@ -41,7 +41,7 @@ int instrument(const Ctx& c, const Args& a) {
     std::string id = std::to_string(getpid()), argsFile = join(c.inst.stateDir, "adb-instr-" + id + ".args"), outFile = join(c.inst.stateDir, "adb-instr-" + id + ".out");
     writeFile(argsFile, argsText);
     writeFile(outFile, "");
-    cli(c, {"stop", target});  // as `am instrument` does: the target's process starts again with the instrumentation
+    capture(c, {"stop", target});  // as `am instrument` does: the target's process starts again with the instrumentation
     pid_t launcher = fork();
     if (launcher == 0) {
         setsid();
@@ -74,7 +74,7 @@ int instrument(const Ctx& c, const Args& a) {
         }
         usleep(100 * 1000);
     }
-    cli(c, {"stop", target});
+    capture(c, {"stop", target});
     kill(launcher, SIGTERM);
     unlink((outFile + ".done").c_str());
     unlink(argsFile.c_str());

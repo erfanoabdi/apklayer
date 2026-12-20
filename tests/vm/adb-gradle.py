@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import urllib.request
-import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
@@ -47,11 +46,11 @@ def df():
 
 def setup():
     assert JAVA21, 'no JDK 21 (apt: openjdk-21-jdk)'
-    assert df() > 6000, 'the VM has %d MB free: a Gradle build needs about 5 GB' % df()
+    assert df() > 3500, 'the VM has %d MB free: a Gradle build needs about 3 GB' % df()
     WORK.mkdir(exist_ok=True)
     download(GRADLE, WORK / 'gradle.zip')
     download(CMDLINE, WORK / 'cmdline.zip')
-    with zipfile.ZipFile(WORK / 'cmdline.zip') as z: z.extractall(WORK / 'cmd-tmp')
+    sh('unzip', '-q', '-o', WORK / 'cmdline.zip', '-d', WORK / 'cmd-tmp')  # unzip keeps the executable bits
     (SDK / 'cmdline-tools').mkdir(parents=True, exist_ok=True)
     shutil.move(str(WORK / 'cmd-tmp/cmdline-tools'), str(SDK / 'cmdline-tools/latest'))
     (WORK / 'cmdline.zip').unlink()
@@ -60,7 +59,7 @@ def setup():
     sh(sdkmanager, '--sdk_root=' + str(SDK), 'platforms;android-34', 'build-tools;34.0.0')
     (SDK / 'platform-tools').mkdir(exist_ok=True)
     (SDK / 'platform-tools/adb').symlink_to(shutil.which('adb'))  # the host's adb (Google's platform-tools are x86_64 only)
-    with zipfile.ZipFile(WORK / 'gradle.zip') as z: z.extractall(WORK / 'dist')
+    sh('unzip', '-q', '-o', WORK / 'gradle.zip', '-d', WORK / 'dist')
 
 
 def project():
@@ -122,8 +121,9 @@ public class TinyTest {
 
 
 try:
-    setup()
-    project()
+    if not WORK.exists():
+        setup()
+        project()
     sh('adb', 'start-server')  # also makes ~/.android/adbkey(.pub) on a host that has none
     on = subprocess.run(['bin/apklayer', 'adb', 'on'], env=ENV, capture_output=True, text=True)
     print(on.stdout.strip(), flush=True)
@@ -145,4 +145,4 @@ finally:
     subprocess.run(['bin/apklayer', 'adb', 'off'], env=ENV, capture_output=True)
     subprocess.run(['adb', 'kill-server'], env=ENV, capture_output=True, timeout=30)
     instance.stop()
-    shutil.rmtree(WORK, ignore_errors=True)  # the SDK, the distributions and Gradle's caches: gone with the run
+    if not os.environ.get('APKLY_KEEP_GRADLE'): shutil.rmtree(WORK, ignore_errors=True)  # the SDK, the distributions and Gradle's caches: gone with the run

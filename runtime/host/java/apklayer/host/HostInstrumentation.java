@@ -28,10 +28,23 @@ final class HostInstrumentation {
 
     static boolean enabled() { return System.getProperty("apklayer.instrument") != null; }
 
+    /** The instrumentation being run, as the package manager of the target would list it; null for any other component. */
+    static android.content.pm.InstrumentationInfo info(ComponentName component) {
+        String spec = System.getProperty("apklayer.instrument");
+        if (spec == null || !spec.equals(component.getPackageName() + "/" + component.getClassName())) return null;
+        android.content.pm.InstrumentationInfo info = new android.content.pm.InstrumentationInfo();
+        info.name = component.getClassName();
+        info.packageName = component.getPackageName();
+        info.targetPackage = System.getProperty("apklayer.package");
+        info.metaData = new Bundle();
+        return info;
+    }
+
     static boolean is(Instrumentation instrumentation) { return runner != null && runner == instrumentation; }
 
     /** Called where the launcher activity would start. */
     static void start(Application app) {
+        active = true;
         String spec = System.getProperty("apklayer.instrument");
         String testPackage = spec.substring(0, spec.indexOf('/')), name = spec.substring(spec.indexOf('/') + 1);
         outPath = System.getProperty("apklayer.instrumentout");
@@ -78,12 +91,15 @@ final class HostInstrumentation {
         return stream == null ? "" : stream;
     }
 
+    static volatile boolean active;  // the runner has not called finish: keep the app running without an activity
+
     static void status(int resultCode, Bundle results) {
         if (raw) write(entries("INSTRUMENTATION_STATUS: ", results) + "INSTRUMENTATION_STATUS_CODE: " + resultCode + "\n");
         else write(stream(results));
     }
 
     static void finish(int resultCode, Bundle results) {
+        active = false;
         if (raw) write(entries("INSTRUMENTATION_RESULT: ", results) + "INSTRUMENTATION_CODE: " + resultCode + "\n");
         else write(stream(results));
         try { Files.writeString(Path.of(outPath + ".done"), resultCode + "\n"); } catch (IOException ignored) { }
