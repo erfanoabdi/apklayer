@@ -71,7 +71,7 @@ public class Main extends Activity {
                 view.setWebChromeClient(new android.webkit.WebChromeClient() {
                     @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
                         String t = m.message();
-                        if (t.startsWith("gpu:")) System.out.println("[wg] " + (t.startsWith("gpu:ok") ? "PASS " : "FAIL ") + t);
+                        if (t.startsWith("gpu:")) System.out.println("[wg] " + (t.startsWith("gpu:ok") ? "PASS " : t.startsWith("gpu:info") ? "INFO " : "FAIL ") + t);
                         return true;
                     }
                 });
