@@ -16,6 +16,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include "real_symbols.h"
 
 #define PAGE 4096
 #define WINDOW (3 * PAGE)
@@ -25,8 +26,7 @@ static uint32_t next_chunk[FDS]; /* where the next fill starts (a record boundar
 
 static long raw(long nr, long a, long b, long c, long d, long e, long f)
 {
-    static long (*real)(long, ...);
-    if (!real) real = dlsym(RTLD_NEXT, "syscall");
+    long (*real)(long, ...) = (long (*)(long, ...))REAL(syscall);  /* real_symbols.h: no dlsym on a thread's first call */
     return real(nr, a, b, c, d, e, f);
 }
 

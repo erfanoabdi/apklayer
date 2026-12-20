@@ -15,6 +15,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include "real_symbols.h"
 
 const char *apklayer_own_data_env(void);
 long apklayer_app_uid(void);
@@ -23,8 +24,7 @@ const char *apklayer_proc_jdk_root(void);  /* proc_view.c: the JDK's directory (
 
 static long raw(long nr, long a, long b, long c, long d)
 {
-    static long (*real)(long, ...);
-    if (!real) real = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall");
+    long (*real)(long, ...) = (long (*)(long, ...))REAL(syscall);  /* real_symbols.h: no dlsym on a thread's first call */
     return real(nr, a, b, c, d, 0L, 0L);
 }
 
@@ -53,6 +53,7 @@ static const char *const *btload_symbol(void)
     if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) { program = dlsym(RTLD_DEFAULT, "apklayer_btload_program"); __atomic_store_n(&looked, 1, __ATOMIC_RELEASE); }
     return program;
 }
+__attribute__((constructor)) static void btload_symbol_init(void) { btload_symbol(); }  /* at load, single-threaded: never a dlsym under another thread's dlopen (real_symbols.h) */
 static const char *btload_program(void) { const char *const *program = btload_symbol(); return program ? *program : NULL; }
 int apklayer_proc_in_btload(void) { return btload_symbol() != NULL; }  /* proc_view.c */
 

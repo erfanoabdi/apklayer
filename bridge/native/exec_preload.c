@@ -21,7 +21,7 @@
 #include <stdint.h>
 
 extern char **environ;
-#define REAL(name) ({ static void *f_; if (!f_) f_ = dlsym(RTLD_NEXT, #name); f_; })
+#include "real_symbols.h"  /* REAL(name): looked up once at load, never under another thread's dlopen */
 
 /* The runtime's variables, and the path layer's (paths.c read_env): an app that builds its own environment for its programs (Termux) drops them, and its programs' /data, /system and
  * binder devices were then the shared root's or the host's (Termux's mkdir -p wrote into the native android-root). LD_PRELOAD stays second (save_runtime_env). */

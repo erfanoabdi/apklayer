@@ -55,6 +55,10 @@ if is_variable('apklayer_preload')
     test('binder-large', executable('binder-large-test', 'binder-large.c', dependencies: [dependency('dl')]), args: [apklayer_binderd],
       env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
   endif
+  # a wrapper's first call on a thread a dlopen'd constructor waits for (real_symbols.h; the GStreamer scan hang, CHANGELOG 2026-12-20)
+  test('wrapper-under-dlopen', executable('wrapper-under-dlopen-test', 'wrapper-under-dlopen.c', dependencies: [native_dl, native_threads]),
+    args: [shared_module('wrapper-under-dlopen-lib', 'wrapper-under-dlopen.c', c_args: ['-DWRAPPER_UNDER_DLOPEN_LIB'], dependencies: [native_threads])],
+    env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
   test('own-data-spelling', executable('own-data-spelling-test', 'own-data-spelling.c'), env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
   # needs its own cgroup scope (the filter judges processes by it): `systemd-run --user --scope meson test proc-leaks`; skipped (77) where every process shares one
   test('proc-leaks', executable('proc-leaks-test', 'proc-leaks.c', dependencies: [native_dl]), env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)

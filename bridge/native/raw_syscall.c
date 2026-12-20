@@ -66,7 +66,7 @@ static const int uc_arg_reg[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, R
 #define KERNEL_SIGACTION_WORDS 4
 #endif
 #define WINDOW_SIZE (1UL << 32)
-#define REAL(name) ({ static void *f_; if (!f_) f_ = dlsym(RTLD_NEXT, #name); f_; })
+#include "real_symbols.h"  /* REAL(name): looked up once at load, never under another thread's dlopen */
 
 const char *apklayer_own_data_env(void);
 long apklayer_app_uid(void);

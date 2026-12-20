@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- gst-plugin-scanner hangs under apklayer's LD_PRELOAD on libcamera's plugin (liblttng-ust; Fedora 46 aarch64, CHANGELOG 2026-12-20): codec2 waits forever and every MediaCodecList caller with it (Google sign-in). Find the deadlock in the preload, or run the scanner without it (exec_preload.c for gst-plugin-scanner / GST_PLUGIN_SCANNER), and never let codec2 block its callers on the scan.
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).

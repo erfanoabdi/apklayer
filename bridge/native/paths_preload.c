@@ -58,7 +58,7 @@ long apklayer_broker_xattr(const char *op, const char *path, const char *name, c
     if (fd_ >= 0) { r = call; int e_ = errno; close(fd_); errno = e_; } } } while (0)
 #define ROUTE(p, flags) do { int h_ = apklayer_binder_route_open(p, flags); if (h_ != -2) { DONE(m); return h_; } } while (0)  /* m: MAP's */
 
-#define REAL(name) ({ static void *f_; if (!f_) f_ = dlsym(RTLD_NEXT, #name); f_; })
+#include "real_symbols.h"  /* REAL(name): looked up once at load, never under another thread's dlopen */
 /* apklayer patch: libhybris's linker (a Halium phone's Vulkan front end, in the same process as btload) opens the device's own /system and /vendor
  * libraries by their Android paths; mapped into the runtime's android-root it found no libvulkan.so ("not found", a null call in ANGLE's eglInitialize). */
 static bool hybris_open(const char *p, void *ra)

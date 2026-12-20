@@ -1095,11 +1095,18 @@ bool apklayer_apply_path_overrides(char **path)
 
 /* apklayer patch (perf4 paths): whether a file of the Android root exists, by the kernel's faccessat: access() is the preload's wrapper (the whole path layer again on
  * the root's host path, the binder route and the broker), up to four of them per /system, /vendor or /etc call */
+static long (*root_has_raw)(long, ...);
+static void root_has_resolve(void)
+{
+    long (*f)(long, ...) = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall");
+    __atomic_store_n(&root_has_raw, f ? f : (long (*)(long, ...))syscall, __ATOMIC_RELAXED);
+}
+/* at load, single-threaded: a dlsym on a thread's first call waited for another thread's dlopen (real_symbols.h, the GStreamer scan hang) */
+__attribute__((constructor)) static void root_has_init(void) { root_has_resolve(); }
 static int root_has(const char *file)
 {
-    static long (*raw)(long, ...);
-    long (*f)(long, ...) = __atomic_load_n(&raw, __ATOMIC_RELAXED);
-    if (!f) { f = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall"); if (!f) f = (long (*)(long, ...))syscall; __atomic_store_n(&raw, f, __ATOMIC_RELAXED); }
+    if (!__atomic_load_n(&root_has_raw, __ATOMIC_RELAXED)) root_has_resolve();
+    long (*f)(long, ...) = __atomic_load_n(&root_has_raw, __ATOMIC_RELAXED);
     int saved = errno, r = (int)f(SYS_faccessat, AT_FDCWD, file, F_OK, 0);
     errno = saved;
     return r == 0;
