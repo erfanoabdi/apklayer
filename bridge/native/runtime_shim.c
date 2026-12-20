@@ -61,6 +61,7 @@ static void parse_binding_format(const char *fmt)
 __asm__(
     ".text\n.balign 4\n.globl apklayer_critical_tpl_start\n.globl apklayer_critical_tpl_end\n"
     "apklayer_critical_tpl_start:\n"
+    "  hint #34\n"                  /* bti c: the JVM calls the copy indirectly */
     "  stp x29, x30, [sp, #-16]!\n"
     "  mov x29, sp\n"
     "  sub sp, sp, #32\n"

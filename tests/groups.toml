@@ -15,6 +15,10 @@
 [native]
 run = ["meson test -C b --suite bionic --print-errorlogs"]
 
+[bti-thunks]
+# BTI landing pads in libart.so's asm thunks/stubs, proven under qemu-aarch64 -cpu max (old libart: SIGILL, current: runs); skips without qemu-user
+run = ["sh tests/native/bti-thunks.sh"]
+
 [runtime-identity]
 apps = ["hello-runtime"]
 run = ["python3 -u tests/vm/runtime-identity.py"]
@@ -802,6 +806,11 @@ alone = true
 [keymap]  # touch-only games on a keyboard: keys bound to taps, swipes, holds and a joystick finger, the toggle, the editor and `apklayer keymap` (docs/KEYMAP.md)
 apps = ["hello-keymap", "hello-input"]
 run = ["python3 -u tests/vm/keymap.py", "python3 -u tests/vm/keymap-more.py", "python3 -u tests/vm/keymap-edit.py"]
+
+[keymap-edit]  # the editor part of `keymap` alone (flake hunting: tests/run keymap-edit)
+apps = ["hello-keymap", "hello-input"]
+run = ["python3 -u tests/vm/keymap-edit.py"]
+optional = true
 
 [open-files]
 # the files an app's manifest opens, from the desktop: .desktop MimeType= and mime package, `apklayer open` (a content Uri, onNewIntent), docs/FILE-ASSOCIATIONS.md

@@ -470,7 +470,7 @@ FORWARDED(DECLARE_SLOT)
 // file-scope assembly: no C declaration to clash with the EGL headers' signatures
 #if defined(__aarch64__)
 #define DEFINE_STUB(name) \
-    __asm__(".text\n.globl " #name "\n.type " #name ",%function\n" #name ":\n\tadrp x16, host_slot_" #name \
+    __asm__(".text\n.globl " #name "\n.type " #name ",%function\n" #name ":\n\thint #34\n\tadrp x16, host_slot_" #name \
             "\n\tldr x16, [x16, :lo12:host_slot_" #name "]\n\tbr x16\n");
 #elif defined(__x86_64__)
 #define DEFINE_STUB(name) \

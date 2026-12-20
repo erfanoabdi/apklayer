@@ -42,9 +42,13 @@ try:
     app = App()
     app.expect('ready'); app.expect('size')
     instance.inject(PKG, 'focus')
-    shell = (Path(instance.LOGDIR) / 'shell.log').read_text()
-    cw, ch = [int(v) for v in re.findall(r'configure content (\d+)x(\d+)', shell)[-1]]
-    pt = lambda fx, fy: (int(fx * cw), int(fy * ch))
+    # the compositor resizes the new window once more (480x600 -> the work area's fit) at a time of its own: fix the size here, smaller than any fit, and wait for it
+    app.step('resize:400,500', wait='size 400x500')
+    # the window's size is the compositor's, and it may change after the app started (the first configure is 480x600, a later one fits the work area):
+    # every position is taken from the latest configure at the moment it is used, every overlay is probed by its own size
+    def size():
+        return [int(v) for v in re.findall(r'configure content (\d+)x(\d+)', (Path(instance.LOGDIR) / 'shell.log').read_text())[-1]]
+    pt = lambda fx, fy: (int(fx * size()[0]), int(fy * size()[1]))
     click = lambda fx, fy: 'click:%d,%d' % pt(fx, fy)
     # one of each: tap (the default tool), hold, swipe (two clicks), joystick (four keys), mouse look (a click)
     instance.inject(PKG, 'combo:ctrl+%d' % F8, click(.3, .3), 'key:%d' % Q,
@@ -76,9 +80,10 @@ try:
     close(entries()['tap q'], (.4, .35), 'moved tap')
     instance.inject(PKG, 'drag:%d,%d,%d,%d' % (*pt(.6, .7), *pt(.8, .7)))
     close(entries()['swipe e'][:4], (.2, .7, .8, .7), 'moved swipe end')
-    instance.inject(PKG, 'drag:%d,%d,%d,%d' % (int(.5 * cw) + int(.1 * min(cw, ch)), int(.85 * ch), int(.5 * cw) + int(.2 * min(cw, ch)), int(.85 * ch)))
+    instance.inject(PKG, 'drag:%d,%d,%d,%d' % (int(.5 * size()[0]) + int(.1 * min(size())), int(.85 * size()[1]), int(.5 * size()[0]) + int(.2 * min(size())), int(.85 * size()[1])))
     close(entries()['joystick w'][3:], (.5, .85, .2), 'resized joystick')
     im = overlay('keymap-overlay-moved')
+    IW, IH = im.size
     r, g, b, a = im.getpixel((int(.4 * IW), int(.35 * IH) + 11)); assert b > 200 and a > 40, ('tap drawn at its new place', (r, g, b, a))
     assert im.getpixel((int(.3 * IW), int(.3 * IH) + 11))[3] == 0, 'the old place is still drawn'
     print('PASS drag moves a mark, a swipe end, resizes a joystick', flush=True)
