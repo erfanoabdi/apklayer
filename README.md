@@ -47,6 +47,8 @@ Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install st
 
 **Hardware and services.** Camera, sensors, GNSS and vibrator as plugins (`docs/PLUGINS.md`), Bluetooth (BlueZ), USB, NFC (tags and readers, `docs/NFC.md`), VPN (`VpnService` on a real TUN device, `docs/VPN.md`), audio in and out, WebView, notifications, keystore, microG (Google Sign-In, Play license checks, push) or Google's own apps (`apklayer setup --microg|--gapps`). Several instances side by side, each with its own data.
 
+**Autofill.** Choose one autofill service (`apklayer settings set autofill-service <package>`): a focused sign-in field asks it, and its datasets are picked in a dialog outside the app, then filled (`docs/AUTOFILL.md`; no save requests or unlock screens yet, Credential Manager and passkeys not yet).
+
 **Apps.** About 60 real apps draw and run (`tests/corpus/results.md`): Thunderbird, Element, Organic Maps, OsmAnd, VLC, mpv, FluffyChat, Telegram, NewPipe, Firefox (Fennec), Jellyfin, WireGuard, Termux and more, plus native and Unity games. Known failures and partial apps are listed in the same file.
 
 **Testing and CI.** `apklayer ui` drives an app the way `adb shell uiautomator dump` and `input` do (dump as uiautomator XML, tap, type, swipe, key, wait for text), by selector, with exit codes for scripts; it needs no desktop focus, so several jobs run in parallel instances. `apklayer screenshot` takes the app's own SurfaceFlinger picture. The adb equivalents are in `docs/UI-AUTOMATION.md`. The project's own suite runs each test group in its own instance (`tests/run`, `tests/groups.toml`).
