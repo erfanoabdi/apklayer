@@ -20,6 +20,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 
+if sys.argv[1:] == ['sandbox'] and not (shutil.which('newuidmap') and any(l.startswith(os.environ.get('USER', '') + ':') for l in open('/etc/subuid'))):
+    print('SKIP sandbox (needs tools/host-setup/sandbox.sh once)')
+    sys.exit(0)
 if not shutil.which('wl-copy'):
     sys.exit('SKIP wl-clipboard (wl-copy) is not installed')
 SANDBOX = sys.argv[1:] == ['sandbox']  # the per-app sandbox (APKLAYER_SANDBOX=1, docs/INSTALL.md; needs tools/host-setup/sandbox.sh once): HTML, image, files, long text both ways
