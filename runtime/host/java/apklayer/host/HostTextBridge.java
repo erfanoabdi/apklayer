@@ -20,6 +20,7 @@ final class HostTextBridge {
     void followTextInput() {
         View editor = HostWindows.focusedEditor();
         HostInputMethodClient.follow(editor);
+        HostAutofill.follow(editor);
         if (shell == null) return;
         if (editor != imeField) {
             imeField = editor;

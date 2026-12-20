@@ -197,6 +197,14 @@ public final class HubClient {
     void startInput(IBinder remoteInputConnection, android.view.inputmethod.EditorInfo editor) {
         HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.START_INPUT, request -> { request.writeStrongBinder(remoteInputConnection); request.writeTypedObject(editor, 0); }, reply -> null);
     }
+    /** The focused field's autofill (HubAutofill): the {AutofillId, AutofillValue} pairs of the dataset the person picked in the hub's dialog; empty for none. */
+    java.util.List<Object[]> autofill(android.app.assist.AssistStructure structure, android.view.autofill.AutofillId focused) {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.AUTOFILL_FILL, request -> { request.writeTypedObject(structure, 0); request.writeTypedObject(focused, 0); }, reply -> {
+            List<Object[]> out = new java.util.ArrayList<>();
+            for (int i = reply.readInt(); i > 0; i--) out.add(new Object[] {reply.readTypedObject(android.view.autofill.AutofillId.CREATOR), reply.readTypedObject(android.view.autofill.AutofillValue.CREATOR)});
+            return out;
+        });
+    }
     void finishInput() { HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.FINISH_INPUT, request -> {}, reply -> null); }
     /** This package's notification channels in the hub (HubNotificationChannels): {op, arguments} -> what read takes from the reply. */
     <T> T notificationChannels(int op, java.util.function.Consumer<android.os.Parcel> write, java.util.function.Function<android.os.Parcel, T> read) {

@@ -818,3 +818,7 @@ run = ["tests/vm/videoview.sh"]
 # libmediandk from a native app: AMediaExtractor on the app's own data source, MediaCodec into byte buffers and an AImageReader
 apps = ["hello-ndk-codec"]
 run = ["tests/vm/ndk-codec.sh"]
+
+[autofill]  # autofill: the chosen service (HubAutofill) fills a sign-in form through the hub's picker outside the app (tests/vm/autofill.py)
+apps = ["hello-autofill-app", "hello-autofill-service"]
+run = ["python3 -u tests/vm/autofill.py"]

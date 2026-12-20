@@ -38,6 +38,9 @@ final class HostConfiguration {
     /** The navigation bar on desktop windows (`apklayer settings set navbar auto|on|off`): auto = where the compositor draws the title bar. */
     static String navbar() { return settings.getString("navbar", "auto"); }
 
+    /** The chosen autofill service (`apklayer settings set autofill-service`), null for none: the fields ask the hub for a fill (HostAutofill). */
+    static String autofillService() { return settings.getString("autofillService"); }
+
     /** The hub's settings (HubClient at registration, HubEndpoint on a change), on the main thread: the configuration bits that changed. */
     static int update(Bundle next) {
         try { return apply(next); }
@@ -75,6 +78,7 @@ final class HostConfiguration {
         }
         android.animation.ValueAnimator.setDurationScale(settings.getFloat("animatorScale", 1f));  // WindowManagerGlobal sets it from the system's on a device
         locked(settings.getBoolean("locked"));
+        HostAutofill.configure(settings.getString("autofillService"));
         Boolean night = night();
         android.app.UiModeManager modes = RuntimeEnvironment.getApplication().getSystemService(android.app.UiModeManager.class);
         if (night != null && modes != null) {  // the shadow's own setNightMode writes Settings.Secure, which only the system (the hub) may
