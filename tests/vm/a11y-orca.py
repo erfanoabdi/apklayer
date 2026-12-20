@@ -98,6 +98,7 @@ os.environ['AT_SPI_BUS_ADDRESS'] = address
 app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 threading.Thread(target=read, args=(app.stdout,), daemon=True).start()
 screen = None
+service = True
 try:
     cli('ui', 'wait', PKG, 'timeout=60000', 'text=Focus me')
     Atspi.init()
@@ -107,8 +108,12 @@ try:
     screen = subprocess.Popen([sys.executable, '-c', LINEBUFFERED, '--debug', '--debug-file=' + log], env=oenv, stdout=subprocess.DEVNULL,
                               stderr=open(work + '/orca.err', 'w'), start_new_session=True)
     t0 = time.monotonic()
+    # Orca < 47 (Ubuntu 24.04: 46.x) has no org.gnome.Orca.Service: no start signal and no PresentMessage; it still speaks what takes the focus
+    version = subprocess.run(['orca', '--version'], capture_output=True, text=True).stdout.split()[-1]
+    service = tuple(int(v) for v in re.findall(r'\d+', version)[:1] or [0]) >= (47,)
+    if not service: print('Orca %s has no D-Bus service: the label text is not presented through it, the rest is checked' % version, flush=True)
     # what the desktop does when Orca starts (gnome-settings-daemon / the accessibility toggle): org.a11y.Status ScreenReaderEnabled on
-    until(lambda: bool(session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner', GLib.Variant('(s)', ('org.gnome.Orca.Service',)),
+    if service: until(lambda: bool(session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner', GLib.Variant('(s)', ('org.gnome.Orca.Service',)),
                                          GLib.VariantType('(b)'), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]), 30, 'Orca did not start')
     for name in ('ScreenReaderEnabled', 'IsEnabled'):
         session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties', 'Set', GLib.Variant('(ssv)', ('org.a11y.Status', name, GLib.Variant('b', True))),
@@ -137,17 +142,20 @@ try:
     button.get_component_iface().grab_focus()
     until(lambda: said('Focus me', mark), 15, 'Orca did not speak the button (focusable in touch mode?)')
     print('PASS Orca speaks the push button: %r' % said('Focus me', mark), flush=True)
-    mark = len(spoken())
-    orca('PresentMessage', Atspi.Text.get_text(label, 0, -1), signature='(s)')
-    until(lambda: said('Your name', mark), 10, 'Orca did not speak the label text')
-    print('PASS Orca speaks the label text through its service: %r' % said('Your name', mark), flush=True)
+    if service:
+        mark = len(spoken())
+        orca('PresentMessage', Atspi.Text.get_text(label, 0, -1), signature='(s)')
+        until(lambda: said('Your name', mark), 10, 'Orca did not speak the label text')
+        print('PASS Orca speaks the label text through its service: %r' % said('Your name', mark), flush=True)
     print('PASS Orca reads the app: button, labelled field with its text, second field, label', flush=True)
 finally:
     if screen:
         if screen.poll() is None and not spoken(): os.kill(screen.pid, signal.SIGABRT)  # faulthandler: where it hangs
         time.sleep(1)
-        try: orca('Quit')
-        except Exception: pass
+        if service:
+            try: orca('Quit')
+            except Exception: pass
+        else: screen.terminate()
         try: screen.wait(10)
         except subprocess.TimeoutExpired: os.killpg(screen.pid, signal.SIGKILL)
     subprocess.run(['bin/apklayer', 'stop', PKG], env=ENV, capture_output=True)
