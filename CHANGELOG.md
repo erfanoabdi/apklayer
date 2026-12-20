@@ -1,3 +1,9 @@
+## 2026-12-20: encrypted instance data (`apklayer --instance ID encrypt enable|unlock|lock|status|disable|remove-plaintext`)
+- gocryptfs (FUSE, user space, no root) chosen over fscrypt (file system support and root), eCryptfs and LUKS (root). The instance's app-data, storage and data are symlinks into `<root>/.enc/plain`; ciphertext in `.enc/cipher` (cli/encrypt.cpp, docs/ENCRYPTED-DATA.md).
+- Passphrase from stdin through a pipe on fd 3 (`-passfile /dev/fd/3`), never argument or environment. `enable` copies, verifies with `diff -r`, then moves the originals aside as `*.plaintext`; they go only with `--remove-plaintext` / `encrypt remove-plaintext`. A locked instance refuses run/open/install/hub/stack/clear-data; Instance::open creates nothing below a locked root.
+- Tested on Parallels (aarch64, gocryptfs 2.4.0), new group `encrypted-data` (tests/vm/encrypted-data.sh, hello-files `-Dhello.marker`): PASS. Enable migrates earlier data and keeps the plaintext; the marker text and the file names (marker, package name) are not in the raw backing dir while locked; start refused while locked; wrong passphrase refused; unlock and the app reads its marker back; disable restores plain data.
+- Not done: keyring/credentials-hub storage of the passphrase, unlock at login for always-on instances, sandbox mount namespace.
+
 ## 2026-12-20: release 0.5.22 (preload: wrapped functions resolved at load, the GStreamer scan deadlock behind the Google sign-in stall on Fedora aarch64; WebView debugging switch; TTS engine in the bundle; key mapping, gamescope; runtime 0.5.21 from prebuilts 05997396, bumped for the bundle's TTS engine; the bundle job installs platforms;android-36.1; the CLI links libutil for openpty, the Sailfish build failed without it since the adb pty shell)
 
 ## 2026-12-20: real gamescope 3.16.4 (built on Ubuntu 24.04, MacBook Intel UHD, `--backend headless`): `apklayer run` and `gamemode` fill its output

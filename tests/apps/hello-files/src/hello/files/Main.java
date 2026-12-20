@@ -26,6 +26,16 @@ public final class Main extends Activity {
                     System.out.println("[files] owndata java=" + viaJava + " os=" + os + " nio=" + java.nio.file.Files.isDirectory(java.nio.file.Path.of("/data/user/0/" + pkg + "/files")) + " other=" + other + " filesDir=" + getFilesDir());
                     System.out.println("[files] DONE"); finish(); return;
                 }
+                String marker = System.getProperty("hello.marker");  // encrypted-data: a file named and filled with the marker in the app's data and external files dir; the next run reads it back
+                if (marker != null) {
+                    getExternalFilesDir(null).mkdirs();
+                    for (java.io.File dir : new java.io.File[] {getFilesDir(), getExternalFilesDir(null)}) {
+                        java.io.File f = new java.io.File(dir, marker + ".txt");
+                        if (!f.exists()) try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) { out.write(marker.getBytes()); }
+                        System.out.println("[files] marker " + (dir == getFilesDir() ? "data" : "external") + "=" + new String(java.nio.file.Files.readAllBytes(f.toPath())));
+                    }
+                    System.out.println("[files] DONE"); finish(); return;
+                }
                 if (System.getProperty("hello.libcore") != null) { LibCore.print(); finish(); return; }
                 if (System.getProperty("hello.scoped") != null) {  // scoped storage: another package's Android/data and Android/obb are not reachable (the runner made hello.scoped.other's files), the app's own are
                     getExternalFilesDir(null).mkdirs();
