@@ -52,7 +52,8 @@ def weston_window():
 
 def xshot(name):
     path = instance.OUT / (name + '.png')
-    subprocess.run(['import', '-window', 'root', str(path)], env=XENV, check=True)
+    # a rootless server (Xwayland) cannot give its root's picture: the compositor's own window then
+    subprocess.run(['import', '-window', weston_window()[0] if EXT else 'root', str(path)], env=XENV, check=True)
     print('CAPTURED ' + str(path), flush=True)
     return path
 
@@ -82,8 +83,9 @@ try:
     print('PASS status: ' + line[0].replace('\t', ' '), flush=True)
     # the app drew: its own picture, then the X server's (the compositor window is inside it)
     shot = None
-    for _ in range(40):
-        shot = instance.capture('x11-app', PKG) if instance.mine('[a]pklayer-shell') else None
+    for _ in range(60):
+        try: shot = instance.capture('x11-app', PKG) if instance.mine('[a]pklayer-shell') else None
+        except AssertionError: shot = None  # the app has not drawn yet
         if shot and pixels.colors(shot) > 50: break
         time.sleep(1)
     assert shot and pixels.colors(shot) > 50, 'flat app window (apklayer screenshot)'
@@ -105,43 +107,50 @@ try:
                 bar = (xs_[0], yy)
                 break
         n = pixels.count(xs, lambda r, g, b: (r, g, b) == BAR)
-        if n > 15000 and bar: break
+        # the app's area under the bar (the picture may still be its splash): many colours = drawn, one = black or flat
+        ncol = len(im.crop((bar[0], bar[1] + 46, bar[0] + 480, bar[1] + 500)).getcolors(1 << 20)) if bar else 0
+        if n > 15000 and bar and (ncol > 50 or not DRI3): break
         time.sleep(1)
     assert n > 15000, 'the shell window is not in the X capture (%d title-bar pixels)' % n
     print('PASS X capture: shell title bar %d pixels, its top left at %s' % (n, bar), flush=True)
-    bg = max(pixels.Image.open(shot).convert('RGB').getcolors(1 << 20))[1]
-    content = pixels.count(xs, lambda r, g, b: (r, g, b) == bg)
-    print('%s app content in the X capture: %d pixels of %s' % ('PASS' if DRI3 and content > 5000 else 'INFO', content, bg), flush=True)
-    assert content > 5000 or not DRI3 or instance.ENV.get('APKLAYER_NESTED_RENDERER') == 'pixman', 'app content black on a DRI3 X server'
+    # with DRI3 and weston's GL renderer the app's dmabufs are imported: the content shows; on Xvfb (pixman) or without DRI3 it is only reported
+    print('%s app content in the X capture: %d colors under the bar' % ('PASS' if DRI3 and ncol > 50 else 'INFO', ncol), flush=True)
+    assert ncol > 50 or not DRI3 or instance.ENV.get('APKLAYER_NESTED_RENDERER') == 'pixman', 'app content black on a DRI3 X server'
     # content origin in root coordinates: the bar's top left, 46 px below it
+    if EXT and os.environ.get('APKLAYER_X11_INPUT') != '1':
+        # a headless weston parent has no seat: any XTEST/XWarpPointer on its Xwayland ends the server (seen 2026-12-21, weston 13 / Xwayland 23.2)
+        print('INFO X input steps skipped: the external X server (rootless Xwayland under a headless compositor) has no seat', flush=True)
+        raise SystemExit(0)
     cx, cy = bar[0], bar[1] + 46
 
     def text():
         return [l[l.index('text=') + 5:] for l in seen if '[hello-input] text=' in l]
 
     def click(px, py, *extra):
-        x('xdotool', 'mousemove', str(cx + px), str(cy + py), 'click', *extra, '1')
+        x('xdotool', *MV, str(cx + px), str(cy + py), 'click', *extra, '1')
 
     x('xdotool', 'windowfocus', '--sync', win)
+    MV = ('mousemove', '--window', win) if EXT else ('mousemove',)  # rootless Xwayland: root coordinates are not the window's; the capture's are
+    KEY = ('key', '--window', win) if EXT else ('key',)  # rootless Xwayland has no keyboard focus from a seat: send to the compositor's window
     click(240, 82)  # the field
-    x('xdotool', 'key', 'h', 'i', 'period', 'minus', 'slash')
+    x('xdotool', *KEY, 'h', 'i', 'period', 'minus', 'slash')
     until('typed text through X key events', lambda: any(t.endswith('hi.-/') for t in text()), 20)
     print('PASS keyboard: xdotool typed %r into the app' % text()[-1], flush=True)
-    x('xdotool', 'key', 'ctrl+a')
-    x('xdotool', 'key', 'Z')
+    x('xdotool', *KEY, 'ctrl+a')
+    x('xdotool', *KEY, 'Z')
     until('Ctrl+A then a key replaces the text', lambda: text()[-1] == 'Z', 20)
     print('PASS keyboard: ctrl+a, Z -> %r' % text()[-1], flush=True)
     click(240, 154)  # "Copy Android text"
     until('a pointer click on a button', lambda: any('clip=android-copy' in l for l in seen), 20)
     print('PASS pointer click on the Copy button', flush=True)
     # drag: press at the field's left edge, drag over the whole text, release; the selection is replaced by the next key
-    x('xdotool', 'key', 'ctrl+a', 'a', 'b', 'c', 'd', 'e', 'f')
+    x('xdotool', *KEY, 'ctrl+a', 'a', 'b', 'c', 'd', 'e', 'f')
     until('typed abcdef', lambda: text()[-1] == 'abcdef', 20)
     before = len(seen)
-    x('xdotool', 'mousemove', str(cx + 6), str(cy + 82), 'mousedown', '1')
+    x('xdotool', *MV, str(cx + 6), str(cy + 82), 'mousedown', '1')
     time.sleep(1.2)  # a long press selects the word (as tests/vm/input-inject.py)
     x('xdotool', 'mousemove_relative', '40', '0', 'mousemove_relative', '40', '0', 'mouseup', '1')  # the drag part: motion with the button down, then release
-    x('xdotool', 'key', 'Q')
+    x('xdotool', *KEY, 'Q')
     time.sleep(2)
     until('a long press and drag selected the word, Q replaced it', lambda: text()[-1] == 'Q', 20)
     print('PASS pointer press, hold and drag selected the text, Q replaced it', flush=True)
