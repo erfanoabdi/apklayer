@@ -246,9 +246,14 @@ apps = ["hello-input"]
 run = ["python3 -u tests/vm/ui.py"]
 
 [a11y]
-# screen reader support: an app's tree on the AT-SPI bus (bridge/portal/atspi.py): application, frame, labels, button + Action click, text field + events
-apps = ["hello-input"]
-run = ["python3 -u tests/vm/a11y.py"]
+# screen reader support in a throwaway D-Bus session (own accessibility bus: DISPLAY=:71 names its socket bus_71, the desktop's is bus): the helper (bridge/portal/atspi.py) starts by itself when ScreenReaderEnabled goes on and ends when it goes off; an AT-SPI client uses every interface, the app sees AccessibilityManager enabled
+apps = ["hello-a11y"]
+run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
+
+[a11y-orca]
+# the real Orca (Ubuntu's package) in its own D-Bus session and Xvfb :72 (the script starts both; :72 names its accessibility socket), settings and speech in a temp dir: it finds the app by itself, speaks the focused button, field and label (Orca's debug log "SPEECH OUTPUT"), the field's text and caret moves
+apps = ["hello-a11y"]
+run = ["python3 -u tests/vm/a11y-orca.py"]
 
 [ui-webview]
 # `apklayer ui` on a page in the real Chromium WebView: the dump holds web nodes, tap and text reach the page's field

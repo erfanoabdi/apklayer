@@ -21,6 +21,8 @@ int usage() {
             "  text <package> STRING              typed into the focused text field, as an input method commits it\n"
             "  key <package> CODE|NAME            a key press (BACK, ENTER, TAB, DPAD_DOWN, 66...)\n"
             "  back <package>                     the Back key\n"
+            "  act <package> X Y NAME [ARGS]      an accessibility action on the view at X Y: select S E, insert POS TEXT, delete S E, settext TEXT, value N, reveal, focus, scrollf, scrollb\n"
+            "  watch <package> [HASH]              the dump when it differs from the one with that hash (first line), at most 4 s, else \"unchanged\"\n"
             "  wait <package> [timeout=MS] [SELECTOR...]  until a node matches (default 10000 ms; no selector: until the app shows a window)\n"
             "  gone <package> [timeout=MS] SELECTOR...    until no node matches\n"
             "SELECTOR: KEY=VALUE terms that all hold: text= desc= (exact), text~= desc~= (contains, any case), text/= desc/= (regular expression),\n"
@@ -36,7 +38,7 @@ int uiCommand(const Layout& l, const Instance& inst, std::vector<std::string> ar
     std::string command = args[0], package = args[1], out;
     std::vector<std::string> rest(args.begin() + 2, args.end());
     if (command == "dump" && rest.size() == 2 && rest[0] == "-o") { out = rest[1]; rest.clear(); }
-    static const char* known[] = {"dump", "find", "tap", "longtap", "swipe", "text", "key", "back", "wait", "gone"};
+    static const char* known[] = {"dump", "find", "tap", "longtap", "swipe", "text", "key", "back", "wait", "gone", "act", "watch"};
     bool ok = false;
     for (const char* k : known) ok |= command == k;
     if (!ok || (command == "dump" && !rest.empty())) return usage();

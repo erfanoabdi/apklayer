@@ -21,6 +21,10 @@ import java.util.concurrent.TimeUnit;
  *   text STRING                         committed into the focused text field, as an input method does
  *   key CODE|NAME                       a key press: an Android keycode number or name (BACK, ENTER, KEYCODE_TAB...)
  *   back                                key BACK
+ *   act X Y NAME [ARGS]                 an accessibility action on the view at that point (what AccessibilityNodeInfo.performAction does for a screen reader):
+ *                                       select START END | insert POS STRING | delete START END | settext STRING | value N | reveal | focus | scrollf | scrollb
+ *   watch [HASH]                        answers when the windows' dump differs from the one with that hash (its first line; at most WATCH_MS, then "unchanged"):
+ *                                       "HASH\nXML", the screen reader helper's event source instead of polling
  *   wait [timeout=MS] [SELECTOR...]     until a node matches (default 10000 ms), without a selector until a window shows; prints it
  *   gone [timeout=MS] SELECTOR...       until no node matches
  * SELECTOR: HostUiTree.Selector's KEY=VALUE terms.
@@ -29,6 +33,7 @@ final class HostUiAutomation {
     private HostUiAutomation() {}
 
     static final int FINGER = 9;  // a shell finger id of its own: a person's touches on the same window keep theirs
+    static final long WATCH_MS = 4000;
     static final long LONG_MS = 800, MAIN_MS = 5000, POLL_MS = 200, DEFAULT_WAIT_MS = 10_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -57,6 +62,8 @@ final class HostUiAutomation {
                 }
                 case "key" -> { if (rest.size() != 1) throw new IllegalArgumentException("key CODE|NAME"); int code = keycode(rest.get(0)); key(code); yield "key " + code + "\n"; }
                 case "back" -> { key(android.view.KeyEvent.KEYCODE_BACK); yield "key 4\n"; }
+                case "act" -> act(rest);
+                case "watch" -> watch(rest.isEmpty() ? "" : rest.get(0));
                 case "wait", "gone" -> waitFor(cmd.equals("wait"), rest);
                 default -> throw new IllegalArgumentException("unknown command " + cmd);
             };
@@ -66,6 +73,51 @@ final class HostUiAutomation {
             System.out.println("[apklayer] ui: " + args + " failed: " + failure);
             return "ERROR: " + failure + "\n";
         }
+    }
+
+    private static String watch(String hash) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WATCH_MS);
+        while (true) {
+            String xml = onMain(() -> HostUiTree.xml(HostUiTree.snapshot()));
+            String now = Integer.toString(xml.hashCode());
+            if (!now.equals(hash)) return now + "\n" + xml;
+            if (System.nanoTime() > deadline) return "unchanged\n";
+            sleep(POLL_MS / 2);
+        }
+    }
+
+    /** The view at X Y performs the named action on the main thread; "ERROR: ..." when there is no such view or the view refuses. */
+    private static String act(List<String> rest) {
+        if (rest.size() < 3) throw new IllegalArgumentException("act X Y NAME [ARGS]");
+        int x = Integer.parseInt(rest.get(0)), y = Integer.parseInt(rest.get(1));
+        String name = rest.get(2), arg = String.join(" ", rest.subList(3, rest.size()));
+        return onMain(() -> {
+            HostUiTree.Node n = HostUiTree.at(HostUiTree.snapshot(), x, y);
+            if (n == null) return "ERROR: no view at " + x + "," + y + "\n";
+            android.view.View v = n.view;
+            android.os.Bundle b = new android.os.Bundle();
+            int action;
+            switch (name) {
+                case "select" -> { String[] se = arg.split(" "); b.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, Integer.parseInt(se[0]));
+                    b.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, Integer.parseInt(se[1])); action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_SELECTION; }
+                case "settext" -> { b.putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, arg); action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT; }
+                case "value" -> { if (!(v instanceof android.widget.ProgressBar bar)) return "ERROR: not a range\n"; bar.setProgress(Integer.parseInt(arg)); return "act value ok\n"; }
+                case "scrollf" -> action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                case "scrollb" -> action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                case "focus" -> { return v.requestFocus() ? "act focus ok\n" : "ERROR: focus refused\n"; }
+                case "reveal" -> { return v.requestRectangleOnScreen(new android.graphics.Rect(0, 0, v.getWidth(), v.getHeight()), true) ? "act reveal ok\n" : "ERROR: nothing scrolled for " + v.getClass().getSimpleName() + " in " + v.getParent() + " at " + n.bounds + " size " + v.getWidth() + "x" + v.getHeight() + "\n"; }
+                case "insert", "delete" -> {
+                    if (!(v instanceof android.widget.EditText e)) return "ERROR: not an editable text\n";
+                    String[] a = arg.split(" ", 2);
+                    int at = Integer.parseInt(a[0]);
+                    if (name.equals("insert")) e.getText().insert(Math.min(at, e.length()), a.length > 1 ? a[1] : "");
+                    else e.getText().delete(at, Math.min(Integer.parseInt(a[1]), e.length()));
+                    return "act " + name + " ok\n";
+                }
+                default -> throw new IllegalArgumentException("unknown action " + name);
+            }
+            return v.performAccessibilityAction(action, b) ? "act " + name + " ok\n" : "ERROR: the view refused " + name + "\n";
+        });
     }
 
     private static String find(HostUiTree.Selector selector) {
