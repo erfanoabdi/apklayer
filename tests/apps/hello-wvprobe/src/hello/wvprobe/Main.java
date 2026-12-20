@@ -77,7 +77,7 @@ public class Main extends Activity {
                 });
                 view.loadDataWithBaseURL(BASE, "<html><body><script>(async () => { try {"
                         + "if (!navigator.gpu) { console.log('gpu:none navigator.gpu is undefined (secure context: ' + isSecureContext + ')'); return; }"
-                        + "const a = await navigator.gpu.requestAdapter(); if (!a) { console.log('gpu:noadapter requestAdapter() gave null'); return; }"
+                        + "let a = null, core = true, tried = ''; for (const o of [{}, {powerPreference: 'high-performance'}, {powerPreference: 'low-power'}, {featureLevel: 'compatibility'}, {forceFallbackAdapter: true}]) { try { a = await navigator.gpu.requestAdapter(o); } catch (e) { tried += ' ' + JSON.stringify(o) + '=' + e; } if (a) { core = o.featureLevel !== 'compatibility'; break; } tried += ' ' + JSON.stringify(o) + '=null'; } if (!a) { console.log('gpu:noadapter requestAdapter() gave null:' + tried); return; }"
                         + "const d = await a.requestDevice(); const n = 64, src = new Float32Array(n).map((_, k) => k + 1);"
                         + "const sh = d.createShaderModule({code: '@group(0) @binding(0) var<storage, read_write> v: array<f32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) { v[g.x] = v[g.x] * 2.0 + 1.0; }'});"
                         + "const buf = d.createBuffer({size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, mappedAtCreation: true});"
@@ -89,7 +89,7 @@ public class Main extends Activity {
                         + "enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4); d.queue.submit([enc.finish()]); await rb.mapAsync(GPUMapMode.READ);"
                         + "const out = new Float32Array(rb.getMappedRange()); let bad = 0; for (let k = 0; k < n; k++) if (out[k] !== src[k] * 2 + 1) bad++;"
                         + "if (bad) { console.log('gpu:computewrong ' + bad + ' of ' + n + ' wrong, first ' + out[0] + ' ' + out[1]); return; }"
-                        + "const i = a.info || {}; console.log('gpu:ok compute=' + n + ' values correct (x*2+1, sum ' + out.reduce((x, y) => x + y) + ') vendor=' + i.vendor + ' arch=' + i.architecture + ' device=' + i.device + ' desc=' + i.description + ' features=' + [...a.features].length);"
+                        + "const i = a.info || {}; console.log('gpu:ok ' + (core ? 'core' : 'compat') + ' compute=' + n + ' values correct (x*2+1, sum ' + out.reduce((x, y) => x + y) + ') vendor=' + i.vendor + ' arch=' + i.architecture + ' device=' + i.device + ' desc=' + i.description + ' features=' + [...a.features].length);"
                         + "} catch (e) { console.log('gpu:error ' + e); } })()</script></body></html>", "text/html", "utf-8", null);
                 return;
             }

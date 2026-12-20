@@ -8,6 +8,7 @@ gamescope on a GPU: GAMESCOPE=1 starts `gamescope -W 1280 -H 800 -- sleep` on th
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,8 +26,13 @@ DOCKER = ['sudo', '-n', 'docker']
 RT = '/run/user/%d' % UID
 
 instance.stop()
-subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'true'], check=True)  # the container with weston
-comp = subprocess.Popen(DOCKER + ['exec', '-u', str(UID), '-e', 'XDG_RUNTIME_DIR=' + RT, '-e', 'WAYLAND_DISPLAY=wayland-0', 'gm-gamescope', 'weston', '--backend=wayland',
+REAL = shutil.which('gamescope')  # the real one where installed (a GPU host); else the weston stand-in below
+if REAL:  # nested in the session's compositor; its socket (gamescope-0) and GAMESCOPE_WAYLAND_DISPLAY for children; `sleep` is the child that keeps it up
+    comp = subprocess.Popen([REAL, '-W', str(W), '-H', str(H), '--', 'sleep', '300'], env=dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0')),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+else:
+  subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'true'], check=True)  # the container with weston
+  comp = subprocess.Popen(DOCKER + ['exec', '-u', str(UID), '-e', 'XDG_RUNTIME_DIR=' + RT, '-e', 'WAYLAND_DISPLAY=wayland-0', 'gm-gamescope', 'weston', '--backend=wayland',
                                   '--renderer=pixman', '--socket=' + SOCKET, '--width=%d' % W, '--height=%d' % H, '--shell=kiosk', '--no-config'],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 env = dict(instance.ENV, WAYLAND_DISPLAY=RT + '/' + SOCKET, GAMESCOPE_WAYLAND_DISPLAY=SOCKET, XDG_SESSION_TYPE='wayland')
@@ -66,6 +72,6 @@ finally:
     instance.stop()
     for p in (app, comp):
         if p and p.poll() is None: os.killpg(p.pid, signal.SIGKILL)
-    subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'pkill', 'weston'], capture_output=True)
+    if not REAL: subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'pkill', 'weston'], capture_output=True)
     left = instance.mine('[a]pklayer.host.Main|[b]tload|[a]pklayer-shell')
     assert not left, left
