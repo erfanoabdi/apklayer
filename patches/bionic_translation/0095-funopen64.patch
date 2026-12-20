@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sun, 20 Dec 2026 00:00:00 +0000
+Subject: [PATCH 95/95] apklayer: funopen64
+
+bionic's funopen and funopen64 (a stream over callbacks) on glibc's fopencookie. Chromium 162's WebView library (libwebviewchromium.so) imports funopen64 and failed to link without it.
+
+apklayer patch: see docs/PATCHES.md.
+---
+ libc/libc-funopen.c | 51 +
+ meson.build         |  1 +
+ 2 files changed, 52 insertions(+)
+ create mode 100644 libc/libc-funopen.c
+
+diff --git a/libc/libc-funopen.c b/libc/libc-funopen.c
+new file mode 100644
+--- /dev/null
++++ b/libc/libc-funopen.c
+@@ -0,0 +1,51 @@
++/* apklayer patch: bionic's funopen/funopen64 over glibc's fopencookie (Chromium's WebView library imports funopen64). */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/types.h>
++
++struct funcookie {
++	void *cookie;
++	int (*readfn)(void *, char *, int);
++	int (*writefn)(void *, const char *, int);
++	off64_t (*seekfn)(void *, off64_t, int);
++	int (*closefn)(void *);
++};
++
++static ssize_t fun_read(void *c, char *buf, size_t n) { struct funcookie *f = c; return f->readfn(f->cookie, buf, n > 0x7fffffff ? 0x7fffffff : (int)n); }
++static ssize_t fun_write(void *c, const char *buf, size_t n) { struct funcookie *f = c; return f->writefn(f->cookie, buf, n > 0x7fffffff ? 0x7fffffff : (int)n); }
++static int fun_seek(void *c, off64_t *off, int whence)
++{
++	struct funcookie *f = c;
++	off64_t r = f->seekfn(f->cookie, *off, whence);
++	if (r < 0) return -1;
++	*off = r;
++	return 0;
++}
++static int fun_close(void *c)
++{
++	struct funcookie *f = c;
++	int r = f->closefn ? f->closefn(f->cookie) : 0;
++	free(f);
++	return r;
++}
++
++FILE *bionic_funopen64(const void *cookie, int (*readfn)(void *, char *, int), int (*writefn)(void *, const char *, int),
++                       off64_t (*seekfn)(void *, off64_t, int), int (*closefn)(void *))
++{
++	if (!readfn && !writefn) { errno = EINVAL; return NULL; }
++	struct funcookie *f = malloc(sizeof *f);
++	if (!f) return NULL;
++	*f = (struct funcookie){ (void *)cookie, readfn, writefn, seekfn, closefn };
++	cookie_io_functions_t io = { readfn ? fun_read : NULL, writefn ? fun_write : NULL, seekfn ? fun_seek : NULL, fun_close };
++	FILE *fp = fopencookie(f, readfn ? (writefn ? "r+" : "r") : "w", io);
++	if (!fp) free(f);
++	return fp;
++}
++
++FILE *bionic_funopen(const void *cookie, int (*readfn)(void *, char *, int), int (*writefn)(void *, const char *, int),
++                     off64_t (*seekfn)(void *, off64_t, int), int (*closefn)(void *))
++{
++	return bionic_funopen64(cookie, readfn, writefn, seekfn, closefn);
++}
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -119,2 +119,3 @@
+ 		'libc/libc-misc.c',
++		'libc/libc-funopen.c',
+ 		'libc/libc-environment.cpp', # apklayer: isolated app environment
