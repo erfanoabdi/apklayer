@@ -22,7 +22,10 @@ final class HostUiTree {
         String text = "", resourceId = "", className = "", pkg = "", desc = "";
         boolean checkable, checked, clickable, enabled, focusable, focused, scrollable, longClickable, password, selected;
         final Rect bounds = new Rect();
-        int index;
+        int index, selStart = -1, selEnd = -1, viewId = View.NO_ID, labelFor = View.NO_ID;
+        boolean hasValue;  // a range (SeekBar, ProgressBar): valueNow within valueMin..valueMax
+        int valueNow, valueMin, valueMax;
+        View view;  // the real view (null for a provider's virtual node): `apklayer ui act` works on it
         final List<Node> children = new ArrayList<>();
         int centerX() { return bounds.centerX(); }
         int centerY() { return bounds.centerY(); }
@@ -79,6 +82,11 @@ final class HostUiTree {
         n.focusable = v.isFocusable();
         n.focused = v.isFocused();
         n.selected = v.isSelected();
+        n.view = v;
+        n.viewId = v.getId();
+        n.labelFor = v.getLabelFor();
+        if (v instanceof android.widget.TextView t) { n.selStart = t.getSelectionStart(); n.selEnd = t.getSelectionEnd(); }
+        if (v instanceof android.widget.ProgressBar p && !p.isIndeterminate()) { n.hasValue = true; n.valueNow = p.getProgress(); n.valueMin = p.getMin(); n.valueMax = p.getMax(); }
         n.scrollable = v.canScrollVertically(1) || v.canScrollVertically(-1) || v.canScrollHorizontally(1) || v.canScrollHorizontally(-1);
         AccessibilityNodeProvider provider = v.getAccessibilityNodeProvider();
         if (provider != null) {  // Compose, WebView: their content exists only as these nodes
@@ -104,8 +112,26 @@ final class HostUiTree {
         n.checkable = info.isCheckable(); n.checked = info.isChecked(); n.clickable = info.isClickable(); n.enabled = info.isEnabled();
         n.focusable = info.isFocusable(); n.focused = info.isFocused(); n.scrollable = info.isScrollable(); n.longClickable = info.isLongClickable();
         n.password = info.isPassword(); n.selected = info.isSelected();
+        AccessibilityNodeInfo.RangeInfo range = info.getRangeInfo();
+        if (range != null) { n.hasValue = true; n.valueNow = (int) range.getCurrent(); n.valueMin = (int) range.getMin(); n.valueMax = (int) range.getMax(); }
         for (int c = 0; c < info.getChildCount(); c++) add(n, virtual(provider, AccessibilityNodeInfo.getVirtualDescendantId(info.getChildId(c)), window, depth + 1));
         return n;
+    }
+
+    /** The view node a point names: the deepest one whose center is the point (a tap's target), else the deepest that holds it; the frontmost window first. */
+    static Node at(List<Node> roots, int x, int y) {
+        for (int w = roots.size() - 1; w >= 0; w--) {
+            Node hit = deepest(roots.get(w), x, y, true);
+            if (hit == null) hit = deepest(roots.get(w), x, y, false);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    private static Node deepest(Node n, int x, int y, boolean centered) {
+        if (!n.bounds.contains(x, y)) return null;
+        for (Node c : n.children) { Node hit = deepest(c, x, y, centered); if (hit != null) return hit; }
+        return n.view != null && (!centered || n.centerX() == x && n.centerY() == y) ? n : null;
     }
 
     private static void add(Node parent, Node child) {
@@ -128,6 +154,10 @@ final class HostUiTree {
         attr(out, "checkable", n.checkable); attr(out, "checked", n.checked); attr(out, "clickable", n.clickable); attr(out, "enabled", n.enabled);
         attr(out, "focusable", n.focusable); attr(out, "focused", n.focused); attr(out, "scrollable", n.scrollable); attr(out, "long-clickable", n.longClickable);
         attr(out, "password", n.password); attr(out, "selected", n.selected);
+        if (n.selStart >= 0) { attr(out, "sel-start", String.valueOf(n.selStart)); attr(out, "sel-end", String.valueOf(n.selEnd)); }
+        if (n.hasValue) { attr(out, "value-now", String.valueOf(n.valueNow)); attr(out, "value-min", String.valueOf(n.valueMin)); attr(out, "value-max", String.valueOf(n.valueMax)); }
+        if (n.viewId != View.NO_ID) attr(out, "view-id", String.valueOf(n.viewId));
+        if (n.labelFor != View.NO_ID) attr(out, "label-for", String.valueOf(n.labelFor));
         attr(out, "bounds", "[" + n.bounds.left + "," + n.bounds.top + "][" + n.bounds.right + "," + n.bounds.bottom + "]");
         if (n.children.isEmpty()) { out.append(" />\n"); return; }
         out.append(">\n");

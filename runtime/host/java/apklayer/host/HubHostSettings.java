@@ -28,7 +28,9 @@ final class HubHostSettings {
     private final Map<String, String> host = new HashMap<>();
     private Bundle current = new Bundle();
 
-    HubHostSettings(Context context, HubDirectory directory) { this.context = context; this.directory = directory; }
+    private final HubScreenReader screenReader;
+
+    HubHostSettings(Context context, HubDirectory directory) { this.context = context; this.directory = directory; this.screenReader = new HubScreenReader(directory); }
 
     /** What an app process starts with (HubProtocol.HOST_SETTINGS): once the desktop's are known (or FIRST_WAIT_S passed), so its first frame has them. */
     Bundle current() {
@@ -123,6 +125,7 @@ final class HubHostSettings {
         boolean boot = first.getCount() > 0;
         first.countDown();  // before the settings provider is written to: its own process registers with HOST_SETTINGS
         if (same(before, next)) return;
+        screenReader.enable(next.getBoolean("screenReader"));  // the AT-SPI helpers run while a screen reader does
         System.out.println("[apklayer-hub] host settings " + describe(next));
         HubLockScreen.setLocked(next.getBoolean("locked"));  // keystore2 first: an app told of the lock finds its keys locked
         HubBootSettings.awaitBoot();  // the hub's resolver reaches the settings provider from then on

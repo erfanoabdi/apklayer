@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
-"""Screen reader support (bridge/portal/atspi.py, docs/SCREEN-READER.md): hello.input runs, the helper exports its `apklayer ui dump` tree on the
-desktop's AT-SPI bus, and an AT-SPI client (libatspi through gi: what Orca uses) reads it: the application, its frame, the label rows, the button
-(name, role, extents, Action) whose DoAction runs the app's click listener, the text field (role, Text.get_text, focused state, text-changed
-event after the field gets text)."""
+"""Screen reader support (bridge/portal/atspi.py, docs/SCREEN-READER.md), in a throwaway D-Bus session (the group's run line: dbus-run-session with its own
+accessibility bus, memory gsettings: the desktop session is not touched). hello.a11y runs; nobody starts the helper: switching org.a11y.Status
+ScreenReaderEnabled on makes the hub start it (HubScreenReader), and off ends it. An AT-SPI client (libatspi through gi: what Orca uses) then reads the
+tree and uses every interface: roles, relations, Action, focus events and GrabFocus, Text (caret, selections, SetCaretOffset, granularity), EditableText,
+Value, Component.ScrollTo, extents in window and screen coordinates of a dialog window; the app sees AccessibilityManager enabled."""
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import threading
+import time
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 import gi  # noqa: E402
 gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi, GLib  # noqa: E402
+from gi.repository import Atspi, Gio, GLib  # noqa: E402
 
-PKG = 'hello.input'
-ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dhello.many=3 -Dapklayer.runms=120000',
-           DBUS_SESSION_BUS_ADDRESS='unix:path=%s/bus' % instance.SESSION)
+PKG = 'hello.a11y'
+ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dhello.dialog=1 -Dapklayer.runms=240000')
+assert 'DBUS_SESSION_BUS_ADDRESS' in ENV and ENV['DBUS_SESSION_BUS_ADDRESS'] != 'unix:path=%s/bus' % instance.SESSION, 'run inside a private dbus-run-session'
 os.environ['DBUS_SESSION_BUS_ADDRESS'] = ENV['DBUS_SESSION_BUS_ADDRESS']
 seen = []
 arrived = threading.Condition()
+S = Atspi.Text
 
 
 def cli(*args):
@@ -37,9 +41,9 @@ def read(stream):
             arrived.notify_all()
 
 
-def logged(text, seconds=10):
+def logged(text, seconds=10, start=0):
     with arrived:
-        return arrived.wait_for(lambda: any(text in line for line in seen), timeout=seconds)
+        return arrived.wait_for(lambda: any(text in line for line in seen[start:]), timeout=seconds)
 
 
 def walk(a, depth=0):
@@ -51,12 +55,13 @@ def find(app, **want):
     return next(a for a, _ in walk(app) if all(getattr(a, 'get_' + k)() == v for k, v in want.items()))
 
 
-def events_until(kinds, trigger, seconds=10):
-    """Registers listeners, runs trigger() once, runs the main loop until one of the events arrives (or the bound): returns [(kind, source name, detail1)]."""
+def events_until(kinds, trigger, seconds=10, want=lambda e: True):
+    """Registers listeners, runs trigger() once in the main loop, runs the loop until a wanted event arrives (or the bound): [(kind, source name, detail1, any_data)]."""
     got, loop = [], GLib.MainLoop()
     def on(e):
-        got.append((e.type, e.source.get_name(), e.detail1, e.any_data))
-        loop.quit()
+        if want(e):
+            got.append((e.type, e.source.get_name(), e.detail1, e.any_data))
+            loop.quit()
     listener = Atspi.EventListener.new(on)
     for k in kinds: listener.register(k)
     GLib.idle_add(lambda: trigger() and False)
@@ -66,52 +71,178 @@ def events_until(kinds, trigger, seconds=10):
     return got
 
 
+def a11y_bus():
+    session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    address = session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None, GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    return session, address
+
+
+def screen_reader(on):
+    """What Orca does when it starts and ends: org.a11y.Status ScreenReaderEnabled and IsEnabled."""
+    session, _ = a11y_bus()
+    for name in ('ScreenReaderEnabled', 'IsEnabled'):
+        session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties', 'Set',
+                          GLib.Variant('(ssv)', ('org.a11y.Status', name, GLib.Variant('b', on))), None, Gio.DBusCallFlags.NONE, 5000, None)
+
+
+def application():
+    desktop = Atspi.get_desktop(0)
+    return next((desktop.get_child_at_index(i) for i in range(desktop.get_child_count()) if desktop.get_child_at_index(i).get_name() == PKG), None)
+
+
+def settle(until, seconds=10, what=''):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if until(): return True
+        GLib.MainContext.default().iteration(False)
+        time.sleep(0.05)
+    raise AssertionError('timeout: ' + what)
+
+
+def fresh(a):
+    a.clear_cache()
+    return a
+
+
+def bounds_of(text):
+    """The dump's bounds of the node showing text: (x1, y1, x2, y2) in the app's screen pixels."""
+    for n in ET.fromstring(cli('ui', 'dump', PKG)).iter('node'):
+        if n.get('text') == text:
+            return tuple(map(int, n.get('bounds').replace('][', ',').strip('[]').split(',')))
+
+
 app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 threading.Thread(target=read, args=(app.stdout,), daemon=True).start()
-helper = None
 try:
-    cli('ui', 'wait', PKG, 'timeout=60000', 'text=Hide keyboard')
-    helper = subprocess.Popen(['python3', 'bridge/portal/atspi.py', PKG], env=ENV, stdout=subprocess.PIPE, text=True, start_new_session=True)
-    assert helper.stdout.readline().strip() == 'ready', 'atspi helper did not start'
+    cli('ui', 'wait', PKG, 'timeout=60000', 'text=Dialog OK')
+    assert logged('manager enabled=false'), 'the app starts with accessibility off: %s' % seen[-5:]
     Atspi.init()
-    desktop = Atspi.get_desktop(0)
-    root = next((desktop.get_child_at_index(i) for i in range(desktop.get_child_count()) if desktop.get_child_at_index(i).get_name() == PKG), None)
-    assert root is not None, 'application %s not on the desktop: %s' % (PKG, [desktop.get_child_at_index(i).get_name() for i in range(desktop.get_child_count())])
-    assert root.get_role() == Atspi.Role.APPLICATION and root.get_child_count() >= 1
-    print('application %s with %d frame(s)' % (PKG, root.get_child_count()), flush=True)
-    for a, d in walk(root):
-        if d < 4 or a.get_name(): print('  ' * d + '%s "%s"' % (a.get_role_name(), a.get_name()), flush=True)
-    frame = root.get_child_at_index(0)
-    assert frame.get_role() == Atspi.Role.FRAME and frame.get_name() == PKG
+    assert application() is None, 'no helper may run before a screen reader is on'
 
-    labels = [a for a, _ in walk(root) if a.get_role() == Atspi.Role.LABEL and a.get_name().startswith('row ')]
-    assert len(labels) == 3 and labels[0].get_name().startswith('row 0 of'), [a.get_name() for a in labels]
+    # 1. auto-start: the flag on starts the helper, the app sees AccessibilityManager enabled
+    t0 = time.monotonic()
+    screen_reader(True)
+    settle(lambda: application() is not None, 20, 'the atspi helper did not start by itself')
+    print('PASS auto-start: ScreenReaderEnabled on -> app on the AT-SPI bus after %.1f s, no manual start' % (time.monotonic() - t0), flush=True)
+    assert logged('manager state change enabled=true isEnabled=true', 10), 'AccessibilityManager did not follow: %s' % seen[-5:]
+    line = next(l for l in seen if 'manager state change enabled=true' in l)
+    print('PASS AccessibilityManager: ' + line.strip(), flush=True)
+    root = application()
+    assert root.get_role() == Atspi.Role.APPLICATION and root.get_child_count() == 2, [walk(root)]
+    main, dialog = root.get_child_at_index(0), root.get_child_at_index(1)
+    assert fresh(dialog).get_state_set().contains(Atspi.StateType.ACTIVE) and not fresh(main).get_state_set().contains(Atspi.StateType.ACTIVE), 'the dialog is the active window'
 
-    button = find(root, name='Hide keyboard')
-    assert button.get_role() == Atspi.Role.PUSH_BUTTON
-    ext = button.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-    assert ext.width > 0 and ext.height > 0 and ext.x >= 0 and ext.y >= 0, (ext.x, ext.y, ext.width, ext.height)
-    assert button.get_state_set().contains(Atspi.StateType.ENABLED) and button.get_state_set().contains(Atspi.StateType.SHOWING)
-    action = button.get_action_iface()
-    assert action.get_n_actions() == 1 and action.get_action_name(0) == 'click'
-    assert action.do_action(0), 'DoAction'
-    assert logged('[hello-input] hide='), 'DoAction did not run the click listener'
-    print('button "%s": role, extents %s, DoAction ran the app\'s click listener' % (button.get_name(), (ext.x, ext.y, ext.width, ext.height)), flush=True)
+    # 2. roles and relations
+    kinds = {a.get_role(): a for a, _ in walk(main)}
+    for role in (Atspi.Role.LABEL, Atspi.Role.ENTRY, Atspi.Role.PUSH_BUTTON, Atspi.Role.CHECK_BOX, Atspi.Role.SLIDER, Atspi.Role.PROGRESS_BAR, Atspi.Role.SCROLL_PANE):
+        assert role in kinds, 'no %s in the tree' % role
+    first = find(main, name='Your name', role=Atspi.Role.ENTRY)
+    label = find(main, name='Your name', role=Atspi.Role.LABEL)
+    related = {r.get_relation_type(): [r.get_target(i).get_name() for i in range(r.get_n_targets())] for r in first.get_relation_set()}
+    assert related == {Atspi.RelationType.LABELLED_BY: ['Your name']}, related
+    assert {r.get_relation_type() for r in label.get_relation_set()} == {Atspi.RelationType.LABEL_FOR}
+    print('PASS roles (label, text, push button, check box, slider, progress bar, scroll pane); relations: field LABELLED_BY "Your name", label LABEL_FOR', flush=True)
+    fields = [a for a, _ in walk(main) if a.get_role() == Atspi.Role.ENTRY]
+    second = fields[1]
+    assert fresh(first).get_state_set().contains(Atspi.StateType.FOCUSED)
 
-    field = next(a for a, _ in walk(root) if a.get_role() == Atspi.Role.ENTRY)
-    assert field.get_state_set().contains(Atspi.StateType.EDITABLE)
-    before = Atspi.Text.get_text(field, 0, -1)
-    assert field.get_state_set().contains(Atspi.StateType.FOCUSED) and field.get_state_set().contains(Atspi.StateType.FOCUSABLE), 'field not focused'
-    got = events_until(['object:text-changed:insert'], lambda: cli('ui', 'text', PKG, 'a11y ci') and False)
-    assert got and 'a11y ci' in got[0][3], 'no text-changed event: %s' % got
-    assert Atspi.Text.get_text(field, 0, -1) == before + 'a11y ci', (before, Atspi.Text.get_text(field, 0, -1))
-    print('text field: text-changed event, Text.GetText = %r' % Atspi.Text.get_text(field, 0, -1), flush=True)
+    # 3. focus: GrabFocus moves it between the two fields, with events, the app agrees
+    mark = len(seen)
+    t = time.monotonic()
+    got = events_until(['object:state-changed:focused'], lambda: second.get_component_iface().grab_focus() and False, want=lambda e: e.source.get_name() == '' and e.detail1 == 1)
+    assert got and logged('focus second=true', 5, mark), 'no focus event for the second field: %s %s' % (got, seen[mark:])
+    assert fresh(second).get_state_set().contains(Atspi.StateType.FOCUSED) and not fresh(first).get_state_set().contains(Atspi.StateType.FOCUSED)
+    print('PASS focus: GrabFocus first -> second field: state-changed:focused event after %.2f s, app log "focus second=true"' % (time.monotonic() - t), flush=True)
+    got = events_until(['object:state-changed:focused'], lambda: first.get_component_iface().grab_focus() and False, want=lambda e: e.detail1 == 1)
+    assert got and logged('focus first=true', 5, mark), got
+    print('PASS focus back to the first field (event + app log)', flush=True)
+
+    # 4. Text: caret, selections, granularity
+    text = S.get_text(first, 0, -1)
+    assert text == 'Alice Smith wrote this line', text
+    assert S.get_caret_offset(first) == len(text) or S.get_caret_offset(first) >= 0
+    got = events_until(['object:text-caret-moved'], lambda: S.set_caret_offset(first, 5) and False)
+    assert got and S.get_caret_offset(first) == 5, (got, S.get_caret_offset(first))
+    assert S.get_n_selections(first) == 0
+    assert S.set_selection(first, 0, 6, 11) is False  # no selection to replace yet
+    assert S.add_selection(first, 6, 11) and S.get_n_selections(first) == 1
+    r = S.get_selection(first, 0)
+    assert (r.start_offset, r.end_offset) == (6, 11) and S.get_text(first, r.start_offset, r.end_offset) == 'Smith', (r.start_offset, r.end_offset)
+    assert S.set_selection(first, 0, 0, 5) and (S.get_selection(first, 0).start_offset, S.get_selection(first, 0).end_offset) == (0, 5)
+    assert S.remove_selection(first, 0) and S.get_n_selections(first) == 0
+    print('PASS Text: caret 5 (text-caret-moved event), selection add (6,11) "Smith", set (0,5), remove, counts', flush=True)
+
+    # 5. EditableText: insert, delete, set contents; the app's field changes
+    mark = len(seen)
+    E = Atspi.EditableText
+    assert E.insert_text(first, 5, ' B.', 3)
+    assert logged('first text=Alice B. Smith wrote this line', 5, mark) and S.get_text(first, 0, -1) == 'Alice B. Smith wrote this line' or \
+        settle(lambda: S.get_text(first, 0, -1) == 'Alice B. Smith wrote this line', 5, 'insert')
+    assert E.delete_text(first, 5, 8)
+    settle(lambda: S.get_text(first, 0, -1) == text, 5, 'delete')
+    assert E.set_text_contents(first, 'one two\nthree four')
+    settle(lambda: S.get_text(first, 0, -1) == 'one two\nthree four', 5, 'set contents')
+    print('PASS EditableText: InsertText, DeleteText, SetTextContents reached the app\'s EditText', flush=True)
+    settle(lambda: S.get_character_count(first) == 18, 5, 'count')
+    w = S.get_string_at_offset(first, 5, Atspi.TextGranularity.WORD)
+    assert (w.content, w.start_offset, w.end_offset) == ('two\n', 4, 8) or (w.content, w.start_offset) == ('two', 4), (w.content, w.start_offset, w.end_offset)
+    w0 = S.get_string_at_offset(first, 0, Atspi.TextGranularity.WORD)
+    assert (w0.content, w0.start_offset, w0.end_offset) == ('one ', 0, 4), w0.content
+    l2 = S.get_string_at_offset(first, 10, Atspi.TextGranularity.LINE)
+    assert (l2.content, l2.start_offset, l2.end_offset) == ('three four', 8, 18), (l2.content, l2.start_offset, l2.end_offset)
+    l1 = S.get_string_at_offset(first, 2, Atspi.TextGranularity.LINE)
+    assert (l1.content, l1.start_offset, l1.end_offset) == ('one two\n', 0, 8), l1.content
+    ch = S.get_string_at_offset(first, 1, Atspi.TextGranularity.CHAR)
+    assert ch.content == 'n'
+    print('PASS granularity: word "one ", line "one two\\n" / "three four", char "n"', flush=True)
+
+    # 6. Value
+    V = Atspi.Value
+    slider, progress = kinds[Atspi.Role.SLIDER], kinds[Atspi.Role.PROGRESS_BAR]
+    assert (V.get_minimum_value(slider), V.get_current_value(slider), V.get_maximum_value(slider)) == (0.0, 30.0, 100.0)
+    assert (V.get_minimum_value(progress), V.get_current_value(progress), V.get_maximum_value(progress)) == (0.0, 50.0, 200.0)
+    mark = len(seen)
+    got = events_until(['object:property-change:accessible-value'], lambda: V.set_current_value(slider, 70.0) and False)
+    assert logged('seek=70', 5, mark) and V.get_current_value(slider) == 70.0 and got, (got, seen[mark:])
+    print('PASS Value: slider 0..100 = 30 -> SetCurrentValue(70) reached the SeekBar (app log seek=70, accessible-value event); progress bar 50 of 200', flush=True)
+
+    # 7. ScrollTo: a row outside the scroll view's viewport comes into it
+    rows = [a for a, _ in walk(main) if a.get_role() == Atspi.Role.LABEL and a.get_name().startswith('scroll row')]
+    pane_ext = kinds[Atspi.Role.SCROLL_PANE].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+    hidden = next(r for r in rows if r.get_component_iface().get_extents(Atspi.CoordType.WINDOW).y >= pane_ext.y + pane_ext.height)
+    before = hidden.get_component_iface().get_extents(Atspi.CoordType.WINDOW).y
+    assert hidden.get_component_iface().scroll_to(Atspi.ScrollType.ANYWHERE)
+    settle(lambda: hidden.get_component_iface().get_extents(Atspi.CoordType.WINDOW).y < before, 5, 'row did not move')
+    after = hidden.get_component_iface().get_extents(Atspi.CoordType.WINDOW).y
+    print('PASS ScrollTo: "%s" y %d -> %d (inside the pane %d..%d)' % (hidden.get_name(), before, after, pane_ext.y, pane_ext.y + pane_ext.height), flush=True)
+
+    # 8. Action, push-based updates (lag), extents in window and screen coordinates
+    mark = len(seen)
+    button = find(main, name='Press me')
+    assert button.get_action_iface().do_action(0) and logged('click', 5, mark)
+    t = time.monotonic()
+    got = events_until(['object:text-changed:insert'], lambda: cli('ui', 'text', PKG, 'X') and False, want=lambda e: e.source.get_role() == Atspi.Role.ENTRY)
+    lag = time.monotonic() - t
+    assert got and lag < 3, (got, lag)
+    print('PASS Action click ran the listener; a change in the app reached AT-SPI as text-changed in %.2f s (`ui watch`, no 1 s poll)' % lag, flush=True)
+    ok = find(dialog, name='Dialog OK')
+    win, scr = ok.get_component_iface().get_extents(Atspi.CoordType.WINDOW), ok.get_component_iface().get_extents(Atspi.CoordType.SCREEN)
+    dump = bounds_of('Dialog OK')
+    assert (scr.x, scr.y, scr.x + scr.width, scr.y + scr.height) == dump, (scr.x, scr.y, scr.width, scr.height, dump)
+    assert scr.x > win.x and scr.y > win.y, 'the dialog window sits at an offset'
+    print('PASS extents: dialog button window (%d,%d) screen (%d,%d) = dump bounds %s; window offset (%d,%d)' % (win.x, win.y, scr.x, scr.y, dump, scr.x - win.x, scr.y - win.y), flush=True)
+
+    # 9. screen reader off: the helper ends, the app leaves the bus, the app is told
+    mark = len(seen)
+    screen_reader(False)
+    settle(lambda: application() is None, 20, 'the app stays on the AT-SPI bus')
+    assert logged('manager state change enabled=false isEnabled=false', 10, mark)
+    helpers = instance.mine('[a]tspi.py')
+    assert not helpers, helpers
+    print('PASS auto-stop: ScreenReaderEnabled off -> helper ended, app off the bus, AccessibilityManager disabled', flush=True)
     assert app.poll() is None, 'the app ended'
-    print('PASS screen reader: AT-SPI application, frame, labels, button (role, extents, Action click), text field (focused state, Text, text-changed event)', flush=True)
+    print('PASS screen reader (AT-SPI): auto start/stop, roles, relations, focus, Text, EditableText, Value, ScrollTo, extents, AccessibilityManager', flush=True)
 finally:
-    if helper:
-        os.killpg(helper.pid, signal.SIGTERM)
-        helper.wait()
     subprocess.run(['bin/apklayer', 'stop', PKG], env=ENV, capture_output=True)
     instance.stop()
     if app.poll() is None: os.killpg(app.pid, signal.SIGKILL)
