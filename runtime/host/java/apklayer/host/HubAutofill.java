@@ -57,7 +57,10 @@ final class HubAutofill {
     }
 
     /** The service component the setting names (a package: its first autofill service), null when it is not installed or not one. */
-    ComponentName resolve(String setting) {
+    ComponentName resolve(String setting) { return resolve(setting, ACTION, PERMISSION); }
+
+    /** The same for any service interface (the credential provider's, HubCredentials). */
+    ComponentName resolve(String setting, String action, String permission) {
         if (setting == null) return null;
         int slash = setting.indexOf('/');
         String name = slash < 0 ? setting : setting.substring(0, slash);
@@ -66,7 +69,7 @@ final class HubAutofill {
         if (pkg == null) return null;
         ComponentName wanted = slash < 0 ? null : ComponentName.unflattenFromString(setting);
         for (PackageParser.Service service : pkg.services) {
-            if (!PERMISSION.equals(service.info.permission) || service.intents.stream().noneMatch(filter -> filter.hasAction(ACTION))) continue;
+            if (!permission.equals(service.info.permission) || service.intents.stream().noneMatch(filter -> filter.hasAction(action))) continue;
             ComponentName found = new ComponentName(name, service.info.name);
             if (wanted == null || wanted.equals(found)) return found;
         }
@@ -77,15 +80,18 @@ final class HubAutofill {
     /** A bound autofill service; closing unbinds it. */
     final class Link implements AutoCloseable {
         final IAutoFillService autofill;
+        final IBinder binder;
         private final IServiceConnection.Stub connection;
-        Link(ComponentName service) throws Exception {
+        Link(ComponentName service) throws Exception { this(service, ACTION); }
+        Link(ComponentName service, String action) throws Exception {
             CompletableFuture<IBinder> bound = new CompletableFuture<>();
             connection = new IServiceConnection.Stub() {
                 @Override public void connected(ComponentName name, IBinder binder, android.app.IBinderSession session, boolean dead) { if (binder != null) bound.complete(binder); }
             };
-            if (!bindings.bind(HubInputMethods.SYSTEM, new Intent(ACTION).setComponent(service), connection, Context.BIND_AUTO_CREATE | Context.BIND_NOT_VISIBLE, null))
+            if (!bindings.bind(HubInputMethods.SYSTEM, new Intent(action).setComponent(service), connection, Context.BIND_AUTO_CREATE | Context.BIND_NOT_VISIBLE, null))
                 throw new IllegalStateException("cannot bind " + service.flattenToShortString());
-            autofill = IAutoFillService.Stub.asInterface(bound.get(WAIT_S, TimeUnit.SECONDS));
+            binder = bound.get(WAIT_S, TimeUnit.SECONDS);
+            autofill = IAutoFillService.Stub.asInterface(binder);
         }
         @Override public void close() {
             try { bindings.unbind(HubInputMethods.SYSTEM, connection.asBinder()); } catch (RuntimeException unbound) { /* the service's process is gone */ }
@@ -191,13 +197,18 @@ final class HubAutofill {
         Intent fillIn = new Intent();
         if (structure != null) fillIn.putExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE, structure);
         if (clientState != null) fillIn.putExtra(AutofillManager.EXTRA_CLIENT_STATE, clientState);
+        return sendFor(caller, sender.getTarget().asBinder(), fillIn);
+    }
+
+    /** A PendingIntent's activity started for a result with these extras (the credential provider's entries too); the intent it answers with, null when canceled. */
+    Intent sendFor(HubDirectory.Peer caller, IBinder sender, Intent fillIn) throws Exception {
         CompletableFuture<Intent> done = new CompletableFuture<>();
         android.os.ResultReceiver receiver = new android.os.ResultReceiver(null) {
             @Override protected void onReceiveResult(int code, Bundle data) {
                 done.complete(code == android.app.Activity.RESULT_OK && data != null ? data.getParcelable("intent", Intent.class) : null);
             }
         };
-        if (pendingIntents.sendForResult(caller, null, sender.getTarget().asBinder(), fillIn, receiver) < 0) return null;
+        if (pendingIntents.sendForResult(caller, null, sender, fillIn, receiver) < 0) return null;
         try { return done.get(AUTH_S, TimeUnit.SECONDS); }
         catch (java.util.concurrent.TimeoutException late) { return null; }
     }

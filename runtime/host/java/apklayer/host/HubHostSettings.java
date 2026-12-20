@@ -70,6 +70,9 @@ final class HubHostSettings {
     /** The chosen autofill service (`apklayer settings set autofill-service <package>[/<class>]`), null for none. */
     static String autofillService() { String v = overrides().get("autofill-service"); return v == null || v.isEmpty() ? null : v; }
 
+    /** An override by key (autofill-service, credential-provider), null when unset or empty. */
+    static String setting(String key) { String v = overrides().get(key); return v == null || v.isEmpty() ? null : v; }
+
     private static Map<String, String> overrides() {
         Map<String, String> out = new HashMap<>();
         try {

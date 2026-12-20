@@ -856,6 +856,10 @@ run = ["python3 -u tests/vm/gamemode.py"]
 apps = ["hello-autofill-app", "hello-autofill-service"]
 run = ["python3 -u tests/vm/autofill.py"]
 
+[credentials]  # Credential Manager: the chosen provider (HubCredentials) answers a relying-party app through the hub's picker: password and passkey create/get, CallingAppInfo (tests/vm/credentials.py)
+apps = ["hello-credentials-app", "hello-credentials-provider"]
+run = ["python3 -u tests/vm/credentials.py"]
+
 [autofill-keepassdx]  # autofill with a real service: KeePassDX locked (unlock screen through the hub), unlocked and save; skips without the APK and test database (tests/vm/autofill-keepassdx.py)
 apps = ["hello-autofill-app"]
 run = ["python3 -u tests/vm/autofill-keepassdx.py"]

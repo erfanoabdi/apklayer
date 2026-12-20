@@ -53,6 +53,7 @@ final class HubDirectory extends Binder {
     private final HubVpn vpn;
     private final HubInputMethods inputMethods;
     private final HubAutofill autofill;
+    HubAutofill autofill() { return autofill; }
     private final HubBluetooth bluetooth = new HubBluetooth(this);
     private final HubGnss gnss = new HubGnss(this);
     private final HubCallAudio callAudio;
