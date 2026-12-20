@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 
-if sys.argv[1:] == ['sandbox'] and not (shutil.which('newuidmap') and any(l.startswith(os.environ.get('USER', '') + ':') for l in open('/etc/subuid'))):
+if sys.argv[1:] == ['sandbox'] and subprocess.run(['sh', str(Path(__file__).with_name('sandbox-ready.sh'))]).returncode:
     print('SKIP sandbox (needs tools/host-setup/sandbox.sh once)')
     sys.exit(0)
 if not shutil.which('wl-copy'):

@@ -74,8 +74,10 @@ dbus-run-session -- bash -c "python3 $mock > $APKLY_STATE/mock.out 2>&1 & m=\$!;
 said "app: hello.print job through the Print portal" "desktop said 'printed portal'" "$APKLY_STATE/app-portal.out"
 result "app: portal path, PDF in the cups-pdf output" 'pdf-3pages*.pdf' 3
 rm -f $outdir/pdf-3pages*.pdf $outdir/webview*.pdf
-app sandbox APKLAYER_SANDBOX=1 DBUS_SESSION_BUS_ADDRESS=$dead
-said "app (sandboxed route): the CLI's portal helper" "desktop said 'printed lp'" "$APKLY_STATE/app-sandbox.out"
-result "app (sandboxed route): PDF in the cups-pdf output" 'pdf-3pages*.pdf' 3
+if sh tests/vm/sandbox-ready.sh; then
+    app sandbox APKLAYER_SANDBOX=1 DBUS_SESSION_BUS_ADDRESS=$dead
+    said "app (sandboxed route): the CLI's portal helper" "desktop said 'printed lp'" "$APKLY_STATE/app-sandbox.out"
+    result "app (sandboxed route): PDF in the cups-pdf output" 'pdf-3pages*.pdf' 3
+else echo "[print-desktop] SKIP sandboxed route (needs tools/host-setup/sandbox.sh once)"; fi
 rm -f $outdir/PD-*.pdf $outdir/pdf-3pages*.pdf $outdir/webview*.pdf
 exit $status
