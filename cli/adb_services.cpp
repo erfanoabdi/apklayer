@@ -29,7 +29,7 @@ struct Ctx {
     std::string sessions() const { return join(inst.stateDir, "adb-sessions"); }
 };
 
-// shell words: spaces, single and double quotes, backslash (what adb's escape_arg and a user's shell produce)
+// shell words (an unquoted ';' is one of its own): spaces, single and double quotes, backslash (what adb's escape_arg and a user's shell produce)
 Args words(const std::string& text) {
     Args out;
     std::string cur;
@@ -40,7 +40,7 @@ Args words(const std::string& text) {
         if (quote) { if (c == quote) quote = 0; else if (c == '\\' && quote == '"' && i + 1 < text.size()) cur += text[++i]; else cur += c; }
         else if (c == '\'' || c == '"') { quote = c; have = true; }
         else if (c == '\\' && i + 1 < text.size()) { cur += text[++i]; have = true; }
-        else if (c == ' ' || c == '\t' || c == '\n') { if (have) out.push_back(cur); cur.clear(); have = false; }
+        else if (c == ' ' || c == '\t' || c == '\n' || c == ';') { if (have) out.push_back(cur); cur.clear(); have = false; if (c == ';') out.push_back(";"); }  // ';' is a word of its own (the end of a command)
         else { cur += c; have = true; }
     }
     if (have) out.push_back(cur);
@@ -79,7 +79,7 @@ void out(const std::string& text) { fwrite(text.data(), 1, text.size(), stdout);
 int fail(const std::string& what) { out("apklayer adb: not supported: " + what + "\n"); return 127; }
 
 // `apklayer --instance <id> <args>`: the child's stdout is ours (stdout of the stream)
-int cli(const Ctx& c, const Args& args, bool replace = true) {
+int cli(const Ctx& c, const Args& args, bool replace = false) {
     Spawn s;
     s.argv = {c.cli(), "--instance", c.inst.id};
     s.argv.insert(s.argv.end(), args.begin(), args.end());
@@ -307,15 +307,12 @@ int sync(const Ctx& c) {
         } else return 1;
     }
 }
-}  // namespace
-
-int adbService(const Layout& l, const Instance& inst, const std::string& service) {
-    Ctx c{l, inst};
-    if (service == "sync:") return sync(c);
-    Args a = words(service.substr(service.find(':') + 1));
-    if (a.empty()) { out("apklayer adb: an interactive shell is not supported; give a command\n"); return 1; }
+int one(const Ctx& c, Args a) {
+    if (!a.empty() && a[0] == "exec") a.erase(a.begin());  // `export ANDROID_LOG_TAGS=...; exec logcat` is what `adb logcat` sends
+    if (a.empty()) return 0;
     Args rest(a.begin() + 1, a.end());
     const std::string& cmd = a[0];
+    if (cmd == "export" || cmd == "true" || cmd == ":") return 0;
     if (cmd == "getprop") return getprop(c, rest);
     if (cmd == "pm") return package(c, rest);
     if (cmd == "cmd" && !rest.empty() && rest[0] == "package") return package(c, Args(rest.begin() + 1, rest.end()));
@@ -324,7 +321,28 @@ int adbService(const Layout& l, const Instance& inst, const std::string& service
     if (cmd == "screencap") return screencap(c, rest);
     if (cmd == "logcat") return logcat(c);
     if (cmd == "echo") { std::string t; for (const std::string& w : rest) t += (t.empty() ? "" : " ") + w; out(t + "\n"); return 0; }
+    if (cmd == "rm") {  // what `adb install` runs after a push install: files of the mapped directories
+        int status = 0;
+        for (const std::string& p : rest) if (p[0] != '-') { std::string h = hostPath(c, p); struct stat st {}; if (h.empty() || lstat(h.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || unlink(h.c_str()) != 0) status = 1; }
+        return status;
+    }
     return fail(cmd);
+}
+}  // namespace
+
+int adbService(const Layout& l, const Instance& inst, const std::string& service) {
+    Ctx c{l, inst};
+    if (service == "sync:") return sync(c);
+    Args a = words(service.substr(service.find(':') + 1)), segment;
+    if (a.empty()) { out("apklayer adb: an interactive shell is not supported; give a command\n"); return 1; }
+    int status = 0;
+    a.push_back(";");
+    for (const std::string& w : a) {
+        if (w != ";") { segment.push_back(w); continue; }
+        status = one(c, segment);
+        segment.clear();
+    }
+    return status;
 }
 
 }  // namespace apklayer

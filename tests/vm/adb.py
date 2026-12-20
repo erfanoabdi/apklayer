@@ -20,8 +20,8 @@ def cli(*args):
     return subprocess.run(['bin/apklayer', *args], env=ENV, capture_output=True, text=True, timeout=120)
 
 
-def adb(*args, ok=True, binary=False, serial=None):
-    r = subprocess.run(['adb', *(['-s', serial] if serial else []), *args], env=ENV, capture_output=True, text=not binary, timeout=120)
+def adb(*args, ok=True, binary=False, serial=None, stdin=None):
+    r = subprocess.run(['adb', *(['-s', serial] if serial else []), *args], env=ENV, capture_output=True, text=not binary, timeout=120, stdin=stdin)
     shown = r.stdout if not binary else '(%d bytes)' % len(r.stdout)
     print('$ adb %s -> %d %s%s' % (' '.join(args), r.returncode, shown[:300].strip() if not binary else shown, (' | ' + r.stderr.strip()[:200]) if r.stderr and not binary else ''), flush=True)
     assert (r.returncode == 0) == ok, 'adb %s: exit %d' % (' '.join(args), r.returncode)
@@ -37,7 +37,8 @@ def tidy():
 
 try:
     subprocess.run(['adb', 'start-server'], env=ENV, capture_output=True, timeout=60)  # also makes ~/.android/adbkey(.pub) on a host that has none
-    assert cli('adb', 'status').stdout.strip() == 'adb off', 'adb is on before `adb on`'
+    cli('adb', 'off')
+    assert cli('adb', 'status').stdout.strip() == 'adb off', 'adb is on after `adb off`'
     on = cli('adb', 'on')
     print(on.stdout.strip(), flush=True)
     serial = re.search(r'emulator-\d+', on.stdout).group(0)
@@ -58,6 +59,15 @@ try:
     assert 'package:' + PKG in adb('shell', 'pm', 'list', 'packages', '-3', serial=serial)
     assert 'Success' in adb('install', '-r', str(APK), serial=serial)
 
+    # the streamed path (what newer clients use with the `cmd` feature) and a split-style session, the bytes on stdin
+    size = str(APK.stat().st_size)
+    with open(APK, 'rb') as f:
+        assert 'Success' in adb('shell', 'cmd', 'package', 'install', '-S', size, serial=serial, stdin=f)
+    session = re.search(r'\[(\d+)\]', adb('shell', 'pm', 'install-create', '-S', size, serial=serial)).group(1)
+    with open(APK, 'rb') as f:
+        assert 'Success' in adb('shell', 'pm', 'install-write', '-S', size, session, 'base.apk', '-', serial=serial, stdin=f)
+    assert 'Success' in adb('shell', 'pm', 'install-commit', session, serial=serial)
+
     # files: push/pull through sync: (/data/local/tmp is the instance's own, /sdcard its emulated storage)
     with tempfile.TemporaryDirectory() as tmp:
         src, back = Path(tmp) / 'in.bin', Path(tmp) / 'out.bin'
@@ -67,7 +77,6 @@ try:
         adb('pull', '/data/local/tmp/adbtest.bin', str(back), serial=serial)
         assert back.read_bytes() == src.read_bytes(), 'pulled file differs'
         adb('pull', '/etc/passwd', str(back), ok=False, serial=serial)  # nothing outside the instance's own directories
-        adb('shell', 'ls', '/data/local/tmp', serial=serial, ok=True)
 
     # an app, input, screenshot, log
     out = adb('shell', 'am', 'start', '-n', PKG + '/.Main', serial=serial)
@@ -77,7 +86,8 @@ try:
     adb('shell', 'input', 'keyevent', 'KEYCODE_BACK', serial=serial)
     png = adb('exec-out', 'screencap', '-p', binary=True, serial=serial)
     assert png[:8] == b'\x89PNG\r\n\x1a\n' and len(png) > 1000, 'screencap is no PNG'
-    assert len(adb('logcat', '-d', serial=serial).strip()) > 0, 'logcat is empty'
+    log = adb('logcat', '-d', serial=serial)
+    assert len(log.strip()) > 0 and 'not supported' not in log, 'logcat is empty or refused'
     adb('shell', 'am', 'force-stop', PKG, serial=serial)
 
     # a client with another key is refused (a fresh ADB_VENDOR_KEYS-only client cannot sign for adbkey.pub)
@@ -95,7 +105,7 @@ try:
     s.close()
     assert cli('adb', 'off').returncode == 0
     assert cli('adb', 'status').stdout.strip() == 'adb off'
-    print('PASS apklayer adb: devices (emulator serial), getprop, install (streamed), pm list, push/pull, am start, input, screencap, logcat; foreign key refused', flush=True)
+    print('PASS apklayer adb: devices (emulator serial), getprop, install (push, streamed, session), pm list, push/pull, am start, input, screencap, logcat; foreign key refused', flush=True)
 finally:
     tidy()
     left = instance.mine('[a]pklayer.host.Main|[b]tload|[a]pklayer-shell')

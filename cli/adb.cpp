@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -240,6 +241,22 @@ bool running(const Instance& inst) {
     return pid && alive(atoi(pid->c_str()));
 }
 
+// What the Android Emulator does: tell a running adb server where the device is (`host:emulator:<port>`); a server started later scans 5555..5585 itself.
+void registerWithServer(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(atoi(getenvOr("ANDROID_ADB_SERVER_PORT", "5037").c_str()));
+    std::string request = "host:emulator:" + std::to_string(port), line;
+    char hex[8];
+    snprintf(hex, sizeof hex, "%04zx", request.size());
+    timeval tv{2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0 && writeAll(fd, (hex + request).data(), request.size() + 4)) { char answer[4]; readAll(fd, answer, 4); }
+    close(fd);
+}
+
 // The server: forks, the accept loop in the child. Returns the port, 0 when none was free.
 int start(const Layout& l, const Instance& inst) {
     makeDirs(inst.stateDir);
@@ -272,7 +289,9 @@ int start(const Layout& l, const Instance& inst) {
     }
     close(fd);
     writeFile(pidFile(inst), std::to_string(pid) + "\n");
-    return atoi(readFile(portFile(inst)).value_or("0").c_str());
+    int port = atoi(readFile(portFile(inst)).value_or("0").c_str());
+    registerWithServer(port);
+    return port;
 }
 }  // namespace
 
@@ -291,6 +310,7 @@ int adbCommand(const Layout& l, const Instance& inst, const std::vector<std::str
         if (!writeFile(settingFile(inst), "on\n")) die("cannot write " + settingFile(inst));
         int port = running(inst) ? atoi(readFile(portFile(inst)).value_or("0").c_str()) : start(l, inst);
         if (port == 0) die("no free adb port (127.0.0.1:5555..5585, odd)");
+        if (running(inst)) registerWithServer(port);
         if (!exists(join(homeDir(), ".android/adbkey.pub")))
             fprintf(stderr, "apklayer: no ~/.android/adbkey.pub yet: `adb start-server` or `adb keygen ~/.android/adbkey` makes it; no key is accepted before\n");
         printf("apklayer: adb on for instance %s: emulator-%d (127.0.0.1:%d), key ~/.android/adbkey.pub only\n", inst.id.c_str(), port - 1, port);
