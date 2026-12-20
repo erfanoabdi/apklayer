@@ -19,7 +19,7 @@ final class ShellClient {
     /** The title the display HAL gives its window (bridge/hals/graphics display, opened by the composer). */
     private static final byte[] DISPLAY_WINDOW = System.getProperty("apklayer.displaywindow", "apklayer").getBytes(StandardCharsets.UTF_8);
     private static final int INPUT = 101, CLOSE = 103, KEY = 105, SCROLL = 106, TABLET = 117,
-            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
+            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
             LAYOUT = 118, PAD_DEVICE = 119, PAD_EVENT = 120, PAD_RUMBLE = 19, DISPLAY = 112, VSYNC = 113, VSYNC_REQUEST = 7, DECOR_DARK = 13, WINDOW_MODE = 15, NAVBAR = 16, FULLSCREEN = 18;
     private static final int POINTER_CAPTURE = 20, MOUSE = 121;
     private static final int WINDOW_ID = 1;
@@ -28,6 +28,9 @@ final class ShellClient {
     private final ConcurrentLinkedQueue<int[]> input = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Object[]> imeIn = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String> clipboardIn = new ConcurrentLinkedQueue<>();
+    /** A selection with HTML and/or an image (type 130): the text and the paths of the files the shell wrote (empty: absent). */
+    record ClipRich(String text, String htmlPath, String imageMime, String imagePath) {}
+    private final ConcurrentLinkedQueue<ClipRich> clipboardRichIn = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String> layoutIn = new ConcurrentLinkedQueue<>();
     private volatile boolean closed;
     private volatile int refreshMhz;
@@ -80,6 +83,11 @@ final class ShellClient {
         return clipboardIn.poll();
     }
 
+    /** A rich selection from the shell, or null. */
+    ClipRich pollClipboardRich() {
+        return clipboardRichIn.poll();
+    }
+
     /** The language tag of the keyboard layout now in use (the shell's xkb group), or null. */
     String pollLayout() {
         return layoutIn.poll();
@@ -90,6 +98,16 @@ final class ShellClient {
         try {
             byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
             send(CLIPBOARD_SET, buf(utf8.length).put(utf8));
+        } catch (IOException e) {
+            System.out.println("[apklayer] clipboard send failed: " + e);
+        }
+    }
+
+    /** The app copied HTML and/or an image: files in the shell's clip directory (HostClipboard); the shell reads and unlinks them. */
+    void sendClipboardRich(String text, String htmlPath, String imageMime, String imagePath) {
+        try {
+            byte[] t = text.getBytes(StandardCharsets.UTF_8), rest = (htmlPath + "\0" + imageMime + "\0" + imagePath + "\0").getBytes(StandardCharsets.UTF_8);
+            send(CLIPBOARD_SET_RICH, buf(4 + t.length + rest.length).putInt(t.length).put(t).put(rest));
         } catch (IOException e) {
             System.out.println("[apklayer] clipboard send failed: " + e);
         }
@@ -268,6 +286,12 @@ final class ShellClient {
                             split + 1 <= len ? new String(raw, split + 1, len - split - 1, StandardCharsets.UTF_8) : ""});
                 } else if (type == CLIPBOARD) {
                     clipboardIn.add(new String(body.array(), 0, len, StandardCharsets.UTF_8));
+                } else if (type == CLIPBOARD_RICH && len >= 4) {
+                    // {u32 text len} text, html path, image mime, image path (NUL terminated)
+                    byte[] raw = body.array();
+                    int tl = Math.min(body.getInt(0), len - 4);
+                    String[] rest = new String(raw, 4 + tl, len - 4 - tl, StandardCharsets.UTF_8).split("\0", -1);
+                    if (rest.length >= 3) clipboardRichIn.add(new ClipRich(new String(raw, 4, tl, StandardCharsets.UTF_8), rest[0], rest[1], rest[2]));
                 } else if (type == LAYOUT) {
                     layoutIn.add(new String(body.array(), 4, len - 4, StandardCharsets.UTF_8));
                 } else if (type == STATE) {

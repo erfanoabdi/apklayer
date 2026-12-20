@@ -243,6 +243,9 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     case MSG_CLIPBOARD_SET:
         clipboard_set(c, (const char *)p, len);
         break;
+    case MSG_CLIPBOARD_SET_RICH:
+        clipboard_set_rich(c, p, len);
+        break;
     case MSG_FRAME: {
         struct window *w = len >= 24 ? window_find(c, v[0]) : NULL;
         if (w) window_frame(w, v[1], v + 2);

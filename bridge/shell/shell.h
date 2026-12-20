@@ -26,6 +26,9 @@
  *                                   the buffer, num_fds = num_ints = 0 shows it again; released with 114 DMABUF_RELEASE.
  *                  7 VSYNC_REQUEST  {i32 id}: tell me when the compositor shows the next frame of this window
  *                  5 CLIPBOARD_SET  utf8 text: the app copied something; the shell owns the selection
+ *                 60 CLIPBOARD_SET_RICH  {u32 text len} utf8 text, html path "\0" image mime "\0" image path "\0" (empty strings when absent): a copy with
+ *                                   HTML and/or an image. The bodies travel as files in $XDG_RUNTIME_DIR (or /tmp)/apklayer-clip-<uid>/ (0700), which
+ *                                   the shell reads and unlinks; a path outside that directory is refused (clipboard_rich.c)
  *                 11 TEST_INPUT     {i32 kind, a, b, c} utf8 window "\0" utf8 text: test input into a window (testinput.c, only with
  *                                   APKLAYER_TEST_INPUT=1); answered with 115 TEST_DONE {i32 result}
  *   shell -> app 101 INPUT          {i32 id, i32 type, i32 a, i32 b}
@@ -41,7 +44,9 @@
  *                                    i32 tilt x deg*100, i32 tilt y deg*100, i32 rotation deg*100, i32 slider*10000}  (tablet.c)
  *                111 TOUCH          {i32 id, i32 action(0 down,1 up,2 move,3 cancel), i32 finger, i32 x, i32 y}  (pixels)
  *                110 IME            {i32 id, i32 delete_before, i32 delete_after} utf8 commit "\0" utf8 preedit
- *                109 CLIPBOARD      utf8 text: the system selection changed (text only, < 60 KB)
+ *                109 CLIPBOARD      utf8 text: the system selection changed (a text-only selection, < 60 KB)
+ *                130 CLIPBOARD_RICH the same for a selection with HTML and/or an image: the body of 60; the shell wrote the files into the
+ *                                   directory above, the app reads and unlinks them (HTML <= 4 MB, image <= 16 MB)
  *                108 STATE          {i32 id, i32 flags}  bit0 = window active (focused), bit1 = minimized
  *                                    (apps pause on !active, stop on minimized, resume on active)
  *                114 DMABUF_RELEASE {i32 id, buf}: the compositor is done with that dmabuf buffer (it may be drawn into again)
@@ -130,6 +135,8 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
+#define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
+#define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define MAX_CLIENTS 32
 #define MAX_WINDOWS 64
@@ -143,6 +150,7 @@ struct client {
     char pkg[128];
     size_t last_clipboard_len;
     char *last_clipboard; /* per receiving JVM; focus changes must not suppress delivery */
+    uint64_t last_rich_sig; /* clip_sig of the last rich clip exchanged with this JVM (echo suppression), 0 after plain text */
     uint8_t rx[65536];
     size_t rx_len;
     int fds[CLIENT_MAX_FDS];   /* fds received with SCM_RIGHTS, consumed in order by the messages that declare them */
@@ -294,6 +302,16 @@ void clipboard_push(struct window *w);  /* clipboard.c */
 #define CLIPBOARD_FDS 9 /* one incoming transfer, up to eight outgoing readers */
 void clipboard_set(struct client *c, const char *text, size_t len);
 void clipboard_client_drop(struct client *c);
+/* clipboard_rich.c: files of rich clips, signatures, the app's rich copy */
+#define CLIP_HTML_MAX (4u << 20)
+#define CLIP_IMAGE_MAX (16u << 20)
+#define CLIP_FNV_INIT 14695981039346656037ULL
+uint64_t clip_fnv(uint64_t h, const void *p, size_t n);
+uint64_t clip_sig(const uint64_t h[3], const size_t n[3]);  /* of text, html, image: each a clip_fnv over its bytes and its length */
+int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file in the clip directory: fd, its path in `path`; -1 */
+void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
+/* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
+void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */
