@@ -1,7 +1,6 @@
 # Autofill and Credential Manager
 
-Password managers with an autofill service (KeePassDX, Bitwarden, Proton Pass) fill other apps' sign-in forms. Stage A (autofill) works; stage B
-(Credential Manager, passkeys) is planned below and not started.
+Password managers with an autofill service (KeePassDX, Bitwarden, Proton Pass) fill other apps' sign-in forms. Stage A (autofill) and stage B (Credential Manager, passkeys) work.
 
 ## Stage A: autofill (done)
 
@@ -28,36 +27,19 @@ Robolectric `ShadowAutofillManager`).
 Test: group `autofill` (`tests/vm/autofill.py`; apps `hello-autofill-app` and `hello-autofill-service`): the form's username field asks, the test clicks
 "bob" and "Fill" in the hub's picker, the form holds bob/hunter2 (also in `apklayer ui dump`); without a service, `isEnabled()` is false and nothing is asked.
 
-### Not done (stage A)
-- `AutofillManager`'s own session protocol (`IAutoFillManager`, `notifyValueChanged`, `requestAutofill`, `commit`/`cancel`, fill-event history): the app asks on focus only, once per focus change.
-- `SaveRequest` (new or changed credentials are not offered to the service), inline suggestions, fill dialogs.
-- Authentication: a response or dataset that needs the service's unlock activity (`FillResponse.getAuthentication`, `Dataset.getAuthentication`: KeePassDX with a locked database) is dropped. Plan: start the `IntentSender` in the service's app with `HubPendingIntents` (`PI_SEND_FOR_RESULT`), read `EXTRA_AUTHENTICATION_RESULT` as the new `FillResponse`/`Dataset`.
-- The picker shows text only, not the service's `RemoteViews` layout (no icons).
-- The manager's Settings page does not list the services yet; the CLI setting is the only way to choose one.
-- Web fields of a WebView: only what the WebView's own autofill structure provides; not tested.
-- KeePassDX, Bitwarden and Proton Pass were not run (not in the local corpus; no downloads were made).
+### Also done in stage A
+Authentication (`FillResponse`/`Dataset` authentication through `HubPendingIntents`), `SaveRequest` with the hub's save dialog, the session protocol (commit, finish, `requestAutofill`), 400-field structures, the Manager's Settings cards (`apklayer services autofill|credential`). Group `autofill`: 13 checks. Group `autofill-keepassdx` (needs the APK and a test database) runs KeePassDX.
 
-## Stage B: Credential Manager and passkeys (plan, not started)
+### Open (parked)
+- KeePassDX with a locked database as autofill service: it reads the `AssistStructure` late and gets a DeadObjectException in `ParcelTransferReader.fetchData` (the sample service's late read works). Credential Manager with KeePassDX locked works.
+- Picker rows are the datasets' text, not their `RemoteViews` layout (no icons).
 
-Goal: `CredentialManager.getCredential` / `createCredential` (and androidx.credentials, which calls the platform one on API 34+) reach the credential providers
-the person enabled, with the same picker outside the app, and the provider learns the real caller.
+## Stage B: Credential Manager and passkeys (done)
 
-1. **Service.** Register `credential` (`android.credentials.ICredentialManager`) as a hub-served system service (the pattern of `HubAccounts`/`HubNfc`: `RealBinder`
-   lookup from `ShadowHostServiceManager.hub`). The app-side `CredentialManager` is the framework's; `isEnabledCredentialProviderService`, `registerCredentialDescription`
-   and `setEnabledProviders` can be thin first.
-2. **Providers.** Installed services for `android.service.credentials.CredentialProviderService` behind `BIND_CREDENTIAL_PROVIDER_SERVICE`; the enabled set is a setting beside
-   `autofill-service` (`apklayer settings set credential-providers pkg[,pkg]`; the manager lists them). Bind each with `HubServiceBindings` as `HubAutofill` does.
-3. **Get.** `ICredentialManager.executeGetCredential(GetCredentialRequest, callback, callingPackage)`: the hub builds a `BeginGetCredentialRequest` for each provider with
-   `CallingAppInfo(package, SigningInfo, origin)` and calls `onBeginGetCredential`. The `BeginGetCredentialResponse` carries entries (`CredentialEntry`, `Action`, `AuthenticationAction`),
-   each with a `PendingIntent` into the provider's own UI.
-4. **Picker.** The entries in `HubInstallDialog.choose` (as stage A's, heading names the app and the verified package). The chosen entry's `PendingIntent` is sent through
-   `HubPendingIntents` with the provider's `ProviderPendingIntentResponse` extras (`android.service.credentials.extra.GET_CREDENTIAL_REQUEST`); the provider's activity
-   (unlock, user verification) ends with `PendingIntentHelper.setGetCredentialResponse`; the hub returns it to the app's `GetCredentialCallback`.
-5. **Create.** The same with `BeginCreateCredentialRequest`, `onBeginCreateCredential`, `CreateEntry` and `PendingIntent`s (passkey registration, password save).
-6. **Verified caller.** `CallingAppInfo` comes from the hub's `HubPackages` (the caller's registered package and the signing certificate of its installed APK), never from the
-   request. Privileged browsers' `origin` needs the provider's allow list (`CredentialManager` privileged apps); first version: none.
-7. **Passkey data.** `CreatePublicKeyCredentialRequest`/`GetPublicKeyCredentialOption` JSON is the provider's to parse; the hub only passes the `Bundle`s.
-8. **Test.** Extend `hello-autofill-service` into a provider with one password and one passkey entry (a fixed key pair, `android.security.keystore`), and a client app
-   calling `androidx.credentials`; group `credentials`, answers by test input as `tests/vm/autofill.py`.
+```sh
+apklayer settings set credential-provider <package>[/<class>]
+```
 
-Not in the first version: autofill-through-credential-manager (`FillResponse.FLAG_CREDENTIAL_MANAGER_RESPONSE`), biometric prompts in the picker, Digital Credentials / wallet.
+`HubCredentials` serves `credential` (`ICredentialManager`) only while a provider is chosen (`HostConfiguration.credentialProvider()`): without one `getSystemService(CredentialManager.class)` stays as before. Get and create call the provider's `onBeginGetCredential` / `onBeginCreateCredential` with a `CallingAppInfo` whose package is the caller's registered one and whose signers come from the installed APK (the hub sets them through `ShadowSigningInfo`). Entries are listed in the hub's picker; the chosen entry's `PendingIntent` runs through `HubPendingIntents`, and its `GetCredentialResponse` / `CreateCredentialResponse` goes back to the app. Not done: origin of privileged browsers, `clearCredentialState` beyond success, prepare-get.
+
+Tests: group `credentials` (`hello-credentials-app`, `hello-credentials-provider`): password create and get, CallingAppInfo certificate, passkey create then sign and verify, canceled picker (USER_CANCELED), no provider. Group `credentials-keepassdx`: KeePassDX locked, unlocked in its own screen, the app gets the entry.
