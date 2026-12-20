@@ -26,7 +26,9 @@ if [ "$cpu" = x86_64 ] && [ -d "$p/x86_64_v3" ] && [ -f "$v3lock" ]; then
     old=$(awk '/^#/ { next } NR == FNR { n = $3; sub(/.*\//, "", n); if ($3 ~ /android-libs\/lib64\//) base[n] = $1; next }
         { n = $3; sub(/.*\//, "", n); if ($5 != "v3-of:" base[n]) print "x86_64_v3: " n " (the baseline changed: build its v3 variant too)" }' "$lock" "$v3lock")
     bad=$(awk '!/^#/ { print $1 "  " $3 }' "$v3lock" | (cd "$p" && LC_ALL=C sha256sum -c --quiet - 2>/dev/null) | sed -n 's/: FAILED.*$//p') || true
-    stale=$(printf '%s\n%s\n%s\n' "$stale" "$old" "$bad" | sed '/^$/d')
+    # a stale v3 variant only warns: baseline runs (APKLAYER_X86_64_V3=0) do not use it, and its rebuild is a separate server job (los24-build-x86v3.sh)
+    v3stale=$(printf '%s\n%s\n' "$old" "$bad" | sed '/^$/d')
+    [ -z "$v3stale" ] || { echo "check-prebuilts: WARNING: the x86_64_v3 set is stale (v3 CPUs would run old code; run with APKLAYER_X86_64_V3=0 or rebuild it, docs/X86_64.md):" >&2; echo "$v3stale" | sed 's/^/  /' >&2; }
 fi
 [ -z "$stale" ] && exit 0
 echo "check-prebuilts: $p is behind $(basename "$lock") (copy these from the prebuilts branch):" >&2
