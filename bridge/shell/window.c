@@ -185,6 +185,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     decoration_create(w);  /* asked before the first commit: its configure comes with the first one */
     snprintf(w->title, sizeof w->title, "%s", title);
     window_set_mode(w, c->window_mode ? c->window_mode - 1 : WM_AUTO);  /* mobile.c: title bar or navigation bar, min size, maximized */
+    if (w->toplevel && (getenv("APKLAYER_GAMEMODE") || getenv("GAMESCOPE_WAYLAND_DISPLAY"))) window_set_fullscreen(w, 1);  /* SteamOS Game Mode (cli/gamemode.cpp): gamescope shows one fullscreen window, no title bar */
     if (w->toplevel) wl_surface_commit(w->surface);  /* no buffer: asks for the first configure, whose size and bounds decide the window's (geometry.c) */
     else wlshell_first_configure(w);
     fprintf(stderr, "[shell] %s: window %d %dx%d \"%s\", %s style\n", c->pkg, id, width, height, title, w->mobile ? "mobile" : "desktop");

@@ -1,3 +1,7 @@
+## 2026-12-20: Steam Deck / SteamOS Game Mode (untested on hardware)
+- `apklayer gamemode <package>` (a fullscreen `run`: cli/gamemode.cpp, main.cpp; the shell asks for fullscreen at window creation when APKLAYER_GAMEMODE or GAMESCOPE_WAYLAND_DISPLAY is set, bridge/shell/window.c), `gamemode` alone (the manager), `gamemode --steam-shortcut <package>` (Steam's Target and Launch Options). docs/GAMEMODE.md, docs/INSTALL.md "SteamOS (Steam Deck)".
+- Test group `gamemode` (tests/vm/gamemode.py): shortcut output; fullscreen with no title bar from the first configure. gamescope (apt, installed and removed again) does not start on the UTM VM (vkCreateComputePipelines fails on llvmpipe), so the gamescope path and the Deck's controller are untested.
+
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
 

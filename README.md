@@ -45,6 +45,8 @@ Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install st
 
 **Windows and input.** One Wayland window per app; mobile style (maximized, Android navigation bar, the phone's density) or desktop style, chosen automatically on phones. Fractional scaling, keyboard layouts and dead keys, Wayland text input and Maliit, mouse with wheel and capture, multi-touch, pen, gamepads (Xbox, DualShock 4, DualSense, Switch Pro; rumble), text clipboard.
 
+**Steam Deck.** `apklayer gamemode <package>` runs an app fullscreen for SteamOS Game Mode (gamescope), `--steam-shortcut` prints Steam's "Add a Non-Steam Game" fields (`docs/GAMEMODE.md`); untested on real hardware.
+
 **Hardware and services.** Camera, sensors, GNSS and vibrator as plugins (`docs/PLUGINS.md`), Bluetooth (BlueZ), USB, NFC (tags and readers, `docs/NFC.md`), VPN (`VpnService` on a real TUN device, `docs/VPN.md`), audio in and out, WebView, notifications, keystore, microG (Google Sign-In, Play license checks, push) or Google's own apps (`apklayer setup --microg|--gapps`). Several instances side by side, each with its own data.
 
 **Apps.** About 60 real apps draw and run (`tests/corpus/results.md`): Thunderbird, Element, Organic Maps, OsmAnd, VLC, mpv, FluffyChat, Telegram, NewPipe, Firefox (Fennec), Jellyfin, WireGuard, Termux and more, plus native and Unity games. Known failures and partial apps are listed in the same file.
