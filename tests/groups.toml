@@ -944,3 +944,9 @@ run = ["tests/vm/print2.sh"]
 optional = true
 silence = 1800
 run = ["python3 -u tests/vm/adb-gradle.py"]
+
+[android-auto]
+# docs/ANDROID-AUTO.md: AARE (Android Auto phone side, GPL-3, fetched by sha256 from data/downloads.json) + its headless desktop head unit over loopback TCP: AAP handshake, video channel, H.264 Surface encoder, head unit key; hello-encsurface: the encoder alone. Needs java and ffmpeg on the VM.
+apps = ["hello-encsurface"]
+alone = true
+run = ["python3 -u tests/vm/android-auto.py"]
