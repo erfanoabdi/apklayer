@@ -571,6 +571,12 @@ apps = ["hello-input"]
 alone = true
 run = ["python3 -u tests/vm/input.py"]
 
+[clipboard-rich]
+# HTML and images both ways between the desktop selection (wl-copy/wl-paste, needs wl-clipboard) and an app's ClipboardManager, as files through the shell
+apps = ["hello-clip"]
+alone = true
+run = ["python3 -u tests/vm/clipboard-rich.py"]
+
 [multi-app]
 apps = ["hello-share-dst", "hello-share-dst2"]
 run = ["python3 -u tests/vm/multi-app.py"]

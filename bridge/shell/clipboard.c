@@ -1,5 +1,8 @@
-/* Clipboard: the Wayland selection (wl_data_device) <-> the app's ClipboardManager (text only). */
+/* Clipboard: the Wayland selection (wl_data_device) <-> the app's ClipboardManager: text, HTML and one image. Text alone keeps the old messages
+ * (MSG_CLIPBOARD 109 / MSG_CLIPBOARD_SET 5, < 60 KB inline); a selection with HTML or an image moves as ONE MSG_CLIPBOARD_RICH 130 /
+ * MSG_CLIPBOARD_SET_RICH 60 whose HTML and image bytes are files (clipboard_rich.c). */
 #include "shell.h"
+#include <limits.h>
 
 #define MAX_CLIP 60000 /* fits one shell message */
 
@@ -9,19 +12,39 @@ uint32_t last_input_serial;     /* serial of the last key/button event, needed f
 static struct wl_data_device *data_dev;
 static struct wl_data_offer *cur_offer;      /* current selection of another client, or NULL */
 static struct wl_data_source *our_source;    /* our selection (the app copied something) */
-struct source_text { char *text; size_t len; };
-static struct { int fd; struct client *target; int pid; size_t len; char text[MAX_CLIP + 1]; }
-    incoming = { .fd = -1 };
-static struct { int fd; char *text; size_t len, offset; } outgoing[CLIPBOARD_FDS - 1];
+/* what our selection offers; shared by the source and the transfers still writing it (refs), so no copy per paste */
+struct source_clip { int refs; uint64_t sig; char *text, *html, *img; size_t tlen, hlen, ilen; char img_mime[64]; };
+enum { ST_TEXT, ST_HTML, ST_IMAGE, ST_END };
+/* One incoming read at a time, one mime per stage: text (in memory), then HTML and the image (streamed into files of the clip directory). A selection
+ * with only text is the old path: `rich` stays 0 and the stage after the text is the end. */
+static struct {
+    int fd, out, stage, rich, pid;
+    struct client *target;
+    size_t len, got;
+    uint64_t h[3];           /* clip_fnv of text, html, image */
+    size_t n[3];             /* their sizes (html and image: 0 when absent or over the cap) */
+    char html[PATH_MAX], img[PATH_MAX];
+    char text[MAX_CLIP + 1];
+} incoming = { .fd = -1, .out = -1 };
+static void source_unref(struct source_clip *s);
+static struct { int fd; struct source_clip *src; const char *data; size_t len, offset; } outgoing[CLIPBOARD_FDS - 1];
 
-struct offer_info { int text; };             /* user data of every wl_data_offer */
+struct offer_info { int text; char *html, *image; };  /* user data of every wl_data_offer: what it offers (the mime names to ask for) */
 
 static void offer_mime(void *d, struct wl_data_offer *o, const char *mime)
 {
     (void)o;
+    struct offer_info *info = d;
     if (!strcmp(mime, "text/plain;charset=utf-8") || !strcmp(mime, "text/plain")
         || !strcmp(mime, "UTF8_STRING"))
-        ((struct offer_info *)d)->text = 1;
+        info->text = 1;
+    else if (!info->html && !strncmp(mime, "text/html", 9)) info->html = strdup(mime);
+    else if (!strncmp(mime, "image/", 6) && (!info->image || !strcmp(mime, "image/png"))) { free(info->image); info->image = strdup(mime); }  /* png preferred */
+}
+static void offer_free(struct wl_data_offer *o)
+{
+    struct offer_info *info = wl_data_offer_get_user_data(o);
+    if (info) { free(info->html); free(info->image); free(info); }
 }
 /* version 3 offers also say which drag actions they allow and which was chosen: an event without a listener function aborts libwayland (KWin sends source_actions
  * for the clipboard selection too, klipper's: the shell died with the lock screen's unlock) */
@@ -38,9 +61,17 @@ static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_of
 
 /* Selection reads and writes share the main event loop. Blocking here would
  * deadlock when the offered text is owned by another app in this same shell. */
+static void drop_files(void)
+{
+    if (incoming.html[0]) unlink(incoming.html);
+    if (incoming.img[0]) unlink(incoming.img);
+    incoming.html[0] = incoming.img[0] = 0;
+}
+
 static void cancel_read(void) {
-    if (incoming.fd >= 0) close(incoming.fd);
-    incoming.fd = -1;
+    if (incoming.fd >= 0) { close(incoming.fd); drop_files(); }  /* cut short: the files it started are no use */
+    if (incoming.out >= 0) close(incoming.out);
+    incoming.fd = incoming.out = -1;
     incoming.target = NULL;
 }
 
@@ -62,59 +93,151 @@ void clipboard_client_drop(struct client *c)
     c->last_clipboard = NULL;
 }
 
+/* Ask the offer for the first stage from `st` on that it has; 0 when none is left. */
+static int start_stage(int st)
+{
+    struct offer_info *info = cur_offer ? wl_data_offer_get_user_data(cur_offer) : NULL;
+    if (!info) return 0;
+    for (; st < ST_END; st++) {
+        const char *mime = st == ST_TEXT ? (info->text ? "text/plain;charset=utf-8" : NULL) : st == ST_HTML ? info->html : info->image;
+        if (!mime) continue;
+        if (st != ST_TEXT) {
+            char *path = st == ST_HTML ? incoming.html : incoming.img;
+            incoming.out = clip_new_file(st == ST_HTML ? ".html" : ".img", path, PATH_MAX);
+            if (incoming.out < 0) { path[0] = 0; continue; }
+        }
+        int fds[2];
+        if (pipe2(fds, O_CLOEXEC) < 0) continue;
+        fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+        incoming.fd = fds[0];
+        incoming.stage = st;
+        incoming.got = 0;
+        if (st == ST_TEXT) incoming.len = 0;
+        wl_data_offer_receive(cur_offer, mime, fds[1]);
+        close(fds[1]);
+        wl_display_flush(display);
+        return 1;
+    }
+    return 0;
+}
+
 void clipboard_push(struct window *w)
 {
     if (!w || !cur_offer) return;
     struct offer_info *info = wl_data_offer_get_user_data(cur_offer);
-    if (!info || !info->text) return;
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) < 0) return;
-    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    if (!info || !(info->text || info->html || info->image)) return;
     cancel_read();
-    incoming.fd = fds[0];
+    drop_files();  /* the previous selection's files, if the app did not take them */
     incoming.target = W_TARGET(w);
     incoming.pid = incoming.target->pid;
+    incoming.rich = info->html || info->image;
+    for (int i = 0; i < 3; i++) { incoming.h[i] = CLIP_FNV_INIT; incoming.n[i] = 0; }
     incoming.len = 0;
-    wl_data_offer_receive(cur_offer, "text/plain;charset=utf-8", fds[1]);
-    close(fds[1]);
-    wl_display_flush(display);
+    if (!start_stage(ST_TEXT)) cancel_read();
 }
 
 void clipboard_pollfds(struct pollfd *p)
 {
     p[0] = (struct pollfd){ .fd = incoming.fd, .events = POLLIN };
     for (int i = 0; i < CLIPBOARD_FDS - 1; i++)
-        p[i + 1] = (struct pollfd){ .fd = outgoing[i].text ? outgoing[i].fd : -1, .events = POLLOUT };
+        p[i + 1] = (struct pollfd){ .fd = outgoing[i].src ? outgoing[i].fd : -1, .events = POLLOUT };
+}
+
+/* the last stage is done: hand the selection to the app */
+static void deliver(void)
+{
+    struct client *c = incoming.target;
+    if (!c || c->fd < 0 || c->pid != incoming.pid) return;
+    if (!incoming.rich) {
+        if (!c->last_clipboard || c->last_clipboard_len != incoming.len || memcmp(c->last_clipboard, incoming.text, incoming.len)) {
+            send_bytes(c, MSG_CLIPBOARD, incoming.text, incoming.len);
+            remember(c, incoming.text, incoming.len);
+            c->last_rich_sig = 0;
+        }
+        return;
+    }
+    uint64_t sig = clip_sig(incoming.h, incoming.n);
+    if (sig == c->last_rich_sig || (!incoming.len && !incoming.n[1] && !incoming.n[2])) return;  /* an echo of the app's own copy, or nothing readable */
+    size_t hl = incoming.n[1] ? strlen(incoming.html) : 0, il = incoming.n[2] ? strlen(incoming.img) : 0;
+    struct offer_info *info = cur_offer ? wl_data_offer_get_user_data(cur_offer) : NULL;
+    const char *mime = incoming.n[2] && info && info->image ? info->image : "";
+    size_t mime_len = strlen(mime), size = 4 + incoming.len + hl + 1 + mime_len + 1 + il + 1;
+    char *body = malloc(size), *at = body;
+    if (!body) return;
+    uint32_t tl = (uint32_t)incoming.len;
+    memcpy(at, &tl, 4); at += 4;
+    memcpy(at, incoming.text, incoming.len); at += incoming.len;
+    memcpy(at, incoming.n[1] ? incoming.html : "", hl + 1); at += hl + 1;
+    memcpy(at, mime, mime_len + 1); at += mime_len + 1;
+    memcpy(at, incoming.n[2] ? incoming.img : "", il + 1);
+    send_bytes(c, MSG_CLIPBOARD_RICH, body, size);
+    free(body);
+    c->last_rich_sig = sig;
+    if (!incoming.n[1]) incoming.html[0] = 0;  /* unlinked at the next push; an empty one was cut by its cap */
+    if (!incoming.n[2]) incoming.img[0] = 0;
+}
+
+/* a stage is over (end of data, its cap, or an error): the next one, or the end */
+static void stage_done(void)
+{
+    close(incoming.fd);
+    incoming.fd = -1;
+    if (incoming.out >= 0) { close(incoming.out); incoming.out = -1; }
+    if (incoming.stage == ST_TEXT) {
+        incoming.text[incoming.len] = 0;
+        incoming.h[0] = clip_fnv(CLIP_FNV_INIT, incoming.text, incoming.len);
+        incoming.n[0] = incoming.len;
+    }
+    if (start_stage(incoming.stage + 1)) return;
+    deliver();
+    cancel_read();  /* fd is -1: the files stay for the app (or the next push) */
+}
+
+static void stage_cap(void)  /* an HTML or image over its cap: left out */
+{
+    char *path = incoming.stage == ST_HTML ? incoming.html : incoming.img;
+    unlink(path);
+    path[0] = 0;
+    incoming.n[incoming.stage] = 0;
+    incoming.h[incoming.stage] = CLIP_FNV_INIT;
 }
 
 void clipboard_dispatch(struct pollfd *p)
 {
     if (incoming.fd >= 0 && p[0].fd == incoming.fd && p[0].revents) {
-        ssize_t n = read(incoming.fd, incoming.text + incoming.len,
-                         incoming.len < MAX_CLIP ? MAX_CLIP - incoming.len : 0);
-        if (n > 0) incoming.len += (size_t)n;
-        if (n == 0 || incoming.len == MAX_CLIP) {
-            struct client *c = incoming.target;
-            incoming.text[incoming.len] = 0;
-            if (c && c->fd >= 0 && c->pid == incoming.pid &&
-                (!c->last_clipboard || c->last_clipboard_len != incoming.len ||
-                 memcmp(c->last_clipboard, incoming.text, incoming.len))) {
-                send_bytes(c, MSG_CLIPBOARD, incoming.text, incoming.len);
-                remember(c, incoming.text, incoming.len);
-            }
-            cancel_read();
-        } else if (n < 0 && errno != EAGAIN && errno != EINTR) cancel_read();
+        if (incoming.stage == ST_TEXT) {
+            ssize_t n = read(incoming.fd, incoming.text + incoming.len,
+                             incoming.len < MAX_CLIP ? MAX_CLIP - incoming.len : 0);
+            if (n > 0) incoming.len += (size_t)n;
+            if (n == 0 || incoming.len == MAX_CLIP) stage_done();
+            else if (n < 0 && errno != EAGAIN && errno != EINTR) cancel_read();
+        } else {
+            char buf[65536];
+            size_t cap = incoming.stage == ST_HTML ? CLIP_HTML_MAX : CLIP_IMAGE_MAX;
+            ssize_t n = read(incoming.fd, buf, sizeof buf);
+            if (n > 0) {
+                int s = incoming.stage;
+                incoming.got += (size_t)n;
+                incoming.h[s] = clip_fnv(incoming.h[s], buf, (size_t)n);
+                if (incoming.got > cap) { stage_cap(); stage_done(); }  /* shortcut: a clip over the cap is dropped, not truncated */
+                else if (write(incoming.out, buf, (size_t)n) != n) { stage_cap(); stage_done(); }  /* a local file: a short write is a full disk */
+            } else if (n == 0) {
+                if (!incoming.got) stage_cap();  /* the owner offered the type but gave nothing */
+                else incoming.n[incoming.stage] = incoming.got;
+                stage_done();
+            } else if (errno != EAGAIN && errno != EINTR) cancel_read();
+        }
     }
     for (int i = 0; i < CLIPBOARD_FDS - 1; i++) {
-        if (!outgoing[i].text || p[i + 1].fd != outgoing[i].fd || !p[i + 1].revents) continue;
-        ssize_t n = write(outgoing[i].fd, outgoing[i].text + outgoing[i].offset,
+        if (!outgoing[i].src || p[i + 1].fd != outgoing[i].fd || !p[i + 1].revents) continue;
+        ssize_t n = write(outgoing[i].fd, outgoing[i].data + outgoing[i].offset,
                           outgoing[i].len - outgoing[i].offset);
         if (n > 0) outgoing[i].offset += (size_t)n;
         if (outgoing[i].offset == outgoing[i].len ||
             (n < 0 && errno != EAGAIN && errno != EINTR)) {
             close(outgoing[i].fd);
-            free(outgoing[i].text);
-            outgoing[i].text = NULL;
+            source_unref(outgoing[i].src);
+            outgoing[i].src = NULL;
         }
     }
 }
@@ -125,7 +248,7 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     if (o == cur_offer) return;
     cancel_read();
     if (cur_offer) {
-        free(wl_data_offer_get_user_data(cur_offer));
+        offer_free(cur_offer);
         wl_data_offer_destroy(cur_offer);
     }
     cur_offer = o;
@@ -146,17 +269,29 @@ static const struct wl_data_device_listener dd_listener = {
 
 /* ---- our own selection ---- */
 
+static void source_unref(struct source_clip *s)
+{
+    if (--s->refs > 0) return;
+    free(s->text); free(s->html); free(s->img);
+    free(s);
+}
+
 static void src_target(void *d, struct wl_data_source *s, const char *m) { (void)d; (void)s; (void)m; }
 static void src_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
-    (void)s; (void)mime;
-    struct source_text *text = d;
-    for (int i = 0; i < CLIPBOARD_FDS - 1; i++) {
-        if (outgoing[i].text) continue;
-        outgoing[i].text = malloc(text->len);
-        if (!outgoing[i].text) { close(fd); return; }
-        memcpy(outgoing[i].text, text->text, text->len);
-        outgoing[i].len = text->len;
+    (void)s;
+    struct source_clip *src = d;
+    const char *data = NULL;
+    size_t len = 0;
+    if (!strncmp(mime, "text/plain", 10) || !strcmp(mime, "UTF8_STRING")) { data = src->text; len = src->tlen; }
+    else if (!strcmp(mime, "text/html")) { data = src->html; len = src->hlen; }
+    else if (src->img && !strcmp(mime, src->img_mime)) { data = src->img; len = src->ilen; }
+    for (int i = 0; data && len && i < CLIPBOARD_FDS - 1; i++) {
+        if (outgoing[i].src) continue;
+        src->refs++;
+        outgoing[i].src = src;
+        outgoing[i].data = data;
+        outgoing[i].len = len;
         outgoing[i].offset = 0;
         outgoing[i].fd = fd;
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -166,9 +301,7 @@ static void src_send(void *d, struct wl_data_source *s, const char *mime, int32_
 }
 static void source_destroy(struct wl_data_source *s)
 {
-    struct source_text *text = wl_data_source_get_user_data(s);
-    free(text->text);
-    free(text);
+    source_unref(wl_data_source_get_user_data(s));
     wl_data_source_destroy(s);
 }
 static void src_cancelled(void *d, struct wl_data_source *s)
@@ -184,29 +317,42 @@ static const struct wl_data_source_listener src_listener = {
     .target = src_target, .send = src_send, .cancelled = src_cancelled,
     .dnd_drop_performed = src_dnd_drop, .dnd_finished = src_dnd_finished, .action = src_action };
 
-/* The app copied text: become the selection owner. */
+/* The app copied something: become the selection owner. Takes the buffers. */
+void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime)
+{
+    uint64_t h[3] = { clip_fnv(CLIP_FNV_INIT, text, tlen), html ? clip_fnv(CLIP_FNV_INIT, html, hlen) : CLIP_FNV_INIT, img ? clip_fnv(CLIP_FNV_INIT, img, ilen) : CLIP_FNV_INIT };
+    size_t n[3] = { tlen, html ? hlen : 0, img ? ilen : 0 };
+    uint64_t sig = clip_sig(h, n);
+    struct source_clip *old = our_source ? wl_data_source_get_user_data(our_source) : NULL;
+    struct source_clip *src = (data_dev && data_mgr && (tlen || html || img)) ? calloc(1, sizeof *src) : NULL;
+    if (html || img) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
+    else { c->last_rich_sig = 0; if (tlen) remember(c, text, tlen); }
+    if (!src || (old && old->sig == sig)) { free(src); free(text); free(html); free(img); return; }
+    src->refs = 1; src->sig = sig;
+    src->text = text; src->tlen = tlen; src->html = html; src->hlen = html ? hlen : 0; src->img = img; src->ilen = img ? ilen : 0;
+    if (img) snprintf(src->img_mime, sizeof src->img_mime, "%s", img_mime);
+    struct wl_data_source *s = wl_data_device_manager_create_data_source(data_mgr);
+    wl_data_source_add_listener(s, &src_listener, src);
+    if (tlen) {
+        wl_data_source_offer(s, "text/plain;charset=utf-8");
+        wl_data_source_offer(s, "text/plain");
+        wl_data_source_offer(s, "UTF8_STRING");
+    }
+    if (html) wl_data_source_offer(s, "text/html");
+    if (img) wl_data_source_offer(s, src->img_mime);
+    wl_data_device_set_selection(data_dev, s, last_input_serial);
+    if (our_source) source_destroy(our_source);
+    our_source = s;
+    if (debug_input) fprintf(stderr, "[shell] clipboard set from app (%zu bytes text, %zu html, %zu image)\n", tlen, src->hlen, src->ilen);
+}
+
 void clipboard_set(struct client *c, const char *text, size_t len)
 {
-    if (!data_dev || !data_mgr || len == 0) return;
-    remember(c, text, len); /* suppress an echo to the source JVM only */
-    struct source_text *old = our_source ? wl_data_source_get_user_data(our_source) : NULL;
-    if (old && old->len == len && !memcmp(old->text, text, len)) return;
-    struct source_text *snapshot = calloc(1, sizeof *snapshot);
-    if (!snapshot) return;
-    snapshot->text = malloc(len + 1);
-    if (!snapshot->text) { free(snapshot); return; }
-    memcpy(snapshot->text, text, len);
-    snapshot->text[len] = 0;
-    snapshot->len = len;
-    struct wl_data_source *src = wl_data_device_manager_create_data_source(data_mgr);
-    wl_data_source_add_listener(src, &src_listener, snapshot);
-    wl_data_source_offer(src, "text/plain;charset=utf-8");
-    wl_data_source_offer(src, "text/plain");
-    wl_data_source_offer(src, "UTF8_STRING");
-    wl_data_device_set_selection(data_dev, src, last_input_serial);
-    if (our_source) source_destroy(our_source);
-    our_source = src;
-    if (debug_input) fprintf(stderr, "[shell] clipboard set from app (%zu bytes)\n", len);
+    char *copy = len ? malloc(len + 1) : NULL;
+    if (!copy) return;
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    clipboard_publish(c, copy, len, NULL, 0, NULL, 0, NULL);
 }
 
 /* Called once the seat and the data-device manager are bound. */

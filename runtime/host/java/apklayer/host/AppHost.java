@@ -211,6 +211,7 @@ public final class AppHost implements Runnable {
         if (shell != null) org.robolectric.shadows.NavigationBarInset.onSystemUiVisibility(AppHost::layoutNow);  // the shell makes the window fullscreen
         if (shell != null && HostConfiguration.night() != null) shell.sendDecorDark(HostConfiguration.night());
         text.shell = shell;
+        text.clipboard.shell = shell;
         text.followShowRequests();
         app.getSystemService(android.content.ClipboardManager.class).addPrimaryClipChangedListener(text::onAppClipboardChanged);
         HostKeyStore.install();
@@ -351,6 +352,7 @@ public final class AppHost implements Runnable {
         for (Object[] ime; shell != null && (ime = shell.pollIme()) != null; took = true) text.ime((int) ime[0], (int) ime[1], (String) ime[2], (String) ime[3]);
         for (String tag; shell != null && (tag = shell.pollLayout()) != null; took = true) HostInputMethods.layout(tag);
         for (String clip; shell != null && (clip = shell.pollClipboard()) != null; took = true) text.clipboardIn(clip);
+        for (ShellClient.ClipRich rich; shell != null && (rich = shell.pollClipboardRich()) != null; took = true) text.clipboard.in(rich);
         for (; !script.isEmpty() && script.firstKey() <= elapsed; took = true) scriptRunner.runStep(script.pollFirstEntry().getValue());
 
         long nextTask = looper.getNextScheduledTaskTime().toMillis();

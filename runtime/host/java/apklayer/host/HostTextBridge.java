@@ -11,6 +11,7 @@ import org.robolectric.util.ReflectionHelpers;
 /** Text input and clipboard between the app and the shell: the IME on and off for the focused field, composing text, the system selection. */
 final class HostTextBridge {
     ShellClient shell;
+    final HostClipboard clipboard = new HostClipboard();  // HTML and images; the text path below
     private View imeField;             // the focused field the shell's input method serves (null: none)
     private String surrounding = "";   // its cursor, anchor and text as last sent (followSurrounding)
     private String lastClipboard = ""; // last text exchanged with the shell, to avoid echo loops
@@ -187,8 +188,9 @@ final class HostTextBridge {
         android.content.ClipboardManager cm =
                 RuntimeEnvironment.getApplication().getSystemService(android.content.ClipboardManager.class);
         android.content.ClipData clip = cm.getPrimaryClip();
-        if (clip == null || clip.getItemCount() == 0) return;
-        CharSequence text = clip.getItemAt(0).coerceToText(RuntimeEnvironment.getApplication());
+        if (clip == null || clip.getItemCount() == 0 || HostClipboard.SYSTEM.equals(clip.getDescription().getLabel())) return;
+        if (clipboard.out(clip)) return;
+        CharSequence text = clip.getItemAt(0).getText();  // not coerceToText: an item with only a Uri would send its content:// string
         if (text == null || text.length() == 0 || text.toString().equals(lastClipboard)) return;
         lastClipboard = text.toString();
         System.out.println("[apklayer] clipboard to the system (" + text.length() + " chars)");
