@@ -38,6 +38,7 @@ Install on an immutable SteamOS: docs/INSTALL.md, "SteamOS (Steam Deck)".
   template); `docs/GAMEPAD.md`'s Xbox 360 layout then gives buttons, sticks, triggers and D-pad, and rumble when the node takes force feedback.
   The raw Deck controller (28de:1205, Steam Controller 28de:1102/1142) is hidden from the apps while a virtual pad (045e:028e, 28de:11ff) is
   present and offered again when it goes (bridge/shell/gamepad.c; `tests/run gamepad` with uinput pads of both identities).
+- Key mapping on the pad alone (no keyboard): `docs/KEYMAP.md` "Gamepad profiles" (templates, `auto on`, pad editor Back+Start); a mapping starts on in game mode.
 - Back buttons, trackpads, gyro: not read raw. Bind them in the shortcut's Steam Input layout to pad buttons or keys (back buttons to
   A/B/X/Y or shoulder buttons, a trackpad to a stick, mouse or D-pad); the app then sees those as the virtual pad's.
 - Touchscreen: `wl_touch` through gamescope, as on any compositor (`bridge/shell/touch.c`).

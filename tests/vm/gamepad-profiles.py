@@ -49,6 +49,14 @@ def entries():
     return out
 
 
+def until(cond):
+    """The mapping file after the shell handled the pad's events (they come on another path than the CLI's: the file is read again a few times)."""
+    for _ in range(20):
+        e = entries()
+        if cond(e): return e
+    raise AssertionError(conf('list'))
+
+
 def tap_at(n, what, want):
     near(last(app.expect('DOWN', n)), want, what)
     app.expect('ACTION_UP', app.at)
@@ -87,7 +95,7 @@ try:
     cli('clear')
     cli('template', 'fps')
     helper = subprocess.Popen(['sudo', '-n', 'python3', 'tests/lib/uinput_pad.py', DIR], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    pad('create Deck_Test_Pad 045e 028e')
+    pad('create Deck_Test_Pad 045e 028e 0 paddles')
     assert b'created' in helper.stdout.readline(), 'no pad'
     start_app()
     n = len(app.seen)
@@ -96,6 +104,7 @@ try:
     pad('abs 16 0', 'sync', 'abs 17 -1', 'sync')
     tap_at(app.at, 'dpad up', (0.45, 0.08))
     pad('abs 17 0', 'sync')
+    settled = len(app.seen)  # a first, empty report of a new pad reaches the app as one joystick move: nothing mapped may follow it
     n = len(app.seen)
     press(P1)  # the paddle L4
     tap_at(n, 'paddle p1', (0.92, 0.80))
@@ -113,7 +122,7 @@ try:
     near(last(app.expect('DOWN', n)), (0.72, 0.45), 'camera finger')
     pad('abs 3 0', 'sync')
     app.expect('ACTION_UP', n)
-    assert not [l for l in app.seen if 'generic' in l], 'a mapped axis reached the app'
+    assert not [l for l in app.seen[settled:] if 'generic' in l], 'a mapped axis reached the app'
     print('PASS fps template live: it starts on by itself (auto on), D-pad directions, a back paddle and the triggers are taps and a hold, the stick the camera', flush=True)
 
     # 3. the platformer template: the D-pad is the joystick finger
@@ -140,8 +149,8 @@ try:
     print('CAPTURED ' + str(overlay_png), flush=True)
 
     def white_x():
-        im = Image.open(overlay_png).convert('RGB')
-        xs = [x for x in range(im.width) for y in range(30, im.height) if im.getpixel((x, y)) == (255, 255, 255)]
+        im = Image.open(overlay_png).convert('RGBA')
+        xs = [x for x in range(im.width) for y in range(30, im.height) if min(im.getpixel((x, y))) > 200]  # opaque white: the cursor's cross
         assert xs, 'no cursor in the overlay'
         return sum(xs) / len(xs) / im.width
     x0 = white_x()
@@ -149,22 +158,22 @@ try:
     for _ in range(3): hat(16, 1)
     pad('key %d 1' % A_, 'sync', 'key %d 0' % A_, 'sync')
     press(X_)  # the placed control gets the key X
-    e = entries()
+    e = until(lambda e: 'tap pad-x' in e)
     x1, y1 = e['tap pad-x'][:2]
     assert x1 > 0.5 and abs(y1 - 0.5) < 0.02, e
     aw = 24 / (x1 - 0.5)  # the area's width in the editor's pixels (3 steps of 8)
     for _ in range(4): hat(17, 1)  # 32 px down: clear of the first mark
     pad('key %d 1' % A_, 'sync', 'key %d 0' % A_, 'sync')
     press(B_)
-    e = entries()
+    e = until(lambda e: 'tap pad-b' in e)
     assert 'tap pad-b' in e and e['tap pad-b'][1] > y1, e
     press(Y_)  # delete the mark under the cursor
-    assert 'tap pad-b' not in entries() and 'tap pad-x' in entries(), entries()
+    until(lambda e: 'tap pad-b' not in e and 'tap pad-x' in e)
     for _ in range(4): hat(17, -1)  # back on the X mark: hold A, push the D-pad twice, let go: dragged 16 px
     pad('key %d 1' % A_, 'sync')
     for _ in range(2): hat(16, 1)
     pad('key %d 0' % A_, 'sync')
-    x2 = entries()['tap pad-x'][0]
+    x2 = until(lambda e: abs(e['tap pad-x'][0] - x1) > 0.005)['tap pad-x'][0]
     assert abs((x2 - x1) - 16 / aw) < 0.01, (x1, x2, aw)
     instance.inject(PKG, 'overlay:%s' % overlay_png)
     assert white_x() > x0 + 0.02, 'the cursor did not move'

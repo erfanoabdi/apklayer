@@ -389,7 +389,7 @@ int keymap_key(struct window *w, int code, int down)
         return 1;
     }
     int ctrl = kb_android_meta() & 0x1000;
-    if ((code == KM_START && pad_back) || (k->edit && code == KM_START)) { km_set_edit(k, !k->edit); eaten[code] = 1; return 1; }
+    if ((code == KM_START && pad_back) || (k->edit && code == KM_START)) { km_set_edit(k, !k->edit); k->pad = k->edit; km_redraw(k); eaten[code] = 1; return 1; }
     if (code == k->toggle && (ctrl || k->n > 0 || k->on || k->edit)) {  /* a window without a mapping keeps its F8 */
         if (ctrl) km_set_edit(k, !k->edit);
         else { int on = !k->on && !k->edit; km_set_edit(k, 0); k->on = on; sync_lock(k, 1); if (debug_input) fprintf(stderr, "[shell] keymap %s\n", on ? "on" : "off"); }
