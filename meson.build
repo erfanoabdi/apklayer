@@ -91,6 +91,7 @@ subdir('bridge/hals/camera')
 subdir('bridge/hals/sensors')
 subdir('bridge/hals/gnss')
 subdir('bridge/hals/vibrator')
+subdir('bridge/aoa')
 # the hardware plugin API for out-of-tree plugins (docs/PLUGINS.md; the apklayer-dev package): its headers and apklayer-plugin.pc
 install_headers('bridge/hals/include/apklayer/plugin.h', 'bridge/hals/sensors/include/apklayer/sensors.h', 'bridge/hals/gnss/include/apklayer/gnss.h',
   'bridge/hals/vibrator/include/apklayer/vibrator.h', 'bridge/hals/camera/include/apklayer/camera.h', subdir: 'apklayer')
