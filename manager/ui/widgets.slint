@@ -8,6 +8,7 @@ export component Row {
     in property <image> icon;        // tinted symbol
     in property <image> picture;     // full-colour image
     in property <bool> selected;
+    in property <bool> focused;      // the controller's highlight
     in property <bool> clickable: true;
     callback clicked();
 
@@ -19,6 +20,8 @@ export component Row {
     Rectangle {
         background: root.selected ? MaterialPalette.secondary_container : transparent;
         border-radius: MaterialStyleMetrics.border_radius_28;
+        border-width: root.focused ? 3px : 0px;
+        border-color: MaterialPalette.primary;
     }
     if root.clickable : StateLayerArea {
         color: MaterialPalette.on_surface;

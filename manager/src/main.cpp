@@ -22,6 +22,7 @@
 #include "hardware.h"
 #include "addons.h"
 #include "settings.h"
+#include "padnav.h"
 #ifdef APKLAYER_WLSHELL
 #include "wlshell.h"
 #endif
@@ -268,6 +269,28 @@ public:
     void select(const std::string& pkg) {
         current_ = pkg;
         refreshNow();
+    }
+    // The controller (padnav.cpp): the highlighted row moves, A opens the app's page (then starts it), B leaves the page, X stops the app.
+    void padKey(manager::PadKey key) {
+        auto& b = ui_->global<Backend>();
+        int rows = static_cast<int>(b.get_apps()->row_count()), row = b.get_pad_row(), level = b.get_pad_level();
+        auto pkg = [&] { auto e = row >= 0 && row < rows ? b.get_apps()->row_data(row) : std::nullopt; return e ? std::string(e->package) : std::string(); };
+        using manager::PadKey;
+        if ((key == PadKey::Up || key == PadKey::Down) && level == 0 && rows > 0) {
+            row = std::clamp(row + (key == PadKey::Down ? 1 : -1), 0, rows - 1);
+            b.set_pad_row(row);
+            printf("apklayer-manager: pad row %d %s\n", row, pkg().c_str());
+        } else if (key == PadKey::Select && row >= 0 && !pkg().empty()) {
+            if (level == 0) { b.invoke_select_app(slint::SharedString(pkg())); b.set_pad_level(1); printf("apklayer-manager: pad select %s\n", pkg().c_str()); }
+            else { b.invoke_open_app(slint::SharedString(pkg())); printf("apklayer-manager: pad open %s\n", pkg().c_str()); }
+        } else if (key == PadKey::Back && level == 1) {
+            b.set_pad_level(0);
+            printf("apklayer-manager: pad back\n");
+        } else if (key == PadKey::Stop && level == 1 && !pkg().empty()) {
+            b.invoke_stop_app(slint::SharedString(pkg()));
+            printf("apklayer-manager: pad stop %s\n", pkg().c_str());
+        } else return;
+        fflush(stdout);
     }
 
 private:
@@ -685,6 +708,8 @@ int main(int argc, char** argv) {
         m.setup().check(false);
         if (share) { ui->invoke_show_dialog("install"); m.chooseApk("import"); }
         m.openFiles(files);
+        // Game Mode (gamescope, a Deck without keyboard): the controller drives the list
+        if (getenv("APKLAYER_GAMEMODE") || getenv("GAMESCOPE_WAYLAND_DISPLAY") || getenv("APKLAYER_PADNAV")) manager::startPadNav([&m](manager::PadKey k) { m.padKey(k); });
         ui->run();
         return 0;
     }

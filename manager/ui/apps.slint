@@ -218,7 +218,7 @@ export component AppsPage {
     in property <bool> two-pane;
     in-out property <bool> detail-open;     // compact: the detail covers the list
     callback confirm(kind: string, target: string);
-    property <bool> show-detail: Backend.has-current-app && (root.two-pane || root.detail-open);
+    property <bool> show-detail: Backend.has-current-app && (root.two-pane || root.detail-open || Backend.pad-level == 1);
     property <bool> show-list: root.two-pane || !root.show-detail;
     property <bool> show-installed: true;   // the list's filters: user-installed apps, system apps
     property <bool> show-system: true;
@@ -234,7 +234,10 @@ export component AppsPage {
                 MaterialText { text: Backend.load-error != "" ? Backend.load-error : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
                                horizontal-alignment: center; wrap: word-wrap; }
             }
-            ScrollView {
+            list := ScrollView {
+                property <int> pad-row: Backend.pad-row;
+                // the controller's row stays in view: 72 px rows under the filter chips
+                changed pad-row => { self.content_y = -max(0px, 56px + 72px * self.pad-row - self.height / 2); }
                 VerticalLayout {
                     padding: MaterialStyleMetrics.padding_8;
                     padding-bottom: 96px;  // room for the FAB
@@ -246,11 +249,12 @@ export component AppsPage {
                         FilterChip { text: "Installed"; checked <=> root.show-installed; }
                         FilterChip { text: "System"; checked <=> root.show-system; }
                     }
-                    for app in Backend.apps : VerticalLayout {
+                    for app[index] in Backend.apps : VerticalLayout {
                         if app.system ? root.show-system : root.show-installed : Row {
                             text: app.label;
                             supporting-text: app.package + (app.version == "" ? "" : " · " + app.version);
                             picture: app.icon;
+                            focused: Backend.pad-row == index;
                             selected: root.two-pane && Backend.has-current-app && app.package == Backend.current-app.package;
                             clicked => { Backend.select-app(app.package); root.detail-open = true; }
                             if app.system : Tag { text: "System"; }

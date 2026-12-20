@@ -3,6 +3,7 @@
 #include "apps.h"
 
 #include "config.h"
+#include "gamemode.h"
 #include "gpus.h"
 #include "logs.h"
 #include "manage.h"
@@ -217,6 +218,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     trace(early ? "stack loaded" : "stack ready");
     if (getenv("APKLAYER_GAMEMODE")) ne.env["APKLAYER_GAMEMODE"] = "1";  // read by the shell at its start (bridge/shell/window.c)
     if (!ensureShell(l, inst, ne)) return 1;
+    if (mode == RunMode::App && !getenv("GAMESCOPE_WAYLAND_DISPLAY")) shellGameMode(l.shellSocket(), getenv("APKLAYER_GAMEMODE") != nullptr);  // also a shell that started before this launch
     // a process for another android:process is always a new one (the hub starts it only when that process is not running)
     std::string process = getenvOr("APKLAYER_PROCESS", "");
     if (mode == RunMode::App && process.empty() && relaunch(l, inst, ne, package)) return 0;

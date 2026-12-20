@@ -69,6 +69,8 @@ export global Backend {
     in property <string> gles-angle-mode: "auto";
     in property <AppEntry> current-app;   // the app selected with select-app, and its info rows
     in property <bool> has-current-app;
+    in-out property <int> pad-row: -1;     // the controller's highlighted row of the apps list (src/padnav.cpp, Game Mode), -1 none
+    in-out property <int> pad-level;       // 0 the list, 1 the selected app's page
     in property <[InfoEntry]> app-info;
     in property <[PermEntry]> app-permissions;
     in property <string> permissions-note;  // why the list is empty (an install that predates the list)
