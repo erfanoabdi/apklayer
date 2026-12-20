@@ -4,5 +4,8 @@
     "amd64": {"version": "2026-10-01", "url": "https://github.com/erfanoabdi/apklayer/releases/download/gapps-c46a08dc/apklayer-gapps-x86_64.zip", "sha256": "7f14d4fd1f3ba5ecb65642e5f16bba5eb1d895814a67ce8e7cda5cd7a79da221"}
   },
   "microg": {"index": "https://microg.org/fdroid/repo/index-v1.json", "packages": ["com.google.android.gms", "com.android.vending"]},
+  "aare": {"version": "1.6.0", "license": "GPL-3.0, test only, never bundled",
+    "apk": {"url": "https://github.com/prototux/AARE/releases/download/v1.6.0/aare-1.6.0.apk", "sha256": "75d5a6778980bdc34f3545f984396ad9b591cc22909a3e0e22e0cc8e9ec4f281"},
+    "headunit": {"url": "https://github.com/prototux/AARE/releases/download/v1.6.0/aare-headunit-1.6.0.zip", "sha256": "88afb6be720e9dcbfe110b8a33e628b824af7344ee727bfdbe1d1d74b9163a6f"}},
   "fdroid": {"index": "https://f-droid.org/repo/index-v1.json", "packages": ["org.fdroid.fdroid"]}
 }

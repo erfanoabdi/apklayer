@@ -111,6 +111,9 @@ ro.hyphen.data.dir=/system/usr/hyphen-data
 # Use Android's existing gralloc-backed BLOB input and BufferQueue output pools.
 debug.stagefright.c2-poolmask=786432
 media.c2.hal.selection=aidl
+# MediaCodec.createInputSurface() (screen recorders, Android Auto's car screen) takes the Codec2 AIDL store's input surface: without it CCodec has none
+# (no OMX) and dereferenced null (SIGSEGV, docs/ANDROID-AUTO.md).
+debug.stagefright.c2inputsurface=1
 # Android shared-memory queues use the host kernel memfd backend.
 sys.use_memfd=true
 
