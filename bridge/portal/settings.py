@@ -3,7 +3,7 @@
 org.gnome.desktop.interface through it), the system time zone (timedate1) and the session locale. Prints `<key> <value>` lines: every
 known setting, then `ready`, then one line per change (the portal's SettingChanged, timedate1's PropertiesChanged).
 Keys: color-scheme (0 none, 1 dark, 2 light), accent-color (r,g,b in 0..1), contrast (0, 1 high), reduced-motion (0, 1 reduced),
-enable-animations (true|false), text-scaling-factor, clock-format (12h|24h), timezone, locale (the session's LANG), locked-hint (true|false:
+enable-animations (true|false), text-scaling-factor, clock-format (12h|24h), timezone, locale (the session's LANG), screen-reader (true|false: org.a11y.Status ScreenReaderEnabled), locked-hint (true|false:
 logind's LockedHint of the user's graphical session, which the desktop's screen lock sets)."""
 import os
 from gi.repository import Gio, GLib
@@ -72,6 +72,14 @@ try:
                                              None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0])
 except GLib.Error as error:
     print('unavailable login1 ' + error.message, flush=True)
+try:  # a desktop screen reader (Orca) switches the accessibility bus's status on: apps see accessibility enabled (docs/SCREEN-READER.md)
+    A11Y = ('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Status')
+    session.signal_subscribe(A11Y[0], 'org.freedesktop.DBus.Properties', 'PropertiesChanged', A11Y[1], None, Gio.DBusSignalFlags.NONE,
+                             lambda c, s, p, i, n, parameters, d: show('screen-reader', parameters.unpack()[1]['ScreenReaderEnabled']) if 'ScreenReaderEnabled' in parameters.unpack()[1] else None, None)
+    show('screen-reader', session.call_sync(A11Y[0], A11Y[1], 'org.freedesktop.DBus.Properties', 'Get', GLib.Variant('(ss)', (A11Y[2], 'ScreenReaderEnabled')),
+                                            None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0])
+except GLib.Error as error:
+    print('unavailable a11y ' + error.message, flush=True)
 locale = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG')
 if locale:
     show('locale', locale)

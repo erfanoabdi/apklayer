@@ -240,6 +240,11 @@ run = ["APKLAYER_SANDBOX=1 tests/vm/volumes.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/ui.py"]
 
+[a11y]
+# screen reader support: an app's tree on the AT-SPI bus (bridge/portal/atspi.py): application, frame, labels, button + Action click, text field + events
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/a11y.py"]
+
 [ui-webview]
 # `apklayer ui` on a page in the real Chromium WebView: the dump holds web nodes, tap and text reach the page's field
 apps = ["hello-wvprobe"]

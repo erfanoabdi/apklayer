@@ -49,6 +49,8 @@ Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install st
 
 **Apps.** About 60 real apps draw and run (`tests/corpus/results.md`): Thunderbird, Element, Organic Maps, OsmAnd, VLC, mpv, FluffyChat, Telegram, NewPipe, Firefox (Fennec), Jellyfin, WireGuard, Termux and more, plus native and Unity games. Known failures and partial apps are listed in the same file.
 
+**Screen readers.** `python3 bridge/portal/atspi.py <package>` (or `apklayer portal helper atspi.py <package>`) exports a running app's accessibility tree on the desktop's AT-SPI bus, so Orca and other AT-SPI clients read its names, roles, bounds, text fields and click actions (`docs/SCREEN-READER.md`: what is covered).
+
 **Testing and CI.** `apklayer ui` drives an app the way `adb shell uiautomator dump` and `input` do (dump as uiautomator XML, tap, type, swipe, key, wait for text), by selector, with exit codes for scripts; it needs no desktop focus, so several jobs run in parallel instances. `apklayer screenshot` takes the app's own SurfaceFlinger picture. The adb equivalents are in `docs/UI-AUTOMATION.md`. The project's own suite runs each test group in its own instance (`tests/run`, `tests/groups.toml`).
 
 **Not there yet.** Per-app sandbox (opt-in: `APKLAYER_SANDBOX=1`). Google account setup with Google's own apps (microG works). Fingerprint, telephony and DRM. Android multi-window modes, drag and drop, HDR. Vulkan presentation on virtual machines (it needs a real GPU). Some apps still fail; see `tests/corpus/results.md` and `docs/PLAN.md`. Status: `STATUS.md`.
