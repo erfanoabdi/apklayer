@@ -46,21 +46,57 @@ final class HostAutofill {
     static void follow(View editor) {
         if (editor == served) return;
         served = editor;
-        if (editor == null || HostConfiguration.autofillService() == null || !HubClient.connected() || editor.getAutofillType() != View.AUTOFILL_TYPE_TEXT) return;
+        if (editor != null && editor.getAutofillType() == View.AUTOFILL_TYPE_TEXT) ask(editor);
+    }
+
+    /** AutofillManager.requestAutofill: the app asks now, whatever the focus and the earlier answer. */
+    static void request(View view) {
+        served = view;
+        if (view != null) ask(view);
+    }
+
+    /** AutofillManager.commit / cancel / onActivityFinishing: the form's session ends; the hub may offer to save what the person typed. */
+    static void commit(Context context, boolean cancel) {
+        Activity activity = activity(context);
+        if (activity == null || HostConfiguration.autofillService() == null || !HubClient.connected()) return;
+        AssistStructure structure = cancel ? null : structure(activity);
+        if (!cancel && structure == null) return;
+        HubClient.current().autofillCommit(structure);  // at once: the hub's answer does not wait for the person, and the app may end with this activity
+    }
+
+    private static AssistStructure structure(Activity activity) {
+        try {
+            AssistStructure structure = new AssistStructure(activity, true, 0);
+            structure.setActivityComponent(new ComponentName(activity.getPackageName(), activity.getClass().getName()));  // ActivityThread.handleRequestAssistContextExtras sets it
+            return structure;
+        } catch (RuntimeException | LinkageError failure) { System.out.println("[apklayer] autofill: no structure: " + failure); return null; }
+    }
+
+    private static void ask(View editor) {
+        if (HostConfiguration.autofillService() == null || !HubClient.connected()) return;
         Activity activity = activity(editor.getContext());
         if (activity == null) return;
-        AssistStructure structure;
-        AutofillId focused;
-        try {
-            structure = new AssistStructure(activity, true, 0);
-            structure.setActivityComponent(new ComponentName(activity.getPackageName(), activity.getClass().getName()));  // ActivityThread.handleRequestAssistContextExtras sets it
-            focused = editor.getAutofillId();
-        }
-        catch (RuntimeException | LinkageError failure) { System.out.println("[apklayer] autofill: no structure: " + failure); return; }
+        AssistStructure structure = structure(activity);
+        AutofillId focused = editor.getAutofillId();
+        if (structure == null) return;
         calls.execute(() -> {
             List<Object[]> picked = HubClient.current().autofill(structure, focused);
-            if (!picked.isEmpty()) new Handler(Looper.getMainLooper()).post(() -> apply(activity, picked));
+            boolean shown = (Boolean) picked.remove(0)[0];
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (!picked.isEmpty()) apply(activity, picked);
+                event(editor, shown ? AutofillManager.AutofillCallback.EVENT_INPUT_SHOWN : AutofillManager.AutofillCallback.EVENT_INPUT_UNAVAILABLE);
+                if (shown) event(editor, AutofillManager.AutofillCallback.EVENT_INPUT_HIDDEN);  // the picker was a dialog of the hub's: it is gone when the answer is here
+            });
         });
+    }
+
+    /** The app's AutofillCallback (registerCallback) hears what happened to the picker for {@code view}. */
+    private static void event(View view, int event) {
+        try {
+            AutofillManager manager = view.getContext().getSystemService(AutofillManager.class);
+            AutofillManager.AutofillCallback callback = org.robolectric.util.ReflectionHelpers.getField(manager, "mCallback");
+            if (callback != null) callback.onAutofillEvent(view, event);
+        } catch (RuntimeException | LinkageError unreadable) { /* no callback registered */ }
     }
 
     private static void apply(Activity activity, List<Object[]> values) {

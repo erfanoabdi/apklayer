@@ -41,6 +41,9 @@ final class HostConfiguration {
     /** The chosen autofill service (`apklayer settings set autofill-service`), null for none: the fields ask the hub for a fill (HostAutofill). */
     static String autofillService() { return settings.getString("autofillService"); }
 
+    /** The chosen credential provider (`apklayer settings set credential-provider`), null for none: the "credential" service then does not exist for the app (HubCredentials). */
+    static String credentialProvider() { return settings.getString("credentialProvider"); }
+
     /** The hub's settings (HubClient at registration, HubEndpoint on a change), on the main thread: the configuration bits that changed. */
     static int update(Bundle next) {
         try { return apply(next); }

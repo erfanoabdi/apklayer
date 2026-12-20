@@ -22,7 +22,7 @@ import java.util.Map;
  */
 final class HubHostSettings {
     /** The override keys (`apklayer settings set <key> <value>`) and their values. */
-    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>";
+    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>, credential-provider <package>";
     private final Context context;
     private final HubDirectory directory;
     private final Map<String, String> host = new HashMap<>();
@@ -70,6 +70,9 @@ final class HubHostSettings {
     /** The chosen autofill service (`apklayer settings set autofill-service <package>[/<class>]`), null for none. */
     static String autofillService() { String v = overrides().get("autofill-service"); return v == null || v.isEmpty() ? null : v; }
 
+    /** An override by key (autofill-service, credential-provider), null when unset or empty. */
+    static String setting(String key) { String v = overrides().get(key); return v == null || v.isEmpty() ? null : v; }
+
     private static Map<String, String> overrides() {
         Map<String, String> out = new HashMap<>();
         try {
@@ -110,6 +113,7 @@ final class HubHostSettings {
             if (e.getKey().equals("window-mode") || e.getKey().startsWith("window-mode.")) b.putString("windowMode" + e.getKey().substring(11), e.getValue());
         if (o.containsKey("navbar")) b.putString("navbar", o.get("navbar"));
         if (o.containsKey("autofill-service")) b.putString("autofillService", o.get("autofill-service"));
+        if (o.containsKey("credential-provider")) b.putString("credentialProvider", o.get("credential-provider"));
         return b;
     }
 

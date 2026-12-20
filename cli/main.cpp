@@ -57,6 +57,7 @@ int usage() {
           "  gamemode [<package> | --steam-shortcut <package> | --add-to-steam <package>]  SteamOS Game Mode: run fullscreen without a title bar (gamescope forces it anyway); no argument:\n"
           "                         the manager; --steam-shortcut prints Steam's Target and Launch Options, --add-to-steam writes them into shortcuts.vdf (docs/GAMEMODE.md)\n"
           "  list [--tsv]         installed apps (--tsv: package, label, version, dir, uid, running in this instance, system app, in the app drawer, stale)\n"
+          "  services autofill|credential  the installed apps with an autofill service or a credential provider (package<TAB>label; chosen with settings set autofill-service / credential-provider)\n"
           "  launcher show|hide <package>  the app's launcher in the desktop's app drawer (system apps are hidden by default)\n"
           "  info <package>         the app's description, sizes and directories (key<TAB>value)\n"
           "  clear-data <package>   remove the app's files in this instance\n"
@@ -208,6 +209,7 @@ int main(int argc, char** argv) {
     if (cmd == "list") { writeMenu(layout); markSystemApps(layout); }  // installs staged before the menu or the system mark
     if (cmd == "list" && n == 2 && args[1] == "--tsv") { listAppsTsv(layout, inst); return 0; }
     if (cmd == "list") { listApps(layout); return 0; }
+    if (cmd == "services" && n == 2) { listServices(layout, args[1]); return 0; }
     if (cmd == "info" && n == 2) return appInfo(layout, inst, args[1]);
     if (cmd == "logs") return logsCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "report") return reportCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

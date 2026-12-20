@@ -864,6 +864,20 @@ run = ["python3 -u tests/vm/gamemode.py"]
 [autofill]  # autofill: the chosen service (HubAutofill) fills a sign-in form through the hub's picker outside the app (tests/vm/autofill.py)
 apps = ["hello-autofill-app", "hello-autofill-service"]
 run = ["python3 -u tests/vm/autofill.py"]
+
+[credentials]  # Credential Manager: the chosen provider (HubCredentials) answers a relying-party app through the hub's picker: password and passkey create/get, CallingAppInfo (tests/vm/credentials.py)
+apps = ["hello-credentials-app", "hello-credentials-provider"]
+run = ["python3 -u tests/vm/credentials.py"]
+
+[credentials-keepassdx]  # Credential Manager with a real provider: KeePassDX locked, unlocked and picked in its own screen; skips without the APK and test database (tests/vm/credentials-keepassdx.py)
+apps = ["hello-credentials-app"]
+run = ["python3 -u tests/vm/credentials-keepassdx.py"]
+silence = 400
+
+[autofill-keepassdx]  # autofill with a real service: KeePassDX locked (unlock screen through the hub), unlocked and save; skips without the APK and test database (tests/vm/autofill-keepassdx.py)
+apps = ["hello-autofill-app"]
+run = ["python3 -u tests/vm/autofill-keepassdx.py"]
+silence = 400
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input"]

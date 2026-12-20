@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hello.credprovider">
+  <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34"/>
+  <application android:label="credential-provider">
+    <service android:name=".Provider" android:exported="true" android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+      <intent-filter><action android:name="android.service.credentials.CredentialProviderService"/></intent-filter>
+    </service>
+    <activity android:name=".Entry" android:exported="false"/>
+  </application>
+</manifest>

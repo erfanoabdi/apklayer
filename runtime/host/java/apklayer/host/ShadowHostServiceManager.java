@@ -56,6 +56,7 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         if (own != null) return own;
         if (android.content.Context.VPN_MANAGEMENT_SERVICE.equals(name)) return RealBinder.lookup(HubVpn.SERVICE);
         if ("texttospeech".equals(name)) return HostTextToSpeech.binder();  // system engines (docs/TTS.md)
+        if (HubCredentials.SERVICE.equals(name)) return HostConfiguration.credentialProvider() == null ? null : RealBinder.lookup(name);  // published by the hub before READY; only with a chosen provider
         if (HubNfc.SERVICE.equals(name)) return HostNfc.present() ? RealBinder.await(name, 5000) : null;  // the hub publishes it before READY; none on a host without a source
         if (!android.content.Context.ACCOUNT_SERVICE.equals(name)) return null;
         HubClient.attachEarly();  // the accounts service knows its callers by their registration (an app may ask from attachBaseContext)

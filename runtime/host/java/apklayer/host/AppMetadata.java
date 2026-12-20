@@ -40,6 +40,13 @@ final class AppMetadata {
                 .setClassName(app.getPackageName(), resolved.activityInfo.name);
     }
 
+    /** The app's service of this interface (an action behind its bind permission): its class name, "" for none. */
+    private static String service(PackageManager pm, String pkg, String action, String permission) {
+        for (ResolveInfo found : pm.queryIntentServices(new Intent(action).setPackage(pkg), 0))
+            if (permission.equals(found.serviceInfo.permission)) return found.serviceInfo.name;
+        return "";
+    }
+
     /** What a launcher shows: the launcher activity's label (falls back to the app's). */
     static String label(Application app) {
         ResolveInfo resolved = launcher(app);
@@ -69,6 +76,8 @@ final class AppMetadata {
             for (int i = 0; i < opens.size(); i++) info.setProperty("open." + i, opens.get(i));  // the desktop's file associations (cli/filetypes.cpp)
             android.content.pm.ProviderInfo[] providers = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_PROVIDERS).providers;
             info.setProperty("authorities", providers == null ? "" : String.join(";", java.util.Arrays.stream(providers).map(p -> p.authority).filter(java.util.Objects::nonNull).toList()));  // read at launch before the manifest is parsed (AppEnvironment)
+            info.setProperty("autofillService", service(pm, app.getPackageName(), HubAutofill.ACTION, HubAutofill.PERMISSION));  // the manager's lists of services to choose (apklayer services)
+            info.setProperty("credentialProvider", service(pm, app.getPackageName(), HubCredentials.ACTION, HubCredentials.PERMISSION));
             String[] requested = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_PERMISSIONS).requestedPermissions;
             info.setProperty("permissions", requested == null ? "" : String.join(";", requested));  // the manager's permission list (apklayer permissions)
             // <uses-library>: install refuses a required one the build does not know (INSTALL_FAILED_MISSING_SHARED_LIBRARY); the CLI reads "missingLibraries"

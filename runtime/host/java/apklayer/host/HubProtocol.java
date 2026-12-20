@@ -39,6 +39,7 @@ final class HubProtocol {
             CONFIRM_CREDENTIAL = 58,  // {title, description, challenge} -> whether the person confirmed with the login password (HubLockScreen.confirm)
             MICROPHONE_MUTE = 59,  // {on} -> the microphone mute after the request (HubCallAudio: AudioService.setMicrophoneMute and its broadcast)
             BLUETOOTH_PIN = 60;  // {address, name, pairing variant, key} -> the PIN or passkey the person typed for a pairing BlueZ asked about ("yes" to a comparison), null when refused (HubBluetooth.pin)
+    static final int AUTOFILL_COMMIT = 73;  // {AssistStructure of the window as it is now, or null: canceled}: the app's autofill session ended; the service may be offered a SaveRequest (HubAutofillSave)
     static final int AUTOFILL_FILL = 72;  // {AssistStructure, focused AutofillId} -> count, then {AutofillId, AutofillValue} of the dataset the person chose in the hub's picker (HubAutofill)
     static final int BLUETOOTH_ADAPTER = 71;  // {} -> the adapter's last state (bluez.py's adapter event, JSON) from the hub's own BlueZ client (HubBluetooth.adapter): no helper per app for a state read
     static final int MAY_END = 70;  // {status bits, HubTrim} -> whether the caller, an unneeded component host, ends now: nothing needed binds it
