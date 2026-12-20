@@ -202,6 +202,24 @@ final class HubAutofill {
 
     /** A PendingIntent's activity started for a result with these extras (the credential provider's entries too); the intent it answers with, null when canceled. */
     Intent sendFor(HubDirectory.Peer caller, IBinder sender, Intent fillIn) throws Exception {
+        synchronized (this) { pending++; }
+        try { return sendForResult(caller, sender, fillIn); }
+        finally { synchronized (this) { pending--; notifyAll(); } }
+    }
+
+    private int pending;
+
+    /**
+     * Blocks while an unlock activity of a service is pending: the service's host process may hold the structure's transfer binder that its activity reads late
+     * (KeePassDX puts the structure it read into the PendingIntent's intent); Android's one process per package keeps it alive, here the window process
+     * replaces the headless host (HubDirectory.replaceHeadlessHost), which must wait.
+     */
+    synchronized void awaitAuthentications() throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(AUTH_S);
+        for (long left; pending > 0 && (left = end - System.nanoTime()) > 0; ) TimeUnit.NANOSECONDS.timedWait(this, left);
+    }
+
+    private Intent sendForResult(HubDirectory.Peer caller, IBinder sender, Intent fillIn) throws Exception {
         CompletableFuture<Intent> done = new CompletableFuture<>();
         android.os.ResultReceiver receiver = new android.os.ResultReceiver(null) {
             @Override protected void onReceiveResult(int code, Bundle data) {

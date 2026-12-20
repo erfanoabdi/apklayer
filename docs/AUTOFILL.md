@@ -28,10 +28,9 @@ Test: group `autofill` (`tests/vm/autofill.py`; apps `hello-autofill-app` and `h
 "bob" and "Fill" in the hub's picker, the form holds bob/hunter2 (also in `apklayer ui dump`); without a service, `isEnabled()` is false and nothing is asked.
 
 ### Also done in stage A
-Authentication (`FillResponse`/`Dataset` authentication through `HubPendingIntents`), `SaveRequest` with the hub's save dialog, the session protocol (commit, finish, `requestAutofill`), 400-field structures, the Manager's Settings cards (`apklayer services autofill|credential`). Group `autofill`: 13 checks. Group `autofill-keepassdx` (needs the APK and a test database) runs KeePassDX.
+Authentication (`FillResponse`/`Dataset` authentication through `HubPendingIntents`), `SaveRequest` with the hub's save dialog, the session protocol (commit, finish, `requestAutofill`), 400-field structures, the Manager's Settings cards (`apklayer services autofill|credential`). Group `autofill`: 13 checks. Group `autofill-keepassdx` (needs the APK and a test database) runs KeePassDX locked: its service puts the `AssistStructure` it read into the unlock PendingIntent's intent, the transfer binder lives in the service's headless host, and the window process of the unlock activity replaces that host, so the hub ends the host only after the pending unlock answered (`HubAutofill.awaitAuthentications`).
 
 ### Open (parked)
-- KeePassDX with a locked database as autofill service: it reads the `AssistStructure` late and gets a DeadObjectException in `ParcelTransferReader.fetchData` (the sample service's late read works). Credential Manager with KeePassDX locked works.
 - Picker rows are the datasets' text, not their `RemoteViews` layout (no icons).
 
 ## Stage B: Credential Manager and passkeys (done)
