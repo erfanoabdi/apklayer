@@ -88,6 +88,13 @@ run = ["tests/vm/threads.sh"]
 [properties]
 run = ["tests/vm/properties.sh"]
 
+[gapps]
+# `setup --gapps` (the manager's Google Play tile): the five packages installed as system apps, Play Store up 30 s with no crash in it or Play services, its Sign in
+# reaches Google's sign-in page (no account is signed in). Downloads Google's zip on the first run in a data home: minutes, and the apps stay installed there.
+optional = true
+needs = ["com.android.webview"]
+run = ["tests/vm/gapps.sh"]
+
 [install-verify]
 run = ["tests/vm/install-verify.sh"]
 
