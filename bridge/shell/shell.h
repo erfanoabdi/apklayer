@@ -471,5 +471,12 @@ void pointer_send_button(struct window *w, uint32_t button, int pressed, int x, 
 extern const struct wl_pointer_listener ptr_listener;  /* pointer.c */
 extern const struct wl_keyboard_listener kb_listener;  /* keyboard.c */
 extern const struct wl_registry_listener registry_listener;  /* registry.c */
+/* keymap.c: the key mapping of touch-only games (docs/KEYMAP.md). A mapped key, mouse button or gamepad button of the focused window's app becomes
+ * synthetic fingers (MSG_TOUCH with finger ids from 1000) instead of reaching the app; keymap_key/keymap_button return 1 when they took the event.
+ * code: evdev key or button; down 0, 1 or 2 (repeat). keymap_leave: the focus left (fingers lift). */
+int keymap_key(struct window *w, int code, int down);
+int keymap_button(struct window *w, uint32_t button, int pressed, int x, int y);  /* x, y: the pointer on the content (logical) */
+void keymap_leave(void);
+void keymap_window_gone(struct window *w);
 
 #endif

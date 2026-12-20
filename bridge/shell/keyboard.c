@@ -189,7 +189,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfa
     if (debug_input) fprintf(stderr, "[shell] keyboard enter: %s\n", keyboard_focus ? "window" : "?");
 }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
-{ (void)d; (void)k; (void)s; (void)sf; keyboard_focus = NULL; repeat_key = -1; }
+{ (void)d; (void)k; (void)s; (void)sf; keymap_leave(); keyboard_focus = NULL; repeat_key = -1; }
 
 long long now_ms(void)
 {
@@ -237,6 +237,7 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint3
         if (down) window_set_fullscreen(keyboard_focus, !keyboard_focus->want_fullscreen);
         return;
     }
+    if (keymap_key(keyboard_focus, (int)key, down)) return;  /* a mapped key is a finger, not a key (keymap.c) */
     key_event(key, down);
     if (kb_own_state && xkb_state && k) xkb_state_update_key(xkb_state, key + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
     layout_report(0);

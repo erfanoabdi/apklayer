@@ -273,6 +273,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     pointer_motion_flush();
     last_input_serial = s;
     int pressed = st == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (keymap_button(pointer_focus, b, pressed, ptr_x, ptr_y)) return;  /* a mapped button is a finger (keymap.c) */
     if (pointerlock_active(pointer_focus)) {  /* captured: every button is the app's, as a mouse's */
         pointer_send_button(pointer_focus, b, pressed, ptr_x, ptr_y);
         return;

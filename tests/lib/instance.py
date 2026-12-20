@@ -157,7 +157,7 @@ def inject(window, *steps, secret=False):
     """Test input into one window of this instance's shell (bridge/shell/testinput.c): no desktop, no focus, so groups that use it run in
     parallel. The events take the shell's own path from the seat on (focus, xkb, pointer, touch, text-input, configure). window: the app's
     package. Steps (x, y: logical pixels in the window's content, y < 0: its title bar):
-      focus | blur (the focus leaves it) | key:<evdev> | combo:<mod>+<evdev> | click:<x>,<y> | rclick:<x>,<y> | xclick:<x>,<y> (the back button) | output:<n> (wl_surface.enter of the n-th output) | tap:<x>,<y> | press:<x>,<y> | move:<x>,<y> | release:<x>,<y> (a finger down, moved and up: a long press or a drag) | text:<utf8> | preedit:<utf8> | delete:<n> (UTF-8 bytes, as text-input-v3) | layout:<layout[,layout2]>[:<variant>[:<options>]] (the xkb keymap the key steps use, e.g. ru, us,ara:,:grp:caps_toggle) | resize:<w>,<h>
+      focus | blur (the focus leaves it) | key:<evdev> | keydown:<evdev> | keyup:<evdev> (a key held while later steps run) | combo:<mod>+<evdev> | click:<x>,<y> | rclick:<x>,<y> | xclick:<x>,<y> (the back button) | output:<n> (wl_surface.enter of the n-th output) | tap:<x>,<y> | press:<x>,<y> | move:<x>,<y> | release:<x>,<y> (a finger down, moved and up: a long press or a drag) | text:<utf8> | preedit:<utf8> | delete:<n> (UTF-8 bytes, as text-input-v3) | layout:<layout[,layout2]>[:<variant>[:<options>]] (the xkb keymap the key steps use, e.g. ru, us,ara:,:grp:caps_toggle) | resize:<w>,<h>
       | scale:<percent> (the compositor's preferred scale) | maximize:<w>,<h> (window geometry) | unmaximize[:<w>,<h>] | close
       | wheel:<dx>,<dy>[,hires][,finger][,shift] (a wheel over the window, + = right/down, in notches; hires: in 1/120 notches as a v8 compositor's hi-res wheel; finger: a touchpad's continuous scroll, 15 units a notch; shift: Shift held)
       | pen:<x>,<y>,<pressure 0..1>[,<tilt_x deg>,<tilt_y deg>,<rotation deg>,<distance 0..1>,<buttons: bit 0 stylus, bit 1 stylus2>,<tool: 0 pen, 1 eraser>] (a tablet tool: in proximity, touching while the pressure is above 0) | pen:out
@@ -170,6 +170,7 @@ def inject(window, *steps, secret=False):
         if kind == 'focus': messages.append((FOCUS, 0, 0, 0, ''))
         elif kind == 'blur': messages.append((FOCUS, 1, 0, 0, ''))
         elif kind == 'key': messages += [(KEY, int(arg), 1, 0, ''), (KEY, int(arg), 0, 0, '')]
+        elif kind in ('keydown', 'keyup'): messages.append((KEY, int(arg), int(kind == 'keydown'), 0, ''))
         elif kind == 'combo':
             mod, code = arg.split('+')
             messages += [(KEY, MODS[mod], 1, 0, ''), (KEY, int(code), 1, 0, ''), (KEY, int(code), 0, 0, ''), (KEY, MODS[mod], 0, 0, '')]
