@@ -69,10 +69,26 @@ cli/adb_auth.cpp; a public key of another client is never accepted, nothing is s
 
 Its commands map onto the ones above, no Android shell: `getprop`, `pm list packages`, `pm install` / `cmd package install -S N` (what `adb install`
 streams) / `install-create|write|commit` (split APKs) / `uninstall` / `clear`, `am start -n pkg/.Activity` (runs `apklayer run` and waits for the window),
-`am force-stop`, `input tap|swipe|text|keyevent`, `screencap -p`, `logcat` (the app's log, as `apklayer logs`), `echo`, and `sync:` (`adb push`/`pull`
-for `/data/local/tmp`, `/sdcard`, `/storage/emulated/0` of the instance). `input`, `screencap` and `logcat` act on the package `am start` launched last.
-Not done: `am instrument` (so no `connectedAndroidTest` run yet), other `am`/`cmd`/`dumpsys`/`settings`/`wm` commands, an interactive shell, `shell_v2`
-(a shell command's exit status is lost), `forward:`/`reverse:`, `jdwp` (debugging), `adb connect`. Anything unknown answers `not supported` (exit 127).
+`am force-stop`, `am instrument -w [-r] [-e K V] <test pkg>/<runner>`, `input tap|swipe|text|keyevent`, `screencap -p`, `logcat` (the app's log; followed
+until the client ends, `-d`/`-t N` print and end), `dumpsys [-l|package P|window|activity|<service>]` (a service's own dump), `settings get|put|delete|list
+global|secure|system` (the hub's Settings provider, the one apps read), `wm size|density`, `echo`, `exit N`, and `sync:` (`adb push`/`pull` for
+`/data/local/tmp`, `/sdcard`, `/storage/emulated/0` of the instance). `input`, `screencap` and `logcat` act on the package `am start` launched last.
+The protocol: `shell_v2` (the exit status; stderr apart; a pty for `adb shell` without a command: a small shell over this same table, prompt and echo),
+`forward tcp:|localabstract:|localfilesystem:|jdwp:<pid>` (the device's streams are connections from this machine's loopback: same port numbers),
+`reverse tcp:A tcp:B` (the device side listens on 127.0.0.1:A; A = B is refused, one loopback would loop), `adb connect 127.0.0.1:<port>` (the same
+endpoint over TCP), `jdwp` / `track-jdwp`. Apps `am start` and `am instrument` launch run with the JDWP agent on a free loopback port
+(`APKLAYER_ADB_JDWP=0` turns that off); `adb forward tcp:N jdwp:<pid>` + a debugger attaches (pids are the app JVM's). Anything unknown answers
+`not supported` on stderr (exit 127).
+
+**`am instrument`**: the test package's `<instrumentation android:targetPackage>` names the app; it is stopped, then started as one JVM whose loader also
+holds the test package's classes, with the runner (`AndroidJUnitRunner` or any `Instrumentation`) started in place of the launcher activity
+(`HostInstrumentation`). `getTargetContext()` and the application are the real app; `sendStatus`/`finish` come back as `am` prints them
+(`INSTRUMENTATION_STATUS: key=value`, `INSTRUMENTATION_STATUS_CODE`, `INSTRUMENTATION_RESULT`, `INSTRUMENTATION_CODE`; without `-r` the `stream` text).
+The instrumentation context is the app's (the test package's own resources are not mapped), which tests of a plain runner do not need.
+
+**Gradle** (group `adb-gradle`, optional, heavy): `gradlew installDebug` and `connectedDebugAndroidTest` of a generated app run against the endpoint
+(`ANDROID_SERIAL=emulator-<n>`, `ANDROID_ADB_SERVER_PORT`). Android Studio itself is a GUI IDE: it was not run (no display session on the test VMs for it);
+its device, install, run and test paths are the ones Gradle uses through the same adb server.
 
 ## A CI job
 

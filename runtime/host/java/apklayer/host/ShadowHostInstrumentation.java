@@ -40,6 +40,19 @@ public class ShadowHostInstrumentation extends ShadowInstrumentation {
         Services.applicationCreated();  // the services started before now (attachBaseContext, onCreate) are created after it, as on Android
     }
 
+    /** am instrument: the runner's status and result are what `am` prints (HostInstrumentation); any other Instrumentation keeps Robolectric's. */
+    @Implementation
+    public void sendStatus(int resultCode, android.os.Bundle results) {
+        if (HostInstrumentation.is(real)) HostInstrumentation.status(resultCode, results);
+    }
+
+    @Implementation
+    public void finish(int resultCode, android.os.Bundle results) {
+        if (HostInstrumentation.is(real)) HostInstrumentation.finish(resultCode, results);
+        else Shadow.directlyOn(real, "android.app.Instrumentation", "finish", org.robolectric.util.ReflectionHelpers.ClassParameter.from(int.class, resultCode),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(android.os.Bundle.class, results));
+    }
+
     /**
      * Instrumentation.checkStartActivityResult: an implicit intent that no installed app (and none of the host's answers) handles throws
      * ActivityNotFoundException in the caller, as on Android. -Dapklayer.tracestart=true: who started an activity (an app that relaunches itself, a start nobody expected).

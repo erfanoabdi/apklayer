@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""`apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device, driven by the system `adb` client (its own adb server
-port, so no other adb server of the host is touched). The host's adb server finds the emulator-<n> serial by itself (no `adb connect`), authorizes with
-~/.android/adbkey, and install, shell (getprop, pm, am start, input), push/pull, exec-out screencap and logcat work through it. A second key is refused."""
+"""`apklayer adb on` (cli/adb*.cpp): the instance as an adb device, driven by the system `adb` client (its own adb server port, so no other adb server of
+the host is touched). The host's adb server finds the emulator-<n> serial by itself and `adb connect` reaches it too, authorizes with ~/.android/adbkey;
+install, shell_v2 (exit status, stderr apart), an interactive shell (pipe and pty), getprop/settings/dumpsys/wm, push/pull, screencap, logcat (followed),
+forward/reverse, jdwp and `am instrument` (the real am output) work through it. A second key is refused."""
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,8 +52,12 @@ try:
     assert re.search(r'^%s\s+device$' % serial, devices, re.M), 'no %s in adb devices:\n%s' % (serial, devices)
     assert adb('shell', 'getprop', 'ro.product.model', serial=serial).strip() == 'Pixel 6 Pro'
     assert adb('shell', 'getprop', 'ro.build.version.sdk', serial=serial).strip().isdigit()
-    adb('shell', 'frobnicate', ok=True, serial=serial)  # legacy shell: no exit status, the text says it
-    assert 'not supported' in adb('shell', 'frobnicate', serial=serial)
+    # shell_v2: the exit status and a stderr of its own
+    r = subprocess.run(['adb', '-s', serial, 'shell', 'frobnicate'], env=ENV, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 127 and r.stdout == '' and 'not supported' in r.stderr, (r.returncode, r.stdout, r.stderr)
+    assert subprocess.run(['adb', '-s', serial, 'shell', 'exit 7'], env=ENV, timeout=60).returncode == 7
+    assert subprocess.run(['adb', '-s', serial, 'shell', 'getprop ro.product.model'], env=ENV, timeout=60).returncode == 0
+    print('PASS shell_v2: exit status 127/7/0, stderr apart', flush=True)
 
     # install: `adb install` streams through `cmd package install -S`, then the package list shows it; uninstall through pm
     adb('shell', 'pm', 'uninstall', PKG, serial=serial)
@@ -90,8 +97,115 @@ try:
     assert len(log.strip()) > 0 and 'not supported' not in log, 'logcat is empty or refused'
     adb('shell', 'am', 'force-stop', PKG, serial=serial)
 
+    # system commands over the instance's real state
+    assert 'package' in adb('shell', 'dumpsys', '-l', serial=serial) or 'Currently running services' in adb('shell', 'dumpsys', '-l', serial=serial)
+    assert 'versionName=' in adb('shell', 'dumpsys', 'package', PKG, serial=serial)
+    assert re.search(r'Physical size: \d+x\d+', adb('shell', 'wm', 'size', serial=serial))
+    assert re.search(r'Physical density: \d+', adb('shell', 'wm', 'density', serial=serial))
+    adb('shell', 'settings', 'put', 'global', 'adb_test_key', 'v1', serial=serial)
+    assert adb('shell', 'settings', 'get', 'global', 'adb_test_key', serial=serial).strip() == 'v1'
+    assert 'adb_test_key=v1' in adb('shell', 'settings', 'list', 'global', serial=serial)
+    adb('shell', 'settings', 'delete', 'global', 'adb_test_key', serial=serial)
+    assert adb('shell', 'settings', 'get', 'global', 'adb_test_key', serial=serial).strip() == 'null'
+    print('PASS dumpsys, wm size/density, settings get/put/list/delete (the hub\'s Settings provider), getprop', flush=True)
+
+    # interactive shell: lines on stdin (raw), and a terminal (pty: prompt, echo)
+    r = subprocess.run(['adb', '-s', serial, 'shell'], env=ENV, input='getprop ro.product.model\nexit 3\n', capture_output=True, text=True, timeout=60)
+    assert 'Pixel 6 Pro' in r.stdout and r.returncode == 3, (r.returncode, r.stdout, r.stderr)
+    import pty, select
+    master, slave = pty.openpty()
+    sh = subprocess.Popen(['adb', '-s', serial, 'shell'], env=ENV, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    os.write(master, b'getprop ro.product.model\nexit 4\n')
+    text = b''
+    while sh.poll() is None or select.select([master], [], [], 1)[0]:
+        try: chunk = os.read(master, 4096)
+        except OSError: break
+        if not chunk: break
+        text += chunk
+    sh.wait(timeout=30)
+    os.close(master)
+    assert b'Pixel 6 Pro' in text and b'apklayer:/ $' in text and sh.returncode == 4, (sh.returncode, text)
+    print('PASS interactive shell: raw (stdin lines, exit status) and pty (prompt, echo)', flush=True)
+
+    # logcat follows: a line appended to the log reaches a running `adb logcat`
+    import time
+    follow = subprocess.Popen(['adb', '-s', serial, 'logcat'], env=ENV, stdout=subprocess.PIPE, text=True)
+    marker = 'ADBFOLLOW-%d' % os.getpid()
+    time.sleep(1)
+    last = Path(instance.LOGDIR, 'adb.last').read_text().strip()
+    log = Path(instance.LOGDIR, 'app-%s.log' % last)
+    with open(log if log.exists() else Path(instance.LOGDIR, 'hub.log'), 'a') as f: f.write(marker + '\n')
+    seen = ''
+    for _ in range(100):
+        line = follow.stdout.readline()
+        seen += line
+        if marker in line: break
+    follow.terminate(); follow.wait(timeout=30)
+    assert marker in seen, 'logcat did not follow'
+    print('PASS logcat follows the log', flush=True)
+
+    # forward / reverse: a host echo server through the device's tcp: streams
+    import threading
+    def echo_server(port):
+        srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); srv.bind(('127.0.0.1', port)); srv.listen(4)
+        def serve():
+            while True:
+                try: c, _ = srv.accept()
+                except OSError: return
+                def one(c=c):
+                    while (d := c.recv(4096)): c.sendall(d.upper())
+                    c.close()
+                threading.Thread(target=one, daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        return srv
+    def free_port():
+        t = socket.socket(); t.bind(('127.0.0.1', 0)); p = t.getsockname()[1]; t.close(); return p
+    def ask(port, text):
+        c = socket.create_connection(('127.0.0.1', port), timeout=20); c.sendall(text); got = c.recv(4096); c.close(); return got
+    srv_port, fwd_port, rev_port = free_port(), free_port(), free_port()
+    srv = echo_server(srv_port)
+    adb('forward', 'tcp:%d' % fwd_port, 'tcp:%d' % srv_port, serial=serial)
+    assert 'tcp:%d' % fwd_port in adb('forward', '--list')
+    assert ask(fwd_port, b'forward') == b'FORWARD', 'adb forward does not carry data'
+    adb('forward', '--remove', 'tcp:%d' % fwd_port, serial=serial)
+    adb('reverse', 'tcp:%d' % rev_port, 'tcp:%d' % srv_port, serial=serial)
+    assert 'tcp:%d' % rev_port in adb('reverse', '--list', serial=serial)
+    assert ask(rev_port, b'reverse') == b'REVERSE', 'adb reverse does not carry data'
+    adb('reverse', '--remove', 'tcp:%d' % rev_port, serial=serial)
+    adb('reverse', 'tcp:%d' % srv_port, 'tcp:%d' % srv_port, ok=False, serial=serial)  # one loopback: the same port would loop
+    srv.close()
+    print('PASS forward and reverse carry data (echo server); same-port reverse refused', flush=True)
+
+    # adb connect: the TCP route of the same endpoint
+    assert 'connected' in adb('connect', '127.0.0.1:%d' % port)
+    assert adb('-s', '127.0.0.1:%d' % port, 'shell', 'getprop', 'ro.product.model').strip() == 'Pixel 6 Pro'
+    adb('disconnect', '127.0.0.1:%d' % port)
+    print('PASS adb connect 127.0.0.1:%d (shell through it), disconnect' % port, flush=True)
+
+    # jdwp: the launched JVM has the debug agent; its pid is listed and a handshake goes through forward jdwp:
+    adb('shell', 'am', 'start', '-n', PKG + '/.Main', serial=serial)
+    pids = adb('jdwp', serial=serial).split()
+    assert pids, 'adb jdwp lists nothing'
+    jport = free_port()
+    adb('forward', 'tcp:%d' % jport, 'jdwp:%s' % pids[0], serial=serial)
+    assert ask(jport, b'JDWP-Handshake') == b'JDWP-Handshake', 'no JDWP handshake'
+    adb('forward', '--remove', 'tcp:%d' % jport, serial=serial)
+    adb('shell', 'am', 'force-stop', PKG, serial=serial)
+    print('PASS jdwp: pid %s listed, handshake through forward jdwp:' % pids[0], flush=True)
+
+    # am instrument: hello.instr/.Run runs in hello.input's process; its status and result come back as `am` prints them
+    assert 'Success' in adb('install', str(Path('.tests/apks/hello-instr.apk')), serial=serial)
+    raw = adb('shell', 'am', 'instrument', '-w', '-r', '-e', 'who', 'apklayer', 'hello.instr/.Run', serial=serial)
+    for want in ('INSTRUMENTATION_STATUS: test=targetPackage', 'INSTRUMENTATION_STATUS_CODE: 1', 'INSTRUMENTATION_STATUS_CODE: 0', 'INSTRUMENTATION_STATUS: class=hello.instr.Run',
+                 'INSTRUMENTATION_RESULT: stream=', 'OK (2 tests)', 'INSTRUMENTATION_CODE: -1'):
+        assert want in raw, '%r missing in:\n%s' % (want, raw)
+    assert 'INSTRUMENTATION_STATUS_CODE: -2' not in raw
+    plain = adb('shell', 'am', 'instrument', '-w', '-e', 'who', 'apklayer', 'hello.instr/.Run', serial=serial)
+    assert 'OK (2 tests)' in plain and 'INSTRUMENTATION_STATUS' not in plain, plain
+    print('PASS am instrument -w -r (INSTRUMENTATION_STATUS/_CODE lines, RESULT, CODE -1) and without -r (the stream text)', flush=True)
+
     # a client with another key is refused (a fresh ADB_VENDOR_KEYS-only client cannot sign for adbkey.pub)
-    import socket, struct
     s = socket.create_connection(('127.0.0.1', port), timeout=10)
     s.sendall(struct.pack('<6I', 0x4e584e43, 0x01000001, 4096, 0, 0, 0x4e584e43 ^ 0xffffffff))
     head = s.recv(24)
@@ -105,7 +219,7 @@ try:
     s.close()
     assert cli('adb', 'off').returncode == 0
     assert cli('adb', 'status').stdout.strip() == 'adb off'
-    print('PASS apklayer adb: devices (emulator serial), getprop, install (push, streamed, session), pm list, push/pull, am start, input, screencap, logcat; foreign key refused', flush=True)
+    print('PASS apklayer adb: devices, getprop, install, push/pull, am start, input, screencap, logcat, shell_v2, shell, forward/reverse, connect, jdwp, am instrument; foreign key refused', flush=True)
 finally:
     tidy()
     left = instance.mine('[a]pklayer.host.Main|[b]tload|[a]pklayer-shell')

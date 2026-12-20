@@ -857,5 +857,11 @@ apps = ["hello-autofill-app", "hello-autofill-service"]
 run = ["python3 -u tests/vm/autofill.py"]
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
-apps = ["hello-input"]
+apps = ["hello-input", "hello-instr"]
 run = ["python3 -u tests/vm/adb.py"]
+
+[adb-gradle]
+# a real Gradle build (JDK 21, Gradle 8.9, AGP 8.5, SDK 34) against the adb endpoint: `gradlew installDebug` and `connectedDebugAndroidTest` (tests/vm/adb-gradle.py); heavy: downloads a few GB into the tree and removes them
+optional = true
+silence = 1800
+run = ["python3 -u tests/vm/adb-gradle.py"]

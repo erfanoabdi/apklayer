@@ -310,7 +310,10 @@ final class HubDirectory extends Binder {
         }
     }
     /** `apklayer ui` (the CLI, through servicetool dump: any length of answer, no rebuilt tool): HubUi. */
-    @Override protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) { HubUi.dump(this, Binder.getCallingPid(), fd, out, args); }
+    @Override protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) {
+        if (args != null && args.length > 0 && args[0].equals("settings")) HubAdb.settings(Binder.getCallingPid(), out, args);  // adb shell settings (cli/adb_system.cpp)
+        else HubUi.dump(this, Binder.getCallingPid(), fd, out, args);
+    }
     @Override protected boolean onTransact(int code, Parcel request, Parcel reply, int flags) throws RemoteException {
         try { return handle(code, request, reply, flags); }
         catch (RuntimeException failure) { System.out.println("[apklayer-hub] request " + code + " failed: " + failure); throw failure; }

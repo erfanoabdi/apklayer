@@ -230,7 +230,8 @@ public final class AppHost implements Runnable {
         final Intent first = incoming;
         final int moveX = width, moveY = height;
         Runnable launch = () -> {
-            task.launchFirst(first != null ? first : AppMetadata.launcherIntent(app), first != null);
+            if (HostInstrumentation.enabled()) HostInstrumentation.start(app);  // am instrument: the runner instead of the launcher activity
+            else task.launchFirst(first != null ? first : AppMetadata.launcherIntent(app), first != null);
             HubActivityClient.setStarter(task::startForHub);
             // Like Simulator.postMotionEvent: an off-screen move so the first frame is drawn.
             input.inject(MotionEvent.obtain(0, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, moveX, moveY, 0));
