@@ -198,8 +198,6 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
      */
     private android.content.pm.Signature fakeSignature(String packageName) {
         if (!"com.google.android.gms".equals(packageName) && !"com.android.vending".equals(packageName)) return null;
-        android.content.pm.Signature[] real = HostCertificate.of(packageName);
-        if (real.length != 1 || !MICROG_REAL_SHA256.equalsIgnoreCase(android.util.PackageUtils.computeSha256Digest(real[0].toByteArray()))) return null;
         try {
             android.content.pm.PackageInfo full = PackageInfoTrim.call(packageName, PackageManager.GET_META_DATA, () -> super.getPackageInfo(packageName, PackageManager.GET_META_DATA));
             android.os.Bundle metaData = full == null || full.applicationInfo == null ? null : full.applicationInfo.metaData;
