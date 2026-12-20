@@ -59,6 +59,8 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `APKLAYER_CODEC_VIDEO_META` | `0`: the host decoder's appsink does not offer GstVideoMeta (decoders copy into the default layout again; A/B) |
 | `APKLAYER_CODEC_SYNC_VPX` | `1`: Codec2 VP8/VP9 on the old synchronous HostDecoder (waits for each picture); for the full old path add `APKLAYER_CODEC_VP9_SOFTWARE=1` |
 | `APKLAYER_COMPOSITOR_GPU` | the compositor's GPU (id or render node), where its dmabuf feedback names none (a nested or virtual KWin) |
+| `APKLAYER_BACKEND` | `auto` (default) `wayland` `x11` `nested`: where windows go; on an X11 desktop without Wayland a nested weston is started (docs/X11.md) |
+| `APKLAYER_NESTED_RENDERER` | `gl` or `pixman`: the nested weston's renderer (docs/X11.md) |
 | `APKLAYER_GPU` | the instance's GPU for one command (the persistent choice is `apklayer gpu set`) |
 | `APKLAYER_GPU_PRIORITY` | unset or `low`: app processes (Android app uids) create their GL contexts at `EGL_CONTEXT_PRIORITY_LOW_IMG` and their Vulkan queues at global priority LOW where the host driver offers it (aosp/hals/graphics/GpuPriority.h), so SurfaceFlinger, the shell's filter and framegen and the desktop compositor go first on a busy GPU; logcat `apklayer.egl` / `apklayer.vulkan` "GPU priority: ..." says what the driver gave. `default`: no priority asked (the earlier behaviour, the A/B switch) |
 | `APKLAYER_VULKAN_TEXTURE_EMULATION` | ASTC/ETC2 emulation of the Vulkan HAL on a device without them (TextureEmulation.cpp): `0` off, `force` on every device (group `vulkan-textures`) |

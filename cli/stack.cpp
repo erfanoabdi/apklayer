@@ -1,4 +1,5 @@
 #include "stack.h"
+#include "nested.h"
 #include "binder.h"
 #include "build_props.h"
 #include "sandbox.h"
@@ -140,6 +141,7 @@ void endShellUnlessShared(const Layout& l, const std::string& leaving) {
         if (pid && alive(atoi(pid->c_str()))) return;
     }
     terminate(shellPid(l));
+    terminate(nestedPid(l));  // the nested compositor of an X11 desktop (cli/nested.cpp), with the last window
 }
 
 // A process in a user namespace this user made (the sandbox's app processes: their environment is not readable, their command line an Android

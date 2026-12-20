@@ -26,7 +26,7 @@ apklayer-shell ──> one Wayland window per app                               
 
 ## What it does
 
-**Hosts and packages.** Linux with Wayland (no X11). arm64 hosts run arm64 apps natively; x86_64 hosts run arm64 apps through the Berberis translator and armeabi-v7a apps through a Dynarmic-based arm32 path, with x86-64-v3 libraries picked at launch where the CPU has them (`docs/X86_64.md`, `docs/ARM32.md`). No root and no kernel module: binder is apklayer's own userspace binder (the kernel's is an option). No VM, no container, no Android system image.
+**Hosts and packages.** Linux with Wayland; on an X11-only desktop a nested weston is started automatically (`docs/X11.md`: windows, keys, mouse proven under Xvfb; the desktop clipboard is not bridged). arm64 hosts run arm64 apps natively; x86_64 hosts run arm64 apps through the Berberis translator and armeabi-v7a apps through a Dynarmic-based arm32 path, with x86-64-v3 libraries picked at launch where the CPU has them (`docs/X86_64.md`, `docs/ARM32.md`). No root and no kernel module: binder is apklayer's own userspace binder (the kernel's is an option). No VM, no container, no Android system image.
 
 | Package | For |
 |---|---|
