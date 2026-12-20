@@ -74,12 +74,15 @@ namespace {
 std::string servicetool(const Ctx& c, const Args& args, int* status) {
     NativeEnv ne = nativeEnv(c.l, c.inst);
     Spawn call;
-    call.argv = {c.l.btload(), c.l.androidLibs, "libapklayer_servicetool.so", "--main"};
+    call.argv = {"/bin/sh", "-c", "exec \"$@\" 2>/dev/null", "sh", c.l.btload(), c.l.androidLibs, "libapklayer_servicetool.so", "--main"};  // the runtime's own stderr lines are not the answer
     call.argv.insert(call.argv.end(), args.begin(), args.end());
     call.env = ne.env;
     std::string answer = runCapture(call, status);
-    if (answer.rfind("LOADED ", 0) == 0) answer.erase(0, answer.find('\n') == std::string::npos ? answer.size() : answer.find('\n') + 1);
-    return answer;
+    std::string kept;  // btload's "LOADED ..." line and the runtime's "[log N] ..." lines are not the answer
+    for (const std::string& line : split(answer, '\n'))
+        if (line.rfind("LOADED ", 0) != 0 && line.rfind("[log ", 0) != 0 && !(line.empty() && kept.empty())) kept += line + "\n";
+    while (kept.size() > 1 && kept.compare(kept.size() - 2, 2, "\n\n") == 0) kept.pop_back();
+    return kept;
 }
 }  // namespace
 
@@ -88,10 +91,7 @@ int dumpsys(const Ctx& c, const Args& a) {
     if (a.empty() || a[0] == "-l") {
         std::string list = servicetool(c, {"list"}, &status);
         out("Currently running services:\n");
-        for (const std::string& line : split(list, '\n')) {  // "<n>\t<name>: [<descriptor>]"
-            size_t tab = line.find('\t'), colon = line.find(':', tab == std::string::npos ? 0 : tab);
-            if (tab != std::string::npos && colon != std::string::npos) out("  " + line.substr(tab + 1, colon - tab - 1) + "\n");
-        }
+        for (const std::string& line : split(list, '\n')) if (!line.empty()) out("  " + line + "\n");
         return 0;
     }
     std::string name = a[0], pkg = c.last();
@@ -110,7 +110,7 @@ int dumpsys(const Ctx& c, const Args& a) {
         return 0;
     }
     std::string check = servicetool(c, {"check", name}, &status);
-    if (status != 0 || check.find("not found") != std::string::npos || check.find("not ") != std::string::npos) { out("Can't find service: " + name + "\n"); return 0; }
+    if (status != 0) { out("Can't find service: " + name + "\n"); return 0; }
     Args dump = {"dump", name};
     dump.insert(dump.end(), a.begin() + 1, a.end());
     out(servicetool(c, dump, &status));

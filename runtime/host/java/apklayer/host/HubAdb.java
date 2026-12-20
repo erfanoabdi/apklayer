@@ -1,7 +1,6 @@
 package apklayer.host;
 
 import android.content.ContentResolver;
-import android.database.Cursor;
 import android.net.Uri;
 import android.provider.Settings;
 import java.io.PrintWriter;
@@ -13,6 +12,23 @@ import org.robolectric.RuntimeEnvironment;
  */
 final class HubAdb {
     private HubAdb() {}
+
+    /** The static maps of Robolectric's store of one namespace (ShadowSettings.ShadowGlobal/Secure/System). */
+    private static void stores(String space, java.util.function.Consumer<java.util.Map<?, ?>> each) throws ReflectiveOperationException {
+        Class<?> store = Class.forName("org.robolectric.shadows.ShadowSettings$Shadow" + Character.toUpperCase(space.charAt(0)) + space.substring(1));
+        for (java.lang.reflect.Field f : store.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !java.util.Map.class.isAssignableFrom(f.getType())) continue;
+            f.setAccessible(true);
+            each.accept((java.util.Map<?, ?>) f.get(null));
+        }
+    }
+
+    private static void collect(java.util.Map<String, String> all, java.util.Map<?, ?> map) {
+        for (java.util.Map.Entry<?, ?> e : map.entrySet())
+            if (e.getValue() instanceof java.util.Map<?, ?> nested) collect(all, nested);
+            else if (e.getValue() instanceof java.util.Optional<?> o && o.isEmpty()) continue;
+            else if (e.getKey() instanceof String key) all.put(key, e.getValue() instanceof java.util.Optional<?> o ? String.valueOf(o.orElse(null)) : String.valueOf(e.getValue()));
+    }
 
     static void settings(int callerPid, PrintWriter out, String[] args) {
         if (!HubDirectory.sameUser(callerPid)) { out.println("ERROR: a caller of another user"); return; }
@@ -27,10 +43,10 @@ final class HubAdb {
                 default -> null;
             };
             if (uri == null) { out.println("ERROR: unknown namespace " + space); return; }
-            if (verb.equals("list")) {
-                try (Cursor c = cr.query(uri, new String[] {"name", "value"}, null, null, "name")) {
-                    while (c != null && c.moveToNext()) out.println(c.getString(0) + "=" + c.getString(1));
-                }
+            if (verb.equals("list")) {  // Robolectric's settings store (no provider process): its static maps of the namespace
+                java.util.TreeMap<String, String> all = new java.util.TreeMap<>();
+                try { stores(space, map -> collect(all, map)); } catch (ReflectiveOperationException failure) { out.println("ERROR: " + failure); return; }
+                all.forEach((k, v) -> out.println(k + "=" + v));
                 return;
             }
             if (args.length < 4) { out.println("ERROR: a key is needed"); return; }
@@ -45,7 +61,10 @@ final class HubAdb {
                     boolean ok = switch (space) { case "global" -> Settings.Global.putString(cr, key, args[4]); case "secure" -> Settings.Secure.putString(cr, key, args[4]); default -> Settings.System.putString(cr, key, args[4]); };
                     if (!ok) out.println("ERROR: not written");
                 }
-                case "delete" -> out.println("Deleted " + cr.delete(uri, "name=?", new String[] {key}) + " rows");
+                case "delete" -> {  // the store keeps an empty entry: get answers null, list skips it
+                    switch (space) { case "global" -> Settings.Global.putString(cr, key, null); case "secure" -> Settings.Secure.putString(cr, key, null); default -> Settings.System.putString(cr, key, null); }
+                    out.println("Deleted 1 rows");
+                }
                 default -> out.println("ERROR: unknown verb " + verb);
             }
         } catch (RuntimeException failure) { out.println("ERROR: " + failure); }

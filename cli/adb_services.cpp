@@ -99,8 +99,17 @@ int installFiles(const Ctx& c, const Args& files, bool downgrade) {
     Args a = {"install"};
     if (downgrade) a.push_back("-d");
     a.insert(a.end(), files.begin(), files.end());
-    int status = cli(c, a, false);
-    out(status == 0 ? "Success\n" : "Failure [INSTALL_FAILED_INTERNAL_ERROR: apklayer install exit " + std::to_string(status) + "]\n");
+    // the converter's runtime chatter is not for adb install, which reads the answer's first word: it goes to a file
+    Spawn sp;
+    sp.argv = {c.cli(), "--instance", c.inst.id};
+    sp.argv.insert(sp.argv.end(), a.begin(), a.end());
+    sp.env = currentEnv();
+    sp.logFile = join(c.inst.stateDir, "adb-install-" + std::to_string(getpid()) + ".log");
+    int status = runAndWait(sp);
+    std::string text = trim(readFile(sp.logFile).value_or(""));
+    unlink(sp.logFile.c_str());
+    std::string last = text.substr(text.rfind('\n') == std::string::npos ? 0 : text.rfind('\n') + 1);
+    out(status == 0 ? "Success\n" : "Failure [INSTALL_FAILED_INTERNAL_ERROR: apklayer install exit " + std::to_string(status) + ": " + last + "]\n");
     return status == 0 ? 0 : 1;
 }
 

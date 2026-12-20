@@ -858,6 +858,7 @@ run = ["python3 -u tests/vm/autofill.py"]
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input", "hello-instr"]
+needs = ["com.android.webview"]
 run = ["python3 -u tests/vm/adb.py"]
 
 [adb-gradle]

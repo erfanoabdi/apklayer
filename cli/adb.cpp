@@ -181,7 +181,7 @@ std::string reverseRequest(const std::string& request, std::map<int, Reverse>& r
     if (request == "list-forward") {
         std::string text;
         for (auto& [fd, r] : rules) text += "(reverse) " + r.local + " " + r.remote + "\n";
-        return okay(lengthPrefixed(text));
+        return lengthPrefixed(text);  // adb reverse --list reads a protocol string (adb_query): no status first
     }
     if (request == "killforward-all") { for (auto& [fd, r] : rules) close(fd); rules.clear(); return okay(); }
     if (request.rfind("killforward:", 0) == 0) {
