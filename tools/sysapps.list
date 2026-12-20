@@ -10,3 +10,4 @@ com.android.providers.telephony	system/priv-app/TelephonyProvider/TelephonyProvi
 com.android.documentsui	system/priv-app/DocumentsUI/DocumentsUI.apk
 com.android.providers.media.module	apex/com.android.mediaprovider/priv-app/MediaProvider*/MediaProvider.apk
 com.android.webview	-
+org.apklayer.tts	-

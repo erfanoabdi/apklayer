@@ -6,8 +6,7 @@ import android.speech.tts.SynthesisRequest;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.TextToSpeechService;
 import android.speech.tts.Voice;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -15,47 +14,31 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-/** Android TTS engine that speaks through speech-dispatcher's `spd-say` (the property apklayer.tts.speech names another command).
- *  shortcut: spd-say gives no index marks (no per-word progress) and no audio data (no synthesizeToFile): start/done per utterance only; upgrade by an SSIP socket client. */
+/** Android TTS engine that speaks through speech-dispatcher's SSIP socket (Ssip): live speech with index marks per word (onRangeStart), stop and flush through
+ *  CANCEL, voices from the daemon; synthesizeToFile renders a WAV with `espeak-ng --stdout` (speech-dispatcher gives no audio data). */
 public class Engine extends TextToSpeechService {
-    /** The speech command: the instance property apklayer.tts.speech (`apklayer prop set`; the test's recording sink), else spd-say. */
-    private static String spd() {
-        try { String v = (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class, String.class).invoke(null, "apklayer.tts.speech", ""); if (!v.isEmpty()) return v; }
-        catch (ReflectiveOperationException | RuntimeException hidden) { /* the default */ }
-        return new java.io.File("/usr/bin/spd-say").canExecute() ? "/usr/bin/spd-say" : "spd-say";  // the app's PATH is Android's
-    }
-    private volatile Process speaking;
+    private static final int RATE = 22050;
+    private volatile Ssip speaking;
     private volatile boolean stopped;
     private String language = "eng", country = "", variant = "";
     private List<Voice> voices;
 
-    /** Runs spd-say with args until it ends; its output lines, or null when the command cannot run. */
-    private List<String> run(boolean current, String... args) {
-        List<String> cmd = new ArrayList<>(); cmd.add(spd()); cmd.addAll(Arrays.asList(args));
-        try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            if (current) speaking = p;
-            List<String> lines = new ArrayList<>();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) { String l; while ((l = r.readLine()) != null) lines.add(l); }
-            p.waitFor();
-            return lines;
-        } catch (Exception e) { return null; } finally { if (current) speaking = null; }
-    }
-
-    /** `spd-say -L` rows: NAME LANGUAGE VARIANT (the last two columns; the name may hold spaces); the header row is skipped. */
+    /** The daemon's synthesis voices without variants (14 000 rows with them): NAME LANGUAGE VARIANT as tab separated rows. */
     private synchronized List<Voice> voices() {
         if (voices != null) return voices;
         List<Voice> list = new ArrayList<>(); Set<String> seen = new HashSet<>();
-        List<String> rows = run(false, "-L");
-        if (rows != null) for (String row : rows) {
-            String[] t = row.trim().split("\\s+");
-            if (t.length < 3 || t[0].equals("NAME")) continue;
-            String name = String.join(" ", Arrays.copyOfRange(t, 0, t.length - 2));
-            Locale locale = Locale.forLanguageTag(t[t.length - 2].replace('_', '-'));
-            if (locale.getLanguage().isEmpty() || !seen.add(name)) continue;
-            list.add(new Voice(name, locale, Voice.QUALITY_NORMAL, Voice.LATENCY_NORMAL, false, new HashSet<String>()));
-        }
-        return list.isEmpty() ? list : (voices = list);  // no voices (speech-dispatcher not there yet): ask again next time
+        try (Ssip ssip = Ssip.connect()) {
+            ssip.command("SET SELF CLIENT_NAME apklayer:tts:voices");
+            for (String row : ssip.command("LIST SYNTHESIS_VOICES")) {
+                if (!row.startsWith("249-")) continue;
+                String[] t = row.substring(4).split("\t");
+                if (t.length < 3 || !t[2].equals("none")) continue;
+                Locale locale = Locale.forLanguageTag(t[1].replace('_', '-'));
+                if (locale.getLanguage().isEmpty() || !seen.add(t[0])) continue;
+                list.add(new Voice(t[0], locale, Voice.QUALITY_NORMAL, Voice.LATENCY_NORMAL, false, new HashSet<String>()));
+            }
+        } catch (IOException e) { /* no daemon: no voices, asked again next time */ }
+        return list.isEmpty() ? list : (voices = list);
     }
 
     /** TextToSpeech names languages and countries by their ISO 3 codes ("eng", "USA"): the 2-letter language of one, as voices and spd-say have it. */
@@ -103,32 +86,108 @@ public class Engine extends TextToSpeechService {
 
     @Override protected void onStop() {
         stopped = true;
-        Process p = speaking;
-        if (p != null) p.destroy();
-        run(false, "-S");  // the daemon keeps a message queued after its client died
+        Ssip s = speaking;
+        if (s != null) try { s.write("CANCEL SELF\r\n"); } catch (IOException ignored) { /* the utterance ends by itself */ }
     }
 
     private static int clamp(int v) { return Math.max(-100, Math.min(100, v)); }
 
+    private static String xml(CharSequence s) { return s.toString().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"); }
+
+    /** SSML with a mark before each word; the mark's name is the word's range in the text ("start:end"), what onRangeStart reports. */
+    private static String ssml(String text) {
+        StringBuilder b = new StringBuilder("<speak>");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\S+").matcher(text);
+        int last = 0;
+        while (m.find()) {
+            b.append(xml(text.substring(last, m.start()).replace('\n', ' '))).append("<mark name=\"").append(m.start()).append(':').append(m.end()).append("\"/>").append(xml(m.group()));
+            last = m.end();
+        }
+        return b.append("</speak>").toString();
+    }
+
+    /** The file callback of synthesizeToFile (the framework's FileSynthesisCallback): the service API has no flag for it, so by its type. */
+    private static boolean toFile(SynthesisCallback callback) {
+        try { return Class.forName("android.speech.tts.FileSynthesisCallback").isInstance(callback); } catch (ClassNotFoundException e) { return false; }
+    }
+
+    /** The espeak voice of the request: the locale tag of the named voice (en-us), else the language. */
+    private String espeakVoice(SynthesisRequest request, String lang) {
+        for (Voice v : voices()) if (v.getName().equals(request.getVoiceName())) return v.getLocale().toLanguageTag().toLowerCase(Locale.ROOT);
+        String c = request.getCountry();
+        return iso2(lang) + (c == null || c.isEmpty() ? "" : "-" + new Locale("", c).getCountry().toLowerCase(Locale.ROOT));
+    }
+
+    /** `espeak-ng --stdout` into the callback: the WAV's PCM after its header, in the callback's buffer size. */
+    private void synthesizeToFile(SynthesisRequest request, SynthesisCallback callback, String lang) {
+        String bin = new java.io.File("/usr/bin/espeak-ng").canExecute() ? "/usr/bin/espeak-ng" : "espeak-ng";
+        float volume = request.getParams() != null ? request.getParams().getFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) : 1f;
+        List<String> cmd = new ArrayList<>(Arrays.asList(bin, "--stdout", "-v", espeakVoice(request, lang), "-s", String.valueOf(Math.max(80, Math.min(450, 175 * request.getSpeechRate() / 100))),
+            "-p", String.valueOf(Math.max(0, Math.min(99, request.getPitch() / 2))), "-a", String.valueOf(Math.round(100 * volume)), "--", String.valueOf(request.getCharSequenceText())));
+        try {
+            Process p = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            java.io.DataInputStream in = new java.io.DataInputStream(p.getInputStream());
+            byte[] header = new byte[44];
+            in.readFully(header);  // RIFF, fmt (16 bytes), data: espeak-ng's header is this fixed one
+            java.nio.ByteBuffer h = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            callback.start(h.getInt(24), AudioFormat.ENCODING_PCM_16BIT, h.getShort(22));
+            byte[] buf = new byte[callback.getMaxBufferSize()];
+            int n;
+            while ((n = in.read(buf)) > 0) if (callback.audioAvailable(buf, 0, n) != TextToSpeech.SUCCESS) { p.destroy(); return; }
+            callback.done();
+        } catch (IOException e) { callback.error(TextToSpeech.ERROR_SERVICE); }
+    }
+
+    /** Silence up to `frames` in total: the playback queue times the range marks by the frames played, so the audio the callback gets is a clock of the daemon's speech. */
+    private static int silence(SynthesisCallback callback, int written, int frames) {
+        byte[] zero = new byte[Math.max(0, Math.min(callback.getMaxBufferSize(), 2 * (frames - written)))];
+        while (written < frames) {
+            int n = Math.min(zero.length, 2 * (frames - written));
+            if (n <= 0 || callback.audioAvailable(zero, 0, n) != TextToSpeech.SUCCESS) break;
+            written += n / 2;
+        }
+        return written;
+    }
+
     @Override protected void onSynthesizeText(SynthesisRequest request, SynthesisCallback callback) {
-        // synthesizeToFile hands over a file callback: spd-say produces no audio data
-        if (callback.getClass().getSimpleName().contains("File")) { callback.error(TextToSpeech.ERROR_SYNTHESIS); return; }
         String lang = request.getLanguage();
         if (lang == null || lang.isEmpty()) lang = language;
         if (available(lang, request.getCountry()) == TextToSpeech.LANG_NOT_SUPPORTED) { callback.error(TextToSpeech.ERROR_NOT_INSTALLED_YET); return; }
-        List<String> args = new ArrayList<>();
-        args.add("-w");  // returns when the speech ended: the "done"
-        args.add("-l"); args.add(iso2(lang));
-        String voice = request.getVoiceName();
-        if (voice != null && !voice.isEmpty()) { args.add("-y"); args.add(voice); }
-        args.add("-r"); args.add(String.valueOf(clamp(request.getSpeechRate() - 100)));  // Android 100 = normal, spd 0 = normal
-        args.add("-p"); args.add(String.valueOf(clamp(request.getPitch() - 100)));
+        if (toFile(callback)) { synthesizeToFile(request, callback, lang); return; }
+        String text = String.valueOf(request.getCharSequenceText());
         float volume = request.getParams() != null ? request.getParams().getFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) : 1f;
-        args.add("-i"); args.add(String.valueOf(clamp(Math.round(volume * 100) - 100)));
-        args.add("--"); args.add(String.valueOf(request.getCharSequenceText()));
         stopped = false;
-        callback.start(22050, AudioFormat.ENCODING_PCM_16BIT, 1);
-        List<String> out = run(true, args.toArray(new String[0]));
-        if (out == null && !stopped) callback.error(TextToSpeech.ERROR_SERVICE); else callback.done();
+        try (Ssip ssip = Ssip.connect()) {
+            speaking = ssip;
+            ssip.command("SET SELF CLIENT_NAME apklayer:tts:speak");
+            ssip.command("SET SELF LANGUAGE " + iso2(lang));
+            String voice = request.getVoiceName();
+            if (voice != null && !voice.isEmpty()) ssip.command("SET SELF SYNTHESIS_VOICE " + voice);
+            ssip.command("SET SELF RATE " + clamp(request.getSpeechRate() - 100));  // Android 100 = normal, speech-dispatcher 0 = normal
+            ssip.command("SET SELF PITCH " + clamp(request.getPitch() - 100));
+            ssip.command("SET SELF VOLUME " + clamp(Math.round(volume * 100) - 100));
+            ssip.command("SET SELF SSML_MODE on");
+            ssip.command("SET SELF NOTIFICATION ALL on");
+            ssip.command("SPEAK");
+            ssip.write(ssml(text).replace("\r", "").replaceAll("(?m)^\\.", "..") + "\r\n.\r\n");
+            callback.start(RATE, AudioFormat.ENCODING_PCM_16BIT, 1);
+            if (stopped) ssip.write("CANCEL SELF\r\n");  // stop() came before the connection was known
+            long begin = System.nanoTime(); int written = 0; boolean ended = false;
+            for (List<String> g; (g = ssip.read()) != null; ) {
+                String code = g.get(0).substring(0, 3);
+                if (code.equals("701")) begin = System.nanoTime();
+                else if (code.equals("700") && g.size() >= 3) {  // INDEX MARK: the name is "start:end"
+                    String name = g.get(2).substring(4);
+                    int colon = name.indexOf(':');
+                    if (colon < 0) continue;
+                    written = silence(callback, written, (int) ((System.nanoTime() - begin) * RATE / 1_000_000_000L));
+                    callback.rangeStart(written, Integer.parseInt(name.substring(0, colon)), Integer.parseInt(name.substring(colon + 1)));
+                } else if (code.equals("702") || code.equals("703")) { ended = code.equals("702"); break; }  // END, CANCEL
+            }
+            if (ended) silence(callback, written, (int) ((System.nanoTime() - begin) * RATE / 1_000_000_000L));
+            if (!ended && !stopped) callback.error(TextToSpeech.ERROR_SERVICE); else callback.done();
+        } catch (IOException e) {
+            if (!stopped) callback.error(TextToSpeech.ERROR_SERVICE);
+        } finally { speaking = null; }
     }
 }

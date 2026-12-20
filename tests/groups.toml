@@ -846,7 +846,7 @@ run = ["tests/vm/videoview.sh"]
 apps = ["hello-ndk-codec"]
 run = ["tests/vm/ndk-codec.sh"]
 
-[tts]  # android.speech.tts.TextToSpeech through the system engine org.apklayer.tts (speech-dispatcher; the test replaces spd-say by a recorder)
+[tts]  # android.speech.tts.TextToSpeech through the system engine org.apklayer.tts and the real speech-dispatcher + espeak-ng: audio recorded from a null sink (tests/vm/tts.sh)
 apps = ["hello-tts", "apklayer-tts-engine"]
 run = ["tests/vm/tts.sh"]
 [gamemode]  # SteamOS Game Mode: `apklayer gamemode <package>` is fullscreen with no title bar, --steam-shortcut's output (docs/GAMEMODE.md)

@@ -1,28 +1,28 @@
 #!/bin/bash
-# tts.sh: hello.tts speaks two queued utterances through the system engine org.apklayer.tts (tests/apps/apklayer-tts-engine); the engine runs a fake
-# speech-dispatcher client (the property apklayer.tts.speech) that records its arguments, so the callbacks and the requested text/rate/pitch are asserted without audio.
+# tts.sh: hello.tts walks TextToSpeech through the system engine org.apklayer.tts (tests/apps/apklayer-tts-engine) and the REAL speech-dispatcher + espeak-ng
+# (apt: speech-dispatcher espeak-ng). The daemon's audio goes to a PulseAudio/PipeWire null sink (PULSE_SINK, inherited by the daemon the engine starts); parec
+# records its monitor, so the assertions are on real samples: speech is non-silent, stop and QUEUE_FLUSH silence it, onRangeStart marks arrive per word
+# (SSIP index marks), synthesizeToFile writes a real WAV, languages/voices come from the daemon. tests/vm/tts-check.py reads the log and the recording.
 # On the VM, in the group's instance (tests/run tts): APKLAYER_INSTANCE, APKLY_STATE and the test apps installed by the runner.
-: "${APKLY_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/${APKLAYER_INSTANCE:-default}}"
 work=$(mktemp -d); out=$work/run.out
-cat > $work/spd-say <<E
-#!/bin/bash
-[ "\$1" = -L ] && { printf '          NAME   LANGUAGE   VARIANT\nEnglish (America)   en-us   none\nGerman   de   none\n'; exit 0; }
-[ "\$1" = -S ] && exit 0
-echo "\$@" >> $work/spoken
-E
-chmod +x $work/spd-say
-trap 'rm -rf $work' EXIT
+sink=apklayer_tts_$$
+mod=$(pactl load-module module-null-sink sink_name=$sink) || { echo "FAIL no PulseAudio/PipeWire to make a null sink"; exit 1; }
+cap=
+cleanup() {
+    [ -z "$cap" ] || kill $cap 2>/dev/null
+    pid=$(cat "$XDG_RUNTIME_DIR/speech-dispatcher/pid/speechd.pid" 2>/dev/null) && kill $pid 2>/dev/null  # the instance's own daemon (its XDG_RUNTIME_DIR)
+    pactl unload-module $mod; rm -rf $work
+}
+trap cleanup EXIT
 bin/apklayer stop >/dev/null 2>&1
-bin/apklayer prop set apklayer.tts.speech $work/spd-say >/dev/null  # read by the engine, at the instance's start
-bin/apklayer install --system .tests/apks/apklayer-tts-engine.apk 2>&1 | tail -3
-APKLAYER_JOPTS="-Dapklayer.runms=40000 -Dapklayer.logcat=true" bin/apklayer run hello.tts > $out 2>&1 || true
+# the runtime bundle's system-apps hold the engine (tools/release/runtime-bundle.sh, `apklayer setup`); a dev tree without that step gets the APK the runner built
+bin/apklayer list 2>/dev/null | grep -q org.apklayer.tts || bin/apklayer install --system .tests/apks/apklayer-tts-engine.apk 2>&1 | tail -3
+export PULSE_SINK=$sink
+t0=$(date +%s%3N)
+parec -d $sink.monitor --format=s16le --rate=22050 --channels=1 > $work/cap.raw 2>/dev/null </dev/null &
+cap=$!
+APKLAYER_JOPTS="-Dapklayer.runms=100000 -Dapklayer.logcat=true" bin/apklayer run hello.tts > $out 2>&1 || true
 bin/apklayer stop >/dev/null 2>&1
-bin/apklayer prop unset apklayer.tts.speech >/dev/null 2>&1
-grep -a "\[tts\]" $out; cat $work/spoken 2>/dev/null
-status=0
-want() { grep -aq -- "$1" $out || { echo "FAIL missing: $1"; status=1; }; }
-want "init status=0"; want "engine=org.apklayer.tts"; want "voices=2"; want "\[tts\] onStart u1"; want "\[tts\] onDone u2"; want "\[tts\] DONE"
-[ "$(grep -a "\[tts\] on" $out | tr -d '\n' | sed 's/\[tts\] //g')" = "onStart u1onDone u1onStart u2onDone u2" ] || { echo "FAIL callback order"; status=1; }
-[ "$(cat $work/spoken 2>/dev/null)" = "$(printf -- '-w -l en -y English (America) -r 50 -p 20 -i 0 -- First sentence.\n-w -l en -y English (America) -r 50 -p 20 -i 0 -- Second sentence.')" ] || { echo "FAIL spoken arguments"; status=1; }
-[ $status = 0 ] && echo "PASS tts: init, voices, two queued utterances in order, rate/pitch/text reached the sink"
-exit $status
+kill $cap; cap=
+grep -a "\[tts\]" $out | cut -c1-150
+python3 -I tests/vm/tts-check.py $out $work/cap.raw $t0
