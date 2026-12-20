@@ -859,3 +859,8 @@ run = ["python3 -u tests/vm/autofill.py"]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/adb.py"]
+[padnav]  # apklayer-manager by controller (Game Mode without keyboard, manager/src/padnav.cpp): uinput pad, D-pad/stick move, A selects and opens, B back, X stops
+apps = ["hello-gamepad"]
+needs = ["com.android.test.uibench"]
+setup = ["{ [ -f manager/b/build.ninja ] || meson setup manager/b manager -Dslint=$HOME/.cache/apklayer/slint >/dev/null; } && ninja -C manager/b apklayer-manager >/dev/null"]
+run = ["python3 -u tests/vm/padnav.py"]

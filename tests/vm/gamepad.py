@@ -137,6 +137,32 @@ try:
     pad('create Xbox_360_Test_Pad 045e 028e')
     again = fields(out.expect('added id=', n))
     assert again['id'] != f['id'] and again['controller'] == '1', again
+    # Steam Input (docs/GAMEMODE.md): the Deck's own controller (28de:1205) is a pad alone; beside Steam's virtual Xbox 360 pad (045e:028e) it is hidden
+    # (an app would see two pads), and it is a pad again when the virtual one is gone
+    def made(name, tag, vendor, product):
+        n, m = len(out.seen), len(ff.seen)
+        pad('create %s %s %s %s' % (name, vendor, product, tag))
+        ff.expect('created', m)
+        return n
+
+    n = len(out.seen)
+    pad('destroy 0')  # the plain Xbox pad of the steps above (it looks like Steam's virtual one)
+    out.expect('gamepad %s removed' % again['id'], n)
+    n = made('Steam_Deck_Raw', 'raw', '28de', '1205')
+    raw_id = re.search(r'gamepad (\d+) added: Steam_Deck_Raw \(28de:1205\)', out.expect('added: Steam_Deck_Raw', n)).group(1)
+    n = made('Microsoft_X-Box_360_pad_0', 'virt', '045e', '028e')
+    out.expect('gamepad %s removed' % raw_id, n)  # the raw node leaves the apps' device list when the virtual pad appears
+    virt_id = re.search(r'gamepad (\d+) added: Microsoft_X-Box_360_pad_0 \(45e:28e\)', out.expect('added: Microsoft_X-Box_360_pad_0', n)).group(1)
+    n = made('Steam_Deck_Raw2', 'raw2', '28de', '1205')  # another raw node while the virtual one exists: never offered to the apps
+    instance.inject(PKG, 'focus')
+    assert not any('Steam_Deck_Raw2' in l for l in out.seen[n:]), out.seen[n:]
+    assert 'hidden: Steam Input' in (instance.STATE / 'shell.log').read_text(errors='replace')
+    pad('destroy raw2', 'use virt')
+    n = len(out.seen)
+    pad('destroy virt')
+    out.expect('gamepad %s removed' % virt_id, n)
+    out.expect('added: Steam_Deck_Raw (28de:1205)', n)  # and the controller's own node is a pad again
+    print('PASS gamepad Steam Input identities: 28de:1205 alone is a pad, hidden beside the virtual 045e:028e pad, a pad again after it', flush=True)
     print('PASS gamepad hot-plug and unplug, InputDevice sources/ranges, 9 buttons from the Xbox 360 layout, sticks, triggers, hat and DPAD keys, rumble through force feedback', flush=True)
 finally:
     try:
