@@ -7,4 +7,6 @@
 
 namespace apklayer {
 int keymapCommand(const std::vector<std::string>& args);
+const char* keymapTemplate(const std::string& name);  // the lines of a profile template, nullptr for an unknown name
+std::vector<std::string> keymapTemplateNames();
 }

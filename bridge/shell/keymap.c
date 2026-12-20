@@ -27,7 +27,9 @@ static const struct { const char *n; int c; } NAMED[] = {
     { "up", 103 }, { "left", 105 }, { "right", 106 }, { "down", 108 },
     { "mouse1", 0x110 }, { "mouse2", 0x111 }, { "mouse3", 0x112 }, { "mouse4", 0x113 }, { "mouse5", 0x114 },
     { "pad-a", 0x130 }, { "pad-b", 0x131 }, { "pad-x", 0x133 }, { "pad-y", 0x134 }, { "pad-lb", 0x136 }, { "pad-rb", 0x137 },
-    { "pad-back", 0x13a }, { "pad-start", 0x13b }, { "pad-l3", 0x13d }, { "pad-r3", 0x13e }, { "pad-lt", KM_PAD_LT }, { "pad-rt", KM_PAD_RT } };
+    { "pad-back", KM_BACK }, { "pad-start", KM_START }, { "pad-mode", 0x13c }, { "pad-l3", 0x13d }, { "pad-r3", 0x13e }, { "pad-lt", KM_PAD_LT }, { "pad-rt", KM_PAD_RT },
+    { "pad-dup", KM_PAD_DU }, { "pad-ddown", KM_PAD_DD }, { "pad-dleft", KM_PAD_DL }, { "pad-dright", KM_PAD_DR },
+    { "pad-p1", 0x224 }, { "pad-p2", 0x225 }, { "pad-p3", 0x226 }, { "pad-p4", 0x227 } };  /* back paddles: BTN_GRIPL, GRIPR, GRIPL2, GRIPR2 (the Deck's L4 R4 L5 R5) */
 
 static int fkey(int n) { return n <= 10 ? 58 + n : 76 + n; }  /* f1..f10 59..68, f11 87, f12 88 */
 
@@ -176,7 +178,7 @@ static void release_all(struct kmw *k)
     qdrop(k);
     for (int s = 0; s < 2 * KM_MAXB; s++) if (k->fdown[s]) km_finger(k, 1, s, k->fx[s], k->fy[s]);
     for (int i = 0; i < k->n; i++) k->b[i].mask = k->b[i].down = 0;
-    k->trig[0] = k->trig[1] = 0;
+    k->trig[0] = k->trig[1] = k->hat[0] = k->hat[1] = 0;
     k->sx[0] = k->sx[1] = k->sy[0] = k->sy[1] = 0;
 }
 
@@ -196,6 +198,7 @@ static int parse(struct kmw *k, char *line)
     for (char *t = strtok_r(line, " \t\r\n", &s); t && nw < 40; t = strtok_r(NULL, " \t\r\n", &s)) w[nw++] = t;
     if (nw < 2 || w[0][0] == '#') return 0;
     if (!strcmp(w[0], "toggle")) { if (key_code(w[1]) > 0) k->toggle = key_code(w[1]); return 0; }
+    if (!strcmp(w[0], "auto")) { k->auto_on = !strcmp(w[1], "on"); return 0; }
     if (k->n >= KM_MAXB) return 0;
     struct bind *b = &k->b[k->n];
     memset(b, 0, sizeof *b);
@@ -259,9 +262,15 @@ static void load(struct kmw *k)
     release_all(k);
     k->n = 0;
     k->toggle = 66;
+    k->auto_on = 0;
     FILE *f = fopen(k->path, "r");
     while (f && fgets(line, sizeof line, f)) parse(k, line);
     if (f) fclose(f);
+    /* no keyboard to press F8 (Steam Deck): the mapping starts on in game mode, when Steam launched the app, or with `auto on`; once per window */
+    if (!k->init && k->n > 0) {
+        k->init = 1;
+        if (k->auto_on || gamemode_wanted() || getenv("SteamGameId") || getenv("SteamAppId")) k->on = 1;
+    }
     if (debug_input) fprintf(stderr, "[shell] keymap loaded %s: %d bindings\n", k->path, k->n);
     sync_lock(k, keyboard_focus == k->win);
 }
@@ -297,6 +306,7 @@ void km_save(struct kmw *k)
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     if (k->toggle != 66) { km_key_name(k->toggle, n[0], sizeof n[0]); fprintf(f, "toggle %s\n", n[0]); }
+    if (k->auto_on) fprintf(f, "auto on\n");
     for (int i = 0; i < k->n; i++) {
         struct bind *b = &k->b[i];
         for (int j = 0; j < 4; j++) km_key_name(b->key[j], n[j], sizeof n[j]);
@@ -356,7 +366,8 @@ void km_set_edit(struct kmw *k, int on)
 {
     release_all(k);
     k->edit = on;
-    k->on = 0;
+    k->on = !on && k->auto_on && k->n > 0;  /* a pad has no F8 to turn it on again */
+    k->cx = k->cy = 0.5;
     k->npt = k->need = k->got = 0;
     k->sel = k->drag = -1;
     sync_lock(k, 1);
@@ -365,16 +376,20 @@ void km_set_edit(struct kmw *k, int on)
 
 int keymap_key(struct window *w, int code, int down)
 {
+    static int pad_back;  /* Back held: Back+Start is the editor, on a pad with no keyboard */
     if (!w || code < 0 || code >= 1024) return 0;
     struct kmw *k = km_get(w);
+    if (code == KM_BACK && down != 2) pad_back = down;
     if (down == 2) return eaten[code];
     if (!down) {
         if (!eaten[code]) return 0;
         eaten[code] = 0;
+        if (k->edit) km_edit_pad_up(k, code);
         for (int i = 0; i < k->n; i++) press(k, i, code, 0);
         return 1;
     }
     int ctrl = kb_android_meta() & 0x1000;
+    if ((code == KM_START && pad_back) || (k->edit && code == KM_START)) { km_set_edit(k, !k->edit); k->pad = k->edit; km_redraw(k); eaten[code] = 1; return 1; }
     if (code == k->toggle && (ctrl || k->n > 0 || k->on || k->edit)) {  /* a window without a mapping keeps its F8 */
         if (ctrl) km_set_edit(k, !k->edit);
         else { int on = !k->on && !k->edit; km_set_edit(k, 0); k->on = on; sync_lock(k, 1); if (debug_input) fprintf(stderr, "[shell] keymap %s\n", on ? "on" : "off"); }
@@ -384,7 +399,8 @@ int keymap_key(struct window *w, int code, int down)
     if (k->edit) {
         if (km_modifier(code)) return 0;  /* the keyboard's own state keeps them */
         eaten[code] = 1;
-        km_edit_key(k, code);
+        if ((code >= 0x130 && code < 0x140) || (code >= KM_PAD_DU && code <= KM_PAD_DR)) km_edit_pad(k, code);
+        else km_edit_key(k, code);
         return 1;
     }
     if (!k->on) return 0;
@@ -449,10 +465,33 @@ static void stick_update(struct kmw *k, int s)
     }
 }
 
-/* A gamepad axis (evdev code, raw value; fd: the device, for the axis range): sticks move the wheel and the look finger, a trigger past half is a key. */
+/* The hat (D-pad) as the keys pad-dup/ddown/dleft/dright: the press and release of the direction that changed; 1 when a binding or the editor takes the axis. */
+static int hat_abs(struct window *w, struct kmw *k, int h, int value)
+{
+    int neg = h ? KM_PAD_DU : KM_PAD_DL, pos = h ? KM_PAD_DD : KM_PAD_DR, v = value < 0 ? -1 : value > 0;
+    if (!k->edit && !(k->on && (bound(k, neg) || bound(k, pos)))) return 0;
+    if (v != k->hat[h]) {
+        if (k->hat[h]) keymap_key(w, k->hat[h] < 0 ? neg : pos, 0);
+        k->hat[h] = v;
+        if (v) keymap_key(w, v < 0 ? neg : pos, 1);
+    }
+    return 1;
+}
+
+/* A gamepad axis (evdev code, raw value; fd: the device, for the axis range): sticks move the wheel and the look finger, a trigger past half is a key,
+ * the hat is four keys. In the editor the left stick moves the cursor and every axis stays away from the app. */
 int keymap_abs(struct window *w, int code, int value, int fd)
 {
     struct kmw *k = peek(w);
+    if (k && (code == ABS_HAT0X || code == ABS_HAT0Y)) return hat_abs(w, k, code == ABS_HAT0Y, value);
+    if (k && k->edit) {
+        struct input_absinfo ai;
+        if ((code == ABS_X || code == ABS_Y) && ioctl(fd, EVIOCGABS(code), &ai) >= 0 && ai.maximum > ai.minimum) {
+            double v = (value - (ai.minimum + ai.maximum) / 2.0) / ((ai.maximum - ai.minimum) / 2.0);
+            if (code == ABS_X) k->sx[0] = v; else k->sy[0] = v;
+        }
+        return code == ABS_X || code == ABS_Y || code == ABS_RX || code == ABS_RY || code == ABS_Z || code == ABS_RZ;
+    }
     int s = code == ABS_X || code == ABS_Y ? 0 : code == ABS_RX || code == ABS_RY ? 1 : -1, t = code == ABS_Z ? 0 : code == ABS_RZ ? 1 : -1;
     if (!k || !k->on || (s < 0 && t < 0)) return 0;
     int vcode = t == 0 ? KM_PAD_LT : KM_PAD_RT;
@@ -475,7 +514,7 @@ int keymap_timeout(void)
     int ms = -1;
     for (int i = 0; i < qn; i++) { long long d = q[i].due - now_ms(); if (ms < 0 || d < ms) ms = d > 0 ? (int)d : 0; }
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (kms[i].win && kms[i].on && (hypot(kms[i].sx[1], kms[i].sy[1]) >= 0.2) && (ms < 0 || ms > 16)) ms = 16;
+        if (kms[i].win && (kms[i].on || kms[i].edit) && (hypot(kms[i].sx[kms[i].edit ? 0 : 1], kms[i].sy[kms[i].edit ? 0 : 1]) >= 0.2) && (ms < 0 || ms > 16)) ms = 16;
     return ms;
 }
 
@@ -489,6 +528,7 @@ void keymap_tick(void)
     for (int w = 0; w < MAX_WINDOWS; w++) {
         struct kmw *k = &kms[w];
         double mag = hypot(k->sx[1], k->sy[1]);
+        if (k->win && k->edit && hypot(k->sx[0], k->sy[0]) >= 0.2) km_edit_cursor(k, k->sx[0] * 0.6 * dt, k->sy[0] * 0.6 * dt);  /* 600 px/s at full */
         if (!k->win || !k->on || mag < 0.2) continue;
         for (int i = 0; i < k->n; i++)  /* the right stick's deflection is the camera's speed: 500 px/s at full, times sens */
             if (k->b[i].type == B_LOOK && k->b[i].key[0]) look_move(k, i, k->sx[1] * k->b[i].sens * 0.5 * dt, k->sy[1] * k->b[i].sens * 0.5 * dt);

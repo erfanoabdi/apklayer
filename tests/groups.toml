@@ -805,6 +805,10 @@ run = ["python3 -u tests/vm/input-wheel-pen.py"]
 apps = ["hello-keymap"]
 run = ["python3 -u tests/vm/keymap-pad.py"]
 
+[gamepad-profiles]  # a touch-only game on a gamepad (Steam Deck): profile templates (`keymap template`), the D-pad and back paddles as controls, the pad editor (Back+Start, no keyboard), a Steam-launched app starts mapped and the raw Valve pad stays hidden (docs/KEYMAP.md "Gamepad profiles")
+apps = ["hello-keymap"]
+run = ["python3 -u tests/vm/gamepad-profiles.py"]
+
 [keymap-mouse]  # mouse look with a real (uinput) mouse through Mutter: pointer lock, relative motion, a mapped button
 apps = ["hello-keymap"]
 run = ["python3 -u tests/vm/keymap-mouse.py"]

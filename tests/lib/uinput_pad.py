@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A virtual Xbox 360 style gamepad through /dev/uinput (run as root: sudo -n python3 tests/lib/uinput_pad.py <dir>), driven by lines on stdin:
-  create <name> <vendor> <product> [tag]   the device, with rumble; its event node is made in <dir> (mode 0666, the shell's APKLAYER_INPUT_DIR), prints `created`
+  create <name> <vendor> <product> [tag] [paddles]   the device, with rumble; its event node is made in <dir> (mode 0666, the shell's APKLAYER_INPUT_DIR), prints `created`
   key <evdev code> <0|1> | abs <evdev code> <value> | sync   events (sync: SYN_REPORT)
   use <tag>                          the pad the next key/abs/sync lines go to (the last created one by default)
   destroy [tag]                      the device goes away (hot-unplug), its node too
@@ -16,6 +16,7 @@ import sys
 EV_SYN, EV_KEY, EV_ABS, EV_FF, EV_UINPUT = 0, 1, 3, 0x15, 0x101
 FF_RUMBLE = 0x50
 BUTTONS = [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318]  # A B X Y L1 R1 select start mode thumbl thumbr
+PADDLES = [548, 549, 550, 551]  # BTN_GRIPL GRIPR GRIPL2 GRIPR2: the Deck's back buttons, only with `paddles` (more keys changed what tests/vm/gamepad.py saw), the back paddles (GRIPL GRIPR GRIPL2 GRIPR2)
 STICK = (-32768, 32767, 16)
 # ABS_X, Y, Z (left trigger), RX, RY, RZ (right trigger), HAT0X, HAT0Y: the xpad driver's
 ABS = {0: STICK, 1: STICK, 2: (0, 255, 0), 3: STICK, 4: STICK, 5: (0, 255, 0), 16: (-1, 1, 0), 17: (-1, 1, 0)}
@@ -33,11 +34,11 @@ BEGIN_ERASE, END_ERASE = ioc(W | R, 202, 12), ioc(W, 203, 12)
 
 
 class Pad:
-    def __init__(self, directory, name, vendor, product):
+    def __init__(self, directory, name, vendor, product, paddles=False):
         self.dir = directory
         self.fd = os.open('/dev/uinput', os.O_RDWR | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, SET_EVBIT, EV_KEY)
-        for b in BUTTONS: fcntl.ioctl(self.fd, SET_KEYBIT, b)
+        for b in BUTTONS + (PADDLES if paddles else []): fcntl.ioctl(self.fd, SET_KEYBIT, b)
         fcntl.ioctl(self.fd, SET_EVBIT, EV_ABS)
         for code in ABS: fcntl.ioctl(self.fd, SET_ABSBIT, code)
         fcntl.ioctl(self.fd, SET_EVBIT, EV_FF)
@@ -106,7 +107,7 @@ def main():
             if not c: continue
             if c[0] == 'create':  # an optional tag names the pad, several can exist at once (Steam's virtual pad beside the Deck's own)
                 tag = c[4] if len(c) > 4 else '0'
-                pad = pads[tag] = Pad(directory, c[1], int(c[2], 16), int(c[3], 16))
+                pad = pads[tag] = Pad(directory, c[1], int(c[2], 16), int(c[3], 16), 'paddles' in c[5:])
                 print('created', flush=True)
             elif c[0] == 'use': pad = pads[c[1]]
             elif c[0] == 'key': pad.emit(EV_KEY, int(c[1]), int(c[2]))

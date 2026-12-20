@@ -13,7 +13,8 @@ namespace {
 const char* const kUsage =
     "keymap <package> list | clear | unset <key> | set tap|hold <key> x y | set swipe <key> x1 y1 x2 y2 [ms] | set joystick <up> <down> <left> <right> cx cy radius\n"
     "       | set look mouse|pad-r cx cy radius [sens] | set stick pad-l|pad-r cx cy radius | set macro <key> x y ms [x y ms ...] | set pinch <key> cx cy r0 r1 [ms]\n"
-    "       | set toggle <key> | profile list|use <name>|new <name> | export <file|-> | import <file>";
+    "       | set toggle <key> | set auto on|off | profile list|use <name>|new <name> | export <file|-> | import <file>\n"
+    "       | template <name> [--force]   (a gamepad profile into the active profile)   or: keymap template list";
 
 // a number in lo..hi (a position outside the area is a typo)
 void number(const std::string& s, double lo, double hi) {
@@ -36,6 +37,7 @@ void validate(const std::string& kind, const std::vector<std::string>& v) {
     else if (kind == "macro" && n >= 4 && (n - 1) % 3 == 0 && (n - 1) / 3 <= 8) { for (size_t i = 1; i < n; i += 3) { pos(i); pos(i + 1); ms(i + 2); } }
     else if (kind == "pinch" && (n == 5 || n == 6)) { pos(1); pos(2); rad(3); rad(4); if (n == 6) ms(5); }
     else if (kind == "toggle" && n == 1) {}
+    else if (kind == "auto" && n == 1 && (v[0] == "on" || v[0] == "off")) {}
     else die(std::string(kUsage));
 }
 
@@ -46,6 +48,8 @@ void validate(const std::string& kind, const std::vector<std::string>& v) {
 // set replaces the line of the same kind and key (a joystick, a toggle: the one there is). The active profile's file is the one read and written.
 int keymapCommand(const std::vector<std::string>& a) {
     const std::string usage = std::string(kUsage);
+    if (a.size() == 2 && a[0] == "template" && a[1] == "list") { for (const std::string& n : keymapTemplateNames()) printf("%s\n", n.c_str()); return 0; }
+    if (a.size() >= 3 && a[0] == "template") return keymapCommand({a[1], "template", a[2], a.size() > 3 ? a[3] : ""});  // apklayer keymap template <package> <name>
     if (a.size() < 2) die(usage);
     if (a[0].find_first_of("/ @") != std::string::npos) die("not a package name: " + a[0]);
     std::string dir = join(getenvOr("XDG_CONFIG_HOME", join(homeDir(), ".config")), "apklayer/keymap");
@@ -74,6 +78,13 @@ int keymapCommand(const std::vector<std::string>& a) {
         die(usage);
     }
     std::string path = confOf(profile);
+    if (a[1] == "template" && (a.size() == 3 || (a.size() == 4 && (a[3] == "--force" || a[3].empty())))) {
+        const char* t = keymapTemplate(a[2]);
+        if (!t) die("no such template: " + a[2] + " (apklayer keymap template list)");
+        if (a.size() == 3 || a[3].empty()) { if (!trim(readFile(path).value_or("")).empty()) die("the profile has bindings already (--force replaces them, or `profile new <name>` first): " + path); }
+        makeDirs(dirName(path));
+        return writeFile(path, t) ? 0 : (die("cannot write " + path), 1);
+    }
     std::vector<std::string> lines;
     for (const std::string& raw : split(readFile(path).value_or(""), '\n')) if (!trim(raw).empty()) lines.push_back(trim(raw));
     if (a[1] == "list" && a.size() == 2) { for (const std::string& l : lines) printf("%s\n", l.c_str()); return 0; }
@@ -107,7 +118,7 @@ int keymapCommand(const std::vector<std::string>& a) {
         for (size_t i = 3; i < a.size(); i++) line += " " + a[i];
         for (const std::string& l : lines) {
             auto w = split(l, ' ');
-            bool same = w[0] == kind && (kind == "joystick" || kind == "toggle" || (w.size() > 1 && w[1] == a[3]));
+            bool same = w[0] == kind && (kind == "joystick" || kind == "toggle" || kind == "auto" || (w.size() > 1 && w[1] == a[3]));
             if (!same) out.push_back(l);
         }
         out.push_back(line);
