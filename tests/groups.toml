@@ -845,3 +845,7 @@ run = ["python3 -u tests/vm/gamemode.py"]
 [autofill]  # autofill: the chosen service (HubAutofill) fills a sign-in form through the hub's picker outside the app (tests/vm/autofill.py)
 apps = ["hello-autofill-app", "hello-autofill-service"]
 run = ["python3 -u tests/vm/autofill.py"]
+[adb]
+# `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/adb.py"]

@@ -1,4 +1,5 @@
 #include "run.h"
+#include "adb.h"
 #include "apps.h"
 
 #include "config.h"
@@ -424,6 +425,7 @@ int runHub(const Layout& l, const Instance& inst) {
     }
     writeFile(join(inst.stateDir, "hub.pid"), std::to_string(getpid()) + "\n");  // the lock's holder: the unit's hub ends it (above), `stop` too
     trace("hub start");
+    adbStartIfOn(l, inst);  // `apklayer adb on` (cli/adb.cpp)
     bool early = !sandboxOn();  // its JVM boots beside the services, as a cold launch's (runApp)
     if (!ensureStack(l, inst, early)) return 1;
     early = early && !stackReady(l, ne);

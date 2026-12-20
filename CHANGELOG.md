@@ -17,6 +17,9 @@
 - Test group `autofill` (tests/vm/autofill.py, apps hello-autofill-app and hello-autofill-service) passes on UTM: picker offers both accounts, "bob" + "Fill" gives bob/hunter2 in the form (also `apklayer ui dump`); without a service nothing is asked.
 - Not done: save requests, unlock/authentication screens, the AutofillManager session protocol, RemoteViews rendering in the picker, a manager Settings page, real password managers (none in the local corpus). Credential Manager/passkeys: plan only, docs/AUTOFILL.md.
 - UTM note: a fresh tree there needs Java 25 first on PATH (JAVA_HOME and PATH in APKLY_VM_ENV, and `meson setup --reconfigure` with it): the default java on UTM is 21.
+## 2026-12-20: `apklayer adb on` (an adb endpoint per instance)
+- cli/adb.cpp, adb_auth.cpp, adb_services.cpp: a small adbd on 127.0.0.1 (odd port 5555..5585, so the host's adb server lists `emulator-<port-1>`; CNXN, AUTH with ~/.android/adbkey.pub only, OPEN/WRTE/OKAY/CLSE, features=cmd). Each stream is a forked child whose stdin/stdout are the stream; `shell:`/`exec:` command lines map onto `apklayer` commands (install, run, stop, ui, screenshot, logs, prop, list), `sync:` onto /data/local/tmp and the emulated storage. Off by default (`adb on|off|status`); the hub starts it again when set; `stop` ends it by pid file.
+- Not done: `am instrument`, `shell_v2`, `forward:`/`reverse:`, `jdwp`, an interactive shell. Test group `adb` (tests/vm/adb.py, system `adb` client, apt: adb).
 
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
