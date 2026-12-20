@@ -29,7 +29,7 @@ subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'true'], check=True)  # the con
 comp = subprocess.Popen(DOCKER + ['exec', '-u', str(UID), '-e', 'XDG_RUNTIME_DIR=' + RT, '-e', 'WAYLAND_DISPLAY=wayland-0', 'gm-gamescope', 'weston', '--backend=wayland',
                                   '--renderer=pixman', '--socket=' + SOCKET, '--width=%d' % W, '--height=%d' % H, '--shell=kiosk', '--no-config'],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-env = dict(instance.ENV, WAYLAND_DISPLAY=SOCKET, GAMESCOPE_WAYLAND_DISPLAY=SOCKET, XDG_SESSION_TYPE='wayland')
+env = dict(instance.ENV, WAYLAND_DISPLAY=RT + '/' + SOCKET, GAMESCOPE_WAYLAND_DISPLAY=SOCKET, XDG_SESSION_TYPE='wayland')
 env['APKLAYER_JOPTS'] = '-Dapklayer.runms=25000'
 log = instance.STATE / 'shell.log'
 log.unlink(missing_ok=True)
@@ -48,7 +48,9 @@ try:
     assert 'fullscreen on' in sl, 'the shell did not ask for fullscreen: %s' % sl[-800:]
     c = [m.groups() for m in re.finditer(r'configure content (\d+)x(\d+) @(\d+)% \((\d+)x(\d+) px\), title bar (\d+) logical', sl)]
     assert c and all(x[5] == '0' for x in c), c
-    assert (int(c[-1][3]), int(c[-1][4])) == (W, H), 'the window is %sx%s px, the output %dx%d' % (c[-1][3], c[-1][4], W, H)
+    out = re.search(r'first configure: .* output (\d+)x(\d+) @', sl)  # the output as the compositor reports it to the shell (weston's nested window: its own size)
+    assert out and (c[-1][3], c[-1][4]) == out.groups(), 'the window is %sx%s px, the output %s' % (c[-1][3], c[-1][4], out and out.groups())
+    W, H = int(out.group(1)), int(out.group(2))
     time.sleep(6)  # the app has drawn its first frames
     r = subprocess.run(['bin/apklayer', 'screenshot', PKG, str(shot)], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
