@@ -85,6 +85,8 @@ jobs:
         with: {path: src}
       - uses: actions/checkout@v4
         with: {path: prebuilts, ref: '${{ needs.prep.outputs.prebuilts }}'}
+      - name: Android platform 36.1 (tests/apps/build.sh builds the TTS engine into the bundle; the runner's SDK may lack it)
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36.1" >/dev/null
       - name: Runtime bundle
         run: for cpu in arm64 x86_64; do sh src/tools/release/runtime-bundle.sh prebuilts "$cpu" out; done
       - uses: actions/upload-artifact@v4
