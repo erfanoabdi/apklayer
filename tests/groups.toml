@@ -901,6 +901,11 @@ silence = 400
 apps = ["hello-autofill-app"]
 run = ["python3 -u tests/vm/autofill-keepassdx.py"]
 silence = 400
+[encrypted-data]
+# `apklayer encrypt enable|unlock|lock|status|disable` (cli/encrypt.cpp, docs/ENCRYPTED-DATA.md): data in a gocryptfs; ciphertext and names unreadable in the backing dir, wrong passphrase and a locked start refused. Needs gocryptfs + fuse3 on the VM
+apps = ["hello-files"]
+setup = ["command -v gocryptfs >/dev/null && command -v fusermount3 >/dev/null || { echo 'apt install gocryptfs fuse3'; exit 1; }"]
+run = ["tests/vm/encrypted-data.sh"]
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input", "hello-instr"]
