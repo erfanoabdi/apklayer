@@ -4,9 +4,12 @@
 #include "gamemode.h"
 
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <regex>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "flatpak.h"
@@ -28,15 +31,34 @@ static std::string selfPath() {
     return p;
 }
 
-// Prints the Target and Launch Options of Steam's shortcut, and the .desktop Exec line, for `apklayer gamemode <package>`.
-int steamShortcut(const std::string& package) {
-    if (!std::regex_match(package, std::regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))) { fprintf(stderr, "not a package name: %s\n", package.c_str()); return 2; }
-    std::string cli = hostCli(selfPath()), target = cli, options;
+// Steam's Target and Launch Options for `apklayer gamemode <package>` (the Flatpak's: `flatpak` and `run --command=apklayer <id> gamemode <package>`).
+void steamShortcutFields(const std::string& package, std::string& target, std::string& options) {
+    std::string cli = hostCli(selfPath());
+    target = cli;
+    options.clear();
     size_t sp = cli.find(' ');
     if (sp != std::string::npos) target = cli.substr(0, sp), options = cli.substr(sp + 1) + " ";
     options += "gamemode " + package;
-    printf("Target:\t%s\nLaunch Options:\t%s\nExec:\t%s gamemode %s\n", target.c_str(), options.c_str(), cli.c_str(), package.c_str());
+}
+
+// Prints the Target and Launch Options of Steam's shortcut, and the .desktop Exec line, for `apklayer gamemode <package>`.
+int steamShortcut(const std::string& package) {
+    if (!std::regex_match(package, std::regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))) { fprintf(stderr, "not a package name: %s\n", package.c_str()); return 2; }
+    std::string target, options;
+    steamShortcutFields(package, target, options);
+    printf("Target:\t%s\nLaunch Options:\t%s\nExec:\t%s %s\n", target.c_str(), options.c_str(), target.c_str(), options.c_str());
     return 0;
+}
+
+// Tells the shell (also one that started before this launch) whether windows are fullscreen from now on: `gamemode` on, a plain `run` off.
+void shellGameMode(const std::string& path, bool on) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path.c_str());
+    uint32_t msg[3] = {22 /* MSG_GAMEMODE, bridge/shell/shell.h */, 4, on ? 1u : 0u};
+    if (fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) (void)!write(fd, msg, sizeof msg);
+    if (fd >= 0) close(fd);
 }
 
 // The manager is the Flatpak's command, `apklayer-manager` beside the CLI otherwise.

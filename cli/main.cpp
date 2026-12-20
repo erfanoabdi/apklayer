@@ -54,8 +54,8 @@ int usage() {
           "  run <package|app.apk>  run an installed app (an .apk path is installed first)\n"
           "  open <package> [file]  run it with a host file as an ACTION_VIEW (a read-only content Uri, the file's type and name; a running app gets it\n"
           "                         in onNewIntent): what the desktop's \"Open with\" runs for the files an app's manifest declares (docs/FILE-ASSOCIATIONS.md)\n"
-          "  gamemode [<package> | --steam-shortcut <package>]  SteamOS Game Mode: run fullscreen without a title bar (gamescope forces it anyway); no argument:\n"
-          "                         the manager; --steam-shortcut prints Steam's Target and Launch Options (docs/GAMEMODE.md)\n"
+          "  gamemode [<package> | --steam-shortcut <package> | --add-to-steam <package>]  SteamOS Game Mode: run fullscreen without a title bar (gamescope forces it anyway); no argument:\n"
+          "                         the manager; --steam-shortcut prints Steam's Target and Launch Options, --add-to-steam writes them into shortcuts.vdf (docs/GAMEMODE.md)\n"
           "  list [--tsv]         installed apps (--tsv: package, label, version, dir, uid, running in this instance, system app, in the app drawer, stale)\n"
           "  launcher show|hide <package>  the app's launcher in the desktop's app drawer (system apps are hidden by default)\n"
           "  info <package>         the app's description, sizes and directories (key<TAB>value)\n"
@@ -135,6 +135,11 @@ int main(int argc, char** argv) {
     }
     if (args[0] == "gamemode") {  // SteamOS Game Mode (cli/gamemode.cpp): a fullscreen `run`; the forwarded request carries the variable to the daemon's child
         if (args.size() == 3 && args[1] == "--steam-shortcut") return steamShortcut(args[2]);
+        if (args.size() >= 3 && args[1] == "--add-to-steam") {  // <package> [--name <title>] [--steam-dir <Steam root>]
+            std::string name, dir;
+            for (size_t i = 3; i + 1 < args.size(); i += 2) (args[i] == "--name" ? name : args[i] == "--steam-dir" ? dir : name) = args[i + 1];
+            return args.size() % 2 == 1 ? addToSteam(args[2], name, dir) : usage();
+        }
         if (args.size() == 1) return gamemodeManager();
         if (args.size() != 2) return usage();
         setenv("APKLAYER_GAMEMODE", "1", 1);

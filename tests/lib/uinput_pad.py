@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """A virtual Xbox 360 style gamepad through /dev/uinput (run as root: sudo -n python3 tests/lib/uinput_pad.py <dir>), driven by lines on stdin:
-  create <name> <vendor> <product>   the device, with rumble; its event node is made in <dir> (mode 0666, the shell's APKLAYER_INPUT_DIR), prints `created`
+  create <name> <vendor> <product> [tag]   the device, with rumble; its event node is made in <dir> (mode 0666, the shell's APKLAYER_INPUT_DIR), prints `created`
   key <evdev code> <0|1> | abs <evdev code> <value> | sync   events (sync: SYN_REPORT)
-  destroy                            the device goes away (hot-unplug), its node too
+  use <tag>                          the pad the next key/abs/sync lines go to (the last created one by default)
+  destroy [tag]                      the device goes away (hot-unplug), its node too
   quit
 Rumble the shell uploads and plays arrives here and is printed: `FF play <id> strong=<n> weak=<n> ms=<n>` / `FF stop <id>`.
 Only the stdlib: fcntl ioctl numbers are computed from the struct sizes of 64-bit Linux."""
@@ -91,10 +92,11 @@ class Pad:
 
 
 def main():
-    directory, pad, pending = sys.argv[1], None, b''
+    directory, pads, pad, pending = sys.argv[1], {}, None, b''
     while True:
-        ready, _, _ = select.select([0] + ([pad.fd] if pad else []), [], [])
-        if pad and pad.fd in ready: pad.ff()
+        ready, _, _ = select.select([0] + [q.fd for q in pads.values()], [], [])
+        for q in list(pads.values()):
+            if q.fd in ready: q.ff()
         if 0 not in ready: continue
         data = os.read(0, 4096)  # not sys.stdin: its buffer would hold lines select cannot see
         if not data: break
@@ -102,15 +104,23 @@ def main():
         for line in lines:
             c = line.decode().split()
             if not c: continue
-            if c[0] == 'create': pad = Pad(directory, c[1], int(c[2], 16), int(c[3], 16)); print('created', flush=True)
+            if c[0] == 'create':  # an optional tag names the pad, several can exist at once (Steam's virtual pad beside the Deck's own)
+                tag = c[4] if len(c) > 4 else '0'
+                pad = pads[tag] = Pad(directory, c[1], int(c[2], 16), int(c[3], 16))
+                print('created', flush=True)
+            elif c[0] == 'use': pad = pads[c[1]]
             elif c[0] == 'key': pad.emit(EV_KEY, int(c[1]), int(c[2]))
             elif c[0] == 'abs': pad.emit(EV_ABS, int(c[1]), int(c[2]))
             elif c[0] == 'sync': pad.emit(EV_SYN, 0, 0)
-            elif c[0] == 'destroy': pad.destroy(); pad = None; print('destroyed', flush=True)
+            elif c[0] == 'destroy':
+                tag = c[1] if len(c) > 1 else next(t for t, q in pads.items() if q is pad)
+                pads.pop(tag).destroy()
+                pad = next(iter(pads.values()), None)
+                print('destroyed', flush=True)
             elif c[0] == 'quit':
-                if pad: pad.destroy()
+                for q in pads.values(): q.destroy()
                 return
-    if pad: pad.destroy()
+    for q in pads.values(): q.destroy()
 
 
 if __name__ == '__main__':

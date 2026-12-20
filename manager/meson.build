@@ -39,7 +39,7 @@ if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'base
 endif
 backend = static_library('backend', 'src/backend.cpp', common / 'proc.cpp', common / 'json.cpp', common / 'releases.cpp', common / 'fetch.cpp', common / 'downloads.cpp',
   include_directories: include_directories(common))
-manager_src = ['src/main.cpp', 'src/setup.cpp', 'src/hardware.cpp', 'src/addons.cpp', 'src/settings.cpp', ui]
+manager_src = ['src/main.cpp', 'src/setup.cpp', 'src/hardware.cpp', 'src/addons.cpp', 'src/settings.cpp', 'src/padnav.cpp', ui]
 manager_deps = [slint_dep, dependency('libpng'), dependency('threads')]
 if get_option('wlshell')
   manager_src += 'src/wlshell.cpp'

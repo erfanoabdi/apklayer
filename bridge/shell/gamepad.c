@@ -16,6 +16,8 @@
 struct pad {
     int fd, dev;          /* the id the apps know it by (counted up, never reused) */
     char path[300];
+    int steam_virtual;    /* Steam Input's virtual pad */
+    int raw_valve;        /* the Steam Deck's / Steam Controller's own node (28de:1205 ...): hidden while Steam Input's virtual pad is there */
     int has_ff, effect;   /* rumble: an uploaded effect (-1: none yet) */
     int msg_len;
     uint8_t *msg;         /* its MSG_PAD_DEVICE payload, kept for apps that connect later */
@@ -59,6 +61,13 @@ static void broadcast(uint32_t type, const char *data, size_t len)
         if (clients[i].fd >= 0 && clients[i].pid) send_bytes(&clients[i], type, data, len);
 }
 
+/* Steam Input shows a game a virtual Xbox 360 pad (045e:028e or 28de:11ff) and keeps the controller's own node (the Deck's 28de:1205, Steam Controller
+ * 28de:1102/1142) for itself: an app that saw both would see two pads. The raw node is hidden while the virtual one exists, and found again after. */
+static int is_raw_valve(const struct input_id *id) { return id->vendor == 0x28de && (id->product == 0x1205 || id->product == 0x1102 || id->product == 0x1142); }
+static int is_steam_virtual(const struct input_id *id) { return (id->vendor == 0x28de && id->product == 0x11ff) || (id->vendor == 0x045e && id->product == 0x028e); }
+static void pad_remove(struct pad *p);
+static void rescan(void);
+
 static void try_open(const char *path)
 {
     struct pad *p = NULL;
@@ -75,7 +84,19 @@ static void try_open(const char *path)
     ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff);
     /* a gamepad's or joystick's button and a stick (mice, touchpads, tablets and keyboards have neither) */
     if (!p || !(test_bit(keys, BTN_SOUTH) || test_bit(keys, BTN_TRIGGER)) || !test_bit(abs, ABS_X)) { close(fd); return; }
+    struct input_id id = {0};
+    ioctl(fd, EVIOCGID, &id);
+    int raw = is_raw_valve(&id), virt = is_steam_virtual(&id);
+    for (int i = 0; raw && i < MAX_PADS; i++) {
+        if (pads[i].fd >= 0 && pads[i].steam_virtual) {
+            fprintf(stderr, "[shell] gamepad %s (%04x:%04x) hidden: Steam Input's virtual pad is there\n", path, id.vendor, id.product);
+            close(fd);
+            return;
+        }
+    }
+    if (virt) for (int i = 0; i < MAX_PADS; i++) if (pads[i].fd >= 0 && pads[i].raw_valve) pad_remove(&pads[i]);
     memset(p, 0, sizeof *p);
+    p->raw_valve = raw; p->steam_virtual = virt;
     p->fd = fd; p->dev = next_dev++; p->effect = -1;
     snprintf(p->path, sizeof p->path, "%s", path);
     p->has_ff = rw && test_bit(ff, FF_RUMBLE);
@@ -89,19 +110,17 @@ static void pad_remove(struct pad *p)
     int32_t gone[2] = { p->dev, 0 };
     fprintf(stderr, "[shell] gamepad %d removed\n", p->dev);
     broadcast(MSG_PAD_DEVICE, (char *)gone, sizeof gone);
+    int virt = p->steam_virtual;
     close(p->fd);
     free(p->msg);
     memset(p, 0, sizeof *p);
     p->fd = -1;
+    if (virt) rescan();  /* the raw controller is a pad again */
 }
 
-void gamepad_init(void)
+static void rescan(void)
 {
-    for (int i = 0; i < MAX_PADS; i++) pads[i].fd = -1;
-    watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (watch_fd >= 0) inotify_add_watch(watch_fd, input_dir(), IN_CREATE | IN_ATTRIB);
     DIR *d = opendir(input_dir());
-    fprintf(stderr, "[shell] gamepads: watching %s (%s)\n", input_dir(), watch_fd >= 0 && d ? "ok" : strerror(errno));
     for (struct dirent *e; d && (e = readdir(d));) {
         char path[300];
         if (strncmp(e->d_name, "event", 5)) continue;
@@ -109,6 +128,15 @@ void gamepad_init(void)
         try_open(path);
     }
     if (d) closedir(d);
+}
+
+void gamepad_init(void)
+{
+    for (int i = 0; i < MAX_PADS; i++) pads[i].fd = -1;
+    watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch_fd >= 0) inotify_add_watch(watch_fd, input_dir(), IN_CREATE | IN_ATTRIB);
+    fprintf(stderr, "[shell] gamepads: watching %s (%s)\n", input_dir(), watch_fd >= 0 ? "ok" : strerror(errno));
+    rescan();
 }
 
 /* a new app: the pads that are there */
