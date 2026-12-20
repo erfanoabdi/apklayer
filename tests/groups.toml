@@ -15,6 +15,10 @@
 [native]
 run = ["meson test -C b --suite bionic --print-errorlogs"]
 
+[bti-thunks]
+# BTI landing pads in libart.so's asm thunks/stubs, proven under qemu-aarch64 -cpu max (old libart: SIGILL, current: runs); skips without qemu-user
+run = ["sh tests/native/bti-thunks.sh"]
+
 [runtime-identity]
 apps = ["hello-runtime"]
 run = ["python3 -u tests/vm/runtime-identity.py"]
