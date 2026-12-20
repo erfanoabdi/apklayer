@@ -36,7 +36,7 @@ os.environ.update(DBUS_SESSION_BUS_ADDRESS=bus[0])  # kwin.py's qdbus calls
 kwin.LOG, kwin.ENV = run_dir / 'kwin.log', dict(host, QT_QPA_PLATFORM='wayland')  # this KWin's log and kscreen-doctor environment
 TICK = 3500
 NAV = 48  # logical pixels (navbar.h: Android's 48 dp at the density 160 x scale)
-ENV = dict(instance.ENV, WAYLAND_DISPLAY=host['WAYLAND_DISPLAY'])
+ENV = {k: v for k, v in dict(instance.ENV, WAYLAND_DISPLAY=host['WAYLAND_DISPLAY']).items() if k != 'APKLAYER_NAVBAR'}  # its own cases choose the setting
 results = []
 back_count = [0]  # "back pressed" lines of the app so far
 steps = {}

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 LOGDIR = instance.LOGDIR
 ENV = dict(instance.ENV, DBUS_SESSION_BUS_ADDRESS='unix:path=%s/bus' % instance.SESSION,
-    APKLAYER_NAVBAR='off', APKLAYER_RUNTIME_DEBUG='1',
+    APKLAYER_RUNTIME_DEBUG='1',
     APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600')
 os.environ['DBUS_SESSION_BUS_ADDRESS'] = ENV['DBUS_SESSION_BUS_ADDRESS']
 # IBus finds its daemon by a file named after the Wayland display (~/.config/ibus/bus/<machine>-unix-<WAYLAND_DISPLAY>): the desktop's

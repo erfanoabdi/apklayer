@@ -15,7 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 PKG = 'hello.keymap'
-ENV = dict(instance.ENV, APKLAYER_NAVBAR='off', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
+ENV = dict(instance.ENV, APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
            APKLAYER_JOPTS='-Dapklayer.runms=60000')
 Q, E, W, A, S, D, X, R, SPACE, F8, ESC = 16, 18, 17, 30, 31, 32, 45, 19, 57, 66, 1
 seen = []
