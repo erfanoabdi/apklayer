@@ -16,11 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 import pixels  # noqa: E402
 
-missing = [t for t in ('Xvfb', 'openbox', 'xdotool', 'xwininfo', 'import', 'weston') if not shutil.which(t)]
+EXT = os.environ.get('APKLAYER_X11_DISPLAY')  # an existing X server (a GPU-backed one with DRI3, e.g. rootless Xwayland): no Xvfb/openbox
+missing = [t for t in (() if EXT else ('Xvfb', 'openbox')) + ('xdotool', 'xwininfo', 'import', 'weston') if not shutil.which(t)]
 if missing:
     sys.exit('SKIP needs ' + ' '.join(missing))
 PKG = 'hello.input'
-DISP = ':%d' % (60 + os.getpid() % 30)
+DISP = EXT or ':%d' % (60 + os.getpid() % 30)
 instance.ENV.pop('WAYLAND_DISPLAY', None)  # no desktop compositor: the nested route
 instance.ENV['DISPLAY'] = DISP
 instance.ENV['APKLAYER_BACKEND'] = 'auto'
@@ -63,9 +64,12 @@ def reader(proc):
 
 try:
     instance.stop()
-    procs.append(subprocess.Popen(['Xvfb', DISP, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    until('Xvfb', lambda: subprocess.run(['xwininfo', '-root'], env=XENV, capture_output=True).returncode == 0)
-    procs.append(subprocess.Popen(['openbox'], env=XENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    if not EXT:
+        procs.append(subprocess.Popen(['Xvfb', DISP, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        until('Xvfb', lambda: subprocess.run(['xwininfo', '-root'], env=XENV, capture_output=True).returncode == 0)
+        procs.append(subprocess.Popen(['openbox'], env=XENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    DRI3 = 'DRI3' in x('xdpyinfo') and 'Present' in x('xdpyinfo')
+    print('INFO X server: DRI3+Present %s' % DRI3, flush=True)
     app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     procs.append(app)
     threading.Thread(target=reader, args=(app,), daemon=True).start()
@@ -106,7 +110,9 @@ try:
     assert n > 15000, 'the shell window is not in the X capture (%d title-bar pixels)' % n
     print('PASS X capture: shell title bar %d pixels, its top left at %s' % (n, bar), flush=True)
     bg = max(pixels.Image.open(shot).convert('RGB').getcolors(1 << 20))[1]
-    print('INFO app content in the X capture: %d pixels of %s' % (pixels.count(xs, lambda r, g, b: (r, g, b) == bg), bg), flush=True)
+    content = pixels.count(xs, lambda r, g, b: (r, g, b) == bg)
+    print('%s app content in the X capture: %d pixels of %s' % ('PASS' if DRI3 and content > 5000 else 'INFO', content, bg), flush=True)
+    assert content > 5000 or not DRI3 or instance.ENV.get('APKLAYER_NESTED_RENDERER') == 'pixman', 'app content black on a DRI3 X server'
     # content origin in root coordinates: the bar's top left, 46 px below it
     cx, cy = bar[0], bar[1] + 46
 
