@@ -1,3 +1,6 @@
+## 2026-12-20: key mapping: mouse look, gamepad sticks, editor tools, profiles (docs/KEYMAP.md)
+- New binds `look mouse|pad-r` (a finger that drags, recentred; sensitivity), `stick pad-l|pad-r`, timed `swipe`, `macro`, `pinch`, triggers `pad-lt/rt`; the state is per window (bridge/shell/keymap.c, keymap_edit.c, hooks in pointerlock.c, gamepad.c, pointer.c, keyboard.c, main.c). Editor: Tab tool, drag move/resize, rebind, F9 profile; CLI `profile`, `export`, `import`.
+- Tests on UTM: group `keymap` (keymap.py, keymap-more.py, keymap-edit.py with overlay PNG pixels) PASS, `keymap-pad` (uinput gamepad) PASS, `keymap-mouse` (uinput relative mouse through Mutter, alone; needs the window not covered by another desktop window) PASS, `gamepad` PASS, `input` PASS. ime-fields.py ran 10 of 10 with and 10 of 10 without the keyboard.c hook: the earlier single failure did not reproduce.
 ## 2026-12-20: WebGPU in the WebView: switch and probe, not verified (docs/WEBGPU.md)
 - New setting `webview-flags` (extra Chromium switches in the instance's webview-command-line), probe mode `-Dhello.wvgpu=1` of hello-wvprobe and optional group `webgpu`. Not run anywhere: needs a real-GPU host and a WebView APK of M121 or newer (its version is not recorded in the repo); only syntax-checked.
 ## 2026-12-20: text-to-speech (TextToSpeech through speech-dispatcher)

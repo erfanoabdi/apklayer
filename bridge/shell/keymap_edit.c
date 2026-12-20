@@ -36,7 +36,7 @@ void km_edit_draw(cairo_t *cr, int lw, int lh, void *ctx)
         struct bind *b = &k->b[i];
         double r = b->type == B_JOY || b->type == B_LOOK || b->type == B_STICK ? b->r * fmin(lw, lh) : 16;
         cairo_set_source_rgba(cr, COLOR[b->type][0], COLOR[b->type][1], COLOR[b->type][2], 0.35);
-        cairo_arc(cr, b->x * lw, b->y * lh, r, 0, 2 * M_PI);
+        cairo_new_sub_path(cr); cairo_arc(cr, b->x * lw, b->y * lh, r, 0, 2 * M_PI);
         cairo_fill_preserve(cr);
         cairo_set_source_rgba(cr, 1, i == k->sel ? 0.2 : 1, i == k->sel ? 0.2 : 1, 0.9);
         cairo_stroke(cr);
@@ -44,7 +44,7 @@ void km_edit_draw(cairo_t *cr, int lw, int lh, void *ctx)
             cairo_move_to(cr, b->x * lw, b->y * lh);
             cairo_line_to(cr, b->x2 * lw, b->y2 * lh);
             cairo_stroke(cr);
-            cairo_arc(cr, b->x2 * lw, b->y2 * lh, 8, 0, 2 * M_PI);
+            cairo_new_sub_path(cr); cairo_arc(cr, b->x2 * lw, b->y2 * lh, 8, 0, 2 * M_PI);
             cairo_fill(cr);
         }
         if (b->type == B_JOY) {
@@ -54,7 +54,7 @@ void km_edit_draw(cairo_t *cr, int lw, int lh, void *ctx)
         else { km_key_name(b->key[0], name, sizeof name); text(cr, b->x * lw, b->y * lh, name, 12); }
     }
     cairo_set_source_rgba(cr, 1, 0.2, 0.2, 0.9);
-    for (int i = 0; i < k->npt; i++) { cairo_arc(cr, k->pt[i][0] * lw, k->pt[i][1] * lh, 18, 0, 2 * M_PI); cairo_stroke(cr); }
+    for (int i = 0; i < k->npt; i++) { cairo_new_sub_path(cr); cairo_arc(cr, k->pt[i][0] * lw, k->pt[i][1] * lh, 18, 0, 2 * M_PI); cairo_stroke(cr); }
 }
 
 static void clear_pending(struct kmw *k) { k->npt = k->need = k->got = 0; k->sel = k->drag = -1; }
