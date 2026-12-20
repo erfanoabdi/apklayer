@@ -38,7 +38,7 @@ if PHASE == 'idle': env['APKLAYER_JOPTS'] += ' -Dapklayer.hostidlems=4000'  # th
 if TEST in ('webview', 'webgpu'):
     env.update(APKLAYER_WEBVIEW_PROVIDER='com.android.webview', APKLAYER_LOGCAT='1')
     if TEST == 'webgpu':
-        env.update(APKLAYER_WEBVIEW_FLAGS=os.environ.get('WEBGPU_FLAGS', '--enable-unsafe-webgpu --enable-features=Vulkan'))
+        env.update(APKLAYER_WEBVIEW_FLAGS=os.environ.get('WEBGPU_FLAGS', '--enable-unsafe-webgpu'))  # --enable-features=Vulkan crashes the in-process GPU (docs/WEBGPU.md)
         env['APKLAYER_JOPTS'] += ' -Dhello.wvgpu=1'
     if os.environ.get('WV_RTDEBUG'): env['APKLAYER_RUNTIME_DEBUG'] = '1'
 log = Path(LOGDIR)
