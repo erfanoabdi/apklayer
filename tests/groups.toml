@@ -842,3 +842,6 @@ run = ["tests/vm/tts.sh"]
 [gamemode]  # SteamOS Game Mode: `apklayer gamemode <package>` is fullscreen with no title bar, --steam-shortcut's output (docs/GAMEMODE.md)
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/gamemode.py"]
+[autofill]  # autofill: the chosen service (HubAutofill) fills a sign-in form through the hub's picker outside the app (tests/vm/autofill.py)
+apps = ["hello-autofill-app", "hello-autofill-service"]
+run = ["python3 -u tests/vm/autofill.py"]

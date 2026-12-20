@@ -12,6 +12,11 @@
 ## 2026-12-20: Android printing (PrintManager through the desktop's print dialog)
 - `PrintManager.print` (also `WebView.createPrintDocumentAdapter`, androidx `PrintHelper`) runs the app's adapter (onStart, onLayout with default PrintAttributes, onWrite to a temp PDF, onFinish) through the framework's own PrintDocumentAdapterDelegate and sends the PDF to the desktop: Print portal (`bridge/portal/print.py`), else `lp`, else `xdg-open`. PrintJob states, listeners and `cancel()` work. New: `HostPrint`, `ShadowHostPrintManager`, `docs/PRINTING.md`; `apklayer portal helper print.py` for the sandbox.
 - Test: group `print` (`tests/apps/hello-print`, `tests/vm/print.sh`), `APKLAYER_PRINT_SINK` writes the PDFs to a directory; asserts `%PDF` and the page count. A real dialog is not verified headless.
+## 2026-12-20: autofill (stage A) and the Credential Manager plan
+- New: `apklayer settings set autofill-service <pkg>[/<class>]` chooses the instance's autofill service. A focused text field sends its window's AssistStructure to the hub (HostAutofill, HubProtocol.AUTOFILL_FILL); HubAutofill binds the service, sends a FillRequest, shows the datasets in the hub's own dialog (HubInstallDialog.choose, outside the app) and the chosen values are applied with View.autofill. The structure's package must be the caller's registered one. AutofillManager.isEnabled follows the setting.
+- Test group `autofill` (tests/vm/autofill.py, apps hello-autofill-app and hello-autofill-service) passes on UTM: picker offers both accounts, "bob" + "Fill" gives bob/hunter2 in the form (also `apklayer ui dump`); without a service nothing is asked.
+- Not done: save requests, unlock/authentication screens, the AutofillManager session protocol, RemoteViews rendering in the picker, a manager Settings page, real password managers (none in the local corpus). Credential Manager/passkeys: plan only, docs/AUTOFILL.md.
+- UTM note: a fresh tree there needs Java 25 first on PATH (JAVA_HOME and PATH in APKLY_VM_ENV, and `meson setup --reconfigure` with it): the default java on UTM is 21.
 
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.

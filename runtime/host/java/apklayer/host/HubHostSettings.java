@@ -22,7 +22,7 @@ import java.util.Map;
  */
 final class HubHostSettings {
     /** The override keys (`apklayer settings set <key> <value>`) and their values. */
-    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off";
+    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>";
     private final Context context;
     private final HubDirectory directory;
     private final Map<String, String> host = new HashMap<>();
@@ -67,6 +67,9 @@ final class HubHostSettings {
     /** The instance's overrides (written by the CLI, cli/manage.cpp settingsCommand; the CLI then calls SETTINGS_CHANGED). */
     static Path overridesFile() { return Path.of(System.getProperty("apklayer.storage")).getParent().resolve("settings"); }
 
+    /** The chosen autofill service (`apklayer settings set autofill-service <package>[/<class>]`), null for none. */
+    static String autofillService() { String v = overrides().get("autofill-service"); return v == null || v.isEmpty() ? null : v; }
+
     private static Map<String, String> overrides() {
         Map<String, String> out = new HashMap<>();
         try {
@@ -106,6 +109,7 @@ final class HubHostSettings {
         for (Map.Entry<String, String> e : o.entrySet())  // the window style: the instance's, and an app's own (window-mode.<package>); the shell applies it
             if (e.getKey().equals("window-mode") || e.getKey().startsWith("window-mode.")) b.putString("windowMode" + e.getKey().substring(11), e.getValue());
         if (o.containsKey("navbar")) b.putString("navbar", o.get("navbar"));
+        if (o.containsKey("autofill-service")) b.putString("autofillService", o.get("autofill-service"));
         return b;
     }
 

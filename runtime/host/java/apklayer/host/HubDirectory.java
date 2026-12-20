@@ -52,6 +52,7 @@ final class HubDirectory extends Binder {
     private final HubInstaller installer;
     private final HubVpn vpn;
     private final HubInputMethods inputMethods;
+    private final HubAutofill autofill;
     private final HubBluetooth bluetooth = new HubBluetooth(this);
     private final HubGnss gnss = new HubGnss(this);
     private final HubCallAudio callAudio;
@@ -76,6 +77,7 @@ final class HubDirectory extends Binder {
         notifications = new HubNotifications(packages, pendingIntents);
         scheduler = new HubScheduler(this, pendingIntents, broadcasts, Path.of(System.getProperty("apklayer.storage")).getParent().resolve("jobs.parcel"));
         inputMethods = new HubInputMethods(bindings, packages);
+        autofill = new HubAutofill(bindings, packages);
         // the instance's own data directory (the volumes' parent): accounts belong to the instance, as /data/system_ce does to a device
         accounts = new HubAccounts(this, bindings, packages, new HubAuthenticators(apps, packages), Path.of(System.getProperty("apklayer.storage")).getParent().resolve("accounts.json"));
         vpn = new HubVpn(this, packages);
@@ -442,6 +444,14 @@ final class HubDirectory extends Binder {
                 request.enforceNoDataAvail();
                 inputMethods.startInput(caller, remote, editor);
                 reply.writeNoException(); return true;
+            }
+            case HubProtocol.AUTOFILL_FILL -> {  // the caller's focused field asks for a fill (HubAutofill): blocks while the person picks
+                Peer caller = caller(); android.app.assist.AssistStructure structure = request.readTypedObject(android.app.assist.AssistStructure.CREATOR);
+                android.view.autofill.AutofillId focused = request.readTypedObject(android.view.autofill.AutofillId.CREATOR); request.enforceNoDataAvail();
+                var picked = autofill.fill(caller, structure, focused);
+                reply.writeNoException(); reply.writeInt(picked.size());
+                for (var pick : picked) { reply.writeTypedObject(pick.id(), 0); reply.writeTypedObject(pick.value(), 0); }
+                return true;
             }
             case HubProtocol.FINISH_INPUT -> {
                 Peer caller = caller(); request.enforceNoDataAvail();
