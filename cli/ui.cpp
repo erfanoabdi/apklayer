@@ -44,7 +44,7 @@ int uiCommand(const Layout& l, const Instance& inst, std::vector<std::string> ar
     if (!ok || (command == "dump" && !rest.empty())) return usage();
     if (command == "wait") {
         if (waitHub(l, inst) != 0) { fprintf(stderr, "apklayer: the instance hub of %s did not start\n", inst.id.c_str()); return 1; }  // `run` may still start it
-    } else if (windowLaunch(l, inst, package).empty()) {
+    } else if (package.find('#') == std::string::npos && windowLaunch(l, inst, package).empty()) {  // "pkg#process": a window process the hub started (Play services' sign-in screens, no `run` record): the hub's own lookup answers
         fprintf(stderr, "apklayer: %s shows no window in instance %s (apklayer run %s)\n", package.c_str(), inst.id.c_str(), package.c_str());
         return 1;
     }
