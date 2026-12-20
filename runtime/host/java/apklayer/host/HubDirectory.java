@@ -77,7 +77,7 @@ final class HubDirectory extends Binder {
         notifications = new HubNotifications(packages, pendingIntents);
         scheduler = new HubScheduler(this, pendingIntents, broadcasts, Path.of(System.getProperty("apklayer.storage")).getParent().resolve("jobs.parcel"));
         inputMethods = new HubInputMethods(bindings, packages);
-        autofill = new HubAutofill(bindings, packages);
+        autofill = new HubAutofill(bindings, packages, pendingIntents);
         // the instance's own data directory (the volumes' parent): accounts belong to the instance, as /data/system_ce does to a device
         accounts = new HubAccounts(this, bindings, packages, new HubAuthenticators(apps, packages), Path.of(System.getProperty("apklayer.storage")).getParent().resolve("accounts.json"));
         vpn = new HubVpn(this, packages);
@@ -449,9 +449,14 @@ final class HubDirectory extends Binder {
                 Peer caller = caller(); android.app.assist.AssistStructure structure = request.readTypedObject(android.app.assist.AssistStructure.CREATOR);
                 android.view.autofill.AutofillId focused = request.readTypedObject(android.view.autofill.AutofillId.CREATOR); request.enforceNoDataAvail();
                 var picked = autofill.fill(caller, structure, focused);
-                reply.writeNoException(); reply.writeInt(picked.size());
+                reply.writeNoException(); reply.writeInt(autofill.shown.get() ? 1 : 0); reply.writeInt(picked.size());
                 for (var pick : picked) { reply.writeTypedObject(pick.id(), 0); reply.writeTypedObject(pick.value(), 0); }
                 return true;
+            }
+            case HubProtocol.AUTOFILL_COMMIT -> {  // the caller's autofill session ended (commit; null structure: cancel): HubAutofillSave asks about saving, blocks while the person answers
+                Peer caller = caller(); android.app.assist.AssistStructure structure = request.readTypedObject(android.app.assist.AssistStructure.CREATOR); request.enforceNoDataAvail();
+                autofill.save.commit(caller, structure);
+                reply.writeNoException(); return true;
             }
             case HubProtocol.FINISH_INPUT -> {
                 Peer caller = caller(); request.enforceNoDataAvail();

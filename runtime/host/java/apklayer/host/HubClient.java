@@ -201,9 +201,14 @@ public final class HubClient {
     java.util.List<Object[]> autofill(android.app.assist.AssistStructure structure, android.view.autofill.AutofillId focused) {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.AUTOFILL_FILL, request -> { request.writeTypedObject(structure, 0); request.writeTypedObject(focused, 0); }, reply -> {
             java.util.List<Object[]> out = new java.util.ArrayList<>();
+            out.add(new Object[] {reply.readInt() != 0});  // first: whether the hub showed a picker
             for (int i = reply.readInt(); i > 0; i--) out.add(new Object[] {reply.readTypedObject(android.view.autofill.AutofillId.CREATOR), reply.readTypedObject(android.view.autofill.AutofillValue.CREATOR)});
             return out;
         });
+    }
+    /** The autofill session ended (AutofillManager.commit, or cancel with null): the hub may ask the person about saving what they typed (HubAutofillSave). */
+    void autofillCommit(android.app.assist.AssistStructure structure) {
+        HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.AUTOFILL_COMMIT, request -> request.writeTypedObject(structure, 0), reply -> null);
     }
     void finishInput() { HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.FINISH_INPUT, request -> {}, reply -> null); }
     /** This package's notification channels in the hub (HubNotificationChannels): {op, arguments} -> what read takes from the reply. */
