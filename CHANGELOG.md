@@ -1,3 +1,8 @@
+## 2026-12-20: key mapping for touch-only games
+- bridge/shell/keymap.c, keymap_overlay.c, cli/keymap.cpp, docs/KEYMAP.md: a per-app file (`~/.config/apklayer/keymap/<package>.conf`) binds keys, mouse buttons and gamepad buttons to a tap, hold, swipe or a four-key joystick finger; they reach the app as MSG_TOUCH with finger ids from 1000 (no new message). F8 toggles, Ctrl+F8 is the editor (overlay subsurface with no input region), `apklayer keymap <package> list|clear|set|unset` is the same file from the CLI. Hooks: keyboard.c kb_key and kb_leave, pointer.c ptr_button, gamepad.c, window.c window_destroy.
+- Tests: group `keymap` (tests/vm/keymap.py, sample app tests/apps/hello-keymap; instance.inject got keydown:/keyup:) passes on UTM; also `input`, `input-wheel-pen`, `gamepad` (one `input` run failed in ime-fields.py's select-all race, two others passed, one with the hook taken out and one with it).
+- Not tested: a real mouse or gamepad on a mapping, mouse look (not implemented), the overlay's pixels (only that drawing it does not break the shell), phones, resizes with a mapping on.
+
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
 
