@@ -1,5 +1,5 @@
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
-- The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README and docs/PGR-STATUS.md no longer list them as failing.
+- The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
 
 ## 2026-12-19: release 0.5.21 (Lomiri splash fix 90a808ec, Java 25 JVM flags, hidl-list fix, issue #6-#10 tests; runtime 0.5.20 from prebuilts 05997396; nix/prebuilts.nix hashes still need nix to refresh)
 
