@@ -278,14 +278,18 @@ try:
             send(60, body)
             return s
 
-        for label, args in (('outside paths', ('visible-1', str(outside / 'secret.html'), 'image/png', str(outside / 'secret.img'), str(outside / 'secret.txt'), str(evil))),
-                            ('symlinks and ..', ('visible-2', str(CLIPDIR / 'link.html'), 'image/png', str(CLIPDIR) + '/../outside/secret.img', str(CLIPDIR / 'link.html'), str(CLIPDIR / 'files-link')))):
+        for label, args in (('outside paths', ('visible-1', str(outside / 'secret.html'), 'image/png', str(outside / 'secret.img'), '', str(evil))),
+                            ('symlinks and ..', ('visible-2', str(CLIPDIR / 'link.html'), 'image/png', str(CLIPDIR) + '/../outside/secret.img', '', str(CLIPDIR / 'files-link')))):
             s = rogue(*args)
             assert paste_until('text/plain', args[0].encode()) == args[0].encode(), 'the valid text of the %s clip did not arrive' % label
             types = wl('--list-types').decode().split()
             assert not [t for t in types if t == 'text/html' or t.startswith('image/') or t == 'text/uri-list'], 'a refused path was offered (%s): %s' % (label, types)
             assert (outside / 'secret.html').read_text() == '<b>secret</b>' and (outside / 'secret.img').exists() and (outside / 'secret.txt').exists() and (evil / 'f.txt').exists(), 'a refused file was touched'
             s.close()
+        # a text path outside the clip directory: no text, so nothing is published and the previous selection stays
+        s = rogue('', '', '', '', str(outside / 'secret.txt'), '')
+        assert paste_until('text/plain', b'visible-2') == b'visible-2' and (outside / 'secret.txt').read_text() == 'secret text', 'a refused text path replaced the selection or was removed'
+        s.close()
         # the same message with a real file in the clip directory is taken: the refusals above are the paths', not the message's
         good = CLIPDIR / 'rogue-good.html'
         good.write_text('<i>good</i>')
