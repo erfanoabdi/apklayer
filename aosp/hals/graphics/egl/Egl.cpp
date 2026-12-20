@@ -510,6 +510,14 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
         // the display entries: a library that loads this EGL directly (ANGLE in a WebView's GPU thread) resolves even the core names here, and the
         // host's eglGetDisplay(EGL_DEFAULT_DISPLAY) gives it another display (or none) than the one eglInitialize accepts
         {"eglGetDisplay", (void*)eglGetDisplay}, {"eglGetPlatformDisplay", (void*)eglGetPlatformDisplay}, {"eglGetPlatformDisplayEXT", (void*)eglGetPlatformDisplay},
+        // and the other core entries we override (pbuffer bit and visual ids of the configs, config order, robustness retry, pbuffer/window surfaces):
+        // ANGLE would get the host's raw ones from the host's eglGetProcAddress and see only window configs
+        {"eglChooseConfig", (void*)eglChooseConfig}, {"eglGetConfigAttrib", (void*)eglGetConfigAttrib}, {"eglCreateContext", (void*)eglCreateContext},
+        {"eglDestroyContext", (void*)eglDestroyContext}, {"eglMakeCurrent", (void*)eglMakeCurrent}, {"eglQueryContext", (void*)eglQueryContext},
+        {"eglCreateWindowSurface", (void*)eglCreateWindowSurface}, {"eglCreatePbufferSurface", (void*)eglCreatePbufferSurface},
+        {"eglDestroySurface", (void*)eglDestroySurface}, {"eglQuerySurface", (void*)eglQuerySurface}, {"eglSurfaceAttrib", (void*)eglSurfaceAttrib},
+        {"eglSwapBuffers", (void*)eglSwapBuffers}, {"eglSwapInterval", (void*)eglSwapInterval}, {"eglQueryString", (void*)eglQueryString},
+        {"eglGetError", (void*)eglGetError}, {"eglGetCurrentSurface", (void*)eglGetCurrentSurface}, {"eglReleaseThread", (void*)eglReleaseThread},
     };
     for (auto& o : ours) if (!strcmp(name, o.n)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(o.f);
     if (void* es1 = apklayer::egl::gles1ProcAddress(name)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(es1);
