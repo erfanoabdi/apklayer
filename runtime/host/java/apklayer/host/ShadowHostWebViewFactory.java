@@ -21,6 +21,7 @@ public class ShadowHostWebViewFactory {
         if (info == null) throw new IllegalStateException("Cannot read the WebView provider's manifest: " + apk);
         info.applicationInfo.sourceDir = info.applicationInfo.publicSourceDir = apk;  // before the package is installed: the package manager's copy is what Chromium asks for its paths
         info.applicationInfo.nativeLibraryDir = new File(dir, "lib").getPath();
+        if (info.applicationInfo.primaryCpuAbi == null) info.applicationInfo.primaryCpuAbi = android.os.Build.SUPPORTED_ABIS[0];  // apklayer patch: newer Chromium builds assert it (ApkInfo.nativeReadyForFields)
         info.applicationInfo.dataDir = java.nio.file.Path.of(System.getProperty("apklayer.storage")).resolveSibling("app-data").resolve(info.packageName).toString();  // per instance (cli/layout)
         org.robolectric.shadows.ShadowPackageManager shadow = org.robolectric.Shadows.shadowOf(pm); // the provider is an installed package here too: its renderer services resolve
         shadow.installPackage(info);
