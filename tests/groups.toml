@@ -126,6 +126,7 @@ run = ["python3 -u tests/vm/vpn-openvpn.py"]
 [settings]
 alone = true  # flips the desktop's colour scheme for a few seconds: every instance's apps follow it (their screenshots too)
 apps = ["hello-settings"]
+needs = ["com.android.providers.settings"]  # the provider apps read the host settings from: without it palette=null and 24h follows the locale
 run = ["tests/vm/settings.sh"]
 
 [devices]

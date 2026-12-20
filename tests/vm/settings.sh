@@ -43,7 +43,7 @@ bin/apklayer settings set font-scale 1.3 >/dev/null; await $((n + 1)); n=$(creat
 check "font scale 1.3" "$(last | grep 'fontScale=1.3')"
 bin/apklayer settings set locale de-DE >/dev/null; await $((n + 1)); n=$(creates)
 check "locale de-DE (configuration, default locale, a framework string)" "$(last | grep 'locale=de-DE default=de-DE cancel=Abbrechen')"
-bin/apklayer settings set timezone Europe/Berlin >/dev/null
+bin/apklayer settings set timezone Pacific/Auckland >/dev/null
 bin/apklayer settings set time-format 12 >/dev/null
 bin/apklayer settings set animations off >/dev/null
 bin/apklayer settings set contrast high >/dev/null
@@ -51,16 +51,16 @@ bin/apklayer settings set accent '#e01b24' >/dev/null
 seen 'create .*palette=.*FFE01B24.*contrast=1.0'; n=$(creates)  # contrast and accent recreate (a new palette), the others need none
 aprop=${APKLAYER_NATIVE:-$HOME/arm64-native}/bin/aprop
 check "persist.sys.timezone $($aprop get persist.sys.timezone), persist.sys.locale $($aprop get persist.sys.locale) in the instance's store" \
-  "$([ "$($aprop get persist.sys.timezone)" = Europe/Berlin ] && [ "$($aprop get persist.sys.locale)" = de-DE ] && echo 1)"
+  "$([ "$($aprop get persist.sys.timezone)" = Pacific/Auckland ] && [ "$($aprop get persist.sys.locale)" = de-DE ] && echo 1)"
 check "a malformed locale is refused" "$(bin/apklayer settings set locale 'de DE' >/dev/null 2>&1 || echo 1)"
 grep -a '\[set\] broadcast' "$out" | sort | uniq -c
-check "ACTION_TIMEZONE_CHANGED with Europe/Berlin" "$(grep -a '\[set\] broadcast android.intent.action.TIMEZONE_CHANGED tz=Europe/Berlin' "$out")"
+check "ACTION_TIMEZONE_CHANGED with Pacific/Auckland" "$(grep -a '\[set\] broadcast android.intent.action.TIMEZONE_CHANGED tz=Pacific/Auckland' "$out")"
 check "ACTION_TIME_SET with the 12-hour format" "$(grep -a '\[set\] broadcast android.intent.action.TIME_SET tz=null 24h=0' "$out")"
 check "ACTION_LOCALE_CHANGED" "$(grep -a '\[set\] broadcast android.intent.action.LOCALE_CHANGED' "$out")"
 # a last recreation shows the values that need no recreation themselves (time zone, 24h, animator scale) and the palette's
 bin/apklayer settings set font-scale 1.0 >/dev/null; await $((n + 1)); n=$(creates)
 last
-check "time zone, 12-hour clock, animator scale 0, palette seed, UiModeManager contrast 1.0" "$(last | grep 'tz=Europe/Berlin 24h=false animator=0.0 palette=.*FFE01B24.* contrast=1.0')"
+check "time zone, 12-hour clock, animator scale 0, palette seed, UiModeManager contrast 1.0" "$(last | grep 'tz=Pacific/Auckland 24h=false animator=0.0 palette=.*FFE01B24.* contrast=1.0')"
 # dynamic colour: system_accent1_600 from the red seed (the framework's default is blue)
 a=$(last | grep -o 'accent1_600=[0-9a-f]*' | cut -d= -f2)
 check "dynamic colour: system_accent1_600 #${a:-none} is red-dominant" "$(python3 -c 'import sys; v=int(sys.argv[1],16); r,g,b=v>>16&255,v>>8&255,v&255; sys.exit(0 if r>g and r>b else 1)' "${a:-0}" && echo 1)"
