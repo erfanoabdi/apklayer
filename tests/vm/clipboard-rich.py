@@ -268,6 +268,7 @@ try:
         evil = outside / 'files-evil'
         evil.mkdir()
         (evil / 'f.txt').write_text('evil file')
+        for n in ('link.html', 'files-link'): (CLIPDIR / n).unlink(missing_ok=True)  # an earlier run's
         (CLIPDIR / 'link.html').symlink_to(outside / 'secret.html')
         (CLIPDIR / 'files-link').symlink_to(evil)
 
@@ -300,6 +301,7 @@ try:
         s = rogue('visible-3', str(good), '', '', '', '')
         assert paste_until('text/html', b'<i>good</i>') == b'<i>good</i>' and not good.exists(), 'a file in the clip directory was refused'
         s.close()
+        for n in ('link.html', 'files-link'): (CLIPDIR / n).unlink(missing_ok=True)
         print('PASS clip paths outside the clip directory (absolute, symlink, .., directory) are refused', flush=True)
     print('PASS clipboard-rich' + (' (sandbox)' if SANDBOX else ''), flush=True)
 finally:
