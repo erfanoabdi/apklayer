@@ -2,7 +2,7 @@
 """android-auto (docs/ANDROID-AUTO.md): AARE 1.6.0 (GPL-3, an unmodified Android Auto phone side) runs as an apklayer app and talks AAP to its desktop head unit
 (JVM, headless) over loopback TCP: version, TLS, trust of the head unit's certificate, service discovery, video channel open, H.264 encoder started
 (MediaCodec Surface input, c2.android.avc.encoder), a head-unit key press arriving in the app. hello.encsurface: the encoder alone (canvas frames, encoded).
-Not asserted (open, see the doc): decoded car-screen frames, because AARE draws the car screen in a Presentation on a VirtualDisplay (a fake display here).
+The car screen is a Presentation on a VirtualDisplay composed by SurfaceFlinger into the encoder's Surface (HostVirtualDisplays): a non-black decoded frame at the head unit is asserted.
 The test files come from data/downloads.json ("aare"), cached in $XDG_CACHE_HOME/apklayer/aare (sha256 checked); the head unit needs java and ffmpeg."""
 import hashlib
 import json
@@ -91,8 +91,16 @@ try:
     print('PASS app: video channel open, c2.android.avc.encoder started on an input Surface, no crash', flush=True)
     assert re.search(r'AareSession: input key: code=4 down=true', log), 'the head unit key did not arrive'
     print('PASS input: the head unit key press (BACK) arrived in the app', flush=True)
-    frames = len(list(shots.glob('*.png')))
-    print('INFO video: %d head unit snapshots; decoded car-screen frames not asserted (the Presentation on AARE\'s VirtualDisplay has no display here)' % frames, flush=True)
+    # decoded video at the head unit: its snapshots of the last frame; the average colour of one (ffmpeg scales it to a pixel) must not be black
+    pngs = sorted(shots.glob('*.png'))
+    assert pngs, 'the head unit wrote no snapshot'
+    def average(png):
+        raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(png), '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True).stdout
+        return tuple(raw[:3]) if len(raw) >= 3 else (0, 0, 0)
+    colours = [average(f) for f in pngs]
+    print('INFO video: %d head unit snapshots, average colours %s' % (len(pngs), colours[-3:]), flush=True)
+    assert any(max(c) > 12 for c in colours), 'every decoded head unit frame is black'
+    print('PASS video: the head unit decoded a non-black frame of AARE\'s car screen (Presentation on a VirtualDisplay into the encoder)', flush=True)
 finally:
     subprocess.run(['bin/apklayer', 'stop', PKG], env=ENV, capture_output=True)
     instance.stop()

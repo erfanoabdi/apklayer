@@ -10,7 +10,7 @@ if jni_dep.found()
   # the JNI shim Robolectric loads (runtime/meson.build puts it into native-runtime.jar and the framework jars)
   # -z lazy, after any LDFLAGS: the shim calls libc_bio's functions (bionic_getenv...), which the process loads only after the shim (runtime_shim.c
   # bionic_dlopen). A packager's -z now (the Flatpak SDK's LDFLAGS) made the JVM's dlopen of it fail with "undefined symbol: bionic_getenv"; -fno-plt (-Dx86_64_level=v3) did the same
-  shim = shared_module('android_runtime', ['runtime_shim.c', 'i18n_memory.c', 'media_runtime.c', 'binder_runtime.c', 'app_native.c', 'environment_runtime.c', 'jni_system_route.c', 'jni_guest_surface.c', 'jni_art.c', 'proc_title.c', 'native_loader.c', 'native_bridge.c', 'jni_trace.c', 'spare_target.c', 'private_stdio.c',
+  shim = shared_module('android_runtime', ['runtime_shim.c', 'i18n_memory.c', 'media_runtime.c', 'binder_runtime.c', 'app_native.c', 'environment_runtime.c', 'jni_system_route.c', 'jni_guest_surface.c', 'jni_art.c', 'proc_title.c', 'native_loader.c', 'native_bridge.c', 'jni_trace.c', 'spare_target.c', 'private_stdio.c', 'display_runtime.c',
       'android_platform.c', 'properties.c', 'paths.c', 'android_stubs.c'],
     dependencies: jni_dep, link_with: dl_bio, link_args: ['-Wl,-z,lazy'], c_args: native_cargs + keep_plt, override_options: native_opts)
 endif
