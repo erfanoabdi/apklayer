@@ -504,6 +504,9 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
         {"eglGetFrameTimestampSupportedANDROID", (void*)eglGetFrameTimestampSupportedANDROID},
         {"eglPresentationTimeANDROID", (void*)eglPresentationTimeANDROID},
         {"eglCreatePlatformWindowSurface", (void*)eglCreatePlatformWindowSurface},
+        // the display entries: a library that loads this EGL directly (ANGLE in a WebView's GPU thread) resolves even the core names here, and the
+        // host's eglGetDisplay(EGL_DEFAULT_DISPLAY) gives it another display (or none) than the one eglInitialize accepts
+        {"eglGetDisplay", (void*)eglGetDisplay}, {"eglGetPlatformDisplay", (void*)eglGetPlatformDisplay}, {"eglGetPlatformDisplayEXT", (void*)eglGetPlatformDisplay},
     };
     for (auto& o : ours) if (!strcmp(name, o.n)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(o.f);
     if (void* es1 = apklayer::egl::gles1ProcAddress(name)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(es1);
