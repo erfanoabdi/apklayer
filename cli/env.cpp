@@ -7,6 +7,7 @@
 #include "binder.h"
 #include "cds.h"
 #include "halium.h"
+#include "nested.h"
 #include "providers.h"
 #include "sandbox.h"
 #include "vkprobe.h"
@@ -305,6 +306,8 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     const std::string& n = layout.native;
     const std::string& l = layout.androidLibs;
     env["XDG_RUNTIME_DIR"] = layout.runtimeHome;
+    displayBackend(layout);  // an X11 desktop: starts the nested compositor and sets WAYLAND_DISPLAY (cli/nested.cpp)
+    if (const char* wd = getenv("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = wd;
     if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
     haliumEnvDefaults(env, layout);
     // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so

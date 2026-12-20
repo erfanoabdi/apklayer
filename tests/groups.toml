@@ -944,3 +944,7 @@ run = ["tests/vm/print2.sh"]
 optional = true
 silence = 1800
 run = ["python3 -u tests/vm/adb-gradle.py"]
+
+[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/x11.py"]
