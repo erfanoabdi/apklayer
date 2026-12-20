@@ -13,7 +13,7 @@ public class Main extends Activity {
         View v = new View(this) {
             @Override protected void onSizeChanged(int w, int h, int ow, int oh) { System.out.println("[hello-keymap] size " + w + "x" + h); }
             @Override public boolean onTouchEvent(MotionEvent e) {
-                StringBuilder s = new StringBuilder("[hello-keymap] touch " + MotionEvent.actionToString(e.getActionMasked()) + " n=" + e.getPointerCount());
+                StringBuilder s = new StringBuilder("[hello-keymap] touch " + MotionEvent.actionToString(e.getActionMasked()) + " n=" + e.getPointerCount() + " h=" + e.getHistorySize());  // h: batched moves: the samples between two frames
                 for (int i = 0; i < e.getPointerCount(); i++)
                     s.append(String.format(" p%d=%.3f,%.3f", e.getPointerId(i), e.getX(i) / getWidth(), e.getY(i) / getHeight()));
                 System.out.println(s);

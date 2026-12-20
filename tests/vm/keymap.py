@@ -95,7 +95,8 @@ try:
     n, line = step('key:%d' % E, wait='ACTION_UP')
     moves = [pointers(l)[0] for l in seen[n:] if 'ACTION_MOVE' in l]
     near(pointers(next(l for l in seen[n:] if 'ACTION_DOWN' in l))[0], (0.2, 0.2), 'swipe start')
-    assert len(moves) >= 4, moves
+    steps = sum(int(re.search(r' h=(\d+)', l).group(1)) + 1 for l in seen[n:] if 'ACTION_MOVE' in l)  # the app batches moves between frames: count the samples
+    assert steps >= 8, (steps, moves)
     near(pointers(line)[0], (0.8, 0.2), 'swipe end')
     # a held finger and a joystick finger together: two pointers, the joystick's moves with the keys
     n, line = step('keydown:%d' % SPACE, wait='ACTION_DOWN')
@@ -114,7 +115,7 @@ try:
     mark = len(seen)
     instance.inject(PKG, 'keyup:%d' % W, 'keyup:%d' % D)
     line = expect('ACTION_POINTER_UP', mark)
-    near(pointers(line)[1], (0.5, 0.8), 'joystick back at its centre')
+    near(pointers(line)[1], (0.6, 0.8), 'joystick: with up released only right is left (0.1 of the shorter side = 48 px of 480)')  # an up keeps the last position
     mark = len(seen)
     instance.inject(PKG, 'keyup:%d' % SPACE)
     expect('ACTION_UP', mark)
