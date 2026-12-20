@@ -26,6 +26,8 @@ final class HostPlainShadows {
     @Implements(className = "android.webkit.WebStorage", isInAndroidSdk = false) public static final class WebStorage {}
     @Implements(className = "android.webkit.WebViewDatabase", isInAndroidSdk = false) public static final class WebViewDatabase {}
     /** The framework's vibrator over the instance's (absent) vibrator_manager service: hasVibrator() is false on a desktop, where Robolectric's said true. */
+    /** TextToSpeech over the "texttospeech" service (HostTextToSpeech) and the engine app, not Robolectric's recorder that never calls onInit (docs/TTS.md). */
+    @Implements(className = "android.speech.tts.TextToSpeech", isInAndroidSdk = false) public static final class TextToSpeech {}
     /** NfcAdapter over the instance's "nfc" service (HubNfc), not Robolectric's fake adapter: reader mode, foreground dispatch and the tag technologies run the framework's code. */
     @Implements(className = "android.nfc.NfcAdapter", isInAndroidSdk = false) public static final class NfcAdapter {}
     @Implements(className = "android.nfc.tech.BasicTagTechnology", isInAndroidSdk = false) public static final class BasicTagTechnology {}  // connect, close and checkConnected of the framework, not Robolectric's flags

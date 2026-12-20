@@ -825,3 +825,7 @@ run = ["tests/vm/videoview.sh"]
 # libmediandk from a native app: AMediaExtractor on the app's own data source, MediaCodec into byte buffers and an AImageReader
 apps = ["hello-ndk-codec"]
 run = ["tests/vm/ndk-codec.sh"]
+
+[tts]  # android.speech.tts.TextToSpeech through the system engine org.apklayer.tts (speech-dispatcher; the test replaces spd-say by a recorder)
+apps = ["hello-tts", "apklayer-tts-engine"]
+run = ["tests/vm/tts.sh"]

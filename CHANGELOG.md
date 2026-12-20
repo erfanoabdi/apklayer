@@ -1,5 +1,8 @@
 ## 2026-12-20: WebGPU in the WebView: switch and probe, not verified (docs/WEBGPU.md)
 - New setting `webview-flags` (extra Chromium switches in the instance's webview-command-line), probe mode `-Dhello.wvgpu=1` of hello-wvprobe and optional group `webgpu`. Not run anywhere: needs a real-GPU host and a WebView APK of M121 or newer (its version is not recorded in the repo); only syntax-checked.
+## 2026-12-20: text-to-speech (TextToSpeech through speech-dispatcher)
+- New: engine app org.apklayer.tts (tests/apps/apklayer-tts-engine), the `texttospeech` system service (HostTextToSpeech) and a plain shadow of TextToSpeech (Robolectric's never called onInit). Details and limits (no per-word progress, no synthesizeToFile): docs/TTS.md.
+- Test: group `tts` (hello-tts, tests/vm/tts.sh) on UTM: PASS. init, 2 voices, onStart/onDone u1 then u2 in order, spd-say got `-w -l en -y English (America) -r 50 -p 20 -i 0 -- <text>` per utterance (fake sink via property apklayer.tts.speech). Real audio not checked (headless).
 
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
