@@ -149,6 +149,7 @@ void gamepad_dispatch(struct pollfd *p)
             out[0] = pd->dev;
             for (size_t k = 0; k < (size_t)r / sizeof ev[0]; k++) {
                 if (ev[k].type == EV_KEY && keyboard_focus && keymap_key(keyboard_focus, ev[k].code, ev[k].value)) continue;  /* keymap.c */
+                if (ev[k].type == EV_ABS && keyboard_focus && keymap_abs(keyboard_focus, ev[k].code, ev[k].value, pd->fd)) continue;  /* sticks and triggers of a mapping */
                 if (ev[k].type != EV_KEY && ev[k].type != EV_ABS && !(ev[k].type == EV_SYN && ev[k].code == SYN_REPORT)) continue;
                 out[n++] = ev[k].type; out[n++] = ev[k].code; out[n++] = ev[k].value;
             }

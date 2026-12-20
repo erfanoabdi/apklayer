@@ -783,9 +783,18 @@ run = ["python3 -u tests/vm/resize-frame.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/input-wheel-pen.py"]
 
-[keymap]  # touch-only games on a keyboard: keys bound to taps, swipes, holds and a joystick finger, the toggle, the editor and `apklayer keymap` (docs/KEYMAP.md)
+[keymap-pad]  # the mapping with a real (uinput) gamepad: sticks as wheel and camera, trigger and button taps, Start as the toggle
 apps = ["hello-keymap"]
-run = ["python3 -u tests/vm/keymap.py"]
+run = ["python3 -u tests/vm/keymap-pad.py"]
+
+[keymap-mouse]  # mouse look with a real (uinput) mouse through Mutter: pointer lock, relative motion, a mapped button
+apps = ["hello-keymap"]
+run = ["python3 -u tests/vm/keymap-mouse.py"]
+alone = true
+
+[keymap]  # touch-only games on a keyboard: keys bound to taps, swipes, holds and a joystick finger, the toggle, the editor and `apklayer keymap` (docs/KEYMAP.md)
+apps = ["hello-keymap", "hello-input"]
+run = ["python3 -u tests/vm/keymap.py", "python3 -u tests/vm/keymap-more.py", "python3 -u tests/vm/keymap-edit.py"]
 
 [open-files]
 # the files an app's manifest opens, from the desktop: .desktop MimeType= and mime package, `apklayer open` (a content Uri, onNewIntent), docs/FILE-ASSOCIATIONS.md

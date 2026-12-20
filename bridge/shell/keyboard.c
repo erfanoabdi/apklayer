@@ -185,6 +185,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfa
     (void)d; (void)k; (void)s; (void)keys;
     keyboard_focus = window_for_surface(sf);
     layout_report(1);
+    keymap_enter(keyboard_focus);   /* its mapping, if on, locks the pointer again */
     clipboard_push(keyboard_focus); /* the app sees what was copied elsewhere while it had no focus */
     if (debug_input) fprintf(stderr, "[shell] keyboard enter: %s\n", keyboard_focus ? "window" : "?");
 }

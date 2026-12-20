@@ -109,6 +109,7 @@ int main(int argc, char **argv)
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         { int vt = vsync_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }  /* requests the compositor does not answer */
         { int pt = pointer_motion_timeout(); if (pt >= 0 && (timeout < 0 || pt < timeout)) timeout = pt; }  /* a coalesced pointer motion waits for the frame's end */
+        { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }  /* timed fingers of the key mapping */
         if (repeat_key >= 0) {
             long long wait = repeat_next_ms - now_ms();
             if (timeout < 0 || wait < timeout) timeout = wait > 0 ? (int)wait : 0;
@@ -125,6 +126,7 @@ int main(int argc, char **argv)
         wl_display_dispatch_pending(display);
         sharpen_win_poll();
         pointer_motion_due();
+        keymap_tick();
         vsync_due();
         clipboard_dispatch(pfd + 2);
         maliit_dispatch(pfd + 2 + CLIPBOARD_FDS);

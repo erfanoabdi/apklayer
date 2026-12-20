@@ -10,6 +10,7 @@ static struct wl_subsurface *sub;
 static struct wp_viewport *vp;
 static struct wl_buffer *buf;
 static struct window *owner;
+static const char *png;  /* tests: also write the pixels to this file */
 
 void keymap_overlay_hide(void)
 {
@@ -50,6 +51,7 @@ void keymap_overlay_draw(struct window *w, void (*draw)(cairo_t *, int, int, voi
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     draw(cr, lw, lh, ctx);
     cairo_destroy(cr);
+    if (png) cairo_surface_write_to_png(sf, png);
     cairo_surface_destroy(sf);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)len);
     struct wl_buffer *nb = wl_shm_pool_create_buffer(pool, 0, pw, ph, pw * 4, WL_SHM_FORMAT_ARGB8888);
@@ -65,3 +67,10 @@ void keymap_overlay_draw(struct window *w, void (*draw)(cairo_t *, int, int, voi
 }
 
 void keymap_overlay_forget(struct window *w) { if (owner == w) keymap_overlay_hide(); }
+
+void keymap_overlay_png(struct window *w, void (*draw)(cairo_t *, int, int, void *), void *ctx, const char *path)
+{
+    png = path;
+    keymap_overlay_draw(w, draw, ctx);
+    png = NULL;
+}
