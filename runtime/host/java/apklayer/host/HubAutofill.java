@@ -109,6 +109,7 @@ final class HubAutofill {
             });
             FillResponse response = answer.get(WAIT_S, TimeUnit.SECONDS);
             List<Pick> picks = response == null ? List.of() : choose(caller, service, response, structure, focused);
+            java.lang.ref.Reference.reachabilityFence(structure);  // the service's screens read it through a channel that holds it weakly (AssistStructure.SendChannel)
             try { link.autofill.onConnectedStateChanged(false); } catch (android.os.RemoteException gone) { /* the service ended */ }
             return picks;
         } catch (Exception failure) {
@@ -150,7 +151,15 @@ final class HubAutofill {
             Bundle clientState = response.getClientState();
             if (unlock) {
                 Intent result = authenticate(caller, response.getAuthentication(), structure, clientState);
-                response = result == null ? null : result.getParcelableExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, FillResponse.class);
+                android.os.Parcelable answer = null;
+                try { answer = result == null ? null : result.getParcelableExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, android.os.Parcelable.class); }
+                catch (RuntimeException unreadable) { System.out.println("[apklayer-hub] autofill: the unlock's answer cannot be read: " + unreadable); }
+                if (result != null && answer == null) System.out.println("[apklayer-hub] autofill: the unlock's intent has " + (result.getExtras() == null ? "no extras" : result.getExtras().keySet()));
+                if (answer instanceof Dataset chosen && chosen.getFieldIds() != null) {  // the service's screen let the person pick: its dataset is the fill (KeePassDX)
+                    System.out.println("[apklayer-hub] autofill for " + caller.name() + ": unlock gave a dataset with " + chosen.getFieldIds().size() + " values");
+                    return picks(caller, service, response, structure, focused, chosen);
+                }
+                response = answer instanceof FillResponse r ? r : null;
                 System.out.println("[apklayer-hub] autofill for " + caller.name() + ": unlock " + (response == null ? "gave no response" : "gave " + (response.getDatasets() == null ? 0 : response.getDatasets().size()) + " datasets"));
                 continue;
             }
@@ -161,12 +170,16 @@ final class HubAutofill {
                 System.out.println("[apklayer-hub] autofill for " + caller.name() + ": dataset unlock " + (set == null ? "gave no dataset" : "gave " + set.getFieldIds().size() + " values"));
                 if (set == null || set.getFieldIds() == null) { save.remember(caller.name(), service, response, structure, focused, List.of(), null); return List.of(); }
             }
-            List<Pick> out = new ArrayList<>();
-            for (int i = 0; i < set.getFieldIds().size(); i++) if (set.getFieldValues().get(i) != null) out.add(new Pick(set.getFieldIds().get(i), set.getFieldValues().get(i)));
-            save.remember(caller.name(), service, response, structure, focused, out, set.getId());
-            return out;
+            return picks(caller, service, response, structure, focused, set);
         }
         return List.of();
+    }
+
+    private List<Pick> picks(HubDirectory.Peer caller, ComponentName service, FillResponse response, AssistStructure structure, AutofillId focused, Dataset set) {
+        List<Pick> out = new ArrayList<>();
+        for (int i = 0; i < set.getFieldIds().size(); i++) if (set.getFieldValues().get(i) != null) out.add(new Pick(set.getFieldIds().get(i), set.getFieldValues().get(i)));
+        save.remember(caller.name(), service, response, structure, focused, out, set.getId());
+        return out;
     }
 
     /**
@@ -179,7 +192,10 @@ final class HubAutofill {
         if (clientState != null) fillIn.putExtra(AutofillManager.EXTRA_CLIENT_STATE, clientState);
         CompletableFuture<Intent> done = new CompletableFuture<>();
         android.os.ResultReceiver receiver = new android.os.ResultReceiver(null) {
-            @Override protected void onReceiveResult(int code, Bundle data) { done.complete(code == android.app.Activity.RESULT_OK && data != null ? data.getParcelable("intent", Intent.class) : null); }
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                System.out.println("[apklayer-hub] autofill authentication ended: code " + code + (data == null ? "" : " " + data.keySet()));
+                done.complete(code == android.app.Activity.RESULT_OK && data != null ? data.getParcelable("intent", Intent.class) : null);
+            }
         };
         if (pendingIntents.sendForResult(caller, null, sender.getTarget().asBinder(), fillIn, receiver) < 0) return null;
         try { return done.get(AUTH_S, TimeUnit.SECONDS); }

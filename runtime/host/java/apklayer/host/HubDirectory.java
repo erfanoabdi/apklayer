@@ -453,9 +453,10 @@ final class HubDirectory extends Binder {
                 for (var pick : picked) { reply.writeTypedObject(pick.id(), 0); reply.writeTypedObject(pick.value(), 0); }
                 return true;
             }
-            case HubProtocol.AUTOFILL_COMMIT -> {  // the caller's autofill session ended (commit; null structure: cancel): HubAutofillSave asks about saving, blocks while the person answers
+            case HubProtocol.AUTOFILL_COMMIT -> {  // the caller's autofill session ended (commit; null structure: cancel): HubAutofillSave asks about saving in a thread of its own
                 Peer caller = caller(); android.app.assist.AssistStructure structure = request.readTypedObject(android.app.assist.AssistStructure.CREATOR); request.enforceNoDataAvail();
-                autofill.save.commit(caller, structure);
+                if (structure != null) structure.ensureData();  // the window's nodes come over the app's channel now, while it lives
+                Thread saving = new Thread(() -> autofill.save.commit(caller, structure), "hub-autofill-save"); saving.setDaemon(true); saving.start();  // the person answers later, the app may be gone
                 reply.writeNoException(); return true;
             }
             case HubProtocol.FINISH_INPUT -> {

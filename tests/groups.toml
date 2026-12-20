@@ -855,6 +855,11 @@ run = ["python3 -u tests/vm/gamemode.py"]
 [autofill]  # autofill: the chosen service (HubAutofill) fills a sign-in form through the hub's picker outside the app (tests/vm/autofill.py)
 apps = ["hello-autofill-app", "hello-autofill-service"]
 run = ["python3 -u tests/vm/autofill.py"]
+
+[autofill-keepassdx]  # autofill with a real service: KeePassDX locked (unlock screen through the hub), unlocked and save; skips without the APK and test database (tests/vm/autofill-keepassdx.py)
+apps = ["hello-autofill-app"]
+run = ["python3 -u tests/vm/autofill-keepassdx.py"]
+silence = 400
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input"]

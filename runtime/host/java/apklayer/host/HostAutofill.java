@@ -61,7 +61,7 @@ final class HostAutofill {
         if (activity == null || HostConfiguration.autofillService() == null || !HubClient.connected()) return;
         AssistStructure structure = cancel ? null : structure(activity);
         if (!cancel && structure == null) return;
-        calls.execute(() -> HubClient.current().autofillCommit(structure));
+        HubClient.current().autofillCommit(structure);  // at once: the hub's answer does not wait for the person, and the app may end with this activity
     }
 
     private static AssistStructure structure(Activity activity) {

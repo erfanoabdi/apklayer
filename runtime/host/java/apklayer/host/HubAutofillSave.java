@@ -74,6 +74,7 @@ final class HubAutofillSave {
                 if (next != null) {  // the service's own screen finishes the save (KeePassDX: unlock, then store)
                     System.out.println("[apklayer-hub] autofill save for " + caller.name() + ": the service continues in its own screen");
                     autofill.authenticate(caller, next, now, session.clientState());
+                    java.lang.ref.Reference.reachabilityFence(now);
                 }
             }
         } catch (Exception failure) { System.out.println("[apklayer-hub] autofill save for " + caller.name() + ": " + failure); }

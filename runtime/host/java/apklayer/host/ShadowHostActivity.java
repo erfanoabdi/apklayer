@@ -54,6 +54,7 @@ public class ShadowHostActivity extends ShadowActivity {
     }
     /** A finish() off the main thread ends the run loop's sleep: it is the loop that finishes the activity (ActivityTask.followNavigation). */
     @Implementation @Override protected void finish() {
+        if (!real.isFinishing() && android.os.Looper.getMainLooper().isCurrentThread()) HostAutofill.commit(real, false);  // Activity.finish ends the autofill session (the hub may offer to save)
         super.finish();
         if (!android.os.Looper.getMainLooper().isCurrentThread()) LoopWake.wake();
     }
