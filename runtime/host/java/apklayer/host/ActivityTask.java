@@ -81,10 +81,6 @@ final class ActivityTask {
     void startForHub(Intent intent, android.os.ResultReceiver resultTo) {
         if (launching) { waitingForHub.add(new Object[] {intent, resultTo}); return; }  // planned once the activity being built is on the stack
         finishedInCreate = null;
-        // the extras are read once, here: copies of the intent (a start for a result makes one) share the objects instead of each reading a one-shot
-        // channel again (an AssistStructure the autofill service's screen got: KeePassDX parses it twice)
-        try { android.os.Bundle extras = org.robolectric.util.ReflectionHelpers.getField(intent, "mExtras"); if (extras != null) extras.size(); }
-        catch (RuntimeException | LinkageError unreadable) { /* the extras stay as they are */ }
         launch(intent);
         answerWhenDone(resultTo);
     }
@@ -186,7 +182,6 @@ final class ActivityTask {
         List<Class<?>> classes = task().stream().<Class<?>>map(a -> a == null ? null : a.getClass()).toList();
         if (LaunchRules.bringsForward(classes, cls, intent)) { System.out.println("[apklayer] brought forward " + cls.getName() + " depth=" + stack.size()); return; }
         LaunchRules.Plan plan = LaunchRules.plan(classes, cls, intent.getFlags(), info.launchMode);
-        if (!hubResults.isEmpty()) System.out.println("[apklayer] launch " + cls.getName() + " flags=0x" + Integer.toHexString(intent.getFlags()) + " launchMode=" + info.launchMode + " over a hub result: " + plan);
         if (plan.clearAll()) {
             while (!stack.isEmpty()) destroyTop();
         } else if (plan.above() >= 0) {

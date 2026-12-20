@@ -97,6 +97,7 @@ final class HubAutofill {
         shown.set(false);
         ComponentName service = resolve(HubHostSettings.autofillService());
         if (service == null || structure == null) return List.of();
+        if (service.getPackageName().equals(caller.name())) return List.of();  // the service's own screens: Android never autofills them (KeePassDX refuses too), and the request would hold a hub thread
         if (!ownStructure(caller, structure)) return List.of();
         try (Link link = new Link(service)) {
             structure.ensureData();  // the window's nodes come over the app's channel now, while it is bound
@@ -193,7 +194,6 @@ final class HubAutofill {
         CompletableFuture<Intent> done = new CompletableFuture<>();
         android.os.ResultReceiver receiver = new android.os.ResultReceiver(null) {
             @Override protected void onReceiveResult(int code, Bundle data) {
-                System.out.println("[apklayer-hub] autofill authentication ended: code " + code + (data == null ? "" : " " + data.keySet()));
                 done.complete(code == android.app.Activity.RESULT_OK && data != null ? data.getParcelable("intent", Intent.class) : null);
             }
         };
