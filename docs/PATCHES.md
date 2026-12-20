@@ -574,3 +574,5 @@ Numbers 0211-0225 are PROPOSED here (the round-4 diffs label themselves differen
 - Conscrypt cipher reuse after a failed final (2026-12-16): `runtime/patches/com/android/org/conscrypt/OpenSSLEvpCipher.java` (same overlay as NativeCryptoJni, from external/conscrypt's repackaged source): a bad-padding `EVP_CipherFinal_ex` left the BoringSSL context poisoned and every later `doFinal` threw "function should not have been called"; `finalOrReset` resets the cipher before rethrowing. Found with Modern Combat 3 (Play licensing library's AESObfuscator). Test app: tests/apps/hello-cipher (prints `[cipher] RESULT PASS`).
 
 - HubPackages.holds (2026-12-16): a requested signature-protection permission is also granted to an app whose signer equals the declaring package's (microG Companion and Services' READ_SETTINGS); before only the privileged allowlist held signature permissions.
+
+- `runtime/patches/dalvik/system/BaseDexClassLoader.java`, `AppClassLoader.getResources`: apklayer patch, `META-INF/services/androidx.test.*` come only from the app loader (hides the sandbox providers from a test runner, am instrument).

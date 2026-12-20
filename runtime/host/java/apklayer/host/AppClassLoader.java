@@ -305,6 +305,13 @@ public final class AppClassLoader extends URLClassLoader implements Function<Str
         } catch (MalformedURLException keep) { return real; }
     }
 
+    /** A test runner's androidx.test services are its own (the sandbox's providers implement the sandbox's copy of the interfaces). */
+    @Override
+    public java.util.Enumeration<URL> getResources(String name) throws java.io.IOException {
+        if (name.startsWith("META-INF/services/androidx.test.")) return findResources(name);
+        return super.getResources(name);
+    }
+
     /** The app's own resources first (META-INF/services, kotlin builtins), as for classes. */
     @Override
     public URL getResource(String name) {

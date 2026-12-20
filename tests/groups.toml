@@ -885,7 +885,8 @@ run = ["python3 -u tests/vm/autofill-keepassdx.py"]
 silence = 400
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
-apps = ["hello-input"]
+apps = ["hello-input", "hello-instr"]
+needs = ["com.android.webview"]
 run = ["python3 -u tests/vm/adb.py"]
 [padnav]  # apklayer-manager by controller (Game Mode without keyboard, manager/src/padnav.cpp): uinput pad, D-pad/stick move, A selects and opens, B back, X stops
 apps = ["hello-gamepad"]
@@ -905,3 +906,9 @@ run = ["tests/vm/print-desktop.sh"]
 apps = ["hello-print2", "apklayer-print-handler"]
 needs = ["com.android.webview"]
 run = ["tests/vm/print2.sh"]
+
+[adb-gradle]
+# a real Gradle build (JDK 21, Gradle 8.9, AGP 8.5, SDK 34) against the adb endpoint: `gradlew installDebug` and `connectedDebugAndroidTest` (tests/vm/adb-gradle.py); heavy: downloads a few GB into the tree and removes them
+optional = true
+silence = 1800
+run = ["python3 -u tests/vm/adb-gradle.py"]

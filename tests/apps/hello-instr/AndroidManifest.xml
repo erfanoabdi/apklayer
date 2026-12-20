@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hello.instr">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+  <application android:label="instr-check"/>
+  <instrumentation android:name=".Run" android:targetPackage="hello.input" android:label="instr-check"/>
+</manifest>

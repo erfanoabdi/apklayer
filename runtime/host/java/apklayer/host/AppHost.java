@@ -230,7 +230,8 @@ public final class AppHost implements Runnable {
         final Intent first = incoming;
         final int moveX = width, moveY = height;
         Runnable launch = () -> {
-            task.launchFirst(first != null ? first : AppMetadata.launcherIntent(app), first != null);
+            if (HostInstrumentation.enabled()) HostInstrumentation.start(app);  // am instrument: the runner instead of the launcher activity
+            else task.launchFirst(first != null ? first : AppMetadata.launcherIntent(app), first != null);
             HubActivityClient.setStarter(task::startForHub);
             // Like Simulator.postMotionEvent: an off-screen move so the first frame is drawn.
             input.inject(MotionEvent.obtain(0, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, moveX, moveY, 0));
@@ -337,7 +338,7 @@ public final class AppHost implements Runnable {
     /** One pass of the run loop; false when the app ends. inAppLoop: the app's own Looper.loop() dispatches the messages, this pass only waits for them. */
     private boolean step(boolean inAppLoop) {
         ShellClient shell = loopShell;
-        if (launched && stack.isEmpty() && System.nanoTime() / 1_000_000 >= task.graceUntilMs && HubActivityClient.end()) return false;
+        if (launched && stack.isEmpty() && !HostInstrumentation.active && System.nanoTime() / 1_000_000 >= task.graceUntilMs && HubActivityClient.end()) return false;
         long now = System.nanoTime();
         long elapsed = (pausedMode ? SystemClock.uptimeMillis() : System.nanoTime() / 1_000_000) - loopStart;
         // exit when the run time is up (or the window closed) and every scheduled script step has fired

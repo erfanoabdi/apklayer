@@ -2,9 +2,8 @@
 // adb stream (cli/adb.cpp): stdin and stdout are the stream. No Android shell: a known command line becomes an `apklayer` command (install, run, stop,
 // ui, screenshot, logs, prop, list), anything else is refused with "not supported" (exit 127). Device paths: /data/local/tmp is the instance's data
 // dir, /sdcard and /storage/emulated/0 its emulated storage; any other path is not reachable. The table is in docs/UI-AUTOMATION.md.
-#include "adb.h"
+#include "adb_internal.h"
 #include "logs.h"
-#include "util.h"
 
 #include <algorithm>
 #include <cstring>
@@ -13,21 +12,9 @@
 #include <map>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
-namespace apklayer {
-
-namespace {
-using Args = std::vector<std::string>;
-
-struct Ctx {
-    const Layout& l;
-    const Instance& inst;
-    std::string cli() const { return l.cliBinary(); }
-    std::string last() const { return trim(readFile(join(inst.stateDir, "adb.last")).value_or("")); }  // the package `am start` launched last: input, screencap, logcat act on it
-    std::string sessions() const { return join(inst.stateDir, "adb-sessions"); }
-};
+namespace apklayer::adbsvc {
 
 // shell words (an unquoted ';' is one of its own): spaces, single and double quotes, backslash (what adb's escape_arg and a user's shell produce)
 Args words(const std::string& text) {
@@ -61,7 +48,7 @@ std::string hostPath(const Ctx& c, const std::string& device) {
     return "";
 }
 
-std::string readExactly(size_t n) {  // n bytes of stdin
+std::string readExactly(size_t n) {
     std::string data(n, '\0');
     size_t got = 0;
     while (got < n) {
@@ -75,11 +62,22 @@ std::string readExactly(size_t n) {  // n bytes of stdin
 }
 
 void out(const std::string& text) { fwrite(text.data(), 1, text.size(), stdout); fflush(stdout); }
+void err(const std::string& text) { fwrite(text.data(), 1, text.size(), stderr); fflush(stderr); }
 
-int fail(const std::string& what) { out("apklayer adb: not supported: " + what + "\n"); return 127; }
+int fail(const std::string& what) { err("apklayer adb: not supported: " + what + "\n"); return 127; }
+
+int runningPid(const Ctx& c, const std::string& package) {  // the run.<launcher> records: JVM pid, display pid, process name
+    for (const std::string& f : listDir(c.inst.stateDir)) {
+        if (f.rfind("run.", 0) != 0) continue;
+        std::vector<std::string> l = split(readFile(join(c.inst.stateDir, f)).value_or(""), '\n');
+        int pid = l.empty() ? 0 : atoi(l[0].c_str());
+        if (pid > 0 && alive(pid) && readFile("/proc/" + std::to_string(pid) + "/cmdline").value_or("").find("-Dapklayer.package=" + package) != std::string::npos) return pid;
+    }
+    return 0;
+}
 
 // `apklayer --instance <id> <args>`: the child's stdout is ours (stdout of the stream)
-int cli(const Ctx& c, const Args& args, bool replace = false) {
+int cli(const Ctx& c, const Args& args, bool replace) {
     Spawn s;
     s.argv = {c.cli(), "--instance", c.inst.id};
     s.argv.insert(s.argv.end(), args.begin(), args.end());
@@ -88,7 +86,7 @@ int cli(const Ctx& c, const Args& args, bool replace = false) {
     return runAndWait(s);
 }
 
-std::string capture(const Ctx& c, const Args& args, int* status = nullptr) {
+std::string capture(const Ctx& c, const Args& args, int* status) {
     Spawn s;
     s.argv = {c.cli(), "--instance", c.inst.id};
     s.argv.insert(s.argv.end(), args.begin(), args.end());
@@ -96,30 +94,22 @@ std::string capture(const Ctx& c, const Args& args, int* status = nullptr) {
     return runCapture(s, status);
 }
 
-int getprop(const Ctx& c, const Args& a) {
-    std::map<std::string, std::string> props;
-    for (const std::string& line : split(capture(c, {"prop", "list"}), '\n')) {
-        Args f = split(line, '\t');
-        if (f.size() >= 2) props[f[0]] = f[1];
-    }
-    utsname u{};
-    uname(&u);
-    bool arm = !strcmp(u.machine, "aarch64");
-    // the tree's own Android (docs: SDK 37) and the machine's ABI, where the property files name none
-    for (auto [k, v] : std::map<std::string, std::string>{{"ro.build.version.sdk", "37"}, {"ro.build.version.release", "17"}, {"ro.product.cpu.abi", arm ? "arm64-v8a" : "x86_64"},
-                                                          {"ro.product.cpu.abilist", arm ? "arm64-v8a,armeabi-v7a,armeabi" : "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi"}, {"ro.build.characteristics", "default"}, {"sys.boot_completed", "1"}})
-        props.emplace(k, v);
-    if (!a.empty()) { out(props.count(a[0]) ? props[a[0]] + "\n" : "\n"); return 0; }
-    for (auto& [k, v] : props) out("[" + k + "]: [" + v + "]\n");
-    return 0;
-}
-
+namespace {
 int installFiles(const Ctx& c, const Args& files, bool downgrade) {
     Args a = {"install"};
     if (downgrade) a.push_back("-d");
     a.insert(a.end(), files.begin(), files.end());
-    int status = cli(c, a, false);
-    out(status == 0 ? "Success\n" : "Failure [INSTALL_FAILED_INTERNAL_ERROR: apklayer install exit " + std::to_string(status) + "]\n");
+    // the converter's runtime chatter is not for adb install, which reads the answer's first word: it goes to a file
+    Spawn sp;
+    sp.argv = {c.cli(), "--instance", c.inst.id};
+    sp.argv.insert(sp.argv.end(), a.begin(), a.end());
+    sp.env = currentEnv();
+    sp.logFile = join(c.inst.stateDir, "adb-install-" + std::to_string(getpid()) + ".log");
+    int status = runAndWait(sp);
+    std::string text = trim(readFile(sp.logFile).value_or(""));
+    unlink(sp.logFile.c_str());
+    std::string last = text.substr(text.rfind('\n') == std::string::npos ? 0 : text.rfind('\n') + 1);
+    out(status == 0 ? "Success\n" : "Failure [INSTALL_FAILED_INTERNAL_ERROR: apklayer install exit " + std::to_string(status) + ": " + last + "]\n");
     return status == 0 ? 0 : 1;
 }
 
@@ -204,12 +194,15 @@ int am(const Ctx& c, const Args& a) {
             setsid();
             int null = open("/dev/null", O_RDWR);
             dup2(null, 0); dup2(null, 1); dup2(null, 2);
+            if (getenv("APKLAYER_ADB_JDWP") == nullptr || strcmp(getenv("APKLAYER_ADB_JDWP"), "0") != 0)  // a debugger can attach (adb jdwp, jdwp:<pid>)
+                setenv("APKLAYER_JOPTS", (std::string(getenv("APKLAYER_JOPTS") ? getenv("APKLAYER_JOPTS") : "") + " " + jdwpOption()).c_str(), 1);
             cli(c, {"run", package});
             _exit(0);
         }
         return cli(c, {"ui", "wait", package, "timeout=60000"});  // until the app shows a window
     }
-    return fail("am " + a[0] + (a[0] == "instrument" ? " (instrumentation is not done)" : ""));
+    if (a[0] == "instrument") return instrument(c, Args(a.begin() + 1, a.end()));
+    return fail("am " + a[0]);
 }
 
 int input(const Ctx& c, Args a) {
@@ -239,14 +232,6 @@ int screencap(const Ctx& c, const Args& a) {
         unlink(file.c_str());
         out(png);
     }
-    return 0;
-}
-
-int logcat(const Ctx& c) {
-    std::string pkg = c.last(), text = pkg.empty() ? "" : readFile(appLogPath(c.inst, pkg)).value_or("");
-    if (text.empty()) text = readFile(join(c.inst.stateDir, "hub.log")).value_or("");
-    if (text.size() > (4u << 20)) text = text.substr(text.size() - (4u << 20));  // shortcut: the file's tail, no follow mode; upgrade if a client needs `logcat` without -d
-    out(text);
     return 0;
 }
 
@@ -313,13 +298,19 @@ int one(const Ctx& c, Args a) {
     Args rest(a.begin() + 1, a.end());
     const std::string& cmd = a[0];
     if (cmd == "export" || cmd == "true" || cmd == ":") return 0;
+    if (cmd == "exit") return rest.empty() ? 0 : atoi(rest[0].c_str());
+    if (cmd == "false") return 1;
     if (cmd == "getprop") return getprop(c, rest);
     if (cmd == "pm") return package(c, rest);
+    if (cmd == "cmd" && !rest.empty() && rest[0] == "settings") return settings(c, Args(rest.begin() + 1, rest.end()));
     if (cmd == "cmd" && !rest.empty() && rest[0] == "package") return package(c, Args(rest.begin() + 1, rest.end()));
     if (cmd == "am") return am(c, rest);
     if (cmd == "input") return input(c, rest);
     if (cmd == "screencap") return screencap(c, rest);
-    if (cmd == "logcat") return logcat(c);
+    if (cmd == "logcat") return logcat(c, rest);
+    if (cmd == "dumpsys") return dumpsys(c, rest);
+    if (cmd == "settings") return settings(c, rest);
+    if (cmd == "wm") return wm(c, rest);
     if (cmd == "echo") { std::string t; for (const std::string& w : rest) t += (t.empty() ? "" : " ") + w; out(t + "\n"); return 0; }
     if (cmd == "rm") {  // what `adb install` runs after a push install: files of the mapped directories
         int status = 0;
@@ -328,13 +319,10 @@ int one(const Ctx& c, Args a) {
     }
     return fail(cmd);
 }
-}  // namespace
 
-int adbService(const Layout& l, const Instance& inst, const std::string& service) {
-    Ctx c{l, inst};
-    if (service == "sync:") return sync(c);
-    Args a = words(service.substr(service.find(':') + 1)), segment;
-    if (a.empty()) { out("apklayer adb: an interactive shell is not supported; give a command\n"); return 1; }
+// one command line: words, `;` ends a command; the last status
+int runLine(const Ctx& c, const std::string& line) {
+    Args a = words(line), segment;
     int status = 0;
     a.push_back(";");
     for (const std::string& w : a) {
@@ -345,4 +333,32 @@ int adbService(const Layout& l, const Instance& inst, const std::string& service
     return status;
 }
 
+// no command: a small shell over the same table (a pty gives the echo and line editing: the prompt only there)
+int interactive(const Ctx& c) {
+    bool tty = isatty(0);
+    int status = 0;
+    char buf[8192];
+    for (;;) {
+        if (tty) out("apklayer:/ $ ");
+        if (!fgets(buf, sizeof buf, stdin)) return status;
+        std::string line = trim(buf);
+        if (line == "exit" || line.rfind("exit ", 0) == 0) return line.size() > 5 ? atoi(line.c_str() + 5) : status;
+        if (line == "logout") return status;
+        status = runLine(c, line);
+    }
+}
+}  // namespace
+
+int adbService(const Layout& l, const Instance& inst, const std::string& service) {
+    Ctx c{l, inst};
+    if (service == "sync:") return sync(c);
+    if (isRelayService(service)) return relay(c, service);
+    std::string text = service.substr(service.find(':') + 1);
+    return trim(text).empty() ? interactive(c) : runLine(c, text);
+}
+
+}  // namespace apklayer::adbsvc
+
+namespace apklayer {
+int adbService(const Layout& l, const Instance& inst, const std::string& service) { return adbsvc::adbService(l, inst, service); }
 }  // namespace apklayer

@@ -32,7 +32,13 @@ public final class Main {
         java.lang.reflect.Method natives = sandbox.bootstrappedClass(AppEnvironment.class).getDeclaredMethod("loadNativeRuntime");
         natives.setAccessible(true);
         natives.invoke(null);
-        AppClassLoader loader = new AppClassLoader("app", new Path[] {classes, apk}, sandbox.getRobolectricClassLoader());
+        Path[] jars = {classes, apk};
+        String instrument = System.getProperty("apklayer.instrument");  // am instrument: the test package's classes join the target's loader
+        if (instrument != null) {
+            Path test = Path.of(System.getProperty("apklayer.apps"), instrument.substring(0, instrument.indexOf('/')));
+            jars = new Path[] {classes, test.resolve("classes.jar"), apk, test.resolve("base.apk")};
+        }
+        AppClassLoader loader = new AppClassLoader("app", jars, sandbox.getRobolectricClassLoader());
         sandbox.bootstrappedClass(AppClassLoader.class).getField("app").set(null, loader.definingLoader());
         Class.forName("org.robolectric.internal.bytecode.ApklayerAppHook").getField("app").set(null, loader);  // a runtime overlay class (runtime/patches)
         sandbox.bootstrappedClass(AppClassLoader.class).getField("index").set(null, loader);

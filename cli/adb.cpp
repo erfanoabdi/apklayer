@@ -3,7 +3,7 @@
 // ~/.android/adbkey.pub (adb_auth.cpp). Every stream of the adb protocol (OPEN/WRTE/OKAY/CLSE) is a forked child whose stdin and stdout are the
 // stream (adb_services.cpp maps shell:, exec: and sync: onto the instance's own commands). Off by default; the setting file <root>/adb makes the
 // hub start it again. docs/UI-AUTOMATION.md.
-#include "adb.h"
+#include "adb_internal.h"
 #include "stack.h"
 
 #include <arpa/inet.h>
@@ -13,6 +13,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pty.h>
+#include <sys/ioctl.h>
 #include <set>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -22,6 +24,8 @@
 #include <unistd.h>
 
 namespace apklayer {
+
+using adbsvc::isRelayService;
 
 namespace {
 constexpr uint32_t kCnxn = 0x4e584e43, kOpen = 0x4e45504f, kOkay = 0x59414b4f, kClse = 0x45534c43, kWrte = 0x45545257, kAuth = 0x48545541;
@@ -49,6 +53,7 @@ bool writeAll(int fd, const void* buffer, size_t n) {
     for (const char* p = static_cast<const char*>(buffer); n > 0;) {
         ssize_t r = write(fd, p, n);
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == EAGAIN) { pollfd w = {fd, POLLOUT, 0}; poll(&w, 1, -1); continue; }  // a pty master is non-blocking
         if (r <= 0) return false;
         p += r;
         n -= r;
@@ -67,36 +72,60 @@ bool receive(int sock, Header& h, std::string& data) {
     return h.length == 0 || readAll(sock, data.data(), h.length);
 }
 
+constexpr char kIdStdin = 0, kIdStdout = 1, kIdStderr = 2, kIdExit = 3, kIdCloseStdin = 4;  // shell_v2's packet ids (the other direction: window size 5)
+
 struct Stream {
     uint32_t remote = 0;
     pid_t pid = -1;
-    int in = -1, out = -1, pidfd = -1;
-    bool waitAck = false, exited = false;
+    int in = -1, out = -1, err = -1, pidfd = -1;
+    bool waitAck = false, exited = false, v2 = false, pty = false, closing = false;
+    int status = 0;
+    std::string inbuf;  // shell_v2: the host's packets, whole ones are taken
 };
 
-// One stream: a child of this process, its stdin and stdout the pipes of the stream.
-bool startStream(const Layout& l, const Instance& inst, int sock, const std::string& service, Stream& s) {
-    int toChild[2], fromChild[2];
-    if (pipe2(toChild, O_CLOEXEC) != 0) return false;
-    if (pipe2(fromChild, O_CLOEXEC) != 0) { close(toChild[0]); close(toChild[1]); return false; }
+// "shell,v2,raw,TERM=x:cmd" -> its options; the service the child gets is plain "shell:cmd" (the child's stdin/stdout carry the stream either way)
+std::string plainService(const std::string& service, bool& v2, bool& pty) {
+    size_t colon = service.find(':');
+    std::string head = service.substr(0, colon);
+    v2 = pty = false;
+    if (head.rfind("shell,", 0) != 0 && head.rfind("exec,", 0) != 0) return service;
+    for (const std::string& o : split(head, ',')) { v2 |= o == "v2"; pty |= o == "pty"; }
+    return head.substr(0, head.find(',')) + service.substr(colon);
+}
+
+// One stream: a child of this process, its stdin and stdout the pipes of the stream (a shell_v2 stream: stderr a pipe of its own; a pty: one terminal).
+bool startStream(const Layout& l, const Instance& inst, int sock, const std::string& rawService, Stream& s) {
+    std::string service = plainService(rawService, s.v2, s.pty);
+    int toChild[2] = {-1, -1}, fromChild[2] = {-1, -1}, errPipe[2] = {-1, -1}, master = -1, slave = -1;
+    if (s.pty) { if (openpty(&master, &slave, nullptr, nullptr, nullptr) != 0) return false; fcntl(master, F_SETFD, FD_CLOEXEC); fcntl(slave, F_SETFD, FD_CLOEXEC); }
+    else {
+        if (pipe2(toChild, O_CLOEXEC) != 0) return false;
+        if (pipe2(fromChild, O_CLOEXEC) != 0) { close(toChild[0]); close(toChild[1]); return false; }
+        if (s.v2 && pipe2(errPipe, O_CLOEXEC) != 0) { close(toChild[0]); close(toChild[1]); close(fromChild[0]); close(fromChild[1]); return false; }
+    }
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        setpgid(0, 0);
+        if (s.pty) { setsid(); ioctl(slave, TIOCSCTTY, 0); } else setpgid(0, 0);
         signal(SIGCHLD, SIG_DFL);
-        dup2(toChild[0], 0);
-        dup2(fromChild[1], 1);
-        dup2(fromChild[1], 2);
+        signal(SIGPIPE, SIG_DFL);
+        dup2(s.pty ? slave : toChild[0], 0);
+        dup2(s.pty ? slave : fromChild[1], 1);
+        dup2(s.pty ? slave : s.v2 ? errPipe[1] : fromChild[1], 2);
         close(sock);
         fflush(nullptr);
         _exit(adbService(l, inst, service));
     }
-    close(toChild[0]);
-    close(fromChild[1]);
     s.pid = pid;
-    s.in = toChild[1];
-    s.out = fromChild[0];
+    if (s.pty) { close(slave); s.in = master; s.out = dup(master); }
+    else {
+        close(toChild[0]);
+        close(fromChild[1]);
+        s.in = toChild[1];
+        s.out = fromChild[0];
+        if (s.v2) { close(errPipe[1]); s.err = errPipe[0]; fcntl(s.err, F_SETFL, O_NONBLOCK); }
+    }
     s.pidfd = pidfdOpen(pid);
     fcntl(s.out, F_SETFL, O_NONBLOCK);
     return true;
@@ -104,7 +133,7 @@ bool startStream(const Layout& l, const Instance& inst, int sock, const std::str
 
 void endStream(Stream& s, bool kill) {
     if (kill && s.pid > 0 && !s.exited) ::kill(-s.pid, SIGTERM);
-    for (int* fd : {&s.in, &s.out, &s.pidfd}) if (*fd >= 0) { close(*fd); *fd = -1; }
+    for (int* fd : {&s.in, &s.out, &s.err, &s.pidfd}) if (*fd >= 0) { close(*fd); *fd = -1; }
     if (s.pid > 0) waitpid(s.pid, nullptr, WNOHANG);
 }
 
@@ -116,8 +145,8 @@ std::string banner(const Layout& l, const Instance& inst) {
         if (line.rfind("ro.product.device=", 0) == 0) device = line.substr(18);
     }
     for (char& c : model) if (c == ' ') c = '_';
-    // cmd: `adb install` streams through `cmd package install`. No shell_v2 (legacy shell: output without an exit status).
-    return "device::ro.product.name=" + name + ";ro.product.model=" + model + ";ro.product.device=" + device + ";features=cmd";
+    // cmd: `adb install` streams through `cmd package install`; shell_v2: exit status and a stderr of its own (no abb_exec: install stays on cmd)
+    return "device::ro.product.name=" + name + ";ro.product.model=" + model + ";ro.product.device=" + device + ";features=cmd,shell_v2";
 }
 
 bool handshake(int sock, const Layout& l, const Instance& inst) {
@@ -136,17 +165,69 @@ bool handshake(int sock, const Layout& l, const Instance& inst) {
     return false;
 }
 
+std::string packet(char id, const std::string& data) {
+    uint32_t n = data.size();
+    return std::string(1, id) + std::string(reinterpret_cast<const char*>(&n), 4) + data;
+}
+
+// `adb reverse`: the device listens (here: 127.0.0.1, the machine's own loopback) and each connection is opened as a stream to the host's service
+struct Reverse { std::string local, remote; int fd; };
+
+std::string okay(const std::string& more = "") { return "OKAY" + more; }
+std::string failure(const std::string& why) { char n[8]; snprintf(n, sizeof n, "%04zx", why.size()); return "FAIL" + std::string(n) + why; }
+std::string lengthPrefixed(const std::string& t) { char n[8]; snprintf(n, sizeof n, "%04zx", t.size()); return n + t; }
+
+std::string reverseRequest(const std::string& request, std::map<int, Reverse>& rules) {
+    if (request == "list-forward") {
+        std::string text;
+        for (auto& [fd, r] : rules) text += "(reverse) " + r.local + " " + r.remote + "\n";
+        return lengthPrefixed(text);  // adb reverse --list reads a protocol string (adb_query): no status first
+    }
+    if (request == "killforward-all") { for (auto& [fd, r] : rules) close(fd); rules.clear(); return okay(); }
+    if (request.rfind("killforward:", 0) == 0) {
+        for (auto it = rules.begin(); it != rules.end(); ++it)
+            if (it->second.local == request.substr(12)) { close(it->first); rules.erase(it); return okay(); }
+        return failure("listener '" + request.substr(12) + "' not found");
+    }
+    if (request.rfind("forward:", 0) != 0) return failure("unknown reverse service");
+    std::string spec = request.substr(8);
+    bool norebind = spec.rfind("norebind:", 0) == 0;
+    if (norebind) spec = spec.substr(9);
+    size_t semi = spec.find(';');
+    if (semi == std::string::npos || spec.rfind("tcp:", 0) != 0 || spec.compare(semi + 1, 4, "tcp:") != 0) return failure("only tcp:<device port>;tcp:<host port> is served");
+    std::string local = spec.substr(0, semi), remote = spec.substr(semi + 1);
+    int port = atoi(local.c_str() + 4);
+    // the "device" and the host share one loopback: the same port would connect the listener to itself
+    if (port != 0 && local == remote) return failure("the device shares the host's loopback: use two different ports");
+    for (auto it = rules.begin(); it != rules.end(); ++it)
+        if (it->second.local == local) { if (norebind) return failure("cannot rebind existing socket"); close(it->first); rules.erase(it); break; }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    socklen_t len = sizeof addr;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 8) != 0 || getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) { close(fd); return failure("cannot bind " + local); }
+    rules[fd] = {port == 0 ? "tcp:" + std::to_string(ntohs(addr.sin_port)) : local, remote, fd};
+    return okay(port == 0 ? lengthPrefixed(std::to_string(ntohs(addr.sin_port))) : "");
+}
+
 void serveConnection(const Layout& l, const Instance& inst, int sock) {
     int one = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (!handshake(sock, l, inst)) return;
     std::map<uint32_t, Stream> streams;  // by our id
+    std::map<int, Reverse> reverse;      // by listening socket
     uint32_t nextId = 1;
     for (;;) {
         std::vector<pollfd> fds = {{sock, POLLIN, 0}};
         std::vector<uint32_t> owners = {0};
+        for (auto& [fd, r] : reverse) { fds.push_back({fd, POLLIN, 0}); owners.push_back(0); }
+        size_t streamsFrom = fds.size();
         for (auto& [id, s] : streams) {
             if (s.out >= 0 && !s.waitAck) { fds.push_back({s.out, POLLIN, 0}); owners.push_back(id); }
+            if (s.err >= 0 && !s.waitAck) { fds.push_back({s.err, POLLIN, 0}); owners.push_back(id); }
             if (s.pidfd >= 0) { fds.push_back({s.pidfd, POLLIN, 0}); owners.push_back(id); }
         }
         // an exited child's output is drained without waiting: a grandchild may keep the pipe open
@@ -154,28 +235,62 @@ void serveConnection(const Layout& l, const Instance& inst, int sock) {
         for (auto& [id, s] : streams) draining |= s.exited && !s.waitAck;
         if (poll(fds.data(), fds.size(), draining ? 0 : -1) < 0 && errno != EINTR) return;
         std::set<uint32_t> finished;
+        // data of a stream goes to the host: raw, or in shell_v2 a packet (stdout 1, stderr 2)
+        auto forward = [&](uint32_t id, Stream& s, int* fd, char kind) {  // true: something was sent (or the end of this fd noted)
+            char buf[kMaxData - 5];
+            ssize_t n = read(*fd, buf, sizeof buf);
+            if (n > 0) { if (!send(sock, kWrte, id, s.remote, s.v2 ? packet(kind, std::string(buf, n)) : std::string(buf, n))) return -1; s.waitAck = true; return 1; }
+            if (n < 0 && errno == EINTR) return 0;
+            if (n < 0 && errno == EAGAIN && !s.exited) return 0;
+            *fd = -1;  // end of file, EIO of a pty whose child is gone, or nothing more after the exit
+            return 2;
+        };
         for (auto& [id, s] : streams) {
-            if (s.exited && !s.waitAck) {
-                char buf[kMaxData];
-                ssize_t n = read(s.out, buf, sizeof buf);
-                if (n > 0) { if (!send(sock, kWrte, id, s.remote, std::string(buf, n))) return; s.waitAck = true; }
-                else if (n == 0 || errno != EINTR) finished.insert(id);  // EAGAIN after the exit: nothing more is coming
+            if (!s.exited || s.waitAck) continue;
+            int sent = 0;
+            for (int* fd : {&s.out, &s.err}) {
+                if (*fd < 0) continue;
+                int r = forward(id, s, fd, fd == &s.out ? kIdStdout : kIdStderr);
+                if (r < 0) return;
+                if (r == 1) { sent = 1; break; }
             }
+            if (sent) continue;
+            if (s.v2 && !s.closing) {  // everything delivered: the exit status, then the close once the host took it
+                if (!send(sock, kWrte, id, s.remote, packet(kIdExit, std::string(1, char(s.status))))) return;
+                s.waitAck = s.closing = true;
+            } else finished.insert(id);
         }
         for (size_t i = 1; i < fds.size(); i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-            Stream& s = streams.at(owners[i]);
+            if (i < streamsFrom) {  // a reverse listener: the connection is a stream opened towards the host
+                int conn = accept4(fds[i].fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (conn < 0) continue;
+                Stream s;
+                s.in = dup(conn);
+                s.out = conn;
+                s.waitAck = true;  // until the host's OKAY of the OPEN
+                fcntl(conn, F_SETFL, O_NONBLOCK);
+                uint32_t id = nextId++;
+                streams[id] = s;
+                if (!send(sock, kOpen, id, 0, reverse.at(fds[i].fd).remote + '\0')) return;
+                continue;
+            }
+            auto found = streams.find(owners[i]);
+            if (found == streams.end() || finished.count(owners[i])) continue;
+            Stream& s = found->second;
             if (fds[i].fd == s.pidfd) {
-                int status;
+                int status = 0;
                 waitpid(s.pid, &status, WNOHANG);
+                s.status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
                 close(s.pidfd);
                 s.pidfd = -1;
                 s.exited = true;
-            } else if (!s.waitAck) {
-                char buf[kMaxData];
-                ssize_t n = read(s.out, buf, sizeof buf);
-                if (n > 0) { if (!send(sock, kWrte, owners[i], s.remote, std::string(buf, n))) return; s.waitAck = true; }
-                else if (n == 0) finished.insert(owners[i]);
+            } else if (!s.waitAck && (fds[i].fd == s.out || fds[i].fd == s.err)) {
+                int* fd = fds[i].fd == s.out ? &s.out : &s.err;
+                int r = forward(owners[i], s, fd, fd == &s.out ? kIdStdout : kIdStderr);
+                if (r < 0) return;
+                if (r == 2 && !s.v2 && !s.pty) finished.insert(owners[i]);  // a legacy stream ends with its output
+                else if (r == 2 && s.pid < 0) finished.insert(owners[i]);   // a socket stream too
             }
         }
         for (uint32_t id : finished) {
@@ -192,7 +307,13 @@ void serveConnection(const Layout& l, const Instance& inst, int sock) {
             Stream s;
             s.remote = h.arg0;
             std::string service = data.substr(0, data.find('\0'));
-            if (!(service.rfind("shell:", 0) == 0 || service.rfind("exec:", 0) == 0 || service == "sync:") || !startStream(l, inst, sock, service, s)) {
+            if (service.rfind("reverse:", 0) == 0) {  // answered here: the listeners belong to this connection
+                uint32_t id = nextId++;
+                if (!send(sock, kOkay, id, s.remote) || !send(sock, kWrte, id, s.remote, reverseRequest(service.substr(8), reverse)) || !send(sock, kClse, id, s.remote)) break;
+                continue;
+            }
+            bool served = service.rfind("shell:", 0) == 0 || service.rfind("exec:", 0) == 0 || service.rfind("shell,", 0) == 0 || service == "sync:" || isRelayService(service);
+            if (!served || !startStream(l, inst, sock, service, s)) {
                 if (!send(sock, kClse, 0, h.arg0)) break;  // not served: the host closes the stream
                 continue;
             }
@@ -201,12 +322,29 @@ void serveConnection(const Layout& l, const Instance& inst, int sock) {
             if (!send(sock, kOkay, id, s.remote)) break;
         } else if (h.command == kOkay || h.command == kWrte || h.command == kClse) {
             auto it = streams.find(h.arg1);
-            if (it == streams.end() || it->second.remote != h.arg0) continue;
+            if (it == streams.end()) continue;
             Stream& s = it->second;
+            if (s.remote == 0 && h.command == kOkay) s.remote = h.arg0;  // the host's id of a stream we opened
+            if (s.remote != h.arg0 && h.arg0 != 0) continue;
             if (h.command == kOkay) s.waitAck = false;
             else if (h.command == kWrte) {
                 if (!send(sock, kOkay, h.arg1, h.arg0)) break;
-                if (s.in >= 0 && !writeAll(s.in, data.data(), data.size())) { close(s.in); s.in = -1; }  // the service ended: the output still comes
+                if (!s.v2) { if (s.in >= 0 && !writeAll(s.in, data.data(), data.size())) { close(s.in); s.in = -1; } }  // the service ended: the output still comes
+                else {
+                    s.inbuf += data;
+                    while (s.inbuf.size() >= 5) {
+                        uint32_t n;
+                        memcpy(&n, s.inbuf.data() + 1, 4);
+                        if (s.inbuf.size() < 5 + n) break;
+                        char id = s.inbuf[0];
+                        if (id == kIdStdin && s.in >= 0 && !writeAll(s.in, s.inbuf.data() + 5, n)) { close(s.in); s.in = -1; }
+                        else if (id == kIdCloseStdin && s.in >= 0) {
+                            if (s.pty) writeAll(s.in, "\x04", 1);  // end of file for a terminal
+                            else { close(s.in); s.in = -1; }
+                        }
+                        s.inbuf.erase(0, 5 + n);
+                    }
+                }
             } else {
                 send(sock, kClse, h.arg1, h.arg0);
                 endStream(s, true);
@@ -215,6 +353,7 @@ void serveConnection(const Layout& l, const Instance& inst, int sock) {
         }
     }
     for (auto& [id, s] : streams) endStream(s, true);
+    for (auto& [fd, r] : reverse) close(fd);
 }
 
 int listenOnOddPort(const Instance& inst) {

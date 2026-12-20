@@ -35,6 +35,14 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     @Implementation
     protected java.util.List<android.content.pm.ProviderInfo> queryContentProviders(String processName, int uid, int flags) { return new java.util.ArrayList<>(); }
 
+    /** am instrument: the runner's own <instrumentation> (the runner arguments read its meta-data: RunnerArgs.fromManifest). */
+    @Implementation
+    protected android.content.pm.InstrumentationInfo getInstrumentationInfo(android.content.ComponentName className, int flags) throws PackageManager.NameNotFoundException {
+        android.content.pm.InstrumentationInfo info = HostInstrumentation.info(className);
+        if (info == null) throw new PackageManager.NameNotFoundException(className.flattenToString());
+        return info;
+    }
+
     @Implementation
     protected java.util.List<android.content.pm.InstrumentationInfo> queryInstrumentation(String targetPackage, int flags) { return new java.util.ArrayList<>(); }
 

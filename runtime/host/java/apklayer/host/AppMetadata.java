@@ -78,6 +78,10 @@ final class AppMetadata {
             info.setProperty("authorities", providers == null ? "" : String.join(";", java.util.Arrays.stream(providers).map(p -> p.authority).filter(java.util.Objects::nonNull).toList()));  // read at launch before the manifest is parsed (AppEnvironment)
             info.setProperty("autofillService", service(pm, app.getPackageName(), HubAutofill.ACTION, HubAutofill.PERMISSION));  // the manager's lists of services to choose (apklayer services)
             info.setProperty("credentialProvider", service(pm, app.getPackageName(), HubCredentials.ACTION, HubCredentials.PERMISSION));
+            try {  // <instrumentation>: "<runner>;<target package>", for `am instrument` (cli/adb_instrument.cpp)
+                android.content.pm.InstrumentationInfo[] instr = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_INSTRUMENTATION).instrumentation;
+                info.setProperty("instrumentation", instr == null ? "" : String.join(",", java.util.Arrays.stream(instr).map(i -> i.name + ";" + i.targetPackage).toList()));
+            } catch (RuntimeException | PackageManager.NameNotFoundException none) { info.setProperty("instrumentation", ""); }
             String[] requested = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_PERMISSIONS).requestedPermissions;
             info.setProperty("permissions", requested == null ? "" : String.join(";", requested));  // the manager's permission list (apklayer permissions)
             // <uses-library>: install refuses a required one the build does not know (INSTALL_FAILED_MISSING_SHARED_LIBRARY); the CLI reads "missingLibraries"
