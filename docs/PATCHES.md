@@ -582,3 +582,6 @@ Numbers 0211-0225 are PROPOSED here (the round-4 diffs label themselves differen
 | Patch | Purpose |
 |---|---|
 | apklayer patch: eglCreateContext without robustness | the host refuses EGL_CONTEXT_OPENGL_ROBUST_ACCESS (no EGL_EXT_create_context_robustness: Mesa virgl, llvmpipe): the same context is created without it (Dawn/WebGPU asks for it) |
+
+## WebView switch file (cli/run.cpp)
+- `--disable-features=PartitionAllocAndroidFastTls` always written (merged into a user's `--disable-features=`): Chromium 162 reads PartitionAlloc's thread cache from bionic TLS_SLOT_APP (fs:0x10); on the x86_64 host that is glibc's `self`, the renderer initialised the TCB as a cache (SIGSEGV, exit 139, found by a gdb watchpoint on the thread pointer).

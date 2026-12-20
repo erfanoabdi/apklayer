@@ -41,7 +41,13 @@ const char* kSystemProcessPackage = "com.android.providers.settings";  // runs i
 void webviewSandboxOff(const Instance& inst) {
     // webview-flags setting (APKLAYER_WEBVIEW_FLAGS): more switches, e.g. --enable-unsafe-webgpu. shortcut: one file per instance, the latest launch's flags win
     std::string extra = getenvOr("APKLAYER_WEBVIEW_FLAGS", "");
-    const std::string text = "webview --no-sandbox --disable-seccomp-filter-sandbox" + (extra.empty() ? "" : " " + extra) + "\n";
+    // apklayer patch (docs/PATCHES.md): Chromium 162+ (PartitionAlloc) keeps its thread cache in bionic's TLS_SLOT_APP; on an x86_64 host that slot is glibc's thread
+    // self pointer, so the renderer takes the TCB for its cache and zeroes it (SIGSEGV, exit 139). The feature is off; older builds ignore the name.
+    const std::string off = "PartitionAllocAndroidFastTls";
+    const size_t at = extra.find("--disable-features=");
+    if (at == std::string::npos) extra += " --disable-features=" + off;
+    else extra.insert(at + 19, off + ",");
+    const std::string text = "webview --no-sandbox --disable-seccomp-filter-sandbox " + extra + "\n";
     std::string own = join(inst.dataDir, "local/tmp/webview-command-line");
     if (readFile(own) != text) { makeDirs(dirName(own)); writeFile(own, text); }
 }
