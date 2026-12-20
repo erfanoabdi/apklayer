@@ -38,6 +38,7 @@ void pointer_send_button(struct window *w, uint32_t button, int pressed, int x, 
 /* Captured motion in 1/100 of a count, + = right/down. */
 void pointerlock_motion(struct window *w, double dx, double dy)
 {
+    if (keymap_motion(w, dx, dy)) return;  /* mouse look: a finger drags, the app sees no mouse (keymap.c) */
     send_mouse(w, MOUSE_MOTION, (int32_t)(dx * 100), (int32_t)(dy * 100), 0, 0);
 }
 

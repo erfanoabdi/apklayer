@@ -131,7 +131,7 @@ enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop w
  * maximize {on, w, h}: the compositor's (un)maximize to window geometry w x h (0 = the size is the client's); close: the compositor's close
  * (xdg_toplevel.close, Lipstick's qt_extended_surface.close); ime {app px}: the host keyboard's area as maliit.c sets it. x, y: logical content pixels, y < 0 = the title bar. */
 enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT,
-       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */, TEST_SUSPEND /* {on}: window_inject_suspend */ };
+       TEST_WHEEL /* {dx, dy, flags}: pointer_inject_wheel */, TEST_PEN /* text: tablet_inject */, TEST_SUSPEND /* {on}: window_inject_suspend */, TEST_OVERLAY /* text: keymap_dump */ };
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
@@ -495,6 +495,13 @@ extern const struct wl_registry_listener registry_listener;  /* registry.c */
 int keymap_key(struct window *w, int code, int down);
 int keymap_button(struct window *w, uint32_t button, int pressed, int x, int y);  /* x, y: the pointer on the content (logical) */
 void keymap_leave(void);
+int keymap_pointer(struct window *w, int x, int y);  /* the pointer moved over the window: an editor drag took it */
+int keymap_motion(struct window *w, double dx, double dy);  /* locked mouse motion in counts: the look finger took it */
+int keymap_abs(struct window *w, int code, int value, int fd);  /* a gamepad stick or trigger (fd: the device's axis range) */
+int keymap_timeout(void);
+void keymap_tick(void);  /* main loop: timed swipes, macros, pinches, the right stick's camera */
+void keymap_enter(struct window *w);
+int keymap_dump(struct window *w, const char *path);
 void keymap_window_gone(struct window *w);
 
 #endif

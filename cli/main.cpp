@@ -48,7 +48,7 @@ int usage() {
           "                         device (Ubuntu Touch: default instance \"ut\"), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
           "                         lines; --check changes nothing\n"
           "  setup --move-data <dir>  move ~/.local/share/apklayer (runtimes, apps, instances) to <dir> on a bigger file system, a symlink in its place\n"
-          "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|toggle ...  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
+          "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|look|stick|macro|pinch|toggle ... | profile | export | import  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
           "  reconvert <package> | --all-stale  convert an installed app again from its kept APKs (its data stays); --all-stale: every app converted\n"
           "                         with an older converter ABI (the stale column of list --tsv)\n"
           "  run <package|app.apk>  run an installed app (an .apk path is installed first)\n"

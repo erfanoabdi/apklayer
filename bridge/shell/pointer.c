@@ -137,6 +137,7 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
 {
     (void)d; (void)p; (void)t;
     ptr_x = wl_fixed_to_int(x); ptr_y = wl_fixed_to_int(y);
+    if (keymap_pointer(pointer_focus, ptr_x, ptr_y)) return;  /* an editor drag of a mark (keymap.c) */
     update_cursor();
     if (pointer_decor_win) {
         bar_set_hover(pointer_decor_win, decor_hit(&pointer_decor_win->decor, ptr_x, ptr_y));

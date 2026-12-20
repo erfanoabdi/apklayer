@@ -150,7 +150,7 @@ def keys(*steps, **kw):
 
 MODS = {'alt': 56, 'ctrl': 29, 'shift': 42, 'super': 125}  # evdev codes of combo:<mod>+<code>
 TEST_INPUT, TEST_DONE = 11, 115  # bridge/shell/shell.h
-FOCUS, KEY, POINTER, TOUCH, TEXT, RESIZE, SCALE, MAXIMIZE, CLOSE, IME, OUTPUT, LAYOUT, WHEEL, PEN = range(14)
+FOCUS, KEY, POINTER, TOUCH, TEXT, RESIZE, SCALE, MAXIMIZE, CLOSE, IME, OUTPUT, LAYOUT, WHEEL, PEN, SUSPEND, OVERLAY = range(16)
 
 
 def inject(window, *steps, secret=False):
@@ -161,6 +161,7 @@ def inject(window, *steps, secret=False):
       | scale:<percent> (the compositor's preferred scale) | maximize:<w>,<h> (window geometry) | unmaximize[:<w>,<h>] | close
       | wheel:<dx>,<dy>[,hires][,finger][,shift] (a wheel over the window, + = right/down, in notches; hires: in 1/120 notches as a v8 compositor's hi-res wheel; finger: a touchpad's continuous scroll, 15 units a notch; shift: Shift held)
       | pen:<x>,<y>,<pressure 0..1>[,<tilt_x deg>,<tilt_y deg>,<rotation deg>,<distance 0..1>,<buttons: bit 0 stylus, bit 1 stylus2>,<tool: 0 pen, 1 eraser>] (a tablet tool: in proximity, touching while the pressure is above 0) | pen:out
+      | drag:<x1>,<y1>,<x2>,<y2> (the left button pressed at the first spot, moved, let go) | rel:<dx>,<dy> (a captured mouse's motion in counts) | overlay:<file.png> (the key mapping editor's overlay pixels)
       | ime:<px> (the host's on-screen keyboard covers the bottom px app pixels, 0: hidden; as the phones' Maliit keyboard)"""
     print('INJECT %s %s' % (window, ' '.join('text:***' if secret and s.startswith('text:') else s for s in steps)), flush=True)  # secret: a password typed in
     messages = []
@@ -174,6 +175,11 @@ def inject(window, *steps, secret=False):
         elif kind == 'combo':
             mod, code = arg.split('+')
             messages += [(KEY, MODS[mod], 1, 0, ''), (KEY, int(code), 1, 0, ''), (KEY, int(code), 0, 0, ''), (KEY, MODS[mod], 0, 0, '')]
+        elif kind == 'drag':
+            x1, y1, x2, y2 = [int(n) for n in arg.split(',')]
+            messages += [(POINTER, x1, y1, 0x110, '')] + [(POINTER, x1 + (x2 - x1) * i // 6, y1 + (y2 - y1) * i // 6, 0, '') for i in range(1, 7)] + [(POINTER, x2, y2, -0x110, '')]
+        elif kind == 'rel': messages.append((POINTER, *[int(n) for n in arg.split(',')], 0, ''))
+        elif kind == 'overlay': messages.append((OVERLAY, 0, 0, 0, arg))
         elif kind in ('click', 'rclick', 'xclick'):
             button = {'click': 0x110, 'rclick': 0x111, 'xclick': 0x113}[kind]  # xclick: the mouse's back button (BTN_SIDE)
             messages += [(POINTER, *xy, button, ''), (POINTER, *xy, -button, '')]

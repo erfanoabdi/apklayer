@@ -39,6 +39,7 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
     case TEST_OUTPUT: return window_output_inject(w, v[1]);
     case TEST_CLOSE: window_close(w); return 0;
     case TEST_SUSPEND: window_inject_suspend(w, v[1]); return 0;
+    case TEST_OVERLAY: return keymap_dump(w, text);
     default: return -3;
     }
 }
