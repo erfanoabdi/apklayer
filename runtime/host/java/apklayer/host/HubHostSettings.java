@@ -102,6 +102,7 @@ final class HubHostSettings {
         String format = o.getOrDefault("time-format", host.get("clock-format") == null ? null : host.get("clock-format").startsWith("12") ? "12" : "24");
         if (format != null) b.putBoolean("time24", !format.startsWith("12"));
         if (host.containsKey("locked-hint")) b.putBoolean("locked", "true".equals(host.get("locked-hint")));  // the desktop session is locked (HubLockScreen, KeyguardManager)
+        if (host.containsKey("screen-reader")) b.putBoolean("screenReader", "true".equals(host.get("screen-reader")));  // a desktop screen reader runs (bridge/portal/atspi.py)
         for (Map.Entry<String, String> e : o.entrySet())  // the window style: the instance's, and an app's own (window-mode.<package>); the shell applies it
             if (e.getKey().equals("window-mode") || e.getKey().startsWith("window-mode.")) b.putString("windowMode" + e.getKey().substring(11), e.getValue());
         if (o.containsKey("navbar")) b.putString("navbar", o.get("navbar"));
@@ -145,6 +146,7 @@ final class HubHostSettings {
                 for (String key : new String[] {Settings.Global.ANIMATOR_DURATION_SCALE, Settings.Global.TRANSITION_ANIMATION_SCALE, Settings.Global.WINDOW_ANIMATION_SCALE})
                     Settings.Global.putFloat(resolver, key, next.getFloat("animatorScale"));
             }
+            if (next.containsKey("screenReader")) Settings.Secure.putInt(resolver, Settings.Secure.ACCESSIBILITY_ENABLED, next.getBoolean("screenReader") ? 1 : 0);
             if (next.containsKey("contrast")) Settings.Secure.putFloat(resolver, Settings.Secure.CONTRAST_LEVEL, next.getFloat("contrast"));
             if (next.containsKey("accent") && differs(before, next, "accent"))  // what ThemeOverlayController (SystemUI) reads for the dynamic colour palette
                 Settings.Secure.putString(resolver, Settings.Secure.THEME_CUSTOMIZATION_OVERLAY_PACKAGES, String.format(
