@@ -334,6 +334,11 @@ std::vector<Step> appView(const Layout& l, const Instance& inst, const std::stri
     std::string assets = join(inst.tmpDir(), "robolectric-nativeruntime-assets");  // fonts and ICU data the instance's JVMs share (stack.cpp)
     if (isDir(assets)) bind(realPath(assets), assets, false);
     steps.push_back({Step::OwnDir, join(runtime, "apklayer"), -1, false, uid});  // in the hidden runtime directory: the app's vsync socket
+    // the clipboard's files (bridge/shell/clipboard_rich.c, HostClipboard): the shell (the user) and the app's uid share this one directory, 0777 in the user's private runtime directory
+    std::string clip = join(runtime, "apklayer-clip-shared");
+    makeDirs(clip);
+    chmod(clip.c_str(), 0777);
+    bind(clip, clip, true);
     bind(realPath(inst.runtimeDir), inst.runtimeDir, false);  // the instance's properties
     for (const std::string& socket : {l.shellSocket(), daemonSocket(l)})  // apklayerd's is the broker's: an isolated process asks for nothing
         if (exists(socket) && !(isolated && socket == daemonSocket(l))) bind(socket, socket, true, true);

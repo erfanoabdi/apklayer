@@ -61,6 +61,34 @@ public class Main extends Activity {
             if (pending.equals("html")) {
                 cm.setPrimaryClip(ClipData.newHtmlText("h", "app bold", "<b>app bold</b>"));
                 System.out.println("[hello-clip] set html");
+            } else if (pending.equals("files")) {  // text, a provider's content Uri (alpha.txt) and a file Uri (beta.bin)
+                File dir = new File(getCacheDir(), "shared");
+                dir.mkdirs();
+                byte[] alpha = "alpha file\n".getBytes(), beta = new byte[70000];
+                new Random(3).nextBytes(beta);
+                try (FileOutputStream o = new FileOutputStream(new File(dir, "alpha.txt"))) { o.write(alpha); }
+                File betaFile = new File(getCacheDir(), "beta.bin");
+                try (FileOutputStream o = new FileOutputStream(betaFile)) { o.write(beta); }
+                ClipData clip = ClipData.newPlainText("f", "note text");
+                clip.addItem(new ClipData.Item(Uri.parse("content://hello.clip.files/alpha.txt")));
+                clip.addItem(new ClipData.Item(Uri.fromFile(betaFile)));
+                cm.setPrimaryClip(clip);
+                System.out.println("[hello-clip] set files alpha=" + hex(alpha) + " beta=" + hex(beta));
+            } else if (pending.equals("bigtext")) {  // 120 KB of text beside HTML (over the 60 KB message)
+                StringBuilder t = new StringBuilder();
+                for (int i = 0; t.length() < 120000; i++) t.append("line ").append(i).append('\n');
+                cm.setPrimaryClip(ClipData.newHtmlText("t", t, "<b>big text</b>"));
+                System.out.println("[hello-clip] set bigtext len=" + t.length() + " sha=" + hex(t.toString().getBytes()));
+            } else if (pending.equals("bightml")) {  // 5 MB HTML (over the 4 MB cap) with a small text
+                StringBuilder h = new StringBuilder("<p>");
+                while (h.length() < 5 << 20) h.append("0123456789abcdef");
+                cm.setPrimaryClip(ClipData.newHtmlText("h", "small text of a big html", h.toString()));
+                System.out.println("[hello-clip] set bightml");
+            } else if (pending.equals("bigimage")) {  // 17 MB image (over the 16 MB cap) with a small text
+                File f = new File(getCacheDir(), "big.png");
+                try (FileOutputStream o = new FileOutputStream(f)) { o.write(new byte[17 << 20]); }
+                cm.setPrimaryClip(new ClipData(new ClipDescription("i", new String[] {"text/plain", "image/png"}), new ClipData.Item("small text of a big image", null, null, Uri.fromFile(f))));
+                System.out.println("[hello-clip] set bigimage");
             } else {
                 byte[] b = png();
                 File f = new File(getCacheDir(), "clip.png");
@@ -89,15 +117,32 @@ public class Main extends Activity {
                 ClipDescription d = clip.getDescription();
                 StringBuilder types = new StringBuilder();
                 for (int i = 0; i < d.getMimeTypeCount(); i++) types.append(i > 0 ? "," : "").append(d.getMimeType(i));
+                int count = clip.getItemCount();
                 String text = item.getText() == null ? null : item.getText().toString();
+                if (text != null && text.length() > 200) text = "(long) textlen=" + text.length() + " textsha=" + hex(text.getBytes());
+                String html = item.getHtmlText();
+                if (html != null && html.length() > 200) html = "(long) htmllen=" + html.length();
                 String image = "";
                 if (item.getUri() != null) try (InputStream in = getContentResolver().openInputStream(item.getUri())) {
                     byte[] b = in.readAllBytes();
                     image = " image=" + b.length + " sha=" + hex(b) + " uri=" + item.getUri().getScheme() + "/" + getContentResolver().getType(item.getUri());
                 }
-                System.out.println("[hello-clip] got types=" + types + " text=" + text + " html=" + item.getHtmlText() + image);
+                System.out.println("[hello-clip] got types=" + types + " text=" + text + " html=" + html + image + " items=" + count);
+                for (int i = 1; i < count; i++) {  // the other items: the copied files
+                    Uri u = clip.getItemAt(i).getUri();
+                    String name = null;
+                    try (android.database.Cursor c = getContentResolver().query(u, null, null, null, null)) { if (c != null && c.moveToFirst()) name = c.getString(c.getColumnIndex("_display_name")); }
+                    try (InputStream in = getContentResolver().openInputStream(u)) {
+                        byte[] b = in.readAllBytes();
+                        System.out.println("[hello-clip] item " + i + " name=" + name + " type=" + getContentResolver().getType(u) + " len=" + b.length + " sha=" + hex(b));
+                    }
+                }
                 if (text != null && text.startsWith("go-html")) pending = "html";
                 else if (text != null && text.startsWith("go-image")) pending = "image";
+                else if (text != null && text.startsWith("go-files")) pending = "files";
+                else if (text != null && text.startsWith("go-bigtext")) pending = "bigtext";
+                else if (text != null && text.startsWith("go-bightml")) pending = "bightml";
+                else if (text != null && text.startsWith("go-bigimage")) pending = "bigimage";
                 if (pending != null) System.out.println("[hello-clip] armed " + pending);
             } catch (Exception e) {
                 System.out.println("[hello-clip] error " + e);

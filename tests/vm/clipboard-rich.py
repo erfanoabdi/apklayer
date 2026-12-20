@@ -7,23 +7,36 @@ import random
 import selectors
 import shutil
 import struct
+import struct
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 
+if sys.argv[1:] == ['sandbox'] and not (shutil.which('newuidmap') and any(l.startswith(os.environ.get('USER', '') + ':') for l in open('/etc/subuid'))):
+    print('SKIP sandbox (needs tools/host-setup/sandbox.sh once)')
+    sys.exit(0)
 if not shutil.which('wl-copy'):
     sys.exit('SKIP wl-clipboard (wl-copy) is not installed')
+SANDBOX = sys.argv[1:] == ['sandbox']  # the per-app sandbox (APKLAYER_SANDBOX=1, docs/INSTALL.md; needs tools/host-setup/sandbox.sh once): HTML, image, files, long text both ways
 ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
-           APKLAYER_JOPTS='-Dapklayer.runms=60000')
+           APKLAYER_JOPTS='-Dapklayer.runms=60000', APKLAYER_SANDBOX='1' if SANDBOX else '0')
 selector = selectors.DefaultSelector()
 children = []
 buffers = {}
 lines = []
+history = []  # every line seen, for "nothing arrived in between"
+UID = os.getuid()
+RUNTIME = Path(ENV['XDG_RUNTIME_DIR'])
+CLIPDIR = RUNTIME / ('apklayer-clip-shared' if SANDBOX else 'apklayer-clip-%d' % UID)
+tmp = Path(tempfile.mkdtemp(prefix='clip-rich-'))
 
 
 def png():
@@ -62,6 +75,29 @@ def wait(name, text, timeout=20):
                     continue
                 print(key.data, line, flush=True)
                 lines.append((key.data, line))
+                history.append(line)
+
+
+rich_seen = [0]
+
+
+def press_until(text):
+    """A real key until the app logs `text`: the desktop is shared and its keyboard focus may sit in another window for a moment (the key press is lost then)."""
+    for _ in range(8):
+        instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        try: return wait('app', text, 4)
+        except AssertionError: pass
+    return wait('app', text, 4)
+
+
+def wait_rich():
+    """The host's next 'clipboard to the system (rich' line: its io thread may log it before the app's own "set" line, which wait() would have dropped."""
+    end = time.monotonic() + 20
+    while sum('clipboard to the system (rich' in l for l in history) <= rich_seen[0]:
+        assert time.monotonic() < end, 'no rich copy sent to the system'
+        try: wait('app', 'clipboard to the system (rich', 2)
+        except AssertionError: pass
+    rich_seen[0] += 1
 
 
 def wl(*args, data=None):
@@ -90,6 +126,7 @@ def copy(mime, data):
 
 def stop():
     subprocess.run(['bin/apklayer', 'stop'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if SANDBOX: instance.reclaim()  # files the apps' uids left
 
 
 NONCE = str(os.getpid()).encode()  # the desktop's selection is shared: a trigger text left by another run must not fire this one
@@ -118,10 +155,9 @@ try:
     copy('text/plain;charset=utf-8', b'go-html-' + NONCE)
     wait('app', 'text=go-html-' + NONCE.decode())  # (what the desktop had selected before is skipped)
     wait('app', '[hello-clip] armed html')
-    instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)  # a real key: the compositor takes a selection only after an input serial
-    wait('app', '[hello-clip] set html')
+    press_until('[hello-clip] set html')
     # app -> desktop: HTML
-    wait('app', 'clipboard to the system (rich')
+    wait_rich()
     types = listed('text/html')
     assert 'text/plain' in types, types
     assert wl('--no-newline', '--type', 'text/html') == b'<b>app bold</b>', 'html'
@@ -131,18 +167,146 @@ try:
     copy('text/plain;charset=utf-8', b'go-image-' + NONCE)
     wait('app', 'text=go-image-' + NONCE.decode())
     wait('app', '[hello-clip] armed image')
-    instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    done = wait('app', '[hello-clip] set image')
+    done = press_until('[hello-clip] set image')
     sha = done.split('sha=')[1].strip()
     length = int(done.split('len=')[1].split()[0])
-    wait('app', 'clipboard to the system (rich')
+    wait_rich()
     listed('image/png')
     pasted = wl('--type', 'image/png')
     assert len(pasted) == length and hashlib.sha1(pasted).hexdigest() == sha, 'image bytes differ (%d vs %d)' % (len(pasted), length)
     print('PASS app image -> desktop (%d bytes)' % length, flush=True)
-    print('PASS clipboard-rich', flush=True)
+
+    def sha1(b): return hashlib.sha1(b).hexdigest()
+
+    def app_copy(kind):
+        """The app copies `kind` (a text clip from the desktop arms it, a real key triggers the copy): the line it logged."""
+        copy('text/plain;charset=utf-8', ('go-%s-' % kind).encode() + NONCE)
+        wait('app', 'text=go-%s-%s' % (kind, NONCE.decode()))
+        wait('app', '[hello-clip] armed ' + kind)
+        mark = len(history)
+        done = press_until('[hello-clip] set ' + kind)
+        while not any('clipboard to the system (rich' in l for l in history[mark:]):  # the host's io thread may log before the app's own line
+            wait_rich()
+        return done
+
+    def paste_until(mime, expected, seconds=10):
+        """wl-paste of `mime` until it is `expected` (the compositor switches owners a moment after the shell's set)."""
+        end = time.monotonic() + seconds
+        while True:
+            try: got = wl('--type', mime, '--no-newline')
+            except subprocess.CalledProcessError: got = None  # not offered (yet)
+            if got == expected or time.monotonic() > end: return got
+
+    def watch_clip(done, mime, expected, what):
+        assert paste_until(mime, expected) == expected, what
+
+    # desktop -> app: copied files (text/uri-list of three files, one with a space), item per file
+    files = tmp / 'files'
+    files.mkdir()
+    data = {'d1.txt': b'file one\n', 'd2.bin': bytes(random.Random(9).randrange(256) for _ in range(70000)), 'sp ace.txt': b'with a space\n'}
+    for name, body in data.items(): (files / name).write_bytes(body)
+    copy('text/uri-list', ''.join('file://%s\r\n' % urllib.parse.quote(str(files / n)) for n in data).encode())
+    got = wait('app', 'items=3')
+    assert 'image=%d sha=%s' % (len(data['d1.txt']), sha1(data['d1.txt'])) in got and 'content/text/plain' in got and 'text/plain' in got, got
+    for i, name in ((1, 'd2.bin'), (2, 'sp ace.txt')):
+        item = wait('app', '[hello-clip] item %d ' % i)
+        assert 'name=%s ' % name in item and 'len=%d sha=%s' % (len(data[name]), sha1(data[name])) in item, item
+    print('PASS desktop files -> app (3 items, content Uris, names kept)', flush=True)
+
+    # app -> desktop: text, a provider's content Uri and a file Uri as items: text/uri-list names both files, the bytes match
+    done = app_copy('files')
+    alpha, beta = done.split('alpha=')[1].split()[0], done.split('beta=')[1].split()[0]
+    listed('text/uri-list')
+    end = time.monotonic() + 10
+    while time.monotonic() < end and len(wl('--type', 'text/uri-list').split()) < 2: pass
+    uris = wl('--type', 'text/uri-list').decode().split()
+    paths = [urllib.parse.unquote(u[len('file://'):]) for u in uris]
+    assert [os.path.basename(p) for p in paths] == ['alpha.txt', 'beta.bin'], uris
+    assert [sha1(open(p, 'rb').read()) for p in paths] == [alpha, beta], 'files differ'
+    assert wl('--type', 'text/plain', '--no-newline') == b'note text'
+    print('PASS app files (content Uri + file Uri) -> desktop', flush=True)
+
+    # app -> desktop: 120 KB of text beside HTML (text over the 60 KB message and the 50 KB inline limit)
+    done = app_copy('bigtext')
+    length, sha = int(done.split('len=')[1].split()[0]), done.split('sha=')[1].strip()
+    end = time.monotonic() + 10
+    while True:
+        pasted = wl('--type', 'text/plain', '--no-newline')
+        if len(pasted) == length or time.monotonic() > end: break
+    assert len(pasted) == length and sha1(pasted) == sha and wl('--type', 'text/html', '--no-newline') == b'<b>big text</b>', 'long text differs (%d vs %d)' % (len(pasted), length)
+    assert not any(os.path.exists(p) for p in paths), 'the replaced copy kept its files: %s' % paths
+    print('PASS app long text (%d bytes) + HTML -> desktop; the replaced files were removed' % length, flush=True)
+
+    # caps: an HTML over 4 MB and an image over 16 MB are left out, the rest of the clip (the text) still goes
+    app_copy('bightml')
+    watch_clip(None, 'text/plain', b'small text of a big html', 'text of the big HTML clip')
+    types = wl('--list-types').decode().split()
+    assert 'text/html' not in types, types
+    app_copy('bigimage')
+    watch_clip(None, 'text/plain', b'small text of a big image', 'text of the big image clip')
+    types = wl('--list-types').decode().split()
+    assert not [t for t in types if t.startswith('image/')], types
+    print('PASS app HTML over 4 MB and image over 16 MB: left out, the text goes', flush=True)
+
+    # the other way: the desktop's 5 MB HTML and 17 MB image never reach the app; the next clip is the text alone
+    mark = len(history)
+    copy('text/html', b'<p>' + b'0123456789abcdef' * (5 << 16))
+    copy('image/png', b'\x89PNG' + bytes(17 << 20))
+    copy('text/plain;charset=utf-8', b'after-big-' + NONCE)
+    got = wait('app', 'text=after-big-' + NONCE.decode())
+    assert 'html=null' in got and 'image=' not in got, got
+    assert not [l for l in history[mark:] if 'got types=' in l and ('htmllen' in l or 'image=' in l)], 'an oversize clip reached the app'
+    print('PASS desktop HTML over 4 MB and image over 16 MB: not delivered', flush=True)
+
+    if not SANDBOX:
+        # the shell refuses every path outside the clip directory: a rogue client names files and a directory elsewhere, a symlink out, a '..'
+        outside = tmp / 'outside'
+        outside.mkdir()
+        (outside / 'secret.html').write_text('<b>secret</b>')
+        (outside / 'secret.img').write_bytes(b'\x89PNG' + b'x' * 100)
+        (outside / 'secret.txt').write_text('secret text')
+        evil = outside / 'files-evil'
+        evil.mkdir()
+        (evil / 'f.txt').write_text('evil file')
+        for n in ('link.html', 'files-link'): (CLIPDIR / n).unlink(missing_ok=True)  # an earlier run's
+        (CLIPDIR / 'link.html').symlink_to(outside / 'secret.html')
+        (CLIPDIR / 'files-link').symlink_to(evil)
+
+        def rogue(text, html, mime, image, textpath, filesdir):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(str(RUNTIME / 'apklayer/shell.sock'))
+            def send(t, payload): s.sendall(struct.pack('<II', t, len(payload)) + payload)
+            send(1, struct.pack('<i', os.getpid()) + b'hello.rogue')
+            body = struct.pack('<I', len(text)) + text.encode() + b''.join(x.encode() + b'\0' for x in (html, mime, image, textpath, filesdir))
+            instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            send(60, body)
+            return s
+
+        for label, args in (('outside paths', ('visible-1', str(outside / 'secret.html'), 'image/png', str(outside / 'secret.img'), '', str(evil))),
+                            ('symlinks and ..', ('visible-2', str(CLIPDIR / 'link.html'), 'image/png', str(CLIPDIR) + '/../outside/secret.img', '', str(CLIPDIR / 'files-link')))):
+            s = rogue(*args)
+            assert paste_until('text/plain', args[0].encode()) == args[0].encode(), 'the valid text of the %s clip did not arrive' % label
+            types = wl('--list-types').decode().split()
+            assert not [t for t in types if t == 'text/html' or t.startswith('image/') or t == 'text/uri-list'], 'a refused path was offered (%s): %s' % (label, types)
+            assert (outside / 'secret.html').read_text() == '<b>secret</b>' and (outside / 'secret.img').exists() and (outside / 'secret.txt').exists() and (evil / 'f.txt').exists(), 'a refused file was touched'
+            s.close()
+        # a text path outside the clip directory: no text, so nothing is published and the previous selection stays
+        s = rogue('', '', '', '', str(outside / 'secret.txt'), '')
+        assert paste_until('text/plain', b'visible-2') == b'visible-2' and (outside / 'secret.txt').read_text() == 'secret text', 'a refused text path replaced the selection or was removed'
+        s.close()
+        # the same message with a real file in the clip directory is taken: the refusals above are the paths', not the message's
+        good = CLIPDIR / 'rogue-good.html'
+        good.write_text('<i>good</i>')
+        good.chmod(0o600)
+        s = rogue('visible-3', str(good), '', '', '', '')
+        assert paste_until('text/html', b'<i>good</i>') == b'<i>good</i>' and not good.exists(), 'a file in the clip directory was refused'
+        s.close()
+        for n in ('link.html', 'files-link'): (CLIPDIR / n).unlink(missing_ok=True)
+        print('PASS clip paths outside the clip directory (absolute, symlink, .., directory) are refused', flush=True)
+    print('PASS clipboard-rich' + (' (sandbox)' if SANDBOX else ''), flush=True)
 finally:
     stop()
+    shutil.rmtree(tmp, ignore_errors=True)
     for child in children:
         if child.poll() is None:
             child.terminate()

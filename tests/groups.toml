@@ -594,10 +594,11 @@ alone = true
 run = ["python3 -u tests/vm/input.py"]
 
 [clipboard-rich]
-# HTML and images both ways between the desktop selection (wl-copy/wl-paste, needs wl-clipboard) and an app's ClipboardManager, as files through the shell
+# HTML, images, long text and copied files (text/uri-list, one item per file) both ways between the desktop selection (wl-copy/wl-paste, needs wl-clipboard) and an
+# app's ClipboardManager, as files through the shell; oversize parts left out; paths outside the clip directory refused; then the same in the per-app sandbox (skipped without tools/host-setup/sandbox.sh)
 apps = ["hello-clip"]
 alone = true
-run = ["python3 -u tests/vm/clipboard-rich.py"]
+run = ["python3 -u tests/vm/clipboard-rich.py", "python3 -u tests/vm/clipboard-rich.py sandbox"]
 
 [multi-app]
 apps = ["hello-share-dst", "hello-share-dst2"]

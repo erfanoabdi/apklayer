@@ -78,7 +78,18 @@ public class Main extends Activity {
                 view.loadDataWithBaseURL(BASE, "<html><body><script>(async () => { try {"
                         + "if (!navigator.gpu) { console.log('gpu:none navigator.gpu is undefined (secure context: ' + isSecureContext + ')'); return; }"
                         + "const a = await navigator.gpu.requestAdapter(); if (!a) { console.log('gpu:noadapter requestAdapter() gave null'); return; }"
-                        + "const i = a.info || {}; console.log('gpu:ok vendor=' + i.vendor + ' arch=' + i.architecture + ' device=' + i.device + ' desc=' + i.description + ' features=' + [...a.features].length);"
+                        + "const d = await a.requestDevice(); const n = 64, src = new Float32Array(n).map((_, k) => k + 1);"
+                        + "const sh = d.createShaderModule({code: '@group(0) @binding(0) var<storage, read_write> v: array<f32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) { v[g.x] = v[g.x] * 2.0 + 1.0; }'});"
+                        + "const buf = d.createBuffer({size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, mappedAtCreation: true});"
+                        + "new Float32Array(buf.getMappedRange()).set(src); buf.unmap();"
+                        + "const rb = d.createBuffer({size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});"
+                        + "const pl = d.createComputePipeline({layout: 'auto', compute: {module: sh, entryPoint: 'main'}});"
+                        + "const bg = d.createBindGroup({layout: pl.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: buf}}]});"
+                        + "const enc = d.createCommandEncoder(); const pass = enc.beginComputePass(); pass.setPipeline(pl); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();"
+                        + "enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4); d.queue.submit([enc.finish()]); await rb.mapAsync(GPUMapMode.READ);"
+                        + "const out = new Float32Array(rb.getMappedRange()); let bad = 0; for (let k = 0; k < n; k++) if (out[k] !== src[k] * 2 + 1) bad++;"
+                        + "if (bad) { console.log('gpu:computewrong ' + bad + ' of ' + n + ' wrong, first ' + out[0] + ' ' + out[1]); return; }"
+                        + "const i = a.info || {}; console.log('gpu:ok compute=' + n + ' values correct (x*2+1, sum ' + out.reduce((x, y) => x + y) + ') vendor=' + i.vendor + ' arch=' + i.architecture + ' device=' + i.device + ' desc=' + i.description + ' features=' + [...a.features].length);"
                         + "} catch (e) { console.log('gpu:error ' + e); } })()</script></body></html>", "text/html", "utf-8", null);
                 return;
             }
