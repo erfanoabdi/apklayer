@@ -26,8 +26,9 @@
  *                                   the buffer, num_fds = num_ints = 0 shows it again; released with 114 DMABUF_RELEASE.
  *                  7 VSYNC_REQUEST  {i32 id}: tell me when the compositor shows the next frame of this window
  *                  5 CLIPBOARD_SET  utf8 text: the app copied something; the shell owns the selection
- *                 60 CLIPBOARD_SET_RICH  {u32 text len} utf8 text, html path "\0" image mime "\0" image path "\0" (empty strings when absent): a copy with
- *                                   HTML and/or an image. The bodies travel as files in $XDG_RUNTIME_DIR (or /tmp)/apklayer-clip-<uid>/ (0700), which
+ *                 60 CLIPBOARD_SET_RICH  {u32 text len} utf8 text, html path "\0" image mime "\0" image path "\0" text path "\0" files dir "\0" (empty strings
+ *                                   when absent; the last two may be missing): a copy with HTML, an image, a text over 50 KB (file) and/or files (a
+ *                                   files-* directory of them, offered as text/uri-list). The bodies travel as files in $XDG_RUNTIME_DIR (or /tmp)/apklayer-clip-<uid>/ (0700), which
  *                                   the shell reads and unlinks; a path outside that directory is refused (clipboard_rich.c)
  *                 11 TEST_INPUT     {i32 kind, a, b, c} utf8 window "\0" utf8 text: test input into a window (testinput.c, only with
  *                                   APKLAYER_TEST_INPUT=1); answered with 115 TEST_DONE {i32 result}
@@ -307,11 +308,18 @@ void clipboard_client_drop(struct client *c);
 #define CLIP_IMAGE_MAX (16u << 20)
 #define CLIP_FNV_INIT 14695981039346656037ULL
 uint64_t clip_fnv(uint64_t h, const void *p, size_t n);
-uint64_t clip_sig(const uint64_t h[3], const size_t n[3]);  /* of text, html, image: each a clip_fnv over its bytes and its length */
+#define CLIP_URIS_MAX 65536u          /* the uri-list of copied files */
+#define CLIP_FILE_MAX (64u << 20)     /* one copied file; a larger one is left out */
+#define CLIP_FILES_MAX (128u << 20)   /* all files of one copy */
+#define CLIP_FILES_N 32
+uint64_t clip_sig(const uint64_t h[4], const size_t n[4]);  /* of text, html, image, uri-list: each a clip_fnv over its bytes and its length */
+char *clip_files_uris(const char *dir, size_t *len, char *real, size_t size);  /* the app's copied files (its files-* dir) as a uri-list, NULL when refused */
+int clip_copy_in(const char *uris, size_t len, char *dir, size_t size);  /* the desktop's copied files into a new in-files-* dir of the clip directory: how many */
+void clip_rmdir(const char *dir);  /* a dir of the clip directory and its files (nothing outside it) */
 int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file in the clip directory: fd, its path in `path`; -1 */
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
 /* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
-void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime);
+void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */
