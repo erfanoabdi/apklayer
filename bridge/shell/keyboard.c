@@ -49,6 +49,21 @@ static int32_t keysym_to_android(xkb_keysym_t sym, int32_t *uni)
     case XKB_KEY_Alt_R: return 58;
     case XKB_KEY_Meta_L: case XKB_KEY_Super_L: return 117;
     case XKB_KEY_Meta_R: case XKB_KEY_Super_R: return 118;
+    /* steering-wheel / head-unit keys (docs/CAR.md) */
+    case XKB_KEY_XF86AudioPlay: return 85;    /* KEYCODE_MEDIA_PLAY_PAUSE */
+    case XKB_KEY_XF86AudioPause: return 127;  /* KEYCODE_MEDIA_PAUSE */
+    case XKB_KEY_XF86AudioStop: return 86;
+    case XKB_KEY_XF86AudioNext: return 87;
+    case XKB_KEY_XF86AudioPrev: return 88;
+    case XKB_KEY_XF86AudioRaiseVolume: return 24;
+    case XKB_KEY_XF86AudioLowerVolume: return 25;
+    case XKB_KEY_XF86AudioMute: return 164;
+#ifdef XKB_KEY_XF86Assistant
+    case XKB_KEY_XF86Assistant: return 231;   /* KEYCODE_VOICE_ASSIST */
+#endif
+#ifdef XKB_KEY_XF86VoiceCommand
+    case XKB_KEY_XF86VoiceCommand: return 231;
+#endif
     default: return 0;
     }
 }

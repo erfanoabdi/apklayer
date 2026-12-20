@@ -206,6 +206,7 @@ final class HubPackages {
                 else if (activity.intents.stream().noneMatch(filter -> filter.match(null, probe, false, "apklayer") >= 0)) continue;
                 if (!info.exported && !name.equals(callerPackage)) continue;
                 if (info.permission != null && !name.equals(callerPackage) && !holds(callerPackage, info.permission)) continue;
+                if (info.metaData == null) info.metaData = activity.metaData;  // the parsed info has none (HubActivities' distractionOptimized)
                 return info;
             }
         }
