@@ -32,10 +32,12 @@ __attribute__((visibility("hidden"))) unsigned long art_arena = 1UL << 62;  /* b
 #define IDFIX_9 ""
 #define THUNK(arr, i) "adrp x16, " arr "+8*" #i "\n ldr x16, [x16, :lo12:" arr "+8*" #i "]\n br x16\n"
 #define TYPE "%function"
+#define LANDING "hint #34\n"  /* bti c: an indirect call (blr through the JNI table) must land on a landing pad where the CPU enforces BTI (a Flatpak/SDK build marks the library BTI: SIGILL at the first thunk) */
 #define VA "St9__va_list"
 #elif defined(__x86_64__)
 #define THUNK(arr, i) "jmp *" arr "+8*" #i "(%rip)\n"
 #define TYPE "@function"
+#define LANDING ""
 #define VA "P13__va_list_tag"
 #else
 #error "no thunk for this architecture"
@@ -47,7 +49,7 @@ __attribute__((visibility("hidden"))) unsigned long art_arena = 1UL << 62;  /* b
 #define IDFIX_3 ""
 #define IDFIX_9 ""
 #endif
-#define THUNK_ASM(arr, i, sym, id) __asm__(".text\n.p2align 2\n.local " sym "\n.type " sym "," TYPE "\n" sym ":\n" IDFIX_##id THUNK(arr, i) ".size " sym ", .-" sym "\n");
+#define THUNK_ASM(arr, i, sym, id) __asm__(".text\n.p2align 2\n.local " sym "\n.type " sym "," TYPE "\n" sym ":\n" LANDING IDFIX_##id THUNK(arr, i) ".size " sym ", .-" sym "\n");
 
 #define X(i, sym, id) THUNK_ASM("art_jni_slots", i, sym, id)
 #define Y(i, sym) THUNK_ASM("art_vm_slots", i, sym, 9)

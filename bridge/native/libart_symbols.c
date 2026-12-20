@@ -10,16 +10,18 @@
 #define ZERO "mov x0, #0\n ret\n"
 #define ABORT(label) "adr x0, " label "\n b art_stub_called\n"
 #define TYPE "%function"
+#define LANDING "hint #34\n"  /* bti c: see libart_jni.c */
 #elif defined(__x86_64__)
 #define NOTHING "ret\n"
 #define ZERO "xor %eax, %eax\n ret\n"
 #define ABORT(label) "lea " label "(%rip), %rdi\n jmp art_stub_called\n"
 #define TYPE "@function"
+#define LANDING ""
 #else
 #error "no stub for this architecture"
 #endif
 
-#define STUB(sym, body) __asm__(".text\n.p2align 2\n.globl " sym "\n.type " sym "," TYPE "\n" sym ":\n" body ".size " sym ", .-" sym "\n");
+#define STUB(sym, body) __asm__(".text\n.p2align 2\n.globl " sym "\n.type " sym "," TYPE "\n" sym ":\n" LANDING body ".size " sym ", .-" sym "\n");
 #define A(sym) STUB(sym, ABORT("1f") "1: .asciz \"" sym "\"\n")
 #define N(sym) STUB(sym, NOTHING)
 #define Z(sym) STUB(sym, ZERO)
