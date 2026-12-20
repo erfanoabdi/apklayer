@@ -252,6 +252,11 @@ apps = ["hello-files"]
 needs = ["com.android.providers.media.module", "com.android.externalstorage"]
 run = ["APKLAYER_SANDBOX=1 tests/vm/volumes.py"]
 
+[car-mode]
+# car mode (docs/CAR.md): uiMode type CAR, UiModeManager, enter/exit broadcasts, density +25 %, the driving state refusing a non-distraction-optimized activity, the car launcher's categories
+apps = ["hello-car"]
+run = ["python3 -u tests/vm/car-mode.py"]
+
 [ui]
 # `apklayer ui` for CI jobs (cli/ui.cpp, HubUi, HostUiAutomation): wait, uiautomator XML dump, tap/text/key/find/gone by selector, through the CLI only
 apps = ["hello-input"]

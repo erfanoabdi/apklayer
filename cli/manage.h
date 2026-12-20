@@ -29,6 +29,7 @@ int propCommand(const Layout& layout, const Instance& instance, const std::vecto
 int appCommand(const Layout& layout, const Instance& instance, const std::vector<std::string>& args);
 // `settings [list] | set KEY VALUE | unset KEY`: the instance's host-settings overrides (night, accent, contrast, animations, font-scale, locale,
 // timezone, time-format), laid over the desktop's by the hub; a running instance applies them at once
+int carCommand(const Layout& layout, const Instance& instance, const std::vector<std::string>& args);  // cli/car.cpp
 int settingsCommand(const Layout& layout, const Instance& instance, const std::vector<std::string>& args);
 // tells a running instance's hub that its settings or input method files changed; false when the stack is not running (read at its next start)
 bool settingsChanged(const Layout& layout, const Instance& instance);

@@ -31,12 +31,17 @@ final class HostConfiguration {
 
     /** The window style of this app (`apklayer settings set window-mode[.<package>] auto|mobile|desktop`): its own, else the instance's, else auto. */
     static String windowMode() {
+        if (car()) return "mobile";  // car mode: maximized, no title bar, the navigation bar (bridge/shell/mobile.c)
         String own = settings.getString("windowMode." + RuntimeEnvironment.getApplication().getPackageName());
         return own != null ? own : settings.getString("windowMode", "auto");
     }
 
     /** The navigation bar on desktop windows (`apklayer settings set navbar auto|on|off`): auto = where the compositor draws the title bar. */
-    static String navbar() { return settings.getString("navbar", "auto"); }
+    static String navbar() { return car() ? "on" : settings.getString("navbar", "auto"); }
+
+    /** Car mode (`apklayer car on`): UI_MODE_TYPE_CAR, the shell's mobile style, the density raised by car-density percent. */
+    static boolean car() { return settings.getBoolean("car"); }
+    static int carDensityPct() { return settings.getInt("carDensity", 125); }
 
     /** The chosen autofill service (`apklayer settings set autofill-service`), null for none: the fields ask the hub for a fill (HostAutofill). */
     static String autofillService() { return settings.getString("autofillService"); }
@@ -110,6 +115,7 @@ final class HostConfiguration {
                 notify.invoke(callback, settings.getFloat("contrast"));
             } catch (ReflectiveOperationException | RuntimeException e) { System.out.println("[apklayer] UiModeManager contrast not set: " + e); }
         }
+        if (modes != null) org.robolectric.Shadows.shadowOf(modes).setCurrentModeType(car() ? Configuration.UI_MODE_TYPE_CAR : Configuration.UI_MODE_TYPE_NORMAL);
         int changes = before.diff(RuntimeEnvironment.getApplication().getResources().getConfiguration()) & SETTINGS_CHANGES;
         if (HostPalette.update(settings.containsKey("accent") ? settings.getInt("accent") : null, Boolean.TRUE.equals(night), settings.getFloat("contrast", 0f)))
             changes |= android.content.pm.ActivityInfo.CONFIG_ASSETS_PATHS;  // a new overlay on a device: no activity handles it itself
@@ -158,6 +164,7 @@ final class HostConfiguration {
         String locale = settings.getString("locale");
         if (locale != null && !locale.isEmpty()) extra.append("b+").append(locale.replace('-', '+'));  // BCP-47 as a resource qualifier
         Boolean night = night();
+        if (car()) extra.append(extra.length() > 0 ? "-" : "").append("car");  // uiMode type before night, as aapt orders the qualifiers
         if (night != null) extra.append(extra.length() > 0 ? "-" : "").append(night ? "night" : "notnight");
         RuntimeEnvironment.setQualifiers(extra.length() > 0 ? size + " +" + extra : size);
         // Qualifiers rebuild the display mode from the window size. Restore the host output's mode first.

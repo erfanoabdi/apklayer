@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hello.car">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34"/>
+  <application android:label="car">
+    <activity android:name=".Main" android:exported="true" android:configChanges="uiMode|density|screenSize|screenLayout|smallestScreenSize|orientation|keyboard|keyboardHidden|navigation">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.APP_MUSIC"/></intent-filter>
+    </activity>
+    <!-- other android:process: the hub starts them (HubActivities), where the driving check is -->
+    <activity android:name=".Plain" android:process=":plain" android:exported="true"/>
+    <activity android:name=".Safe" android:process=":safe" android:exported="true">
+      <meta-data android:name="distractionOptimized" android:value="true"/>
+    </activity>
+  </application>
+</manifest>

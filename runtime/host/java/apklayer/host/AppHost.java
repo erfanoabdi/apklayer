@@ -455,6 +455,8 @@ public final class AppHost implements Runnable {
         AppHost host = running;
         if (host == null) return;  // before the first launch: the activities start with it
         if (host.shell != null && HostConfiguration.night() != null) host.shell.sendDecorDark(HostConfiguration.night());
+        if (host.shell != null && HostConfiguration.car() != host.lastCar && host.rawDpi != 0) host.hostResize(host.logicalW, host.logicalH, host.rawScale, host.rawDpi, host.rawNav);  // car mode: the density bump
+        host.lastCar = HostConfiguration.car();
         if (host.shell != null) host.shell.sendWindowMode(HostConfiguration.windowMode(), HostConfiguration.navbar());  // live: the shell restyles the window (bridge/shell/mobile.c)
         host.dispatchConfiguration(changes);
     }
@@ -591,7 +593,11 @@ public final class AppHost implements Runnable {
         }
     }
 
+    private boolean lastCar;
+    private int rawScale, rawDpi, rawNav;  // hostResize's arguments as the shell sent them, for a car mode change
+
     private void hostResize(int w, int h, int scalePct, int dpi, int navPx) {
+        rawScale = scalePct; rawDpi = dpi == 0 ? 160 * scalePct / 100 : dpi; rawNav = navPx;
         if (renderScale() != 100) {
             scalePct = Math.max(1, scaled(scalePct));
             // the frame budget of the display sink (bridge/hals/graphics/display.c, the same rule): at most 7680x4320 px
@@ -603,6 +609,7 @@ public final class AppHost implements Runnable {
             navPx = scaled(navPx);
         }
         if (dpi <= 0) dpi = 160 * scalePct / 100;
+        if (HostConfiguration.car()) dpi = dpi * HostConfiguration.carDensityPct() / 100;  // larger touch targets while driving
         int pw = w * scalePct / 100, ph = h * scalePct / 100;
         int wdp = dp(pw, dpi), hdp = dp(ph, dpi);
         HostInputDevices.install(pw, ph);  // its motion ranges are the window's pixels

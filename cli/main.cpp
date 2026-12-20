@@ -148,6 +148,11 @@ int main(int argc, char** argv) {
         setenv("APKLAYER_GAMEMODE", "1", 1);
         full[full.size() - args.size()] = args[0] = "run";
     }
+    if (args.size() == 3 && args[0] == "run" && args[1] == "--car") {  // car mode on first (the same instance's settings), then the launch
+        if (int r = system((std::string(argv[0]) + " --instance '" + id + "' car on >/dev/null").c_str()); r != 0) return 1;
+        args.erase(args.begin() + 1);
+        full.erase(std::find(full.begin(), full.end(), "--car"));
+    }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
@@ -222,6 +227,7 @@ int main(int argc, char** argv) {
     if (cmd == "instance" && n >= 3 && args[1] == "autostart") return autostartCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
     if (cmd == "instance" && n == 3) return instanceCommand(layout, args[1], args[2]);
     if (cmd == "providers") return providersCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
+    if (cmd == "car") return carCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "settings") return settingsCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "app" && n >= 3) return appCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "prop") return propCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

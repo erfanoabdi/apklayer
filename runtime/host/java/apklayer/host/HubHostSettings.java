@@ -22,7 +22,7 @@ import java.util.Map;
  */
 final class HubHostSettings {
     /** The override keys (`apklayer settings set <key> <value>`) and their values. */
-    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>, credential-provider <package>";
+    static final String KEYS = "night yes|no, accent #rrggbb, contrast high|normal, animations on|off, font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>, credential-provider <package>, car yes|no, driving yes|no, car-density 100..200";
     private final Context context;
     private final HubDirectory directory;
     private final Map<String, String> host = new HashMap<>();
@@ -114,10 +114,17 @@ final class HubHostSettings {
         for (Map.Entry<String, String> e : o.entrySet())  // the window style: the instance's, and an app's own (window-mode.<package>); the shell applies it
             if (e.getKey().equals("window-mode") || e.getKey().startsWith("window-mode.")) b.putString("windowMode" + e.getKey().substring(11), e.getValue());
         if (o.containsKey("navbar")) b.putString("navbar", o.get("navbar"));
+        b.putBoolean("car", "yes".equals(o.get("car")));  // car mode (docs/CAR.md); driving: only meaningful in it
+        b.putBoolean("driving", "yes".equals(o.get("driving")));
+        Integer carDensity = o.containsKey("car-density") ? (int) Math.min(200, Math.max(100, parseFloat(o.get("car-density")) == null ? 125 : parseFloat(o.get("car-density")))) : null;
+        if (carDensity != null) b.putInt("carDensity", carDensity);
         if (o.containsKey("autofill-service")) b.putString("autofillService", o.get("autofill-service"));
         if (o.containsKey("credential-provider")) b.putString("credentialProvider", o.get("credential-provider"));
         return b;
     }
+
+    /** Car mode on and the car driving: activities that are not distraction optimized do not start (HubActivities). */
+    synchronized boolean blocking() { return current.getBoolean("car") && current.getBoolean("driving"); }
 
     /** The desktop or the overrides changed: apply what differs from the instance's current settings. */
     void changed() { synchronized (applying) { apply(); } }
@@ -139,7 +146,10 @@ final class HubHostSettings {
             catch (IllegalStateException gone) { /* it ended meanwhile */ }
         }
         if (boot) return;  // the instance's first settings: nothing changed for anyone
-        if (differs(before, next, "night") || differs(before, next, "locale") || differs(before, next, "fontScale"))
+        if (differs(before, next, "car")) directory.sendSystem(new Intent(next.getBoolean("car") ? android.app.UiModeManager.ACTION_ENTER_CAR_MODE : android.app.UiModeManager.ACTION_EXIT_CAR_MODE), false);
+        if (differs(before, next, "driving") || differs(before, next, "car"))  // apklayer's own: the standard path has none without android.car
+            directory.sendSystem(new Intent("apklayer.intent.action.DRIVING_STATE_CHANGED").putExtra("driving", next.getBoolean("car") && next.getBoolean("driving")), false);
+        if (differs(before, next, "car") || differs(before, next, "night") || differs(before, next, "locale") || differs(before, next, "fontScale"))
             directory.sendSystem(new Intent(Intent.ACTION_CONFIGURATION_CHANGED).addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY), false);
         if (differs(before, next, "locale")) directory.sendSystem(new Intent(Intent.ACTION_LOCALE_CHANGED), false);
         if (differs(before, next, "timezone")) directory.sendSystem(new Intent(Intent.ACTION_TIMEZONE_CHANGED).putExtra(Intent.EXTRA_TIMEZONE, next.getString("timezone")), false);
@@ -150,6 +160,8 @@ final class HubHostSettings {
     private void writeSystemSettings(Bundle before, Bundle next) {
         ContentResolver resolver = context.getContentResolver();
         try {
+            Settings.Global.putInt(resolver, "apklayer_car_mode", next.getBoolean("car") ? 1 : 0);  // for apps: Settings.Global.getInt(cr, "apklayer_driving", 0)
+            Settings.Global.putInt(resolver, "apklayer_driving", next.getBoolean("car") && next.getBoolean("driving") ? 1 : 0);
             if (next.containsKey("night")) Settings.Secure.putInt(resolver, Settings.Secure.UI_NIGHT_MODE, next.getBoolean("night") ? 2 : 1);  // UiModeManager.MODE_NIGHT_YES/NO
             if (next.containsKey("fontScale")) Settings.System.putFloat(resolver, Settings.System.FONT_SCALE, next.getFloat("fontScale"));
             if (next.containsKey("time24")) Settings.System.putString(resolver, Settings.System.TIME_12_24, next.getBoolean("time24") ? "24" : "12");

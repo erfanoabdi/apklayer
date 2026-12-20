@@ -47,6 +47,19 @@ final class AppMetadata {
         return "";
     }
 
+    /** The car launcher's categories of the app (`apklayer car launcher`): a MAIN activity with CATEGORY_CAR_LAUNCHER / APP_MAPS / APP_MUSIC / APP_MESSAGING, or the manifest's app category (maps, audio). */
+    static String carCategories(Application app) {
+        PackageManager pm = app.getPackageManager();
+        java.util.Set<String> found = new java.util.LinkedHashSet<>();
+        String[][] known = {{Intent.CATEGORY_CAR_LAUNCHER, "car"}, {Intent.CATEGORY_APP_MAPS, "maps"}, {Intent.CATEGORY_APP_MUSIC, "music"}, {Intent.CATEGORY_APP_MESSAGING, "messaging"}};
+        for (String[] c : known)
+            if (!pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(c[0]).setPackage(app.getPackageName()), 0).isEmpty()) found.add(c[1]);
+        int category = app.getApplicationInfo().category;
+        if (category == android.content.pm.ApplicationInfo.CATEGORY_MAPS) found.add("maps");
+        if (category == android.content.pm.ApplicationInfo.CATEGORY_AUDIO) found.add("music");
+        return String.join(";", found);
+    }
+
     /** What a launcher shows: the launcher activity's label (falls back to the app's). */
     static String label(Application app) {
         ResolveInfo resolved = launcher(app);
@@ -77,6 +90,7 @@ final class AppMetadata {
             android.content.pm.ProviderInfo[] providers = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_PROVIDERS).providers;
             info.setProperty("authorities", providers == null ? "" : String.join(";", java.util.Arrays.stream(providers).map(p -> p.authority).filter(java.util.Objects::nonNull).toList()));  // read at launch before the manifest is parsed (AppEnvironment)
             info.setProperty("autofillService", service(pm, app.getPackageName(), HubAutofill.ACTION, HubAutofill.PERMISSION));  // the manager's lists of services to choose (apklayer services)
+            info.setProperty("carCategories", carCategories(app));
             info.setProperty("credentialProvider", service(pm, app.getPackageName(), HubCredentials.ACTION, HubCredentials.PERMISSION));
             try {  // <instrumentation>: "<runner>;<target package>", for `am instrument` (cli/adb_instrument.cpp)
                 android.content.pm.InstrumentationInfo[] instr = pm.getPackageInfo(app.getPackageName(), PackageManager.GET_INSTRUMENTATION).instrumentation;
