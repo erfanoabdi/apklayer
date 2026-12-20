@@ -20,6 +20,7 @@ int reconvert(const Layout& layout, const Instance& instance, const std::string&
 // converted with an older converter ABI (cli/version.h) than this apklayer's
 bool isStale(const std::string& info);
 void listApps(const Layout& layout);
+void listServices(const Layout& layout, const std::string& kind);  // apps with an autofill service or a credential provider: package<TAB>label
 void uninstallApp(const Layout& layout, const std::string& package);
 std::string appDir(const Layout& layout, const std::string& package);
 // The app's own files in the instance (moved there from the shared app directory for the default instance).

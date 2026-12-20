@@ -77,6 +77,50 @@ export component PropsPage {
                         padding: MaterialStyleMetrics.padding_16;
                         spacing: MaterialStyleMetrics.spacing_12;
                         MaterialText {
+                            text: "Autofill service of instance " + Backend.instance + " (a password manager that fills sign-in forms; its choices are shown in a dialog outside the app)."+ (Backend.autofill-services.length == 0 ? " No installed app has one yet." : "");
+                            style: MaterialTypography.body_medium;
+                            color: MaterialPalette.on_surface;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: MaterialStyleMetrics.spacing_8;
+                            if Backend.autofill-service-setting == "" : FilledButton { text: "None"; }
+                            if Backend.autofill-service-setting != "" : TonalButton { text: "None"; clicked => { Backend.set-setting("autofill-service", ""); } }
+                            for service in Backend.autofill-services : HorizontalLayout {
+                                if Backend.autofill-service-setting == service.package : FilledButton { text: service.label; }
+                                if Backend.autofill-service-setting != service.package : TonalButton { text: service.label; clicked => { Backend.set-setting("autofill-service", service.package); } }
+                            }
+                        }
+                    }
+                }
+                FilledCard {
+                    VerticalLayout {
+                        padding: MaterialStyleMetrics.padding_16;
+                        spacing: MaterialStyleMetrics.spacing_12;
+                        MaterialText {
+                            text: "Credential provider of instance " + Backend.instance + " (Credential Manager: passwords and passkeys for apps that ask it)."+ (Backend.credential-providers.length == 0 ? " No installed app has one yet." : "");
+                            style: MaterialTypography.body_medium;
+                            color: MaterialPalette.on_surface;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: MaterialStyleMetrics.spacing_8;
+                            if Backend.credential-provider-setting == "" : FilledButton { text: "None"; }
+                            if Backend.credential-provider-setting != "" : TonalButton { text: "None"; clicked => { Backend.set-setting("credential-provider", ""); } }
+                            for service in Backend.credential-providers : HorizontalLayout {
+                                if Backend.credential-provider-setting == service.package : FilledButton { text: service.label; }
+                                if Backend.credential-provider-setting != service.package : TonalButton { text: service.label; clicked => { Backend.set-setting("credential-provider", service.package); } }
+                            }
+                        }
+                    }
+                }
+                FilledCard {
+                    VerticalLayout {
+                        padding: MaterialStyleMetrics.padding_16;
+                        spacing: MaterialStyleMetrics.spacing_12;
+                        MaterialText {
                             text: "Window style of instance " + Backend.instance + ": mobile (maximized, a navigation bar with Back and Home, no title bar) or desktop (floating windows). Automatic is mobile on a phone or in a mobile shell; applied at once. A single app: apklayer settings set window-mode.<package> ...";
                             style: MaterialTypography.body_medium;
                             color: MaterialPalette.on_surface;

@@ -51,7 +51,7 @@ struct Detail {
 };
 
 struct Snapshot {
-    Rows apps, instances, props, settings, status, gpus, providers, binder, config, vpn;
+    Rows apps, instances, props, settings, status, gpus, providers, binder, config, vpn, autofillServices, credentialProviders;
     std::optional<Detail> detail;
     std::string error;  // the first CLI call that failed: the snackbar shows it instead of leaving its page empty
 };
@@ -84,6 +84,8 @@ Snapshot load(const Cli& cli, const std::string& current) {
     s.binder = rows(cli, {"binder"}, s.error);
     s.vpn = rows(cli, {"vpn", "status"}, s.error);  // one VPN row, or "no VPN"
     s.config = rows(cli, {"config", "list"}, s.error);
+    s.autofillServices = rows(cli, {"services", "autofill"}, s.error);
+    s.credentialProviders = rows(cli, {"services", "credential"}, s.error);
     if (!current.empty()) s.detail = loadDetail(cli, current);
     return s;
 }
@@ -182,6 +184,17 @@ public:
         std::string navbar;
         for (const auto& r : s.settings) if (field(r, 0) == "navbar") navbar = field(r, 1);
         b.set_navbar_setting(slint::SharedString(navbar));
+        auto serviceModel = [](const Rows& found) {
+            auto model = std::make_shared<slint::VectorModel<ServiceEntry>>();
+            for (const auto& r : found) model->push_back(ServiceEntry{slint::SharedString(field(r, 0)), slint::SharedString(field(r, 1))});
+            return model;
+        };
+        b.set_autofill_services(serviceModel(s.autofillServices));
+        b.set_credential_providers(serviceModel(s.credentialProviders));
+        std::string autofill, credential;
+        for (const auto& r : s.settings) { if (field(r, 0) == "autofill-service") autofill = field(r, 1); if (field(r, 0) == "credential-provider") credential = field(r, 1); }
+        b.set_autofill_service_setting(slint::SharedString(autofill.substr(0, autofill.find('/'))));
+        b.set_credential_provider_setting(slint::SharedString(credential.substr(0, credential.find('/'))));
         appModes_.clear();  // the apps' own overrides: window-mode.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("window-mode.", 0) == 0) appModes_[field(r, 0).substr(12)] = field(r, 1);
         b.set_app_window_mode_setting(slint::SharedString(appModes_[current_]));

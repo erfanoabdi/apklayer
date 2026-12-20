@@ -7,6 +7,8 @@ export struct AppEntry { package: string, label: string, version: string, icon: 
                          translated: bool, lite: bool }
 export struct InstanceEntry { id: string, running: bool, binder: bool, root: string, autostart: bool }
 export struct PropEntry { key: string, value: string, source: string, live: string }
+// an installed autofill service or credential provider (`apklayer services`)
+export struct ServiceEntry { package: string, label: string }
 // a setting of `apklayer config list` (cli/config.cpp): kind choice|text; own: set in this scope (global, or the app's)
 export struct ConfigEntry { key: string, title: string, help: string, kind: string, value: string, default-value: string, choices: [string], own: bool }
 export struct InfoEntry { key: string, value: string }
@@ -60,6 +62,10 @@ export global Backend {
     in property <[AppEntry]> apps;
     in property <[InstanceEntry]> instances;
     in property <[PropEntry]> props;
+    in property <[ServiceEntry]> autofill-services;  // the installed apps with an autofill service
+    in property <[ServiceEntry]> credential-providers;  // the installed apps with a credential provider (Credential Manager, passkeys)
+    in property <string> autofill-service-setting;  // the chosen autofill service (`apklayer settings` autofill-service): "" none, else a package
+    in property <string> credential-provider-setting;  // the chosen credential provider (credential-provider)
     in property <[InfoEntry]> status;
     in property <[MenuItem]> gpus;         // `apklayer gpus`: the selected instance's choice is gpu-index
     in property <int> gpu-index: -1;

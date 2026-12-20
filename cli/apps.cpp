@@ -365,6 +365,15 @@ void listApps(const Layout& l) {
     }
 }
 
+void listServices(const Layout& l, const std::string& kind) {
+    const std::string key = kind == "autofill" ? "autofillService" : kind == "credential" ? "credentialProvider" : "";
+    if (key.empty()) die("services autofill|credential");
+    for (const std::string& app : listDir(l.appsDir)) {
+        std::string f = join(join(l.appsDir, app), "info.properties");
+        if (exists(f) && !property(f, key).empty()) printf("%s\t%s\n", property(f, "package").c_str(), property(f, "label").c_str());
+    }
+}
+
 void uninstallApp(const Layout& l, const std::string& package) {
     if (!isDir(appDir(l, package))) die("not installed: " + package);
     // DeletePackageHelper: a static or SDK library an installed app uses keeps its provider (AppMetadata: "staticLibraries", "usesStaticLibraries")
