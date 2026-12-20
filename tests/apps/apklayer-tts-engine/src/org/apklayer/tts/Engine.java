@@ -37,7 +37,7 @@ public class Engine extends TextToSpeechService {
                 if (locale.getLanguage().isEmpty() || !seen.add(t[0])) continue;
                 list.add(new Voice(t[0], locale, Voice.QUALITY_NORMAL, Voice.LATENCY_NORMAL, false, new HashSet<String>()));
             }
-        } catch (IOException e) { /* no daemon: no voices, asked again next time */ }
+        } catch (IOException e) { android.util.Log.w("apklayer-tts", "no speech-dispatcher voices (asked again next time)", e); }
         return list.isEmpty() ? list : (voices = list);
     }
 
@@ -73,6 +73,7 @@ public class Engine extends TextToSpeechService {
     @Override public String onGetDefaultVoiceNameFor(String lang, String ctry, String var) {
         String l = iso2(lang);
         for (Voice v : voices()) if (v.getLocale().getLanguage().equals(l) && (ctry == null || ctry.isEmpty() || sameCountry(v.getLocale(), ctry))) return v.getName();
+        for (Voice v : voices()) if (v.getLocale().getLanguage().equals(l)) return v.getName();  // no voice of that country (German is "de"): the language's
         return null;
     }
     @Override public int onIsValidVoiceName(String name) {
@@ -138,15 +139,17 @@ public class Engine extends TextToSpeechService {
         } catch (IOException e) { callback.error(TextToSpeech.ERROR_SERVICE); }
     }
 
-    /** Silence up to `frames` in total: the playback queue times the range marks by the frames played, so the audio the callback gets is a clock of the daemon's speech. */
-    private static int silence(SynthesisCallback callback, int written, int frames) {
-        byte[] zero = new byte[Math.max(0, Math.min(callback.getMaxBufferSize(), 2 * (frames - written)))];
-        while (written < frames) {
-            int n = Math.min(zero.length, 2 * (frames - written));
-            if (n <= 0 || callback.audioAvailable(zero, 0, n) != TextToSpeech.SUCCESS) break;
-            written += n / 2;
-        }
-        return written;
+    /** Reports a spoken word to the app. The daemon plays the sound, so the callback has no audio to time a range mark by (its playback queue
+     *  reports marks only as audio plays, and a silent track only delays onDone): the framework's own dispatcher of the utterance gets the call. */
+    private static void rangeStart(SynthesisCallback callback, int frame, int start, int end) {
+        try {
+            java.lang.reflect.Field f = callback.getClass().getDeclaredField("mDispatcher");
+            f.setAccessible(true);
+            Object dispatcher = f.get(callback);
+            java.lang.reflect.Method m = Class.forName("android.speech.tts.TextToSpeechService$UtteranceProgressDispatcher").getMethod("dispatchOnRangeStart", int.class, int.class, int.class);
+            m.setAccessible(true);
+            m.invoke(dispatcher, start, end, frame);
+        } catch (ReflectiveOperationException | RuntimeException e) { callback.rangeStart(frame, start, end); }  // the public call: heard only with audio
     }
 
     @Override protected void onSynthesizeText(SynthesisRequest request, SynthesisCallback callback) {
@@ -180,13 +183,13 @@ public class Engine extends TextToSpeechService {
                     String name = g.get(2).substring(4);
                     int colon = name.indexOf(':');
                     if (colon < 0) continue;
-                    written = silence(callback, written, (int) ((System.nanoTime() - begin) * RATE / 1_000_000_000L));
-                    callback.rangeStart(written, Integer.parseInt(name.substring(0, colon)), Integer.parseInt(name.substring(colon + 1)));
+                    written = (int) ((System.nanoTime() - begin) * RATE / 1_000_000_000L);
+                    rangeStart(callback, written, Integer.parseInt(name.substring(0, colon)), Integer.parseInt(name.substring(colon + 1)));
                 } else if (code.equals("702") || code.equals("703")) { ended = code.equals("702"); break; }  // END, CANCEL
             }
-            if (ended) silence(callback, written, (int) ((System.nanoTime() - begin) * RATE / 1_000_000_000L));
             if (!ended && !stopped) callback.error(TextToSpeech.ERROR_SERVICE); else callback.done();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
+            android.util.Log.w("apklayer-tts", "speech failed", e);
             if (!stopped) callback.error(TextToSpeech.ERROR_SERVICE);
         } finally { speaking = null; }
     }

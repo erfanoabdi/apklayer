@@ -86,5 +86,5 @@ if check(f and at('onStop u5') and at('onDone u6'), 'flush events'):
     end = last_loud(f + 100, d6 + 6000)
     check(end is not None and end <= d6 + 1200, 'speech goes on after the flushed queue finished (%s ms after onDone)' % (end and int(end - d6)))
 
-if status == 0: print('PASS tts: languages/voices, real audible speech (null sink samples), per-word onRangeStart, synthesizeToFile WAV, stop, QUEUE_FLUSH')
+if status == 0: print('PASS tts: languages/voices, real audible speech (default sink monitor samples), per-word onRangeStart, synthesizeToFile WAV, stop, QUEUE_FLUSH')
 sys.exit(status)
