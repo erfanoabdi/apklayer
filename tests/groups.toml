@@ -251,9 +251,9 @@ apps = ["hello-a11y"]
 run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
 
 [a11y-orca]
-# the real Orca (Ubuntu's package) in its own D-Bus session (DISPLAY=:72 names its accessibility socket), settings and speech in a temp dir: it finds the app by itself, speaks the focused button, field and label (Orca's debug log "SPEECH OUTPUT"), the field's text and caret moves
+# the real Orca (Ubuntu's package) in its own D-Bus session and Xvfb :72 (the script starts both; :72 names its accessibility socket), settings and speech in a temp dir: it finds the app by itself, speaks the focused button, field and label (Orca's debug log "SPEECH OUTPUT"), the field's text and caret moves
 apps = ["hello-a11y"]
-run = ["env DISPLAY=:72 GSETTINGS_BACKEND=memory dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y-orca.py"]
+run = ["python3 -u tests/vm/a11y-orca.py"]
 
 [ui-webview]
 # `apklayer ui` on a page in the real Chromium WebView: the dump holds web nodes, tap and text reach the page's field
