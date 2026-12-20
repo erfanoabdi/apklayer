@@ -123,6 +123,8 @@ int main(int argc, char** argv) {
     // started by an Android process (the hub: the spare, component hosts), the path layer is preloaded here too and spells a realpath below
     // $APKLAYER_STORAGE as /storage: this tool works with host paths (nativeEnv sets the variable again for what it starts)
     unsetenv("APKLAYER_STORAGE");
+    // gamescope names its socket in GAMESCOPE_WAYLAND_DISPLAY only (headless: no WAYLAND_DISPLAY at all; nested: the outer compositor's): windows go to gamescope
+    if (const char* gs = getenv("GAMESCOPE_WAYLAND_DISPLAY")) if (*gs) setenv("WAYLAND_DISPLAY", gs, 1);
     std::vector<std::string> args(argv + 1, argv + argc);
     bool inDaemon = !args.empty() && args[0] == "--no-daemon";  // apklayerd's own child: runs here
     if (inDaemon) args.erase(args.begin());
