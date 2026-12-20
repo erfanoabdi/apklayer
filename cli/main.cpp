@@ -8,6 +8,7 @@
 
 #include "autostart.h"
 #include "config.h"
+#include "keymap.h"
 #include "binder.h"
 #include "daemon.h"
 #include "desktop.h"
@@ -45,6 +46,7 @@ int usage() {
           "                         device (Ubuntu Touch: default instance \"ut\"), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
           "                         lines; --check changes nothing\n"
           "  setup --move-data <dir>  move ~/.local/share/apklayer (runtimes, apps, instances) to <dir> on a bigger file system, a symlink in its place\n"
+          "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|toggle ...  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
           "  reconvert <package> | --all-stale  convert an installed app again from its kept APKs (its data stays); --all-stale: every app converted\n"
           "                         with an older converter ABI (the stale column of list --tsv)\n"
           "  run <package|app.apk>  run an installed app (an .apk path is installed first)\n"
@@ -128,16 +130,17 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
-    Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config");  // setup sets the runtime up itself, after replacing a broken one; config needs none
+    Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
     bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
-    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "vpn-guard"};
+    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard"};
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
     if (int status = 0; !inDaemon && !autostart && !local && forwardToDaemon(layout, full, &status)) return status;
     if (args[0] == "config") return configCommand(std::vector<std::string>(args.begin() + 1, args.end()));
+    if (args[0] == "keymap") return keymapCommand(std::vector<std::string>(args.begin() + 1, args.end()));
     if (args[0] == "daemon") return runDaemon(layout, args.size() == 2 && args[1] == "--on-demand");
     // what lives on leaves the caller's systemd unit, which its session may freeze (Lomiri): each launch, the spare, the hub, the stack, setup (cli/unit.h)
     const std::string& what = args[0];
