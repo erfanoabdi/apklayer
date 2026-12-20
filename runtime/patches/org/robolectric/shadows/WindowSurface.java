@@ -43,7 +43,7 @@ final class WindowSurface {
             .setLayer(parent, WindowOrder.subLayer(window.attrs.type) * 100000 + window.zOrder);
       } else {
         t.setPosition(parent, window.frame.left - insets.left, window.frame.top - insets.top)
-            .setLayerStack(parent, Integer.getInteger("apklayer.layerstack", 0))
+            .setLayerStack(parent, VirtualDisplays.layerStack(window.displayId)) // a VirtualDisplay has its own stack
             .setLayer(parent, WindowOrder.screenLayer(window.attrs.type, window.zOrder, activityOrder(window, windows), activityZOrder(window, windows)));
       }
       t.setLayer(child, 0)

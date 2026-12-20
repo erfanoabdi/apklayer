@@ -618,6 +618,12 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
         if (libcore_linux) { if (apklayer_register_linux(env, libcore_linux) != 0) (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, libcore_linux); }
         else (*env)->ExceptionClear(env);
     }
+    {   /* apps' virtual displays (HostVirtualDisplays.java, display_runtime.c): optional, an app without one runs */
+        extern int apklayer_register_vdisplays(JNIEnv *, void *, jclass);
+        jclass vd = lazy_find_class(env, "apklayer/host/HostVirtualDisplays");
+        if (!vd || apklayer_register_vdisplays(env, rt, vd) != 0) { (*env)->ExceptionClear(env); fprintf(stderr, "[runtime] virtual display natives not registered\n"); }
+        if (vd) (*env)->DeleteLocalRef(env, vd);
+    }
     if (attribution_failed) media_failed = 1;
     if (media_failed) return -1;
     if (failed) fprintf(stderr, "[runtime] %d registrations did not run (see above)\n", failed);

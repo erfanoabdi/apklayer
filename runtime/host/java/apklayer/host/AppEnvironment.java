@@ -411,6 +411,7 @@ final class AppEnvironment {
         NativeLoader.killIfExitStalls();
         if (Boolean.getBoolean("apklayer.logcat")) for (String name : new String[] {"alarm", "jobscheduler", "notification", "connectivity"}) System.out.println("[apklayer] service " + name + " = " + app.getSystemService(name));
         HostContentService.install(); StartTrace.mark("runtime: HostContentService");
+        HostVirtualDisplays.install();  // DisplayManager.createVirtualDisplay makes a SurfaceFlinger virtual display into the app's Surface
         HostNetwork.install(app); StartTrace.mark("runtime: HostNetwork");
         HostBattery.install(app); StartTrace.mark("runtime: HostBattery");
         // no doze on the desktop: an app is never held back by battery optimization

@@ -115,6 +115,9 @@ public class ShadowHostContextImpl extends ShadowContextImpl {
     }
     /** An Activity's context is associated with the display; the contexts Robolectric builds for activities are not marked as such (libgdx apps ask the activity for its display). */
     @Implementation protected android.view.Display getDisplay() {
+        // a display context (createDisplayContext, a Presentation's) of another display has its own Display (mDisplay)
+        android.view.Display own = Shadow.directlyOn(real, "android.app.ContextImpl", "getDisplayNoVerify");
+        if (own != null && own.getDisplayId() != android.view.Display.DEFAULT_DISPLAY) return own;
         return ((android.hardware.display.DisplayManager) real.getSystemService(Context.DISPLAY_SERVICE)).getDisplay(android.view.Display.DEFAULT_DISPLAY);
     }
     @Implementation @Override protected boolean bindService(Intent intent, ServiceConnection connection, int flags) {
