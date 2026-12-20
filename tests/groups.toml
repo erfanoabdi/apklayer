@@ -818,3 +818,8 @@ run = ["tests/vm/videoview.sh"]
 # libmediandk from a native app: AMediaExtractor on the app's own data source, MediaCodec into byte buffers and an AImageReader
 apps = ["hello-ndk-codec"]
 run = ["tests/vm/ndk-codec.sh"]
+
+[adb]
+# `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
+apps = ["hello-input"]
+run = ["python3 -u tests/vm/adb.py"]

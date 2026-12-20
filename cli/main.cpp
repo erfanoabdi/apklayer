@@ -6,6 +6,7 @@
 #include <sys/prctl.h>
 #include <unistd.h>
 
+#include "adb.h"
 #include "autostart.h"
 #include "config.h"
 #include "binder.h"
@@ -132,7 +133,7 @@ int main(int argc, char** argv) {
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
     bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
-    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "vpn-guard"};
+    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "vpn-guard", "adb"};
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
@@ -211,6 +212,7 @@ int main(int argc, char** argv) {
     if (cmd == "launcher" && n == 3) return launcherCommand(layout, args[1], args[2]);
     if (cmd == "ime" && n == 3) return inputMethod(layout, inst, args[1], args[2]);
     if (cmd == "screenshot" && n == 3) return screenshot(layout, inst, args[1], args[2]);
+    if (cmd == "adb") return adbCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "ui") return uiCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "stop") { stopStack(layout, inst); return 0; }
     if (cmd == "stack-daemon") return runStackDaemon(layout, inst);

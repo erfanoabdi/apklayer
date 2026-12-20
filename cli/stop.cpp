@@ -2,6 +2,7 @@
 #include "stack.h"
 #include "binder.h"
 #include "vpn.h"
+#include "adb.h"
 
 #include <fcntl.h>
 #include <set>
@@ -64,6 +65,7 @@ void stopStack(const Layout& l, const Instance& inst) {
             unlink(join(inst.stateDir, f).c_str());
         }
     };
+    adbStop(inst);  // its pid file; the setting stays (the next hub starts it again)
     endLaunches();
     if (stack) terminate(atoi(stack->c_str()));
     endLaunches();  // a spare's record written while the hub and the stack ended (a launch that was already starting)

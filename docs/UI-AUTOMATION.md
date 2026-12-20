@@ -59,6 +59,21 @@ hits that node whatever the window's scale.
 | `adb shell am force-stop pkg` | `apklayer stop pkg` |
 | several emulators | `apklayer --instance ci1 ...`, `apklayer --instance ci2 ...` (each its own apps, data and hub) |
 
+## An adb endpoint: `apklayer adb on`
+
+`apklayer [--instance ID] adb on|off|status` lets the host's adb, Android Studio and Gradle see the instance as a device, as the Android Emulator does
+(Innkeeper's idea): a small adbd (cli/adb.cpp) listens on `127.0.0.1` on an odd port of 5555..5585, where the adb server scans for emulators, so
+`adb devices` lists `emulator-<port-1>` without `adb connect`, and Gradle's `installDebug` / `connectedAndroidTest` take the serial. Off by default; `on`
+survives `stop` (the instance's hub starts it again). Only the key in `~/.android/adbkey.pub` is accepted (the client signs a token, checked in
+cli/adb_auth.cpp; a public key of another client is never accepted, nothing is shown to the user). Loopback only.
+
+Its commands map onto the ones above, no Android shell: `getprop`, `pm list packages`, `pm install` / `cmd package install -S N` (what `adb install`
+streams) / `install-create|write|commit` (split APKs) / `uninstall` / `clear`, `am start -n pkg/.Activity` (runs `apklayer run` and waits for the window),
+`am force-stop`, `input tap|swipe|text|keyevent`, `screencap -p`, `logcat` (the app's log, as `apklayer logs`), `echo`, and `sync:` (`adb push`/`pull`
+for `/data/local/tmp`, `/sdcard`, `/storage/emulated/0` of the instance). `input`, `screencap` and `logcat` act on the package `am start` launched last.
+Not done: `am instrument` (so no `connectedAndroidTest` run yet), other `am`/`cmd`/`dumpsys`/`settings`/`wm` commands, an interactive shell, `shell_v2`
+(a shell command's exit status is lost), `forward:`/`reverse:`, `jdwp` (debugging), `adb connect`. Anything unknown answers `not supported` (exit 127).
+
 ## A CI job
 
 ```sh
