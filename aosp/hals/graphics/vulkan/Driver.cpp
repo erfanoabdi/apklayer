@@ -479,6 +479,12 @@ VkResult enumerateDeviceExtensions(VkPhysicalDevice physical, const char* layer,
                !strcmp(p.extensionName, "VK_GOOGLE_display_timing") ||
                !strcmp(p.extensionName, "VK_EXT_hdr_metadata");
     }), properties.end());
+    // apklayer patch: the host driver's own VK_ANDROID_external_memory_android_hardware_buffer (Mesa's lavapipe lists it) is not ours: createDevice
+    // maps the name to the dma-buf extensions below, which such a host lacks, so an app that sees it (Dawn in the WebView: requestDevice failed with
+    // VK_ERROR_EXTENSION_NOT_PRESENT on VK_EXT_image_drm_format_modifier) cannot make a device. It is listed again, below, only when hardwareBufferSupported.
+    properties.erase(std::remove_if(properties.begin(), properties.end(), [](const auto& p) {
+        return !strcmp(p.extensionName, apklayer::vulkan::hardware_buffer::kName);
+    }), properties.end());
     if (nativeBufferSupported(physical)) {
         VkExtensionProperties native = {};
         strcpy(native.extensionName, VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME);

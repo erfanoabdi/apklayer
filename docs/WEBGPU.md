@@ -20,5 +20,9 @@ Status: **not verified to work.** The switch to try it exists; success can only 
 - hello-wvprobe `-Dhello.wvgpu=1`: page logs `navigator.gpu`, `requestAdapter()` and adapter info; the app prints `[wg] PASS|FAIL <detail>` (`gpu:none` = API not exposed: provider too old or flag not read; `gpu:noadapter` = Dawn found no usable Vulkan device).
 - Group `webgpu` (optional): `tests/run webgpu`; `WEBGPU_FLAGS` env overrides the switches.
 
-## Run on a real GPU (not done here)
-`tests/run webgpu` on the owner's x86 PC or a GPU MacBook. Not run in this task: no APK or GPU host was used; code only type-checked.
+## Run (2026-12-20, Parallels, software Vulkan: llvmpipe/lavapipe, Mesa 25.2; the real-GPU x86 PC was not reachable from the Mac's network)
+Provider Chrome/156.0.8078.47. `tests/run webgpu` (hello-wvprobe `-Dhello.wvgpu=1`; the page now also runs a compute shader, v[i] = v[i]*2+1 over 64 floats, and prints `[wg] PASS gpu:ok compute=64 values correct ...`).
+- `--enable-unsafe-webgpu --enable-features=Vulkan` (the group's default): the renderer's native code crashes (exit 139, in libhwui). Not pursued.
+- `--enable-unsafe-webgpu` alone: `navigator.gpu` exists and `requestAdapter()` returns an adapter on llvmpipe; `requestDevice()` fails: Dawn "vkCreateDevice failed with VK_ERROR_EXTENSION_NOT_PRESENT" (loader: VK_EXT_image_drm_format_modifier not supported by the selected physical device).
+- `--use-webgpu-adapter=opengles`: `requestAdapter()` gives null.
+- Cause (found by reading, host `vulkaninfo` shows lavapipe lists VK_ANDROID_external_memory_android_hardware_buffer itself): Driver.cpp passed the host's AHB extension through, createDevice maps that name to the dma-buf extensions lavapipe lacks. Fix written in `aosp/hals/graphics/vulkan/Driver.cpp` (the host's entry is dropped unless hardwareBufferSupported): **not built and not run** (HAL builds are on the build server, off limits in this task). After a build: `APKLY_VM_CONF=<conf> WEBGPU_FLAGS="--enable-unsafe-webgpu" tests/run webgpu` (set `WEBGPU_FLAGS` in APKLY_VM_ENV) must print `[wg] PASS gpu:ok compute=64 ...`; on the Intel PC also try the group's default flags.
