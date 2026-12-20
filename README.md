@@ -2,7 +2,7 @@
 
 # apklayer
 
-Run Android APKs natively on Linux: real Android userspace, no emulator, no VM.
+Run Android APKs natively on Linux: Android's own native libraries, no emulator, no VM.
 
 apklayer runs apps on **Android's own native libraries** (a LineageOS 24 `gsi_arm64` build: SurfaceFlinger, HWUI, libandroid_runtime, media, binder), loaded on the host by
 bionic_translation, with apklayer's own hardware layer underneath (graphics, audio, media, GPU) on the host's standard interfaces (GBM/EGL/Wayland, PipeWire, GStreamer).
@@ -24,8 +24,34 @@ apklayer-shell ──> one Wayland window per app                               
 
 **Navigation bar on desktop windows:** where the compositor draws the title bar (KDE, sway and other wlroots desktops) it has no Back button, so a desktop-style window gets the same navigation bar as the mobile style (Back only, at the bottom of the window, shown to the app as its navigation bar inset, hidden in fullscreen; a tap gives Android's light haptic click where the instance has a vibrator). On GNOME the shell's own title bar has Back and no bar is added. `apklayer settings set navbar auto|on|off` (auto: where the compositor draws the title bar) or the manager's Settings page; it applies at once.
 
-**Works:** over 40 real apps draw and run (current F-Droid versions of Thunderbird, Element, Organic Maps, OsmAnd, VLC, mpv, FluffyChat, Telegram, NewPipe, Firefox (Fennec) and more: `tests/corpus/results.md`): GPU rendering, WebView, SurfaceView/TextureView, native games, media and audio (record and play), the system's own providers (settings, media, contacts, calendar, downloads, documents), keystore2, app installs from stores, apps talking to each other through the instance hub, several instances side by side.
-**Host:** arm64 Linux (needs the staged Android libraries); x86_64 is staged but untested. **In progress:** Vulkan presentation (needs a real GPU), startup time. Status: `STATUS.md`, plan: `docs/PLAN.md`.
+## What it does
+
+**Hosts and packages.** Linux with Wayland (no X11). arm64 hosts run arm64 apps natively; x86_64 hosts run arm64 apps through the Berberis translator and armeabi-v7a apps through a Dynarmic-based arm32 path, with x86-64-v3 libraries picked at launch where the CPU has them (`docs/X86_64.md`, `docs/ARM32.md`). No root and no kernel module: binder is apklayer's own userspace binder (the kernel's is an option). No VM, no container, no Android system image.
+
+| Package | For |
+|---|---|
+| deb (noble, trixie, resolute; arm64, amd64) | Ubuntu, Debian |
+| RPM (Fedora 43, 44, 45; x86_64, aarch64) | Fedora |
+| `.pkg.tar.zst` (x86_64) | Arch Linux |
+| click | Ubuntu Touch 24.04 phones (no root, survives OTA updates) |
+| RPM (aarch64) | Sailfish OS phones |
+| Flatpak, Nix flake (NixOS and home-manager modules) | any Linux |
+
+Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install steps: `docs/INSTALL.md`.
+
+**Phones.** Ubuntu Touch and Sailfish (Halium): the device's own GPU (Mali), cameras (camera2 and Camera1), hardware video decode and encode, sensors, GPS, vibration, audio, on-screen keyboard and file picker through the shell's own services (`docs/HALIUM.md`). Open items for phones are listed in `docs/PLAN.md`.
+
+**Graphics.** Android's own HWUI and SurfaceFlinger, frames to the compositor as dmabufs with real vsync. GLES and Vulkan (own Vulkan HAL), checked on NVIDIA, AMD, Intel and Mali; choose the GPU per instance (`apklayer gpu set`). Optional ANGLE. Render scale 30-200 %, render filters (FSR 1, SGSR, a neural upscaler) and frame generation (2x-4x) per app or globally.
+
+**Windows and input.** One Wayland window per app; mobile style (maximized, Android navigation bar, the phone's density) or desktop style, chosen automatically on phones. Fractional scaling, keyboard layouts and dead keys, Wayland text input and Maliit, mouse with wheel and capture, multi-touch, pen, gamepads (Xbox, DualShock 4, DualSense, Switch Pro; rumble), text clipboard.
+
+**Hardware and services.** Camera, sensors, GNSS and vibrator as plugins (`docs/PLUGINS.md`), Bluetooth (BlueZ), USB, NFC (tags and readers, `docs/NFC.md`), VPN (`VpnService` on a real TUN device, `docs/VPN.md`), audio in and out, WebView, notifications, keystore, microG (Google Sign-In, push) or Google's own apps (`apklayer setup --microg|--gapps`). Several instances side by side, each with its own data.
+
+**Apps.** About 60 real apps draw and run (`tests/corpus/results.md`): Thunderbird, Element, Organic Maps, OsmAnd, VLC, mpv, FluffyChat, Telegram, NewPipe, Firefox (Fennec), Jellyfin, WireGuard, Termux and more, plus native and Unity games. Known failures and partial apps are listed in the same file.
+
+**Testing and CI.** `apklayer ui` drives an app the way `adb shell uiautomator dump` and `input` do (dump as uiautomator XML, tap, type, swipe, key, wait for text), by selector, with exit codes for scripts; it needs no desktop focus, so several jobs run in parallel instances. `apklayer screenshot` takes the app's own SurfaceFlinger picture. The adb equivalents are in `docs/UI-AUTOMATION.md`. The project's own suite runs each test group in its own instance (`tests/run`, `tests/groups.toml`).
+
+**Not there yet.** Per-app sandbox (opt-in: `APKLAYER_SANDBOX=1`). Google account setup with Google's own apps (microG works). Fingerprint, telephony and DRM. Android multi-window modes, drag and drop, HDR. Vulkan presentation on virtual machines (it needs a real GPU). Some games fail (anti-cheat, license checks); see `tests/corpus/results.md` and `docs/PLAN.md`. Status: `STATUS.md`.
 
 ## Build and run
 **Installing on a new machine: `docs/INSTALL.md`** (step by step, with the Android parts from the `prebuilts` branch; no LineageOS tree needed).
