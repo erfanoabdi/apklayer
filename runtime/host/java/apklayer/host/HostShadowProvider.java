@@ -68,6 +68,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.os.SharedMemory", ShadowHostSharedMemory.class.getName()),  // a real memfd, mappable in the process it is sent to
                 Map.entry("android.content.ContentResolver", ShadowHostContentResolver.class.getName()),
                 Map.entry("android.provider.Settings", ShadowHostSettings.class.getName()),
+                Map.entry("android.speech.tts.TextToSpeech", HostPlainShadows.TextToSpeech.class.getName()),
                 Map.entry("android.app.Instrumentation", ShadowHostInstrumentation.class.getName()),
                 Map.entry("android.app.Activity", ShadowHostActivity.class.getName()),
                 Map.entry("android.os.UserManager", ShadowHostUserManager.class.getName()),

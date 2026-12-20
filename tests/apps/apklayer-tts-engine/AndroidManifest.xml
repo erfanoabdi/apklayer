@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The system text-to-speech engine: speaks through the desktop's speech-dispatcher (docs/TTS.md). Installed as a system app.-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.apklayer.tts">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+  <application android:label="System voices (speech-dispatcher)">
+    <service android:name=".Engine" android:exported="true" android:label="System voices">
+      <intent-filter><action android:name="android.intent.action.TTS_SERVICE"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>
+      <meta-data android:name="android.speech.tts" android:resource="@xml/tts_engine"/>
+    </service>
+  </application>
+</manifest>
