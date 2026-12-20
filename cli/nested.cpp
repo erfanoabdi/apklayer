@@ -66,6 +66,12 @@ bool startNested(const Layout& l) {
     writeFile(join(nestedDir(l), "pid"), std::to_string(pid) + "\n");
     // the shell cannot start before its compositor listens (bounded, 10 s)
     for (int i = 0; i < 200 && !listening(sock); i++) usleep(50000);
+    // the socket exists before the shell module registered xdg_wm_base: a shell connecting then fails "missing Wayland globals" (seen on a fast GL start, 2026-12-21)
+    for (int i = 0; i < 200; i++) {
+        auto log = readFile(s.logFile);
+        if (log && log->find("weston-desktop-shell'") != std::string::npos) break;
+        usleep(50000);
+    }
     if (!listening(sock)) { fprintf(stderr, "apklayer: the nested compositor did not start; log: %s\n", s.logFile.c_str()); return false; }
     return true;
 }
