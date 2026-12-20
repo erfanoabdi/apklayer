@@ -25,17 +25,21 @@ TESTS = {
     'processes': ('hello.actprocess', None, 'ap', (), 120),
     'pendingintents': ('hello.picreator', 'hello.pi', 'pi', ('[pi-h]',), int(os.environ.get('APKLY_PATIENCE', '120'))),
     'notifications': ('hello.ntposter', 'hello.nt', 'nt', ('[nt-h]',), 120),
+    'webgpu': ('hello.wvprobe', None, 'wg', ('Exception', '\tat ', '[apklayer]'), 90),  # navigator.gpu and an adapter in the WebView (needs a real Vulkan GPU)
     'webview': ('hello.wvprobe', None, 'wv', ('Exception', '\tat ', '[apklayer]'), 60),  # cold renderer plus two configuration contexts
 }
 package, prop, tag, shown, seconds = TESTS[TEST]
 if isinstance(package, dict): package = package.get(PHASE, 'hello.cpclient')
 shown = ('[%s]' % tag, '[apklayer-hub]') + shown
-jopts = '-Dapklayer.runms=%d' % (90000 if TEST == 'webview' else 60000)
+jopts = '-Dapklayer.runms=%d' % (90000 if TEST in ('webview', 'webgpu') else 60000)
 env = dict(ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='400', APKLAYER_HOST_LIBS=HOST_LIBS,
            APKLAYER_JOPTS=jopts + (' -D%s=%s' % (prop, 'basic' if PHASE == 'idle' else PHASE) if prop else ' ' + os.environ.get('WV_JOPTS', '')))
 if PHASE == 'idle': env['APKLAYER_JOPTS'] += ' -Dapklayer.hostidlems=4000'  # the hub's hosts get the launch's options (the hub inherits its environment)
-if TEST == 'webview':
+if TEST in ('webview', 'webgpu'):
     env.update(APKLAYER_WEBVIEW_PROVIDER='com.android.webview', APKLAYER_LOGCAT='1')
+    if TEST == 'webgpu':
+        env.update(APKLAYER_WEBVIEW_FLAGS=os.environ.get('WEBGPU_FLAGS', '--enable-unsafe-webgpu --enable-features=Vulkan'))
+        env['APKLAYER_JOPTS'] += ' -Dhello.wvgpu=1'
     if os.environ.get('WV_RTDEBUG'): env['APKLAYER_RUNTIME_DEBUG'] = '1'
 log = Path(LOGDIR)
 def hub_wait(needle, seconds): return instance.wait_file(log / 'hub.log', needle, seconds)  # the stack's logs start empty

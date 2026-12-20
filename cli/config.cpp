@@ -42,6 +42,8 @@ const Setting kSettings[] = {
      "on: system calls an app makes itself see the same /proc, /etc and identity as its library calls; off: the host's", true},
     {"webview-provider", "APKLAYER_WEBVIEW_PROVIDER", "text", "", "", "", "WebView provider",
      "Empty: the Chromium WebView once installed; none: no WebView provider; or the package of one", true},
+    {"webview-flags", "APKLAYER_WEBVIEW_FLAGS", "text", "", "", "", "WebView switches",
+     "Extra Chromium switches for the WebView, e.g. --enable-unsafe-webgpu --enable-features=Vulkan to try WebGPU (needs a real Vulkan GPU; docs/WEBGPU.md)", true},
     {"camera-mount", "APKLAYER_CAMERA_MOUNT", "text", "", "", "", "Cameras mounted on the display",
      "Degrees [NAME:]0|90|180|270 that a desktop camera (PipeWire) is turned from the screen's upright, e.g. 90 for a portrait monitor (the provider option mount=)", false},
     {"drive-scan", "APKLAYER_DRIVE_SCAN", "choice", "on", "on,off", "", "Desktop drives",

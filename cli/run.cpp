@@ -37,7 +37,9 @@ const char* kSystemProcessPackage = "com.android.providers.settings";  // runs i
 // and is off for the provider route (user decision, 2026-10-27; tools/host-setup/webview.sh). Written here, as the user: no root, and never the
 // host's /data (on a Halium phone that is the device's own Android data).
 void webviewSandboxOff(const Instance& inst) {
-    const std::string text = "webview --no-sandbox --disable-seccomp-filter-sandbox\n";
+    // webview-flags setting (APKLAYER_WEBVIEW_FLAGS): more switches, e.g. --enable-unsafe-webgpu. shortcut: one file per instance, the latest launch's flags win
+    std::string extra = getenvOr("APKLAYER_WEBVIEW_FLAGS", "");
+    const std::string text = "webview --no-sandbox --disable-seccomp-filter-sandbox" + (extra.empty() ? "" : " " + extra) + "\n";
     std::string own = join(inst.dataDir, "local/tmp/webview-command-line");
     if (readFile(own) != text) { makeDirs(dirName(own)); writeFile(own, text); }
 }
