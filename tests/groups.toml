@@ -876,3 +876,13 @@ run = ["python3 -u tests/vm/padnav.py"]
 [gamescope]  # GAMESCOPE_WAYLAND_DISPLAY path: a plain run under a nested compositor socket gamescope-0 fills its output (docker weston stands in where gamescope cannot start)
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/gamescope.py"]
+
+[print-desktop]  # a job from an Android app ends as a PDF in the cups-pdf output: print.py by lp, by the Print portal (a mock; the real dialog closed by its backend), the CLI's helper, the app, the sandbox route
+apps = ["hello-print"]
+needs = ["com.android.webview"]
+run = ["tests/vm/print-desktop.sh"]
+
+[print2]  # ACTION_PRINT (PDF, image: org.apklayer.print), androidx PrintHelper, PdfRenderer, printer discovery over the CUPS PrintService, window.print() of the WebView; to a sink and to CUPS
+apps = ["hello-print2", "apklayer-print-handler"]
+needs = ["com.android.webview"]
+run = ["tests/vm/print2.sh"]

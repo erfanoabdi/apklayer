@@ -30,7 +30,8 @@ if [ -f aidl.list ]; then
 fi
 OPT=$(ls "$SDK"/platforms/android-36.1/optional/*.jar | paste -sd: -)  # the optional shared libraries (<uses-library>): compile only, as the SDK's stubs
 CO=""; if [ -d compile-only ]; then mkdir -p "$W/co"; javac -nowarn -d "$W/co" -cp "$AJ" $(find compile-only -name '*.java'); CO=":$W/co"; fi  # compile-only/: framework classes the SDK hides, on the classpath only
-javac -nowarn -d "$W/cls" -cp "$AJ:$OPT$CO" $(find -H src "$W/aidl" -name '*.java')
+JARS=""; [ ! -d jars ] || JARS=":$(ls "$PWD"/jars/*.jar | paste -sd: -)"  # jars/: libraries the app carries (classes.jar of an aar), on the classpath and into classes.dex
+javac -nowarn -d "$W/cls" -cp "$AJ:$OPT$CO$JARS" $(find -H src "$W/aidl" -name '*.java')
 if [ -f unpublic.list ]; then  # classes (binary names) whose class-file header loses ACC_PUBLIC but keeps its InnerClasses flags: what R8 leaves of a nested public interface (dex2jvm issue #7)
   python3 - "$W/cls" unpublic.list <<'PY'
 import struct, sys
@@ -41,7 +42,7 @@ for name in open(sys.argv[2]).read().split():
     b[i+1] &= 0xfe; open(f, 'wb').write(b)
 PY
 fi
-"$BT"/d8 --min-api 26 --lib "$AJ" --output "$W" $(find "$W/cls" -name '*.class')
+"$BT"/d8 --min-api 26 --lib "$AJ" --output "$W" $(find "$W/cls" -name '*.class') ${JARS:+${JARS//:/ }}
 key() { local ks="$PWD/../../../build/keys/$1.jks"; mkdir -p "$(dirname "$ks")"
   [ -f "$ks" ] || keytool -genkeypair -keystore "$ks" -alias key -storepass apklayer -keypass apklayer -dname "CN=$1" -keyalg RSA -validity 10000 -noprompt >/dev/null 2>&1
   echo "$ks"; }
